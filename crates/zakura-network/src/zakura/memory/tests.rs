@@ -666,6 +666,63 @@ fn own_cap_is_not_contention_and_caps_stay_within_the_plan() {
     assert_eq!(machine.cap(Consumer::BlockSync), 4 * MIB);
 }
 
+/// A poller learns whether a consumer can lease more bytes. A shortfall
+/// names the limit that a lease of those bytes hits first, and arms one
+/// poller broadcast for the consumer's next change. Only `S` and rule 3 are
+/// contention, so only they call for a wait token (`02 §5`).
+#[test]
+fn poll_available_names_the_limit_and_arms_one_broadcast() {
+    let armed = |machine: &mut MemoryPoolMachine, consumer| {
+        machine
+            .wake(Some(consumer), false, false)
+            .wakes_pollers(consumer)
+    };
+    let own_cap = Refusal::OwnLimit(LeaseDenied::CapExceeded);
+    let pool_full = Refusal::Contended(LeaseDenied::PoolFull);
+    let rule_3 = Refusal::Contended(LeaseDenied::BelowShareWaiting);
+    let reserved = PoolConfig::new(12 * MIB, 0)
+        .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(2 * MIB))
+        .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(MIB, 10 * MIB, 1))
+        .with_consumer(Consumer::Serving, ConsumerSpec::bulk(MIB, 10 * MIB, 1));
+
+    // BlockSync at its own cap.
+    let mut machine = MemoryPoolMachine::new(two_bulk_config(4 * MIB));
+    assert_eq!(machine.try_lease(Consumer::BlockSync, 4 * MIB), Ok(()));
+    assert_eq!(machine.poll_available(Consumer::BlockSync, 0), Ok(()));
+    assert!(!armed(&mut machine, Consumer::BlockSync));
+    assert_eq!(machine.poll_available(Consumer::BlockSync, 1), Err(own_cap));
+    assert!(armed(&mut machine, Consumer::BlockSync));
+    assert!(!armed(&mut machine, Consumer::BlockSync), "one broadcast");
+
+    // Serving holds all of `S`, so only BlockSync's floor is left.
+    let mut machine = MemoryPoolMachine::new(two_bulk_config(10 * MIB));
+    assert_eq!(machine.try_lease(Consumer::Serving, 9 * MIB), Ok(()));
+    assert_eq!(machine.poll_available(Consumer::BlockSync, MIB), Ok(()));
+    assert_eq!(
+        machine.poll_available(Consumer::BlockSync, MIB + 1),
+        Err(pool_full)
+    );
+    assert_eq!(
+        machine.try_lease(Consumer::BlockSync, MIB + 1),
+        Err(pool_full)
+    );
+    assert!(armed(&mut machine, Consumer::BlockSync));
+
+    // Serving waits below its share, and BlockSync holds its own share.
+    let mut machine = MemoryPoolMachine::new(two_bulk_config(10 * MIB));
+    let share = machine.protected_share(Consumer::BlockSync);
+    assert_eq!(machine.try_lease(Consumer::BlockSync, share), Ok(()));
+    machine.add_token(Consumer::Serving);
+    assert_eq!(machine.poll_available(Consumer::BlockSync, 1), Err(rule_3));
+    assert_eq!(machine.try_lease(Consumer::BlockSync, 1), Err(rule_3));
+
+    // A reserved consumer's limit is always its own.
+    let mut machine = MemoryPoolMachine::new(reserved);
+    assert_eq!(machine.try_lease(Consumer::Consensus, 2 * MIB), Ok(()));
+    assert_eq!(machine.poll_available(Consumer::Consensus, 1), Err(own_cap));
+    assert!(armed(&mut machine, Consumer::Consensus));
+}
+
 /// fix-7: a release that returns no shared bytes wakes only its own consumer,
 /// one waiter at a time, and each woken waiter passes the next turn on until
 /// every waiter tried once.
@@ -1283,6 +1340,49 @@ async fn woken_waiter_that_does_not_fit_passes_its_turn_on() {
     assert!(!pool.snapshot().consumers[Consumer::BlockSync.index()].waiting);
 }
 
+/// A waiter cancelled after its wakeup but before it runs passes its turn
+/// on. Its `Notify` forwards the wakeup only within its own class, so
+/// without that a waiter of the other class sleeps until the next change.
+#[tokio::test]
+async fn a_waiter_cancelled_after_its_wakeup_passes_its_turn_on() {
+    // BlockSync's protected share is 5 MiB, below its 8 MiB cap.
+    let pool = MemoryPool::new(two_bulk_config(8 * MIB));
+    let _holder = pool
+        .try_acquire(Consumer::BlockSync, None, 2 * MIB)
+        .expect("BlockSync fits below its share");
+
+    // Below its share, a 7 MiB request waits on BlockSync's own cap.
+    let below = {
+        let pool = pool.clone();
+        tokio::spawn(async move { pool.acquire(Consumer::BlockSync, None, 7 * MIB).await })
+    };
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    // At or above its share, a 3 MiB request waits on the cap too.
+    let above_share = pool
+        .try_acquire(Consumer::BlockSync, None, 4 * MIB)
+        .expect("BlockSync borrows up to its cap");
+    let above = {
+        let pool = pool.clone();
+        tokio::spawn(async move { pool.acquire(Consumer::BlockSync, None, 3 * MIB).await })
+    };
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!below.is_finished() && !above.is_finished());
+
+    // The release starts a round that wakes the below-share waiter first.
+    // It is cancelled before it runs, and only the 3 MiB request fits.
+    drop(above_share);
+    below.abort();
+    let lease = joined(above, "the cancelled waiter's turn reaches the other class")
+        .await
+        .expect("the above-share waiter gets its lease");
+    assert_eq!(lease.bytes(), 3 * MIB);
+    assert!(below.await.is_err_and(|error| error.is_cancelled()));
+}
+
 /// `mem-15`'s labels: a split or moved lease keeps its height, a regrant
 /// from zero reports it again, and a move that leaves bytes behind clears
 /// the source's height.
@@ -1386,6 +1486,59 @@ fn serving_pool_caps_stalled_reader_and_shrinks_cleanly() {
     drop(peer2);
     assert_eq!(pool.serving_total_leased(), 0);
     assert_eq!(pool.consumer_leased(Consumer::Serving), 0);
+}
+
+/// Send-window growth isn't a response, so it never takes the room
+/// serving's floor keeps for one (`02 §5`). Growth is granted only when the
+/// room covers the growth plus the floor.
+#[test]
+fn send_window_growth_leaves_the_serving_floor_free() {
+    // The plan's serving floor: one full Mainnet header page, which holds a
+    // full block response.
+    const FLOOR: u64 = 2_096_721;
+    const RESPONSE: u64 = 2_000_026;
+    const GROWTH: u64 = 256 * KIB;
+    let (p1, p2) = (serving_peer(1), serving_peer(2));
+    let pool_with_shared = |shared: u64| {
+        MemoryPool::new(
+            PoolConfig::new(FLOOR + shared, 0)
+                .with_consumer(Consumer::Serving, ConsumerSpec::bulk(FLOOR, 64 * MIB, 1))
+                .with_serving_per_peer_cap(16 * MIB),
+        )
+    };
+
+    // With no shared space, growth gets nothing, and a block response for
+    // another peer leases at once.
+    let pool = pool_with_shared(0);
+    let _reg1 = pool.register_serving_connection(&p1, RESPONSE);
+    let _reg2 = pool.register_serving_connection(&p2, RESPONSE);
+    assert_eq!(
+        pool.try_acquire_send_window(&p1, 1, RESPONSE, GROWTH)
+            .unwrap_err(),
+        LeaseDenied::PoolFull
+    );
+    let response = pool
+        .try_acquire_serving(&p2, Some(2), RESPONSE, RESPONSE)
+        .expect("the floor holds a block response");
+    assert_eq!(response.bytes(), RESPONSE);
+
+    // With shared space for the growth, growth one byte larger is refused,
+    // the growth itself is granted, and the response still leases at once.
+    let pool = pool_with_shared(GROWTH);
+    let _reg1 = pool.register_serving_connection(&p1, RESPONSE);
+    let _reg2 = pool.register_serving_connection(&p2, RESPONSE);
+    assert_eq!(
+        pool.try_acquire_send_window(&p1, 1, RESPONSE, GROWTH + 1)
+            .unwrap_err(),
+        LeaseDenied::PoolFull
+    );
+    let growth = pool
+        .try_acquire_send_window(&p1, 1, RESPONSE, GROWTH)
+        .expect("the room covers the growth plus the floor");
+    let response = pool
+        .try_acquire_serving(&p2, Some(2), RESPONSE, RESPONSE)
+        .expect("the floor still holds a block response");
+    assert_eq!((growth.bytes(), response.bytes()), (GROWTH, RESPONSE));
 }
 
 #[tokio::test]

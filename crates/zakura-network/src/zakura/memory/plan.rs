@@ -15,6 +15,7 @@ use zakura_chain::{
 };
 use zakura_node_services::block_memory::{MAX_DECODED_BLOCK_BYTES, READ_RESULT_BLOCKS_PER_PEER};
 use zakura_quic::{NodeId, SOCKET_DATAGRAM_QUEUE_BYTES};
+use zakura_rt::collections::HashMap;
 
 use super::{
     config::ByteSize,
@@ -47,7 +48,7 @@ use crate::{
             MAX_TX_BYTES, SESSION_HELD_OUTPUT_BYTES, TX_RELAY_DATA_BUDGET, TX_RELAY_STATE_BUDGET,
             ZAKURA_CAP_TX_RELAY,
         },
-        ServicePeerDirection, ZakuraLocalLimits, MAX_BS_FRAME_BYTES,
+        ServicePeerDirection, ZakuraConnId, ZakuraLocalLimits, MAX_BS_FRAME_BYTES,
         ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_HEADER_SYNC,
     },
 };
@@ -403,11 +404,131 @@ impl SessionDirections {
         *held = held.saturating_sub(cost);
     }
 
+    /// How many more connections of `cost` bytes each [`Self::admits`] on
+    /// `side`, one after another.
+    pub fn fundable(&self, side: SessionSide, cost: u64, sessions_share: u64) -> usize {
+        let ordinary = self.inbound.saturating_add(self.outbound);
+        let ordinary_share = sessions_share.saturating_sub(self.gateway_reserve);
+        let share_room = sessions_share.saturating_sub(ordinary.saturating_add(self.gateways));
+        let ordinary_room = ordinary_share.saturating_sub(ordinary);
+        let room = match side {
+            SessionSide::Gateway => share_room,
+            SessionSide::Outbound => share_room.min(ordinary_room),
+            SessionSide::Inbound => share_room
+                .min(ordinary_room)
+                .min(inbound_sessions_share(ordinary_share).saturating_sub(self.inbound)),
+        };
+        usize::try_from(room / cost.max(1)).unwrap_or(usize::MAX)
+    }
+
     fn side_mut(&mut self, side: SessionSide) -> &mut u64 {
         match side {
             SessionSide::Inbound => &mut self.inbound,
             SessionSide::Outbound => &mut self.outbound,
             SessionSide::Gateway => &mut self.gateways,
+        }
+    }
+}
+
+/// One live connection's charge in the [`SessionLedger`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FundedConnection {
+    /// The node the connection reached, if it proved one.
+    pub node: Option<NodeId>,
+    /// Which side dialed the connection.
+    pub direction: ServicePeerDirection,
+    /// The side its charge sits on now.
+    pub side: SessionSide,
+    /// The bytes it charged.
+    pub charged: u64,
+}
+
+/// `Consumer::Sessions`' direction ledger, with each live connection whose
+/// charge makes it up (`02 §8` rule 1).
+///
+/// A connection's side follows the preferred gateway set. When the set
+/// changes, [`Self::rerank`] moves each charge to its new side and never
+/// refuses one, so no connection closes. Only the next admission sees the
+/// moved bytes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionLedger {
+    directions: SessionDirections,
+    connections: HashMap<ZakuraConnId, FundedConnection>,
+}
+
+impl SessionLedger {
+    /// The bytes leased on each side.
+    pub const fn directions(&self) -> &SessionDirections {
+        &self.directions
+    }
+
+    /// The live connection `conn_id`'s charge, if it holds one.
+    pub fn connection(&self, conn_id: ZakuraConnId) -> Option<&FundedConnection> {
+        self.connections.get(&conn_id)
+    }
+
+    /// Sets the bytes that ordinary connections leave for the held gateway
+    /// places ([`MemoryPlan::gateway_reserve`]).
+    pub fn set_gateway_reserve(&mut self, bytes: u64) {
+        self.directions.gateway_reserve = bytes;
+    }
+
+    /// Charges `cost` bytes for connection `conn_id` if
+    /// [`SessionDirections::admits`] allows them on its side: a preferred
+    /// gateway's when `gateway` is set, its direction's otherwise.
+    pub fn try_fund(
+        &mut self,
+        conn_id: ZakuraConnId,
+        node: Option<NodeId>,
+        direction: ServicePeerDirection,
+        gateway: bool,
+        cost: u64,
+        sessions_share: u64,
+    ) -> bool {
+        debug_assert!(
+            !self.connections.contains_key(&conn_id),
+            "a connection is funded once"
+        );
+        let side = SessionSide::new(direction, gateway);
+        if !self.directions.try_charge(side, cost, sessions_share) {
+            return false;
+        }
+        self.connections.insert(
+            conn_id,
+            FundedConnection {
+                node,
+                direction,
+                side,
+                charged: cost,
+            },
+        );
+        true
+    }
+
+    /// Returns connection `conn_id`'s charge from the side it sits on now.
+    /// Later calls do nothing.
+    pub fn release(&mut self, conn_id: ZakuraConnId) {
+        if let Some(funded) = self.connections.remove(&conn_id) {
+            self.directions.release(funded.side, funded.charged);
+        }
+    }
+
+    /// Moves each live connection's charge to the side that `is_gateway`
+    /// gives it now. A moved charge may leave its new side over what
+    /// [`SessionDirections::admits`] would allow, which only refuses later
+    /// connections there.
+    pub fn rerank(&mut self, is_gateway: impl Fn(&NodeId) -> bool) {
+        for funded in self.connections.values_mut() {
+            let side = SessionSide::new(
+                funded.direction,
+                funded.node.as_ref().is_some_and(&is_gateway),
+            );
+            if side != funded.side {
+                self.directions.release(funded.side, funded.charged);
+                let held = self.directions.side_mut(side);
+                *held = held.saturating_add(funded.charged);
+                funded.side = side;
+            }
         }
     }
 }
@@ -578,6 +699,9 @@ pub struct MemoryPlan {
     pub serving_per_peer_cap: u64,
     /// Tx pending-bytes cap: the mempool cost limit.
     pub tx_cap: u64,
+    /// The consumer caps that set legacy byte settings give. Startup warns
+    /// for each one the plan raised to its consumer's floor.
+    pub operator_caps: Vec<OperatorCap>,
     /// Set when the minimum plan needs more than `B`. The node then runs with
     /// no shared space `S` while every floor and reserve stays funded, so it
     /// can hold more than `B` and the pool reports the live overrun. Startup
@@ -652,6 +776,7 @@ impl MemoryPlan {
             look_ahead_cap: terms.look_ahead_cap,
             serving_per_peer_cap: terms.serving_per_peer_cap,
             tx_cap: terms.cap(Consumer::Tx),
+            operator_caps: terms.operator_caps,
             shortfall,
         })
     }
@@ -795,7 +920,7 @@ impl fmt::Display for MemoryPlan {
 
 /// Every term [`MemoryPlan::size_for_node`] derives from one config (`02 §4`,
 /// `02 §8`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PlanTerms {
     connection_cap: usize,
     min_connections: usize,
@@ -805,6 +930,67 @@ struct PlanTerms {
     consumers: [ConsumerSpec; Consumer::COUNT],
     look_ahead_cap: u64,
     serving_per_peer_cap: u64,
+    operator_caps: Vec<OperatorCap>,
+}
+
+/// A bulk consumer's cap that an operator's legacy byte setting sets (`02
+/// §8`). Where several set one consumer's cap, the smallest applies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorCap {
+    /// TOML setting path.
+    pub setting: &'static str,
+    /// The consumer the setting caps.
+    pub consumer: Consumer,
+    /// The value the operator set.
+    pub configured: u64,
+    /// The cap the setting gives: the set value, raised to the consumer's
+    /// floor.
+    pub cap: u64,
+}
+
+impl OperatorCap {
+    /// Whether the plan raised the set value to the consumer's floor.
+    pub const fn raised(&self) -> bool {
+        self.cap > self.configured
+    }
+}
+
+/// The consumer caps that `config`'s set legacy byte settings give, each
+/// raised to its consumer's floor: `node_serve_output_bytes` caps
+/// `Consumer::Serving`, and `max_inflight_block_bytes` caps
+/// `Consumer::BlockSync`. Neither brings back a static node gate (#1888).
+fn operator_caps(config: &Config, floor_block_sync: u64, floor_serving: u64) -> Vec<OperatorCap> {
+    let zakura = &config.zakura;
+    [
+        (
+            "[network.zakura.block_sync] node_serve_output_bytes",
+            zakura.block_sync.node_serve_output_bytes,
+            Consumer::Serving,
+            floor_serving,
+        ),
+        (
+            "[network.zakura.header_sync] node_serve_output_bytes",
+            zakura.header_sync.node_serve_output_bytes,
+            Consumer::Serving,
+            floor_serving,
+        ),
+        (
+            "[network.zakura.block_sync] max_inflight_block_bytes",
+            zakura.block_sync.max_inflight_block_bytes,
+            Consumer::BlockSync,
+            floor_block_sync,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(setting, configured, consumer, floor)| {
+        configured.map(|configured| OperatorCap {
+            setting,
+            consumer,
+            configured,
+            cap: configured.max(floor),
+        })
+    })
+    .collect()
 }
 
 impl PlanTerms {
@@ -924,7 +1110,6 @@ impl PlanTerms {
             .max(floor_block_sync);
         let block_sync_inflight_cap =
             (admitted_cap as u64).saturating_mul(config.zakura.block_sync.bbr_max_cwnd_bytes);
-        let cap_block_sync = block_sync_inflight_cap.saturating_add(look_ahead_cap);
 
         // Serving queues block responses and header pages, so its floor holds
         // the larger of the two even when `S` is 0.
@@ -932,30 +1117,40 @@ impl PlanTerms {
         let serving_per_peer_cap = DEFAULT_ZAKURA_SEND_WINDOW
             .saturating_add(SERVE_PEER_OUTPUT_BYTES)
             .max(floor_serving);
-        let cap_serving = (admitted_cap as u64).saturating_mul(serving_per_peer_cap);
+
+        // A legacy byte setting the operator set caps its consumer instead
+        // of the derived cap (`02 §8`: operator overrides win).
+        let operator_caps = operator_caps(config, floor_block_sync, floor_serving);
+        let operator_cap = |consumer| {
+            operator_caps
+                .iter()
+                .filter(|cap| cap.consumer == consumer)
+                .map(|cap| cap.cap)
+                .min()
+        };
+        let cap_block_sync = operator_cap(Consumer::BlockSync)
+            .unwrap_or_else(|| block_sync_inflight_cap.saturating_add(look_ahead_cap));
+        let cap_serving = operator_cap(Consumer::Serving)
+            .unwrap_or_else(|| (admitted_cap as u64).saturating_mul(serving_per_peer_cap));
 
         // The floor funds `min_connections` connections that each run every
         // reactor, because admission funds every reactor a peer supports
         // together (`02 §8` rules 3 and 4). Reactor caps and `N_cap` are
         // ceilings, not reservations, so they never raise the floor.
         let floor_sessions = (min_connections as u64).saturating_mul(bases.full_connection_bytes());
-        // Receive parts follow negotiation, so every connection may hold
-        // them. Session parts follow each reactor's sessions.
-        let cap_sessions = bases.entries().into_iter().fold(
-            (admitted_cap as u64).saturating_mul(bases.transport_base),
-            |cap, (_, capability, base)| {
-                let sessions = reactor_session_cap(config, capability, admitted_cap) as u64;
-                cap.saturating_add((admitted_cap as u64).saturating_mul(base.receive))
-                    .saturating_add(sessions.saturating_mul(base.session))
-            },
-        );
+        // Admission charges every negotiated reactor's whole base, whatever
+        // the reactor caps, so the cap counts every admitted connection at
+        // the full cost too (`SessionBases::connection_cost`). Widening usize
+        // to u64 is lossless on supported targets.
+        let cap_sessions = (admitted_cap as u64).saturating_mul(bases.full_connection_bytes());
 
         let floor_tx = u64::from(MAX_TX_BYTES);
         let tx_cap = memory.mempool_tx_cost_limit.max(floor_tx);
 
         // Reserved consumers (`Priority::Reserved`, `floor == cap`, `02 §4`).
         let reserve_propagation = if config.zakura.bpv1.enabled {
-            PropagationReserve::new(&config.zakura.bpv1, NODE_PROFILE).total()
+            PropagationReserve::new(&config.zakura.bpv1, NODE_PROFILE, memory.coding_threads)
+                .total()
         } else {
             PROPAGATION_RESERVE_BYTES
         };
@@ -992,6 +1187,7 @@ impl PlanTerms {
             consumers,
             look_ahead_cap,
             serving_per_peer_cap,
+            operator_caps,
         }
     }
 
@@ -1046,8 +1242,8 @@ impl PlanTerms {
 }
 
 /// The settings in `config` above their defaults that add to a fixed term or
-/// a reserve. With BPv1 on, its part buffer and its concurrent blocks size the
-/// `Propagation` reserve ([`PropagationReserve`]).
+/// a reserve. With BPv1 on, its part buffer, its concurrent blocks and its
+/// decode workers size the `Propagation` reserve ([`PropagationReserve`]).
 fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
     let zakura = &config.zakura;
     let memory = &zakura.memory_budget;
@@ -1123,22 +1319,14 @@ fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
             default_bpv1.max_concurrent_blocks.to_string(),
         );
     }
-    raised
-}
-
-/// The most sessions the reactor with `capability` runs at once under a
-/// connection cap of `connection_cap`.
-fn reactor_session_cap(config: &Config, capability: u64, connection_cap: usize) -> usize {
-    let zakura = &config.zakura;
-    match capability {
-        ZAKURA_CAP_HEADER_SYNC => zakura.header_sync.serving_sessions(connection_cap),
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED => zakura.block_sync.block_sync_connections(connection_cap),
-        ZAKURA_CAP_BPV1 => zakura
-            .bpv1
-            .max_sessions
-            .map_or(connection_cap, |max| max.min(connection_cap)),
-        _ => connection_cap,
+    if bpv1.enabled && bpv1.decode_concurrency > default_bpv1.decode_concurrency {
+        push(
+            "[network.zakura.bpv1] decode_concurrency",
+            bpv1.decode_concurrency.to_string(),
+            default_bpv1.decode_concurrency.to_string(),
+        );
     }
+    raised
 }
 
 /// Verify that every native reactor passes `check_frame_cap` using its
@@ -1313,6 +1501,145 @@ mod tests {
         assert!(!directions.try_charge(SessionSide::Outbound, 1, share));
         directions.release(SessionSide::Gateway, 200);
         assert!(directions.try_charge(SessionSide::Outbound, 200, share));
+    }
+
+    /// `fundable` counts the connections that `try_charge` then admits one
+    /// after another, on every side and with every reserve.
+    #[test]
+    fn fundable_counts_the_connections_each_side_admits() {
+        let share = 1_000;
+        for gateway_reserve in [0, 150, 1_000] {
+            for side in [
+                SessionSide::Inbound,
+                SessionSide::Outbound,
+                SessionSide::Gateway,
+            ] {
+                let mut directions = SessionDirections {
+                    inbound: 120,
+                    outbound: 40,
+                    gateways: 30,
+                    gateway_reserve,
+                };
+                let fundable = directions.fundable(side, 70, share);
+                let mut charged = 0;
+                while directions.try_charge(side, 70, share) {
+                    charged += 1;
+                }
+                assert_eq!(fundable, charged, "{side:?} with reserve {gateway_reserve}");
+                assert_eq!(directions.fundable(side, 70, share), 0);
+            }
+        }
+    }
+
+    /// A ranking change moves each live charge to its new side, even past
+    /// what that side admits, and a release returns it from there.
+    #[test]
+    fn rerank_moves_charges_and_release_follows_them() {
+        let gateway = NodeId::from_bytes(&[7; 32]);
+        let mut ledger = SessionLedger::default();
+        assert!(ledger.try_fund(
+            1,
+            Some(gateway),
+            ServicePeerDirection::Inbound,
+            true,
+            300,
+            400
+        ));
+        assert!(ledger.try_fund(2, None, ServicePeerDirection::Inbound, false, 100, 400));
+        assert_eq!(ledger.directions().gateways, 300);
+
+        ledger.rerank(|_| false);
+        assert_eq!(ledger.directions().gateways, 0);
+        assert_eq!(ledger.directions().inbound, 400);
+        assert_eq!(
+            ledger.connection(1).map(|funded| funded.side),
+            Some(SessionSide::Inbound)
+        );
+
+        ledger.rerank(|node| *node == gateway);
+        assert_eq!(ledger.directions().gateways, 300);
+        ledger.release(1);
+        ledger.release(1);
+        ledger.release(2);
+        assert_eq!(ledger, SessionLedger::default());
+    }
+
+    /// Review 4982016539: an explicit reactor cap doesn't lower the sessions
+    /// cap, because admission charges every negotiated reactor whatever the
+    /// caps. The cap counts each admitted connection at the cost of every
+    /// reactor, so a large host funds every connection.
+    #[test]
+    fn the_sessions_cap_counts_every_admitted_connection_in_full() {
+        let mut config = zakura_cfg(&Network::Mainnet);
+        config.zakura.bpv1.max_sessions = Some(1);
+        let plan = MemoryPlan::size(256 * GIB, &config, &Network::Mainnet).expect("sizes");
+        let admitted = plan.connection_cap + crate::zakura::MAX_PREFERRED_GATEWAYS;
+        let connection_cost = plan.bases.connection_cost(u64::MAX, true).total();
+        // Test connection counts fit in u64.
+        let admitted_cost = admitted as u64 * connection_cost;
+        assert_eq!(plan.consumer_spec(Consumer::Sessions).cap, admitted_cost);
+        assert_eq!(plan.sessions_share, admitted_cost);
+        assert_eq!(plan.planned_full_connections, plan.connection_cap);
+    }
+
+    /// Decision D3: a set `node_serve_output_bytes` caps `Consumer::Serving`
+    /// and a set `max_inflight_block_bytes` caps `Consumer::BlockSync`. A
+    /// value below the consumer's floor caps it at the floor, and the plan
+    /// says so for startup to warn. Unset settings leave the derived caps.
+    #[test]
+    fn set_legacy_byte_settings_cap_their_consumers_at_or_above_the_floor() {
+        let budget = 64 * GIB;
+        let unset = zakura_cfg(&Network::Mainnet);
+        let derived = MemoryPlan::size(budget, &unset, &Network::Mainnet).expect("sizes");
+        assert!(derived.operator_caps.is_empty());
+
+        for (consumer, set) in [
+            (
+                Consumer::Serving,
+                (|config: &mut Config, bytes| {
+                    config.zakura.block_sync.node_serve_output_bytes = Some(bytes);
+                }) as fn(&mut Config, u64),
+            ),
+            (Consumer::Serving, |config, bytes| {
+                config.zakura.header_sync.node_serve_output_bytes = Some(bytes);
+            }),
+            (Consumer::BlockSync, |config, bytes| {
+                config.zakura.block_sync.max_inflight_block_bytes = Some(bytes);
+            }),
+        ] {
+            let spec = derived.consumer_spec(consumer);
+            let between = spec.floor + (spec.cap - spec.floor) / 2;
+            for (configured, cap, raised) in [
+                (between, between, false),
+                (spec.floor / 2, spec.floor, true),
+            ] {
+                let mut config = unset.clone();
+                set(&mut config, configured);
+                let plan = MemoryPlan::size(budget, &config, &Network::Mainnet).expect("sizes");
+                assert_eq!(plan.consumer_spec(consumer).cap, cap, "{consumer:?}");
+                let [operator_cap] = plan.operator_caps.as_slice() else {
+                    panic!("one set setting gives one cap");
+                };
+                assert_eq!(operator_cap.consumer, consumer);
+                assert_eq!(operator_cap.configured, configured);
+                assert_eq!(operator_cap.raised(), raised);
+                for other in Consumer::BULK.into_iter().filter(|c| *c != consumer) {
+                    assert_eq!(
+                        plan.consumer_spec(other).cap,
+                        derived.consumer_spec(other).cap,
+                        "{other:?}"
+                    );
+                }
+            }
+        }
+
+        // Both serving settings cap one consumer, and the smaller applies.
+        let floor = derived.consumer_spec(Consumer::Serving).floor;
+        let mut config = unset;
+        config.zakura.block_sync.node_serve_output_bytes = Some(floor * 3);
+        config.zakura.header_sync.node_serve_output_bytes = Some(floor * 2);
+        let plan = MemoryPlan::size(budget, &config, &Network::Mainnet).expect("sizes");
+        assert_eq!(plan.consumer_spec(Consumer::Serving).cap, floor * 2);
     }
 
     /// The reserve funds one full connection per held place, but never
@@ -1700,7 +2027,14 @@ mod tests {
         assert_eq!(off_plan.bases.bpv1, ReactorBase::default());
         assert_eq!(
             on_plan.consumer_spec(Consumer::Propagation),
-            ConsumerSpec::reserved(PropagationReserve::new(&on.zakura.bpv1, NODE_PROFILE).total())
+            ConsumerSpec::reserved(
+                PropagationReserve::new(
+                    &on.zakura.bpv1,
+                    NODE_PROFILE,
+                    on.zakura.memory_budget.coding_threads
+                )
+                .total()
+            )
         );
         let base = Bpv1SessionBase::new(&on.zakura.bpv1);
         assert_eq!(
@@ -1735,6 +2069,8 @@ mod tests {
         part_buffer.zakura.bpv1.part_retention_budget_bytes = 12 * GIB;
         let mut blocks = on.clone();
         blocks.zakura.bpv1.max_concurrent_blocks = 2_000;
+        let mut decodes = on.clone();
+        decodes.zakura.bpv1.decode_concurrency = 2_000;
         for (config, setting, value) in [
             (
                 &part_buffer,
@@ -1746,6 +2082,7 @@ mod tests {
                 "[network.zakura.bpv1] max_concurrent_blocks",
                 "2000",
             ),
+            (&decodes, "[network.zakura.bpv1] decode_concurrency", "2000"),
         ] {
             let refusal = refusal(config, budget_b);
             assert_eq!(

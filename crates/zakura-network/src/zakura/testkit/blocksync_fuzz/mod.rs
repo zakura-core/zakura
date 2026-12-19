@@ -19,7 +19,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use zakura_chain::block;
+use zakura_chain::{block, parameters::Network};
 
 use super::mock_blocksync::{
     mainnet_genesis_hash, MockApplyFrontier, SyntheticBlockCorpus, SyntheticBlockShape,
@@ -109,7 +109,8 @@ pub(crate) async fn run_scenario(
             .expect("fixture decoded allowance fits"),
         scenario.config.clone(),
         scenario.block_sync_memory(),
-    );
+    )
+    .with_checkpoints(Network::new_regtest(Default::default()).checkpoint_list());
     startup.trace = trace.clone();
     startup.shutdown = shutdown.clone();
 

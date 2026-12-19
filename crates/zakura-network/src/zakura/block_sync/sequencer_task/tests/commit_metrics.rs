@@ -1,7 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(feature = "sync-metrics")]
 #[test]
 fn committed_rate_survives_frequent_queue_updates() {
     let start = Instant::now();
@@ -207,28 +206,32 @@ async fn committed_payload_counts_once_across_frontier_and_completion_orderings(
                         .await;
                         assert_eq!(task.state.sequencer().in_flight_submission_count(), 0);
                     }
-                    let counted = cfg!(feature = "sync-metrics")
-                        && matches!(result, BlockApplyResult::Committed);
+                    // The look-ahead cap reads commit throughput in every
+                    // build, so a commit counts its bytes there even when its
+                    // completion arrives after the frontier update. Only the
+                    // metric needs `sync-metrics`.
+                    let committed = matches!(result, BlockApplyResult::Committed);
+                    let metered = cfg!(feature = "sync-metrics") && committed;
                     assert_eq!(
                         recorder.bytes.load(Ordering::Relaxed),
-                        if counted { 123 } else { 0 }
+                        if metered { 123 } else { 0 }
                     );
                     assert_eq!(
                         recorder.registrations.load(Ordering::Relaxed),
-                        u64::from(counted)
+                        u64::from(metered)
                     );
-                    if cfg!(feature = "sync-metrics") {
-                        task.committed_throughput
-                            .sample(meter_start + Duration::from_secs(1));
-                        assert_eq!(
-                            task.committed_throughput.bytes_per_sec(),
-                            if counted { 123 } else { 0 }
-                        );
-                        assert_eq!(
-                            task.committed_throughput.blocks_per_sec(),
-                            u64::from(counted)
-                        );
-                    }
+                    task.committed_throughput
+                        .sample(meter_start + Duration::from_secs(1));
+                    assert_eq!(
+                        task.committed_throughput.bytes_per_sec(),
+                        if committed { 123 } else { 0 },
+                        "frontier_first={frontier_first} semantic_current={semantic_current} \
+                         result={result:?}"
+                    );
+                    assert_eq!(
+                        task.committed_throughput.blocks_per_sec(),
+                        u64::from(committed)
+                    );
                 }
             }
         }

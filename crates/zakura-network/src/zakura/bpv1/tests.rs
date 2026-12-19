@@ -34,6 +34,11 @@ use crate::zakura::{
     Frame,
 };
 
+/// A coder pool for one stripe check at a time on rayon's global pool.
+fn pool() -> CoderPool {
+    CoderPool::new(1, coding_threads())
+}
+
 /// A complete post-NU7 block with a committed v6 coinbase.
 struct Committed {
     network: Network,
@@ -242,7 +247,7 @@ fn padding_part_decodes_as_zeros() {
     let mut held: Vec<Option<VerifiedPart>> = vec![None; n];
     held[1] = Some(encoded.parts[n + 1].clone());
     held[3] = Some(encoded.parts[n + 3].clone());
-    let checked = decode_and_check_stripe(&coding, &encoded.encoding_id, 1, &held)
+    let checked = decode_and_check_stripe(&coding, &encoded.encoding_id, 1, &held, &pool())
         .expect("two real parts and the padding reach k");
     assert_eq!(checked, encoded.parts[n..2 * n].to_vec());
 }
@@ -281,7 +286,7 @@ fn decode_and_check_stripe_reuses_verified_leaf_hashes_and_rejects_mismatches() 
     }
     held[k] = Some(encoded.parts[k].clone());
 
-    let checked = decode_and_check_stripe(&coding, &enc_id, 0, &held).unwrap();
+    let checked = decode_and_check_stripe(&coding, &enc_id, 0, &held, &pool()).unwrap();
     assert_eq!(checked, encoded.parts[..n].to_vec());
     assert!(Arc::ptr_eq(
         &checked[0].payload_arc(),
@@ -296,7 +301,7 @@ fn decode_and_check_stripe_reuses_verified_leaf_hashes_and_rejects_mismatches() 
     let mut wrong_enc_id = enc_id;
     wrong_enc_id[0] ^= 0xFF;
     assert_eq!(
-        decode_and_check_stripe(&coding, &wrong_enc_id, 0, &held),
+        decode_and_check_stripe(&coding, &wrong_enc_id, 0, &held, &pool()),
         Err(CodecError::CodewordCheckFailed)
     );
 }
@@ -746,7 +751,7 @@ fn corrupted_parity_under_valid_proofs_fails_reencode_check() {
     }
 
     // Decoding + re-encoding detects the invalid codeword (bpv1-41).
-    let result = decode_and_check_stripe(&coding, &bad_enc_id, 0, &held);
+    let result = decode_and_check_stripe(&coding, &bad_enc_id, 0, &held, &pool());
     assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
 }
 
@@ -796,8 +801,14 @@ fn restored_source_part_with_a_nonzero_tail_fails_reencode_check() {
 
     assert!(coding.wire_len(trimmed as u32).unwrap() > coding.part_bytes * 3 / 4);
     for columns in [1, 4] {
-        let result =
-            super::codec::decode_and_check_stripe_in_columns(&coding, &enc_id, 0, &held, columns);
+        let result = super::codec::decode_and_check_stripe_in_columns(
+            &coding,
+            &enc_id,
+            0,
+            &held,
+            columns,
+            &pool(),
+        );
         assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
     }
 }
@@ -1187,7 +1198,7 @@ proptest! {
             for &slot in slots.iter().take(k) {
                 held[slot] = Some(encoded.parts[base + slot].clone());
             }
-            let checked = decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+            let checked = decode_and_check_stripe(&coding, &enc_id, stripe, &held, &pool())
                 .expect("any k verified parts decode and pass re-encode check");
             for (part, source) in checked.iter().zip(&encoded.parts[base..base + k]) {
                 prop_assert_eq!(part.payload(), source.payload());

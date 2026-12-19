@@ -2335,6 +2335,102 @@ mod tests {
             .is_ok());
     }
 
+    /// A fill that stops because `Consumer::BlockSync` has no bytes arms the
+    /// pool's notifier. The release that frees the bytes then wakes the
+    /// routine, with no commit and no ledger event (`02 §5`). Contention marks
+    /// BlockSync waiting for rule 3, and BlockSync's own cap marks nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_release_wakes_a_routine_that_stopped_on_an_empty_budget() {
+        use std::future::Future;
+
+        use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
+
+        const MB: u64 = 1_000_000;
+        for contended in [true, false] {
+            // `S` is 16 MB, and BlockSync may hold 8 MB of it.
+            let memory = MemoryPool::new(
+                PoolConfig::new(20 * MB, 0)
+                    .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(4 * MB))
+                    .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, 8 * MB, 1))
+                    .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, 16 * MB, 1)),
+            );
+            // Serving fills `S`, or another request fills BlockSync's cap.
+            let starving = if contended {
+                memory.try_acquire(Consumer::Serving, None, 16 * MB)
+            } else {
+                memory.try_acquire(Consumer::BlockSync, None, 8 * MB)
+            }
+            .expect("the pool has room for the starving lease");
+            assert_eq!(memory.available_for(Consumer::BlockSync), 0);
+
+            let (out_send, mut outbound) = framed_channel(16);
+            let mut view = initial_view(genesis_frontiers(), &Default::default());
+            // Every height above the floor's rescue height leases from BlockSync.
+            view.commit_window_top = block::Height(1);
+            let (mut routine, _ends) = TestRoutine {
+                work: Some(Arc::new(WorkQueue::new(
+                    block::Height(0),
+                    ByteBudget::new(u64::MAX),
+                    memory.clone(),
+                ))),
+                view,
+                ..TestRoutine::new(out_send)
+            }
+            .build();
+            routine.state.received_status = true;
+            routine.state.servable_low = block::Height(1);
+            routine.state.servable_high = block::Height(10);
+            routine.io.work.extend(
+                super::super::test_work_scope(),
+                [(
+                    block::Height(5),
+                    block::Hash([5; 32]),
+                    BlockSizeEstimate::Advertised(1_000),
+                )],
+            );
+            let cancel = routine.io.cancel.clone();
+
+            let mut running = Box::pin(routine.run());
+            assert!(futures::poll!(running.as_mut()).is_pending());
+            // Consume the initial heartbeat.
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(futures::poll!(running.as_mut()).is_pending());
+            assert!(outbound.try_recv().is_err(), "BlockSync has no bytes");
+            assert_eq!(
+                memory.snapshot().consumers[Consumer::BlockSync.index()].waiting,
+                contended,
+                "only contention marks BlockSync waiting"
+            );
+
+            let wakes = Arc::new(WakeCount::default());
+            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(running.as_mut().poll(&mut cx).is_pending());
+            drop(starving);
+            assert!(
+                wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                "the release must wake the routine (contended: {contended})"
+            );
+            assert!(futures::poll!(running.as_mut()).is_pending());
+            let frame = outbound
+                .try_recv()
+                .expect("the woken routine requests the height");
+            assert!(matches!(
+                BlockSyncMessage::decode_frame(frame).unwrap(),
+                BlockSyncMessage::GetBlocks {
+                    start_height: block::Height(5),
+                    count: 1
+                }
+            ));
+
+            cancel.cancel();
+            assert!(timeout(Duration::from_secs(1), running)
+                .await
+                .unwrap()
+                .is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn status_flood_cannot_republish_ranges_or_caps_without_a_bound() {
         let (mut routine, _outbound, mut reactor_events) = status_test_routine();

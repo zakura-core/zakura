@@ -990,7 +990,6 @@ impl Sequencer {
 
     /// Read the cached wire size only for the exact live submission identity.
     /// The record survives applying-queue cleanup until its completion arrives.
-    #[cfg(feature = "sync-metrics")]
     pub(super) fn submission_bytes(
         &self,
         owner: zakura_header_chain::BodyWorkOwner,

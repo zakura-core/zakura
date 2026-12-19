@@ -2661,6 +2661,98 @@ fn mem5_a_retired_block_keeps_its_slot_until_its_verdict() {
     table.assert_invariants();
 }
 
+/// mem-5: a block that passes its verification deadline falls back, but the
+/// verifier still holds its assembled block until the verdict. The verdict
+/// is owed, so it keeps a slot from peer blocks until it arrives.
+#[test]
+fn mem5_a_block_past_its_verification_deadline_keeps_its_slot_until_its_verdict() {
+    let t0 = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x57; 128], 2).unwrap();
+    let (coding, root) = (encoded.coding, encoded.part_root);
+    let mut cfg = BlockConfig::for_profile(Profile::TINY);
+    cfg.max_concurrent_blocks = 2;
+    let mut table = BlockTable::new(cfg);
+    let late = block::Hash([0x74; 32]);
+    admit(&mut table, t0, late, coding, root);
+    let (verify, _) = assemble(&mut table, t0, late, &encoded);
+
+    let at = t0 + VERIFY_DEADLINE;
+    let expired = tick(&mut table, at, &[]);
+    assert!(expired.events.contains(&BlockEvent::FallbackStarted {
+        block_id: late,
+        reason: FallbackReason::VerifyDeadline,
+    }));
+    table.assert_invariants();
+
+    // The owed verdict holds one of the two slots, so one peer block
+    // admits and the next finds no slot.
+    let first = block::Hash([0x75; 32]);
+    assert!(was_admitted(
+        &offer(&mut table, at, first, 2, coding, root),
+        first
+    ));
+    let second = block::Hash([0x76; 32]);
+    assert!(
+        !was_admitted(&offer(&mut table, at, second, 3, coding, root), second),
+        "the owed verdict holds a slot"
+    );
+    table.assert_invariants();
+
+    // The late verdict frees the slot and changes nothing else.
+    let verdict = table.step(
+        at,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id: late,
+            verdict: VerifierVerdict::Valid,
+        },
+    );
+    assert!(verdict.events.is_empty() && verdict.outputs.is_empty());
+    assert!(was_admitted(
+        &offer(&mut table, at, second, 3, coding, root),
+        second
+    ));
+    table.assert_invariants();
+}
+
+/// The parts a stripe job regenerates stay in the table, so the retained
+/// bytes, and the `Propagation` lease sized from them, count them.
+#[test]
+fn retained_bytes_count_the_parts_a_stripe_job_regenerates() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let block_id = block::Hash([0x77; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x58; 128], 2).unwrap();
+    assert_eq!(encoded.coding.stripes, 1);
+    admit(&mut table, now, block_id, encoded.coding, encoded.part_root);
+    let (_, check) = assemble(&mut table, now, block_id, &encoded);
+    table.step(
+        now,
+        BlockInput::StripeJobDone {
+            work_id: check,
+            block_id,
+            stripe: 0,
+            result: Ok(encoded.parts.clone()),
+        },
+    );
+    assert_eq!(table.retained_part_count(), encoded.parts.len());
+
+    let meta = make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1));
+    // Widening usize to u64 is lossless on supported targets.
+    let held = encoded
+        .parts
+        .iter()
+        .map(|part| part.payload().len() as u64)
+        .sum::<u64>()
+        + meta.estimated_bytes() as u64;
+    assert!(
+        table.retained_bytes() >= held,
+        "retained {} < held {held}",
+        table.retained_bytes()
+    );
+    table.assert_invariants();
+}
+
 /// A Valid verdict is terminal over a late failed stripe check: the block
 /// starts no fallback and no second verification (bpv1-44). The failed check
 /// still stops coded propagation (bpv1-41), so the encoding retires and its
@@ -4512,10 +4604,11 @@ fn plan_paths(peers: &[(NodeId, u64, u64)], rtt: Duration) -> PeerPaths {
     paths
 }
 
-/// Each neighbour's seeds take their stripes in turn, for any stripe
-/// count, and the leading stripe rotates across neighbours. The proposer's
-/// link once wrote every stripe-0 seed before the first stripe-1 seed, so
-/// receivers finished stripe 0 about 100 ms before stripe 1 on 8 MB blocks.
+/// Each neighbour's seeds take their stripes in turn, source seeds before
+/// parity seeds, for any stripe count, and the leading stripe rotates
+/// across neighbours. The proposer's link once wrote every stripe-0 seed
+/// before the first stripe-1 seed, so receivers finished stripe 0 about
+/// 100 ms before stripe 1 on 8 MB blocks.
 #[test]
 fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
     let local = node_id(1);
@@ -4527,7 +4620,7 @@ fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
         let peers: Vec<NodeId> = (2..5).map(node_id).collect();
         let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
         let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
-        let mut multi_stripe = 0u32;
+        let mut multi_stripe = [0u32; 2];
         for (output, (peer, planned)) in outputs.iter().zip(by_peer(&plan.covering)) {
             let ProposerOutput::QueueSeeds {
                 peer: queued_peer,
@@ -4540,33 +4633,77 @@ fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
             assert_eq!(*queued_peer, peer);
             let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
 
-            // Each stripe keeps its planned order. The turns start at the
-            // rotating lead, or the next stripe the neighbour holds.
-            let mut by_stripe: Vec<Vec<u32>> = vec![Vec::new(); stripes as usize];
-            for seed in &planned {
-                by_stripe[stripe(seed.index) as usize].push(seed.index);
-            }
-            let held = by_stripe.iter().filter(|s| !s.is_empty()).count();
-            let lead = if held > 1 {
-                multi_stripe += 1;
-                (multi_stripe - 1) % stripes
-            } else {
-                0
-            };
             let mut expected = Vec::new();
-            for round in 0..by_stripe.iter().map(Vec::len).max().unwrap_or(0) {
-                for turn in 0..stripes {
-                    if let Some(&index) = by_stripe[((lead + turn) % stripes) as usize].get(round) {
-                        expected.push(index);
+            for (class, turns) in multi_stripe.iter_mut().enumerate() {
+                let mut by_stripe = vec![Vec::new(); stripes as usize];
+                for seed in &planned {
+                    let slot = coding.split_index(seed.index).unwrap().1;
+                    if usize::from(slot >= coding.k) == class {
+                        by_stripe[stripe(seed.index) as usize].push(seed.index);
+                    }
+                }
+                let lead = *turns % stripes;
+                if by_stripe.iter().filter(|s| !s.is_empty()).count() > 1 {
+                    *turns += 1;
+                }
+                for round in 0..by_stripe.iter().map(Vec::len).max().unwrap_or(0) {
+                    for turn in 0..stripes {
+                        if let Some(&index) =
+                            by_stripe[((lead + turn) % stripes) as usize].get(round)
+                        {
+                            expected.push(index);
+                        }
                     }
                 }
             }
             assert_eq!(queued, expected, "{stripes} stripes");
         }
         if stripes > 1 {
-            assert!(multi_stripe > 1, "several neighbours hold several stripes");
+            assert!(
+                multi_stripe.iter().sum::<u32>() > 1,
+                "several neighbours hold several stripes"
+            );
         }
     }
+}
+
+/// A neighbour's source seeds leave before its parity seeds even when the
+/// stripe turns would put a parity seed first: the B9 32 MB proposer queued
+/// 127 parity parts among its first 496 seeds, which delayed the last
+/// stripe's `k`-th seed.
+#[test]
+fn queue_seeds_puts_parity_after_every_source_seed() {
+    let encoded = encode_body(&Profile::TINY, &[0x5A; 200], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 2);
+    let peer = node_id(2);
+    let seed = |stripe: u32, slot: u32| PlannedSeed {
+        peer,
+        index: coding.wire_index(stripe, slot).unwrap(),
+        pushed: true,
+        deal: SeedDeal::One,
+    };
+    // Stripe 0 has two extra sources. Rotating before separating the
+    // classes would queue both parity parts of stripe 1 together.
+    let plan = SeedPlan {
+        covering: vec![
+            seed(0, 0),
+            seed(0, 1),
+            seed(0, coding.k),
+            seed(1, coding.k),
+            seed(1, coding.k + 1),
+        ],
+        ..SeedPlan::default()
+    };
+    let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
+    let [ProposerOutput::QueueSeeds { seeds, .. }] = outputs.as_slice() else {
+        unreachable!("one neighbour gets one QueueSeeds");
+    };
+    let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
+    assert_eq!(
+        queued,
+        vec![0, 1, coding.k, coding.n + coding.k, coding.n + coding.k + 1]
+    );
 }
 
 /// decision-19 seed plan: deal-1 pushes every part once within the `n − k`

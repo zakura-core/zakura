@@ -28,6 +28,7 @@ use crate::zakura::{
         test_work_scope,
         work_queue::WorkQueue,
     },
+    memory::Consumer,
     transport::ByteBudget,
 };
 
@@ -452,9 +453,15 @@ fn check(scenario: &Scenario, attempt: &Attempt) {
                 assert!(start.is_none_or(|start| start <= floor_rescue_high));
             }
             Err(FillStop::LookaheadCap) => assert!(gated),
-            Err(FillStop::InflightBudget) => {
+            Err(FillStop::InflightBudget(shortfall)) => {
                 assert!(start.is_some_and(|start| start > floor_rescue_high));
                 assert_eq!(scenario.budget_available, 0);
+                // The take needs one byte past what it must leave free.
+                let kept = match shortfall.consumer {
+                    Consumer::Consensus => FLOOR_CONSENSUS_HEADROOM_BYTES,
+                    _ => 0,
+                };
+                assert_eq!(shortfall.bytes, kept + 1);
             }
             Err(stop) => panic!("unexpected above-floor refusal {stop:?}"),
         }

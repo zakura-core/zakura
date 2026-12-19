@@ -2209,9 +2209,8 @@ fn config_validate_rejects_degenerate_values() {
     };
     assert!(config.validate().is_err());
 
-    // Serving GetBlocks bookkeeping now comes from each session's own
-    // `b_block_sync` lease (`02 §8`), so large peer limits still validate and
-    // each admitted session funds its own fixed request cap.
+    // Each session funds its own GetBlocks bookkeeping inside block sync's
+    // share (`02 §8`), so session slots past the former 3,633 limit validate.
     config = ZakuraBlockSyncConfig::default();
     config.peer_limits.max_inbound_peers = Some(3_000);
     config.peer_limits.max_outbound_peers = Some(634);
@@ -2987,7 +2986,7 @@ fn admit_grant(
     match super::admission::admit(snapshot, start, servable_high, response_byte_cap) {
         super::admission::AdmissionOutcome::Admit(grant) => Some(grant),
         super::admission::AdmissionOutcome::LookaheadAtCap
-        | super::admission::AdmissionOutcome::InflightBudgetEmpty => None,
+        | super::admission::AdmissionOutcome::InflightBudgetEmpty(_) => None,
     }
 }
 
@@ -7223,11 +7222,20 @@ proptest::proptest! {
                 // The block cap never stops commit-window work.
                 prop_assert!(!in_window);
             }
-            super::admission::AdmissionOutcome::InflightBudgetEmpty => {
+            super::admission::AdmissionOutcome::InflightBudgetEmpty(shortfall) => {
                 prop_assert_eq!(
                     if in_window { consensus_available } else { budget_available },
                     0
                 );
+                prop_assert_eq!(
+                    shortfall.consumer,
+                    if in_window {
+                        crate::zakura::memory::Consumer::Consensus
+                    } else {
+                        crate::zakura::memory::Consumer::BlockSync
+                    }
+                );
+                prop_assert_eq!(shortfall.bytes, 1);
             }
         }
     }

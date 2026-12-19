@@ -9,7 +9,8 @@
 //!    wakes native `block_sync`).
 //! 4. Legacy-first `Duplicate` verdict, which commits without a fallback.
 //! 5. `Propagation` leases that fund a W2 block while bulk consumers hold all
-//!    of `S` (mem-5).
+//!    of `S`, and the assembled block's lease, held until its verdict
+//!    (mem-5).
 
 use std::{sync::Arc, time::Duration};
 
@@ -33,12 +34,13 @@ use crate::zakura::{transport::Service, ZakuraPeerId};
 use super::{
     blocks::{BlockPhase, VerifierVerdict},
     config::ZakuraBpv1Config,
-    memory::PropagationReserve,
+    memory::{PropagationReserve, ASSEMBLED_BLOCK_BYTES},
     profile::Profile,
     service::{Bpv1Handle, Bpv1Service},
     test_support::{
-        build_large_v6_tx, build_v6_tx, connect, connect_pair, node_id, pair, ports, regtest_nu7,
-        solved_block_of, start, startup, wait_until, ScriptedVerifier,
+        build_large_v6_tx, build_v6_tx, connect, connect_pair, node_id, pair, ports,
+        propagation_pool, regtest_nu7, solved_block_of, start, startup, wait_until, GatedVerifier,
+        ScriptedVerifier,
     },
 };
 use crate::zakura::memory::{
@@ -245,7 +247,12 @@ impl PoolObserver for PropagationPeak {
 /// A pool with the plan's `Propagation` reserve for W2 beside a bulk
 /// consumer, and the lease with which that consumer holds all of `S`.
 fn pool_with_saturated_bulk(peak: &Arc<PropagationPeak>) -> (MemoryPool, PoolLease) {
-    let reserve = PropagationReserve::new(&ZakuraBpv1Config::default(), Profile::W2).total();
+    let reserve = PropagationReserve::new(
+        &ZakuraBpv1Config::default(),
+        Profile::W2,
+        super::codec::coding_threads(),
+    )
+    .total();
     let bulk = 64 * 1024 * 1024;
     let pool = MemoryPool::new(
         PoolConfig::new(reserve + bulk, 0)
@@ -331,4 +338,50 @@ async fn mem5_propagation_leases_fund_a_block_beside_saturated_bulk() {
         propagation_leased(&pool_a) == 0 && propagation_leased(&pool_b) == 0
     })
     .await;
+}
+
+/// mem-5: B leases a whole assembled block from `Propagation` before it
+/// assembles, and holds the lease while its verifier holds the block. The
+/// verdict releases it.
+#[tokio::test]
+async fn mem5_the_assembled_block_lease_lasts_until_the_verdict() {
+    let height = Height(20);
+    let (id_a, id_b) = (node_id(93), node_id(94));
+    let shutdown = CancellationToken::new();
+    let gated = GatedVerifier::new(VerifierVerdict::Valid);
+    let valid = ScriptedVerifier::new(VerifierVerdict::Valid);
+    let ports_a = ports(height.0, valid, SharedBodyClaims::new());
+    let ports_b = ports(height.0, gated.clone(), SharedBodyClaims::new());
+    let network = regtest_nu7();
+    let pool_b = propagation_pool(&ZakuraBpv1Config::default(), Profile::TINY);
+    let (svc_a, handle_a) = start(Profile::TINY, network.clone(), id_a, ports_a, &shutdown);
+    let (svc_b, handle_b) = Bpv1Service::start(
+        startup(Profile::TINY, network, id_b, ports_b, &shutdown),
+        pool_b.clone(),
+    );
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let solved = solved_block_of(&handle_a, height, vec![build_large_v6_tx(height, 1, 128)]);
+    let block_id = solved.hash();
+    assert!(handle_a.publish_solved_block(&solved, height.0));
+    wait_until("B's verifier holds the block", || {
+        gated.seen() == [block_id]
+    })
+    .await;
+    assert_eq!(handle_b.block_phase(&block_id), Some(BlockPhase::Verifying));
+    // B's table holds a few KiB of this TINY block, so only the assembled
+    // block's lease reaches 26 MB.
+    assert!(propagation_leased(&pool_b) >= ASSEMBLED_BLOCK_BYTES);
+
+    gated.open();
+    wait_until("B commits the block", || {
+        handle_b.block_phase(&block_id) == Some(BlockPhase::Done)
+    })
+    .await;
+    assert!(
+        propagation_leased(&pool_b) < ASSEMBLED_BLOCK_BYTES,
+        "the verdict released the assembled block's lease"
+    );
+    assert_eq!(handle_b.unfunded_bytes(), 0);
+    shutdown.cancel();
 }

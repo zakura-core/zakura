@@ -30,12 +30,15 @@ use super::{quality::Reached, FuzzBytes};
 use crate::zakura::{
     bpv1::{
         assemble::assemble_block,
-        codec::{decode_and_check_stripe, encode_body, EncodedBody},
+        codec::{decode_and_check_stripe, encode_body, CoderPool, EncodedBody, COLUMNS},
         profile::{Coding, Profile},
         tree::{build_part_tree, verify_part_proof, VerifiedPart},
     },
     wire_codec::write_compact_size,
 };
+
+/// The coders the replay's stripe checks share, as one node's do.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 /// Summary returned by [`replay_bpv1_codec_bytes`].
 #[derive(Clone, Debug, Default)]
@@ -179,7 +182,7 @@ fn check_decodes(encoded: &EncodedBody, choice: &[u8], reached: &mut Reached) ->
     for stripe in 0..coding.stripes {
         let parts = stripe_parts(&encoded.parts, coding, stripe);
         let held = subset(coding, stripe, parts, choice, coding.k);
-        let rebuilt = decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &held)
+        let rebuilt = decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &held, &CODERS)
             .unwrap_or_else(|e| panic!("{CODEC}: bpv1-41 stripe {stripe} fails any-k decode: {e}"));
         assert_eq!(
             rebuilt, parts,
@@ -192,7 +195,7 @@ fn check_decodes(encoded: &EncodedBody, choice: &[u8], reached: &mut Reached) ->
         // fewer stored parts. `k - 1` counted parts never decode.
         let short = subset(coding, stripe, parts, choice, coding.k.saturating_sub(1));
         assert!(
-            decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &short).is_err(),
+            decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &short, &CODERS).is_err(),
             "{CODEC}: stripe {stripe} decoded from k - 1 parts"
         );
         reached.hit("decode:short-refused");
@@ -245,7 +248,7 @@ fn check_lying_proposer(
     rotated.rotate_left(usize::from(tamper_at) % choice.len().max(1));
     let held = subset(coding, stripe, parts, &rotated, coding.k);
     assert!(
-        decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &held).is_err(),
+        decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &held, &CODERS).is_err(),
         "{CODEC}: bpv1-41 a lying stripe passed the re-encode check"
     );
     reached.hit("decode:lying-caught");

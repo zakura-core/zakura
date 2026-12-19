@@ -1865,6 +1865,10 @@ struct ActiveBlock {
     part_charges: HashMap<(u32, NodeId, u64), u64>,
     /// Charged bytes of stored peer parts, held until retirement.
     stored_charge: u64,
+    /// Bytes of the parts this node's stripe jobs regenerated, held until
+    /// retirement. The table retains them, but the part buffer budget
+    /// bounds only peer parts (`bpv1-52`).
+    regenerated_bytes: u64,
     /// When `HeaderMeta` arrived, or when the proposer admitted the block.
     meta_arrived_at: Instant,
     /// When the first peer part was charged, before proof.
@@ -1911,6 +1915,7 @@ impl ActiveBlock {
             block_done_notified: false,
             part_charges: HashMap::new(),
             stored_charge: 0,
+            regenerated_bytes: 0,
             meta_arrived_at,
             first_part_at: None,
             first_part_stored: false,
@@ -2008,6 +2013,7 @@ impl ActiveBlock {
         }
         self.part_charges.clear();
         self.stored_charge = 0;
+        self.regenerated_bytes = 0;
         self.meta.header_bytes = Vec::new();
         self.meta.binding.coinbase = Vec::new();
         self.meta.binding.txid_siblings = Vec::new();
@@ -2249,6 +2255,12 @@ impl BlockTable {
         self.blocks.get(block_id).map(|b| b.phase)
     }
 
+    /// The admitted [`Coding`] of `block_id`, if admitted or retired.
+    #[cfg(any(test, zakura_sim))]
+    pub fn block_coding(&self, block_id: &block::Hash) -> Option<Coding> {
+        self.blocks.get(block_id).map(|b| b.meta.coding)
+    }
+
     /// Returns the held [`VerifiedPart`] for `(block_id, index)`, if present.
     pub fn get_part(&self, block_id: &block::Hash, index: u32) -> Option<&VerifiedPart> {
         let block = self.blocks.get(block_id)?;
@@ -2352,9 +2364,10 @@ impl BlockTable {
         self.blocks.values().map(ActiveBlock::charged_bytes).sum()
     }
 
-    /// Bytes the table retains: part charges, pending and admitting metadata,
-    /// each admitted block's `HeaderMeta`, and the parts of blocks this node
-    /// proposed, which it stores without a charge.
+    /// Bytes the table retains: part charges, pending and admitting metadata
+    /// with their alternates, each admitted block's `HeaderMeta`, the parts
+    /// of blocks this node proposed, which it stores without a charge, and
+    /// the parts its stripe jobs regenerated.
     pub fn retained_bytes(&self) -> u64 {
         let blocks = self
             .blocks
@@ -2366,7 +2379,7 @@ impl BlockTable {
                 let local = if block.as_proposer {
                     block.meta.coding.encoded_bytes()
                 } else {
-                    0
+                    block.regenerated_bytes
                 };
                 block
                     .charged_bytes()
@@ -2374,13 +2387,8 @@ impl BlockTable {
                     .saturating_add(local)
             })
             .fold(0, u64::saturating_add);
-        let admitting: usize = self
-            .admitting
-            .values()
-            .map(|entry| entry.envelope.estimated_bytes())
-            .sum();
         // Widening usize to u64 is lossless on supported targets.
-        blocks.saturating_add(self.pending_bytes.saturating_add(admitting) as u64)
+        blocks.saturating_add(self.pending_bytes.saturating_add(self.admitting_bytes()) as u64)
     }
 
     /// The most blocks that hold an assembled block while their verdict is
@@ -2396,8 +2404,11 @@ impl BlockTable {
     }
 
     /// The most bytes [`Self::retained_bytes`] reaches under `config`: the part
-    /// buffer budget, the metadata budget, and, for every concurrent block, a
-    /// largest `HeaderMeta` and a largest local encoding.
+    /// buffer budget, the pending and admitting metadata budgets, and, for
+    /// every concurrent block, a largest `HeaderMeta` and a largest
+    /// encoding. That encoding holds this node's own block's parts, or the
+    /// parts a peer block's stripe jobs regenerated, which never exceed the
+    /// block's encoded bytes.
     pub fn retained_bound(config: &BlockConfig) -> u64 {
         // Widening usize to u64 is lossless on supported targets.
         let per_block = (MetaEnvelope::MAX_ESTIMATED_BYTES as u64)
@@ -2405,6 +2416,7 @@ impl BlockTable {
         config
             .part_buffer_bytes
             .saturating_add(MAX_PENDING_META_BYTES as u64)
+            .saturating_add(MAX_ADMITTING_META_BYTES as u64)
             .saturating_add((config.max_concurrent_blocks as u64).saturating_mul(per_block))
     }
 
@@ -4539,10 +4551,14 @@ impl BlockTable {
                     // (bpv1-41). A regenerated pushed seed goes on (bpv1-71).
                     let mut newly_ready = Vec::new();
                     let mut newly_pushed = Vec::new();
+                    let mut regenerated = 0u64;
                     for part in all_parts {
                         let index = part.index();
+                        // Widening usize to u64 is lossless on supported targets.
+                        let bytes = (part.payload().len() + 32 * part.siblings().len()) as u64;
                         if let Some((s, slot)) = coding.split_index(index) {
                             if s == stripe && st.store(slot, coding.k, part) {
+                                regenerated = regenerated.saturating_add(bytes);
                                 if st.pushed.contains(&slot) {
                                     newly_pushed.push(index);
                                 } else {
@@ -4559,6 +4575,12 @@ impl BlockTable {
                                 push,
                             });
                         }
+                    }
+                    // This node's own block counts its whole encoding as
+                    // retained already.
+                    if !block.as_proposer {
+                        block.regenerated_bytes =
+                            block.regenerated_bytes.saturating_add(regenerated);
                     }
                 }
                 Err(()) => {
@@ -4750,7 +4772,11 @@ impl BlockTable {
         block.repair_round = 0;
         block.phase = BlockPhase::Fallback;
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
-        block.verify_work_id = None;
+        // The verifier still holds the assembled block's lease until that
+        // verdict, so the verdict is owed and keeps a slot (mem-5).
+        if let Some(work_id) = block.verify_work_id.take() {
+            self.owed_verdicts.insert(work_id);
+        }
         // A block in fallback pulls nothing and owes nothing, so its pending
         // pushes no longer hold their senders' pull room.
         for st in &mut block.stripes {

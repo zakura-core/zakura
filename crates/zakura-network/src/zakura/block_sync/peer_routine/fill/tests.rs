@@ -15,15 +15,18 @@ use zakura_chain::block;
 use zakura_rt::{sync::CancellationToken, time::Instant};
 
 use super::{
-    super::tests::status_test_routine_with, block_range_request, FillReport, FillStop, PeerRoutine,
-    PublishOutcome, TakenWork,
+    super::tests::{status_test_routine_with, test_request_pool, TestRoutine},
+    block_range_request, FillReport, FillStop, PeerRoutine, PublishOutcome, TakenWork,
 };
 use crate::zakura::{
     block_sync::{
         admission::FLOOR_CONSENSUS_HEADROOM_BYTES, events::RoutineToReactor,
-        request::BlockSizeEstimate, test_work_scope, trace::request_owner, BlockSyncStatus,
+        request::BlockSizeEstimate, sequencer_task::initial_view, state::ByteBudget,
+        test_work_scope, tests::genesis_frontiers, trace::request_owner, work_queue::WorkQueue,
+        BlockSyncStatus,
     },
-    memory::Consumer,
+    framed_channel,
+    memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig},
     regulation::ReservationPool,
     testkit::{TraceCapture, TraceValue},
     trace::{block_sync_trace as bs_trace, ZakuraTrace},
@@ -70,6 +73,66 @@ fn fixture(max_blocks: u32, heights: &[u32]) -> Fixture {
         events,
         heights: heights.to_vec(),
     }
+}
+
+/// A [`fixture`] whose heights above the floor's rescue height lease from
+/// `memory`'s `Consumer::BlockSync`: the commit window ends at height 1.
+fn block_sync_fixture(memory: &MemoryPool, heights: &[u32]) -> Fixture {
+    let pool = test_request_pool();
+    let connection = CancellationToken::new();
+    let (out_send, outbound) = framed_channel(16);
+    let mut view = initial_view(genesis_frontiers(), &Default::default());
+    view.commit_window_top = block::Height(1);
+    let (mut routine, ends) = TestRoutine {
+        work: Some(std::sync::Arc::new(WorkQueue::new(
+            block::Height(0),
+            ByteBudget::new(u64::MAX),
+            memory.clone(),
+        ))),
+        view,
+        pool: pool.clone(),
+        connection: connection.clone(),
+        cancel: connection.child_token(),
+        ..TestRoutine::new(out_send)
+    }
+    .build();
+    routine.handle_status(BlockSyncStatus {
+        servable_low: block::Height(1),
+        servable_high: block::Height(10),
+        max_blocks_per_response: 1,
+        ..BlockSyncStatus::default()
+    });
+    routine.io.work.extend(
+        test_work_scope(),
+        heights.iter().map(|raw| {
+            (
+                block::Height(*raw),
+                block::Hash([u8::try_from(*raw).unwrap(); 32]),
+                BlockSizeEstimate::Confirmed(1_000),
+            )
+        }),
+    );
+    Fixture {
+        routine,
+        outbound,
+        pool,
+        connection,
+        events: ends.events,
+        heights: heights.to_vec(),
+    }
+}
+
+/// A pool with a 10,000-byte `S` and a BlockSync cap of `block_sync_cap`.
+fn small_pool(block_sync_cap: u64) -> MemoryPool {
+    MemoryPool::new(
+        PoolConfig::new(4_000_000 + 10_000, 0)
+            .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(4_000_000))
+            .with_consumer(
+                Consumer::BlockSync,
+                ConsumerSpec::bulk(0, block_sync_cap, 1),
+            )
+            .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, 10_000, 1)),
+    )
 }
 
 impl Fixture {
@@ -219,24 +282,23 @@ async fn refused_above_floor_funding_returns_the_run_without_a_charge() {
     drop(unrelated);
 }
 
-/// A memory refusal marks the routine waiting only until a later pass stops
-/// for another reason: a stale wait would hold other consumers back for a
-/// request this routine no longer has (rule 3, `02 §5`).
+/// A contended memory refusal marks the routine waiting only until a later
+/// pass stops for another reason: a stale wait would hold other consumers
+/// back for a request this routine no longer has (rule 3, `02 §5`).
 #[tokio::test]
 async fn a_later_pass_that_stops_before_funding_ends_the_memory_wait() {
-    let mut fixture = fixture(1, &[3]);
-    let pool = fixture.routine.io.work.memory_pool().clone();
-    let reserved = pool.available_for(Consumer::Consensus) - 500 - FLOOR_CONSENSUS_HEADROOM_BYTES;
-    let unrelated = pool
-        .try_acquire(Consumer::Consensus, None, reserved)
-        .unwrap();
-    let waiting = || pool.snapshot().consumers[Consumer::Consensus.index()].waiting;
+    let pool = small_pool(10_000);
+    // Serving leaves 500 bytes of `S`. Admission funds them, but the take
+    // always admits its first 1,000-byte body.
+    let unrelated = pool.try_acquire(Consumer::Serving, None, 9_500).unwrap();
+    let mut fixture = block_sync_fixture(&pool, &[3]);
+    let waiting = || pool.snapshot().consumers[Consumer::BlockSync.index()].waiting;
 
     let report = fixture.routine.try_fill();
     assert_eq!(report.stop, FillStop::Budget);
     assert_eq!(
         fixture.routine.io.pool_wait_consumer(),
-        Some(Consumer::Consensus)
+        Some(Consumer::BlockSync)
     );
     assert!(waiting(), "the refused routine waits on the pool");
 
@@ -253,6 +315,38 @@ async fn a_later_pass_that_stops_before_funding_ends_the_memory_wait() {
     assert!(!waiting(), "a routine with no refused request doesn't wait");
     fixture.assert_settled(0);
     drop(unrelated);
+}
+
+/// A request that BlockSync's own cap refuses waits for BlockSync's own
+/// releases without marking BlockSync waiting, so rule 3 holds nobody back
+/// for it (`02 §5`). The refusal still arms the notifier the routine polls.
+#[tokio::test]
+async fn an_own_cap_refusal_polls_without_marking_the_consumer_waiting() {
+    let pool = small_pool(1_500);
+    // Another request leaves BlockSync 500 bytes under its cap. Admission
+    // funds them, but the take always admits its first 1,000-byte body.
+    let other = pool.try_acquire(Consumer::BlockSync, None, 1_000).unwrap();
+    let mut fixture = block_sync_fixture(&pool, &[3]);
+    let notified = pool.notifier(Consumer::BlockSync).notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    let report = fixture.routine.try_fill();
+
+    assert_eq!(report.stop, FillStop::Budget);
+    assert_eq!(
+        fixture.routine.io.pool_wait_consumer(),
+        Some(Consumer::BlockSync)
+    );
+    let snapshot = pool.snapshot().consumers[Consumer::BlockSync.index()];
+    assert!(snapshot.leased < snapshot.protected_share);
+    assert!(!snapshot.waiting, "an own-cap refusal marks nothing");
+    drop(other);
+    assert!(
+        futures::poll!(notified.as_mut()).is_ready(),
+        "BlockSync's own release wakes the routine"
+    );
+    fixture.assert_settled(0);
 }
 
 #[tokio::test]

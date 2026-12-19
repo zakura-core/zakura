@@ -1484,33 +1484,21 @@ impl ZakuraEndpoint {
         )
     }
 
-    /// How many dials discovery can start now: the handler's free ordinary
-    /// connection slots, which leave the places held for preferred gateways,
-    /// and no more than bring the ordinary outbound slots to
-    /// `outbound_target`. Inbound slots don't count against the target.
-    /// Each dial holds one slot from its start, or fails as a local limit
-    /// without one.
+    /// How many dials discovery can start now
+    /// ([`ZakuraProtocolHandler::discovery_dial_permits`]).
     pub(crate) fn discovery_dial_permits(
         &self,
         ordinary_cap: usize,
         outbound_target: usize,
     ) -> usize {
-        let split = self.supervisor.ip_slots.counts().slot_split();
-        let ordinary_outbound = split.ordinary.saturating_sub(split.ordinary_inbound);
-        ordinary_cap
-            .min(self.handler.limits.max_connections)
-            .saturating_sub(split.ordinary)
-            .min(outbound_target.saturating_sub(ordinary_outbound))
+        self.handler
+            .discovery_dial_permits(ordinary_cap, outbound_target)
     }
 
-    /// How many dials to preferred gateways can start now: every free
-    /// connection slot, since a member that holds no slot takes a held
-    /// place.
+    /// How many dials to preferred gateways can start now
+    /// ([`ZakuraProtocolHandler::preferred_dial_permits`]).
     pub(crate) fn preferred_dial_permits(&self) -> usize {
-        self.handler
-            .limits
-            .total_connections()
-            .saturating_sub(self.handler.supervisor.ip_slots.counts().connections())
+        self.handler.preferred_dial_permits()
     }
 
     /// How many address attempts dials to preferred gateways can start now:
@@ -2566,68 +2554,77 @@ enum SessionFundingRefusal {
 /// One connection's `Consumer::Sessions` lease (`02 §8`): every base of the
 /// reactors it negotiated, funded at admission. Releasing it, or dropping
 /// the last handle, returns the lease and the connection's charge in the
-/// direction ledger.
+/// session ledger.
 #[derive(Debug)]
 struct SessionFunding {
-    directions: Arc<zakura_rt::sync::Mutex<super::memory::SessionDirections>>,
-    side: super::memory::SessionSide,
-    held: zakura_rt::sync::Mutex<HeldSessionLeases>,
-}
-
-#[derive(Debug)]
-struct HeldSessionLeases {
+    ledger: Arc<zakura_rt::sync::Mutex<super::memory::SessionLedger>>,
+    conn_id: ZakuraConnId,
     /// The connection's one lease.
-    lease: super::memory::PoolLease,
-    /// Bytes this connection charged to the direction ledger.
-    charged: u64,
+    lease: zakura_rt::sync::Mutex<super::memory::PoolLease>,
 }
 
 impl SessionFunding {
-    /// Fund `cost` bytes for connection `conn_id` on `side`: charge the
-    /// direction ledger, then lease every base together from the pool,
-    /// waiting up to `wait_timeout` for borrowed bytes to return.
+    /// Charge `cost` bytes for connection `conn_id` in the session ledger,
+    /// on a preferred gateway's side when `gateway` is set. The funding
+    /// holds no lease until [`Self::lease`].
     #[allow(clippy::too_many_arguments)]
-    async fn acquire(
+    fn charge(
         pool: &super::memory::MemoryPool,
         plan: &super::memory::MemoryPlan,
-        directions: &Arc<zakura_rt::sync::Mutex<super::memory::SessionDirections>>,
+        ledger: &Arc<zakura_rt::sync::Mutex<super::memory::SessionLedger>>,
         conn_id: ZakuraConnId,
-        side: super::memory::SessionSide,
+        node: Option<NodeId>,
+        direction: ServicePeerDirection,
+        gateway: bool,
         cost: u64,
+    ) -> Result<Self, SessionFundingRefusal> {
+        if !lock_session_ledger(ledger).try_fund(
+            conn_id,
+            node,
+            direction,
+            gateway,
+            cost,
+            plan.sessions_share,
+        ) {
+            return Err(SessionFundingRefusal::DirectionFull);
+        }
+        // From here, dropping the funding returns the charge.
+        Ok(Self {
+            ledger: ledger.clone(),
+            conn_id,
+            lease: zakura_rt::sync::Mutex::new(
+                pool.empty_lease(super::memory::Consumer::Sessions, Some(conn_id)),
+            ),
+        })
+    }
+
+    /// Lease the charged bytes together from the pool, waiting up to
+    /// `wait_timeout` for borrowed bytes to return.
+    async fn lease(
+        self,
+        pool: &super::memory::MemoryPool,
         shutdown: &CancellationToken,
         wait_timeout: Duration,
     ) -> Result<Self, SessionFundingRefusal> {
-        if !lock_session_directions(directions).try_charge(side, cost, plan.sessions_share) {
-            return Err(SessionFundingRefusal::DirectionFull);
-        }
-        // From here, dropping `funding` returns the charge.
-        let funding = Self {
-            directions: directions.clone(),
-            side,
-            held: zakura_rt::sync::Mutex::new(HeldSessionLeases {
-                lease: pool.empty_lease(super::memory::Consumer::Sessions, Some(conn_id)),
-                charged: cost,
-            }),
-        };
+        let cost = lock_session_ledger(&self.ledger)
+            .connection(self.conn_id)
+            .map_or(0, |funded| funded.charged);
         let lease = pool
-            .acquire_session_lease(conn_id, cost, shutdown, wait_timeout)
+            .acquire_session_lease(self.conn_id, cost, shutdown, wait_timeout)
             .await
             .map_err(SessionFundingRefusal::Pool)?;
-        funding.lock_held().lease = lease;
-        Ok(funding)
+        *self.lock_lease() = lease;
+        Ok(self)
     }
 
-    /// Return the lease and the direction charge. Later calls do nothing.
+    /// Return the lease and the ledger charge. Later calls do nothing.
     fn release(&self) {
-        let mut held = self.lock_held();
-        held.lease.shrink_to(0);
-        let charged = std::mem::take(&mut held.charged);
-        drop(held);
-        lock_session_directions(&self.directions).release(self.side, charged);
+        self.lock_lease().shrink_to(0);
+        lock_session_ledger(&self.ledger).release(self.conn_id);
     }
 
-    fn lock_held(&self) -> zakura_rt::sync::MutexGuard<'_, HeldSessionLeases> {
-        self.held
+    fn lock_lease(&self) -> zakura_rt::sync::MutexGuard<'_, super::memory::PoolLease> {
+        self.lease
             .lock()
             .unwrap_or_else(zakura_rt::sync::PoisonError::into_inner)
     }
@@ -2639,10 +2636,10 @@ impl Drop for SessionFunding {
     }
 }
 
-fn lock_session_directions(
-    directions: &zakura_rt::sync::Mutex<super::memory::SessionDirections>,
-) -> zakura_rt::sync::MutexGuard<'_, super::memory::SessionDirections> {
-    directions
+fn lock_session_ledger(
+    ledger: &zakura_rt::sync::Mutex<super::memory::SessionLedger>,
+) -> zakura_rt::sync::MutexGuard<'_, super::memory::SessionLedger> {
+    ledger
         .lock()
         .unwrap_or_else(zakura_rt::sync::PoisonError::into_inner)
 }
@@ -3415,9 +3412,10 @@ pub struct ZakuraProtocolHandler {
     memory_pool: Option<super::memory::MemoryPool>,
     /// Startup memory plan enforced for this handler.
     memory_plan: Option<super::memory::MemoryPlan>,
-    /// `Consumer::Sessions` bytes leased by inbound and by outbound
-    /// connections, which keeps the dial reserve (`02 §8` rule 1).
-    session_directions: Arc<zakura_rt::sync::Mutex<super::memory::SessionDirections>>,
+    /// `Consumer::Sessions` bytes leased on each side, and each live
+    /// connection's charge, which keep the dial reserve and the gateway
+    /// reserve (`02 §8` rule 1). Lock it after the slot counts.
+    session_ledger: Arc<zakura_rt::sync::Mutex<super::memory::SessionLedger>>,
     /// Receives this handler's transport events.
     #[cfg(any(test, zakura_sim))]
     transport_observer: Option<Arc<dyn super::TransportObserver>>,
@@ -3531,7 +3529,7 @@ impl ZakuraProtocolHandler {
             local_node_id: None,
             memory_pool: None,
             memory_plan: None,
-            session_directions: Arc::default(),
+            session_ledger: Arc::default(),
             #[cfg(any(test, zakura_sim))]
             transport_observer: None,
         }
@@ -3990,11 +3988,14 @@ impl ZakuraProtocolHandler {
         counts.defer_gateway_rollbacks(&moved, ordinary_cap, Instant::now());
         let hold = counts.preferred_gateways().hold();
         let split = counts.slot_split();
-        drop(counts);
         if let Some(plan) = &self.memory_plan {
-            lock_session_directions(&self.session_directions).gateway_reserve =
-                plan.gateway_reserve(hold);
+            // A connection that joined or left the preferred set moves its
+            // charge with it, as its slot does, and keeps its connection.
+            let mut ledger = lock_session_ledger(&self.session_ledger);
+            ledger.rerank(|node| counts.preferred_gateways().contains(node));
+            ledger.set_gateway_reserve(plan.gateway_reserve(hold));
         }
+        drop(counts);
         // These counts are bounded by the funded connection budget and fit exactly in f64.
         metrics::gauge!("zakura.p2p.conn.slots.hold").set(hold as f64);
         metrics::gauge!("zakura.p2p.conn.slots.preferred").set(split.preferred as f64);
@@ -4089,6 +4090,84 @@ impl ZakuraProtocolHandler {
             node: node.id(),
             inbound,
             ordinary_cap,
+        })
+    }
+
+    /// Charges `cost` bytes for connection `conn_id` to `node` in the
+    /// session ledger. A preferred gateway's connection charges the places
+    /// held for it, as it claims a held connection slot.
+    ///
+    /// It reads the preferred set under the slot counts' lock and charges
+    /// under it too, so a ranking publish can't change the side in between.
+    /// First it moves every live charge to the side the set gives it now.
+    fn charge_session(
+        &self,
+        pool: &super::memory::MemoryPool,
+        plan: &super::memory::MemoryPlan,
+        conn_id: ZakuraConnId,
+        node: Option<NodeId>,
+        direction: ServicePeerDirection,
+        cost: u64,
+    ) -> Result<SessionFunding, SessionFundingRefusal> {
+        let counts = self.supervisor.ip_slots.counts();
+        let preferred = counts.preferred_gateways();
+        lock_session_ledger(&self.session_ledger).rerank(|node| preferred.contains(node));
+        let gateway = node.is_some_and(|node| preferred.contains(&node));
+        SessionFunding::charge(
+            pool,
+            plan,
+            &self.session_ledger,
+            conn_id,
+            node,
+            direction,
+            gateway,
+            cost,
+        )
+    }
+
+    /// How many dials discovery can start now: the free ordinary connection
+    /// slots, which leave the places held for preferred gateways, and no
+    /// more than bring the ordinary outbound slots to `outbound_target`.
+    /// Inbound slots don't count against the target. Each dial holds one
+    /// slot from its start, or fails as a local limit without one. No more
+    /// dials start than the sessions share funds outbound connections at
+    /// the full cost, so admission doesn't refuse a finished handshake for
+    /// memory.
+    fn discovery_dial_permits(&self, ordinary_cap: usize, outbound_target: usize) -> usize {
+        let split = self.supervisor.ip_slots.counts().slot_split();
+        let ordinary_outbound = split.ordinary.saturating_sub(split.ordinary_inbound);
+        ordinary_cap
+            .min(self.limits.max_connections)
+            .saturating_sub(split.ordinary)
+            .min(outbound_target.saturating_sub(ordinary_outbound))
+            .min(self.fundable_connections(super::memory::SessionSide::Outbound))
+    }
+
+    /// How many dials to preferred gateways can start now: every free
+    /// connection slot, since a member that holds no slot takes a held
+    /// place, and no more than the sessions share funds gateway
+    /// connections at the full cost.
+    fn preferred_dial_permits(&self) -> usize {
+        self.limits
+            .total_connections()
+            .saturating_sub(self.supervisor.ip_slots.counts().connections())
+            .min(self.fundable_connections(super::memory::SessionSide::Gateway))
+    }
+
+    /// How many more connections on `side` the sessions share funds at the
+    /// full connection cost, or `usize::MAX` without a memory plan.
+    ///
+    /// A dial can't know which reactors the peer negotiates, so it counts
+    /// on all of them. Admission charges what the peer negotiated.
+    fn fundable_connections(&self, side: super::memory::SessionSide) -> usize {
+        self.memory_plan.as_ref().map_or(usize::MAX, |plan| {
+            lock_session_ledger(&self.session_ledger)
+                .directions()
+                .fundable(
+                    side,
+                    plan.bases.full_connection_bytes(),
+                    plan.sessions_share,
+                )
         })
     }
 
@@ -5406,27 +5485,23 @@ impl ZakuraProtocolHandler {
             let cost = plan
                 .bases
                 .connection_cost(context.accepted_capabilities, custom_kinds_negotiated);
-            // A preferred gateway leases from the places held for it, as it
-            // claims a held connection slot.
-            let gateway = peer_id.node_id().is_some_and(|node| {
-                self.supervisor
-                    .ip_slots
-                    .counts()
-                    .preferred_gateways()
-                    .contains(&node)
-            });
-            match SessionFunding::acquire(
+            let funding = self.charge_session(
                 pool,
                 plan,
-                &self.session_directions,
                 conn_id,
-                super::memory::SessionSide::new(context.direction, gateway),
+                peer_id.node_id(),
+                context.direction,
                 cost.total(),
-                &self.shutdown,
-                self.limits.control_timeout,
-            )
-            .await
-            {
+            );
+            let funding = match funding {
+                Ok(funding) => {
+                    funding
+                        .lease(pool, &self.shutdown, self.limits.control_timeout)
+                        .await
+                }
+                Err(refusal) => Err(refusal),
+            };
+            match funding {
                 Ok(funding) => Some(Arc::new(funding)),
                 Err(refusal) => {
                     debug!(
@@ -6139,13 +6214,23 @@ async fn spawn_zakura_endpoint_inner(
         custom_services.push(service);
         handle
     });
-    let block_sync_memory = super::BlockSyncMemory::new(memory_pool.clone(), None);
+    let block_sync_memory = super::BlockSyncMemory::new(memory_pool.clone(), None)
+        .with_operator_caps(&memory_plan.operator_caps);
     info!(plan = %memory_plan, "sized and enforced Zakura startup memory plan");
     if let Some(shortfall) = &memory_plan.shortfall {
         warn!(
             budget_b = shortfall.budget_b,
             required_bytes = shortfall.required_bytes,
             "the memory plan needs more than [memory] budget: {shortfall}"
+        );
+    }
+    for cap in memory_plan.operator_caps.iter().filter(|cap| cap.raised()) {
+        warn!(
+            setting = cap.setting,
+            configured_bytes = cap.configured,
+            cap_bytes = cap.cap,
+            consumer = cap.consumer.label(),
+            "a set legacy byte setting is below its memory consumer's floor, so the plan caps the consumer at the floor"
         );
     }
     let limits = memory_plan.local_limits(config);
@@ -6294,15 +6379,16 @@ async fn spawn_zakura_endpoint_inner(
                 startup = startup.with_body_claims(claims);
             }
             // With `checkpoint_sync = false` the verifier stops checkpointing
-            // lower than this, so the cap only ever misses heights, never caps
-            // a checkpoint range.
-            let checkpoints = config.network.checkpoint_list();
-            startup.max_checkpoint_height = Some(checkpoints.max_height());
-            startup.commit_window = crate::zakura::CommitWindow::new(checkpoints);
-            let (handle, actions, task) = spawn_block_sync_reactor(startup.with_retention(
-                driver_startup.retained_block_height.clone(),
-                config.network.genesis_hash(),
-            ))?;
+            // lower than the last checkpoint, so the decoded cap only ever
+            // misses heights, never caps a checkpoint range.
+            let (handle, actions, task) = spawn_block_sync_reactor(
+                startup
+                    .with_checkpoints(config.network.checkpoint_list())
+                    .with_retention(
+                        driver_startup.retained_block_height.clone(),
+                        config.network.genesis_hash(),
+                    ),
+            )?;
             (Some(handle), Some(actions), Some(task))
         } else {
             (None, None, None)
@@ -14547,48 +14633,50 @@ mod tests {
     /// connection returns every byte.
     #[tokio::test]
     async fn session_funding_keeps_the_dial_reserve_and_releases_everything() {
-        use crate::zakura::memory::{inbound_sessions_share, MemoryPlan, SessionDirections};
+        use crate::zakura::memory::{inbound_sessions_share, MemoryPlan, SessionLedger};
 
         let config = Config::default();
         let plan = MemoryPlan::size(64 << 30, &config, &Network::Mainnet)
             .expect("64 GiB fits the default plan");
         let pool = plan.build_pool();
-        let directions = Arc::new(zakura_rt::sync::Mutex::new(SessionDirections::default()));
+        let ledger = Arc::new(zakura_rt::sync::Mutex::new(SessionLedger::default()));
         let shutdown = CancellationToken::new();
         let negotiated = ZAKURA_CAP_HEADER_SYNC | ZAKURA_CAP_BLOCK_SYNC_REGULATED;
         let cost = plan.bases.connection_cost(negotiated, false);
         let fund = |conn_id, direction| {
-            SessionFunding::acquire(
+            let funding = SessionFunding::charge(
                 &pool,
                 &plan,
-                &directions,
+                &ledger,
                 conn_id,
+                None,
                 direction,
+                false,
                 cost.total(),
-                &shutdown,
-                Duration::from_millis(10),
-            )
+            );
+            let (pool, shutdown) = (&pool, &shutdown);
+            async move {
+                funding?
+                    .lease(pool, shutdown, Duration::from_millis(10))
+                    .await
+            }
         };
 
         let mut inbound = Vec::new();
         loop {
-            match fund(
-                inbound.len() as ZakuraConnId,
-                crate::zakura::memory::SessionSide::Inbound,
-            )
-            .await
-            {
+            // Test connection counts fit in a connection ID.
+            match fund(inbound.len() as ZakuraConnId, ServicePeerDirection::Inbound).await {
                 Ok(funding) => inbound.push(funding),
                 Err(SessionFundingRefusal::DirectionFull) => break,
                 Err(other) => panic!("inbound refused by {other} before the dial reserve"),
             }
         }
         assert!(!inbound.is_empty());
-        let inbound_bytes = lock_session_directions(&directions).inbound;
+        let inbound_bytes = lock_session_ledger(&ledger).directions().inbound;
         assert!(inbound_bytes <= inbound_sessions_share(plan.sessions_share));
         assert!(inbound_bytes + cost.total() > inbound_sessions_share(plan.sessions_share));
 
-        let dial = fund(u64::MAX, crate::zakura::memory::SessionSide::Outbound)
+        let dial = fund(u64::MAX, ServicePeerDirection::Outbound)
             .await
             .expect("the dial reserve funds a dial");
 
@@ -14596,10 +14684,7 @@ mod tests {
         drop(dial);
         drop(inbound);
         assert_eq!(pool.snapshot().total_leased, 0);
-        assert_eq!(
-            *lock_session_directions(&directions),
-            SessionDirections::default()
-        );
+        assert_eq!(*lock_session_ledger(&ledger), SessionLedger::default());
     }
 
     /// BP-c-1: a connection that negotiates BPv1 funds BPv1's session base in
@@ -14607,7 +14692,7 @@ mod tests {
     #[tokio::test]
     async fn session_funding_admits_a_bpv1_connection() {
         use crate::zakura::{
-            memory::{Consumer, MemoryPlan, SessionDirections},
+            memory::{Consumer, MemoryPlan, SessionLedger},
             ZAKURA_CAP_BPV1,
         };
 
@@ -14617,21 +14702,23 @@ mod tests {
             .expect("64 GiB fits the BPv1 plan");
         assert!(plan.bases.bpv1.session > 0);
         let pool = plan.build_pool();
-        let directions = Arc::new(zakura_rt::sync::Mutex::new(SessionDirections::default()));
+        let ledger = Arc::new(zakura_rt::sync::Mutex::new(SessionLedger::default()));
         let negotiated = ZAKURA_CAP_HEADER_SYNC | ZAKURA_CAP_BPV1;
         let cost = plan.bases.connection_cost(negotiated, false);
         assert!(cost.bpv1 >= plan.bases.bpv1.total());
 
-        let funding = SessionFunding::acquire(
+        let funding = SessionFunding::charge(
             &pool,
             &plan,
-            &directions,
+            &ledger,
             1,
-            crate::zakura::memory::SessionSide::Outbound,
+            None,
+            ServicePeerDirection::Outbound,
+            false,
             cost.total(),
-            &CancellationToken::new(),
-            Duration::from_millis(10),
         )
+        .expect("the ledger has room")
+        .lease(&pool, &CancellationToken::new(), Duration::from_millis(10))
         .await
         .expect("the plan funds a BPv1 connection");
         assert_eq!(pool.consumer_leased(Consumer::Sessions), cost.total());

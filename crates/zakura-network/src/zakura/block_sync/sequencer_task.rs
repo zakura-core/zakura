@@ -33,6 +33,7 @@ use zakura_node_services::block_memory::{
 use zakura_rt::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
+    admission::PoolShortfall,
     events::*,
     peer_registry::{retry_deadline_instant, PeerRegistry},
     reactor::ActionClass,
@@ -528,9 +529,9 @@ pub(super) struct SequencerPayloads {
 pub(super) enum MaterializeError {
     /// The decoded-block pool refused the body.
     Admission(AdmissionFailure),
-    /// This consumer refused to grow the body's lease to cover the decoded
-    /// copy. The body stays raw, and the caller waits on the consumer.
-    LeaseRefused(crate::zakura::memory::Consumer),
+    /// A consumer refused to grow the body's lease to cover the decoded copy.
+    /// The body stays raw, and the caller waits on the consumer.
+    LeaseRefused(PoolShortfall),
 }
 
 pub(super) struct MaterializedBody {
@@ -713,8 +714,8 @@ impl SequencerPayloads {
     }
 }
 
-/// Grow `lease` to `target` bytes for a decoded body, and return the consumer
-/// that refused.
+/// Grow `lease` to `target` bytes for a decoded body, and return the growth
+/// that its consumer refused.
 ///
 /// A commit-window body (`PipelineExempt`) holds a Consensus lease, so commit
 /// progress never waits on bulk capacity (decision-6). A bulk lease moves to
@@ -727,7 +728,7 @@ fn lease_decoded_body(
     target: u64,
     admission: Admission,
     memory_pool: &crate::zakura::memory::MemoryPool,
-) -> Result<(), crate::zakura::memory::Consumer> {
+) -> Result<(), PoolShortfall> {
     use crate::zakura::memory::Consumer;
     let exempt = admission == Admission::PipelineExempt;
     if exempt && lease.consumer() == Consumer::BlockSync {
@@ -747,11 +748,12 @@ fn lease_decoded_body(
         return Ok(());
     }
     let consumer = lease.consumer();
+    let bytes = target.saturating_sub(lease.bytes());
     lease.try_grow_to(target).map_err(|_| {
         if exempt && consumer == Consumer::Consensus {
             consensus_lease_refused(target);
         }
-        consumer
+        PoolShortfall { consumer, bytes }
     })
 }
 
@@ -796,15 +798,19 @@ pub(super) struct SequencerIO {
     decoded_pool: DecodedBlockPool,
     decoded_capacity_blocked: Option<u64>,
     memory_pool: crate::zakura::memory::MemoryPool,
-    /// The pool's capacity version when a lease refusal kept a body raw, and
-    /// the wait token that marks the refused consumer waiting (`02 §5`).
+    /// The pool's capacity version when a lease refusal kept a body raw, the
+    /// refused consumer, and the wait token that marks it waiting while
+    /// contention caused the refusal (`02 §5`).
     pool_capacity_blocked: Option<(
         u64,
         crate::zakura::memory::Consumer,
-        crate::zakura::memory::PoolWaitToken,
+        Option<crate::zakura::memory::PoolWaitToken>,
     )>,
     /// `Consumer::BlockSync`'s benefit cap inputs, refreshed on `cap_ticks`.
     look_ahead: LookAheadCap,
+    /// Whether an operator set `Consumer::BlockSync`'s cap, which the
+    /// refresh then keeps.
+    operator_capped: bool,
     retry_clock: Arc<dyn zakura_header_chain::Clock>,
     work: Arc<WorkQueue>,
     registry: Arc<PeerRegistry>,
@@ -882,6 +888,7 @@ impl SequencerIO {
             memory_pool: work.memory_pool().clone(),
             pool_capacity_blocked: None,
             look_ahead: LookAheadCap::new(None),
+            operator_capped: false,
             state: SequencerState::new(sequencer, frontiers, current_scope, retry_jitter),
             payloads: SequencerPayloads::default(),
             retry_clock,
@@ -1007,15 +1014,18 @@ impl SequencerIO {
         );
     }
 
-    /// This task, lowering the derived look-ahead to `cap_override` when set.
-    pub(super) fn with_look_ahead_cap(mut self, cap_override: Option<u64>) -> Self {
-        self.look_ahead = LookAheadCap::new(cap_override);
+    /// This task under `memory`'s limits: its look-ahead ceiling, and an
+    /// operator's `Consumer::BlockSync` cap.
+    pub(super) fn with_memory_limits(mut self, memory: &BlockSyncMemory) -> Self {
+        self.look_ahead = LookAheadCap::new(memory.look_ahead_cap);
+        self.operator_capped = memory.operator_capped;
         self
     }
 
     /// Set `Consumer::BlockSync`'s benefit cap from the peers' congestion
     /// windows and the smoothed look-ahead (`02 §4`). Runs once per
-    /// [`LOOK_AHEAD_CAP_TICK`].
+    /// [`LOOK_AHEAD_CAP_TICK`]. An operator's cap stays as the plan set it
+    /// (`02 §8`).
     fn refresh_look_ahead_cap(&mut self) {
         self.committed_throughput
             .sample_at_interval(Instant::now(), LOOK_AHEAD_CAP_TICK);
@@ -1023,8 +1033,10 @@ impl SequencerIO {
             self.committed_throughput.bytes_per_sec(),
             self.registry.sum_bbr_cwnd_bytes(),
         );
-        self.memory_pool
-            .set_cap(crate::zakura::memory::Consumer::BlockSync, cap);
+        if !self.operator_capped {
+            self.memory_pool
+                .set_cap(crate::zakura::memory::Consumer::BlockSync, cap);
+        }
     }
 
     /// Seed the synchronous state-write coordinate from the startup snapshot.
@@ -1284,6 +1296,26 @@ impl SequencerIO {
         }
     }
 
+    /// Wait on the pool after `shortfall` kept a body raw (`02 §5`).
+    /// `version` is the pool's capacity version before the refused lease.
+    ///
+    /// The run loop polls the consumer's notifier, which this check arms,
+    /// even after a final refusal. The task holds a wait token, which marks
+    /// the consumer waiting for rule 3, only while contention causes the
+    /// shortfall. The consumer's own cap or share marks nothing.
+    fn wait_on_pool(&mut self, version: u64, shortfall: PoolShortfall) {
+        let PoolShortfall { consumer, bytes } = shortfall;
+        let contended = matches!(
+            self.memory_pool.poll_available(consumer, bytes),
+            Err(crate::zakura::memory::Refusal::Contended(_))
+        );
+        self.pool_capacity_blocked = Some((
+            version,
+            consumer,
+            contended.then(|| self.memory_pool.wait_token(consumer)),
+        ));
+    }
+
     async fn submit_pending_blocks(&mut self) {
         self.decoded_capacity_blocked = None;
         self.pool_capacity_blocked = None;
@@ -1318,12 +1350,8 @@ impl SequencerIO {
                 &self.memory_pool,
             ) {
                 Ok(materialized) => materialized,
-                Err(MaterializeError::LeaseRefused(consumer)) => {
-                    self.pool_capacity_blocked = Some((
-                        pool_version,
-                        consumer,
-                        self.memory_pool.wait_token(consumer),
-                    ));
+                Err(MaterializeError::LeaseRefused(shortfall)) => {
+                    self.wait_on_pool(pool_version, shortfall);
                     self.publish_decoded_ownership_view();
                     break;
                 }
@@ -1932,6 +1960,66 @@ mod tests {
             ZakuraTrace::noop(),
             super::test_decoded_pool(),
         )
+    }
+
+    /// A set `max_inflight_block_bytes` caps `Consumer::BlockSync` through
+    /// every refresh tick (`02 §8`). Unset, the refresh sizes the cap from
+    /// the peers' windows and the commit rate, here the floor.
+    #[tokio::test]
+    async fn refresh_ticks_keep_an_operator_block_sync_cap() {
+        use crate::zakura::memory::{Consumer, MemoryPlan};
+
+        for configured in [None, Some(64 << 20)] {
+            let mut config = crate::Config::default();
+            config.zakura.block_sync.max_inflight_block_bytes = configured;
+            let plan = MemoryPlan::size(16 << 30, &config, &config.network)
+                .expect("a default node's plan fits 16 GiB");
+            let memory = BlockSyncMemory::new(plan.build_pool(), None)
+                .with_operator_caps(&plan.operator_caps);
+            let cap = || memory.pool.snapshot().consumers[Consumer::BlockSync.index()].cap;
+            let (_body_tx, body_rx) = mpsc::channel(1);
+            let (_control_tx, control_rx) = mpsc::unbounded_channel();
+            let (actions, _actions_rx) = mpsc::channel(1);
+            let frontiers = genesis_frontiers();
+            let (view_tx, _view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
+            let mut task = SequencerIO::new(
+                Sequencer::new(block::Height(0), 1),
+                Arc::new(WorkQueue::new(
+                    block::Height(0),
+                    ByteBudget::new(u64::MAX),
+                    memory.pool.clone(),
+                )),
+                Arc::new(PeerRegistry::new()),
+                actions,
+                ThroughputMeter::new(Instant::now()),
+                frontiers,
+                Some(super::test_work_scope()),
+                crate::zakura::header_sync::SeededRetryJitter::new([0; 32]),
+                std::sync::Arc::new(crate::zakura::block_sync::BlockSyncClock),
+                body_rx,
+                control_rx,
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                view_tx,
+                Duration::from_secs(1),
+                ZakuraTrace::noop(),
+                super::test_decoded_pool(),
+            )
+            .with_memory_limits(&memory);
+            if let Some(bytes) = configured {
+                assert_eq!(cap(), bytes, "the plan caps BlockSync at the set value");
+            }
+
+            for _ in 0..3 {
+                task.refresh_look_ahead_cap();
+            }
+
+            assert_eq!(
+                cap(),
+                configured.unwrap_or(super::super::config::DEFAULT_BS_BBR_MIN_CWND_BYTES),
+                "configured: {configured:?}"
+            );
+        }
     }
 
     #[tokio::test]

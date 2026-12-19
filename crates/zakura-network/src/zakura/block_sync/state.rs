@@ -1,7 +1,7 @@
 use zakura_node_services::block_memory::DecodedBlockPool;
 use zakura_rt::sync::{atomic::AtomicU64, Mutex};
 
-use crate::zakura::memory::MemoryPool;
+use crate::zakura::memory::{Consumer, MemoryPool, OperatorCap};
 
 use super::{
     admission::min_rate_transfer_time,
@@ -57,6 +57,10 @@ pub struct BlockSyncMemory {
     pub(super) pool: MemoryPool,
     /// An optional ceiling that lowers the derived look-ahead cap.
     pub(super) look_ahead_cap: Option<u64>,
+    /// Whether an operator set `Consumer::BlockSync`'s cap. The plan sizes
+    /// the pool with that cap, and the sequencer keeps it rather than
+    /// sizing the cap from throughput (`02 §8`).
+    pub(super) operator_capped: bool,
 }
 
 impl BlockSyncMemory {
@@ -65,7 +69,15 @@ impl BlockSyncMemory {
         Self {
             pool,
             look_ahead_cap,
+            operator_capped: false,
         }
+    }
+
+    /// This memory under the operator caps of the plan that built its pool.
+    /// An operator cap on `Consumer::BlockSync` holds for the node's life.
+    pub fn with_operator_caps(mut self, caps: &[OperatorCap]) -> Self {
+        self.operator_capped = caps.iter().any(|cap| cap.consumer == Consumer::BlockSync);
+        self
     }
 
     /// Block sync's memory on the plan a default Mainnet node sizes at
@@ -75,7 +87,7 @@ impl BlockSyncMemory {
         let config = crate::Config::default();
         let plan = crate::zakura::memory::MemoryPlan::size(budget_b, &config, &config.network)
             .expect("a default node's plan fits the test budget");
-        Self::new(plan.build_pool(), None)
+        Self::new(plan.build_pool(), None).with_operator_caps(&plan.operator_caps)
     }
 
     /// Block sync's memory on a pool that reserves `consensus` bytes and caps
@@ -127,8 +139,9 @@ pub struct BlockSyncStartup {
     /// above it is capped at `BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES` of
     /// decoded blocks. `None` keeps the count-only window.
     pub max_checkpoint_height: Option<block::Height>,
-    /// Where the commit window ends above the verified tip. Production builds
-    /// it from the same checkpoint list as `max_checkpoint_height`.
+    /// Where the commit window ends above the verified tip.
+    /// [`Self::with_checkpoints`] sets it from the same checkpoint list as
+    /// `max_checkpoint_height`.
     pub commit_window: super::admission::CommitWindow,
     /// Optional shared body-claim set owned with BPv1.
     /// Native block sync skips any hash with an unexpired claim and re-queries
@@ -230,6 +243,19 @@ impl BlockSyncStartup {
             retained_height,
             genesis_hash,
         });
+        self
+    }
+
+    /// Verify with `checkpoints`. The submission window's decoded cap applies
+    /// above the last listed checkpoint. The commit window ends at the next
+    /// listed checkpoint above the verified tip, or
+    /// `SEMANTIC_COMMIT_WINDOW_BLOCKS` above the tip past the last one.
+    pub fn with_checkpoints(
+        mut self,
+        checkpoints: Arc<zakura_chain::parameters::checkpoint::list::CheckpointList>,
+    ) -> Self {
+        self.max_checkpoint_height = Some(checkpoints.max_height());
+        self.commit_window = super::admission::CommitWindow::new(checkpoints);
         self
     }
 

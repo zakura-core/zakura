@@ -249,9 +249,9 @@ zakura-test = { path = "../zakura-test", version = "4.0.0" }
 zakura-quic = { path = "../zakura-quic", version = "3.0.0" }
 
 # Exercise the wallet's payment and signing APIs against a live NU9 regtest node.
-zcash_client_backend = { package = "zakura-client-backend", git = "https://github.com/zakura-core/wallet-libraries", rev = "98eb4aa212d795cd478b8afc92fded679106177b", default-features = false }
-pczt = { package = "zakura-pczt", git = "https://github.com/zakura-core/wallet-libraries", rev = "98eb4aa212d795cd478b8afc92fded679106177b" }
-zakura-pq-keys = { git = "https://github.com/zakura-core/wallet-libraries", rev = "98eb4aa212d795cd478b8afc92fded679106177b" }
+zcash_client_backend = { package = "zakura-client-backend", git = "https://github.com/zakura-core/wallet-libraries", rev = "8911e296f0619b96451f8b3d2fcc736655144b8a", default-features = false }
+pczt = { package = "zakura-pczt", git = "https://github.com/zakura-core/wallet-libraries", rev = "8911e296f0619b96451f8b3d2fcc736655144b8a" }
+zakura-pq-keys = { git = "https://github.com/zakura-core/wallet-libraries", rev = "8911e296f0619b96451f8b3d2fcc736655144b8a" }
 zip32 = { version = "0.2", default-features = false }
 secrecy = "0.8"
 

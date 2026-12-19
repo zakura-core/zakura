@@ -3440,7 +3440,7 @@ dependencies = [
 [[package]]
 name = "zakura-client-backend"
 version = "0.2.0-rc.11"
-source = "git+https://github.com/zakura-core/wallet-libraries?rev=98eb4aa212d795cd478b8afc92fded679106177b#98eb4aa212d795cd478b8afc92fded679106177b"
+source = "git+https://github.com/zakura-core/wallet-libraries?rev=8911e296f0619b96451f8b3d2fcc736655144b8a#8911e296f0619b96451f8b3d2fcc736655144b8a"
 dependencies = [
  "getset",
  "group",
@@ -3539,7 +3539,7 @@ dependencies = [
 [[package]]
 name = "zakura-filters"
 version = "0.0.1-rc2"
-source = "git+https://github.com/zakura-core/wallet-libraries?rev=98eb4aa212d795cd478b8afc92fded679106177b#98eb4aa212d795cd478b8afc92fded679106177b"
+source = "git+https://github.com/zakura-core/wallet-libraries?rev=8911e296f0619b96451f8b3d2fcc736655144b8a#8911e296f0619b96451f8b3d2fcc736655144b8a"
 dependencies = [
  "siphasher",
 ]
@@ -3831,7 +3831,7 @@ dependencies = [
 [[package]]
 name = "zakura-pczt"
 version = "0.2.0-rc.8"
-source = "git+https://github.com/zakura-core/wallet-libraries?rev=98eb4aa212d795cd478b8afc92fded679106177b#98eb4aa212d795cd478b8afc92fded679106177b"
+source = "git+https://github.com/zakura-core/wallet-libraries?rev=8911e296f0619b96451f8b3d2fcc736655144b8a#8911e296f0619b96451f8b3d2fcc736655144b8a"
 dependencies = [
  "ff",
  "getset",
@@ -3853,7 +3853,7 @@ dependencies = [
 [[package]]
 name = "zakura-pir-protocol"
 version = "0.2.0-rc.7"
-source = "git+https://github.com/zakura-core/wallet-libraries?rev=98eb4aa212d795cd478b8afc92fded679106177b#98eb4aa212d795cd478b8afc92fded679106177b"
+source = "git+https://github.com/zakura-core/wallet-libraries?rev=8911e296f0619b96451f8b3d2fcc736655144b8a#8911e296f0619b96451f8b3d2fcc736655144b8a"
 dependencies = [
  "base64",
  "hex",
@@ -3868,7 +3868,7 @@ dependencies = [
 [[package]]
 name = "zakura-pq-keys"
 version = "0.2.0-rc.11"
-source = "git+https://github.com/zakura-core/wallet-libraries?rev=98eb4aa212d795cd478b8afc92fded679106177b#98eb4aa212d795cd478b8afc92fded679106177b"
+source = "git+https://github.com/zakura-core/wallet-libraries?rev=8911e296f0619b96451f8b3d2fcc736655144b8a#8911e296f0619b96451f8b3d2fcc736655144b8a"
 dependencies = [
  "blake2b_simd",
  "secrecy",

@@ -150,7 +150,7 @@ impl Wallet {
         height: Height,
         funding: &Transaction,
         coins: std::ops::Range<usize>,
-    ) -> Result<Transaction> {
+    ) -> Result<(Transaction, i64)> {
         let target = height.0.into();
         let funded =
             WalletTransaction::read(&funding.zcash_serialize_to_vec()?[..], BranchId::Nu8)?;
@@ -240,7 +240,7 @@ impl Wallet {
             bytes,
             "the node submits the exact wallet bytes"
         );
-        Ok(decoded)
+        Ok((decoded, signed(quote.fee.into_u64())))
     }
 }
 
@@ -337,16 +337,15 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         let funding = with_unlock_script(funding, 0, push_script(&[&signature, &key.pubkey()]));
         chain.mine(&[&funding]).await?;
 
-        let small = pq.shared_spend(&net, Height(NU9), &funding, 0..3)?;
-        let large = [
-            threshold.shared_spend(&net, Height(NU9 + 1), &funding, 3..3 + LARGE_SPEND_INPUTS)?,
-            pq.shared_spend(
-                &net,
-                Height(NU9 + 1),
-                &funding,
-                3 + LARGE_SPEND_INPUTS..COINS,
-            )?,
-        ];
+        let (small, small_fee) = pq.shared_spend(&net, Height(NU9), &funding, 0..3)?;
+        let (waiting, threshold_fee) =
+            threshold.shared_spend(&net, Height(NU9 + 1), &funding, 3..3 + LARGE_SPEND_INPUTS)?;
+        let (large, single_fee) = pq.shared_spend(
+            &net,
+            Height(NU9 + 1),
+            &funding,
+            3 + LARGE_SPEND_INPUTS..COINS,
+        )?;
         let not_active = "MUST NOT share one authorization before NU9";
         let wrong_branch = "incorrect consensus branch id";
 
@@ -379,7 +378,8 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         // At NU9.
         chain.generate(NU9 - 1 - chain.tip).await?;
         assert_eq!(chain.next_height(), Height(NU9));
-        chain.mine(&[&small]).await?;
+        let (_, fees) = chain.mine(&[&small]).await?;
+        assert_eq!(fees, small_fee, "the node agrees with the wallet quote");
         let verbose = chain.node.verbose_tx(small.hash()).await?;
         let variants: Vec<_> = verbose["pqvin"]
             .as_array()
@@ -390,8 +390,7 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         assert_eq!(variants, vec![serde_json::json!("shared"); 3]);
 
         // A shared spend waiting in the mempool when the chain rolls back below NU9.
-        let waiting = &large[0];
-        chain.node.rpc.send_raw_transaction(waiting).await?;
+        chain.node.rpc.send_raw_transaction(&waiting).await?;
         chain.node.wait_for_mempool(waiting.hash()).await?;
         let before_nu9 = chain.node.block(i32::try_from(NU9 - 1)?).await?.hash();
         chain.call_with_block("invalidateblock", before_nu9).await?;
@@ -402,7 +401,7 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         // the mempool answers with the rejection it stored, not a fresh verification.
         let rejection = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let rejection = chain.node.send_rejected(waiting).await?;
+                let rejection = chain.node.send_rejected(&waiting).await?;
                 if !rejection.contains("already queued")
                     && !rejection.contains("already exists in mempool")
                 {
@@ -452,11 +451,16 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         // Back at NU9, the dropped spend is admitted again and mined beside another
         // 513-input shared spend.
         assert_eq!(chain.next_height(), Height(NU9 + 1));
-        let (block, _) = chain.mine(&[&large[0], &large[1]]).await?;
+        let (block, fees) = chain.mine(&[&waiting, &large]).await?;
+        assert_eq!(
+            fees,
+            threshold_fee + single_fee,
+            "the block pays both wallet quotes"
+        );
         assert_eq!(block.transactions.len(), 3);
 
         // Mixed variants: the last record `01 01 00` becomes `01 00 00`.
-        let mut bytes = large[0].zcash_serialize_to_vec()?;
+        let mut bytes = waiting.zcash_serialize_to_vec()?;
         let last = bytes
             .windows(3)
             .rposition(|record| record == [0x01, 0x01, 0x00])

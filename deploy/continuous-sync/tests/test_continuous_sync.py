@@ -1037,6 +1037,17 @@ class ContinuousSyncTests(unittest.TestCase):
         self.assertIn("down_confirmation_samples = 2", rendered["alert-monitor.toml"])
         self.assertIn("zakura.service", rendered)
 
+    def test_deploy_excludes_sync_services_from_needrestart(self):
+        nodes = deploy.load_nodes(
+            ROOT / "deploy" / "continuous-sync" / "nodes.toml",
+            ["temp-zakura-sync-test-5"],
+        )
+        rendered = deploy.render_files(nodes[0])["needrestart.conf"]
+
+        self.assertIn(r"qr(^\Qzakura.service\E$)} = 0;", rendered)
+        self.assertIn(r"qr(^\Qzakura-continuous-sync.service\E$)} = 0;", rendered)
+        self.assertIn("/tmp/zakura-needrestart.conf", deploy.INSTALL_SCRIPT)
+
     def test_deploy_keeps_the_dual_stack_stall_deadline_at_the_fleet_default(self):
         nodes = deploy.load_nodes(
             ROOT / "deploy" / "continuous-sync" / "nodes.toml",

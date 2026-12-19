@@ -229,6 +229,7 @@ def render_files(node: Node) -> dict[str, str]:
         "zakura-monitor.timer": render_template("zakura-monitor.timer", subst),
         "logrotate": render_template("logrotate", subst),
         "tmpfiles.conf": render_template("tmpfiles.conf", subst),
+        "needrestart.conf": render_template("needrestart.conf", subst),
     }
 
 
@@ -277,6 +278,9 @@ install -m 644 /tmp/zakura-monitor.timer /etc/systemd/system/zakura-monitor.time
 install -m 644 /tmp/zakura-continuous-logrotate /etc/logrotate.d/zakura-continuous-sync
 install -m 644 /tmp/zakura-continuous-tmpfiles.conf /etc/tmpfiles.d/zakura-continuous-sync.conf
 install -m 644 /tmp/zakura-network-sysctl.conf /etc/sysctl.d/60-zakura-network.conf
+if [ -d /etc/needrestart/conf.d ]; then
+  install -m 644 /tmp/zakura-needrestart.conf /etc/needrestart/conf.d/zakura-continuous-sync.conf
+fi
 
 touch "$wipe_sentinel"
 chmod 644 "$wipe_sentinel"
@@ -295,7 +299,8 @@ rm -f /tmp/zakura-continuous-sync.py \
   /tmp/zakura-monitor.timer \
   /tmp/zakura-continuous-logrotate \
   /tmp/zakura-continuous-tmpfiles.conf \
-  /tmp/zakura-network-sysctl.conf
+  /tmp/zakura-network-sysctl.conf \
+  /tmp/zakura-needrestart.conf
 
 # The node picks up the raised UDP buffer caps when it next opens its socket.
 sysctl --load /etc/sysctl.d/60-zakura-network.conf >/dev/null
@@ -335,6 +340,7 @@ def deploy_node(node: Node, args: argparse.Namespace) -> tuple[str, bool, str]:
         "zakura-monitor.timer": tmp_dir / "zakura-monitor.timer",
         "logrotate": tmp_dir / "logrotate",
         "tmpfiles.conf": tmp_dir / "tmpfiles.conf",
+        "needrestart.conf": tmp_dir / "needrestart.conf",
         "network-sysctl.conf": SCRIPT_DIR.parent / "sysctl" / "60-zakura-network.conf",
     }
     for name, content in rendered.items():
@@ -355,6 +361,7 @@ def deploy_node(node: Node, args: argparse.Namespace) -> tuple[str, bool, str]:
         (staged["logrotate"], "/tmp/zakura-continuous-logrotate"),
         (staged["tmpfiles.conf"], "/tmp/zakura-continuous-tmpfiles.conf"),
         (staged["network-sysctl.conf"], "/tmp/zakura-network-sysctl.conf"),
+        (staged["needrestart.conf"], "/tmp/zakura-needrestart.conf"),
     ]
     try:
         if args.dry_run:

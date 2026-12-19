@@ -171,13 +171,20 @@ class Registry:
 
     def pin(self, root: Path, asset: dict) -> None:
         """Move the exact workspace pin to `asset`, changing no other Cargo.lock entry."""
-        manifest, lock = root / "Cargo.toml", root / "Cargo.lock"
+        manifest = root / "Cargo.toml"
         updated, count = PIN.subn(rf'\g<1>={asset["version"]}\g<2>', manifest.read_text(encoding="utf-8"))
         if count != 1:
             raise AssetError("Cargo.toml must carry exactly one exact zakura-assets pin")
-        before = tomllib.loads(lock.read_text(encoding="utf-8"))
         manifest.write_text(updated, encoding="utf-8")
-        self._cargo("update", "-p", asset["name"], "--precise", asset["version"], cwd=root, timeout=300)
+        # Fuzz workspaces inherit the pin through path dependencies but resolve independently.
+        for lock in [root / "Cargo.lock", *sorted(root.glob("qa/fuzz/*/Cargo.lock"))]:
+            before = tomllib.loads(lock.read_text(encoding="utf-8"))
+            if lock.parent != root and not any(p["name"] == asset["name"] for p in before["package"]):
+                continue
+            self._pin_lockfile(lock, before, asset)
+
+    def _pin_lockfile(self, lock: Path, before: dict, asset: dict) -> None:
+        self._cargo("update", "-p", asset["name"], "--precise", asset["version"], cwd=lock.parent, timeout=300)
         after = tomllib.loads(lock.read_text(encoding="utf-8"))
 
         def without_asset(lockfile):

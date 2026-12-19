@@ -112,6 +112,8 @@ jobs:
           } | sort -u > "$RUNNER_TEMP/actual-files"
           sort > "$RUNNER_TEMP/allowed-files" <<'EOF'
           Cargo.lock
+          qa/fuzz/header-chain/Cargo.lock
+          qa/fuzz/rpc/Cargo.lock
           Cargo.toml
           crates/zakura-chain/src/parameters/checkpoint/main-checkpoints.txt
           crates/zakura-state/src/service/finalized_state/vct/mainnet-frontier.bin

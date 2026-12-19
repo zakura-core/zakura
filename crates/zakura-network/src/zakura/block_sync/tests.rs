@@ -2205,14 +2205,12 @@ fn config_validate_rejects_degenerate_values() {
     };
     assert!(config.validate().is_err());
 
-    // Above 3,633 session slots, even one request per session exceeds the
-    // GetBlocks bookkeeping budget.
+    // Each session funds its own GetBlocks bookkeeping inside block sync's
+    // share (`02 §8`), so session slots past the former 3,633 limit validate.
     config = ZakuraBlockSyncConfig::default();
     config.peer_limits.max_inbound_peers = Some(3_000);
-    config.peer_limits.max_outbound_peers = Some(633);
-    assert!(config.validate().is_ok());
     config.peer_limits.max_outbound_peers = Some(634);
-    assert!(config.validate().is_err());
+    assert!(config.validate().is_ok());
 }
 
 #[test]

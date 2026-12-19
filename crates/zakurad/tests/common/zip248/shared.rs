@@ -4,16 +4,26 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use eyre::{eyre, Result};
+use pczt::v3::Pczt;
+use secrecy::SecretVec;
+use zakura_pq_keys::{PqKeyBatch, PqKeyIndex, PqProfile, PqThresholdPolicy, SeedPqSigner};
+use zcash_client_backend::pq_transparent::{
+    payment::{
+        propose_sharing_on_branch, Destination, PaymentAmount, PqAuthorization, SelectedCoin,
+        SharingSupport,
+    },
+    threshold::{combine_and_extract, sign_threshold_inputs, ThresholdAddress},
+};
 use zcash_primitives::transaction::{
-    builder::{BuildConfig, Builder, BundlePadding},
-    fees::zip317::FeeRule,
+    fees::zip317::FeeRule, pq::pczt::KeyOrigin, Transaction as WalletTransaction,
 };
-use zcash_protocol::value::Zatoshis;
+use zcash_protocol::consensus::{BranchId, NetworkType};
 use zcash_transparent::{
-    builder::TransparentSigningSet,
+    address::TransparentAddress,
     bundle::OutPoint as CommonOutPoint,
-    pq::{bonsai, output as pq_output, single_key, ParameterSet},
+    pq::{bonsai, single_key, ParameterSet},
 };
+use zip32::AccountId;
 
 use zakura_chain::{
     block::{self, merkle, Block, ChainHistoryBlockTxAuthCommitmentHash, Height},
@@ -27,7 +37,7 @@ use zakura_rpc::{
     proposal_block_from_template,
 };
 
-use super::{super::regtest::MiningRpcMethods, wallet::NoSaplingProver};
+use super::super::regtest::MiningRpcMethods;
 use super::{
     output, push_script, regtest_activating, signed, v7_transfer, with_unlock_script, TestKey,
     V7Chain, ValueDeltas, SIGHASH_ALL, TEST_TIMEOUT,
@@ -65,36 +75,75 @@ fn v7_fields_mut(tx: &mut Transaction) -> &mut V7Fields {
     v7_fields
 }
 
-/// The PQ key whose single-key script locks every PQ coin of the test.
-struct PqKey {
-    key: bonsai::SigningKey,
-    commitment: [u8; 32],
+/// The signing material for one wallet address. Each threshold cosigner keeps its
+/// own copy of the accepted policy.
+enum Wallet {
+    Single(bonsai::SigningKey),
+    Threshold {
+        address: Box<ThresholdAddress>,
+        cosigners: Vec<(SecretVec<u8>, PqThresholdPolicy)>,
+    },
 }
 
-impl PqKey {
-    fn new() -> Result<Self> {
-        let key = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[7; bonsai::SEED_BYTES]);
-        let body = single_key::body(ParameterSet::Bonsai, &key.public_key())
-            .map_err(|e| eyre!("the single-key script: {e:?}"))?;
-        let commitment = *pq_output::PqOutput::committing_to(ParameterSet::Bonsai, &body)
-            .map_err(|e| eyre!("committing to the single-key script: {e:?}"))?
-            .commitment();
-        Ok(Self { key, commitment })
+impl Wallet {
+    fn two_of_three(net: &Network) -> Self {
+        let target = NU9.into();
+        let seeds = [1, 2, 3].map(|byte| SecretVec::new(vec![byte; 32]));
+        let batches: Vec<_> = seeds
+            .iter()
+            .map(|seed| {
+                let mut signer = SeedPqSigner::new(seed, net, target).unwrap();
+                PqKeyBatch::export(
+                    &mut signer,
+                    AccountId::ZERO,
+                    PqProfile::Regular,
+                    PqKeyIndex::ZERO,
+                    1,
+                )
+                .unwrap()
+            })
+            .collect();
+        let cosigners: Vec<_> = seeds
+            .into_iter()
+            .take(2)
+            .enumerate()
+            .map(|(own, seed)| {
+                let mut signer = SeedPqSigner::new(&seed, net, target).unwrap();
+                let policy =
+                    PqThresholdPolicy::accept(2, batches.clone(), own, &mut signer).unwrap();
+                (seed, policy)
+            })
+            .collect();
+        let address = ThresholdAddress::derive(
+            NetworkType::Regtest,
+            cosigners[0].1.keys(),
+            PqKeyIndex::ZERO,
+        )
+        .unwrap();
+        Self::Threshold {
+            address: Box::new(address),
+            cosigners,
+        }
     }
 
     fn coin(&self) -> Result<PqOutput> {
+        let commitment = match self {
+            Self::Single(key) => {
+                single_key::commitment(ParameterSet::Bonsai, &key.public_key()).unwrap()
+            }
+            Self::Threshold { address, .. } => address.commitment(),
+        };
         Ok(PqOutput {
             value: COIN_VALUE.try_into()?,
             lock: PqLock {
                 parameters: PqParameters::Bonsai,
-                commitment: self.commitment,
+                commitment,
             },
         })
     }
 
-    /// Builds with the common library's builder a transaction for `height` whose inputs
-    /// spend the funding transaction's PQ coins `coins` and share one authorization,
-    /// paying the rest less the builder's ZIP 317 fee to one PQ output, and signs it once.
+    /// Quote the sweep in the wallet, authenticate the coins against the mined
+    /// transaction, and combine independent replies with the original proposal.
     fn shared_spend(
         &self,
         net: &Network,
@@ -102,82 +151,96 @@ impl PqKey {
         funding: &Transaction,
         coins: std::ops::Range<usize>,
     ) -> Result<Transaction> {
-        let fee_rule = FeeRule::standard();
-        let total = COIN_VALUE * u64::try_from(coins.len())?;
-        let builder = |paid: u64| -> Result<Builder<Network, ()>> {
-            let mut builder = Builder::new(
-                net.clone(),
-                height.0.into(),
-                BuildConfig::Standard {
-                    sapling_anchor: None,
-                    orchard_anchor: None,
-                    ironwood_anchor: None,
-                    orchard_padding: BundlePadding::DEFAULT,
-                    ironwood_padding: BundlePadding::DEFAULT,
+        let target = height.0.into();
+        let funded =
+            WalletTransaction::read(&funding.zcash_serialize_to_vec()?[..], BranchId::Nu8)?;
+        let outputs = funded.pq_parts().unwrap().outputs();
+        let mut inputs = Vec::with_capacity(coins.len());
+        for index in coins {
+            let outpoint = CommonOutPoint::new(
+                funding.hash().0,
+                u32::try_from(funding.outputs().len() + index)?,
+            );
+            let coin = outputs[index];
+            inputs.push(match self {
+                Self::Single(key) => SelectedCoin::PqTransparent {
+                    outpoint,
+                    coin,
+                    public_key: key.public_key().as_slice().try_into()?,
+                    origin: KeyOrigin::new([1; 32], 333, vec![1, 0, 0, 0], 1, 0),
                 },
-            );
-            let coin = zcash_primitives::transaction::v7::PqTxOut::new(
-                Zatoshis::const_from_u64(COIN_VALUE),
-                ParameterSet::Bonsai,
-                self.commitment,
-            );
-            for index in coins.clone() {
-                let index = u32::try_from(funding.outputs().len() + index)?;
-                builder
-                    .add_transparent_pq_input_external::<Infallible>(
-                        &self.key.public_key(),
-                        CommonOutPoint::new(funding.hash().0, index),
-                        coin,
-                    )
-                    .map_err(|e| eyre!("adding a PQ input: {e:?}"))?;
+                Self::Threshold { address, .. } => SelectedCoin::PqThreshold {
+                    outpoint,
+                    value: coin.value(),
+                    address: address.as_ref().clone(),
+                },
+            });
+        }
+        let quote = propose_sharing_on_branch(
+            net,
+            target,
+            BranchId::Nu9.into(),
+            &inputs,
+            &Destination::Legacy {
+                network: NetworkType::Regtest,
+                address: TransparentAddress::PublicKeyHash([3; 20]),
+            },
+            PaymentAmount::Max,
+            None,
+            &FeeRule::standard(),
+            SharingSupport::SingleKeyAndThreshold,
+        )
+        .map_err(|e| eyre!("quoting the wallet payment: {e:?}"))?;
+        assert_eq!(quote.authorization, PqAuthorization::Shared);
+        let funding = &[funded];
+        let proposal = quote.pczt.serialize();
+        let mut replies = Vec::new();
+        match self {
+            Self::Single(key) => {
+                let mut signed = Pczt::parse(&proposal, net, target).unwrap();
+                signed.verify_spent_coins(funding).unwrap();
+                let mut requests = Vec::new();
+                signed
+                    .sign_bonsai(|request| {
+                        requests.push(request.pq_input());
+                        Ok::<_, Infallible>(Some(
+                            key.sign(request.digest(), request.signing_context())
+                                .unwrap(),
+                        ))
+                    })
+                    .unwrap();
+                assert_eq!(requests, [0]);
+                replies.push(signed);
             }
-            builder
-                .share_pq_authorization()
-                .map_err(|e| eyre!("sharing the authorization: {e:?}"))?;
-            builder
-                .add_transparent_pq_output::<Infallible>(
-                    ParameterSet::Bonsai,
-                    &self.commitment,
-                    Zatoshis::from_u64(paid).map_err(|e| eyre!("{e:?}"))?,
-                )
-                .map_err(|e| eyre!("adding the PQ output: {e:?}"))?;
-            Ok(builder)
-        };
-        let fee = builder(0)?
-            .get_fee(&fee_rule)
-            .map_err(|e| eyre!("the fee: {e:?}"))?
-            .into_u64();
-        let mut unsigned = builder(total - fee)?
-            .build_for_pq_signing(
-                &TransparentSigningSet::new(),
-                &[],
-                &[],
-                rand_10::rng(),
-                &NoSaplingProver,
-                &NoSaplingProver,
-                &fee_rule,
-            )
-            .map_err(|e| eyre!("building the shared spend: {e:?}"))?;
-        let requests = unsigned.pq_signing_requests().to_vec();
-        assert_eq!(requests.len(), 1, "a shared spend is signed once");
-        let signatures = requests
-            .iter()
-            .map(|request| {
-                self.key
-                    .sign(request.digest(), request.signing_context())
-                    .map(|signature| (request.id(), signature))
-                    .map_err(|e| eyre!("signing: {e:?}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        unsigned
-            .apply_pq_signatures(signatures)
-            .map_err(|e| eyre!("applying the signature: {e:?}"))?;
-        let built = unsigned
-            .finish()
-            .map_err(|e| eyre!("finishing the shared spend: {e:?}"))?;
+            Self::Threshold { cosigners, .. } => {
+                for (seed, policy) in cosigners {
+                    let mut signed = Pczt::parse(&proposal, net, target).unwrap();
+                    let added = sign_threshold_inputs(
+                        net,
+                        target,
+                        seed,
+                        policy,
+                        &mut signed,
+                        funding,
+                        |_| true,
+                        |_| true,
+                    )
+                    .unwrap();
+                    assert_eq!(added, 1, "each cosigner signs only the first input");
+                    replies.push(signed);
+                }
+            }
+        }
+        let tx = combine_and_extract(quote.pczt, replies, funding).unwrap();
         let mut bytes = Vec::new();
-        built.transaction().write(&mut bytes)?;
-        Ok(bytes.zcash_deserialize_into()?)
+        tx.write(&mut bytes)?;
+        let decoded: Transaction = bytes.as_slice().zcash_deserialize_into()?;
+        assert_eq!(
+            decoded.zcash_serialize_to_vec()?,
+            bytes,
+            "the node submits the exact wallet bytes"
+        );
+        Ok(decoded)
     }
 }
 
@@ -242,8 +305,12 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
     let _guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         let key = TestKey::new();
-        let pq = PqKey::new()?;
         let net = nu9_regtest();
+        let pq = Wallet::Single(bonsai::SigningKey::from_seed(
+            bonsai::KeyMode::Regular,
+            &[7; bonsai::SEED_BYTES],
+        ));
+        let threshold = Wallet::two_of_three(&net);
         let mut chain = V7Chain::start(net.clone(), &key).await?;
         chain.generate(101).await?;
 
@@ -263,14 +330,16 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
                 ..ValueDeltas::default()
             },
         );
-        v7_fields_mut(&mut funding).pq_outputs = vec![pq.coin()?; COINS];
+        let mut outputs = vec![pq.coin()?; COINS];
+        outputs[3..3 + LARGE_SPEND_INPUTS].fill(threshold.coin()?);
+        v7_fields_mut(&mut funding).pq_outputs = outputs;
         let signature = key.sign_v7(&funding, &coins, 0, SIGHASH_ALL);
         let funding = with_unlock_script(funding, 0, push_script(&[&signature, &key.pubkey()]));
         chain.mine(&[&funding]).await?;
 
         let small = pq.shared_spend(&net, Height(NU9), &funding, 0..3)?;
         let large = [
-            pq.shared_spend(&net, Height(NU9 + 1), &funding, 3..3 + LARGE_SPEND_INPUTS)?,
+            threshold.shared_spend(&net, Height(NU9 + 1), &funding, 3..3 + LARGE_SPEND_INPUTS)?,
             pq.shared_spend(
                 &net,
                 Height(NU9 + 1),

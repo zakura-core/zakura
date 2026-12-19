@@ -2706,7 +2706,7 @@ async fn regtest_four_input_threshold_payment() -> Result<()> {
     common::zip248::threshold::four_input_payment().await
 }
 
-/// Post-quantum inputs that share one authorization are rejected before NU9 and accepted
+/// Wallet-created single-key and 2-of-3 shared payments are rejected before NU9 and accepted
 /// from it, across a reorganisation that crosses the activation height, and two
 /// 513-input shared spends fit one block.
 ///

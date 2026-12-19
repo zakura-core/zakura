@@ -11,6 +11,7 @@ use crate::{
     transparent,
 };
 use zcash_primitives::transaction::v7::{SharedPqError, TransactionRuleError};
+use zcash_transparent::pq::{bonsai, single_key, ParameterSet};
 
 /// The transparent bundle's type.
 const TRANSPARENT: u64 = 0;
@@ -26,9 +27,20 @@ const SEQUENCE: u32 = 0xffff_fffd;
 const INDIVIDUAL: [u8; 2] = [0x01, 0x00];
 const SHARED: [u8; 2] = [0x01, 0x01];
 
-/// A stand-in for the ZIP's single-key script. The decoder does not parse scripts.
+/// The transaction rules scan both pushes before coin lookup. A placeholder
+/// signature suffices because these tests stop before script execution.
 fn script_a() -> Vec<u8> {
-    vec![0x51; SINGLE_KEY_SCRIPT_BYTES]
+    let body = single_key::body(ParameterSet::Bonsai, &[7; bonsai::PUBLIC_KEY_BYTES]).unwrap();
+    let mut script = vec![0x4d]; // OP_PUSHDATA2
+    script.extend(
+        u16::try_from(bonsai::SIGNATURE_BYTES)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    script.resize(script.len() + bonsai::SIGNATURE_BYTES, 0x51);
+    script.push(u8::try_from(body.0.len()).unwrap());
+    script.extend(body.0);
+    script
 }
 
 /// The distinct previous output of PQ input `index`.
@@ -319,6 +331,17 @@ fn the_conditions_of_a_shared_spend_are_transaction_rules() {
             &envelope(NetworkUpgrade::Nu9, &[SEQUENCE; 2], &empty_first, false).encode()
         ),
         Err(SharedPqError::EmptyFirstScript)
+    );
+
+    // The right length alone is insufficient. Pushing OP_1 once per byte
+    // exceeds the shared stack limit before any coin lookup.
+    let mut malformed = shared_records(2);
+    malformed[0] = record(&SHARED, &[0x51; SINGLE_KEY_SCRIPT_BYTES]);
+    assert_eq!(
+        broken_condition(
+            &envelope(NetworkUpgrade::Nu9, &[SEQUENCE; 2], &malformed, false).encode()
+        ),
+        Err(SharedPqError::MalformedFirstScript)
     );
 
     // A later script holding `OP_0` encodes as `01 00`, and is not empty.

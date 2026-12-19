@@ -1339,8 +1339,9 @@ reads as unset, so those nodes also get the small handshake windows.
   (256 MiB, DRV-3), and a closed connection releases its stream buffers
   under ADM-13. `base` and `ρ` cover connection and stream bookkeeping and
   allocator overhead, which the pool doesn't lease. The pool also doesn't
-  lease our writes still waiting for send credit (DRV-4) or each stream's
-  read-ahead (DRV-6, up to 64 KiB per stream), so they come on top of `B`.
+  lease our writes still waiting for send credit (DRV-4), each stream's
+  read-ahead (DRV-6, up to 64 KiB per stream) or the receive-window floor
+  (API-9, up to 64 KiB per connection), so they come on top of `B`.
 
 No release compiles both backends. There is no `transport` switch: the release
 that adds the direct backend deletes the Iroh backend (PLAN step 10).
@@ -1636,8 +1637,15 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   - `receive_credit_excess` can read high. The task counts its own reads and
     the readable bytes it discards when it stops a stream. `quinn-proto`
     also repays the excess with bytes it discards itself, a peer's reset or
-    data for a stopped stream, and doesn't report them. A high value only
-    delays growth; it never grants the peer extra credit.
+    data for a stopped stream, and doesn't report them. A high value delays
+    growth until reads correct it.
+  - The task never gives `quinn-proto` a receive window below a floor: the
+    target window, an eighth of `receive_window` or 64 KiB (the stream
+    read-ahead, DRV-6), whichever is smallest. The floor keeps the peer
+    sending, so reads keep coming and correct a high
+    `receive_credit_excess`. The floor grants the peer at most its own size
+    beyond what the task owes, and `receive_credit_excess` counts those
+    bytes. A target of 0 still stops the peer.
   - `quinn-proto` 0.11 exposes neither the unread bytes in its receive
     buffers nor a runtime per-stream receive window. The receive windows bound
     both: a peer holds at most `receive_window` of unread data per
@@ -1645,11 +1653,13 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   - `quinn-proto` 0.11.19 adds a window's growth to `MAX_DATA` without first
     paying the debt an earlier shrink left. The connection task tracks that
     debt and absorbs it before it grows the window, so a grow after a shrink
-    never grants the peer more than the target window.
+    grants the peer at most the receive-window floor beyond the target
+    window.
 - **API-10.** Credit holds. `RecvStream::hold_credit(bytes)` returns a
   `CreditHold` for bytes the application has read but still keeps. The
   connection task subtracts every live hold from the receive window, so
-  unread bytes plus held bytes stay within the window `set_limits` gave.
+  unread bytes plus held bytes stay within the window `set_limits` gave,
+  plus at most the receive-window floor (API-9).
   - The hold travels with the stream's next command (read, stop or drop), so
     the task applies it in order with the reads it covers. Read-ahead lets
     a hold reach the task after its bytes were read, which can over-grant by
@@ -3251,6 +3261,7 @@ Changed:
 - **API-9, §16.** `ConnLoad` adds `cwnd`, `accepted_send_bytes`,
   `limits_applied` and `receive_credit_excess`. `set_limits` returns its
   sequence number. The connection task absorbs shrink debt before it grows
-  a window.
+  a window, and keeps the window it gives `quinn-proto` at or above a
+  floor, so debt that `quinn-proto` already repaid can't stall the peer.
 - **CTRL-42.** The unsent-bytes gate caps at the connection's leased
   send window, which CTRL-7 caps.

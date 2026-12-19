@@ -290,7 +290,8 @@ async fn a_later_pass_that_stops_before_funding_ends_the_memory_wait() {
     let pool = small_pool(10_000);
     // Serving leaves 500 bytes of `S`. Admission funds them, but the take
     // always admits its first 1,000-byte body.
-    let unrelated = pool.try_acquire(Consumer::Serving, None, 9_500).unwrap();
+    let peer = crate::zakura::ZakuraPeerId::new(vec![1; 32]).expect("32 bytes is a valid peer id");
+    let unrelated = pool.try_acquire_serving(&peer, None, 0, 9_500).unwrap();
     let mut fixture = block_sync_fixture(&pool, &[3]);
     let waiting = || pool.snapshot().consumers[Consumer::BlockSync.index()].waiting;
 

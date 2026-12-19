@@ -1036,7 +1036,7 @@ async fn a_lease_refusal_marks_block_sync_waiting_only_on_contention() {
                 .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, 10_000, 1)),
         );
         let other = if contended {
-            pool.try_acquire(Consumer::Serving, None, 9_500)
+            pool.try_acquire_serving(&ZakuraPeerId::new(vec![1; 32]).unwrap(), None, 0, 9_500)
         } else {
             pool.try_acquire(Consumer::BlockSync, None, 1_000)
         }

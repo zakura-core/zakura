@@ -1045,7 +1045,8 @@ struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    /// A request of `bytes` for `consumer` outside serving.
+    /// A request of `bytes` for `consumer` that names no serving peer.
+    /// [`PoolState::lease`] refuses it for `Consumer::Serving`.
     fn new(consumer: Consumer, conn: Option<ZakuraConnId>, bytes: u64) -> Self {
         Self {
             consumer,
@@ -1145,8 +1146,15 @@ struct PoolState {
 
 impl PoolState {
     /// Decide `request`, taking it on both levels when granted.
+    ///
+    /// A `Consumer::Serving` request that names no serving peer has no part
+    /// of serving to charge. This refuses it, as the sub-pool refuses an
+    /// absent peer, so every serving byte goes through both levels.
     fn lease(&mut self, request: &Request<'_>) -> Result<Option<PeerKey>, (Refusal, Level)> {
         match request.serving {
+            None if request.consumer == Consumer::Serving => {
+                Err((Refusal::Final(LeaseDenied::CapExceeded), Level::Peer))
+            }
             None => self
                 .machine
                 .try_lease(request.consumer, request.bytes)
@@ -1411,6 +1419,9 @@ impl MemoryPool {
 
     /// Create a zero-byte lease bound to this pool without locking or emitting
     /// an observer event.
+    ///
+    /// An empty `Consumer::Serving` lease names no serving peer, so it never
+    /// grows.
     pub fn empty_lease(&self, consumer: Consumer, peer: Option<ZakuraConnId>) -> PoolLease {
         PoolLease::new(self, consumer, peer, None, 0, LeaseTag::default())
     }
@@ -1419,6 +1430,9 @@ impl MemoryPool {
     ///
     /// A refusal doesn't mark `consumer` waiting. A caller that will retry
     /// holds a [`PoolWaitToken`] while it does.
+    ///
+    /// Refuses `Consumer::Serving` bytes with [`LeaseDenied::CapExceeded`]:
+    /// a serving lease names its serving peer (`acquire_serving`).
     pub fn try_acquire(
         &self,
         consumer: Consumer,
@@ -1433,7 +1447,8 @@ impl MemoryPool {
     ///
     /// Waits through pool contention, marking `consumer` waiting, and through
     /// `consumer`'s own cap, marking nothing. Returns the refusal at once when
-    /// waiting can never help ([`Refusal::Final`]).
+    /// waiting can never help ([`Refusal::Final`]), as for `Consumer::Serving`
+    /// (see [`Self::try_acquire`]).
     pub async fn acquire(
         &self,
         consumer: Consumer,
@@ -1648,7 +1663,7 @@ impl MemoryPool {
 
     fn try_request(&self, request: &Request<'_>) -> Result<PoolLease, LeaseDenied> {
         if request.bytes == 0 {
-            return Ok(self.empty_lease(request.consumer, request.conn));
+            return Ok(self.empty_lease_for(request));
         }
         self.with_state(|state, effects| {
             let result = match state.lease(request) {
@@ -1662,6 +1677,20 @@ impl MemoryPool {
         })
     }
 
+    /// A zero-byte lease for `request`. It keeps the request's serving peer,
+    /// so it grows from that peer's part of serving.
+    fn empty_lease_for(&self, request: &Request<'_>) -> PoolLease {
+        let serving = request.serving.map(|target| PeerKey::new(target.peer));
+        PoolLease::new(
+            self,
+            request.consumer,
+            request.conn,
+            serving,
+            0,
+            LeaseTag::default(),
+        )
+    }
+
     /// The one wait loop: try, register as a waiter on refusal, and sleep
     /// until a change wakes this waiter or `stop` resolves to the refusal to
     /// return. No lock is held across an await.
@@ -1671,7 +1700,7 @@ impl MemoryPool {
         stop: impl Future<Output = LeaseDenied>,
     ) -> Result<PoolLease, LeaseDenied> {
         if request.bytes == 0 {
-            return Ok(self.empty_lease(request.consumer, request.conn));
+            return Ok(self.empty_lease_for(request));
         }
         zakura_rt::pin!(stop);
         let mut registration = WaitRegistration {
@@ -1864,7 +1893,10 @@ impl MemoryPool {
     /// Move up to `lease`'s bytes to `to` (see [`MemoryPoolMachine::transfer`]),
     /// and return the bytes moved and the new lease's identifier.
     fn move_lease(&self, lease: &PoolLease, to: Consumer) -> (u64, u64) {
-        debug_assert!(lease.serving.is_none(), "serving leases never move");
+        debug_assert!(
+            lease.consumer != Consumer::Serving && to != Consumer::Serving,
+            "a move charges no serving peer, so nothing moves into or out of serving"
+        );
         self.with_state(|state, effects| {
             let shared_before = state.machine.shared_used();
             let moved = state.machine.transfer(lease.consumer, to, lease.bytes);
@@ -2057,7 +2089,8 @@ pub struct PoolLease {
     pool: MemoryPool,
     consumer: Consumer,
     peer: Option<ZakuraConnId>,
-    /// The serving peer whose part of serving also holds these bytes.
+    /// The serving peer whose part of serving also holds these bytes. Every
+    /// `Consumer::Serving` lease that holds bytes has one.
     serving: Option<PeerKey>,
     bytes: u64,
     tag: LeaseTag,
@@ -2216,10 +2249,17 @@ impl PoolLease {
     /// without releasing and reacquiring capacity.
     ///
     /// Returns `None` if `bytes > self.bytes`. Splitting 0 bytes returns an
-    /// empty lease without locking.
+    /// empty lease of the same serving peer without locking.
     pub fn split(&mut self, bytes: u64) -> Option<Self> {
         if bytes == 0 {
-            return Some(self.pool.empty_lease(self.consumer, self.peer));
+            return Some(Self::new(
+                &self.pool,
+                self.consumer,
+                self.peer,
+                self.serving.clone(),
+                0,
+                LeaseTag::default(),
+            ));
         }
         let remaining = self.bytes.checked_sub(bytes)?;
         self.bytes = remaining;
@@ -2298,9 +2338,13 @@ impl PoolLease {
     ///
     /// The move ignores `to`'s cap and share, but never takes more than the
     /// pool can hold (see [`MemoryPoolMachine::transfer`]). The bytes that
-    /// don't fit stay on `self`. Serving leases never move.
+    /// don't fit stay on `self`. A move charges no serving peer, so nothing
+    /// moves into or out of `Consumer::Serving`.
     pub fn move_to(&mut self, to: Consumer) -> PoolLease {
-        if self.bytes == 0 || to == self.consumer || self.serving.is_some() {
+        if self.bytes == 0
+            || to == self.consumer
+            || [self.consumer, to].contains(&Consumer::Serving)
+        {
             return self.pool.empty_lease(to, self.peer);
         }
         let (moved, _to_lease_id) = self.pool.move_lease(self, to);

@@ -29,8 +29,8 @@ use zakura_node_services::mempool::port::{
 use self::tracker::{Cause, Tracker};
 use super::{
     peer::Hello, CallId, CloseReason, FanOut, Granted, HaveRoom, Paid, PeerKey, RelayConfig,
-    RelayEffect, RelayMachine, SessionId, SnapshotInfo, Unreserved, Verdict, WaiterId, MAX_SERVES,
-    MAX_TX_BYTES,
+    RelayEffect, RelayMachine, SessionId, SnapshotInfo, Unfunded, Unreserved, Verdict, WaiterId,
+    MAX_SERVES, MAX_TX_BYTES,
 };
 
 mod random;
@@ -221,17 +221,17 @@ impl Bench {
     /// A body frame for `id` of `size` bytes arrives on `session`, and the IO
     /// leases its bytes. Returns whether the machine reads it.
     pub(super) fn arrived(&mut self, session: SessionId, id: UnminedTxId, size: u32) -> bool {
-        self.arrived_funded(session, id, size, true)
+        self.arrived_funded(session, id, size, Ok(()))
     }
 
-    /// [`Self::arrived`], with the IO leasing the body's bytes only if
-    /// `funded`.
+    /// [`Self::arrived`], with the IO leasing the body's bytes unless
+    /// `funded` says why not.
     pub(super) fn arrived_funded(
         &mut self,
         session: SessionId,
         id: UnminedTxId,
         size: u32,
-        funded: bool,
+        funded: Result<(), Unfunded>,
     ) -> bool {
         let read = self.machine.tx_arrived(session, id, size, funded, self.now);
         self.took(Cause::Arrived(session, id, read));
@@ -242,13 +242,32 @@ impl Bench {
     /// does: the machine judges the frame, then the body if it reads it.
     /// Returns whether it read the body.
     pub(super) fn deliver(&mut self, session: SessionId, id: UnminedTxId, body: UnminedTx) -> bool {
+        self.deliver_funded(session, id, body, Ok(()))
+    }
+
+    /// [`Self::deliver`], with the IO leasing the decoded body's bytes
+    /// unless `funded` says why not.
+    pub(super) fn deliver_funded(
+        &mut self,
+        session: SessionId,
+        id: UnminedTxId,
+        body: UnminedTx,
+        funded: Result<(), Unfunded>,
+    ) -> bool {
         let size = u32::try_from(body.size()).expect("a test body is small");
         if !self.arrived(session, id, size) {
             return false;
         }
-        self.machine.tx(session, id, body, self.now);
+        self.machine.tx(session, id, body, funded, self.now);
         self.took(Cause::Body(session, id));
         true
+    }
+
+    /// The reactor task finds that memory freed for the bodies that waited
+    /// for it.
+    pub(super) fn memory_freed(&mut self) {
+        self.machine.memory_freed(self.now);
+        self.took(Cause::Other);
     }
 
     /// `session`'s peer answers `NotFound` for `id`.

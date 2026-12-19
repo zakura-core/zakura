@@ -11,7 +11,9 @@ use zakura_rt::{
     time::Instant,
 };
 
-use super::super::admission::{request_priority, RequestPriority, FLOOR_CONSENSUS_HEADROOM_BYTES};
+use super::super::admission::{
+    request_priority, PoolShortfall, RequestPriority, FLOOR_CONSENSUS_HEADROOM_BYTES,
+};
 use super::{block, OwnerLease, WorkItem, WorkQueue};
 #[cfg(any(test, zakura_sim))]
 use crate::zakura::block_sync::block_sync_observe::{BlockEvent, RequestStep};
@@ -197,7 +199,7 @@ pub(in crate::zakura::block_sync) enum AdmitRefusal {
     /// The session's published reservations would pass its owner cap.
     OwnerCap,
     /// The pool refused the consumer the request leases from.
-    Capacity(Consumer),
+    Capacity(PoolShortfall),
 }
 
 impl TakenRequest {
@@ -291,17 +293,19 @@ impl TakenRequest {
         } else {
             0
         };
+        let leased = bytes
+            .checked_add(headroom)
+            .ok_or(AdmitRefusal::AmountOverflow)?;
         let mut lease = self
             .work
             .memory_pool
-            .try_acquire(
-                consumer,
-                Some(conn_id),
-                bytes
-                    .checked_add(headroom)
-                    .ok_or(AdmitRefusal::AmountOverflow)?,
-            )
-            .map_err(|_| AdmitRefusal::Capacity(consumer))?;
+            .try_acquire(consumer, Some(conn_id), leased)
+            .map_err(|_| {
+                AdmitRefusal::Capacity(PoolShortfall {
+                    consumer,
+                    bytes: leased,
+                })
+            })?;
         lease.shrink_to(bytes);
         lease.label_height(first_height.0);
         let funding = self

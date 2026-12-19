@@ -2987,7 +2987,7 @@ fn admit_grant(
     match super::admission::admit(snapshot, start, servable_high, response_byte_cap) {
         super::admission::AdmissionOutcome::Admit(grant) => Some(grant),
         super::admission::AdmissionOutcome::LookaheadAtCap
-        | super::admission::AdmissionOutcome::InflightBudgetEmpty => None,
+        | super::admission::AdmissionOutcome::InflightBudgetEmpty(_) => None,
     }
 }
 
@@ -7223,11 +7223,20 @@ proptest::proptest! {
                 // The block cap never stops commit-window work.
                 prop_assert!(!in_window);
             }
-            super::admission::AdmissionOutcome::InflightBudgetEmpty => {
+            super::admission::AdmissionOutcome::InflightBudgetEmpty(shortfall) => {
                 prop_assert_eq!(
                     if in_window { consensus_available } else { budget_available },
                     0
                 );
+                prop_assert_eq!(
+                    shortfall.consumer,
+                    if in_window {
+                        crate::zakura::memory::Consumer::Consensus
+                    } else {
+                        crate::zakura::memory::Consumer::BlockSync
+                    }
+                );
+                prop_assert_eq!(shortfall.bytes, 1);
             }
         }
     }

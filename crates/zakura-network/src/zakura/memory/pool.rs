@@ -765,6 +765,34 @@ impl MemoryPoolMachine {
         }
     }
 
+    /// Check that `consumer` can lease `bytes` more under
+    /// [`Self::available_ceiling`], for a caller that retries by polling
+    /// [`MemoryPool::notifier`].
+    ///
+    /// When it can't, this arms one broadcast, as a refused
+    /// [`Self::try_lease`] does, and returns the limit that holds the bytes,
+    /// in the pool rule's order. A [`Refusal::Contended`] limit is `S` or
+    /// rule 3, and a [`Refusal::OwnLimit`] is the consumer's own cap or
+    /// share. It never returns [`Refusal::Final`], because a raised cap can
+    /// still help.
+    pub fn poll_available(&mut self, consumer: Consumer, bytes: u64) -> Result<(), Refusal> {
+        let leased = self.leased(consumer);
+        let wanted = leased.saturating_add(bytes);
+        if wanted <= self.available_ceiling(consumer) {
+            return Ok(());
+        }
+        self.consumers[consumer.index()].poll_armed = true;
+        Err(if wanted > self.cap(consumer) {
+            Refusal::OwnLimit(LeaseDenied::CapExceeded)
+        } else if !consumer.can_borrow() {
+            Refusal::OwnLimit(LeaseDenied::ShareExceeded)
+        } else if self.any_below_share_waiting_except(Some(consumer)) {
+            Refusal::Contended(LeaseDenied::BelowShareWaiting)
+        } else {
+            Refusal::Contended(LeaseDenied::PoolFull)
+        })
+    }
+
     /// Whether live memory (`fixed_bytes + total_leased`) exceeds `B`, which
     /// only operator overrides allow.
     #[inline]
@@ -1450,6 +1478,16 @@ impl MemoryPool {
             .machine
             .available_ceiling(consumer)
             .saturating_sub(state.machine.leased(consumer))
+    }
+
+    /// Check that `consumer` can lease `bytes` more, as [`Self::available_for`]
+    /// reads it (see [`MemoryPoolMachine::poll_available`]).
+    ///
+    /// A refusal arms [`Self::notifier`] under the same lock as the read, so
+    /// the next change that can help wakes the caller. Only a caller refused
+    /// on contention holds a [`PoolWaitToken`] while it waits (`02 §5`).
+    pub fn poll_available(&self, consumer: Consumer, bytes: u64) -> Result<(), Refusal> {
+        self.lock().machine.poll_available(consumer, bytes)
     }
 
     /// Take an immutable snapshot of the pool state.

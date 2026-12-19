@@ -1031,7 +1031,10 @@ mod memory_pool_tests {
 
     use super::*;
     use crate::zakura::{
-        block_sync::state::LookAheadCap,
+        block_sync::{
+            admission::{PoolShortfall, FLOOR_CONSENSUS_HEADROOM_BYTES},
+            state::LookAheadCap,
+        },
         memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig},
     };
 
@@ -1128,7 +1131,10 @@ mod memory_pool_tests {
                 assert_eq!(left.as_ref().map(PoolLease::bytes), Some(2 * MB));
                 assert_eq!(
                     reissue.map(|_| ()).unwrap_err(),
-                    AdmitRefusal::Capacity(Consumer::Consensus)
+                    AdmitRefusal::Capacity(PoolShortfall {
+                        consumer: Consumer::Consensus,
+                        bytes: 2_000_000 + FLOOR_CONSENSUS_HEADROOM_BYTES,
+                    })
                 );
             } else {
                 assert!(left.is_none());
@@ -1159,7 +1165,10 @@ mod memory_pool_tests {
         let _second = admit(&queue, 101, 2, 42, &cancel).expect("2 MB stays free");
         assert_eq!(
             admit(&queue, 102, 3, 42, &cancel).map(|_| ()).unwrap_err(),
-            AdmitRefusal::Capacity(Consumer::Consensus),
+            AdmitRefusal::Capacity(PoolShortfall {
+                consumer: Consumer::Consensus,
+                bytes: 2_000_000 + FLOOR_CONSENSUS_HEADROOM_BYTES,
+            }),
             "a third above-floor request would spend the floor's headroom"
         );
         assert_eq!(pool.consumer_leased(Consumer::Consensus), 4 * MB);
@@ -1199,7 +1208,13 @@ mod memory_pool_tests {
         // 2. Above-window request is refused cleanly while bulk is full.
         let err = admit(&queue, 500, 2, 42, &cancel)
             .expect_err("above-window request must defer when bulk is saturated");
-        assert_eq!(err, AdmitRefusal::Capacity(Consumer::BlockSync));
+        assert_eq!(
+            err,
+            AdmitRefusal::Capacity(PoolShortfall {
+                consumer: Consumer::BlockSync,
+                bytes: 2_000_000,
+            })
+        );
 
         // 3. Releasing bulk leases unblocks above-window requests on Consumer::BlockSync.
         drop(bulk_block_sync);

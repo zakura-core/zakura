@@ -33,6 +33,7 @@ use zakura_node_services::block_memory::{
 use zakura_rt::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
+    admission::PoolShortfall,
     events::*,
     peer_registry::{retry_deadline_instant, PeerRegistry},
     reactor::ActionClass,
@@ -528,9 +529,9 @@ pub(super) struct SequencerPayloads {
 pub(super) enum MaterializeError {
     /// The decoded-block pool refused the body.
     Admission(AdmissionFailure),
-    /// This consumer refused to grow the body's lease to cover the decoded
-    /// copy. The body stays raw, and the caller waits on the consumer.
-    LeaseRefused(crate::zakura::memory::Consumer),
+    /// A consumer refused to grow the body's lease to cover the decoded copy.
+    /// The body stays raw, and the caller waits on the consumer.
+    LeaseRefused(PoolShortfall),
 }
 
 pub(super) struct MaterializedBody {
@@ -713,8 +714,8 @@ impl SequencerPayloads {
     }
 }
 
-/// Grow `lease` to `target` bytes for a decoded body, and return the consumer
-/// that refused.
+/// Grow `lease` to `target` bytes for a decoded body, and return the growth
+/// that its consumer refused.
 ///
 /// A commit-window body (`PipelineExempt`) holds a Consensus lease, so commit
 /// progress never waits on bulk capacity (decision-6). A bulk lease moves to
@@ -727,7 +728,7 @@ fn lease_decoded_body(
     target: u64,
     admission: Admission,
     memory_pool: &crate::zakura::memory::MemoryPool,
-) -> Result<(), crate::zakura::memory::Consumer> {
+) -> Result<(), PoolShortfall> {
     use crate::zakura::memory::Consumer;
     let exempt = admission == Admission::PipelineExempt;
     if exempt && lease.consumer() == Consumer::BlockSync {
@@ -747,11 +748,12 @@ fn lease_decoded_body(
         return Ok(());
     }
     let consumer = lease.consumer();
+    let bytes = target.saturating_sub(lease.bytes());
     lease.try_grow_to(target).map_err(|_| {
         if exempt && consumer == Consumer::Consensus {
             consensus_lease_refused(target);
         }
-        consumer
+        PoolShortfall { consumer, bytes }
     })
 }
 
@@ -796,12 +798,13 @@ pub(super) struct SequencerIO {
     decoded_pool: DecodedBlockPool,
     decoded_capacity_blocked: Option<u64>,
     memory_pool: crate::zakura::memory::MemoryPool,
-    /// The pool's capacity version when a lease refusal kept a body raw, and
-    /// the wait token that marks the refused consumer waiting (`02 §5`).
+    /// The pool's capacity version when a lease refusal kept a body raw, the
+    /// refused consumer, and the wait token that marks it waiting while
+    /// contention caused the refusal (`02 §5`).
     pool_capacity_blocked: Option<(
         u64,
         crate::zakura::memory::Consumer,
-        crate::zakura::memory::PoolWaitToken,
+        Option<crate::zakura::memory::PoolWaitToken>,
     )>,
     /// `Consumer::BlockSync`'s benefit cap inputs, refreshed on `cap_ticks`.
     look_ahead: LookAheadCap,
@@ -1284,6 +1287,26 @@ impl SequencerIO {
         }
     }
 
+    /// Wait on the pool after `shortfall` kept a body raw (`02 §5`).
+    /// `version` is the pool's capacity version before the refused lease.
+    ///
+    /// The run loop polls the consumer's notifier, which this check arms,
+    /// even after a final refusal. The task holds a wait token, which marks
+    /// the consumer waiting for rule 3, only while contention causes the
+    /// shortfall. The consumer's own cap or share marks nothing.
+    fn wait_on_pool(&mut self, version: u64, shortfall: PoolShortfall) {
+        let PoolShortfall { consumer, bytes } = shortfall;
+        let contended = matches!(
+            self.memory_pool.poll_available(consumer, bytes),
+            Err(crate::zakura::memory::Refusal::Contended(_))
+        );
+        self.pool_capacity_blocked = Some((
+            version,
+            consumer,
+            contended.then(|| self.memory_pool.wait_token(consumer)),
+        ));
+    }
+
     async fn submit_pending_blocks(&mut self) {
         self.decoded_capacity_blocked = None;
         self.pool_capacity_blocked = None;
@@ -1318,12 +1341,8 @@ impl SequencerIO {
                 &self.memory_pool,
             ) {
                 Ok(materialized) => materialized,
-                Err(MaterializeError::LeaseRefused(consumer)) => {
-                    self.pool_capacity_blocked = Some((
-                        pool_version,
-                        consumer,
-                        self.memory_pool.wait_token(consumer),
-                    ));
+                Err(MaterializeError::LeaseRefused(shortfall)) => {
+                    self.wait_on_pool(pool_version, shortfall);
                     self.publish_decoded_ownership_view();
                     break;
                 }

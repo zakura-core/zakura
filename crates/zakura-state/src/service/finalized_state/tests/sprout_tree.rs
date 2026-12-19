@@ -69,6 +69,7 @@ fn early_nu7_network() -> Network {
             nu6_3: Some(11),
             nu7: Some(12),
             nu8: None,
+            nu9: None,
         })
         .expect("the activation heights are in order")
         .extend_funding_streams()

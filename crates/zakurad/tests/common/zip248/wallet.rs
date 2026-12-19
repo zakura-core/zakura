@@ -448,6 +448,7 @@ pub(crate) fn v7_transfer(
             value_deltas: deltas,
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     }
@@ -504,7 +505,7 @@ pub(crate) fn output(value: u64, lock_script: Script) -> Result<Output> {
 }
 
 /// Satisfies the builder's Sapling prover bounds: the tests build no Sapling bundles.
-struct NoSaplingProver;
+pub(crate) struct NoSaplingProver;
 
 impl sapling_crypto::prover::SpendProver for NoSaplingProver {
     type Proof = Infallible;

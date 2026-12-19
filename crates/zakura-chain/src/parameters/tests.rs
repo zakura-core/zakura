@@ -275,6 +275,7 @@ const NETWORK_UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     Nu6_3,
     Nu7,
     Nu8,
+    Nu9,
 ];
 
 #[test]
@@ -505,4 +506,42 @@ fn configured_shielded_pool_freeze_heights_are_checked() {
             "{network}",
         );
     }
+}
+
+/// NU9 is a test-network prototype: it has Common's placeholder branch ID, no Mainnet or
+/// Testnet height, and a Regtest or configured Testnet activates it with the `NU9` key.
+#[test]
+fn nu9_is_configurable_only_on_test_networks() {
+    let _init_guard = zakura_test::init();
+
+    let branch_id = Nu9.branch_id().expect("NU9 has a placeholder branch ID");
+    assert_eq!(u32::from(branch_id), 0x3d9f_4c21);
+    assert_eq!(
+        zcash_protocol::consensus::BranchId::try_from(branch_id),
+        Ok(zcash_protocol::consensus::BranchId::Nu9)
+    );
+    assert_eq!(
+        NetworkUpgrade::from(zcash_protocol::consensus::NetworkUpgrade::Nu9),
+        Nu9
+    );
+    assert_eq!(NetworkUpgrade::try_from(0x3d9f_4c21), Ok(Nu9));
+
+    assert_eq!(Nu9.activation_height(&Mainnet), None);
+    assert_eq!(Nu9.activation_height(&Network::new_default_testnet()), None);
+
+    let heights: testnet::ConfiguredActivationHeights =
+        serde_json::from_str(r#"{ "NU8": 5, "NU9": 7 }"#).expect("NU9 is a configuration key");
+    assert_eq!((heights.nu8, heights.nu9), (Some(5), Some(7)));
+
+    let regtest = Network::new_regtest(heights.into());
+    assert_eq!(Nu9.activation_height(&regtest), Some(block::Height(7)));
+    assert_eq!(NetworkUpgrade::current(&regtest, block::Height(6)), Nu8);
+    assert_eq!(NetworkUpgrade::current(&regtest, block::Height(7)), Nu9);
+    assert_eq!(
+        <Network as zcash_protocol::consensus::Parameters>::activation_height(
+            &regtest,
+            zcash_protocol::consensus::NetworkUpgrade::Nu9,
+        ),
+        Some(zcash_protocol::consensus::BlockHeight::from_u32(7))
+    );
 }

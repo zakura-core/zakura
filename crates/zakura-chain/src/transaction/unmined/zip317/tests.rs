@@ -445,3 +445,55 @@ proptest::proptest! {
         proptest::prop_assert_eq!(actions, common_actions);
     }
 }
+
+/// [`pq_only_transaction`] with `inputs` PQ inputs that share one authorization: the first
+/// carries a `script_len`-byte script and every later one an empty script.
+fn shared_pq_transaction(inputs: usize, script_len: usize, outputs: usize) -> Transaction {
+    let mut tx = pq_only_transaction(inputs, 0, outputs);
+    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        unreachable!("`pq_only_transaction` builds a v7 transaction");
+    };
+    v7_fields.pq_sighash_variant = crate::transparent::PqSighashVariant::Shared;
+    v7_fields.pq_inputs[0].unlock_script = crate::transparent::Script::new(&vec![0x51; script_len]);
+    tx
+}
+
+/// The bytes that the PQ inputs of `tx` occupy: each input's outpoint, sequence number,
+/// `sighashInfo` and length-prefixed script.
+fn pq_input_bytes(tx: &Transaction) -> usize {
+    tx.pq_inputs()
+        .iter()
+        .map(|input| 36 + 4 + 2 + input.unlock_script.zcash_serialized_size())
+        .sum()
+}
+
+/// A later shared input is 43 bytes and counts at the legacy weight of 160 bytes per
+/// action, while the first input's bytes count at the PQ weight of 800. The figures are
+/// those of the shared authorization ZIP: ten single-key inputs take 99 input actions
+/// individually and 13 shared, three shared take 11, and 7,250 shared inputs take 319,610
+/// bytes, 1,959 input actions. One PQ output takes two output actions, fewer than the inputs.
+#[test]
+fn zip317_counts_shared_pq_inputs_by_their_bytes() {
+    const SINGLE_KEY_SCRIPT_BYTES: usize = 7_858;
+
+    let individual = pq_only_transaction(10, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&individual), 79_030);
+    assert_eq!(conventional_actions(&individual), 99);
+
+    let shared = shared_pq_transaction(10, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&shared), 8_290);
+    assert_eq!(conventional_actions(&shared), 13);
+
+    let three = shared_pq_transaction(3, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&three), 7_989);
+    assert_eq!(conventional_actions(&three), 11);
+
+    let large = shared_pq_transaction(7_250, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(
+        pq_input_bytes(&large)
+            - pq_input_bytes(&shared_pq_transaction(7_249, SINGLE_KEY_SCRIPT_BYTES, 1)),
+        43
+    );
+    assert_eq!(pq_input_bytes(&large), 319_610);
+    assert_eq!(conventional_actions(&large), 1_959);
+}

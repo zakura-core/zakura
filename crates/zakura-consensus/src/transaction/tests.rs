@@ -69,6 +69,8 @@ mod pq {
         const PARAMETERS: zcash_transparent::pq::ParameterSet =
             zcash_transparent::pq::ParameterSet::Bonsai;
         include!("tests/pq.rs");
+        include!("tests/shared_pq.rs");
+        include!("tests/shared_pq_built.rs");
     }
 }
 
@@ -4939,6 +4941,7 @@ fn configured_network_with_nu7(nu7: Option<Height>) -> Network {
             nu6_3: Some(11),
             nu7: nu7.map(|height| height.0),
             nu8: None,
+            nu9: None,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })

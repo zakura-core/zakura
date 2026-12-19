@@ -71,6 +71,14 @@ pub enum TransactionError {
     #[error("v7 bundle {0:?} is not active in the network upgrade of the block")]
     V7BundleNotActive(zakura_chain::transaction::v7::BundleKind),
 
+    #[error("post-quantum inputs MUST NOT share one authorization before NU9")]
+    V7SharedPqAuthorizationNotActive,
+
+    /// The post-quantum inputs share one authorization but break a condition for it that
+    /// the transaction decides by itself, as the common library's error describes it.
+    #[error("invalid shared post-quantum authorization: {0}")]
+    V7SharedPqAuthorization(String),
+
     #[error("v7 value pool delta of bundle {0:?} has no effecting bundle")]
     V7DeltaWithoutBundle(zakura_chain::transaction::v7::BundleKind),
 
@@ -513,6 +521,10 @@ impl TransactionError {
                 consensus("transaction.coinbase_has_transparent_input")
             }
             Self::V7BundleNotActive(_) => consensus("transaction.v7_bundle_not_active"),
+            Self::V7SharedPqAuthorizationNotActive => {
+                consensus("transaction.v7_shared_pq_authorization_not_active")
+            }
+            Self::V7SharedPqAuthorization(_) => consensus("transaction.v7_shared_pq_authorization"),
             Self::V7DeltaWithoutBundle(_) => consensus("transaction.v7_delta_without_bundle"),
             Self::V7UnbalancedValuePoolDeltas => {
                 consensus("transaction.v7_unbalanced_value_pool_deltas")
@@ -685,6 +697,8 @@ impl TransactionError {
             | CoinbaseHasSaplingOutputs
             | CoinbaseHasTransparentInput
             | V7BundleNotActive(_)
+            | V7SharedPqAuthorizationNotActive
+            | V7SharedPqAuthorization(_)
             | V7DeltaWithoutBundle(_)
             | V7UnbalancedValuePoolDeltas
             | V7FeeAddsValue

@@ -5,9 +5,11 @@
 //! [`Transaction::V7`] represents, in the maps the registry permits them in, and checks the
 //! rules on each bundle's own encoding: exact payload lengths, canonical omission of
 //! empty bundles, authorizing data present exactly when required, sighash variant 0 for
-//! every signature, the coinbase fields, Orchard flags per pool, and the canonical Orchard
+//! every signature except those of post-quantum (PQ) inputs, which all select variant 0
+//! or all select variant 1, the coinbase fields, Orchard flags per pool, and the canonical Orchard
 //! proof size. Rules that relate the parts of a transaction to each other or to the chain
-//! are consensus checks.
+//! are consensus checks, including the conditions of a shared PQ authorization, which
+//! the common library checks as transaction rules.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
@@ -44,7 +46,8 @@ use super::{
 /// The version group ID of v7 transactions, which ZIP 248 has not assigned yet.
 pub(crate) const V7_VERSION_GROUP_ID: u32 = zcash_protocol::constants::V7_VERSION_GROUP_ID;
 
-/// `sighashVariant` of the only variant ZIP 248 defines.
+/// `sighashVariant` of variant 0, the only variant for signatures other than those of
+/// post-quantum (PQ) inputs.
 pub(super) const SIGHASH_VARIANT_0: u8 = 0;
 
 /// The field encoding of a `sighashInfo` selecting sighash variant 0, which has no
@@ -276,6 +279,49 @@ fn read_signed<R: io::Read, T: ZcashDeserialize>(
     Ok(signed)
 }
 
+/// Reads the `sighashInfo` of a PQ input's authorizing record, which selects sighash
+/// variant 0 or 1, each with no associated data.
+fn read_pq_sighash_info<R: io::Read>(
+    reader: &mut ZcashReader<R>,
+) -> Result<transparent::PqSighashVariant, SerializationError> {
+    let len: CompactSizeMessage = reader.read_value()?;
+    let variant = if usize::from(len) == 1 {
+        let byte = reader.read_u8()?;
+        [
+            transparent::PqSighashVariant::Individual,
+            transparent::PqSighashVariant::Shared,
+        ]
+        .into_iter()
+        .find(|variant| variant.variant_byte() == byte)
+    } else {
+        None
+    };
+    variant.ok_or(parse(
+        "v7 PQ inputs must use sighash variant 0 or 1 with no associated data",
+    ))
+}
+
+/// Reads the authorizing record of each of `count` PQ inputs that were already decoded:
+/// its `sighashInfo` and script. Every record selects the same sighash variant, which is
+/// returned with the scripts, and is individual when there are no PQ inputs.
+fn read_pq_signed<R: io::Read>(
+    reader: &mut ZcashReader<R>,
+    count: usize,
+) -> Result<(Vec<transparent::Script>, transparent::PqSighashVariant), SerializationError> {
+    // `count` is the number of PQ inputs already read from the effecting data, so it is
+    // bounded by the input and safe to allocate for.
+    let mut scripts = Vec::with_capacity(count);
+    let mut first_variant = None;
+    for _ in 0..count {
+        let variant = read_pq_sighash_info(reader)?;
+        if *first_variant.get_or_insert(variant) != variant {
+            return Err(parse("every v7 PQ input must use the same sighash variant"));
+        }
+        scripts.push(reader.read_value()?);
+    }
+    Ok((scripts, first_variant.unwrap_or_default()))
+}
+
 // --- decoding ---------------------------------------------------------------
 
 /// Reads a v7 transaction whose `header` field has already been read.
@@ -315,6 +361,7 @@ pub(crate) fn read<R: io::Read>(
         inputs,
         outputs,
         pq_inputs,
+        pq_sighash_variant,
         pq_outputs,
     } = match effect(BundleKind::Transparent) {
         Some(effect) => read_transparent(effect, auth(BundleKind::Transparent))?,
@@ -356,6 +403,7 @@ pub(crate) fn read<R: io::Read>(
             value_deltas: pool_deltas.unbundled,
             coinbase,
             pq_inputs,
+            pq_sighash_variant,
             pq_outputs,
         }),
     })
@@ -416,12 +464,14 @@ struct TransparentBundle {
     inputs: Vec<transparent::Input>,
     outputs: Vec<transparent::Output>,
     pq_inputs: Vec<transparent::PqInput>,
+    pq_sighash_variant: transparent::PqSighashVariant,
     pq_outputs: Vec<transparent::PqOutput>,
 }
 
 /// Decodes the transparent bundle: its legacy inputs and outputs, then its PQ inputs and
 /// outputs. Its authorizing data is present exactly when it spends at least one legacy or
-/// PQ input, and holds the legacy inputs' records, then the PQ inputs' records.
+/// PQ input, and holds the legacy inputs' records, then the PQ inputs' records, which all
+/// select one sighash variant.
 fn read_transparent(
     effect: &[u8],
     auth: Option<&[u8]>,
@@ -453,11 +503,11 @@ fn read_transparent(
         return Err(parse("an empty v7 transparent bundle must be omitted"));
     }
     let has_inputs = !(input_effects.is_empty() && pq_input_effects.is_empty());
-    let (unlock_scripts, pq_unlock_scripts) = match (has_inputs, auth) {
-        (false, None) => (Vec::new(), Vec::new()),
+    let (unlock_scripts, (pq_unlock_scripts, pq_sighash_variant)) = match (has_inputs, auth) {
+        (false, None) => (Vec::new(), (Vec::new(), Default::default())),
         (true, Some(auth)) => decode_payload(auth, |reader| {
             let legacy = read_signed::<_, transparent::Script>(reader, input_effects.len())?;
-            let pq = read_signed::<_, transparent::Script>(reader, pq_input_effects.len())?;
+            let pq = read_pq_signed(reader, pq_input_effects.len())?;
             Ok((legacy, pq))
         })?,
         (false, Some(_)) => {
@@ -494,6 +544,7 @@ fn read_transparent(
         inputs,
         outputs,
         pq_inputs,
+        pq_sighash_variant,
         pq_outputs,
     })
 }
@@ -909,10 +960,12 @@ impl V7Ref<'_> {
 
     /// Writes the PQ part of the transparent authorizing data, which follows the legacy
     /// part and which `pq_auth_digest` hashes as it is encoded: each PQ input's
-    /// `sighashInfo` and script, with no count, since the effecting data gives it.
+    /// `sighashInfo` and script, with no count, since the effecting data gives it. Every
+    /// `sighashInfo` selects the transaction's PQ sighash variant with no associated data.
     pub(super) fn write_pq_auth<W: io::Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
+        let sighash_info = [0x01, self.fields.pq_sighash_variant.variant_byte()];
         for input in &self.fields.pq_inputs {
-            writer.write_all(&SIGHASH_INFO_V0)?;
+            writer.write_all(&sighash_info)?;
             input.unlock_script.zcash_serialize(writer)?;
         }
         Ok(())

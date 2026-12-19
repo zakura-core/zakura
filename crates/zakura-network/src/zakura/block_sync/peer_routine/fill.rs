@@ -14,7 +14,7 @@ use zakura_rt::time::Instant;
 use super::{PeerIO, PeerRoutine};
 use crate::zakura::{
     block_sync::{
-        admission::{floor_rescue_high, AdmissionSnapshot},
+        admission::{floor_rescue_high, AdmissionSnapshot, PoolShortfall},
         events::RoutineToReactor,
         regulated::live_requester::FencedRequest,
         request::{BlockRangeRequest, ExpectedBlock},
@@ -45,11 +45,10 @@ pub(super) enum FillStop {
     NoWork,
     /// The resident look-ahead gate refused an above-window take (either lane: the floor lane or the speculative lane / above floor lane).
     LookaheadCap,
-    /// The gate has headroom but the in-flight byte budget funds zero bytes.
-    /// This can happen when the in-flight byte budget is exhausted
-    /// but the resident look-ahead gate is not full.
-    /// This status is for the above floor speculative lane.
-    InflightBudget,
+    /// The gate has headroom, but the pool consumer the take leases from
+    /// can't fund one byte. Only the above-floor lane stops here. The routine
+    /// waits until the consumer can fund the shortfall.
+    InflightBudget(PoolShortfall),
     RetryAvoid,
     Budget,
     /// The byte budget closed after an accounting drift, so no request may
@@ -81,7 +80,7 @@ impl FillStop {
             FillStop::CwndSaturated => "cwnd_saturated",
             FillStop::NoWork => "no_work",
             FillStop::LookaheadCap => "lookahead_cap",
-            FillStop::InflightBudget => "inflight_budget",
+            FillStop::InflightBudget(_) => "inflight_budget",
             FillStop::RetryAvoid => "retry_avoid",
             FillStop::Budget => "budget",
             FillStop::AccountingClosed => "accounting_closed",
@@ -191,6 +190,8 @@ struct RequestCapacity<'a> {
 struct TakenWork {
     /// The download floor that both lanes planned against.
     download_floor: block::Height,
+    /// The commit-window top that planned the take.
+    commit_window_top: block::Height,
     request: TakenRequest,
 }
 
@@ -242,6 +243,13 @@ impl PeerRoutine {
         report.stop = loop {
             match self.try_issue_one(&request_sender, now, &mut report) {
                 Ok(()) => report.sent = report.sent.saturating_add(1),
+                Err(FillStop::InflightBudget(shortfall)) => {
+                    // Admission read the pool before this check, so an
+                    // attempt retries only after the pool gained the bytes.
+                    if !self.io.wait_on_pool(shortfall) {
+                        break FillStop::InflightBudget(shortfall);
+                    }
+                }
                 Err(stop) => break stop,
             }
         };
@@ -276,6 +284,7 @@ impl PeerRoutine {
         // Selection: the floor lane, then the above-floor lane.
         let TakenWork {
             download_floor,
+            commit_window_top,
             mut request,
         } = self.select_work(&limits, request_id, now, report)?;
         // Retry filter: keep the first allowed contiguous run.
@@ -288,7 +297,7 @@ impl PeerRoutine {
 
         // Funding: the queue derives the charge and floor exception from the
         // retained run, never from the probe.
-        let unpublished = self.io.fund(request, download_floor)?;
+        let unpublished = self.io.fund(request, download_floor, commit_window_top)?;
         self.trace_request_funded(&unpublished);
 
         // Preparation: the request, its response authorization, and its frame.
@@ -342,8 +351,21 @@ impl PeerRoutine {
         }
     }
 
-    /// Attribute the pass's stop and ask for more work if pending work runs low.
+    /// Attribute the pass's stop, end a stale memory wait, and ask for more
+    /// work if pending work runs low.
     fn finish_fill_pass(&mut self, report: FillReport) {
+        // The routine waits on the pool only while its latest pass stopped on
+        // a memory shortfall. Any other stop leaves it no refused request, and
+        // its wait would hold other consumers back for nothing (rule 3,
+        // `02 §5`). The requester pool's refusal is the other `Budget` stop.
+        let memory_refused = match report.stop {
+            FillStop::Budget => !self.state.request_pool_waiting,
+            FillStop::InflightBudget(_) => true,
+            _ => false,
+        };
+        if !memory_refused {
+            self.io.release_pool_wait();
+        }
         // A pass that issued nothing is a candidate bubble; the reason + the live
         // slot/budget/work snapshot let a trace tell a legitimate stop (no_work with
         // empty queue, cwnd_saturated) from a recoverable one (slots + budget + work
@@ -417,7 +439,6 @@ impl PeerRoutine {
     ) -> Result<TakenWork, FillStop> {
         let mut taken = None;
         plan::take_lanes(
-            &self.config,
             limits,
             snapshot,
             floor_start,
@@ -452,6 +473,7 @@ impl PeerRoutine {
         )?;
         Ok(TakenWork {
             download_floor: snapshot.download_floor,
+            commit_window_top: snapshot.commit_window_top,
             request: taken.expect("`take_lanes` succeeds only after a take returned work"),
         })
     }
@@ -726,15 +748,30 @@ impl PeerIO {
     /// into a take/return spin, and any peer waiting on budget capacity wakes
     /// when capacity actually returns.
     fn fund(
-        &self,
+        &mut self,
         request: TakenRequest,
         download_floor: block::Height,
+        commit_window_top: block::Height,
     ) -> Result<UnpublishedRequest, FillStop> {
-        request
-            .admit(download_floor, self.session.cancel_token())
+        let funded = request
+            .admit_for_connection(
+                download_floor,
+                commit_window_top,
+                self.conn_id,
+                self.conn_credit.clone(),
+                self.session.cancel_token(),
+            )
             .map_err(|refusal| match refusal {
                 AdmitRefusal::AccountingClosed => FillStop::AccountingClosed,
-                AdmitRefusal::Capacity => FillStop::Budget,
+                AdmitRefusal::Capacity(shortfall) => {
+                    // The routine retries when the pool changes, and waits
+                    // until a request leases or a later pass stops for
+                    // another reason (`02 §5`). The refusal armed the
+                    // consumer's poll, so a release before this check also
+                    // wakes the routine.
+                    self.wait_on_pool(shortfall);
+                    FillStop::Budget
+                }
                 AdmitRefusal::Cancelled => FillStop::Cancelled,
                 AdmitRefusal::StaleClaim => FillStop::StaleWork,
                 // The owner cap is the byte cwnd's hard ceiling.
@@ -742,7 +779,9 @@ impl PeerIO {
                 AdmitRefusal::Empty | AdmitRefusal::MissingOwner | AdmitRefusal::AmountOverflow => {
                     FillStop::Internal
                 }
-            })
+            })?;
+        self.release_pool_wait();
+        Ok(funded)
     }
 
     /// Reserve response authorization for `request`, up to this peer's

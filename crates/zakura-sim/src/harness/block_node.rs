@@ -49,15 +49,17 @@ use std::{
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use zakura_chain::parameters::Network;
 use zakura_header_chain::{BodyWorkOwner, ErrorCategory, Frontier};
 use zakura_network::{
     zakura::{
         block_sync_observe::BlockSyncObserver, framed_channel, spawn_block_sync_reactor,
         BlockRangeRead, BlockRangeReadResult, BlockRangeSource, BlockSyncAction,
-        BlockSyncFrontiers, BlockSyncHandle, BlockSyncService, BlockSyncStartup, CloseCauseReader,
-        FramedSend, Peer, Service, ServicePeerDirection, SessionFull, SessionSlotsProbe,
-        StreamReader, ZakuraBlockSyncConfig, ZakuraPeerId, ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION, ZAKURA_STREAM_BLOCK_SYNC,
+        BlockSyncFrontiers, BlockSyncHandle, BlockSyncMemory, BlockSyncService, BlockSyncStartup,
+        CloseCauseReader, FramedSend, Peer, Service, ServicePeerDirection, SessionFull,
+        SessionSlotsProbe, StreamReader, ZakuraBlockSyncConfig, ZakuraPeerId,
+        ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
+        ZAKURA_STREAM_BLOCK_SYNC,
     },
     BoxError,
 };
@@ -840,6 +842,9 @@ pub struct BlockNode {
     /// Its block service and the service's replies, if the run completes
     /// its operations.
     controlled: Option<(Arc<ControlledBlockService>, Arc<LateHandle>)>,
+    /// The node's memory, kept alive for the node's lifetime so late
+    /// teardown drops still report through the pool observer.
+    _memory: Option<BlockSyncMemory>,
 }
 
 /// The handles to a node's block sync that the harness holds outside its
@@ -854,8 +859,8 @@ struct Live {
 impl BlockNode {
     /// Starts a reactor and its service on `engine`'s committed views, as
     /// zakurad wires them: `config`, `engine`'s view watch as the
-    /// committed views, the decoded-window cap above [`LAST_CHECKPOINT`],
-    /// and `storage` answering its actions and range reads. Peer IDs come
+    /// committed views, Regtest's checkpoints ([`BlockNode::startup`]), and
+    /// `storage` answering its actions and range reads. Peer IDs come
     /// from `seed`.
     ///
     /// Unlike zakurad, it supplies no retention, so every actor serves as
@@ -870,9 +875,23 @@ impl BlockNode {
         config: ZakuraBlockSyncConfig,
         observer: Option<Arc<dyn BlockSyncObserver>>,
     ) -> Self {
+        Self::spawn_with_memory(sim, name, seed, engine, storage, config, observer, None)
+    }
+
+    /// The block-sync startup zakurad builds for a Regtest node on
+    /// `engine`'s committed views, with `config` and `memory`. Without
+    /// `memory`, the node runs on a 16 GiB default node's plan. The node
+    /// verifies with Regtest's checkpoint list, which holds only genesis, so
+    /// its commit window ends `SEMANTIC_COMMIT_WINDOW_BLOCKS` (53) heights
+    /// above the verified tip.
+    pub fn startup(
+        engine: &EnginePort,
+        config: ZakuraBlockSyncConfig,
+        memory: Option<BlockSyncMemory>,
+    ) -> BlockSyncStartup {
         let view = engine.view();
         let frontiers = &view.frontiers;
-        let mut startup = BlockSyncStartup::new_with_committed_views(
+        BlockSyncStartup::new_with_committed_views(
             BlockSyncFrontiers {
                 finalized_height: frontiers.finalized.height,
                 verified_block_tip: frontiers.verified_best.height,
@@ -884,9 +903,27 @@ impl BlockNode {
                 .decoded_block_pool(10_000)
                 .expect("fixture decoded allowance fits"),
             config,
-            zakura_network::zakura::BlockSyncMemory::for_tests(),
-        );
-        startup.max_checkpoint_height = Some(LAST_CHECKPOINT);
+            memory.unwrap_or_else(BlockSyncMemory::for_tests),
+        )
+        .with_checkpoints(Network::new_regtest(Default::default()).checkpoint_list())
+    }
+
+    /// [`BlockNode::spawn`], funding block-sync requests, retained bodies
+    /// and serving output from `memory` (`02 §3–5`). The node's handler
+    /// shares `memory`'s serving pool, as zakurad's does. Without `memory`,
+    /// the node runs on a 16 GiB default node's plan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_memory(
+        sim: &mut Sim,
+        name: &str,
+        seed: u8,
+        engine: &Arc<EnginePort>,
+        storage: NodeStorage,
+        config: ZakuraBlockSyncConfig,
+        observer: Option<Arc<dyn BlockSyncObserver>>,
+        memory: Option<BlockSyncMemory>,
+    ) -> Self {
+        let mut startup = Self::startup(engine, config, memory.clone());
         startup.observer.0 = observer;
         let shutdown = startup.shutdown.clone();
         let source: Arc<dyn BlockRangeSource> = match &storage {
@@ -923,6 +960,7 @@ impl BlockNode {
                 handle,
             })),
             controlled,
+            _memory: memory,
         }
     }
 

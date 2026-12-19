@@ -666,6 +666,63 @@ fn own_cap_is_not_contention_and_caps_stay_within_the_plan() {
     assert_eq!(machine.cap(Consumer::BlockSync), 4 * MIB);
 }
 
+/// A poller learns whether a consumer can lease more bytes. A shortfall
+/// names the limit that a lease of those bytes hits first, and arms one
+/// poller broadcast for the consumer's next change. Only `S` and rule 3 are
+/// contention, so only they call for a wait token (`02 §5`).
+#[test]
+fn poll_available_names_the_limit_and_arms_one_broadcast() {
+    let armed = |machine: &mut MemoryPoolMachine, consumer| {
+        machine
+            .wake(Some(consumer), false, false)
+            .wakes_pollers(consumer)
+    };
+    let own_cap = Refusal::OwnLimit(LeaseDenied::CapExceeded);
+    let pool_full = Refusal::Contended(LeaseDenied::PoolFull);
+    let rule_3 = Refusal::Contended(LeaseDenied::BelowShareWaiting);
+    let reserved = PoolConfig::new(12 * MIB, 0)
+        .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(2 * MIB))
+        .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(MIB, 10 * MIB, 1))
+        .with_consumer(Consumer::Serving, ConsumerSpec::bulk(MIB, 10 * MIB, 1));
+
+    // BlockSync at its own cap.
+    let mut machine = MemoryPoolMachine::new(two_bulk_config(4 * MIB));
+    assert_eq!(machine.try_lease(Consumer::BlockSync, 4 * MIB), Ok(()));
+    assert_eq!(machine.poll_available(Consumer::BlockSync, 0), Ok(()));
+    assert!(!armed(&mut machine, Consumer::BlockSync));
+    assert_eq!(machine.poll_available(Consumer::BlockSync, 1), Err(own_cap));
+    assert!(armed(&mut machine, Consumer::BlockSync));
+    assert!(!armed(&mut machine, Consumer::BlockSync), "one broadcast");
+
+    // Serving holds all of `S`, so only BlockSync's floor is left.
+    let mut machine = MemoryPoolMachine::new(two_bulk_config(10 * MIB));
+    assert_eq!(machine.try_lease(Consumer::Serving, 9 * MIB), Ok(()));
+    assert_eq!(machine.poll_available(Consumer::BlockSync, MIB), Ok(()));
+    assert_eq!(
+        machine.poll_available(Consumer::BlockSync, MIB + 1),
+        Err(pool_full)
+    );
+    assert_eq!(
+        machine.try_lease(Consumer::BlockSync, MIB + 1),
+        Err(pool_full)
+    );
+    assert!(armed(&mut machine, Consumer::BlockSync));
+
+    // Serving waits below its share, and BlockSync holds its own share.
+    let mut machine = MemoryPoolMachine::new(two_bulk_config(10 * MIB));
+    let share = machine.protected_share(Consumer::BlockSync);
+    assert_eq!(machine.try_lease(Consumer::BlockSync, share), Ok(()));
+    machine.add_token(Consumer::Serving);
+    assert_eq!(machine.poll_available(Consumer::BlockSync, 1), Err(rule_3));
+    assert_eq!(machine.try_lease(Consumer::BlockSync, 1), Err(rule_3));
+
+    // A reserved consumer's limit is always its own.
+    let mut machine = MemoryPoolMachine::new(reserved);
+    assert_eq!(machine.try_lease(Consumer::Consensus, 2 * MIB), Ok(()));
+    assert_eq!(machine.poll_available(Consumer::Consensus, 1), Err(own_cap));
+    assert!(armed(&mut machine, Consumer::Consensus));
+}
+
 /// fix-7: a release that returns no shared bytes wakes only its own consumer,
 /// one waiter at a time, and each woken waiter passes the next turn on until
 /// every waiter tried once.

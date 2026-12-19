@@ -6214,7 +6214,8 @@ async fn spawn_zakura_endpoint_inner(
         custom_services.push(service);
         handle
     });
-    let block_sync_memory = super::BlockSyncMemory::new(memory_pool.clone(), None);
+    let block_sync_memory = super::BlockSyncMemory::new(memory_pool.clone(), None)
+        .with_operator_caps(&memory_plan.operator_caps);
     info!(plan = %memory_plan, "sized and enforced Zakura startup memory plan");
     if let Some(shortfall) = &memory_plan.shortfall {
         warn!(
@@ -6378,14 +6379,16 @@ async fn spawn_zakura_endpoint_inner(
                 startup = startup.with_body_claims(claims);
             }
             // With `checkpoint_sync = false` the verifier stops checkpointing
-            // lower than this, so the cap only ever misses heights, never caps
-            // a checkpoint range.
-            let checkpoints = config.network.checkpoint_list();
-            startup.max_checkpoint_height = Some(checkpoints.max_height());
-            let (handle, actions, task) = spawn_block_sync_reactor(startup.with_retention(
-                driver_startup.retained_block_height.clone(),
-                config.network.genesis_hash(),
-            ))?;
+            // lower than the last checkpoint, so the decoded cap only ever
+            // misses heights, never caps a checkpoint range.
+            let (handle, actions, task) = spawn_block_sync_reactor(
+                startup
+                    .with_checkpoints(config.network.checkpoint_list())
+                    .with_retention(
+                        driver_startup.retained_block_height.clone(),
+                        config.network.genesis_hash(),
+                    ),
+            )?;
             (Some(handle), Some(actions), Some(task))
         } else {
             (None, None, None)

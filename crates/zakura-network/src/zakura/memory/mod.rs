@@ -19,18 +19,10 @@
 //! machine's wakeups.
 
 mod config;
-#[allow(
-    dead_code,
-    reason = "Block sync and relay attach request credit in parts 5 and 6."
-)]
 mod credit;
 pub mod draft;
 mod peer_pool;
 mod plan;
-#[allow(
-    dead_code,
-    reason = "Block sync tracks draining receive bytes in part 5."
-)]
 mod pool;
 #[cfg(test)]
 mod tests;
@@ -81,7 +73,8 @@ pub enum Consumer {
     Control = 0,
     /// Tip-block propagation (BPv1 / tip paths).
     Propagation = 1,
-    /// Commit-window blocks above the verified tip.
+    /// Commit-window blocks above the verified tip, and decoded block-sync
+    /// submissions above the window while the floor's headroom stays free.
     Consensus = 2,
     /// Block-sync request leases above the commit window.
     BlockSync = 3,

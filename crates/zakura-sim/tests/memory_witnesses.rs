@@ -116,9 +116,11 @@ fn tip_never_waits_under_full_bulk_saturation() {
          contention"
     );
 
-    // Part 2: Full saturation of EVERY bulk consumer (`Serving`, `BlockSync`,
-    // `Tx`, `Sessions`) to 100% of `S + floors` while proving `Propagation`,
+    // Part 2: Full saturation of the generic bulk consumers (`BlockSync`,
+    // `Tx`, `Sessions`) to 100% of `S` while proving `Propagation`,
     // `Consensus`, and `Control` reach their full reserves with zero waits.
+    // `Serving` leases name a serving peer, so the generic entry points
+    // refuse it.
     let network = Network::new_regtest(Default::default());
     let config = Config {
         network: network.clone(),
@@ -139,10 +141,9 @@ fn tip_never_waits_under_full_bulk_saturation() {
                 .expect("sessions fits up to share"),
         );
     }
-    // 2. Fill `Serving` (stalled readers), `BlockSync` (withheld responses),
-    //    and `Tx` (pending fetches) until every byte of `S` and every bulk
-    //    floor is occupied.
-    for consumer in [Consumer::Serving, Consumer::BlockSync, Consumer::Tx] {
+    // 2. Fill `BlockSync` (withheld responses) and `Tx` (pending fetches)
+    //    until every byte of `S` and their floors are occupied.
+    for consumer in [Consumer::BlockSync, Consumer::Tx] {
         let floor = plan.pool_config.consumers[consumer.index()].floor;
         if floor > 0 {
             held_bulk.push(
@@ -152,9 +153,9 @@ fn tip_never_waits_under_full_bulk_saturation() {
         }
     }
     // Drain the remaining shared space `S` across bulk consumers in 1 MiB chunks,
-    // plus whatever remainder fits, until `Serving` and `BlockSync` actually
-    // hit pool saturation (`PoolFull` / `CapExceeded`).
-    for consumer in [Consumer::Serving, Consumer::BlockSync, Consumer::Tx] {
+    // plus whatever remainder fits, until `BlockSync` and `Tx` actually hit
+    // pool saturation (`PoolFull` / `CapExceeded`).
+    for consumer in [Consumer::BlockSync, Consumer::Tx] {
         loop {
             let avail = pool.available_for(consumer);
             if avail == 0 {
@@ -174,8 +175,8 @@ fn tip_never_waits_under_full_bulk_saturation() {
     );
     // Confirm bulk consumers are now actively blocked on saturation.
     let bulk_denied = pool
-        .try_acquire(Consumer::Serving, Some(4), 4096)
-        .expect_err("saturated pool refuses extra bulk Serving lease");
+        .try_acquire(Consumer::BlockSync, Some(4), 4096)
+        .expect_err("saturated pool refuses extra bulk BlockSync lease");
     assert!(matches!(
         bulk_denied,
         LeaseDenied::PoolFull | LeaseDenied::CapExceeded | LeaseDenied::BelowShareWaiting

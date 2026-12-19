@@ -277,6 +277,8 @@ async fn start_test_zakura_endpoint_listening(
         &config,
         None,
         Vec::new(),
+        None,
+        None,
         peer_registry.clone(),
         None,
     )

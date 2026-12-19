@@ -492,12 +492,12 @@ impl ZakuraConfig {
         let kinds = shares
             .kinds
             .iter()
-            .map(|(_, share)| share.receive)
-            .chain(custom_kinds.iter().map(|kind| shares.share(*kind).receive))
-            .fold(0_u64, u64::saturating_add);
+            .map(|(kind, _)| *kind)
+            .chain(custom_kinds.iter().copied());
+        let admitted = shares.receive_window(kinds);
         ConnectionMemory::new(
             shares.control_receive_bytes,
-            kinds,
+            admitted.saturating_sub(shares.control_receive_bytes),
             self.quic.send_window_bytes,
         )
     }
@@ -801,6 +801,7 @@ impl ZakuraLocalLimits {
         TransportLimits {
             max_open_streams: self.max_open_streams,
             control_receive_bytes: shares.control_receive_bytes,
+            admitted_receive_bytes: shares.receive_window(kinds.iter().copied()),
             connection_shares,
             send_window: self.quic.send_window_bytes,
             max_connections: self.total_connections(),

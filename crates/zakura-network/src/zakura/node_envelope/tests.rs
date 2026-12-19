@@ -56,6 +56,7 @@ fn limits() -> TransportLimits {
     TransportLimits {
         max_open_streams: MAX_OPEN_STREAMS,
         control_receive_bytes: WINDOW,
+        admitted_receive_bytes: 4 * WINDOW,
         connection_shares: ReactorBudget {
             receive: 3 * WINDOW,
             output: 3 * WINDOW,

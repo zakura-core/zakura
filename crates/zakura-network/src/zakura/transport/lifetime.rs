@@ -118,14 +118,19 @@ impl ReactorShares {
             .map_or(self.other, |(_, share)| *share)
     }
 
-    /// The QUIC receive window of a connection that negotiated `kinds`: the
-    /// handshake window plus each kind's receive share.
+    /// The QUIC receive window for the negotiated `kinds`.
+    /// QUIC gives every stream the same limit, so reserve the handshake
+    /// window even when one stream uses that entire limit.
     pub fn receive_window(&self, kinds: impl IntoIterator<Item = u16>) -> u64 {
-        kinds
-            .into_iter()
-            .fold(self.control_receive_bytes, |window, kind| {
-                window.saturating_add(self.share(kind).receive)
-            })
+        let mut kinds = kinds.into_iter();
+        let Some(first) = kinds.next() else {
+            return self.control_receive_bytes;
+        };
+        let receive = kinds.fold(self.share(first).receive, |total, kind| {
+            total.saturating_add(self.share(kind).receive)
+        });
+        self.control_receive_bytes
+            .saturating_add(receive.max(self.stream_receive_window()))
     }
 
     /// The QUIC stream receive window: the largest receive share, so one
@@ -145,6 +150,8 @@ pub(crate) struct TransportLimits {
     pub(crate) max_open_streams: u16,
     /// The QUIC receive window of a connection that hasn't negotiated.
     pub(crate) control_receive_bytes: u64,
+    /// The maximum QUIC receive window of an admitted connection.
+    pub(crate) admitted_receive_bytes: u64,
     /// The shares of one connection that negotiated every registered kind.
     pub(crate) connection_shares: ReactorBudget,
     /// The QUIC send window of one connection.
@@ -175,9 +182,9 @@ pub(crate) struct ResourceEnvelope {
 impl ResourceEnvelope {
     /// Bounds for a node with these transport limits.
     ///
-    /// A connection's budgets are the sums of its kinds' shares, and the node's
-    /// are the connections' sums. Admitted connections hold the full
-    /// window, and pending handshakes hold the handshake window.
+    /// The limits give raw and output shares per connection. Admitted
+    /// connections hold their full QUIC windows. Pending handshakes hold the
+    /// handshake window.
     pub(crate) fn new(limits: TransportLimits) -> Self {
         let connections = limits.max_connections.max(1);
         // Widening usize to u64 or u128 is lossless on supported targets.
@@ -191,8 +198,7 @@ impl ResourceEnvelope {
             connection_output_bytes: shares.output,
             node_output_bytes: node_bytes(shares.output),
             request_executions: connections.saturating_mul(usize::from(limits.max_open_streams)),
-            transport_credit_bytes: connections as u128
-                * window(limits.control_receive_bytes.saturating_add(shares.receive))
+            transport_credit_bytes: connections as u128 * window(limits.admitted_receive_bytes)
                 + limits.max_pending_handshakes as u128 * window(limits.control_receive_bytes),
         }
     }

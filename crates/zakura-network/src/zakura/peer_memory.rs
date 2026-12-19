@@ -104,17 +104,15 @@ pub const ZAKURA_CLOSING_CONNECTIONS_PER_LIVE: usize = 2;
 /// What one connection costs the peer memory budget.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ConnectionMemory {
-    /// An admitted connection: the handshake window, every reactor's receive
-    /// share, and the send window.
+    /// The receive and send windows of an admitted connection.
     pub admitted_bytes: u64,
     /// A connection in its handshake: the handshake and send windows.
     pub handshake_bytes: u64,
 }
 
 impl ConnectionMemory {
-    /// The cost of a connection with these windows, where every admitted
-    /// connection negotiates reactors whose receive shares sum to
-    /// `shares_receive_bytes`.
+    /// The cost of a connection with these windows. `shares_receive_bytes`
+    /// covers the extra receive credit an admitted connection can use.
     pub const fn new(
         handshake_receive_bytes: u64,
         shares_receive_bytes: u64,

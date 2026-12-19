@@ -129,13 +129,13 @@
 //!   peer stalled, so a peer that never answers cannot hold its slots for
 //!   ever. That time is fixed when the request misses its deadline, and
 //!   later requests never move it.
-//! - **A stall parks the session first.** A peer stalls when it leaves a
-//!   request unanswered as above, or stops reading until one of this node's
-//!   writers is full. The first stall ends only the session, so the peer's
-//!   other services keep going, and the peer's next sessions are refused
-//!   for [`PARK_COOLDOWN`]. A stall in the session the park lets in
-//!   afterwards closes the connection, as block sync does. Neither is a
-//!   charge.
+//! - **A stall parks the peer.** A peer stalls when it leaves a request
+//!   unanswered as above, or stops reading until one of this node's writers
+//!   is full. A stall ends only the session, so the peer's other services
+//!   keep going, and the peer's next sessions are refused for
+//!   [`PARK_COOLDOWN`]. A stall less than one [`PARK_COOLDOWN`] after the
+//!   peer's park ended doubles that park, up to eight cooldowns, whichever
+//!   session stalls. A stall is not a charge.
 //!   The deadline runs whether or not the pool still holds the
 //!   reservation: a fetch the pool cancelled is no try, but left unanswered
 //!   it still ends the session. Arrival is when the machine handles the
@@ -556,12 +556,6 @@ pub(crate) enum CloseReason {
     /// A body it supplied earned a cooldown, and the full cooldown table had
     /// no room for the peer. Row 15.
     CooldownsFull,
-    /// It left a request unanswered for one more deadline after missing it,
-    /// in the session its park let in. Row 16.
-    Unresponsive,
-    /// It stopped reading what this node writes, in the session its park
-    /// let in. Row 16.
-    StoppedReading,
 }
 
 /// A broken wire rule, with its row of the close table. See [`CloseReason`].

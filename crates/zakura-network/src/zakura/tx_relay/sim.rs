@@ -50,7 +50,8 @@ pub enum TxRelayEvent {
         session: u64,
         /// Its peer.
         peer: ZakuraPeerId,
-        /// Its peer's park let it in, so a stall closes its connection.
+        /// Its peer's park ended less than one park cooldown before, so a
+        /// stall doubles that park.
         readmitted: bool,
         /// Its peer's park still ran, so it ended before it began.
         parked: bool,

@@ -839,20 +839,22 @@ pub const BPV1_CONTROL_BUDGET: ReactorBudget = ReactorBudget {
 }
 .assert_frame_cap(CONTROL_FRAME_CAP);
 
-/// Per-connection budget for the BPv1 data stream: one maximum `HeaderMeta`
-/// frame plus `PULL_WINDOW = 64` maximum `Part` frames.
+/// Bytes for one maximum `HeaderMeta` frame and `PULL_WINDOW = 64` maximum
+/// `Part` frames, with an 8 MiB minimum.
+// Widening usize to u64 is lossless on supported targets.
+const BPV1_DATA_BUDGET_BYTES: u64 = max_payload(
+    8 * 1024 * 1024,
+    HEADER_META_RULE.payload.max()
+        + FRAME_HEADER_BYTES
+        + 64 * (PART_RULE.payload.max() + FRAME_HEADER_BYTES),
+) as u64;
+
+/// Per-connection receive and output budget for the BPv1 data stream.
 pub const BPV1_DATA_BUDGET: ReactorBudget = ReactorBudget {
-    receive: 8 * 1024 * 1024,
-    output: 8 * 1024 * 1024,
+    receive: BPV1_DATA_BUDGET_BYTES,
+    output: BPV1_DATA_BUDGET_BYTES,
 }
 .assert_frame_cap(DATA_FRAME_CAP);
-
-const _: () = assert!(
-    HEADER_META_RULE.payload.max()
-        + 64 * (PART_RULE.payload.max() + FRAME_HEADER_BYTES)
-        + FRAME_HEADER_BYTES
-        <= BPV1_DATA_BUDGET.receive as usize
-);
 
 /// BPv1's two persistent ordered streams, admitted together as one session.
 pub const BPV1_STREAMS: [Stream; 2] = [

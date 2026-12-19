@@ -850,7 +850,7 @@ const _: () = assert!(
 /// reaches, each with its recorded detail and a composed prefix whose run
 /// closes so. Row 15, a cooldown table full, needs 20,000 cooling peers,
 /// past any scenario.
-pub const NEUTRAL_WITNESSES: [(&str, Prefix); 5] = [
+pub const NEUTRAL_WITNESSES: [(&str, Prefix); 4] = [
     ("tx-relay: id requested twice", || {
         // Sixteen bodies of this node's, announced to the peer first, the
         // last of eight asked for twice while the peer reads nothing.
@@ -910,11 +910,10 @@ pub const NEUTRAL_WITNESSES: [(&str, Prefix); 5] = [
         )
         .expect("the witness fits its grammar")
     }),
-    ("tx-relay: unanswered request", STALL_WITNESS),
 ];
 
-/// A peer that never answers: its first stall parks its session, and the
-/// session its park readmits stalls again, which closes its connection.
+/// A peer that never answers. Both stalls park their relay sessions and
+/// preserve the connection.
 pub const STALL_WITNESS: Prefix = || {
     composed_prefix(
         0,
@@ -1123,8 +1122,8 @@ impl Subsystem for TxRelayWire {
 
     /// The named witnesses whose runs take well under a second of the
     /// target's time: each fault row's witness and honest twin, the
-    /// neutral closes but the stall, and the domain witnesses but the
-    /// stall and the pending and skip-set fills.
+    /// neutral closes, and the domain witnesses except the stall and the
+    /// pending and skip-set fills.
     fn corpus() -> Vec<Vec<u8>> {
         let slow = [
             properties::STALLED_PEERS_PARKED,
@@ -1134,10 +1133,7 @@ impl Subsystem for TxRelayWire {
         let rows = ROW_WITNESSES
             .iter()
             .flat_map(|witness| [witness.witness, witness.twin]);
-        let neutral = NEUTRAL_WITNESSES
-            .iter()
-            .filter(|(detail, _)| !detail.contains("unanswered"))
-            .map(|(_, witness)| *witness);
+        let neutral = NEUTRAL_WITNESSES.iter().map(|(_, witness)| *witness);
         let domain = DOMAIN_WITNESSES
             .iter()
             .filter(|(id, _)| !slow.contains(id))

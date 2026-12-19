@@ -21,8 +21,9 @@
 //!   root as `/`, so the probe can't detect it. Cgroup v1 hides no hard
 //!   limit: the kernel computes `hierarchical_memory_limit` across every
 //!   ancestor.
-//! - **Windows:** reads physical RAM with `GlobalMemoryStatusEx`. No job
-//!   object detection.
+//! - **Windows:** reads physical RAM with `GlobalMemoryStatusEx`. The hard
+//!   limit is the minimum of physical RAM and the process and job memory
+//!   limits of the job object that holds the process.
 //! - **Other Unix targets:** queries physical RAM via `sysconf(_SC_PHYS_PAGES)
 //!   * sysconf(_SC_PAGESIZE)`. No container detection.
 //! - **Other targets, or an unreadable limit:** returns an error.
@@ -92,8 +93,11 @@ pub fn detect_host_memory() -> Result<HostMemory, Report> {
 
     #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
     {
+        let hard_bytes = detect_physical_memory_bytes()?;
+        #[cfg(windows)]
+        let hard_bytes = job_memory_limit_bytes().map_or(hard_bytes, |limit| limit.min(hard_bytes));
         Ok(HostMemory {
-            hard_bytes: detect_physical_memory_bytes()?,
+            hard_bytes,
             high_bytes: None,
             cgroup: ProcessCgroup::Absent,
         })
@@ -146,6 +150,51 @@ fn detect_physical_memory_bytes() -> Result<u64, Report> {
         ));
     }
     Ok(status.ullTotalPhys)
+}
+
+/// The tightest memory limit of the job object that holds this process: its
+/// per-process or its whole-job committed memory limit, whichever it sets
+/// and is lower. `None` when the process is in no job, the job sets neither
+/// limit, or the query fails.
+///
+/// In a nested job it reads the job that holds the process directly, so it
+/// can miss a tighter limit on a parent job.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn job_memory_limit_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: a null job handle queries the job that holds the calling
+    // process. `info` is a writable `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`,
+    // the struct the `JobObjectExtendedLimitInformation` class fills, and the
+    // length passed is its size. The return length pointer may be null.
+    let queried = unsafe {
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_mut(&mut info).cast(),
+            // The struct is under 200 bytes, so its size fits in `u32`.
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if queried == 0 {
+        return None;
+    }
+    let flags = info.BasicLimitInformation.LimitFlags;
+    [
+        (JOB_OBJECT_LIMIT_PROCESS_MEMORY, info.ProcessMemoryLimit),
+        (JOB_OBJECT_LIMIT_JOB_MEMORY, info.JobMemoryLimit),
+    ]
+    .into_iter()
+    .filter(|&(flag, limit)| flags & flag != 0 && limit > 0)
+    .filter_map(|(_, limit)| u64::try_from(limit).ok())
+    .min()
 }
 
 #[cfg(target_os = "linux")]

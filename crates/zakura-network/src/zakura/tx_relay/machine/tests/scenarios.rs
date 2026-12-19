@@ -260,7 +260,7 @@ fn an_id_short_of_contended_memory_waits_for_memory_not_time() {
 
         bench.tick(60 * RETRY_FIRST);
         assert!(bench.calls().is_empty(), "{case}: time alone asks nothing");
-        bench.memory_freed(session);
+        bench.memory_freed();
         let wanted = bench.machine.wanted();
         assert_eq!(wanted.memory_wait(), None, "{case}");
         assert!(

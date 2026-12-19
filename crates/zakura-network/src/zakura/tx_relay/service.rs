@@ -11,8 +11,10 @@
 //! and all of them once the wanted table's ring moved or claims opened up.
 //! See [`Marks`] and [`NodeEffect::reach`](super::machine::NodeEffect::reach).
 //! A session that ends hands its unanswered reserve calls and verdicts to
-//! the reactor task, which applies them to the shared state. So all the
-//! rules live in the machines, and this file only moves data.
+//! the reactor task, which applies them to the shared state. The reactor
+//! task also waits, for every session, until `Consumer::Tx` can lease the
+//! memory that bodies short of it lacked. So all the rules live in the
+//! machines, and this file only moves data.
 
 use std::{fmt, future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 
@@ -206,7 +208,7 @@ impl TxLease {
 ///
 /// Only the consumer's own cap is its own limit. When the read finds the
 /// bytes, another lease released them after the refusal, and the
-/// routine's wait for them ends at its first check.
+/// reactor's wait for them ends at its first check.
 fn shortfall(memory_pool: &MemoryPool, bytes: u64) -> Unfunded {
     match memory_pool.poll_available(Consumer::Tx, bytes) {
         Err(Refusal::OwnLimit(_) | Refusal::Final(_)) => Unfunded::OwnLimit,
@@ -298,6 +300,12 @@ struct Node {
     /// Marks `Consumer::Tx` waiting on pool contention while the wanted
     /// table is short of memory. See [`Self::mark_tx_waiting`].
     tx_wait: Option<PoolWaitToken>,
+    /// Wakes the reactor task to read the wanted table's memory wait again.
+    /// A wake before the reactor waits is kept, so none is lost.
+    memory_wake: Arc<Notify>,
+    /// The wanted table's memory wait as of the last [`route`], which wakes
+    /// the reactor task when it changes.
+    memory_wait: Option<u64>,
 }
 
 impl Node {
@@ -432,6 +440,8 @@ impl TxRelayService {
             }),
             sessions: HashMap::default(),
             tx_wait: None,
+            memory_wake: Arc::new(Notify::new()),
+            memory_wait: None,
         };
         let (handoff, handed) = mpsc::unbounded_channel();
         let wiring = Wiring {
@@ -995,7 +1005,7 @@ impl Routine {
         self.after_step();
         while !self.machine.is_ended() {
             let wake = self.wake.clone();
-            let (deadline, memory_wait) = self.next_wake();
+            let deadline = self.next_wake();
             zakura_rt::select! {
                 () = self.cancel.cancelled() => break,
                 frame = data.recv() => {
@@ -1021,10 +1031,6 @@ impl Routine {
                     }
                 }
                 Some(report) = self.io.reports.recv() => self.writer_report(report),
-                // Every routine watches the pool for the bodies that wait for
-                // memory, so the wait outlives any one session.
-                () = tx_memory(&self.wiring.memory_pool, memory_wait.unwrap_or(0)),
-                    if memory_wait.is_some() => self.memory_freed(),
                 () = wake.notified() => self.tick(),
                 () = time::sleep_until(deadline) => self.tick(),
             }
@@ -1104,12 +1110,6 @@ impl Routine {
         }
     }
 
-    /// `Consumer::Tx` can lease what the bodies that wait for memory need,
-    /// so their ids may be fetched again.
-    fn memory_freed(&mut self) {
-        self.step(|machine, shared, pool, now| machine.memory_freed(shared, pool, now));
-    }
-
     /// Time passed, or another step woke this one. A round-trip time due
     /// for the ranking goes in this step.
     fn tick(&mut self) {
@@ -1150,21 +1150,17 @@ impl Routine {
 
     /// When this routine next has something due: the machine's deadline,
     /// which covers its next `Have` try, or its next round-trip time report.
-    /// Also the bytes `Consumer::Tx` must be able to lease before a body
-    /// that waits for memory can fit, if one waits.
-    fn next_wake(&self) -> (Instant, Option<u64>) {
+    fn next_wake(&self) -> Instant {
         let far = Instant::now() + Duration::from_secs(3600);
-        let (machine, memory_wait) = {
+        let machine = {
             let node = self.wiring.node.lock().expect("the node is never poisoned");
-            let memory_wait = node.shared.wanted.memory_wait();
-            (self.machine.next_deadline(&node.shared), memory_wait)
+            self.machine.next_deadline(&node.shared)
         };
         let machine = machine.map_or(far, |at| self.wiring.base + at);
-        let deadline = match self.rtt {
+        match self.rtt {
             Some(_) => machine.min(self.rtt_due),
             None => machine,
-        };
-        (deadline, memory_wait)
+        }
     }
 
     /// Handles one frame from the peer. Returns `false` for a frame that
@@ -1824,8 +1820,15 @@ fn closers(
 /// reaches, and returns the wakes the step owes, by the machine's rules:
 /// each session an effect reaches, and every session but `stepped` once
 /// [`Marks::wake_all`] says so. `stepped` read the ring in its own step.
+/// The reactor task wakes too once the wanted table's memory wait changed,
+/// since it alone waits for that memory.
 fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Vec<Arc<Notify>> {
     let mut wakes = Vec::new();
+    let memory_wait = node.shared.wanted.memory_wait();
+    if memory_wait != node.memory_wait {
+        node.memory_wait = memory_wait;
+        wakes.push(node.memory_wake.clone());
+    }
     for effect in std::mem::take(&mut node.shared.node) {
         let live = node.sessions.iter();
         let (to, mail) = effect.reach(live.map(|(session, handle)| (*session, handle.peer)));
@@ -1854,7 +1857,9 @@ fn count_sessions(node: &Node) {
 
 /// The reactor task: answers the reserve calls and verdicts of sessions
 /// that ended, as they arrive. A grant goes straight back, and a verdict's
-/// charge reaches its peer's live sessions.
+/// charge reaches its peer's live sessions. While the service or a routine
+/// lives, it also waits until `Consumer::Tx` can lease what the bodies
+/// short of memory lacked, so no routine waits for that memory.
 async fn run_reactor(
     node: Arc<Mutex<Node>>,
     pool: PoolReader,
@@ -1866,7 +1871,18 @@ async fn run_reactor(
     let mut calls: Calls = FuturesUnordered::new();
     let mut tx_leases: HashMap<ReservationId, TxLease> = HashMap::default();
     let mut open = true;
+    let memory_wake = node
+        .lock()
+        .expect("the node is never poisoned")
+        .memory_wake
+        .clone();
     loop {
+        let memory_wait = node
+            .lock()
+            .expect("the node is never poisoned")
+            .shared
+            .wanted
+            .memory_wait();
         zakura_rt::select! {
             batch = handed.recv(), if open => match batch {
                 Some(batch) => {
@@ -1875,6 +1891,10 @@ async fn run_reactor(
                 }
                 None => open = false,
             },
+            // The memory wait changed: read it again.
+            () = memory_wake.notified(), if open => {}
+            () = tx_memory(&memory_pool, memory_wait.unwrap_or(0)),
+                if open && memory_wait.is_some() => memory_freed(&node, &memory_pool),
             Some(result) = calls.next(), if !calls.is_empty() => {
                 if let PoolResult::TxLeaseEnded { reservation } = result {
                     tx_leases.remove(&reservation);
@@ -1885,6 +1905,23 @@ async fn run_reactor(
             }
             else => return,
         }
+    }
+}
+
+/// `Consumer::Tx` can lease what the bodies short of memory lacked, so
+/// their ids may be claimed again. Moving them back in line wakes every
+/// session to fetch them.
+fn memory_freed(node: &Arc<Mutex<Node>>, memory_pool: &MemoryPool) {
+    let wakes = {
+        let mut node = node.lock().expect("the node is never poisoned");
+        let node = &mut *node;
+        let marks = Marks::of(&node.shared);
+        node.shared.wanted.memory_freed();
+        node.mark_tx_waiting(memory_pool);
+        route(node, marks, None)
+    };
+    for wake in wakes {
+        wake.notify_one();
     }
 }
 

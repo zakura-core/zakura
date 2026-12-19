@@ -172,6 +172,8 @@ fn wiring_with(
         }),
         sessions: HashMap::default(),
         tx_wait: None,
+        memory_wake: Arc::new(Notify::new()),
+        memory_wait: None,
     };
     let wiring = Wiring {
         node: Arc::new(Mutex::new(node)),
@@ -995,10 +997,11 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
 
 /// `02 §5`: a body that finds no memory because block sync holds it, at its
 /// arrival or once decoded, marks `Consumer::Tx` waiting, so rule 3 holds
-/// block sync to its share. Its id waits for the pool, not a retry delay:
-/// the routine's check for the bytes resolves only once block sync returns
-/// them. The refetched body reaches the core, and `Consumer::Tx` stops
-/// waiting.
+/// block sync to its share. Its id waits for the pool, not a retry delay.
+/// Only the reactor task waits for the bytes, and only block sync returning
+/// them ends its wait. The reactor task wakes the session, which fetches
+/// the id again. The refetched body reaches the core, and `Consumer::Tx`
+/// stops waiting.
 #[tokio::test]
 async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_funded() {
     use crate::zakura::memory::{ConsumerSpec, LeaseDenied, PoolConfig};
@@ -1022,7 +1025,19 @@ async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_
             .expect("block sync may borrow `S`");
         let (handle, mut inbox) = pool_port();
         publish(&inbox, Vec::new(), Vec::new());
-        let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
+        let (wiring, handed) = wiring_with(handle, memory_pool.clone());
+        let memory_wait = || {
+            let node = wiring.node.lock().expect("the node is never poisoned");
+            node.shared.wanted.memory_wait()
+        };
+        let reactor = tokio::spawn(run_reactor(
+            wiring.node.clone(),
+            wiring.pool.reader(),
+            memory_pool.clone(),
+            wiring.may_cool.clone(),
+            wiring.base,
+            handed,
+        ));
         let mut session = Session::open(&wiring);
         session.deliver(hello()).await;
         session
@@ -1046,26 +1061,29 @@ async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_
         } else {
             decoded - u64::from(size)
         };
-        assert_eq!(session.routine.next_wake().1, Some(need), "room {room}");
+        assert_eq!(memory_wait(), Some(need), "room {room}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(memory_wait(), Some(need), "room {room}: nothing freed");
+        let _ = futures::FutureExt::now_or_never(session.routine.wake.notified());
 
         // Block sync returns the bytes and stays above its share, so rule 3
-        // keeps it from borrowing them back. Only then does the check find
-        // them.
-        let mut freed = Box::pin(tx_memory(&memory_pool, need));
-        assert!(futures::poll!(freed.as_mut()).is_pending(), "room {room}");
+        // keeps it from borrowing them back. The reactor task finds them,
+        // with no step of the session's.
         block_sync.shrink_by(2 * decoded);
         assert_eq!(
             memory_pool.try_acquire(Consumer::BlockSync, None, 1).err(),
             Some(LeaseDenied::BelowShareWaiting),
             "room {room}"
         );
-        tokio::time::timeout(Duration::from_secs(5), freed)
+        tokio::time::timeout(Duration::from_secs(5), session.routine.wake.notified())
             .await
-            .expect("the release wakes the check");
+            .expect("the reactor task wakes the session");
+        assert_eq!(memory_wait(), None, "room {room}");
+        assert!(waiting(), "room {room}: the refetch keeps Tx waiting");
 
-        // The routine fetches the id again, and the funded body reaches the
+        // The session fetches the id again, and the funded body reaches the
         // core.
-        session.routine.memory_freed();
+        session.routine.tick();
         let _hold = grant(&mut session, &mut inbox, id, 2).await;
         session
             .deliver(TxRelayMessage::Tx {
@@ -1078,6 +1096,7 @@ async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_
         };
         assert_eq!(reservation.tx_lease_bytes(), Some(decoded));
         assert!(!waiting(), "room {room}: a funded refetch ends the wait");
+        reactor.abort();
     }
 }
 

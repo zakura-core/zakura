@@ -252,14 +252,6 @@ impl PeerMachine {
         self.settle(shared, pool);
     }
 
-    /// Memory freed for the bodies that waited for it, so their ids may be
-    /// claimed again.
-    pub(crate) fn memory_freed(&mut self, shared: &mut Shared, pool: &dyn PoolView, now: Time) {
-        self.enter(shared, pool, now);
-        shared.wanted.memory_freed();
-        self.settle(shared, pool);
-    }
-
     /// A `Tx` for `id` with a body of `size` bytes arrived, not yet decoded.
     /// Returns whether to decode the body and hand it to [`Self::tx`]. An
     /// answer to nothing is a violation, and a late body or one from a peer

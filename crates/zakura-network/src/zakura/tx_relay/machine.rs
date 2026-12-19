@@ -1448,12 +1448,15 @@ impl RelayMachine {
 
     // Inputs from the node and the pool.
 
-    /// `session`'s routine found that memory freed for the bodies that
-    /// waited for it. See [`PeerMachine::memory_freed`].
-    pub(crate) fn memory_freed(&mut self, session: SessionId, now: Time) {
-        self.on(session, now, |machine, shared, pool, now| {
-            machine.memory_freed(shared, pool, now);
-        });
+    /// The service's reactor task found that memory freed for the bodies
+    /// that waited for it. Their ids move back in line, which wakes every
+    /// session. See [`WantedIds::memory_freed`].
+    pub(crate) fn memory_freed(&mut self, now: Time) {
+        self.now = self.now.max(now);
+        let marks = Marks::of(&self.shared);
+        self.shared.wanted.memory_freed();
+        let woken = self.owe(marks, None);
+        self.wake(woken);
     }
 
     /// Time passed: each session with something due by now wakes, as its

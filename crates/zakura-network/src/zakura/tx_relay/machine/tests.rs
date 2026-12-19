@@ -263,10 +263,10 @@ impl Bench {
         true
     }
 
-    /// `session`'s routine finds that memory freed for the bodies that
-    /// waited for it.
-    pub(super) fn memory_freed(&mut self, session: SessionId) {
-        self.machine.memory_freed(session, self.now);
+    /// The reactor task finds that memory freed for the bodies that waited
+    /// for it.
+    pub(super) fn memory_freed(&mut self) {
+        self.machine.memory_freed(self.now);
         self.took(Cause::Other);
     }
 

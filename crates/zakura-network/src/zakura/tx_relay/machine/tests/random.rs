@@ -441,13 +441,11 @@ impl Run {
         }
     }
 
-    /// A routine finds that memory freed for the bodies that waited for it.
+    /// The reactor task finds that memory freed for the bodies that waited
+    /// for it.
     fn memory_freed(&mut self) {
-        let Some(session) = self.session() else {
-            return self.tick();
-        };
-        self.note(|_| format!("{} finds memory freed", session.0));
-        self.bench.memory_freed(session);
+        self.note(|_| "the reactor task finds memory freed".to_owned());
+        self.bench.memory_freed();
     }
 
     /// A peer answers something it was not asked for.

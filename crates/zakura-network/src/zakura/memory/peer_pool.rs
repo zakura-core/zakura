@@ -25,6 +25,11 @@ use crate::zakura::ZakuraPeerId;
 pub(crate) struct PeerKey(Arc<ZakuraPeerId>);
 
 impl PeerKey {
+    /// A key naming `peer`, with its own copy of the id.
+    pub(crate) fn new(peer: &ZakuraPeerId) -> Self {
+        Self(Arc::new(peer.clone()))
+    }
+
     /// The peer this key names.
     pub(crate) fn peer(&self) -> &ZakuraPeerId {
         &self.0
@@ -123,7 +128,7 @@ impl PeerSubPool {
         });
         if present.is_none() {
             self.peers.insert(
-                PeerKey(Arc::new(peer.clone())),
+                PeerKey::new(peer),
                 PeerState {
                     floor,
                     cap: cap.max(floor),

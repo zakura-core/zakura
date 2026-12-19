@@ -1025,7 +1025,7 @@ async fn async_acquire_wakes_below_share_first_and_unblocks_borrowers_on_cancel(
     let pool_s = pool.clone();
     let serving_waiter = tokio::spawn(async move {
         pool_s
-            .acquire(Consumer::Serving, Some(2), 2 * MIB)
+            .acquire_serving(&serving_peer(2), Some(2), 0, 2 * MIB)
             .await
             .expect("serving acquires")
     });
@@ -1069,7 +1069,9 @@ async fn async_acquire_wakes_below_share_first_and_unblocks_borrowers_on_cancel(
         .expect("borrow 8 MiB");
     let pool_s2 = pool.clone();
     let cancelled_serving = tokio::spawn(async move {
-        let _ = pool_s2.acquire(Consumer::Serving, None, 4 * MIB).await;
+        let _ = pool_s2
+            .acquire_serving(&serving_peer(2), None, 0, 4 * MIB)
+            .await;
     });
     wait_until_waiting(&pool, Consumer::Serving).await;
     let pool_b2 = pool.clone();
@@ -1230,8 +1232,9 @@ async fn session_admission_reclaims_borrowed_shared_memory_and_cleans_up_on_time
 async fn plain_try_marks_nothing_and_wait_token_marks_waiting_until_dropped() {
     let pool = MemoryPool::new(two_bulk_config(10 * MIB));
     let waiting = |consumer: Consumer| pool.snapshot().consumers[consumer.index()].waiting;
+    let peer = serving_peer(1);
     let mut holder = pool
-        .try_acquire(Consumer::Serving, None, 9 * MIB)
+        .try_acquire_serving(&peer, None, 0, 9 * MIB)
         .expect("Serving borrows all of S");
 
     assert_eq!(
@@ -1243,7 +1246,7 @@ async fn plain_try_marks_nothing_and_wait_token_marks_waiting_until_dropped() {
     // Serving, above its share, still borrows freed bytes.
     holder.shrink_by(MIB);
     let extra = pool
-        .try_acquire(Consumer::Serving, None, MIB)
+        .try_acquire_serving(&peer, None, 0, MIB)
         .expect("nobody waits, so Serving borrows");
     drop(extra);
 
@@ -1251,7 +1254,7 @@ async fn plain_try_marks_nothing_and_wait_token_marks_waiting_until_dropped() {
     let token = pool.wait_token(Consumer::BlockSync);
     assert!(waiting(Consumer::BlockSync));
     assert_eq!(
-        pool.try_acquire(Consumer::Serving, None, MIB).unwrap_err(),
+        pool.try_acquire_serving(&peer, None, 0, MIB).unwrap_err(),
         LeaseDenied::BelowShareWaiting
     );
 
@@ -1266,7 +1269,7 @@ async fn plain_try_marks_nothing_and_wait_token_marks_waiting_until_dropped() {
     drop(token);
     assert!(!waiting(Consumer::BlockSync));
     let extra = pool
-        .try_acquire(Consumer::Serving, None, MIB)
+        .try_acquire_serving(&peer, None, 0, MIB)
         .expect("the dropped token no longer holds Serving back");
     drop(extra);
     drop(holder);
@@ -1292,7 +1295,7 @@ async fn own_cap_wait_marks_nothing_and_wakes_on_own_release() {
 
     // Serving, below its share, isn't held back by BlockSync's cap wait.
     let serving = pool
-        .try_acquire(Consumer::Serving, None, 3 * MIB)
+        .try_acquire_serving(&serving_peer(1), None, 0, 3 * MIB)
         .expect("Serving borrows");
 
     holder.shrink_by(MIB);
@@ -1314,7 +1317,7 @@ async fn own_cap_wait_marks_nothing_and_wakes_on_own_release() {
 async fn woken_waiter_that_does_not_fit_passes_its_turn_on() {
     let pool = MemoryPool::new(two_bulk_config(10 * MIB));
     let mut holder = pool
-        .try_acquire(Consumer::Serving, None, 9 * MIB)
+        .try_acquire_serving(&serving_peer(1), None, 0, 9 * MIB)
         .expect("Serving borrows all of S");
 
     let pool_big = pool.clone();
@@ -1486,6 +1489,114 @@ fn serving_pool_caps_stalled_reader_and_shrinks_cleanly() {
     drop(peer2);
     assert_eq!(pool.serving_total_leased(), 0);
     assert_eq!(pool.consumer_leased(Consumer::Serving), 0);
+}
+
+/// A zero-byte split of a serving lease keeps its serving peer, so the
+/// child regrows from that peer's part, under the peer's cap.
+#[test]
+fn a_zero_byte_split_of_a_serving_lease_regrows_from_its_peer() {
+    let pool = serving_pool(4 * MIB, |config| config);
+    let peer = serving_peer(1);
+    let mut lease = pool
+        .try_acquire_serving(&peer, Some(1), 2 * MIB, 4 * MIB)
+        .expect("the peer's cap holds the lease");
+    let mut child = lease.split(0).expect("every lease splits 0 bytes");
+
+    assert_eq!(
+        child.try_grow_to(MIB).unwrap_err(),
+        LeaseDenied::CapExceeded,
+        "the peer is at its cap"
+    );
+    lease.shrink_to(3 * MIB);
+    child.try_grow_to(MIB).expect("the peer's part has room");
+    assert_eq!(pool.serving_peer_leased(&peer), 4 * MIB);
+    assert_eq!(pool.consumer_leased(Consumer::Serving), 4 * MIB);
+
+    drop((lease, child));
+    assert_eq!(pool.serving_total_leased(), 0);
+    assert_eq!(pool.consumer_leased(Consumer::Serving), 0);
+}
+
+/// A zero-byte serving request keeps its serving peer, so its empty lease
+/// grows from that peer's part, under the peer's cap.
+#[tokio::test]
+async fn a_zero_byte_serving_lease_grows_from_its_peer() {
+    let pool = serving_pool(4 * MIB, |config| config);
+    let peer = serving_peer(1);
+    let _registration = pool.register_serving_connection(&peer, 2 * MIB);
+    let mut tried = pool
+        .try_acquire_serving(&peer, Some(1), 2 * MIB, 0)
+        .expect("zero bytes always lease");
+    let mut waited = pool
+        .acquire_serving(&peer, Some(1), 2 * MIB, 0)
+        .await
+        .expect("zero bytes always lease");
+
+    for lease in [&mut tried, &mut waited] {
+        assert_eq!(
+            lease.try_grow_to(5 * MIB).unwrap_err(),
+            LeaseDenied::CapExceeded,
+            "5 MiB exceeds the peer's cap"
+        );
+    }
+    tried.try_grow_to(MIB).expect("the peer's part has room");
+    waited.try_grow_to(MIB).expect("the peer's part has room");
+    assert_eq!(pool.serving_peer_leased(&peer), 2 * MIB);
+    assert_eq!(pool.consumer_leased(Consumer::Serving), 2 * MIB);
+
+    drop((tried, waited));
+    assert_eq!(pool.consumer_leased(Consumer::Serving), 0);
+}
+
+/// The generic entry points name no serving peer, so they refuse serving
+/// bytes, and an empty serving lease without a peer never grows.
+#[tokio::test]
+async fn generic_entry_points_refuse_serving_bytes() {
+    let pool = serving_pool(16 * MIB, |config| config);
+
+    assert_eq!(
+        pool.try_acquire(Consumer::Serving, None, MIB).unwrap_err(),
+        LeaseDenied::CapExceeded
+    );
+    let waited = tokio::time::timeout(
+        Duration::from_secs(5),
+        pool.acquire(Consumer::Serving, None, MIB),
+    )
+    .await
+    .expect("a refusal that waiting can't help returns at once");
+    assert_eq!(waited.unwrap_err(), LeaseDenied::CapExceeded);
+
+    let mut zero = pool
+        .try_acquire(Consumer::Serving, None, 0)
+        .expect("zero bytes always lease");
+    let mut empty = pool.empty_lease(Consumer::Serving, None);
+    for lease in [&mut zero, &mut empty] {
+        assert_eq!(
+            lease.try_grow_to(MIB).unwrap_err(),
+            LeaseDenied::CapExceeded
+        );
+    }
+    assert_eq!(pool.consumer_leased(Consumer::Serving), 0);
+    assert!(!serving_waiting(&pool));
+}
+
+/// A move charges no serving peer, so nothing moves into serving.
+#[test]
+fn nothing_moves_into_serving() {
+    let pool = serving_pool(16 * MIB, |config| {
+        config.with_consumer(Consumer::Consensus, ConsumerSpec::reserved(2 * MIB))
+    });
+    let mut lease = pool
+        .try_acquire(Consumer::Consensus, Some(1), 2 * MIB)
+        .expect("the reserve fits");
+
+    let mut moved = lease.move_to(Consumer::Serving);
+    assert_eq!((moved.bytes(), lease.bytes()), (0, 2 * MIB));
+    assert_eq!(pool.consumer_leased(Consumer::Serving), 0);
+    assert_eq!(
+        moved.try_grow_to(MIB).unwrap_err(),
+        LeaseDenied::CapExceeded
+    );
 }
 
 /// Send-window growth isn't a response, so it never takes the room

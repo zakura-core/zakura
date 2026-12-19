@@ -1115,7 +1115,9 @@ mod memory_pool_tests {
                 .try_acquire(Consumer::BlockSync, Some(1), MB)
                 .expect("block sync fills its cap");
             let _serving = pool_full.then(|| {
-                pool.try_acquire(Consumer::Serving, Some(2), 4 * MB)
+                let peer = crate::zakura::ZakuraPeerId::new(vec![2; 32])
+                    .expect("32 bytes is a valid peer id");
+                pool.try_acquire_serving(&peer, Some(2), 0, 4 * MB)
                     .expect("serving fills S")
             });
             let queue = queue_with(&pool, &[100]);
@@ -1190,7 +1192,13 @@ mod memory_pool_tests {
             .try_acquire(Consumer::BlockSync, Some(1), 4 * MB)
             .expect("fill block sync to cap");
         let bulk_serving = pool
-            .try_acquire(Consumer::Serving, Some(2), 8 * MB)
+            .try_acquire_serving(
+                &crate::zakura::ZakuraPeerId::new(vec![2; 32])
+                    .expect("32 bytes is a valid peer id"),
+                Some(2),
+                0,
+                8 * MB,
+            )
             .expect("drain remaining shared space S");
         assert_eq!(pool.available_for(Consumer::BlockSync), 0);
 

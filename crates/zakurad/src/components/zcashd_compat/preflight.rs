@@ -501,13 +501,18 @@ fn check_memory(summary: &mut PreflightSummary) -> Result<(), Report> {
 #[cfg(target_os = "linux")]
 fn evaluate_memory(summary: &mut PreflightSummary, host: &HostMemory) {
     let effective_memory = host.hard_bytes;
-    if matches!(
-        host.cgroup,
-        ProcessCgroup::Unmapped | ProcessCgroup::Unmounted
-    ) {
+    let hidden_cgroup = match host.cgroup {
+        ProcessCgroup::Absent | ProcessCgroup::Mapped => None,
+        ProcessCgroup::MappedSubtree => {
+            Some("the cgroup mount hides the parent cgroups above its root")
+        }
+        ProcessCgroup::Unmapped | ProcessCgroup::Unmounted => {
+            Some("no cgroup mount shows this process's memory cgroup")
+        }
+    };
+    if let Some(hidden_cgroup) = hidden_cgroup {
         summary.warnings.push(format!(
-            "no cgroup mount shows this process's memory cgroup, so the memory check \
-             uses {} and may miss a cgroup limit",
+            "{hidden_cgroup}, so the memory check uses {} and may miss a cgroup limit",
             human_gib(effective_memory)
         ));
     }
@@ -888,11 +893,16 @@ mod tests {
         assert_eq!(summary.errors.len(), 1, "{:?}", summary.errors);
     }
 
-    /// A memory cgroup the probe can't find adds one warning.
+    /// A memory cgroup the probe can't find, or whose parents a subtree
+    /// mount hides, adds one warning.
     #[cfg(target_os = "linux")]
     #[test]
     fn memory_check_warns_when_the_cgroup_is_hidden() {
-        for cgroup in [ProcessCgroup::Unmapped, ProcessCgroup::Unmounted] {
+        for cgroup in [
+            ProcessCgroup::MappedSubtree,
+            ProcessCgroup::Unmapped,
+            ProcessCgroup::Unmounted,
+        ] {
             let mut summary = PreflightSummary::default();
             evaluate_memory(
                 &mut summary,

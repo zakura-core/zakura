@@ -509,7 +509,11 @@ impl StartCmd {
         config.memory.validate().map_err(|error| eyre!(error))?;
         let (host_budget_bytes, source) = match config.memory.budget {
             zakura_network::zakura::memory::MemoryBudget::Auto => {
-                (auto_host_budget_bytes(detect_host_memory())?, "auto")
+                let (host_budget_bytes, warning) = auto_host_budget(detect_host_memory())?;
+                if let Some(warning) = warning {
+                    warn!(host_budget_bytes, "{warning}");
+                }
+                (host_budget_bytes, "auto")
             }
             zakura_network::zakura::memory::MemoryBudget::Fixed(size) => {
                 if let Some(detected_bytes) =
@@ -2223,29 +2227,37 @@ impl StartCmd {
 }
 
 /// The host budget `[memory] budget = "auto"` sizes from: the probe's budget
-/// limit, `memory.high` included (`02 §2`).
+/// limit, `memory.high` included (`02 §2`), and the warning startup logs
+/// with it, if any.
 ///
 /// Refuses, naming `[memory] budget`, when the probe fails, or when a cgroup
 /// hierarchy is mounted but doesn't show the process's cgroup, since the
-/// probe can then miss the process's limit. With no cgroup mount at all, it
-/// warns and uses host RAM.
-fn auto_host_budget_bytes(probe: Result<HostMemory, Report>) -> Result<u64, Report> {
+/// probe can then miss the process's limit. Warns, naming `[memory] budget`,
+/// when the limits the probe read apply but a tighter one can hide: with no
+/// cgroup mount, the budget uses host RAM, and a cgroup v2 subtree mount
+/// hides the parent cgroups above its root.
+fn auto_host_budget(
+    probe: Result<HostMemory, Report>,
+) -> Result<(u64, Option<&'static str>), Report> {
     let host = probe.map_err(with_budget_hint)?;
-    match host.cgroup {
-        ProcessCgroup::Unmapped => Err(with_budget_hint(eyre!(
-            "the mounted cgroup hierarchy doesn't show this process's cgroup, so the memory \
-             probe can't read its memory limit"
-        ))),
-        ProcessCgroup::Unmounted => {
-            warn!(
-                host_budget_bytes = host.budget_bytes(),
-                "no cgroup mount shows this process's memory cgroup, so the budget uses host \
-                 RAM; set [memory] budget explicitly if the process has a memory limit"
-            );
-            Ok(host.budget_bytes())
+    let warning = match host.cgroup {
+        ProcessCgroup::Unmapped => {
+            return Err(with_budget_hint(eyre!(
+                "the mounted cgroup hierarchy doesn't show this process's cgroup, so the memory \
+                 probe can't read its memory limit"
+            )))
         }
-        ProcessCgroup::Absent | ProcessCgroup::Mapped => Ok(host.budget_bytes()),
-    }
+        ProcessCgroup::Unmounted => Some(
+            "no cgroup mount shows this process's memory cgroup, so the budget uses host RAM; \
+             set [memory] budget explicitly if the process has a memory limit",
+        ),
+        ProcessCgroup::MappedSubtree => Some(
+            "the cgroup mount hides the parent cgroups above its root, so the budget can miss \
+             a tighter limit on one of them; set [memory] budget explicitly if one applies",
+        ),
+        ProcessCgroup::Absent | ProcessCgroup::Mapped => None,
+    };
+    Ok((host.budget_bytes(), warning))
 }
 
 /// The detected memory limit, when a fixed `[memory] budget` of

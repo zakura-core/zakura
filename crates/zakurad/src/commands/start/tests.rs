@@ -3,8 +3,8 @@ use tokio_util::sync::CancellationToken;
 use zakura_chain::{block, miner_mesh::GatewayId};
 
 use super::{
-    auto_host_budget_bytes, error_exit_status, limit_below_fixed_budget,
-    supervise_block_sync_driver, NodeTasks, StartCmd,
+    auto_host_budget, error_exit_status, limit_below_fixed_budget, supervise_block_sync_driver,
+    NodeTasks, StartCmd,
 };
 use crate::components::{
     memory_probe::{HostMemory, ProcessCgroup},
@@ -1155,21 +1155,46 @@ fn auto_budget_uses_the_probe_budget_limit() {
         high_bytes: Some(12 * GIB),
         cgroup: ProcessCgroup::Mapped,
     };
-    assert_eq!(auto_host_budget_bytes(Ok(host)).unwrap(), 12 * GIB);
+    assert_eq!(auto_host_budget(Ok(host)).unwrap(), (12 * GIB, None));
     for cgroup in [ProcessCgroup::Absent, ProcessCgroup::Unmounted] {
         let host = HostMemory {
             hard_bytes: 64 * GIB,
             high_bytes: None,
             cgroup,
         };
-        assert_eq!(auto_host_budget_bytes(Ok(host)).unwrap(), 64 * GIB);
+        assert_eq!(auto_host_budget(Ok(host)).unwrap().0, 64 * GIB);
+    }
+}
+
+/// `auto` starts from the limits the probe read, and warns, naming
+/// `[memory] budget`, when a tighter limit can hide: with no cgroup mount, or
+/// behind a cgroup v2 mount that hides the parent cgroups (F-1137).
+#[test]
+fn auto_budget_warns_when_a_limit_can_hide() {
+    for (cgroup, warns) in [
+        (ProcessCgroup::Absent, false),
+        (ProcessCgroup::Mapped, false),
+        (ProcessCgroup::MappedSubtree, true),
+        (ProcessCgroup::Unmounted, true),
+    ] {
+        let host = HostMemory {
+            hard_bytes: 64 * GIB,
+            high_bytes: Some(8 * GIB),
+            cgroup,
+        };
+        let (budget_bytes, warning) = auto_host_budget(Ok(host)).unwrap();
+        assert_eq!(budget_bytes, 8 * GIB, "{cgroup:?}");
+        assert_eq!(warning.is_some(), warns, "{cgroup:?}: {warning:?}");
+        if let Some(warning) = warning {
+            assert!(warning.contains("[memory] budget"), "{cgroup:?}: {warning}");
+        }
     }
 }
 
 /// An unreadable probe fails startup and names `[memory] budget` (`02 §2`).
 #[test]
 fn unreadable_probe_names_memory_budget_setting() {
-    let error = auto_host_budget_bytes(Err(eyre!("failed to read /proc/meminfo")))
+    let error = auto_host_budget(Err(eyre!("failed to read /proc/meminfo")))
         .unwrap_err()
         .to_string();
     assert!(error.contains("/proc/meminfo"), "{error}");
@@ -1185,7 +1210,7 @@ fn unmapped_cgroup_names_memory_budget_setting() {
         high_bytes: None,
         cgroup: ProcessCgroup::Unmapped,
     };
-    let error = auto_host_budget_bytes(Ok(host)).unwrap_err().to_string();
+    let error = auto_host_budget(Ok(host)).unwrap_err().to_string();
     assert!(error.contains("[memory] budget"), "{error}");
 }
 

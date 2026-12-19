@@ -18,6 +18,7 @@
 //! [`MemoryPoolMachine`] decides; [`MemoryPool`] locks, waits and applies the
 //! machine's wakeups.
 
+mod config;
 #[cfg(test)]
 #[allow(
     dead_code,
@@ -27,6 +28,7 @@ mod credit;
 pub mod draft;
 #[allow(dead_code, reason = "Serving registers peers in #3045.")]
 mod peer_pool;
+mod plan;
 #[allow(
     dead_code,
     reason = "Serving uses the pool registration interfaces in #3045."
@@ -37,6 +39,7 @@ mod tests;
 
 use std::time::Duration;
 
+pub use config::{ByteSize, ByteSizeParseError, MemoryBudget, MemoryConfig, ResolvedMemoryBudget};
 pub use draft::{derive_p2p_budget, BudgetDerivation};
 pub use pool::{
     ConsumerSnapshot, LeaseDenied, MemoryPool, MemoryPoolMachine, OverrunReport, PoolLease,

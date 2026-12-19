@@ -577,6 +577,86 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
     shutdown.cancel();
 }
 
+/// A restore that the `Propagation` pool can't fund skips BPv1 as a local
+/// limit. It leases nothing, and no lease resize is refused, which tests turn
+/// into a panic. Once the pool has room, the same solve restores and
+/// publishes.
+#[tokio::test]
+async fn an_unfunded_restore_skips_bpv1_and_leases_nothing() {
+    use super::{
+        proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS},
+        service::Bpv1Service,
+        test_support::{propagation_pool, startup},
+    };
+    use crate::zakura::memory::Consumer;
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(59), node_id(60));
+    let pool = propagation_pool(&Default::default(), Profile::TINY);
+    let tiny = |id, pool| {
+        Bpv1Service::start(
+            startup(
+                Profile::TINY,
+                network.clone(),
+                id,
+                Bpv1Ports::default(),
+                &shutdown,
+            ),
+            pool,
+        )
+    };
+    let (svc_a, handle_a) = tiny(id_a, pool.clone());
+    let (svc_b, _handle_b) = tiny(id_b, propagation_pool(&Default::default(), Profile::TINY));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x45; 32], Height(12));
+    let (tx, payload) = {
+        let tx = build_v6_tx(height, 1);
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        let payload = handle_a
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+        (tx, payload)
+    };
+    // Later templates evict the first one's encoding.
+    for tag in 2..=MAX_PREPARED_ENCODINGS + 1 {
+        let tx = build_v6_tx(height, u8::try_from(tag).unwrap());
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        handle_a
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+    }
+    let script = [&[0x6a, 0x23][..], &payload[..]].concat();
+    let solved = block_of(
+        lcr,
+        vec![Arc::new(committed_coinbase(height, &script)), Arc::new(tx)],
+    );
+
+    let full = pool
+        .try_acquire(
+            Consumer::Propagation,
+            None,
+            pool.available_for(Consumer::Propagation),
+        )
+        .expect("the reserve has room for what it doesn't hold");
+    let leased = pool.consumer_leased(Consumer::Propagation);
+    assert_eq!(
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None),
+        Err(Bpv1PublishSkip::EncodeFailed)
+    );
+    assert_eq!(pool.consumer_leased(Consumer::Propagation), leased);
+
+    drop(full);
+    assert_eq!(
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None),
+        Ok(())
+    );
+
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn bpv1_62_replaced_session_exit_keeps_the_replacement_and_shutdown_drains() {
     let (id_a, id_b) = (node_id(61), node_id(62));

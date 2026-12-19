@@ -33,6 +33,7 @@ use super::{
     codec::{decode_and_check_stripe, CoderPool, COLUMNS},
     commitment::CoinbaseBinding,
     config::{HavePacing, ZakuraBpv1Config},
+    memory::PropagationReserve,
     paths::PathEstimate,
     peer::{
         PartAuth, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, RecvHave,
@@ -45,7 +46,7 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, route_block_output, route_peer_output,
         BlockRoute, PeerRoute,
     },
-    service::{Bpv1Handle, Bpv1Ports, Bpv1Service},
+    service::{Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup},
     tree::VerifiedPart,
     unknown_parent::UnknownParentVerdict,
     wire::{
@@ -55,6 +56,7 @@ use super::{
 };
 
 use crate::zakura::{
+    memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig},
     transport::{framed_channel, Peer, Service},
     ServicePeerDirection, ZakuraPeerId,
 };
@@ -178,6 +180,56 @@ impl BlockVerifierPort for ScriptedVerifier {
     }
 }
 
+/// A block-verifier port that holds each block until the test opens its
+/// gate, then answers every block with one verdict. It records the hash of
+/// each block it receives.
+#[derive(Clone)]
+pub(super) struct GatedVerifier {
+    verdict: VerifierVerdict,
+    seen: Arc<Mutex<Vec<block::Hash>>>,
+    gate: watch::Sender<bool>,
+}
+
+impl GatedVerifier {
+    pub(super) fn new(verdict: VerifierVerdict) -> Self {
+        Self {
+            verdict,
+            seen: Arc::default(),
+            gate: watch::channel(false).0,
+        }
+    }
+
+    /// The hashes of the blocks submitted so far, in submission order.
+    pub(super) fn seen(&self) -> Vec<block::Hash> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Lets every held block and every later one through.
+    pub(super) fn open(&self) {
+        self.gate.send_replace(true);
+    }
+}
+
+impl BlockVerifierPort for GatedVerifier {
+    fn submit(&self, block: OwnedBlock, _work_id: WorkId) -> PortFuture<'_, VerifierVerdict> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(block.hash());
+        let mut gate = self.gate.subscribe();
+        let verdict = self.verdict;
+        Box::pin(async move {
+            // The verifier holds the block until its verdict.
+            let _held = block;
+            let _ = gate.wait_for(|open| *open).await;
+            verdict
+        })
+    }
+}
+
 /// A committed snapshot whose verified tip and best header are both at `height`.
 fn snapshot_at(height: u32) -> zakura_header_chain::EngineSnapshot {
     let tip = zakura_header_chain::Frontier {
@@ -253,7 +305,37 @@ impl Default for Bpv1Ports {
     }
 }
 
-/// Starts a service with the default config and `Have` pacing.
+/// A memory pool that holds only the `Propagation` reserve that `config`
+/// needs under `profile`, as the node plan sizes it.
+pub(super) fn propagation_pool(config: &ZakuraBpv1Config, profile: Profile) -> MemoryPool {
+    let reserve = PropagationReserve::new(config, profile, super::codec::coding_threads()).total();
+    MemoryPool::new(
+        PoolConfig::new(reserve, 0)
+            .with_consumer(Consumer::Propagation, ConsumerSpec::reserved(reserve)),
+    )
+}
+
+/// What a service with the default config and `Have` pacing needs to start.
+pub(super) fn startup(
+    profile: Profile,
+    network: Network,
+    id: NodeId,
+    ports: Bpv1Ports,
+    shutdown: &CancellationToken,
+) -> Bpv1Startup {
+    Bpv1Startup {
+        config: ZakuraBpv1Config::default(),
+        have_pacing: HavePacing::default(),
+        profile,
+        network,
+        local_node: id,
+        ports,
+        shutdown: shutdown.clone(),
+    }
+}
+
+/// Starts a service with the default config and `Have` pacing, funded by
+/// its own [`propagation_pool`].
 pub(super) fn start(
     profile: Profile,
     network: Network,
@@ -261,15 +343,8 @@ pub(super) fn start(
     ports: Bpv1Ports,
     shutdown: &CancellationToken,
 ) -> (Arc<Bpv1Service>, Bpv1Handle) {
-    Bpv1Service::start(
-        ZakuraBpv1Config::default(),
-        HavePacing::default(),
-        profile,
-        network,
-        id,
-        ports,
-        shutdown.clone(),
-    )
+    let pool = propagation_pool(&ZakuraBpv1Config::default(), profile);
+    Bpv1Service::start(startup(profile, network, id, ports, shutdown), pool)
 }
 
 /// Connects two services with sessions that end when `shutdown` ends.

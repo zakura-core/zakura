@@ -819,10 +819,15 @@ is today's Zakura logic.
   Zakura's acceptor also refuses when the `max_connections` cap is full, and
   ignores attempts once shutdown starts.
 
-  Inbound peers get Zakura's `max_connections` and `max_pending_handshakes`
-  caps less an outbound reserve of a quarter, rounded down but at least one
-  slot once a cap is 2 or more: 69 connections and 24 handshakes at the
-  defaults. The acceptor refuses once inbound connections
+  Inbound peers get Zakura's ordinary connection cap `N` and
+  `max_pending_handshakes` less an outbound reserve of a quarter, rounded
+  down but at least one slot once a cap is 2 or more. `N` is
+  `[network.zakura] max_connections`, 256 when unset, lowered to the
+  connections the memory plan funds with the required chain reactors
+  (`MemoryPlan::local_limits`). Inbound peers get `N - max(1, N / 4)`
+  connections and 24 of the default 32 handshakes. On Mainnet with the
+  default config, `N` is 115 on a 16 GiB host and 256 from 27 GiB up, so
+  inbound peers get 87 and 192 connections. The acceptor refuses once inbound connections
   fill their share. Rule 4 also counts `pending_total` with the inbound control
   handshakes against the inbound handshake share. The reserve stays free for
   this node's dials, so peers that dial
@@ -845,8 +850,9 @@ is today's Zakura logic.
   defaults) that refills over the dialer's shortest redial interval, 1 s, so
   every node the per-IP cap allows behind one address can redial once a
   second. It keeps one ledger for validated sources and one for unvalidated
-  sources, each bounded at `max_connections + max_pending_handshakes`
-  addresses (134 at the defaults). A ledger drops only full buckets, so
+  sources, each bounded at ADM-12's transport cap, `N + 10 +
+  max_pending_handshakes` addresses: 157 on a 16 GiB Mainnet host and 298
+  from 27 GiB up. A ledger drops only full buckets, so
   address churn can't erase debt. When the source's bucket is empty, or its
   ledger is full without it, the acceptor returns `Retry` for an unvalidated
   source and `Refuse` for a validated one. A spoofed Initial is never
@@ -945,9 +951,11 @@ is today's Zakura logic.
   - Discovery dials MUST leave one live slot below the inbound refusal
     threshold while inbound connections are under `max_inbound_connections`.
     Their ceiling is then
-    `max_connections.saturating_sub(dial_reserve).saturating_sub(1)`, 115 at
-    the defaults. Once inbound holds its cap, inbound can't use that slot, so
-    the ceiling is `max_connections.saturating_sub(dial_reserve)` (116).
+    `max_connections.saturating_sub(dial_reserve).saturating_sub(1)`. With
+    Zakura's settings (below), that is 148 on a 16 GiB Mainnet host and 289
+    from 27 GiB up. Once inbound holds its cap, inbound can't use that slot, so
+    the ceiling is `max_connections.saturating_sub(dial_reserve)` (149 and
+    290).
     `connect_discovery` caps its address list to this ceiling
     and atomically claims every attempt under it. A zero ceiling disables
     discovery dials and returns `ConnectionLimit`. Bootstrap and maintained
@@ -968,12 +976,14 @@ is today's Zakura logic.
     made the dialer spin.
 
   Zakura sets `max_connections` to its admitted-connection ceiling, the
-  ordinary cap plus ten places held for preferred gateways, plus
-  `max_pending_handshakes`: 256 + 10 + 32 = 298 when `[network.zakura]
-  max_connections` is unset (CTRL-26). The pool's `Sessions` consumer
-  decides how many of those connections memory funds. It sets
-  `max_inbound_connections` to its inbound connection and handshake shares
-  plus the gateway places (ADM-3). It sets `dial_reserve` to the slots
+  ordinary cap `N` (ADM-3) plus ten places held for preferred gateways, plus
+  `max_pending_handshakes`: `N + 10 + max_pending_handshakes` (CTRL-26). On
+  Mainnet with the default config, that is `115 + 10 + 32 = 157` on a
+  16 GiB host and `256 + 10 + 32 = 298` from 27 GiB up. The pool's
+  `Sessions` consumer decides how many of those connections memory funds.
+  It sets `max_inbound_connections` to its inbound connection and handshake
+  shares plus the gateway places (ADM-3): `87 + 10 + 24 = 121` on a 16 GiB
+  host and `192 + 10 + 24 = 226` from 27 GiB up. It sets `dial_reserve` to the slots
   inbound can't hold, capped at one discovery record's 8 addresses and at
   least one slot: 8 at the defaults. With inbound full, discovery's ceiling leaves it
   the whole outbound share, and the reserve still fits one maintained
@@ -1025,7 +1035,8 @@ is today's Zakura logic.
     those.
 
   Zakura sets `max_closing_connections` to twice ADM-12's
-  `max_connections`, 248 at the defaults. A peer that completes handshakes and
+  `max_connections`, `2 × (N + 10 + max_pending_handshakes)`: 314 on a
+  16 GiB Mainnet host and 596 from 27 GiB up. A peer that completes handshakes and
   gets rejected over and over can fill that allowance. Later closes then skip
   their drain, but the closed connections take no live slot, so admission
   and dials are unaffected by them. This replaces a table in which each closed
@@ -1200,7 +1211,7 @@ Rules for every key:
 | CTRL-5 | `stream_receive_window_bytes` | u32 | 16 MiB | 64 KiB – 256 MiB | `stream_receive_window` | The Iroh backend's constant |
 | CTRL-6 | `receive_window_bytes` | optional u32 | unset (32 MiB) | 64 KiB – 1 GiB | `receive_window` | The Iroh backend's constant; the window each connection starts with, which may be below CTRL-5. Unset lets an application choose a smaller handshake window, as Zakura's control share does |
 | CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant. It caps the leased send window (CTRL-26), and so the gated window (CTRL-42). |
-| CTRL-42 | `unsent_low_watermark_bytes` | optional u64 | unset | 16 KiB – CTRL-7 | `Connection::set_send_window` before each batch of events | **New in 0.45.** The connection task sets the send window to the congestion window, or the bytes in flight when larger, plus this value, capped at the send window the connection holds (CTRL-26), which CTRL-7 caps. `quinn-proto` then holds about this much stream data unsent once the congestion window is full, like Linux's `TCP_NOTSENT_LOWAT`, and the rest of a write waits in the handle's queue. Unset keeps the static CTRL-7 window. Off by default until a fleet trial measures it. |
+| CTRL-42 | `unsent_low_watermark_bytes` | optional u64 | unset | 16 KiB – CTRL-7 | `Connection::set_send_window` before each batch of events | **New in 0.45.** The connection task sets the send window to the congestion window, or the bytes in flight when larger, plus this value, capped at the send window the connection holds (CTRL-26), which CTRL-7 caps. `quinn-proto` then holds about this much stream data unsent once the congestion window is full, like Linux's `TCP_NOTSENT_LOWAT`, and the rest of a write waits in the handle's queue. Unset, the task gives `quinn-proto` the leased send window (CTRL-26) as it is. Off by default until a fleet trial measures it. |
 | CTRL-9 | `ack_frequency` | bool | `false` | — | `ack_frequency_config` | Sends ACK_FREQUENCY frames when `true` (WIRE-9) |
 | CTRL-10 | `idle_timeout_secs` | u32 | 150 | 30 – 600 | `max_idle_timeout` | The Iroh backend's constant. MUST exceed `keep_alive_interval_secs` × 3. |
 | CTRL-11 | `keep_alive_interval_secs` | u32 | 10 | 1 – 60 | `keep_alive_interval` | The Iroh backend's value |
@@ -3251,9 +3262,11 @@ Removed:
 
 Changed:
 
-- **ADM-12.** The transport cap is the admitted-connection ceiling (256 when
-  `max_connections` is unset) plus `max_pending_handshakes`. The pool's
-  `Sessions` consumer decides how many of those connections memory funds.
+- **ADM-12.** The transport cap is the admitted-connection ceiling, the
+  ordinary cap `N` plus ten gateway places, plus `max_pending_handshakes`.
+  `N` is `max_connections` (256 when unset), lowered to the connections the
+  memory plan funds. The pool's `Sessions` consumer decides how many of
+  those connections memory funds.
 - **§9.1, CTRL-26.** `max_connections` becomes an optional ceiling. A
   pending handshake holds 128 KiB of windows. Admission leases each
   connection's bases, requests lease their receive credit, and send windows

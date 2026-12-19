@@ -8,10 +8,19 @@
 
 ### Throughput and scope
 
-Message regulation MUST preserve high throughput. Implementations SHOULD rely on QUIC flow control,
-congestion control, and the protections in this specification. Implementations MUST bound message
-size, decoded allocations, active work, retained results, buffered bytes, and response authorization.
-They MUST apply node-wide resource bounds as well as per-peer bounds.
+Message regulation MUST preserve high throughput while the node's memory budget covers the work's
+demand. Implementations SHOULD rely on QUIC flow control, congestion control, and the protections
+in this specification. Implementations MUST bound message size, decoded allocations, active work,
+retained results, buffered bytes, and response authorization. They MUST apply node-wide resource
+bounds as well as per-peer bounds, and one node-wide memory budget (`[memory]`) MUST fund them.
+
+When the budget is smaller than the work's demand, a local memory limit MAY delay new requests,
+delay serving output, hold a send window below `2 × cwnd`, or refuse a connection or session. That
+bounds the budget's ledger at the cost of a peer's throughput. The budget's non-P2P base and
+allocator overhead are measured, not bounded, so the process's total resident memory is a target. A local memory limit MUST NOT count as a
+peer violation or cause a penalty. Reserved consumers (control, tip propagation and the consensus
+commit window) MUST NOT wait behind bulk demand. With BPv1 on, tip propagation's reserve MUST cover
+every byte BPv1 retains for its concurrent blocks.
 
 This specification does not require application-level byte-rate buckets, response-byte charges,
 refunds, or serving-rate refill timers. A future rate limit requires a measured resource cost that
@@ -1142,7 +1151,8 @@ never answers `NotFound`, and never closes a peer, because of its own load: a fu
 wait.
 
 The receiver judges a `Tx` by its id and length before it decodes the body. It drops a late answer,
-or one from a peer that started cooling, unread and without penalty.
+one from a peer that started cooling, or one this node has no memory for, unread and without
+penalty. It fetches a transaction it dropped for memory again later.
 
 #### Closes
 

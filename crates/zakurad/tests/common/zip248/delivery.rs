@@ -33,14 +33,14 @@ const PAYMENT: u64 = 100_000;
 /// The entry lengths that the delivery variant must carry unchanged: the shortest, the
 /// lengths on each side of the one-byte `compactSize` boundary and of the first fee
 /// chunk, an ML-KEM ciphertext, and the longest.
-const ENTRY_LENGTHS: [usize; 8] = [1, 252, 253, 271, 272, 273, 1088, 2048];
+const ENTRY_LENGTHS: [usize; 9] = [0, 1, 252, 253, 499, 500, 501, 1088, 2048];
 
 /// A Regtest network with NU8 from height 1 and NU9 at `nu9`.
 fn nu9_regtest(nu9: u32) -> Network {
     regtest_with(1, Some(nu9))
 }
 
-/// An entry of `len` bytes, each `fill`, so that entries of the same length differ.
+/// An entry of `len` bytes, each `fill`.
 fn entry(len: usize, fill: u8) -> Vec<u8> {
     vec![fill; len]
 }
@@ -348,7 +348,7 @@ fn with_delivery_of(tx: &Transaction, with: &Transaction) -> Result<Transaction>
 
 /// Returns the encoding of `tx`, a transaction of the delivery variant, with its entry
 /// length set to zero and everything else unchanged, so the entries that follow are bytes
-/// the decoder never reaches.
+/// left over after decoding all the empty entries.
 ///
 /// The entry length must fit in one byte, and the length and entries together must not
 /// occur elsewhere in the encoding, which entries of 32 random bytes make sure of.
@@ -576,8 +576,8 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
 
 /// After NU9 `(4, 2)` transactions are accepted, mined and served back with every
 /// delivery entry unchanged: one transaction for each length in [`ENTRY_LENGTHS`], each
-/// with two payments' entries and random filler of that length. A transaction whose
-/// entry length is zero has no valid encoding and is rejected.
+/// with two payments' entries and random filler of that length. Bytes following a zero
+/// entry length are rejected.
 pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -598,7 +598,7 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
             )?);
         }
 
-        // The zero length: the same transaction with its entry length set to zero.
+        // Declare empty entries but leave the original bytes in the effects.
         let coin = chain.coin().await?;
         let one_length = chain.transfer(
             &[Source::Coin(&coin)],
@@ -611,7 +611,7 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
             .send_rejected_bytes(&with_zero_entry_length(&one_length.tx)?)
             .await?;
         assert!(
-            message.contains("delivery entry length is zero"),
+            message.contains("trailing bytes in a v7 bundle payload"),
             "{message}"
         );
         assert!(mempool(&chain.node).await?.is_empty());
@@ -661,11 +661,11 @@ pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> 
             )
         };
 
-        // Two actions with 1,088-byte entries add four logical actions each.
+        // Two actions with 1,088-byte entries add three logical actions each.
         let coin = chain.coin().await?;
         let probe = build(&chain, &coin, Fee::Standard)?;
         let chunks = u32::try_from(zip317::delivery_chunks(&probe.tx))?;
-        assert_eq!(chunks, 8);
+        assert_eq!(chunks, 6);
         let actions = zip317::conventional_actions(&probe.tx);
         let marginal = zip317::MARGINAL_FEE;
 

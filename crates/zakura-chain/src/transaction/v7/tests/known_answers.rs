@@ -70,8 +70,7 @@ fn vectors_round_trip_and_match_known_digests() {
 #[test]
 fn delivery_vectors_round_trip_and_match_known_digests() {
     let _init_guard = zakura_test::init();
-    // The vectors cover the longest and shortest entries, the first length whose
-    // `compactSize` takes three bytes, and an ML-KEM ciphertext.
+    // The last two vectors commit to one and two empty entries respectively.
     let mut entry_lengths = Vec::new();
     for vector in DELIVERY_VECTORS {
         let tx = vector_transaction(&hex::decode(vector.tx).expect("vectors are hex"));
@@ -88,7 +87,7 @@ fn delivery_vectors_round_trip_and_match_known_digests() {
             .expect("a delivery vector has delivery entries");
         entry_lengths.push(delivery.entry_len());
     }
-    assert_eq!(entry_lengths, [2048, 1, 253, 1088]);
+    assert_eq!(entry_lengths, [2048, 1, 253, 1088, 0, 0]);
     assert_known_answers(DELIVERY_VECTORS);
 }
 

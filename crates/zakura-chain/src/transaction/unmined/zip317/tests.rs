@@ -617,7 +617,7 @@ fn delivery_transaction(actions: usize, entry_len: usize) -> Transaction {
     transaction
 }
 
-/// Each action of the delivery variant adds one logical action per started 272 bytes of
+/// Each action of the delivery variant adds one logical action per started 500 bytes of
 /// its entry, to the conventional fee and to the unpaid actions of a transaction that
 /// pays only for its actions.
 #[test]
@@ -625,9 +625,20 @@ fn zip317_counts_delivery_chunks() {
     use super::{delivery_chunks, MARGINAL_FEE};
 
     let _init_guard = zakura_test::init();
-    for (entry_len, chunks_per_entry) in
-        [(1, 1), (271, 1), (272, 1), (273, 2), (1088, 4), (2048, 8)]
-    {
+    for (entry_len, chunks_per_entry) in [
+        (0, 0),
+        (1, 1),
+        (499, 1),
+        (500, 1),
+        (501, 2),
+        (1088, 3),
+        (1120, 3),
+        (1188, 3),
+        (1600, 4),
+        (2000, 4),
+        (2001, 5),
+        (2048, 5),
+    ] {
         let transaction = delivery_transaction(3, entry_len);
         let chunks = 3 * chunks_per_entry;
         assert_eq!(delivery_chunks(&transaction), chunks, "{entry_len} bytes");

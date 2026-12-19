@@ -41,8 +41,8 @@ const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
 /// The size of one logical action's worth of Ironwood `delivery` entry, in bytes.
 ///
 /// Each action of a bundle of the delivery variant `(4, 2)` adds one logical action per
-/// started chunk of this many bytes of its entry, so a 1,088-byte entry adds four.
-pub const DELIVERY_CHUNK_SIZE: usize = 272;
+/// started chunk of this many bytes of its entry, so a 1,088-byte entry adds three.
+pub const DELIVERY_CHUNK_SIZE: usize = 500;
 
 /// The minimum fee for the block production weight ratio calculation, in zatoshis.
 /// If a transaction has a lower fee, this value is used instead.
@@ -229,7 +229,7 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
 }
 
 /// Returns the logical actions that the Ironwood `delivery` entries of `transaction` add:
-/// `nActions * ceil(deliveryLen / DELIVERY_CHUNK_SIZE)`, or zero without them.
+/// `nActions * ceil(opaquePayloadLen / DELIVERY_CHUNK_SIZE)`, or zero without them.
 pub fn delivery_chunks(transaction: &Transaction) -> usize {
     transaction
         .ironwood_shielded_data()

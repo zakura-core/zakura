@@ -518,6 +518,7 @@ fn rejects_malformed_delivery_entries() {
     assert!(actions >= 2, "the vector has several Ironwood actions");
     assert_accepted(&base.encode(), "one-byte entries");
     for (len, case) in [
+        (0, "empty entries"),
         (0xfc, "the longest one-byte length"),
         (0xfd, "the shortest three-byte length"),
         (2048, "2048-byte entries"),
@@ -530,8 +531,11 @@ fn rejects_malformed_delivery_entries() {
 
     let entries = one_byte_entries(actions);
     let mut cases = vec![
-        ([vec![0], vec![0; actions]].concat(), "a zero length"),
-        (vec![0], "a zero length without entries"),
+        (
+            [vec![0], vec![0; actions]].concat(),
+            "bytes after empty entries",
+        ),
+        (vec![0xfd, 0, 0], "a non-canonical zero length"),
         (entries_of(2049, actions), "2049-byte entries"),
         (compact_size(0xffff), "a length beyond the input"),
         (entries[..entries.len() - 1].to_vec(), "one entry missing"),

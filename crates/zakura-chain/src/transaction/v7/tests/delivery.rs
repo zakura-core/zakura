@@ -2,7 +2,7 @@
 //! encoding, digests and signature digests, as this node computes them.
 //!
 //! Its effecting data is variant 0's followed by one `compactSize` entry length,
-//! `deliveryLen`, and one entry of exactly that length per action. Apart from
+//! `opaquePayloadLen`, and one entry of exactly that length per action. Apart from
 //! [`common_agrees_with_the_delivery_digest_known_answers`], these tests use only this
 //! node's decoder, encoder, digests and signature digests.
 
@@ -41,14 +41,15 @@ const IRONWOOD: u64 = 4;
 /// The entry lengths that the round trip covers: the ends of the range, both sides of
 /// the one-byte `compactSize` limit and of the first fee chunk, and ML-KEM ciphertext
 /// sizes with and without a 32-byte tag.
-const LENGTHS: [usize; 11] = [
+const LENGTHS: [usize; 12] = [
+    0,
     1,
     32,
     252,
     253,
-    271,
-    272,
-    273,
+    499,
+    500,
+    501,
     1088,
     1120,
     1568,
@@ -88,8 +89,7 @@ fn ironwood_mut(tx: &mut Transaction) -> &mut orchard::ShieldedData {
     }
 }
 
-/// `count` delivery entries of `len` bytes each, whose contents differ from entry to
-/// entry.
+/// `count` delivery entries of `len` bytes each, distinct when nonempty.
 fn entries(len: usize, count: usize) -> Delivery {
     Delivery::new((0..count).map(|seed| {
         (0..len)
@@ -202,6 +202,7 @@ fn the_variant_follows_the_delivery_entries() {
     let delivery_variant = BundleKind::Ironwood(IronwoodVariant::Delivery);
     for (entry_len, kind) in [
         (None, BundleKind::Ironwood(IronwoodVariant::Base)),
+        (Some(0), delivery_variant),
         (Some(32), delivery_variant),
     ] {
         let tx = transaction(1, entry_len);
@@ -253,6 +254,7 @@ fn ironwood_auth_digest(tx: &Transaction) -> [u8; 32] {
 fn digests_commit_to_the_variant_and_the_delivery_entries() {
     let _init_guard = zakura_test::init();
     let base = transaction(3, None);
+    let empty = transaction(3, Some(0));
     let with_delivery = transaction(3, Some(1088));
     let mut changed = with_delivery.clone();
     let ironwood = ironwood_mut(&mut changed);
@@ -269,6 +271,8 @@ fn digests_commit_to_the_variant_and_the_delivery_entries() {
     );
 
     // The variant and every delivery byte change the transaction identifier.
+    assert_ne!(base.hash(), empty.hash());
+    assert_ne!(empty.hash(), with_delivery.hash());
     assert_ne!(base.hash(), with_delivery.hash());
     assert_ne!(with_delivery.hash(), changed.hash());
 
@@ -280,12 +284,19 @@ fn digests_commit_to_the_variant_and_the_delivery_entries() {
         ironwood_auth_digest(&with_delivery)
     );
     assert_ne!(base.auth_digest(), with_delivery.auth_digest());
+    assert_ne!(base.auth_digest(), empty.auth_digest());
+    assert_eq!(empty.auth_digest(), with_delivery.auth_digest());
     assert_eq!(with_delivery.auth_digest(), changed.auth_digest());
 
     // Every Ironwood signature digest changes with the variant and with each byte.
-    let [base_sighashes, sighashes, changed_sighashes] =
-        [&base, &with_delivery, &changed].map(ironwood_sighashes);
+    let [base_sighashes, empty_sighashes, sighashes, changed_sighashes] =
+        [&base, &empty, &with_delivery, &changed].map(ironwood_sighashes);
     for (index, digest) in sighashes.iter().enumerate() {
+        assert_ne!(
+            base_sighashes[index], empty_sighashes[index],
+            "signature {index}"
+        );
+        assert_ne!(*digest, empty_sighashes[index], "signature {index}");
         assert_ne!(*digest, base_sighashes[index], "signature {index}");
         assert_ne!(*digest, changed_sighashes[index], "signature {index}");
     }
@@ -364,8 +375,16 @@ fn delivery_digests_have_the_specified_shape() {
 
 /// The known answers for `ironwood_delivery_digest`, computed by an independent
 /// implementation: the entries, and the digest as hex.
-fn delivery_known_answers() -> [(Vec<Vec<u8>>, &'static str); 3] {
+fn delivery_known_answers() -> [(Vec<Vec<u8>>, &'static str); 5] {
     [
+        (
+            vec![vec![]],
+            "707a3141fcb15951514d3a6695b827c6f53f27806ace5610386908b90a9a23ed",
+        ),
+        (
+            vec![vec![], vec![]],
+            "c495ff287b8dfd1c799abe71e97763d48ec7ebf61c8ed45ead7c4baa0cb0522e",
+        ),
         (
             vec![vec![0xab]],
             "3f34e9506914b36b396c41323e00c2517383266491ee12c0277a88c615e2416d",
@@ -515,7 +534,6 @@ fn assert_ends_early(bytes: &[u8], case: &str) {
     }
 }
 
-const ZERO_LENGTH: &str = "an Ironwood bundle's delivery entry length is zero";
 const TOO_LONG: &str = "an Ironwood bundle's delivery entry length is above MAX_DELIVERY_LEN";
 const NON_CANONICAL: &str = "non-canonical CompactSize";
 const TRAILING: &str = "trailing bytes in a v7 bundle payload";
@@ -532,12 +550,16 @@ fn rejects_malformed_delivery_entries() {
     let valid = [3, 1, 2, 3, 4, 5, 6];
     decode(&delivery(&valid)).expect("two 3-byte entries decode");
 
-    // An entry length of zero, with or without bytes after it.
-    assert_rejected(&delivery(&[0]), "a zero length", ZERO_LENGTH);
+    decode(&delivery(&[0])).expect("one empty entry per action");
+    assert_rejected(
+        &delivery(&[0xfd, 0, 0]),
+        "a non-canonical zero",
+        NON_CANONICAL,
+    );
     assert_rejected(
         &delivery(&[0, 1, 2, 3, 4, 5, 6]),
         "a zero length followed by bytes",
-        ZERO_LENGTH,
+        TRAILING,
     );
 
     // A length above the maximum is rejected before the entries are read: with the
@@ -820,7 +842,7 @@ fn delivery_debug_output_is_short() {
     );
 }
 
-/// The checked constructor and deserialization refuse no entries, empty entries, entries
+/// The checked constructor and deserialization refuse no entries, entries
 /// above the maximum and entries of different lengths.
 #[test]
 fn delivery_entries_are_checked() {
@@ -832,11 +854,26 @@ fn delivery_entries_are_checked() {
     );
     assert_eq!(delivery.entries().len(), 2);
 
+    let empty = entries(0, 3);
+    assert_eq!(empty.entries().len(), 3);
+    let json = serde_json::to_string(&empty).expect("empty entries serialize");
+    assert_eq!(json, "[[],[],[]]");
+    assert_eq!(
+        serde_json::from_str::<Delivery>(&json).expect("empty entries deserialize"),
+        empty
+    );
+
     let none: [Vec<u8>; 0] = [];
     for (entries, expected) in [
         (none.to_vec(), DeliveryError::NoEntries),
-        (vec![vec![]], DeliveryError::Empty),
-        (vec![vec![], vec![]], DeliveryError::Empty),
+        (
+            vec![vec![], vec![1]],
+            DeliveryError::UnequalLengths {
+                expected: 0,
+                index: 1,
+                len: 1,
+            },
+        ),
         (
             vec![vec![0; MAX_DELIVERY_LEN + 1]],
             DeliveryError::TooLong {

@@ -273,8 +273,9 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
     finalize_node_hash(h)
 }
 
-/// `ironwood_delivery_digest`: the entry length `deliveryLen` as a `compactSize`, then
+/// `ironwood_delivery_digest`: the entry length `opaquePayloadLen` as a `compactSize`, then
 /// the hash of each action's `delivery` entry, in action order, with no count.
+/// At length zero each action still contributes the hash of the empty byte string.
 pub(super) fn ironwood_delivery_digest(delivery: &orchard::Delivery) -> [u8; 32] {
     let mut h = hasher(IRONWOOD_DELIVERY_PERSONALIZATION);
     CompactSizeMessage::try_from(delivery.entry_len())

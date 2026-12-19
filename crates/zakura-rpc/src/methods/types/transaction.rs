@@ -1746,7 +1746,8 @@ pub struct OrchardAction {
     #[getset(get_copy = "pub")]
     out_ciphertext: [u8; 80],
     /// The delivery entry of this action, present only in the delivery variant of the
-    /// v7 Ironwood bundle. Every entry of a bundle has the same length, at least 1 byte.
+    /// v7 Ironwood bundle. Entries share a length of 0 to 2,048 bytes. An empty
+    /// entry is the empty hex string, while the base variant omits this field.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

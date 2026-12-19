@@ -786,7 +786,7 @@ impl<'a> V7Ref<'a> {
 /// Decodes a v7 Orchard or Ironwood bundle from its effecting and authorizing payloads.
 ///
 /// The effecting data of the delivery variant of the Ironwood bundle ends with one
-/// `deliveryLen` and one `delivery` entry of that length per action, with no count of its
+/// `opaquePayloadLen` and one `delivery` entry of that length per action, with no count of its
 /// own.
 fn read_orchard(
     effect: &[u8],

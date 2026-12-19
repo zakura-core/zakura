@@ -284,17 +284,17 @@ pub const MAX_DELIVERY_LEN: usize = 2048;
 /// order, for the action's recipient, such as a key encapsulation ciphertext. Consensus
 /// never interprets them.
 ///
-/// Every entry has the same length, `deliveryLen`, of 1 to [`MAX_DELIVERY_LEN`] bytes.
-/// They are encoded as one canonical `compactSize` `deliveryLen` followed by the entries,
-/// which have no length of their own. [`Delivery::new`] is the only way to build one, so
-/// an empty entry or entries of different lengths cannot be represented.
+/// One canonical CompactSize `opaquePayloadLen` (0 to [`MAX_DELIVERY_LEN`] bytes)
+/// precedes `vOpaquePayloads`. A zero length still commits to one empty payload per
+/// action and selects variant 2. Variant 0 omits the length and payloads entirely.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "Vec<Vec<u8>>", into = "Vec<Vec<u8>>")]
 pub struct Delivery {
-    /// The length of every entry, `deliveryLen`.
+    /// The length of every entry, `opaquePayloadLen`.
     entry_len: usize,
-    /// The entries, concatenated in action order: a positive multiple of `entry_len`
-    /// bytes.
+    /// Empty payloads take no space, so the byte length cannot tell us their count.
+    entry_count: usize,
+    /// The entries concatenated in action order.
     bytes: Vec<u8>,
 }
 
@@ -332,9 +332,6 @@ pub enum DeliveryError {
     /// There are no entries, so there is no entry length.
     #[error("an Ironwood bundle has at least one delivery entry")]
     NoEntries,
-    /// The entries are empty: the entry length must be at least 1.
-    #[error("Ironwood delivery entries hold at least one byte")]
-    Empty,
     /// The entries are longer than [`MAX_DELIVERY_LEN`] bytes.
     #[error("Ironwood delivery entries hold at most {MAX_DELIVERY_LEN} bytes, not {len}")]
     TooLong {
@@ -355,7 +352,7 @@ pub enum DeliveryError {
 
 impl Delivery {
     /// Returns the delivery entries `entries`, in action order, or an error if there are
-    /// none, if they are empty or longer than [`MAX_DELIVERY_LEN`] bytes, or if their
+    /// none, if they are longer than [`MAX_DELIVERY_LEN`] bytes, or if their
     /// lengths differ.
     pub fn new<E: AsRef<[u8]>>(
         entries: impl IntoIterator<Item = E>,
@@ -367,57 +364,62 @@ impl Delivery {
         let mut bytes =
             Vec::with_capacity(entry_len.saturating_mul(entries.size_hint().0.saturating_add(1)));
         bytes.extend_from_slice(first.as_ref());
-        for (index, entry) in entries.enumerate() {
+        let mut entry_count = 1;
+        for entry in entries {
             let entry = entry.as_ref();
             if entry.len() != entry_len {
                 return Err(DeliveryError::UnequalLengths {
                     expected: entry_len,
-                    index: index + 1,
+                    index: entry_count,
                     len: entry.len(),
                 });
             }
             bytes.extend_from_slice(entry);
+            entry_count += 1;
         }
-        Ok(Self { entry_len, bytes })
+        Ok(Self {
+            entry_len,
+            entry_count,
+            bytes,
+        })
     }
 
-    /// Returns `len` if it is a valid entry length, from 1 to [`MAX_DELIVERY_LEN`].
+    /// Returns `len` if it is a valid entry length, from 0 to [`MAX_DELIVERY_LEN`].
     fn check_entry_len(len: usize) -> Result<usize, DeliveryError> {
         match len {
-            0 => Err(DeliveryError::Empty),
             len if len > MAX_DELIVERY_LEN => Err(DeliveryError::TooLong { len }),
             len => Ok(len),
         }
     }
 
-    /// Returns the length of every entry, `deliveryLen`.
+    /// Returns the length of every entry, `opaquePayloadLen`.
     pub fn entry_len(&self) -> usize {
         self.entry_len
     }
 
     /// Returns the number of entries.
     pub fn entry_count(&self) -> usize {
-        self.bytes.len() / self.entry_len
+        self.entry_count
     }
 
     /// Returns the entries, in action order.
-    pub fn entries(&self) -> std::slice::ChunksExact<'_, u8> {
-        self.bytes.chunks_exact(self.entry_len)
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &[u8]> + DoubleEndedIterator + Clone {
+        let len = self.entry_len;
+        (0..self.entry_count).map(move |i| &self.bytes[i * len..(i + 1) * len])
     }
 
     /// Reads delivery entries for `actions` actions: a canonical `compactSize`
-    /// `deliveryLen`, which is rejected unless it is from 1 to [`MAX_DELIVERY_LEN`] before
+    /// `opaquePayloadLen`, which is checked against [`MAX_DELIVERY_LEN`] before
     /// any entry is read or allocated, then `actions` entries of that length.
     pub(crate) fn read_for_actions<R: io::Read>(
         reader: &mut ZcashReader<R>,
         actions: usize,
     ) -> Result<Self, SerializationError> {
         let len = usize::from(reader.read_value::<CompactSizeMessage>()?);
-        let entry_len = Self::check_entry_len(len).map_err(|error| {
-            SerializationError::Parse(match error {
-                DeliveryError::Empty => "an Ironwood bundle's delivery entry length is zero",
-                _ => "an Ironwood bundle's delivery entry length is above MAX_DELIVERY_LEN",
-            })
+        let entry_len = Self::check_entry_len(len).map_err(|_| {
+            SerializationError::Parse(
+                "an Ironwood bundle's delivery entry length is above MAX_DELIVERY_LEN",
+            )
         })?;
         if actions == 0 {
             return Err(SerializationError::Parse(
@@ -434,6 +436,7 @@ impl Delivery {
             ))?;
         Ok(Self {
             entry_len,
+            entry_count: actions,
             bytes: reader.read_bytes(total)?,
         })
     }
@@ -454,7 +457,7 @@ impl From<Delivery> for Vec<Vec<u8>> {
 }
 
 impl ZcashSerialize for Delivery {
-    /// Writes `deliveryLen` as a `compactSize`, then the entries in action order.
+    /// Writes `opaquePayloadLen` as a `compactSize`, then the entries in action order.
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
         CompactSizeMessage::try_from(self.entry_len)?.zcash_serialize(&mut *writer)?;
         writer.write_all(&self.bytes)

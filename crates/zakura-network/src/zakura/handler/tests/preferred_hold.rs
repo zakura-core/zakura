@@ -1629,6 +1629,167 @@ fn a_swapped_gateway_leaves_its_held_place_to_the_new_one() {
     );
 }
 
+/// Review 4986063928 (F-1142): a full sessions share refuses a restarted
+/// peer's redial before registration, and the redial still evicts the
+/// stale connection the peer left, as registration's duplicate rule does.
+/// The stale connection's cleanup returns its charge, so the peer's next
+/// redial registers, as on a node without a memory budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redial_refused_for_session_memory_evicts_the_stale_incumbent() -> Result<(), BoxError> {
+    const TIMEOUT: Duration = Duration::from_secs(15);
+    let _guard = zakura_test::init();
+    let (handler, plan, pool) = funded_handler();
+    let limits = handler.limits.clone();
+    let server = LocalEndpointFactory::with_limits(&limits)
+        .endpoint(93_201)
+        .await?;
+    let client = LocalEndpointFactory::with_limits(&limits)
+        .endpoint(93_202)
+        .await?;
+    server.serve(
+        ZakuraProtocolHandler::new(
+            ZakuraSupervisorHandle::new(DEFAULT_ZAKURA_MAX_CONNS_PER_IP),
+            Network::Mainnet,
+            ZakuraHandshakeConfig::for_network(&Network::Mainnet),
+            limits.clone(),
+        )
+        .with_local_node_id(server.local_id()),
+    )?;
+    let address = LocalEndpointFactory::node_addr(&server).await;
+    let handler = handler.with_local_node_id(client.local_id());
+    let peer = ZakuraPeerId::from_node_id(server.local_id());
+
+    // The connection the peer left when it restarted: registered from the
+    // loopback address its redial comes from, charged a full connection,
+    // and older than the same-IP eviction gate.
+    let incumbent_token = CancellationToken::new();
+    let incumbent = registered_conn_id(
+        handler
+            .supervisor
+            .register(
+                0,
+                peer.clone(),
+                &[],
+                Some(IpAddr::from(Ipv4Addr::LOCALHOST)),
+                [0; TRANSCRIPT_HASH_BYTES],
+                incumbent_token.clone(),
+                CloseCause::new(),
+                ServicePeerDirection::Outbound,
+                ZAKURA_CAP_HEADER_SYNC,
+            )
+            .await,
+    );
+    let full = plan.bases.full_connection_bytes();
+    let funding = handler
+        .charge_session(
+            &pool,
+            &plan,
+            incumbent,
+            peer.node_id(),
+            ServicePeerDirection::Outbound,
+            full,
+        )
+        .expect("an empty share funds the incumbent");
+    let cleanup = RegisteredPeerCleanupGuard::new(
+        handler.supervisor.clone(),
+        handler.registry.clone(),
+        peer.clone(),
+        incumbent,
+        incumbent_token.clone(),
+    )
+    .with_session_funding(Some(Arc::new(funding)));
+    let cleanup = tokio::spawn({
+        let token = incumbent_token.clone();
+        async move {
+            token.cancelled().await;
+            cleanup.cleanup_registered_peer().await;
+        }
+    });
+    handler
+        .supervisor
+        .inner
+        .lock()
+        .await
+        .active_by_peer
+        .get_mut(&peer)
+        .expect("the incumbent is registered")
+        .registered_at = Instant::now()
+        .checked_sub(ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE + Duration::from_secs(1))
+        .expect("the clock started more than six seconds ago");
+
+    // Ordinary dials take the rest of the outbound share, to the byte.
+    let mut ordinary = fund_until_refused(
+        &handler,
+        &plan,
+        &pool,
+        1_000,
+        ServicePeerDirection::Outbound,
+    );
+    let room = lock_session_ledger(&handler.session_ledger)
+        .directions()
+        .fundable(
+            crate::zakura::memory::SessionSide::Outbound,
+            1,
+            plan.sessions_share,
+        );
+    if room > 0 {
+        ordinary.push(
+            handler
+                .charge_session(
+                    &pool,
+                    &plan,
+                    2_000,
+                    Some(new_node()),
+                    ServicePeerDirection::Outbound,
+                    // The room is under one connection's cost, a u64.
+                    room as u64,
+                )
+                .expect("the last bytes of the share fund a connection"),
+        );
+    }
+
+    let (_refused, _, serving) = super::connection::connect_holding_credits_and_serve(
+        &client,
+        address.clone(),
+        handler.clone(),
+        limits.clone(),
+        P2P_V2_ALPN,
+        TIMEOUT,
+        0,
+    )
+    .await?;
+    timeout(TIMEOUT, serving).await???;
+    assert!(
+        incumbent_token.is_cancelled(),
+        "the refused redial evicts the stale incumbent"
+    );
+    timeout(TIMEOUT, cleanup).await??;
+    assert!(!handler.supervisor.is_registered(&peer));
+
+    let mut registrations = handler.supervisor.registration_tx.subscribe();
+    let (connection, _, serving) = super::connection::connect_holding_credits_and_serve(
+        &client,
+        address,
+        handler.clone(),
+        limits,
+        P2P_V2_ALPN,
+        TIMEOUT,
+        0,
+    )
+    .await?;
+    let registration = timeout(TIMEOUT, registrations.recv()).await??;
+    assert_eq!(
+        registration.peer_id, peer,
+        "the incumbent's charge funds the next redial"
+    );
+
+    connection.close(0u32.into(), b"test complete");
+    timeout(TIMEOUT, serving).await???;
+    timeout(TIMEOUT, client.shutdown()).await?;
+    timeout(TIMEOUT, server.shutdown()).await?;
+    Ok(())
+}
+
 /// A node ID whose first 20 bytes are `prefix` and the rest `last`, so two
 /// such IDs can share a gateway ID.
 fn node_with_prefix(prefix: u8, last: u8) -> NodeId {

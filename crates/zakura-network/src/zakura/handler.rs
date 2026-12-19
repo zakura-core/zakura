@@ -1951,6 +1951,39 @@ impl ZakuraSupervisorState {
         self.ip_charges.get(&conn_id).copied()
     }
 
+    /// Whether `peer_id` is registered from `host`, so another connection of
+    /// `peer_id` from `host` is a same-IP redial.
+    fn is_same_ip_redial(&self, peer_id: &ZakuraPeerId, host: Option<IpAddr>) -> bool {
+        self.active_by_peer
+            .get(peer_id)
+            .is_some_and(|entry| self.host(entry.conn_id) == host)
+    }
+
+    /// Cancels `peer_id`'s registered connection once it is old enough to be
+    /// a stale connection that a restarted peer left behind. Its normal
+    /// cleanup then frees its slot and its memory in milliseconds, instead
+    /// of at the dead connection's QUIC idle timeout (~150 s). A young
+    /// incumbent stays, so simultaneous-open races don't flap.
+    ///
+    /// A same-IP redial is almost always a restarted peer reclaiming its own
+    /// slot, so it evicts after [`ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE`].
+    /// Any other redial waits [`ZAKURA_DUPLICATE_EVICT_MIN_AGE`].
+    fn evict_stale_incumbent(&self, peer_id: &ZakuraPeerId, same_ip_redial: bool) {
+        let evict_min_age = if same_ip_redial {
+            ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE
+        } else {
+            ZAKURA_DUPLICATE_EVICT_MIN_AGE
+        };
+        if let Some(entry) = self.active_by_peer.get(peer_id) {
+            if entry.registered_at.elapsed() >= evict_min_age
+                && !entry.disconnect_token.is_cancelled()
+            {
+                entry.disconnect_token.cancel();
+                metrics::counter!("zakura.p2p.conn.duplicate.evicted_stale").increment(1);
+            }
+        }
+    }
+
     /// Charges registration `conn_id` to `host` until [`Self::release_ip`].
     fn charge_ip(&mut self, conn_id: ZakuraConnId, host: Option<IpAddr>) {
         if let Some(host) = host {
@@ -2263,10 +2296,7 @@ impl ZakuraSupervisorHandle {
         // be evicted in milliseconds rather than blocking the peer until the
         // QUIC idle timeout (~150s), while still enforcing the target IP bucket
         // for a winning replacement that moved to a different full IP.
-        let same_ip_duplicate_redial = state
-            .active_by_peer
-            .get(&peer_id)
-            .is_some_and(|entry| state.host(entry.conn_id) == host);
+        let same_ip_duplicate_redial = state.is_same_ip_redial(&peer_id, host);
         if let Some(host) = host {
             if !state.ip_slots.counts().can_register(
                 host,
@@ -2342,38 +2372,26 @@ impl ZakuraSupervisorHandle {
             }
             AuthenticatedPeerRegistration::Duplicate => {
                 // A duplicate for an identity that already has a connection is
-                // almost always a restart or redial. If the incumbent has been
-                // registered long enough to be a stale connection left behind by
-                // a restarted peer, cancel it now so it tears down through its
-                // normal cleanup path and frees the slot in milliseconds; the
-                // peer's redial then takes the freed slot instead of waiting for
-                // the dead connection's QUIC idle timeout (~150s). A young
-                // incumbent is kept to avoid flapping on simultaneous-open races.
+                // almost always a restart or redial, so a stale incumbent goes.
                 // The newcomer is still closed (its redial reconnects cleanly
                 // once the slot is free), which avoids racing the incumbent's
-                // service-registration teardown.
-                //
-                // A same-IP redial is almost always a restarted peer reclaiming
-                // its own slot, so use a much smaller eviction gate for it: this
-                // is the fast path the per-IP admission exemption above is meant
-                // to enable, so a restarted peer recovers in seconds instead of
-                // being locked out until the incumbent's QUIC idle timeout.
-                let evict_min_age = if same_ip_duplicate_redial {
-                    ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE
-                } else {
-                    ZAKURA_DUPLICATE_EVICT_MIN_AGE
-                };
-                if let Some(entry) = state.active_by_peer.get(&peer_id) {
-                    if entry.registered_at.elapsed() >= evict_min_age
-                        && !entry.disconnect_token.is_cancelled()
-                    {
-                        entry.disconnect_token.cancel();
-                        metrics::counter!("zakura.p2p.conn.duplicate.evicted_stale").increment(1);
-                    }
-                }
+                // service-registration teardown. The per-IP admission
+                // exemption above lets a same-IP redial reach this fast path.
+                state.evict_stale_incumbent(&peer_id, same_ip_duplicate_redial);
                 ZakuraRegistration::Duplicate { peer_id }
             }
         }
+    }
+
+    /// Applies registration's stale-duplicate rule to a connection of
+    /// `peer_id` from `remote_ip` that admission refused before it reached
+    /// registration. A restarted peer's refused redial still evicts the dead
+    /// connection it left, whose cleanup returns that connection's memory for
+    /// the peer's next redial.
+    async fn evict_stale_incumbent(&self, peer_id: &ZakuraPeerId, remote_ip: Option<IpAddr>) {
+        let host = remote_ip.map(canonical_ip).map(admission_host);
+        let state = self.inner.lock().await;
+        state.evict_stale_incumbent(peer_id, state.is_same_ip_redial(peer_id, host));
     }
 
     /// Releases registration `conn_id`'s per-IP charge, and removes it from
@@ -5512,6 +5530,13 @@ impl ZakuraProtocolHandler {
                         "rejecting Zakura peer because Consumer::Sessions cannot fund transport and reactor session bases together"
                     );
                     metrics::counter!("zakura.p2p.conn.rejected.session_memory").increment(1);
+                    // A full sessions share refuses a restarted peer's redial
+                    // before registration, so the duplicate rule runs here.
+                    // Otherwise the dead connection would keep its memory,
+                    // and lock the peer out, until its QUIC idle timeout.
+                    self.supervisor
+                        .evict_stale_incumbent(&peer_id, remote_ip)
+                        .await;
                     #[cfg(any(test, zakura_sim))]
                     self.handshake_refused(&connection, "session_memory");
                     connection.close(VarInt::from_u32(ZAKURA_CLOSE_RESOURCE), b"session memory");

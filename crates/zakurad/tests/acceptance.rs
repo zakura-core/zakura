@@ -2805,10 +2805,10 @@ async fn regtest_delivery_transactions_across_a_reorg_below_nu9() -> Result<()> 
     common::zip248::delivery::delivery_transactions_across_a_reorg_below_nu9_test().await
 }
 
-/// A block whose coinbase has delivery entries is rejected after NU9.
+/// A signed coinbase with an opaque payload can be mined after NU9.
 #[tokio::test(flavor = "multi_thread")]
-async fn regtest_coinbase_with_delivery_fields_is_rejected_after_nu9() -> Result<()> {
-    common::zip248::delivery::coinbase_with_delivery_fields_is_rejected_after_nu9_test().await
+async fn regtest_coinbase_with_delivery_fields_is_mined_after_nu9() -> Result<()> {
+    common::zip248::delivery::coinbase_with_delivery_fields_is_mined_after_nu9_test().await
 }
 
 #[cfg(feature = "indexer-rpc")]

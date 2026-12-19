@@ -894,3 +894,52 @@ impl CommonBuilt {
             .map(|delivery| delivery.entries().map(<[u8]>::to_vec).collect())
     }
 }
+
+/// Rebuild an empty block's reward with the same issuance and funding streams.
+/// Attaching a payload to the template after signing would invalidate both signatures.
+pub(crate) fn coinbase_with_payload(net: &Network, template: &Transaction) -> Result<Transaction> {
+    use zcash_primitives::transaction::builder::V7CoinbaseConfig;
+
+    let tx = template.to_librustzcash_data(NetworkUpgrade::Nu9)?;
+    let coinbase = tx
+        .coinbase_bundle()
+        .ok_or_else(|| eyre!("expected a v7 coinbase"))?;
+    let config = V7CoinbaseConfig::new(
+        coinbase.block_subsidy(),
+        coinbase.lockbox_deposits().to_vec(),
+        Zatoshis::ZERO,
+    );
+    let mut builder = Builder::new(
+        net.clone(),
+        coinbase.block_height(),
+        BuildConfig::V7Coinbase(config),
+    );
+    if let Some(bundle) = tx.transparent_bundle() {
+        for output in &bundle.vout {
+            let address = output
+                .recipient_address()
+                .ok_or_else(|| eyre!("expected a funding stream address"))?;
+            builder.add_transparent_output(&address, output.value())?;
+        }
+    }
+    let reward = tx
+        .ironwood_bundle()
+        .ok_or_else(|| eyre!("expected an Ironwood reward"))?;
+    let value = zatoshis(u64::try_from(-i64::from(*reward.value_balance()))?)?;
+    let payload = DeliveryEntry::from_bytes(vec![0xd1])?;
+    let scheme = FixedEntries::new(payload.entry_len(), vec![payload], NonPaymentEntry::Random)?;
+    builder.enable_ironwood_delivery::<Infallible>(Box::new(scheme))?;
+    builder.add_ironwood_output::<Infallible>(
+        Some(orchard::keys::OutgoingViewingKey::from([0; 32])),
+        ironwood_address(),
+        value,
+        MemoBytes::empty(),
+    )?;
+    let built = CommonBuilt::new(builder.build_coinbase(
+        rand_10::rng(),
+        &NoSaplingProver,
+        &NoSaplingProver,
+    )?)?;
+    built.assert_digests_agree();
+    Ok(built.tx)
+}

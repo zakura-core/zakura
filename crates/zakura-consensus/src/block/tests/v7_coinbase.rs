@@ -781,11 +781,10 @@ async fn v7_null_prevout_fails_the_block_quick_checks() {
     );
 }
 
-/// A coinbase transaction whose Ironwood bundle carries delivery fields fails the block's
-/// quick checks with its own rule, after NU9 and before it, ahead of the coinbase output
-/// decryption check, which the same bundle without delivery fields fails instead.
+/// Both variants must pass ordinary coinbase output recovery, even for payloads
+/// outside the standard relay set.
 #[tokio::test]
-async fn v7_coinbase_with_delivery_fields_fails_the_block_quick_checks() {
+async fn v7_coinbase_payloads_do_not_bypass_output_recovery() {
     let _init_guard = zakura_test::init();
     let mut bundle = v5_transactions(Network::new_default_testnet().block_iter())
         .find_map(|transaction| transaction.orchard_shielded_data().cloned())
@@ -800,6 +799,22 @@ async fn v7_coinbase_with_delivery_fields_fails_the_block_quick_checks() {
         .expect("there is one entry per action");
     let block_with = |network: &Network, ironwood: ironwood::ShieldedData| {
         let mut block = mixed_block(network, 6_000);
+        // The mixed-block fixture defaults to NU8. All four transactions must
+        // name the branch active at this height to reach output recovery.
+        for tx in &mut block.transactions {
+            match Arc::make_mut(tx) {
+                Transaction::V5 {
+                    network_upgrade, ..
+                }
+                | Transaction::V6 {
+                    network_upgrade, ..
+                }
+                | Transaction::V7 {
+                    network_upgrade, ..
+                } => *network_upgrade = NetworkUpgrade::Nu9,
+                _ => unreachable!("mixed block contains only v5 through v7"),
+            }
+        }
         let coinbase = Arc::make_mut(&mut block.transactions[0]);
         let Transaction::V7 {
             ironwood_shielded_data,
@@ -824,37 +839,20 @@ async fn v7_coinbase_with_delivery_fields_fails_the_block_quick_checks() {
         test_nsm_reissuance_height: Some(Height(1_000)),
         ..Default::default()
     });
-    for network in [after_nu9, mixed_network()] {
-        let block = block_with(&network, with_fields.clone());
-        assert_eq!(
-            check::coinbase_is_first(&block).map(|_| ()),
-            Err(BlockError::Transaction(
-                TransactionError::CoinbaseHasIronwoodDelivery
-            ))
-        );
-        let result = check_proposal(&network, block).await;
+    for data in [bundle, with_fields] {
+        let block = block_with(&after_nu9, data);
+        check::coinbase_is_first(&block).expect("spends disabled");
+        let result = check_proposal(&after_nu9, block).await;
         assert!(
             matches!(
                 result,
-                Err(VerifyBlockError::Block {
-                    source: BlockError::Transaction(TransactionError::CoinbaseHasIronwoodDelivery),
-                })
+                Err(VerifyBlockError::Transaction(
+                    TransactionError::CoinbaseOutputsNotDecryptable
+                ))
             ),
-            "{network:?}: {result:?}"
+            "{result:?}"
         );
     }
-
-    let without_fields = block_with(&mixed_network(), bundle);
-    let result = check_proposal(&mixed_network(), without_fields).await;
-    assert!(
-        matches!(
-            result,
-            Err(VerifyBlockError::Transaction(
-                TransactionError::CoinbaseOutputsNotDecryptable
-            ))
-        ),
-        "{result:?}"
-    );
 }
 
 fn one_zatoshi() -> Amount<NonNegative> {

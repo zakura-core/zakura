@@ -32,8 +32,8 @@ const PAYMENT: u64 = 100_000;
 
 /// The entry lengths that the delivery variant must carry unchanged: the shortest, the
 /// lengths on each side of the one-byte `compactSize` boundary and of the first fee
-/// chunk, an ML-KEM ciphertext, and the longest.
-const ENTRY_LENGTHS: [usize; 9] = [0, 1, 252, 253, 499, 500, 501, 1088, 2048];
+/// chunk, an ML-KEM ciphertext with and without padding, and the longest.
+const ENTRY_LENGTHS: [usize; 10] = [0, 1, 252, 253, 499, 500, 501, 1088, 1120, 2048];
 
 /// A Regtest network with NU8 from height 1 and NU9 at `nu9`.
 fn nu9_regtest(nu9: u32) -> Network {
@@ -350,8 +350,7 @@ fn with_delivery_of(tx: &Transaction, with: &Transaction) -> Result<Transaction>
 /// length set to zero and everything else unchanged, so the entries that follow are bytes
 /// left over after decoding all the empty entries.
 ///
-/// The entry length must fit in one byte, and the length and entries together must not
-/// occur elsewhere in the encoding, which entries of 32 random bytes make sure of.
+/// The encoding must occur only once so that the mutation targets the payload length.
 fn with_zero_entry_length(tx: &Transaction) -> Result<Vec<u8>> {
     let delivery = tx
         .ironwood_shielded_data()
@@ -367,10 +366,8 @@ fn with_zero_entry_length(tx: &Transaction) -> Result<Vec<u8>> {
     let position = found
         .next()
         .ok_or_else(|| eyre!("the encoding holds the delivery entries"))?;
-    if found.next().is_some() || encoded_delivery[0] != u8::try_from(delivery.entry_len())? {
-        return Err(eyre!(
-            "the entries are unique and their length takes one byte"
-        ));
+    if found.next().is_some() {
+        return Err(eyre!("the encoded entries must be unique"));
     }
     bytes[position] = 0;
     Ok(bytes)
@@ -602,8 +599,8 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
         let coin = chain.coin().await?;
         let one_length = chain.transfer(
             &[Source::Coin(&coin)],
-            &[pay(&IronwoodKey::new(9), entry(32, 9))],
-            &Variant::Delivery(32),
+            &[pay(&IronwoodKey::new(9), entry(1120, 9))],
+            &Variant::Delivery(1120),
             2,
         )?;
         let message = chain
@@ -616,9 +613,21 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
         );
         assert!(mempool(&chain.node).await?.is_empty());
 
-        let txs: Vec<&Transaction> = built.iter().map(|built| &built.tx).collect();
-        chain.mine(&txs).await?;
         for (built, len) in built.iter().zip(ENTRY_LENGTHS) {
+            if matches!(len, 0 | 1120) {
+                chain.mine(&[&built.tx]).await?;
+            } else {
+                let message = chain.node.send_rejected(&built.tx).await?;
+                assert!(
+                    message.contains("non-standard Ironwood payload length"),
+                    "{message}"
+                );
+                // A block may include the same transaction the mempool refused.
+                let deltas = &built.tx.v7_fields().expect("v7").value_deltas;
+                chain
+                    .mine_directly(&built.tx, u64::try_from(-i64::from(deltas.fee))?)
+                    .await?;
+            }
             chain.assert_reads_back(built).await?;
             let fields = built
                 .delivery_fields()
@@ -654,14 +663,14 @@ pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> 
             chain.transfer_on(
                 &chain.net,
                 &[Source::Coin(coin)],
-                &[pay(&IronwoodKey::new(1), entry(1088, 1))],
-                &Variant::Delivery(1088),
+                &[pay(&IronwoodKey::new(1), entry(1120, 1))],
+                &Variant::Delivery(1120),
                 2,
                 fee,
             )
         };
 
-        // Two actions with 1,088-byte entries add three logical actions each.
+        // Two actions with 1,120-byte entries add three logical actions each.
         let coin = chain.coin().await?;
         let probe = build(&chain, &coin, Fee::Standard)?;
         let chunks = u32::try_from(zip317::delivery_chunks(&probe.tx))?;
@@ -702,7 +711,7 @@ pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> 
     .await?
 }
 
-/// One block holds three `(4, 2)` transactions, each with several actions and its own
+/// One block holds three `(4, 2)` transactions, each with several actions and a standard
 /// entry length, a `(4, 0)` transaction, and a transparent one.
 pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test() -> Result<()> {
     let _init_guard = zakura_test::init();
@@ -711,7 +720,7 @@ pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test(
         let to = |seed| IronwoodKey::new(seed);
 
         let mut built = Vec::new();
-        for (len, payments, actions) in [(2048, 3, 4), (253, 3, 3), (1088, 4, 6)] {
+        for (len, payments, actions) in [(1120, 3, 4), (0, 3, 3), (1120, 4, 6)] {
             let coin = chain.coin().await?;
             let payments: Vec<_> = (1u8..=payments)
                 .map(|fill| pay(&to(fill), entry(len, fill)))
@@ -726,7 +735,7 @@ pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test(
         let coin = chain.coin().await?;
         built.push(chain.transfer(
             &[Source::Coin(&coin)],
-            &[pay(&to(9), entry(2048, 9))],
+            &[pay(&to(9), Vec::new())],
             &Variant::Base,
             2,
         )?);
@@ -787,14 +796,14 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
             &[
                 Payment {
                     value: 3 * PAYMENT,
-                    ..pay(&owner, entry(40, 1))
+                    ..pay(&owner, entry(1120, 1))
                 },
                 Payment {
                     value: 3 * PAYMENT,
-                    ..pay(&owner, entry(40, 2))
+                    ..pay(&owner, entry(1120, 2))
                 },
             ],
-            &Variant::Delivery(40),
+            &Variant::Delivery(1120),
             2,
         )?;
         chain.mine(&[&shield.tx]).await?;
@@ -803,8 +812,8 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
 
         let into_delivery = chain.transfer(
             &[Source::Note(&notes[0])],
-            &[pay(&next_owner, entry(2048, 0xd2))],
-            &Variant::Delivery(2048),
+            &[pay(&next_owner, entry(1120, 0xd2))],
+            &Variant::Delivery(1120),
             2,
         )?;
         let into_base = chain.transfer(
@@ -876,8 +885,8 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
 
         let mut built = Vec::new();
         for (variant, lengths) in [
-            (Variant::Delivery(2048), vec![2048, 2048]),
-            (Variant::Delivery(1), vec![1, 1]),
+            (Variant::Delivery(1120), vec![1120, 1120]),
+            (Variant::Delivery(0), vec![0, 0]),
             (Variant::Base, vec![0]),
         ] {
             let coin = chain.coin().await?;
@@ -898,8 +907,8 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         let notes = owner.notes_in(&built[0])?;
         let spend = chain.transfer(
             &[Source::Note(&notes[0])],
-            &[pay(&IronwoodKey::new(2), entry(253, 2))],
-            &Variant::Delivery(253),
+            &[pay(&IronwoodKey::new(2), entry(1120, 2))],
+            &Variant::Delivery(1120),
             2,
         )?;
         chain.mine(&[&spend.tx]).await?;
@@ -925,8 +934,8 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         let notes = owner.notes_in(&built[1])?;
         let after = chain.transfer(
             &[Source::Note(&notes[0])],
-            &[pay(&IronwoodKey::new(3), entry(1, 3))],
-            &Variant::Delivery(1),
+            &[pay(&IronwoodKey::new(3), entry(1120, 3))],
+            &Variant::Delivery(1120),
             2,
         )?;
         chain.mine(&[&after.tx]).await?;
@@ -948,12 +957,12 @@ pub(crate) async fn delivery_fields_survive_a_restart_from_the_finalized_state_t
         let mut chain = DeliveryChain::start(2, 1).await?;
         let coin = chain.coin().await?;
         let payments: Vec<_> = (1u8..=3)
-            .map(|fill| pay(&IronwoodKey::new(fill), entry(1088, fill)))
+            .map(|fill| pay(&IronwoodKey::new(fill), entry(1120, fill)))
             .collect();
         let built = chain.transfer(
             &[Source::Coin(&coin)],
             &payments,
-            &Variant::Delivery(1088),
+            &Variant::Delivery(1120),
             4,
         )?;
         chain.mine(&[&built.tx]).await?;
@@ -1000,7 +1009,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         chain.generate(NU9 - 1 - chain.tip).await?;
         assert_eq!(chain.next_height(), Height(NU9));
         let owner = IronwoodKey::new(1);
-        let delivery = Variant::Delivery(100);
+        let delivery = Variant::Delivery(1120);
 
         // Block NU9 mines a (4, 2) and a (4, 0) transaction.
         let mut coins = Vec::new();
@@ -1009,7 +1018,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         }
         let mined_delivery = chain.transfer(
             &[Source::Coin(&coins[0])],
-            &[pay(&owner, entry(100, 1))],
+            &[pay(&owner, entry(1120, 1))],
             &delivery,
             2,
         )?;
@@ -1024,7 +1033,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         // A (4, 2) and a (4, 0) transaction wait in the mempool for the next block.
         let pending_delivery = chain.transfer(
             &[Source::Coin(&coins[2])],
-            &[pay(&owner, entry(100, 2))],
+            &[pay(&owner, entry(1120, 2))],
             &delivery,
             2,
         )?;
@@ -1077,7 +1086,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         let fresh = chain.transfer_on(
             &nu9_regtest(chain.next_height().0),
             &[Source::Coin(&coins[4])],
-            &[pay(&owner, entry(100, 5))],
+            &[pay(&owner, entry(1120, 5))],
             &delivery,
             2,
             Fee::Standard,
@@ -1133,7 +1142,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         // Its coin is unspent in the new chain, so a new (4, 2) transaction spends it.
         let again = chain.transfer(
             &[Source::Coin(&coins[0])],
-            &[pay(&owner, entry(100, 3))],
+            &[pay(&owner, entry(1120, 3))],
             &delivery,
             2,
         )?;
@@ -1172,67 +1181,33 @@ fn json_number(value: u32) -> Value {
     Value::from(value)
 }
 
-/// After NU9 a block whose coinbase carries an Ironwood bundle with delivery entries is
-/// rejected, while the same block without them, whose coinbase pays the unified miner
-/// address through a variant 0 Ironwood bundle, is valid and mined.
-pub(crate) async fn coinbase_with_delivery_fields_is_rejected_after_nu9_test() -> Result<()> {
+/// A miner can attach a nonstandard payload before signing an ordinary recoverable reward.
+pub(crate) async fn coinbase_with_delivery_fields_is_mined_after_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         let net = nu9_regtest(2);
         let config = node_config(&net)?.with(MinerAddressType::Unified);
-        let mut node = Node::start(testdir()?, config).await?;
+        let node = Node::start(testdir()?, config).await?;
         // Height 1 pays a ZIP 271 lockbox disbursement, so its coinbase is v6.
         node.rpc.mine_proposed_block(&net).await?;
 
         let template = node.template().await?;
-        let control = template_block_with_coinbase(&template, &net, |coinbase| {
-            coinbase
-                .ironwood_shielded_data()
-                .filter(|bundle| bundle.delivery().is_none())
-                .map(|_| ())
-                .ok_or_else(|| eyre!("the template's coinbase pays through variant 0 Ironwood"))
-        })?;
-        let with_fields = template_block_with_coinbase(&template, &net, |coinbase| {
-            let Transaction::V7 {
-                ironwood_shielded_data: Some(bundle),
-                ..
-            } = coinbase
-            else {
-                return Err(eyre!("the template's v7 coinbase pays through Ironwood"));
-            };
-            let entries = zakura_chain::orchard::Delivery::new(vec![[0xd1]; bundle.actions.len()])?;
-            **bundle = bundle.as_ref().clone().with_delivery(entries)?;
+        let block = template_block_with_coinbase(&template, &net, |coinbase| {
+            *coinbase = wallet::coinbase_with_payload(&net, coinbase)?;
             Ok(())
         })?;
+        assert_eq!(block.coinbase_height(), Some(Height(2)));
         assert_eq!(
-            control.coinbase_height(),
-            Some(Height(2)),
-            "the block is after NU9"
-        );
-
-        assert_block_rejected(
-            &mut node,
-            &with_fields,
-            "block-source-block-source-transaction-coinbasehasironwooddelivery",
-            "CoinbaseHasIronwoodDelivery",
-        )
-        .await?;
-
-        // Without the entries, the same block is valid.
-        assert_eq!(
-            node.rpc.propose(&control).await?,
+            node.rpc.propose(&block).await?,
             BlockProposalResponse::Valid
         );
         assert_eq!(
-            node.rpc.submit_block_response(&control).await?,
+            node.rpc.submit_block_response(&block).await?,
             SubmitBlockResponse::Accepted
         );
-        assert_eq!(
-            node.call("getbestblockhash", "[]".to_owned()).await?,
-            Value::from(control.hash().to_string()),
-        );
-        let json = node.verbose_tx(control.transactions[0].hash()).await?;
-        assert_eq!(value_pool_variant(&json, IRONWOOD)?, 0);
+        let json = node.verbose_tx(block.transactions[0].hash()).await?;
+        assert_eq!(value_pool_variant(&json, IRONWOOD)?, 2);
+        assert_eq!(json["ironwood"]["actions"][0]["delivery"], "d1");
 
         node.stop()?;
         Ok(())

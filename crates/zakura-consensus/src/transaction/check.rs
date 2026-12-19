@@ -512,23 +512,18 @@ pub fn coinbase_has_no_sapling_outputs(
     Ok(())
 }
 
-/// Checks that a coinbase transaction has no Ironwood delivery fields, at any height.
-///
-/// # Consensus
-///
-/// The delivery variant `(4, 2)` of the v7 Ironwood bundle is never valid in a coinbase
-/// transaction. Before NU9 the bundle availability rule also rejects it; this error names
-/// the coinbase rule wherever both apply, and the block verifier runs it before the
-/// coinbase output decryption check, so neither can hide it.
-pub fn coinbase_has_no_ironwood_delivery(tx: &Transaction) -> Result<(), TransactionError> {
-    if tx.is_coinbase()
-        && tx
-            .ironwood_shielded_data()
-            .is_some_and(|ironwood| ironwood.delivery().is_some())
+/// Initial standard relay policy for opaque Ironwood payloads. Block verification
+/// accepts the full consensus range, independent of local relay policy.
+pub fn mempool_standard_ironwood_payloads(tx: &Transaction) -> Result<(), TransactionError> {
+    if let Some(payloads) = tx
+        .ironwood_shielded_data()
+        .and_then(|bundle| bundle.delivery())
     {
-        return Err(TransactionError::CoinbaseHasIronwoodDelivery);
+        let len = payloads.entry_len();
+        if !matches!(len, 0 | 1_120) {
+            return Err(TransactionError::NonStandardIronwoodPayload { len });
+        }
     }
-
     Ok(())
 }
 

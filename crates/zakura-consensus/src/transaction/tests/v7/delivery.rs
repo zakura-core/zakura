@@ -21,11 +21,15 @@ fn nu9_network() -> Network {
 static SHIELDING_AT_NU9: LazyLock<Signed> =
     LazyLock::new(|| build_ironwood_shielding_at(nu9_network(), NU9_HEIGHT));
 
-/// `tx` with one 1,088-byte delivery entry per Ironwood action and the branch ID of
+/// `tx` with one 1,120-byte delivery entry per Ironwood action and the branch ID of
 /// `network_upgrade`, after a round trip through its encoding, as a peer sends it.
 ///
 /// The entries change the transaction's digests, so its signatures no longer verify.
 fn carrying_delivery(tx: &Transaction, network_upgrade: NetworkUpgrade) -> Transaction {
+    carrying_payloads(tx, network_upgrade, 1120)
+}
+
+fn carrying_payloads(tx: &Transaction, network_upgrade: NetworkUpgrade, len: usize) -> Transaction {
     let mut tx = tx.clone();
     let Transaction::V7 {
         network_upgrade: upgrade,
@@ -36,7 +40,7 @@ fn carrying_delivery(tx: &Transaction, network_upgrade: NetworkUpgrade) -> Trans
         unreachable!("the fixtures are v7 transactions with an Ironwood bundle");
     };
     *upgrade = network_upgrade;
-    let entries = ironwood::Delivery::new(vec![vec![0xd1; 1088]; bundle.actions.len()])
+    let entries = ironwood::Delivery::new(vec![vec![0xd1; len]; bundle.actions.len()])
         .expect("an Ironwood bundle has an action, and the entries have one valid length");
     **bundle = bundle
         .as_ref()
@@ -247,28 +251,28 @@ fn coinbase_with_ironwood(delivery: bool) -> Transaction {
     tx
 }
 
-/// A coinbase transaction with delivery fields fails with its own rule after NU9, where
-/// the delivery variant is active.
-#[tokio::test]
-async fn coinbase_with_delivery_fields_is_rejected_after_nu9() {
-    let _init_guard = zakura_test::init();
-    let network = nu9_network();
-
-    let with_fields = coinbase_with_ironwood(true);
-    assert_eq!(
-        check::coinbase_has_no_ironwood_delivery(&with_fields),
-        Err(TransactionError::CoinbaseHasIronwoodDelivery)
-    );
-    assert_eq!(
-        verify_in_block_of(&network, with_fields, HashMap::new(), NU9_HEIGHT).await,
-        Err(TransactionError::CoinbaseHasIronwoodDelivery)
-    );
-
-    // Only the delivery fields break the rule, and only in a coinbase transaction.
-    assert_eq!(
-        check::coinbase_has_no_ironwood_delivery(&coinbase_with_ironwood(false)),
-        Ok(())
-    );
-    let transfer = carrying_delivery(&SHIELDING_AT_NU9.tx, NetworkUpgrade::Nu9);
-    assert_eq!(check::coinbase_has_no_ironwood_delivery(&transfer), Ok(()));
+#[test]
+fn coinbase_checks_and_relay_policy_are_independent() {
+    for delivery in [false, true] {
+        let tx = coinbase_with_ironwood(delivery);
+        assert_eq!(check::coinbase_tx_no_prevout_joinsplit_spend(&tx), Ok(()));
+        assert_eq!(
+            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu9),
+            Ok(())
+        );
+    }
+    let base = &SHIELDING_AT_NU9.tx;
+    assert_eq!(check::mempool_standard_ironwood_payloads(base), Ok(()));
+    for len in [0, 1, 1088, 1119, 1120, 1121, 2048] {
+        let tx = carrying_payloads(base, NetworkUpgrade::Nu9, len);
+        assert_eq!(
+            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu9),
+            Ok(())
+        );
+        let expected = match len {
+            0 | 1120 => Ok(()),
+            _ => Err(TransactionError::NonStandardIronwoodPayload { len }),
+        };
+        assert_eq!(check::mempool_standard_ironwood_payloads(&tx), expected);
+    }
 }

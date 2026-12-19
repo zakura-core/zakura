@@ -9,8 +9,8 @@
 //!   `zcash_primitives` checks when decoding. These are the ZIP 248 bundle-local rules (a
 //!   transparent or coinbase delta without its bundle, and a coinbase transaction that
 //!   spends from a pool, except Sapling spends, which both decoders reject), bundle
-//!   availability (an NSM delta, and the Ironwood delivery variant before NU9), the
-//!   delivery variant in a coinbase transaction, and the ZIP 203 expiry height range.
+//!   availability (an NSM delta, and the Ironwood delivery variant before NU9), and
+//!   the ZIP 203 expiry height range.
 //!
 //! The mutations start from both the variant 0 vectors and the Ironwood delivery variant
 //! vectors, and the delivery data, its entry length and entries, gets every mutation at
@@ -375,7 +375,9 @@ fn bundle_local_rules_are_the_known_divergence() {
     coinbase
         .effects
         .insert(0, v7_coinbase_envelope(1).effects[1].clone());
-    cases.push(("a coinbase transaction with the delivery variant", coinbase));
+    assert_eq!(compare(&coinbase.encode()), Ok(Outcome::BothAccept));
+    coinbase.effect_mut(4)[flags] |= 1;
+    cases.push(("Ironwood variant 2 coinbase with spends enabled", coinbase));
 
     for (case, envelope) in cases {
         assert_eq!(

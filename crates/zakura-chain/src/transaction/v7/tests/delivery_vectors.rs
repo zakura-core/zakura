@@ -599,52 +599,52 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
             "76a9141c1d1e1f202122232425262728292a2b2c2d2e2f88ac",
             "a9143b3c3d3e3f404142434445464748494a4b4c4d4e87",
         ],
-        txid: "c4f39e8a1fb0926573f382e9e91641b2d678c4bf6c6298da64ae19efba987e36",
+        txid: "fa44178272798650e45c9b077c53c2431ae4593747d1f8a3d73a7323e6444dea",
         auth_digest: "5060f8c7933f5aa5e63d9b5268a0051ced3759f17654b8fe0636e97ccccc09d6",
         sighashes: &[
             (
                 "t 0",
-                "3c35f5ed552f519920260de88f939f7e0485bfd2afc4118b7794eb2df89585ee",
+                "fb4b2a5ac2dc92e2be51108948681423aafc0c3cd4ff1cfb37af06674d479102",
             ),
             (
                 "t 1",
-                "d0dbc1801d23546128d9a3e393f8d091c81f2c15d983d654070f00b67a635bd9",
+                "19571524e056bc139732aa99a5853d6bf703a30115f3e6f7c5c6049f4d8a0c5f",
             ),
             (
                 "s 2 0",
-                "d50141498f2e6398272cd64b0fc7fe6cfd1f16b33e4e3ad03655db608b4de890",
+                "59124db4c02dea8fd5d125d4c7383eb7b316e85b36001096b5584d3bdf358546",
             ),
             (
                 "s 2 1",
-                "b3b00bd9b5ca921b3e0d60f5e6a63e487a45089ef7708644f388b3d147e23118",
+                "1fbca9ddae017fa42bd500f255591ea303bd036a34a29e2b0f1cde7aad456531",
             ),
             (
                 "s 2 b",
-                "3d7c8bc74c9d6f67ed7a3fdf1994b8f07c12229f447fb77ff0e0a2e907ad2a16",
+                "4002c3bf90a1bafdcc9490558dda0b15ff797e9bfb0ee320769dcf73e3c6953e",
             ),
             (
                 "s 3 0",
-                "f108e9bf1117eda4ea2f8da19c818aa2c8d5e137a50337d329f5520545bdd9fa",
+                "85d5d8e66f176d46a9038497efb30b2e5e057d6aa31a8013ed2f2f366e7aea27",
             ),
             (
                 "s 3 1",
-                "6e2cf410d31743cfb3516601cf1d209f78f07092a2b42fd4f01876a93fda2142",
+                "f3ff86ed0dc2540959e47e42828012f084cf04677d7a5d2b033c828b471e2303",
             ),
             (
                 "s 3 b",
-                "f58c0b106c323462644c0592a1afc26279661bf33fc6472c0020f5daddcac856",
+                "f5bdacfbbf6e047342a6e4eb23cd3a22ed359fae70d36a878f06c23d2ad0f94c",
             ),
             (
                 "s 4 0",
-                "ee38c57e2e5be16256881f15e04427b9b4dbad0833ed364ae55e28fd44af0910",
+                "343c43137038291d0cf9f640313c403ca105cfc198fcf85499ceee1c65ae4a48",
             ),
             (
                 "s 4 1",
-                "45ddf3a3938f6a82795984d4e57d33739716ef6680a59c7c5f2da9d436ae0005",
+                "e553580109c416a21c121bc5ead2a7e9bf4c5eb4e11d72053d1bf2f5e9023757",
             ),
             (
                 "s 4 b",
-                "9f6c14db0a8e177b8fc787dd2bd13263055f7300d04c2ce6c83273a2e56fe7a1",
+                "89902fa49a25712b363a0c37e566d616471c7930c45cc987c26eef52b4dc264c",
             ),
         ],
     },
@@ -883,32 +883,32 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
             "a9143b3c3d3e3f404142434445464748494a4b4c4d4e87",
             "76a9145a5b5c5d5e5f606162636465666768696a6b6c6d88ac",
         ],
-        txid: "b6a1f0cc578b8615a43205527fa666f2eed111d856ea25e57e5c8536da07dd5b",
+        txid: "ef228c63bfdf9d0736734d773a551ad1bef33a87e2e31045c28ae0ce61610a85",
         auth_digest: "388e1944556fe9e4d61202bcde7676c628839906931d70bcb5e858fcd99927c7",
         sighashes: &[
             (
                 "t 0",
-                "8d8a254f890c2e934ae6fb9899dcad9a5786c6eb587eb5eb02528f630968447d",
+                "a568ee100c8723fb4ee40d59c5db84928851e5b526584f96887c1c894d556883",
             ),
             (
                 "t 1",
-                "ee9e2de8a081c26fc0c3a6cf37071a3754b821f578f5db70f519240f27711a08",
+                "7737ad3848eb02f9c7c6f1251c8e2e902bac5fefb1be2820be7a7bfaa3eb55af",
             ),
             (
                 "t 2",
-                "c89852bcb5729091ef68ff5e48326a15db0a4937b3b35843df37063559ad3124",
+                "64ba36523f00554d3d23a361ea14f9547f7eecd907e6165140217fb787ce346f",
             ),
             (
                 "s 4 0",
-                "62910b54ebf6c3757573ad41939f6b618a264581e03afe069f7c6b39277af9c6",
+                "5d0d968503af4d6976d1e060c0b2cef5d9ac66207f3645d3a4c6f7b15588fbd9",
             ),
             (
                 "s 4 1",
-                "56174a978e7c3d9b4ae7c051b5fb3e783b88d64cbd8e9c0cfe57ddfc5583bb07",
+                "e49c2d4254fe7df96af5723698baa9238393017321caf2efaba95da6dd398a44",
             ),
             (
                 "s 4 b",
-                "834b124f95062cdf53c5b71498047a5326c61013aa0c92c2e59cfe9d18e156c9",
+                "be9fe5e9720109a45cabcbf97057a4fccb9e1155a1317dc237d723e10ca460b0",
             ),
         ],
     },
@@ -1154,32 +1154,32 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
             "a9143b3c3d3e3f404142434445464748494a4b4c4d4e87",
             "76a9145a5b5c5d5e5f606162636465666768696a6b6c6d88ac",
         ],
-        txid: "74288e8a3de876b52b96e6479083b7d542179ebc399f8f5f76f28311084d0f01",
+        txid: "c1c063c1b133220351371e495775229d9b2bb149b4012f1ac4cd06c8266e25ed",
         auth_digest: "00f82b88ef6b49e41051d283c97bfd8264f817e7571c98f58fe903d298a81b2c",
         sighashes: &[
             (
                 "t 0",
-                "4fd0c80f0b33e0c3753f1cdfa212b8de04e7d82f5eac62d13110f8c8c0036769",
+                "788868f95174d9a6e3d64c2c162cbf7cef94e9263f035bde3e623ff44672c8c6",
             ),
             (
                 "t 1",
-                "0082eb124c3b56ff98d28ef6728943b8700fbda6aee35f0fd3358d1d265f408e",
+                "18bdab2140c5f8c0eebaf2e2b2e960dcfacf277405a575a3049ad5754241751d",
             ),
             (
                 "t 2",
-                "b3d8ec8ef7833a98f9da4e18f844121ffbd15eabb3b5056b2253823ac02cf4f9",
+                "9a0abddc10bc1c5704113f011b478e650dec165403c9f22218b1a8feefc7c726",
             ),
             (
                 "s 4 0",
-                "616c09fd9e7aa85429099a1a54d477e9f4fdc8c0501a3c7f675984e3c1935a8a",
+                "1f3fbe4d518f2926d92c1c1154bec940ec2cd9683c919e5555686dd959100eb9",
             ),
             (
                 "s 4 1",
-                "219ae9d5df960b0ce90c0e0720fec9d9ca363136ecdb2bec35eb727501783061",
+                "86c52588adec37641cc8ac8d677480e2faf1ea1d1a82ff0e7991d3ead43787f1",
             ),
             (
                 "s 4 b",
-                "eb626797102b91f3de3b653a95c71ff11b72f8d6cc8d51a285c39e145c4ce9ab",
+                "8ce01d087df8f56827c65d8fe5c666668ec27f8e4f519235d2b7662a97da57c1",
             ),
         ],
     },
@@ -1731,52 +1731,52 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
             "76a9141c1d1e1f202122232425262728292a2b2c2d2e2f88ac",
             "a9143b3c3d3e3f404142434445464748494a4b4c4d4e87",
         ],
-        txid: "13e431f3049f5a64071c9ad566c5c512ff3e512468637d8f2671ea0c3e9b5be0",
+        txid: "81c42637163b2d6089c4bdce1ae9ea8364635cb0cff53a98d724fae003ba8b1b",
         auth_digest: "46e9dd782199ef22cb297b97667a9c3a14fe2aceaef140f27f706b7e393f50d6",
         sighashes: &[
             (
                 "t 0",
-                "807509ed543d183427054d21a29e8adeece5c7199a22836c8406cd2614613a1e",
+                "0d812a4346aab94ae51ba48014770874d337c1b748af6cf9bd6c57e6678dc76f",
             ),
             (
                 "t 1",
-                "26fd494cb074c65c6326e2ce68962f106a3942d69333cc8ecbfde99fc0a941da",
+                "86ecd889a00a5e6fcd82b1b2426cc35d42e4f202bee1c774b43330ac4b3cf1a6",
             ),
             (
                 "s 2 0",
-                "de8e553b7247380b8559bf02fb3f5e9b2beb79a3585b789ad724f6dc5936f294",
+                "823b248ef1ea63eaa60e86fb15d30812d763df014dce1ff6f5fabc0e34de27aa",
             ),
             (
                 "s 2 1",
-                "0e1c7371946e8f8cd4e3d1fc9a6d2419d7c98d336284c6da757c1d851a37c3ea",
+                "cbc05da3ffa8a776c26f8c1c311693ac09d44879095f7f558a61bb64295103fa",
             ),
             (
                 "s 2 b",
-                "139c7259dc1a1f6f94bb16cdb2efbadfd129a8693d49ed146c344eb256d8ce4a",
+                "062b1e34eba15ceb59d4aa816aaa41347fb276b7d7a68be477ae90be1a08a824",
             ),
             (
                 "s 3 0",
-                "08233d2401c9d31ce07080eec832ab69848c5f0b20637074c40b02b91ec823a6",
+                "24442122fc2d69b25eb4c4497ecac06361baa5da8c3a61c198d8416702dbf56e",
             ),
             (
                 "s 3 1",
-                "aab9ed1038f05a8900d9d71c861fbf45b46e3845aebc2e9302ae8b115872e59e",
+                "1652460e38ab80bf4cb169ed36dd7e9cc8154a9e12800291947acf6af0999927",
             ),
             (
                 "s 3 b",
-                "d7e9efa64fcbacb83f41d655f98b36d59d35c4e724d2f05e3e2225003071c853",
+                "633aa1e9f1a56bc6d74d47f7b723b863c6212295f7b8ea197adfee6c0113f13a",
             ),
             (
                 "s 4 0",
-                "174db0fc70081047251124b3e99080e2f4c43392cfe525abbc10820519195108",
+                "d75ca2a2bc36eb676460b7f45647af617c4a194cd5ce1f4e502e8cd9fbaaec73",
             ),
             (
                 "s 4 1",
-                "b6889400a0e22d97a8e5ab0e724f6f211528aecc168f89654f98f531fe754477",
+                "45aba51cc92a67f736f5a67d14ec35007e70c63a3182a72e670d73794ec85f87",
             ),
             (
                 "s 4 b",
-                "b0dbcbe1940cd0f57be362b544b991f02bd6eb8d7bf52184767523f867872a88",
+                "2dd4fe40162d53ca67887e38bef6e262ac030ce30ae8512765802ab993dd557c",
             ),
         ],
     },
@@ -1934,28 +1934,28 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
             "a9143b3c3d3e3f404142434445464748494a4b4c4d4e87",
             "76a9145a5b5c5d5e5f606162636465666768696a6b6c6d88ac",
         ],
-        txid: "c793649cbd72317a4efb325d775342166d0c2d7f7d6978870afb19d51dfa8728",
+        txid: "fb097438fb1a8ea354723863510b85bf47c8f22228f45ce262b835cae77c1e9d",
         auth_digest: "d8badde4b2307f50298b386cbe3c110a602b82b2f7b2205419737deaf6be0f37",
         sighashes: &[
             (
                 "t 0",
-                "be8b55bde92847a46e7ddd1ec2b77a6c954bbdebd03ae902cc1c868975e2b381",
+                "b0ac9ad6a3fa9d27b95670c15a9c6989e60e9bdc71ec01453a39af4e5cae8b4b",
             ),
             (
                 "t 1",
-                "6da2009cb3594722297a4d36633a98f88b496c8483e337229fdb9431c7a6e4f8",
+                "7218235e54a91c7f7052e95e4d0ecb317c5cea29c62848b1a7fa599a43b1c82b",
             ),
             (
                 "t 2",
-                "c74a0a0bfec053f925bd81f5751eab2edac2a060ccc8d428877972fc44f651f1",
+                "816b102aea8b16b2d91bf8b5ca3ca01003537f7306320d763a3c826881de1d1e",
             ),
             (
                 "s 4 0",
-                "527618a92730d5194e1f0dded0b29deeb6880062405efa4c947c8c00b19756a3",
+                "d980af5b331d5b0794c98d9d316992878014b3e217fef1328855d080f58f12af",
             ),
             (
                 "s 4 b",
-                "b159b982117a80696179642e29152a357dfd6709ab00cc944cd401d57a64ecc0",
+                "201533aa10c2f6b28ca401365a9479a5bbf6eced3f1412aeea26ba5d323d6b54",
             ),
         ],
     },
@@ -2189,32 +2189,32 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
             "a9143b3c3d3e3f404142434445464748494a4b4c4d4e87",
             "76a9145a5b5c5d5e5f606162636465666768696a6b6c6d88ac",
         ],
-        txid: "41b126d57fbc17d9f0270485ba656ecf789f618473af135336b2bdc9e852f61f",
+        txid: "ff0d57be9d6071f1372b6d2faeedbc6b87836231ec5a20420a9d5cf58a83969d",
         auth_digest: "2fcc591f3331b60bfe09325a82eedb1ba7e9c848eefa88f64c96b137367b2531",
         sighashes: &[
             (
                 "t 0",
-                "45161d7439b38a97e06bdaa32e2127264d6cb4029c217f858dfaedae736a74ee",
+                "609dc7179e4ee29b4f330341573429f475d5f920db0061a91e95a081c85c1734",
             ),
             (
                 "t 1",
-                "ce1c3a9bf7f96e2d182a76bddeeac68cf18ce218d226d3fd2a2277b32abc1f78",
+                "c25e1ccaf8e8bacb19f612e0cb7ac365a5042842562bd309207f43cdb6f6bd5d",
             ),
             (
                 "t 2",
-                "0d7009b894f6c3dd9b0a27fcf7a28883885d54864dedbf4071f9623e076ca0fe",
+                "5f23d552c25bd8b9497fd3144c2e07de36abed2cc794cb3d59e197dca37e2283",
             ),
             (
                 "s 4 0",
-                "99462bbeb4bf3915d7753806b2e19ef404457cdaf06be498451bdeda26d8e53a",
+                "05421977ca1f1728a114b8ca5e234a9390e27348d8aa317ab469006090c91b9a",
             ),
             (
                 "s 4 1",
-                "151bf72d105f3195f79e084fd4963a5023297ae47a41d43b04210adb0f810ff7",
+                "a162ee696f4eb6c320fe55e7a4466a6ff360140418ad9a2d72bbbf88dfd29db0",
             ),
             (
                 "s 4 b",
-                "7328d100d976ebe5cda5999012195c7804a1c900a748330b3b2602eebf9b193b",
+                "66d3ce912fbcc4b21c59a7af94a536c3ce63235310813c17720734daa326bb45",
             ),
         ],
     },

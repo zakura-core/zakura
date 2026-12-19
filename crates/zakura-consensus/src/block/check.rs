@@ -105,9 +105,6 @@ pub(super) fn coinbase_is_first(block: &BlockRef) -> Result<CoinbaseSummary<'_>,
     if first.v7_coinbase().is_some() {
         crate::transaction::check::coinbase_tx_no_prevout_joinsplit_spend(first)?;
     }
-    // Here rather than in the transaction verifier, so that it runs before the coinbase
-    // output decryption check, which could otherwise fail on the same bundle first.
-    crate::transaction::check::coinbase_has_no_ironwood_delivery(first)?;
     // > A transparent input in a non-coinbase transaction MUST NOT have a null prevout
     //
     // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>

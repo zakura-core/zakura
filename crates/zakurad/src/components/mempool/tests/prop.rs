@@ -385,7 +385,6 @@ fn is_scored_but_never_bans(error: &TransactionError) -> bool {
             | CoinbaseHasEnableSpendsIronwood
             | CoinbaseHasOrchardShieldedData
             | CoinbaseHasSaplingOutputs
-            | CoinbaseHasIronwoodDelivery
             | CoinbaseHasTransparentInput
             | V7CoinbaseFeeRemovesValue
             | CoinbaseOutputsNotDecryptable

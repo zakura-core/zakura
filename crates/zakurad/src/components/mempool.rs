@@ -486,6 +486,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         Zip317(_)
         | NonStandardScriptSigSize { .. }
         | NonStandardScriptSigNotPushOnly { .. }
+        | NonStandardIronwoodPayload { .. }
         | NonStandardInputs
         | NonStandardSigops { .. } => Ignore,
 
@@ -500,7 +501,6 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | CoinbaseHasEnableSpendsIronwood
         | CoinbaseHasOrchardShieldedData
         | CoinbaseHasSaplingOutputs
-        | CoinbaseHasIronwoodDelivery
         | CoinbaseHasTransparentInput
         | V7CoinbaseFeeRemovesValue
         | CoinbaseOutputsNotDecryptable

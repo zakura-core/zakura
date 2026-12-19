@@ -4307,10 +4307,10 @@ fn delivery_variant_failures_across_nu9_ban_only_dishonest_relayers() {
         TransactionError::V7BundleNotActive(BundleKind::Ironwood(IronwoodVariant::Delivery));
     assert!(failure_bans(&inactive, 7));
 
-    // Only block verification checks coinbase transactions.
-    let coinbase = TransactionError::CoinbaseHasIronwoodDelivery;
-    assert!(!failure_bans(&coinbase, 7));
-    assert!(!failure_cools_down(&coinbase, 7, Some(Nu9), Nu9, None));
+    // A peer can legitimately use a different relay policy.
+    let policy = TransactionError::NonStandardIronwoodPayload { len: 1088 };
+    assert!(!failure_bans(&policy, 7));
+    assert!(!failure_cools_down(&policy, 7, Some(Nu9), Nu9, None));
 }
 
 /// A consensus-invalid PQ input script bans the peer that relayed its v7 transaction,

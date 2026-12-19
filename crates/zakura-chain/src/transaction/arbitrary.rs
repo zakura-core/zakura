@@ -192,7 +192,6 @@ impl Transaction {
     ///
     /// The Ironwood bundle, when present, is either variant: a transaction with the
     /// delivery variant is in NU9, which activates it, and any other is in NU8 or NU9.
-    /// A coinbase transaction never has delivery entries.
     /// [`Self::v7_ironwood_delivery_strategy`] always generates the delivery variant.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
@@ -209,19 +208,13 @@ impl Transaction {
     /// Generate a proptest strategy for V7 transactions as [`Self::v7_strategy`] does,
     /// whose Ironwood bundle is always present and is the delivery variant: each of its
     /// actions has a `delivery` entry, all of one length from 0 to
-    /// [`orchard::MAX_DELIVERY_LEN`] bytes. These transactions are never coinbase
-    /// transactions.
+    /// [`orchard::MAX_DELIVERY_LEN`] bytes.
     pub fn v7_ironwood_delivery_strategy() -> BoxedStrategy<Self> {
         Self::v7_strategy_with_ironwood(
             v7_ironwood_delivery_bundle_strategy()
                 .prop_map(Some)
                 .boxed(),
         )
-        .prop_filter(
-            "a coinbase transaction cannot carry delivery entries",
-            |tx| !tx.is_coinbase(),
-        )
-        .boxed()
     }
 
     /// Generates V7 transactions as [`Self::v7_strategy`] describes, with an Ironwood
@@ -270,18 +263,6 @@ impl Transaction {
                     // checks when decoding: a coinbase transaction spends nothing, and a
                     // transparent or coinbase delta has its bundle.
                     if v7_fields.coinbase.is_some() {
-                        // ZIP 248's delivery variant is never valid in a coinbase
-                        // transaction, which zcash_primitives checks when decoding.
-                        ironwood_shielded_data = ironwood_shielded_data.map(|data| {
-                            orchard::ShieldedData::new(
-                                data.flags,
-                                data.value_balance,
-                                data.shared_anchor,
-                                data.proof,
-                                data.actions,
-                                data.binding_sig,
-                            )
-                        });
                         inputs.clear();
                         sapling_shielded_data = sapling_shielded_data
                             .filter(|sapling| sapling.spends().next().is_none());

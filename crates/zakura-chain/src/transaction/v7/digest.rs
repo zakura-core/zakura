@@ -44,11 +44,11 @@ const SAPLING_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdSaplingH_v7";
 const ORCHARD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdOrchardH_v7";
 /// T.3.4 `ironwood_effects_digest`.
 const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
-/// `ironwood_delivery_digest`, the last input to T.3.4 for the delivery variant of the
+/// `ironwood_opaque_payloads_digest`, the last input to T.3.4 for the delivery variant of the
 /// Ironwood bundle. It hashes the entry length and the hash of each entry.
-const IRONWOOD_DELIVERY_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnDlvrHash";
-/// The hash of one `delivery` entry, an input to `ironwood_delivery_digest`.
-const IRONWOOD_DELIVERY_ENTRY_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnDlvEHash";
+const IRONWOOD_DELIVERY_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnPaylList";
+/// The hash of one `delivery` entry, an input to `ironwood_opaque_payloads_digest`.
+const IRONWOOD_DELIVERY_ENTRY_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnPaylLeaf";
 /// `pq_effects_digest`, the last input to T.3.0 `transparent_effects_digest`. It hashes
 /// the post-quantum (PQ) part of the transparent effecting data as it is encoded, from
 /// the PQ input count to the last PQ output. PQ inputs and outputs are not in ZIP 248
@@ -247,7 +247,7 @@ impl V7Ref<'_> {
 }
 
 /// T.3.3 and T.3.4: the ZIP 229 action digests of the bundle's pool, and its flags. The
-/// delivery variant of the Ironwood bundle appends `ironwood_delivery_digest`.
+/// delivery variant of the Ironwood bundle appends `ironwood_opaque_payloads_digest`.
 fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32] {
     // ZIP 248 keeps each pool's v6 action-level personalizations.
     let (personalization, format) = match pool {
@@ -255,8 +255,11 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
             ORCHARD_EFFECTS_PERSONALIZATION,
             BundleCommitmentFormat::OrchardV6,
         ),
-        Pool::Ironwood(_) => (
-            IRONWOOD_EFFECTS_PERSONALIZATION,
+        Pool::Ironwood(variant) => (
+            match variant {
+                IronwoodVariant::Base => IRONWOOD_EFFECTS_PERSONALIZATION,
+                IronwoodVariant::Delivery => b"ZTxIdIrnV2Effect",
+            },
             BundleCommitmentFormat::IronwoodV6,
         ),
     };
@@ -273,7 +276,7 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
     finalize_node_hash(h)
 }
 
-/// `ironwood_delivery_digest`: the entry length `opaquePayloadLen` as a `compactSize`, then
+/// `ironwood_opaque_payloads_digest`: the entry length `opaquePayloadLen` as a `compactSize`, then
 /// the hash of each action's `delivery` entry, in action order, with no count.
 /// At length zero each action still contributes the hash of the empty byte string.
 pub(super) fn ironwood_delivery_digest(delivery: &orchard::Delivery) -> [u8; 32] {

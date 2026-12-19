@@ -65,9 +65,6 @@ pub enum TransactionError {
     #[error("coinbase transaction MUST NOT have any Sapling Output descriptions after NU8")]
     CoinbaseHasSaplingOutputs,
 
-    #[error("coinbase transaction MUST NOT have Ironwood delivery fields")]
-    CoinbaseHasIronwoodDelivery,
-
     #[error("a v7 coinbase transaction MUST NOT spend any transparent output")]
     CoinbaseHasTransparentInput,
 
@@ -348,6 +345,9 @@ pub enum TransactionError {
     #[error("mempool transaction has non-standard transparent inputs")]
     NonStandardInputs,
 
+    #[error("non-standard Ironwood payload length {len}, expected 0 or 1120 bytes")]
+    NonStandardIronwoodPayload { len: usize },
+
     #[error(
         "mempool transaction has {sigops} signature operations, \
          above the {MAX_STANDARD_TX_SIGOPS} standardness limit"
@@ -520,9 +520,6 @@ impl TransactionError {
             Self::CoinbaseHasSaplingOutputs => {
                 consensus("transaction.coinbase_has_sapling_outputs")
             }
-            Self::CoinbaseHasIronwoodDelivery => {
-                consensus("transaction.coinbase_has_ironwood_delivery")
-            }
             Self::CoinbaseHasTransparentInput => {
                 consensus("transaction.coinbase_has_transparent_input")
             }
@@ -639,6 +636,7 @@ impl TransactionError {
             | Self::Zip317(_)
             | Self::NonStandardScriptSigSize { .. }
             | Self::NonStandardScriptSigNotPushOnly { .. }
+            | Self::NonStandardIronwoodPayload { .. }
             | Self::NonStandardInputs
             | Self::NonStandardSigops { .. }
             | Self::WrongConsensusBranchIdNu6_3GracePeriod => {
@@ -701,7 +699,6 @@ impl TransactionError {
             | CoinbaseHasEnableSpendsIronwood
             | CoinbaseHasOrchardShieldedData
             | CoinbaseHasSaplingOutputs
-            | CoinbaseHasIronwoodDelivery
             | CoinbaseHasTransparentInput
             | V7BundleNotActive(_)
             | V7SharedPqAuthorizationNotActive

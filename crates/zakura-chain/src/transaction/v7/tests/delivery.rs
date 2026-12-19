@@ -314,18 +314,18 @@ fn blake2b_256(personalization: &[u8; 16], input: &[u8]) -> [u8; 32] {
         .expect("the hash length is 32")
 }
 
-/// `ironwood_delivery_digest` computed without this node's digest code: the entry length
+/// `ironwood_opaque_payloads_digest` computed without this node's digest code: the entry length
 /// as a `compactSize`, followed by the hash of each entry.
 fn independent_delivery_digest(entry_len: usize, entries: &[Vec<u8>]) -> [u8; 32] {
     let mut input = compact_size(usize_to_u64(entry_len));
     for entry in entries {
-        input.extend_from_slice(&blake2b_256(b"ZTxIdIrnDlvEHash", entry));
+        input.extend_from_slice(&blake2b_256(b"ZTxIdIrnPaylLeaf", entry));
     }
-    blake2b_256(b"ZTxIdIrnDlvrHash", &input)
+    blake2b_256(b"ZTxIdIrnPaylList", &input)
 }
 
 /// The Ironwood effects digest of the delivery variant is variant 0's computation with
-/// `ironwood_delivery_digest` appended after the flags, and its signatures name
+/// `ironwood_opaque_payloads_digest` appended after the flags, and its signatures name
 /// `(4, 2)`.
 #[test]
 fn delivery_digests_have_the_specified_shape() {
@@ -341,7 +341,7 @@ fn delivery_digests_have_the_specified_shape() {
         independent_delivery_digest(253, &entries)
     );
 
-    let mut h = hasher(b"ZTxIdIronwd_Hash");
+    let mut h = hasher(b"ZTxIdIrnV2Effect");
     for digest in crate::transaction::zip244::hash_bundle_actions(
         ironwood,
         crate::transaction::zip244::BundleCommitmentFormat::IronwoodV6,
@@ -373,41 +373,41 @@ fn delivery_digests_have_the_specified_shape() {
     );
 }
 
-/// The known answers for `ironwood_delivery_digest`, computed by an independent
+/// The known answers for `ironwood_opaque_payloads_digest`, computed by an independent
 /// implementation: the entries, and the digest as hex.
 fn delivery_known_answers() -> [(Vec<Vec<u8>>, &'static str); 5] {
     [
         (
             vec![vec![]],
-            "707a3141fcb15951514d3a6695b827c6f53f27806ace5610386908b90a9a23ed",
+            "3332c73ec9a9a670f3790d5d0339362df480cdebc1edae64c3c7e769131f1866",
         ),
         (
             vec![vec![], vec![]],
-            "c495ff287b8dfd1c799abe71e97763d48ec7ebf61c8ed45ead7c4baa0cb0522e",
+            "81fce9976a3f733d0afe234659e924feb918443ef2f3147566144dfe7a95fd98",
         ),
         (
             vec![vec![0xab]],
-            "3f34e9506914b36b396c41323e00c2517383266491ee12c0277a88c615e2416d",
+            "6e62d9b371e04dc4a195df6ada5712ed3264459e39dea9b0522f6b1fd57bd9ae",
         ),
         (
             vec![vec![0x00, 0x01, 0x02], vec![0x03, 0x04, 0x05]],
-            "bf56ab306f1f3984a3668d490a7a6471d85b29d080f2bf7fd5049dbd58bbe1d6",
+            "ef007728c251d63cf3e1592afaecf6f652879d9cec4df154a06c208fbd1cb90c",
         ),
         (
             vec![vec![0x01; 1088], vec![0x02; 1088]],
-            "5b7ce30209d3db918e8caa262edfcf80ead3c5bc5790017663f34d6aded9c9b1",
+            "452a7c7621d1e8e19a164875e51b07cd5105b9d586dd402e8b4e785884a22bb5",
         ),
     ]
 }
 
-/// `ironwood_delivery_digest` and the entry hash give the known answers, which a plain
+/// `ironwood_opaque_payloads_digest` and the entry hash give the known answers, which a plain
 /// BLAKE2b-256 computation of the specification also gives.
 #[test]
 fn delivery_digest_known_answers() {
     let _init_guard = zakura_test::init();
     assert_eq!(
         hex::encode(ironwood_delivery_entry_hash(&[0xab])),
-        "b8d271ecacce6799b1253cee23fe8701771853a92df0c954bd0a9d028dac609e"
+        "3e3aeb819e5e96c1140f1490d52aa82e04bb388ec2158af3dfe540d8c5de944e"
     );
     for (entries, expected) in delivery_known_answers() {
         let delivery = Delivery::new(&entries).expect("the known answers are valid");
@@ -454,7 +454,7 @@ fn common_agrees_with_the_delivery_digest_known_answers() {
             bundle.delivery().expect("delivery entries"),
         );
         let ironwood = tx.ironwood_shielded_data().expect("Ironwood");
-        let mut h = hasher(b"ZTxIdIronwd_Hash");
+        let mut h = hasher(b"ZTxIdIrnV2Effect");
         for digest in crate::transaction::zip244::hash_bundle_actions(
             ironwood,
             crate::transaction::zip244::BundleCommitmentFormat::IronwoodV6,

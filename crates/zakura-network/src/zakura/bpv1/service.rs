@@ -388,6 +388,9 @@ struct SharedNode {
     encodes: Mutex<HashMap<[u8; 32], EncodeResults>>,
     /// The pool that leases each encode and each assembled block.
     memory: Bpv1Memory,
+    /// Held while a solve restores an evicted encoding, so at most one
+    /// restore encodes at a time, as the `Propagation` reserve counts.
+    restore: Mutex<()>,
     /// Part bytes this node wrote to peers, per block
     /// (`upload.bytes_over_body`).
     uploads: UploadCounts,
@@ -1276,7 +1279,9 @@ impl Bpv1Handle {
     ///
     /// The encode runs on the calling thread, because only a solve whose
     /// template fell out of the [`MAX_PREPARED_ENCODINGS`] prepared
-    /// encodings gets here.
+    /// encodings gets here. Restores run one at a time, and the encode
+    /// takes a `Propagation` lease. When the pool can't fund it, the solve
+    /// skips BPv1 as [`Bpv1PublishSkip::EncodeFailed`].
     ///
     /// [`MAX_PREPARED_ENCODINGS`]: super::proposer::MAX_PREPARED_ENCODINGS
     fn restore_evicted_encoding(
@@ -1293,19 +1298,20 @@ impl Bpv1Handle {
             None => {
                 let own_bytes =
                     serialize_body_after_coinbase(block).ok_or(Bpv1PublishSkip::Serialize)?;
-                let body_identity = compute_body_identity(tx_count, &own_bytes);
-                // Server bytes that miss the block key no prepared body, but
-                // the block's own body may still have one.
-                let evicted = self
-                    .node
-                    .lock_proposer()
-                    .needs_encoding(body_identity, commitment_hash);
-                if !evicted {
-                    return Ok(body_identity);
-                }
-                (body_identity, own_bytes)
+                (compute_body_identity(tx_count, &own_bytes), own_bytes)
             }
         };
+        let _restoring = lock(&self.node.restore);
+        // Server bytes that miss the block key no prepared body, but the
+        // block's own body may still have one. A restore that this one
+        // waited for may also have restored it.
+        let evicted = self
+            .node
+            .lock_proposer()
+            .needs_encoding(body_identity, commitment_hash);
+        if !evicted {
+            return Ok(body_identity);
+        }
         // The encode's lease covers its parts until the proposer holds them
         // under its own lease, as for a template's encode. Without one, the
         // solve publishes no BPv1 block.
@@ -1684,6 +1690,7 @@ impl Bpv1Service {
             shutdown,
             next_template_id: AtomicU64::new(1),
             encodes: Mutex::new(HashMap::new()),
+            restore: Mutex::new(()),
             memory,
             uploads: UploadCounts::default(),
         });

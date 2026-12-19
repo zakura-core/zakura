@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-chain"
-version = "17.3.0"
+version = "18.0.0"
 dependencies = [
  "bech32",
  "bitflags",

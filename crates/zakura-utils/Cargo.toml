@@ -99,7 +99,7 @@ tracing-subscriber = { workspace = true }
 thiserror = { workspace = true, optional = true }
 
 zakura-node-services = { path = "../zakura-node-services", version = "7.0.0", optional = true }
-zakura-chain = { path = "../zakura-chain", version = "17.3.0", optional = true }
+zakura-chain = { path = "../zakura-chain", version = "18.0.0", optional = true }
 zakura-script = { path = "../zakura-script", version = "6.0.3", optional = true }
 
 # These crates are needed for the pqnet-smoke binary

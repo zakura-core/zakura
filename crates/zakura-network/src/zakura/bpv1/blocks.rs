@@ -1301,6 +1301,18 @@ enum AdmittingStage {
     WaitingCommitment,
 }
 
+/// The parts a started stripe job cloned, which it holds until its
+/// `StripeJobDone`.
+#[derive(Clone, Copy, Debug)]
+struct StripeJobInputs {
+    block_id: block::Hash,
+    /// The part buffer charges of the cloned parts.
+    charge: u64,
+    /// Whether the job's block retired. A retired block's buffers no longer
+    /// carry the charge, so the job does.
+    retired: bool,
+}
+
 #[derive(Clone, Debug)]
 struct PendingMetaEntry {
     envelope: Box<MetaEnvelope>,
@@ -1659,6 +1671,8 @@ struct StripeState {
     waits_for_room: HashSet<NodeId>,
     /// Active decode or check worker job, if any.
     job: Option<(WorkId, StripeJob)>,
+    /// The part buffer charges of the peer parts in `held`.
+    stored_charge: u64,
     /// True once all `k` source parts are held (directly or after decode).
     assemblable: bool,
     /// The stripe's own stall clock: its last stored part, or its last
@@ -1711,6 +1725,7 @@ impl StripeState {
             tried: (0..len).map(|_| HashSet::new()).collect(),
             waits_for_room: HashSet::new(),
             job: None,
+            stored_charge: 0,
             assemblable: false,
             last_part_at: None,
             repair_round: 0,
@@ -1787,6 +1802,7 @@ impl StripeState {
         self.tried.clear();
         self.waits_for_room.clear();
         self.job = None;
+        self.stored_charge = 0;
         self.verifying.clear();
     }
 }
@@ -2173,6 +2189,8 @@ pub struct BlockTable {
     pending_checks: HashMap<WorkId, usize>,
     /// Admitted (and retired-in-window) blocks.
     blocks: HashMap<block::Hash, ActiveBlock>,
+    /// The inputs of each stripe job that has not reported, by work.
+    stripe_jobs: HashMap<WorkId, StripeJobInputs>,
     /// Verifier work of retired blocks whose verdict has not arrived. Each
     /// still holds an assembled block's lease, so it keeps a slot from peer
     /// blocks until its verdict (mem-5).
@@ -2201,6 +2219,7 @@ impl BlockTable {
             pending_bytes: 0,
             pending_checks: HashMap::new(),
             blocks: HashMap::new(),
+            stripe_jobs: HashMap::new(),
             owed_verdicts: HashSet::new(),
             best_moves: 0,
             published_window: None,
@@ -2364,12 +2383,27 @@ impl BlockTable {
         })
     }
 
-    /// Peer part bytes charged against the part buffer budget, in flight or stored.
+    /// Peer part bytes charged against the part buffer budget: in flight,
+    /// stored, or held by a retired block's stripe job.
     pub fn part_buffer_bytes(&self) -> u64 {
-        self.blocks.values().map(ActiveBlock::charged_bytes).sum()
+        self.blocks
+            .values()
+            .map(ActiveBlock::charged_bytes)
+            .sum::<u64>()
+            .saturating_add(self.retired_job_bytes())
     }
 
-    /// Bytes the table retains: part charges, pending and admitting metadata
+    /// The part charges that stripe jobs of retired blocks hold.
+    fn retired_job_bytes(&self) -> u64 {
+        self.stripe_jobs
+            .values()
+            .filter(|job| job.retired)
+            .map(|job| job.charge)
+            .sum()
+    }
+
+    /// Bytes the table retains: part charges, including the parts that a
+    /// retired block's stripe jobs hold, pending and admitting metadata
     /// with their alternates, the envelope copies that running unknown-parent
     /// checks hold, each admitted block's `HeaderMeta`, the parts
     /// of blocks this node proposed, which it stores without a charge, and
@@ -2392,7 +2426,7 @@ impl BlockTable {
                     .saturating_add(meta)
                     .saturating_add(local)
             })
-            .fold(0, u64::saturating_add);
+            .fold(self.retired_job_bytes(), u64::saturating_add);
         // Widening usize to u64 is lossless on supported targets.
         blocks.saturating_add(self.pending_bytes.saturating_add(self.admitting_bytes()) as u64)
     }
@@ -4489,6 +4523,7 @@ impl BlockTable {
             }
             // Progress resets the stall timers, NEVER reconstruction_deadline (bpv1-57).
             st.last_part_at = Some(now);
+            st.stored_charge += charge;
             block.stored_charge += charge;
             if !std::mem::replace(&mut block.first_part_stored, true) {
                 let first_part_at = block.first_part_at.unwrap_or(now);
@@ -4537,6 +4572,14 @@ impl BlockTable {
                 };
                 let work_id = alloc_work_id(&mut self.next_work_id);
                 st.job = Some((work_id, kind));
+                self.stripe_jobs.insert(
+                    work_id,
+                    StripeJobInputs {
+                        block_id,
+                        charge: st.stored_charge,
+                        retired: false,
+                    },
+                );
                 step.outputs.push(BlockOutput::StartStripeJob {
                     work_id,
                     kind,
@@ -4566,6 +4609,8 @@ impl BlockTable {
         result: Result<Vec<VerifiedPart>, ()>,
         step: &mut BlockStep,
     ) {
+        // The job dropped its inputs before it reported.
+        self.stripe_jobs.remove(&work_id);
         let mut should_fallback = false;
         {
             let Some(block) = self.blocks.get_mut(&block_id) else {
@@ -5134,6 +5179,13 @@ impl BlockTable {
             });
         }
         block.drop_buffers();
+        // The block's stripe jobs still hold the parts they cloned, so those
+        // parts stay charged until each job reports.
+        for job in self.stripe_jobs.values_mut() {
+            if job.block_id == block_id {
+                job.retired = true;
+            }
+        }
 
         step.events.push(BlockEvent::Retired { block_id });
         if release_claim {

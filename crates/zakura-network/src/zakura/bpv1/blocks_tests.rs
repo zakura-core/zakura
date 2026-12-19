@@ -2792,6 +2792,49 @@ fn retained_bytes_count_the_parts_a_stripe_job_regenerates() {
     table.assert_invariants();
 }
 
+/// A stripe job holds the parts it cloned until it reports. Retirement drops
+/// the table's copies, but the part buffer budget, and the retained bytes
+/// the `Propagation` lease covers, keep the job's parts charged until its
+/// `StripeJobDone`, so no new part reuses their bytes first.
+#[test]
+fn a_retired_blocks_stripe_job_keeps_its_parts_charged_until_it_reports() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let block_id = block::Hash([0x7A; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x5A; 128], 2).unwrap();
+    assert_eq!(encoded.coding.stripes, 1);
+    admit(&mut table, now, block_id, encoded.coding, encoded.part_root);
+    let (verify, check) = assemble(&mut table, now, block_id, &encoded);
+    let held = table.part_buffer_bytes();
+    assert!(held > 0);
+
+    table.step(
+        now,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id,
+            verdict: VerifierVerdict::Invalid,
+        },
+    );
+    assert_eq!(table.block_phase(&block_id), Some(BlockPhase::Retired));
+    assert_eq!(table.part_buffer_bytes(), held, "the check holds its parts");
+    assert_eq!(table.retained_bytes(), held);
+    table.assert_invariants();
+
+    table.step(
+        now,
+        BlockInput::StripeJobDone {
+            work_id: check,
+            block_id,
+            stripe: 0,
+            result: Ok(encoded.parts.clone()),
+        },
+    );
+    assert_eq!(table.part_buffer_bytes(), 0);
+    assert_eq!(table.retained_bytes(), 0);
+    table.assert_invariants();
+}
+
 /// A Valid verdict is terminal over a late failed stripe check: the block
 /// starts no fallback and no second verification (bpv1-44). The failed check
 /// still stops coded propagation (bpv1-41), so the encoding retires and its

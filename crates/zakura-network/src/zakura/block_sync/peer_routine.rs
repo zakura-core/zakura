@@ -2356,7 +2356,9 @@ mod tests {
             );
             // Serving fills `S`, or another request fills BlockSync's cap.
             let starving = if contended {
-                memory.try_acquire(Consumer::Serving, None, 16 * MB)
+                let peer = crate::zakura::ZakuraPeerId::new(vec![1; 32])
+                    .expect("32 bytes is a valid peer id");
+                memory.try_acquire_serving(&peer, None, 0, 16 * MB)
             } else {
                 memory.try_acquire(Consumer::BlockSync, None, 8 * MB)
             }

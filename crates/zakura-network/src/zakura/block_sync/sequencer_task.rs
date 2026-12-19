@@ -24,11 +24,11 @@
 //! operations that state emits at frontier, reset, and completion boundaries.
 //! A submitted body also lives in the driver's `SubmitBlock` action, and
 //! the `Sequencer` keeps its in-flight charge until the exact completion arrives.
-//! A body that leaves the sequencer first detaches: IO drops its payload and
-//! keeps its pool lease for the driver's decoded block until that completion.
+//! A body that leaves the sequencer first detaches: IO drops its payload, and
+//! the pool lease for the driver's decoded block rides with that block.
 
 use zakura_node_services::block_memory::{
-    Admission, AdmissionFailure, BlockHandle, DecodedBlockPool,
+    Admission, AdmissionFailure, BlockHandle, DecodedBlockPool, OwnedBlock,
 };
 use zakura_rt::sync::atomic::{AtomicU64, Ordering};
 
@@ -492,10 +492,13 @@ impl state::SequencerEvidence {
 #[derive(Default)]
 pub(super) struct DeferredLeaseSettlement {
     released: Vec<crate::zakura::memory::PoolLease>,
-    shrink_to_wire: Vec<super::reorder::BodyId>,
-    /// Detached submissions whose leases shrink to the driver's decoded
-    /// bytes and leave `Consumer::Consensus`.
-    detached: Vec<(BlockApplyToken, u64)>,
+    /// Bodies kept raw, with their decoded block when another holder still
+    /// holds it.
+    shrink_to_wire: Vec<(super::reorder::BodyId, Option<OwnedBlock>)>,
+    /// Bodies that left while another holder still holds their decoded
+    /// block: the block, its decoded bytes and the body's lease. See
+    /// [`keep_with_block`].
+    still_held: Vec<(OwnedBlock, u64, crate::zakura::memory::PoolLease)>,
 }
 
 /// Runtime payload storage. Policy receives only identities and measured facts.
@@ -507,16 +510,6 @@ pub(super) struct SequencerPayloads {
     /// (`decision-4`).
     leases:
         std::collections::BTreeMap<super::reorder::BodyId, (u64, crate::zakura::memory::PoolLease)>,
-    /// The leases of detached submissions, which cover the decoded blocks
-    /// the driver still holds until each exact completion arrives: the
-    /// lease, and the part a move off Consensus left there.
-    detached_leases: std::collections::BTreeMap<
-        BlockApplyToken,
-        (
-            crate::zakura::memory::PoolLease,
-            Option<crate::zakura::memory::PoolLease>,
-        ),
-    >,
     next_id: u64,
     /// The last payload that the decoded-block pool or its lease's consumer
     /// refused for capacity, with its admission and its decoded size.
@@ -596,60 +589,72 @@ impl SequencerPayloads {
         for change in changes {
             match change {
                 PayloadChange::KeepRaw(id) => {
-                    self.entries
+                    let body = self
+                        .entries
                         .get_mut(&id)
-                        .expect("policy downgrades a retained payload")
-                        .retain_for_backlog_in_place();
-                    deferred.shrink_to_wire.push(id);
+                        .expect("policy downgrades a retained payload");
+                    let held = body.decoded_block_held_elsewhere();
+                    body.retain_for_backlog_in_place();
+                    deferred.shrink_to_wire.push((id, held));
                 }
                 PayloadChange::Release(id) => {
-                    self.entries
+                    let body = self
+                        .entries
                         .remove(&id)
                         .expect("policy releases a retained payload exactly once");
-                    if let Some((_, lease)) = self.leases.remove(&id) {
-                        deferred.released.push(lease);
-                    }
+                    let decoded_bytes = body.decoded_attributed_memory_size_bytes();
+                    self.leave(&body, decoded_bytes, id, &mut deferred);
                 }
-                PayloadChange::Detach {
-                    id,
-                    token,
-                    decoded_bytes,
-                } => {
-                    self.entries
+                PayloadChange::Detach { id, decoded_bytes } => {
+                    let body = self
+                        .entries
                         .remove(&id)
                         .expect("policy detaches a retained payload exactly once");
-                    if let Some((_, lease)) = self.leases.remove(&id) {
-                        self.detached_leases.insert(token, (lease, None));
-                        deferred.detached.push((token, decoded_bytes));
-                    }
-                }
-                PayloadChange::EndSubmission(token) => {
-                    if let Some((lease, left)) = self.detached_leases.remove(&token) {
-                        deferred.released.push(lease);
-                        deferred.released.extend(left);
-                    }
+                    self.leave(&body, decoded_bytes, id, &mut deferred);
                 }
             }
         }
         deferred
     }
 
+    /// Settle the lease of `body`, which left the sequencer: it rides with
+    /// the body's decoded block while another holder still holds the block,
+    /// and releases otherwise.
+    fn leave(
+        &mut self,
+        body: &BufferedBlockBody,
+        decoded_bytes: u64,
+        id: super::reorder::BodyId,
+        deferred: &mut DeferredLeaseSettlement,
+    ) {
+        let Some((_, lease)) = self.leases.remove(&id) else {
+            return;
+        };
+        match body.decoded_block_held_elsewhere() {
+            Some(block) => deferred.still_held.push((block, decoded_bytes, lease)),
+            None => deferred.released.push(lease),
+        }
+    }
+
     /// Finish shrinking and dropping pool leases whose payloads have already
     /// been downgraded or released by [`Self::apply_entries`].
     pub(super) fn settle_leases(&mut self, deferred: DeferredLeaseSettlement) {
-        for id in deferred.shrink_to_wire {
+        for (id, held) in deferred.shrink_to_wire {
             if let Some((wire_bytes, lease)) = self.leases.get_mut(&id) {
-                if lease.bytes() > *wire_bytes {
-                    lease.shrink_to(*wire_bytes);
+                let decoded = lease.bytes().saturating_sub(*wire_bytes);
+                match held {
+                    Some(block) if decoded > 0 => {
+                        let part = lease.split(decoded).expect("the part fits the lease");
+                        keep_with_block(block, part);
+                    }
+                    _ => lease.shrink_to(*wire_bytes),
                 }
             }
         }
-        for (token, decoded_bytes) in deferred.detached {
-            if let Some((lease, left)) = self.detached_leases.remove(&token) {
-                debug_assert!(left.is_none(), "a submission detaches once");
-                let leases = detached_submission_leases(lease, decoded_bytes);
-                self.detached_leases.insert(token, leases);
-            }
+        for (block, decoded_bytes, mut lease) in deferred.still_held {
+            // The raw bytes left with the body.
+            lease.shrink_to(decoded_bytes);
+            keep_with_block(block, lease);
         }
         drop(deferred.released);
     }
@@ -810,25 +815,19 @@ fn lease_decoded_body(
     Ok(())
 }
 
-/// The leases that cover a detached submission's decoded block, from the
-/// lease its body held.
+/// Hand `lease`, which covers `block`'s decoded bytes, to `block`, so it
+/// lasts as long as the memory it covers (F-902).
 ///
-/// The driver holds only the decoded block, so the lease shrinks to
-/// `decoded_bytes`. The height no longer needs its Consensus charge, because
-/// it is committed or its body is requested again, so the lease moves to
-/// `Consumer::BlockSync` as a receive drain does (mem-15). Only a full pool
-/// leaves part of it on Consensus.
-fn detached_submission_leases(
-    mut lease: crate::zakura::memory::PoolLease,
-    decoded_bytes: u64,
-) -> (
-    crate::zakura::memory::PoolLease,
-    Option<crate::zakura::memory::PoolLease>,
-) {
-    if lease.bytes() > decoded_bytes {
-        lease.shrink_to(decoded_bytes);
-    }
-    super::work_queue::drain_on_block_sync(lease)
+/// The sequencer let go of `block`, but another holder still holds it: the
+/// driver's submission, or detached verifier work such as a queued script
+/// check after a failed apply. The lease ends when the block leaves the
+/// pipeline, because the driver committed it or handed it to legacy fallback,
+/// or when its last holder drops. The height no longer needs its Consensus
+/// charge, because it is committed or its body is requested again, so the
+/// lease moves to `Consumer::BlockSync` first, as a receive drain does
+/// (mem-15). Only a full pool leaves part of it on Consensus.
+fn keep_with_block(block: OwnedBlock, lease: crate::zakura::memory::PoolLease) {
+    block.keep_in_pipeline(super::work_queue::drain_on_block_sync(lease));
 }
 
 /// Count a Consensus refusal for a commit-window body, which mem-15 rules out.
@@ -909,7 +908,6 @@ impl Drop for SequencerIO {
         #[cfg(any(test, zakura_sim))]
         self.observe_teardown();
         self.payloads.leases.clear();
-        self.payloads.detached_leases.clear();
         drop(dropped_leases);
     }
 }

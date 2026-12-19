@@ -1776,8 +1776,10 @@ async fn queuing_an_ending_shrinks_both_output_grants_to_encoded_bytes() {
 async fn serve_output_leases_from_serving_pool_before_execution_and_shrinks_at_ending() {
     use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
 
+    // A cap of several response slots leaves the ending's shrink visible
+    // above the slot each lease keeps.
     let request = Job {
-        parts: 8,
+        parts: 256,
         part_len: 64,
         fail_after: Some(1),
         ..job()
@@ -1860,4 +1862,55 @@ async fn serve_output_leases_from_serving_pool_before_execution_and_shrinks_at_e
 
     s1.cancel.cancel();
     s2.cancel.cancel();
+}
+
+/// The pool's byte cap bounds the count of unsent pool-backed responses, as
+/// the node-wide response slots bound the static path: each response leases
+/// at least one response slot's bytes until its last frame is written.
+#[tokio::test]
+async fn pool_backed_responses_each_hold_a_response_slot_until_written() {
+    use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
+
+    let slot = crate::zakura::regulation::sizing::RESPONSE_SLOT_BYTES;
+    let cap_bytes = 2 * slot;
+    let mem_pool = MemoryPool::new(
+        PoolConfig::new(cap_bytes, 0)
+            .with_consumer(
+                Consumer::Serving,
+                ConsumerSpec::bulk(cap_bytes, cap_bytes, 1),
+            )
+            .with_serving_per_peer_cap(cap_bytes),
+    );
+    let capacity = capacity(LIMITS).with_pool_backing(ServePoolBacking::Serving {
+        pool: mem_pool.clone(),
+        peer_floor: cap_bytes,
+    });
+    let mut session = session(&capacity, 1, 4);
+    let tiny = Job {
+        parts: 0,
+        part_len: 0,
+        ..job()
+    };
+    assert!(Scripted.response_cap(&tiny).output_bytes() < slot);
+
+    for _ in 0..3 {
+        session.serve.admit(tiny.clone()).unwrap();
+    }
+    settle().await;
+    assert_eq!(mem_pool.consumer_leased(Consumer::Serving), cap_bytes);
+    assert_eq!(
+        capacity.node_execution_held(),
+        0,
+        "the third response waits on the pool before execution"
+    );
+
+    // Writing the first response's frame frees its slot for the third.
+    assert_eq!(next(&mut session.output).await, Probe::Done(0));
+    settle().await;
+    assert_eq!(mem_pool.consumer_leased(Consumer::Serving), cap_bytes);
+    assert_eq!(next(&mut session.output).await, Probe::Done(0));
+    assert_eq!(next(&mut session.output).await, Probe::Done(0));
+    settle().await;
+    assert_eq!(mem_pool.consumer_leased(Consumer::Serving), 0);
+    session.cancel.cancel();
 }

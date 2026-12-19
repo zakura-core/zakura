@@ -197,10 +197,7 @@ impl Spend {
     }
 
     fn fields_mut(&mut self) -> &mut V7Fields {
-        let Transaction::V7 { v7_fields, .. } = &mut self.transaction else {
-            unreachable!("the fixtures are v7")
-        };
-        v7_fields
+        v7_fields_mut(&mut self.transaction)
     }
 
     fn cached(&self, height: Height) -> CachedFfiTransaction {

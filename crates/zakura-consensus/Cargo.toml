@@ -86,6 +86,8 @@ proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Rebuilds post-quantum signature digests from their definitions.
+blake2b_simd = { workspace = true }
 eyre = { workspace = true }
 # Only tests built with `sprout` use these: they sign JoinSplit data and
 # exercise the Sprout Ed25519 batch verifier.

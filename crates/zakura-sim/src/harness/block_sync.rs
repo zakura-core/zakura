@@ -798,7 +798,8 @@ impl Subsystem for Storage {
             predicates.clone(),
         )));
         let block_memory =
-            BlockSyncMemory::new(memory_pool.clone(), scenario.max_reorder_lookahead_bytes);
+            BlockSyncMemory::new(memory_pool.clone(), scenario.max_reorder_lookahead_bytes)
+                .with_operator_caps(&memory_plan.operator_caps);
         let mut nodes = vec![BlockNode::spawn_with_memory(
             sim,
             "node",

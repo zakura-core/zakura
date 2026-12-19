@@ -6214,7 +6214,8 @@ async fn spawn_zakura_endpoint_inner(
         custom_services.push(service);
         handle
     });
-    let block_sync_memory = super::BlockSyncMemory::new(memory_pool.clone(), None);
+    let block_sync_memory = super::BlockSyncMemory::new(memory_pool.clone(), None)
+        .with_operator_caps(&memory_plan.operator_caps);
     info!(plan = %memory_plan, "sized and enforced Zakura startup memory plan");
     if let Some(shortfall) = &memory_plan.shortfall {
         warn!(

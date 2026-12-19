@@ -13,6 +13,14 @@
 //!   The throttle point is the minimum cgroup v2 `memory.high`. The probe
 //!   ignores `"max"`, the v1 unlimited sentinels, `MemAvailable` and
 //!   `RLIMIT_AS`.
+//!
+//!   A cgroup v2 mount whose root lies below the hierarchy root hides the
+//!   ancestors above that root, and the probe reports
+//!   [`ProcessCgroup::MappedSubtree`]. A private cgroup namespace hides the
+//!   ancestors above the namespace's root too, but the process sees that
+//!   root as `/`, so the probe can't detect it. Cgroup v1 hides no hard
+//!   limit: the kernel computes `hierarchical_memory_limit` across every
+//!   ancestor.
 //! - **Windows:** reads physical RAM with `GlobalMemoryStatusEx`. No job
 //!   object detection.
 //! - **Other Unix targets:** queries physical RAM via `sysconf(_SC_PHYS_PAGES)
@@ -55,9 +63,16 @@ impl HostMemory {
 pub enum ProcessCgroup {
     /// The process has no memory cgroup, or the platform has no cgroups.
     Absent,
-    /// The probe read every directory from the process's cgroup up to the
-    /// mount point.
+    /// The probe read every limit from the process's cgroup up to the
+    /// hierarchy root. In a private cgroup namespace, the namespace's root
+    /// counts as the hierarchy root, so the probe can miss a limit above it.
     Mapped,
+    /// A cgroup v2 mount shows the process's cgroup, but every such mount's
+    /// root lies below the hierarchy root, as when a container sees only its
+    /// own subtree. The probe read every directory from the process's cgroup
+    /// up to the mount point. It can miss a tighter limit on an ancestor
+    /// above the mount's root.
+    MappedSubtree,
     /// A cgroup hierarchy is mounted, but no mount's root holds the
     /// process's cgroup, as in a private cgroup namespace that kept the
     /// host's mount. The probe read only the mount points, so it can miss the
@@ -256,11 +271,15 @@ mod linux {
         // cgroup v1: read `memory.limit_in_bytes` and `memory.stat`'s
         // `hierarchical_memory_limit` across every ancestor directory (`02 §2`).
         // The leaf's `hierarchical_memory_limit` also covers ancestors above
-        // the mount's root. A process with a v1 `memory` cgroup has its memory
-        // controller there, so v1's mapping decides `cgroup`.
+        // the mount's root, so a v1 subtree mount hides no hard limit. A
+        // process with a v1 `memory` cgroup has its memory controller there,
+        // so v1's mapping decides `cgroup`.
         if let Some(rel) = v1_rel {
             let (dirs, cgroup) = cgroup_dirs(&mounts, CgroupHierarchy::V1Memory, &rel);
-            limits.cgroup = cgroup;
+            limits.cgroup = match cgroup {
+                ProcessCgroup::MappedSubtree => ProcessCgroup::Mapped,
+                cgroup => cgroup,
+            };
             for dir in dirs {
                 tighten(
                     &mut limits.hard,
@@ -389,7 +408,8 @@ mod linux {
     /// The directories to read for the process's cgroup `cgroup` in
     /// `hierarchy`, and whether a mount holds `cgroup`: in each mount whose
     /// root holds `cgroup`, every directory from the mount point down to the
-    /// cgroup's own.
+    /// cgroup's own. Only a mount rooted at the hierarchy root shows every
+    /// ancestor. Otherwise the cgroup is [`ProcessCgroup::MappedSubtree`].
     ///
     /// When no mount holds `cgroup`, as when the process runs in a private
     /// cgroup namespace or moved after the mount, the directories are the
@@ -401,16 +421,26 @@ mod linux {
         cgroup: &str,
     ) -> (Vec<PathBuf>, ProcessCgroup) {
         let mounts = mounts.iter().filter(|mount| mount.hierarchy == hierarchy);
-        let holding: Vec<PathBuf> = mounts
+        let holding: Vec<(&CgroupMount, &str)> = mounts
             .clone()
-            .filter_map(|mount| {
-                let below_root = strip_cgroup_prefix(cgroup, &mount.root)?;
-                Some(cgroup_ancestor_dirs(&mount.mount_point, below_root))
-            })
-            .flatten()
+            .filter_map(|mount| Some((mount, strip_cgroup_prefix(cgroup, &mount.root)?)))
             .collect();
         if !holding.is_empty() {
-            return (holding, ProcessCgroup::Mapped);
+            let dirs = holding
+                .iter()
+                .flat_map(|(mount, below_root)| {
+                    cgroup_ancestor_dirs(&mount.mount_point, below_root)
+                })
+                .collect();
+            let shows_hierarchy_root = holding
+                .iter()
+                .any(|(mount, _)| mount.root.trim_end_matches('/').is_empty());
+            let cgroup = if shows_hierarchy_root {
+                ProcessCgroup::Mapped
+            } else {
+                ProcessCgroup::MappedSubtree
+            };
+            return (dirs, cgroup);
         }
         let mount_points: Vec<PathBuf> = mounts.map(|mount| mount.mount_point.clone()).collect();
         if mount_points.is_empty() {
@@ -503,6 +533,8 @@ mod tests {
     /// A cgroup v1 `memory` hierarchy mounted away from `/sys/fs/cgroup`, at
     /// a path with a space, which `mountinfo` escapes as `\040`.
     const MOVED_V1: &str = "cg mem";
+    /// A second cgroup v2 mount, which shows only a subtree.
+    const SUBTREE_V2: &str = "subtree";
 
     /// `/proc/self/mountinfo` of a standard host. `{tmp}` is the fixture root.
     const STANDARD_MOUNTS: &str = "\
@@ -538,7 +570,7 @@ mod tests {
         }
 
         /// Writes `value` to `file` in the cgroup `rel_dir` under the fixture
-        /// directory `root` ([`V2`], [`V1`] or [`MOVED_V1`]).
+        /// directory `root` ([`V2`], [`V1`], [`MOVED_V1`] or [`SUBTREE_V2`]).
         fn write(&self, root: &str, rel_dir: &str, file: &str, value: &str) {
             let target_dir = self.dir.path().join(root).join(rel_dir.trim_matches('/'));
             fs::create_dir_all(&target_dir).unwrap();
@@ -580,7 +612,7 @@ mod tests {
     const SENTINEL: &str = "9223372036854771712";
     const I64_MAX: &str = "9223372036854775807";
 
-    const CASES: [Case; 7] = [
+    const CASES: [Case; 9] = [
         // Root unlimited, an intermediate ancestor sets a tight `memory.high`,
         // a deeper parent sets `memory.max`, the leaf is `max`. The hard
         // limit ignores `memory.high`. Then tightening the leaf's
@@ -655,12 +687,14 @@ mod tests {
         // F-905: a container's view, where `/sys/fs/cgroup` mounts the
         // container's own cgroup, so the mount's root is not `/`. The
         // process's cgroup maps below the mount point, not at its full path.
+        // F-1137: the mount hides `/machine.slice` and `/`, so the probe
+        // reports the cgroup as a subtree.
         (
             "v2 subtree mount",
             64,
             "0::/machine.slice/c1.scope/payload/app.service\n",
             "30 25 0:26 /machine.slice/c1.scope {tmp}/sys/fs/cgroup rw shared:4 - cgroup2 cgroup2 rw\n",
-            ProcessCgroup::Mapped,
+            ProcessCgroup::MappedSubtree,
             &[
                 (
                     &[
@@ -672,6 +706,45 @@ mod tests {
                 ),
                 (&[(V2, "/payload", "memory.high", "3G")], 4, 3),
             ],
+        ),
+        // F-1137: a second mount rooted at `/` shows every ancestor of a
+        // cgroup that a subtree mount also shows, so the probe reads
+        // `/system.slice` and reports the cgroup mapped.
+        (
+            "v2 subtree mount beside a root mount",
+            64,
+            "0::/system.slice/foo/app\n",
+            "\
+30 25 0:26 / {tmp}/sys/fs/cgroup rw shared:4 - cgroup2 cgroup2 rw
+41 25 0:26 /system.slice/foo {tmp}/subtree rw shared:8 - cgroup2 cgroup2 rw
+",
+            ProcessCgroup::Mapped,
+            &[(
+                &[
+                    (V2, "/system.slice", "memory.max", "6G"),
+                    (SUBTREE_V2, "/app", "memory.max", "8G"),
+                ],
+                6,
+                6,
+            )],
+        ),
+        // F-1137: a container on cgroup v1 sees its own `memory` subtree.
+        // The leaf's `hierarchical_memory_limit` covers the hidden
+        // ancestors, so the probe reports the cgroup mapped.
+        (
+            "v1 subtree mount",
+            64,
+            "4:memory:/docker/c1\n",
+            "31 25 0:27 /docker/c1 {tmp}/sys/fs/cgroup/memory rw shared:5 - cgroup cgroup rw,memory\n",
+            ProcessCgroup::Mapped,
+            &[(
+                &[
+                    (V1, "/", "memory.limit_in_bytes", SENTINEL),
+                    (V1, "/", "memory.stat", "6G"),
+                ],
+                6,
+                6,
+            )],
         ),
         // F-905: the v1 `memory` controller mounted away from
         // `/sys/fs/cgroup/memory`, beside `cpu`. A limit at the usual path

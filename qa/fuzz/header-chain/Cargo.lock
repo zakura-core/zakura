@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-header-chain"
-version = "6.1.0"
+version = "7.0.0"
 dependencies = [
  "chrono",
  "rayon",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-node-services"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "serde",
  "tokio",

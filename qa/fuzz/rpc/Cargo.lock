@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-consensus"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "chrono",
  "futures",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-header-chain"
-version = "6.1.0"
+version = "7.0.0"
 dependencies = [
  "chrono",
  "rayon",
@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-node-services"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "serde",
  "tokio",
@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-script"
-version = "6.0.3"
+version = "7.0.0"
 dependencies = [
  "thiserror",
  "zakura-chain",

@@ -51,11 +51,27 @@ pub struct V7Fields {
     /// follow the legacy inputs and outputs in the bundle's effecting data, and their
     /// scripts follow the legacy scripts in its authorizing data.
     pub pq_inputs: Vec<transparent::PqInput>,
+    /// How the PQ inputs are authorized: every PQ input's `sighashInfo` selects this
+    /// variant. [`transparent::PqSighashVariant::Individual`] when there are no PQ inputs.
+    #[cfg_attr(
+        any(test, feature = "proptest-impl"),
+        serde(serialize_with = "serialize_variant_byte")
+    )]
+    pub pq_sighash_variant: transparent::PqSighashVariant,
     /// The post-quantum (PQ) outputs of the transparent bundle, in encoding order.
     ///
     /// PQ coins share the transparent UTXO set: PQ output `j` of a transaction with `n`
     /// legacy transparent outputs has the output index `n + j`.
     pub pq_outputs: Vec<transparent::PqOutput>,
+}
+
+/// Serializes a PQ sighash variant as its `sighashVariant` byte, for test snapshots.
+#[cfg(any(test, feature = "proptest-impl"))]
+fn serialize_variant_byte<S: serde::Serializer>(
+    variant: &transparent::PqSighashVariant,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u8(variant.variant_byte())
 }
 
 impl V7Fields {

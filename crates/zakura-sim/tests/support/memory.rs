@@ -10,8 +10,9 @@ use zakura_sim::{
         sync_wire::SyncWireScenario,
         HarnessError, NetScenario, Subsystem,
     },
+    observe::{PoolFact, TransportFact},
     witness::{judge_report, Expect},
-    MemorySink, Plan, PropertyOutcome, RunReport,
+    MemorySink, Observation, Plan, PropertyOutcome, RunReport,
 };
 
 /// The smallest P2P budget `B` whose plan fits on `network` with the default
@@ -106,4 +107,56 @@ pub fn wire_scenario(
         superseded_hold: None,
         memory_budget_bytes: Some(budget_b),
     }
+}
+
+/// The mirrors that dial the node and run every reactor in
+/// [`crowded_wire_scenario`]. At the smallest accepted Regtest budget, the
+/// node has this many inbound connection slots, and `Consumer::Sessions`'
+/// inbound share funds one connection fewer.
+pub const CROWDED_FULL_MIRRORS: usize = 30;
+
+/// A `sync/wire` scenario at the smallest accepted budget `B` on Regtest,
+/// with more peers than the plan funds. [`CROWDED_FULL_MIRRORS`] mirrors
+/// dial the node and run every reactor, so `Consumer::Sessions` refuses at
+/// least one. The node dials one header-sync mirror and one discovery-only
+/// mirror, which its outbound quarter funds, so the admitted connections
+/// lease different session bases. Mirror `i` runs every reactor exactly
+/// when `i < CROWDED_FULL_MIRRORS`.
+pub fn crowded_wire_scenario() -> SyncWireScenario {
+    let mut mirrors: Vec<SyncMirror> = (0..CROWDED_FULL_MIRRORS)
+        .map(|_| mirror(Dialer::Mirror, MirrorServices::All))
+        .collect();
+    mirrors.push(mirror(Dialer::Node, MirrorServices::HeaderSync));
+    mirrors.push(mirror(Dialer::Node, MirrorServices::DiscoveryOnly));
+    let min_b = smallest_accepted_budget_b(&Network::new_regtest(Default::default()));
+    wire_scenario(6, 2_000, mirrors, CROWDED_STEPS, min_b)
+}
+
+/// The live step budget of [`crowded_wire_scenario`]. The drain, which
+/// `sync/wire` sizes by mirror count, takes most of the run's steps.
+const CROWDED_STEPS: u64 = 80_000;
+
+/// Assert that a memory limit bound in `report`: the node refused a peer
+/// because `Consumer::Sessions` couldn't fund its session bases, or a lease
+/// waited on pool contention. A witness under memory pressure checks this
+/// first, so its property can't hold only because no limit was reached.
+pub fn assert_memory_limit_reached(report: &RunReport) {
+    let (mut refused, mut waited) = (0, 0);
+    for entry in report.log.entries() {
+        match &entry.obs {
+            Observation::Transport {
+                event: TransportFact::HandshakeRefused { reason },
+                ..
+            } if reason == "session_memory" => refused += 1,
+            Observation::Pool {
+                event: PoolFact::Waited { .. },
+                ..
+            } => waited += 1,
+            _ => {}
+        }
+    }
+    assert!(
+        refused + waited > 0,
+        "no memory limit refused a peer or made a lease wait"
+    );
 }

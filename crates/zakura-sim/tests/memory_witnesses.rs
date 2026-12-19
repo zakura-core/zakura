@@ -9,8 +9,10 @@
 //!   `zakura-network` integration test witnesses `Propagation` with real BPv1
 //!   leases.
 //! - `mem-9` (`pressure-never-faults`): at the smallest accepted budget `B`,
-//!   no local memory limit causes a fault close or a penalty
-//!   (`session/honest-never-punished`).
+//!   with more peers than the plan funds, no local memory limit causes a
+//!   fault close or a penalty. The test checks the node's close decisions
+//!   directly, because the wire tier records no close causes for
+//!   `session/honest-never-punished` to read.
 //! - `mem-10` (`use-tracks-demand`): at `B = 64 GiB`, each consumer's peak
 //!   stays within the cap the pool reports, and raising `B` to `256 GiB`
 //!   changes no consumer's peak or cap.
@@ -19,25 +21,23 @@
 mod support;
 
 use std::{
-    rc::Rc,
+    collections::BTreeSet,
     sync::{Arc, Mutex},
 };
 
 use support::memory::{
-    assert_held, mirror, run, smallest_accepted_budget_b, wire_scenario,
+    assert_held, assert_memory_limit_reached, crowded_wire_scenario, mirror, run,
+    smallest_accepted_budget_b, wire_scenario,
 };
 use zakura_chain::parameters::Network;
 use zakura_network::{
     zakura::memory::{Consumer, LeaseDenied, MemoryPlan, PoolEvent, PoolObserver, Priority},
     Config,
 };
-use zakura_scheduler::{SimInstant, Status as SchedulerStatus};
 use zakura_sim::{
-    check::{Checker, Phase, StepCtx},
     domain::{
         block_sync::{BUDGET_LEDGERS_AGREE, RETAINED_BYTE_BOUND},
         memory_pool::{PoolGaugeModel, POOL_BOUNDED, SESSIONS_WITHIN_SHARE},
-        session::{honest_never_punished, HonestPeers, HONEST_NEVER_PUNISHED},
     },
     harness::{
         block_node::policy::{BlockAllow, BlockKind, Hold, Select, Trigger},
@@ -48,10 +48,8 @@ use zakura_sim::{
         Subsystem,
     },
     observe::{PoolFact, TransportFact},
-    property::{
-        Assume, AssumeRecord, Assumptions, HasView, Registry, RegistryChecker, Source, Sources,
-    },
-    Identity, Observation, ObservationLog, Outcome, PropertyOutcome, RunEnd,
+    peer::peer_of,
+    Observation,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -232,80 +230,14 @@ fn tip_never_waits_under_full_bulk_saturation() {
     );
 }
 
-/// View marking every mirror peer in `SyncWire` as `HonestPeer` for evaluating
-/// `session/honest-never-punished` over a `SyncWire` run's observation log.
-#[derive(Clone)]
-struct AllMirrorsHonest;
-
-impl HasView for AllMirrorsHonest {
-    type View = AllMirrorsHonest;
-
-    fn view(&self) -> Self::View {
-        self.clone()
-    }
-}
-
-impl HonestPeers for AllMirrorsHonest {
-    fn is_honest(&self, _index: usize) -> bool {
-        true
-    }
-}
-
-/// Replay `session/honest-never-punished` over `log` with every mirror marked
-/// `HonestPeer`, returning its final [`PropertyOutcome`].
-fn check_honest_never_punished_on_log(
-    log: &ObservationLog,
-    mirror_count: usize,
-) -> PropertyOutcome {
-    let harness = Rc::new(AllMirrorsHonest);
-    let registry =
-        Registry::new(vec![honest_never_punished::<AllMirrorsHonest>()]).expect("registers");
-    let assumptions = Assumptions::declare(vec![AssumeRecord {
-        assume: Assume::HonestPeer,
-        params: serde_json::json!({ "mirrors": mirror_count }),
-    }]);
-    let sources = Sources::observed(&[Source::View, Source::Closes, Source::Storage]);
-    let mut checker = RegistryChecker::new(registry, harness, assumptions, &sources);
-
-    let pick = Identity::advance_time(SimInstant::ZERO);
-    let last_step = log.entries().last().map_or(0, |entry| entry.step);
-    let step = StepCtx {
-        step: 0,
-        pick: &pick,
-        enabled: &[],
-        phase: Phase::Live,
-        budget: u64::MAX,
-        now: SimInstant::ZERO,
-        status: SchedulerStatus::Quiescent,
-        quiescent: true,
-        log,
-    };
-    if let Some(violation) = checker.after_step(&step) {
-        panic!("`{HONEST_NEVER_PUNISHED}` violated at smallest accepted B: {violation:?}");
-    }
-    let end = RunEnd {
-        outcome: Outcome::Budget,
-        steps: last_step,
-        violation: None,
-        drain: None,
-        harness: None,
-        rest: None,
-    };
-    let reports = checker.at_end(&end, log);
-    reports
-        .into_iter()
-        .find(|r| r.property == HONEST_NEVER_PUNISHED)
-        .expect("honest-never-punished reported")
-        .outcome
-}
-
 /// Witness for `mem-9` (`pressure-never-faults`): at the exact smallest
 /// fitting budget `B` (where `B - 1` falls short in `MemoryPlan::size_for_node`),
 /// honest peers syncing headers, blocks, and discovery suffer zero fault
-/// closes and zero `Misbehavior` penalties (`session/honest-never-punished`
-/// holds). With `S` at zero, every lease above a floor waits or is refused,
-/// but no `Sessions` limit fires: four mirrors fit the plan's connection
-/// floor.
+/// closes, zero `Misbehavior` penalties and zero handshake validation faults.
+/// More mirrors dial than `Consumer::Sessions` funds
+/// ([`crowded_wire_scenario`]), and the test first checks that a memory limit
+/// refused a peer or made a lease wait. With `S` at zero, every lease above a
+/// floor waits or is refused.
 #[test]
 fn smallest_accepted_budget_never_faults_honest_peers() {
     let network = Network::new_regtest(Default::default());
@@ -330,33 +262,19 @@ fn smallest_accepted_budget_never_faults_honest_peers() {
         "at the exact smallest accepted B, shared space S should be 0 (maximum pressure)"
     );
 
-    // Connect 4 honest mirrors at `min_b`. The plan's connection floor at
-    // `min_b` is above 4, so every mirror is admitted and syncs with `S` at
-    // zero.
-    let mirrors = vec![
-        mirror(Dialer::Mirror, MirrorServices::All),
-        mirror(Dialer::Node, MirrorServices::All),
-        mirror(Dialer::Mirror, MirrorServices::All),
-        mirror(Dialer::Node, MirrorServices::All),
-    ];
-    let mirror_count = mirrors.len();
-    let scenario = wire_scenario(6, 2_000, mirrors, 45_000, min_b);
+    let scenario = crowded_wire_scenario();
+    let mirror_count = scenario.sync.mirrors.len();
     let ports = SyncWire::prepare(&scenario);
     let report = run::<SyncWire>(&scenario, ports.clone());
-
-    // Verify `session/honest-never-punished` applies and holds across the run.
-    let honest_outcome = check_honest_never_punished_on_log(&report.log, mirror_count);
-    assert!(
-        matches!(honest_outcome, PropertyOutcome::Held { applicable } if applicable > 0),
-        "expected {HONEST_NEVER_PUNISHED} to hold at min_b ({min_b} B), got {honest_outcome:?}"
-    );
+    assert_memory_limit_reached(&report);
 
     // Verify directly that zero fault closes, zero Misbehavior, and zero
     // handshake validation faults occurred even under maximum memory pressure.
     // The wire tier records no `ConnectionClosed`: the node's transport tap
-    // reports each close it decides, so the scan reads that, and counts the
-    // registrations to show the tap saw every mirror's connection.
-    let mut registered = 0;
+    // reports each close it decides, so the scan reads that. It also collects
+    // the mirrors the tap registered or refused, to show that it saw every
+    // mirror's connection.
+    let mut seen = BTreeSet::new();
     for entry in report.log.entries() {
         match &entry.obs {
             Observation::ConnectionClosed { connection, cause } if cause.is_fault() => {
@@ -370,9 +288,12 @@ fn smallest_accepted_budget_never_faults_honest_peers() {
                 panic!("the node closed honest {remote} with a fault at min_b: {cause}");
             }
             Observation::Transport {
-                event: TransportFact::Registered,
+                remote,
+                event: TransportFact::Registered | TransportFact::HandshakeRefused { .. },
                 ..
-            } => registered += 1,
+            } => {
+                seen.extend(remote.parse().ok().and_then(peer_of));
+            }
             Observation::Misbehavior { connection } => {
                 panic!("Misbehavior recorded on honest peer connection {connection} at min_b");
             }
@@ -390,9 +311,10 @@ fn smallest_accepted_budget_never_faults_honest_peers() {
             _ => {}
         }
     }
-    assert!(
-        registered >= mirror_count,
-        "the transport tap registered {registered} of {mirror_count} mirror connections"
+    assert_eq!(
+        seen,
+        (0..mirror_count).collect(),
+        "the transport tap registered or refused every mirror's connection"
     );
 
     assert_held(

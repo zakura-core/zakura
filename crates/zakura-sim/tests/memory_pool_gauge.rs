@@ -4,10 +4,12 @@
 
 mod support;
 
+use std::collections::{BTreeSet, HashMap};
+
 use support::memory::{
-    assert_held, assert_witness_holds, mirror, run, smallest_accepted_budget_b, wire_scenario,
+    assert_held, assert_memory_limit_reached, assert_witness_holds, crowded_wire_scenario, run,
+    CROWDED_FULL_MIRRORS,
 };
-use zakura_chain::parameters::Network;
 use zakura_network::zakura::memory::Consumer;
 use zakura_sim::{
     domain::{
@@ -16,12 +18,12 @@ use zakura_sim::{
     },
     harness::{
         block_sync::{BlockScenario, Storage, PEERS_LEAVE_SERVED_TAG},
-        header_sync::Dialer,
-        sync::MirrorServices,
         sync_wire::SyncWire,
         Subsystem,
     },
-    observe::PoolFact,
+    observe::{PoolFact, TransportFact},
+    peer::peer_of,
+    Observation,
 };
 
 /// Passing witness for `memory/pool-bounded` (`mem-3`, G1): an honest
@@ -53,59 +55,66 @@ fn pool_teardown_returns_zero_after_peers_leave() {
 }
 
 /// Passing witness for `memory/sessions-within-share` (`mem-13`): run
-/// `sync/wire` at a small budget `B` (tight above the minimum accepted `B`)
-/// with peers supporting different reactor sets (`DiscoveryOnly`,
-/// `HeaderSync`, and `All`), verifying `Sessions` leases never exceed their
-/// protected share, no partial reactor set is admitted on refusal, and floor
-/// connections succeed without waiting on pool contention.
+/// `sync/wire` at the smallest accepted budget `B` with more peers than
+/// `Consumer::Sessions` funds ([`crowded_wire_scenario`]). The test first
+/// checks that a memory limit refused a peer or made a lease wait. Then it
+/// checks that `Sessions` leases stay within their protected share, that
+/// peers with fewer reactors lease smaller session bases, and that every
+/// admitted mirror that runs every reactor leases the same base: admission
+/// never funds part of a reactor set.
 #[test]
 fn sessions_stay_within_share_at_small_budget_with_mixed_reactors() {
-    let min_b = smallest_accepted_budget_b(&Network::new_regtest(Default::default()));
-    // Give `S` just a small margin above the minimum so `Sessions`'s protected
-    // share is tight and exercises both admission of mixed reactor sets and
-    // non-borrowing enforcement.
-    let small_b = min_b.saturating_add(16 * 1024 * 1024);
-    let scenario = wire_scenario(
-        6,
-        2_000,
-        vec![
-            mirror(Dialer::Mirror, MirrorServices::All),
-            mirror(Dialer::Node, MirrorServices::HeaderSync),
-            mirror(Dialer::Mirror, MirrorServices::DiscoveryOnly),
-            mirror(Dialer::Node, MirrorServices::All),
-        ],
-        45_000,
-        small_b,
-    );
+    let scenario = crowded_wire_scenario();
     let report = run::<SyncWire>(&scenario, SyncWire::prepare(&scenario));
+    assert_memory_limit_reached(&report);
     assert_held(&report, &[SESSIONS_WITHIN_SHARE, POOL_BOUNDED]);
-    // Verify mixed reactor sets produced distinct `Sessions` lease sizes on the
-    // node (a full mirror costs more than a discovery-only mirror).
-    let session_grants: Vec<u64> = report
-        .log
-        .entries()
-        .iter()
-        .filter_map(|e| match &e.obs {
-            zakura_sim::Observation::Pool {
+
+    // Each connection's mirror, from the registration that names it.
+    let mut mirror_of = HashMap::new();
+    let mut session_grants = Vec::new();
+    for entry in report.log.entries() {
+        match &entry.obs {
+            Observation::Transport {
+                connection: Some(connection),
+                remote,
+                event: TransportFact::Registered,
+                ..
+            } => {
+                if let Some(mirror) = remote.parse().ok().and_then(peer_of) {
+                    mirror_of.insert(*connection, mirror);
+                }
+            }
+            Observation::Pool {
                 event:
                     PoolFact::Granted {
                         consumer: Consumer::Sessions,
+                        peer,
                         bytes,
                         ..
                     },
                 ..
-            } => Some(*bytes),
-            _ => None,
+            } => session_grants.push((*peer, *bytes)),
+            _ => {}
+        }
+    }
+    let full_grants: BTreeSet<u64> = session_grants
+        .iter()
+        .filter(|(peer, _)| {
+            peer.and_then(|peer| mirror_of.get(&peer))
+                .is_some_and(|mirror| *mirror < CROWDED_FULL_MIRRORS)
         })
+        .map(|(_, bytes)| *bytes)
         .collect();
-    assert!(
-        session_grants.len() >= 2,
-        "expected multiple Sessions grants across mixed-reactor peers, got {session_grants:?}"
+    assert_eq!(
+        full_grants.len(),
+        1,
+        "every admitted mirror that runs every reactor leases one base: {full_grants:?}"
     );
-    let min_grant = *session_grants.iter().min().unwrap();
-    let max_grant = *session_grants.iter().max().unwrap();
+    let full_grant = full_grants
+        .first()
+        .expect("the length check found one base");
     assert!(
-        min_grant < max_grant,
+        session_grants.iter().any(|(_, bytes)| bytes < full_grant),
         "peers with fewer reactors must lease smaller session bases: {session_grants:?}"
     );
 }

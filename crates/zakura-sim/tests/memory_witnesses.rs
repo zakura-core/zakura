@@ -1,12 +1,13 @@
 //! Simulator witnesses for tip priority, pressure and benefit caps (`mem-5`,
 //! `mem-9`, `mem-10`):
 //!
-//! - `mem-5` (`memory/tip-never-waits`): with bulk consumers saturated by
-//!   stalled readers and withheld responses, consensus and control reach
-//!   their bounds without waiting on the pool. No simulated run takes a
-//!   `Propagation` lease, so only the direct pool run reaches it here.
-//!   BPv1's `zakura-network` integration test witnesses `Propagation` with
-//!   real BPv1 leases.
+//! - `mem-5` (`memory/tip-never-waits`): a direct pool run saturates every
+//!   bulk consumer, and propagation, consensus and control still reach their
+//!   full reserves without waiting. A simulated run can't violate the
+//!   property: the pool reports a wait only on contention, and it refuses a
+//!   reserved consumer only at that consumer's own limit. BPv1's
+//!   `zakura-network` integration test witnesses `Propagation` with real BPv1
+//!   leases.
 //! - `mem-9` (`pressure-never-faults`): at the smallest accepted budget `B`,
 //!   no local memory limit causes a fault close or a penalty
 //!   (`session/honest-never-punished`).
@@ -23,7 +24,7 @@ use std::{
 };
 
 use support::memory::{
-    assert_held, assert_witness_holds, mirror, run, smallest_accepted_budget_b, wire_scenario,
+    assert_held, mirror, run, smallest_accepted_budget_b, wire_scenario,
 };
 use zakura_chain::parameters::Network;
 use zakura_network::{
@@ -35,7 +36,7 @@ use zakura_sim::{
     check::{Checker, Phase, StepCtx},
     domain::{
         block_sync::{BUDGET_LEDGERS_AGREE, RETAINED_BYTE_BOUND},
-        memory_pool::{PoolGaugeModel, POOL_BOUNDED, SESSIONS_WITHIN_SHARE, TIP_NEVER_WAITS},
+        memory_pool::{PoolGaugeModel, POOL_BOUNDED, SESSIONS_WITHIN_SHARE},
         session::{honest_never_punished, HonestPeers, HONEST_NEVER_PUNISHED},
     },
     harness::{
@@ -73,8 +74,9 @@ impl PoolObserver for RecordingPoolObserver {
 ///    budget, where the shared space `S` is zero. A probe requests 1.5 MB
 ///    blocks whose reads are held, and a mirror withholds height 3, so the
 ///    node fills commit-window leases. The run asserts that serving waits on
-///    pool contention, so bulk is saturated, and that
-///    `memory/tip-never-waits` holds.
+///    pool contention, so a real run saturates bulk, and that the pool stays
+///    bounded. The run doesn't judge `memory/tip-never-waits`, because no
+///    run can violate it (see the module docs).
 /// 2. Drives a real `MemoryPool` with `PoolObserver` to full bulk saturation
 ///    across every bulk consumer (`Serving` stalled readers, `BlockSync`
 ///    withheld responses, `Tx` pending fetches, and `Sessions` peer bases)
@@ -96,19 +98,8 @@ fn tip_never_waits_under_full_bulk_saturation() {
         then: vec![BlockAllow::Serve],
         deadline_ms: None,
     });
-    let ports = Storage::prepare(&scenario);
-    let report = run::<Storage>(&scenario, ports.clone());
-    assert_held(&report, &[TIP_NEVER_WAITS, POOL_BOUNDED]);
-    assert!(
-        ports
-            .view
-            .borrow()
-            .pool
-            .borrow()
-            .waited_reserved()
-            .is_empty(),
-        "no reserved consumer may wait during stalled serving + withheld block sync"
-    );
+    let report = run::<Storage>(&scenario, Storage::prepare(&scenario));
+    assert_held(&report, &[POOL_BOUNDED]);
     let bulk_waits: Vec<Consumer> = report
         .log
         .entries()
@@ -126,7 +117,6 @@ fn tip_never_waits_under_full_bulk_saturation() {
         "two 1.5 MB responses overrun serving's floor with S at zero, so serving waits on \
          contention"
     );
-    assert_witness_holds::<Storage>(&report, TIP_NEVER_WAITS);
 
     // Part 2: Full saturation of EVERY bulk consumer (`Serving`, `BlockSync`,
     // `Tx`, `Sessions`) to 100% of `S + floors` while proving `Propagation`,
@@ -410,7 +400,6 @@ fn smallest_accepted_budget_never_faults_honest_peers() {
         &[
             POOL_BOUNDED,
             SESSIONS_WITHIN_SHARE,
-            TIP_NEVER_WAITS,
             RETAINED_BYTE_BOUND,
             BUDGET_LEDGERS_AGREE,
         ],

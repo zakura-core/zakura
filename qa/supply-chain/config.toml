@@ -54,13 +54,7 @@ audit-as-crates-io = false
 [policy.zakura-chain]
 audit-as-crates-io = false
 
-[policy.zakura-client-backend]
-audit-as-crates-io = false
-
 [policy.zakura-consensus]
-audit-as-crates-io = false
-
-[policy.zakura-filters]
 audit-as-crates-io = false
 
 [policy.zakura-header-chain]
@@ -79,15 +73,6 @@ audit-as-crates-io = false
 audit-as-crates-io = false
 
 [policy.zakura-node-services]
-audit-as-crates-io = false
-
-[policy.zakura-pczt]
-audit-as-crates-io = false
-
-[policy.zakura-pir-protocol]
-audit-as-crates-io = false
-
-[policy.zakura-pq-keys]
 audit-as-crates-io = false
 
 [policy.zakura-quic]
@@ -126,11 +111,6 @@ version = "0.6.1"
 criteria = "safe-to-deploy"
 notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
-[[exemptions.aes]]
-version = "0.9.4"
-criteria = "safe-to-deploy"
-notes = "Common address derivation dependency. Exact-version audit backlog entry pending dedicated package review."
-
 [[exemptions.alloca]]
 version = "0.4.0"
 criteria = "safe-to-run"
@@ -166,11 +146,6 @@ version = "2.0.2"
 criteria = "safe-to-deploy"
 notes = "Audit held: safe set_file_name and set_extension methods mutate the wrapped path without re-canonicalizing it, breaking the advertised canonical-path invariant; is_dir also delegates to is_file. A version-wide safe-to-deploy certification is deferred pending an upstream fix."
 
-[[exemptions.cbc]]
-version = "0.2.1"
-criteria = "safe-to-deploy"
-notes = "Common address derivation dependency. Exact-version audit backlog entry pending dedicated package review."
-
 [[exemptions.chacha20]]
 version = "0.10.2"
 criteria = "safe-to-deploy"
@@ -190,11 +165,6 @@ notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pen
 version = "0.15.11"
 criteria = "safe-to-deploy"
 
-[[exemptions.cpubits]]
-version = "0.1.1"
-criteria = "safe-to-deploy"
-notes = "Common address derivation dependency. Exact-version audit backlog entry pending dedicated package review."
-
 [[exemptions.criterion]]
 version = "0.8.2"
 criteria = "safe-to-run"
@@ -209,11 +179,6 @@ notes = "Benchmark-only plotting dependency upgraded with Criterion; pending aud
 version = "0.2.2"
 criteria = "safe-to-deploy"
 notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification. Preserve the prior audit hold for hazmat::SerializableState on [u128; N] until its status is checked against this release."
-
-[[exemptions.deranged]]
-version = "0.5.9"
-criteria = "safe-to-run"
-notes = "Wallet regtest dependency. Exact-version audit backlog entry pending dedicated package review."
 
 [[exemptions.digest]]
 version = "0.11.3"
@@ -234,11 +199,6 @@ notes = "Introduced by the Zakura Common fork migration; retain this exact-versi
 version = "0.5.7"
 criteria = "safe-to-deploy"
 notes = "Audit hold: the safe grow_and_insert(usize::MAX) path adds one without checked arithmetic. In release builds the length wraps to zero, grow does not allocate, and the method then performs an unchecked out-of-bounds write through get_unchecked_mut. Retain the exemption pending checked overflow handling before the raw write."
-
-[[exemptions.fpe]]
-version = "0.7.0"
-criteria = "safe-to-deploy"
-notes = "Common address derivation dependency. Exact-version audit backlog entry pending dedicated package review."
 
 [[exemptions.group]]
 version = "0.14.0"
@@ -334,16 +294,6 @@ version = "0.7.0"
 criteria = "safe-to-deploy"
 notes = "Audit held: without the optional getrandom dependency, constructors ignore the success result from direct system-entropy calls; Linux also treats a short getrandom read as success, and Windows reports RtlGenRandom success as false. The public rdseed helper additionally writes full eight-byte chunks into arbitrary output lengths and can panic on a non-multiple-of-eight slice. Zakura currently enables the getrandom feature, but retain the version-wide exemption pending upstream fixes."
 
-[[exemptions.num-bigint]]
-version = "0.5.1"
-criteria = "safe-to-deploy"
-notes = "Common address derivation dependency. Exact-version audit backlog entry pending dedicated package review."
-
-[[exemptions.num-integer]]
-version = "0.1.47"
-criteria = "safe-to-deploy"
-notes = "Common address derivation dependency. Exact-version audit backlog entry pending dedicated package review."
-
 [[exemptions.object]]
 version = "0.36.0"
 criteria = "safe-to-deploy"
@@ -377,16 +327,6 @@ notes = "Audit hold: validator.rs explicitly notes that empty-stack PEEK_ALL is 
 version = "0.9.1"
 criteria = "safe-to-deploy"
 notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
-[[exemptions.postcard]]
-version = "1.2.0"
-criteria = "safe-to-run"
-notes = "Wallet regtest dependency. Exact-version audit backlog entry pending dedicated package review."
-
-[[exemptions.powerfmt]]
-version = "0.2.1"
-criteria = "safe-to-run"
-notes = "Wallet regtest dependency. Exact-version audit backlog entry pending dedicated package review."
 
 [[exemptions.r-efi]]
 version = "5.2.0"
@@ -464,11 +404,6 @@ for 32-bit x86 SHA-512, so this admission must be reconsidered if the target
 condition, sha2 version, or direct callers change.
 """
 
-[[exemptions.siphasher]]
-version = "1.0.5"
-criteria = "safe-to-run"
-notes = "Wallet regtest dependency. Exact-version audit backlog entry pending dedicated package review."
-
 [[exemptions.syn]]
 version = "3.0.10"
 criteria = "safe-to-deploy"
@@ -477,11 +412,6 @@ notes = "Build-time only: libcrux-macros, the proc macro of libcrux-ml-dsa (zaku
 [[exemptions.tar]]
 version = "0.4.45"
 criteria = "safe-to-deploy"
-
-[[exemptions.time]]
-version = "0.3.55"
-criteria = "safe-to-run"
-notes = "Wallet regtest dependency. Exact-version audit backlog entry pending dedicated package review."
 
 [[exemptions.time-macros]]
 version = "0.2.31"
@@ -605,11 +535,6 @@ version = "8.0.0-alpha.2"
 criteria = "safe-to-deploy"
 notes = "Common 8.0.0-alpha.2 release. Carries forward the existing exact-version exemption pending direct package review."
 
-[[exemptions.zakura-keys]]
-version = "8.0.0-alpha.2"
-criteria = "safe-to-run"
-notes = "Common dependency of the wallet Regtest only. Exact-version audit backlog entry pending dedicated package review."
-
 [[exemptions.zakura-note-encryption]]
 version = "8.0.0-alpha.2"
 criteria = "safe-to-deploy"
@@ -700,21 +625,6 @@ version = "0.0.4"
 criteria = "safe-to-deploy"
 notes = "Common 7.0.0 release. Carries forward the existing exact-version exemption pending direct package review."
 
-[[exemptions.zakura-zip321]]
-version = "8.0.0-alpha.2"
-criteria = "safe-to-run"
-notes = "Common dependency of the wallet Regtest only. Exact-version audit backlog entry pending dedicated package review."
-
-[[exemptions.zcash_encoding]]
-version = "0.5.1"
-criteria = "safe-to-run"
-notes = "Wallet regtest dependency. Exact-version audit backlog entry pending dedicated package review."
-
-[[exemptions.zcashlabs-shardtree]]
-version = "0.7.2"
-criteria = "safe-to-run"
-notes = "Wallet regtest dependency. Exact-version audit backlog entry pending dedicated package review."
-
 [[exemptions.zerovec]]
 version = "0.11.6"
 criteria = "safe-to-deploy"
@@ -724,11 +634,6 @@ notes = "Audit hold: in an optimized build, collecting into ZeroVec<(u32, char)>
 version = "0.11.3"
 criteria = "safe-to-deploy"
 notes = "Audit hold: make_ule permits some nonzero-starting or gapped repr(u8) enums, but its generated byte validator treats every value between min and max as valid and new_from_u8 checks only the maximum before transmuting. Safe generated APIs can therefore transmute an invalid discriminant. Retain the exemption pending complete discriminant validation."
-
-[[exemptions.zip32]]
-version = "0.3.0"
-criteria = "safe-to-run"
-notes = "Wallet regtest dependency. Exact-version audit backlog entry pending dedicated package review."
 
 [[exemptions.zpq-blake2-160]]
 version = "0.4.0"

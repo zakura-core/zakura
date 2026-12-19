@@ -505,7 +505,7 @@ pub(crate) fn output(value: u64, lock_script: Script) -> Result<Output> {
 }
 
 /// Satisfies the builder's Sapling prover bounds: the tests build no Sapling bundles.
-pub(crate) struct NoSaplingProver;
+struct NoSaplingProver;
 
 impl sapling_crypto::prover::SpendProver for NoSaplingProver {
     type Proof = Infallible;

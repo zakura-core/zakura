@@ -315,8 +315,9 @@ pub fn coinbase_tx_no_prevout_joinsplit_spend(tx: &Transaction) -> Result<(), Tr
 ///
 /// Before v7, decoding reads a null prevout as a coinbase input, which
 /// [`Transaction::is_valid_non_coinbase`] rejects. A v7 transaction has no coinbase
-/// inputs, so it decodes a null prevout as a spend. Callers run this before looking up
-/// spent outputs, because no lookup can find the null previous output.
+/// inputs, and its decoder rejects a null prevout, so only a v7 transaction that was not
+/// decoded can spend one. Callers run this before looking up spent outputs, because no
+/// lookup can find the null previous output.
 pub fn non_coinbase_has_no_null_prevout(tx: &Transaction) -> Result<(), TransactionError> {
     if !tx.is_coinbase()
         && tx

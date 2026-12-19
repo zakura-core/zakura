@@ -725,9 +725,9 @@ async fn v7_removals_leave_the_issued_supply() {
     );
 }
 
-/// A v7 transaction decodes a null prevout as a spend. The block's quick checks reject
-/// it, and they run before the block looks up its parent's outputs, which cannot contain
-/// the null previous output.
+/// The v7 decoder rejects a null prevout, and the block's quick checks reject one in a
+/// transaction that was not decoded. They run before the block looks up its parent's
+/// outputs, which cannot contain the null previous output.
 #[tokio::test]
 async fn v7_null_prevout_fails_the_block_quick_checks() {
     let _init_guard = zakura_test::init();

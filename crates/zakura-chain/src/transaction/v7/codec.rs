@@ -55,6 +55,10 @@ pub(crate) const SIGHASH_INFO_V0: [u8; 2] = [0x01, SIGHASH_VARIANT_0];
 /// `lockboxId`. It is above the [`CompactSizeMessage`] bound.
 const MAX_COMPACT_SIZE: u64 = 0x0200_0000;
 
+/// The decoding error for a v7 legacy or post-quantum (PQ) input that spends the null
+/// previous output.
+pub(super) const NULL_PREVOUT: &str = "a v7 transparent input spends the null previous output";
+
 fn parse(message: &'static str) -> SerializationError {
     SerializationError::Parse(message)
 }
@@ -451,6 +455,22 @@ fn read_transparent(
         && pq_outputs.is_empty()
     {
         return Err(parse("an empty v7 transparent bundle must be omitted"));
+    }
+    // # Consensus
+    //
+    // > A transparent input in a non-coinbase transaction MUST NOT have a null prevout.
+    //
+    // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
+    //
+    // A v7 coinbase transaction has a coinbase bundle instead of a coinbase input and
+    // spends no transparent output, so no valid v7 transaction encodes a null prevout.
+    // The rule needs no chain state, and consensus checks it again.
+    if input_effects
+        .iter()
+        .chain(&pq_input_effects)
+        .any(|input| input.outpoint == transparent::OutPoint::NULL)
+    {
+        return Err(parse(NULL_PREVOUT));
     }
     let has_inputs = !(input_effects.is_empty() && pq_input_effects.is_empty());
     let (unlock_scripts, pq_unlock_scripts) = match (has_inputs, auth) {

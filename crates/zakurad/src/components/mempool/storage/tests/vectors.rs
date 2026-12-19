@@ -61,17 +61,17 @@ fn ironwood_v6_tx(
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(ironwood::ShieldedData {
-            flags: orchard::Flags::ENABLE_SPENDS,
-            value_balance: Amount::zero(),
-            shared_anchor: tree::Root::default(),
-            proof: Halo2Proof(vec![0; 4992]),
-            actions: at_least_one![ironwood::AuthorizedAction {
+        ironwood_shielded_data: Some(ironwood::ShieldedData::new(
+            orchard::Flags::ENABLE_SPENDS,
+            Amount::zero(),
+            tree::Root::default(),
+            Halo2Proof(vec![0; 4992]),
+            at_least_one![ironwood::AuthorizedAction {
                 action,
                 spend_auth_sig: [0u8; 64].into(),
             }],
-            binding_sig: [0u8; 64].into(),
-        }),
+            [0u8; 64].into(),
+        )),
     })
 }
 
@@ -571,17 +571,17 @@ fn verified_v7_tx(
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(Box::new(ironwood::ShieldedData {
-            flags: orchard::Flags::ENABLE_SPENDS,
-            value_balance: ironwood_delta,
-            shared_anchor: tree::Root::default(),
-            proof: Halo2Proof(vec![0; 4992]),
-            actions: at_least_one![ironwood::AuthorizedAction {
+        ironwood_shielded_data: Some(Box::new(ironwood::ShieldedData::new(
+            orchard::Flags::ENABLE_SPENDS,
+            ironwood_delta,
+            tree::Root::default(),
+            Halo2Proof(vec![0; 4992]),
+            at_least_one![ironwood::AuthorizedAction {
                 action,
                 spend_auth_sig: [0u8; 64].into(),
             }],
-            binding_sig: [0u8; 64].into(),
-        })),
+            [0u8; 64].into(),
+        ))),
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas {
                 transparent: transparent_delta,
@@ -647,6 +647,106 @@ fn mempool_rejects_v7_spend_conflicts() {
         storage.insert(double_spender, Vec::new(), None),
         Err(SameEffectsTipRejectionError::SpendConflict.into())
     );
+}
+
+/// A NU9 v7 transaction whose Ironwood bundle has two actions with 1,088-byte delivery
+/// entries, and which states a fee of `fee` zatoshis from the Ironwood pool.
+fn v7_delivery_tx(fee: i64) -> zakura_chain::transaction::UnminedTx {
+    use zakura_chain::{
+        ironwood,
+        orchard::{self, tree},
+        parameters::NetworkUpgrade,
+        primitives::Halo2Proof,
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime, Transaction,
+        },
+    };
+
+    let actions: Vec<_> = (0..2)
+        .map(|_| ironwood::AuthorizedAction {
+            action: ironwood_action(),
+            spend_auth_sig: [0u8; 64].into(),
+        })
+        .collect();
+    let fee: Amount<zakura_chain::amount::NegativeAllowed> =
+        Amount::try_from(fee).expect("valid test fee");
+    let bundle = ironwood::ShieldedData::new(
+        orchard::Flags::ENABLE_SPENDS,
+        fee,
+        tree::Root::default(),
+        Halo2Proof(vec![0; 7264]),
+        actions.try_into().expect("two actions"),
+        [0u8; 64].into(),
+    )
+    .with_delivery(ironwood::Delivery::new([[0xd1; 1088], [0xd2; 1088]]).expect("valid entries"))
+    .expect("one entry per action");
+    std::sync::Arc::new(Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu9,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1_000),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: Some(Box::new(bundle)),
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                fee: -fee,
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
+        }),
+    })
+    .into()
+}
+
+/// A `(4, 2)` transaction that pays the marginal fee for each of its actions, but not for
+/// its delivery entries, underpays by exactly its delivery chunks: three per 1,088-byte
+/// entry. The mempool refuses it, and accepts the same transaction paying for them too.
+#[test]
+fn mempool_charges_delivery_chunks_as_unpaid_actions() {
+    use zakura_chain::transaction::zip317::{self, MARGINAL_FEE};
+
+    let _init_guard = zakura_test::init();
+    let per_action = 2 * MARGINAL_FEE;
+    let underpaying = v7_delivery_tx(i64::try_from(per_action).expect("small fee"));
+    assert_eq!(zip317::delivery_chunks(underpaying.transaction()), 6);
+    assert_eq!(
+        underpaying.conventional_fee(),
+        Amount::<NonNegative>::try_from(8 * MARGINAL_FEE).expect("valid fee")
+    );
+    let per_action = Amount::try_from(per_action).expect("valid fee");
+    assert_eq!(zip317::unpaid_actions(&underpaying, per_action), 6);
+    assert_eq!(
+        VerifiedUnminedTx::new(
+            underpaying,
+            per_action,
+            0,
+            0,
+            std::sync::Arc::new(Vec::new())
+        ),
+        Err(zip317::Error::UnpaidActions)
+    );
+
+    let full_fee = 8 * MARGINAL_FEE;
+    let paying = v7_delivery_tx(i64::try_from(full_fee).expect("small fee"));
+    let full_fee = Amount::try_from(full_fee).expect("valid fee");
+    assert_eq!(zip317::unpaid_actions(&paying, full_fee), 0);
+    let verified = VerifiedUnminedTx::new(paying, full_fee, 0, 0, std::sync::Arc::new(Vec::new()))
+        .expect("a transaction paying for its delivery chunks passes the fee checks");
+    assert_eq!(verified.conventional_actions, 8);
+    assert_eq!(verified.unpaid_actions, 0);
+
+    let mut storage: Storage = Storage::new(&config::Config {
+        tx_cost_limit: 160_000_000,
+        eviction_memory_time: EVICTION_MEMORY_TIME,
+        ..Default::default()
+    });
+    let id = verified.transaction.id();
+    assert_eq!(storage.insert(verified, Vec::new(), None), Ok(id));
 }
 
 #[test]

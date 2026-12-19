@@ -65,13 +65,16 @@ pub enum TransactionError {
     #[error("coinbase transaction MUST NOT have any Sapling Output descriptions after NU8")]
     CoinbaseHasSaplingOutputs,
 
+    #[error("coinbase transaction MUST NOT have Ironwood delivery fields")]
+    CoinbaseHasIronwoodDelivery,
+
     #[error("a v7 coinbase transaction MUST NOT spend any transparent output")]
     CoinbaseHasTransparentInput,
 
-    #[error("v7 bundle {0:?} is not active in the network upgrade of the block")]
+    #[error("v7 bundle {0} is not active in the network upgrade of the block")]
     V7BundleNotActive(zakura_chain::transaction::v7::BundleKind),
 
-    #[error("v7 value pool delta of bundle {0:?} has no effecting bundle")]
+    #[error("v7 value pool delta of bundle {0} has no effecting bundle")]
     V7DeltaWithoutBundle(zakura_chain::transaction::v7::BundleKind),
 
     #[error("the value pool deltas of a v7 transaction MUST sum to zero")]
@@ -509,6 +512,9 @@ impl TransactionError {
             Self::CoinbaseHasSaplingOutputs => {
                 consensus("transaction.coinbase_has_sapling_outputs")
             }
+            Self::CoinbaseHasIronwoodDelivery => {
+                consensus("transaction.coinbase_has_ironwood_delivery")
+            }
             Self::CoinbaseHasTransparentInput => {
                 consensus("transaction.coinbase_has_transparent_input")
             }
@@ -683,6 +689,7 @@ impl TransactionError {
             | CoinbaseHasEnableSpendsIronwood
             | CoinbaseHasOrchardShieldedData
             | CoinbaseHasSaplingOutputs
+            | CoinbaseHasIronwoodDelivery
             | CoinbaseHasTransparentInput
             | V7BundleNotActive(_)
             | V7DeltaWithoutBundle(_)

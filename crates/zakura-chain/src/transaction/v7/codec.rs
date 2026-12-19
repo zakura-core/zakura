@@ -5,9 +5,10 @@
 //! [`Transaction::V7`] represents, in the maps the registry permits them in, and checks the
 //! rules on each bundle's own encoding: exact payload lengths, canonical omission of
 //! empty bundles, authorizing data present exactly when required, sighash variant 0 for
-//! every signature, the coinbase fields, Orchard flags per pool, and the canonical Orchard
-//! proof size. Rules that relate the parts of a transaction to each other or to the chain
-//! are consensus checks.
+//! every signature, the coinbase fields, Orchard flags per pool, the canonical Orchard
+//! proof size, and in the delivery variant of the Ironwood bundle one bounded entry
+//! length and one `delivery` entry of that length per action. Rules that relate the parts of a transaction to each other or to the
+//! chain are consensus checks.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
@@ -37,7 +38,7 @@ use super::{
         CoinbaseBundle, CoinbaseError, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
         MAX_COINBASE_DATA_LEN,
     },
-    registry::{BundleId, BundleKind, Registration, MAX_MAP_ENTRIES},
+    registry::{BundleId, BundleKind, IronwoodVariant, Registration, MAX_MAP_ENTRIES},
     V7Ref,
 };
 
@@ -336,11 +337,21 @@ pub(crate) fn read<R: io::Read>(
         pool_deltas.orchard,
         |effect, auth, value_balance| read_orchard(effect, auth, value_balance, Pool::Orchard),
     )?;
+    // The parsing rules give the Ironwood entries of all three maps one variant, and a
+    // balancing value without effecting data is rejected below whatever its variant.
+    let ironwood_variant = effects
+        .iter()
+        .find_map(|(kind, _)| match kind {
+            BundleKind::Ironwood(variant) => Some(*variant),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let ironwood = Pool::Ironwood(ironwood_variant);
     let ironwood_shielded_data = shielded_bundle(
-        effect(BundleKind::Ironwood),
-        auth(BundleKind::Ironwood),
+        effect(ironwood.kind()),
+        auth(ironwood.kind()),
         pool_deltas.ironwood,
-        |effect, auth, value_balance| read_orchard(effect, auth, value_balance, Pool::Ironwood),
+        |effect, auth, value_balance| read_orchard(effect, auth, value_balance, ironwood),
     )?;
 
     Ok(Transaction::V7 {
@@ -676,52 +687,58 @@ fn read_sapling(
     })
 }
 
-/// The pool an Orchard-protocol bundle acts on, which fixes its flag grammar.
+/// The pool an Orchard-protocol bundle acts on, which fixes its flag grammar, and for
+/// the Ironwood pool the variant that encodes the bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pool {
     Orchard,
-    Ironwood,
+    Ironwood(IronwoodVariant),
 }
 
 impl Pool {
-    /// The bundle that acts on this pool.
+    /// The bundle, with its variant, that acts on this pool.
     pub(super) fn kind(self) -> BundleKind {
         match self {
             Pool::Orchard => BundleKind::Orchard,
-            Pool::Ironwood => BundleKind::Ironwood,
+            Pool::Ironwood(variant) => BundleKind::Ironwood(variant),
         }
     }
 
     /// The flag bits a bundle of this pool may set. `enableCrossAddress` must be 0 in an
     /// Orchard bundle (ZIP 2006) and is unrestricted in an Ironwood bundle.
     fn allowed_flag_bits(self) -> u8 {
-        orchard_allowed_flag_bits(self == Pool::Ironwood)
+        orchard_allowed_flag_bits(matches!(self, Pool::Ironwood(_)))
     }
 }
 
 impl<'a> V7Ref<'a> {
     /// Returns the Orchard and Ironwood bundles that the transaction has, in bundle type
-    /// order, with the pool each acts on.
+    /// order, with the pool each acts on and the variant that encodes it.
     pub(super) fn orchard_protocol_bundles(
         &self,
     ) -> impl Iterator<Item = (Pool, &'a orchard::ShieldedData)> {
         [
-            (Pool::Orchard, self.orchard),
-            (Pool::Ironwood, self.ironwood),
+            self.orchard.map(|bundle| (Pool::Orchard, bundle)),
+            self.ironwood
+                .map(|bundle| (Pool::Ironwood(IronwoodVariant::of(bundle)), bundle)),
         ]
         .into_iter()
-        .filter_map(|(pool, bundle)| Some((pool, bundle?)))
+        .flatten()
     }
 }
 
 /// Decodes a v7 Orchard or Ironwood bundle from its effecting and authorizing payloads.
+///
+/// The effecting data of the delivery variant of the Ironwood bundle ends with one
+/// `opaquePayloadLen` and one `delivery` entry of that length per action, with no count of its
+/// own.
 fn read_orchard(
     effect: &[u8],
     auth: &[u8],
     value_balance: Amount<NegativeAllowed>,
     pool: Pool,
 ) -> Result<orchard::ShieldedData, SerializationError> {
-    let (actions, flags) = decode_payload(effect, |reader| {
+    let (actions, flags, delivery) = decode_payload(effect, |reader| {
         // The actions' points are decompressed together once the whole list is read.
         let encodings: Vec<orchard::ActionEncoding> = reader.read_value()?;
         let actions = orchard::ActionEncoding::decompress(encodings)?;
@@ -732,7 +749,13 @@ fn read_orchard(
         if bits & !pool.allowed_flag_bits() != 0 {
             return Err(parse("invalid reserved orchard flags"));
         }
-        Ok((actions, orchard::Flags::from_bits_retain(bits)))
+        let delivery = match pool {
+            Pool::Ironwood(IronwoodVariant::Delivery) => {
+                Some(orchard::Delivery::read_for_actions(reader, actions.len())?)
+            }
+            Pool::Orchard | Pool::Ironwood(IronwoodVariant::Base) => None,
+        };
+        Ok((actions, orchard::Flags::from_bits_retain(bits), delivery))
     })?;
     let (shared_anchor, proof, sigs, binding_sig) = decode_payload(auth, |reader| {
         let shared_anchor: orchard::tree::Root = reader.read_value()?;
@@ -751,14 +774,20 @@ fn read_orchard(
         .map(|(action, sig)| orchard::AuthorizedAction::from_parts(action, sig))
         .collect::<Vec<_>>()
         .try_into()?;
-    Ok(orchard::ShieldedData {
+    let bundle = orchard::ShieldedData::new(
         flags,
         value_balance,
         shared_anchor,
         proof,
         actions,
         binding_sig,
-    })
+    );
+    match delivery {
+        None => Ok(bundle),
+        Some(delivery) => bundle
+            .with_delivery(delivery)
+            .map_err(|_| parse("an Ironwood bundle needs exactly one delivery entry per action")),
+    }
 }
 
 // --- encoding ---------------------------------------------------------------
@@ -778,7 +807,7 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
     )?))?;
     writer.write_u32::<LittleEndian>(tx.expiry_height.0)?;
 
-    let deltas = tx.pool_deltas().nonzero();
+    let deltas = tx.pool_deltas().nonzero(tx.ironwood_variant());
     CompactSizeMessage::try_from(deltas.len())?.zcash_serialize(writer)?;
     for (bundle, value) in deltas {
         write_bundle_id(writer, bundle)?;
@@ -1039,7 +1068,23 @@ fn write_orchard_effects<W: io::Write + ?Sized>(
             "invalid reserved orchard flags",
         ));
     }
-    writer.write_u8(bundle.flags.bits())
+    writer.write_u8(bundle.flags.bits())?;
+    match (pool, bundle.delivery()) {
+        (_, None) => Ok(()),
+        (Pool::Ironwood(IronwoodVariant::Delivery), Some(delivery))
+            if bundle.delivery_matches_actions() =>
+        {
+            delivery.zcash_serialize(&mut *writer)
+        }
+        (Pool::Ironwood(IronwoodVariant::Delivery), Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "an Ironwood bundle needs exactly one delivery entry per action",
+        )),
+        (_, Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "only the Ironwood bundle encodes delivery entries",
+        )),
+    }
 }
 
 fn write_orchard_auth<W: io::Write + ?Sized>(

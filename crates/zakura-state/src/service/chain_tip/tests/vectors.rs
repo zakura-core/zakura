@@ -148,6 +148,7 @@ fn post_quantum_activation_resets_the_chain_tip() {
     let network = Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu8: Some(activation),
+            nu9: None,
             ..Default::default()
         },
         ..Default::default()

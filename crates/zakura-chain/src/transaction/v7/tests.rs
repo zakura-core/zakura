@@ -3,6 +3,8 @@
 
 mod agreement;
 mod coinbase;
+mod delivery;
+mod delivery_vectors;
 mod differential;
 mod known_answers;
 mod pq;
@@ -16,7 +18,6 @@ use std::sync::Arc;
 use crate::{
     amount::Amount,
     block,
-    parameters::NetworkUpgrade,
     serialization::{SerializationError, ZcashDeserializeInto, ZcashSerialize},
     transaction::{HashType, LockTime, SigHasher, Transaction},
     transparent,
@@ -54,7 +55,8 @@ fn vector_transaction(bytes: &[u8]) -> Transaction {
 /// - a ZIP 248 bundle-local rule: a transparent or coinbase delta without its bundle, or
 ///   a coinbase transaction that spends from a pool. A coinbase transaction's Sapling
 ///   spends are the exception: both decoders reject them;
-/// - the ZIP 203 expiry height range.
+/// - the ZIP 203 expiry height range;
+/// - the Ironwood delivery variant before NU9, or in a coinbase transaction.
 fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
     let fields = tx.v7_fields().expect("the transaction is v7");
     let has_transparent = !tx.inputs().is_empty()
@@ -69,7 +71,13 @@ fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
         || tx
             .ironwood_flags()
             .is_some_and(|flags| flags.contains(crate::orchard::Flags::ENABLE_SPENDS));
-    (!fields.value_deltas.transparent.is_zero() && !has_transparent)
+    let delivery = tx.v7_bundles().contains(&super::BundleKind::Ironwood(
+        super::IronwoodVariant::Delivery,
+    ));
+    (delivery
+        && (fields.coinbase.is_some()
+            || tx.network_upgrade() < Some(crate::parameters::NetworkUpgrade::Nu9)))
+        || (!fields.value_deltas.transparent.is_zero() && !has_transparent)
         || (!fields.value_deltas.coinbase.is_zero() && fields.coinbase.is_none())
         || (fields.coinbase.is_some() && spends)
         || (fields.coinbase.is_none()
@@ -107,7 +115,8 @@ fn sighasher(
     previous_pq_outputs: &[transparent::PqOutput],
 ) -> SigHasher {
     tx.sighasher(
-        NetworkUpgrade::Nu8,
+        tx.network_upgrade()
+            .expect("v7 transactions name their network upgrade"),
         Arc::new(previous_outputs),
         previous_pq_outputs,
     )

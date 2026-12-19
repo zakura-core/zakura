@@ -796,7 +796,7 @@ impl SpendConflictTestInput {
         maybe_shielded_data: &mut Option<Box<orchard::ShieldedData>>,
         conflicts: &HashSet<orchard::Nullifier>,
     ) {
-        if let Some(shielded_data) = maybe_shielded_data.take().map(|data| *data) {
+        if let Some(mut shielded_data) = maybe_shielded_data.take().map(|data| *data) {
             let updated_actions: Vec<_> = shielded_data
                 .actions
                 .to_vec()
@@ -805,10 +805,8 @@ impl SpendConflictTestInput {
                 .collect();
 
             if let Ok(actions) = AtLeastOne::try_from(updated_actions) {
-                *maybe_shielded_data = Some(Box::new(orchard::ShieldedData {
-                    actions,
-                    ..shielded_data
-                }));
+                shielded_data.actions = actions;
+                *maybe_shielded_data = Some(Box::new(shielded_data));
             }
         }
     }

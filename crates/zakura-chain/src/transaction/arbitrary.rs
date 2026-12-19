@@ -190,8 +190,45 @@ impl Transaction {
     /// Default strategies never generate v7 transactions, so this is not tied to a
     /// ledger state.
     ///
+    /// The Ironwood bundle, when present, is either variant: a transaction with the
+    /// delivery variant is in NU9, which activates it, and any other is in NU8 or NU9.
+    /// A coinbase transaction never has delivery entries.
+    /// [`Self::v7_ironwood_delivery_strategy`] always generates the delivery variant.
+    ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_strategy() -> BoxedStrategy<Self> {
+        Self::v7_strategy_with_ironwood(
+            option::of(prop_oneof![
+                v7_ironwood_strategy().boxed(),
+                v7_ironwood_delivery_bundle_strategy(),
+            ])
+            .boxed(),
+        )
+    }
+
+    /// Generate a proptest strategy for V7 transactions as [`Self::v7_strategy`] does,
+    /// whose Ironwood bundle is always present and is the delivery variant: each of its
+    /// actions has a `delivery` entry, all of one length from 0 to
+    /// [`orchard::MAX_DELIVERY_LEN`] bytes. These transactions are never coinbase
+    /// transactions.
+    pub fn v7_ironwood_delivery_strategy() -> BoxedStrategy<Self> {
+        Self::v7_strategy_with_ironwood(
+            v7_ironwood_delivery_bundle_strategy()
+                .prop_map(Some)
+                .boxed(),
+        )
+        .prop_filter(
+            "a coinbase transaction cannot carry delivery entries",
+            |tx| !tx.is_coinbase(),
+        )
+        .boxed()
+    }
+
+    /// Generates V7 transactions as [`Self::v7_strategy`] describes, with an Ironwood
+    /// bundle from `ironwood`.
+    fn v7_strategy_with_ironwood(
+        ironwood: BoxedStrategy<Option<orchard::ShieldedData>>,
+    ) -> BoxedStrategy<Self> {
         let prevout_input = (
             any::<transparent::OutPoint>(),
             any::<transparent::Script>(),
@@ -204,13 +241,6 @@ impl Transaction {
                     sequence,
                 },
             );
-        let ironwood = (any::<orchard::ShieldedData>(), any::<bool>()).prop_map(
-            |(mut data, cross_address)| {
-                data.flags
-                    .set(orchard::Flags::ENABLE_CROSS_ADDRESS, cross_address);
-                data
-            },
-        );
         (
             any::<LockTime>(),
             // zcash_primitives rejects a v7 expiry height above the ZIP 203 range when
@@ -220,8 +250,9 @@ impl Transaction {
             vec(any::<transparent::Output>(), 0..MAX_ARBITRARY_ITEMS),
             option::of(any::<sapling::ShieldedData<sapling::SharedAnchor>>()),
             option::of(any::<orchard::ShieldedData>()),
-            option::of(ironwood),
+            ironwood,
             v7_fields_strategy(),
+            any::<bool>(),
         )
             .prop_map(
                 |(
@@ -233,11 +264,24 @@ impl Transaction {
                     mut orchard_shielded_data,
                     mut ironwood_shielded_data,
                     mut v7_fields,
+                    in_nu9,
                 )| {
                     // Fit the parts to the ZIP 248 bundle-local rules, which zcash_primitives
                     // checks when decoding: a coinbase transaction spends nothing, and a
                     // transparent or coinbase delta has its bundle.
                     if v7_fields.coinbase.is_some() {
+                        // ZIP 248's delivery variant is never valid in a coinbase
+                        // transaction, which zcash_primitives checks when decoding.
+                        ironwood_shielded_data = ironwood_shielded_data.map(|data| {
+                            orchard::ShieldedData::new(
+                                data.flags,
+                                data.value_balance,
+                                data.shared_anchor,
+                                data.proof,
+                                data.actions,
+                                data.binding_sig,
+                            )
+                        });
                         inputs.clear();
                         sapling_shielded_data = sapling_shielded_data
                             .filter(|sapling| sapling.spends().next().is_none());
@@ -259,8 +303,17 @@ impl Transaction {
                     } else {
                         lock_time
                     };
+                    // zcash_primitives decodes the delivery variant only from NU9.
+                    let has_delivery = ironwood_shielded_data
+                        .as_ref()
+                        .is_some_and(|data| data.delivery().is_some());
+                    let network_upgrade = if has_delivery || in_nu9 {
+                        NetworkUpgrade::Nu9
+                    } else {
+                        NetworkUpgrade::Nu8
+                    };
                     Transaction::V7 {
-                        network_upgrade: NetworkUpgrade::Nu8,
+                        network_upgrade,
                         lock_time,
                         expiry_height,
                         inputs,
@@ -809,15 +862,17 @@ impl Arbitrary for orchard::ShieldedData {
                 },
             )
             .prop_map(
-                |(flags, value_balance, shared_anchor, proof, actions, binding_sig)| Self {
-                    flags,
-                    value_balance,
-                    shared_anchor,
-                    proof,
-                    actions: actions
-                        .try_into()
-                        .expect("arbitrary vector size range produces at least one action"),
-                    binding_sig: binding_sig.0,
+                |(flags, value_balance, shared_anchor, proof, actions, binding_sig)| {
+                    Self::new(
+                        flags,
+                        value_balance,
+                        shared_anchor,
+                        proof,
+                        actions
+                            .try_into()
+                            .expect("arbitrary vector size range produces at least one action"),
+                        binding_sig.0,
+                    )
                 },
             )
             .boxed()
@@ -883,7 +938,9 @@ impl Arbitrary for Transaction {
                 Self::v5_strategy(ledger_state)
             ]
             .boxed(),
-            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => Self::v5_strategy(ledger_state),
+            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 | NetworkUpgrade::Nu9 => {
+                Self::v5_strategy(ledger_state)
+            }
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Self::v5_strategy(ledger_state),
@@ -960,6 +1017,34 @@ impl Arbitrary for VerifiedUnminedTx {
 }
 
 // Utility functions
+
+/// Generates a v7 Ironwood bundle of the delivery variant: [`v7_ironwood_strategy`]'s
+/// bundle with a `delivery` entry for each action, all of one length.
+fn v7_ironwood_delivery_bundle_strategy() -> BoxedStrategy<orchard::ShieldedData> {
+    v7_ironwood_strategy()
+        .prop_flat_map(|data| {
+            let actions = data.actions.len();
+            (
+                Just(data),
+                orchard::Delivery::arbitrary_for_actions(actions),
+            )
+        })
+        .prop_map(|(data, delivery)| {
+            data.with_delivery(delivery)
+                .expect("the strategy makes one delivery entry per action")
+        })
+        .boxed()
+}
+
+/// Generates variant 0 Ironwood bundles for v7 transactions, which may set the
+/// cross-address flag.
+fn v7_ironwood_strategy() -> impl Strategy<Value = orchard::ShieldedData> {
+    (any::<orchard::ShieldedData>(), any::<bool>()).prop_map(|(mut data, cross_address)| {
+        data.flags
+            .set(orchard::Flags::ENABLE_CROSS_ADDRESS, cross_address);
+        data
+    })
+}
 
 /// Generates the v7-only value pool deltas and an optional valid coinbase bundle.
 fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
@@ -1234,14 +1319,14 @@ pub fn insert_fake_orchard_shielded_data(
     };
 
     // Place the dummy action inside the Orchard shielded data
-    let dummy_shielded_data = orchard::ShieldedData {
-        flags: orchard::Flags::empty(),
-        value_balance: Amount::try_from(0).expect("invalid transaction amount"),
-        shared_anchor: orchard::tree::Root::default(),
-        proof: Halo2Proof(vec![]),
-        actions: at_least_one![dummy_authorized_action],
-        binding_sig: Signature::from([0u8; 64]),
-    };
+    let dummy_shielded_data = orchard::ShieldedData::new(
+        orchard::Flags::empty(),
+        Amount::try_from(0).expect("invalid transaction amount"),
+        orchard::tree::Root::default(),
+        Halo2Proof(vec![]),
+        at_least_one![dummy_authorized_action],
+        Signature::from([0u8; 64]),
+    );
 
     // Replace the shielded data in the transaction
     match transaction {

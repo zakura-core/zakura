@@ -46,6 +46,7 @@ fn network_paying(lockboxes: &[(FundingStreamReceiver, u64)]) -> Network {
             nu6_3: Some(1),
             nu7: Some(5),
             nu8: Some(6),
+            nu9: None,
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
@@ -458,6 +459,7 @@ fn mixed_network() -> Network {
             nu6_3: Some(1),
             nu7: Some(MIXED_HEIGHT.0),
             nu8: Some(MIXED_HEIGHT.0),
+            nu9: None,
             ..Default::default()
         },
         test_nsm_reissuance_height: Some(Height(1_000)),
@@ -761,6 +763,82 @@ async fn v7_null_prevout_fails_the_block_quick_checks() {
             Err(VerifyBlockError::Block {
                 source: BlockError::Transaction(TransactionError::NonCoinbaseHasNullPrevout),
             })
+        ),
+        "{result:?}"
+    );
+}
+
+/// A coinbase transaction whose Ironwood bundle carries delivery fields fails the block's
+/// quick checks with its own rule, after NU9 and before it, ahead of the coinbase output
+/// decryption check, which the same bundle without delivery fields fails instead.
+#[tokio::test]
+async fn v7_coinbase_with_delivery_fields_fails_the_block_quick_checks() {
+    let _init_guard = zakura_test::init();
+    let mut bundle = v5_transactions(Network::new_default_testnet().block_iter())
+        .find_map(|transaction| transaction.orchard_shielded_data().cloned())
+        .expect("the test vectors have an Orchard bundle");
+    // A coinbase transaction must not enable spends, which is checked first.
+    bundle.flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
+    let entries = ironwood::Delivery::new(vec![[0xd1]; bundle.actions.len()])
+        .expect("an Orchard bundle has an action");
+    let with_fields = bundle
+        .clone()
+        .with_delivery(entries)
+        .expect("there is one entry per action");
+    let block_with = |network: &Network, ironwood: ironwood::ShieldedData| {
+        let mut block = mixed_block(network, 6_000);
+        let coinbase = Arc::make_mut(&mut block.transactions[0]);
+        let Transaction::V7 {
+            ironwood_shielded_data,
+            ..
+        } = coinbase
+        else {
+            unreachable!("the mixed block starts with its v7 coinbase transaction");
+        };
+        *ironwood_shielded_data = Some(Box::new(ironwood));
+        Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+        block
+    };
+
+    let after_nu9 = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu6_3: Some(1),
+            nu7: Some(MIXED_HEIGHT.0),
+            nu8: Some(MIXED_HEIGHT.0),
+            nu9: Some(MIXED_HEIGHT.0),
+            ..Default::default()
+        },
+        test_nsm_reissuance_height: Some(Height(1_000)),
+        ..Default::default()
+    });
+    for network in [after_nu9, mixed_network()] {
+        let block = block_with(&network, with_fields.clone());
+        assert_eq!(
+            check::coinbase_is_first(&block).map(|_| ()),
+            Err(BlockError::Transaction(
+                TransactionError::CoinbaseHasIronwoodDelivery
+            ))
+        );
+        let result = check_proposal(&network, block).await;
+        assert!(
+            matches!(
+                result,
+                Err(VerifyBlockError::Block {
+                    source: BlockError::Transaction(TransactionError::CoinbaseHasIronwoodDelivery),
+                })
+            ),
+            "{network:?}: {result:?}"
+        );
+    }
+
+    let without_fields = block_with(&mixed_network(), bundle);
+    let result = check_proposal(&mixed_network(), without_fields).await;
+    assert!(
+        matches!(
+            result,
+            Err(VerifyBlockError::Transaction(
+                TransactionError::CoinbaseOutputsNotDecryptable
+            ))
         ),
         "{result:?}"
     );
@@ -1225,6 +1303,7 @@ async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
     let devnet = Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu8: Some(1),
+            nu9: None,
             ..Default::default()
         },
         lockbox_disbursements: Some(vec![
@@ -1537,6 +1616,7 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
             nu6_3: Some(1),
             nu7: Some(5),
             nu8: Some(6),
+            nu9: None,
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {

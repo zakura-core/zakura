@@ -446,7 +446,7 @@ const FINALIZATION_TIMEOUT: Duration = Duration::from_secs(60);
 /// returns. This reads the node's database through a read-only secondary instance, which follows
 /// the node's write-ahead log. Those writes survive the node being killed, so once this returns,
 /// the database a later reader opens has at least the finalized tip the caller asked for.
-async fn wait_for_reorg_window_finalized(
+pub(crate) async fn wait_for_reorg_window_finalized(
     state_config: zakura_state::Config,
     net: &Network,
     tip: Height,
@@ -764,6 +764,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         activation_heights: ConfiguredActivationHeights {
             nu5: Some(1),
             nu8: Some(nu8.0),
+            nu9: None,
             ..Default::default()
         },
         // NU8 is also this chain's NU6.1 activation block, whose coinbase pays a lockbox

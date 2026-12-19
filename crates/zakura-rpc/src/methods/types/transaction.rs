@@ -749,6 +749,15 @@ impl TransactionTemplate<NegativeOrZero> {
             builder.build_coinbase(rand_10::rng(), &NoSaplingProver, &NoSaplingProver)?;
 
         let tx = build_result.transaction();
+        // The builder never adds delivery fields to a coinbase transaction, and
+        // `zcash_primitives` refuses them there, but a template must not offer a coinbase
+        // transaction that consensus rejects.
+        if tx
+            .ironwood_bundle()
+            .is_some_and(|ironwood| ironwood.delivery().is_some())
+        {
+            return Err(TransactionError::CoinbaseHasIronwoodDelivery);
+        }
         let mut data = vec![];
         tx.write(&mut data)?;
 
@@ -1693,6 +1702,17 @@ pub struct OrchardAction {
     )]
     #[getset(get_copy = "pub")]
     out_ciphertext: [u8; 80],
+    /// The delivery entry of this action, present only in the delivery variant of the
+    /// v7 Ironwood bundle. Entries share a length of 0 to 2,048 bytes. An empty
+    /// entry is the empty hex string, while the base variant omits this field.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::methods::hex_serde::serialize_option",
+        deserialize_with = "crate::methods::hex_serde::deserialize_option"
+    )]
+    #[new(default)]
+    delivery: Option<Vec<u8>>,
 }
 
 impl Orchard {
@@ -1717,13 +1737,19 @@ impl Orchard {
     ) -> Self {
         Self {
             actions: shielded_data.map_or_else(Vec::new, |data| {
+                let mut delivery = data.delivery().map(orchard::Delivery::entries);
                 data.actions
                     .iter()
                     .map(|authorized_action| {
-                        OrchardAction::from_authorized_action(
+                        let action = OrchardAction::from_authorized_action(
                             &authorized_action.action,
                             authorized_action.spend_auth_sig.into(),
-                        )
+                        );
+                        // A decoded bundle has one delivery entry per action, or none.
+                        match delivery.as_mut().and_then(Iterator::next) {
+                            Some(entry) => action.with_delivery(entry.to_vec()),
+                            None => action,
+                        }
                     })
                     .collect()
             }),
@@ -1769,7 +1795,21 @@ impl OrchardAction {
             enc_ciphertext,
             spend_auth_sig,
             out_ciphertext,
+            delivery: None,
         }
+    }
+
+    /// Returns the delivery field of this action, if its bundle is the delivery variant
+    /// of the v7 Ironwood bundle.
+    pub fn delivery(&self) -> Option<&[u8]> {
+        self.delivery.as_deref()
+    }
+
+    /// Returns this action with the delivery field it carries in the delivery variant of
+    /// the v7 Ironwood bundle.
+    pub fn with_delivery(mut self, delivery: Vec<u8>) -> Self {
+        self.delivery = Some(delivery);
+        self
     }
 }
 
@@ -2160,19 +2200,19 @@ mod tests {
 
         let value_balance: Amount = 123i64.try_into().expect("test amount is valid");
         let proof = Halo2Proof(vec![1; ::orchard::Proof::expected_proof_size(1)]);
-        let ironwood_shielded_data = ironwood::ShieldedData {
-            flags: ironwood::Flags::ENABLE_SPENDS
+        let ironwood_shielded_data = ironwood::ShieldedData::new(
+            ironwood::Flags::ENABLE_SPENDS
                 | ironwood::Flags::ENABLE_OUTPUTS
                 | ironwood::Flags::ENABLE_CROSS_ADDRESS,
             value_balance,
-            shared_anchor: tree::Root::default(),
-            proof: proof.clone(),
-            actions: at_least_one![ironwood::AuthorizedAction {
+            tree::Root::default(),
+            proof.clone(),
+            at_least_one![ironwood::AuthorizedAction {
                 action,
                 spend_auth_sig: [7u8; 64].into(),
             }],
-            binding_sig: [9u8; 64].into(),
-        };
+            [9u8; 64].into(),
+        );
 
         let tx = Arc::new(Transaction::V6 {
             network_upgrade: NetworkUpgrade::Nu6_3,

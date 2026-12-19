@@ -4390,17 +4390,17 @@ async fn v6_anchor_failures_defer_to_the_auth_data_commitment() {
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(ironwood::ShieldedData {
-            flags: orchard::Flags::ENABLE_SPENDS,
-            value_balance: Amount::zero(),
-            shared_anchor: anchor(1),
-            proof: Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(1)]),
-            actions: at_least_one![ironwood::AuthorizedAction {
+        ironwood_shielded_data: Some(ironwood::ShieldedData::new(
+            orchard::Flags::ENABLE_SPENDS,
+            Amount::zero(),
+            anchor(1),
+            Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(1)]),
+            at_least_one![ironwood::AuthorizedAction {
                 action,
                 spend_auth_sig: [0u8; 64].into(),
             }],
-            binding_sig: [0u8; 64].into(),
-        }),
+            [0u8; 64].into(),
+        )),
     };
     let matching = nu5_child_of_genesis(&network, &genesis, vec![ironwood_spend]);
 

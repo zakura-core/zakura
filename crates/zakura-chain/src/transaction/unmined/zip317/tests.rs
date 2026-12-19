@@ -115,14 +115,14 @@ fn zip317_counts_ironwood_actions() {
         .new_tree(&mut runner)
         .expect("test action strategy creates a value")
         .current();
-    let ironwood_shielded_data = ironwood::ShieldedData {
-        flags: ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
-        value_balance: Amount::<NegativeAllowed>::zero(),
-        shared_anchor: ironwood::tree::Root::default(),
-        proof: Halo2Proof(vec![]),
-        actions: at_least_one![action; 3],
-        binding_sig: [0u8; 64].into(),
-    };
+    let ironwood_shielded_data = ironwood::ShieldedData::new(
+        ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
+        Amount::<NegativeAllowed>::zero(),
+        ironwood::tree::Root::default(),
+        Halo2Proof(vec![]),
+        at_least_one![action; 3],
+        [0u8; 64].into(),
+    );
     let transaction = Transaction::V6 {
         network_upgrade: NetworkUpgrade::Nu6_3,
         lock_time: LockTime::unlocked(),
@@ -444,4 +444,143 @@ proptest::proptest! {
         proptest::prop_assert_eq!(actions as usize, expected);
         proptest::prop_assert_eq!(actions, common_actions);
     }
+}
+
+/// A v7 transaction whose only part is an Ironwood bundle of `actions` actions, each with
+/// a `delivery` entry of `entry_len` bytes.
+fn delivery_transaction(actions: usize, entry_len: usize) -> Transaction {
+    use proptest::{
+        prelude::any,
+        strategy::{Strategy, ValueTree},
+        test_runner::TestRunner,
+    };
+
+    use crate::{
+        amount::NegativeAllowed,
+        ironwood::{self, Delivery},
+        primitives::Halo2Proof,
+    };
+
+    let action = any::<ironwood::AuthorizedAction>()
+        .new_tree(&mut TestRunner::default())
+        .expect("test action strategy creates a value")
+        .current();
+    let delivery =
+        Delivery::new(vec![vec![0xd1; entry_len]; actions]).expect("the test entries are valid");
+    let bundle = ironwood::ShieldedData::new(
+        ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
+        Amount::<NegativeAllowed>::zero(),
+        ironwood::tree::Root::default(),
+        Halo2Proof(vec![]),
+        vec![action; actions]
+            .try_into()
+            .expect("the tests use at least one action"),
+        [0u8; 64].into(),
+    )
+    .with_delivery(delivery)
+    .expect("there is one entry per action");
+    let mut transaction = pq_only_transaction(0, 0, 0);
+    let Transaction::V7 {
+        network_upgrade,
+        ironwood_shielded_data,
+        ..
+    } = &mut transaction
+    else {
+        unreachable!("pq_only_transaction builds a v7 transaction")
+    };
+    *network_upgrade = NetworkUpgrade::Nu9;
+    *ironwood_shielded_data = Some(Box::new(bundle));
+    transaction
+}
+
+/// Each action of the delivery variant adds one logical action per started 500 bytes of
+/// its entry, to the conventional fee and to the unpaid actions of a transaction that
+/// pays only for its actions.
+#[test]
+fn zip317_counts_delivery_chunks() {
+    use super::{delivery_chunks, MARGINAL_FEE};
+
+    let _init_guard = zakura_test::init();
+    for (entry_len, chunks_per_entry) in [
+        (0, 0),
+        (1, 1),
+        (499, 1),
+        (500, 1),
+        (501, 2),
+        (1088, 3),
+        (1120, 3),
+        (1188, 3),
+        (1600, 4),
+        (2000, 4),
+        (2001, 5),
+        (2048, 5),
+    ] {
+        let transaction = delivery_transaction(3, entry_len);
+        let chunks = 3 * chunks_per_entry;
+        assert_eq!(delivery_chunks(&transaction), chunks, "{entry_len} bytes");
+        let entry_len_of_library =
+            ::orchard::bundle::delivery::DeliveryLen::new(entry_len).expect("a valid length");
+        assert_eq!(
+            zcash_primitives::transaction::fees::zip317::ironwood_logical_actions(
+                3,
+                Some(entry_len_of_library),
+            ),
+            3 + chunks,
+            "zcash_primitives counts the same logical actions for {entry_len} bytes",
+        );
+        let actions = 3 + u32::try_from(chunks).expect("few chunks");
+        assert_eq!(
+            conventional_actions(&transaction),
+            actions,
+            "{entry_len} bytes"
+        );
+        assert_eq!(
+            conventional_fee(&transaction),
+            Amount::<NonNegative>::try_from(u64::from(actions) * MARGINAL_FEE).unwrap(),
+            "{entry_len} bytes"
+        );
+
+        let unmined = UnminedTx::from(transaction);
+        let per_action_fee = Amount::try_from(3 * MARGINAL_FEE).unwrap();
+        assert_eq!(
+            unpaid_actions(&unmined, per_action_fee),
+            actions - 3,
+            "{entry_len} bytes"
+        );
+        assert_eq!(
+            unpaid_actions(&unmined, unmined.conventional_fee()),
+            0,
+            "{entry_len} bytes"
+        );
+    }
+
+    // The same bundle without delivery entries adds nothing.
+    let mut base = delivery_transaction(3, 1);
+    if let Transaction::V7 {
+        ironwood_shielded_data: Some(bundle),
+        ..
+    } = &mut base
+    {
+        **bundle = ironwood_without_delivery(bundle);
+    }
+    assert_eq!(delivery_chunks(&base), 0);
+    assert_eq!(conventional_actions(&base), 3);
+    assert_eq!(
+        zcash_primitives::transaction::fees::zip317::ironwood_logical_actions(3, None),
+        3
+    );
+}
+
+/// `bundle` without its delivery entries.
+fn ironwood_without_delivery(
+    bundle: &crate::ironwood::ShieldedData,
+) -> crate::ironwood::ShieldedData {
+    crate::ironwood::ShieldedData::new(
+        bundle.flags,
+        bundle.value_balance,
+        bundle.shared_anchor,
+        bundle.proof.clone(),
+        bundle.actions.clone(),
+        bundle.binding_sig,
+    )
 }

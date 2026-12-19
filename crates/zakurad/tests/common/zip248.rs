@@ -56,6 +56,7 @@ use super::{
     regtest::MiningRpcMethods,
 };
 
+pub(crate) mod delivery;
 pub(crate) mod threshold;
 mod wallet;
 
@@ -504,11 +505,18 @@ fn free_udp_addr() -> Result<SocketAddr> {
 /// coinbases state a nonzero lockbox value. Height 1 is the NU6.1 activation block, whose
 /// coinbase pays a ZIP 271 disbursement that fits in its own lockbox deposit.
 fn nu8_regtest(nu8: u32) -> Network {
+    regtest_with(nu8, None)
+}
+
+/// A Regtest network with NU8 at `nu8`, NU9 at `nu9` if any, and the funding streams and
+/// lockbox disbursement of [`nu8_regtest`].
+fn regtest_with(nu8: u32, nu9: Option<u32>) -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
             nu7: Some(1),
             nu8: Some(nu8),
+            nu9,
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {

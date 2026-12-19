@@ -429,6 +429,14 @@ fn serialize_orchard_shielded_data_with_flags<W: io::Write + ?Sized>(
     writer: &mut W,
     allow_cross_address_bit: bool,
 ) -> Result<(), io::Error> {
+    // Only the delivery variant of the v7 Ironwood bundle encodes delivery fields.
+    if orchard_shielded_data.delivery().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "v5 and v6 transactions cannot encode Ironwood delivery fields",
+        ));
+    }
+
     let actions = &orchard_shielded_data.actions;
 
     // Denoted as `nActionsOrchard` and `vActionsOrchard` in the spec.
@@ -557,14 +565,14 @@ fn deserialize_orchard_shielded_data_with_flags<R: io::Read>(
 
     let actions: AtLeastOne<orchard::AuthorizedAction> = authorized_actions.try_into()?;
 
-    Ok(Some(orchard::ShieldedData {
+    Ok(Some(orchard::ShieldedData::new(
         flags,
         value_balance,
         shared_anchor,
         proof,
         actions,
         binding_sig,
-    }))
+    )))
 }
 
 fn deserialize_orchard_flags<R: io::Read>(

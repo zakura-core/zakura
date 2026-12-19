@@ -644,6 +644,7 @@ fn commitment_binds_a_v7_coinbase() {
         ConfiguredActivationHeights {
             nu7: Some(1),
             nu8: Some(2),
+            nu9: None,
             ..Default::default()
         }
         .into(),

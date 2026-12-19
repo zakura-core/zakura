@@ -1,22 +1,25 @@
 //! The `zcash_primitives` known-answer vectors, which an independent implementation of
 //! the ZIP 248 digests also answers.
 
-use crate::{serialization::ZcashSerialize, transaction::Transaction};
+use crate::{parameters::NetworkUpgrade, serialization::ZcashSerialize, transaction::Transaction};
 
 use super::{
-    common_read, encode, native_sighashes, previous_output, vector_transaction,
-    vectors::TEST_VECTORS,
+    super::{BundleKind, IronwoodVariant},
+    common_read,
+    delivery_vectors::TEST_VECTORS as DELIVERY_VECTORS,
+    encode, native_sighashes, previous_output, vector_transaction,
+    vectors::{TestVector, TEST_VECTORS},
 };
 
 fn hex32(digest: [u8; 32]) -> String {
     hex::encode(digest)
 }
 
-#[test]
-fn vectors_round_trip_and_match_known_digests() {
-    let _init_guard = zakura_test::init();
-
-    for vector in TEST_VECTORS {
+/// Checks that this node decodes and re-encodes each of `vectors` exactly, as
+/// `zcash_primitives` does, and computes the transaction identifier, authorizing data
+/// commitment and every signature digest they record.
+fn assert_known_answers(vectors: &[TestVector]) {
+    for vector in vectors {
         let bytes = hex::decode(vector.tx).expect("vectors are hex");
         common_read(&bytes).expect("zcash_primitives decodes the vectors");
         let tx = vector_transaction(&bytes);
@@ -54,6 +57,38 @@ fn vectors_round_trip_and_match_known_digests() {
             .collect();
         assert_eq!(digests, expected, "{}", vector.bundles);
     }
+}
+
+#[test]
+fn vectors_round_trip_and_match_known_digests() {
+    let _init_guard = zakura_test::init();
+    assert_known_answers(TEST_VECTORS);
+}
+
+/// Common's frozen vectors for the Ironwood delivery variant `(4, 2)` in NU9, which its
+/// Python oracle computes from the variant's specification.
+#[test]
+fn delivery_vectors_round_trip_and_match_known_digests() {
+    let _init_guard = zakura_test::init();
+    // The last two vectors commit to one and two empty entries respectively.
+    let mut entry_lengths = Vec::new();
+    for vector in DELIVERY_VECTORS {
+        let tx = vector_transaction(&hex::decode(vector.tx).expect("vectors are hex"));
+        assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu9));
+        assert!(
+            tx.v7_bundles()
+                .contains(&BundleKind::Ironwood(IronwoodVariant::Delivery)),
+            "{}",
+            vector.bundles
+        );
+        let delivery = tx
+            .ironwood_shielded_data()
+            .and_then(|bundle| bundle.delivery())
+            .expect("a delivery vector has delivery entries");
+        entry_lengths.push(delivery.entry_len());
+    }
+    assert_eq!(entry_lengths, [2048, 1, 253, 1088, 0, 0]);
+    assert_known_answers(DELIVERY_VECTORS);
 }
 
 #[test]

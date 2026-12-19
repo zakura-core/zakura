@@ -2736,6 +2736,71 @@ async fn regtest_shielded_pool_freeze_recovers_after_restart() -> Result<()> {
     common::zip248::shielded_pool_freeze_recovers_after_restart_test().await
 }
 
+/// Before NU9 the mempool and block verification reject a ZIP 248 `(4, 2)` transaction,
+/// and a `(4, 0)` transaction is still mined.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_variant_is_rejected_before_nu9() -> Result<()> {
+    common::zip248::delivery::delivery_variant_is_rejected_before_nu9_test().await
+}
+
+/// After NU9 `(4, 2)` transactions are mined and read back with every delivery entry
+/// unchanged, from empty entries to 2048-byte entries.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_variant_is_mined_and_read_back_after_nu9() -> Result<()> {
+    common::zip248::delivery::delivery_variant_is_mined_and_read_back_after_nu9_test().await
+}
+
+/// A `(4, 2)` transaction that does not pay for its delivery chunks is rejected by the
+/// mempool but valid in a block, and one that pays for them is mined from a template.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_transaction_pays_for_its_delivery_chunks() -> Result<()> {
+    common::zip248::delivery::delivery_transaction_pays_for_its_delivery_chunks_test().await
+}
+
+/// One block holds several `(4, 2)` transactions, a `(4, 0)` one and a transparent one.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_block_mixes_delivery_base_and_transparent_transactions() -> Result<()> {
+    common::zip248::delivery::block_mixes_delivery_base_and_transparent_transactions_test().await
+}
+
+/// Notes from a `(4, 2)` transaction are spent into `(4, 2)` and `(4, 0)` transactions.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_notes_are_spent_later() -> Result<()> {
+    common::zip248::delivery::delivery_notes_are_spent_later_test().await
+}
+
+/// `(4, 0)` transactions still shield and spend after NU9.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_base_ironwood_still_works_after_nu9() -> Result<()> {
+    common::zip248::delivery::base_ironwood_still_works_after_nu9_test().await
+}
+
+/// A restarted node serves `(4, 2)` transactions and their delivery entries unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_fields_survive_a_restart() -> Result<()> {
+    common::zip248::delivery::delivery_fields_survive_a_restart_test().await
+}
+
+/// A `(4, 2)` transaction in the finalized state is served unchanged after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_fields_survive_a_restart_from_the_finalized_state() -> Result<()> {
+    common::zip248::delivery::delivery_fields_survive_a_restart_from_the_finalized_state_test()
+        .await
+}
+
+/// A chain with `(4, 2)` transactions is rolled back below NU9, where delivery entries
+/// are rejected again, and replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_transactions_across_a_reorg_below_nu9() -> Result<()> {
+    common::zip248::delivery::delivery_transactions_across_a_reorg_below_nu9_test().await
+}
+
+/// A block whose coinbase has delivery entries is rejected after NU9.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_coinbase_with_delivery_fields_is_rejected_after_nu9() -> Result<()> {
+    common::zip248::delivery::coinbase_with_delivery_fields_is_rejected_after_nu9_test().await
+}
+
 #[cfg(feature = "indexer-rpc")]
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_chain_sync_handles_forks_correctly() -> Result<()> {

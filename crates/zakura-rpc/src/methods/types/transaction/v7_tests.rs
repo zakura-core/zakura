@@ -268,6 +268,7 @@ fn v7_pq_transaction_object() {
             "vout": 3,
             "scriptSig": { "hex": "050102030405" },
             "sequence": 7,
+            "sighashVariant": "individual",
         }])
     );
     assert_eq!(json["pqvout"][0]["n"], 2);
@@ -285,6 +286,72 @@ fn v7_pq_transaction_object() {
         })
     );
     insta::assert_json_snapshot!("v7_pq_transaction", json);
+}
+
+/// Each PQ input of a transaction whose PQ inputs share one authorization shows the
+/// shared variant, the later inputs with their empty scripts.
+#[test]
+fn shared_pq_inputs_show_the_shared_variant() {
+    let _init_guard = zakura_test::init();
+    let input = |index, script: &[u8]| PqInput {
+        outpoint: OutPoint {
+            hash: transaction::Hash([2; 32]),
+            index,
+        },
+        sequence: 7,
+        unlock_script: transparent::Script::new(script),
+    };
+    let tx = v7(
+        Vec::new(),
+        Vec::new(),
+        None,
+        V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: amount(10_000),
+                fee: amount(-10_000),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: vec![input(0, &[0x05, 1, 2, 3, 4, 5]), input(1, &[])],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Shared,
+            pq_outputs: vec![pq_output(20_000, 0xaa)],
+        },
+    );
+
+    let json = transaction_json(tx);
+    assert_eq!(json["pqvin"][0]["sighashVariant"], "shared");
+    assert_eq!(json["pqvin"][1]["sighashVariant"], "shared");
+    assert_eq!(json["pqvin"][1]["scriptSig"]["hex"], "");
+}
+
+/// A `pqvin` entry from a node that predates `sighashVariant` still parses, as an
+/// individually authorized input.
+#[test]
+fn a_pq_input_without_a_sighash_variant_parses_as_individual() {
+    let input: super::PqInput = serde_json::from_value(serde_json::json!({
+        "txid": transaction::Hash([2; 32]).encode_hex::<String>(),
+        "vout": 3,
+        "scriptSig": { "hex": "050102030405" },
+        "sequence": 7,
+    }))
+    .expect("the field is optional");
+    assert_eq!(input.sighash_variant(), PqSighashVariant::Individual);
+    assert_eq!(input.vout(), 3);
+}
+
+/// A `pqvin` entry whose `sighashVariant` names a variant this client does not know
+/// parses, as an unknown variant, so a client keeps reading a later node's output.
+#[test]
+fn a_pq_input_with_an_unrecognised_sighash_variant_parses_as_unknown() {
+    let input: super::PqInput = serde_json::from_value(serde_json::json!({
+        "txid": transaction::Hash([2; 32]).encode_hex::<String>(),
+        "vout": 3,
+        "scriptSig": { "hex": "050102030405" },
+        "sighashVariant": "a later variant",
+        "sequence": 7,
+    }))
+    .expect("an unrecognised variant name is not an error");
+    assert_eq!(input.sighash_variant(), PqSighashVariant::Unknown);
 }
 
 /// A transaction without PQ inputs or outputs has no `pqvin` or `pqvout` field, so its

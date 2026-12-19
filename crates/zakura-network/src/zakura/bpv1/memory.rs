@@ -2,8 +2,9 @@
 //!
 //! - The `Propagation` reserve covers what BPv1 holds for its concurrent
 //!   blocks: the block table's parts and metadata, the proposer's encodings,
-//!   and assembled blocks until their verdict. Proof-of-work bounds each of
-//!   them, so the reserve is held in full and never waits on bulk.
+//!   assembled blocks until their verdict, and the Reed–Solomon coders'
+//!   scratch. Proof-of-work bounds each of them, so the reserve is held in
+//!   full and never waits on bulk.
 //! - Each admitted session holds its base from `Consumer::Sessions`: its
 //!   unsolicited receive credit, its output gates for `Want` serving and
 //!   pushes, its held frames and its early records.
@@ -21,7 +22,7 @@ use super::{
     blocks::BlockTable,
     config::{ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES},
     peer::EARLY_CONTROL_BYTES,
-    profile::{Profile, PART_PROOF_BYTES},
+    profile::{Coding, Profile, PART_PROOF_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH},
     proposer::{ProposerState, MAX_PREPARED_ENCODINGS},
     wire::{BPV1_CONTROL_BUDGET, BPV1_DATA_BUDGET},
 };
@@ -39,15 +40,40 @@ const PART_PREFIX_BYTES: u64 = 32 + 4 + 1;
 /// verdict, plus its worst-case decoded block.
 pub const ASSEMBLED_BLOCK_BYTES: u64 = MAX_BLOCK_BYTES + MAX_DECODED_BLOCK_BYTES;
 
+/// The most bytes the Merkle paths of one prepared encoding hold: a txid
+/// path and an auth-data path of the deepest W2 depth, 32 bytes a sibling.
+// Widening usize to u64 is lossless on supported targets.
+const MAX_ENCODING_PATH_BYTES: u64 = (2 * W2_MAX_COMMITMENT_PATH_DEPTH * 32) as u64;
+
+/// The most work-buffer bytes one Reed–Solomon coder holds while it codes a
+/// stripe of `coding`.
+///
+/// The bound counts shards, not the codec's buffer layout. An FFT
+/// Reed–Solomon coder over GF(2^16), such as `reed-solomon-simd`, transforms
+/// power-of-two chunks of the `n` shards, so an encoder or a decoder works
+/// on at most `2 × next_pow2(n)` shards, whatever the split between source
+/// and parity. Each shard is a part rounded up to the codec's SIMD block,
+/// which `part_bytes + 64` covers. A stripe that splits into columns codes
+/// the same shards in pieces, and only its last column is partial, so its
+/// column coders together stay within this bound.
+pub fn coder_scratch_bytes(coding: &Coding) -> u64 {
+    u64::from(coding.n)
+        .next_power_of_two()
+        .saturating_mul(2)
+        .saturating_mul(u64::from(coding.part_bytes).saturating_add(64))
+}
+
 /// The `Propagation` reserve's terms with BPv1 on.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PropagationReserve {
-    /// What the block table retains: the part buffer budget, the metadata
-    /// budget, and a largest `HeaderMeta` and local encoding per concurrent
-    /// block ([`BlockTable::retained_bound`]).
+    /// What the block table retains: the part buffer budget, the pending and
+    /// admitting metadata budgets, and a largest `HeaderMeta` and encoding
+    /// per concurrent block ([`BlockTable::retained_bound`]).
     pub table: u64,
-    /// The proposer's prepared encodings plus as many encodes in flight,
-    /// which [`ProposerState`] bounds.
+    /// The proposer's prepared encodings, as many encodes in flight, and one
+    /// restore of an evicted encoding, each with its Merkle paths.
+    /// [`ProposerState`] bounds the first two at [`MAX_PREPARED_ENCODINGS`]
+    /// each.
     pub proposer: u64,
     /// Assembled blocks until their verdict: one per concurrent block, plus
     /// one per block a next block displaces (`bpv1-83`). A displaced block
@@ -55,19 +81,37 @@ pub struct PropagationReserve {
     /// block above the next height is displaced at most once
     /// ([`BlockTable::max_owed_verdicts`]).
     pub assembled: u64,
+    /// Reed–Solomon scratch: a decoder and an encoder for each of the
+    /// `decode_concurrency` stripe jobs, which decode and then re-encode,
+    /// plus an encoder for each encode in flight and the restore
+    /// ([`coder_scratch_bytes`]).
+    pub coder_scratch: u64,
 }
 
 impl PropagationReserve {
     /// The reserve's terms for `config` under `profile`.
     pub fn new(config: &ZakuraBpv1Config, profile: Profile) -> Self {
         let block_config = config.block_config(profile, Default::default());
-        let encodings = (2 * MAX_PREPARED_ENCODINGS) as u64;
+        let coding = profile.max_coding();
+        // Widening usize to u64 is lossless on supported targets.
+        let encodes = MAX_PREPARED_ENCODINGS as u64 + 1;
+        let encodings = encodes + MAX_PREPARED_ENCODINGS as u64;
+        let stripe_jobs = config.decode_concurrency as u64;
+        let coder = coder_scratch_bytes(&coding);
         Self {
             table: BlockTable::retained_bound(&block_config),
-            proposer: encodings.saturating_mul(profile.max_coding().encoded_bytes()),
+            proposer: encodings.saturating_mul(
+                coding
+                    .encoded_bytes()
+                    .saturating_add(MAX_ENCODING_PATH_BYTES),
+            ),
             // Widening usize to u64 is lossless on supported targets.
             assembled: (BlockTable::max_owed_verdicts(&block_config) as u64)
                 .saturating_mul(ASSEMBLED_BLOCK_BYTES),
+            coder_scratch: stripe_jobs
+                .saturating_mul(2)
+                .saturating_add(encodes)
+                .saturating_mul(coder),
         }
     }
 
@@ -76,6 +120,7 @@ impl PropagationReserve {
         self.table
             .saturating_add(self.proposer)
             .saturating_add(self.assembled)
+            .saturating_add(self.coder_scratch)
     }
 }
 
@@ -234,14 +279,33 @@ mod tests {
     use super::*;
     use crate::zakura::bpv1::NODE_PROFILE;
 
-    /// The Mainnet reserve at the default config, which the specs quote. Each
-    /// of its eight owed verdicts holds a 2 MB raw block and its 24 MB
-    /// decoded worst case.
+    /// The Mainnet reserve's terms at the default BPv1 config, which the
+    /// specs quote, so a change to any of them shows here and in
+    /// `docs/changelog/params.md`. Each of the eight owed verdicts holds a
+    /// 2 MB raw block and its 24 MB decoded worst case.
     #[test]
-    fn the_mainnet_reserve_funds_each_assembled_block_at_its_parse_peak() {
-        let reserve = PropagationReserve::new(&ZakuraBpv1Config::default(), NODE_PROFILE);
+    fn the_mainnet_reserve_terms_match_their_derivations() {
+        let config = ZakuraBpv1Config::default();
+        let coding = NODE_PROFILE.max_coding();
+        assert_eq!(coding.encoded_bytes(), 2_735_488);
+        assert_eq!(coder_scratch_bytes(&coding), 8_028_160);
         assert_eq!(ASSEMBLED_BLOCK_BYTES, 26_000_000);
-        assert_eq!(reserve.assembled, 8 * ASSEMBLED_BLOCK_BYTES);
-        assert_eq!(reserve.total(), 290_793_984);
+
+        let reserve = PropagationReserve::new(&config, NODE_PROFILE);
+        assert_eq!(
+            reserve,
+            PropagationReserve {
+                // 32 MiB of parts, 8 MiB of each metadata budget, and 4 ×
+                // (2,006,272 B of `HeaderMeta` + 2,735,488 B of encoding).
+                table: 69_298_688,
+                // 33 × (2,735,488 B of encoding + 2,048 B of paths).
+                proposer: 90_338_688,
+                // 8 × 26,000,000 B.
+                assembled: 8 * ASSEMBLED_BLOCK_BYTES,
+                // (2 × 2 stripe-job coders + 17 encoders) × 8,028,160 B.
+                coder_scratch: 168_591_360,
+            }
+        );
+        assert_eq!(reserve.total(), 536_228_736);
     }
 }

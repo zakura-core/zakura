@@ -346,15 +346,17 @@ fn demand(pool: &PoolGaugeModel, retained_peak: u64) -> Demand {
     (pool.granted_peaks(), pool.caps_at_peak(), retained_peak)
 }
 
-/// Each consumer's peak stays within the cap the pool reported at that peak,
-/// and raising `B` from 64 GiB to 256 GiB changes no peak, cap or retained
-/// byte count.
-fn assert_use_tracks_demand(workload: &str, at_64: &Demand, at_256: &Demand) {
+/// Each consumer in `driven` leased bytes, each consumer's peak stays within
+/// the cap the pool reported at that peak, and raising `B` from 64 GiB to
+/// 256 GiB changes no peak, cap or retained byte count.
+fn assert_use_tracks_demand(workload: &str, driven: &[Consumer], at_64: &Demand, at_256: &Demand) {
     let (peaks, caps, _) = at_64;
-    assert!(
-        peaks.iter().any(|peak| *peak > 0),
-        "{workload}: the pool granted leases"
-    );
+    for consumer in driven {
+        assert!(
+            peaks[consumer.index()] > 0,
+            "{workload}: the pool granted `{consumer:?}` no lease: {peaks:?}"
+        );
+    }
     for consumer in Consumer::ALL {
         let peak = &peaks[consumer.index()];
         if *peak == 0 {
@@ -378,10 +380,14 @@ fn assert_use_tracks_demand(workload: &str, at_64: &Demand, at_256: &Demand) {
 /// Witness for `mem-10` (`use-tracks-demand`): at `B = 64 GiB`, each
 /// consumer's peak leased bytes stay within the cap the pool reports, and
 /// raising `B` to `256 GiB` changes no consumer's peak, its cap, or the peak
-/// retained bytes.
+/// retained bytes. The workloads drive `Consensus`, `BlockSync`, `Serving`
+/// and `Sessions`, and each asserts that the consumers it drives leased
+/// bytes. No workload runs tx relay or BPv1, so `Tx` and `Propagation` stay
+/// unchecked here.
 #[test]
 fn use_tracks_demand_between_64_and_256_gib() {
-    // A `sync/wire` workload: header sync, block sync and discovery.
+    // A `sync/wire` workload: header sync, block sync and discovery. Every
+    // height lies inside the 53-height commit window.
     let run_wire = |budget_b: u64| {
         let mirrors = vec![
             mirror(Dialer::Mirror, MirrorServices::All),
@@ -396,12 +402,24 @@ fn use_tracks_demand_between_64_and_256_gib() {
         let pool = view.pool.borrow();
         demand(&pool, view.owners.peaks().retained)
     };
-    assert_use_tracks_demand("sync/wire", &run_wire(64 * GIB), &run_wire(256 * GIB));
+    assert_use_tracks_demand(
+        "sync/wire",
+        &[Consumer::Consensus, Consumer::Sessions],
+        &run_wire(64 * GIB),
+        &run_wire(256 * GIB),
+    );
 
-    // A `block-sync/storage` workload with a serving probe and peers that
-    // leave.
+    // A `block-sync/storage` workload with a serving probe, on 70 heights
+    // that both mirrors serve except height 3. Nothing commits past height
+    // 2, so no submit closes the links. The commit window holds heights 3 to
+    // 55, so the node's requests for heights 56 to 70 lease from
+    // `BlockSync`.
     let run_storage = |budget_b: u64| {
         let mut scenario = BlockScenario::peers_leave_served();
+        scenario.blocks = 70;
+        for mirror in &mut scenario.mirrors {
+            mirror.withheld = vec![3];
+        }
         scenario.memory_budget_bytes = Some(budget_b);
         let ports = Storage::prepare(&scenario);
         run::<Storage>(&scenario, ports.clone());
@@ -411,6 +429,7 @@ fn use_tracks_demand_between_64_and_256_gib() {
     };
     assert_use_tracks_demand(
         "block-sync/storage",
+        &[Consumer::Consensus, Consumer::BlockSync, Consumer::Serving],
         &run_storage(64 * GIB),
         &run_storage(256 * GIB),
     );

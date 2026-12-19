@@ -1318,7 +1318,8 @@ where
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
             | NetworkUpgrade::Nu7
-            | NetworkUpgrade::Nu8 => Ok(()),
+            | NetworkUpgrade::Nu8
+            | NetworkUpgrade::Nu9 => Ok(()),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Ok(()),
@@ -1422,7 +1423,8 @@ where
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
             | NetworkUpgrade::Nu7
-            | NetworkUpgrade::Nu8 => Ok(()),
+            | NetworkUpgrade::Nu8
+            | NetworkUpgrade::Nu9 => Ok(()),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Ok(()),

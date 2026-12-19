@@ -123,6 +123,7 @@ impl VctFastSyncedChain {
                 nu6_3: Some(48),
                 nu7: Some(50),
                 nu8: None,
+                nu9: None,
             })
             .expect("the fixture activation heights are ordered")
             .extend_funding_streams()

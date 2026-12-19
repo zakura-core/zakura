@@ -43,8 +43,20 @@ use super::{mock_transparent_transfer, TestVerifier};
 /// The height at which [`network`] activates NU8.
 pub(super) const NU8_HEIGHT: Height = Height(13);
 
+/// The height at which [`network_with_nu9`] activates NU9.
+const NU9_HEIGHT: Height = Height(14);
+
 /// A network that activates every upgrade by height 12, and NU8 at [`NU8_HEIGHT`].
 pub(super) fn network() -> Network {
+    network_activating_nu9_at(None)
+}
+
+/// Like [`network`], and activates NU9 at [`NU9_HEIGHT`].
+fn network_with_nu9() -> Network {
+    network_activating_nu9_at(Some(NU9_HEIGHT))
+}
+
+fn network_activating_nu9_at(nu9: Option<Height>) -> Network {
     Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             before_overwinter: Some(1),
@@ -60,6 +72,7 @@ pub(super) fn network() -> Network {
             nu6_3: Some(11),
             nu7: Some(12),
             nu8: Some(NU8_HEIGHT.0),
+            nu9: nu9.map(|height| height.0),
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })
@@ -669,14 +682,26 @@ fn v7_is_valid_only_from_nu8() {
     );
 }
 
-/// Verifies `tx` as a transaction of a block at `height`, spending `known_utxos`.
+/// Verifies `tx` as a transaction of a block at `height` on [`network`], spending
+/// `known_utxos`.
 async fn verify_in_block(
     tx: Transaction,
     known_utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
     height: Height,
 ) -> Result<Option<Amount<NonNegative>>, TransactionError> {
+    verify_in_block_on(&network(), tx, known_utxos, height).await
+}
+
+/// Verifies `tx` as a transaction of a block at `height` on `network`, spending
+/// `known_utxos`.
+async fn verify_in_block_on(
+    network: &Network,
+    tx: Transaction,
+    known_utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    height: Height,
+) -> Result<Option<Amount<NonNegative>>, TransactionError> {
     let verifier = Verifier::new_for_tests(
-        &network(),
+        network,
         service_fn(|_| async { unreachable!("block transactions do not query the state") }),
     );
     let response = verifier
@@ -737,6 +762,56 @@ async fn verifier_rejects_v7_before_nu8() {
     // block before NU8.
     assert_eq!(
         verify_in_block(tx, known_utxos, before).await,
+        Err(TransactionError::WrongConsensusBranchId)
+    );
+}
+
+/// A v7 transaction that commits to the NU9 branch ID is valid only in blocks where NU9
+/// is active, and from then on a transaction that commits to the NU8 branch ID is not.
+#[tokio::test]
+async fn verifier_accepts_the_nu9_branch_only_once_nu9_is_active() {
+    let _init_guard = zakura_test::init();
+    let network = network_with_nu9();
+    let last_nu8_height = (NU9_HEIGHT - 1).expect("NU9 activates above genesis");
+    assert_eq!(
+        NetworkUpgrade::current(&network, last_nu8_height),
+        NetworkUpgrade::Nu8
+    );
+    assert_eq!(
+        NetworkUpgrade::current(&network, NU9_HEIGHT),
+        NetworkUpgrade::Nu9
+    );
+
+    let transfer_on = |network_upgrade| {
+        let (input, output, known_utxos) =
+            mock_transparent_transfer(Height(1), true, 0, 10_000.try_into().expect("valid"));
+        let mut tx = v7(vec![input], vec![output], balanced_transfer_deltas(), None);
+        let Transaction::V7 {
+            network_upgrade: committed,
+            ..
+        } = &mut tx
+        else {
+            unreachable!("`v7` builds a v7 transaction");
+        };
+        *committed = network_upgrade;
+        (tx, known_utxos)
+    };
+
+    let (tx, known_utxos) = transfer_on(NetworkUpgrade::Nu9);
+    assert_eq!(
+        verify_in_block_on(&network, tx, known_utxos, last_nu8_height).await,
+        Err(TransactionError::WrongConsensusBranchId)
+    );
+
+    let (tx, known_utxos) = transfer_on(NetworkUpgrade::Nu9);
+    assert_eq!(
+        verify_in_block_on(&network, tx, known_utxos, NU9_HEIGHT).await,
+        Ok(Some(9_999.try_into().expect("valid")))
+    );
+
+    let (tx, known_utxos) = transfer_on(NetworkUpgrade::Nu8);
+    assert_eq!(
+        verify_in_block_on(&network, tx, known_utxos, NU9_HEIGHT).await,
         Err(TransactionError::WrongConsensusBranchId)
     );
 }

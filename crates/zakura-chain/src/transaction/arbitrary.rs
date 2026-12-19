@@ -883,7 +883,9 @@ impl Arbitrary for Transaction {
                 Self::v5_strategy(ledger_state)
             ]
             .boxed(),
-            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => Self::v5_strategy(ledger_state),
+            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 | NetworkUpgrade::Nu9 => {
+                Self::v5_strategy(ledger_state)
+            }
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Self::v5_strategy(ledger_state),

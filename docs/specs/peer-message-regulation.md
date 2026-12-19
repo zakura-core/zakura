@@ -1151,7 +1151,8 @@ never answers `NotFound`, and never closes a peer, because of its own load: a fu
 wait.
 
 The receiver judges a `Tx` by its id and length before it decodes the body. It drops a late answer,
-or one from a peer that started cooling, unread and without penalty.
+one from a peer that started cooling, or one this node has no memory for, unread and without
+penalty. It fetches a transaction it dropped for memory again later.
 
 #### Closes
 

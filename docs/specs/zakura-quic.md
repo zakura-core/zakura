@@ -1252,14 +1252,20 @@ reads as unset, so those nodes also get the small handshake windows.
     at the required-chain connections the share funds, so the node doesn't
     complete handshakes it would refuse. An idle peer holds only its
     bases.
-  - **Request credit.** A reactor that sends a request (block sync or
-    `tx-relay`) first leases the expected response bytes and raises the
-    connection's receive window by them (API-9). Reads move those bytes from
-    credit to held memory on the same lease (API-10). A request that ends
-    short (`RangeUnavailable`, a shorter body, `NotFound` or a timeout)
-    lowers the window by its unspent bytes at once. Those bytes stay leased
+  - **Request credit.** Block sync leases a request's expected response
+    bytes before it sends the request, and raises the connection's receive
+    window by them (API-9). Reads move those bytes from credit to held
+    memory on the same lease (API-10). A request that ends short
+    (`RangeUnavailable`, a shorter body or a timeout) lowers the window by
+    its unspent bytes at once. Those bytes stay leased
     until a load snapshot that reflects the shrink shows no unspent credit
     above the remaining drains, or until the connection closes.
+  - **Transaction bodies.** A `tx-relay` fetch leases nothing and adds no
+    receive credit. The body arrives within the data stream's base, which
+    holds one maximal `Tx` frame. On arrival, `tx-relay` leases the body's
+    bytes from `Tx`, charged to the peer's quarter of that consumer. The
+    lease covers the body until the mempool decides it. A body that finds no
+    room is dropped unread, and the transaction is fetched again later.
   - **Send windows.** A connection's send window starts at its base, which
     holds one maximal block-sync frame. The base sets the window's size so
     that one block fits. It keeps no room free: serving's unacknowledged

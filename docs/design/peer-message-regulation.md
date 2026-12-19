@@ -52,8 +52,8 @@ can fill. The node used to reserve worst-case windows for every peer and bound t
 fewer connections. Now receive credit follows the node's own requests, and send windows follow the
 node's own congestion window. One `[memory] budget` funds every v2 P2P term. A pending handshake
 holds only QUIC's minimum windows. Admission leases each connection's bases from `Sessions`, a
-request leases its receive credit before it goes out (API-9), and `Serving` leases send-window
-growth while output waits. With BPv1 on, the `Propagation` reserve funds what BPv1 retains. Proof
+block-sync request leases its receive credit before it goes out (API-9), a transaction body leases
+its bytes when it arrives, and `Serving` leases send-window growth while output waits. With BPv1 on, the `Propagation` reserve funds what BPv1 retains. Proof
 of work bounds those bytes, so their leases never wait behind bulk. Each BPv1 session funds its base
 from `Sessions`. Its receive credit stays unsolicited, because pushed and pulled parts share the
 data stream's `Part` row and BPv1 raises no credit per `Want`. A mining node holds up to ten

@@ -105,11 +105,11 @@ fn default_session_cap_covers_every_admitted_connection() {
 }
 
 #[test]
-fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
+fn nearby_backup_pull_rtt_defaults_to_25_ms_and_is_at_most_50_ms() {
     let mut bpv1 = Config::default().zakura.bpv1;
-    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 0);
+    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 25);
     let block = bpv1.block_config(Profile::W2, HavePacing::default());
-    assert_eq!(block.nearby_backup_pull_rtt, Duration::ZERO);
+    assert_eq!(block.nearby_backup_pull_rtt, Duration::from_millis(25));
     for (ms, ok) in [(0, true), (25, true), (50, true), (51, false)] {
         bpv1.nearby_backup_pull_rtt_ms = ms;
         assert_eq!(bpv1.validate().is_ok(), ok, "{ms}");
@@ -117,15 +117,58 @@ fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
 }
 
 #[test]
-fn pipeline_pulls_is_off_by_default_and_reaches_the_block_config() {
+fn pipeline_pulls_is_on_by_default_and_reaches_the_block_config() {
     let mut bpv1 = Config::default().zakura.bpv1;
-    assert!(!bpv1.pipeline_pulls);
-    let block = bpv1.block_config(Profile::W2, HavePacing::default());
-    assert!(!block.pipeline_pulls);
-    bpv1.pipeline_pulls = true;
-    assert!(bpv1.validate().is_ok());
+    assert!(bpv1.pipeline_pulls);
     let block = bpv1.block_config(Profile::W2, HavePacing::default());
     assert!(block.pipeline_pulls);
+    bpv1.pipeline_pulls = false;
+    assert!(bpv1.validate().is_ok());
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(!block.pipeline_pulls);
+}
+
+#[test]
+fn pipeline_plans_before_the_pulled_parts_proof_finishes() {
+    use super::{
+        blocks::BlockInput,
+        peer_tests::{pull, tiny, tiny_part_prefix, tiny_session, verify_token},
+        service::pipeline_next_want,
+    };
+    let now = Instant::now();
+    let id = block::Hash([3; 32]);
+    let mut peer = tiny_session(id, now);
+    peer.step(now, pull(id, 0, &[0, 1], now));
+    let token = verify_token(&peer.step(now, tiny_part_prefix(id, 0))).unwrap();
+    let cfg = Config::default().zakura.bpv1;
+    let owed = peer.outstanding_bytes();
+    let plan = |cfg, bdp| pipeline_next_want(cfg, &peer, token, &tiny(), || bdp, Vec::new);
+    assert!(plan(&cfg, owed).is_none());
+    assert!(
+        matches!(plan(&cfg, owed + 1), Some(BlockInput::PlanPulls { peer, block_id, stripe: 0, .. }) if peer == node_id(2) && block_id == id)
+    );
+    let mut disabled = cfg.clone();
+    disabled.pipeline_pulls = false;
+    assert!(plan(&disabled, owed + 1).is_none());
+}
+
+/// An old config that sets the previous values still parses.
+#[test]
+fn holder_policy_defaults_to_spread_with_four_decode_workers() {
+    use super::config::{HolderPolicy, ZakuraBpv1Config, DEFAULT_DECODE_CONCURRENCY};
+    let bpv1 = Config::default().zakura.bpv1;
+    assert_eq!(bpv1.holder_policy, HolderPolicy::Spread);
+    assert_eq!(bpv1.decode_concurrency, 4);
+    assert_eq!(DEFAULT_DECODE_CONCURRENCY, 4);
+    let old: ZakuraBpv1Config = toml::from_str(
+        "holder_policy = \"legacy\"\n\
+         nearby_backup_pull_rtt_ms = 0\n\
+         pipeline_pulls = false\n\
+         decode_concurrency = 2\n",
+    )
+    .unwrap();
+    assert_eq!(old.holder_policy, HolderPolicy::Legacy);
+    assert!(old.validate().is_ok());
 }
 
 #[test]

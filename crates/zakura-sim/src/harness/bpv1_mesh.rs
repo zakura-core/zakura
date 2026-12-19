@@ -90,7 +90,7 @@ use zakura_node_services::{
     bpv1_proposer::Bpv1ProposerHook,
     header_chain::{ApplyHeaderTargetOutcome, Port},
 };
-use zakura_quic::{NodeId, NodeSecretKey};
+use zakura_quic::{ConnLoad, NodeId, NodeSecretKey};
 use zakura_rt::{
     collections::HashMap,
     sync::{mpsc, watch, CancellationToken},
@@ -134,7 +134,9 @@ pub struct MeshScenario {
     pub node_blocks: u32,
     /// Mirrors, each linked once to the node. Mirror 0 proposes.
     pub mirrors: u8,
-    /// Each starting block's serialized size in bytes.
+    /// Each block's size in bytes. A starting block serializes to exactly
+    /// this size. A mined block pads its transaction after the coinbase,
+    /// the body BPv1 encodes, to this size or up to 2 bytes fewer.
     pub body_bytes: u32,
     /// How long the node's verifier takes for one block once its parent
     /// commits.
@@ -468,6 +470,8 @@ pub struct Mesh {
     /// The node's verifier and state.
     pub state: NodeState,
     fixture: BlockFixture,
+    /// Each mined block's body size. See [`MeshScenario::body_bytes`].
+    body_bytes: usize,
     /// The mirrors' chain above genesis.
     chain: RefCell<Vec<FixtureBlock>>,
     /// Each mirror's hold on its BPv1 data stream to the node.
@@ -505,6 +509,49 @@ fn bpv1_network() -> Network {
 /// derive their peer IDs from.
 fn node_id(seed: u8) -> NodeId {
     NodeSecretKey::from_bytes(&[seed; 32]).public()
+}
+
+/// A v6 transaction tagged by `height` that serializes to `size` bytes. Its
+/// output script ends in zero bytes, which the model never verifies. Where
+/// the script's length prefix steps, at 253 and 65,536 script bytes, it
+/// can serialize to 2 bytes fewer. A `size` below the unpadded transaction
+/// gets no padding.
+fn padded_transaction(height: Height, size: usize) -> Transaction {
+    let unpadded = tagged_transaction(height, 0).zcash_serialized_size();
+    let padding = size.saturating_sub(unpadded);
+    // Padding can lengthen the script's length prefix, so take those bytes
+    // back from the padding.
+    let prefix_growth =
+        tagged_transaction(height, padding).zcash_serialized_size() - unpadded - padding;
+    tagged_transaction(height, padding - prefix_growth)
+}
+
+/// A v6 transaction tagged by `height`, whose output script ends in
+/// `padding` zero bytes.
+fn tagged_transaction(height: Height, padding: usize) -> Transaction {
+    let tag = height.0.to_le_bytes();
+    let mut script = vec![0x6a, 0x04, tag[0], tag[1], tag[2], tag[3]];
+    script.resize(script.len() + padding, 0);
+    Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu7,
+        lock_time: LockTime::min_lock_time_timestamp(),
+        expiry_height: height,
+        inputs: vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint {
+                hash: zakura_chain::transaction::Hash([tag[0]; 32]),
+                index: height.0,
+            },
+            unlock_script: Script::new(&[0x51]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![Output::new(
+            Amount::try_from(1_000).expect("a valid amount"),
+            Script::new(&script),
+        )],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+    }
 }
 
 impl Mesh {
@@ -581,6 +628,8 @@ impl Mesh {
             mirrors,
             state,
             fixture,
+            // Widening u32 to usize is lossless on supported targets.
+            body_bytes: scenario.body_bytes as usize,
             chain: RefCell::new(chain),
             holds,
             links,
@@ -612,8 +661,9 @@ impl Mesh {
     }
 
     /// Mines the next tip block on mirror 0: a v6 coinbase that commits to
-    /// the block's BPv1 encoding, and one transaction tagged by its height.
-    /// Mirror 0 publishes it over BPv1, then every mirror commits it.
+    /// the block's BPv1 encoding, and one transaction tagged by its height
+    /// and padded to the scenario's body size. Mirror 0 publishes it over
+    /// BPv1, then every mirror commits it.
     ///
     /// # Panics
     ///
@@ -659,27 +709,7 @@ impl Mesh {
     /// The block at `height` on `parent` whose coinbase carries the
     /// commitment mirror 0's BPv1 prepares for its body.
     fn solved(&self, parent: Frontier, height: Height) -> FixtureBlock {
-        let tag = height.0.to_le_bytes();
-        let tx = Transaction::V6 {
-            network_upgrade: NetworkUpgrade::Nu7,
-            lock_time: LockTime::min_lock_time_timestamp(),
-            expiry_height: height,
-            inputs: vec![transparent::Input::PrevOut {
-                outpoint: transparent::OutPoint {
-                    hash: zakura_chain::transaction::Hash([tag[0]; 32]),
-                    index: height.0,
-                },
-                unlock_script: Script::new(&[0x51]),
-                sequence: u32::MAX,
-            }],
-            outputs: vec![Output::new(
-                Amount::try_from(1_000).expect("a valid amount"),
-                Script::new(&[0x6a, 0x04, tag[0], tag[1], tag[2], tag[3]]),
-            )],
-            sapling_shielded_data: None,
-            orchard_shielded_data: None,
-            ironwood_shielded_data: None,
-        };
+        let tx = padded_transaction(height, self.body_bytes);
         let body = tx
             .zcash_serialize_to_vec()
             .expect("a v6 transaction serializes");
@@ -1046,14 +1076,20 @@ fn link(
             block,
             token.clone(),
         ));
-        local.bpv1_service.add_peer(Peer::new_with_direction(
-            remote.peer_id(),
-            None,
-            ZAKURA_CAP_BPV1,
-            direction,
-            HashMap::from(bpv1),
-            token.clone(),
-        ));
+        // Model a nearby 10 MB/s link. Include the relay delay in the RTT
+        // so the throttled proposer falls outside the 25 ms rescue radius.
+        let load = ConnLoad::with_path(Duration::from_millis(10) + delay, 10_000_000, 10_000_000);
+        local.bpv1_service.add_peer(
+            Peer::new_with_direction(
+                remote.peer_id(),
+                None,
+                ZAKURA_CAP_BPV1,
+                direction,
+                HashMap::from(bpv1),
+                token.clone(),
+            )
+            .with_load(watch::channel(load).1),
+        );
     }
     tokens
 }

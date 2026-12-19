@@ -53,7 +53,8 @@ use super::{
     profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, Bpv1PublishSkip, PreparedCommitment, ProposerConfig, ProposerEvent,
-        ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedDeal, TemplateId, TemplatePaths,
+        ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedDeal, TemplateId,
+        TemplatePaths,
     },
     pull_trace::{is_sampled_part, PullOutcome, PullTraceRecord},
     route::{
@@ -959,7 +960,7 @@ impl SharedNode {
                         return;
                     };
                     let profile = node.profile;
-                    let assembled = match task::spawn_blocking(move || {
+                    let assembled = task::spawn_blocking(move || {
                         assemble_for_verifier(
                             &profile,
                             &header_bytes,
@@ -969,13 +970,13 @@ impl SharedNode {
                         )
                         .ok()
                     })
-                    .await
-                    {
-                        Ok(assembled) => assembled,
-                        Err(_) => return,
-                    };
+                    .await;
                     let verdict = match assembled {
-                        Some(block) => {
+                        // The assembly task ended without a result, which says
+                        // nothing about the body. The table still needs a
+                        // verdict to end verification and free the slot.
+                        Err(_) => VerifierVerdict::LocalCapacity,
+                        Ok(Some(block)) => {
                             tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
                             // BlockTable sends BlockDone only after canonical assembly succeeds.
                             node.drive(BlockInput::BlockAssembled { work_id, block_id });
@@ -988,7 +989,7 @@ impl SharedNode {
                                 Err(_) => VerifierVerdict::LocalCapacity,
                             }
                         }
-                        None => VerifierVerdict::RootMismatch,
+                        Ok(None) => VerifierVerdict::RootMismatch,
                     };
                     tracing::info!(target: "bpv1_measure", %block_id, ?verdict, "bpv1_verifier_result");
                     // The verdict frees the block's slot, so the lease ends

@@ -22,10 +22,12 @@ impl BlockTable {
             self.pending_bytes,
             MAX_PENDING_META_BYTES
         );
+        // Running checks' copies stay charged after their entries leave.
         let recomputed_pending: usize = self
             .pending
             .values()
             .map(PendingMetaEntry::charged_bytes)
+            .chain(self.pending_checks.values().copied())
             .sum();
         assert_eq!(
             self.pending_bytes, recomputed_pending,

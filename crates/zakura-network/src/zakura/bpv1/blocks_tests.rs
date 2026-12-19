@@ -649,6 +649,45 @@ fn bpv1_75_running_unknown_parent_checks_never_refuse_viable_metadata() {
     table.assert_invariants();
 }
 
+/// Unknown-parent checks hold their own copy of the envelope until their
+/// verdict. The pending budget, and the retained bytes the `Propagation`
+/// lease covers, charge that copy from the checks' start, and keep it
+/// charged when the entry leaves before the verdict.
+#[test]
+fn an_unknown_parent_check_keeps_its_copy_charged_until_its_verdict() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    let block_id = block::Hash([0xF3; 32]);
+    let envelope = make_envelope(block_id, coding, [0xAA; 32], node_id(2));
+    // Widening usize to u64 is lossless on supported targets.
+    let copy = envelope.estimated_bytes() as u64;
+    let received = receive(&mut table, now, envelope);
+    let checking = header_result(
+        &mut table,
+        now,
+        &received,
+        HeaderAdmissionResult::MissingParent {
+            parent_hash: block::Hash([0xEE; 32]),
+        },
+    );
+    assert_eq!(table.retained_bytes(), 2 * copy, "the entry and its copy");
+    table.assert_invariants();
+
+    let later = now + PENDING_META_AGE;
+    let aged = tick(&mut table, later, &[]);
+    assert!(aged
+        .events
+        .contains(&BlockEvent::MetaPendingAged { block_id }));
+    assert_eq!(table.pending_meta_len(), 0);
+    assert_eq!(table.retained_bytes(), copy, "the running check's copy");
+    table.assert_invariants();
+
+    unknown_parent_checked(&mut table, later, &checking, UnknownParentVerdict::Park);
+    assert_eq!(table.retained_bytes(), 0);
+    table.assert_invariants();
+}
+
 /// A made-up header with an unknown parent costs its sender only bytes, so
 /// waiting metadata is bounded per peer and per node (bpv1-11), and it never
 /// costs viable metadata its place (bpv1-75). Here sixteen peers fill the

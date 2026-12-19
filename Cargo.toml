@@ -494,3 +494,19 @@ unwrap_in_result = "warn"
 
 # TODOs: fix this lint eventually
 result_large_err = "allow"
+
+# The wallet test revision requests Common from Git. Use the node's published
+# types for those dependencies until the wallet consumes the release directly.
+[patch."https://github.com/zakura-core/common.git"]
+zakura-address = "=8.0.0-alpha.2"
+zakura-bls12-381 = "=8.0.0-alpha.2"
+zakura-keys = "=8.0.0-alpha.2"
+zakura-note-encryption = "=8.0.0-alpha.2"
+zakura-orchard = "=8.0.0-alpha.2"
+zakura-pasta-curves = "=8.0.0-alpha.2"
+zakura-primitives = "=8.0.0-alpha.2"
+zakura-protocol = "=8.0.0-alpha.2"
+zakura-sapling-crypto = "=8.0.0-alpha.2"
+zakura-transparent = "=8.0.0-alpha.2"
+zakura-zcash-script = "=0.0.4"
+zakura-zip321 = "=8.0.0-alpha.2"

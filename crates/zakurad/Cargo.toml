@@ -247,6 +247,13 @@ zakura-test = { path = "../zakura-test", version = "4.0.0" }
 # `zakurad` children from in-process test nodes.
 zakura-quic = { path = "../zakura-quic", version = "3.0.0" }
 
+# Exercise the wallet's payment and signing APIs against a live NU9 regtest node.
+zcash_client_backend = { package = "zakura-client-backend", git = "https://github.com/zakura-core/wallet-libraries", rev = "8911e296f0619b96451f8b3d2fcc736655144b8a", default-features = false }
+pczt = { package = "zakura-pczt", git = "https://github.com/zakura-core/wallet-libraries", rev = "8911e296f0619b96451f8b3d2fcc736655144b8a" }
+zakura-pq-keys = { git = "https://github.com/zakura-core/wallet-libraries", rev = "8911e296f0619b96451f8b3d2fcc736655144b8a" }
+zip32 = { version = "0.2", default-features = false }
+secrecy = "0.8"
+
 # Builds, signs, and proves the ZIP 248 v7 transactions that the regtest acceptance tests
 # submit, with the same wallet builder that block templates use for coinbases.
 # Their features (transparent-inputs, wallet) unify into the zakurad under test; its

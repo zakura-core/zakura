@@ -181,8 +181,13 @@ has no byte gate of its own.
   body above its estimate grows its lease. If the pool refuses, block sync drops the
   body and returns the height at its measured size, so the next request leases the
   body whole and waits.
-- **Decode.** At decode the lease grows to `wire + decoded`. A commit-window body on
-  a block-sync lease moves to Consensus there.
+- **Decode.** At decode the lease grows to `wire + decoded`. Consensus funds the
+  decoded submission window, so a body on a block-sync lease moves to Consensus
+  there. A commit-window body always moves. A body above the window moves only
+  while `FLOOR_CONSENSUS_HEADROOM_BYTES` of Consensus stays free after it, and
+  otherwise grows on block sync. A refused lease keeps the body raw with its
+  measured decoded size, and the sequencer decodes it again only once the lease
+  has grown to that size.
 - **Drains.** Credit a peer didn't deliver stays leased until the peer can no longer
   spend it. A Consensus drain moves to block sync, so a re-issued request takes the
   height's only Consensus lease (mem-15). Only a full pool leaves a drain on
@@ -216,6 +221,14 @@ charge, and the simulator compares it with the work queue. It never refuses.
 3. **Floor grants never size below one byte**, and `take_request` always takes its
    first item regardless of the byte cap, so the floor block reaches the pool and
    waits for capacity.
+4. **Bodies above the window never take a commit-window height's reserve.** The
+   sequencer submits bodies in height order and stops at the first refused lease,
+   so a body above the window decodes only after every commit-window body holds
+   its lease. When the window advances, the bodies that moved to Consensus early
+   are the new window's own, and their charges count toward its range. A body
+   above the window also leaves `FLOOR_CONSENSUS_HEADROOM_BYTES` free, so rule 2
+   holds. `bodies_above_the_window_never_starve_the_commit_window` drives the
+   sequencer through these steps with the node's reserve.
 
 ## Observability
 

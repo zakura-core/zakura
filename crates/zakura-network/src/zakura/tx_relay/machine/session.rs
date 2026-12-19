@@ -22,9 +22,9 @@ use super::{
     reactor::SessionAdmission,
     wanted::{Admission, Changes},
     CallId, CloseReason, EntryGen, Granted, HaveRoom, Logged, Mail, NodeEffect, Paid, PeerKey,
-    PoolView, RelayEffect, SessionId, Shared, Time, Unreserved, Verdict, Violation, WaiterId,
-    HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES, PARK_COOLDOWN,
-    PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
+    PoolView, RelayEffect, SessionId, Shared, Time, Unfunded, Unreserved, Verdict, Violation,
+    WaiterId, HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES,
+    PARK_COOLDOWN, PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
 };
 use crate::zakura::tx_relay::wire::{have_payload_bound, MAX_HAVE_ENTRIES};
 
@@ -230,18 +230,24 @@ impl PeerMachine {
     /// size on the wire is the body's own size. `exempt` is whether the
     /// peer's address was one of `network.unconditional_peers` when the body
     /// arrived. See [`Submitted::exempt`].
+    ///
+    /// `funded` says whether the IO grew the body's lease to its decoded
+    /// size. A body that passes the checks but has no lease for its decoded
+    /// size is dropped unread, as [`Self::tx_arrived`] drops one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn tx(
         &mut self,
         shared: &mut Shared,
         pool: &dyn PoolView,
         id: UnminedTxId,
         body: UnminedTx,
+        funded: Result<(), Unfunded>,
         exempt: bool,
         now: Time,
     ) {
         self.enter(shared, pool, now);
         if !self.ended {
-            self.receive(shared, pool, id, body, exempt);
+            self.receive(shared, pool, id, body, funded, exempt);
         }
         self.settle(shared, pool);
     }
@@ -251,16 +257,27 @@ impl PeerMachine {
     /// answer to nothing is a violation, and a late body or one from a peer
     /// that started cooling is dropped unread, all as [`Self::tx`] does,
     /// so the IO never decodes a body the machine would not read.
+    ///
+    /// `funded` says whether the IO leased the body's bytes from
+    /// `Consumer::Tx` and charged them to the peer's part of it (`02 §7`
+    /// item 7). A body the checks pass that is not funded is dropped unread
+    /// too, as a cooling peer's is. The full memory is this node's doing,
+    /// so the peer had no try and is not charged.
     pub(crate) fn tx_arrived(
         &mut self,
         shared: &mut Shared,
         pool: &dyn PoolView,
         id: UnminedTxId,
         size: u32,
+        funded: Result<(), Unfunded>,
         now: Time,
     ) -> bool {
         self.enter(shared, pool, now);
-        let read = !self.ended && self.check_arrival(shared, id, size);
+        let mut read = !self.ended && self.check_arrival(shared, id, size);
+        if let (true, Err(unfunded)) = (read, funded) {
+            self.drop_unread(shared, id, Some(unfunded));
+            read = false;
+        }
         self.settle(shared, pool);
         read
     }
@@ -274,23 +291,17 @@ impl PeerMachine {
             return false;
         };
         let peer = self.state.peer;
-        let Some(reservation) = request.reservation else {
+        if request.reservation.is_none() {
             // Late: the node stopped waiting. The body is dropped before it
             // is checked, with no penalty.
             self.state.requests.shift_remove(&id);
             self.state.reannounced.remove(&id);
             return false;
-        };
+        }
         if shared.reactor.is_cooling(peer, self.now) {
             // The peer started cooling while the body was in flight. Dropped
             // unread, as the legacy adapter drops it.
-            self.state.requests.shift_remove(&id);
-            self.state.reannounced.remove(&id);
-            self.reservations.remove(&reservation);
-            shared.give_back(reservation);
-            shared
-                .wanted
-                .release(id, request.generation, self.session, self.now, true);
+            self.drop_unread(shared, id, None);
             return false;
         }
         if size != request.size {
@@ -300,14 +311,46 @@ impl PeerMachine {
         true
     }
 
-    /// Checks the body of `id` and, if it passes, submits it, exempt from
-    /// charges if `exempt`.
+    /// Drops the body for `id`, which answers a request that holds its
+    /// reservation, unread and with no penalty: the request ends and the
+    /// reservation goes back. The id waits until memory frees if `unfunded`
+    /// says other consumers hold it, and a retry delay otherwise.
+    fn drop_unread(&mut self, shared: &mut Shared, id: UnminedTxId, unfunded: Option<Unfunded>) {
+        let request = self
+            .state
+            .requests
+            .shift_remove(&id)
+            .expect("the caller checked that the request is outstanding");
+        let reservation = request
+            .reservation
+            .expect("the caller checked that the request holds its reservation");
+        self.state.reannounced.remove(&id);
+        self.reservations.remove(&reservation);
+        shared.give_back(reservation);
+        let (session, now) = (self.session, self.now);
+        match unfunded {
+            Some(Unfunded::Contended(bytes)) => {
+                shared
+                    .wanted
+                    .release_short(id, request.generation, session, now, bytes);
+            }
+            Some(Unfunded::OwnLimit) | None => {
+                shared
+                    .wanted
+                    .release(id, request.generation, session, now, true);
+            }
+        }
+    }
+
+    /// Checks the body of `id` and, if it passes and is `funded`, submits it,
+    /// exempt from charges if `exempt`.
     fn receive(
         &mut self,
         shared: &mut Shared,
         pool: &dyn PoolView,
         id: UnminedTxId,
         body: UnminedTx,
+        funded: Result<(), Unfunded>,
         exempt: bool,
     ) {
         let seq = pool.last_seq();
@@ -318,6 +361,9 @@ impl PeerMachine {
         }
         if body.id() != id {
             return self.violation(shared, Violation::WrongId);
+        }
+        if let Err(unfunded) = funded {
+            return self.drop_unread(shared, id, Some(unfunded));
         }
         let request = self
             .state
@@ -337,6 +383,7 @@ impl PeerMachine {
             tip: pool.tip(),
             exempt,
         };
+        shared.wanted.submitted(id, request.generation);
         self.submit(shared, id, request.generation, reservation, body, submitted);
     }
 
@@ -597,6 +644,7 @@ impl PeerMachine {
             self.open(shared, pool);
         }
         self.read_log(shared, pool, batch);
+        forget_memory_if_off(shared, pool);
         self.settle(shared, pool);
     }
 
@@ -627,6 +675,7 @@ impl PeerMachine {
         } else {
             self.rebuild(shared, pool);
         }
+        forget_memory_if_off(shared, pool);
         self.settle(shared, pool);
     }
 
@@ -1418,6 +1467,10 @@ impl PeerMachine {
     /// may.
     fn fill(&mut self, shared: &mut Shared, pool: &dyn PoolView) {
         loop {
+            if shared.stopped {
+                // Nothing is claimed again, so nothing needs memory.
+                shared.wanted.forget_memory();
+            }
             self.refile_ring(shared);
             if self.ended || !pool.live() || shared.stopped {
                 return;
@@ -1680,6 +1733,14 @@ impl PeerMachine {
             self.state.reserving.shift_remove(&id);
             return_probe(&mut shared.wanted, reserving.probe);
         }
+    }
+}
+
+/// A pool that is off is asked for nothing, so no id needs memory until it
+/// turns on again.
+fn forget_memory_if_off(shared: &mut Shared, pool: &dyn PoolView) {
+    if !pool.live() {
+        shared.wanted.forget_memory();
     }
 }
 

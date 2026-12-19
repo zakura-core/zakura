@@ -2209,9 +2209,8 @@ fn config_validate_rejects_degenerate_values() {
     };
     assert!(config.validate().is_err());
 
-    // Serving GetBlocks bookkeeping now comes from each session's own
-    // `b_block_sync` lease (`02 §8`), so large peer limits still validate and
-    // each admitted session funds its own fixed request cap.
+    // Each session funds its own GetBlocks bookkeeping inside block sync's
+    // share (`02 §8`), so session slots past the former 3,633 limit validate.
     config = ZakuraBlockSyncConfig::default();
     config.peer_limits.max_inbound_peers = Some(3_000);
     config.peer_limits.max_outbound_peers = Some(634);

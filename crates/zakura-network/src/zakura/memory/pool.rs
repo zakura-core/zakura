@@ -9,9 +9,10 @@
 //! `Consumer::Serving` has two levels: the node-wide machine and the per-peer
 //! sub-pool (`02 §4–5`, `#1888`). Serving output leases (`Serve`, `Push`) and
 //! per-connection send-window growth leases (`ConnectionCredit`) draw from
-//! both. Every serving peer has equal weight, a floor of one largest
-//! response, and a dynamic per-peer cap (`max(largest_response, 2 × cwnd)`
-//! plus send window), bounded by [`PoolConfig::serving_per_peer_cap`].
+//! both. Growth leaves serving's node floor free for responses. Every
+//! serving peer has equal weight, a floor of one largest response, and a
+//! dynamic per-peer cap (`max(largest_response, 2 × cwnd)` plus send
+//! window), bounded by [`PoolConfig::serving_per_peer_cap`].
 
 use std::{fmt, future::Future, sync::Arc};
 
@@ -563,28 +564,7 @@ impl MemoryPoolMachine {
         if bytes == 0 {
             return Ok(());
         }
-        let state = self.consumers[consumer.index()];
-        let floor = self.floor(consumer);
-        let protected = self.protected_share(consumer);
-        let reachable = if consumer.can_borrow() {
-            state.cap.min(floor.saturating_add(self.shared_capacity))
-        } else {
-            state.cap.min(protected)
-        };
-        let input = PoolRuleInput {
-            leased: state.leased,
-            request: bytes,
-            floor,
-            cap: state.cap,
-            share_of_s: protected - floor,
-            shared_free: Some(self.shared_free()),
-            reachable,
-            can_borrow: consumer.can_borrow(),
-            long_lived: consumer.long_lived(),
-            other_below_share_waiting: self.any_below_share_waiting_except(Some(consumer)),
-        };
-
-        match check_pool_rule(input) {
+        match check_pool_rule(self.rule_input(consumer, bytes)) {
             Ok(need_from_shared) => {
                 self.consumers[consumer.index()].leased += bytes;
                 self.shared_used += need_from_shared;
@@ -599,6 +579,51 @@ impl MemoryPoolMachine {
                 }
                 Err(refusal)
             }
+        }
+    }
+
+    /// Decide a lease of `bytes` for `consumer` that leaves room for one more
+    /// floor's worth of its leases, and take only `bytes` when granted.
+    ///
+    /// The pool rule must grant `bytes` plus `consumer`'s floor. A lease that
+    /// isn't the consumer's own work, such as serving's send-window growth,
+    /// asks this way, so it never takes the room the floor keeps for that
+    /// work (`02 §5`). A refusal arms no poll: the caller retries on its own
+    /// schedule.
+    pub fn try_lease_keeping_floor(
+        &mut self,
+        consumer: Consumer,
+        bytes: u64,
+    ) -> Result<(), Refusal> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let with_floor = bytes.saturating_add(self.floor(consumer));
+        check_pool_rule(self.rule_input(consumer, with_floor))?;
+        self.try_lease(consumer, bytes)
+    }
+
+    /// The pool rule's input for `bytes` more of `consumer`.
+    fn rule_input(&self, consumer: Consumer, bytes: u64) -> PoolRuleInput {
+        let state = self.consumers[consumer.index()];
+        let floor = self.floor(consumer);
+        let protected = self.protected_share(consumer);
+        let reachable = if consumer.can_borrow() {
+            state.cap.min(floor.saturating_add(self.shared_capacity))
+        } else {
+            state.cap.min(protected)
+        };
+        PoolRuleInput {
+            leased: state.leased,
+            request: bytes,
+            floor,
+            cap: state.cap,
+            share_of_s: protected - floor,
+            shared_free: Some(self.shared_free()),
+            reachable,
+            can_borrow: consumer.can_borrow(),
+            long_lived: consumer.long_lived(),
+            other_below_share_waiting: self.any_below_share_waiting_except(Some(consumer)),
         }
     }
 
@@ -723,8 +748,9 @@ impl MemoryPoolMachine {
         wake
     }
 
-    /// Wake `consumer`'s next waiter due a turn in the current round. A woken
-    /// waiter calls this once it has tried, whatever the outcome.
+    /// Wake `consumer`'s next waiter due a turn in the current round. A
+    /// waiter that may hold a turn calls this after each retry, whatever the
+    /// outcome, and when it leaves, so a lost wakeup never ends the round.
     pub fn take_turn(&mut self, consumer: Consumer) -> Wake {
         let mut wake = Wake::default();
         let state = &mut self.consumers[consumer.index()];
@@ -1038,9 +1064,25 @@ impl<'a> Request<'a> {
             serving: Some(ServingTarget {
                 peer,
                 floor: Some(floor),
+                keep_floor: false,
             }),
             bytes,
         }
+    }
+
+    /// [`Self::serving`] for send-window growth, which must leave serving's
+    /// node floor free for a response.
+    fn send_window(
+        peer: &'a ZakuraPeerId,
+        conn: Option<ZakuraConnId>,
+        floor: u64,
+        bytes: u64,
+    ) -> Self {
+        let mut request = Self::serving(peer, conn, floor, bytes);
+        if let Some(target) = &mut request.serving {
+            target.keep_floor = true;
+        }
+        request
     }
 
     /// A request to grow `lease` by `bytes`.
@@ -1051,6 +1093,7 @@ impl<'a> Request<'a> {
             serving: lease.serving.as_ref().map(|key| ServingTarget {
                 peer: key.peer(),
                 floor: None,
+                keep_floor: false,
             }),
             bytes,
         }
@@ -1066,6 +1109,9 @@ struct ServingTarget<'a> {
     /// requesting reactor. A new lease adds a missing peer with the plan's
     /// per-peer cap. Growing an existing lease (`None`) never adds the peer.
     floor: Option<u64>,
+    /// Whether the request must leave serving's node floor free (see
+    /// [`MemoryPoolMachine::try_lease_keeping_floor`]).
+    keep_floor: bool,
 }
 
 /// One async waiter's registration in [`PoolState`].
@@ -1117,6 +1163,7 @@ impl PoolState {
                     &mut self.serving,
                     target.peer,
                     request.bytes,
+                    target.keep_floor,
                 )
                 .map(Some)
             }
@@ -1456,17 +1503,14 @@ impl MemoryPool {
         });
     }
 
-    /// Current live ceiling available to `consumer`.
-    pub fn available_ceiling(&self, consumer: Consumer) -> u64 {
-        self.lock().machine.available_ceiling(consumer)
-    }
-
     /// Protected total (`floor + share_of_S`) for `consumer`.
+    #[cfg(any(test, zakura_sim))]
     pub fn protected_share(&self, consumer: Consumer) -> u64 {
         self.lock().machine.protected_share(consumer)
     }
 
     /// Bytes currently leased by `consumer`.
+    #[cfg(test)]
     pub fn consumer_leased(&self, consumer: Consumer) -> u64 {
         self.lock().machine.leased(consumer)
     }
@@ -1493,15 +1537,6 @@ impl MemoryPool {
     /// Take an immutable snapshot of the pool state.
     pub fn snapshot(&self) -> PoolSnapshot {
         self.lock().machine.snapshot()
-    }
-
-    /// Check and log any live budget overrun using the current clock.
-    pub fn check_overrun(&self) -> Option<OverrunReport> {
-        let report = self.lock().machine.check_overrun(Instant::now());
-        if let Some(report) = report {
-            log_overrun(report);
-        }
-        report
     }
 
     /// Register one live serving connection of `peer` with the floor `floor`.
@@ -1568,6 +1603,7 @@ impl MemoryPool {
     /// Try to lease `bytes` of `Consumer::Serving` for `peer` from both
     /// levels without waiting. `peer_floor` is one largest response of the
     /// requesting reactor. A refusal marks nothing waiting.
+    #[cfg(test)]
     pub(crate) fn try_acquire_serving(
         &self,
         peer: &ZakuraPeerId,
@@ -1576,6 +1612,23 @@ impl MemoryPool {
         bytes: u64,
     ) -> Result<PoolLease, LeaseDenied> {
         self.try_request(&Request::serving(peer, conn, peer_floor, bytes))
+    }
+
+    /// Try to lease `bytes` of send-window growth for `peer`'s connection
+    /// `conn` from both levels of `Consumer::Serving`, without waiting.
+    /// `peer_floor` is the peer's serving floor.
+    ///
+    /// Growth isn't a response, so the node level grants it only while
+    /// serving keeps its floor free for one (`02 §5`). A refusal marks
+    /// nothing waiting.
+    pub(crate) fn try_acquire_send_window(
+        &self,
+        peer: &ZakuraPeerId,
+        conn: ZakuraConnId,
+        peer_floor: u64,
+        bytes: u64,
+    ) -> Result<PoolLease, LeaseDenied> {
+        self.try_request(&Request::send_window(peer, Some(conn), peer_floor, bytes))
     }
 
     /// Wait until `bytes` of `Consumer::Serving` can be leased for `peer`
@@ -1625,9 +1678,14 @@ impl MemoryPool {
             pool: self,
             slot: None,
         };
-        let mut woken = false;
+        let mut retry = false;
         loop {
-            let (attempt, version) = self.attempt(request, &mut registration.slot, woken);
+            let (attempt, version) = self.attempt(request, &mut registration.slot, retry);
+            // From here on this waiter may hold a turn. `enable` consumes a
+            // wakeup that landed before it, and dropping `notified` after
+            // the version check leaves a later wakeup in this class's
+            // `Notify`. Neither passes the turn on, so every retry does.
+            retry = true;
             let class = match attempt {
                 Attempt::Granted(lease) => return Ok(lease),
                 Attempt::Final(reason) => return Err(reason),
@@ -1638,25 +1696,27 @@ impl MemoryPool {
             notified.as_mut().enable();
             // A wakeup between the attempt and `enable` bumped the version.
             if self.capacity_version() != version {
-                woken = false;
                 continue;
             }
             zakura_rt::select! {
                 biased;
                 reason = &mut stop => return Err(reason),
-                () = notified => woken = true,
+                () = notified => {}
             }
         }
     }
 
     /// One attempt of [`Self::wait_for_lease`]. Updates `slot` under the same
-    /// lock as the decision, passes the turn on when a wakeup caused this
-    /// attempt, and returns the capacity version that lock saw.
+    /// lock as the decision, passes a turn on when `retry` says this waiter
+    /// may hold one, and returns the capacity version that lock saw.
+    ///
+    /// A spare turn only wakes the next waiter early: `turns` still bounds
+    /// the round.
     fn attempt(
         &self,
         request: &Request<'_>,
         slot: &mut Option<WaitSlot>,
-        woken: bool,
+        retry: bool,
     ) -> (Attempt, u64) {
         self.with_state(|state, effects| {
             let version = self.inner.capacity_version.load(Ordering::Acquire);
@@ -1701,7 +1761,7 @@ impl MemoryPool {
             if let Some(target) = request.serving {
                 state.serving.remove_if_idle(target.peer);
             }
-            if woken {
+            if retry {
                 effects
                     .wake
                     .merge(state.machine.take_turn(request.consumer));
@@ -1945,8 +2005,14 @@ struct WaitRegistration<'a> {
 impl Drop for WaitRegistration<'_> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            // Rule 3 may have held consumers back for this waiter.
-            self.pool.with_state(|state, _| state.remove_slot(&slot));
+            // Rule 3 may have held consumers back for this waiter. A waiter
+            // that stops or is cancelled may hold a turn it never passed on.
+            // Its `Notify` forwards an unread wakeup only within its own
+            // class, so the next turn passes on here.
+            self.pool.with_state(|state, effects| {
+                state.remove_slot(&slot);
+                effects.wake.merge(state.machine.take_turn(slot.consumer));
+            });
         }
     }
 }
@@ -2114,6 +2180,7 @@ impl PoolLease {
     }
 
     /// Shrink this lease by `delta` bytes (clamped to `self.bytes`).
+    #[cfg(test)]
     pub fn shrink_by(&mut self, delta: u64) {
         self.shrink_to(self.bytes.saturating_sub(delta));
     }

@@ -1149,7 +1149,8 @@ impl PlanTerms {
 
         // Reserved consumers (`Priority::Reserved`, `floor == cap`, `02 §4`).
         let reserve_propagation = if config.zakura.bpv1.enabled {
-            PropagationReserve::new(&config.zakura.bpv1, NODE_PROFILE).total()
+            PropagationReserve::new(&config.zakura.bpv1, NODE_PROFILE, memory.coding_threads)
+                .total()
         } else {
             PROPAGATION_RESERVE_BYTES
         };
@@ -1241,8 +1242,8 @@ impl PlanTerms {
 }
 
 /// The settings in `config` above their defaults that add to a fixed term or
-/// a reserve. With BPv1 on, its part buffer and its concurrent blocks size the
-/// `Propagation` reserve ([`PropagationReserve`]).
+/// a reserve. With BPv1 on, its part buffer, its concurrent blocks and its
+/// decode workers size the `Propagation` reserve ([`PropagationReserve`]).
 fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
     let zakura = &config.zakura;
     let memory = &zakura.memory_budget;
@@ -1316,6 +1317,13 @@ fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
             "[network.zakura.bpv1] max_concurrent_blocks",
             bpv1.max_concurrent_blocks.to_string(),
             default_bpv1.max_concurrent_blocks.to_string(),
+        );
+    }
+    if bpv1.enabled && bpv1.decode_concurrency > default_bpv1.decode_concurrency {
+        push(
+            "[network.zakura.bpv1] decode_concurrency",
+            bpv1.decode_concurrency.to_string(),
+            default_bpv1.decode_concurrency.to_string(),
         );
     }
     raised
@@ -2019,7 +2027,14 @@ mod tests {
         assert_eq!(off_plan.bases.bpv1, ReactorBase::default());
         assert_eq!(
             on_plan.consumer_spec(Consumer::Propagation),
-            ConsumerSpec::reserved(PropagationReserve::new(&on.zakura.bpv1, NODE_PROFILE).total())
+            ConsumerSpec::reserved(
+                PropagationReserve::new(
+                    &on.zakura.bpv1,
+                    NODE_PROFILE,
+                    on.zakura.memory_budget.coding_threads
+                )
+                .total()
+            )
         );
         let base = Bpv1SessionBase::new(&on.zakura.bpv1);
         assert_eq!(
@@ -2054,6 +2069,8 @@ mod tests {
         part_buffer.zakura.bpv1.part_retention_budget_bytes = 12 * GIB;
         let mut blocks = on.clone();
         blocks.zakura.bpv1.max_concurrent_blocks = 2_000;
+        let mut decodes = on.clone();
+        decodes.zakura.bpv1.decode_concurrency = 2_000;
         for (config, setting, value) in [
             (
                 &part_buffer,
@@ -2065,6 +2082,7 @@ mod tests {
                 "[network.zakura.bpv1] max_concurrent_blocks",
                 "2000",
             ),
+            (&decodes, "[network.zakura.bpv1] decode_concurrency", "2000"),
         ] {
             let refusal = refusal(config, budget_b);
             assert_eq!(

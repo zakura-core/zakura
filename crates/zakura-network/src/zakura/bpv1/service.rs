@@ -36,7 +36,7 @@ use super::{
         VerifierVerdict,
     },
     close::{Bpv1CloseCause, Bpv1CloseRow},
-    codec::{decode_and_check_stripe, encode_body},
+    codec::{coding_threads, decode_and_check_stripe, encode_body, CoderPool},
     commitment::{
         check_txid_path, coinbase_paths, commitment_payload, extract_single_commitment,
         template_paths, verify_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
@@ -52,9 +52,8 @@ use super::{
     ports::{BlockFallbackPort, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort},
     profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
-        compute_body_identity, Bpv1PublishSkip, PreparedCommitment, ProposerConfig, ProposerEvent,
-        ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedDeal, TemplateId,
-        TemplatePaths,
+        compute_body_identity, Bpv1PublishSkip, PreparedCommitment, ProposerEvent, ProposerInput,
+        ProposerOutput, ProposerState, ProposerStep, SeedDeal, TemplateId, TemplatePaths,
     },
     pull_trace::{is_sampled_part, PullOutcome, PullTraceRecord},
     route::{
@@ -376,6 +375,8 @@ struct SharedNode {
     seed_verify_sem: Arc<Semaphore>,
     /// Stripe job permits: decodes go before checks.
     stripe_jobs: Arc<StripeJobGate>,
+    /// The Reed–Solomon coders that stripe jobs share.
+    coders: Arc<CoderPool>,
     driver_tx: DriverTx,
     /// Inputs the driver takes before any queued on `driver_tx`: the
     /// [`DriverLane::Urgent`] inputs.
@@ -388,6 +389,9 @@ struct SharedNode {
     encodes: Mutex<HashMap<[u8; 32], EncodeResults>>,
     /// The pool that leases each encode and each assembled block.
     memory: Bpv1Memory,
+    /// Held while a solve restores an evicted encoding, so at most one
+    /// restore encodes at a time, as the `Propagation` reserve counts.
+    restore: Mutex<()>,
     /// Part bytes this node wrote to peers, per block
     /// (`upload.bytes_over_body`).
     uploads: UploadCounts,
@@ -921,8 +925,10 @@ impl SharedNode {
                         "stripe_job_started");
                     let started = Instant::now();
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).increment(1.0);
+                    let coders = Arc::clone(&node.coders);
                     let res = task::spawn_blocking(move || {
-                        decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
+                        decode_and_check_stripe(&coding, &enc_id, stripe, &held, &coders)
+                            .map_err(|_| ())
                     })
                     .await
                     .unwrap_or(Err(()));
@@ -1276,7 +1282,9 @@ impl Bpv1Handle {
     ///
     /// The encode runs on the calling thread, because only a solve whose
     /// template fell out of the [`MAX_PREPARED_ENCODINGS`] prepared
-    /// encodings gets here.
+    /// encodings gets here. Restores run one at a time, and the encode
+    /// takes a `Propagation` lease. When the pool can't fund it, the solve
+    /// skips BPv1 as [`Bpv1PublishSkip::EncodeFailed`].
     ///
     /// [`MAX_PREPARED_ENCODINGS`]: super::proposer::MAX_PREPARED_ENCODINGS
     fn restore_evicted_encoding(
@@ -1293,19 +1301,20 @@ impl Bpv1Handle {
             None => {
                 let own_bytes =
                     serialize_body_after_coinbase(block).ok_or(Bpv1PublishSkip::Serialize)?;
-                let body_identity = compute_body_identity(tx_count, &own_bytes);
-                // Server bytes that miss the block key no prepared body, but
-                // the block's own body may still have one.
-                let evicted = self
-                    .node
-                    .lock_proposer()
-                    .needs_encoding(body_identity, commitment_hash);
-                if !evicted {
-                    return Ok(body_identity);
-                }
-                (body_identity, own_bytes)
+                (compute_body_identity(tx_count, &own_bytes), own_bytes)
             }
         };
+        let _restoring = lock(&self.node.restore);
+        // Server bytes that miss the block key no prepared body, but the
+        // block's own body may still have one. A restore that this one
+        // waited for may also have restored it.
+        let evicted = self
+            .node
+            .lock_proposer()
+            .needs_encoding(body_identity, commitment_hash);
+        if !evicted {
+            return Ok(body_identity);
+        }
         // The encode's lease covers its parts until the proposer holds them
         // under its own lease, as for a template's encode. Without one, the
         // solve publishes no BPv1 block.
@@ -1364,6 +1373,12 @@ impl Bpv1Handle {
     #[cfg(any(test, zakura_sim))]
     pub fn block_phase(&self, block_id: &block::Hash) -> Option<super::blocks::BlockPhase> {
         self.node.lock_table().block_phase(block_id)
+    }
+
+    /// The [`Coding`] `BlockTable` admitted for `block_id`, if known.
+    #[cfg(any(test, zakura_sim))]
+    pub fn block_coding(&self, block_id: &block::Hash) -> Option<Coding> {
+        self.node.lock_table().block_coding(block_id)
     }
 
     /// Current number of path entries tracked in `PeerPaths` (`bpv1-65`).
@@ -1658,13 +1673,9 @@ impl Bpv1Service {
             table: Mutex::new(
                 memory.leased(BlockTable::new(config.block_config(profile, have_pacing))),
             ),
-            proposer: Mutex::new(memory.leased(ProposerState::new(ProposerConfig {
-                direct_copies: config.proposer_direct_copies,
-                source_first_push: config.proposer_source_first_push,
-                holder_policy: config.holder_policy,
-                max_degraded_holder_ppm: config.max_degraded_holder_ppm,
-                ..ProposerConfig::new(chain_id, local_node)
-            }))),
+            proposer: Mutex::new(memory.leased(ProposerState::new(
+                config.proposer_config(chain_id, local_node),
+            ))),
             sessions: Mutex::new(HashMap::new()),
             header_admission: ports.header_admission,
             body_store: ports.body_store,
@@ -1673,6 +1684,7 @@ impl Bpv1Service {
             verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
             seed_verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
             stripe_jobs: StripeJobGate::new(config.decode_concurrency),
+            coders: Arc::new(CoderPool::new(config.decode_concurrency, coding_threads())),
             config,
             profile,
             network,
@@ -1684,6 +1696,7 @@ impl Bpv1Service {
             shutdown,
             next_template_id: AtomicU64::new(1),
             encodes: Mutex::new(HashMap::new()),
+            restore: Mutex::new(()),
             memory,
             uploads: UploadCounts::default(),
         });
@@ -2242,6 +2255,31 @@ struct PullTelemetry {
     granted_arrival: Option<Arrival>,
 }
 
+/// Plan another Want before proof completion when the peer owes less
+/// than one bandwidth-delay product. Pushes never trigger a pull.
+pub(super) fn pipeline_next_want(
+    config: &ZakuraBpv1Config,
+    state: &PeerState,
+    token: PartToken,
+    coding: &Coding,
+    bdp: impl FnOnce() -> u64,
+    states: impl FnOnce() -> Vec<PullPeerState>,
+) -> Option<BlockInput> {
+    if !config.pipeline_pulls
+        || !state.verifying_pulled_part(&token)
+        || state.outstanding_bytes() >= bdp()
+    {
+        return None;
+    }
+    let (stripe, _) = coding.split_index(token.index)?;
+    Some(BlockInput::PlanPulls {
+        peer: state.remote_node(),
+        block_id: token.block_id,
+        stripe,
+        peer_states: states(),
+    })
+}
+
 impl Session {
     /// Steps the machine with `input` and runs its outputs. Returns `false`
     /// once the session must end.
@@ -2474,7 +2512,16 @@ impl Session {
                         return true;
                     }
                 };
-                self.pipeline_next_want(token, &key.coding);
+                if let Some(plan) = pipeline_next_want(
+                    &node.config,
+                    &self.state,
+                    token,
+                    &key.coding,
+                    || node.lock_table().paths().pull_bdp(&peer),
+                    Vec::new,
+                ) {
+                    node.drive(plan);
+                }
                 let sem = if self.state.verifying_seed(&token) {
                     node.seed_verify_sem.clone()
                 } else {
@@ -2546,33 +2593,6 @@ impl Session {
             routed => unreachable!("route_peer_output sends {routed:?} to the table"),
         }
         true
-    }
-
-    /// Plans this peer's next pulls as soon as a part of its `Want` arrives,
-    /// before the part's proof finishes, when pulls pipeline and the peer
-    /// owes less than one bandwidth-delay product. The table no longer
-    /// counts the arrived part as owed, so a second `Want` overlaps the
-    /// first instead of waiting for the proof.
-    fn pipeline_next_want(&self, token: PartToken, coding: &Coding) {
-        let node = &self.node;
-        if !node.config.pipeline_pulls || !self.state.verifying_pulled_part(&token) {
-            return;
-        }
-        let Some((stripe, _)) = coding.split_index(token.index) else {
-            return;
-        };
-        let bdp = node.lock_table().paths().pull_bdp(&self.peer_node);
-        if self.state.outstanding_bytes() >= bdp {
-            return;
-        }
-        *lock(&self.snapshot) = pull_state(&self.state, Instant::now());
-        // The driver reads the pull capacities when it takes the input.
-        node.drive(BlockInput::PlanPulls {
-            peer: self.peer_node,
-            block_id: token.block_id,
-            stripe,
-            peer_states: Vec::new(),
-        });
     }
 
     /// Records the frame the data writer just handed to the transport and

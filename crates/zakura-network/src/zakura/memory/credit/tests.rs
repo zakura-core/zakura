@@ -1,4 +1,6 @@
 //! Tests drive [`CreditMachine`] directly: inputs in, decisions out, no sink.
+//! One test checks that the [`ConnectionCredit`] shell lets its connection go
+//! on close.
 
 use std::collections::VecDeque;
 
@@ -547,5 +549,71 @@ proptest! {
                 prop_assert!(!harness.machine.has_drains());
             }
         }
+    }
+}
+
+/// The shell on a real connection. The simulator has no local QUIC endpoint.
+#[cfg(not(zakura_sim))]
+mod connection_close {
+    use std::time::Duration;
+
+    use futures::future::BoxFuture;
+    use tokio::sync::oneshot;
+    use zakura_quic::{Acceptor, Admit, IncomingInfo};
+
+    use super::*;
+    use crate::zakura::testkit::LocalEndpointFactory;
+
+    const CLOSE_ALPN: &[u8] = b"/zakura/test/credit-close/0";
+
+    /// Sends on its channel when the first accepted connection closes.
+    #[derive(Debug)]
+    struct ReportClose(Mutex<Option<oneshot::Sender<()>>>);
+
+    impl Acceptor for ReportClose {
+        fn admit(&self, _incoming: &IncomingInfo) -> Admit {
+            Admit::Accept
+        }
+
+        fn alpns(&self) -> Vec<Vec<u8>> {
+            vec![CLOSE_ALPN.to_vec()]
+        }
+
+        fn handle(&self, conn: QuicConn) -> BoxFuture<'static, ()> {
+            let closed = self.0.lock().expect("no test panics holding it").take();
+            Box::pin(async move {
+                let _ = conn.closed().await;
+                if let Some(closed) = closed {
+                    let _ = closed.send(());
+                }
+            })
+        }
+    }
+
+    /// API-4: a credit clone that outlives `close` doesn't hold the
+    /// connection open, so the connection closes once its other handles
+    /// drop.
+    #[tokio::test]
+    async fn a_closed_credit_lets_its_connection_go() -> Result<(), crate::BoxError> {
+        const WAIT: Duration = Duration::from_secs(5);
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let server = LocalEndpointFactory::new().endpoint(93601).await?;
+        server.serve(ReportClose(Mutex::new(Some(closed_tx))))?;
+        let client = LocalEndpointFactory::new().endpoint(93602).await?;
+        let server_addr = LocalEndpointFactory::node_addr(&server).await;
+        let conn = tokio::time::timeout(WAIT, client.connect(server_addr, &[CLOSE_ALPN])).await??;
+
+        let credit = ConnectionCredit::new_quic(1, conn, BASE_RECEIVE, BASE_SEND, PER_PEER_CAP);
+        let clone = credit.clone();
+        credit.close();
+        drop(credit);
+        tokio::time::timeout(WAIT, closed_rx)
+            .await
+            .expect("the connection closes while a credit clone lives")?;
+
+        drop(clone);
+        client.shutdown().await;
+        server.shutdown().await;
+        Ok(())
     }
 }

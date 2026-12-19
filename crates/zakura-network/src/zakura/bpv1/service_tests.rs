@@ -105,11 +105,11 @@ fn default_session_cap_covers_every_admitted_connection() {
 }
 
 #[test]
-fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
+fn nearby_backup_pull_rtt_defaults_to_25_ms_and_is_at_most_50_ms() {
     let mut bpv1 = Config::default().zakura.bpv1;
-    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 0);
+    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 25);
     let block = bpv1.block_config(Profile::W2, HavePacing::default());
-    assert_eq!(block.nearby_backup_pull_rtt, Duration::ZERO);
+    assert_eq!(block.nearby_backup_pull_rtt, Duration::from_millis(25));
     for (ms, ok) in [(0, true), (25, true), (50, true), (51, false)] {
         bpv1.nearby_backup_pull_rtt_ms = ms;
         assert_eq!(bpv1.validate().is_ok(), ok, "{ms}");
@@ -117,15 +117,58 @@ fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
 }
 
 #[test]
-fn pipeline_pulls_is_off_by_default_and_reaches_the_block_config() {
+fn pipeline_pulls_is_on_by_default_and_reaches_the_block_config() {
     let mut bpv1 = Config::default().zakura.bpv1;
-    assert!(!bpv1.pipeline_pulls);
-    let block = bpv1.block_config(Profile::W2, HavePacing::default());
-    assert!(!block.pipeline_pulls);
-    bpv1.pipeline_pulls = true;
-    assert!(bpv1.validate().is_ok());
+    assert!(bpv1.pipeline_pulls);
     let block = bpv1.block_config(Profile::W2, HavePacing::default());
     assert!(block.pipeline_pulls);
+    bpv1.pipeline_pulls = false;
+    assert!(bpv1.validate().is_ok());
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(!block.pipeline_pulls);
+}
+
+#[test]
+fn pipeline_plans_before_the_pulled_parts_proof_finishes() {
+    use super::{
+        blocks::BlockInput,
+        peer_tests::{pull, tiny, tiny_part_prefix, tiny_session, verify_token},
+        service::pipeline_next_want,
+    };
+    let now = Instant::now();
+    let id = block::Hash([3; 32]);
+    let mut peer = tiny_session(id, now);
+    peer.step(now, pull(id, 0, &[0, 1], now));
+    let token = verify_token(&peer.step(now, tiny_part_prefix(id, 0))).unwrap();
+    let cfg = Config::default().zakura.bpv1;
+    let owed = peer.outstanding_bytes();
+    let plan = |cfg, bdp| pipeline_next_want(cfg, &peer, token, &tiny(), || bdp, Vec::new);
+    assert!(plan(&cfg, owed).is_none());
+    assert!(
+        matches!(plan(&cfg, owed + 1), Some(BlockInput::PlanPulls { peer, block_id, stripe: 0, .. }) if peer == node_id(2) && block_id == id)
+    );
+    let mut disabled = cfg.clone();
+    disabled.pipeline_pulls = false;
+    assert!(plan(&disabled, owed + 1).is_none());
+}
+
+/// An old config that sets the previous values still parses.
+#[test]
+fn holder_policy_defaults_to_spread_with_four_decode_workers() {
+    use super::config::{HolderPolicy, ZakuraBpv1Config, DEFAULT_DECODE_CONCURRENCY};
+    let bpv1 = Config::default().zakura.bpv1;
+    assert_eq!(bpv1.holder_policy, HolderPolicy::Spread);
+    assert_eq!(bpv1.decode_concurrency, 4);
+    assert_eq!(DEFAULT_DECODE_CONCURRENCY, 4);
+    let old: ZakuraBpv1Config = toml::from_str(
+        "holder_policy = \"legacy\"\n\
+         nearby_backup_pull_rtt_ms = 0\n\
+         pipeline_pulls = false\n\
+         decode_concurrency = 2\n",
+    )
+    .unwrap();
+    assert_eq!(old.holder_policy, HolderPolicy::Legacy);
+    assert!(old.validate().is_ok());
 }
 
 #[test]
@@ -529,6 +572,86 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
     assert_eq!(
         publish(&pool_block, None),
         Err(Bpv1PublishSkip::NoCommitment)
+    );
+
+    shutdown.cancel();
+}
+
+/// A restore that the `Propagation` pool can't fund skips BPv1 as a local
+/// limit. It leases nothing, and no lease resize is refused, which tests turn
+/// into a panic. Once the pool has room, the same solve restores and
+/// publishes.
+#[tokio::test]
+async fn an_unfunded_restore_skips_bpv1_and_leases_nothing() {
+    use super::{
+        proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS},
+        service::Bpv1Service,
+        test_support::{propagation_pool, startup},
+    };
+    use crate::zakura::memory::Consumer;
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(59), node_id(60));
+    let pool = propagation_pool(&Default::default(), Profile::TINY);
+    let tiny = |id, pool| {
+        Bpv1Service::start(
+            startup(
+                Profile::TINY,
+                network.clone(),
+                id,
+                Bpv1Ports::default(),
+                &shutdown,
+            ),
+            pool,
+        )
+    };
+    let (svc_a, handle_a) = tiny(id_a, pool.clone());
+    let (svc_b, _handle_b) = tiny(id_b, propagation_pool(&Default::default(), Profile::TINY));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x45; 32], Height(12));
+    let (tx, payload) = {
+        let tx = build_v6_tx(height, 1);
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        let payload = handle_a
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+        (tx, payload)
+    };
+    // Later templates evict the first one's encoding.
+    for tag in 2..=MAX_PREPARED_ENCODINGS + 1 {
+        let tx = build_v6_tx(height, u8::try_from(tag).unwrap());
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        handle_a
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+    }
+    let script = [&[0x6a, 0x23][..], &payload[..]].concat();
+    let solved = block_of(
+        lcr,
+        vec![Arc::new(committed_coinbase(height, &script)), Arc::new(tx)],
+    );
+
+    let full = pool
+        .try_acquire(
+            Consumer::Propagation,
+            None,
+            pool.available_for(Consumer::Propagation),
+        )
+        .expect("the reserve has room for what it doesn't hold");
+    let leased = pool.consumer_leased(Consumer::Propagation);
+    assert_eq!(
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None),
+        Err(Bpv1PublishSkip::EncodeFailed)
+    );
+    assert_eq!(pool.consumer_leased(Consumer::Propagation), leased);
+
+    drop(full);
+    assert_eq!(
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None),
+        Ok(())
     );
 
     shutdown.cancel();

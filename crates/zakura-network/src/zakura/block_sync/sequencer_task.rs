@@ -734,12 +734,24 @@ impl SequencerPayloads {
 /// Grow `lease` to `target` bytes for a decoded body, and return the growth
 /// that its consumer refused.
 ///
-/// A commit-window body (`PipelineExempt`) holds a Consensus lease, so commit
-/// progress never waits on bulk capacity (decision-6). A bulk lease moves to
-/// Consensus here. Consensus holds one lease per height, and admission's
-/// charge covers the decoded body, so the reserve always fits it (mem-15). A
-/// Consensus refusal is an invariant breach: block sync counts it, the
-/// simulator asserts it, and the body waits on its bulk lease.
+/// The reserved `Consumer::Consensus` funds the decoded submission window, so a
+/// body on a bulk lease moves to Consensus here when it can.
+///
+/// - A commit-window body (`PipelineExempt`) always moves, so commit progress
+///   never waits on bulk capacity (decision-6). Consensus holds one lease per
+///   height, and admission's charge covers the decoded body, so the reserve
+///   always fits it (mem-15). A Consensus refusal is an invariant breach:
+///   block sync counts it, the simulator asserts it, and the body waits on
+///   its bulk lease.
+/// - A body above the commit window moves, or grows on Consensus, only while
+///   [`FLOOR_CONSENSUS_HEADROOM_BYTES`](super::admission::FLOOR_CONSENSUS_HEADROOM_BYTES)
+///   of Consensus stays free after it, so the floor can still lease
+///   (liveness rule 2). Otherwise it grows on its bulk lease. The sequencer
+///   submits bodies in height order, so a body above the window decodes
+///   only after every commit-window body holds its lease. When the window
+///   advances, the bodies that moved early are the new window's own. Bodies
+///   above the window therefore never hold reserve bytes that a
+///   commit-window height still needs.
 fn lease_decoded_body(
     lease: &mut crate::zakura::memory::PoolLease,
     target: u64,
@@ -748,30 +760,54 @@ fn lease_decoded_body(
 ) -> Result<(), PoolShortfall> {
     use crate::zakura::memory::Consumer;
     let exempt = admission == Admission::PipelineExempt;
-    if exempt && lease.consumer() == Consumer::BlockSync {
-        match memory_pool.try_acquire(Consumer::Consensus, lease.peer(), target.max(lease.bytes()))
-        {
+    let headroom = if exempt {
+        0
+    } else {
+        super::admission::FLOOR_CONSENSUS_HEADROOM_BYTES
+    };
+    if lease.consumer() == Consumer::BlockSync {
+        let bytes = target.max(lease.bytes());
+        // One pool call checks the body's bytes and the headroom together,
+        // so concurrent leases can't spend the headroom between them.
+        match memory_pool.try_acquire(
+            Consumer::Consensus,
+            lease.peer(),
+            bytes.saturating_add(headroom),
+        ) {
             Ok(mut consensus) => {
+                consensus.shrink_to(bytes);
                 if let Some(height) = lease.height() {
                     consensus.label_height(height);
                 }
                 *lease = consensus;
                 return Ok(());
             }
-            Err(_) => consensus_lease_refused(target),
+            Err(_) if exempt => consensus_lease_refused(target),
+            Err(_) => {}
         }
     }
     if target <= lease.bytes() {
         return Ok(());
     }
     let consumer = lease.consumer();
-    let bytes = target.saturating_sub(lease.bytes());
-    lease.try_grow_to(target).map_err(|_| {
-        if exempt && consumer == Consumer::Consensus {
-            consensus_lease_refused(target);
-        }
-        PoolShortfall { consumer, bytes }
-    })
+    let headroom = if consumer == Consumer::Consensus {
+        headroom
+    } else {
+        0
+    };
+    let bytes = target
+        .saturating_sub(lease.bytes())
+        .saturating_add(headroom);
+    lease
+        .try_grow_to(target.saturating_add(headroom))
+        .map_err(|_| {
+            if exempt && consumer == Consumer::Consensus {
+                consensus_lease_refused(target);
+            }
+            PoolShortfall { consumer, bytes }
+        })?;
+    lease.shrink_to(target);
+    Ok(())
 }
 
 /// The leases that cover a detached submission's decoded block, from the
@@ -1955,6 +1991,254 @@ mod tests {
         assert_eq!(lease.consumer(), Consumer::Consensus);
         assert_eq!(lease.bytes(), 5 * mb);
         assert_eq!(pool.consumer_leased(Consumer::BlockSync), 0);
+    }
+
+    /// A body above the commit window moves to Consensus at decode while
+    /// the floor's headroom stays free after it. Past that point it grows on
+    /// its BlockSync lease, or names BlockSync as the consumer to wait on. A
+    /// commit-window body can still take the headroom.
+    #[test]
+    fn above_window_body_moves_to_consensus_while_the_floor_keeps_its_headroom() {
+        use super::super::admission::FLOOR_CONSENSUS_HEADROOM_BYTES;
+        use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
+
+        let mb = 1_000_000u64;
+        let headroom = FLOOR_CONSENSUS_HEADROOM_BYTES;
+        let config = PoolConfig::new(5 * mb + headroom + 4 * mb, 0)
+            .with_consumer(
+                Consumer::Consensus,
+                ConsumerSpec::reserved(5 * mb + headroom),
+            )
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, 2 * mb, 1));
+        let pool = MemoryPool::new(config);
+        let _other = pool
+            .try_acquire(Consumer::BlockSync, Some(2), mb)
+            .expect("BlockSync has room");
+        let mut moved = pool
+            .try_acquire(Consumer::BlockSync, Some(1), mb)
+            .expect("BlockSync has room");
+
+        // BlockSync is full, and the reserve fits the body and the headroom.
+        super::lease_decoded_body(&mut moved, 5 * mb, Admission::WithinLimit, &pool)
+            .expect("the reserve fits the body and the floor's headroom");
+        assert_eq!(moved.consumer(), Consumer::Consensus);
+        assert_eq!(moved.bytes(), 5 * mb);
+        assert_eq!(pool.consumer_leased(Consumer::BlockSync), mb);
+        assert_eq!(pool.available_for(Consumer::Consensus), headroom);
+
+        // The next body would cross the headroom, so it grows on BlockSync.
+        let mut grown = pool
+            .try_acquire(Consumer::BlockSync, Some(1), mb / 2)
+            .expect("BlockSync has room");
+        super::lease_decoded_body(&mut grown, mb, Admission::WithinLimit, &pool)
+            .expect("BlockSync has room for the decoded copy");
+        assert_eq!(grown.consumer(), Consumer::BlockSync);
+        assert_eq!(grown.bytes(), mb);
+        assert_eq!(pool.available_for(Consumer::Consensus), headroom);
+
+        // With BlockSync full too, the body waits on BlockSync.
+        let mut refused = pool.empty_lease(Consumer::BlockSync, Some(1));
+        assert_eq!(
+            super::lease_decoded_body(&mut refused, 1, Admission::WithinLimit, &pool),
+            Err(PoolShortfall {
+                consumer: Consumer::BlockSync,
+                bytes: 1,
+            })
+        );
+        assert_eq!(pool.available_for(Consumer::Consensus), headroom);
+
+        // A commit-window body takes the headroom.
+        let mut exempt = pool.empty_lease(Consumer::BlockSync, Some(1));
+        super::lease_decoded_body(&mut exempt, headroom, Admission::PipelineExempt, &pool)
+            .expect("the headroom funds a commit-window body");
+        assert_eq!(exempt.consumer(), Consumer::Consensus);
+        assert_eq!(pool.available_for(Consumer::Consensus), 0);
+    }
+
+    /// Liveness with bodies above the commit window on Consensus (mem-15,
+    /// liveness rules 1 and 2).
+    ///
+    /// The sequencer submits bodies in height order and stops at the first
+    /// refused lease. The verifier commits a checkpoint range once all its
+    /// bodies are submitted, and above the last checkpoint it commits one
+    /// height at a time. Every body here arrives raw on a BlockSync lease
+    /// that can't grow, so only Consensus funds decoded copies. With the
+    /// node's reserve, every commit-window body decodes, bodies above the
+    /// window leave the floor its headroom, and every window commits. The
+    /// shapes fill the widest checkpoint range's charge at several block
+    /// sizes, and the semantic window at two block sizes.
+    #[test]
+    fn bodies_above_the_window_never_starve_the_commit_window() {
+        use super::super::{
+            admission::{submission_decode_admission, FLOOR_CONSENSUS_HEADROOM_BYTES},
+            config::{
+                BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES, MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES,
+            },
+            reorder::{BodyFacts, BodyId, PayloadChange},
+            state::next_height,
+        };
+        use crate::zakura::memory::{
+            draft::WORST_CHECKPOINT_RANGE_CHARGE_BYTES, Consumer, ConsumerSpec, MemoryPool,
+            PoolConfig,
+        };
+        use zakura_chain::parameters::checkpoint::list::CheckpointList;
+
+        let reserve =
+            WORST_CHECKPOINT_RANGE_CHARGE_BYTES.max(BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES);
+        let hash = |height: u32| {
+            let mut bytes = [1; 32];
+            bytes[..4].copy_from_slice(&height.to_le_bytes());
+            block::Hash(bytes)
+        };
+        let supplier = BlockSupplier {
+            peer: ZakuraPeerId::new(vec![1; 32]).unwrap(),
+            conn_id: 0,
+        };
+        // The heights between checkpoints (`None` above the last one), each
+        // body's wire bytes, and whether the reserve has room above the
+        // window. Admission charges a body five times its wire bytes, so
+        // each range charges up to 170 MB, and the largest semantic window
+        // 530 MB.
+        for (range, wire_bytes, room_above) in [
+            (Some(17), 2_000_000, true),
+            (Some(21), 1_600_000, true),
+            (Some(85), 400_000, true),
+            (Some(200), 160_000, true),
+            (None, 800_000, true),
+            (None, 2_000_000, false),
+        ] {
+            let heights: u32 = 4 * range.unwrap_or(53);
+            let decoded_bytes = 4 * wire_bytes;
+            let checkpoints: Vec<_> = match range {
+                Some(range) => (0..=heights)
+                    .step_by(usize::try_from(range).unwrap())
+                    .map(|height| (block::Height(height), hash(height)))
+                    .collect(),
+                None => vec![(block::Height(0), hash(0))],
+            };
+            let last_checkpoint = checkpoints.last().unwrap().0;
+            let mut sequencer =
+                Sequencer::new(block::Height(0), MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES)
+                    .with_commit_window(crate::zakura::CommitWindow::new(Arc::new(
+                        CheckpointList::from_list(checkpoints).unwrap(),
+                    )))
+                    .with_decoded_window_cap(
+                        last_checkpoint,
+                        BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES,
+                    );
+            let shared = u64::from(heights) * wire_bytes;
+            let pool = MemoryPool::new(
+                PoolConfig::new(reserve + shared, 0)
+                    .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(reserve))
+                    .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, shared, 1)),
+            );
+            let mut leases = std::collections::BTreeMap::new();
+            for height in 1..=heights {
+                let facts = BodyFacts {
+                    id: BodyId(u64::from(height)),
+                    decoded_bytes: 0,
+                    raw_wire_bytes: Some(usize::try_from(wire_bytes).unwrap()),
+                };
+                let accepted = sequencer.accept_buffered_body(
+                    super::test_work_owner(),
+                    zakura_header_chain::SourceId::from_digest([1; 32]),
+                    block::Height(height),
+                    hash(height),
+                    hash(height - 1),
+                    facts,
+                    wire_bytes,
+                    None,
+                    supplier.clone(),
+                );
+                assert!(matches!(
+                    accepted,
+                    super::super::sequencer::AcceptOutcome::Buffered { .. }
+                ));
+                let mut lease = pool
+                    .try_acquire(Consumer::BlockSync, Some(1), wire_bytes)
+                    .unwrap();
+                lease.label_height(height);
+                leases.insert(height, lease);
+            }
+            sequencer.drain_ready_into_applying();
+            let _ = sequencer.take_payload_changes();
+            // A lowered cap revokes nothing, but grants no growth.
+            pool.set_cap(Consumer::BlockSync, 0);
+
+            let mut submitted = std::collections::BTreeMap::new();
+            let mut moved_above_window = 0;
+            while sequencer.verified_tip() < block::Height(heights) {
+                let tip = sequencer.verified_tip();
+                let top = sequencer.commit_window_top();
+                for height in sequencer.submittable_heights() {
+                    let body = sequencer.submission_body(height).unwrap();
+                    let admission = submission_decode_admission(top, height);
+                    let lease = leases.get_mut(&height.0).unwrap();
+                    let target = wire_bytes + decoded_bytes;
+                    if lease_decoded_body(lease, target, admission, &pool).is_err() {
+                        assert_eq!(
+                            admission,
+                            Admission::WithinLimit,
+                            "Consensus funds commit-window body {} ({range:?}, {wire_bytes})",
+                            height.0
+                        );
+                        break;
+                    }
+                    if height > top && lease.consumer() == Consumer::Consensus {
+                        moved_above_window += 1;
+                    }
+                    let item = sequencer
+                        .prepare_submit(height, body.id, decoded_bytes)
+                        .unwrap();
+                    submitted.insert(height, item);
+                }
+                if leases
+                    .range(top.0 + 1..)
+                    .any(|(_, lease)| lease.consumer() == Consumer::Consensus)
+                {
+                    assert!(
+                        pool.available_for(Consumer::Consensus) >= FLOOR_CONSENSUS_HEADROOM_BYTES,
+                        "bodies above the window leave the floor its headroom"
+                    );
+                }
+
+                let committed = match range {
+                    Some(_) => top,
+                    None => next_height(tip).unwrap(),
+                }
+                .min(block::Height(heights));
+                assert!(
+                    submitted.contains_key(&committed),
+                    "every body up to {} submits ({range:?}, {wire_bytes})",
+                    committed.0
+                );
+                sequencer.advance_verified_tip(committed, true);
+                // The driver drops each committed block, which ends its lease.
+                for change in sequencer.take_payload_changes() {
+                    if let PayloadChange::Detach { id, .. } = change {
+                        leases.remove(&u32::try_from(id.0).unwrap());
+                    }
+                }
+                let ended: Vec<_> = submitted.range(..=committed).map(|(h, _)| *h).collect();
+                for height in ended {
+                    let item = submitted.remove(&height).unwrap();
+                    assert!(sequencer.finish_submission(
+                        item.owner,
+                        item.source,
+                        item.token,
+                        item.height,
+                        item.hash
+                    ));
+                }
+                let _ = sequencer.take_payload_changes();
+            }
+            assert_eq!(
+                moved_above_window > 0,
+                room_above,
+                "bodies above the window use Consensus when it has room ({range:?}, \
+                 {wire_bytes})"
+            );
+        }
     }
 
     fn retention_test_task() -> SequencerIO {

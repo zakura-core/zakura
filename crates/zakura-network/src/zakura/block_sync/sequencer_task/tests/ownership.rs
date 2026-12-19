@@ -1025,10 +1025,13 @@ async fn a_lease_refusal_marks_block_sync_waiting_only_on_contention() {
     for contended in [true, false] {
         // `S` is 10,000 bytes. On contention Serving holds all but 500 of
         // them. Otherwise another body holds 1,000 of BlockSync's 1,500.
+        // Consensus holds only the floor's headroom, which a body above the
+        // commit window leaves free.
         let block_sync_cap = if contended { 10_000 } else { 1_500 };
+        let consensus = super::super::admission::FLOOR_CONSENSUS_HEADROOM_BYTES;
         let pool = MemoryPool::new(
-            PoolConfig::new(4_000_000 + 10_000, 0)
-                .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(4_000_000))
+            PoolConfig::new(consensus + 10_000, 0)
+                .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(consensus))
                 .with_consumer(
                     Consumer::BlockSync,
                     ConsumerSpec::bulk(0, block_sync_cap, 1),

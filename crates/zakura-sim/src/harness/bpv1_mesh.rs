@@ -803,9 +803,8 @@ fn spawn_actor(
         config,
         BlockSyncMemory::new(memory_pool.clone(), None),
     )
-    .with_body_claims(claims.clone());
-    // Regtest's checkpoint list holds only genesis.
-    startup.max_checkpoint_height = Some(Height(0));
+    .with_body_claims(claims.clone())
+    .with_checkpoints(fixture.headers().network().checkpoint_list());
     if let Some(reads) = reads {
         startup = startup.with_range_source(reads);
     }

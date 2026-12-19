@@ -339,16 +339,17 @@ impl BlockScenario {
     /// the sequencer's input queue, which has room for every one. These
     /// padded bodies decode to about their wire size, so the queue's
     /// decoded bodies fill the 512 MiB decoded-byte cap after about 265
-    /// bodies, and the mirror keeps delivering the rest. The node's
-    /// look-ahead limit is 4 GiB: production's 1.5 GiB would stop downloads
-    /// before the cap. The pause lasts 150,000 steps, which outlasts the
-    /// downloads.
+    /// bodies, and the mirror keeps delivering the rest. Only the first 53
+    /// lie inside the commit window. `M = 2 GiB` caps `BlockSync`, which
+    /// funds the bodies above it: nothing commits, so the derived cap would
+    /// stay near its floor and stop downloads before the decoded-byte cap.
+    /// The pause lasts 150,000 steps, which outlasts the downloads.
     pub fn decoded_input_stall() -> Self {
         BlockScenario {
             blocks: 320,
             body_bytes: 2_000_000,
             node_bodies: 2,
-            max_reorder_lookahead_bytes: Some(4 << 30),
+            max_inflight_block_bytes: Some(2 << 30),
             policy: Policy {
                 holds: vec![hold(
                     every(BlockKind::Apply),

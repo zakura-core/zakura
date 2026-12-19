@@ -139,8 +139,9 @@ pub struct BlockSyncStartup {
     /// above it is capped at `BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES` of
     /// decoded blocks. `None` keeps the count-only window.
     pub max_checkpoint_height: Option<block::Height>,
-    /// Where the commit window ends above the verified tip. Production builds
-    /// it from the same checkpoint list as `max_checkpoint_height`.
+    /// Where the commit window ends above the verified tip.
+    /// [`Self::with_checkpoints`] sets it from the same checkpoint list as
+    /// `max_checkpoint_height`.
     pub commit_window: super::admission::CommitWindow,
     /// Optional shared body-claim set owned with BPv1.
     /// Native block sync skips any hash with an unexpired claim and re-queries
@@ -242,6 +243,19 @@ impl BlockSyncStartup {
             retained_height,
             genesis_hash,
         });
+        self
+    }
+
+    /// Verify with `checkpoints`. The submission window's decoded cap applies
+    /// above the last listed checkpoint. The commit window ends at the next
+    /// listed checkpoint above the verified tip, or
+    /// `SEMANTIC_COMMIT_WINDOW_BLOCKS` above the tip past the last one.
+    pub fn with_checkpoints(
+        mut self,
+        checkpoints: Arc<zakura_chain::parameters::checkpoint::list::CheckpointList>,
+    ) -> Self {
+        self.max_checkpoint_height = Some(checkpoints.max_height());
+        self.commit_window = super::admission::CommitWindow::new(checkpoints);
         self
     }
 

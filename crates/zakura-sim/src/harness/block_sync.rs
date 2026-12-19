@@ -131,8 +131,11 @@ pub struct BlockScenario {
     /// keeps production's.
     #[serde(default)]
     pub serving_limit: Option<u32>,
-    /// The node's byte budget for outstanding requests, `M`
-    /// (`max_inflight_block_bytes`). `None` keeps production's.
+    /// The node's `max_inflight_block_bytes`, `M`. A set value caps
+    /// `Consumer::BlockSync`, which funds requests and bodies above the
+    /// commit window, raised to the consumer's floor. It also paces the
+    /// harness's handoff pauses (`Limits::pause_bound`). `None` keeps the
+    /// memory plan's derived cap.
     #[serde(default)]
     pub max_inflight_block_bytes: Option<u64>,
     /// The node's look-ahead limit, `L` (`max_reorder_lookahead_bytes`).
@@ -251,12 +254,13 @@ impl Default for BlockScenario {
 
 impl BlockScenario {
     /// Sixteen bodies whose headers advertise no size, from four mirrors.
-    /// Each request reserves the most a body can be, `B`, against a byte
-    /// budget of `1.5·B`, so one request leaves the budget short of the
-    /// next. Only a floor request may then charge past it, but no run has
-    /// been seen to: the floor request's own reservation fits first. The
-    /// node advertises a response target of `B`, so zakurad's validation
-    /// accepts that budget.
+    /// Each request reserves the most a body can be, `B`. Every height lies
+    /// inside the 53-height commit window, so the `Consensus` reserve funds
+    /// each request, and `M = 1.5·B`, which caps `BlockSync`, never binds.
+    /// The byte budget still records every reservation without refusing,
+    /// and `M` sets when the paused variants end their pauses. The node
+    /// advertises a response
+    /// target of `B`, so zakurad's validation accepts that `M`.
     pub fn short_budget() -> Self {
         BlockScenario {
             blocks: 16,
@@ -276,12 +280,12 @@ impl BlockScenario {
     /// 840 bodies from one mirror that withholds height 3, so nothing
     /// commits past height 2 and the sequencer keeps every body it admits.
     /// The mirror serves heights 1 and 2 first, so the node's probe request
-    /// finds it live and keeps asking. The look-ahead limit `L` is 4,000
-    /// bytes, so the node fetches only the 400 heights the commit window
-    /// exempts above the floor. 840 bodies are more than `L + 401·b + Q·b`
-    /// allows. The window fills in about 340,000 steps. A node whose window
-    /// let it keep 805 bodies would pass the bound near step 1,060,000, so
-    /// the run stops at 1,500,000.
+    /// finds it live and keeps asking. The commit window holds heights 3
+    /// to 55, which the `Consensus` reserve funds. Above it, the look-ahead
+    /// limit `L` is 4,000 bytes, so `BlockSync`'s cap is the larger of its
+    /// floor and the mirror's congestion window plus at most `L`. The node
+    /// keeps every body above the window within that cap's leases. The run
+    /// stops at 1,500,000 steps.
     pub fn stuck_floor() -> Self {
         BlockScenario {
             blocks: 840,
@@ -315,12 +319,13 @@ impl BlockScenario {
 
     /// 420 bodies of unknown size from four mirrors that each withhold
     /// height 3 and every height above 403, so nothing commits past height
-    /// 2 and every above-window request stays outstanding. The byte budget
-    /// `M` is `10·B` and the look-ahead limit `L` is `2.5·B`, more than the
-    /// 400 bodies the commit window retains. Once the window's heights
-    /// arrive, the node requests heights above it until its estimates spend
-    /// `L`. The first request above the window comes at about step 323,000, so
-    /// the run stops at 350,000 steps.
+    /// 2 and every request for a height above 403 stays outstanding. The
+    /// commit window holds heights 3 to 55. `M = 10·B` caps `BlockSync`,
+    /// which funds every height above the window, so at most ten of their
+    /// `B` estimates are outstanding at once. A served body's lease shrinks
+    /// to the body, which frees room for the next request. The look-ahead
+    /// limit `L` lowers only the derived cap, which `M` replaces. The run
+    /// stops at 350,000 steps.
     pub fn above_window() -> Self {
         BlockScenario {
             blocks: 420,
@@ -478,33 +483,6 @@ impl BlockScenario {
             sessions: true,
             ..BlockScenario::default()
         }
-    }
-
-    /// [`above_window`](Self::above_window), but every header advertises
-    /// 1,024 bytes, the smallest estimate, for its 2,000-byte body, and the
-    /// mirrors withhold only height 3, so above-window bodies arrive larger
-    /// than their requests' estimates while the sequencer can't commit
-    /// (properties.md, P5.4). Admission counts every retained body against
-    /// the look-ahead limit `L`, the commit window's too, so with `L` at
-    /// 1,000,000 bytes the 400 window bodies leave room for about 100
-    /// above-window heights. Each peer serves at most `outstanding` requests
-    /// at once, and the input queue holds `queue` bodies, at least 401. With
-    /// one request at a time, the above-window bodies arrive within 600,000
-    /// steps.
-    pub fn understated_hints(outstanding: u32, queue: usize) -> Self {
-        let mut scenario = BlockScenario {
-            blocks: 520,
-            size_hint: Some(1_024),
-            serving_limit: Some(outstanding),
-            max_reorder_lookahead_bytes: Some(1_000_000),
-            max_submitted_block_applies: Some(queue),
-            steps: Some(600_000),
-            ..BlockScenario::above_window()
-        };
-        for mirror in &mut scenario.mirrors {
-            mirror.withheld = vec![3];
-        }
-        scenario
     }
 
     /// The node's block-sync config: production's, with the scenario's

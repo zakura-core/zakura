@@ -1629,6 +1629,43 @@ fn a_swapped_gateway_leaves_its_held_place_to_the_new_one() {
     );
 }
 
+/// Review 4986063958 (F-1150): a ranked gateway that v2 never matched
+/// raises the hold when it calls in, with no ranking publish. Ordinary
+/// connections charged after that leave the gateway reserve for the new
+/// hold, so the gateway's own charge is funded, and dials count the same
+/// reserve.
+#[test]
+fn a_caller_that_raises_the_hold_moves_the_gateway_reserve() {
+    let (handler, plan, pool) = funded_handler();
+    let full = plan.bases.full_connection_bytes();
+    let caller = new_node();
+    publish(&handler, &[(caller, GatewayStanding::Unmatched)]);
+    assert_eq!(hold(&handler), 0);
+    let _slot = handler
+        .claim_connection(caller, true)
+        .expect("the caller takes the held place");
+    assert_eq!(hold(&handler), 1);
+
+    let _ordinary = fund_until_refused(&handler, &plan, &pool, 1, ServicePeerDirection::Outbound);
+    assert_eq!(
+        lock_session_ledger(&handler.session_ledger)
+            .directions()
+            .gateway_reserve,
+        plan.gateway_reserve(1)
+    );
+    assert_eq!(handler.preferred_dial_permits(), 1);
+    handler
+        .charge_session(
+            &pool,
+            &plan,
+            0,
+            Some(caller),
+            ServicePeerDirection::Inbound,
+            full,
+        )
+        .expect("ordinary connections left the gateway reserve");
+}
+
 /// Review 4986063928 (F-1142): a full sessions share refuses a restarted
 /// peer's redial before registration, and the redial still evicts the
 /// stale connection the peer left, as registration's duplicate rule does.

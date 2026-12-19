@@ -4007,11 +4007,7 @@ impl ZakuraProtocolHandler {
         let hold = counts.preferred_gateways().hold();
         let split = counts.slot_split();
         if let Some(plan) = &self.memory_plan {
-            // A connection that joined or left the preferred set moves its
-            // charge with it, as its slot does, and keeps its connection.
-            let mut ledger = lock_session_ledger(&self.session_ledger);
-            ledger.rerank(|node| counts.preferred_gateways().contains(node));
-            ledger.set_gateway_reserve(plan.gateway_reserve(hold));
+            drop(self.synced_session_ledger(&counts, plan));
         }
         drop(counts);
         // These counts are bounded by the funded connection budget and fit exactly in f64.
@@ -4116,8 +4112,9 @@ impl ZakuraProtocolHandler {
     /// held for it, as it claims a held connection slot.
     ///
     /// It reads the preferred set under the slot counts' lock and charges
-    /// under it too, so a ranking publish can't change the side in between.
-    /// First it moves every live charge to the side the set gives it now.
+    /// under it too, so a ranking publish or a slot claim can't change the
+    /// side in between. First it syncs the ledger with the set
+    /// ([`Self::synced_session_ledger`]).
     fn charge_session(
         &self,
         pool: &super::memory::MemoryPool,
@@ -4128,8 +4125,8 @@ impl ZakuraProtocolHandler {
         cost: u64,
     ) -> Result<SessionFunding, SessionFundingRefusal> {
         let counts = self.supervisor.ip_slots.counts();
+        drop(self.synced_session_ledger(&counts, plan));
         let preferred = counts.preferred_gateways();
-        lock_session_ledger(&self.session_ledger).rerank(|node| preferred.contains(node));
         let gateway = node.is_some_and(|node| preferred.contains(&node));
         SessionFunding::charge(
             pool,
@@ -4141,6 +4138,27 @@ impl ZakuraProtocolHandler {
             gateway,
             cost,
         )
+    }
+
+    /// Locks the session ledger after syncing it with the preferred set in
+    /// `counts`: each live charge moves to the side the set gives it now,
+    /// and the gateway reserve follows the set's hold. A charge moves with
+    /// its connection's slot and never closes the connection.
+    ///
+    /// A ranking publish changes the set, and so do slot claims and
+    /// releases: a gateway that calls in or answers a dial can join the set
+    /// and raise the hold. Every reader of the ledger syncs it first, so
+    /// none reads a side or a reserve that a slot change left stale.
+    fn synced_session_ledger(
+        &self,
+        counts: &HandshakeCounts,
+        plan: &super::memory::MemoryPlan,
+    ) -> zakura_rt::sync::MutexGuard<'_, super::memory::SessionLedger> {
+        let preferred = counts.preferred_gateways();
+        let mut ledger = lock_session_ledger(&self.session_ledger);
+        ledger.rerank(|node| preferred.contains(node));
+        ledger.set_gateway_reserve(plan.gateway_reserve(preferred.hold()));
+        ledger
     }
 
     /// How many dials discovery can start now: the free ordinary connection
@@ -4166,9 +4184,10 @@ impl ZakuraProtocolHandler {
     /// place, and no more than the sessions share funds gateway
     /// connections at the full cost.
     fn preferred_dial_permits(&self) -> usize {
+        let connections = self.supervisor.ip_slots.counts().connections();
         self.limits
             .total_connections()
-            .saturating_sub(self.supervisor.ip_slots.counts().connections())
+            .saturating_sub(connections)
             .min(self.fundable_connections(super::memory::SessionSide::Gateway))
     }
 
@@ -4179,7 +4198,8 @@ impl ZakuraProtocolHandler {
     /// on all of them. Admission charges what the peer negotiated.
     fn fundable_connections(&self, side: super::memory::SessionSide) -> usize {
         self.memory_plan.as_ref().map_or(usize::MAX, |plan| {
-            lock_session_ledger(&self.session_ledger)
+            let counts = self.supervisor.ip_slots.counts();
+            self.synced_session_ledger(&counts, plan)
                 .directions()
                 .fundable(
                     side,

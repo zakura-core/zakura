@@ -518,9 +518,10 @@ pub(super) struct SequencerPayloads {
         ),
     >,
     next_id: u64,
-    /// The last raw payload the pool refused for capacity, with its admission
-    /// and its decoded size. Decoding it again before the pool has room for
-    /// that size would only repeat the refusal.
+    /// The last payload that the decoded-block pool or its lease's consumer
+    /// refused for capacity, with its admission and its decoded size.
+    /// Decoding it again before both have room for that size would only
+    /// repeat the refusal.
     capacity_refused: Option<(super::reorder::BodyId, Admission, u64)>,
 }
 
@@ -654,15 +655,15 @@ impl SequencerPayloads {
     }
 
     /// Decode the payload `id` under `admission` when it is still raw, and borrow
-    /// its charged block for a submission. A payload the pool refused for
-    /// capacity is not decoded again until the pool has room for its decoded
-    /// size, so the caller reads the pool's capacity version before this call.
+    /// its charged block for a submission. A raw payload refused for capacity
+    /// is not decoded again until the decoded-block pool has room for its
+    /// decoded size and its lease has grown to cover it, so the caller reads
+    /// both pools' capacity versions before this call.
     ///
-    /// The body's lease grows to cover the decoded copy (`decision-4`). A
-    /// commit-window body moves its lease to the reserved `Consumer::Consensus`
-    /// first. When neither lease can grow, the body stays raw, its lease
-    /// returns to its wire bytes, and the error names the consumer to wait
-    /// on.
+    /// The body's lease grows to cover the decoded copy (`decision-4`), and
+    /// [`lease_decoded_body`] picks the consumer that funds it. When no
+    /// consumer can, the body stays raw, its lease returns to its wire bytes,
+    /// and the error names the consumer to wait on.
     #[allow(clippy::unwrap_in_result)] // Ownership invariants must fail loudly.
     pub(super) fn materialize(
         &mut self,
@@ -679,13 +680,25 @@ impl SequencerPayloads {
             BufferedBlockBody::RawFramePayload(raw) => Some(raw.block_len()),
             _ => None,
         };
-        if let Some((refused, refused_admission, decoded_bytes)) = self.capacity_refused {
-            if newly_decoded_wire_bytes.is_some()
-                && (refused, refused_admission) == (id, admission)
-                && !pool.is_closed()
-                && !pool.has_room_for(decoded_bytes, admission)
-            {
+        let refused_decoded_bytes = self
+            .capacity_refused
+            .filter(|(refused, refused_admission, _)| {
+                newly_decoded_wire_bytes.is_some()
+                    && (*refused, *refused_admission) == (id, admission)
+            })
+            .map(|(_, _, decoded_bytes)| decoded_bytes);
+        let mut funded = false;
+        if let Some(decoded_bytes) = refused_decoded_bytes {
+            if !pool.is_closed() && !pool.has_room_for(decoded_bytes, admission) {
                 return Err(MaterializeError::Admission(AdmissionFailure::Capacity));
+            }
+            // The refusal measured the decoded size, so the lease grows
+            // before the decode, and a refused lease costs no decode.
+            if let Some((wire_bytes, lease)) = self.leases.get_mut(&id) {
+                let target = wire_bytes.saturating_add(decoded_bytes);
+                lease_decoded_body(lease, target, admission, memory_pool)
+                    .map_err(MaterializeError::LeaseRefused)?;
+                funded = true;
             }
         }
         let block = match body.decoded_block(pool, admission) {
@@ -694,6 +707,9 @@ impl SequencerPayloads {
                 if refusal.reason == AdmissionFailure::Capacity {
                     self.capacity_refused = Some((id, admission, refusal.decoded_bytes));
                 }
+                if let Some((wire_bytes, lease)) = self.leases.get_mut(&id).filter(|_| funded) {
+                    lease.shrink_to(*wire_bytes);
+                }
                 return Err(MaterializeError::Admission(refusal.reason));
             }
         };
@@ -701,6 +717,7 @@ impl SequencerPayloads {
         if let Some((wire_bytes, lease)) = self.leases.get_mut(&id) {
             let target = wire_bytes.saturating_add(decoded_bytes);
             if let Err(refused) = lease_decoded_body(lease, target, admission, memory_pool) {
+                self.capacity_refused = Some((id, admission, decoded_bytes));
                 body.retain_for_backlog_in_place();
                 lease.shrink_to(*wire_bytes);
                 return Err(MaterializeError::LeaseRefused(refused));
@@ -1089,6 +1106,12 @@ impl SequencerIO {
                 }
                 changed.await;
             };
+            // Body input comes before the two capacity wakes. A capacity wake
+            // only reruns the submission pass, which every accepted body also
+            // runs. The memory pool wakes on any consumer's release, so ahead
+            // of input it could starve the queue. The retry timer and the cap
+            // tick do work of their own, at most once per interval, so they
+            // stay ahead of input.
             zakura_rt::select! {
                 biased;
 
@@ -1100,16 +1123,6 @@ impl SequencerIO {
                         }
                         None => control_open = false,
                     }
-                }
-
-                _ = capacity, if refused_version.is_some() => {
-                    self.submit_pending_blocks().await;
-                    self.publish_view();
-                }
-
-                _ = pool_capacity, if pool_refused.is_some() => {
-                    self.submit_pending_blocks().await;
-                    self.publish_view();
                 }
 
                 _ = time::sleep_until(submission_retry_at.unwrap_or_else(time::Instant::now)),
@@ -1145,6 +1158,16 @@ impl SequencerIO {
                         }
                         None => body_open = false,
                     }
+                }
+
+                _ = capacity, if refused_version.is_some() => {
+                    self.submit_pending_blocks().await;
+                    self.publish_view();
+                }
+
+                _ = pool_capacity, if pool_refused.is_some() => {
+                    self.submit_pending_blocks().await;
+                    self.publish_view();
                 }
             }
         }

@@ -1100,3 +1100,200 @@ async fn a_lease_refusal_marks_block_sync_waiting_only_on_contention() {
         drop(lease);
     }
 }
+
+/// A raw body at `height`, decoded from the Mainnet block `bytes`, whose
+/// input-queue charge counts into `input_bytes`. Returns its wire bytes too.
+fn raw_sequenced_body(
+    height: u32,
+    bytes: &[u8],
+    input_bytes: &Arc<std::sync::atomic::AtomicU64>,
+) -> (SequencedBody, u64) {
+    let block: Arc<block::Block> = Arc::new(bytes.zcash_deserialize_into().unwrap());
+    let raw = DecodedBlockPayload::of_block(&block);
+    // usize always fits in u64 on supported targets.
+    let wire_bytes = raw.block_len() as u64;
+    let body = SequencedBody::new_queued(
+        super::super::test_work_owner(),
+        zakura_header_chain::SourceId::from_digest([1; 32]),
+        block::Height(height),
+        block.hash(),
+        block.header.previous_block_hash,
+        BufferedBlockBody::RawFramePayload(raw),
+        wire_bytes,
+        None,
+        ZakuraPeerId::new(vec![1; 32]).unwrap(),
+        Instant::now(),
+        input_bytes.clone(),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
+    (body, wire_bytes)
+}
+
+/// A sequencer whose commit window ends at height 1, with raw bodies at
+/// heights 1 and 2 in `applying`. Height 2 sits above the window. Its lease
+/// and a `blocker` lease of `blocker_bytes` fill `Consumer::BlockSync`'s cap,
+/// and `Consumer::Consensus` leaves less than the floor's headroom free, so
+/// no consumer can fund height 2's decoded copy.
+struct AboveWindowRefusal {
+    task: SequencerIO,
+    pool: crate::zakura::memory::MemoryPool,
+    blocker: crate::zakura::memory::PoolLease,
+    actions_rx: mpsc::Receiver<BlockSyncAction>,
+    body_tx: mpsc::Sender<SequencedBody>,
+    input_bytes: Arc<std::sync::atomic::AtomicU64>,
+    refused_wire_bytes: u64,
+}
+
+fn above_window_refusal(action_capacity: usize, blocker_bytes: u64) -> AboveWindowRefusal {
+    use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
+    use zakura_chain::parameters::checkpoint::list::CheckpointList;
+
+    let input_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (first, _) = raw_sequenced_body(1, BLOCK_MAINNET_1_BYTES.as_slice(), &input_bytes);
+    let (mut refused, refused_wire_bytes) =
+        raw_sequenced_body(2, BLOCK_MAINNET_2_BYTES.as_slice(), &input_bytes);
+    let consensus = super::super::admission::FLOOR_CONSENSUS_HEADROOM_BYTES / 2;
+    let block_sync_cap = refused_wire_bytes + blocker_bytes;
+    let pool = MemoryPool::new(
+        PoolConfig::new(consensus + 2 * block_sync_cap, 0)
+            .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(consensus))
+            .with_consumer(
+                Consumer::BlockSync,
+                ConsumerSpec::bulk(0, block_sync_cap, 1),
+            ),
+    );
+    refused.body_lease = Some(
+        pool.try_acquire(Consumer::BlockSync, Some(1), refused_wire_bytes)
+            .expect("BlockSync's cap fits the body's wire bytes"),
+    );
+    let blocker = pool
+        .try_acquire(Consumer::BlockSync, None, blocker_bytes)
+        .expect("BlockSync's cap fits the blocker");
+    let checkpoints = CheckpointList::from_list([
+        (block::Height(0), block::Hash([1; 32])),
+        (block::Height(1), first.hash),
+    ])
+    .expect("the test list is valid");
+    let frontiers = genesis_frontiers();
+    let (body_tx, body_rx) = mpsc::channel(1);
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let (actions, actions_rx) = mpsc::channel(action_capacity);
+    let (view_tx, _view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
+    let mut task = SequencerIO::new(
+        Sequencer::new(block::Height(0), 8)
+            .with_commit_window(crate::zakura::CommitWindow::new(Arc::new(checkpoints))),
+        Arc::new(WorkQueue::new(
+            block::Height(0),
+            ByteBudget::new(u64::MAX),
+            pool.clone(),
+        )),
+        Arc::new(PeerRegistry::new()),
+        actions,
+        ThroughputMeter::new(Instant::now()),
+        frontiers,
+        Some(super::super::test_work_scope()),
+        crate::zakura::header_sync::SeededRetryJitter::new([0; 32]),
+        Arc::new(crate::zakura::block_sync::BlockSyncClock),
+        body_rx,
+        control_rx,
+        input_bytes.clone(),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        view_tx,
+        Duration::from_secs(60),
+        ZakuraTrace::noop(),
+        crate::zakura::block_sync::test_decoded_pool(),
+    );
+    for mut body in [first, refused] {
+        body.leave_queue();
+        task.handle_accept_body(body);
+    }
+    AboveWindowRefusal {
+        task,
+        pool,
+        blocker,
+        actions_rx,
+        body_tx,
+        input_bytes,
+        refused_wire_bytes,
+    }
+}
+
+/// A raw body whose lease no consumer can grow decodes once. Each later pass
+/// tries the lease at the measured decoded size first, so it doesn't decode
+/// the body again only to drop the copy (#3047 fleet A/B).
+#[tokio::test]
+async fn a_refused_lease_decodes_its_body_once() {
+    use crate::zakura::memory::Consumer;
+
+    let mut fixture = above_window_refusal(8, 0);
+    let decoded_pool = fixture.task.decoded_pool.clone();
+    let version = decoded_pool.capacity_version();
+    for _ in 0..5 {
+        fixture.task.submit_pending_blocks().await;
+    }
+
+    // Dropping a decoded copy releases its decoded-pool charge, which bumps
+    // the pool's capacity version once.
+    assert_eq!(
+        decoded_pool.capacity_version() - version,
+        1,
+        "five passes decode the refused body once"
+    );
+    let Ok(BlockSyncAction::SubmitBlock { block, .. }) = fixture.actions_rx.try_recv() else {
+        panic!("the commit-window body submits");
+    };
+    let first: block::Block = BLOCK_MAINNET_1_BYTES.zcash_deserialize_into().unwrap();
+    assert_eq!(block.hash(), first.hash());
+    assert!(
+        fixture.actions_rx.try_recv().is_err(),
+        "the refused body never submits"
+    );
+    let (_, consumer, _) = fixture
+        .task
+        .pool_capacity_blocked
+        .as_ref()
+        .expect("the refused lease blocks submission");
+    assert_eq!(*consumer, Consumer::BlockSync);
+    assert_eq!(
+        fixture.pool.consumer_leased(Consumer::BlockSync),
+        fixture.refused_wire_bytes,
+        "the refused lease keeps only its wire bytes"
+    );
+    assert_eq!(fixture.pool.consumer_leased(Consumer::Consensus), 0);
+}
+
+/// The task reads a queued body before it reruns the submission pass for a
+/// memory-pool wake. A wake fires on any consumer's release, so it must not
+/// hold input back (#3047 fleet A/B). Here the wake's pass would submit the
+/// refused body into a full verifier queue and wait there, with the queued
+/// body still unread.
+#[tokio::test]
+async fn a_queued_body_is_read_before_a_pool_wake_reruns_submission() {
+    use std::{future::Future, sync::atomic::Ordering, task::Poll};
+
+    let mut fixture = above_window_refusal(1, 100_000);
+    fixture.task.submit_pending_blocks().await;
+    assert!(fixture.task.pool_capacity_blocked.is_some());
+    // Height 1's submission fills the verifier queue.
+    assert_eq!(fixture.task.actions.capacity(), 0);
+
+    let (queued, _) = raw_sequenced_body(3, BLOCK_MAINNET_3_BYTES.as_slice(), &fixture.input_bytes);
+    fixture.body_tx.try_send(queued).unwrap();
+    assert!(fixture.input_bytes.load(Ordering::Acquire) > 0);
+    // The release wakes the refused lease, which can now grow.
+    drop(fixture.blocker);
+
+    let mut running = Box::pin(fixture.task.run());
+    std::future::poll_fn(|cx| {
+        assert!(running.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(
+        fixture.input_bytes.load(Ordering::Acquire),
+        0,
+        "the task reads the queued body first"
+    );
+    drop(running);
+    drop(fixture.actions_rx);
+}

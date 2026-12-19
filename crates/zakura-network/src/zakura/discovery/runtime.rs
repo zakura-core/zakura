@@ -5,7 +5,9 @@ use std::net::SocketAddr;
 use zakura_quic::NodeSecretKey;
 use zakura_rt::sync::watch;
 
-use crate::zakura::{ZakuraHandshakeConfig, ZakuraPeerId};
+use crate::zakura::{
+    ServicePeerLimits, ZakuraHandshakeConfig, ZakuraPeerId, MAX_PREFERRED_GATEWAYS,
+};
 
 use super::protocol::{
     DiscoveryWireError, ZakuraDiscoveryConfig, ZakuraDiscoveryHandle, ZakuraDiscoveryLocalConfig,
@@ -59,6 +61,13 @@ pub(crate) fn build_discovery_handle(
         discovery_connection_headroom: effective_discovery_connection_headroom(
             bootstrap_peer_count,
         ),
+        // Every connection may run a discovery session, a preferred
+        // gateway's included, so the unset peer caps resolve to every
+        // connection the node admits, as `ZakuraLocalLimits::total_connections`
+        // counts them.
+        peer_limits: ServicePeerLimits::default().resolved_for_connections(
+            max_zakura_connections.saturating_add(MAX_PREFERRED_GATEWAYS),
+        ),
         ..ZakuraDiscoveryConfig::default()
     };
     let handle = ZakuraDiscoveryHandle::new(local_config, config, connected)?;
@@ -97,5 +106,28 @@ mod tests {
         .unwrap();
         assert_eq!(handle.current_self_record().body.sequence, stored + 1);
         assert_eq!(file().load(), Some(stored + 1));
+    }
+
+    /// Review 4986063963 (F-1140): production discovery caps its sessions in
+    /// each direction at every connection the node admits, preferred
+    /// gateways' places included, and not at the 256 fallback for unset caps.
+    #[test]
+    fn discovery_peer_caps_follow_the_node_connection_cap() {
+        let (_connected_tx, connected) = watch::channel(Vec::new());
+        let handle = build_discovery_handle(
+            NodeSecretKey::generate(),
+            None,
+            Vec::new(),
+            default_advertised_services(),
+            &ZakuraHandshakeConfig::for_network(&Network::Mainnet),
+            300,
+            0,
+            connected,
+        )
+        .unwrap();
+        let snapshot = handle.peer_snapshot();
+        let admitted = 300 + MAX_PREFERRED_GATEWAYS;
+        assert_eq!(snapshot.inbound_slots_free, admitted);
+        assert_eq!(snapshot.outbound_slots_free, admitted);
     }
 }

@@ -100,6 +100,18 @@ pub fn select_checkpoints(
     Ok(selected)
 }
 
+/// `size`, the stored serialized size of the block at `height`, when a valid
+/// block can have it: 1 to `MAX_BLOCK_BYTES` bytes.
+fn checked_block_size(size: u32, height: Height) -> Result<u32> {
+    ensure!(
+        size > 0 && u64::from(size) <= MAX_BLOCK_BYTES,
+        "invalid retained block size {size} at height {}; a block holds 1 to \
+         {MAX_BLOCK_BYTES} bytes",
+        height.0
+    );
+    Ok(size)
+}
+
 /// The range with the most bytes that [`check_checkpoint_ranges`] found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LargestRange {
@@ -112,8 +124,9 @@ pub struct LargestRange {
 /// Check that every range of `checkpoints` that ends at or below `tip`
 /// follows [`select_checkpoints`]' rule: at most `max_height_gap` heights,
 /// and under `max_byte_count` serialized bytes before its last block. `size`
-/// returns one block's serialized size. Returns the range with the most
-/// bytes, or `None` if no range ends at or below `tip`.
+/// returns one block's serialized size, which must lie in
+/// `1..=MAX_BLOCK_BYTES`. Returns the range with the most bytes, or `None` if
+/// no range ends at or below `tip`.
 ///
 /// Block sync's `Consensus` reserve funds one range at admission's charge
 /// (`WORST_CHECKPOINT_RANGE_CHARGE_BYTES`), so it relies on each shipped range
@@ -125,6 +138,7 @@ pub fn check_checkpoint_ranges(
     max_byte_count: u64,
     mut size: impl FnMut(Height) -> Result<u32>,
 ) -> Result<Option<LargestRange>> {
+    let mut size = |height| checked_block_size(size(height)?, height);
     let mut largest: Option<LargestRange> = None;
     let ends: Vec<Height> = checkpoints
         .iter_cloned()
@@ -337,15 +351,10 @@ pub fn run_offline(args: &Args) -> Result<()> {
         let info = db
             .block_info(height.into())
             .ok_or_else(|| eyre!("missing retained BlockInfo at height {raw_height}"))?;
-        ensure!(
-            u64::from(info.size()) <= MAX_BLOCK_BYTES && info.size() > 0,
-            "invalid retained block size {} at height {raw_height}",
-            info.size()
-        );
         Ok(BlockRow {
             height,
             hash,
-            size: info.size(),
+            size: checked_block_size(info.size(), height)?,
         })
     });
     // Collecting first keeps row-read errors separate from selector errors.
@@ -688,6 +697,21 @@ mod tests {
         let error = check_checkpoint_ranges(&list(&[5]), Height(5), 4, u64::MAX, sizes)
             .expect_err("five heights pass a gap of four");
         assert!(error.to_string().contains("more than 4 heights"), "{error}");
+    }
+
+    /// The range check rejects a stored size no valid block can have, in
+    /// any row, and names its height.
+    #[test]
+    fn range_check_rejects_invalid_block_sizes() {
+        let oversized_last = |height: Height| Ok(if height.0 == 3 { 4_000_000 } else { 40 });
+        let error = check_checkpoint_ranges(&list(&[3]), Height(3), 4, 100, oversized_last)
+            .expect_err("a 4,000,000-byte block is above MAX_BLOCK_BYTES");
+        assert!(error.to_string().contains("at height 3"), "{error}");
+
+        let empty_middle = |height: Height| Ok(if height.0 == 2 { 0 } else { 40 });
+        let error = check_checkpoint_ranges(&list(&[3]), Height(3), 4, 100, empty_middle)
+            .expect_err("no block is 0 bytes");
+        assert!(error.to_string().contains("at height 2"), "{error}");
     }
 
     #[test]

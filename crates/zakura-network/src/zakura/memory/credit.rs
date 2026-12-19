@@ -5,7 +5,8 @@
 //! base send window. Live request leases raise the QUIC receive window via
 //! `set_limits` (API-9) before the request goes out, and lower it when the
 //! request ends. Output waiting on the send window grows that window toward
-//! `2 × cwnd`, up to the admitted send window, with a serving lease.
+//! `2 × cwnd`, up to the admitted send window, with a serving lease that
+//! leaves serving's floor free for responses.
 //!
 //! Granted QUIC credit can't be revoked (`02 §6`). A lowered receive window
 //! keeps its unspent lease until `ConnLoad.receive_credit_excess` shows the
@@ -535,13 +536,15 @@ impl Drop for DrainingReceive {
     }
 }
 
-/// Leases a step released, which the shell drops after its lock so their
-/// pool releases and wakeups run outside it.
+/// Leases a step released, and the connection a close let go, which the
+/// shell drops after its lock so pool releases, wakeups and the connection's
+/// close run outside it.
 #[derive(Debug, Default)]
 #[must_use]
 struct Released {
     receive: Vec<DrainingReceive>,
     send: Vec<PoolLease>,
+    connection: Option<QuicConn>,
 }
 
 /// A [`CreditMachine`] and the leases it decides on, held in the order of
@@ -549,6 +552,10 @@ struct Released {
 #[derive(Debug)]
 struct CreditShell {
     machine: CreditMachine,
+    /// The connection, until the machine closes. A clone of the credit can
+    /// outlive the task that serves the connection, so a close lets the
+    /// connection go: no clone holds it open after that (API-4).
+    connection: Option<QuicConn>,
     receive: VecDeque<DrainingReceive>,
     send: VecDeque<PoolLease>,
     active_send: Option<PoolLease>,
@@ -557,19 +564,27 @@ struct CreditShell {
 impl CreditShell {
     /// Applies `limits` with `set_limits` and tells the machine the call, or
     /// closes the machine if the connection is gone.
-    fn set_limits(
-        &mut self,
-        connection: &QuicConn,
-        limits: Option<ConnLimits>,
-        released: &mut Released,
-    ) {
+    fn set_limits(&mut self, limits: Option<ConnLimits>, released: &mut Released) {
         let Some(limits) = limits else {
             return;
         };
-        match connection.set_limits(limits) {
-            Ok(seq) => self.machine.limits_sent(seq),
-            Err(_) => self.close(released),
+        let sent = self
+            .connection
+            .as_ref()
+            .map(|connection| connection.set_limits(limits));
+        match sent {
+            Some(Ok(seq)) => self.machine.limits_sent(seq),
+            Some(Err(_)) | None => self.close(released),
         }
+    }
+
+    /// The connection's latest load snapshot, or `None` once it closed.
+    fn load(&self) -> Option<CreditLoad> {
+        let connection = self.connection.as_ref()?;
+        connection
+            .close_reason()
+            .is_none()
+            .then(|| CreditLoad::from(connection.load()))
     }
 
     /// Moves the leases the machine released into `released`.
@@ -586,6 +601,9 @@ impl CreditShell {
     fn close(&mut self, released: &mut Released) {
         let release = self.machine.close();
         self.release(release, released);
+        if let Some(connection) = self.connection.take() {
+            released.connection = Some(connection);
+        }
     }
 
     /// Moves `bytes` off the active send-window lease to the back of the send
@@ -605,7 +623,7 @@ impl CreditShell {
 
     /// Merges a granted growth lease into the active send-window lease, or
     /// releases it if the connection closed.
-    fn send_grown(&mut self, connection: &QuicConn, grown: PoolLease, released: &mut Released) {
+    fn send_grown(&mut self, grown: PoolLease, released: &mut Released) {
         let Some(limits) = self.machine.send_grown(grown.bytes()) else {
             released.send.push(grown);
             return;
@@ -614,7 +632,7 @@ impl CreditShell {
             Some(active) => active.merge(grown),
             None => self.active_send = Some(grown),
         }
-        self.set_limits(connection, Some(limits), released);
+        self.set_limits(Some(limits), released);
     }
 
     /// Checks that the shell holds one lease per machine drain, and an active
@@ -633,7 +651,9 @@ impl CreditShell {
 #[derive(Debug)]
 struct ConnectionCreditInner {
     conn_id: ZakuraConnId,
-    connection: QuicConn,
+    /// The connection's load snapshots. A receiver doesn't hold the
+    /// connection open.
+    loads: watch::Receiver<ConnLoad>,
     shell: Mutex<CreditShell>,
     /// Woken when another task changes the machine's [`CreditWake`].
     wake_changed: Notify,
@@ -664,13 +684,14 @@ impl ConnectionCredit {
         Self {
             inner: Arc::new(ConnectionCreditInner {
                 conn_id,
-                connection,
+                loads: connection.subscribe_load(),
                 #[cfg(zakura_sim)]
                 live_receive_window: Arc::new(zakura_rt::sync::counter::AtomicU64::new(
                     machine.receive_window(),
                 )),
                 shell: Mutex::new(CreditShell {
                     machine,
+                    connection: Some(connection),
                     receive: VecDeque::new(),
                     send: VecDeque::new(),
                     active_send: None,
@@ -696,9 +717,9 @@ impl ConnectionCredit {
     /// Raise the connection's QUIC receive window by `bytes` before sending a
     /// leased request (`02 §3`).
     pub(crate) fn add_receive_credit(&self, bytes: u64) {
-        self.step(|shell, connection, released| {
+        self.step(|shell, released| {
             let limits = shell.machine.add_receive(bytes);
-            shell.set_limits(connection, limits, released);
+            shell.set_limits(limits, released);
         });
     }
 
@@ -724,7 +745,7 @@ impl ConnectionCredit {
         unspent_lease: Option<PoolLease>,
         hold: Option<DrainHold>,
     ) {
-        self.step(|shell, connection, released| {
+        self.step(|shell, released| {
             let wake = shell.machine.wake();
             let finish = shell
                 .machine
@@ -737,7 +758,7 @@ impl ConnectionCredit {
                     released.receive.push(lease);
                 }
             }
-            shell.set_limits(connection, finish.limits, released);
+            shell.set_limits(finish.limits, released);
             // A new drain needs the connection task to watch snapshots.
             if shell.machine.wake() != wake {
                 self.inner.wake_changed.notify_one();
@@ -747,13 +768,12 @@ impl ConnectionCredit {
 
     /// Release the drained credit leases the latest `ConnLoad` allows.
     pub(crate) fn poll_drain(&self) {
-        let load = self.load();
-        self.step(|shell, _, released| {
-            let release = match load {
-                Some(load) => shell.machine.drain(load),
-                None => shell.machine.close(),
-            };
-            shell.release(release, released);
+        self.step(|shell, released| match shell.load() {
+            Some(load) => {
+                let release = shell.machine.drain(load);
+                shell.release(release, released);
+            }
+            None => shell.close(released),
         });
     }
 
@@ -765,12 +785,12 @@ impl ConnectionCredit {
             return;
         };
         let per_peer_cap = pool.serving_per_peer_cap();
-        let (step, released) = self.locked(|shell, connection, released| {
+        let (step, released) = self.locked(|shell, released| {
             let step = shell.machine.tick(load, per_peer_cap, peer_floor);
             shell.release(step.release, released);
             if let SendStep::Shrink { bytes, limits } = step.send {
                 shell.drain_send(bytes);
-                shell.set_limits(connection, Some(limits), released);
+                shell.set_limits(Some(limits), released);
             }
             step
         });
@@ -782,9 +802,9 @@ impl ConnectionCredit {
         let SendStep::Grow(need) = step.send else {
             return;
         };
-        let grown = pool.try_acquire_serving(peer, Some(self.inner.conn_id), peer_floor, need);
-        self.step(|shell, connection, released| match grown {
-            Ok(lease) => shell.send_grown(connection, lease, released),
+        let grown = pool.try_acquire_send_window(peer, self.inner.conn_id, peer_floor, need);
+        self.step(|shell, released| match grown {
+            Ok(lease) => shell.send_grown(lease, released),
             Err(_) => shell.machine.send_refused(),
         });
     }
@@ -796,28 +816,25 @@ impl ConnectionCredit {
         ticks.set_missed_tick_behavior(zakura_rt::time::MissedTickBehavior::Skip);
         CreditWaiter {
             wake: self.lock().machine.wake(),
-            loads: self.inner.connection.subscribe_load(),
+            loads: self.inner.loads.clone(),
             credit: self.clone(),
             ticks,
         }
     }
 
-    /// Release every credit lease on connection close (`02 §6`).
+    /// Release every credit lease on connection close (`02 §6`), and let go
+    /// of the connection.
     pub(crate) fn close(&self) {
-        self.step(|shell, _, released| shell.close(released));
+        self.step(CreditShell::close);
     }
 
     /// The latest load snapshot, or `None` once the connection closed.
     fn load(&self) -> Option<CreditLoad> {
-        let connection = &self.inner.connection;
-        connection
-            .close_reason()
-            .is_none()
-            .then(|| CreditLoad::from(connection.load()))
+        self.lock().load()
     }
 
     /// Runs `step` under the shell's lock, then drops the leases it released.
-    fn step<T>(&self, step: impl FnOnce(&mut CreditShell, &QuicConn, &mut Released) -> T) -> T {
+    fn step<T>(&self, step: impl FnOnce(&mut CreditShell, &mut Released) -> T) -> T {
         let (out, released) = self.locked(step);
         drop(released);
         out
@@ -825,13 +842,10 @@ impl ConnectionCredit {
 
     /// Runs `step` under the shell's lock and returns the leases it released,
     /// for the caller to drop after the lock.
-    fn locked<T>(
-        &self,
-        step: impl FnOnce(&mut CreditShell, &QuicConn, &mut Released) -> T,
-    ) -> (T, Released) {
+    fn locked<T>(&self, step: impl FnOnce(&mut CreditShell, &mut Released) -> T) -> (T, Released) {
         let mut released = Released::default();
         let mut shell = self.lock();
-        let out = step(&mut shell, &self.inner.connection, &mut released);
+        let out = step(&mut shell, &mut released);
         shell.debug_assert_aligned();
         #[cfg(zakura_sim)]
         self.inner.live_receive_window.store(

@@ -247,7 +247,12 @@ impl PoolObserver for PropagationPeak {
 /// A pool with the plan's `Propagation` reserve for W2 beside a bulk
 /// consumer, and the lease with which that consumer holds all of `S`.
 fn pool_with_saturated_bulk(peak: &Arc<PropagationPeak>) -> (MemoryPool, PoolLease) {
-    let reserve = PropagationReserve::new(&ZakuraBpv1Config::default(), Profile::W2).total();
+    let reserve = PropagationReserve::new(
+        &ZakuraBpv1Config::default(),
+        Profile::W2,
+        super::codec::coding_threads(),
+    )
+    .total();
     let bulk = 64 * 1024 * 1024;
     let pool = MemoryPool::new(
         PoolConfig::new(reserve + bulk, 0)

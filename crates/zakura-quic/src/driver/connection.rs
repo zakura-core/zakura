@@ -32,6 +32,7 @@ use crate::{
     error::{ReadError, WriteError},
     key::NodeId,
     socket::{PartialSend, SocketCell, SocketHandle, UdpIo},
+    stream::READ_AHEAD_BYTES,
     sys::canonical_ip,
     tls,
 };
@@ -46,6 +47,11 @@ const SEND_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 /// The longest a small receive-window grow waits for others to join it
 /// (API-10).
 const CREDIT_FLUSH_DELAY: Duration = Duration::from_millis(10);
+/// The largest receive-window floor ([`ConnTask::receive_window_floor`]):
+/// the stream read-ahead (DRV-6), which API-10 already lets one stream
+/// over-grant.
+// usize fits in u64 on supported targets.
+const MAX_RECEIVE_WINDOW_FLOOR_BYTES: u64 = READ_AHEAD_BYTES as u64;
 
 /// The driver's clock: `zakura-rt`'s monotonic clock, which is tokio's in
 /// production, so paused-time tests drive quinn-proto, and virtual inside a
@@ -232,8 +238,10 @@ struct ConnTask<S: UdpIo> {
     /// it sees: its reads, and the in-order bytes it discards when it stops
     /// a stream. quinn-proto also pays with bytes it discards on its own (a
     /// stop's out-of-order bytes, data for a stopped stream, a peer's
-    /// RESET_STREAM), so the mirror is an upper bound: it never over-grants,
-    /// and later reads correct it.
+    /// RESET_STREAM), so the mirror is an upper bound. A mirror above the
+    /// real debt withholds credit until later reads correct it, and
+    /// `apply_receive_window` keeps a floor under the window so those reads
+    /// come.
     quinn_receive_window: u64,
     quinn_shrink_debt: u64,
     /// The sequence number of the last `SetLimits` command applied
@@ -1247,13 +1255,19 @@ impl<S: UdpIo> ConnTask<S> {
     /// reaches an eighth of the window (quinn-proto's own rule for read
     /// credit), or when the window quinn-proto has is down to half.
     /// Otherwise it waits up to [`CREDIT_FLUSH_DELAY`] for more releases.
+    ///
+    /// The window quinn-proto has never falls below
+    /// [`Self::receive_window_floor`]. The debt mirror can count debt that
+    /// quinn-proto already took back on its own. Without the floor, a peer
+    /// with no credit left and no unread bytes would wait for a read that
+    /// never comes.
     fn apply_receive_window(&mut self, force: bool) {
         let window = self.limits.receive_window;
         let desired = self.target_receive_window();
         let current_credit = self
             .quinn_receive_window
             .saturating_add(self.quinn_shrink_debt);
-        let next_window = if desired > current_credit {
+        let owed_window = if desired > current_credit {
             let grow = desired - current_credit;
             let grow_due = grow >= (window / 8).max(1) || self.quinn_receive_window <= window / 2;
             if !force && !grow_due {
@@ -1268,14 +1282,35 @@ impl<S: UdpIo> ConnTask<S> {
                 .saturating_add(self.quinn_receive_window - desired);
             desired
         } else {
-            // The peer already holds every byte of credit it is owed.
-            self.credit_flush_at = None;
-            return;
+            // The mirror says the peer holds every byte of credit it is owed.
+            self.quinn_receive_window
         };
+        let next_window = owed_window.max(self.receive_window_floor());
         self.credit_flush_at = None;
+        if next_window == self.quinn_receive_window {
+            return;
+        }
         self.quinn_receive_window = next_window;
         self.conn
             .set_receive_window(VarInt::from_u64(next_window).unwrap_or(VarInt::MAX));
+    }
+
+    /// The least window quinn-proto gets: the target, an eighth of the
+    /// receive window or [`MAX_RECEIVE_WINDOW_FLOOR_BYTES`], whichever is
+    /// smallest.
+    ///
+    /// Any floor above 0 keeps the peer sending, so the task keeps reading,
+    /// and each read corrects the mirror by its bytes. A larger floor
+    /// corrects the mirror in fewer round trips and over-grants more. The
+    /// floor never exceeds the target. A grow waits only while the window
+    /// is above half, so a waiting grow never leaves the window under the
+    /// floor. The floor grants the peer at most its own size beyond what
+    /// the mirror owes, and [`ConnLoad::receive_credit_excess`] counts those
+    /// bytes.
+    fn receive_window_floor(&self) -> u64 {
+        self.target_receive_window()
+            .min((self.limits.receive_window / 8).max(1))
+            .min(MAX_RECEIVE_WINDOW_FLOOR_BYTES)
     }
 
     /// The task's next timer: quinn-proto's, the drain cap, or a waiting
@@ -2333,6 +2368,58 @@ mod tests {
         pair.pump();
         pair.stream = pair.peer().streams().open(Dir::Bi).unwrap();
         assert_eq!(pair.fill(), WINDOW);
+    }
+
+    /// quinn-proto repays shrink debt with bytes that arrive for a stopped
+    /// stream and doesn't report them, so the debt mirror stays high. The
+    /// window floor still gives the peer credit once the hold ends, and
+    /// reads of its bytes correct the mirror until the window is whole.
+    #[tokio::test]
+    async fn debt_quinn_repays_on_its_own_does_not_stall_the_peer() {
+        let mut pair = CreditPair::connected();
+        assert_eq!(pair.fill_and_accept().await, WINDOW);
+        // Reading the window grants the peer a second one.
+        assert_eq!(pair.read_direct(WINDOW), WINDOW);
+
+        // A hold on the whole window leaves that grant with the peer as
+        // shrink debt.
+        pair.task.update_credit(WINDOW);
+        assert_eq!(pair.task.quinn_receive_window, 0);
+        assert_eq!(pair.task.load().receive_credit_excess, WINDOW);
+
+        // The peer spends the grant on a stream the task stops before the
+        // bytes arrive. quinn-proto repays the debt with them, and the
+        // mirror doesn't see it.
+        let stopped = pair.stream;
+        let mut written = 0;
+        while let Ok(n) = pair.peer().send_stream(stopped).write(&[7; 4096]) {
+            // usize fits in u64 on supported targets.
+            written += n as u64;
+        }
+        assert_eq!(written, WINDOW);
+        pair.task.handle_cmd(ConnCmd::Stop {
+            id: stopped,
+            code: VarInt::from_u32(0),
+            hold: 0,
+        });
+        pair.pump();
+        assert_eq!(pair.task.load().receive_credit_excess, WINDOW);
+
+        pair.task.shared.release_credit(WINDOW);
+        pair.task.update_credit(0);
+        pair.pump();
+        pair.stream = pair.peer().streams().open(Dir::Bi).unwrap();
+        let mut took = pair.fill();
+        assert!(took > 0, "the peer has no credit after the hold ends");
+        for _ in 0..64 {
+            if took == WINDOW {
+                break;
+            }
+            assert_eq!(pair.read_direct(took), took);
+            took = pair.fill();
+        }
+        assert_eq!(took, WINDOW);
+        assert_eq!(pair.task.load().receive_credit_excess, 0);
     }
 
     /// Repeated shrink-then-grow cycles on `receive_window` before reads repay

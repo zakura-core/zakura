@@ -345,17 +345,24 @@ pub(crate) enum Level {
 /// Serving's two-level rule as one decision (`02 §5`): the peer's cap and
 /// share, then the node rule for `Consumer::Serving`. Charges both levels or
 /// neither. `peer` must be present ([`PeerSubPool::ensure`]).
+///
+/// With `keep_floor`, the node rule also keeps serving's floor free
+/// ([`MemoryPoolMachine::try_lease_keeping_floor`]).
 pub(crate) fn try_serving_lease(
     machine: &mut MemoryPoolMachine,
     peers: &mut PeerSubPool,
     peer: &ZakuraPeerId,
     bytes: u64,
+    keep_floor: bool,
 ) -> Result<PeerKey, (Refusal, Level)> {
     peers
         .check(peer, bytes, serving_ceiling(machine))
         .map_err(|refusal| (refusal, Level::Peer))?;
-    machine
-        .try_lease(Consumer::Serving, bytes)
-        .map_err(|refusal| (refusal, Level::Node))?;
+    if keep_floor {
+        machine.try_lease_keeping_floor(Consumer::Serving, bytes)
+    } else {
+        machine.try_lease(Consumer::Serving, bytes)
+    }
+    .map_err(|refusal| (refusal, Level::Node))?;
     Ok(peers.charge(peer, bytes))
 }

@@ -2719,8 +2719,8 @@ fn activation_height_overlay_is_only_for_configured_testnets() {
     }
 }
 
-/// A loaded config must fund at least one GetBlocks request per block-sync
-/// session slot: 3,633 inbound plus outbound slots load, 3,634 do not.
+/// Each block-sync session slot funds its own GetBlocks bookkeeping, so a
+/// config loads past the former limit of 3,633 inbound plus outbound slots.
 #[test]
 fn loaded_block_sync_session_slots_must_fund_one_request_each() {
     let _init_guard = zakura_test::init();

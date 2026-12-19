@@ -299,6 +299,11 @@ impl MemoryConfig {
     }
 }
 
+/// The coding threads a plan counts when `zakurad` has not read rayon's pool:
+/// one for each column a stripe check codes at once, so the plan funds the
+/// most coders ([`COLUMNS`](crate::zakura::bpv1::codec::COLUMNS)).
+pub const DEFAULT_CODING_THREADS: usize = crate::zakura::bpv1::codec::COLUMNS;
+
 /// Pure, pre-resolved memory budget settings passed from `zakurad` into
 /// `zakura-network` (`decision-2`: `zakura-network` never reads `/proc` or `/sys`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,6 +321,10 @@ pub struct ResolvedMemoryBudget {
     /// An operator-set `[state] read_result_byte_limit`, or `None` for the
     /// plan's derived limit (`02 §4`, decision-10).
     pub read_result_byte_limit: Option<u64>,
+    /// Threads that BPv1's stripe checks code on, rayon's global pool
+    /// ([`coding_threads`](crate::zakura::bpv1::codec::coding_threads)),
+    /// which size the coders the `Propagation` reserve funds.
+    pub coding_threads: usize,
 }
 
 impl ResolvedMemoryBudget {
@@ -328,6 +337,7 @@ impl ResolvedMemoryBudget {
             mempool_tx_cost_limit: super::plan::DEFAULT_MEMPOOL_TX_COST_LIMIT_BYTES,
             state_read_parser_bytes: super::plan::DEFAULT_STATE_READ_PARSER_BYTES,
             read_result_byte_limit: None,
+            coding_threads: DEFAULT_CODING_THREADS,
         }
     }
 

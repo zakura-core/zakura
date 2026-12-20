@@ -517,26 +517,23 @@ fn empty_later_scripts_pass_relay_checks_only_when_shared() {
     );
 }
 
-/// The builder and the node count the same ZIP 317 actions for a shared spend: the
-/// builder's fee is the ZIP's 5,000 zatoshis for each action the node counts. The PQ
-/// inputs occupy the ZIP's figures: 7,989 bytes or 11 actions for 3 inputs, 8,290 bytes
-/// or 13 actions for 10, and 29,919 bytes or 148 actions for 513, where each later
-/// input's 43 bytes count at the legacy weight.
+/// Common pays the full ZIP 317 fee. Zakura credits the inputs removed by each
+/// consolidation without changing the signed fee or the serialized input size.
 #[test]
 fn built_shared_spends_match_the_zip_317_figures() {
     const ZIP_317_MARGINAL_FEE: i64 = 5_000;
 
     let _init_guard = zakura_test::init();
-    for (built, bytes, actions) in [
-        (&*BUILT_3, 7_989, 11),
-        (&*BUILT_10, 8_290, 13),
-        (&*BUILT_513, 29_919, 148),
+    for (built, bytes, builder_actions, relay_actions) in [
+        (&*BUILT_3, 7_989, 11, 7),
+        (&*BUILT_10, 8_290, 13, 7),
+        (&*BUILT_513, 29_919, 148, 74),
     ] {
         let transaction = &built.transaction;
         let count = built.coins.len();
         assert_eq!(pq_input_bytes(transaction), bytes, "{count} inputs");
         let counted = zip317::conventional_actions(transaction);
-        assert_eq!(counted, actions, "{count} inputs");
+        assert_eq!(counted, relay_actions, "{count} inputs");
         let stated_fee = transaction
             .v7_fields()
             .expect("the builder builds v7 transactions")
@@ -544,7 +541,7 @@ fn built_shared_spends_match_the_zip_317_figures() {
             .fee;
         assert_eq!(
             -i64::from(stated_fee),
-            ZIP_317_MARGINAL_FEE * i64::from(counted),
+            ZIP_317_MARGINAL_FEE * builder_actions,
             "{count} inputs"
         );
     }

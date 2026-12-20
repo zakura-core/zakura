@@ -73,11 +73,13 @@
 //!   the body decodes. It drops a body it can't fund unread, with no try
 //!   and no charge. When other consumers hold the memory, the id keeps its
 //!   place in line, and nobody claims it until the IO finds that
-//!   `Consumer::Tx` can lease what the body lacked. While an id waits so,
-//!   or is fetched again after it did, the IO marks `Consumer::Tx` waiting,
-//!   so the pool's rule 3 holds other consumers to their shares (`02 §5`).
-//!   A body that `Consumer::Tx`'s own cap or the peer's part refuses waits
-//!   a retry delay instead. A stopped core or a pool that is off needs no
+//!   `Consumer::Tx` can lease what the body's lease needs: its wire bytes
+//!   at its arrival, or all of its decoded bytes once it decodes. While an
+//!   id waits so, or is fetched again after it did, the IO marks
+//!   `Consumer::Tx` waiting, so the pool's rule 3 holds other consumers to
+//!   their shares (`02 §5`). A body that `Consumer::Tx`'s own cap or the
+//!   peer's part refuses, or that `Consumer::Tx` can never hold, waits a
+//!   retry delay instead. A stopped core or a pool that is off needs no
 //!   memory.
 //! - **One attempt at a time.** A claim lasts from the reserve call until
 //!   the body's verdict, even if the session ends meanwhile, so no other
@@ -559,11 +561,14 @@ pub(crate) enum Verdict {
 /// holds every fetched body from its arrival (`02 §5`, `02 §7` item 7).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Unfunded {
-    /// Other consumers hold the memory, and the lease lacked this many
-    /// bytes. The id waits until `Consumer::Tx` can lease them.
+    /// Other consumers hold the memory, and the body's lease needs this
+    /// many bytes: its wire bytes at its arrival, or all of its decoded
+    /// bytes once it decodes. The id waits until `Consumer::Tx` can lease
+    /// them.
     Contended(u64),
-    /// `Consumer::Tx`'s own cap, or the peer's part of it, holds the bytes.
-    /// The id waits a retry delay.
+    /// `Consumer::Tx`'s own cap, or the peer's part of it, holds the bytes,
+    /// or `Consumer::Tx` can never lease that many. The id waits a retry
+    /// delay.
     OwnLimit,
 }
 

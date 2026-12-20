@@ -341,6 +341,9 @@ fn spawn_action_driver(
                         .expect("synthetic submitted block has height");
                     let outcome = apply.apply(block.view());
                     if outcome.result == BlockApplyResult::Committed {
+                        // The driver takes a committed block out of the
+                        // pipeline before it reports the commit.
+                        block.leave_pipeline();
                         let _ = committed_tx.send(outcome.frontiers.verified_block_tip);
                     }
                     if handle

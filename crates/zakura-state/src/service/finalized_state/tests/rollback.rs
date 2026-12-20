@@ -974,6 +974,7 @@ fn modern_rollback_network() -> Network {
             nu6_3: Some(11),
             nu7: Some(12),
             nu8: None,
+            nu9: None,
         })
         .expect("configured activation heights are valid")
         // These chains are generated for their commitments, not their coinbases, so blocks

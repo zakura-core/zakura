@@ -71,12 +71,12 @@ zcash_transparent = { workspace = true }
 zcash_script = { workspace = true }
 zcash_primitives = { workspace = true }
 
-zakura-script = { path = "../zakura-script", version = "6.0.3" }
+zakura-script = { path = "../zakura-script", version = "7.0.0" }
 zakura-state = { path = "../zakura-state", version = "22.0.0" }
 zakura-node-services = { path = "../zakura-node-services", version = "8.0.0" }
 zakura-rt = { path = "../zakura-rt", version = "0.5.0" }
-zakura-chain = { path = "../zakura-chain", version = "17.3.0" }
-zakura-header-chain = { path = "../zakura-header-chain", version = "6.0.0" }
+zakura-chain = { path = "../zakura-chain", version = "18.0.0" }
+zakura-header-chain = { path = "../zakura-header-chain", version = "7.0.0" }
 
 zcash_protocol.workspace = true
 
@@ -86,6 +86,8 @@ proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Rebuilds post-quantum signature digests from their definitions.
+blake2b_simd = { workspace = true }
 eyre = { workspace = true }
 # Only tests built with `sprout` use these: they sign JoinSplit data and
 # exercise the Sprout Ed25519 batch verifier.
@@ -100,7 +102,7 @@ toml = { workspace = true, features = ["display"] }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
 
 zakura-state = { path = "../zakura-state", version = "22.0.0", features = ["proptest-impl"] }
-zakura-chain = { path = "../zakura-chain", version = "17.3.0", features = ["proptest-impl", "zakura-test"] }
+zakura-chain = { path = "../zakura-chain", version = "18.0.0", features = ["proptest-impl", "zakura-test"] }
 zakura-test = { path = "../zakura-test/", version = "4.0.0" }
 # Builds signed v7 transactions with real proofs for the ZIP 248 tests.
 zcash_primitives = { workspace = true, features = ["transparent-inputs", "wallet"] }

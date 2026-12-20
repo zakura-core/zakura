@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "zakura"
-version = "1.10.2"
+version = "1.10.3"
 dependencies = [
  "base64",
  "bytes",
@@ -3167,9 +3167,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-address"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "694c7de06ac5880587f79929af34afb42dd587d81a00f053d6db9c7013f50cd7"
+checksum = "14c07550e6c6e8c57de460c39c7a4cfb922e65f5699fa13b844a03bf64355f78"
 dependencies = [
  "bech32",
  "blake2b_simd",
@@ -3186,9 +3186,9 @@ checksum = "45b1bace211da32f2221318751efd5415de7f4ea17975a6a804f4dfefd41e7f8"
 
 [[package]]
 name = "zakura-bellman"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b27a687a7875205a41b37f29151fea743b764d0a7ebb0ee9e53c3bbbddd95da"
+checksum = "d361e069ed95b66b9d2636e891828c48aaf1d1af80ab71762785f397c5ee21d9"
 dependencies = [
  "blake2s_simd",
  "ff",
@@ -3230,9 +3230,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-bls12-381"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f4a65f1c07d0e23db12d79b17965f63c2c65915ce3ce605bdc643bbc900b1fe"
+checksum = "cb4eb84fcbeaf67e242a0cd97174e6578a0260f806a1c314c5818bff4ac04cdd"
 dependencies = [
  "ff",
  "group",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-chain"
-version = "17.3.0"
+version = "18.0.0"
 dependencies = [
  "bech32",
  "bitflags",
@@ -3349,9 +3349,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-equihash"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49f7c4fd86bda9b267a7a8d5e18a294cd0fe71246b565de79af11605c76f5b1a"
+checksum = "686b7409766996af0c768abacec7357d88a6bd37d7a78a8a9efe13045c896e1b"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -3360,9 +3360,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-halo2-gadgets"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a304682d1c914ad16e1c0a9b2ed93bedac91e7965d3ecbaef81213ef97a9be9"
+checksum = "472ab6de1a20b6dc45b0e13caa76db5b4f470198a51074ffdcc5376736f2fa13"
 dependencies = [
  "arrayvec",
  "ff",
@@ -3375,9 +3375,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-halo2-poseidon"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58215a43c2f6456813cb7fb89f2d1888c8b09c2f8ca17bf14e07f5a5d6cae07d"
+checksum = "491d224fbe996a4124a8d387f5af8e778fa965a7091b06a6de48bfce3de7ad77"
 dependencies = [
  "ff",
  "group",
@@ -3386,9 +3386,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-halo2-proofs"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ac12435c289bb995aab5e2793760bb68d19fae5ad2a087d727e8c2efcec2ceb"
+checksum = "4325d41314e891ebdd7872ca090075dea5cd822f0fb469c04cb8fe74504f3a9a"
 dependencies = [
  "blake2b_simd",
  "ff",
@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-header-chain"
-version = "6.1.0"
+version = "7.0.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -3429,9 +3429,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-jubjub"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0fc891f812646e0d3f29e178020ecd89c6ce636c15dd6e0ad8430de55dd8e7e"
+checksum = "1b6610d371d2bd6682012a75cf28bd7cf26e9deebea62e4a814656655dd7241d"
 dependencies = [
  "ff",
  "group",
@@ -3552,9 +3552,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-note-encryption"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b631b7cd9a5f6c603cd663d68d7caa770d7b972444c5cd6562154376cd3b1619"
+checksum = "2ad8bc899896d90b0f766425e24f8f82f4f44f1f5806db7e5c1d20aeb5e8a395"
 dependencies = [
  "chacha20",
  "chacha20poly1305",
@@ -3565,9 +3565,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-orchard"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36c8dde0d295bbd009f91451b67e13e6f7d606fb5cf288bfcd9a88b4a565fa4c"
+checksum = "4cb469933bd072f1a076047f2c26b53d41c9e7bb991ba677a80a79671d4a51ec"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -3591,9 +3591,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-orchard-legacy"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e07e8323f9afb3896b52c2ff42cef02d58753e9ef1d13d72849e481aeecf36d1"
+checksum = "464aeaa91f8dd0124e0c982d36864735ff9776c4f181baf0dca6cce178733ef0"
 dependencies = [
  "ff",
  "group",
@@ -3607,18 +3607,18 @@ dependencies = [
 
 [[package]]
 name = "zakura-pairing"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "122c193bb2c81f074bc479e1d0240baae942d1a8b0c4a57cdbc8e3c52639ae71"
+checksum = "1ebdddd70af118a3b8f4c8f3239931e99fa0e52d58e9ef9f4bab2849d7b8e79f"
 dependencies = [
  "group",
 ]
 
 [[package]]
 name = "zakura-pasta-curves"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b5076ce4ee40bdec2a4dacd1cf0e705a311d2d00e1c7f814fc87db8691c35fb"
+checksum = "e2dd42e2fd8f2e160778b40efb1fbbf5aa6aa00444342913e46ac8923c0b5bff"
 dependencies = [
  "blake2b_simd",
  "cc",
@@ -3633,9 +3633,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-primitives"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9212eef31beb0445da8b39e9a29a2c1c30529ab624ffd105780300c7ddbe008a"
+checksum = "0016b21d4ab22ac0921a6615994cdf64698afdc684ec369d0c0dba73ba710d10"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -3659,9 +3659,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-protocol"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b43aca710644af979828ac65cd13c647e6c1ebe99714d868b238f5acf8adcbdb"
+checksum = "3433b0c9ac5f94e3e134ea601e5af4778cd0abfff57de2acb22289ec76315072"
 dependencies = [
  "corez",
  "hex",
@@ -3701,9 +3701,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-reddsa"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaec940e59f4e25656ea7aea3a00f4bf3c6053390ec451cd606f61f52aa9ccbc"
+checksum = "e05246b78253027bb848865e41da1a06c5166bb9dd29bde921d8923142ef76ea"
 dependencies = [
  "blake2b_simd",
  "group",
@@ -3718,9 +3718,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-redjubjub"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34001a88d1ad5cc2a2748bbdffcf101a80ae13885e379c31255e665798da2dfe"
+checksum = "0196195de394a4a2fb39f45aa6380d068eecd872d35dd5f6a9b3a86d9a3006ba"
 dependencies = [
  "rand_core 0.10.1",
  "serde",
@@ -3816,9 +3816,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-sapling-crypto"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "163ca4717adbc8e2ed82f85f9aa9b1311be31c2006397b47fe94d8e8047673fc"
+checksum = "465e8a0eb80a17104a400db5401399b038bed7cd1f71805a6178ebd4cd344e16"
 dependencies = [
  "blake2b_simd",
  "blake2s_simd",
@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-script"
-version = "6.0.3"
+version = "7.0.0"
 dependencies = [
  "hex",
  "ripemd 0.1.3",
@@ -3951,9 +3951,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-sinsemilla"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd69e5dc00fb80b2e3ed94fd1168c9439f165d218887d223e1a3c457fafc294e"
+checksum = "7ecd3fb44470e9049746a1ab1c351670a2bd48ad127b0d7d7b29e2fb6e0987ca"
 dependencies = [
  "group",
  "once_cell",
@@ -4042,9 +4042,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-transparent"
-version = "7.0.0"
+version = "8.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c35b51eeab4abb0d2ee50dcd36e29517b0a7b6e4b591ad1078dcd16a6b08ee1"
+checksum = "a38c73a974675e909d98e26186c1e4fdc4c2702507a113028ba252aa498a6385"
 dependencies = [
  "bip32",
  "blake2b_simd",
@@ -4077,7 +4077,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-utils"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "clap",
  "eyre",

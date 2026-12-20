@@ -9,6 +9,7 @@ mod pq;
 mod preallocate;
 mod registry;
 mod rejection;
+mod shared_pq;
 mod vectors;
 
 use std::sync::Arc;

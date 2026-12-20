@@ -47,6 +47,7 @@ expression: json
       "scriptSig": {
         "hex": "050102030405"
       },
+      "sighashVariant": "individual",
       "sequence": 7
     }
   ],

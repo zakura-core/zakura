@@ -458,15 +458,26 @@ pub fn pq_input_sigop_count(input: &transparent::PqInput, output: &transparent::
 /// Returns the signature checks of all of `tx`'s post-quantum (PQ) inputs, see
 /// [`pq_input_sigop_count`].
 ///
+/// When the PQ inputs share one authorization, only the first input's script runs, so
+/// only the first input counts, against the coin it spends. Every later input carries an
+/// empty script and counts nothing.
+///
+/// A sighash variant this node does not know counts `u32::MAX`, more than any
+/// transaction may hold. Transaction verification is what rejects such a transaction.
+///
 /// `spent_pq_outputs` must hold the PQ coin each PQ input spends, in PQ input order. A PQ
 /// input without one counts nothing here, and verification rejects its transaction.
 pub fn pq_sigop_count(
     tx: &zakura_chain::transaction::Transaction,
     spent_pq_outputs: &[transparent::PqOutput],
 ) -> u32 {
+    let Some(counted_inputs) = tx.scripted_pq_inputs() else {
+        return u32::MAX;
+    };
     tx.pq_inputs()
         .iter()
         .zip(spent_pq_outputs)
+        .take(counted_inputs)
         .map(|(input, output)| pq_input_sigop_count(input, output))
         .fold(0, u32::saturating_add)
 }

@@ -1318,7 +1318,8 @@ where
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
             | NetworkUpgrade::Nu7
-            | NetworkUpgrade::Nu8 => Ok(()),
+            | NetworkUpgrade::Nu8
+            | NetworkUpgrade::Nu9 => Ok(()),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Ok(()),
@@ -1422,7 +1423,8 @@ where
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
             | NetworkUpgrade::Nu7
-            | NetworkUpgrade::Nu8 => Ok(()),
+            | NetworkUpgrade::Nu8
+            | NetworkUpgrade::Nu9 => Ok(()),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Ok(()),
@@ -1555,9 +1557,15 @@ where
             script_verifier,
             cached_ffi_transaction.clone(),
         )?;
-        // Each post-quantum (PQ) input is checked on its own, as each legacy input is.
+        // Each post-quantum (PQ) input is checked on its own, as each legacy input is,
+        // unless the PQ inputs share one authorization. Then the first input's script runs
+        // once, and its verdict, which covers every input and every spent coin, is the
+        // verdict of the whole transparent bundle, so one request is the work to do.
+        let pq_requests = transaction
+            .scripted_pq_inputs()
+            .ok_or_else(zip248::unknown_pq_sighash_variant)?;
         checks = checks.and(
-            (0..transaction.pq_inputs().len())
+            (0..pq_requests)
                 .map(|pq_input_index| {
                     script_verifier.oneshot(script::PqRequest {
                         cached_ffi_transaction: cached_ffi_transaction.clone(),

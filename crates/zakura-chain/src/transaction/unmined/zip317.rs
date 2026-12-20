@@ -133,9 +133,9 @@ pub fn conventional_fee_weight_ratio(
 /// library counts it.
 const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO_V0.len();
 
-/// Discount up to half the weighted PQ input bytes when a batch removes transparent UTXOs.
+/// Discount up to half the weighted PQ input bytes for both individual and shared authorizations.
 /// Every transparent output offsets one removal. Legacy inputs earn no credit.
-fn billable_pq_bytes(bytes: usize, inputs: usize, outputs: usize) -> usize {
+fn shared_pq_bytes_after_discount(bytes: usize, inputs: usize, outputs: usize) -> usize {
     if inputs < 2 || inputs <= outputs {
         return bytes;
     }
@@ -178,7 +178,7 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
 
     // Express both kinds of PQ input in the same units before crediting removals.
     // Later shared inputs have the legacy weight but still remove PQ outputs.
-    let pq_input_bytes = billable_pq_bytes(
+    let pq_input_bytes = shared_pq_bytes_after_discount(
         scripted_pq_input_bytes + later_shared_pq_input_bytes * PQ_INPUT_DISCOUNT,
         transaction.pq_inputs().len(),
         transaction.outputs().len() + transaction.pq_outputs().len(),

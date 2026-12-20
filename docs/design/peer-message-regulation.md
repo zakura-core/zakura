@@ -150,8 +150,8 @@ With a memory pool, a lease from the `Serving` consumer replaces the node respon
 output bytes. Each lease holds at least one response slot's 4 KiB until the final transport write,
 so the consumer's byte cap bounds the count of unsent responses node-wide. The consumer's floor
 holds two largest responses, and one peer holds at most the consumer's protected share less one
-largest response. A peer that stops reading therefore never holds the room another peer's response
-needs.
+largest response. At the consumer's floor, one peer that stops reading leaves one largest response
+for the other peers.
 
 Waiting requests do not allocate response channels. The serving task creates each channel only
 after it takes capacity, and puts its receiver in the ordered output before starting the work.

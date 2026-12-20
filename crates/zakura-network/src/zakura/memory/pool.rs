@@ -1044,7 +1044,7 @@ impl<'a> Request<'a> {
     }
 
     /// [`Self::serving`] for send-window growth, which must leave serving's
-    /// node floor free for a response.
+    /// node floor free for responses.
     fn send_window(
         peer: &'a ZakuraPeerId,
         conn: Option<ZakuraConnId>,

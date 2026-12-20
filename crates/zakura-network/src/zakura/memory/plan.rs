@@ -1216,8 +1216,9 @@ impl PlanTerms {
     /// `S` equally, and the reserved ones take no share.
     ///
     /// One serving peer holds at most serving's protected share less one
-    /// largest response. A peer that stops reading therefore leaves room
-    /// for another peer's response, even when serving has only its floor.
+    /// largest response. One peer that stops reading therefore leaves room
+    /// for another peer's response, even when the plan gives serving only
+    /// its floor.
     fn pool_config(&self, budget_b: u64) -> PoolConfig {
         let pool = Consumer::ALL.into_iter().fold(
             PoolConfig::new(budget_b, self.fixed.total()),

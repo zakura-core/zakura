@@ -8,9 +8,9 @@
 //! lease, so a stalled reader holds at most its fair part.
 //!
 //! Serving's node floor holds two largest responses, and the plan caps each
-//! peer at serving's protected share less one largest response. A peer that
-//! stops reading therefore never holds the room another peer's response
-//! needs.
+//! peer at serving's protected share less one largest response. At serving's
+//! floor, one peer that stops reading leaves one largest response for the
+//! other peers.
 //!
 //! The sub-pool checks only caps and shares. Every serving byte is also a
 //! `Consumer::Serving` byte in [`MemoryPoolMachine`], which checks room.

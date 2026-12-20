@@ -266,7 +266,13 @@ impl Bench {
     /// The reactor task finds that memory freed for the bodies that waited
     /// for it.
     pub(super) fn memory_freed(&mut self) {
-        self.machine.memory_freed(self.now);
+        self.memory_freed_up_to(u64::MAX);
+    }
+
+    /// The reactor task finds that `Consumer::Tx` can lease up to `room`
+    /// bytes.
+    pub(super) fn memory_freed_up_to(&mut self, room: u64) {
+        self.machine.memory_freed(self.now, |need| need <= room);
         self.took(Cause::Other);
     }
 

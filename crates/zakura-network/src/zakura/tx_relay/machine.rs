@@ -73,14 +73,14 @@
 //!   the body decodes. It drops a body it can't fund unread, with no try
 //!   and no charge. When other consumers hold the memory, the id keeps its
 //!   place in line, and nobody claims it until the IO finds that
-//!   `Consumer::Tx` can lease what the body's lease needs: its wire bytes
-//!   at its arrival, or all of its decoded bytes once it decodes. While an
-//!   id waits so, or is fetched again after it did, the IO marks
-//!   `Consumer::Tx` waiting, so the pool's rule 3 holds other consumers to
-//!   their shares (`02 §5`). A body that `Consumer::Tx`'s own cap or the
-//!   peer's part refuses, or that `Consumer::Tx` can never hold, waits a
-//!   retry delay instead. A stopped core or a pool that is off needs no
-//!   memory.
+//!   `Consumer::Tx` can lease what its next body needs: its wire bytes, or
+//!   all of its decoded bytes once a body of it decoded. Memory that frees
+//!   wakes only the ids whose next body fits. While an id waits so, or is
+//!   fetched again after it did, the IO marks `Consumer::Tx` waiting, so
+//!   the pool's rule 3 holds other consumers to their shares (`02 §5`). A
+//!   body that `Consumer::Tx`'s own cap or the peer's part refuses, or that
+//!   `Consumer::Tx` can never hold, waits a retry delay instead. A stopped
+//!   core or a pool that is off needs no memory.
 //! - **One attempt at a time.** A claim lasts from the reserve call until
 //!   the body's verdict, even if the session ends meanwhile, so no other
 //!   fetch of the same entry starts while the pool decides it. A verdict
@@ -287,14 +287,14 @@ use zakura_node_services::mempool::port::{
 };
 use zakura_rt::collections::HashMap;
 
-#[cfg(test)]
-use self::peer::Hello;
 pub(crate) use self::session::PeerMachine;
+#[cfg(test)]
+use self::{peer::Hello, wanted::Memory};
 use self::{
     peer::{PeerState, ReadyKey},
     reactor::{Reactor, Recorded},
     session::Submitted,
-    wanted::{Entry, Memory, WantedIds},
+    wanted::{Entry, WantedIds},
 };
 
 /// Time since a base the IO holds.
@@ -1453,13 +1453,13 @@ impl RelayMachine {
 
     // Inputs from the node and the pool.
 
-    /// The service's reactor task found that memory freed for the bodies
-    /// that waited for it. Their ids move back in line, which wakes every
-    /// session. See [`WantedIds::memory_freed`].
-    pub(crate) fn memory_freed(&mut self, now: Time) {
+    /// The service's reactor task found that memory freed for bodies that
+    /// waited for it. The ids whose next body `fits` move back in line,
+    /// which wakes every session. See [`WantedIds::memory_freed`].
+    pub(crate) fn memory_freed(&mut self, now: Time, fits: impl FnMut(u64) -> bool) {
         self.now = self.now.max(now);
         let marks = Marks::of(&self.shared);
-        self.shared.wanted.memory_freed();
+        self.shared.wanted.memory_freed(fits);
         let woken = self.owe(marks, None);
         self.wake(woken);
     }
@@ -1941,7 +1941,7 @@ impl RelayMachine {
                 assert!(once.insert(pending.id), "relay/one-reference-per-id");
                 let tried = entry.tried.contains(&state.peer);
                 assert!(!tried, "relay/one-try-per-peer");
-                if entry.claim.is_none() && entry.memory != Memory::Waiting {
+                if entry.claim.is_none() && !entry.memory.waits() {
                     claimable.insert(pending.id, ready_key(entry));
                 }
             }
@@ -1976,16 +1976,28 @@ impl RelayMachine {
             assert_eq!(entry.holders, counted.unwrap_or(0), "relay/holder-count");
             let alive = entry.holders > 0 || entry.claim.is_some();
             assert!(alive, "relay/entry-held-or-claimed");
-            let unclaimed = entry.memory != Memory::Waiting || entry.claim.is_none();
+            let unclaimed = !entry.memory.waits() || entry.claim.is_none();
             assert!(unclaimed, "relay/memory-wait-holds-no-claim");
         }
-        let count = |memory: Memory| {
-            let entries = wanted.entries();
-            entries.filter(|(_, entry)| memory == entry.memory).count()
-        };
-        let waiting = count(Memory::Waiting);
-        let counts = (waiting + count(Memory::Refetching), waiting);
+        let waiting: Vec<u64> = wanted
+            .entries()
+            .filter_map(|(_, entry)| match entry.memory {
+                Memory::Waiting(need) => Some(need),
+                _ => None,
+            })
+            .collect();
+        let refetching = wanted
+            .entries()
+            .filter(|(_, entry)| matches!(entry.memory, Memory::Refetching(_)))
+            .count();
+        let counts = (waiting.len() + refetching, waiting.len());
         assert_eq!(wanted.memory_counts(), counts, "relay/memory-counts");
+        let smallest = waiting.iter().min().copied();
+        assert_eq!(
+            wanted.memory_wait(),
+            smallest,
+            "relay/memory-wait-is-the-smallest-need"
+        );
 
         // One attempt at a time: each attempt holds its entry's claim, and
         // each claim covers one attempt. A body awaiting its verdict has one
@@ -2131,9 +2143,7 @@ fn ready_key(entry: &Entry) -> ReadyKey {
 /// for memory.
 fn file(state: &mut PeerState, wanted: &WantedIds, id: UnminedTxId) {
     let claimable = wanted.entry(id).filter(|entry| {
-        entry.claim.is_none()
-            && entry.memory != Memory::Waiting
-            && state.pending.holds(id, entry.generation)
+        entry.claim.is_none() && !entry.memory.waits() && state.pending.holds(id, entry.generation)
     });
     match claimable {
         Some(entry) => state.pending.file(id, ready_key(entry)),

@@ -1915,15 +1915,18 @@ async fn run_reactor(
     }
 }
 
-/// `Consumer::Tx` can lease what the bodies short of memory lacked, so
-/// their ids may be claimed again. Moving them back in line wakes every
-/// session to fetch them.
+/// `Consumer::Tx` can lease what the smallest waiting body needs. Each id
+/// whose next body fits now may be claimed again, as the pool decides a
+/// lease. Moving them back in line wakes every session to fetch them. The
+/// others keep waiting, and the reactor task waits for the next need.
 fn memory_freed(node: &Arc<Mutex<Node>>, memory_pool: &MemoryPool) {
     let wakes = {
         let mut node = node.lock().expect("the node is never poisoned");
         let node = &mut *node;
         let marks = Marks::of(&node.shared);
-        node.shared.wanted.memory_freed();
+        node.shared
+            .wanted
+            .memory_freed(|need| memory_pool.poll_available(Consumer::Tx, need).is_ok());
         node.mark_tx_waiting(memory_pool);
         route(node, marks, None)
     };

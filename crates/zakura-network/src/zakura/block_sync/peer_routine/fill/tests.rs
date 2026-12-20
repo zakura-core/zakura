@@ -23,7 +23,7 @@ use crate::zakura::{
         admission::FLOOR_CONSENSUS_HEADROOM_BYTES, events::RoutineToReactor,
         request::BlockSizeEstimate, sequencer_task::initial_view, state::ByteBudget,
         test_work_scope, tests::genesis_frontiers, trace::request_owner, work_queue::WorkQueue,
-        BlockSyncStatus,
+        BlockSyncMessage, BlockSyncStatus,
     },
     framed_channel,
     memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig},
@@ -315,6 +315,32 @@ async fn a_later_pass_that_stops_before_funding_ends_the_memory_wait() {
     assert_eq!(fixture.routine.io.pool_wait_consumer(), None);
     assert!(!waiting(), "a routine with no refused request doesn't wait");
     fixture.assert_settled(0);
+    drop(unrelated);
+}
+
+/// A routine whose outbound queue is full skips its fill pass, so it can't
+/// lease, and its memory wait ends (rule 3, `02 §5`).
+#[tokio::test]
+async fn a_full_outbound_queue_ends_the_memory_wait() {
+    let pool = small_pool(10_000);
+    let peer = crate::zakura::ZakuraPeerId::new(vec![1; 32]).expect("32 bytes is a valid peer id");
+    let unrelated = pool.try_acquire_serving(&peer, None, 0, 9_500).unwrap();
+    let mut fixture = block_sync_fixture(&pool, &[3]);
+    let waiting = || pool.snapshot().consumers[Consumer::BlockSync.index()].waiting;
+    assert_eq!(fixture.routine.try_fill().stop, FillStop::Budget);
+    assert!(waiting(), "the refused routine waits on the pool");
+
+    let sender = fixture.routine.io.session.request_sender();
+    let frame = BlockSyncMessage::Status(BlockSyncStatus::default())
+        .encode_frame()
+        .unwrap();
+    while fixture.routine.io.session.outbound_capacity() > 0 {
+        sender.try_send(frame.clone()).unwrap();
+    }
+
+    assert_eq!(fixture.routine.fill_unless_outbound_full(), None);
+    assert_eq!(fixture.routine.io.pool_wait_consumer(), None);
+    assert!(!waiting(), "a routine that can't send doesn't wait");
     drop(unrelated);
 }
 

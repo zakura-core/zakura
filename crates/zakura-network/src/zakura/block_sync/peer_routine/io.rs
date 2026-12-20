@@ -90,7 +90,8 @@ pub(super) struct PeerIO {
     pub(super) conn_credit: Option<ConnectionCredit>,
     /// The consumer whose shortfall stopped the last fill pass. The routine
     /// polls that consumer's notifier. The token marks the consumer waiting
-    /// while contention causes the shortfall.
+    /// while contention causes the shortfall. The wait ends while the routine
+    /// can't fill: its outbound queue is full or its handoff parks.
     pub(super) pool_wait: Option<(Consumer, Option<PoolWaitToken>)>,
     /// Receives the routine's events and snapshots, in test and simulator
     /// builds.
@@ -242,7 +243,8 @@ impl PeerIO {
         polled.is_ok()
     }
 
-    /// End the wait: a request leased, or a pass stopped for another reason.
+    /// End the wait: a request leased, a pass stopped for another reason, or
+    /// the routine can't fill.
     pub(super) fn release_pool_wait(&mut self) {
         self.pool_wait = None;
     }
@@ -301,9 +303,13 @@ impl PeerIO {
     /// Reserve the sequencer slot for a body about to be decoded. A full input
     /// queue parks this routine; `published_free_slots` says whether other
     /// routines may be deferring the floor to it.
+    ///
+    /// A parked routine can't fill, so parking ends `pool_wait`, the
+    /// routine's wait on the pool (rule 3, `02 §5`).
     pub(super) async fn reserve_body_decode_permit(
         &self,
         published_free_slots: bool,
+        pool_wait: &mut Option<(Consumer, Option<PoolWaitToken>)>,
     ) -> Result<mpsc::OwnedPermit<SequencedBody>, SinkReject> {
         let _read_pause = self.requester.pause_reading();
         let capacity_before = self.sequencer_input.capacity();
@@ -314,6 +320,7 @@ impl PeerIO {
             Err(mpsc::error::TrySendError::Full(sequencer_input)) => {
                 // The input queue is full, so this routine parks until the
                 // sequencer drains a body.
+                *pool_wait = None;
                 let _blocked = HandoffBlocked::start(self, published_free_slots);
                 sequencer_input
                     .reserve_owned()

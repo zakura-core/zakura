@@ -82,7 +82,8 @@ pub enum Consumer {
     Serving = 4,
     /// Connection transport bases and per-reactor session bases (no borrowing).
     Sessions = 5,
-    /// Transaction-relay request leases carried into mempool pending bytes.
+    /// Relayed transaction bodies, each from its arrival until the mempool
+    /// decides it.
     Tx = 6,
 }
 

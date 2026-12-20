@@ -13,10 +13,10 @@ use crate::zakura::tx_relay::machine::{
     peer::Hello,
     reactor::Recorded,
     session::{Timer, Timers},
-    CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unreserved, Verdict, Violation,
-    ADVERT_DELAY, BASE_COOLDOWN, HAVE_RETRY, INITIAL_WINDOW, MAX_COOLDOWN, MAX_COOLDOWN_PEERS,
-    MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST, PARK_COOLDOWN, PENDING_CAP, PENDING_PER_PEER,
-    RANK_INTERVAL, RETRY_FIRST, TRIED_PER_ENTRY,
+    CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
+    Violation, ADVERT_DELAY, BASE_COOLDOWN, HAVE_RETRY, INITIAL_WINDOW, MAX_COOLDOWN,
+    MAX_COOLDOWN_PEERS, MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST, PARK_COOLDOWN, PENDING_CAP,
+    PENDING_PER_PEER, RANK_INTERVAL, RETRY_FIRST, TRIED_PER_ENTRY,
 };
 
 /// A millisecond.
@@ -142,9 +142,10 @@ fn one_attempt_at_a_time_then_the_next_announcer() {
 /// ended its session with the claim out, or supplied a body the pool
 /// rejected without settling the id has tried it: it drops the id, keeps it
 /// dropped across a reconnection, and the next ask goes to another holder.
-/// What this node caused is no try: after a full pool or a local fault the
-/// same peer is asked again, and after a cancelled fetch it keeps the id,
-/// though its request on the wire holds it back.
+/// What this node caused is no try: after a full pool, a body this node had
+/// no memory for, or a local fault the same peer is asked again, and after a
+/// cancelled fetch it keeps the id, though its request on the wire holds it
+/// back.
 #[test]
 fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
     /// How the first peer's attempt ends.
@@ -155,12 +156,13 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
         Ended,
         Rejected,
         NoRoom,
+        NoMemory,
         Fault,
         Cancelled,
     }
     use End::*;
     for end in [
-        NotFound, Deadline, Ended, Rejected, NoRoom, Fault, Cancelled,
+        NotFound, Deadline, Ended, Rejected, NoRoom, NoMemory, Fault, Cancelled,
     ] {
         let mut bench = Bench::new();
         let id = bench.id(0);
@@ -188,21 +190,113 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
                 bench.verdict(waiter, if end == Rejected { rejected } else { fault });
             }
             Cancelled => bench.cancel(bench.tracker.requests[0]),
+            NoMemory => {
+                let unfunded = Err(Unfunded::OwnLimit);
+                assert!(!bench.arrived_funded(first, id, SIZE, unfunded));
+                assert!(bench.closes().is_empty(), "the peer did nothing wrong");
+            }
             NoRoom => {}
         }
-        let tried = !matches!(end, NoRoom | Fault | Cancelled);
+        let tried = !matches!(end, NoRoom | NoMemory | Fault | Cancelled);
         assert_eq!(holds(&bench, first, id), !tried, "{end:?}: a try drops it");
         while bench.calls().is_empty() {
             assert!(bench.next(), "{end:?}: the id is asked about again");
         }
         bench.grant(bench.calls()[0].0);
-        let next = if matches!(end, NoRoom | Fault) {
+        let next = if matches!(end, NoRoom | NoMemory | Fault) {
             first
         } else {
             second
         };
         assert_eq!(bench.asked(), vec![(next, id)], "{end:?}");
     }
+}
+
+/// A body its peer's quarter of `Consumer::Tx` had no room for is no try
+/// and costs the id nothing: another holder claims it at once, with no retry
+/// delay. Only that peer's own bodies fill its quarter, so its session
+/// claims nothing more until one of its peer's leases ends, and then claims
+/// again.
+#[test]
+fn a_full_peer_part_hands_the_id_to_another_holder_at_once() {
+    let mut bench = Bench::new();
+    let (id, later) = (bench.id(0), bench.id(1));
+    let (first, second) = (bench.join(1), bench.join(2));
+    bench.have(first, &[id]);
+    bench.have(second, &[id]);
+    bench.fetch(first, id);
+    let at = bench.now;
+    assert!(!bench.arrived_funded(first, id, SIZE, Err(Unfunded::PeerPart)));
+    assert!(bench.closes().is_empty(), "the peer did nothing wrong");
+    assert!(holds(&bench, first, id), "a full part is no try");
+    assert!(bench.machine.part_full(first));
+    assert_eq!(bench.now, at, "no time passed");
+    let call = bench.call(id);
+    bench.grant(call);
+    assert_eq!(
+        bench.asked(),
+        vec![(second, id)],
+        "the other holder, at once"
+    );
+
+    bench.have(first, &[later]);
+    assert!(
+        bench.calls().iter().all(|(_, called)| *called != later),
+        "a session whose peer's part is full claims nothing"
+    );
+    bench.part_freed(first);
+    assert!(!bench.machine.part_full(first));
+    assert!(
+        bench.calls().iter().any(|(_, called)| *called == later),
+        "it claims once its peer's part has room"
+    );
+}
+
+/// A body that `Consumer::Tx` refused waits its id's retry delay. A refusal
+/// by other consumers' use of the pool marks the id contended, so the IO
+/// marks `Consumer::Tx` waiting (`02 §5` rule 3), until a body of the id is
+/// leased or its entry leaves. A refusal by `Consumer::Tx`'s own cap marks
+/// nothing: waiting for other consumers can't help it.
+#[test]
+fn a_contended_refusal_marks_tx_waiting_until_a_body_is_leased() {
+    for (unfunded, marks) in [(Unfunded::Contended, true), (Unfunded::OwnLimit, false)] {
+        let mut bench = Bench::new();
+        let id = bench.id(0);
+        let first = bench.join(1);
+        bench.have(first, &[id]);
+        bench.fetch(first, id);
+        let at = bench.now;
+        assert!(!bench.arrived_funded(first, id, SIZE, Err(unfunded)));
+        let short = bench.machine.wanted().short_of_memory();
+        assert_eq!(short, marks, "{unfunded:?}");
+        assert!(bench.calls().is_empty(), "{unfunded:?}: the id waits");
+        while bench.calls().is_empty() {
+            assert!(bench.next(), "{unfunded:?}: the id is fetched again");
+        }
+        assert!(
+            bench.now >= at + RETRY_FIRST,
+            "{unfunded:?}: after its delay"
+        );
+        bench.fetch(first, id);
+        assert!(bench.arrived(first, id, SIZE));
+        let short = bench.machine.wanted().short_of_memory();
+        assert!(!short, "{unfunded:?}: a leased body clears the mark");
+    }
+
+    // An entry that leaves takes its mark with it.
+    let mut bench = Bench::new();
+    let id = bench.id(0);
+    let first = bench.join(1);
+    bench.have(first, &[id]);
+    bench.fetch(first, id);
+    assert!(!bench.arrived_funded(first, id, SIZE, Err(Unfunded::Contended)));
+    assert!(bench.machine.wanted().short_of_memory());
+    bench.end(first);
+    assert!(
+        bench.machine.wanted().entry(id).is_none(),
+        "nobody holds it"
+    );
+    assert!(!bench.machine.wanted().short_of_memory());
 }
 
 /// The request limit is counted once: a session's reserve calls, requests

@@ -190,6 +190,26 @@ fn orchard_with_multiple_actions() -> BoxedStrategy<orchard::ShieldedData> {
 }
 
 proptest! {
+    /// A decoded transaction of any version retains no more than
+    /// `Transaction::max_retained_memory_size_bytes` of its encoded size.
+    #[test]
+    fn decoded_transaction_stays_within_its_retained_memory_bound(
+        tx in prop_oneof![any::<Transaction>(), Transaction::v7_strategy()],
+    ) {
+        let _init_guard = zakura_test::init();
+
+        let data = tx.zcash_serialize_to_vec().expect("vec serialization is infallible");
+        // A generated value the decoder refuses retains nothing.
+        if let Ok(decoded) = Transaction::zcash_deserialize_bounded(&mut data.as_slice()) {
+            let bound = Transaction::max_retained_memory_size_bytes(
+                u64::try_from(data.len()).expect("a length fits in u64"),
+            );
+            prop_assert!(decoded.retained_memory_size_bytes() <= bound);
+        }
+    }
+}
+
+proptest! {
     #[test]
     fn transaction_roundtrip(tx in any::<Transaction>()) {
         let _init_guard = zakura_test::init();

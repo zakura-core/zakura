@@ -134,6 +134,18 @@ impl ZakuradConfig {
         state_config
     }
 
+    /// The part of the state's read limit that legacy peers' reads may hold: in
+    /// `Dual` mode, the limit less the other readers' terms
+    /// ([`zakura_network::zakura::memory::legacy_read_result_share`]). `None` on
+    /// the other stacks.
+    pub fn legacy_read_result_share(&self) -> Option<NonZeroU64> {
+        zakura_network::zakura::memory::legacy_read_result_share(
+            &self.network,
+            &self.network.network,
+            self.mirrored_state_config().read_result_byte_limit(),
+        )
+    }
+
     /// Loads the configuration from the conventional sources.
     ///
     /// Configuration is loaded from four sources, in order of precedence:

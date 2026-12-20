@@ -1435,13 +1435,23 @@ impl StartCmd {
         // has none, so the network drops the service and nothing receives its setup data.
         if config.network.legacy_p2p() {
             info!("fully initializing inbound peer request handler");
+            // In `Dual` mode, legacy peers' reads hold at most legacy serving's
+            // share of the read limit, so they leave the other readers' terms.
+            let inbound_state = match config.legacy_read_result_share() {
+                Some(share) => inbound::with_reads(
+                    state.clone(),
+                    read_only_state_service.with_capped_read_memory(share),
+                    Self::state_buffer_bound(&config),
+                ),
+                None => state.clone(),
+            };
             // Fully start the inbound service as soon as possible
             let setup_data = InboundSetupData {
                 address_book: address_book.clone(),
                 block_download_peer_set: peer_set.clone(),
                 block_verifier: block_verifier_router.clone(),
                 mempool: mempool.clone(),
-                state: state.clone(),
+                state: inbound_state,
                 latest_chain_tip: latest_chain_tip.clone(),
                 network: config.network.network.clone(),
                 misbehavior,

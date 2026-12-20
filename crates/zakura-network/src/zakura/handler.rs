@@ -8220,28 +8220,24 @@ where
 
 /// Reads a frame's `payload_len` payload bytes.
 ///
-/// The buffer grows as bytes arrive, at most doubling and never past
-/// `payload_len`. A peer that announces a large frame and stalls makes the
-/// node hold only about twice what it sent, which QUIC credit already
-/// covers, instead of the whole announced length.
+/// The payload's parts hold exactly the bytes received, which the frame's QUIC
+/// credit hold covers, plus at most 3/64 of bookkeeping ([`PayloadParts`]). A
+/// peer that announces a large frame and stalls makes the node hold only what
+/// it sent.
 async fn read_frame_payload(
     recv: &mut RecvStream,
     payload_len: usize,
     read_timeout: Duration,
 ) -> Result<Vec<u8>, ZakuraHandlerError> {
     let read = async {
-        let mut payload = Vec::new();
-        while payload.len() < payload_len {
-            let remaining = payload_len - payload.len();
-            let Some(chunk) = recv.read_chunk(remaining).await? else {
-                return Err(zakura_quic::ReadExactError::FinishedEarly(payload.len()));
+        let mut payload = PayloadParts::default();
+        while payload.received < payload_len {
+            let Some(chunk) = recv.read_chunk(payload_len - payload.received).await? else {
+                return Err(zakura_quic::ReadExactError::FinishedEarly(payload.received));
             };
-            if payload.capacity() - payload.len() < chunk.len() {
-                payload.reserve_exact(payload.len().max(chunk.len()).min(remaining));
-            }
-            payload.extend_from_slice(&chunk);
+            payload.push(&chunk);
         }
-        Ok(payload)
+        Ok(payload.join())
     };
     match timeout(read_timeout, read)
         .await
@@ -8254,6 +8250,52 @@ async fn read_frame_payload(
             Err(ZakuraHandlerError::Closed)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// A frame payload that arrives in chunks, held in parts whose capacity is
+/// exactly the bytes they hold.
+///
+/// QUIC receive credit covers the bytes a peer sent, not spare buffer
+/// capacity. One growing buffer would either keep spare capacity while it
+/// waits for the next chunk or copy every byte again at each chunk. Parts
+/// copy each byte twice: once on arrival and once when they join.
+///
+/// Every part but the last holds at least [`Self::MIN_PART_BYTES`], and the
+/// list of parts at most doubles its capacity, so the list takes at most
+/// `2 * size_of::<Vec<u8>>() / MIN_PART_BYTES` (3/64) of the bytes received.
+#[derive(Debug, Default)]
+struct PayloadParts {
+    parts: Vec<Vec<u8>>,
+    /// Payload bytes received so far.
+    received: usize,
+}
+
+impl PayloadParts {
+    /// A part below this size takes the next chunk too, so a peer that sends
+    /// tiny chunks can't make each cost an allocation. A full QUIC packet at
+    /// the 1200-byte minimum datagram size carries more stream data than this,
+    /// so each of an honest peer's chunks gets its own part.
+    const MIN_PART_BYTES: usize = 1024;
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.received += chunk.len();
+        match self.parts.last_mut() {
+            Some(part) if part.len() < Self::MIN_PART_BYTES => {
+                part.reserve_exact(chunk.len());
+                part.extend_from_slice(chunk);
+            }
+            _ => self.parts.push(chunk.to_vec()),
+        }
+    }
+
+    /// The whole payload in one buffer of exactly its length.
+    fn join(mut self) -> Vec<u8> {
+        if self.parts.len() == 1 {
+            self.parts.swap_remove(0)
+        } else {
+            self.parts.concat()
+        }
     }
 }
 

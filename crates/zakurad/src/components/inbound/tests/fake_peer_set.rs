@@ -1467,6 +1467,54 @@ fn v2_read_result_limit_derives_from_read_concurrency() {
     );
 }
 
+/// F-1166: in `Dual` mode, legacy reads fill only legacy serving's share of the
+/// read limit, so every other reader's term still fits. Without the share, legacy
+/// reads take RPC's largest decoded block too.
+#[test]
+fn legacy_reads_fill_only_their_share_of_the_dual_read_limit() {
+    use zakura_network::P2pStack;
+    use zakura_node_services::block_memory::{ReadMemoryBudget, MAX_DECODED_BLOCK_BYTES};
+
+    let mut config = crate::config::ZakuradConfig::default();
+    config.network.p2p_stack = P2pStack::Dual;
+    let limit = config
+        .mirrored_state_config()
+        .read_result_byte_limit
+        .expect("zakurad always sets the limit");
+    let share = config
+        .legacy_read_result_share()
+        .expect("Dual mode caps legacy reads");
+
+    let budget = ReadMemoryBudget::new(limit);
+    let legacy = budget.capped(share);
+    let held: Vec<_> = iter::from_fn(|| legacy.try_reserve(MAX_DECODED_BLOCK_BYTES).ok()).collect();
+    assert_eq!(
+        held.len(),
+        usize::try_from(zakura_state::READ_RESULT_BLOCKS_PER_PEER).unwrap(),
+        "legacy reads hold one largest `getdata` response"
+    );
+    let others = limit.get() - share.get();
+    assert!(others >= MAX_DECODED_BLOCK_BYTES, "RPC's term is left");
+    assert!(
+        budget.try_reserve(others).is_ok(),
+        "every other reader's term fits"
+    );
+
+    // An operator-set limit moves only legacy reads' share.
+    config.state.read_result_byte_limit = limit.checked_add(1 << 30);
+    assert_eq!(
+        config
+            .legacy_read_result_share()
+            .map(std::num::NonZeroU64::get),
+        Some(share.get() + (1 << 30))
+    );
+    // The other stacks keep one limit for every reader.
+    for stack in [P2pStack::Legacy, P2pStack::Zakura] {
+        config.network.p2p_stack = stack;
+        assert_eq!(config.legacy_read_result_share(), None);
+    }
+}
+
 /// A block read that the state refuses for lack of capacity becomes `notfound`, so the
 /// peer can retry sooner. Other state errors still fail the request.
 #[tokio::test]

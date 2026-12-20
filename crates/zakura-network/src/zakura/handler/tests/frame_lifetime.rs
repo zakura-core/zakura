@@ -104,7 +104,7 @@ fn spawn_stream_worker(
 
 /// The reader stops after a checked header until capacity returns. A worker's
 /// frame stays charged until its consumer receives and releases it.
-/// fix-15: the payload buffer grows as bytes arrive, so a frame sent in
+/// fix-15: the payload holds only the bytes that arrived, so a frame sent in
 /// many small writes reads back whole and in order.
 #[tokio::test]
 async fn a_payload_sent_in_pieces_reads_back_whole() -> Result<(), BoxError> {
@@ -146,6 +146,51 @@ async fn a_payload_sent_in_pieces_reads_back_whole() -> Result<(), BoxError> {
     drop(writing);
     link.close().await;
     Ok(())
+}
+
+/// F-1165: a partly received payload allocates only the bytes its peer sent,
+/// which the frame's QUIC credit hold covers. A buffer that doubles can hold
+/// up to twice what arrived, so the bound holds after every chunk. The list
+/// of parts adds at most `2 * size_of::<Vec<u8>>()` per `MIN_PART_BYTES`
+/// received, and two more parts for the last part and the list's doubling.
+#[test]
+fn a_partial_payload_allocates_only_the_bytes_received() {
+    const RECEIVED: usize = 150 * 1024;
+    const PART: usize = std::mem::size_of::<Vec<u8>>();
+    let bound =
+        |received: usize| received + 2 * PART * (received / PayloadParts::MIN_PART_BYTES + 2);
+    let allocated = |payload: &PayloadParts| {
+        payload.parts.capacity() * PART + payload.parts.iter().map(Vec::capacity).sum::<usize>()
+    };
+    for chunk_len in [1, 700, 1200, 16 * 1024] {
+        let chunk = vec![7; chunk_len];
+        let (payload, stats) = zakura_test::allocations::measure(|| {
+            let mut payload = PayloadParts::default();
+            while payload.received < RECEIVED {
+                payload.push(&chunk);
+                assert!(
+                    allocated(&payload) <= bound(payload.received),
+                    "{chunk_len}-byte chunks: {} bytes allocated for {} received",
+                    allocated(&payload),
+                    payload.received,
+                );
+            }
+            payload
+        });
+        assert_eq!(
+            stats.retained_bytes,
+            allocated(&payload),
+            "the allocator holds exactly the parts' capacity"
+        );
+        let received = payload.received;
+        let joined = payload.join();
+        assert_eq!(
+            joined.capacity(),
+            joined.len(),
+            "tx-relay keeps the joined payload as a transaction body"
+        );
+        assert_eq!(joined, vec![7; received]);
+    }
 }
 
 #[tokio::test]

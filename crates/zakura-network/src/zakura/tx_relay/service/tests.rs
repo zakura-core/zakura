@@ -755,14 +755,13 @@ impl crate::zakura::memory::PoolObserver for TxLeaseSizes {
     }
 }
 
-/// `mem-7`, F-1156: a decoded body can hold several times its wire bytes,
-/// so its lease funds the wire bytes and the most they can decode to before
-/// the body decodes, and settles at the decoded size before the core holds
-/// the body. The core
-/// learns the lease's size with the submission. A `Consumer::Tx` whose own
-/// cap has no room for that much drops the body unread, which charges no
-/// one and marks `Consumer::Tx` waiting for nothing. The dropped body's
-/// lease returns its bytes at once.
+/// `mem-7`, F-1156: a decoded body can retain several times its wire bytes,
+/// so its lease funds the wire bytes and the most their decoded transaction
+/// can retain before the body decodes, and settles at the decoded size
+/// before the core holds the body. The core learns the lease's size with the
+/// submission. A `Consumer::Tx` whose own cap has no room for that much
+/// drops the body unread, which charges no one and marks `Consumer::Tx`
+/// waiting for nothing. The dropped body's lease returns its bytes at once.
 #[tokio::test]
 async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
     use crate::zakura::memory::{ConsumerSpec, PoolConfig};
@@ -811,7 +810,7 @@ async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
             assert_eq!(
                 *sizes.0.lock().expect("unpoisoned"),
                 vec![bound, decoded],
-                "the lease funds the decode, then settles at the decoded size"
+                "the lease funds what the decode retains, then settles at the decoded size"
             );
             assert_eq!(
                 wiring.peer_tx.lock().get(&PeerKey(1)).copied(),
@@ -1395,9 +1394,9 @@ async fn a_refetch_leases_its_own_body_not_a_refused_inflated_size() {
     reactor.abort();
 }
 
-/// `02 §5`, F-1156: a body leases all that its decode can hold when it
-/// arrives, so the pool decides the whole body under one rule, before the
-/// decode allocates anything.
+/// `02 §5`, F-1156: a body leases all that its decoded transaction can
+/// retain when it arrives, so the pool decides the whole body under one
+/// rule, before the decode runs.
 ///
 /// `Consumer::Tx` sits half a wire size below its share, block sync waits
 /// below its share, and `S` has room. The body leases its wire bytes and the

@@ -193,9 +193,10 @@ impl TxLease {
 
     /// Settles the lease and its charge at what `body` holds decoded, or at
     /// its wire bytes if more, since the core checks the lease against those
-    /// (`mem-7`). The arrival lease funds the wire bytes and the most they
-    /// can decode to ([`body_lease`]), so the decode allocates nothing the
-    /// lease does not fund, and this gives back the rest.
+    /// (`mem-7`). The arrival lease funds the wire bytes and the most their
+    /// decoded transaction can retain ([`body_lease`]), so the decoded body
+    /// retains nothing the lease does not fund, and this gives back the rest.
+    /// The decode's transient scratch is not leased (see [`body_lease`]).
     ///
     /// A body that decodes past its arrival lease grows the lease and its
     /// charge instead, and gets why not if the peer's part or `Consumer::Tx`
@@ -1388,13 +1389,14 @@ impl Routine {
     /// the peer's part, and holds the lease until the core ends it. Returns
     /// why not if it did not.
     ///
-    /// The lease covers the body's wire bytes and the most they can decode
-    /// to ([`body_lease`]), or all the decoded bytes of an earlier body of
-    /// the id if more (`Memory::lease`), before the body decodes. The pool then decides the
-    /// whole body under the rule that the memory wait asked about. Leasing
-    /// less and growing it after the decode could pass that wait and still
-    /// be refused, so the id would be fetched again for the same refusal,
-    /// and the decode would hold memory no lease funds.
+    /// The lease covers the body's wire bytes and the most their decoded
+    /// transaction can retain ([`body_lease`]), or all the decoded bytes of
+    /// an earlier body of the id if more (`Memory::lease`), before the body
+    /// decodes. The pool then decides the whole body under the rule that the
+    /// memory wait asked about. Leasing less and growing it after the decode
+    /// could pass that wait and still be refused, so the id would be fetched
+    /// again for the same refusal, and the decoded body would retain memory
+    /// no lease funds.
     fn lease_body(
         &mut self,
         id: UnminedTxId,

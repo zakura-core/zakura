@@ -167,11 +167,21 @@ fn no_transaction_element_retains_more_per_encoded_byte_than_the_bound() {
         serialization::TrustedPreallocate,
     };
 
-    fn retains_within_the_rate<T>(name: &str, min_encoded: u64) {
+    /// The decoder sizes these lists from their counts.
+    const EXACT: u64 = 1;
+    /// The decoder grows these lists as it reads them, so their capacity can
+    /// reach twice their length. A list of one to three elements gets four
+    /// slots, which the fixed fields around it pay for.
+    const GROWN: u64 = 2;
+
+    /// Checks that `capacity` slots of `T` per element fit the rate for
+    /// `min_encoded` bytes.
+    fn retains_within_the_rate<T>(name: &str, min_encoded: u64, capacity: u64) {
         let inline = u64::try_from(std::mem::size_of::<T>()).expect("a size fits in u64");
+        let retained = capacity * inline;
         assert!(
-            inline <= MAX_RETAINED_BYTES_PER_ENCODED_BYTE * min_encoded,
-            "{name} keeps {inline} bytes for {min_encoded} encoded bytes",
+            retained <= MAX_RETAINED_BYTES_PER_ENCODED_BYTE * min_encoded,
+            "{name} keeps {retained} bytes for {min_encoded} encoded bytes",
         );
     }
 
@@ -181,51 +191,66 @@ fn no_transaction_element_retains_more_per_encoded_byte_than_the_bound() {
     retains_within_the_rate::<transparent::Input>(
         "a transparent input",
         <transparent::Input as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
     );
     retains_within_the_rate::<transparent::Output>(
         "a transparent output",
         <transparent::Output as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
     );
     // A PQ input encodes its outpoint and sequence, and its script's length in
     // the authorizing data, as a legacy input does.
     retains_within_the_rate::<transparent::PqInput>(
         "a PQ input",
         serialize::MIN_TRANSPARENT_INPUT_SIZE,
+        EXACT,
     );
     retains_within_the_rate::<transparent::PqOutput>(
         "a PQ output",
         transparent::PqOutput::SERIALIZED_SIZE.into(),
+        GROWN,
     );
     retains_within_the_rate::<sapling::Spend<sapling::PerSpendAnchor>>(
         "a v4 Sapling spend",
         <sapling::Spend<sapling::PerSpendAnchor> as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
     );
     retains_within_the_rate::<sapling::Spend<sapling::SharedAnchor>>(
         "a v5 Sapling spend",
         <sapling::SpendPrefixInTransactionV5 as TrustedPreallocate>::min_serialized_size()
             + proof
             + spend_sig,
+        EXACT,
     );
     retains_within_the_rate::<sapling::Output>(
         "a v4 Sapling output",
         <sapling::OutputInTransactionV4 as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
     );
     retains_within_the_rate::<sapling::Output>(
         "a v5 Sapling output",
         <sapling::OutputPrefixInTransactionV5 as TrustedPreallocate>::min_serialized_size() + proof,
+        EXACT,
     );
     retains_within_the_rate::<orchard::AuthorizedAction>(
         "an Orchard or Ironwood action",
         orchard::shielded_data::AUTHORIZED_ACTION_SIZE,
+        EXACT,
     );
     retains_within_the_rate::<sprout::JoinSplit<Bctv14Proof>>(
         "a BCTV14 JoinSplit",
         <sprout::JoinSplit<Bctv14Proof> as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
     );
     retains_within_the_rate::<sprout::JoinSplit<Groth16Proof>>(
         "a Groth16 JoinSplit",
         <sprout::JoinSplit<Groth16Proof> as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
     );
+    // A lockbox deposit encodes a compact-size lockbox id, at least 1 byte,
+    // and an 8-byte value.
+    retains_within_the_rate::<v7::LockboxDeposit>("a lockbox deposit", 1 + 8, GROWN);
+    retains_within_the_rate::<v7::MinerSignal>("a miner signal", 2, EXACT);
 }
 
 /// A decoded transaction retains no more than

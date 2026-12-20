@@ -562,9 +562,12 @@ pub(crate) enum Verdict {
 }
 
 /// The bytes a body of `size` wire bytes leases at its arrival: its wire
-/// bytes and the most its decode can retain, since both exist until the
-/// decode ends. The decode then allocates nothing the lease does not fund.
-/// The IO gives back the rest once the body decodes.
+/// bytes and the most its decoded transaction can retain, since both exist
+/// until the decode ends. The IO gives back the rest once the body decodes.
+///
+/// The lease covers what the decode retains, not its transient scratch. A v7
+/// body's decode copies each bundle into a `RawBundle`, and `UnminedTx::from`
+/// encodes a v7 transaction again to measure it. That scratch is not leased.
 pub(crate) fn body_lease(size: u32) -> u64 {
     u64::from(size).saturating_add(transaction::Transaction::max_retained_memory_size_bytes(
         size.into(),

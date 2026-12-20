@@ -31,7 +31,7 @@ use support::memory::{
 };
 use zakura_chain::parameters::Network;
 use zakura_network::{
-    zakura::memory::{Consumer, LeaseDenied, MemoryPlan, PoolEvent, PoolObserver, Priority},
+    zakura::memory::{Consumer, LeaseDenied, MemoryPlan, PoolEvent, PoolObserver},
     Config,
 };
 use zakura_sim::{
@@ -47,7 +47,7 @@ use zakura_sim::{
         sync_wire::SyncWire,
         Subsystem,
     },
-    observe::{PoolFact, TransportFact},
+    observe::TransportFact,
     peer::peer_of,
     Observation,
 };
@@ -69,12 +69,15 @@ impl PoolObserver for RecordingPoolObserver {
 /// Passing witness for `memory/tip-never-waits` (`mem-5`):
 ///
 /// 1. Runs a real `block-sync/storage` simulation at the smallest accepted
-///    budget, where the shared space `S` is zero. A probe requests 1.5 MB
-///    blocks whose reads are held, and a mirror withholds height 3, so the
-///    node fills commit-window leases. The run asserts that serving waits on
-///    pool contention, so a real run saturates bulk, and that the pool stays
-///    bounded. The run doesn't judge `memory/tip-never-waits`, because no
-///    run can violate it (see the module docs).
+///    budget, where the shared space `S` is zero. A probe requests two
+///    1.5 MB blocks, the run holds one of their reads until 5 s of virtual
+///    time, and a mirror withholds height 3, so the node fills commit-window
+///    leases. The plan caps one serving peer at one largest response, and
+///    serving's floor holds two (F-102). So the probe, the run's only
+///    serving peer, can't make serving wait at the node level. The run
+///    checks that serving's peak stays within that per-peer cap and that
+///    the pool stays bounded. It doesn't judge `memory/tip-never-waits`,
+///    because no run can violate it (see the module docs).
 /// 2. Drives a real `MemoryPool` with `PoolObserver` to full bulk saturation
 ///    across every bulk consumer (`Serving` stalled readers, `BlockSync`
 ///    withheld responses, `Tx` pending fetches, and `Sessions` peer bases)
@@ -83,9 +86,16 @@ impl PoolObserver for RecordingPoolObserver {
 ///    reserves without emitting a single `PoolFact::Waited`.
 #[test]
 fn tip_never_waits_under_full_bulk_saturation() {
-    // Part 1: a real `block-sync/storage` run with stalled serving reads and
-    // withheld responses at the smallest accepted budget, where `S` is zero.
-    let min_b = smallest_accepted_budget_b(&Network::new_regtest(Default::default()));
+    // Part 1: a real `block-sync/storage` run with a held serving read and a
+    // withheld height at the smallest accepted budget, where `S` is zero.
+    let network = Network::new_regtest(Default::default());
+    let config = Config {
+        network: network.clone(),
+        ..Config::default()
+    };
+    let min_b = smallest_accepted_budget_b(&network);
+    let min_plan = MemoryPlan::size_for_node(min_b, &config, &network, None, &[])
+        .expect("the smallest accepted budget fits");
     let mut scenario = BlockScenario::peers_leave_served();
     scenario.memory_budget_bytes = Some(min_b);
     scenario.body_bytes = 1_500_000;
@@ -96,24 +106,18 @@ fn tip_never_waits_under_full_bulk_saturation() {
         then: vec![BlockAllow::Serve],
         deadline_ms: None,
     });
-    let report = run::<Storage>(&scenario, Storage::prepare(&scenario));
+    let ports = Storage::prepare(&scenario);
+    let report = run::<Storage>(&scenario, ports.clone());
     assert_held(&report, &[POOL_BOUNDED]);
-    let bulk_waits: Vec<Consumer> = report
-        .log
-        .entries()
-        .iter()
-        .filter_map(|entry| match entry.obs {
-            Observation::Pool {
-                event: PoolFact::Waited { consumer, .. },
-                ..
-            } if consumer.priority() == Priority::Bulk => Some(consumer),
-            _ => None,
-        })
-        .collect();
+    // The probe is the run's only serving peer, so serving's peak is the
+    // probe's.
+    let serving_peak = ports.view.borrow().pool.borrow().granted_peaks()[Consumer::Serving.index()];
+    let per_peer_cap = min_plan.serving_per_peer_cap;
+    assert!(serving_peak > 0, "the probe's requests lease serving bytes");
     assert!(
-        !bulk_waits.is_empty(),
-        "two 1.5 MB responses overrun serving's floor with S at zero, so serving waits on \
-         contention"
+        serving_peak <= per_peer_cap,
+        "the stalled probe holds at most one largest response, {per_peer_cap} B, but serving \
+         peaked at {serving_peak} B"
     );
 
     // Part 2: Full saturation of the generic bulk consumers (`BlockSync`,
@@ -121,11 +125,6 @@ fn tip_never_waits_under_full_bulk_saturation() {
     // `Consensus`, and `Control` reach their full reserves with zero waits.
     // `Serving` leases name a serving peer, so the generic entry points
     // refuse it.
-    let network = Network::new_regtest(Default::default());
-    let config = Config {
-        network: network.clone(),
-        ..Config::default()
-    };
     let budget_b = min_b.saturating_add(256 * MIB);
     let plan = MemoryPlan::size_for_node(budget_b, &config, &network, None, &[])
         .expect("plan fits with 256 MiB shared space");

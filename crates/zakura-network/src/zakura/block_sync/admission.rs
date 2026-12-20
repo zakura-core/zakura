@@ -236,15 +236,13 @@ impl std::fmt::Debug for CommitWindow {
     }
 }
 
-/// `Consumer::Consensus` bytes that an above-floor commit-window request, and a
-/// decoded body above the commit window, must leave free: the most one
-/// height's request can reserve.
+/// `Consumer::Consensus` bytes an above-floor commit-window request must leave
+/// free: the most one height's request can reserve.
 ///
 /// A request reserves `MAX_BLOCK_BYTES` for a body without a size hint, so the
 /// heights of one window can ask for more than the reserve holds. Leaving
 /// this much free keeps the lowest missing height fundable. The rest of the
-/// reserve holds bodies of the window, at most one range's charge, decoded
-/// bodies above the window, which submit only after the whole window, and
+/// reserve only holds bodies of the window, at most one range's charge, and
 /// requests in flight, which shrink to their body or release when they end.
 pub(super) const FLOOR_CONSENSUS_HEADROOM_BYTES: u64 = block::MAX_BLOCK_BYTES;
 

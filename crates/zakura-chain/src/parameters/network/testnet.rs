@@ -202,6 +202,7 @@ impl From<&BTreeMap<Height, NetworkUpgrade>> for ConfiguredActivationHeights {
                 NetworkUpgrade::Nu6_3 => &mut configured_activation_heights.nu6_3,
                 NetworkUpgrade::Nu7 => &mut configured_activation_heights.nu7,
                 NetworkUpgrade::Nu8 => &mut configured_activation_heights.nu8,
+                NetworkUpgrade::Nu9 => &mut configured_activation_heights.nu9,
                 #[cfg(zcash_unstable = "zfuture")]
                 NetworkUpgrade::ZFuture => &mut configured_activation_heights.zfuture,
                 NetworkUpgrade::Genesis => continue,
@@ -588,6 +589,9 @@ pub struct ConfiguredActivationHeights {
     /// Activation height for `NU8` network upgrade.
     #[serde(rename = "NU8")]
     pub nu8: Option<u32>,
+    /// Activation height for `NU9` network upgrade.
+    #[serde(rename = "NU9")]
+    pub nu9: Option<u32>,
     /// Activation height for `ZFuture` network upgrade.
     #[serde(rename = "ZFuture")]
     #[cfg(zcash_unstable = "zfuture")]
@@ -597,72 +601,41 @@ pub struct ConfiguredActivationHeights {
 impl ConfiguredActivationHeights {
     /// Converts a [`ConfiguredActivationHeights`] to one that uses the default values for Regtest where
     /// no activation heights are specified.
-    fn for_regtest(self) -> Self {
-        let Self {
-            before_overwinter,
-            overwinter,
-            sapling,
-            blossom,
-            heartwood,
-            canopy,
-            nu5,
-            nu6,
-            nu6_1,
-            nu6_2,
-            nu6_3,
-            nu7,
-            nu8,
-            #[cfg(zcash_unstable = "zfuture")]
-            zfuture,
-        } = self;
-
-        let overwinter = overwinter.or(before_overwinter).or(Some(1));
-        let sapling = sapling.or(overwinter);
-        let blossom = blossom.or(sapling);
-        let heartwood = heartwood.or(blossom);
-        let canopy = canopy.or(heartwood);
-
-        Self {
-            before_overwinter,
-            overwinter,
-            sapling,
-            blossom,
-            heartwood,
-            canopy,
-            nu5,
-            nu6,
-            nu6_1,
-            nu6_2,
-            nu6_3,
-            nu7,
-            nu8,
-            #[cfg(zcash_unstable = "zfuture")]
-            zfuture,
-        }
+    fn for_regtest(mut self) -> Self {
+        self.overwinter = self.overwinter.or(self.before_overwinter).or(Some(1));
+        self.sapling = self.sapling.or(self.overwinter);
+        self.blossom = self.blossom.or(self.sapling);
+        self.heartwood = self.heartwood.or(self.blossom);
+        self.canopy = self.canopy.or(self.heartwood);
+        self
     }
 
-    /// Returns every configured activation height, in upgrade order.
-    fn heights(&self) -> Vec<u32> {
-        [
-            self.before_overwinter,
-            self.overwinter,
-            self.sapling,
-            self.blossom,
-            self.heartwood,
-            self.canopy,
-            self.nu5,
-            self.nu6,
-            self.nu6_1,
-            self.nu6_2,
-            self.nu6_3,
-            self.nu7,
-            self.nu8,
-            #[cfg(zcash_unstable = "zfuture")]
-            self.zfuture,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+    /// Yields configured upgrades in protocol order, including those at the same height.
+    fn activations(&self) -> impl Iterator<Item = (NetworkUpgrade, u32)> + '_ {
+        use NetworkUpgrade::*;
+
+        NetworkUpgrade::iter().filter_map(|upgrade| {
+            let height = match upgrade {
+                Genesis => None,
+                BeforeOverwinter => self.before_overwinter,
+                Overwinter => self.overwinter,
+                Sapling => self.sapling,
+                Blossom => self.blossom,
+                Heartwood => self.heartwood,
+                Canopy => self.canopy,
+                Nu5 => self.nu5,
+                Nu6 => self.nu6,
+                Nu6_1 => self.nu6_1,
+                Nu6_2 => self.nu6_2,
+                Nu6_3 => self.nu6_3,
+                Nu7 => self.nu7,
+                Nu8 => self.nu8,
+                Nu9 => self.nu9,
+                #[cfg(zcash_unstable = "zfuture")]
+                ZFuture => self.zfuture,
+            };
+            Some((upgrade, height?))
+        })
     }
 
     /// Returns these activation heights, with any upgrade they omit taken from `base`.
@@ -681,6 +654,7 @@ impl ConfiguredActivationHeights {
             nu6_3: self.nu6_3.or(base.nu6_3),
             nu7: self.nu7.or(base.nu7),
             nu8: self.nu8.or(base.nu8),
+            nu9: self.nu9.or(base.nu9),
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: self.zfuture.or(base.zfuture),
         }
@@ -913,64 +887,21 @@ impl ParametersBuilder {
     /// sets them as the new network upgrade activation heights.
     pub fn with_activation_heights(
         mut self,
-        ConfiguredActivationHeights {
-            before_overwinter,
-            overwinter,
-            sapling,
-            blossom,
-            heartwood,
-            canopy,
-            nu5,
-            nu6,
-            nu6_1,
-            nu6_2,
-            nu6_3,
-            nu7,
-            nu8,
-            #[cfg(zcash_unstable = "zfuture")]
-            zfuture,
-        }: ConfiguredActivationHeights,
+        configured: ConfiguredActivationHeights,
     ) -> Result<Self, ParametersBuilderError> {
-        use NetworkUpgrade::*;
-
         if self.should_lock_funding_stream_address_period {
             return Err(ParametersBuilderError::LockFundingStreams);
         }
 
-        // # Correctness
-        //
-        // These must be in order so that later network upgrades overwrite prior ones
-        // if multiple network upgrades are configured with the same activation height.
-        let activation_heights: BTreeMap<_, _> = {
-            let activation_heights = before_overwinter
-                .into_iter()
-                .map(|h| (h, BeforeOverwinter))
-                .chain(overwinter.into_iter().map(|h| (h, Overwinter)))
-                .chain(sapling.into_iter().map(|h| (h, Sapling)))
-                .chain(blossom.into_iter().map(|h| (h, Blossom)))
-                .chain(heartwood.into_iter().map(|h| (h, Heartwood)))
-                .chain(canopy.into_iter().map(|h| (h, Canopy)))
-                .chain(nu5.into_iter().map(|h| (h, Nu5)))
-                .chain(nu6.into_iter().map(|h| (h, Nu6)))
-                .chain(nu6_1.into_iter().map(|h| (h, Nu6_1)))
-                .chain(nu6_2.into_iter().map(|h| (h, Nu6_2)))
-                .chain(nu6_3.into_iter().map(|h| (h, Nu6_3)))
-                .chain(nu7.into_iter().map(|h| (h, Nu7)))
-                .chain(nu8.into_iter().map(|h| (h, Nu8)));
-
-            #[cfg(zcash_unstable = "zfuture")]
-            let activation_heights =
-                activation_heights.chain(zfuture.into_iter().map(|h| (h, ZFuture)));
-
-            activation_heights
-                .map(|(h, nu)| {
-                    let height = h
-                        .try_into()
-                        .map_err(|_| ParametersBuilderError::InvalidActivationHeight)?;
-                    Ok((height, nu))
-                })
-                .collect::<Result<BTreeMap<_, _>, _>>()?
-        };
+        // At a shared height, the last upgrade in protocol order takes effect.
+        let activation_heights = configured
+            .activations()
+            .map(|(upgrade, height)| {
+                let height = Height::try_from(height)
+                    .map_err(|_| ParametersBuilderError::InvalidActivationHeight)?;
+                Ok((height, upgrade))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
 
         let network_upgrades: Vec<_> = activation_heights.iter().map(|(_h, &nu)| nu).collect();
 
@@ -1014,8 +945,11 @@ impl ParametersBuilder {
     ) -> Result<Self, ParametersBuilderError> {
         let current = ConfiguredActivationHeights::from(&self.activation_heights);
         let combined = overlay.or(current);
-        let heights = combined.heights();
-        if heights.iter().collect::<HashSet<_>>().len() != heights.len() {
+        let mut seen = HashSet::new();
+        if combined
+            .activations()
+            .any(|(_, height)| !seen.insert(height))
+        {
             return Err(ParametersBuilderError::InvalidActivationHeight);
         }
         self.with_activation_heights(combined)

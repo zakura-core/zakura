@@ -1282,6 +1282,7 @@ mod tests {
                 nu6_3: None,
                 nu7: None,
                 nu8: None,
+                nu9: None,
                 #[cfg(zcash_unstable = "zfuture")]
                 zfuture: None,
             })

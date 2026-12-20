@@ -649,6 +649,7 @@ fn commitment_binds_a_v7_coinbase() {
         ConfiguredActivationHeights {
             nu7: Some(1),
             nu8: Some(2),
+            nu9: None,
             ..Default::default()
         }
         .into(),
@@ -679,6 +680,7 @@ fn commitment_binds_a_v7_coinbase() {
             },
             coinbase,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };

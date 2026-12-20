@@ -104,9 +104,10 @@ pub const fn budgeted_quic_bytes(
     headroom: usize,
 ) -> u128 {
     // Widening u64 and usize to u128 is lossless on supported targets.
-    sockets as u128 * SOCKET_DATAGRAM_QUEUE_BYTES as u128
-        + headroom as u128 * memory.handshake_bytes as u128
-        + connections as u128 * memory.admitted_bytes as u128
+    (sockets as u128)
+        .saturating_mul(SOCKET_DATAGRAM_QUEUE_BYTES as u128)
+        .saturating_add((headroom as u128).saturating_mul(memory.handshake_bytes as u128))
+        .saturating_add((connections as u128).saturating_mul(memory.admitted_bytes as u128))
 }
 
 #[cfg(test)]
@@ -261,6 +262,22 @@ mod tests {
                 bind.max_inbound_connections
             ),
             (298, 8, Some(226))
+        );
+    }
+
+    #[test]
+    fn budgeted_quic_bytes_saturates_instead_of_overflowing_on_extreme_inputs() {
+        let extreme = ConnectionMemory {
+            admitted_bytes: u64::MAX,
+            handshake_bytes: u64::MAX,
+        };
+        assert_eq!(
+            budgeted_quic_bytes(u64::MAX, extreme, usize::MAX, usize::MAX),
+            u128::MAX
+        );
+        assert_eq!(
+            budgeted_quic_bytes(1, extreme, 0, 1),
+            u128::from(SOCKET_DATAGRAM_QUEUE_BYTES) + u128::from(u64::MAX)
         );
     }
 }

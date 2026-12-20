@@ -18,9 +18,9 @@ use super::{
     machine,
     service::{MayCool, TxRelayService},
     sessions::TxRelaySessions,
-    tx_relay_service_id, ZakuraTxRelayConfig,
+    tx_relay_service_id, TxRelayStartup, ZakuraTxRelayConfig,
 };
-use crate::zakura::{CloseOutcome, CustomService, ZakuraPeerId};
+use crate::zakura::{memory::MemoryPool, CloseOutcome, CustomService, ZakuraPeerId};
 
 /// The protocol's largest transaction, which our `Hello` names.
 pub const MAX_TX_BYTES: u32 = super::wire::MAX_TX_BYTES;
@@ -54,7 +54,8 @@ pub enum TxRelayEvent {
         session: u64,
         /// Its peer.
         peer: ZakuraPeerId,
-        /// Its peer's park let it in, so a stall closes its connection.
+        /// Its peer's park ended less than one park cooldown before, so a
+        /// stall doubles that park.
         readmitted: bool,
         /// Its peer's park still ran, so it ended before it began.
         parked: bool,
@@ -170,19 +171,20 @@ pub struct SimState {
 /// `observer`.
 pub fn tx_relay_service_observed(
     pool: PoolHandle,
+    memory_pool: MemoryPool,
     may_cool: MayCool,
     config: &ZakuraTxRelayConfig,
     observer: TxRelayObserver,
 ) -> CustomService {
     let sessions = TxRelaySessions::default();
-    let service: Arc<TxRelayService> = TxRelayService::spawn_observed(
+    let startup = TxRelayStartup {
         pool,
         may_cool,
-        config,
-        Default::default(),
-        sessions.clone(),
-        observer,
-    );
+        config: config.clone(),
+        unconditional: Default::default(),
+    };
+    let service: Arc<TxRelayService> =
+        TxRelayService::spawn_observed(startup, memory_pool, sessions.clone(), observer);
     CustomService {
         service,
         provides: vec![tx_relay_service_id()],

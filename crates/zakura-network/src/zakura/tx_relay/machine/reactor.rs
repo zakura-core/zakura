@@ -15,7 +15,7 @@ use zakura_rt::collections::HashMap;
 
 use super::{
     EntryGen, PeerKey, SessionId, Time, WaiterId, BASE_COOLDOWN, MAX_COOLDOWN, MAX_COOLDOWN_PEERS,
-    RANDOM_EVERY, RANK_INTERVAL,
+    PARK_COOLDOWN, RANDOM_EVERY, RANK_INTERVAL,
 };
 
 /// One peer's cooldown history, as today's `PeerCooldowns` keeps it.
@@ -50,21 +50,28 @@ pub(crate) enum Recorded {
 pub(crate) enum SessionAdmission {
     /// The peer's park runs: the session ends before it begins.
     Parked,
-    /// The peer's park ended, and this is the session it lets in. Its own
-    /// stall closes the connection.
+    /// The peer's park ended less than [`PARK_COOLDOWN`] ago, so its next
+    /// stall doubles that park.
     Readmitted,
     /// No park of the peer.
     Fresh,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Park {
+    until: Time,
+    duration: Duration,
 }
 
 /// The reactor's state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Reactor {
     cooldowns: HashMap<PeerKey, Cooldown>,
-    /// Peers whose session stalled, with when the park ends. A park ends
-    /// in the next session of the peer it lets in, or is dropped once over
-    /// when the table needs room.
-    parks: HashMap<PeerKey, Time>,
+    /// Peers whose session stalled, with when the park ends and how long it
+    /// lasted. A park outlives its end by [`PARK_COOLDOWN`], so a peer that
+    /// stalls again within that time gets a longer park, whichever session
+    /// stalls. An ended park is dropped when the table needs room.
+    parks: HashMap<PeerKey, Park>,
     /// Every session, by peer, oldest first.
     sessions: BTreeMap<PeerKey, BTreeSet<SessionId>>,
     /// The one session of each peer that may announce and fetch.
@@ -92,31 +99,51 @@ pub(crate) struct Reactor {
 }
 
 impl Reactor {
-    /// How a new session of `peer` is let in at `now`. An ended park lets
-    /// in this session and is gone.
+    /// How a new session of `peer` is let in at `now`.
     pub(crate) fn admit(&mut self, peer: PeerKey, now: Time) -> SessionAdmission {
-        match self.parks.get(&peer) {
-            Some(until) if now < *until => SessionAdmission::Parked,
+        match self.parks.get(&peer).copied() {
+            Some(park) if now < park.until => SessionAdmission::Parked,
+            Some(park) if now < park.until.saturating_add(PARK_COOLDOWN) => {
+                SessionAdmission::Readmitted
+            }
             Some(_) => {
                 self.parks.remove(&peer);
-                SessionAdmission::Readmitted
+                SessionAdmission::Fresh
             }
             None => SessionAdmission::Fresh,
         }
     }
 
-    /// Parks `peer` until `until`: its sessions are refused until then.
-    /// Returns false, parking nothing, when the table holds
-    /// [`MAX_COOLDOWN_PEERS`] parks still running.
-    pub(crate) fn park(&mut self, peer: PeerKey, until: Time, now: Time) -> bool {
+    /// A session of `peer` stalled at `now`: refuses the peer's new sessions
+    /// while the table has room, and returns for how long.
+    ///
+    /// The park lasts [`PARK_COOLDOWN`]. A stall less than one
+    /// [`PARK_COOLDOWN`] after the peer's last park ended doubles that park,
+    /// up to eight cooldowns. A stall while the park runs leaves it as it is.
+    /// The history belongs to the peer, so a session that ends without a
+    /// stall does not reset it.
+    pub(crate) fn stalled(&mut self, peer: PeerKey, now: Time) -> Duration {
+        let duration = match self.parks.get(&peer).copied() {
+            Some(park) if now < park.until => return park.duration,
+            Some(park) if now < park.until.saturating_add(PARK_COOLDOWN) => {
+                (park.duration * 2).min(PARK_COOLDOWN * 8)
+            }
+            _ => PARK_COOLDOWN,
+        };
         if !self.parks.contains_key(&peer) && self.parks.len() >= MAX_COOLDOWN_PEERS {
-            self.parks.retain(|_, park| now < *park);
+            self.parks.retain(|_, park| now < park.until);
             if self.parks.len() >= MAX_COOLDOWN_PEERS {
-                return false;
+                return duration;
             }
         }
-        self.parks.insert(peer, until);
-        true
+        self.parks.insert(
+            peer,
+            Park {
+                until: now.saturating_add(duration),
+                duration,
+            },
+        );
+        duration
     }
 
     /// A new session of `peer`. Returns whether it has the go at once,

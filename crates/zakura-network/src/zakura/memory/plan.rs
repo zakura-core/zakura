@@ -46,9 +46,12 @@ use crate::{
             self as header_sync_v9, HEADER_SYNC_SERVE_NODE_EXECUTION, SERVE_PEER_OUTPUT_BYTES,
         },
         peer_memory::min_budgeted_connections,
-        tx_relay::wire::{
-            MAX_TX_BYTES, SESSION_HELD_OUTPUT_BYTES, TX_RELAY_DATA_BUDGET, TX_RELAY_STATE_BUDGET,
-            ZAKURA_CAP_TX_RELAY,
+        tx_relay::{
+            machine::body_lease,
+            wire::{
+                MAX_TX_BYTES, SESSION_HELD_OUTPUT_BYTES, TX_RELAY_DATA_BUDGET,
+                TX_RELAY_STATE_BUDGET, ZAKURA_CAP_TX_RELAY,
+            },
         },
         ServicePeerDirection, ZakuraConnId, ZakuraLocalLimits, MAX_BS_FRAME_BYTES,
         ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_HEADER_SYNC,
@@ -1182,7 +1185,9 @@ impl PlanTerms {
         // to u64 is lossless on supported targets.
         let cap_sessions = (admitted_cap as u64).saturating_mul(bases.full_connection_bytes());
 
-        let floor_tx = u64::from(MAX_TX_BYTES);
+        // One largest body's arrival lease: its wire bytes and the most
+        // they can decode to.
+        let floor_tx = body_lease(MAX_TX_BYTES);
         let tx_cap = memory.mempool_tx_cost_limit.max(floor_tx);
 
         // Reserved consumers (`Priority::Reserved`, `floor == cap`, `02 §4`).

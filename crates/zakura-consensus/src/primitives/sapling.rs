@@ -166,13 +166,13 @@ impl Drop for Verifier {
         let tx = mem::take(&mut self.tx);
 
         // The validation is CPU-intensive; do it on a dedicated thread so it does not block.
-        rayon::spawn_fifo(move || {
+        rayon::spawn_fifo(super::retaining_work(move || {
             // Closing the channel on panic makes pending items fail closed,
             // without letting a detached Rayon panic abort the process.
             if let Ok(result) = std::panic::catch_unwind(|| validate_batch(batch)) {
                 let _ = tx.send(Some(result));
             }
-        });
+        }));
     }
 }
 
@@ -227,7 +227,10 @@ impl Service<BatchControl<Item>> for Verifier {
                 async move {
                     let start = std::time::Instant::now();
                     let spawn_result =
-                        tokio::task::spawn_blocking(move || validate_batch(batch)).await;
+                        tokio::task::spawn_blocking(super::retaining_work(move || {
+                            validate_batch(batch)
+                        }))
+                        .await;
                     let duration = start.elapsed().as_secs_f64();
 
                     let result_label = match &spawn_result {

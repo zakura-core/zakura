@@ -63,6 +63,11 @@ pub(crate) struct Entry {
     /// once. A list, not a set: it is short, and an empty one costs
     /// nothing.
     pub(crate) tried: Vec<PeerKey>,
+    /// Its last body found no room in `Consumer::Tx` because other
+    /// consumers used the pool. While any entry is so, the IO marks
+    /// `Consumer::Tx` waiting (`02 §5` rule 3). A body of it that the IO
+    /// leases, or one `Consumer::Tx`'s own cap refuses, clears it.
+    pub(crate) contended: bool,
 }
 
 /// The pool answered `NoRoom`, so nobody claims until `until`. After that
@@ -108,6 +113,8 @@ pub(crate) struct WantedIds {
     /// permit came free. Any holder may claim again after one, and no id
     /// goes on the ring for it, so the IO wakes every routine.
     openings: u64,
+    /// How many entries are [`Entry::contended`].
+    contended: usize,
 }
 
 /// What a routine reads from the ring.
@@ -157,6 +164,7 @@ impl WantedIds {
                 requeued_at: None,
                 waits_for_other: false,
                 tried: Vec::new(),
+                contended: false,
                 order: {
                     *order = order.saturating_add(1);
                     *order
@@ -251,6 +259,84 @@ impl WantedIds {
         self.end_claim(id, generation, session, now, retry, true);
     }
 
+    /// `session`'s claim on `id` ends because the IO could not lease its
+    /// body's bytes from `Consumer::Tx`: as [`Self::release`] with a retry
+    /// delay. The entry is [`Entry::contended`] if `contended`, which says
+    /// other consumers' use of the pool refused it, and not otherwise.
+    pub(crate) fn release_unfunded(
+        &mut self,
+        id: UnminedTxId,
+        generation: EntryGen,
+        session: SessionId,
+        now: Time,
+        contended: bool,
+    ) {
+        self.end_claim(id, generation, session, now, true, true);
+        self.set_contended(id, generation, contended);
+    }
+
+    /// `session`'s claim on `id` ends because its peer's quarter of
+    /// `Consumer::Tx` was full when the body arrived. Nothing about the id
+    /// changed, so it keeps its place in line and waits no delay: another
+    /// holder may claim it at once.
+    pub(crate) fn release_busy(
+        &mut self,
+        id: UnminedTxId,
+        generation: EntryGen,
+        session: SessionId,
+        now: Time,
+    ) {
+        self.end_claim(id, generation, session, now, false, false);
+    }
+
+    /// The IO leased the bytes of a body of `id` in `generation`, so the
+    /// entry is no longer [`Entry::contended`].
+    pub(crate) fn funded(&mut self, id: UnminedTxId, generation: EntryGen) {
+        self.set_contended(id, generation, false);
+    }
+
+    /// Whether an entry is [`Entry::contended`]: the IO marks
+    /// `Consumer::Tx` waiting while one is.
+    pub(crate) fn short_of_memory(&self) -> bool {
+        self.contended > 0
+    }
+
+    /// Sets whether `id`'s entry in `generation`, if it is still there, is
+    /// [`Entry::contended`].
+    fn set_contended(&mut self, id: UnminedTxId, generation: EntryGen, contended: bool) {
+        let Some(entry) = self
+            .entries
+            .get_mut(&id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return;
+        };
+        if entry.contended != contended {
+            entry.contended = contended;
+            self.contended = if contended {
+                self.contended.saturating_add(1)
+            } else {
+                self.contended
+                    .checked_sub(1)
+                    .expect("a contended entry is counted")
+            };
+        }
+    }
+
+    /// Removes `id`'s entry, keeping the count of contended entries.
+    fn remove(&mut self, id: UnminedTxId) {
+        if self
+            .entries
+            .remove(&id)
+            .is_some_and(|entry| entry.contended)
+        {
+            self.contended = self
+                .contended
+                .checked_sub(1)
+                .expect("a contended entry is counted");
+        }
+    }
+
     /// `session`'s claim on `id` ends because the pool had no room. The id
     /// keeps its place in line: the backoff, not the id, waits.
     pub(crate) fn release_no_room(
@@ -307,7 +393,7 @@ impl WantedIds {
             .get(&id)
             .is_some_and(|entry| entry.generation == generation)
         {
-            self.entries.remove(&id);
+            self.remove(id);
             self.note(id);
             true
         } else {
@@ -412,7 +498,7 @@ impl WantedIds {
             .get(&id)
             .is_some_and(|entry| entry.holders == 0 && entry.claim.is_none())
         {
-            self.entries.remove(&id);
+            self.remove(id);
             self.note(id);
         }
     }
@@ -490,6 +576,11 @@ impl WantedIds {
     /// Every entry.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&UnminedTxId, &Entry)> {
         self.entries.iter()
+    }
+
+    /// How many entries [`Self::short_of_memory`] counts.
+    pub(crate) fn contended_count(&self) -> usize {
+        self.contended
     }
 
     /// The session holding the probe permit, with its backoff's name.

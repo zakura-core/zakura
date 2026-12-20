@@ -73,6 +73,20 @@
 //!   fetch of the same entry starts while the pool decides it. A verdict
 //!   acts only on the entry its body was fetched for and releases only its
 //!   own claim.
+//! - **A body leases its memory when it arrives.** A fetch leases nothing
+//!   and adds no receive credit. The IO leases a body's wire bytes and the
+//!   most they can decode to ([`body_lease`]) from `Consumer::Tx` when it
+//!   arrives, charged to its peer's quarter of that cap, and settles both at
+//!   the decoded size. The core holds the lease until it decides the body
+//!   and the last verification work that holds its bytes ends (`02 §7`
+//!   item 7). A body the IO could not lease is dropped unread, with no try
+//!   and no charge ([`Unfunded`]). When `Consumer::Tx` refused it, the id
+//!   waits a retry delay, and while a refusal by other consumers' use of
+//!   the pool stands, the IO marks `Consumer::Tx` waiting, so the pool's
+//!   rule 3 holds those consumers to their shares (`02 §5`). When the
+//!   peer's quarter refused it, the id waits for nothing, so another holder
+//!   may fetch it at once, and the session claims nothing more until a lease
+//!   of its peer ends.
 //! - **One request limit, counted once.** Ids reserving, requested or
 //!   awaiting a verdict on a session, plus the reserve calls and unsettled
 //!   submissions its peer's ended sessions left, stay within the session's
@@ -99,8 +113,9 @@
 //!   answered `NotFound`, reached the deadline without an answer, ended a
 //!   session with the claim out, or supplied a body the pool rejected
 //!   without settling the id. What this node caused is no try: a `NoRoom`
-//!   answer, a stopped core, a local fault, a cancelled fetch, a reserve
-//!   call given up, or an admission a pool restart erased. The table keeps
+//!   answer, a body this node had no memory for, a stopped core, a local
+//!   fault, a cancelled fetch, a reserve call given up, or an admission a
+//!   pool restart erased. The table keeps
 //!   the tries on the entry, by peer, for its life, so announcing the id
 //!   again or reconnecting gives no second try, and every session of the
 //!   peer drops its reference when it reads the ring. Past [`TRIED_PER_ENTRY`] peers at an entry
@@ -129,13 +144,13 @@
 //!   peer stalled, so a peer that never answers cannot hold its slots for
 //!   ever. That time is fixed when the request misses its deadline, and
 //!   later requests never move it.
-//! - **A stall parks the session first.** A peer stalls when it leaves a
-//!   request unanswered as above, or stops reading until one of this node's
-//!   writers is full. The first stall ends only the session, so the peer's
-//!   other services keep going, and the peer's next sessions are refused
-//!   for [`PARK_COOLDOWN`]. A stall in the session the park lets in
-//!   afterwards closes the connection, as block sync does. Neither is a
-//!   charge.
+//! - **A stall parks the peer.** A peer stalls when it leaves a request
+//!   unanswered as above, or stops reading until one of this node's writers
+//!   is full. A stall ends only the session, so the peer's other services
+//!   keep going, and the peer's next sessions are refused for
+//!   [`PARK_COOLDOWN`]. A stall less than one [`PARK_COOLDOWN`] after the
+//!   peer's park ended doubles that park, up to eight cooldowns, whichever
+//!   session stalls. A stall is not a charge.
 //!   The deadline runs whether or not the pool still holds the
 //!   reservation: a fetch the pool cancelled is no try, but left unanswered
 //!   it still ends the session. Arrival is when the machine handles the
@@ -550,6 +565,33 @@ pub(crate) enum Verdict {
     LocalFault(LocalFault),
 }
 
+/// The bytes a body of `size` wire bytes leases at its arrival: its wire
+/// bytes and the most its decode can retain, since both exist until the
+/// decode ends. The decode then allocates nothing the lease does not fund.
+/// The IO gives back the rest once the body decodes.
+pub(crate) fn body_lease(size: u32) -> u64 {
+    u64::from(size).saturating_add(transaction::Transaction::max_retained_memory_size_bytes(
+        size.into(),
+    ))
+}
+
+/// Why the IO could not lease an arriving body's bytes (`02 §7` item 7).
+/// Each is this node's doing, so the body is dropped unread with no try and
+/// no charge.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Unfunded {
+    /// Other consumers' use of the pool left `Consumer::Tx` no room. Waiting
+    /// helps: the IO marks `Consumer::Tx` waiting while the id waits its
+    /// retry delay (`02 §5` rule 3).
+    Contended,
+    /// `Consumer::Tx` is at its own cap. Only the core deciding bodies helps,
+    /// so the id waits its retry delay and nothing is marked.
+    OwnLimit,
+    /// The peer's quarter of `Consumer::Tx` is full. Its own bodies hold it,
+    /// so the session claims nothing until one of its peer's leases ends.
+    PeerPart,
+}
+
 /// Why the node closes a peer's connection. Each names its row of the
 /// spec's `tx-relay` close table, in `docs/specs/peer-message-regulation.md`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -563,12 +605,6 @@ pub(crate) enum CloseReason {
     /// A body it supplied earned a cooldown, and the full cooldown table had
     /// no room for the peer. Row 15.
     CooldownsFull,
-    /// It left a request unanswered for one more deadline after missing it,
-    /// in the session its park let in. Row 16.
-    Unresponsive,
-    /// It stopped reading what this node writes, in the session its park
-    /// let in. Row 16.
-    StoppedReading,
 }
 
 /// A broken wire rule, with its row of the close table. See [`CloseReason`].
@@ -1362,20 +1398,38 @@ impl RelayMachine {
         });
     }
 
-    /// A `Tx` for `id` with a body of `size` bytes arrived, not yet decoded.
-    /// See [`PeerMachine::tx_arrived`].
+    /// A `Tx` for `id` with a body of `size` bytes arrived, not yet decoded,
+    /// and the IO leased its bytes, or says why not. See
+    /// [`PeerMachine::tx_arrived`].
     pub(crate) fn tx_arrived(
         &mut self,
         session: SessionId,
         id: UnminedTxId,
         size: u32,
+        funded: Result<(), Unfunded>,
         now: Time,
     ) -> bool {
         let mut read = false;
         self.on(session, now, |machine, shared, pool, now| {
-            read = machine.tx_arrived(shared, pool, id, size, now);
+            read = machine.tx_arrived(shared, pool, id, size, funded, now);
         });
         read
+    }
+
+    /// One of `session`'s peer's `Consumer::Tx` leases ended. See
+    /// [`PeerMachine::part_freed`].
+    pub(crate) fn part_freed(&mut self, session: SessionId, now: Time) {
+        self.on(session, now, |machine, shared, pool, now| {
+            machine.part_freed(shared, pool, now);
+        });
+    }
+
+    /// Whether `session` claims nothing until its peer's part frees. See
+    /// [`PeerMachine::part_full`].
+    pub(crate) fn part_full(&self, session: SessionId) -> bool {
+        self.machines
+            .get(&session)
+            .is_some_and(PeerMachine::part_full)
     }
 
     /// A `NotFound` arrived.
@@ -1953,6 +2007,11 @@ impl RelayMachine {
             let alive = entry.holders > 0 || entry.claim.is_some();
             assert!(alive, "relay/entry-held-or-claimed");
         }
+        let contended = wanted
+            .entries()
+            .filter(|(_, entry)| entry.contended)
+            .count();
+        assert_eq!(wanted.contended_count(), contended, "relay/contended-count");
 
         // One attempt at a time: each attempt holds its entry's claim, and
         // each claim covers one attempt. A body awaiting its verdict has one

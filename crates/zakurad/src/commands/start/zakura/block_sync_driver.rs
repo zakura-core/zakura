@@ -132,6 +132,23 @@ pub(crate) async fn drive_block_sync_actions<ReadState, BlockVerifier>(
                 &trace,
             );
         }
+        if !shutting_down
+            && matches!(
+                block_sync_handoff.apply_phase(),
+                zakura_node_services::sync_lifecycle::ApplyPhase::Failed { .. }
+            )
+        {
+            error!("stopping the critical block-sync driver after apply lifecycle failed");
+            shutting_down = true;
+            begin_shutdown(
+                &block_sync_handoff,
+                &block_sync,
+                &mut pending_applies,
+                &mut pending_probe_applies,
+                &mut deferred_actions,
+                &trace,
+            );
+        }
         if block_sync_handoff.is_yielded_to_legacy() {
             release_pending_applies(&block_sync, &mut pending_applies, &trace);
             release_pending_probe_applies(&block_sync, &mut pending_probe_applies, &trace);
@@ -260,8 +277,10 @@ pub(crate) async fn drive_block_sync_actions<ReadState, BlockVerifier>(
                     continue;
                 },
                 _ = block_sync_handoff.wait_for_zakura_ownership(),
-                    if !block_sync_handoff.zakura_owns_applies()
-                        && !block_sync_handoff.is_yielded_to_legacy() =>
+                    if matches!(
+                        block_sync_handoff.apply_phase(),
+                        zakura_node_services::sync_lifecycle::ApplyPhase::LegacyBootstrap { .. }
+                    ) =>
                 {
                     continue;
                 }
@@ -2390,6 +2409,48 @@ mod tests {
 
         drop(lease);
         driver.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn apply_phase_failed_exits_driver_without_spinning() {
+        let verifier = service_fn(|request: zakura_consensus::Request| async move {
+            let zakura_consensus::Request::Commit(block) = request else {
+                panic!("unexpected consensus request: {request:?}");
+            };
+            Ok::<_, zakura_consensus::BoxError>(block.hash())
+        });
+
+        // Case 1: coordinator transitions to `ApplyPhase::Failed` while the driver is parked.
+        let handoff = SyncCoordinator::new();
+        let driver = spawn_checkpoint_driver(verifier, handoff.clone(), ZakuraTrace::noop());
+        tokio::task::yield_now().await;
+
+        let accepted = handoff
+            .queue_apply()
+            .expect("native coordinator accepts queued apply")
+            .accept()
+            .expect("queued apply transitions to accepted");
+        drop(accepted);
+        assert!(matches!(
+            handoff.apply_phase(),
+            zakura_node_services::sync_lifecycle::ApplyPhase::Failed { .. }
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), driver.driver_task)
+            .await
+            .expect("driver exits cleanly instead of busy-spinning on ApplyPhase::Failed")
+            .expect("driver task finishes without panicking");
+        driver.reactor_task.abort();
+        let _ = driver.reactor_task.await;
+
+        // Case 2: coordinator is already `ApplyPhase::Failed` when the driver starts.
+        let driver = spawn_checkpoint_driver(verifier, handoff, ZakuraTrace::noop());
+        tokio::time::timeout(Duration::from_secs(1), driver.driver_task)
+            .await
+            .expect("driver exits immediately when starting in ApplyPhase::Failed")
+            .expect("driver task finishes without panicking");
+        driver.reactor_task.abort();
+        let _ = driver.reactor_task.await;
     }
 
     #[test]

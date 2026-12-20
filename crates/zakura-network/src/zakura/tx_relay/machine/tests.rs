@@ -29,8 +29,8 @@ use zakura_node_services::mempool::port::{
 use self::tracker::{Cause, Tracker};
 use super::{
     peer::Hello, CallId, CloseReason, FanOut, Granted, HaveRoom, Paid, PeerKey, RelayConfig,
-    RelayEffect, RelayMachine, SessionId, SnapshotInfo, Unreserved, Verdict, WaiterId, MAX_SERVES,
-    MAX_TX_BYTES,
+    RelayEffect, RelayMachine, SessionId, SnapshotInfo, Unfunded, Unreserved, Verdict, WaiterId,
+    MAX_SERVES, MAX_TX_BYTES,
 };
 
 mod random;
@@ -221,17 +221,17 @@ impl Bench {
     /// A body frame for `id` of `size` bytes arrives on `session`, and the IO
     /// leases its bytes. Returns whether the machine reads it.
     pub(super) fn arrived(&mut self, session: SessionId, id: UnminedTxId, size: u32) -> bool {
-        self.arrived_funded(session, id, size, true)
+        self.arrived_funded(session, id, size, Ok(()))
     }
 
-    /// [`Self::arrived`], with the IO leasing the body's bytes only if
-    /// `funded`.
+    /// [`Self::arrived`], with the IO leasing the body's bytes, or saying
+    /// why it could not.
     pub(super) fn arrived_funded(
         &mut self,
         session: SessionId,
         id: UnminedTxId,
         size: u32,
-        funded: bool,
+        funded: Result<(), Unfunded>,
     ) -> bool {
         let read = self.machine.tx_arrived(session, id, size, funded, self.now);
         self.took(Cause::Arrived(session, id, read));
@@ -249,6 +249,13 @@ impl Bench {
         self.machine.tx(session, id, body, self.now);
         self.took(Cause::Body(session, id));
         true
+    }
+
+    /// One of `session`'s peer's `Consumer::Tx` leases ends, so its part
+    /// has room again.
+    pub(super) fn part_freed(&mut self, session: SessionId) {
+        self.machine.part_freed(session, self.now);
+        self.took(Cause::Other);
     }
 
     /// `session`'s peer answers `NotFound` for `id`.

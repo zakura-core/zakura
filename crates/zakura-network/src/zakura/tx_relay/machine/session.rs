@@ -18,13 +18,13 @@ use zakura_rt::collections::{HashMap, HashSet};
 
 use super::{
     file,
-    peer::{Hello, PeerState, Pending, Reserving},
+    peer::{Hello, PeerState, Pending, Request, Reserving},
     reactor::SessionAdmission,
     wanted::{Admission, Changes},
     CallId, CloseReason, EntryGen, Granted, HaveRoom, Logged, Mail, NodeEffect, Paid, PeerKey,
-    PoolView, RelayEffect, SessionId, Shared, Time, Unreserved, Verdict, Violation, WaiterId,
-    HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES, PARK_COOLDOWN,
-    PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
+    PoolView, RelayEffect, SessionId, Shared, Time, Unfunded, Unreserved, Verdict, Violation,
+    WaiterId, HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES,
+    PARK_COOLDOWN, PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
 };
 use crate::zakura::tx_relay::wire::{have_payload_bound, MAX_HAVE_ENTRIES};
 
@@ -81,6 +81,10 @@ pub(crate) struct PeerMachine {
     readmitted: bool,
     /// It ended, and handed what it held to the table and the reactor.
     ended: bool,
+    /// Its peer's quarter of `Consumer::Tx` refused a body, so it claims
+    /// nothing until the IO says one of its peer's leases ended
+    /// ([`Self::part_freed`]).
+    part_full: bool,
 }
 
 impl PeerMachine {
@@ -108,6 +112,7 @@ impl PeerMachine {
             ring_cursor: shared.wanted.ring_end(),
             readmitted: admission == SessionAdmission::Readmitted,
             ended: false,
+            part_full: false,
         };
         if admission == SessionAdmission::Parked {
             // It never joins the reactor, so it has nothing to hand back.
@@ -253,27 +258,45 @@ impl PeerMachine {
     /// so the IO never decodes a body the machine would not read.
     ///
     /// `funded` says whether the IO leased the body's bytes from
-    /// `Consumer::Tx` and charged them to the peer's part of it (`02 §7`
-    /// item 7). A body the checks pass that is not funded is dropped unread
-    /// too, as a cooling peer's is. The full memory is this node's doing,
-    /// so the peer had no try and is not charged.
+    /// `Consumer::Tx` and charged them to the peer's quarter of it (`02 §7`
+    /// item 7), or why not. A body the checks pass that is not funded is
+    /// dropped unread too, as a cooling peer's is. The full memory is this
+    /// node's doing, so the peer had no try and is not charged. See
+    /// [`Unfunded`] for what each refusal does to the id and the session.
     pub(crate) fn tx_arrived(
         &mut self,
         shared: &mut Shared,
         pool: &dyn PoolView,
         id: UnminedTxId,
         size: u32,
-        funded: bool,
+        funded: Result<(), Unfunded>,
         now: Time,
     ) -> bool {
         self.enter(shared, pool, now);
         let mut read = !self.ended && self.check_arrival(shared, id, size);
-        if read && !funded {
-            self.drop_unread(shared, id);
-            read = false;
+        if read {
+            if let Err(unfunded) = funded {
+                self.drop_unfunded(shared, id, unfunded);
+                read = false;
+            } else if let Some(request) = self.state.requests.get(&id) {
+                shared.wanted.funded(id, request.generation);
+            }
         }
         self.settle(shared, pool);
         read
+    }
+
+    /// One of its peer's `Consumer::Tx` leases ended, so the peer's quarter
+    /// has room again and the session may claim.
+    pub(crate) fn part_freed(&mut self, shared: &mut Shared, pool: &dyn PoolView, now: Time) {
+        self.enter(shared, pool, now);
+        self.part_full = false;
+        self.settle(shared, pool);
+    }
+
+    /// Whether it claims nothing until [`Self::part_freed`].
+    pub(crate) fn part_full(&self) -> bool {
+        self.part_full
     }
 
     /// The checks on a body that need only its id and size, in [`Self::tx`]'s
@@ -305,10 +328,42 @@ impl PeerMachine {
         true
     }
 
+    /// Drops the body for `id`, which the IO could not lease, as
+    /// [`Self::drop_unread`] does but with what `unfunded` asks of the id:
+    /// a retry delay when `Consumer::Tx` refused it, marking the entry
+    /// contended for [`Unfunded::Contended`]. A full peer quarter leaves the
+    /// id to any holder at once and stops this session's claims instead,
+    /// since only its peer's own bodies hold that quarter.
+    fn drop_unfunded(&mut self, shared: &mut Shared, id: UnminedTxId, unfunded: Unfunded) {
+        let request = self.end_request(shared, id);
+        let (generation, session, now) = (request.generation, self.session, self.now);
+        match unfunded {
+            Unfunded::Contended | Unfunded::OwnLimit => {
+                let contended = unfunded == Unfunded::Contended;
+                shared
+                    .wanted
+                    .release_unfunded(id, generation, session, now, contended);
+            }
+            Unfunded::PeerPart => {
+                shared.wanted.release_busy(id, generation, session, now);
+                self.part_full = true;
+            }
+        }
+    }
+
     /// Drops the body for `id`, which answers a request that holds its
     /// reservation, unread and with no penalty: the request ends, the
     /// reservation goes back, and the id waits a retry delay.
     fn drop_unread(&mut self, shared: &mut Shared, id: UnminedTxId) {
+        let request = self.end_request(shared, id);
+        shared
+            .wanted
+            .release(id, request.generation, self.session, self.now, true);
+    }
+
+    /// Ends the request for `id`, which holds its reservation, and gives the
+    /// reservation back. Returns the request.
+    fn end_request(&mut self, shared: &mut Shared, id: UnminedTxId) -> Request {
         let request = self
             .state
             .requests
@@ -320,9 +375,7 @@ impl PeerMachine {
         self.state.reannounced.remove(&id);
         self.reservations.remove(&reservation);
         shared.give_back(reservation);
-        shared
-            .wanted
-            .release(id, request.generation, self.session, self.now, true);
+        request
     }
 
     /// Checks the body of `id` and, if it passes, submits it, exempt from
@@ -1440,11 +1493,12 @@ impl PeerMachine {
 
     /// Claims and starts reserve calls while this session has free slots,
     /// its oldest ready id first. During a backoff only the probe's holder
-    /// may.
+    /// may, and while its peer's quarter of `Consumer::Tx` is full
+    /// ([`Self::part_full`]) it claims nothing.
     fn fill(&mut self, shared: &mut Shared, pool: &dyn PoolView) {
         loop {
             self.refile_ring(shared);
-            if self.ended || !pool.live() || shared.stopped {
+            if self.ended || self.part_full || !pool.live() || shared.stopped {
                 return;
             }
             let probe = match shared.wanted.admission(self.session, self.now) {

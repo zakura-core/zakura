@@ -171,6 +171,8 @@ fn wiring_with(
             short_id_key: 7,
         }),
         sessions: HashMap::default(),
+        memory_pool: memory_pool.clone(),
+        tx_wait: None,
     };
     let wiring = Wiring {
         node: Arc::new(Mutex::new(node)),
@@ -728,28 +730,60 @@ async fn a_body_holds_its_tx_lease_from_arrival_until_the_core_ends_it() {
     assert_eq!(tx_leased(&memory_pool), 0);
 }
 
-/// `mem-7`: a decoded body can hold several times its wire bytes, so its
-/// lease grows to cover the decoded size before the core holds the body,
-/// and the core learns the lease's new size with the submission. A
-/// `Consumer::Tx` with no room for the growth drops the body with a
-/// `NoRoom` verdict, which charges no one.
+/// Records the sizes `Consumer::Tx`'s leases take, in order.
+#[derive(Debug, Default)]
+struct TxLeaseSizes(std::sync::Mutex<Vec<u64>>);
+
+impl crate::zakura::memory::PoolObserver for TxLeaseSizes {
+    fn observe(&self, event: crate::zakura::memory::PoolEvent) {
+        use crate::zakura::memory::PoolEvent;
+        let bytes = match event {
+            PoolEvent::Granted {
+                consumer: Consumer::Tx,
+                bytes,
+                ..
+            } => bytes,
+            PoolEvent::Resized {
+                consumer: Consumer::Tx,
+                new_bytes,
+                ..
+            } => new_bytes,
+            _ => return,
+        };
+        self.0.lock().expect("unpoisoned").push(bytes);
+    }
+}
+
+/// `mem-7`, F-1156: a decoded body can hold several times its wire bytes,
+/// so its lease funds the wire bytes and the most they can decode to before
+/// the body decodes, and settles at the decoded size before the core holds
+/// the body. The core
+/// learns the lease's size with the submission. A `Consumer::Tx` whose own
+/// cap has no room for that much drops the body unread, which charges no
+/// one and marks `Consumer::Tx` waiting for nothing. The dropped body's
+/// lease returns its bytes at once.
 #[tokio::test]
-async fn a_decoded_body_is_leased_before_the_core_holds_it() {
+async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
     use crate::zakura::memory::{ConsumerSpec, PoolConfig};
 
     let tx = transactions(1).remove(0).transaction;
     let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
     let decoded = tx.transaction().retained_memory_size_bytes();
+    let bound = zakura_chain::transaction::Transaction::max_retained_memory_size_bytes(size.into());
     assert!(
-        decoded > u64::from(size),
-        "a decoded body outgrows its wire bytes"
+        u64::from(size) < decoded && decoded <= bound,
+        "a decoded body outgrows its wire bytes and stays within its bound"
     );
+    // The frame and the decoded body exist together until the decode ends.
+    let bound = u64::from(size) + bound;
 
     for room in [true, false] {
-        let cap = if room { decoded } else { u64::from(size) };
+        let cap = if room { bound } else { decoded };
+        let sizes = Arc::new(TxLeaseSizes::default());
         let memory_pool = MemoryPool::new(
             PoolConfig::new(cap, 0).with_consumer(Consumer::Tx, ConsumerSpec::bulk(cap, cap, 1)),
-        );
+        )
+        .with_observer(Some(sizes.clone()));
         let (handle, mut inbox) = pool_port();
         publish(&inbox, Vec::new(), Vec::new());
         let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
@@ -773,25 +807,89 @@ async fn a_decoded_body_is_leased_before_the_core_holds_it() {
             };
             assert_eq!(reservation.tx_lease_bytes(), Some(decoded));
             assert_eq!(tx_leased(&memory_pool), decoded);
+            assert_eq!(
+                *sizes.0.lock().expect("unpoisoned"),
+                vec![bound, decoded],
+                "the lease funds the decode, then settles at the decoded size"
+            );
+            assert_eq!(
+                wiring.peer_tx.lock().held.get(&PeerKey(1)).copied(),
+                Some(decoded),
+                "the peer's charge settles with the lease"
+            );
         } else {
             assert!(
                 matches!(command, PoolCommand::Released(ReservationId(1))),
                 "the body is dropped with its reservation"
             );
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                apply_calls(&mut session, |r| matches!(r, PoolResult::Verdict { .. })),
-            )
-            .await
-            .expect("the verdict reaches the routine promptly");
             assert_eq!(session.cause.get(), None, "a full pool charges no one");
+            assert!(
+                !memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting,
+                "its own cap marks `Consumer::Tx` waiting for nothing"
+            );
             assert_eq!(
                 tx_leased(&memory_pool),
-                u64::from(size),
-                "the lease stays as it was"
+                0,
+                "the dropped body's lease returns its bytes"
             );
         }
     }
+}
+
+/// F-1139: a body that `Consumer::Tx` refused because block sync borrowed
+/// the pool's shared space marks `Consumer::Tx` waiting while its id waits
+/// to be fetched again, so the pool's rule 3 holds block sync, above its
+/// share, back from the bytes it returns. The mark goes once no id waits so:
+/// here its entry leaves with the session that held it.
+#[tokio::test]
+async fn a_contended_refusal_marks_tx_waiting_while_its_id_waits() {
+    use crate::zakura::memory::{ConsumerSpec, LeaseDenied, PoolConfig};
+
+    let tx = transactions(1).remove(0).transaction;
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
+    // `S` is all of the budget, and each consumer's share is half of it.
+    let budget = 1 << 20;
+    let memory_pool = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+    );
+    let waiting = || memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting;
+    let mut block_sync = memory_pool
+        .try_acquire(Consumer::BlockSync, None, budget)
+        .expect("block sync may borrow `S`");
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
+    let mut session = Session::open(&wiring);
+    session.deliver(hello()).await;
+    session
+        .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
+        .await;
+    let _hold = grant(&mut session, &mut inbox, id, 1).await;
+    session
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Released(ReservationId(1))
+    ));
+    assert_eq!(session.cause.get(), None, "a full pool charges no one");
+    assert!(waiting(), "contention marks Tx waiting");
+
+    // Block sync returns the body's bytes and stays above its share, so rule
+    // 3 keeps it from borrowing them back.
+    block_sync.shrink_by(body_lease(size));
+    assert_eq!(
+        memory_pool.try_acquire(Consumer::BlockSync, None, 1).err(),
+        Some(LeaseDenied::BelowShareWaiting)
+    );
+
+    session.routine.finish();
+    assert!(!waiting(), "the mark goes with the id's entry");
 }
 
 /// F-901: a peer that withholds the bodies it announced holds no memory.
@@ -929,24 +1027,29 @@ async fn a_short_body_from_a_cooling_peer_is_dropped_unleased() {
 }
 
 /// F-901: a peer holds at most a quarter of the `Consumer::Tx` cap, and at
-/// least one largest body, in the bodies it delivered. A body past that is
-/// dropped unread with its reservation, and the peer is not faulted. Another
-/// peer's body still leases its bytes.
+/// least one largest body's arrival lease, in the bodies it delivered. A body
+/// past that is dropped unread with its reservation, and the peer is not
+/// faulted. Its session claims nothing more until some of the peer's bytes
+/// go back (F-1160), and claims again then. Another peer's body still leases
+/// its bytes.
 #[tokio::test]
 async fn a_peer_holds_at_most_its_part_of_tx_memory() {
-    let mut txs = transactions(2);
+    let mut txs = transactions(3);
     let tx_a = txs.remove(0).transaction;
     let tx_b = txs.remove(0).transaction;
+    let tx_c = txs.remove(0).transaction;
     let (id_a, size_a) = (tx_a.id(), u32::try_from(tx_a.size()).expect("fits u32"));
     let (id_b, size_b) = (tx_b.id(), u32::try_from(tx_b.size()).expect("fits u32"));
+    let (id_c, size_c) = (tx_c.id(), u32::try_from(tx_c.size()).expect("fits u32"));
     let memory_pool = crate::zakura::tx_relay::test_memory_pool();
     let (handle, mut inbox) = pool_port();
     publish(&inbox, Vec::new(), Vec::new());
     let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
 
-    // Bodies the core holds fill peer 1's part but for less than `tx_a`.
-    let held = wiring.peer_tx.limit - u64::from(size_a) + 1;
-    let _held = wiring
+    // Bodies the core holds fill peer 1's part but for less than `tx_a`'s
+    // arrival lease.
+    let held = wiring.peer_tx.limit - body_lease(size_a) + 1;
+    let held = wiring
         .peer_tx
         .try_charge(PeerKey(1), held)
         .expect("the peer's part is empty");
@@ -967,6 +1070,17 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
         next_command(&mut inbox).await,
         PoolCommand::Released(ReservationId(1))
     ));
+
+    // Its session claims nothing until some of its peer's bytes go back.
+    assert!(full.routine.machine.part_full());
+    let have_c = TxRelayMessage::Have(vec![(id_c, size_c, Amount::zero())]);
+    full.deliver(have_c.clone()).await;
+    let reserving = |session: &Session| session.routine.machine.state.reserving.contains_key(&id_c);
+    assert!(!reserving(&full), "a full part claims nothing");
+    drop(held);
+    full.deliver(have_c).await;
+    assert!(!full.routine.machine.part_full());
+    assert!(reserving(&full), "it claims once its peer's part has room");
 
     // Peer 2 has a part of its own.
     let peer = ZakuraPeerId::new(vec![2; 32]).expect("a valid id");

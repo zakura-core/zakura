@@ -490,14 +490,11 @@ impl PeerRoutine {
                 self.handle_deadlines(now)?;
             }
             self.flush_pending_status();
-            let (retry_filter_deadline, floor_deferred) = if self.io.session.outbound_capacity() > 0
-            {
-                let report = self.try_fill();
-                (report.retry_at, report.floor_deferred)
-            } else {
-                self.gc_skipped_outstanding();
-                (None, false)
-            };
+            let (retry_filter_deadline, floor_deferred) = self
+                .fill_unless_outbound_full()
+                .map_or((None, false), |report| {
+                    (report.retry_at, report.floor_deferred)
+                });
             let waiting_on = self.io.pool_wait_consumer();
             let outbound_queue_has_capacity = self.io.session.outbound_capacity() > 0;
             self.follow_outbound_capacity(outbound_queue_has_capacity);
@@ -682,10 +679,13 @@ impl PeerRoutine {
                 ));
             }
         };
+        // The reservation ends the pool wait if it parks, so the wait leaves
+        // `io` until the reservation returns.
+        let mut pool_wait = self.io.pool_wait.take();
         let permit = {
             let permit = self
                 .io
-                .reserve_body_decode_permit(self.state.published_free_slots);
+                .reserve_body_decode_permit(self.state.published_free_slots, &mut pool_wait);
             zakura_rt::pin!(permit);
             zakura_rt::select! {
                 biased;
@@ -700,6 +700,7 @@ impl PeerRoutine {
                 permit = &mut permit => permit?,
             }
         };
+        self.io.pool_wait = pool_wait;
         // Authorization checked the envelope, so the body is the payload after
         // its type byte. Measured here, on the per-peer task, so the body size
         // never has to be recomputed by re-serializing the block on another thread.

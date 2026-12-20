@@ -219,6 +219,7 @@ impl Subsystem for Wire {
                     vec![ZakuraServiceId::discovery()],
                     &handshake,
                     limits.max_connections,
+                    limits.total_connections(),
                     0,
                     supervisor.subscribe(),
                 )

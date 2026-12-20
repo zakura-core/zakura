@@ -2031,6 +2031,9 @@ impl<'de> Deserialize<'de> for Config {
             ));
         }
         zakura.quic.validate().map_err(de::Error::custom)?;
+        zakura
+            .validate_unsent_low_watermark()
+            .map_err(de::Error::custom)?;
         if p2p_stack.resolve(&network).runs_zakura() {
             zakura
                 .validate_stream_receive_window()

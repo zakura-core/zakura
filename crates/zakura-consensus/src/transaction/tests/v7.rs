@@ -182,24 +182,6 @@ fn check_at_nu8(
 }
 
 #[test]
-fn shared_pq_is_rejected_even_on_nu9_until_verification_is_supported() {
-    let _init_guard = zakura_test::init();
-    let (mut tx, _) = transfer(balanced_transfer_deltas());
-    let Transaction::V7 { v7_fields, .. } = &mut tx else {
-        unreachable!("the fixture builds a v7 transaction");
-    };
-    v7_fields.pq_sighash_variant = transparent::PqSighashVariant::Shared;
-    for upgrade in [NetworkUpgrade::Nu8, NetworkUpgrade::Nu9] {
-        assert_eq!(
-            zip248::check_bundles_and_deltas(&tx, upgrade),
-            Err(TransactionError::V7RuleViolated(
-                "only individual post-quantum authorizations are supported".to_owned()
-            ))
-        );
-    }
-}
-
-#[test]
 fn balanced_transfer_passes() {
     let _init_guard = zakura_test::init();
     let (tx, spent) = transfer(balanced_transfer_deltas());
@@ -856,7 +838,7 @@ fn orchard_spending_key() -> ::orchard::keys::SpendingKey {
     ::orchard::keys::SpendingKey::from_bytes([0; 32]).expect("valid spending key")
 }
 
-fn orchard_address() -> ::orchard::Address {
+pub(super) fn orchard_address() -> ::orchard::Address {
     ::orchard::keys::FullViewingKey::from(&orchard_spending_key()).address(
         ::orchard::keys::Diversifier::from_bytes([0; 11]),
         ::orchard::keys::Scope::External,

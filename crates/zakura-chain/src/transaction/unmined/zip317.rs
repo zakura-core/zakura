@@ -30,7 +30,7 @@ const GRACE_ACTIONS: u32 = 2;
 /// The standard size of p2pkh inputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_INPUT_SIZE: usize = 160;
 
-/// ZIP 273 counts one action per 800 aggregate PQ input bytes.
+/// ZIP 273 counts one action per 800 aggregate bytes of the PQ inputs that carry a script.
 const PQ_STANDARD_INPUT_SIZE: usize = 800;
 const PQ_INPUT_DISCOUNT: usize = PQ_STANDARD_INPUT_SIZE / P2PKH_STANDARD_INPUT_SIZE;
 const _: () = assert!(PQ_STANDARD_INPUT_SIZE.is_multiple_of(P2PKH_STANDARD_INPUT_SIZE));
@@ -149,14 +149,25 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         .iter()
         .map(|input| input.zcash_serialized_size() + legacy_sighash_size)
         .sum();
-    let pq_input_bytes: usize = transaction
+    // PQ inputs that carry a script count at the PQ weight. The later inputs of a shared
+    // spend rely on the first input's script and count at the legacy weight, as the shared
+    // authorization ZIP's ZIP 317 input term says. A sighash variant this node does not
+    // know has no scripted inputs here, so every PQ input counts at the legacy weight: the
+    // highest fee that either known variant would ask.
+    let pq_input_size = |input: &crate::transparent::PqInput| {
+        PQ_INPUT_FIXED_SIZE + input.unlock_script.zcash_serialized_size()
+    };
+    let (scripted_pq_inputs, later_shared_pq_inputs) = transaction
         .pq_inputs()
-        .iter()
-        .map(|input| PQ_INPUT_FIXED_SIZE + input.unlock_script.zcash_serialized_size())
-        .sum();
+        .split_at(transaction.scripted_pq_inputs().unwrap_or(0));
+    let scripted_pq_input_bytes: usize = scripted_pq_inputs.iter().map(pq_input_size).sum();
+    let later_shared_pq_input_bytes: usize = later_shared_pq_inputs.iter().map(pq_input_size).sum();
 
-    // Scale the aggregate PQ size so both input types can share a partial action.
-    let tx_in_total_size = legacy_input_bytes + pq_input_bytes.div_ceil(PQ_INPUT_DISCOUNT);
+    // Scale the scripted PQ size so all inputs can share a partial action:
+    // ceiling((5 T + P + 5 S) / 800) is ceiling((T + S + ceiling(P / 5)) / 160).
+    let tx_in_total_size = legacy_input_bytes
+        + later_shared_pq_input_bytes
+        + scripted_pq_input_bytes.div_ceil(PQ_INPUT_DISCOUNT);
 
     let tx_out_total_size: usize = transaction
         .outputs()

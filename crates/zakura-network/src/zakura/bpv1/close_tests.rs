@@ -757,9 +757,7 @@ fn alternates_never_take_admitting_room_from_a_first_copy() {
 /// copy: the pending budget sheds it before it evicts any first copy.
 #[test]
 fn pending_alternates_give_way_before_a_first_copy_is_evicted() {
-    // A first copy needs room for its checks' copy too, so four of these
-    // and their checks fit only without the alternate.
-    const COINBASE: usize = 1_400_000;
+    const COINBASE: usize = 1_900_000;
     let now = Instant::now();
     let coding = Profile::W2.derive_coding(64, 2).unwrap();
     let big = |id: u8, root: u8| {
@@ -781,9 +779,8 @@ fn pending_alternates_give_way_before_a_first_copy_is_evicted() {
     copy_from(&mut table, now, big(0x40, 0xA2), b);
     table.assert_invariants();
 
-    // A fourth first copy and its checks' copy fit only without the
-    // alternate. Without the shed, the table would evict a first copy of
-    // `a`, the heaviest peer.
+    // A fourth first copy fits only without the alternate. Without the shed,
+    // the table would evict a first copy of `a`, the heaviest peer.
     let parked = park(&mut table, big(0x43, 0xA1), c);
     assert!(parked
         .events

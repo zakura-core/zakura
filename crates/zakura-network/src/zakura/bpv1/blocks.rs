@@ -2176,16 +2176,20 @@ pub struct BlockTable {
     paths: PeerPaths,
     /// Metadata currently in `HeaderAdmission` or `VerifyCommitment`.
     admitting: HashMap<block::Hash, AdmittingEntry>,
+    /// The envelope bytes of entries that left `admitting` while their
+    /// commitment check ran, by the check's work. The check holds a copy of
+    /// the envelope, so the bytes stay charged until its verdict.
+    admitting_checks: HashMap<WorkId, usize>,
     /// Index from `WorkId` to `block_id` for O(1) stale-work filtering.
     work_to_block: HashMap<WorkId, block::Hash>,
     /// Metadata whose parent header is missing, while its unknown-parent
     /// checks run and then while it waits for the parent (`bpv1-11`).
     pending: HashMap<block::Hash, PendingMetaEntry>,
-    /// Current byte charge of `pending`, plus the copies in `pending_checks`.
+    /// Current byte charge of `pending`, plus the bytes in `pending_checks`.
     pending_bytes: usize,
-    /// The envelope bytes each running unknown-parent check holds in its
-    /// copy, by work. A copy stays charged until its verdict, even after its
-    /// entry leaves.
+    /// The envelope bytes of entries that left `pending` while their
+    /// unknown-parent checks ran, by the checks' work. The checks hold a copy
+    /// of the envelope, so the bytes stay charged until their verdict.
     pending_checks: HashMap<WorkId, usize>,
     /// Admitted (and retired-in-window) blocks.
     blocks: HashMap<block::Hash, ActiveBlock>,
@@ -2214,6 +2218,7 @@ impl BlockTable {
             verified_hash: None,
             paths: PeerPaths::new().with_max_loss_ppm(config.holder_max_loss_ppm),
             admitting: HashMap::new(),
+            admitting_checks: HashMap::new(),
             work_to_block: HashMap::new(),
             pending: HashMap::new(),
             pending_bytes: 0,
@@ -2404,8 +2409,8 @@ impl BlockTable {
 
     /// Bytes the table retains: part charges, including the parts that a
     /// retired block's stripe jobs hold, pending and admitting metadata
-    /// with their alternates, the envelope copies that running unknown-parent
-    /// checks hold, each admitted block's `HeaderMeta`, the parts
+    /// with their alternates, the envelopes that running checks hold after
+    /// their entries left, each admitted block's `HeaderMeta`, the parts
     /// of blocks this node proposed, which it stores without a charge, and
     /// the parts its stripe jobs regenerated.
     pub fn retained_bytes(&self) -> u64 {
@@ -3031,8 +3036,13 @@ impl BlockTable {
                 };
                 release_admission_claim(step, block_id, reason);
                 if held {
-                    let copy = self.pending[&block_id].envelope.clone();
-                    self.check_unknown_parent(work_id, block_id, copy, step);
+                    self.work_to_block.insert(work_id, block_id);
+                    step.outputs.push(BlockOutput::CheckUnknownParent {
+                        work_id,
+                        block_id,
+                        envelope: self.pending[&block_id].envelope.clone(),
+                        top: self.top,
+                    });
                 }
             }
             HeaderAdmissionResult::PeerInvalid => {
@@ -3072,10 +3082,10 @@ impl BlockTable {
         verdict: UnknownParentVerdict,
         step: &mut BlockStep,
     ) {
-        // The verdict arrives after the checks dropped their copy, even when
-        // the entry left first.
-        if let Some(copy) = self.pending_checks.remove(&work_id) {
-            self.pending_bytes -= copy;
+        // The checks dropped their copy before the verdict. An entry that
+        // left first kept its envelope's bytes charged until now.
+        if let Some(bytes) = self.pending_checks.remove(&work_id) {
+            self.pending_bytes -= bytes;
         }
         let Some(block_id) = self.work_to_block.remove(&work_id) else {
             return;
@@ -3087,8 +3097,9 @@ impl BlockTable {
         else {
             return;
         };
+        // The checks hold no copy now, so removing the entry frees its bytes.
+        entry.checking = None;
         if verdict == UnknownParentVerdict::Park {
-            entry.checking = None;
             if retries_admission(entry.best_moves, self.best_moves, entry.received_at, now) {
                 let entry = self
                     .remove_pending(block_id)
@@ -3187,11 +3198,12 @@ impl BlockTable {
     }
 
     /// Bytes held in metadata in header admission, its unknown-parent checks,
-    /// or the commitment check.
+    /// or the commitment check, including envelopes in `admitting_checks`.
     fn admitting_bytes(&self) -> usize {
         self.admitting
             .values()
             .map(AdmittingEntry::charged_bytes)
+            .chain(self.admitting_checks.values().copied())
             .sum()
     }
 
@@ -3213,9 +3225,6 @@ impl BlockTable {
     /// sender would, the new entry is refused instead. So a peer flooding
     /// headers with unknown parents displaces only its own entries, and every
     /// dropped entry falls back to header sync and block sync.
-    ///
-    /// An entry whose checks start needs room for their copy of its envelope
-    /// too ([`Self::check_unknown_parent`]).
     fn insert_pending(
         &mut self,
         block_id: block::Hash,
@@ -3223,11 +3232,6 @@ impl BlockTable {
         step: &mut BlockStep,
     ) -> bool {
         let bytes = entry.envelope.estimated_bytes();
-        let needed = if entry.checking.is_some() {
-            bytes.saturating_mul(2)
-        } else {
-            bytes
-        };
         let (held, _) = self.pending_held_by(entry.from_peer);
         let mut admit = held < MAX_PENDING_META_PER_PEER;
         // First copies compete only with first copies: alternate envelopes
@@ -3242,7 +3246,7 @@ impl BlockTable {
         };
         while admit
             && (self.pending.len() >= MAX_PENDING_META_COUNT
-                || first_copy_bytes(self).saturating_add(needed) > MAX_PENDING_META_BYTES)
+                || first_copy_bytes(self).saturating_add(bytes) > MAX_PENDING_META_BYTES)
         {
             let (own_count, own_bytes) = self.pending_held_by(entry.from_peer);
             let after_insert = (own_count + 1, own_bytes.saturating_add(bytes));
@@ -3278,11 +3282,11 @@ impl BlockTable {
             &mut self.pending,
             |e| &mut e.later,
             self.pending_bytes,
-            needed,
+            bytes,
             MAX_PENDING_META_BYTES,
         );
         entry.later.keep_within(
-            MAX_PENDING_META_BYTES.saturating_sub(self.pending_bytes.saturating_add(needed)),
+            MAX_PENDING_META_BYTES.saturating_sub(self.pending_bytes.saturating_add(bytes)),
         );
         self.pending_bytes = self.pending_bytes.saturating_add(entry.charged_bytes());
         for (peer, session_gen) in
@@ -3298,36 +3302,19 @@ impl BlockTable {
         true
     }
 
-    /// Queues the unknown-parent checks of `block_id`'s pending entry under
-    /// `work_id`. `copy` is the envelope the checks hold. The pending budget
-    /// charges it until their verdict, even if the entry leaves first.
-    fn check_unknown_parent(
-        &mut self,
-        work_id: WorkId,
-        block_id: block::Hash,
-        copy: Box<MetaEnvelope>,
-        step: &mut BlockStep,
-    ) {
-        let bytes = copy.estimated_bytes();
-        self.pending_checks.insert(work_id, bytes);
-        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
-        self.work_to_block.insert(work_id, block_id);
-        step.outputs.push(BlockOutput::CheckUnknownParent {
-            work_id,
-            block_id,
-            envelope: copy,
-            top: self.top,
-        });
-    }
-
     /// Removes a pending entry, its byte charge, and its check's work index.
-    /// The copy a running check holds stays charged until its verdict.
+    /// While the entry's checks run, they hold a copy of its envelope, so the
+    /// envelope's bytes stay charged in `pending_checks` until their verdict.
     fn remove_pending(&mut self, block_id: block::Hash) -> Option<PendingMetaEntry> {
         let entry = self.pending.remove(&block_id)?;
-        self.pending_bytes = self.pending_bytes.saturating_sub(entry.charged_bytes());
+        let mut freed = entry.charged_bytes();
         if let Some(work_id) = entry.checking {
             self.work_to_block.remove(&work_id);
+            let copy = entry.envelope.estimated_bytes();
+            self.pending_checks.insert(work_id, copy);
+            freed -= copy;
         }
+        self.pending_bytes = self.pending_bytes.saturating_sub(freed);
         Some(entry)
     }
 
@@ -3382,6 +3369,9 @@ impl BlockTable {
         rng_seed: u64,
         step: &mut BlockStep,
     ) {
+        // The check dropped its copy before the verdict. An entry that left
+        // first kept its envelope's bytes charged until now.
+        self.admitting_checks.remove(&work_id);
         let Some(block_id) = self.work_to_block.remove(&work_id) else {
             return;
         };
@@ -3550,12 +3540,11 @@ impl BlockTable {
     ///
     /// The binding check is a pure function of the envelope, so each session
     /// whose copy equals the failed envelope sent the failed binding. The
-    /// alternate keeps the entry's deadline and its best-header count. Its
-    /// new owner is the first of its senders below
-    /// [`MAX_PENDING_META_PER_PEER`] (`bpv1-11`). An alternate whose senders
-    /// are all at that cap, or that doesn't fit the pending budget with its
-    /// checks' copy, is rejected without fault, and the next one takes its
-    /// place. The entry's other alternates give way to that copy.
+    /// alternate keeps the entry's place in the pending budget, its deadline
+    /// and its best-header count. Its new owner is the first of its senders
+    /// below [`MAX_PENDING_META_PER_PEER`] (`bpv1-11`). An alternate whose
+    /// senders are all at that cap is rejected without fault, and the next
+    /// one takes its place.
     fn handle_unknown_parent_binding_failed(
         &mut self,
         block_id: block::Hash,
@@ -3573,14 +3562,9 @@ impl BlockTable {
             let Some((envelope, mut senders)) = next else {
                 return;
             };
-            let fits = self
-                .pending_bytes
-                .saturating_add(envelope.estimated_bytes().saturating_mul(2))
-                <= MAX_PENDING_META_BYTES;
             let below_cap = senders
                 .iter()
-                .position(|&(peer, _)| self.pending_held_by(peer).0 < MAX_PENDING_META_PER_PEER)
-                .filter(|_| fits);
+                .position(|&(peer, _)| self.pending_held_by(peer).0 < MAX_PENDING_META_PER_PEER);
             if let Some(index) = below_cap {
                 let owner = senders.remove(index);
                 senders.insert(0, owner);
@@ -3597,12 +3581,14 @@ impl BlockTable {
                 }
             }
         };
-        let first_copies = envelope.estimated_bytes().saturating_mul(2);
-        later.keep_within(
-            MAX_PENDING_META_BYTES.saturating_sub(self.pending_bytes.saturating_add(first_copies)),
-        );
         let work_id = alloc_work_id(&mut self.next_work_id);
-        let copy = envelope.clone();
+        self.work_to_block.insert(work_id, block_id);
+        step.outputs.push(BlockOutput::CheckUnknownParent {
+            work_id,
+            block_id,
+            envelope: envelope.clone(),
+            top: self.top,
+        });
         let entry = PendingMetaEntry {
             envelope,
             from_peer,
@@ -3611,9 +3597,9 @@ impl BlockTable {
             checking: Some(work_id),
             ..entry
         };
+        // The failed entry's charge covered the alternate, so it still fits.
         self.pending_bytes = self.pending_bytes.saturating_add(entry.charged_bytes());
         self.pending.insert(block_id, entry);
-        self.check_unknown_parent(work_id, block_id, copy, step);
     }
 
     /// Frees a concurrent-block slot if every slot is taken.
@@ -3763,6 +3749,12 @@ impl BlockTable {
         // pending work then finds no entry and does nothing (bpv1-50).
         if let Some(copy) = self.admitting.remove(&block_id) {
             self.work_to_block.remove(&copy.work_id);
+            // A running commitment check holds a copy of the envelope, so its
+            // bytes stay charged until the check's verdict.
+            if copy.stage == AdmittingStage::WaitingCommitment {
+                self.admitting_checks
+                    .insert(copy.work_id, copy.envelope.estimated_bytes());
+            }
             release_admission_claim(step, block_id, ClaimRelease::Committed);
         }
         step.events.push(BlockEvent::BlockAdmitted { block_id });

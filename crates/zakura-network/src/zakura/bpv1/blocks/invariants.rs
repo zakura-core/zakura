@@ -22,7 +22,8 @@ impl BlockTable {
             self.pending_bytes,
             MAX_PENDING_META_BYTES
         );
-        // Running checks' copies stay charged after their entries leave.
+        // Envelopes that running checks hold stay charged after their
+        // entries leave.
         let recomputed_pending: usize = self
             .pending
             .values()

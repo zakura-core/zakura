@@ -17,7 +17,10 @@ use zakura_chain::{
 };
 use zakura_node_services::body_claims::SharedBodyClaims;
 use zakura_quic::NodeId;
-use zakura_rt::{collections::HashSet, time::Instant};
+use zakura_rt::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use super::{
     blocks::*,
@@ -27,7 +30,9 @@ use super::{
     paths::{PathDirection, PathEstimate, PeerPaths, DEFAULT_UNMEASURED_RATE_BPS},
     peer::{PartAuth, PeerConfig},
     ports::BlockFallbackPort,
-    profile::{Coding, Profile},
+    profile::{
+        Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
+    },
     proposer::*,
     test_support::{
         admit_meta, admit_meta_seeded, admit_work, assert_claim_precedes_admission,
@@ -649,29 +654,48 @@ fn bpv1_75_running_unknown_parent_checks_never_refuse_viable_metadata() {
     table.assert_invariants();
 }
 
-/// Unknown-parent checks hold their own copy of the envelope until their
-/// verdict. The pending budget, and the retained bytes the `Propagation`
-/// lease covers, charge that copy from the checks' start, and keep it
-/// charged when the entry leaves before the verdict.
+/// Steps `MetaReceived` for `envelope` from `peer`, then answers its header
+/// admission with an unknown parent. The step starts the unknown-parent
+/// checks of a held entry.
+fn park_checking(
+    table: &mut BlockTable,
+    now: Instant,
+    envelope: Box<MetaEnvelope>,
+    peer: NodeId,
+) -> BlockStep {
+    let received = table.step(
+        now,
+        BlockInput::MetaReceived {
+            envelope,
+            from_peer: peer,
+            session_gen: 1,
+        },
+    );
+    header_result(
+        table,
+        now,
+        &received,
+        HeaderAdmissionResult::MissingParent {
+            parent_hash: block::Hash([0xEE; 32]),
+        },
+    )
+}
+
+/// Unknown-parent checks hold a copy of the envelope until their verdict.
+/// The entry's charge covers that copy while the entry lives. An entry that
+/// ages out during its checks leaves its envelope's bytes charged until the
+/// verdict.
 #[test]
-fn an_unknown_parent_check_keeps_its_copy_charged_until_its_verdict() {
+fn a_pending_entry_aged_out_during_its_checks_stays_charged_until_their_verdict() {
     let now = Instant::now();
     let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
     let coding = Profile::TINY.derive_coding(64, 2).unwrap();
     let block_id = block::Hash([0xF3; 32]);
     let envelope = make_envelope(block_id, coding, [0xAA; 32], node_id(2));
     // Widening usize to u64 is lossless on supported targets.
-    let copy = envelope.estimated_bytes() as u64;
-    let received = receive(&mut table, now, envelope);
-    let checking = header_result(
-        &mut table,
-        now,
-        &received,
-        HeaderAdmissionResult::MissingParent {
-            parent_hash: block::Hash([0xEE; 32]),
-        },
-    );
-    assert_eq!(table.retained_bytes(), 2 * copy, "the entry and its copy");
+    let bytes = envelope.estimated_bytes() as u64;
+    let checking = park_checking(&mut table, now, envelope, node_id(2));
+    assert_eq!(table.retained_bytes(), bytes);
     table.assert_invariants();
 
     let later = now + PENDING_META_AGE;
@@ -680,11 +704,136 @@ fn an_unknown_parent_check_keeps_its_copy_charged_until_its_verdict() {
         .events
         .contains(&BlockEvent::MetaPendingAged { block_id }));
     assert_eq!(table.pending_meta_len(), 0);
-    assert_eq!(table.retained_bytes(), copy, "the running check's copy");
+    assert_eq!(table.retained_bytes(), bytes, "the running checks' copy");
     table.assert_invariants();
 
     unknown_parent_checked(&mut table, later, &checking, UnknownParentVerdict::Park);
     assert_eq!(table.retained_bytes(), 0);
+    table.assert_invariants();
+}
+
+/// An entry evicted during its unknown-parent checks frees its count at
+/// once, and its envelope's bytes at the checks' verdict.
+#[test]
+fn a_pending_entry_evicted_during_its_checks_stays_charged_until_their_verdict() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    let envelope = |peer: u8, index: u8| {
+        let mut id = [0xF4; 32];
+        (id[0], id[1]) = (peer, index);
+        make_envelope(block::Hash(id), coding, [0xAA; 32], node_id(1))
+    };
+    // Widening usize to u64 is lossless on supported targets.
+    let bytes = envelope(0, 0).estimated_bytes() as u64;
+    // Sixteen peers fill the pending count, and every entry's checks run.
+    let peers = MAX_PENDING_META_COUNT / MAX_PENDING_META_PER_PEER;
+    let mut checking = HashMap::new();
+    for peer in 0..peers {
+        // Narrowing is lossless: the pending count bounds both indices.
+        let (peer, max) = (peer as u8 + 10, MAX_PENDING_META_PER_PEER as u8);
+        for index in 0..max {
+            let step = park_checking(&mut table, now, envelope(peer, index), node_id(peer));
+            checking.insert(envelope(peer, index).block_id, step);
+        }
+    }
+    let full = table.retained_bytes();
+    assert_eq!(full, MAX_PENDING_META_COUNT as u64 * bytes);
+
+    let newcomer = park_checking(&mut table, now, envelope(0xF0, 0), node_id(0xF0));
+    let evicted = newcomer
+        .events
+        .iter()
+        .find_map(|e| match e {
+            BlockEvent::MetaPendingDropped { block_id } => Some(*block_id),
+            _ => None,
+        })
+        .expect("the heaviest peer loses its oldest entry");
+    assert_eq!(table.pending_meta_len(), MAX_PENDING_META_COUNT);
+    assert_eq!(
+        table.retained_bytes(),
+        full + bytes,
+        "the evicted checks' copy"
+    );
+    table.assert_invariants();
+
+    unknown_parent_checked(
+        &mut table,
+        now,
+        &checking[&evicted],
+        UnknownParentVerdict::Park,
+    );
+    assert_eq!(table.retained_bytes(), full);
+    table.assert_invariants();
+}
+
+/// decision-23: the pending budget holds four maximum envelopes while their
+/// unknown-parent checks run.
+#[test]
+fn four_maximum_envelopes_fit_the_pending_budget_while_their_checks_run() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    let coding = Profile::W2.derive_coding(64, 2).unwrap();
+    for peer in 2..6 {
+        let mut envelope = make_envelope(block::Hash([peer; 32]), coding, [0xAA; 32], node_id(1));
+        // The largest header, paths, and the coinbase that fills the rest of
+        // a maximum block: the count prefix is one byte.
+        envelope.header_bytes.resize(W2_MAX_HEADER_BYTES, 0);
+        let body = usize::try_from(coding.body_bytes).unwrap();
+        let coinbase = W2_MAX_COINBASE_BYTES - W2_MAX_HEADER_BYTES - 1 - body;
+        envelope.binding.coinbase = vec![0x01; coinbase];
+        envelope.binding.txid_siblings = vec![[0; 32]; W2_MAX_COMMITMENT_PATH_DEPTH];
+        envelope.binding.auth_siblings = vec![[0; 32]; W2_MAX_COMMITMENT_PATH_DEPTH];
+        assert!(envelope.estimated_bytes() > MetaEnvelope::MAX_ESTIMATED_BYTES - 8 * 1024);
+        let parked = park_checking(&mut table, now, envelope, node_id(peer));
+        assert!(parked
+            .outputs
+            .iter()
+            .any(|o| matches!(o, BlockOutput::CheckUnknownParent { .. })));
+        assert!(parked
+            .events
+            .iter()
+            .all(|e| !matches!(e, BlockEvent::MetaPendingDropped { .. })));
+    }
+    assert_eq!(table.pending_meta_len(), 4);
+    table.assert_invariants();
+}
+
+/// A local solve ends a peer copy's admission while its commitment check
+/// runs. The check holds a copy of the envelope, so the admitting budget
+/// keeps the envelope's bytes charged until the check's verdict.
+#[test]
+fn a_local_solve_during_a_commitment_check_keeps_its_envelope_charged() {
+    let encoded = encode_body(&Profile::TINY, &[0x22; 128], 2).unwrap();
+    let block_id = block::Hash([44; 32]);
+    let envelope = || make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1));
+    // Widening usize to u64 is lossless on supported targets.
+    let bytes = envelope().estimated_bytes() as u64;
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let received = receive(&mut table, now, envelope());
+    let checking = header_result(
+        &mut table,
+        now,
+        &received,
+        HeaderAdmissionResult::Admitted {
+            height: 1,
+            parent_hash: TEST_TIP_HASH,
+        },
+    );
+    table.step(
+        now,
+        BlockInput::BlockAdmittedLocal {
+            height: 1,
+            envelope: envelope(),
+            parts: encoded.parts.clone(),
+        },
+    );
+    let solved = table.retained_bytes();
+    table.assert_invariants();
+
+    commitment_ok(&mut table, now, &checking);
+    assert_eq!(table.retained_bytes(), solved - bytes);
     table.assert_invariants();
 }
 

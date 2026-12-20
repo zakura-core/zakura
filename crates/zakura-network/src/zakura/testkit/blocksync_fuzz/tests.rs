@@ -1085,7 +1085,10 @@ async fn fuzz_lossy_peer() {
     run_checked("fuzz_lossy_peer", scenario, 32).await;
 }
 
-/// Many peers race against a tight shared request budget.
+/// Many peers race against block sync's tight pool cap. Above the commit
+/// window, requests and the bodies they bring lease `Consumer::BlockSync`,
+/// so the cap bounds that lease, not the request bytes in flight. Requests
+/// in the commit window lease `Consumer::Consensus`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fuzz_multi_peer_tight_budget() {
     let blocks = 400;
@@ -1107,13 +1110,13 @@ async fn fuzz_multi_peer_tight_budget() {
         burst: None,
     };
     scenario.deadline = Duration::from_secs(60);
-    let (_, report) = run_checked("fuzz_multi_peer_tight_budget", scenario, 128).await;
+    let (outcome, _) = run_checked("fuzz_multi_peer_tight_budget", scenario, 128).await;
 
     // Ensure the bound is exercised.
     assert!(
-        report.peak_budget_reserved >= byte_ceiling / 2,
-        "the tight budget should bind under 8-peer contention (reserved {} of {} B)",
-        report.peak_budget_reserved,
+        outcome.peak_block_sync_leased >= byte_ceiling / 2,
+        "the tight cap should bind under 8-peer contention (block sync leased {} of {} B)",
+        outcome.peak_block_sync_leased,
         byte_ceiling,
     );
 }

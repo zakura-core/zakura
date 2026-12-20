@@ -1036,8 +1036,6 @@ impl Sequencer {
             self.detached_submission_decoded_attributed_memory_bytes = self
                 .detached_submission_decoded_attributed_memory_bytes
                 .saturating_sub(decoded_attributed_memory_bytes);
-            self.payload_changes
-                .push(PayloadChange::EndSubmission(token));
         }
         self.decrement_submitted_apply(height, hash);
         true
@@ -1108,8 +1106,6 @@ impl Sequencer {
                 self.detached_submission_decoded_attributed_memory_bytes = self
                     .detached_submission_decoded_attributed_memory_bytes
                     .saturating_sub(submission.decoded_attributed_memory_bytes);
-                self.payload_changes
-                    .push(PayloadChange::EndSubmission(token));
             }
         }
     }
@@ -1178,8 +1174,8 @@ impl Sequencer {
 
     /// The payload change for `applying` leaving `applying`. While the
     /// driver still holds its submission, the submission detaches and the
-    /// body's lease follows the driver's decoded block until the exact
-    /// completion arrives. Otherwise the payload releases.
+    /// body's lease follows the driver's decoded block. Otherwise the payload
+    /// releases.
     fn leave_applying(&mut self, applying: &ApplyingBlock) -> PayloadChange {
         let detached = applying
             .submitted
@@ -1188,7 +1184,6 @@ impl Sequencer {
         match detached {
             Some(decoded_bytes) => PayloadChange::Detach {
                 id: applying.body.id,
-                token: applying.token,
                 decoded_bytes,
             },
             None => PayloadChange::Release(applying.body.id),

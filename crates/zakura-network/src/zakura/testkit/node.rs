@@ -546,6 +546,7 @@ impl ZakuraTestNodeBuilder {
             advertised_services,
             &handshake_config,
             self.limits.max_connections,
+            self.limits.total_connections(),
             0,
             supervisor.subscribe(),
         )?;

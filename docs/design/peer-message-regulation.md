@@ -151,6 +151,10 @@ one response slot per 4 KiB of output budget, rounded up. This ratio is a sizing
 allocator measurement. Adoption must measure throughput for tiny responses. Requests waiting for
 output capacity retain their commitments and remain bounded by the session's commitment limit.
 
+With a memory pool, a lease from the `Serving` consumer replaces the node response slot and the node
+output bytes. Each lease holds at least one response slot's 4 KiB until the final transport write,
+so the consumer's byte cap bounds the count of unsent responses node-wide.
+
 Waiting requests do not allocate response channels. The serving task creates each channel only
 after it takes capacity, and puts its receiver in the ordered output before starting the work.
 This preserves request order without charging every waiting commitment for a channel buffer.

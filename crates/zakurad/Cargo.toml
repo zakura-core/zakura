@@ -312,7 +312,7 @@ enum_variant_missing = "warn"
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [[bench]]
 name = "mempool_eviction"

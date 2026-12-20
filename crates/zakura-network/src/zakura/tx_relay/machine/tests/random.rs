@@ -32,8 +32,8 @@ use zakura_node_services::mempool::port::{
 
 use super::{body, script_len, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
-    body_lease, peer::Hello, wanted::Memory, FanOut, Paid, PeerKey, RelayEffect, SessionId,
-    Unfunded, Unreserved, Verdict, WaiterId, ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
+    body_lease, peer::Hello, wanted::Memory, CallId, FanOut, Granted, Paid, PeerKey, RelayEffect,
+    SessionId, Unfunded, Unreserved, Verdict, WaiterId, ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
 };
 
 /// The ids a run's peers announce.
@@ -63,7 +63,7 @@ const REACHED: &str = "reserve; ask; submit; release; fetch failed; advert; have
     verdict Rejected cached, Cooldown; verdict Rejected cached, Ban; verdict NoRoom;
     verdict LocalFault; verdict LocalFault(Stopped); request ended: body read;
     request ended: body not read; request ended: not found; request ended: session ended;
-    claim below the need;
+    claim below the need; part full; part freed; grant to a full part;
     added; removed Mined; removed Evicted; removed Reset; removed Deactivated; refused;
     resync; pool off; pool on";
 
@@ -315,6 +315,9 @@ impl Run {
         if claimed_below {
             self.bench.tracker.saw("claim below the need");
         }
+        if !self.parts_full().is_empty() {
+            self.bench.tracker.saw("part full");
+        }
         self.flush();
     }
 
@@ -417,7 +420,10 @@ impl Run {
         let state = self.bench.machine.session(session);
         let request = state.and_then(|state| state.requests.get(&id));
         let announced = request.map_or(SIZE, |request| request.size);
+        // The peer's bodies at the pool may fill its part.
+        let full = behaviour == Peer::Honest && self.holds(session) && self.rng.one_in(2);
         match (behaviour, self.rng.below(20)) {
+            _ if full => self.refused_at_arrival(session, id, announced, Unfunded::PeerPart),
             (Peer::Silent, _) => self.tick(),
             (Peer::Liar, _) | (Peer::Honest, 0..=2) => self.bench.not_found(session, id),
             (Peer::Honest, 3) => {
@@ -425,18 +431,22 @@ impl Run {
             }
             (Peer::Honest, 5) => self.bench.undecodable(session, id),
             (Peer::Honest, 6) => {
-                let unfunded = self.unfunded();
+                let unfunded = self.unfunded(session);
                 self.refused_at_arrival(session, id, announced, unfunded);
             }
             // A peer that announced a wrong size sends a body of that size,
-            // and contended memory drops it unread.
+            // and short memory drops it unread.
             (Peer::Honest, 8..=11) if announced != SIZE => {
-                let unfunded = Unfunded::Contended(0);
+                let unfunded = if self.rng.one_in(2) {
+                    Unfunded::Contended(0)
+                } else {
+                    Unfunded::OwnLimit(0)
+                };
                 self.refused_at_arrival(session, id, announced, unfunded);
             }
             (Peer::Honest, 7) => {
                 // This node has no memory for the decoded body.
-                let (body, unfunded) = (self.body(id), self.unfunded());
+                let (body, unfunded) = (self.body(id), self.unfunded(session));
                 self.bench.deliver_funded(session, id, body, Err(unfunded));
             }
             (Peer::Honest, other) => {
@@ -448,8 +458,8 @@ impl Run {
     }
 
     /// A body of `size` bytes, as `session`'s peer announced `id`, arrives,
-    /// and the IO can't take its lease, as `unfunded` says. A contended
-    /// refusal is of the lease the IO takes then.
+    /// and the IO can't take its lease, as `unfunded` says. A memory refusal
+    /// is of the lease the IO takes then.
     fn refused_at_arrival(
         &mut self,
         session: SessionId,
@@ -461,21 +471,32 @@ impl Run {
         let lease = wanted.map_or(body_lease(size), |entry| entry.memory.lease(size));
         let unfunded = match unfunded {
             Unfunded::Contended(_) => Unfunded::Contended(lease),
-            refusal @ (Unfunded::OwnLimit | Unfunded::PeerPart) => refusal,
+            Unfunded::OwnLimit(_) => Unfunded::OwnLimit(lease),
+            Unfunded::PeerPart => Unfunded::PeerPart,
         };
         self.bench.arrived_funded(session, id, size, Err(unfunded));
     }
 
-    /// Why the IO could not lease a body's bytes.
-    fn unfunded(&mut self) -> Unfunded {
-        match self.rng.below(4) {
-            0 => Unfunded::OwnLimit,
-            1 => Unfunded::PeerPart,
-            _ => {
-                let times = 1 + u64::try_from(self.rng.below(3)).expect("small");
-                Unfunded::Contended(times * u64::from(SIZE))
-            }
+    /// Why the IO could not lease the bytes of a body `session`'s peer
+    /// sent. The peer's part is full only while the core holds a body of
+    /// the peer's that awaits its verdict.
+    fn unfunded(&mut self, session: SessionId) -> Unfunded {
+        let kind = self.rng.below(4);
+        let times = 1 + u64::try_from(self.rng.below(3)).expect("small");
+        let need = times * u64::from(SIZE);
+        match kind {
+            0 if self.holds(session) => Unfunded::PeerPart,
+            1 => Unfunded::OwnLimit(need),
+            _ => Unfunded::Contended(need),
         }
+    }
+
+    /// Whether a body of `session`'s peer awaits its verdict.
+    fn holds(&self, session: SessionId) -> bool {
+        let peer = self.bench.machine.session(session).map(|state| state.peer);
+        self.bodies()
+            .iter()
+            .any(|(.., supplier)| peer == Some(*supplier))
     }
 
     /// The reactor task finds that memory freed for the bodies that waited
@@ -491,6 +512,38 @@ impl Run {
         let room = u64::try_from(self.rng.below(4)).expect("small") * u64::from(SIZE);
         self.note(|_| format!("the reactor task finds {room} bytes free"));
         self.bench.memory_freed_up_to(room);
+    }
+
+    /// The sessions whose peer's part of `Consumer::Tx` is full.
+    fn parts_full(&self) -> Vec<SessionId> {
+        let open = self.bench.tracker.open.keys();
+        let full = |session: &&SessionId| {
+            let state = self.bench.machine.session(**session);
+            state.is_some_and(|state| state.part_full)
+        };
+        open.filter(full).copied().collect()
+    }
+
+    /// The pool decides `waiter`'s body. The core lets go of the body, and
+    /// its lease's release may leave room in its peer's part: surely once
+    /// the peer holds no other body. The IO wakes the peer's sessions that
+    /// wait for room.
+    fn decide(&mut self, waiter: WaiterId, verdict: Verdict) {
+        let body = self.bench.tracker.bodies.get(&waiter);
+        let supplier = body.expect("a body awaiting its verdict").peer;
+        self.bench.verdict(waiter, verdict);
+        let holds = self.bodies().iter().any(|(.., peer)| *peer == supplier);
+        if holds && self.rng.one_in(2) {
+            return;
+        }
+        for session in self.parts_full() {
+            let state = self.bench.machine.session(session);
+            if state.is_some_and(|state| state.peer == supplier) {
+                self.note(|_| format!("{}'s part has room", session.0));
+                self.bench.tracker.saw("part freed");
+                self.bench.part_freed(session);
+            }
+        }
     }
 
     /// A peer answers something it was not asked for.
@@ -595,6 +648,16 @@ impl Run {
             7 => Err(Unreserved::Inactive),
             _ => self.bench.granted(false),
         };
+        self.answer(call, id, answer);
+    }
+
+    /// The pool answers `call`, for `id`, with `answer`.
+    fn answer(&mut self, call: CallId, id: UnminedTxId, answer: Result<Granted, Unreserved>) {
+        let caller = self.bench.caller(call);
+        let parked = caller.is_some_and(|caller| self.parts_full().contains(&caller));
+        if parked && answer.is_ok_and(|granted| !granted.cancelled) {
+            self.bench.tracker.saw("grant to a full part");
+        }
         self.note(|run| format!("call {} for {}: {answer:?}", call.0, run.name(id)));
         self.bench.answer(call, answer);
     }
@@ -644,7 +707,7 @@ impl Run {
             self.admitted.push(id);
         }
         self.note(|run| format!("waiter {} of {}: {verdict:?}", waiter.0, run.name(id)));
-        self.bench.verdict(waiter, verdict);
+        self.decide(waiter, verdict);
     }
 
     /// The pool cancels a fetch it no longer needs.
@@ -848,8 +911,7 @@ impl Run {
                 } else {
                     self.bench.granted(false)
                 };
-                self.note(|run| format!("call {} for {}: {answer:?}", call.0, run.name(id)));
-                self.bench.answer(call, answer);
+                self.answer(call, id, answer);
                 continue;
             }
             let answers = |session: &SessionId| self.peers.get(session) != Some(&Peer::Silent);
@@ -872,7 +934,7 @@ impl Run {
                     Verdict::Admitted
                 };
                 self.note(|run| format!("waiter {} of {}: {verdict:?}", waiter.0, run.name(id)));
-                self.bench.verdict(waiter, verdict);
+                self.decide(waiter, verdict);
                 continue;
             }
             if !self.admitted.is_empty() && !self.stopped {

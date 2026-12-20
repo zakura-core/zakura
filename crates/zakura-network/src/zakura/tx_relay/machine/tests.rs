@@ -117,6 +117,9 @@ pub(super) struct Bench {
     pub(super) effects: Vec<RelayEffect>,
     /// Every step's time and effects, while a test traces them.
     pub(super) steps: Option<Vec<(Duration, Vec<RelayEffect>)>>,
+    /// The sessions waiting for room in their peer's part after the last
+    /// step.
+    parked: Vec<SessionId>,
     script: usize,
     next_reservation: u64,
 }
@@ -154,6 +157,7 @@ impl Bench {
             tip,
             effects: Vec::new(),
             steps: None,
+            parked: Vec::new(),
             script: script_len(),
             next_reservation: 0,
         }
@@ -170,11 +174,27 @@ impl Bench {
     }
 
     /// Records the step `cause` started, and checks the machine after it.
+    /// A session that waited for room in its peer's part before the step
+    /// claims nothing in it.
     fn took(&mut self, cause: Cause) {
         self.effects = self.machine.take_effects();
         if let Some(steps) = &mut self.steps {
             steps.push((self.now, self.effects.clone()));
         }
+        for effect in &self.effects {
+            let claimer = match effect {
+                RelayEffect::Ask { session, .. } => Some(*session),
+                RelayEffect::Reserve { call, .. } => self.caller(*call),
+                _ => None,
+            };
+            assert!(
+                claimer.is_none_or(|session| !self.parked.contains(&session)),
+                "a session waiting for its part claims: {effect:?}"
+            );
+        }
+        let sessions = self.machine.session_ids();
+        let parked = sessions.filter(|s| self.machine.session(*s).is_some_and(|s| s.part_full));
+        self.parked = parked.collect();
         self.tracker
             .step(&cause, &self.effects, self.now, self.tip.height);
         self.machine.assert_invariants();
@@ -273,6 +293,13 @@ impl Bench {
     /// bytes.
     pub(super) fn memory_freed_up_to(&mut self, room: u64) {
         self.machine.memory_freed(self.now, |need| need <= room);
+        self.took(Cause::Other);
+    }
+
+    /// The IO finds room in `session`'s peer's part of `Consumer::Tx`.
+    pub(super) fn part_freed(&mut self, session: SessionId) {
+        self.parked.retain(|parked| *parked != session);
+        self.machine.part_freed(session, self.now);
         self.took(Cause::Other);
     }
 
@@ -563,6 +590,14 @@ impl Bench {
             .iter()
             .map(|(call, id)| (*call, *id))
             .collect()
+    }
+
+    /// The session whose reserve call `call` is, while it is unanswered.
+    pub(super) fn caller(&self, call: CallId) -> Option<SessionId> {
+        self.machine.session_ids().find(|session| {
+            let state = self.machine.session(*session);
+            state.is_some_and(|state| state.reserving.values().any(|r| r.call == call))
+        })
     }
 
     /// The unanswered reserve call for `id`.

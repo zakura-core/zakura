@@ -147,7 +147,9 @@ fn one_attempt_at_a_time_then_the_next_announcer() {
 /// What this node caused is no try: after a full pool, a body this node had
 /// no memory for, or a local fault the same peer is asked again, and after a
 /// cancelled fetch it keeps the id, though its request on the wire holds it
-/// back.
+/// back. A body its peer's part had no room for is no try either: the peer
+/// keeps the id, and the other holder is asked while the peer waits for its
+/// part.
 #[test]
 fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
     /// How the first peer's attempt ends.
@@ -196,16 +198,20 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
             Unfunded | PartFull => {
                 // `End::Unfunded` hides the machine's `Unfunded` here.
                 let unfunded = if end == Unfunded {
-                    super::super::Unfunded::OwnLimit
+                    super::super::Unfunded::OwnLimit(body_lease(SIZE))
                 } else {
                     super::super::Unfunded::PeerPart
                 };
                 assert!(!bench.arrived_funded(first, id, SIZE, Err(unfunded)));
                 assert!(bench.closes().is_empty(), "the peer did nothing wrong");
+                if end == Unfunded {
+                    // The id waits for memory, not time.
+                    bench.memory_freed();
+                }
             }
             NoRoom => {}
         }
-        let tried = !matches!(end, NoRoom | Unfunded | Fault | Cancelled);
+        let tried = !matches!(end, NoRoom | Unfunded | PartFull | Fault | Cancelled);
         assert_eq!(holds(&bench, first, id), !tried, "{end:?}: a try drops it");
         while bench.calls().is_empty() {
             assert!(bench.next(), "{end:?}: the id is asked about again");
@@ -220,47 +226,81 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
     }
 }
 
-/// F-1160: a body that its peer's part of `Consumer::Tx` has no room for is
-/// that peer's try, and holds back no other holder. The first holder's part
-/// is full when its body arrives. The second holder is asked at once, with
-/// no retry delay, and the first holder is not asked again.
+/// F-1162: a body that its peer's part of `Consumer::Tx` has no room for
+/// holds back only that peer, and is no try. The honest holder's part is
+/// full when its body arrives. The other holder, which never answers, is
+/// asked at once, with no retry delay, and its deadline is its try. Time
+/// alone asks the honest holder nothing. Once its part has room, it is
+/// asked again.
 #[test]
-fn a_full_peer_part_is_its_try_and_delays_no_other_holder() {
+fn a_full_peer_part_holds_back_only_that_peer() {
     let mut bench = Bench::new();
     let id = bench.id(0);
-    let (first, second) = (bench.join(1), bench.join(2));
-    bench.have(first, &[id]);
-    bench.have(second, &[id]);
-    bench.fetch(first, id);
+    let (honest, silent) = (bench.join(1), bench.join(2));
+    bench.have(honest, &[id]);
+    bench.have(silent, &[id]);
+    bench.fetch(honest, id);
 
-    assert!(!bench.arrived_funded(first, id, SIZE, Err(Unfunded::PeerPart)));
+    assert!(!bench.arrived_funded(honest, id, SIZE, Err(Unfunded::PeerPart)));
     assert!(bench.closes().is_empty(), "the peer did nothing wrong");
-    assert!(!holds(&bench, first, id), "the full part was its try");
-    assert_eq!(called(&bench), vec![id], "the id is asked about at once");
-    bench.fetch(second, id);
+    assert!(holds(&bench, honest, id), "a full part is no try");
+    assert_eq!(
+        called(&bench),
+        vec![id],
+        "the other holder is asked at once"
+    );
+    bench.fetch(silent, id);
+    assert!(bench.next(), "the silent holder's deadline passes");
+    assert!(!holds(&bench, silent, id), "the missed deadline is its try");
+
+    bench.tick(60 * RETRY_FIRST);
+    assert!(
+        called(&bench).is_empty(),
+        "the honest holder waits for its part"
+    );
+    bench.part_freed(honest);
+    bench.fetch(honest, id);
 }
 
-/// F-1160: a sole holder whose part of `Consumer::Tx` is full keeps the id.
-/// No other holder waits behind it, so it waits a retry delay rather than
-/// spend its try, and the same peer is asked again once its part may have
-/// room.
+/// F-1160: a sole holder whose part of `Consumer::Tx` is full keeps the id,
+/// and waits for room in its part, not for time. Once its part has room,
+/// the same peer is asked again.
 #[test]
-fn a_sole_holders_full_part_keeps_the_id_for_a_retry() {
+fn a_sole_holders_full_part_waits_for_its_part() {
     let mut bench = Bench::new();
     let id = bench.id(0);
     let holder = bench.join(1);
     bench.have(holder, &[id]);
     bench.fetch(holder, id);
-    let refused_at = bench.now;
 
     assert!(!bench.arrived_funded(holder, id, SIZE, Err(Unfunded::PeerPart)));
     assert!(holds(&bench, holder, id), "the sole holder keeps the id");
-    assert!(called(&bench).is_empty(), "the id waits a retry delay");
-    while bench.calls().is_empty() {
-        assert!(bench.next(), "the retry delay ends");
-    }
-    assert!(bench.now >= refused_at + RETRY_FIRST);
+    bench.tick(60 * RETRY_FIRST);
+    assert!(called(&bench).is_empty(), "time alone asks nothing");
+    bench.part_freed(holder);
     bench.fetch(holder, id);
+}
+
+/// A reserve call that a session made before its peer's part filled asks
+/// for nothing once granted, and is no try. The session claims the id again
+/// once its part has room.
+#[test]
+fn a_grant_after_the_part_filled_asks_for_nothing() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.id(0), bench.id(1));
+    let holder = bench.join(1);
+    bench.have(holder, &[first, second]);
+    bench.fetch(holder, first);
+    let call = bench.call(second);
+    assert!(!bench.arrived_funded(holder, first, SIZE, Err(Unfunded::PeerPart)));
+
+    let granted = bench.granted(false);
+    bench.answer(call, granted);
+    assert!(bench.asked().is_empty(), "a full part asks for nothing");
+    assert!(holds(&bench, holder, second), "the grant is no try");
+    assert!(called(&bench).is_empty(), "the session claims nothing");
+    bench.part_freed(holder);
+    assert_eq!(called(&bench), vec![first, second]);
 }
 
 /// A peer that starts cooling claims nothing until its cooldown ends, so a
@@ -344,20 +384,20 @@ fn a_sole_holder_that_starts_cooling_keeps_the_id() {
     }
 }
 
-/// `02 §5`: a body short of memory that other consumers hold, at its
-/// arrival or once decoded, leaves its id waiting for memory, not for a
-/// retry delay: time alone never asks again. Once memory frees, the same
-/// peer is asked again, since this node's memory is no try. The table
-/// counts the id short of memory, which marks `Consumer::Tx` waiting, until
-/// its body goes to the pool. A body that the consumer's own limit refuses
-/// waits a retry delay and counts nothing.
+/// `02 §5`: a body short of memory, at its arrival or once decoded, leaves
+/// its id waiting for memory, not for a retry delay: time alone never asks
+/// again. Once memory frees, the same peer is asked again, since this
+/// node's memory is no try. While other consumers hold the memory, the
+/// table counts the id short of it, which marks `Consumer::Tx` waiting,
+/// until its body goes to the pool. A wait on `Consumer::Tx`'s own leases
+/// marks nothing (F-1160).
 #[test]
-fn an_id_short_of_contended_memory_waits_for_memory_not_time() {
+fn an_id_short_of_memory_waits_for_memory_not_time() {
     for (decoded, unfunded) in [
         (false, Unfunded::Contended(body_lease(SIZE))),
         (true, Unfunded::Contended(7)),
-        (false, Unfunded::OwnLimit),
-        (true, Unfunded::OwnLimit),
+        (false, Unfunded::OwnLimit(body_lease(SIZE))),
+        (true, Unfunded::OwnLimit(7)),
     ] {
         let case = format!("decoded {decoded}, {unfunded:?}");
         let mut bench = Bench::new();
@@ -378,15 +418,13 @@ fn an_id_short_of_contended_memory_waits_for_memory_not_time() {
             bench.closes().is_empty(),
             "{case}: the peer did nothing wrong"
         );
-        let wanted = bench.machine.wanted();
-        let Unfunded::Contended(need) = unfunded else {
-            assert!(!wanted.short_of_memory(), "{case}");
-            while bench.calls().is_empty() {
-                assert!(bench.next(), "{case}: a retry delay asks again");
-            }
-            continue;
+        let (need, marks) = match unfunded {
+            Unfunded::Contended(need) => (need, true),
+            Unfunded::OwnLimit(need) => (need, false),
+            Unfunded::PeerPart => unreachable!("a memory refusal"),
         };
-        assert!(wanted.short_of_memory(), "{case}");
+        let wanted = bench.machine.wanted();
+        assert_eq!(wanted.short_of_memory(), marks, "{case}");
         assert_eq!(wanted.memory_wait(), Some(need), "{case}");
 
         bench.tick(60 * RETRY_FIRST);
@@ -394,9 +432,10 @@ fn an_id_short_of_contended_memory_waits_for_memory_not_time() {
         bench.memory_freed();
         let wanted = bench.machine.wanted();
         assert_eq!(wanted.memory_wait(), None, "{case}");
-        assert!(
+        assert_eq!(
             wanted.short_of_memory(),
-            "{case}: the refetch is still short"
+            marks,
+            "{case}: a refetch for other consumers' memory is still short"
         );
         bench.fetch(session, id);
         assert!(bench.deliver(session, id, bench.tx(0)));
@@ -2044,7 +2083,12 @@ fn freed_memory_wakes_only_the_ids_whose_bodies_fit() {
     let memory = |id| wanted.entry(id).expect("still wanted").memory;
     assert_eq!(memory(small_id), Memory::Refetching { decoded: 0 });
     let need = body_lease(2 * SIZE);
-    assert_eq!(memory(large_id), Memory::Waiting { need, decoded: 0 });
+    let waiting = Memory::Waiting {
+        need,
+        decoded: 0,
+        contended: true,
+    };
+    assert_eq!(memory(large_id), waiting);
     assert_eq!(called(&bench), vec![small_id], "only the small id is asked");
     bench.fetch(small, small_id);
 
@@ -2160,33 +2204,42 @@ fn a_woken_id_whose_only_holder_cools_ends_the_memory_wait() {
 }
 
 /// `02 §5`: a body refused before it decoded proves no size, so it holds
-/// back only the holders that announced as much (F-1158). A liar announces
-/// a real id with an inflated size and sends junk of that length while
-/// memory is contended. The honest holder, which announced less, fetches
+/// back only the holders that announced as much, whether other consumers
+/// (F-1158) or `Consumer::Tx`'s own leases (F-1160) hold the memory. A liar
+/// announces a real id with an inflated size and sends junk of that length
+/// while memory is short. The honest holder, which announced less, fetches
 /// the id at once. Its own refusal lowers the need to its size, after which
 /// neither holder claims until that much frees.
 #[test]
 fn an_inflated_size_refused_at_arrival_holds_no_smaller_holder_back() {
-    let mut bench = Bench::new();
-    let id = bench.id(0);
-    let (liar, honest) = (bench.join(1), bench.join(2));
-    let inflated = 4 * SIZE;
-    bench.have_sized(liar, &[(id, inflated)]);
-    bench.have(honest, &[id]);
-    bench.fetch(liar, id);
-    let refusal = Unfunded::Contended(body_lease(inflated));
-    assert!(!bench.arrived_funded(liar, id, inflated, Err(refusal)));
+    let refusals: [fn(u64) -> Unfunded; 2] = [Unfunded::Contended, Unfunded::OwnLimit];
+    for refused in refusals {
+        let mut bench = Bench::new();
+        let id = bench.id(0);
+        let (liar, honest) = (bench.join(1), bench.join(2));
+        let inflated = 4 * SIZE;
+        bench.have_sized(liar, &[(id, inflated)]);
+        bench.have(honest, &[id]);
+        bench.fetch(liar, id);
+        let refusal = refused(body_lease(inflated));
+        assert!(!bench.arrived_funded(liar, id, inflated, Err(refusal)));
 
-    assert_eq!(called(&bench), vec![id], "the honest holder claims at once");
-    bench.fetch(honest, id);
-    let refusal = Unfunded::Contended(body_lease(SIZE));
-    assert!(!bench.arrived_funded(honest, id, SIZE, Err(refusal)));
-    assert!(called(&bench).is_empty(), "no holder claims again");
-    let wanted = bench.machine.wanted();
-    assert_eq!(wanted.memory_wait(), Some(body_lease(SIZE)));
+        let case = format!("{refusal:?}");
+        assert_eq!(
+            called(&bench),
+            vec![id],
+            "{case}: the honest holder claims at once"
+        );
+        bench.fetch(honest, id);
+        let refusal = refused(body_lease(SIZE));
+        assert!(!bench.arrived_funded(honest, id, SIZE, Err(refusal)));
+        assert!(called(&bench).is_empty(), "{case}: no holder claims again");
+        let wanted = bench.machine.wanted();
+        assert_eq!(wanted.memory_wait(), Some(body_lease(SIZE)), "{case}");
 
-    bench.memory_freed_up_to(body_lease(SIZE));
-    assert_eq!(called(&bench), vec![id]);
+        bench.memory_freed_up_to(body_lease(SIZE));
+        assert_eq!(called(&bench), vec![id], "{case}");
+    }
 }
 
 /// A refetch whose body finds no memory at its arrival knows only the bound

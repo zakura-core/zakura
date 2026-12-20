@@ -137,6 +137,10 @@ pub(crate) struct PeerState {
     /// or awaiting a verdict, with what its peer's ended sessions left. See
     /// the module docs' request limit.
     pub(crate) window: usize,
+    /// Its peer's part of `Consumer::Tx` had no room for the last body it
+    /// supplied, so it claims nothing until the IO finds room for that body
+    /// ([`super::Unfunded::PeerPart`]).
+    pub(crate) part_full: bool,
 }
 
 impl PeerState {
@@ -159,6 +163,7 @@ impl PeerState {
             reannounced: HashMap::default(),
             overflow: 0,
             window: INITIAL_WINDOW,
+            part_full: false,
         }
     }
 

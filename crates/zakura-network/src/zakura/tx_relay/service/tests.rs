@@ -813,7 +813,7 @@ async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
                 "the lease funds what the decode retains, then settles at the decoded size"
             );
             assert_eq!(
-                wiring.peer_tx.lock().get(&PeerKey(1)).copied(),
+                wiring.peer_tx.lock().held.get(&PeerKey(1)).copied(),
                 Some(decoded),
                 "the peer's charge settles with the lease"
             );
@@ -973,9 +973,11 @@ async fn a_short_body_from_a_cooling_peer_is_dropped_unleased() {
 /// F-901: a peer holds at most a quarter of the `Consumer::Tx` cap, and at
 /// least one largest body's arrival lease, in the bodies it delivered. A body
 /// past that is dropped unread with its reservation, and the peer is not
-/// faulted. No other peer holds the id, so the full part is no try
-/// (F-1160): the peer keeps the id, and the id waits a retry delay. Another
-/// peer's body still leases its bytes.
+/// faulted. A full part is no try and puts no delay on the id (F-1160,
+/// F-1162): the peer keeps the id, and its session claims nothing until a
+/// release leaves room in its part. Another peer's body still leases its
+/// bytes. Once the core lets go of a body that held the part, the release
+/// wakes the session, which asks for the id again.
 #[tokio::test]
 async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     let mut txs = transactions(2);
@@ -991,9 +993,9 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     // Bodies the core holds fill peer 1's part but for less than `tx_a`'s
     // arrival lease.
     let held = wiring.peer_tx.limit - body_lease(size_a) + 1;
-    let _held = wiring
+    let held = wiring
         .peer_tx
-        .try_charge(PeerKey(1), held)
+        .try_charge(PeerKey(1), held, &Arc::new(Notify::new()))
         .expect("the peer's part is empty");
     let mut full = Session::open(&wiring);
     full.deliver(hello()).await;
@@ -1015,8 +1017,12 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
             .shared
             .wanted
             .entry(id_a)
-            .is_some_and(|entry| entry.tried.is_empty() && entry.retry_delay.is_some()),
-        "the sole holder keeps the id for a retry"
+            .is_some_and(|entry| entry.tried.is_empty() && entry.retry_delay.is_none()),
+        "the peer keeps the id, and the id waits for no time"
+    );
+    assert!(
+        full.routine.machine.state.part_full,
+        "the session waits for its part"
     );
     assert_eq!(tx_leased(&memory_pool), 0);
     assert!(
@@ -1048,6 +1054,25 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     let decoded = tx_b.transaction().retained_memory_size_bytes();
     assert_eq!(reservation.tx_lease_bytes(), Some(decoded));
     assert_eq!(tx_leased(&memory_pool), decoded);
+
+    // The session's own loop hears the release, with no other input.
+    let Session {
+        routine,
+        cancel: _cancel,
+        data: _data,
+        _state,
+        _reports,
+        ..
+    } = full;
+    let (_to_data, data_recv) = framed_channel(8);
+    let (_to_state, state_recv) = framed_channel(8);
+    let run = tokio::spawn(routine.run(data_recv, state_recv));
+    drop(held);
+    let PoolCommand::Reserve { tx_id, .. } = next_command(&mut inbox).await else {
+        panic!("the session asks for the id again");
+    };
+    assert_eq!(tx_id, id_a);
+    run.abort();
 }
 
 /// `02 §5`: a body that finds no memory at its arrival because block sync
@@ -1407,6 +1432,74 @@ async fn a_refetch_leases_its_own_body_not_a_refused_inflated_size() {
     reactor.abort();
 }
 
+/// F-1160: a body that `Consumer::Tx`'s own cap refuses before it decoded
+/// proves no size, so it holds back only the holders that announced as
+/// much, and puts no retry delay on the id. Only `Consumer::Tx`'s own
+/// releases make room, so the wait marks `Consumer::Tx` waiting for
+/// nothing. A liar announces a real id with an inflated size and sends junk
+/// of that length while `Consumer::Tx`'s leases fill its cap but for less
+/// than the junk's lease. An honest peer that announces the real size
+/// claims the id at once, and its body reaches the core.
+#[tokio::test]
+async fn a_tx_cap_refusal_of_an_inflated_size_holds_no_honest_holder_back() {
+    use crate::zakura::memory::{ConsumerSpec, PoolConfig};
+
+    let tx = transactions(1).remove(0).transaction;
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
+    let inflated = 4 * size;
+    let have = |size| TxRelayMessage::Have(vec![(id, size, Amount::zero())]);
+    // `Consumer::Tx`'s cap is a quarter of the budget, below its half share.
+    let budget = 1 << 24;
+    let cap = budget / 4;
+    let memory_pool = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, cap, 1))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+    );
+    let _filled = memory_pool
+        .try_acquire(Consumer::Tx, None, cap - body_lease(inflated) + 1)
+        .expect("the cap has room");
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
+
+    let mut liar = Session::open(&wiring);
+    liar.deliver(hello()).await;
+    liar.deliver(have(inflated)).await;
+    let _refused = grant(&mut liar, &mut inbox, id, 1).await;
+    let junk = vec![0; usize::try_from(inflated).expect("fits usize")];
+    liar.deliver(TxRelayMessage::Tx { id, body: junk }).await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Released(ReservationId(1))
+    ));
+    assert_eq!(liar.cause.get(), None, "a full cap charges no one");
+    assert!(
+        !memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting,
+        "a wait on `Consumer::Tx`'s own leases marks nothing"
+    );
+
+    let peer = ZakuraPeerId::new(vec![2; 32]).expect("a valid id");
+    let mut honest = Session::open_as(&wiring, PeerKey(2), (peer, 2));
+    honest.deliver(hello()).await;
+    honest.deliver(have(size)).await;
+    assert!(
+        honest.routine.machine.state.reserving.contains_key(&id),
+        "the honest holder claims at once"
+    );
+    let _hold = grant(&mut honest, &mut inbox, id, 2).await;
+    honest
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Submit { .. }
+    ));
+}
+
 /// `02 §5`, F-1156: a body leases all that its decoded transaction can
 /// retain when it arrives, so the pool decides the whole body under one
 /// rule, before the decode runs.
@@ -1461,14 +1554,14 @@ async fn a_body_leases_its_whole_need_when_it_arrives() {
 }
 
 /// `02 §5`: a body whose decoded bytes exceed all that `Consumer::Tx` can
-/// ever lease, its floor and all of `S`, never fits. Its id waits a retry
-/// delay, as one refused by the consumer's own cap does. It never waits for
-/// memory, which no release can free, and marks `Consumer::Tx` waiting for
-/// nothing.
+/// ever lease, its floor and all of `S`, never fits. The plan rules this
+/// out, since `Consumer::Tx`'s floor is one largest body's arrival lease,
+/// so this pool gives it no floor. Its id waits for memory with no retry
+/// delay, as one refused by the consumer's own cap does, and marks
+/// `Consumer::Tx` waiting for nothing.
 #[tokio::test]
-async fn a_body_tx_can_never_hold_waits_a_retry_delay_not_memory() {
+async fn a_body_tx_can_never_hold_waits_as_its_own_cap_refused_it() {
     use crate::zakura::memory::{ConsumerSpec, PoolConfig};
-    use crate::zakura::tx_relay::machine::RETRY_FIRST;
 
     let tx = transactions(1).remove(0).transaction;
     let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
@@ -1518,14 +1611,10 @@ async fn a_body_tx_can_never_hold_waits_a_retry_delay_not_memory() {
     );
     let node = wiring.node.lock().expect("the node is never poisoned");
     let wanted = &node.shared.wanted;
-    assert_eq!(wanted.memory_wait(), None, "the id waits for no memory");
+    assert_eq!(wanted.memory_wait(), Some(body_lease(size)));
     assert!(!wanted.short_of_memory());
     let entry = wanted.entry(id).expect("the session still holds the id");
-    assert_eq!(
-        entry.retry_delay,
-        Some(RETRY_FIRST),
-        "the id waits a retry delay"
-    );
+    assert_eq!(entry.retry_delay, None, "the id waits no retry delay");
 }
 
 /// Sessions on a real connection. The simulator has no local QUIC endpoint.

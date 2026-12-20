@@ -104,7 +104,6 @@ sync-metrics = ["zakura-network/sync-metrics"]
 
 # Experimental internal miner support
 internal-miner = [
-    "dep:windows-sys",
     "zakura-chain/internal-miner",
     # TODO: move common code into zakura-chain or zakura-node-services and remove the RPC dependency
     "zakura-rpc/internal-miner",
@@ -313,7 +312,7 @@ enum_variant_missing = "warn"
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Threading"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [[bench]]
 name = "mempool_eviction"

@@ -826,8 +826,14 @@ fn lease_decoded_body(
 /// charge, because it is committed or its body is requested again, so the
 /// lease moves to `Consumer::BlockSync` first, as a receive drain does
 /// (mem-15). Only a full pool leaves part of it on Consensus.
+///
+/// A block that already left the pipeline belongs to state or legacy
+/// fallback, so its lease drops here and moves nothing. The driver takes a
+/// committed block out of the pipeline before it reports the commit.
 fn keep_with_block(block: OwnedBlock, lease: crate::zakura::memory::PoolLease) {
-    block.keep_in_pipeline(super::work_queue::drain_on_block_sync(lease));
+    if block.in_pipeline() {
+        block.keep_in_pipeline(super::work_queue::drain_on_block_sync(lease));
+    }
 }
 
 /// Count a Consensus refusal for a commit-window body, which mem-15 rules out.

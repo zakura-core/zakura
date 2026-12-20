@@ -668,6 +668,9 @@ async fn drive_mock_block_sync_actions(
                         .expect("synthetic submitted block has height");
                     let outcome = apply.apply(&block);
                     if outcome.result == BlockApplyResult::Committed {
+                        // The driver takes a committed block out of the
+                        // pipeline before it reports the commit.
+                        block.leave_pipeline();
                         if let Some(size) = corpus.size_at(height) {
                             stats.record_commit(height, size);
                         }

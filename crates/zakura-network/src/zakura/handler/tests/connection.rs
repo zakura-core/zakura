@@ -42,6 +42,9 @@ pub(in crate::zakura::handler) async fn connect_holding_credits_and_serve(
     let remote_id = address.id;
     let local_id = client.local_id();
     let connection = timeout(deadline, client.connect(address, &[alpn])).await??;
+    let pending_handshake = handler
+        .claim_pending_handshake(false)
+        .ok_or("the handler has a free pending-handshake permit")?;
     let local_peer = ZakuraPeerId::new(local_id.as_bytes().to_vec())?;
     let remote_peer = ZakuraPeerId::new(remote_id.as_bytes().to_vec())?;
     let conn = ZakuraConnTrace::without_peer(1);
@@ -83,6 +86,7 @@ pub(in crate::zakura::handler) async fn connect_holding_credits_and_serve(
                     ),
                     i_open_collision_winner: i_open_collision_winner(&local_id, &remote_id),
                     conn,
+                    pending_handshake,
                     control_handshake: None,
                     registration_report: None,
                     connection_token: None,

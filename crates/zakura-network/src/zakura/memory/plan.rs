@@ -11,7 +11,7 @@ use std::fmt;
 use thiserror::Error;
 use zakura_chain::{
     block::MAX_BLOCK_BYTES,
-    parameters::{Network, NetworkKind},
+    parameters::{testnet::Parameters as TestnetParameters, Network, NetworkKind},
 };
 use zakura_node_services::block_memory::{MAX_DECODED_BLOCK_BYTES, READ_RESULT_BLOCKS_PER_PEER};
 use zakura_quic::{NodeId, SOCKET_DATAGRAM_QUEUE_BYTES};
@@ -19,7 +19,9 @@ use zakura_rt::collections::HashMap;
 
 use super::{
     config::ByteSize,
-    draft::{BudgetDerivation, WORST_CHECKPOINT_RANGE_CHARGE_BYTES},
+    draft::{
+        BudgetDerivation, ADMISSION_CHARGE_PER_MAX_BLOCK, WORST_CHECKPOINT_RANGE_CHARGE_BYTES,
+    },
     Consumer, ConsumerSpec, MemoryPool, PoolConfig, Priority,
 };
 use crate::{
@@ -1159,11 +1161,7 @@ impl PlanTerms {
         } else {
             PROPAGATION_RESERVE_BYTES
         };
-        // The commit window holds one checkpoint range below the last
-        // checkpoint and the semantic window above it, which the decoded
-        // submission bound sizes (`block_sync::CommitWindow`).
-        let reserve_consensus =
-            WORST_CHECKPOINT_RANGE_CHARGE_BYTES.max(BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES);
+        let reserve_consensus = consensus_reserve(config, network);
         let mut consumers = [ConsumerSpec::default(); Consumer::COUNT];
         for (consumer, floor, cap) in [
             (
@@ -1246,9 +1244,57 @@ impl PlanTerms {
     }
 }
 
+/// The `Consumer::Consensus` reserve: the most the commit window holds
+/// (`block_sync::CommitWindow`). Below the last checkpoint the window holds
+/// one checkpoint range, and above it the semantic window, which the decoded
+/// submission bound sizes.
+fn consensus_reserve(config: &Config, network: &Network) -> u64 {
+    configured_checkpoint_range_charge(config, network)
+        .unwrap_or(WORST_CHECKPOINT_RANGE_CHARGE_BYTES)
+        .max(BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES)
+}
+
+/// Admission's charge for the widest range of `network`'s checkpoint list,
+/// or `None` when the checkpoint generator made the list.
+///
+/// The generator closes a range at `MAX_CHECKPOINT_BYTE_COUNT`, so a range
+/// of the Mainnet or Testnet list charges at most
+/// `WORST_CHECKPOINT_RANGE_CHARGE_BYTES`. A configured list has no byte
+/// bound, so every height of its widest range may hold a maximal block.
+/// Block sync submits at most `submitted_apply_limit` bodies at once, and a
+/// wider range never commits, so the charge counts at most that many heights.
+fn configured_checkpoint_range_charge(config: &Config, network: &Network) -> Option<u64> {
+    let checkpoints = match network {
+        Network::Mainnet => return None,
+        // A Testnet configured with `checkpoints = true` shares the built-in
+        // list, and `Arc` equality compares the pointers first.
+        Network::Testnet(params)
+            if params.checkpoints() == TestnetParameters::default().checkpoints() =>
+        {
+            return None
+        }
+        Network::Testnet(params) => params.checkpoints(),
+    };
+    let widest = checkpoints
+        .iter()
+        .zip(checkpoints.iter().skip(1))
+        .map(|((low, _), (high, _))| high.0.saturating_sub(low.0))
+        .max()
+        .unwrap_or(0);
+    let submitted =
+        u64::try_from(config.zakura.block_sync.submitted_apply_limit()).unwrap_or(u64::MAX);
+    Some(
+        u64::from(widest)
+            .min(submitted)
+            .saturating_mul(ADMISSION_CHARGE_PER_MAX_BLOCK),
+    )
+}
+
 /// The settings in `config` above their defaults that add to a fixed term or
 /// a reserve. With BPv1 on, its part buffer, its concurrent blocks and its
-/// decode workers size the `Propagation` reserve ([`PropagationReserve`]).
+/// decode workers size the `Propagation` reserve ([`PropagationReserve`]). A
+/// configured checkpoint list sizes the `Consensus` reserve
+/// ([`consensus_reserve`]).
 fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
     let zakura = &config.zakura;
     let memory = &zakura.memory_budget;
@@ -1329,6 +1375,16 @@ fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
             "[network.zakura.bpv1] decode_concurrency",
             bpv1.decode_concurrency.to_string(),
             default_bpv1.decode_concurrency.to_string(),
+        );
+    }
+    let generated_reserve =
+        WORST_CHECKPOINT_RANGE_CHARGE_BYTES.max(BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES);
+    let reserve = consensus_reserve(config, network);
+    if reserve > generated_reserve {
+        push(
+            "[network] network checkpoints",
+            format!("a configured list ({} reserved)", bytes(reserve)),
+            format!("a generated list, {} reserved", bytes(generated_reserve)),
         );
     }
     raised
@@ -1760,6 +1816,91 @@ mod tests {
         assert_eq!(
             lowered_plan.consumer_spec(Consumer::Sessions).floor,
             default_plan.consumer_spec(Consumer::Sessions).floor
+        );
+    }
+
+    /// F-1161: a configured checkpoint list has no byte bound, so the
+    /// `Consensus` reserve funds a maximal block at every height of its
+    /// widest range, up to the submission window. Generated lists keep the
+    /// default reserve, and a short plan names the configured list.
+    #[test]
+    fn a_configured_checkpoint_list_reserves_its_widest_range() {
+        use zakura_chain::{
+            block,
+            parameters::testnet::{ConfiguredCheckpoints, RegtestParameters},
+        };
+
+        let regtest = |heights: &[u32]| {
+            let genesis = Network::new_regtest(Default::default()).genesis_hash();
+            let checkpoints = std::iter::once((block::Height(0), genesis))
+                .chain(heights.iter().map(|&height| {
+                    // Any distinct non-null hash will do; only heights size the reserve.
+                    let mut hash = [0xAB; 32];
+                    hash[..4].copy_from_slice(&height.to_le_bytes());
+                    (block::Height(height), block::Hash(hash))
+                }))
+                .collect();
+            Network::new_regtest(RegtestParameters {
+                checkpoints: Some(ConfiguredCheckpoints::HeightsAndHashes(checkpoints)),
+                ..Default::default()
+            })
+        };
+        // A fork with `checkpoints = true` uses the generated Testnet list.
+        let fork = TestnetParameters::build()
+            .with_network_name("ReserveFork")
+            .expect("the name is valid")
+            .with_checkpoints(ConfiguredCheckpoints::Default(true))
+            .expect("the built-in list is valid")
+            .to_network()
+            .expect("the fork's parameters are valid");
+        let reserve = |network: &Network| {
+            MemoryPlan::size(256 * GIB, &zakura_cfg(network), network)
+                .expect("sizes")
+                .consumer_spec(Consumer::Consensus)
+                .floor
+        };
+
+        for network in [
+            Network::Mainnet,
+            Network::new_default_testnet(),
+            fork,
+            Network::new_regtest(Default::default()),
+            regtest(&[10, 20]),
+        ] {
+            assert_eq!(
+                reserve(&network),
+                BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES,
+                "{network:?}"
+            );
+        }
+
+        // 60 maximal blocks charge more than the decoded submission bound.
+        let wide = regtest(&[10, 70]);
+        assert_eq!(reserve(&wide), 60 * ADMISSION_CHARGE_PER_MAX_BLOCK);
+        assert!(reserve(&wide) > BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES);
+        // A range wider than the submission window never commits.
+        let limit = u64::try_from(Config::default().zakura.block_sync.submitted_apply_limit())
+            .expect("the default limit fits u64");
+        assert_eq!(
+            reserve(&regtest(&[1_000])),
+            limit * ADMISSION_CHARGE_PER_MAX_BLOCK
+        );
+
+        let narrow = regtest(&[10, 20]);
+        let narrow_minimum = MemoryPlan::size(256 * GIB, &zakura_cfg(&narrow), &narrow)
+            .expect("sizes")
+            .required_minimum_bytes();
+        let shortfall = MemoryPlan::size(narrow_minimum, &zakura_cfg(&wide), &wide)
+            .expect("sizes")
+            .shortfall
+            .expect("the wider reserve doesn't fit the narrow list's minimum");
+        assert_eq!(
+            shortfall
+                .raised_settings
+                .iter()
+                .map(|raised| raised.setting)
+                .collect::<Vec<_>>(),
+            ["[network] network checkpoints"]
         );
     }
 

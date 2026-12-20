@@ -1992,6 +1992,113 @@ mod tests {
         assert_eq!(pool.consumer_leased(Consumer::BlockSync), 0);
     }
 
+    /// F-1161: a configured checkpoint list has no byte bound, so its range
+    /// can hold more maximal blocks than the decoded submission bound. Under
+    /// the node's plan, every body of that range decodes on its Consensus
+    /// lease, so the checkpoint verifier gets the whole range and commits it.
+    #[test]
+    fn a_configured_lists_widest_range_decodes_on_the_consensus_reserve() {
+        use super::super::{
+            admission::{
+                submission_decode_admission, DESERIALIZED_MEM_FACTOR, SEMANTIC_COMMIT_WINDOW_BLOCKS,
+            },
+            reorder::{BodyFacts, BodyId},
+        };
+        use crate::zakura::memory::{Consumer, MemoryPlan};
+        use zakura_chain::parameters::{
+            testnet::{ConfiguredCheckpoints, RegtestParameters},
+            Network,
+        };
+
+        // More maximal blocks than the decoded submission bound holds.
+        const RANGE: u32 = SEMANTIC_COMMIT_WINDOW_BLOCKS + 7;
+        let hash = |height: u32| {
+            let mut bytes = [1; 32];
+            bytes[..4].copy_from_slice(&height.to_le_bytes());
+            block::Hash(bytes)
+        };
+        let genesis = Network::new_regtest(Default::default()).genesis_hash();
+        let network = Network::new_regtest(RegtestParameters {
+            checkpoints: Some(ConfiguredCheckpoints::HeightsAndHashes(vec![
+                (block::Height(0), genesis),
+                (block::Height(RANGE), hash(RANGE)),
+            ])),
+            ..Default::default()
+        });
+        let config = crate::Config {
+            network: network.clone(),
+            ..crate::Config::default()
+        };
+        let pool = MemoryPlan::size(16 << 30, &config, &network)
+            .expect("a regtest node's plan sizes")
+            .build_pool();
+        let mut sequencer = Sequencer::new(
+            block::Height(0),
+            config.zakura.block_sync.submitted_apply_limit(),
+        )
+        .with_commit_window(crate::zakura::CommitWindow::new(network.checkpoint_list()));
+        assert_eq!(sequencer.commit_window_top(), block::Height(RANGE));
+
+        let wire = block::MAX_BLOCK_BYTES;
+        let supplier = BlockSupplier {
+            peer: ZakuraPeerId::new(vec![1; 32]).expect("32 bytes form a peer id"),
+            conn_id: 0,
+        };
+        let mut leases = std::collections::BTreeMap::new();
+        for height in 1..=RANGE {
+            // A commit-window request leases its estimate from Consensus,
+            // and the body keeps that lease.
+            let mut lease = pool
+                .try_acquire(Consumer::Consensus, Some(1), wire)
+                .expect("the range's requests fit the reserve");
+            lease.label_height(height);
+            leases.insert(height, lease);
+            let accepted = sequencer.accept_buffered_body(
+                super::test_work_owner(),
+                zakura_header_chain::SourceId::from_digest([1; 32]),
+                block::Height(height),
+                hash(height),
+                hash(height - 1),
+                BodyFacts {
+                    id: BodyId(u64::from(height)),
+                    decoded_bytes: 0,
+                    raw_wire_bytes: Some(usize::try_from(wire).expect("a block fits usize")),
+                },
+                wire,
+                None,
+                supplier.clone(),
+            );
+            assert!(matches!(
+                accepted,
+                super::super::sequencer::AcceptOutcome::Buffered { .. }
+            ));
+        }
+        sequencer.drain_ready_into_applying();
+
+        let top = sequencer.commit_window_top();
+        let mut submitted = 0;
+        for height in sequencer.submittable_heights() {
+            let admission = submission_decode_admission(top, height);
+            assert_eq!(admission, Admission::PipelineExempt);
+            let body = sequencer
+                .submission_body(height)
+                .expect("a submittable height has a body");
+            let lease = leases.get_mut(&height.0).expect("every height leased");
+            let decoded = DESERIALIZED_MEM_FACTOR * wire;
+            super::lease_decoded_body(lease, wire + decoded, admission, &pool).unwrap_or_else(
+                |shortfall| panic!("Consensus funds height {}: {shortfall:?}", height.0),
+            );
+            sequencer
+                .prepare_submit(height, body.id, decoded)
+                .expect("the body was just materialized");
+            submitted += 1;
+        }
+        assert_eq!(
+            submitted, RANGE,
+            "the checkpoint verifier gets the whole range"
+        );
+    }
+
     fn retention_test_task() -> SequencerIO {
         let frontiers = genesis_frontiers();
         let (_body_tx, body_rx) = mpsc::channel(1);

@@ -77,20 +77,32 @@ pub async fn spawn_fifo_and_convert<
         .map_err(BoxError::from)
 }
 
+/// What a [`retaining`] future keeps alive for the work it starts.
+pub(crate) type Hold = Arc<dyn Any + Send + Sync>;
+
 tokio::task_local! {
-    /// What each Rayon task a future starts keeps until it ends. See [`retaining`].
-    static RETAINED: Arc<dyn Any + Send + Sync>;
+    /// What the work a future starts keeps until it ends. See [`retaining`].
+    static RETAINED: Hold;
 }
 
-/// Runs `future` so that each Rayon task it starts through [`spawn_fifo`] keeps `hold` until
-/// that task ends, even after `future` is dropped.
+/// Runs `future` so that the work it starts keeps `hold` until that work ends, even after
+/// `future` is dropped:
+///
+/// - each Rayon task it starts through [`spawn_fifo`] keeps `hold` until the task ends;
+/// - each batch verifier it sends an item keeps `hold` until the batch that verifies the item
+///   ends.
 ///
 /// A Rayon task runs to its end whether or not anyone still waits for it, and it holds what its
-/// closure captured until then. A caller that funds the memory such a task holds passes the
-/// funding as `hold`, so the funding ends with the last task that holds the memory, not when the
-/// caller stops waiting.
+/// closure captured until then. A batch holds its items, and memory derived from them, until it
+/// ends. A caller that funds the memory such work holds passes the funding as `hold`, so the
+/// funding ends with the last work that holds the memory, not when the caller stops waiting.
 pub async fn retaining<F: Future>(hold: Arc<dyn Any + Send + Sync>, future: F) -> F::Output {
     RETAINED.scope(hold, future).await
+}
+
+/// Returns the hold of the [`retaining`] future being polled, if any.
+pub(crate) fn retained() -> Option<Hold> {
+    RETAINED.try_with(Arc::clone).ok()
 }
 
 /// Fires off a task into the Rayon threadpool and awaits the result through a oneshot channel.
@@ -103,7 +115,7 @@ pub async fn spawn_fifo<T: 'static + Send, F: 'static + FnOnce() -> T + Send>(
     // Rayon doesn't have a spawn function that returns a value,
     // so we use a oneshot channel instead.
     let (rsp_tx, rsp_rx) = tokio::sync::oneshot::channel();
-    let retained = RETAINED.try_with(Arc::clone).ok();
+    let retained = retained();
 
     rayon::spawn_fifo(move || {
         if rsp_tx.is_closed() {
@@ -136,14 +148,14 @@ mod tests {
     use super::{retaining, spawn_fifo};
 
     /// A hold the test watches: dropping the last clone ends it.
-    fn watched_hold() -> (Arc<dyn Any + Send + Sync>, Weak<()>) {
+    pub(super) fn watched_hold() -> (Arc<dyn Any + Send + Sync>, Weak<()>) {
         let hold = Arc::new(());
         let watch = Arc::downgrade(&hold);
         (hold, watch)
     }
 
     /// Waits until every clone of the hold `watch` names is gone.
-    fn wait_until_released(watch: &Weak<()>) {
+    pub(super) fn wait_until_released(watch: &Weak<()>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while watch.upgrade().is_some() {
             assert!(Instant::now() < deadline, "the hold ends in time");

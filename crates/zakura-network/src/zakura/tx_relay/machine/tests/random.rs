@@ -32,8 +32,8 @@ use zakura_node_services::mempool::port::{
 
 use super::{body, script_len, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
-    peer::Hello, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
-    WaiterId, ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
+    peer::Hello, wanted::Memory, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded,
+    Unreserved, Verdict, WaiterId, ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
 };
 
 /// The ids a run's peers announce.
@@ -63,6 +63,7 @@ const REACHED: &str = "reserve; ask; submit; release; fetch failed; advert; have
     verdict Rejected cached, Cooldown; verdict Rejected cached, Ban; verdict NoRoom;
     verdict LocalFault; verdict LocalFault(Stopped); request ended: body read;
     request ended: body not read; request ended: not found; request ended: session ended;
+    claim below the need;
     added; removed Mined; removed Evicted; removed Reset; removed Deactivated; refused;
     resync; pool off; pool on";
 
@@ -308,6 +309,12 @@ impl Run {
             }
             _ => self.tick(),
         }
+        let claimed_below = self.bench.machine.wanted().entries().any(|(_, entry)| {
+            matches!(entry.memory, Memory::Waiting { .. }) && entry.claim.is_some()
+        });
+        if claimed_below {
+            self.bench.tracker.saw("claim below the need");
+        }
         self.flush();
     }
 
@@ -381,7 +388,7 @@ impl Run {
                 1 if !sent.is_empty() => self.rng.pick(&sent),
                 _ => self.any_id(),
             };
-            let size = self.rng.pick(&[SIZE + 1, MAX_TX_BYTES + 1]);
+            let size = self.rng.pick(&[SIZE - 1, SIZE + 1, MAX_TX_BYTES + 1]);
             let size = if self.rng.one_in(12) { size } else { SIZE };
             entries.push((id, size));
         }
@@ -407,6 +414,9 @@ impl Run {
         let (session, id, _) = requests[self.rng.below(requests.len())];
         let behaviour = self.peers.get(&session).copied().unwrap_or(Peer::Honest);
         self.note(|run| format!("{} answers {}, {behaviour:?}", session.0, run.name(id)));
+        let state = self.bench.machine.session(session);
+        let request = state.and_then(|state| state.requests.get(&id));
+        let announced = request.map_or(SIZE, |request| request.size);
         match (behaviour, self.rng.below(20)) {
             (Peer::Silent, _) => self.tick(),
             (Peer::Liar, _) | (Peer::Honest, 0..=2) => self.bench.not_found(session, id),
@@ -415,9 +425,14 @@ impl Run {
             }
             (Peer::Honest, 5) => self.bench.undecodable(session, id),
             (Peer::Honest, 6) => {
-                // This node has no memory for the body.
                 let unfunded = self.unfunded();
-                self.bench.arrived_funded(session, id, SIZE, Err(unfunded));
+                self.refused_at_arrival(session, id, announced, unfunded);
+            }
+            // A peer that announced a wrong size sends a body of that size,
+            // and contended memory drops it unread.
+            (Peer::Honest, 8..=11) if announced != SIZE => {
+                let unfunded = Unfunded::Contended(0);
+                self.refused_at_arrival(session, id, announced, unfunded);
             }
             (Peer::Honest, 7) => {
                 // This node has no memory for the decoded body.
@@ -430,6 +445,25 @@ impl Run {
                 self.bench.deliver(session, id, body);
             }
         }
+    }
+
+    /// A body of `size` bytes, as `session`'s peer announced `id`, arrives,
+    /// and the IO can't take its lease, as `unfunded` says. A contended
+    /// refusal is of the lease the IO takes then.
+    fn refused_at_arrival(
+        &mut self,
+        session: SessionId,
+        id: UnminedTxId,
+        size: u32,
+        unfunded: Unfunded,
+    ) {
+        let wanted = self.bench.machine.wanted().entry(id);
+        let lease = wanted.map_or(u64::from(size), |entry| entry.memory.lease(size));
+        let unfunded = match unfunded {
+            Unfunded::Contended(_) => Unfunded::Contended(lease),
+            Unfunded::OwnLimit => Unfunded::OwnLimit,
+        };
+        self.bench.arrived_funded(session, id, size, Err(unfunded));
     }
 
     /// Why the IO could not lease a body's bytes.

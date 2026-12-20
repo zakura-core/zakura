@@ -316,12 +316,11 @@ struct Node {
 }
 
 impl Node {
-    /// Marks `memory_pool`'s `Consumer::Tx` waiting while a wanted id waits
-    /// for memory that other consumers hold, or is fetched again after it
-    /// did, and stops once none is (`02 §5`). Rule 3 then holds the
-    /// consumers above their shares back for `Consumer::Tx` while it is
-    /// below its share. A body refused by `Consumer::Tx`'s own cap, or by
-    /// its peer's part, marks nothing.
+    /// Marks `memory_pool`'s `Consumer::Tx` waiting while the wanted table is
+    /// short of memory (`WantedIds::short_of_memory`), and stops once it
+    /// isn't (`02 §5`). Rule 3 then holds the consumers above their shares
+    /// back for `Consumer::Tx` while it is below its share. A body refused
+    /// by `Consumer::Tx`'s own cap, or by its peer's part, marks nothing.
     fn mark_tx_waiting(&mut self, memory_pool: &MemoryPool) {
         if !self.shared.wanted.short_of_memory() {
             self.tx_wait = None;
@@ -1366,22 +1365,26 @@ impl Routine {
     /// the peer's part, and holds the lease until the core ends it. Returns
     /// why not if it did not.
     ///
-    /// A refetch of an id that waited for memory leases all that its body
-    /// needs at once. The pool then decides the whole body under the rule
-    /// that the memory wait asked about. Leasing the wire bytes first and
-    /// growing them later could pass that wait and still be refused, so the
-    /// id would be fetched again for the same refusal.
+    /// A body of an id whose body decoded before leases all its decoded
+    /// bytes at once (`Memory::lease`). The pool then decides the whole body
+    /// under the rule that the memory wait asked about. Leasing the wire
+    /// bytes first and growing them later could pass that wait and still be
+    /// refused, so the id would be fetched again for the same refusal.
     fn lease_body(
         &mut self,
         id: UnminedTxId,
         reservation: ReservationId,
         size: u32,
     ) -> Result<(), Unfunded> {
-        let need = self.machine.state.requests.get(&id).and_then(|request| {
-            let node = self.wiring.node.lock().expect("the node is never poisoned");
-            node.shared.wanted.refetch_need(id, request.generation)
-        });
-        let bytes = need.map_or(size.into(), |need| need.max(size.into()));
+        let bytes = self
+            .machine
+            .state
+            .requests
+            .get(&id)
+            .map_or(size.into(), |request| {
+                let node = self.wiring.node.lock().expect("the node is never poisoned");
+                node.shared.wanted.lease(id, request.generation, size)
+            });
         let Some(held) = self.reservations.get_mut(&reservation) else {
             return Err(Unfunded::OwnLimit);
         };
@@ -1942,9 +1945,11 @@ fn memory_freed(node: &Arc<Mutex<Node>>, memory_pool: &MemoryPool) {
         let mut node = node.lock().expect("the node is never poisoned");
         let node = &mut *node;
         let marks = Marks::of(&node.shared);
-        node.shared
-            .wanted
-            .memory_freed(|need| memory_pool.poll_available(Consumer::Tx, need).is_ok());
+        let claimers = node.shared.reactor.fetchers();
+        node.shared.wanted.memory_freed(
+            |need| memory_pool.poll_available(Consumer::Tx, need).is_ok(),
+            claimers,
+        );
         node.mark_tx_waiting(memory_pool);
         route(node, marks, None)
     };

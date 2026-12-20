@@ -275,7 +275,7 @@ impl PeerMachine {
         self.enter(shared, pool, now);
         let mut read = !self.ended && self.check_arrival(shared, id, size);
         if let (true, Err(unfunded)) = (read, funded) {
-            self.drop_unread(shared, id, Some(unfunded));
+            self.drop_unread(shared, id, Some(unfunded), false);
             read = false;
         }
         self.settle(shared, pool);
@@ -301,7 +301,7 @@ impl PeerMachine {
         if shared.reactor.is_cooling(peer, self.now) {
             // The peer started cooling while the body was in flight. Dropped
             // unread, as the legacy adapter drops it.
-            self.drop_unread(shared, id, None);
+            self.drop_unread(shared, id, None, false);
             return false;
         }
         if size != request.size {
@@ -314,8 +314,15 @@ impl PeerMachine {
     /// Drops the body for `id`, which answers a request that holds its
     /// reservation, unread and with no penalty: the request ends and the
     /// reservation goes back. The id waits until memory frees if `unfunded`
-    /// says other consumers hold it, and a retry delay otherwise.
-    fn drop_unread(&mut self, shared: &mut Shared, id: UnminedTxId, unfunded: Option<Unfunded>) {
+    /// says other consumers hold it, and a retry delay otherwise. `decoded`
+    /// says the body decoded to `id`, which proves the bytes it needs.
+    fn drop_unread(
+        &mut self,
+        shared: &mut Shared,
+        id: UnminedTxId,
+        unfunded: Option<Unfunded>,
+        decoded: bool,
+    ) {
         let request = self
             .state
             .requests
@@ -332,7 +339,7 @@ impl PeerMachine {
             Some(Unfunded::Contended(bytes)) => {
                 shared
                     .wanted
-                    .release_short(id, request.generation, session, now, bytes);
+                    .release_short(id, request.generation, session, now, bytes, decoded);
             }
             Some(Unfunded::OwnLimit) | None => {
                 shared
@@ -363,7 +370,7 @@ impl PeerMachine {
             return self.violation(shared, Violation::WrongId);
         }
         if let Err(unfunded) = funded {
-            return self.drop_unread(shared, id, Some(unfunded));
+            return self.drop_unread(shared, id, Some(unfunded), true);
         }
         let request = self
             .state
@@ -857,6 +864,7 @@ impl PeerMachine {
             return;
         }
         self.fill(shared, pool);
+        shared.wanted.stepped(self.session);
         self.drop_stale_timers();
     }
 
@@ -1147,6 +1155,7 @@ impl PeerMachine {
         if let Some(next) = shared.reactor.end(peer, session, handed) {
             shared.node.push(NodeEffect::Go(next));
         }
+        shared.wanted.stepped(session);
     }
 
     /// This session got the go: it announces the whole pool, less what its

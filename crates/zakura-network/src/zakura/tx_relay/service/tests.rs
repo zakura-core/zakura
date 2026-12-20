@@ -1257,3 +1257,43 @@ mod real_connection {
         Ok(())
     }
 }
+
+/// A queued decode owns the body even after shutdown drops its session.
+#[test]
+fn a_queued_decode_keeps_its_lease_after_session_shutdown() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let memory_pool = crate::zakura::tx_relay::test_memory_pool();
+    runtime.block_on(async {
+        let tx = transactions(1).remove(0).transaction;
+        let (id, size) = (tx.id(), u32::try_from(tx.size()).unwrap());
+        let (handle, mut inbox) = pool_port();
+        publish(&inbox, Vec::new(), Vec::new());
+        let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
+        let mut session = Session::open(&wiring);
+        session.deliver(hello()).await;
+        session
+            .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
+            .await;
+        let _hold = grant(&mut session, &mut inbox, id, 1).await;
+
+        // Occupy the only blocking thread so the decoder cannot finish first.
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || wait.recv());
+        let mut delivery = Box::pin(session.deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        }));
+        assert!(futures::poll!(&mut delivery).is_pending());
+        drop(delivery);
+        drop(session);
+        assert_eq!(tx_leased(&memory_pool), body_lease(size));
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+    });
+    drop(runtime);
+    assert_eq!(tx_leased(&memory_pool), 0);
+}

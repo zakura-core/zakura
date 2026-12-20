@@ -1279,9 +1279,10 @@ impl Routine {
                 // decides it (`02 §7` item 7, `mem-7`). The machine drops a
                 // body this node has no memory for.
                 let reservation = self.reserved_for(id);
-                let funded = reservation.map_or(Err(Unfunded::OwnLimit), |reservation| {
-                    self.lease_body(reservation, size)
-                });
+                let funding = reservation
+                    .ok_or(Unfunded::OwnLimit)
+                    .and_then(|id| self.lease_body(id, size).map(|lease| (id, lease)));
+                let funded = funding.as_ref().map(|_| ()).map_err(|reason| *reason);
                 // The body is judged as of when it arrived, before and after
                 // it decodes. A body on time when it came is not late because
                 // its decode took time, and its supplier keeps the exemption
@@ -1292,29 +1293,30 @@ impl Routine {
                     machine.tx_arrived(shared, pool, id, size, funded, arrived)
                 });
                 if !read {
-                    // A body the machine dropped gives its lease back now.
-                    if let Some(reservation) = reservation {
-                        self.tx_leases.remove(&reservation);
-                    }
                     return;
                 }
+                // The blocking task can outlive the session during shutdown.
+                // It owns the lease until it returns the decoded body.
+                let (reservation, lease) = funding.expect("the machine reads only funded bodies");
                 // Decoding checks the body's curve points and `UnminedTx`
                 // hashes it, so both run on the blocking pool, outside the
                 // shared lock, and this routine waits for its peer's one body.
                 let decoded = task::spawn_blocking_named("tx-relay-decode", move || {
                     let mut bytes = body.as_slice();
-                    match Transaction::zcash_deserialize_bounded(&mut bytes) {
+                    let decoded = match Transaction::zcash_deserialize_bounded(&mut bytes) {
                         Ok(transaction) if bytes.is_empty() => Some(UnminedTx::from(transaction)),
                         _ => None,
-                    }
+                    };
+                    (decoded, lease)
                 })
                 .await;
                 // A decode is cancelled only when the runtime shuts down.
-                let Ok(decoded) = resume_task_panic(decoded) else {
+                let Ok((decoded, lease)) = resume_task_panic(decoded) else {
                     return;
                 };
                 match decoded {
                     Some(body) => {
+                        self.tx_leases.insert(reservation, lease);
                         self.step(|machine, shared, pool, _| {
                             machine.tx(shared, pool, id, body, exempt, arrived);
                         });
@@ -1367,11 +1369,8 @@ impl Routine {
         }
     }
 
-    /// Leases the arrival lease of a body of `size` bytes ([`body_lease`])
-    /// from `Consumer::Tx` for the fetch under `reservation`, charges it to
-    /// the peer's part, and holds the lease until the core ends it. Returns
-    /// why not if it could not.
-    fn lease_body(&mut self, reservation: ReservationId, size: u32) -> Result<(), Unfunded> {
+    /// Charge the arrival lease to the peer and watch for the core's release.
+    fn lease_body(&mut self, reservation: ReservationId, size: u32) -> Result<TxLease, Unfunded> {
         let Some(held) = self.reservations.get_mut(&reservation) else {
             // The machine finds the fetch late and drops the body first.
             return Err(Unfunded::OwnLimit);
@@ -1379,12 +1378,11 @@ impl Routine {
         let peer = self.machine.state.peer;
         let lease = TxLease::take(&self.wiring, peer, self.io.connection.1, body_lease(size))?;
         let ended = held.take_tx_lease_end();
-        self.tx_leases.insert(reservation, lease);
         self.calls.push(Box::pin(async move {
             ended.ended().await;
             PoolResult::TxLeaseEnded { reservation }
         }));
-        Ok(())
+        Ok(lease)
     }
 
     /// The reservation of the request out for `id`, while it holds one.

@@ -1543,13 +1543,13 @@ fn nothing_moves_into_serving() {
 }
 
 /// Send-window growth isn't a response, so it never takes the room
-/// serving's floor keeps for one (`02 §5`). Growth is granted only when the
-/// room covers the growth plus the floor.
+/// serving's floor keeps for responses (`02 §5`). Growth is granted only
+/// when the room covers the growth plus the floor.
 #[test]
 fn send_window_growth_leaves_the_serving_floor_free() {
-    // The plan's serving floor: one full Mainnet header page, which holds a
-    // full block response.
-    const FLOOR: u64 = 2_096_721;
+    // The plan's serving floor: two full Mainnet header pages, each of which
+    // holds a full block response.
+    const FLOOR: u64 = 2 * 2_096_721;
     const RESPONSE: u64 = 2_000_026;
     const GROWTH: u64 = 256 * KIB;
     let (p1, p2) = (serving_peer(1), serving_peer(2));

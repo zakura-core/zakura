@@ -2422,8 +2422,7 @@ mod tests {
 
         // Case 1: coordinator transitions to `ApplyPhase::Failed` while the driver is parked.
         let handoff = SyncCoordinator::new();
-        let driver =
-            spawn_checkpoint_driver(verifier.clone(), handoff.clone(), ZakuraTrace::noop());
+        let driver = spawn_checkpoint_driver(verifier, handoff.clone(), ZakuraTrace::noop());
         tokio::task::yield_now().await;
 
         let accepted = handoff

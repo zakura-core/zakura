@@ -264,7 +264,7 @@ impl PeerMachine {
     /// too, as a cooling peer's is, and the peer is not charged. Memory that
     /// other consumers or `Consumer::Tx`'s own cap hold is this node's
     /// doing, so the peer had no try. A full part is the peer's own, so the
-    /// peer had its try.
+    /// peer had its try if another holder holds the id.
     pub(crate) fn tx_arrived(
         &mut self,
         shared: &mut Shared,
@@ -322,8 +322,10 @@ impl PeerMachine {
     /// Only a refusal that holds for every holder delays the id: it waits
     /// until memory frees if other consumers hold it, and a retry delay if
     /// `Consumer::Tx`'s own cap refused it. A refusal that holds for this
-    /// peer alone delays no other holder. A full part is the peer's try, and
-    /// a cooling peer claims nothing until its cooldown ends.
+    /// peer alone delays no other holder. A full part is the peer's try
+    /// while another holder holds the id, and a sole holder waits a retry
+    /// delay and keeps the id. A cooling peer claims nothing until its
+    /// cooldown ends, so its id waits for no delay and the peer keeps it.
     fn drop_unread(
         &mut self,
         shared: &mut Shared,
@@ -355,10 +357,20 @@ impl PeerMachine {
                     .release(id, request.generation, session, now, true);
             }
             Some(Unfunded::PeerPart) => {
-                self.tried(shared, id, request.generation);
+                // Another holder's peer may have room, so this peer had its
+                // try and the id waits for no one. A sole holder is asked
+                // again after a retry delay, once its part may have room.
+                let own = usize::from(self.state.holds(id, request.generation));
+                let others = shared
+                    .wanted
+                    .current(id, request.generation)
+                    .is_some_and(|entry| entry.holders > own);
+                if others {
+                    self.tried(shared, id, request.generation);
+                }
                 shared
                     .wanted
-                    .release(id, request.generation, session, now, false);
+                    .release(id, request.generation, session, now, !others);
             }
             None => {
                 shared

@@ -240,6 +240,29 @@ fn a_full_peer_part_is_its_try_and_delays_no_other_holder() {
     bench.fetch(second, id);
 }
 
+/// F-1160: a sole holder whose part of `Consumer::Tx` is full keeps the id.
+/// No other holder waits behind it, so it waits a retry delay rather than
+/// spend its try, and the same peer is asked again once its part may have
+/// room.
+#[test]
+fn a_sole_holders_full_part_keeps_the_id_for_a_retry() {
+    let mut bench = Bench::new();
+    let id = bench.id(0);
+    let holder = bench.join(1);
+    bench.have(holder, &[id]);
+    bench.fetch(holder, id);
+    let refused_at = bench.now;
+
+    assert!(!bench.arrived_funded(holder, id, SIZE, Err(Unfunded::PeerPart)));
+    assert!(holds(&bench, holder, id), "the sole holder keeps the id");
+    assert!(called(&bench).is_empty(), "the id waits a retry delay");
+    while bench.calls().is_empty() {
+        assert!(bench.next(), "the retry delay ends");
+    }
+    assert!(bench.now >= refused_at + RETRY_FIRST);
+    bench.fetch(holder, id);
+}
+
 /// A peer that starts cooling claims nothing until its cooldown ends, so a
 /// claim it gives up for that holds back no other holder. The first holder
 /// starts cooling while its reserve call or its request is out. The second
@@ -276,6 +299,48 @@ fn a_holder_that_starts_cooling_delays_no_other_holder() {
             "with request {with_request}: the id is asked about at once"
         );
         bench.fetch(second, id);
+    }
+}
+
+/// A sole holder that starts cooling keeps the id: giving up its claim for
+/// the cooldown is no try. The same peer is asked again once its cooldown
+/// ends.
+#[test]
+fn a_sole_holder_that_starts_cooling_keeps_the_id() {
+    for with_request in [false, true] {
+        let mut bench = Bench::new();
+        let id = bench.id(0);
+        let holder = bench.join(1);
+        let waiter = bench.supply(holder, 5);
+        bench.have(holder, &[id]);
+        if with_request {
+            bench.fetch(holder, id);
+        }
+        let cooldown = bench.rejection(RejectionScope::ExactTip, Charge::Cooldown);
+        bench.verdict(waiter, cooldown);
+        let cooled_at = bench.now;
+
+        if with_request {
+            assert!(!bench.arrived(holder, id, SIZE));
+        } else {
+            let granted = bench.granted(false);
+            bench.answer(bench.call(id), granted);
+        }
+        assert!(
+            holds(&bench, holder, id),
+            "with request {with_request}: the cooling holder keeps the id"
+        );
+        while bench.calls().is_empty() {
+            assert!(
+                bench.next(),
+                "with request {with_request}: the cooldown ends"
+            );
+        }
+        assert!(
+            bench.now >= cooled_at + BASE_COOLDOWN,
+            "with request {with_request}"
+        );
+        bench.fetch(holder, id);
     }
 }
 

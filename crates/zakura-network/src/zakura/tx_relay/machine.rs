@@ -84,8 +84,9 @@
 //!   consumers to their shares (`02 §5`). A body that `Consumer::Tx`'s own
 //!   cap refuses, or that `Consumer::Tx` can never hold, waits a retry delay
 //!   instead. A body the peer's part refuses is the peer's try (see the next
-//!   rule), so only that peer is held back. A stopped core or a pool that is
-//!   off needs no memory.
+//!   rule) while another holder holds the id, so only that peer is held
+//!   back. A sole holder waits a retry delay and keeps the id. A stopped
+//!   core or a pool that is off needs no memory.
 //! - **One attempt at a time.** A claim lasts from the reserve call until
 //!   the body's verdict, even if the session ends meanwhile, so no other
 //!   fetch of the same entry starts while the pool decides it. A verdict
@@ -117,14 +118,15 @@
 //!   answered `NotFound`, reached the deadline without an answer, ended a
 //!   session with the claim out, supplied a body the pool rejected without
 //!   settling the id, or supplied a body its part of `Consumer::Tx` had no
-//!   room for. What this node caused is no try: a `NoRoom` answer, a body
-//!   other consumers or `Consumer::Tx`'s own cap left no memory for, a
-//!   stopped core, a local fault, a cancelled fetch, a reserve call given
-//!   up, or an admission a pool restart erased. The table keeps the tries on
-//!   the entry, by peer, for its life, so announcing the id again or
-//!   reconnecting gives no second try, and every session of the peer drops
-//!   its reference when it reads the ring. Past [`TRIED_PER_ENTRY`] peers at an entry
-//!   it forgets the oldest one with no session left, and none while every
+//!   room for while another holder held the id. What this node caused is no
+//!   try: a `NoRoom` answer, a body other consumers or `Consumer::Tx`'s own
+//!   cap left no memory for, a stopped core, a local fault, a cancelled
+//!   fetch, a reserve call given up, or an admission a pool restart erased.
+//!   The table keeps the tries on the entry, by peer, for its life, so
+//!   announcing the id again or reconnecting gives no second try, and every
+//!   session of the peer drops its reference when it reads the ring. Past
+//!   [`TRIED_PER_ENTRY`] peers at an entry it forgets the oldest one with no
+//!   session left, and none while every
 //!   one is connected. So a peer can try an entry again only after it
 //!   disconnected and that many others tried it, and its new session is
 //!   younger than every holder that waited, which goes first. Each try
@@ -590,8 +592,10 @@ pub(crate) enum Unfunded {
     /// lease that many. The id waits a retry delay.
     OwnLimit,
     /// The peer's part of `Consumer::Tx` holds the bodies of its that the
-    /// core has not decided. Only this peer is short: it has had its try at
-    /// the id, and another holder may claim the id at once.
+    /// core has not decided. Only this peer is short. While another holder
+    /// holds the id, this peer has had its try and the other may claim the
+    /// id at once. A sole holder waits a retry delay and keeps the id, so it
+    /// is asked again once its part may have room.
     PeerPart,
 }
 

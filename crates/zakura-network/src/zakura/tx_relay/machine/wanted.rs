@@ -65,7 +65,8 @@ pub(crate) struct Entry {
     /// The peers that tried this generation, oldest first: they answered
     /// `NotFound`, missed the deadline, ended a session with the claim out,
     /// supplied a body the pool rejected without settling the id, or
-    /// supplied a body their part of `Consumer::Tx` had no room for. None is
+    /// supplied a body their part of `Consumer::Tx` had no room for while
+    /// another holder held it. None is
     /// asked for it again while the entry lives. Past [`TRIED_PER_ENTRY`]
     /// only a peer with no session is forgotten, so the set holds at most
     /// one more than the larger of that cap and the most peers connected at

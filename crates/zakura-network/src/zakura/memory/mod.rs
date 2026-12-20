@@ -33,11 +33,12 @@ pub use config::{ByteSize, ByteSizeParseError, MemoryBudget, MemoryConfig, Resol
 pub(crate) use credit::{CloseCreditOnDrop, ConnectionCredit};
 pub use draft::{derive_p2p_budget, BudgetDerivation};
 pub use plan::{
-    derived_read_result_byte_limit, inbound_sessions_share, BudgetTooSmall, ConnectionSessionCost,
-    FixedTerms, FundedConnection, MemoryPlan, MemoryPlanError, OperatorCap, RaisedSetting,
-    ReactorBase, SessionBases, SessionDirections, SessionLedger, SessionSide,
-    DEFAULT_MEMPOOL_TX_COST_LIMIT_BYTES, DEFAULT_STATE_READ_PARSER_BYTES,
-    DISCOVERY_TABLES_FIXED_BYTES, PROPAGATION_RESERVE_BYTES, TX_RELAY_MAPS_FIXED_BYTES,
+    derived_read_result_byte_limit, inbound_sessions_share, legacy_read_result_share,
+    BudgetTooSmall, ConnectionSessionCost, FixedTerms, FundedConnection, MemoryPlan,
+    MemoryPlanError, OperatorCap, RaisedSetting, ReactorBase, SessionBases, SessionDirections,
+    SessionLedger, SessionSide, DEFAULT_MEMPOOL_TX_COST_LIMIT_BYTES,
+    DEFAULT_STATE_READ_PARSER_BYTES, DISCOVERY_TABLES_FIXED_BYTES, PROPAGATION_RESERVE_BYTES,
+    TX_RELAY_MAPS_FIXED_BYTES,
 };
 pub use pool::{
     ConsumerSnapshot, LeaseDenied, MemoryPool, MemoryPoolMachine, OverrunReport, PoolLease,

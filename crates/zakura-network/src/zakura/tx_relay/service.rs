@@ -13,7 +13,7 @@
 //! A session that ends hands its unanswered reserve calls and verdicts to
 //! the reactor task, which applies them to the shared state. The reactor
 //! task also waits, for every session, until `Consumer::Tx` can lease the
-//! memory that bodies short of it lacked. So all the rules live in the
+//! memory that bodies short of it need. So all the rules live in the
 //! machines, and this file only moves data.
 
 use std::{fmt, future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
@@ -182,8 +182,13 @@ impl TxLease {
     /// Grows the lease and its charge to cover `body` decoded, which can
     /// hold several times its wire bytes
     /// (`docs/design/block-sync-resource-ledger.md`). Returns why not if the
-    /// peer's part or `Consumer::Tx` has no room, which leaves both as they
-    /// were.
+    /// peer's part or `Consumer::Tx` has no room. The node drops a body it
+    /// can't cover.
+    ///
+    /// A refetch of the body leases all of its decoded bytes again, so a
+    /// refusal from `Consumer::Tx` returns the lease's bytes and asks the
+    /// pool about all of `decoded`. A body that `Consumer::Tx` can never
+    /// hold then meets its own limit and waits a retry delay, not memory.
     fn cover_decoded(&mut self, body: &UnminedTx) -> Result<(), Unfunded> {
         let decoded = body.transaction().retained_memory_size_bytes();
         let extra = decoded.saturating_sub(self.lease.bytes());
@@ -193,22 +198,24 @@ impl TxLease {
                 .tally
                 .try_charge(self.charge.peer, extra)
                 .ok_or(Unfunded::OwnLimit)?;
-            self.lease
-                .try_grow_to(decoded)
-                .map_err(|_| shortfall(self.lease.pool(), extra))?;
+            if self.lease.try_grow_to(decoded).is_err() {
+                self.lease.shrink_to(0);
+                return Err(shortfall(self.lease.pool(), decoded));
+            }
             self.charge.absorb(more);
         }
         Ok(())
     }
 }
 
-/// Why `memory_pool`'s `Consumer::Tx` refused a lease of `bytes` more, read
-/// again under the pool's lock (`02 §5`). The read arms the consumer's
+/// Why `memory_pool`'s `Consumer::Tx` refused a body's lease of `bytes`,
+/// read again under the pool's lock (`02 §5`). The read arms the consumer's
 /// notifier.
 ///
-/// Only the consumer's own cap is its own limit. When the read finds the
-/// bytes, another lease released them after the refusal, and the
-/// reactor's wait for them ends at its first check.
+/// The consumer's own cap, its share for a consumer that can't borrow, and
+/// a request larger than the consumer can ever lease are its own limits.
+/// When the read finds the bytes, another lease released them after the
+/// refusal, and the reactor's wait for them ends at its first check.
 fn shortfall(memory_pool: &MemoryPool, bytes: u64) -> Unfunded {
     match memory_pool.poll_available(Consumer::Tx, bytes) {
         Err(Refusal::OwnLimit(_) | Refusal::Final(_)) => Unfunded::OwnLimit,
@@ -1859,7 +1866,7 @@ fn count_sessions(node: &Node) {
 /// that ended, as they arrive. A grant goes straight back, and a verdict's
 /// charge reaches its peer's live sessions. While the service or a routine
 /// lives, it also waits until `Consumer::Tx` can lease what the bodies
-/// short of memory lacked, so no routine waits for that memory.
+/// short of memory need, so no routine waits for that memory.
 async fn run_reactor(
     node: Arc<Mutex<Node>>,
     pool: PoolReader,
@@ -1908,15 +1915,18 @@ async fn run_reactor(
     }
 }
 
-/// `Consumer::Tx` can lease what the bodies short of memory lacked, so
-/// their ids may be claimed again. Moving them back in line wakes every
-/// session to fetch them.
+/// `Consumer::Tx` can lease what the smallest waiting body needs. Each id
+/// whose next body fits now may be claimed again, as the pool decides a
+/// lease. Moving them back in line wakes every session to fetch them. The
+/// others keep waiting, and the reactor task waits for the next need.
 fn memory_freed(node: &Arc<Mutex<Node>>, memory_pool: &MemoryPool) {
     let wakes = {
         let mut node = node.lock().expect("the node is never poisoned");
         let node = &mut *node;
         let marks = Marks::of(&node.shared);
-        node.shared.wanted.memory_freed();
+        node.shared
+            .wanted
+            .memory_freed(|need| memory_pool.poll_available(Consumer::Tx, need).is_ok());
         node.mark_tx_waiting(memory_pool);
         route(node, marks, None)
     };

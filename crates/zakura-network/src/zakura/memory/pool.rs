@@ -564,7 +564,7 @@ impl MemoryPoolMachine {
         if bytes == 0 {
             return Ok(());
         }
-        match check_pool_rule(self.rule_input(consumer, bytes)) {
+        match self.decide(consumer, bytes) {
             Ok(need_from_shared) => {
                 self.consumers[consumer.index()].leased += bytes;
                 self.shared_used += need_from_shared;
@@ -601,6 +601,18 @@ impl MemoryPoolMachine {
         let with_floor = bytes.saturating_add(self.floor(consumer));
         check_pool_rule(self.rule_input(consumer, with_floor))?;
         self.try_lease(consumer, bytes)
+    }
+
+    /// Decide a lease of `bytes` for `consumer` under the pool rule without
+    /// taking it, and return the bytes it would draw from `S`.
+    ///
+    /// [`Self::try_lease`] and [`Self::poll_available`] both decide here, so
+    /// a poll answers what the next lease gets.
+    fn decide(&self, consumer: Consumer, bytes: u64) -> Result<u64, Refusal> {
+        if bytes == 0 {
+            return Ok(0);
+        }
+        check_pool_rule(self.rule_input(consumer, bytes))
     }
 
     /// The pool rule's input for `bytes` more of `consumer`.
@@ -777,46 +789,36 @@ impl MemoryPoolMachine {
     /// Current total budget available to `consumer` right now (used to size
     /// serving's [`super::peer_pool::PeerSubPool`]).
     ///
-    /// If another consumer below its share is waiting, caps at `protected_share`;
-    /// otherwise includes `shared_free`, bounded by `cap`.
+    /// It never exceeds the consumer's floor plus the `S` bytes it holds and
+    /// the free `S` (rule 2), or its cap. A consumer that can't borrow, or
+    /// that another consumer below its share waits on, also stops at
+    /// `protected_share`.
     pub fn available_ceiling(&self, consumer: Consumer) -> u64 {
-        let cap = self.cap(consumer);
+        let room = self
+            .floor(consumer)
+            .saturating_add(self.shared_bytes(consumer))
+            .saturating_add(self.shared_free())
+            .min(self.cap(consumer));
         if !consumer.can_borrow() || self.any_below_share_waiting_except(Some(consumer)) {
-            self.protected_share(consumer).min(cap)
+            room.min(self.protected_share(consumer))
         } else {
-            self.floor(consumer)
-                .saturating_add(self.shared_bytes(consumer))
-                .saturating_add(self.shared_free())
-                .min(cap)
+            room
         }
     }
 
-    /// Check that `consumer` can lease `bytes` more under
-    /// [`Self::available_ceiling`], for a caller that retries by polling
-    /// [`MemoryPool::notifier`].
+    /// Decide whether `consumer` can lease `bytes` more now, without taking
+    /// them, for a caller that retries by polling [`MemoryPool::notifier`].
     ///
-    /// When it can't, this arms one broadcast, as a refused
-    /// [`Self::try_lease`] does, and returns the limit that holds the bytes,
-    /// in the pool rule's order. A [`Refusal::Contended`] limit is `S` or
-    /// rule 3, and a [`Refusal::OwnLimit`] is the consumer's own cap or
-    /// share. It never returns [`Refusal::Final`], because a raised cap can
-    /// still help.
+    /// It returns exactly what [`Self::try_lease`] would. A refusal arms one
+    /// broadcast, even a [`Refusal::Final`] one, because a raised cap wakes
+    /// the consumer. A [`Refusal::Contended`] limit is `S` or rule 3, so only
+    /// it calls for a wait token.
     pub fn poll_available(&mut self, consumer: Consumer, bytes: u64) -> Result<(), Refusal> {
-        let leased = self.leased(consumer);
-        let wanted = leased.saturating_add(bytes);
-        if wanted <= self.available_ceiling(consumer) {
-            return Ok(());
+        let decided = self.decide(consumer, bytes).map(drop);
+        if decided.is_err() {
+            self.consumers[consumer.index()].poll_armed = true;
         }
-        self.consumers[consumer.index()].poll_armed = true;
-        Err(if wanted > self.cap(consumer) {
-            Refusal::OwnLimit(LeaseDenied::CapExceeded)
-        } else if !consumer.can_borrow() {
-            Refusal::OwnLimit(LeaseDenied::ShareExceeded)
-        } else if self.any_below_share_waiting_except(Some(consumer)) {
-            Refusal::Contended(LeaseDenied::BelowShareWaiting)
-        } else {
-            Refusal::Contended(LeaseDenied::PoolFull)
-        })
+        decided
     }
 
     /// Whether live memory (`fixed_bytes + total_leased`) exceeds `B`, which
@@ -1539,8 +1541,9 @@ impl MemoryPool {
             .saturating_sub(state.machine.leased(consumer))
     }
 
-    /// Check that `consumer` can lease `bytes` more, as [`Self::available_for`]
-    /// reads it (see [`MemoryPoolMachine::poll_available`]).
+    /// Decide whether `consumer` can lease `bytes` more now, as a lease
+    /// would (see [`MemoryPoolMachine::poll_available`]). Serving's peer
+    /// level is not part of the decision.
     ///
     /// A refusal arms [`Self::notifier`] under the same lock as the read, so
     /// the next change that can help wakes the caller. Only a caller refused

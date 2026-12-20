@@ -291,7 +291,7 @@ impl Run {
             23 => self.end(),
             24 | 25 => self.served(),
             26 if self.rng.one_in(2) => self.stopped_reading(),
-            27 => self.memory_freed(),
+            27 => self.memory_freed_some(),
             29..=34 => self.answer_call(near_end),
             35..=38 => self.verdict(near_end),
             39 => self.cancel(),
@@ -437,7 +437,8 @@ impl Run {
         if self.rng.one_in(2) {
             Unfunded::OwnLimit
         } else {
-            Unfunded::Contended(u64::from(SIZE))
+            let times = 1 + u64::try_from(self.rng.below(3)).expect("small");
+            Unfunded::Contended(times * u64::from(SIZE))
         }
     }
 
@@ -446,6 +447,14 @@ impl Run {
     fn memory_freed(&mut self) {
         self.note(|_| "the reactor task finds memory freed".to_owned());
         self.bench.memory_freed();
+    }
+
+    /// The reactor task finds room for the bodies whose needs fit in up to
+    /// three times [`SIZE`], perhaps none of them.
+    fn memory_freed_some(&mut self) {
+        let room = u64::try_from(self.rng.below(4)).expect("small") * u64::from(SIZE);
+        self.note(|_| format!("the reactor task finds {room} bytes free"));
+        self.bench.memory_freed_up_to(room);
     }
 
     /// A peer answers something it was not asked for.

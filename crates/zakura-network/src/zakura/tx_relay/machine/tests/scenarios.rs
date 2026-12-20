@@ -13,6 +13,7 @@ use crate::zakura::tx_relay::machine::{
     peer::Hello,
     reactor::Recorded,
     session::{Timer, Timers},
+    wanted::Memory,
     CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
     Violation, ADVERT_DELAY, BASE_COOLDOWN, HAVE_RETRY, INITIAL_WINDOW, MAX_COOLDOWN,
     MAX_COOLDOWN_PEERS, MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST, PARK_COOLDOWN, PENDING_CAP,
@@ -1870,4 +1871,82 @@ fn a_moved_timer_replaces_its_older_entry() {
         timers.pop_first();
     }
     assert!(timers.latest.is_empty());
+}
+
+#[test]
+fn memory_wait_tracks_the_smallest_remaining_body() {
+    let mut bench = Bench::new();
+    let small = bench.join(1);
+    let large = bench.join(2);
+    for (n, session, size) in [(0, small, SIZE), (1, large, 2 * SIZE)] {
+        let id = bench.id(n);
+        bench.have_sized(session, &[(id, size)]);
+        bench.fetch(session, id);
+        let refusal = Unfunded::Contended(u64::from(size));
+        assert!(!bench.arrived_funded(session, id, size, Err(refusal)));
+    }
+    assert_eq!(bench.machine.wanted().memory_wait(), Some(u64::from(SIZE)));
+    bench.end(small);
+    assert_eq!(
+        bench.machine.wanted().memory_wait(),
+        Some(u64::from(2 * SIZE))
+    );
+}
+
+/// `02 §5`: memory that frees for a small body wakes only the ids whose
+/// next body fits. A larger one keeps waiting, and the memory wait moves
+/// to its need.
+#[test]
+fn freed_memory_wakes_only_the_ids_whose_bodies_fit() {
+    let mut bench = Bench::new();
+    let small = bench.join(1);
+    let large = bench.join(2);
+    let (small_id, large_id) = (bench.id(0), bench.id(1));
+    for (session, id, size) in [(small, small_id, SIZE), (large, large_id, 2 * SIZE)] {
+        bench.have_sized(session, &[(id, size)]);
+        bench.fetch(session, id);
+        let refusal = Unfunded::Contended(u64::from(size));
+        assert!(!bench.arrived_funded(session, id, size, Err(refusal)));
+    }
+    bench.memory_freed_up_to(u64::from(2 * SIZE) - 1);
+    let wanted = bench.machine.wanted();
+    assert_eq!(wanted.memory_wait(), Some(u64::from(2 * SIZE)));
+    let memory = |id| wanted.entry(id).expect("still wanted").memory;
+    assert_eq!(memory(small_id), Memory::Refetching(u64::from(SIZE)));
+    assert_eq!(memory(large_id), Memory::Waiting(u64::from(2 * SIZE)));
+    assert_eq!(called(&bench), vec![small_id], "only the small id is asked");
+    bench.fetch(small, small_id);
+
+    bench.memory_freed_up_to(u64::from(2 * SIZE));
+    assert_eq!(bench.machine.wanted().memory_wait(), None);
+    assert_eq!(called(&bench), vec![large_id]);
+}
+
+/// A refetch whose body finds no memory at its arrival knows only its wire
+/// bytes. Its id keeps waiting for all the decoded bytes its body needed
+/// before, so room for the wire bytes alone wakes nothing.
+#[test]
+fn a_refetch_short_at_its_arrival_keeps_its_decoded_need() {
+    let mut bench = Bench::new();
+    let id = bench.id(0);
+    let session = bench.join(1);
+    bench.have(session, &[id]);
+    bench.fetch(session, id);
+    let decoded = 3 * u64::from(SIZE);
+    let refusal = Unfunded::Contended(decoded);
+    assert!(bench.deliver_funded(session, id, bench.tx(0), Err(refusal)));
+    assert_eq!(bench.machine.wanted().memory_wait(), Some(decoded));
+    bench.memory_freed_up_to(decoded);
+    bench.fetch(session, id);
+
+    let refusal = Unfunded::Contended(u64::from(SIZE));
+    assert!(!bench.arrived_funded(session, id, SIZE, Err(refusal)));
+    assert_eq!(bench.machine.wanted().memory_wait(), Some(decoded));
+    bench.memory_freed_up_to(decoded - 1);
+    assert!(
+        called(&bench).is_empty(),
+        "room for the wire bytes wakes nothing"
+    );
+    bench.memory_freed_up_to(decoded);
+    assert_eq!(called(&bench), vec![id]);
 }

@@ -1138,7 +1138,8 @@ fn drain_pending_block_applies<ReadState, BlockVerifier>(
                         // Only a committed block's remaining holders belong to the
                         // backend. After any other result, detached verifier work such
                         // as a queued script check can still hold the block, so its last
-                        // holder ends the pipeline share when it drops.
+                        // holder ends the pipeline share, and the block-sync lease that
+                        // rides with it, when it drops.
                         if completed.result == BlockApplyResult::Committed {
                             transfer_block.leave_pipeline();
                         }

@@ -735,7 +735,8 @@ async fn a_body_holds_its_tx_lease_from_arrival_until_the_core_ends_it() {
 /// lease grows to cover the decoded size before the core holds the body,
 /// and the core learns the lease's new size with the submission. A
 /// `Consumer::Tx` whose own cap has no room for the growth drops the body,
-/// which charges no one and marks `Consumer::Tx` waiting for nothing.
+/// which charges no one and marks `Consumer::Tx` waiting for nothing. The
+/// dropped body's lease returns its bytes at once.
 #[tokio::test]
 async fn a_decoded_body_is_leased_before_the_core_holds_it() {
     use crate::zakura::memory::{ConsumerSpec, PoolConfig};
@@ -788,8 +789,8 @@ async fn a_decoded_body_is_leased_before_the_core_holds_it() {
             );
             assert_eq!(
                 tx_leased(&memory_pool),
-                u64::from(size),
-                "the lease stays as it was"
+                0,
+                "the dropped body's lease returns its bytes"
             );
         }
     }
@@ -1013,7 +1014,7 @@ async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_
     let budget = 1 << 20;
     // `S` has no room for the body at its arrival, or room for its wire
     // bytes but not its decoded ones.
-    for room in [0, u64::from(size)] {
+    for room in [0, u64::from(size), decoded - 1] {
         let memory_pool = MemoryPool::new(
             PoolConfig::new(budget, 0)
                 .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
@@ -1056,20 +1057,24 @@ async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_
         ));
         assert_eq!(session.cause.get(), None, "room {room}: no one is charged");
         assert!(waiting(), "room {room}: contention marks Tx waiting");
-        let need = if room == 0 {
-            u64::from(size)
-        } else {
-            decoded - u64::from(size)
-        };
-        assert_eq!(memory_wait(), Some(need), "room {room}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(memory_wait(), Some(need), "room {room}: nothing freed");
+        if room > 0 {
+            // The core releases the failed reservation before the next fetch.
+            drop(_hold);
+            lease_ended(&mut session).await;
+            assert_eq!(tx_leased(&memory_pool), 0);
+        }
+        let need = memory_wait().expect("the body waits for memory");
+        assert!(memory_pool.poll_available(Consumer::Tx, decoded).is_err());
+        assert!(
+            futures::FutureExt::now_or_never(tx_memory(&memory_pool, need)).is_none(),
+            "the relay must wait until the next fetch fits, even after returning the wire bytes"
+        );
         let _ = futures::FutureExt::now_or_never(session.routine.wake.notified());
 
         // Block sync returns the bytes and stays above its share, so rule 3
         // keeps it from borrowing them back. The reactor task finds them,
         // with no step of the session's.
-        block_sync.shrink_by(2 * decoded);
+        block_sync.shrink_by(decoded - room);
         assert_eq!(
             memory_pool.try_acquire(Consumer::BlockSync, None, 1).err(),
             Some(LeaseDenied::BelowShareWaiting),
@@ -1098,6 +1103,74 @@ async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_
         assert!(!waiting(), "room {room}: a funded refetch ends the wait");
         reactor.abort();
     }
+}
+
+/// `02 §5`: a body whose decoded bytes exceed all that `Consumer::Tx` can
+/// ever lease, its floor and all of `S`, never fits. Its id waits a retry
+/// delay, as one refused by the consumer's own cap does. It never waits for
+/// memory, which no release can free, and marks `Consumer::Tx` waiting for
+/// nothing.
+#[tokio::test]
+async fn a_body_tx_can_never_hold_waits_a_retry_delay_not_memory() {
+    use crate::zakura::memory::{ConsumerSpec, PoolConfig};
+    use crate::zakura::tx_relay::machine::RETRY_FIRST;
+
+    let tx = transactions(1).remove(0).transaction;
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
+    let decoded = tx.transaction().retained_memory_size_bytes();
+    let budget = 1 << 20;
+    // Block sync's floor leaves `S` one byte short of the decoded body.
+    // `Consumer::Tx` has no floor, so `S` is all it can ever lease. Its wire
+    // bytes fit, and nothing else holds `S`.
+    let shared = decoded - 1;
+    let memory_pool = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
+            .with_consumer(
+                Consumer::BlockSync,
+                ConsumerSpec::bulk(budget - shared, budget, 1),
+            ),
+    );
+    assert_eq!(memory_pool.snapshot().shared_capacity, shared);
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
+    let mut session = Session::open(&wiring);
+    session.deliver(hello()).await;
+    session
+        .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
+        .await;
+    let _hold = grant(&mut session, &mut inbox, id, 1).await;
+    session
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Released(ReservationId(1))
+    ));
+    assert_eq!(session.cause.get(), None, "no one is charged");
+    assert!(
+        !memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting,
+        "a body that never fits marks `Consumer::Tx` waiting for nothing"
+    );
+    assert_eq!(
+        tx_leased(&memory_pool),
+        0,
+        "the dropped body's lease is gone"
+    );
+    let node = wiring.node.lock().expect("the node is never poisoned");
+    let wanted = &node.shared.wanted;
+    assert_eq!(wanted.memory_wait(), None, "the id waits for no memory");
+    assert!(!wanted.short_of_memory());
+    let entry = wanted.entry(id).expect("the session still holds the id");
+    assert_eq!(
+        entry.retry_delay,
+        Some(RETRY_FIRST),
+        "the id waits a retry delay"
+    );
 }
 
 /// Sessions on a real connection. The simulator has no local QUIC endpoint.

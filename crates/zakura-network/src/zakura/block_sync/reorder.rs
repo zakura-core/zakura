@@ -1,4 +1,4 @@
-use super::events::{BlockApplyToken, BlockSupplier};
+use super::events::BlockSupplier;
 
 use super::{state::*, wire::DecodedBlockPayload, *};
 use zakura_node_services::block_memory::{
@@ -348,16 +348,13 @@ pub(super) enum PayloadChange {
     KeepRaw(BodyId),
     Release(BodyId),
     /// The body left the sequencer while the driver still holds its
-    /// submission `token`. IO drops the payload and keeps its lease for the
-    /// `decoded_bytes` the driver's block holds, until
-    /// [`Self::EndSubmission`] names the token.
+    /// submission. IO drops the payload, and the lease for the
+    /// `decoded_bytes` the driver's block holds rides with that block until
+    /// the block leaves the pipeline or its last holder drops (F-902).
     Detach {
         id: BodyId,
-        token: BlockApplyToken,
         decoded_bytes: u64,
     },
-    /// The driver no longer holds detached submission `token`.
-    EndSubmission(BlockApplyToken),
 }
 
 #[derive(Clone, Debug)]
@@ -467,6 +464,19 @@ impl BufferedBlockBody {
             | BufferedBlockBody::DecodedWithRawFramePayload { block, .. } => {
                 block.attributed_memory_size_bytes()
             }
+        }
+    }
+
+    /// This body's decoded block when another handle, such as detached
+    /// verifier work, still holds it after the body lets go.
+    pub(super) fn decoded_block_held_elsewhere(&self) -> Option<OwnedBlock> {
+        match self {
+            BufferedBlockBody::RawFramePayload(_) => None,
+            BufferedBlockBody::Decoded { block, .. }
+            | BufferedBlockBody::DecodedWithRawFramePayload { block, .. } => block
+                .owned()
+                .filter(|block| block.has_other_holders())
+                .cloned(),
         }
     }
 

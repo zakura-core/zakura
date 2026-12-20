@@ -203,7 +203,7 @@ pub enum ParentInputs {
 ///
 /// The map can omit spent outputs whose locking scripts did not fit the retention budget. An
 /// omitted output must be looked up again, not treated as missing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParentUtxos {
     /// The block whose chain these outputs are unspent in.
     ///
@@ -211,6 +211,12 @@ pub struct ParentUtxos {
     parent: block::Hash,
     /// The retained outputs, with the index of the transaction that created each one.
     utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+}
+
+impl Default for ParentUtxos {
+    fn default() -> Self {
+        Self::new(block::Hash([0; 32]), HashMap::new())
+    }
 }
 
 impl ParentUtxos {

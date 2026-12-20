@@ -200,12 +200,15 @@ charge, and the simulator compares it with the work queue. It never refuses.
 
 1. **Commit-window heights lease from the Consensus reserve.** Consensus holds one
    lease per height, and the reserve covers the window at admission's per-block
-   charge: one checkpoint range (`WORST_CHECKPOINT_RANGE_CHARGE_BYTES`, about
-   170 MiB) or the semantic window, whichever is larger, which is
-   `BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES` (512 MiB). So a pinned checkpoint range
-   can always assemble. A Consensus refusal for a commit-window body breaks that
-   invariant: block sync counts it in `sync.block.consensus.lease_refused`, and the
-   simulator asserts it.
+   charge: one checkpoint range or the semantic window, whichever is larger. A range
+   of the generated Mainnet or Testnet list charges at most
+   `WORST_CHECKPOINT_RANGE_CHARGE_BYTES` (about 170 MiB), so there the semantic
+   window's `BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES` (512 MiB) sets the reserve. A
+   configured list has no byte bound, so the reserve funds a maximal block at every
+   height of its widest range, up to `submitted_apply_limit` heights. So a pinned
+   checkpoint range can always assemble. A Consensus refusal for a commit-window body
+   breaks that invariant: block sync counts it in
+   `sync.block.consensus.lease_refused`, and the simulator asserts it.
 2. **The floor always fits in Consensus.** A request without a size hint reserves
    `MAX_BLOCK_BYTES`, so a range's requests can ask for more than the reserve holds.
    An above-floor commit-window request leases only while

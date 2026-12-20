@@ -72,6 +72,7 @@
 //! | Cancellation never aborts work or frees its slot early | `cancellation_lets_produce_finish_before_its_slot_returns`, `cancellation_keeps_the_node_slot_until_the_work_ends` |
 //! | The node slot returns before the peer slot | `the_node_slot_returns_before_the_peer_slot` |
 //! | A non-reading peer holds output but no execution | `a_non_reading_peer_holds_output_bytes_but_no_execution_slot` |
+//! | At the serving pool's floor, a non-reading peer leaves room for another peer's largest response | `a_peer_that_stops_reading_leaves_room_for_another_peers_largest_response` |
 //! | Output returns when the last frame is written | `output_bytes_return_only_when_the_last_frame_is_written` |
 //! | `responses_written` waits for every admitted response's last write | `responses_written_waits_for_the_last_frame_or_cancellation` |
 //! | Tiny responses stop at the response count limit | `tiny_responses_with_a_blocked_writer_hold_response_slots` |

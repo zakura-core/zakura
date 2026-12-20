@@ -1339,10 +1339,12 @@ fn raw_sequenced_body(
 }
 
 /// A sequencer whose commit window ends at height 1, with raw bodies at
-/// heights 1 and 2 in `applying`. Height 2 sits above the window. Its lease
-/// and a `blocker` lease of `blocker_bytes` fill `Consumer::BlockSync`'s cap,
-/// and `Consumer::Consensus` leaves less than the floor's headroom free, so
-/// no consumer can fund height 2's decoded copy.
+/// heights 1 and 2 in `applying`. Height 2 sits above the window, and
+/// `Consumer::Consensus` leaves less than the floor's headroom free, so only
+/// `Consumer::BlockSync` can fund height 2's decoded copy. A `blocker` lease
+/// of `blocker_bytes` stops it. Uncontended, the blocker is BlockSync's, and
+/// with height 2's lease it fills BlockSync's cap. Contended, the blocker is
+/// `Consumer::Serving`'s, and with height 2's lease it fills `S`.
 struct AboveWindowRefusal {
     task: SequencerIO,
     pool: crate::zakura::memory::MemoryPool,
@@ -1353,7 +1355,11 @@ struct AboveWindowRefusal {
     refused_wire_bytes: u64,
 }
 
-fn above_window_refusal(action_capacity: usize, blocker_bytes: u64) -> AboveWindowRefusal {
+fn above_window_refusal(
+    contended: bool,
+    action_capacity: usize,
+    blocker_bytes: u64,
+) -> AboveWindowRefusal {
     use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
     use zakura_chain::parameters::checkpoint::list::CheckpointList;
 
@@ -1363,21 +1369,35 @@ fn above_window_refusal(action_capacity: usize, blocker_bytes: u64) -> AboveWind
         raw_sequenced_body(2, BLOCK_MAINNET_2_BYTES.as_slice(), &input_bytes);
     let consensus = super::super::admission::FLOOR_CONSENSUS_HEADROOM_BYTES / 2;
     let block_sync_cap = refused_wire_bytes + blocker_bytes;
-    let pool = MemoryPool::new(
-        PoolConfig::new(consensus + 2 * block_sync_cap, 0)
+    let config = |shared| {
+        PoolConfig::new(consensus + shared, 0)
             .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(consensus))
             .with_consumer(
                 Consumer::BlockSync,
                 ConsumerSpec::bulk(0, block_sync_cap, 1),
-            ),
-    );
+            )
+    };
+    let pool = MemoryPool::new(if contended {
+        config(block_sync_cap)
+            .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, block_sync_cap, 1))
+    } else {
+        config(2 * block_sync_cap)
+    });
     refused.body_lease = Some(
         pool.try_acquire(Consumer::BlockSync, Some(1), refused_wire_bytes)
             .expect("BlockSync's cap fits the body's wire bytes"),
     );
-    let blocker = pool
-        .try_acquire(Consumer::BlockSync, None, blocker_bytes)
-        .expect("BlockSync's cap fits the blocker");
+    let blocker = if contended {
+        pool.try_acquire_serving(
+            &ZakuraPeerId::new(vec![2; 32]).unwrap(),
+            None,
+            0,
+            blocker_bytes,
+        )
+    } else {
+        pool.try_acquire(Consumer::BlockSync, None, blocker_bytes)
+    }
+    .expect("the pool fits the blocker");
     let checkpoints = CheckpointList::from_list([
         (block::Height(0), block::Hash([1; 32])),
         (block::Height(1), first.hash),
@@ -1434,7 +1454,7 @@ fn above_window_refusal(action_capacity: usize, blocker_bytes: u64) -> AboveWind
 async fn a_refused_lease_decodes_its_body_once() {
     use crate::zakura::memory::Consumer;
 
-    let mut fixture = above_window_refusal(8, 0);
+    let mut fixture = above_window_refusal(false, 8, 0);
     let decoded_pool = fixture.task.decoded_pool.clone();
     let version = decoded_pool.capacity_version();
     for _ in 0..5 {
@@ -1480,7 +1500,7 @@ async fn a_refused_lease_decodes_its_body_once() {
 async fn a_queued_body_is_read_before_a_pool_wake_reruns_submission() {
     use std::{future::Future, sync::atomic::Ordering, task::Poll};
 
-    let mut fixture = above_window_refusal(1, 100_000);
+    let mut fixture = above_window_refusal(false, 1, 100_000);
     fixture.task.submit_pending_blocks().await;
     assert!(fixture.task.pool_capacity_blocked.is_some());
     // Height 1's submission fills the verifier queue.
@@ -1505,4 +1525,76 @@ async fn a_queued_body_is_read_before_a_pool_wake_reruns_submission() {
     );
     drop(running);
     drop(fixture.actions_rx);
+}
+
+/// A task parked on the action channel leases nothing, so it holds no pool
+/// wait token, and rule 3 holds no consumer back for it (`02 §5`, F-907).
+/// Here a contended refusal marks BlockSync waiting, then required evidence
+/// parks on a full action channel.
+#[tokio::test]
+async fn parked_evidence_ends_the_memory_wait() {
+    use crate::zakura::memory::{Consumer, MemoryPool};
+
+    let waiting =
+        |pool: &MemoryPool| pool.snapshot().consumers[Consumer::BlockSync.index()].waiting;
+    let mut fixture = above_window_refusal(true, 1, 100_000);
+    fixture.task.submit_pending_blocks().await;
+    assert!(waiting(&fixture.pool), "contention marks BlockSync waiting");
+    let Ok(BlockSyncAction::SubmitBlock {
+        owner,
+        source,
+        token,
+        block,
+    }) = fixture.actions_rx.try_recv()
+    else {
+        panic!("the commit-window body submits");
+    };
+    fixture
+        .task
+        .actions
+        .try_send(BlockSyncAction::Misbehavior {
+            conn_id: None,
+            peer: ZakuraPeerId::new(vec![0xee; 32]).unwrap(),
+            reason: BlockSyncMisbehavior::InvalidBlock,
+        })
+        .expect("the filler fills the action channel");
+    let hash = block.hash();
+    let outcome = BlockApplyOutcome::retryable(zakura_header_chain::TransientBodyFailure {
+        hash,
+        evidence: zakura_header_chain::EvidenceId::from_digest([0xa2; 32]),
+        kind: zakura_header_chain::TransientBodyFailureKind::VerifierUnavailable,
+        availability: zakura_header_chain::BodyUnavailableSummary::default(),
+    });
+    let completion = finish_apply(
+        &mut fixture.task,
+        owner,
+        source,
+        token,
+        block.coinbase_height().unwrap(),
+        hash,
+        outcome,
+        BTreeSet::new(),
+        None,
+        Some((owner, zakura_header_chain::StateVersion::new(8))),
+        Some(owner.authority.body_work_epoch),
+    );
+    tokio::pin!(completion);
+
+    assert!(
+        futures::poll!(completion.as_mut()).is_pending(),
+        "the retry record waits for the driver"
+    );
+    assert!(
+        !waiting(&fixture.pool),
+        "the parked task no longer marks BlockSync waiting"
+    );
+    assert!(matches!(
+        fixture.actions_rx.recv().await,
+        Some(BlockSyncAction::Misbehavior { .. })
+    ));
+    let (_, recorded) = tokio::join!(completion, fixture.actions_rx.recv());
+    assert!(matches!(
+        recorded,
+        Some(BlockSyncAction::RecordBodyUnavailable { .. })
+    ));
 }

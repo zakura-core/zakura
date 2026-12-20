@@ -858,7 +858,8 @@ pub(super) struct SequencerIO {
     memory_pool: crate::zakura::memory::MemoryPool,
     /// The pool's capacity version when a lease refusal kept a body raw, the
     /// refused consumer, and the wait token that marks it waiting while
-    /// contention caused the refusal (`02 §5`).
+    /// contention caused the refusal (`02 §5`). The token ends while the
+    /// task parks on the action channel; see [`end_pool_wait_token`].
     pool_capacity_blocked: Option<(
         u64,
         crate::zakura::memory::Consumer,
@@ -1535,7 +1536,7 @@ impl SequencerIO {
 
     /// Send a replaceable peer report or record, giving up after the bounded
     /// action-send timeout.
-    async fn send_replaceable_evidence(&self, evidence: state::SequencerEvidence) {
+    async fn send_replaceable_evidence(&mut self, evidence: state::SequencerEvidence) {
         let action_label = evidence.metric_label();
         let deadline = time::Instant::now() + self.action_send_timeout;
         match reserve_action(
@@ -1543,6 +1544,7 @@ impl SequencerIO {
             evidence.class(),
             action_label,
             Some(deadline),
+            || end_pool_wait_token(&mut self.pool_capacity_blocked),
         )
         .await
         {
@@ -1574,7 +1576,11 @@ impl SequencerIO {
         else {
             return;
         };
-        match reserve_action(&self.actions, class, action_label, None).await {
+        match reserve_action(&self.actions, class, action_label, None, || {
+            end_pool_wait_token(&mut self.pool_capacity_blocked)
+        })
+        .await
+        {
             Some(mut permits) => {
                 let evidence = self
                     .state
@@ -1592,6 +1598,7 @@ impl SequencerIO {
                     action = action_label,
                     "required block-sync action receiver closed"
                 );
+                end_pool_wait_token(&mut self.pool_capacity_blocked);
                 std::future::pending::<()>().await;
             }
         }
@@ -1728,41 +1735,65 @@ fn view_schedulable_ne(a: &SequencerView, b: &SequencerView) -> bool {
 /// calls. An optional action polls every [`state::SUBMISSION_RETRY_DELAY`]
 /// instead: a queued reservation would hold the control reserve while it waited
 /// for its second permit. Each refused poll counts against `action_label`.
-/// Returns `None` once the driver closes the channel or `deadline` passes.
+/// `park` runs once, before the first wait, so a reservation that completes
+/// at once never calls it. Returns `None` once the driver closes the channel
+/// or `deadline` passes.
 async fn reserve_action<'a>(
     actions: &'a mpsc::Sender<BlockSyncAction>,
     class: ActionClass,
     action_label: &'static str,
     deadline: Option<time::Instant>,
+    park: impl FnOnce(),
 ) -> Option<mpsc::PermitIterator<'a, BlockSyncAction>> {
-    if class == ActionClass::Required {
-        let reserve = actions.reserve_many(class.permits());
-        return match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(time::Instant::now());
-                time::timeout(remaining, reserve).await.ok()?.ok()
-            }
-            None => reserve.await.ok(),
-        };
-    }
+    let mut park = Some(park);
     loop {
         match actions.try_reserve_many(class.permits()) {
             Ok(permits) => return Some(permits),
             Err(mpsc::error::TrySendError::Closed(())) => return None,
-            Err(mpsc::error::TrySendError::Full(())) => {
-                metrics::counter!(
-                    "sync.block.action.control_capacity_reserved",
-                    "action" => action_label
-                )
-                .increment(1);
-            }
+            Err(mpsc::error::TrySendError::Full(())) => {}
         }
+        if let Some(park) = park.take() {
+            park();
+        }
+        if class == ActionClass::Required {
+            let reserve = actions.reserve_many(class.permits());
+            return match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(time::Instant::now());
+                    time::timeout(remaining, reserve).await.ok()?.ok()
+                }
+                None => reserve.await.ok(),
+            };
+        }
+        metrics::counter!(
+            "sync.block.action.control_capacity_reserved",
+            "action" => action_label
+        )
+        .increment(1);
         let retry_at = time::Instant::now() + state::SUBMISSION_RETRY_DELAY;
         match deadline {
             Some(deadline) if deadline <= time::Instant::now() => return None,
             Some(deadline) => time::sleep_until(retry_at.min(deadline)).await,
             None => time::sleep_until(retry_at).await,
         }
+    }
+}
+
+/// End the wait token in `pool_capacity_blocked` before the task parks on
+/// something other than memory. A parked task leases nothing, so the token
+/// would hold other consumers back for nothing (rule 3, `02 §5`). The version
+/// and consumer stay, so the run loop still reruns the submission pass after
+/// the pool changes. If the token alone held other consumers back, the version
+/// has changed by the time the park ends, so that pass runs at once.
+fn end_pool_wait_token(
+    pool_capacity_blocked: &mut Option<(
+        u64,
+        crate::zakura::memory::Consumer,
+        Option<crate::zakura::memory::PoolWaitToken>,
+    )>,
+) {
+    if let Some((_, _, token)) = pool_capacity_blocked {
+        *token = None;
     }
 }
 

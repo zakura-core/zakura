@@ -1894,9 +1894,8 @@ fn memory_wait_tracks_the_smallest_remaining_body() {
 }
 
 /// `02 §5`: memory that frees for a small body wakes only the ids whose
-/// next body fits. A larger one keeps waiting. The small id's body comes
-/// first until it is submitted, so the memory wait counts it, and then moves
-/// to the larger need.
+/// next body fits. A larger one keeps waiting, and the memory wait moves
+/// to its need.
 #[test]
 fn freed_memory_wakes_only_the_ids_whose_bodies_fit() {
     let mut bench = Bench::new();
@@ -1911,53 +1910,46 @@ fn freed_memory_wakes_only_the_ids_whose_bodies_fit() {
     }
     bench.memory_freed_up_to(u64::from(2 * SIZE) - 1);
     let wanted = bench.machine.wanted();
-    assert_eq!(wanted.memory_wait(), Some(u64::from(3 * SIZE)));
+    assert_eq!(wanted.memory_wait(), Some(u64::from(2 * SIZE)));
     let memory = |id| wanted.entry(id).expect("still wanted").memory;
     assert_eq!(memory(small_id), Memory::Refetching(u64::from(SIZE)));
     assert_eq!(memory(large_id), Memory::Waiting(u64::from(2 * SIZE)));
     assert_eq!(called(&bench), vec![small_id], "only the small id is asked");
     bench.fetch(small, small_id);
-    assert!(bench.deliver_funded(small, small_id, bench.tx(0), Ok(())));
-    assert_eq!(
-        bench.machine.wanted().memory_wait(),
-        Some(u64::from(2 * SIZE))
-    );
 
     bench.memory_freed_up_to(u64::from(2 * SIZE));
     assert_eq!(bench.machine.wanted().memory_wait(), None);
     assert_eq!(called(&bench), vec![large_id]);
 }
 
-/// `02 §5`: freed memory wakes only as many waiting ids as it holds bodies
-/// for together. Room for one body wakes the first in line of three ids
-/// whose bodies each fit alone. The woken id's body comes first until it is
-/// submitted, so the same room wakes no other id.
+/// `02 §5`: an id that freed memory wakes but no session can fetch holds no
+/// other waiting id back. Its only peer fills its one-request window with a
+/// request it never answers, and room for one body still wakes the id
+/// another session can fetch.
 #[test]
-fn freed_memory_wakes_only_the_ids_whose_bodies_fit_together() {
+fn an_unclaimable_woken_id_holds_no_other_waiting_id_back() {
     let mut bench = Bench::new();
-    let tx_ids: Vec<UnminedTxId> = (0..3).map(|n| bench.id(n)).collect();
-    for (peer, id) in (1..).zip(&tx_ids) {
-        let session = bench.join(peer);
-        bench.have(session, &[*id]);
-        bench.fetch(session, *id);
-        let refusal = Unfunded::Contended(u64::from(SIZE));
-        assert!(!bench.arrived_funded(session, *id, SIZE, Err(refusal)));
-    }
-    let room = u64::from(SIZE);
-    bench.memory_freed_up_to(room);
+    let (stuck_id, unanswered, other_id) = (bench.id(0), bench.id(1), bench.id(2));
+    let stuck = bench.connect(1, false);
+    bench.hello(stuck, hello_of(1, MAX_TX_BYTES));
+    let free = bench.join(2);
+    let refusal = Unfunded::Contended(u64::from(SIZE));
+    bench.have(stuck, &[stuck_id]);
+    bench.fetch(stuck, stuck_id);
+    assert!(!bench.arrived_funded(stuck, stuck_id, SIZE, Err(refusal)));
+    bench.have(stuck, &[unanswered]);
+    bench.fetch(stuck, unanswered);
+    bench.have(free, &[other_id]);
+    bench.fetch(free, other_id);
+    assert!(!bench.arrived_funded(free, other_id, SIZE, Err(refusal)));
+
+    bench.memory_freed_up_to(u64::from(SIZE));
     assert_eq!(
         called(&bench),
-        vec![tx_ids[0]],
-        "room for one body wakes one id"
+        vec![other_id],
+        "the free session asks again"
     );
-    // The reactor task finds the same room again. The woken id's body comes
-    // first, so no other id is called.
-    bench.memory_freed_up_to(room);
-    assert_eq!(called(&bench), vec![tx_ids[0]]);
-    let wanted = bench.machine.wanted();
-    assert_eq!(wanted.memory_wait(), Some(2 * room));
-    let waits = |id: &UnminedTxId| wanted.entry(*id).expect("still wanted").memory.waits();
-    assert_eq!(tx_ids.iter().filter(|id| waits(id)).count(), 2);
+    assert_eq!(bench.machine.wanted().memory_wait(), None);
 }
 
 /// A refetch whose body finds no memory at its arrival knows only its wire

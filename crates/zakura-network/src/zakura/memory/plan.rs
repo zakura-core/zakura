@@ -127,7 +127,9 @@ pub struct FixedTerms {
     pub socket_queues: u64,
     /// Pre-handshake incoming packet buffers (`bound_sockets × incoming_buffer_total_bytes`).
     pub incoming_buffers: u64,
-    /// Unauthenticated pending handshakes (`max_pending_handshakes × (control_recv + handshake_send)`).
+    /// Pending handshakes (`max_pending_handshakes × (control_recv + handshake_send)`).
+    /// A connection holds its pending-handshake permit until its session
+    /// lease is granted or refused, so this term funds its windows until then.
     pub handshakes: u64,
     /// Header-chain retained DAG and reference envelope (`RETAINED_HEADER_MEMORY_ENVELOPE_V1_BYTES`).
     pub header_chain: u64,

@@ -2735,6 +2735,10 @@ struct ConnectionServeContext {
     /// so the two ends always agree: `local_node_id < remote_node_id`.
     i_open_collision_winner: bool,
     conn: ZakuraConnTrace,
+    /// The connection's pending-handshake permit. The plan's handshake term
+    /// funds the connection's handshake windows until its session lease is
+    /// granted or refused.
+    pending_handshake: PendingHandshakeGuard,
     /// Counts an inbound connection against its IP until registration.
     control_handshake: Option<ControlHandshakeGuard>,
     /// Tells a reported dial how registration ended. See [`DialReport`].
@@ -3890,7 +3894,7 @@ impl ZakuraProtocolHandler {
         claim: Result<InboundClaim, InboundRefusal>,
     ) {
         let conn_id = trace_conn_id(&connection);
-        let (pending, _admission, control_handshake) = match claim {
+        let (mut pending, _admission, control_handshake) = match claim {
             Ok(InboundClaim {
                 pending,
                 _admission,
@@ -3911,12 +3915,14 @@ impl ZakuraProtocolHandler {
                 &connection,
                 &remote_peer_id,
                 &conn,
-                pending,
+                &mut pending,
             )
             .await
         {
             Ok(negotiated) => negotiated,
             Err(error) => {
+                // A failed handshake returns its permit before it reports.
+                drop(pending);
                 debug!(?error, "Zakura control handshake failed");
                 #[cfg(any(test, zakura_sim))]
                 self.handshake_refused(&connection, &error);
@@ -3962,6 +3968,7 @@ impl ZakuraProtocolHandler {
                         &remote_node_id,
                     ),
                     conn,
+                    pending_handshake: pending,
                     control_handshake: Some(control_handshake),
                     registration_report: None,
                     connection_token: None,
@@ -4288,14 +4295,12 @@ impl ZakuraProtocolHandler {
         connection: &Connection,
         remote_peer_id: &ZakuraPeerId,
         conn: &ZakuraConnTrace,
-        _handshake: PendingHandshakeGuard,
+        _handshake: &mut PendingHandshakeGuard,
     ) -> Result<(NativeHandshakeNegotiated, u64), ZakuraHandlerError> {
         #[cfg(any(test, zakura_sim))]
-        let _handshake = {
-            let mut guard = _handshake;
-            guard.observation = self.handshake_observation(connection);
-            guard
-        };
+        {
+            _handshake.observation = self.handshake_observation(connection);
+        }
         let _owner = self.resources.owners().enter(OwnerPhase::Handshake);
 
         // One deadline from admission bounds the whole handshake: the control
@@ -5598,6 +5603,9 @@ impl ZakuraProtocolHandler {
         } else {
             None
         };
+        // The granted session lease funds the connection's windows from here,
+        // so the handshake term can fund a new handshake.
+        drop(context.pending_handshake);
 
         let close_cause = CloseCause::new();
         #[cfg(any(test, zakura_sim))]
@@ -7007,14 +7015,14 @@ pub(crate) async fn serve_reported_native_dial_connection(
     );
     let local_node_id = endpoint.local_node_id();
     let local_peer_id = ZakuraPeerId::from_node_id(local_node_id);
-    let (negotiated, capability_epoch) = {
-        let _handshake = sim_chain!(endpoint.handler
+    let (negotiated, capability_epoch, pending_handshake) = {
+        let pending_handshake = sim_chain!(endpoint.handler
             .claim_pending_handshake(false)
             .ok_or(ZakuraHandlerError::ResourceLimit(PENDING_HANDSHAKE_LIMIT))
             => inspect_err(|error| endpoint.handler.handshake_refused(&connection, error)))?;
         #[cfg(any(test, zakura_sim))]
-        let _handshake = {
-            let mut guard = _handshake;
+        let pending_handshake = {
+            let mut guard = pending_handshake;
             guard.observation = endpoint.handler.handshake_observation(&connection);
             guard
         };
@@ -7053,6 +7061,7 @@ pub(crate) async fn serve_reported_native_dial_connection(
         (
             sim_chain!(result => inspect_err(|error| endpoint.handler.handshake_refused(&connection, error)))?,
             capability_epoch,
+            pending_handshake,
         )
     };
     transport_observe!(
@@ -7091,6 +7100,7 @@ pub(crate) async fn serve_reported_native_dial_connection(
                 ),
                 i_open_collision_winner: i_open_collision_winner(&local_node_id, &remote_node_id),
                 conn,
+                pending_handshake,
                 control_handshake: None,
                 registration_report,
                 connection_token: match kind {
@@ -14829,6 +14839,116 @@ mod tests {
         assert_eq!(pool.snapshot().total_leased, 0);
     }
 
+    /// F-1164: a connection keeps its pending-handshake permit until its
+    /// session lease resolves, in both directions. The plan's handshake term
+    /// funds the connection's handshake windows until the session lease
+    /// funds them, so a new handshake can't take that funding while the
+    /// connection waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_waiting_for_its_session_lease_keeps_its_handshake_permit(
+    ) -> Result<(), BoxError> {
+        use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPlan, MemoryPool};
+
+        const TIMEOUT: Duration = Duration::from_secs(15);
+        let _guard = zakura_test::init();
+        let config = Config::default();
+        let plan = MemoryPlan::size(64 << 30, &config, &Network::Mainnet)
+            .expect("64 GiB fits the default plan");
+        let limits = plan.local_limits(&config);
+        // Sessions keep no floor, so each session lease comes from `S`, and
+        // block sync borrows all of `S`. A session lease then waits until
+        // block sync returns what it borrowed.
+        let starved = || {
+            let sessions = plan.pool_config.consumers[Consumer::Sessions.index()];
+            let block_sync = plan.pool_config.consumers[Consumer::BlockSync.index()];
+            let pool_config = plan.pool_config.with_consumer(
+                Consumer::Sessions,
+                ConsumerSpec::bulk(0, sessions.cap, sessions.weight),
+            );
+            let borrowed = block_sync.floor + pool_config.shared_capacity();
+            let pool = MemoryPool::new(pool_config.with_consumer(
+                Consumer::BlockSync,
+                ConsumerSpec::bulk(block_sync.floor, borrowed, block_sync.weight),
+            ));
+            let bulk = pool
+                .try_acquire(Consumer::BlockSync, None, borrowed)
+                .expect("block sync may borrow all of S while nothing waits");
+            (pool, bulk)
+        };
+        let funded = |quic: &QuicEndpoint, pool: &MemoryPool| {
+            ZakuraProtocolHandler::new(
+                ZakuraSupervisorHandle::new(DEFAULT_ZAKURA_MAX_CONNS_PER_IP),
+                Network::Mainnet,
+                ZakuraHandshakeConfig::for_network(&Network::Mainnet),
+                limits.clone(),
+            )
+            .with_local_node_id(quic.local_id())
+            .with_memory_pool(plan.clone(), pool.clone())
+        };
+        let (server_pool, server_bulk) = starved();
+        let (client_pool, client_bulk) = starved();
+        let server_quic = LocalEndpointFactory::with_limits(&limits)
+            .endpoint(93_301)
+            .await?;
+        let client_quic = LocalEndpointFactory::with_limits(&limits)
+            .endpoint(93_302)
+            .await?;
+        let server = funded(&server_quic, &server_pool);
+        let client = funded(&client_quic, &client_pool);
+        server_quic.serve(server.clone())?;
+        let address = LocalEndpointFactory::node_addr(&server_quic).await;
+        let client_peer = ZakuraPeerId::from_node_id(client_quic.local_id());
+        let endpoint =
+            ZakuraEndpoint::from_parts(client_quic, client.supervisor.clone(), client.clone());
+        let dial = tokio::spawn({
+            let limits = limits.clone();
+            async move { serve_native_dial_connection(&endpoint, address, &limits).await }
+        });
+
+        // Both ends finish the control handshake and wait for session memory.
+        for pool in [&server_pool, &client_pool] {
+            await_until("the session lease waits", TIMEOUT, || {
+                pool.snapshot().consumers[Consumer::Sessions.index()].waiting
+            })
+            .await?;
+        }
+        assert_eq!(
+            server.pending_handshakes.available_permits(),
+            limits.max_pending_handshakes - 1
+        );
+        assert_eq!(
+            server.inbound_handshakes.available_permits(),
+            limits.max_inbound_handshakes() - 1
+        );
+        assert_eq!(
+            client.pending_handshakes.available_permits(),
+            limits.max_pending_handshakes - 1
+        );
+
+        // Block sync returns `S`, so both leases are granted, and each
+        // connection gives its permit back before it serves.
+        drop((server_bulk, client_bulk));
+        await_until("both permits return", TIMEOUT, || {
+            server.pending_handshakes.available_permits() == limits.max_pending_handshakes
+                && server.inbound_handshakes.available_permits() == limits.max_inbound_handshakes()
+                && client.pending_handshakes.available_permits() == limits.max_pending_handshakes
+        })
+        .await?;
+        timeout(TIMEOUT, async {
+            while !server
+                .supervisor
+                .registered_ids()
+                .await
+                .contains(&client_peer)
+            {
+                zakura_rt::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        dial.abort();
+        Ok(())
+    }
+
     /// ADM-3's inbound share (#1367): once inbound connections or inbound
     /// handshakes fill three quarters of their caps, the acceptor turns new
     /// inbound attempts away, and a dial still finds the reserved quarter.
@@ -15057,14 +15177,15 @@ mod tests {
             async move {
                 let peer = ZakuraPeerId::new(connection.remote_id().as_bytes().to_vec())?;
                 let conn = ZakuraConnTrace::new(&handler.trace, trace_conn_id(&connection), &peer);
+                let mut pending = handler
+                    .claim_pending_handshake(true)
+                    .expect("the inbound handshake share has room");
                 handler
                     .run_native_responder_handshake_with_permit(
                         &connection,
                         &peer,
                         &conn,
-                        handler
-                            .claim_pending_handshake(true)
-                            .expect("the inbound handshake share has room"),
+                        &mut pending,
                     )
                     .await
                     .map(|_| ())

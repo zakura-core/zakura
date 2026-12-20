@@ -1207,6 +1207,9 @@ mod tests {
                             .lock()
                             .expect("submitted list mutex is not poisoned")
                             .push(height);
+                        // The driver takes a committed block out of the
+                        // pipeline before it reports the commit.
+                        block.leave_pipeline();
                         let _ = handle
                             .send(BlockSyncEvent::BlockApplyFinished {
                                 owner,

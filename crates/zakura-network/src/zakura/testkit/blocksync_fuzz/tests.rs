@@ -1085,7 +1085,15 @@ async fn fuzz_lossy_peer() {
     run_checked("fuzz_lossy_peer", scenario, 32).await;
 }
 
-/// Many peers race against a tight shared request budget.
+/// Many peers race against block sync's tight pool cap. Above the commit
+/// window, requests and the bodies they bring lease `Consumer::BlockSync`,
+/// so its cap bounds that lease, not the request bytes in flight. Requests
+/// in the commit window lease `Consumer::Consensus`.
+///
+/// The cap is 3 MiB until the sequencer's benefit cap (`02 §4`) sets it from
+/// the peers' congestion windows. Its first tick runs at start, and when no
+/// peer has a window yet, it floors the cap at `DEFAULT_BS_BBR_MIN_CWND_BYTES`
+/// for a second. Either cap must be what stops block sync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fuzz_multi_peer_tight_budget() {
     let blocks = 400;
@@ -1107,13 +1115,31 @@ async fn fuzz_multi_peer_tight_budget() {
         burst: None,
     };
     scenario.deadline = Duration::from_secs(60);
-    let (_, report) = run_checked("fuzz_multi_peer_tight_budget", scenario, 128).await;
+    // Above the commit window, a request charges each height its advertised
+    // size, the serialized block, which is above the 1 KiB estimate floor.
+    // A fill funds the heights that fit, so once the cap binds, block sync's
+    // lease is less than one block's charge below it.
+    let corpus = super::SyntheticBlockCorpus::generate(
+        blocks,
+        scenario.seed,
+        super::SyntheticBlockShape {
+            target_block_bytes: Some(body_bytes),
+        },
+    );
+    let block_charge = (1..=blocks)
+        .filter_map(|height| corpus.size_at(block::Height(height)))
+        .max()
+        .expect("the corpus has blocks");
+    // usize always fits in u64 on supported targets.
+    let block_charge = block_charge as u64;
+    let (outcome, _) = run_checked("fuzz_multi_peer_tight_budget", scenario, 128).await;
 
-    // Ensure the bound is exercised.
+    // The cap, not another limit, stops block sync.
     assert!(
-        report.peak_budget_reserved >= byte_ceiling / 2,
-        "the tight budget should bind under 8-peer contention (reserved {} of {} B)",
-        report.peak_budget_reserved,
-        byte_ceiling,
+        outcome.block_sync_cap_gap < block_charge,
+        "the tight cap should bind under 8-peer contention (block sync came within {} B \
+         of its cap at best, and blocks charge up to {} B)",
+        outcome.block_sync_cap_gap,
+        block_charge,
     );
 }

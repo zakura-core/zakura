@@ -55,7 +55,9 @@ pub const ADMISSION_CHARGE_PER_MAX_BLOCK: u64 = 5 * MAX_BLOCK_BYTES;
 /// range holds under `MAX_CHECKPOINT_BYTE_COUNT + MAX_BLOCK_BYTES`. At
 /// admission's five bytes per wire byte that is
 /// `(33,554,432 + 2,000,000) × 5 = 177,772,160 B` (~170 MiB). Block sync's
-/// commit window covers one range (`block_sync::CommitWindow`).
+/// commit window covers one range (`block_sync::CommitWindow`). Only a
+/// generated list keeps this bound; the plan sizes a configured list's range
+/// at [`ADMISSION_CHARGE_PER_MAX_BLOCK`] per height.
 pub const WORST_CHECKPOINT_RANGE_CHARGE_BYTES: u64 = (MAX_CHECKPOINT_BYTE_COUNT + MAX_BLOCK_BYTES)
     * (ADMISSION_CHARGE_PER_MAX_BLOCK / MAX_BLOCK_BYTES);
 

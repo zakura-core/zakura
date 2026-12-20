@@ -567,6 +567,7 @@ impl ZakuraTestNodeBuilder {
                 verified_block_tip_hash,
                 state_driver,
             } = header_sync;
+            let checkpoints = network.checkpoint_list();
             let mut startup = HeaderSyncStartup::new(
                 network,
                 anchor,
@@ -647,7 +648,8 @@ impl ZakuraTestNodeBuilder {
                     .expect("fixture decoded allowance fits"),
                 self.block_sync_config.clone(),
                 block_sync_memory.clone(),
-            );
+            )
+            .with_checkpoints(checkpoints);
             // Block sync schedules body work only under committed authority.
             startup.committed_views =
                 Some(startup_committed_view(block_frontiers, block_header_tip));

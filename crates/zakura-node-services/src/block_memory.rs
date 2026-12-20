@@ -42,7 +42,7 @@
 //! retention can never refuse the work that would let downstream stores release
 //! their blocks.
 
-use std::{fmt, io, num::NonZeroU64, ops::Deref, sync::Arc};
+use std::{any::Any, fmt, io, num::NonZeroU64, ops::Deref, sync::Arc};
 
 use zakura_chain::{
     block::{Block, BlockRef, Header, MAX_BLOCK_BYTES},
@@ -478,6 +478,7 @@ impl DecodedBlockPool {
                         pool: self.clone(),
                         bytes,
                         pipeline_bytes: AtomicU64::new(0),
+                        pipeline_holds: PipelineHolds::default(),
                     };
                     if self.is_closed() {
                         drop(charge);
@@ -496,15 +497,68 @@ struct Charge {
     pool: DecodedBlockPool,
     bytes: u64,
     pipeline_bytes: AtomicU64,
+    // Drops after `Drop::drop` settles the pool, so a hold ends after the payload.
+    pipeline_holds: PipelineHolds,
 }
 
 impl Charge {
     fn leave_pipeline(&self) {
+        drop(self.pipeline_holds.leave());
         let bytes = self.pipeline_bytes.swap(0, Ordering::AcqRel);
         if bytes > 0 {
             self.pool.release_pipeline(bytes);
             self.pool.notify_capacity();
         }
+    }
+}
+
+/// What a block keeps while it is in the pipeline: `None` once it left.
+///
+/// The lock is std's, not the simulator's: no holder takes another lock or
+/// reaches a scheduling point while it holds this one, and every hold drops
+/// after the lock is released.
+struct PipelineHolds(std::sync::Mutex<Option<Vec<Box<dyn Any + Send>>>>);
+
+impl Default for PipelineHolds {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(Some(Vec::new())))
+    }
+}
+
+impl fmt::Debug for PipelineHolds {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PipelineHolds")
+    }
+}
+
+impl PipelineHolds {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<Box<dyn Any + Send>>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keep `hold` until the block leaves the pipeline. After it left, hand
+    /// `hold` back for the caller to drop outside the lock.
+    fn keep(&self, hold: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+        match self.lock().as_mut() {
+            Some(holds) => {
+                holds.push(hold);
+                None
+            }
+            None => Some(hold),
+        }
+    }
+
+    /// Mark the block out of the pipeline, and return its holds for the
+    /// caller to drop outside the lock.
+    fn leave(&self) -> Vec<Box<dyn Any + Send>> {
+        self.lock().take().unwrap_or_default()
+    }
+
+    /// Whether the block is still in the pipeline.
+    fn in_pipeline(&self) -> bool {
+        self.lock().is_some()
     }
 }
 
@@ -603,10 +657,33 @@ impl OwnedBlock {
         })
     }
 
-    /// End this block's pipeline byte share. Downstream handles keep its retained
+    /// End this block's pipeline byte share and drop what
+    /// [`Self::keep_in_pipeline`] kept. Downstream handles keep its retained
     /// charge. Repeating the call changes nothing.
     pub fn leave_pipeline(&self) {
         self.0.charge.leave_pipeline();
+    }
+
+    /// Whether the block is still in the pipeline: no caller has called
+    /// [`Self::leave_pipeline`] yet.
+    pub fn in_pipeline(&self) -> bool {
+        self.0.charge.pipeline_holds.in_pipeline()
+    }
+
+    /// Whether a handle other than this one holds the block, such as
+    /// detached verifier work.
+    pub fn has_other_holders(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
+    /// Keep `hold` while this block is in the pipeline: it drops when the
+    /// block leaves the pipeline or when its last holder drops, after the
+    /// payload. A block that already left the pipeline drops `hold` now.
+    ///
+    /// A memory lease for the decoded block can ride here, so it lasts as
+    /// long as the memory it covers.
+    pub fn keep_in_pipeline(&self, hold: impl Any + Send) {
+        drop(self.0.charge.pipeline_holds.keep(Box::new(hold)));
     }
 }
 
@@ -640,6 +717,14 @@ impl BlockHandle {
     pub fn leave_pipeline(&self) {
         if let Self::Owned(block) = self {
             block.leave_pipeline();
+        }
+    }
+
+    /// The block's charged owner, when this handle has one.
+    pub fn owned(&self) -> Option<&OwnedBlock> {
+        match self {
+            Self::Shared(_) => None,
+            Self::Owned(block) => Some(block),
         }
     }
 
@@ -1384,6 +1469,36 @@ mod tests {
 
     fn pipeline_pool(limit: u64) -> DecodedBlockPool {
         DecodedBlockPool::for_pipeline(NonZeroU64::new(8).unwrap(), limit)
+    }
+
+    /// F-902: what a block keeps in the pipeline lasts until the block leaves
+    /// the pipeline or its last holder drops, whichever comes first, and a
+    /// block that already left drops a new hold at once.
+    #[test]
+    fn a_pipeline_hold_lasts_until_the_block_leaves_or_its_last_holder_drops() {
+        let alive = |hold: &Arc<()>| Arc::strong_count(hold) > 1;
+        let pool = byte_pool(u64::MAX);
+
+        // The last holder drops first.
+        let hold = Arc::new(());
+        let owned = pool.try_admit(block(), Admission::WithinLimit).unwrap();
+        let verifier = owned.transaction(0).expect("the block has a coinbase");
+        assert!(owned.has_other_holders());
+        owned.keep_in_pipeline(hold.clone());
+        drop(owned);
+        assert!(alive(&hold), "detached verifier work still holds the block");
+        drop(verifier);
+        assert!(!alive(&hold));
+        assert_eq!(pool.reserved_blocks(), 0);
+
+        // The block leaves the pipeline first.
+        let owned = pool.try_admit(block(), Admission::WithinLimit).unwrap();
+        assert!(!owned.has_other_holders());
+        owned.keep_in_pipeline(hold.clone());
+        owned.leave_pipeline();
+        assert!(!alive(&hold));
+        owned.keep_in_pipeline(hold.clone());
+        assert!(!alive(&hold), "a block out of the pipeline keeps nothing");
     }
 
     /// `has_room_for` agrees with admission on the count and pipeline limits.

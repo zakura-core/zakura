@@ -12,20 +12,27 @@
 //! Phase 2 (later) threads a `Clock` for bit-exact replay; the harness is written to
 //! take a tokio flavor + clock so that is a config flip, not a rewrite.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use zakura_chain::block;
+use zakura_chain::{block, parameters::Network};
 
 use super::mock_blocksync::{
     mainnet_genesis_hash, MockApplyFrontier, SyntheticBlockCorpus, SyntheticBlockShape,
 };
 use super::{SyntheticBlockSyncPeers, TraceCapture};
 use crate::zakura::{
+    memory::{Consumer, PoolEvent, PoolObserver},
     BlockApplyResult, BlockSyncAction, BlockSyncEvent, BlockSyncFrontiers, BlockSyncHandle,
     ZakuraTrace,
 };
@@ -96,6 +103,7 @@ pub(crate) async fn run_scenario(
         )));
 
     let shutdown = CancellationToken::new();
+    let block_sync_cap_gap = Arc::new(BlockSyncCapGap::default());
     let mut startup = crate::zakura::BlockSyncStartup::new_with_committed_views(
         BlockSyncFrontiers {
             finalized_height: block::Height(0),
@@ -108,8 +116,9 @@ pub(crate) async fn run_scenario(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         scenario.config.clone(),
-        scenario.block_sync_memory(),
-    );
+        scenario.block_sync_memory(block_sync_cap_gap.clone()),
+    )
+    .with_checkpoints(Network::new_regtest(Default::default()).checkpoint_list());
     startup.trace = trace.clone();
     startup.shutdown = shutdown.clone();
 
@@ -180,7 +189,38 @@ pub(crate) async fn run_scenario(
     Ok(FuzzOutcome {
         committed_tip,
         target,
+        block_sync_cap_gap: block_sync_cap_gap.0.load(Ordering::Relaxed),
     })
+}
+
+/// The least room `Consumer::BlockSync` had under its effective cap after a
+/// grant, such as a request's lease, which the pool decides under that cap.
+/// The cap is the plan's until the sequencer's benefit cap (`02 §4`) sets it
+/// from the peers' congestion windows.
+#[derive(Debug)]
+struct BlockSyncCapGap(AtomicU64);
+
+impl Default for BlockSyncCapGap {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+
+impl PoolObserver for BlockSyncCapGap {
+    fn observe(&self, event: PoolEvent) {
+        if let PoolEvent::Granted {
+            consumer: Consumer::BlockSync,
+            consumer_leased,
+            consumer_cap,
+            ..
+        } = event
+        {
+            self.0.fetch_min(
+                consumer_cap.saturating_sub(consumer_leased),
+                Ordering::Relaxed,
+            );
+        }
+    }
 }
 
 /// Owns the running reactor + driver tasks for one scenario and tears them down on
@@ -308,6 +348,9 @@ fn spawn_action_driver(
                         .expect("synthetic submitted block has height");
                     let outcome = apply.apply(block.view());
                     if outcome.result == BlockApplyResult::Committed {
+                        // The driver takes a committed block out of the
+                        // pipeline before it reports the commit.
+                        block.leave_pipeline();
                         let _ = committed_tx.send(outcome.frontiers.verified_block_tip);
                     }
                     if handle

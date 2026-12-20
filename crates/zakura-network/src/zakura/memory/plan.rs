@@ -697,7 +697,9 @@ pub struct MemoryPlan {
     pub planned_required_connections: usize,
     /// Look-ahead cap: `[network.zakura.block_sync] max_reorder_lookahead_bytes`.
     pub look_ahead_cap: u64,
-    /// Per-peer serving cap: one default send window plus queued serve output.
+    /// Per-peer serving cap: one default send window plus queued serve
+    /// output, lowered to serving's protected share less one largest
+    /// response.
     pub serving_per_peer_cap: u64,
     /// Tx pending-bytes cap: the mempool cost limit.
     pub tx_cap: u64,
@@ -776,7 +778,7 @@ impl MemoryPlan {
                 terms.bases.required_chain_connection_bytes(),
             ),
             look_ahead_cap: terms.look_ahead_cap,
-            serving_per_peer_cap: terms.serving_per_peer_cap,
+            serving_per_peer_cap: pool_config.serving_per_peer_cap,
             tx_cap: terms.cap(Consumer::Tx),
             operator_caps: terms.operator_caps,
             shortfall,
@@ -931,6 +933,8 @@ struct PlanTerms {
     /// Each consumer's floor and cap, by [`Consumer::index`].
     consumers: [ConsumerSpec; Consumer::COUNT],
     look_ahead_cap: u64,
+    /// The larger of the largest served block response and header page.
+    largest_serving_response: u64,
     serving_per_peer_cap: u64,
     operator_caps: Vec<OperatorCap>,
 }
@@ -1113,12 +1117,15 @@ impl PlanTerms {
         let block_sync_inflight_cap =
             (admitted_cap as u64).saturating_mul(config.zakura.block_sync.bbr_max_cwnd_bytes);
 
-        // Serving queues block responses and header pages, so its floor holds
-        // the larger of the two even when `S` is 0.
-        let floor_serving = LARGEST_SERVED_BLOCK_RESPONSE_BYTES.max(largest_header_page);
+        // Serving queues block responses and header pages. Its floor holds
+        // two of the larger even when `S` is 0: one that a peer that stops
+        // reading may hold, and one that the other peers share
+        // (`Self::pool_config`).
+        let largest_serving_response = LARGEST_SERVED_BLOCK_RESPONSE_BYTES.max(largest_header_page);
+        let floor_serving = largest_serving_response.saturating_mul(2);
         let serving_per_peer_cap = DEFAULT_ZAKURA_SEND_WINDOW
             .saturating_add(SERVE_PEER_OUTPUT_BYTES)
-            .max(floor_serving);
+            .max(largest_serving_response);
 
         // A legacy byte setting the operator set caps its consumer instead
         // of the derived cap (`02 §8`: operator overrides win).
@@ -1184,6 +1191,7 @@ impl PlanTerms {
             bases,
             consumers,
             look_ahead_cap,
+            largest_serving_response,
             serving_per_peer_cap,
             operator_caps,
         }
@@ -1204,18 +1212,25 @@ impl PlanTerms {
 
     /// The pool these terms size under `budget_b`. The bulk consumers share
     /// `S` equally, and the reserved ones take no share.
+    ///
+    /// One serving peer holds at most serving's protected share less one
+    /// largest response. One peer that stops reading therefore leaves room
+    /// for another peer's response, even when the plan gives serving only
+    /// its floor.
     fn pool_config(&self, budget_b: u64) -> PoolConfig {
-        Consumer::ALL
-            .into_iter()
-            .fold(
-                PoolConfig::new(budget_b, self.fixed.total()),
-                |pool, consumer| {
-                    let ConsumerSpec { floor, cap, .. } = self.consumers[consumer.index()];
-                    let weight = u64::from(consumer.priority() == Priority::Bulk);
-                    pool.with_consumer(consumer, ConsumerSpec::bulk(floor, cap, weight))
-                },
-            )
-            .with_serving_per_peer_cap(self.serving_per_peer_cap)
+        let pool = Consumer::ALL.into_iter().fold(
+            PoolConfig::new(budget_b, self.fixed.total()),
+            |pool, consumer| {
+                let ConsumerSpec { floor, cap, .. } = self.consumers[consumer.index()];
+                let weight = u64::from(consumer.priority() == Priority::Bulk);
+                pool.with_consumer(consumer, ConsumerSpec::bulk(floor, cap, weight))
+            },
+        );
+        let serving = super::MemoryPoolMachine::new(pool).protected_share(Consumer::Serving);
+        pool.with_serving_per_peer_cap(
+            self.serving_per_peer_cap
+                .min(serving.saturating_sub(self.largest_serving_response)),
+        )
     }
 
     /// Why these terms need more than `budget_b`.
@@ -1913,6 +1928,65 @@ mod tests {
         MemoryPoolMachine::new(plan.pool_config)
             .try_lease(Consumer::Serving, page)
             .expect("the serving floor holds one header page");
+    }
+
+    /// At the minimum, a peer that stops reading holds at most one header
+    /// page, and the serving floor still holds a page for another peer.
+    #[test]
+    fn a_stalled_serving_peer_leaves_a_header_page_at_the_minimum() {
+        use crate::zakura::{memory::LeaseDenied, ZakuraPeerId};
+
+        let config = zakura_cfg(&Network::Mainnet);
+        let page = header_sync_v9::largest_header_page_bytes(&Network::Mainnet);
+        assert!(page > LARGEST_SERVED_BLOCK_RESPONSE_BYTES);
+        let plan = MemoryPlan::size(minimum(&config), &config, &Network::Mainnet).expect("sizes");
+        assert_eq!(plan.shared_capacity(), 0);
+        let pool = plan.build_pool();
+        let peer = |n| ZakuraPeerId::new(vec![n; 32]).expect("32 bytes is a valid peer id");
+        let (stalled, other) = (peer(1), peer(2));
+
+        let _held = pool
+            .try_acquire_serving(&stalled, None, page, page)
+            .expect("one peer holds one header page");
+        assert_eq!(
+            pool.try_acquire_serving(&stalled, None, page, 1)
+                .unwrap_err(),
+            LeaseDenied::CapExceeded,
+            "one header page is all one peer may hold"
+        );
+        let _second = pool
+            .try_acquire_serving(&other, None, page, page)
+            .expect("the serving floor holds a second header page");
+    }
+
+    /// One serving peer holds at most serving's protected share less one
+    /// largest response (F-102). The cap binds when serving holds only its
+    /// floor: under an operator cap, at the minimum plan, and below it.
+    /// Hosts of 12 GiB and up keep the derived per-peer cap.
+    #[test]
+    fn one_serving_peer_leaves_one_largest_response_for_the_others() {
+        let config = zakura_cfg(&Network::Mainnet);
+        let page = header_sync_v9::largest_header_page_bytes(&Network::Mainnet);
+        let derived = DEFAULT_ZAKURA_SEND_WINDOW + SERVE_PEER_OUTPUT_BYTES;
+        let mut capped = config.clone();
+        capped.zakura.block_sync.node_serve_output_bytes = Some(1);
+
+        for (budget, config, per_peer_cap) in [
+            (host_b(12 * GIB), &config, derived),
+            (host_b(16 * GIB), &config, derived),
+            (host_b(16 * GIB), &capped, page),
+            (minimum(&config), &config, page),
+            (host_b(8 * GIB), &config, page),
+        ] {
+            let plan = MemoryPlan::size(budget, config, &Network::Mainnet).expect("sizes");
+            assert_eq!(plan.consumer_spec(Consumer::Serving).floor, 2 * page);
+            assert_eq!(plan.serving_per_peer_cap, per_peer_cap, "B = {budget}");
+            assert_eq!(plan.pool_config.serving_per_peer_cap, per_peer_cap);
+            assert!(
+                plan.serving_per_peer_cap + page
+                    <= plan.consumer_protected_share(Consumer::Serving)
+            );
+        }
     }
 
     /// fix-63: state reads are one fixed term, the derived read limit plus the

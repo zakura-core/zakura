@@ -357,8 +357,8 @@ pub struct ZakuraBlockSyncConfig {
     /// Unset, the memory plan derives this cap: each admitted connection's
     /// default send window plus one session's queued output. A set value
     /// replaces that cap. When `[network.zakura.header_sync] node_serve_output_bytes` is set too, the smaller value
-    /// applies. A value below the consumer's floor, one largest response or
-    /// page, rises to the floor, and startup warns.
+    /// applies. A value below the consumer's floor, two largest responses
+    /// or pages, rises to the floor, and startup warns.
     ///
     /// A smaller value bounds this memory more tightly, but lets peers that
     /// read at full speed pause each other's serving.

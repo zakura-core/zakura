@@ -875,12 +875,15 @@ fn decoded_byte_totals_follow_raw_to_decoded_changes() {
     assert!(!pool.is_closed());
 }
 
-/// A body that leaves `applying` while the driver still holds its submission
-/// keeps a lease for the decoded block the driver holds, off `Consensus`,
-/// until the submission's exact completion arrives (F-902). A later failure
-/// and a destructive reset both detach submissions this way.
-#[tokio::test]
-async fn detached_submissions_keep_their_leases_until_completion() {
+/// A sequencer task with blocks 1 and 2 submitted from raw bodies on
+/// `BlockSync` leases, which decode onto Consensus. Returns the task, its
+/// action receiver, the submissions and each block's decoded bytes.
+async fn two_submitted_bodies() -> (
+    SequencerIO,
+    mpsc::Receiver<BlockSyncAction>,
+    Vec<Submitted>,
+    Vec<u64>,
+) {
     use crate::zakura::memory::Consumer;
 
     let frontiers = genesis_frontiers();
@@ -913,9 +916,6 @@ async fn detached_submissions_keep_their_leases_until_completion() {
         crate::zakura::block_sync::test_decoded_pool(),
     );
     let pool = task.work.memory_pool().clone();
-    let leased = |pool: &crate::zakura::memory::MemoryPool| {
-        pool.consumer_leased(Consumer::BlockSync) + pool.consumer_leased(Consumer::Consensus)
-    };
     for (height, bytes) in [
         (1, BLOCK_MAINNET_1_BYTES.as_slice()),
         (2, BLOCK_MAINNET_2_BYTES.as_slice()),
@@ -946,7 +946,7 @@ async fn detached_submissions_keep_their_leases_until_completion() {
         task.handle_accept_body(body);
     }
     task.submit_pending_blocks().await;
-    let submitted: Vec<_> = std::iter::from_fn(|| actions_rx.try_recv().ok())
+    let submitted: Vec<Submitted> = std::iter::from_fn(|| actions_rx.try_recv().ok())
         .filter_map(|action| match action {
             BlockSyncAction::SubmitBlock {
                 owner,
@@ -962,6 +962,28 @@ async fn detached_submissions_keep_their_leases_until_completion() {
         .iter()
         .map(|(_, _, _, block)| block.attributed_memory_size_bytes())
         .collect();
+    (task, actions_rx, submitted, decoded)
+}
+
+/// The bytes the pool's `BlockSync` and `Consensus` leases hold.
+fn block_leased(pool: &crate::zakura::memory::MemoryPool) -> u64 {
+    use crate::zakura::memory::Consumer;
+    pool.consumer_leased(Consumer::BlockSync) + pool.consumer_leased(Consumer::Consensus)
+}
+
+/// A body that leaves `applying` while the driver still holds its submission
+/// keeps a lease for the decoded block the driver holds, off `Consensus`,
+/// for as long as the block's memory lives (F-902). A later failure and a
+/// destructive reset both detach submissions this way. The lease ends when
+/// the block leaves the pipeline at its commit, or when its last holder
+/// drops, which can be detached verifier work after the completion.
+#[tokio::test]
+async fn detached_submissions_keep_their_leases_while_their_blocks_live() {
+    use crate::zakura::memory::Consumer;
+
+    let (mut task, _actions_rx, submitted, decoded) = two_submitted_bodies().await;
+    let pool = task.work.memory_pool().clone();
+    let leased = block_leased;
     assert!(
         pool.consumer_leased(Consumer::Consensus) > 0,
         "the commit-window bodies decode onto Consensus leases"
@@ -993,26 +1015,109 @@ async fn detached_submissions_keep_their_leases_until_completion() {
         "a detached submission leaves Consensus to the heights' next bodies"
     );
 
-    // Each exact completion returns its block's lease.
-    for (index, (owner, source, token, block)) in submitted.iter().enumerate() {
-        let height = block::Height(u32::try_from(index + 1).unwrap());
+    let mut submitted = submitted.into_iter();
+    let complete = |task: &mut SequencerIO, (owner, source, token, block): Submitted| {
+        let height = block.coinbase_height().unwrap();
         assert!(task.state.sequencer_mut().finish_submission(
-            *owner,
-            *source,
-            *token,
+            owner,
+            source,
+            token,
             height,
             block.hash()
         ));
         let changes = task.state.sequencer_mut().take_payload_changes();
         task.apply_payload_changes(changes);
-        assert_eq!(
-            leased(&pool),
-            decoded[index + 1..].iter().sum::<u64>(),
-            "height {} returns its lease at completion",
-            height.0
-        );
-    }
+        block
+    };
+
+    // Height 1 commits. State still holds its block, but the block left the
+    // pipeline, so its lease returns.
+    let committed = complete(&mut task, submitted.next().unwrap());
+    assert_eq!(leased(&pool), decoded.iter().sum::<u64>());
+    committed.leave_pipeline();
+    assert_eq!(leased(&pool), decoded[1], "a commit returns the lease");
+
+    // Height 2 fails, and a queued script check still holds its block after
+    // the completion, so its lease lasts until that check drops.
+    let failed = complete(&mut task, submitted.next().unwrap());
+    let script_check = failed.transaction(0).unwrap();
+    drop(failed);
+    assert_eq!(
+        leased(&pool),
+        decoded[1],
+        "detached verifier work keeps the lease"
+    );
+    drop(script_check);
+    assert_eq!(leased(&pool), 0, "the last holder returns the lease");
+    drop(committed);
 }
+
+/// A completion that fails while its body is still in `applying` releases
+/// the body, but detached verifier work, such as a queued script check, can
+/// still hold the decoded block. The lease for the decoded bytes then lasts
+/// until that work drops the block (F-902).
+#[tokio::test]
+async fn a_failed_apply_keeps_its_lease_while_verifier_work_holds_the_block() {
+    use crate::zakura::memory::Consumer;
+
+    let (mut task, _actions_rx, mut submitted, decoded) = two_submitted_bodies().await;
+    let pool = task.work.memory_pool().clone();
+    let (owner, source, token, block) = submitted.remove(0);
+    let script_check = block.transaction(0).unwrap();
+    let height = block.coinbase_height().unwrap();
+    let hash = block.hash();
+    drop(block);
+    let outcome = BlockApplyOutcome::retryable(zakura_header_chain::TransientBodyFailure {
+        hash,
+        evidence: zakura_header_chain::EvidenceId::from_digest([0xa3; 32]),
+        kind: zakura_header_chain::TransientBodyFailureKind::VerifierUnavailable,
+        availability: zakura_header_chain::BodyUnavailableSummary::default(),
+    });
+    finish_apply(
+        &mut task,
+        owner,
+        source,
+        token,
+        height,
+        hash,
+        outcome,
+        BTreeSet::new(),
+        None,
+        Some((owner, zakura_header_chain::StateVersion::new(8))),
+        Some(owner.authority.body_work_epoch),
+    )
+    .await;
+    assert!(
+        task.payloads.entries.is_empty(),
+        "the failure drops both bodies"
+    );
+    assert_eq!(
+        block_leased(&pool),
+        decoded[0] + decoded[1],
+        "the script check keeps block 1's lease, and the driver block 2's"
+    );
+    assert_eq!(
+        pool.consumer_leased(Consumer::Consensus),
+        0,
+        "the leases leave Consensus to the heights' next bodies"
+    );
+    drop(script_check);
+    assert_eq!(
+        block_leased(&pool),
+        decoded[1],
+        "the last holder returns the lease"
+    );
+    drop(submitted);
+    assert_eq!(block_leased(&pool), 0);
+}
+
+/// A submitted body as the driver receives it.
+type Submitted = (
+    zakura_header_chain::BodyWorkOwner,
+    zakura_header_chain::SourceId,
+    BlockApplyToken,
+    BlockHandle,
+);
 
 /// A decoded body whose lease BlockSync's own cap refuses waits for
 /// BlockSync's own releases without marking BlockSync waiting, so rule 3

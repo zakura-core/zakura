@@ -12,7 +12,13 @@
 //! Phase 2 (later) threads a `Clock` for bit-exact replay; the harness is written to
 //! take a tokio flavor + clock so that is a config flip, not a rewrite.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use tokio::{
     sync::{mpsc, watch},
@@ -26,6 +32,7 @@ use super::mock_blocksync::{
 };
 use super::{SyntheticBlockSyncPeers, TraceCapture};
 use crate::zakura::{
+    memory::{Consumer, PoolEvent, PoolObserver},
     BlockApplyResult, BlockSyncAction, BlockSyncEvent, BlockSyncFrontiers, BlockSyncHandle,
     ZakuraTrace,
 };
@@ -96,6 +103,7 @@ pub(crate) async fn run_scenario(
         )));
 
     let shutdown = CancellationToken::new();
+    let block_sync_peak = Arc::new(BlockSyncPeak::default());
     let mut startup = crate::zakura::BlockSyncStartup::new_with_committed_views(
         BlockSyncFrontiers {
             finalized_height: block::Height(0),
@@ -108,7 +116,7 @@ pub(crate) async fn run_scenario(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         scenario.config.clone(),
-        scenario.block_sync_memory(),
+        scenario.block_sync_memory(block_sync_peak.clone()),
     )
     .with_checkpoints(Network::new_regtest(Default::default()).checkpoint_list());
     startup.trace = trace.clone();
@@ -181,7 +189,31 @@ pub(crate) async fn run_scenario(
     Ok(FuzzOutcome {
         committed_tip,
         target,
+        peak_block_sync_leased: block_sync_peak.0.load(Ordering::Relaxed),
     })
+}
+
+/// The most bytes `Consumer::BlockSync` held after a grant or a growth, which
+/// the pool decides under the consumer's cap.
+#[derive(Debug, Default)]
+struct BlockSyncPeak(AtomicU64);
+
+impl PoolObserver for BlockSyncPeak {
+    fn observe(&self, event: PoolEvent) {
+        if let PoolEvent::Granted {
+            consumer: Consumer::BlockSync,
+            consumer_leased,
+            ..
+        }
+        | PoolEvent::Resized {
+            consumer: Consumer::BlockSync,
+            consumer_leased,
+            ..
+        } = event
+        {
+            self.0.fetch_max(consumer_leased, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Owns the running reactor + driver tasks for one scenario and tears them down on

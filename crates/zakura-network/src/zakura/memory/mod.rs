@@ -73,8 +73,7 @@ pub enum Consumer {
     Control = 0,
     /// Tip-block propagation (BPv1 / tip paths).
     Propagation = 1,
-    /// Commit-window blocks above the verified tip, and decoded block-sync
-    /// submissions above the window while the floor's headroom stays free.
+    /// Commit-window blocks above the verified tip.
     Consensus = 2,
     /// Block-sync request leases above the commit window.
     BlockSync = 3,

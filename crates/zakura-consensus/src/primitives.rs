@@ -189,6 +189,46 @@ mod tests {
         wait_until_released(&watch);
     }
 
+    /// F-1159: the hold reaches Rayon work that a buffered, timed service starts, as it does
+    /// when the pool core's verifier calls the transaction verifier through
+    /// `Timeout<Buffer<..>>`. The buffer's worker task calls the service, but the caller's task
+    /// polls the future the service returns, so the Rayon task takes the caller's hold. The
+    /// caller is cancelled while the task runs, and the hold lasts until the task ends.
+    #[tokio::test]
+    async fn a_buffered_services_rayon_task_keeps_the_callers_hold() {
+        use std::sync::Mutex;
+
+        use tower::{buffer::Buffer, service_fn, timeout::Timeout, ServiceExt};
+
+        let (hold, watch) = watched_hold();
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let once = Mutex::new(Some((started_tx, released)));
+        let service = service_fn(move |()| {
+            let (started_tx, released) = once
+                .lock()
+                .expect("no test panics holding it")
+                .take()
+                .expect("the test calls the service once");
+            spawn_fifo(move || {
+                let _ = started_tx.send(());
+                let _ = released.recv();
+            })
+        });
+        let service = Timeout::new(Buffer::new(service, 1), Duration::from_secs(3600));
+        let caller = tokio::spawn(retaining(hold, service.oneshot(())));
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .expect("the task starts")
+            .expect("the task says it started");
+
+        caller.abort();
+        let _ = caller.await;
+        assert!(watch.upgrade().is_some(), "the running task keeps the hold");
+        release.send(()).expect("the task waits for the release");
+        wait_until_released(&watch);
+    }
+
     /// A Rayon task whose caller left before it started skips its work, and its hold ends.
     #[test]
     fn a_task_whose_caller_left_skips_its_work() {

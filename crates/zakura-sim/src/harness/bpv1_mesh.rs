@@ -72,9 +72,11 @@ use zakura_network::{
             HeaderChainAdmissionAdapter, MemoryBodyStore, PortFuture, Profile, VerifierVerdict,
             WorkId, BPV1_CONTROL_KIND, BPV1_DATA_KIND,
         },
-        framed_channel, spawn_block_sync_reactor, BlockRangeRead, BlockRangeReadResult,
-        BlockRangeSource, BlockSyncAction, BlockSyncFrontiers, BlockSyncService, BlockSyncStartup,
-        Bpv1Handle, Bpv1Ports, Bpv1Service, FramedRecv, FramedSend, Peer, Service,
+        framed_channel,
+        memory::{MemoryPlan, MemoryPool},
+        spawn_block_sync_reactor, BlockRangeRead, BlockRangeReadResult, BlockRangeSource,
+        BlockSyncAction, BlockSyncFrontiers, BlockSyncMemory, BlockSyncService, BlockSyncStartup,
+        Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup, FramedRecv, FramedSend, Peer, Service,
         ServicePeerDirection, SessionOrigin, ZakuraBlockSyncConfig, ZakuraBpv1Config, ZakuraPeerId,
         ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_BPV1, ZAKURA_CAP_HEADER_SYNC,
         ZAKURA_HEADER_SYNC_STREAM_VERSION, ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
@@ -88,7 +90,7 @@ use zakura_node_services::{
     bpv1_proposer::Bpv1ProposerHook,
     header_chain::{ApplyHeaderTargetOutcome, Port},
 };
-use zakura_quic::{NodeId, NodeSecretKey};
+use zakura_quic::{ConnLoad, NodeId, NodeSecretKey};
 use zakura_rt::{
     collections::HashMap,
     sync::{mpsc, watch, CancellationToken},
@@ -107,6 +109,7 @@ use zakura_storage::{
 use super::{
     block_node::preload,
     header_node::{DispatchFlag, HeaderNode, LINK_DEPTH},
+    sync::DEFAULT_SIM_MEMORY_BUDGET_B,
 };
 use crate::Sim;
 
@@ -131,11 +134,19 @@ pub struct MeshScenario {
     pub node_blocks: u32,
     /// Mirrors, each linked once to the node. Mirror 0 proposes.
     pub mirrors: u8,
-    /// Each starting block's serialized size in bytes.
+    /// Each block's size in bytes. A starting block serializes to exactly
+    /// this size. A mined block pads its transaction after the coinbase,
+    /// the body BPv1 encodes, to this size or up to 2 bytes fewer.
     pub body_bytes: u32,
     /// How long the node's verifier takes for one block once its parent
     /// commits.
     pub verify_delay: Duration,
+    /// Every actor's BPv1 configuration.
+    pub bpv1: ZakuraBpv1Config,
+    /// How long each mirror's link holds every BPv1 data frame but
+    /// `HeaderMeta` before it reaches the node, by mirror index. A missing
+    /// entry holds nothing. A long hold models a throttled host.
+    pub data_delays: Vec<Duration>,
 }
 
 /// The path that delivered a block to the node's state.
@@ -459,6 +470,8 @@ pub struct Mesh {
     /// The node's verifier and state.
     pub state: NodeState,
     fixture: BlockFixture,
+    /// Each mined block's body size. See [`MeshScenario::body_bytes`].
+    body_bytes: usize,
     /// The mirrors' chain above genesis.
     chain: RefCell<Vec<FixtureBlock>>,
     /// Each mirror's hold on its BPv1 data stream to the node.
@@ -469,6 +482,19 @@ pub struct Mesh {
 
 /// Regtest with NU7 active from height 1, so every mined block is a BPv1
 /// block. It shares the fixture's genesis block, which is BPv1's chain ID.
+/// The memory pool of a BPv1 node on [`bpv1_network`], sized by the plan a
+/// node with BPv1 on builds at the simulator's default budget.
+fn bpv1_memory_pool() -> MemoryPool {
+    let mut config = zakura_network::Config {
+        network: bpv1_network(),
+        ..zakura_network::Config::default()
+    };
+    config.zakura.bpv1.enabled = true;
+    MemoryPlan::size(DEFAULT_SIM_MEMORY_BUDGET_B, &config, &config.network)
+        .expect("the simulator's budget sizes a BPv1 plan")
+        .build_pool()
+}
+
 fn bpv1_network() -> Network {
     Network::new_regtest(
         ConfiguredActivationHeights {
@@ -483,6 +509,49 @@ fn bpv1_network() -> Network {
 /// derive their peer IDs from.
 fn node_id(seed: u8) -> NodeId {
     NodeSecretKey::from_bytes(&[seed; 32]).public()
+}
+
+/// A v6 transaction tagged by `height` that serializes to `size` bytes. Its
+/// output script ends in zero bytes, which the model never verifies. Where
+/// the script's length prefix steps, at 253 and 65,536 script bytes, it
+/// can serialize to 2 bytes fewer. A `size` below the unpadded transaction
+/// gets no padding.
+fn padded_transaction(height: Height, size: usize) -> Transaction {
+    let unpadded = tagged_transaction(height, 0).zcash_serialized_size();
+    let padding = size.saturating_sub(unpadded);
+    // Padding can lengthen the script's length prefix, so take those bytes
+    // back from the padding.
+    let prefix_growth =
+        tagged_transaction(height, padding).zcash_serialized_size() - unpadded - padding;
+    tagged_transaction(height, padding - prefix_growth)
+}
+
+/// A v6 transaction tagged by `height`, whose output script ends in
+/// `padding` zero bytes.
+fn tagged_transaction(height: Height, padding: usize) -> Transaction {
+    let tag = height.0.to_le_bytes();
+    let mut script = vec![0x6a, 0x04, tag[0], tag[1], tag[2], tag[3]];
+    script.resize(script.len() + padding, 0);
+    Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu7,
+        lock_time: LockTime::min_lock_time_timestamp(),
+        expiry_height: height,
+        inputs: vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint {
+                hash: zakura_chain::transaction::Hash([tag[0]; 32]),
+                index: height.0,
+            },
+            unlock_script: Script::new(&[0x51]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![Output::new(
+            Amount::try_from(1_000).expect("a valid amount"),
+            Script::new(&script),
+        )],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+    }
 }
 
 impl Mesh {
@@ -525,6 +594,7 @@ impl Mesh {
             Arc::new(NodeVerifier(state.clone())),
             None,
             Some(state.clone()),
+            &scenario.bpv1,
         );
         let mirrors: Vec<Actor> = (0..scenario.mirrors)
             .map(|index| {
@@ -541,14 +611,16 @@ impl Mesh {
                         tally: tally.clone(),
                     })),
                     None,
+                    &scenario.bpv1,
                 )
             })
             .collect();
         let mut holds = Vec::new();
         let mut links = Vec::new();
-        for (conn, mirror) in (1..).zip(&mirrors) {
+        for ((conn, index), mirror) in (1..).zip(0..).zip(&mirrors) {
             let (hold, held) = watch::channel(false);
-            links.push(link(sim, conn, mirror, &node, held));
+            let delay = scenario.data_delays.get(index).copied().unwrap_or_default();
+            links.push(link(sim, conn, mirror, &node, held, delay));
             holds.push(hold);
         }
         Rc::new(Mesh {
@@ -556,6 +628,8 @@ impl Mesh {
             mirrors,
             state,
             fixture,
+            // Widening u32 to usize is lossless on supported targets.
+            body_bytes: scenario.body_bytes as usize,
             chain: RefCell::new(chain),
             holds,
             links,
@@ -587,8 +661,9 @@ impl Mesh {
     }
 
     /// Mines the next tip block on mirror 0: a v6 coinbase that commits to
-    /// the block's BPv1 encoding, and one transaction tagged by its height.
-    /// Mirror 0 publishes it over BPv1, then every mirror commits it.
+    /// the block's BPv1 encoding, and one transaction tagged by its height
+    /// and padded to the scenario's body size. Mirror 0 publishes it over
+    /// BPv1, then every mirror commits it.
     ///
     /// # Panics
     ///
@@ -634,27 +709,7 @@ impl Mesh {
     /// The block at `height` on `parent` whose coinbase carries the
     /// commitment mirror 0's BPv1 prepares for its body.
     fn solved(&self, parent: Frontier, height: Height) -> FixtureBlock {
-        let tag = height.0.to_le_bytes();
-        let tx = Transaction::V6 {
-            network_upgrade: NetworkUpgrade::Nu7,
-            lock_time: LockTime::min_lock_time_timestamp(),
-            expiry_height: height,
-            inputs: vec![transparent::Input::PrevOut {
-                outpoint: transparent::OutPoint {
-                    hash: zakura_chain::transaction::Hash([tag[0]; 32]),
-                    index: height.0,
-                },
-                unlock_script: Script::new(&[0x51]),
-                sequence: u32::MAX,
-            }],
-            outputs: vec![Output::new(
-                Amount::try_from(1_000).expect("a valid amount"),
-                Script::new(&[0x6a, 0x04, tag[0], tag[1], tag[2], tag[3]]),
-            )],
-            sapling_shielded_data: None,
-            orchard_shielded_data: None,
-            ironwood_shielded_data: None,
-        };
+        let tx = padded_transaction(height, self.body_bytes);
         let body = tx
             .zcash_serialize_to_vec()
             .expect("a v6 transaction serializes");
@@ -745,6 +800,7 @@ fn spawn_actor(
     verifier: Arc<dyn BlockVerifierPort>,
     reads: Option<Arc<dyn BlockRangeSource>>,
     state: Option<NodeState>,
+    bpv1_config: &ZakuraBpv1Config,
 ) -> Actor {
     let view = engine.view();
     let frontiers = view.frontiers;
@@ -759,6 +815,8 @@ fn spawn_actor(
         None,
     );
     let claims = SharedBodyClaims::new();
+    // One pool funds block sync and BPv1, as `zakurad` builds it.
+    let memory_pool = bpv1_memory_pool();
     // Block sync, as `BlockNode::spawn` starts it, sharing BPv1's claims.
     let config = ZakuraBlockSyncConfig::default();
     let mut startup = BlockSyncStartup::new_with_committed_views(
@@ -773,10 +831,10 @@ fn spawn_actor(
             .decoded_block_pool(10_000)
             .expect("the fixture's decoded allowance fits"),
         config,
+        BlockSyncMemory::new(memory_pool.clone(), None),
     )
-    .with_body_claims(claims.clone());
-    // Regtest's checkpoint list holds only genesis.
-    startup.max_checkpoint_height = Some(Height(0));
+    .with_body_claims(claims.clone())
+    .with_checkpoints(fixture.headers().network().checkpoint_list());
     if let Some(reads) = reads {
         startup = startup.with_range_source(reads);
     }
@@ -809,13 +867,16 @@ fn spawn_actor(
         committed_snapshots: engine.selected_chain(),
     };
     let (bpv1_service, bpv1) = Bpv1Service::start(
-        ZakuraBpv1Config::default(),
-        HavePacing::default(),
-        Profile::W2,
-        bpv1_network(),
-        node_id(seed),
-        ports,
-        bpv1_shutdown.clone(),
+        Bpv1Startup {
+            config: bpv1_config.clone(),
+            have_pacing: HavePacing::default(),
+            profile: Profile::W2,
+            network: bpv1_network(),
+            local_node: node_id(seed),
+            ports,
+            shutdown: bpv1_shutdown.clone(),
+        },
+        memory_pool,
     );
     Actor {
         name,
@@ -937,6 +998,7 @@ fn link(
     mirror: &Actor,
     node: &Actor,
     held: watch::Receiver<bool>,
+    delay: Duration,
 ) -> [CancellationToken; 2] {
     let tokens = [CancellationToken::new(), CancellationToken::new()];
     let origin = SessionOrigin {
@@ -953,7 +1015,14 @@ fn link(
     let (data_to_relay, data_from_mirror) = framed_channel(256);
     let (data_to_node, data_from_relay) = framed_channel(256);
     let (data_to_mirror, data_from_node) = framed_channel(256);
-    relay(sim, data_from_mirror, data_to_node, held, tokens[1].clone());
+    relay(
+        sim,
+        data_from_mirror,
+        data_to_node,
+        held,
+        delay,
+        tokens[1].clone(),
+    );
     let sides = [
         (
             mirror,
@@ -1006,14 +1075,20 @@ fn link(
             block,
             token.clone(),
         ));
-        local.bpv1_service.add_peer(Peer::new_with_direction(
-            remote.peer_id(),
-            None,
-            ZAKURA_CAP_BPV1,
-            direction,
-            HashMap::from(bpv1),
-            token.clone(),
-        ));
+        // Model a nearby 10 MB/s link. Include the relay delay in the RTT
+        // so the throttled proposer falls outside the 25 ms rescue radius.
+        let load = ConnLoad::with_path(Duration::from_millis(10) + delay, 10_000_000, 10_000_000);
+        local.bpv1_service.add_peer(
+            Peer::new_with_direction(
+                remote.peer_id(),
+                None,
+                ZAKURA_CAP_BPV1,
+                direction,
+                HashMap::from(bpv1),
+                token.clone(),
+            )
+            .with_load(watch::channel(load).1),
+        );
     }
     tokens
 }
@@ -1028,6 +1103,7 @@ fn relay(
     mut from: FramedRecv,
     to: FramedSend,
     mut held: watch::Receiver<bool>,
+    delay: Duration,
     token: CancellationToken,
 ) {
     sim.scheduler().spawn_root("bpv1-data-relay", async move {
@@ -1059,6 +1135,12 @@ fn relay(
             if *held.borrow() && frame.message_type != message_type::HEADER_META {
                 queued.push_back(frame);
                 continue;
+            }
+            if !delay.is_zero() && frame.message_type != message_type::HEADER_META {
+                zakura_rt::select! {
+                    () = token.cancelled() => return,
+                    () = time::sleep(delay) => {}
+                }
             }
             zakura_rt::select! {
                 () = token.cancelled() => return,

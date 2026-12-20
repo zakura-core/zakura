@@ -792,7 +792,7 @@ impl Routine {
                 () = self.cancel.cancelled() => break,
                 frame = data.recv() => {
                     let Some(frame) = frame else { break };
-                    if !self.data_frame(&frame, &mut data).await {
+                    if !self.data_frame(frame, &mut data).await {
                         break;
                     }
                 }
@@ -963,15 +963,17 @@ impl Routine {
     /// frames already queued behind it, up to [`MAX_HAVE_ENTRIES`] entries in
     /// all, and hands them to the machine as one, so a peer that sends
     /// one-entry frames costs a lock step per queued run, not per frame. The
-    /// first frame that does not join is handled after them, in order.
+    /// first frame that does not join is handled after them, in order. A
+    /// `Tx` body stays in its frame's payload through its decode, and the
+    /// stream's receive grant funds those bytes until the next read.
     /// Returns `false` as [`Self::frame`] does.
-    async fn data_frame(&mut self, frame: &Frame, data: &mut FramedRecv) -> bool {
-        let mut first = decode_frame::<TxRelayMessage>(frame);
+    async fn data_frame(&mut self, frame: Frame, data: &mut FramedRecv) -> bool {
+        let mut first = TxRelayMessage::decode_received(frame);
         let mut next = None;
         if let Ok(TxRelayMessage::Have(entries)) = &mut first {
             // The data stream's inbound queue bounds how many frames wait.
             while let Ok(frame) = data.try_recv() {
-                match decode_frame::<TxRelayMessage>(&frame) {
+                match TxRelayMessage::decode_received(frame) {
                     Ok(TxRelayMessage::Have(more))
                         if entries.len() + more.len() <= MAX_HAVE_ENTRIES =>
                     {

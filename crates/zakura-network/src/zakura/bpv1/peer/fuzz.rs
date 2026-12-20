@@ -18,12 +18,12 @@ use zakura_chain::block;
 use zakura_rt::time::Instant;
 
 use super::{
-    BlockAdmitted, DropReason, PartToken, PeerConfig, PeerInput, PeerOutput, PeerState,
-    PullGranted, RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd, Retire, Seed, Seeds, ServeDone,
-    ServePartQueued,
+    BlockAdmitted, DropReason, PartToken, PeerInput, PeerOutput, PeerState, PullGranted, RecvHave,
+    RecvPartPrefix, RecvWant, RecvWantEnd, Retire, Seed, Seeds, ServeDone, ServePartQueued,
 };
 use crate::zakura::bpv1::{
     commitment::CoinbaseBinding,
+    config::ZakuraBpv1Config,
     fuzz::{
         fuzz_node, geometries,
         quality::{hit_peer_step, Reached},
@@ -147,7 +147,7 @@ pub fn replay_bpv1_peer_bytes(bytes: &[u8]) -> PeerReplaySummary {
             }
         })
         .collect();
-    let mut peer = PeerState::new(PeerConfig::for_profile(profile), remote, 1);
+    let mut peer = PeerState::new(ZakuraBpv1Config::default().peer_config(profile), remote, 1);
     let mut now = Instant::now();
     let mut ledger = Ledger::default();
     let mut summary = PeerReplaySummary::default();
@@ -474,7 +474,11 @@ fn decode(
             } else {
                 u16::try_from(requested).unwrap_or(u16::MAX)
             };
-            PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent })
+            PeerInput::RecvWantEnd(RecvWantEnd {
+                want_id,
+                sent,
+                reason: WantEndReason::Served,
+            })
         }
         16 => PeerInput::LocalStripeDone {
             block_id: block.id,

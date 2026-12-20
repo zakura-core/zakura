@@ -55,7 +55,7 @@ ready_max_tip_age = "5m"
 eviction_memory_time = "1h"
 implementation = "default"
 max_datacarrier_bytes = 83
-max_transaction_bytes = 320000
+max_transaction_bytes = 250000
 tx_cost_limit = 80000000
 
 [metrics]
@@ -63,8 +63,6 @@ tx_cost_limit = 80000000
 [mining]
 internal_miner = false
 miner_mesh = false
-miner_mesh_gateways = []
-miner_mesh_template_nodes = []
 optimistic_block_inventory = true
 
 [network]
@@ -140,7 +138,7 @@ max_connections_per_ip = 16
 max_pending_handshakes = 32
 message_rate_per_second = 2048
 nat_traversal = false
-peer_memory_budget_bytes = 17179869184
+peer_memory_budget_bytes = 18253611008
 stream_open_rate_per_second = 32
 # Optional IP-to-name labels for peers in gossip traces.
 trace_peer_names = {}
@@ -155,7 +153,6 @@ idle_timeout_secs = 150
 incoming_buffer_bytes = 10485760
 incoming_buffer_total_bytes = 104857600
 initial_mtu = 1200
-initial_window_bytes = 524288
 keep_alive_interval_secs = 10
 kernel_drop_poll_secs = 10
 max_incoming = 65536

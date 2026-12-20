@@ -75,37 +75,41 @@ use crate::zakura::{
     bpv1::{
         assemble::assemble_block,
         blocks::{
-            BlockConfig, BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult,
-            MetaEnvelope, PullPeerState, VerifierVerdict, WorkId,
+            BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult, MetaEnvelope,
+            PartProofKey, PullPeerState, VerifierVerdict, WorkId,
         },
-        codec::{decode_and_check_stripe, encode_body, EncodedBody},
+        codec::{decode_and_check_stripe, encode_body, CoderPool, EncodedBody, COLUMNS},
         commitment::coinbase_paths,
+        config::{HavePacing, ZakuraBpv1Config},
         paths::PathEstimate,
         peer::{
-            PartToken, PeerConfig, PeerInput, PeerOutput, PeerState, Seed, Seeds, ServeDone,
-            ServePartQueued,
+            PartToken, PeerInput, PeerOutput, PeerState, Seed, Seeds, ServeDone, ServePartQueued,
         },
         profile::{Coding, Profile},
         proposer::{
-            compute_body_identity, PreparedCommitment, ProposerConfig, ProposerInput,
-            ProposerOutput, ProposerState, TemplateId, TemplatePaths,
+            compute_body_identity, PreparedCommitment, ProposerInput, ProposerOutput,
+            ProposerState, TemplateId, TemplatePaths,
         },
         route::{
             admitted_input, charge_part, held_parts, pull_state, refused_grant, route_block_output,
             route_peer_output, BlockRoute, PeerRoute,
         },
         service::{
-            control_input, data_input, parse_and_verify_part_frame, verify_envelope_commitment,
+            control_input, data_input, holder_push_offset, parse_and_verify_part_frame,
+            pipeline_next_want, verify_envelope_commitment,
         },
         unknown_parent::UnknownParentVerdict,
         wire::{
             encode_part_frame, message_type, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-            HaveForm, WantBitmap, WantEndReason, PROPAGATION_DEPTH,
+            HaveForm, PushPrefix, WantBitmap, WantEndReason, PROPAGATION_DEPTH,
         },
     },
     wire_codec::encode_frame,
     Frame,
 };
+
+/// The coders the mesh's stripe jobs share.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 /// The block a `HeaderMeta` names.
 fn header_meta_block(message: &Bpv1Message) -> block::Hash {
@@ -211,8 +215,7 @@ enum Job {
         session_gen: u64,
         token: PartToken,
         payload: Vec<u8>,
-        coding: Coding,
-        part_root: [u8; 32],
+        key: PartProofKey,
     },
     Encode {
         work_id: WorkId,
@@ -241,6 +244,7 @@ struct Link {
 }
 
 struct Mesh {
+    config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
     chain_id: [u8; 32],
@@ -290,9 +294,13 @@ impl Mesh {
         let network = regtest_nu7();
         let chain_id = network.genesis_hash().0;
         let stress = head & 0x80 != 0;
+        let defaults = ZakuraBpv1Config {
+            proposer_direct_copies: stress,
+            ..Default::default()
+        };
         let nodes = (0..NODES)
             .map(|i| {
-                let mut config = BlockConfig::for_profile(profile);
+                let mut config = defaults.block_config(profile, HavePacing::default());
                 if stress && i == 2 {
                     config.part_buffer_bytes = u64::from(profile.s_max);
                 }
@@ -309,10 +317,7 @@ impl Mesh {
                 tip: 0,
             })
             .collect::<Vec<_>>();
-        let proposer = ProposerState::new(ProposerConfig {
-            direct_copies: stress,
-            ..ProposerConfig::new(chain_id, nodes[PROPOSER].id)
-        });
+        let proposer = ProposerState::new(defaults.proposer_config(chain_id, nodes[PROPOSER].id));
         let planned = (0..BLOCKS)
             .map(|i| {
                 // `i` is below `BLOCKS`, so the casts keep it.
@@ -338,6 +343,7 @@ impl Mesh {
             })
             .collect();
         let mut mesh = Self {
+            config: defaults,
             profile,
             network,
             chain_id,
@@ -515,7 +521,7 @@ impl Mesh {
             .sessions
             .get_mut(&peer)
             .expect("candidates have sessions");
-        let Some(item) = session.writer.pop_front() else {
+        let Some(item) = session.writer.pop_for_write() else {
             // The proposer's direct copies keep an idle upload busy.
             self.step_peer(node, peer, PeerInput::DataIdle);
             return;
@@ -523,22 +529,19 @@ impl Mesh {
         let Some(frame) = item.encode() else {
             return;
         };
-        // usize -> u64 widens on every supported target.
-        let bytes = frame.payload.len() as u64;
-        self.links
-            .entry((node, peer))
-            .or_default()
-            .data
-            .push_back(frame);
+        let link = self.links.entry((node, peer)).or_default();
+        let Ok(prefix) = item.encode_prefix() else {
+            return;
+        };
+        link.data.extend(prefix.into_iter().chain([frame]));
         match item {
             DataQueueItem::HeaderMeta(message) => {
                 let block_id = header_meta_block(&message);
                 self.meta_crossed
                     .insert((node.min(peer), node.max(peer), block_id));
             }
-            DataQueueItem::Part { block_id, .. } => {
+            DataQueueItem::Part { block_id, .. } | DataQueueItem::FlaggedPart { block_id, .. } => {
                 self.assert_meta_crossed(node, peer, block_id);
-                self.step_table(node, BlockInput::PartUploaded { block_id, bytes });
             }
             DataQueueItem::WantEnd { .. } => self.step_peer(node, peer, PeerInput::WantEndWritten),
             DataQueueItem::Have { block_id, .. } => self.assert_meta_crossed(node, peer, block_id),
@@ -618,7 +621,8 @@ impl Mesh {
                 let result = if local_failure {
                     Err(())
                 } else {
-                    decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
+                    decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
+                        .map_err(|_| ())
                 };
                 self.step_table(
                     node,
@@ -652,11 +656,9 @@ impl Mesh {
                 session_gen,
                 token,
                 payload,
-                coding,
-                part_root,
+                key,
             } => {
-                let verified =
-                    parse_and_verify_part_frame(&payload, &coding, part_root, token.index);
+                let verified = parse_and_verify_part_frame(&payload, &key, token.index);
                 let live = self.nodes[node]
                     .sessions
                     .get(&peer)
@@ -671,6 +673,7 @@ impl Mesh {
                 }
                 if release {
                     let from_peer = self.nodes[peer].id;
+                    let peer_states = self.peer_states(node);
                     self.step_table(
                         node,
                         BlockInput::ReleasePartCharge {
@@ -678,6 +681,7 @@ impl Mesh {
                             index: token.index,
                             from_peer,
                             session_gen,
+                            peer_states,
                         },
                     );
                 }
@@ -866,9 +870,11 @@ impl Mesh {
             min_rtt: (b & 1 == 0).then(|| Duration::from_millis(u64::from(b) + 1)),
             rate_in: (b & 2 == 0).then(|| (u64::from(a) + 1) * 40_000),
             rate_out: (b & 4 == 0).then(|| (u64::from(b) + 1) * 40_000),
+            loss_ppm: None,
         };
         let peer = self.nodes[peer].id;
-        self.step_table(node, BlockInput::PathObserved { peer, estimate });
+        let estimates = vec![(peer, estimate)];
+        self.step_table(node, BlockInput::PathsObservedBatch { estimates });
     }
 
     /// Ends the connection `a` picks.
@@ -1073,7 +1079,7 @@ impl Mesh {
                 continue;
             }
             let state = PeerState::new(
-                PeerConfig::for_profile(self.profile),
+                self.config.peer_config(self.profile),
                 self.nodes[remote].id,
                 session_gen,
             );
@@ -1238,7 +1244,33 @@ impl Mesh {
         hit_peer_step(&mut self.summary.reached, &input, &step.outputs);
         let session_gen = session.state.session_gen();
         let mut work: VecDeque<PeerOutput> = step.outputs.into();
+        // As `Session::execute` does, a push-flagged `Have` queues nothing:
+        // each flagged part behind it carries its own copy of the flag.
+        let mut flagged = None;
         while let Some(output) = work.pop_front() {
+            if let PeerOutput::SendHave {
+                block_id,
+                flags,
+                form,
+                indices,
+            } = output
+            {
+                if flags.push() {
+                    flagged = Some(PushPrefix::new(block_id, flags, form, indices));
+                } else {
+                    self.push_data(
+                        node,
+                        peer,
+                        DataQueueItem::Have {
+                            block_id,
+                            flags,
+                            form,
+                            indices,
+                        },
+                    );
+                }
+                continue;
+            }
             if let PeerOutput::ServeWant {
                 want_id,
                 block_id,
@@ -1267,7 +1299,9 @@ impl Mesh {
             let states = || self.peer_states(node);
             match route_peer_output(remote, session_gen, output, states) {
                 PeerRoute::Table(input) => self.step_table(node, input),
-                PeerRoute::Session(output) => self.session_output(node, peer, output),
+                PeerRoute::Session(output) => {
+                    self.session_output(node, peer, output, flagged.as_ref());
+                }
             }
         }
         if self.nodes[node]
@@ -1302,7 +1336,6 @@ impl Mesh {
                 block_id,
                 stripe,
                 part,
-                push: false,
             });
             let queued = PeerInput::ServePartQueued(ServePartQueued {
                 want_id,
@@ -1318,7 +1351,13 @@ impl Mesh {
     }
 
     /// Runs one session output that stays with the session.
-    fn session_output(&mut self, node: usize, peer: usize, output: PeerOutput) {
+    fn session_output(
+        &mut self,
+        node: usize,
+        peer: usize,
+        output: PeerOutput,
+        flagged: Option<&PushPrefix>,
+    ) {
         let session_gen = match self.nodes[node].sessions.get(&peer) {
             Some(s) => s.state.session_gen(),
             None => return,
@@ -1339,56 +1378,38 @@ impl Mesh {
                     s.writer.push_header_meta(message);
                 }
             }
-            PeerOutput::SendHave {
-                block_id,
-                flags,
-                form,
-                indices,
-            } => self.push_data(
-                node,
-                peer,
-                DataQueueItem::Have {
-                    block_id,
-                    flags,
-                    form,
-                    indices,
-                },
-            ),
             PeerOutput::PushPart { block_id, index } => {
                 let table = &self.nodes[node].table;
                 let held = table
                     .admitted_descriptor(&block_id)
-                    .and_then(|(c, _)| c.split_index(index))
+                    .and_then(|(c, _)| Some((c.split_index(index)?, c.stripes)))
                     .zip(table.get_part(&block_id, index).cloned());
-                if let Some(((stripe, _), part)) = held {
-                    self.push_data(
-                        node,
-                        peer,
-                        DataQueueItem::Part {
-                            block_id,
-                            stripe,
-                            part,
-                            push: true,
-                        },
-                    );
+                if let Some((((stripe, _), stripes), part)) = held {
+                    let item = flagged
+                        .and_then(|f| f.flagged_part(block_id, stripe, part, true))
+                        .unwrap_or_else(|| {
+                            panic!("{MESH}: node {node} pushed part {index} without its flag")
+                        });
+                    let offset =
+                        holder_push_offset(&self.nodes[node].id, &self.nodes[peer].id, stripes);
+                    if let Some(s) = self.nodes[node].sessions.get_mut(&peer) {
+                        s.writer.push_holder_interleaved(item, offset, stripes);
+                    }
                 }
             }
             PeerOutput::SendSeedPart { block_id, part } => {
+                let index = part.index();
                 let stripe = self.nodes[node]
                     .table
                     .admitted_descriptor(&block_id)
-                    .and_then(|(c, _)| c.split_index(part.index()))
+                    .and_then(|(c, _)| c.split_index(index))
                     .map_or(0, |(s, _)| s);
-                self.push_data(
-                    node,
-                    peer,
-                    DataQueueItem::Part {
-                        block_id,
-                        stripe,
-                        part,
-                        push: true,
-                    },
-                );
+                let item = flagged
+                    .and_then(|f| f.flagged_part(block_id, stripe, part, false))
+                    .unwrap_or_else(|| {
+                        panic!("{MESH}: node {node} sent seed {index} without its flag")
+                    });
+                self.push_data(node, peer, item);
             }
             PeerOutput::SendWantEnd {
                 want_id,
@@ -1423,14 +1444,26 @@ impl Mesh {
                 // usize -> u64 widens on every supported target.
                 let bytes = payload.len() as u64;
                 match charge_part(&mut self.nodes[node].table, self.now, from, token, bytes) {
-                    Ok((coding, part_root)) => self.nodes[node].jobs.push(Job::Proof {
-                        peer,
-                        session_gen,
-                        token,
-                        payload,
-                        coding,
-                        part_root,
-                    }),
+                    Ok(key) => {
+                        let plan = pipeline_next_want(
+                            &self.config,
+                            &self.nodes[node].sessions[&peer].state,
+                            token,
+                            &key.coding,
+                            || self.nodes[node].table.paths().pull_bdp(&from),
+                            || self.peer_states(node),
+                        );
+                        self.nodes[node].jobs.push(Job::Proof {
+                            peer,
+                            session_gen,
+                            token,
+                            payload,
+                            key,
+                        });
+                        if let Some(input) = plan {
+                            self.step_table(node, input);
+                        }
+                    }
                     Err(refused) => self.step_peer(node, peer, refused),
                 }
             }

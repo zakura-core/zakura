@@ -30,9 +30,10 @@ use super::{
         BlockConfig, BlockEvent, BlockInput, BlockOutput, BlockPhase, BlockStep, BlockTable,
         HeaderAdmissionResult, MetaEnvelope, PullPeerState, StripeJob, VerifierVerdict, WorkId,
     },
-    codec::decode_and_check_stripe,
+    codec::{decode_and_check_stripe, CoderPool, COLUMNS},
     commitment::CoinbaseBinding,
     config::{HavePacing, ZakuraBpv1Config},
+    memory::PropagationReserve,
     paths::PathEstimate,
     peer::{
         PartAuth, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, RecvHave,
@@ -45,15 +46,17 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, route_block_output, route_peer_output,
         BlockRoute, PeerRoute,
     },
-    service::{Bpv1Handle, Bpv1Ports, Bpv1Service},
+    service::{Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup},
     tree::VerifiedPart,
     unknown_parent::UnknownParentVerdict,
     wire::{
-        encode_part_frame, part_payload_len, Bpv1Message, HaveFlags, HaveForm, WantBitmap,
-        WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
+        encode_part_frame, part_payload_len, Bpv1Message, DataQueueItem, HaveFlags, HaveForm,
+        PushPrefix, WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
     },
 };
+
 use crate::zakura::{
+    memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig},
     transport::{framed_channel, Peer, Service},
     ServicePeerDirection, ZakuraPeerId,
 };
@@ -62,6 +65,9 @@ use super::fuzz::chain::v6_tx;
 pub(super) use super::fuzz::chain::{
     block_of, build_v6_coinbase, build_v6_tx, committed_coinbase, regtest_nu7, regtest_nu7_at,
 };
+
+/// The coders the harness's stripe jobs share.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 // ============================================================================
 // Identities, transactions, and ports
@@ -174,6 +180,56 @@ impl BlockVerifierPort for ScriptedVerifier {
     }
 }
 
+/// A block-verifier port that holds each block until the test opens its
+/// gate, then answers every block with one verdict. It records the hash of
+/// each block it receives.
+#[derive(Clone)]
+pub(super) struct GatedVerifier {
+    verdict: VerifierVerdict,
+    seen: Arc<Mutex<Vec<block::Hash>>>,
+    gate: watch::Sender<bool>,
+}
+
+impl GatedVerifier {
+    pub(super) fn new(verdict: VerifierVerdict) -> Self {
+        Self {
+            verdict,
+            seen: Arc::default(),
+            gate: watch::channel(false).0,
+        }
+    }
+
+    /// The hashes of the blocks submitted so far, in submission order.
+    pub(super) fn seen(&self) -> Vec<block::Hash> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Lets every held block and every later one through.
+    pub(super) fn open(&self) {
+        self.gate.send_replace(true);
+    }
+}
+
+impl BlockVerifierPort for GatedVerifier {
+    fn submit(&self, block: OwnedBlock, _work_id: WorkId) -> PortFuture<'_, VerifierVerdict> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(block.hash());
+        let mut gate = self.gate.subscribe();
+        let verdict = self.verdict;
+        Box::pin(async move {
+            // The verifier holds the block until its verdict.
+            let _held = block;
+            let _ = gate.wait_for(|open| *open).await;
+            verdict
+        })
+    }
+}
+
 /// A committed snapshot whose verified tip and best header are both at `height`.
 fn snapshot_at(height: u32) -> zakura_header_chain::EngineSnapshot {
     let tip = zakura_header_chain::Frontier {
@@ -249,7 +305,37 @@ impl Default for Bpv1Ports {
     }
 }
 
-/// Starts a service with the default config and `Have` pacing.
+/// A memory pool that holds only the `Propagation` reserve that `config`
+/// needs under `profile`, as the node plan sizes it.
+pub(super) fn propagation_pool(config: &ZakuraBpv1Config, profile: Profile) -> MemoryPool {
+    let reserve = PropagationReserve::new(config, profile, super::codec::coding_threads()).total();
+    MemoryPool::new(
+        PoolConfig::new(reserve, 0)
+            .with_consumer(Consumer::Propagation, ConsumerSpec::reserved(reserve)),
+    )
+}
+
+/// What a service with the default config and `Have` pacing needs to start.
+pub(super) fn startup(
+    profile: Profile,
+    network: Network,
+    id: NodeId,
+    ports: Bpv1Ports,
+    shutdown: &CancellationToken,
+) -> Bpv1Startup {
+    Bpv1Startup {
+        config: ZakuraBpv1Config::default(),
+        have_pacing: HavePacing::default(),
+        profile,
+        network,
+        local_node: id,
+        ports,
+        shutdown: shutdown.clone(),
+    }
+}
+
+/// Starts a service with the default config and `Have` pacing, funded by
+/// its own [`propagation_pool`].
 pub(super) fn start(
     profile: Profile,
     network: Network,
@@ -257,15 +343,8 @@ pub(super) fn start(
     ports: Bpv1Ports,
     shutdown: &CancellationToken,
 ) -> (Arc<Bpv1Service>, Bpv1Handle) {
-    Bpv1Service::start(
-        ZakuraBpv1Config::default(),
-        HavePacing::default(),
-        profile,
-        network,
-        id,
-        ports,
-        shutdown.clone(),
-    )
+    let pool = propagation_pool(&ZakuraBpv1Config::default(), profile);
+    Bpv1Service::start(startup(profile, network, id, ports, shutdown), pool)
 }
 
 /// Connects two services with sessions that end when `shutdown` ends.
@@ -395,6 +474,18 @@ pub(super) fn admit_meta(
     height: u32,
     peers: &[NodeId],
 ) -> BlockStep {
+    admit_meta_seeded(table, now, envelope, height, peers, 7)
+}
+
+/// [`admit_meta`] with the node's random block seed `rng_seed`.
+pub(super) fn admit_meta_seeded(
+    table: &mut BlockTable,
+    now: Instant,
+    envelope: Box<MetaEnvelope>,
+    height: u32,
+    peers: &[NodeId],
+    rng_seed: u64,
+) -> BlockStep {
     let block_id = envelope.block_id;
     let from_peer = envelope.proposer_node;
     let s1 = table.step(
@@ -421,7 +512,7 @@ pub(super) fn admit_meta(
             work_id: commit_work(&s2),
             ok: true,
             peers: peers.to_vec(),
-            rng_seed: 7,
+            rng_seed,
         },
     );
     assert_claim_precedes_admission(&s1, block_id);
@@ -513,6 +604,7 @@ enum MeshFrame {
     WantEnd {
         want_id: u32,
         sent: u16,
+        reason: WantEndReason,
     },
 }
 
@@ -707,9 +799,8 @@ impl MachineMesh {
             if let Some(estimate) = estimate {
                 self.nodes[from].table.step(
                     self.now,
-                    BlockInput::PathObserved {
-                        peer: remote,
-                        estimate,
+                    BlockInput::PathsObservedBatch {
+                        estimates: vec![(remote, estimate)],
                     },
                 );
             }
@@ -979,13 +1070,68 @@ impl MachineMesh {
             }
         }
         let peer_id = self.nodes[peer].id;
+        // As `Session::execute` does, a push-flagged `Have` sends nothing:
+        // each flagged part behind it goes out behind its own copy of the flag.
+        let mut flagged = None;
         for output in step.outputs {
+            if let PeerOutput::SendHave {
+                block_id,
+                flags,
+                form,
+                indices,
+            } = &output
+            {
+                if flags.push() {
+                    flagged = Some(PushPrefix::new(*block_id, *flags, *form, indices.clone()));
+                    continue;
+                }
+            }
             let states = || self.peer_states_for(node);
             match route_peer_output(peer_id, session_gen, output, states) {
                 PeerRoute::Table(input) => self.step_table(node, input),
-                PeerRoute::Session(output) => self.session_output(node, peer, output),
+                PeerRoute::Session(output) => {
+                    self.session_output(node, peer, output, flagged.as_ref());
+                }
             }
         }
+    }
+
+    /// Sends the flagged part `part` of `block_id` behind its one-index
+    /// flagged `Have`, as the data writer writes a
+    /// [`DataQueueItem::FlaggedPart`].
+    fn send_flagged_part(
+        &mut self,
+        node: usize,
+        peer: usize,
+        flagged: Option<&PushPrefix>,
+        block_id: block::Hash,
+        part: VerifiedPart,
+        holder_push: bool,
+    ) {
+        let index = part.index();
+        let stripe = self.nodes[node]
+            .table
+            .admitted_descriptor(&block_id)
+            .and_then(|(c, _)| c.split_index(index))
+            .map_or(0, |(s, _)| s);
+        // bpv1-72: every pushed part follows its flag on the link.
+        let Some(DataQueueItem::FlaggedPart {
+            flags, form, part, ..
+        }) = flagged.and_then(|f| f.flagged_part(block_id, stripe, part, holder_push))
+        else {
+            panic!("bpv1-72 pushed part {index} without its flag");
+        };
+        self.send(
+            node,
+            peer,
+            MeshFrame::Have {
+                block_id,
+                flags,
+                form,
+                indices: vec![index],
+            },
+        );
+        self.send(node, peer, MeshFrame::Part { block_id, part });
     }
 
     fn apply_block_step(&mut self, node: usize, step: BlockStep) {
@@ -1075,7 +1221,7 @@ impl MachineMesh {
                     work_id,
                     block_id,
                     stripe,
-                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
                         .map_err(|_| ()),
                 }
             }
@@ -1103,7 +1249,13 @@ impl MachineMesh {
 
     /// Runs one session output: writes go to the wire, serving reads the
     /// table, and proof work completes at once with the part that arrived.
-    fn session_output(&mut self, node: usize, peer: usize, output: PeerOutput) {
+    fn session_output(
+        &mut self,
+        node: usize,
+        peer: usize,
+        output: PeerOutput,
+        flagged: Option<&PushPrefix>,
+    ) {
         match output {
             PeerOutput::SendControl(msg) => {
                 self.send(node, peer, MeshFrame::Control(*msg));
@@ -1111,6 +1263,7 @@ impl MachineMesh {
             PeerOutput::SendHeaderMeta(msg) => {
                 self.send(node, peer, MeshFrame::HeaderMeta(*msg));
             }
+            // `apply_peer_step` keeps each push-flagged `Have` for its parts.
             PeerOutput::SendHave {
                 block_id,
                 flags,
@@ -1129,11 +1282,6 @@ impl MachineMesh {
                 );
             }
             PeerOutput::PushPart { block_id, index } => {
-                // bpv1-72: every pushed part follows its flag on the link.
-                assert!(
-                    self.wire.flagged.contains(&(node, peer, block_id, index)),
-                    "bpv1-72 pushed part {index} without its flag"
-                );
                 assert_ne!(
                     self.envelopes[&block_id].proposer_node, self.nodes[peer].id,
                     "bpv1-71 pushed a part to the proposer"
@@ -1143,21 +1291,25 @@ impl MachineMesh {
                     .get_part(&block_id, index)
                     .cloned()
                     .expect("bpv1-71 a holder pushes only a part it holds");
-                self.send(node, peer, MeshFrame::Part { block_id, part });
+                self.send_flagged_part(node, peer, flagged, block_id, part, true);
             }
             PeerOutput::SendSeedPart { block_id, part, .. } => {
-                // bpv1-72: every seed follows its flag on the link.
-                assert!(
-                    self.wire
-                        .flagged
-                        .contains(&(node, peer, block_id, part.index())),
-                    "bpv1-72 seed {} without its flag",
-                    part.index()
-                );
-                self.send(node, peer, MeshFrame::Part { block_id, part });
+                self.send_flagged_part(node, peer, flagged, block_id, part, false);
             }
-            PeerOutput::SendWantEnd { want_id, sent, .. } => {
-                self.send(node, peer, MeshFrame::WantEnd { want_id, sent });
+            PeerOutput::SendWantEnd {
+                want_id,
+                sent,
+                reason,
+            } => {
+                self.send(
+                    node,
+                    peer,
+                    MeshFrame::WantEnd {
+                        want_id,
+                        sent,
+                        reason,
+                    },
+                );
                 // The mesh hands each frame to its link at once, so it
                 // reports the end written, as the data writer does.
                 self.step_peer(node, peer, PeerInput::WantEndWritten);
@@ -1483,9 +1635,15 @@ impl MachineMesh {
                 frame_bytes: 33 + form.indices_len(indices.len()),
                 indices,
             }),
-            MeshFrame::WantEnd { want_id, sent, .. } => {
-                PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent })
-            }
+            MeshFrame::WantEnd {
+                want_id,
+                sent,
+                reason,
+            } => PeerInput::RecvWantEnd(RecvWantEnd {
+                want_id,
+                sent,
+                reason,
+            }),
         };
         self.step_peer(to, from, input);
     }
@@ -1518,7 +1676,15 @@ impl MachineMesh {
             MeshFrame::Control(Bpv1Message::Want { want_id, .. })
                 if script == Adversary::LiesThenEmpty =>
             {
-                self.enqueue(adversary, from, MeshFrame::WantEnd { want_id, sent: 0 });
+                self.enqueue(
+                    adversary,
+                    from,
+                    MeshFrame::WantEnd {
+                        want_id,
+                        sent: 0,
+                        reason: WantEndReason::UnknownBlock,
+                    },
+                );
             }
             _ => {}
         }

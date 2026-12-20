@@ -6,7 +6,7 @@
 //! changes). Everything is a deterministic function of `seed`, so a failing run
 //! replays from its seed (bit-exact once the Phase-2 clock lands).
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use rand_10::{rngs::StdRng, RngExt, SeedableRng};
 use zakura_chain::block;
@@ -337,6 +337,34 @@ pub(crate) struct Scenario {
 }
 
 impl Scenario {
+    /// Block sync's memory for this scenario, whose pool reports its lease
+    /// events to `observer`. The Consensus reserve holds the widest checkpoint
+    /// range, 401 heights, at admission's per-block charge, which covers
+    /// Regtest's commit window. Block sync's cap is the scenario's in-flight
+    /// and look-ahead bound.
+    pub(crate) fn block_sync_memory(
+        &self,
+        observer: Arc<dyn crate::zakura::memory::PoolObserver>,
+    ) -> crate::zakura::BlockSyncMemory {
+        let (consensus, block_sync) = self.block_sync_memory_bytes();
+        crate::zakura::BlockSyncMemory::with_block_bytes(consensus, block_sync, Some(observer))
+    }
+
+    /// The Consensus reserve and block sync's cap that
+    /// [`Self::block_sync_memory`] builds.
+    pub(crate) fn block_sync_memory_bytes(&self) -> (u64, u64) {
+        use crate::zakura::block_sync::DESERIALIZED_MEM_FACTOR;
+        use crate::zakura::MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES;
+        let consensus = (MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES as u64)
+            .saturating_mul(block::MAX_BLOCK_BYTES)
+            .saturating_mul(1 + DESERIALIZED_MEM_FACTOR);
+        let block_sync = self
+            .config
+            .inflight_block_bytes()
+            .min(self.config.effective_max_reorder_lookahead_bytes());
+        (consensus, block_sync)
+    }
+
     /// A scenario over `blocks` heights whose initial header target is the full chain
     /// (so the node has everything to download immediately) and no timeline events.
     pub(crate) fn new(
@@ -367,6 +395,10 @@ pub(crate) struct FuzzOutcome {
     pub(crate) committed_tip: block::Height,
     /// The target the corpus defined.
     pub(crate) target: block::Height,
+    /// The least room `Consumer::BlockSync` had under its effective cap
+    /// after a grant, such as a request's lease. `u64::MAX` when it was
+    /// granted nothing.
+    pub(crate) block_sync_cap_gap: u64,
 }
 
 impl FuzzOutcome {

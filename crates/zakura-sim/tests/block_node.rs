@@ -7,6 +7,8 @@ mod support;
 
 use serde::{Deserialize, Serialize};
 use support::{config, inputs};
+use zakura_chain::{block::Height, parameters::Network};
+use zakura_network::zakura::{CommitWindow, ZakuraBlockSyncConfig};
 use zakura_scheduler::SimInstant;
 use zakura_sim::NaReason;
 use zakura_sim::{
@@ -14,7 +16,7 @@ use zakura_sim::{
         block_node::{
             control::{ControlAction, ControlStep},
             policy::{BlockAllow, BlockKind, Hold, Select, Trigger},
-            Policy,
+            BlockNode, Policy,
         },
         block_sync::{
             storage_properties, storage_sources, BlockScenario, MirrorSpec, Ports, Storage,
@@ -69,6 +71,21 @@ fn completions(report: &RunReport) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Each node verifies with Regtest's checkpoint list, as zakurad's does on
+/// Regtest. So its commit window ends 53 heights above the verified tip, not
+/// the 401 of a startup without a list.
+#[test]
+fn a_node_starts_with_regtests_commit_window() {
+    let ports = Storage::prepare(&BlockScenario::default());
+    let startup = BlockNode::startup(&ports.node, ZakuraBlockSyncConfig::default(), None);
+    let regtest = CommitWindow::new(Network::new_regtest(Default::default()).checkpoint_list());
+    for tip in [0, 2, 1_000].map(Height) {
+        assert_eq!(startup.commit_window.top(tip), regtest.top(tip), "{tip:?}");
+    }
+    assert_eq!(startup.commit_window.top(Height(2)), Height(55));
+    assert_eq!(startup.max_checkpoint_height, Some(Height(0)));
 }
 
 /// BS.2: the node starts with 64 headers and no bodies, between two

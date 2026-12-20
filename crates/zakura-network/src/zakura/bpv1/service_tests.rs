@@ -28,6 +28,7 @@ use zakura_rt::{
 
 use super::{
     blocks::{BlockPhase, HeaderAdmissionResult, VerifierVerdict, WorkId, RECONSTRUCTION_DEADLINE},
+    config::HavePacing,
     ports::{BlockVerifierPort, HeaderAdmissionPort, PortFuture},
     profile::Profile,
     service::{Bpv1Handle, Bpv1Ports},
@@ -90,12 +91,97 @@ async fn bpv1_streams_need_the_stream_version_2_bit() {
 }
 
 /// Sessions are granted first come, first served, so a cap below the admitted
-/// connections would let idle peers hold every slot (F-979).
+/// connections would let idle peers hold every slot (F-979). By default BPv1
+/// sets no cap of its own, and the memory budget funds each session's base.
 #[test]
 fn default_session_cap_covers_every_admitted_connection() {
     let cfg = Config::default();
     let limits = ZakuraLocalLimits::from_config(&cfg);
-    assert!(cfg.zakura.bpv1.max_sessions >= limits.total_connections());
+    assert_eq!(cfg.zakura.bpv1.max_sessions, None);
+    assert!(cfg
+        .zakura
+        .bpv1
+        .admits_session(limits.total_connections() - 1));
+}
+
+#[test]
+fn nearby_backup_pull_rtt_defaults_to_25_ms_and_is_at_most_50_ms() {
+    let mut bpv1 = Config::default().zakura.bpv1;
+    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 25);
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert_eq!(block.nearby_backup_pull_rtt, Duration::from_millis(25));
+    for (ms, ok) in [(0, true), (25, true), (50, true), (51, false)] {
+        bpv1.nearby_backup_pull_rtt_ms = ms;
+        assert_eq!(bpv1.validate().is_ok(), ok, "{ms}");
+    }
+}
+
+#[test]
+fn pipeline_pulls_is_on_by_default_and_reaches_the_block_config() {
+    let mut bpv1 = Config::default().zakura.bpv1;
+    assert!(bpv1.pipeline_pulls);
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(block.pipeline_pulls);
+    bpv1.pipeline_pulls = false;
+    assert!(bpv1.validate().is_ok());
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(!block.pipeline_pulls);
+}
+
+#[test]
+fn pipeline_plans_before_the_pulled_parts_proof_finishes() {
+    use super::{
+        blocks::BlockInput,
+        peer_tests::{pull, tiny, tiny_part_prefix, tiny_session, verify_token},
+        service::pipeline_next_want,
+    };
+    let now = Instant::now();
+    let id = block::Hash([3; 32]);
+    let mut peer = tiny_session(id, now);
+    peer.step(now, pull(id, 0, &[0, 1], now));
+    let token = verify_token(&peer.step(now, tiny_part_prefix(id, 0))).unwrap();
+    let cfg = Config::default().zakura.bpv1;
+    let owed = peer.outstanding_bytes();
+    let plan = |cfg, bdp| pipeline_next_want(cfg, &peer, token, &tiny(), || bdp, Vec::new);
+    assert!(plan(&cfg, owed).is_none());
+    assert!(
+        matches!(plan(&cfg, owed + 1), Some(BlockInput::PlanPulls { peer, block_id, stripe: 0, .. }) if peer == node_id(2) && block_id == id)
+    );
+    let mut disabled = cfg.clone();
+    disabled.pipeline_pulls = false;
+    assert!(plan(&disabled, owed + 1).is_none());
+}
+
+/// An old config that sets the previous values still parses.
+#[test]
+fn holder_policy_defaults_to_spread_with_four_decode_workers() {
+    use super::config::{HolderPolicy, ZakuraBpv1Config, DEFAULT_DECODE_CONCURRENCY};
+    let bpv1 = Config::default().zakura.bpv1;
+    assert_eq!(bpv1.holder_policy, HolderPolicy::Spread);
+    assert_eq!(bpv1.decode_concurrency, 4);
+    assert_eq!(DEFAULT_DECODE_CONCURRENCY, 4);
+    let old: ZakuraBpv1Config = toml::from_str(
+        "holder_policy = \"legacy\"\n\
+         nearby_backup_pull_rtt_ms = 0\n\
+         pipeline_pulls = false\n\
+         decode_concurrency = 2\n",
+    )
+    .unwrap();
+    assert_eq!(old.holder_policy, HolderPolicy::Legacy);
+    assert!(old.validate().is_ok());
+}
+
+#[test]
+fn max_degraded_holder_ppm_parses_and_stays_in_bounds() {
+    use super::config::ZakuraBpv1Config;
+    let default: ZakuraBpv1Config = toml::from_str("").unwrap();
+    assert_eq!(default.max_degraded_holder_ppm, 200_000);
+    for ppm in [0, 250_000, 1_000_000, 1_000_001] {
+        let cfg: ZakuraBpv1Config =
+            toml::from_str(&format!("max_degraded_holder_ppm = {ppm}")).unwrap();
+        assert_eq!(cfg.max_degraded_holder_ppm, ppm);
+        assert_eq!(cfg.validate().is_ok(), ppm <= 1_000_000);
+    }
 }
 
 #[test]
@@ -106,29 +192,29 @@ fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     cfg.zakura.bpv1.enabled = false;
     // Hold max_connections fixed under a generous peer memory budget so both
     // envelopes compare the exact same connection count.
-    cfg.zakura.max_connections = 8;
+    cfg.zakura.max_connections = Some(8);
 
     let limits = ZakuraLocalLimits::from_config(&cfg);
-    let env_disabled = NodeEnvelope::for_node(&cfg, &limits, &[], 0).expect("disabled envelope");
+    let env_disabled =
+        NodeEnvelope::for_memory_plan(&cfg, &limits, &[], 0).expect("disabled envelope");
     assert!(env_disabled.quic_bytes > 0);
 
     let mut cfg_enabled = cfg.clone();
     cfg_enabled.zakura.bpv1.enabled = true;
     let limits_enabled = ZakuraLocalLimits::from_config(&cfg_enabled);
-    assert_eq!(limits.max_connections, limits_enabled.max_connections);
-    let env_enabled =
-        NodeEnvelope::for_node(&cfg_enabled, &limits_enabled, &[], 0).expect("enabled envelope");
+    assert_eq!(
+        limits.total_connections(),
+        limits_enabled.total_connections()
+    );
+    let env_enabled = NodeEnvelope::for_memory_plan(&cfg_enabled, &limits_enabled, &[], 0)
+        .expect("enabled envelope");
 
     // Each stream's writer holds one encoded frame outside its output gate.
     assert_eq!(
         super::config::BPV1_SESSION_HELD_OUTPUT_BYTES,
         u64::from(super::wire::CONTROL_FRAME_CAP) + u64::from(super::wire::DATA_FRAME_CAP),
     );
-    // One session per admitted connection, up to `max_sessions`.
-    let sessions = limits_enabled
-        .total_connections()
-        .min(cfg_enabled.zakura.bpv1.max_sessions);
-    let expected_delta = u128::try_from(sessions).expect("a session count fits in u128")
+    let expected_delta = u128::from(limits_enabled.total_connections() as u64)
         * u128::from(super::config::BPV1_SESSION_HELD_OUTPUT_BYTES);
     assert_eq!(
         env_enabled.serve_output_bytes - env_disabled.serve_output_bytes,
@@ -138,6 +224,37 @@ fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     assert!(
         env_enabled.quic_bytes > env_disabled.quic_bytes,
         "enabled BPv1 registers its two persistent stream kinds in reactor_shares"
+    );
+
+    // The memory plan's session base `b_bpv1` covers the held output the
+    // envelope registers per session and both output gates.
+    let base = super::memory::SessionBase::new(&cfg_enabled.zakura.bpv1);
+    let held_per_session = (env_enabled.serve_output_bytes - env_disabled.serve_output_bytes)
+        / u128::from(limits_enabled.total_connections() as u64);
+    let gates = super::wire::BPV1_CONTROL_BUDGET.output + super::wire::BPV1_DATA_BUDGET.output;
+    assert!(
+        u128::from(base.session) >= held_per_session + u128::from(gates),
+        "a session's base funds its held output and both output gates"
+    );
+}
+
+#[test]
+fn config_max_sessions_is_an_optional_cap_and_early_records_scale_by_session() {
+    let config = super::config::ZakuraBpv1Config::default();
+    // `max_sessions` is unset by default, so memory decides the session
+    // count. A set value is a reactor cap, and zero is invalid.
+    assert_eq!(config.max_sessions, None);
+    assert!(config.admits_session(10_000));
+    let mut capped = config.clone();
+    capped.max_sessions = Some(2);
+    assert!(capped.admits_session(1) && !capped.admits_session(2));
+    capped.max_sessions = Some(0);
+    assert!(capped.validate().is_err());
+
+    assert_eq!(
+        config.early_node_bytes_cap(3),
+        3 * u64::try_from(config.early_peer_bytes_cap).expect("the default cap fits in u64"),
+        "the node's early-record cap is sessions × early_peer_bytes_cap"
     );
 }
 
@@ -199,7 +316,7 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         .expect("header-only refresh reuses encoding");
     assert_eq!(&payload2[..3], b"BP\x01");
 
-    // 4. Pool-built coinbase without a BPv1 commitment returns false (falls back to existing relay).
+    // 4. Pool-built coinbase without a BPv1 commitment falls back to existing relay.
     let pool_cb = build_v6_coinbase(Height(12), &[0x51], 1_000_000, vec![], &[]);
     let pool_block = Arc::new(block_of(
         lcr,
@@ -233,7 +350,9 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
-    assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
+    // Server bytes that miss the block key no prepared body, so publication
+    // hashes the block's own body, which the commitment encodes.
+    assert!(handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
     assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
 
     shutdown.cancel();
@@ -354,6 +473,185 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
     assert_eq!(
         handle_a.prepare_template_commitment([0x5a; 32], Height(12), &[], &[]),
         Some(precomputed)
+    );
+
+    shutdown.cancel();
+}
+
+/// A miner can solve a template many refreshes old. When the proposer has
+/// evicted that template's encoding, a solve of a commitment this node issued
+/// encodes the block's own body again and publishes, whether or not server
+/// template bytes came with it. Every solve that BPv1 leaves to existing relay
+/// returns why.
+#[tokio::test]
+async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts() {
+    use super::proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS};
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(57), node_id(58));
+    let tiny = |id| {
+        start(
+            Profile::TINY,
+            network.clone(),
+            id,
+            Bpv1Ports::default(),
+            &shutdown,
+        )
+    };
+    let ((svc_a, handle_a), (svc_b, handle_b)) = (tiny(id_a), tiny(id_b));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x44; 32], Height(12));
+    let issue = |handle: &Bpv1Handle, tag: u8| {
+        let tx = build_v6_tx(height, tag);
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        let payload = handle
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+        (tx, payload)
+    };
+    let solve = |tx: Transaction, payload: &[u8]| {
+        let script = [&[0x6a, 0x23][..], payload].concat();
+        let cb = committed_coinbase(height, &script);
+        block_of(lcr, vec![Arc::new(cb), Arc::new(tx)])
+    };
+    // The hook returns only whether BPv1 published; this also says why not.
+    let publish = |solved: &block::Block, server_transactions: Option<&[u8]>| {
+        handle_a.publish_solved_block_with_transactions(solved, height.0, server_transactions)
+    };
+
+    // Four more bodies than the proposer keeps evict the first four
+    // encodings. Each restore below evicts the oldest prepared encoding, which
+    // is never one of those four.
+    let issued: Vec<_> = (1..=MAX_PREPARED_ENCODINGS + 4)
+        .map(|tag| issue(&handle_a, u8::try_from(tag).unwrap()))
+        .collect();
+    let (tx, payload) = issued[0].clone();
+    assert_eq!(
+        publish(&solve(tx, &payload), None),
+        Ok(()),
+        "an evicted template encodes again and publishes"
+    );
+
+    // A compact solve brings its server template's bytes.
+    let (tx, payload) = issued[1].clone();
+    let solved = solve(tx, &payload);
+    let server_bytes = solved.transactions.zcash_serialize_to_vec().unwrap();
+    assert_eq!(publish(&solved, Some(&server_bytes)), Ok(()));
+
+    // Server bytes that miss the block do not key the encoding: the block's
+    // own body does, and it encodes to the coinbase's commitment.
+    let (tx, payload) = issued[2].clone();
+    let solved = solve(tx, &payload);
+    let mut changed = solved.transactions.zcash_serialize_to_vec().unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(publish(&solved, Some(&changed)), Ok(()));
+
+    // A body other than the one the commitment encodes does not publish.
+    let (_, payload) = issued[3].clone();
+    assert_eq!(
+        publish(&solve(build_v6_tx(height, 0x70), &payload), None),
+        Err(Bpv1PublishSkip::CommitmentMismatch)
+    );
+
+    // Another node's commitment is not this node's to publish.
+    let (tx, payload) = issue(&handle_b, 0x71);
+    assert_eq!(
+        publish(&solve(tx, &payload), None),
+        Err(Bpv1PublishSkip::NotPrepared)
+    );
+
+    // A coinbase with no commitment goes to existing relay.
+    let pool_cb = build_v6_coinbase(height, &[0x51], 1_000_000, vec![], &[]);
+    let pool_block = block_of(
+        lcr,
+        vec![Arc::new(pool_cb), Arc::new(build_v6_tx(height, 0x72))],
+    );
+    assert_eq!(
+        publish(&pool_block, None),
+        Err(Bpv1PublishSkip::NoCommitment)
+    );
+
+    shutdown.cancel();
+}
+
+/// A restore that the `Propagation` pool can't fund skips BPv1 as a local
+/// limit. It leases nothing, and no lease resize is refused, which tests turn
+/// into a panic. Once the pool has room, the same solve restores and
+/// publishes.
+#[tokio::test]
+async fn an_unfunded_restore_skips_bpv1_and_leases_nothing() {
+    use super::{
+        proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS},
+        service::Bpv1Service,
+        test_support::{propagation_pool, startup},
+    };
+    use crate::zakura::memory::Consumer;
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(59), node_id(60));
+    let pool = propagation_pool(&Default::default(), Profile::TINY);
+    let tiny = |id, pool| {
+        Bpv1Service::start(
+            startup(
+                Profile::TINY,
+                network.clone(),
+                id,
+                Bpv1Ports::default(),
+                &shutdown,
+            ),
+            pool,
+        )
+    };
+    let (svc_a, handle_a) = tiny(id_a, pool.clone());
+    let (svc_b, _handle_b) = tiny(id_b, propagation_pool(&Default::default(), Profile::TINY));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x45; 32], Height(12));
+    let (tx, payload) = {
+        let tx = build_v6_tx(height, 1);
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        let payload = handle_a
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+        (tx, payload)
+    };
+    // Later templates evict the first one's encoding.
+    for tag in 2..=MAX_PREPARED_ENCODINGS + 1 {
+        let tx = build_v6_tx(height, u8::try_from(tag).unwrap());
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        handle_a
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+    }
+    let script = [&[0x6a, 0x23][..], &payload[..]].concat();
+    let solved = block_of(
+        lcr,
+        vec![Arc::new(committed_coinbase(height, &script)), Arc::new(tx)],
+    );
+
+    let full = pool
+        .try_acquire(
+            Consumer::Propagation,
+            None,
+            pool.available_for(Consumer::Propagation),
+        )
+        .expect("the reserve has room for what it doesn't hold");
+    let leased = pool.consumer_leased(Consumer::Propagation);
+    assert_eq!(
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None),
+        Err(Bpv1PublishSkip::EncodeFailed)
+    );
+    assert_eq!(pool.consumer_leased(Consumer::Propagation), leased);
+
+    drop(full);
+    assert_eq!(
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None),
+        Ok(())
     );
 
     shutdown.cancel();
@@ -717,6 +1015,30 @@ impl BlockVerifierPort for ParentWaitingVerifier {
     }
 }
 
+/// Header admission that admits every header at one height and counts its
+/// calls.
+struct CountingHeaderAdmission {
+    height: u32,
+    calls: Arc<AtomicUsize>,
+}
+
+impl HeaderAdmissionPort for CountingHeaderAdmission {
+    fn admit(
+        &self,
+        header: Arc<Header>,
+        _source_peer: NodeId,
+        _session_gen: u64,
+        _work_id: WorkId,
+    ) -> PortFuture<'_, HeaderAdmissionResult> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let result = HeaderAdmissionResult::Admitted {
+            height: self.height,
+            parent_hash: header.previous_block_hash,
+        };
+        Box::pin(async move { result })
+    }
+}
+
 /// The catch-up handoff (bpv1-76, bpv1-44, bpv1-82): while B's verified tip is
 /// more than `PROPAGATION_DEPTH` below a tip block, B leaves the block to block
 /// sync. Once block sync brings the verified tip close, B admits the next tip
@@ -737,7 +1059,12 @@ async fn bpv1_82_a_caught_up_node_verifies_the_next_tip_block_once() {
         seen: Arc::default(),
     };
     let claims_b = SharedBodyClaims::new();
+    let admissions = Arc::new(AtomicUsize::new(0));
     let ports_b = Bpv1Ports {
+        header_admission: Arc::new(CountingHeaderAdmission {
+            height,
+            calls: admissions.clone(),
+        }),
         committed_snapshots,
         ..ports(height, verifier_b.clone(), claims_b.clone())
     };
@@ -751,7 +1078,16 @@ async fn bpv1_82_a_caught_up_node_verifies_the_next_tip_block_once() {
 
     let early = solved_block(&handle_a, Height(height), 21);
     assert!(handle_a.publish_solved_block(&early, height));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // B claims the body before it asks headerchain, and releases the claim
+    // once the answer puts the block outside its window.
+    wait_until("B asks headerchain about the early block", || {
+        admissions.load(Ordering::Acquire) > 0
+    })
+    .await;
+    wait_until("B leaves the early block to block sync", || {
+        !claims_b.is_claimed(early.hash(), Instant::now())
+    })
+    .await;
     assert_eq!(
         handle_b.block_phase(&early.hash()),
         None,
@@ -837,24 +1173,22 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
         service::DataWriter,
         wire::{DataQueueItem, BPV1_STREAMS},
     };
-    const PARTS: usize = 10;
-
     let depth = BPV1_STREAMS[1]
         .queue_depths
         .expect("the data stream declares its depths")
         .outbound;
+    let parts_queued = depth + 8;
     let (send, _recv) = framed_channel(depth);
     let mut writer = DataWriter::new(send);
     let block_id = block::Hash([4; 32]);
     let parts = encode_body(&Profile::TINY, &[5u8; 96], 2)
         .expect("TINY body encodes")
         .parts;
-    for part in parts.iter().cycle().take(PARTS) {
+    for part in parts.iter().cycle().take(parts_queued) {
         writer.push(DataQueueItem::Part {
             block_id,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     // The writer hands frames on until the reader's queue is full.
@@ -865,8 +1199,11 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
     {
         writer.start();
     }
-    // Two frames wait in the transport queue and one in flight.
-    assert_eq!(writer.queue.cancel_stripe(block_id, 0), PARTS - 3);
+    // `depth` frames wait in the transport queue and one in flight.
+    assert_eq!(
+        writer.queue.cancel_stripe(block_id, 0),
+        parts_queued - depth - 1
+    );
 }
 
 #[tokio::test]
@@ -889,7 +1226,6 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
             block_id,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     writer.push(DataQueueItem::Have {
@@ -941,4 +1277,114 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
         ],
         "every frame arrives, in order, with the Have and WantEnd behind the parts"
     );
+}
+
+/// Plan 15 Fix 3.3: a `Want` reply queued behind a holder push goes first.
+#[tokio::test]
+async fn a_reply_overtakes_a_holder_push_without_waves() {
+    use super::{
+        codec::encode_body,
+        service::{DataWriter, Written},
+        wire::{DataQueueItem, HaveFlags, HaveForm, WantEndReason},
+    };
+    use crate::zakura::transport::worker_framed_channel;
+
+    let (sender, mut receiver) = worker_framed_channel(8);
+    let mut writer = DataWriter::new(sender);
+    let body = encode_body(&Profile::TINY, &[0x2a; 128], 2).unwrap();
+    let block_id = zakura_chain::block::Hash([0x36; 32]);
+    let push = |index: usize| DataQueueItem::FlaggedPart {
+        block_id,
+        stripe: 0,
+        part: body.parts[index].clone(),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    // The first push starts writing; the second waits behind it with a reply.
+    writer.push(push(0));
+    writer.push(push(1));
+    writer.push(DataQueueItem::WantEnd {
+        want_id: 7,
+        sent: 0,
+        reason: WantEndReason::Served,
+    });
+    tokio::spawn(async move {
+        while let Some(queued) = receiver.recv().await {
+            queued
+                .write_with(|_| async { Ok::<_, ()>(()) })
+                .await
+                .unwrap();
+        }
+    });
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        order.push(match writer.written().await {
+            Some(Written::FlaggedPart { .. }) => "push",
+            Some(Written::WantEnd { .. }) => "reply",
+            other => panic!("unexpected write {other:?}"),
+        });
+        writer.start();
+    }
+    assert_eq!(order, ["push", "reply", "push"]);
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_push_removes_its_flag() {
+    use super::{
+        codec::encode_body,
+        service::{DataWriter, Written},
+        wire::{message_type, Bpv1Message, DataQueueItem, HaveFlags, HaveForm, WantEndReason},
+    };
+    use crate::zakura::wire_codec::decode_frame;
+
+    let (send, mut recv) = framed_channel(1);
+    let mut writer = DataWriter::new(send);
+    let block_id = block::Hash([4; 32]);
+    let encoded = encode_body(&Profile::TINY, &[5u8; 256], 2).unwrap();
+    let n = encoded.coding.n;
+    writer.push(DataQueueItem::WantEnd {
+        want_id: 1,
+        sent: 0,
+        reason: WantEndReason::Served,
+    });
+    for index in [0, 1, n, n + 1] {
+        writer.push(DataQueueItem::FlaggedPart {
+            block_id,
+            stripe: index / n,
+            part: encoded.parts[index as usize].clone(),
+            flags: HaveFlags::Push,
+            form: HaveForm::List,
+            holder_push: true,
+        });
+    }
+    assert_eq!(writer.queue.cancel_push(block_id, 1), 1);
+    assert_eq!(writer.queue.cancel_stripe(block_id, 1), 2);
+    assert_eq!(writer.queue.len(), 1);
+
+    assert!(matches!(
+        writer.written().await,
+        Some(Written::WantEnd { .. })
+    ));
+    writer.start();
+    let reader = tokio::spawn(async move {
+        assert_eq!(
+            recv.recv().await.unwrap().message_type,
+            message_type::WANT_END
+        );
+        let flag = recv.recv().await.unwrap();
+        assert!(matches!(decode_frame::<Bpv1Message>(&flag).unwrap(),
+            Bpv1Message::Have { block_id: named, flags: HaveFlags::Push, indices, .. }
+                if named == block_id && indices == vec![0]));
+        let part = recv.recv().await.unwrap();
+        assert_eq!(part.message_type, message_type::PART);
+        assert_eq!(&part.payload[32..36], &0u32.to_le_bytes());
+    });
+    assert!(matches!(
+        writer.written().await,
+        Some(Written::FlaggedPart { index: 0, .. })
+    ));
+    writer.start();
+    assert!(!writer.is_writing());
+    reader.await.unwrap();
 }

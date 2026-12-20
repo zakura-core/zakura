@@ -866,6 +866,29 @@ impl Transaction {
             .map_or(&[], |fields| fields.pq_inputs.as_slice())
     }
 
+    /// How the post-quantum (PQ) inputs of a v7 transaction are authorized: individually
+    /// for a transaction without PQ inputs and for other transaction versions.
+    pub fn pq_sighash_variant(&self) -> transparent::PqSighashVariant {
+        self.v7_fields()
+            .map_or_else(Default::default, |fields| fields.pq_sighash_variant)
+    }
+
+    /// Returns how many of the post-quantum (PQ) inputs, from the first, carry a script
+    /// that runs: every input when each is authorized on its own, and only the first when
+    /// they share one authorization.
+    ///
+    /// Returns `None` for a sighash variant this node does not know. The decoder never
+    /// produces one, and every caller rejects it rather than treat it as either known
+    /// variant.
+    pub fn scripted_pq_inputs(&self) -> Option<usize> {
+        let inputs = self.pq_inputs().len();
+        match self.pq_sighash_variant() {
+            transparent::PqSighashVariant::Individual => Some(inputs),
+            transparent::PqSighashVariant::Shared => Some(inputs.min(1)),
+            _ => None,
+        }
+    }
+
     /// Access the post-quantum (PQ) outputs of a v7 transaction's transparent bundle, or
     /// nothing for other transactions.
     ///
@@ -877,7 +900,8 @@ impl Transaction {
 
     /// Returns the digest that the signature on the PQ input at `input_index` of a v7
     /// transaction signs, or `None` if the transaction is not v7, has no such input,
-    /// `hash_type` is not `SIGHASH_ALL`, or the spent outputs do not match the inputs.
+    /// `hash_type` is not `SIGHASH_ALL`, the spent outputs do not match the inputs, or its
+    /// PQ inputs share one authorization and it also has legacy transparent inputs.
     ///
     /// `previous_outputs` are the outputs the legacy inputs spend, in input order, and
     /// `previous_pq_outputs` the PQ coins the PQ inputs spend, in PQ input order.

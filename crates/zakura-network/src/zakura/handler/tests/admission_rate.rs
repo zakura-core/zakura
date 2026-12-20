@@ -270,16 +270,12 @@ async fn the_control_exchange_gets_what_remains_of_the_admission_deadline() -> R
     zakura_rt::time::sleep(Duration::from_millis(600)).await;
     let peer = ZakuraPeerId::new(inbound.remote_id().as_bytes().to_vec())?;
     let conn = ZakuraConnTrace::new(&handler.trace, trace_conn_id(&inbound), &peer);
+    let mut pending = handler
+        .claim_pending_handshake(true)
+        .expect("the inbound handshake share has room");
     let control_started = Instant::now();
     let result = handler
-        .run_native_responder_handshake_with_permit(
-            &inbound,
-            &peer,
-            &conn,
-            handler
-                .claim_pending_handshake(true)
-                .expect("the inbound handshake share has room"),
-        )
+        .run_native_responder_handshake_with_permit(&inbound, &peer, &conn, &mut pending)
         .await;
     let control = control_started.elapsed();
     assert!(

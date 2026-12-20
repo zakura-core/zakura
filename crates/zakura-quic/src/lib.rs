@@ -60,7 +60,7 @@ pub mod sys;
 
 pub use config::{
     connection_memory_bytes, ConfigError, CongestionController, QuicBindConfig, QuicConfig,
-    MAX_STREAM_RECEIVE_WINDOW_BYTES, SOCKET_DATAGRAM_QUEUE_BYTES,
+    DEFAULT_RECEIVE_WINDOW_BYTES, MAX_STREAM_RECEIVE_WINDOW_BYTES, SOCKET_DATAGRAM_QUEUE_BYTES,
 };
 pub use conn::{
     BanCheck, CongestionStats, Conn, ConnLimits, ConnLoad, ConnObserver, ConnSample, ConnStats,
@@ -76,7 +76,7 @@ pub use inputs::{CidGeneratorFactory, EndpointInputs, InitialCidProvider};
 #[cfg(zakura_sim)]
 pub use probe::{LoadProbe, SlotProbe};
 pub use socket::{BoundSocket, RecvMeta, SocketBuffers, SocketFactory, UdpIo};
-pub use stream::{CreditHold, RecvStream, SendStream};
+pub use stream::{CreditHold, RecvStream, SendStream, MAX_WRITE_AHEAD_BYTES, WRITE_AHEAD_BYTES};
 
 // API-2, API-5: quinn-proto types that appear in this crate's API.
 pub use quinn_proto::{

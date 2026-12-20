@@ -42,10 +42,10 @@
 //! retention can never refuse the work that would let downstream stores release
 //! their blocks.
 
-use std::{fmt, io, num::NonZeroU64, ops::Deref, sync::Arc};
+use std::{any::Any, fmt, io, num::NonZeroU64, ops::Deref, sync::Arc};
 
 use zakura_chain::{
-    block::{Block, BlockRef, Header},
+    block::{Block, BlockRef, Header, MAX_BLOCK_BYTES},
     serialization::ZcashSerialize,
     transaction::Transaction,
 };
@@ -478,6 +478,7 @@ impl DecodedBlockPool {
                         pool: self.clone(),
                         bytes,
                         pipeline_bytes: AtomicU64::new(0),
+                        pipeline_holds: PipelineHolds::default(),
                     };
                     if self.is_closed() {
                         drop(charge);
@@ -496,15 +497,68 @@ struct Charge {
     pool: DecodedBlockPool,
     bytes: u64,
     pipeline_bytes: AtomicU64,
+    // Drops after `Drop::drop` settles the pool, so a hold ends after the payload.
+    pipeline_holds: PipelineHolds,
 }
 
 impl Charge {
     fn leave_pipeline(&self) {
+        drop(self.pipeline_holds.leave());
         let bytes = self.pipeline_bytes.swap(0, Ordering::AcqRel);
         if bytes > 0 {
             self.pool.release_pipeline(bytes);
             self.pool.notify_capacity();
         }
+    }
+}
+
+/// What a block keeps while it is in the pipeline: `None` once it left.
+///
+/// The lock is std's, not the simulator's: no holder takes another lock or
+/// reaches a scheduling point while it holds this one, and every hold drops
+/// after the lock is released.
+struct PipelineHolds(std::sync::Mutex<Option<Vec<Box<dyn Any + Send>>>>);
+
+impl Default for PipelineHolds {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(Some(Vec::new())))
+    }
+}
+
+impl fmt::Debug for PipelineHolds {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PipelineHolds")
+    }
+}
+
+impl PipelineHolds {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<Box<dyn Any + Send>>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keep `hold` until the block leaves the pipeline. After it left, hand
+    /// `hold` back for the caller to drop outside the lock.
+    fn keep(&self, hold: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+        match self.lock().as_mut() {
+            Some(holds) => {
+                holds.push(hold);
+                None
+            }
+            None => Some(hold),
+        }
+    }
+
+    /// Mark the block out of the pipeline, and return its holds for the
+    /// caller to drop outside the lock.
+    fn leave(&self) -> Vec<Box<dyn Any + Send>> {
+        self.lock().take().unwrap_or_default()
+    }
+
+    /// Whether the block is still in the pipeline.
+    fn in_pipeline(&self) -> bool {
+        self.lock().is_some()
     }
 }
 
@@ -603,10 +657,33 @@ impl OwnedBlock {
         })
     }
 
-    /// End this block's pipeline byte share. Downstream handles keep its retained
+    /// End this block's pipeline byte share and drop what
+    /// [`Self::keep_in_pipeline`] kept. Downstream handles keep its retained
     /// charge. Repeating the call changes nothing.
     pub fn leave_pipeline(&self) {
         self.0.charge.leave_pipeline();
+    }
+
+    /// Whether the block is still in the pipeline: no caller has called
+    /// [`Self::leave_pipeline`] yet.
+    pub fn in_pipeline(&self) -> bool {
+        self.0.charge.pipeline_holds.in_pipeline()
+    }
+
+    /// Whether a handle other than this one holds the block, such as
+    /// detached verifier work.
+    pub fn has_other_holders(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
+    /// Keep `hold` while this block is in the pipeline: it drops when the
+    /// block leaves the pipeline or when its last holder drops, after the
+    /// payload. A block that already left the pipeline drops `hold` now.
+    ///
+    /// A memory lease for the decoded block can ride here, so it lasts as
+    /// long as the memory it covers.
+    pub fn keep_in_pipeline(&self, hold: impl Any + Send) {
+        drop(self.0.charge.pipeline_holds.keep(Box::new(hold)));
     }
 }
 
@@ -640,6 +717,14 @@ impl BlockHandle {
     pub fn leave_pipeline(&self) {
         if let Self::Owned(block) = self {
             block.leave_pipeline();
+        }
+    }
+
+    /// The block's charged owner, when this handle has one.
+    pub fn owned(&self) -> Option<&OwnedBlock> {
+        match self {
+            Self::Shared(_) => None,
+            Self::Owned(block) => Some(block),
         }
     }
 
@@ -864,6 +949,19 @@ impl DecodedSize for Vec<u8> {
     }
 }
 
+/// Decoded memory per serialized byte in a legal block, rounded up.
+///
+/// Small transactions have the largest ratio. Consensus requires an input and an
+/// output, which take about 60 wire bytes and a few hundred decoded bytes.
+pub const MAX_DECODED_BYTES_PER_WIRE_BYTE: u64 = 12;
+
+/// The decoded memory of one maximum-size block.
+pub const MAX_DECODED_BLOCK_BYTES: u64 = MAX_BLOCK_BYTES * MAX_DECODED_BYTES_PER_WIRE_BYTE;
+
+/// Blocks one peer request can hold as read results: `zakurad`'s legacy
+/// `GETDATA_MAX_BLOCK_COUNT`, the largest per-peer block request the state serves.
+pub const READ_RESULT_BLOCKS_PER_PEER: u64 = 16;
+
 /// A read refused because other holders use the rest of the retained read limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadMemoryExhausted;
@@ -892,9 +990,20 @@ pub fn is_read_capacity_refusal(error: &(dyn std::error::Error + 'static)) -> bo
 struct ByteGauge {
     limit: u64,
     used: AtomicU64,
+    /// Reservations and growths refused, for observation only. A cap from
+    /// [`ReadMemoryBudget::capped`] counts into its budget's counter.
+    refused: Arc<AtomicU64>,
 }
 
 impl ByteGauge {
+    fn new(limit: NonZeroU64, refused: Arc<AtomicU64>) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.get(),
+            used: AtomicU64::new(0),
+            refused,
+        })
+    }
+
     /// Add `bytes` for a holder that already owns `held`. The gauge refuses growth
     /// past its limit only while another holder exists, so a lone reader finishes.
     fn try_add(&self, held: u64, bytes: u64) -> Result<(), ReadMemoryExhausted> {
@@ -904,7 +1013,10 @@ impl ByteGauge {
                 (next <= self.limit || used == held).then_some(next)
             })
             .map(drop)
-            .map_err(|_| ReadMemoryExhausted)
+            .map_err(|_| {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                ReadMemoryExhausted
+            })
     }
 
     fn release(&self, bytes: u64) {
@@ -914,10 +1026,10 @@ impl ByteGauge {
     }
 }
 
-/// Bytes charged to one gauge until this lease drops.
+/// Bytes charged to one budget until this lease drops.
 #[derive(Debug)]
 struct ByteLease {
-    gauge: Arc<ByteGauge>,
+    budget: ReadMemoryBudget,
     bytes: u64,
 }
 
@@ -925,9 +1037,9 @@ impl ByteLease {
     /// Change the charge to `bytes`. A refused increase drops the lease and its charge.
     fn settle(mut self, bytes: u64) -> Result<Self, ReadMemoryExhausted> {
         if let Some(growth) = bytes.checked_sub(self.bytes) {
-            self.gauge.try_add(self.bytes, growth)?;
+            self.budget.try_add(self.bytes, growth)?;
         } else {
-            self.gauge.release(self.bytes - bytes);
+            self.budget.release(self.bytes - bytes);
         }
         self.bytes = bytes;
         Ok(self)
@@ -936,7 +1048,7 @@ impl ByteLease {
 
 impl Drop for ByteLease {
     fn drop(&mut self) {
-        self.gauge.release(self.bytes);
+        self.budget.release(self.bytes);
     }
 }
 
@@ -945,32 +1057,73 @@ impl Drop for ByteLease {
 /// A read reserves an upper bound before it materializes a result, then settles the
 /// reservation to the result's measured bytes. Transient parser memory is not charged
 /// here: each read worker parses one result at a time, so the worker count bounds it.
-/// Clones share the limit.
+/// Clones share the limit. A view from [`Self::capped`] shares it too.
 #[derive(Clone, Debug)]
-pub struct ReadMemoryBudget(Arc<ByteGauge>);
+pub struct ReadMemoryBudget {
+    limit: Arc<ByteGauge>,
+    /// The cap of a view from [`Self::capped`]. The view's reads charge it and `limit`.
+    cap: Option<Arc<ByteGauge>>,
+}
 
 impl ReadMemoryBudget {
     /// Create one budget. Callers check that the limit funds a legal payload.
     pub fn new(limit: NonZeroU64) -> Self {
-        Self(Arc::new(ByteGauge {
-            limit: limit.get(),
-            used: AtomicU64::new(0),
-        }))
+        Self {
+            limit: ByteGauge::new(limit, Arc::new(AtomicU64::new(0))),
+            cap: None,
+        }
     }
 
-    /// Bytes currently charged to reservations and retained results.
+    /// A view of this budget whose reads also stay within `cap`, so its readers
+    /// leave the rest of the limit to the budget's other readers. The cap refuses
+    /// like the limit: only while another of the view's holders exists. A view of
+    /// a view replaces the cap.
+    pub fn capped(&self, cap: NonZeroU64) -> Self {
+        Self {
+            limit: self.limit.clone(),
+            cap: Some(ByteGauge::new(cap, self.limit.refused.clone())),
+        }
+    }
+
+    /// Bytes currently charged to reservations and retained results, through
+    /// every view of the limit.
     pub fn retained_bytes(&self) -> u64 {
-        self.0.used.load(Ordering::Acquire)
+        self.limit.used.load(Ordering::Acquire)
+    }
+
+    /// Reservations and growths refused since this budget was created, so an
+    /// operator can see whether the limit or a view's cap binds.
+    pub fn refused_reservations(&self) -> u64 {
+        self.limit.refused.load(Ordering::Relaxed)
     }
 
     /// Reserve `bytes` before a read materializes its result. Refusal proves that
     /// another holder exists, so its release allows a retry.
     pub fn try_reserve(&self, bytes: u64) -> Result<ReadReservation, ReadMemoryExhausted> {
-        self.0.try_add(0, bytes)?;
+        self.try_add(0, bytes)?;
         Ok(ReadReservation(ByteLease {
-            gauge: self.0.clone(),
+            budget: self.clone(),
             bytes,
         }))
+    }
+
+    /// Add `bytes` for a holder that already owns `held`, to the cap and then the
+    /// limit. A refusal by the limit takes the bytes back off the cap.
+    fn try_add(&self, held: u64, bytes: u64) -> Result<(), ReadMemoryExhausted> {
+        let Some(cap) = &self.cap else {
+            return self.limit.try_add(held, bytes);
+        };
+        cap.try_add(held, bytes)?;
+        self.limit
+            .try_add(held, bytes)
+            .inspect_err(|_| cap.release(bytes))
+    }
+
+    fn release(&self, bytes: u64) {
+        if let Some(cap) = &self.cap {
+            cap.release(bytes);
+        }
+        self.limit.release(bytes);
     }
 }
 
@@ -1088,6 +1241,8 @@ mod tests {
             .try_decode_reserved(small, || Some(block()))
             .unwrap_err();
         assert_eq!(error, AdmissionFailure::Capacity);
+        // The refused reservation and the refused growth are both counted.
+        assert_eq!(budget.refused_reservations(), 2);
         assert_eq!(budget.retained_bytes(), bytes);
         assert_eq!(pool.reserved_blocks(), 1);
         assert_eq!(pool.reserved_bytes(), bytes);
@@ -1133,6 +1288,37 @@ mod tests {
         assert_eq!(budget.try_reserve(1).unwrap_err(), ReadMemoryExhausted);
         drop(oversized);
         assert_eq!(budget.retained_bytes(), 0);
+    }
+
+    /// F-1166: a capped view's readers refuse past their cap while the limit has
+    /// room, so the rest of the limit stays for the budget's other readers.
+    #[test]
+    fn a_capped_view_leaves_the_rest_of_the_limit_to_other_readers() {
+        let budget = memory(3);
+        let capped = budget.capped(NonZeroU64::new(2).unwrap());
+        let first = capped.try_reserve(1).unwrap();
+        let _second = capped.try_reserve(1).unwrap();
+        assert_eq!(capped.try_reserve(1).unwrap_err(), ReadMemoryExhausted);
+        let other = budget.try_reserve(1).unwrap();
+        assert_eq!(budget.retained_bytes(), 3);
+
+        // A refusal by the limit takes the bytes back off the cap.
+        drop(first);
+        let _third = budget.try_reserve(1).unwrap();
+        assert_eq!(capped.try_reserve(1).unwrap_err(), ReadMemoryExhausted);
+        drop(other);
+        let _fourth = capped.try_reserve(1).unwrap();
+        assert_eq!(
+            budget.refused_reservations(),
+            2,
+            "the budget counts its views' refusals"
+        );
+
+        // A lone holder within the cap passes it while the limit has room.
+        let budget = memory(4);
+        let capped = budget.capped(NonZeroU64::MIN);
+        let _lone = capped.try_reserve(2).unwrap();
+        assert_eq!(capped.try_reserve(1).unwrap_err(), ReadMemoryExhausted);
     }
 
     #[test]
@@ -1283,6 +1469,36 @@ mod tests {
 
     fn pipeline_pool(limit: u64) -> DecodedBlockPool {
         DecodedBlockPool::for_pipeline(NonZeroU64::new(8).unwrap(), limit)
+    }
+
+    /// F-902: what a block keeps in the pipeline lasts until the block leaves
+    /// the pipeline or its last holder drops, whichever comes first, and a
+    /// block that already left drops a new hold at once.
+    #[test]
+    fn a_pipeline_hold_lasts_until_the_block_leaves_or_its_last_holder_drops() {
+        let alive = |hold: &Arc<()>| Arc::strong_count(hold) > 1;
+        let pool = byte_pool(u64::MAX);
+
+        // The last holder drops first.
+        let hold = Arc::new(());
+        let owned = pool.try_admit(block(), Admission::WithinLimit).unwrap();
+        let verifier = owned.transaction(0).expect("the block has a coinbase");
+        assert!(owned.has_other_holders());
+        owned.keep_in_pipeline(hold.clone());
+        drop(owned);
+        assert!(alive(&hold), "detached verifier work still holds the block");
+        drop(verifier);
+        assert!(!alive(&hold));
+        assert_eq!(pool.reserved_blocks(), 0);
+
+        // The block leaves the pipeline first.
+        let owned = pool.try_admit(block(), Admission::WithinLimit).unwrap();
+        assert!(!owned.has_other_holders());
+        owned.keep_in_pipeline(hold.clone());
+        owned.leave_pipeline();
+        assert!(!alive(&hold));
+        owned.keep_in_pipeline(hold.clone());
+        assert!(!alive(&hold), "a block out of the pipeline keeps nothing");
     }
 
     /// `has_room_for` agrees with admission on the count and pipeline limits.

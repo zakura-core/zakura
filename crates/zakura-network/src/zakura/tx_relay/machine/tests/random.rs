@@ -32,8 +32,8 @@ use zakura_node_services::mempool::port::{
 
 use super::{body, script_len, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
-    peer::Hello, wanted::Memory, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded,
-    Unreserved, Verdict, WaiterId, ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
+    body_lease, peer::Hello, wanted::Memory, FanOut, Paid, PeerKey, RelayEffect, SessionId,
+    Unfunded, Unreserved, Verdict, WaiterId, ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
 };
 
 /// The ids a run's peers announce.
@@ -458,7 +458,7 @@ impl Run {
         unfunded: Unfunded,
     ) {
         let wanted = self.bench.machine.wanted().entry(id);
-        let lease = wanted.map_or(u64::from(size), |entry| entry.memory.lease(size));
+        let lease = wanted.map_or(body_lease(size), |entry| entry.memory.lease(size));
         let unfunded = match unfunded {
             Unfunded::Contended(_) => Unfunded::Contended(lease),
             Unfunded::OwnLimit => Unfunded::OwnLimit,

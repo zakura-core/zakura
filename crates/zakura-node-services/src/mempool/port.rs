@@ -101,7 +101,9 @@ pub struct ReservationId(pub u64);
 
 /// The core's hold on a relayed fetch's memory lease. Dropping it tells the
 /// caller, through its [`TxLeaseEnd`], that the core no longer counts the
-/// fetch's bytes.
+/// fetch's bytes. The core shares it with each verification of the fetch's
+/// transaction, so the lease ends only once the core and the last work that
+/// holds the transaction's bytes drop it.
 #[derive(Debug)]
 pub struct TxLeaseHold {
     /// Dropped, never sent on: the drop is the signal.
@@ -109,8 +111,9 @@ pub struct TxLeaseHold {
 }
 
 /// Resolves once the core no longer counts a relayed fetch's bytes: its
-/// transaction was decided, or its reservation ended without a body. The
-/// caller holds its memory lease until then.
+/// transaction was decided and no verification work holds its bytes, or its
+/// reservation ended without a body. The caller holds its memory lease until
+/// then.
 #[derive(Debug, Default)]
 pub struct TxLeaseEnd(Option<oneshot::Receiver<()>>);
 

@@ -31,7 +31,7 @@
 //! Every name the task uses for time, tasks and channels comes from
 //! `zakura_rt`, so it builds and runs under the simulator.
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use zakura_chain::transaction::UnminedTx;
@@ -84,11 +84,18 @@ pub trait Verifier<E>: Clone + Send + Sync + 'static {
     ///
     /// `after_reset` says the chain was reset since the transaction's body
     /// arrived. See `Effect::Start`.
+    ///
+    /// `tx_lease` is the core's hold on the memory lease of the relayed
+    /// fetch that brought `tx`, if one did. The verification keeps a clone
+    /// for as long as any of its work holds `tx`'s bytes, including work it
+    /// leaves running when the core drops its future. The lease ends with the
+    /// last clone.
     fn verify(
         &self,
         tx: UnminedTx,
         tip: ChainTip,
         after_reset: bool,
+        tx_lease: Option<Arc<TxLeaseHold>>,
     ) -> Pin<Box<dyn Future<Output = Outcome<E>> + Send>>;
 }
 
@@ -123,8 +130,9 @@ pub struct MempoolIO<E, V> {
     /// until its caller submits, fails or drops it. One per slot at most.
     fetches: HashMap<ReservationId, CancellationToken>,
     /// The hold on each relayed fetch's memory lease, until the machine ends
-    /// it. Dropping one lets the caller release its lease.
-    tx_leases: HashMap<ReservationId, TxLeaseHold>,
+    /// it. Each verification of the fetch's transaction keeps a clone, and
+    /// the caller releases its lease once the last clone drops.
+    tx_leases: HashMap<ReservationId, Arc<TxLeaseHold>>,
     /// Callers waiting for a verdict.
     verdicts: HashMap<WaiterId, oneshot::Sender<Verdict>>,
     published: Option<Published>,
@@ -283,7 +291,7 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
                         return self.inbox.grant(id, tx_id, cancel);
                     }
                     let (reservation, hold) = self.inbox.grant_relayed(id, tx_id, cancel);
-                    self.tx_leases.insert(id, hold);
+                    self.tx_leases.insert(id, Arc::new(hold));
                     reservation
                 });
                 // A caller that left drops the reservation with the reply,
@@ -432,7 +440,11 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
                     tx,
                     tip,
                     after_reset,
-                } => self.start(job, tx, tip, after_reset),
+                    tx_lease,
+                } => {
+                    let tx_lease = tx_lease.and_then(|id| self.tx_leases.get(&id).cloned());
+                    self.start(job, tx, tip, after_reset, tx_lease);
+                }
                 Effect::Cancel(job) => {
                     self.jobs.remove(&job);
                 }
@@ -561,12 +573,20 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
         });
     }
 
-    /// Starts a verification task for `job`.
-    fn start(&mut self, job: JobId, tx: UnminedTx, tip: ChainTip, after_reset: bool) {
+    /// Starts a verification task for `job`, which keeps `tx_lease`. See
+    /// [`Verifier::verify`].
+    fn start(
+        &mut self,
+        job: JobId,
+        tx: UnminedTx,
+        tip: ChainTip,
+        after_reset: bool,
+        tx_lease: Option<Arc<TxLeaseHold>>,
+    ) {
         // A panic while the verifier builds its future is a local fault too,
         // not the end of the core.
         let verification = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.verifier.verify(tx, tip, after_reset)
+            self.verifier.verify(tx, tip, after_reset, tx_lease)
         }))
         .unwrap_or_else(|_| {
             Box::pin(std::future::ready(Outcome::LocalFault(

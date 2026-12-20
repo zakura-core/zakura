@@ -157,6 +157,206 @@ fn attributed_memory_size_counts_boxed_sprout_sapling_and_orchard_bundles() {
     );
 }
 
+/// No list element of a decoded transaction retains more bytes per byte of its
+/// minimum encoding than `MAX_RETAINED_BYTES_PER_ENCODED_BYTE`, so the per-byte
+/// rate of `Transaction::max_retained_memory_size_bytes` holds for every part.
+#[test]
+fn no_transaction_element_retains_more_per_encoded_byte_than_the_bound() {
+    use crate::{
+        primitives::{Bctv14Proof, Groth16Proof},
+        serialization::TrustedPreallocate,
+    };
+
+    /// The decoder sizes these lists from their counts.
+    const EXACT: u64 = 1;
+    /// The decoder grows these lists as it reads them, so their capacity can
+    /// reach twice their length. A list of one to three elements gets four
+    /// slots, which the fixed fields around it pay for.
+    const GROWN: u64 = 2;
+
+    /// Checks that `capacity` slots of `T` per element fit the rate for
+    /// `min_encoded` bytes.
+    fn retains_within_the_rate<T>(name: &str, min_encoded: u64, capacity: u64) {
+        let inline = u64::try_from(std::mem::size_of::<T>()).expect("a size fits in u64");
+        let retained = capacity * inline;
+        assert!(
+            retained <= MAX_RETAINED_BYTES_PER_ENCODED_BYTE * min_encoded,
+            "{name} keeps {retained} bytes for {min_encoded} encoded bytes",
+        );
+    }
+
+    let proof = <Groth16Proof as TrustedPreallocate>::min_serialized_size();
+    let spend_sig =
+        <redjubjub::Signature<redjubjub::SpendAuth> as TrustedPreallocate>::min_serialized_size();
+    retains_within_the_rate::<transparent::Input>(
+        "a transparent input",
+        <transparent::Input as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
+    );
+    retains_within_the_rate::<transparent::Output>(
+        "a transparent output",
+        <transparent::Output as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
+    );
+    // A PQ input encodes its outpoint and sequence, and its script's length in
+    // the authorizing data, as a legacy input does.
+    retains_within_the_rate::<transparent::PqInput>(
+        "a PQ input",
+        serialize::MIN_TRANSPARENT_INPUT_SIZE,
+        EXACT,
+    );
+    retains_within_the_rate::<transparent::PqOutput>(
+        "a PQ output",
+        transparent::PqOutput::SERIALIZED_SIZE.into(),
+        GROWN,
+    );
+    retains_within_the_rate::<sapling::Spend<sapling::PerSpendAnchor>>(
+        "a v4 Sapling spend",
+        <sapling::Spend<sapling::PerSpendAnchor> as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
+    );
+    retains_within_the_rate::<sapling::Spend<sapling::SharedAnchor>>(
+        "a v5 Sapling spend",
+        <sapling::SpendPrefixInTransactionV5 as TrustedPreallocate>::min_serialized_size()
+            + proof
+            + spend_sig,
+        EXACT,
+    );
+    retains_within_the_rate::<sapling::Output>(
+        "a v4 Sapling output",
+        <sapling::OutputInTransactionV4 as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
+    );
+    retains_within_the_rate::<sapling::Output>(
+        "a v5 Sapling output",
+        <sapling::OutputPrefixInTransactionV5 as TrustedPreallocate>::min_serialized_size() + proof,
+        EXACT,
+    );
+    retains_within_the_rate::<orchard::AuthorizedAction>(
+        "an Orchard or Ironwood action",
+        orchard::shielded_data::AUTHORIZED_ACTION_SIZE,
+        EXACT,
+    );
+    retains_within_the_rate::<sprout::JoinSplit<Bctv14Proof>>(
+        "a BCTV14 JoinSplit",
+        <sprout::JoinSplit<Bctv14Proof> as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
+    );
+    retains_within_the_rate::<sprout::JoinSplit<Groth16Proof>>(
+        "a Groth16 JoinSplit",
+        <sprout::JoinSplit<Groth16Proof> as TrustedPreallocate>::min_serialized_size(),
+        EXACT,
+    );
+    // A lockbox deposit encodes a compact-size lockbox id, at least 1 byte,
+    // and an 8-byte value.
+    retains_within_the_rate::<v7::LockboxDeposit>("a lockbox deposit", 1 + 8, GROWN);
+    retains_within_the_rate::<v7::MinerSignal>("a miner signal", 2, EXACT);
+}
+
+/// A decoded transaction retains no more than
+/// `Transaction::max_retained_memory_size_bytes` of its encoded size: every
+/// vector transaction, and the encodings that retain the most per byte.
+#[test]
+fn decoded_transactions_stay_within_their_retained_memory_bound() {
+    /// Decodes `transaction`'s encoding as a peer's body is decoded, checks the
+    /// bound, and returns what it retains and the bound.
+    fn retained_and_bound(transaction: &Transaction) -> (u64, u64) {
+        let bytes = transaction
+            .zcash_serialize_to_vec()
+            .expect("vec serialization is infallible");
+        let decoded = Transaction::zcash_deserialize_bounded(&mut bytes.as_slice())
+            .expect("the encoding decodes");
+        let retained = decoded.retained_memory_size_bytes();
+        let bound = Transaction::max_retained_memory_size_bytes(
+            u64::try_from(bytes.len()).expect("a length fits in u64"),
+        );
+        assert!(
+            retained <= bound,
+            "a {}-byte v{} transaction retains {retained} bytes, above its bound of {bound}",
+            bytes.len(),
+            decoded.version(),
+        );
+        (retained, bound)
+    }
+
+    for (_, transaction) in
+        Network::iter().flat_map(|network| arbitrary::test_transactions(&network))
+    {
+        retained_and_bound(&transaction);
+    }
+
+    let outputs = |count| {
+        vec![
+            transparent::Output {
+                value: Amount::try_from(1).expect("1 is a valid amount"),
+                lock_script: Script::new(&[]),
+            };
+            count
+        ]
+    };
+    let inputs = |count: u32| -> Vec<transparent::Input> {
+        (0..count)
+            .map(|index| transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([1; 32]),
+                    index,
+                },
+                unlock_script: Script::new(&[]),
+                sequence: 0,
+            })
+            .collect()
+    };
+    let v5 = |outputs| Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        lock_time: LockTime::unlocked(),
+        expiry_height: block::Height(0),
+        inputs: Vec::new(),
+        outputs,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+    };
+    let v7 = |outputs| Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: block::Height(0),
+        inputs: Vec::new(),
+        outputs,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::default(),
+    };
+    // The smallest encodings, where the fixed part dominates.
+    retained_and_bound(&Transaction::V1 {
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        lock_time: LockTime::unlocked(),
+    });
+    retained_and_bound(&v5(Vec::new()));
+    retained_and_bound(&v7(Vec::new()));
+    // Empty-script inputs and outputs retain the most per encoded byte. The
+    // counts straddle the decoder's first growth of a list.
+    for count in [1, 1_025, 40_000] {
+        retained_and_bound(&Transaction::V4 {
+            inputs: inputs(count),
+            outputs: Vec::new(),
+            lock_time: LockTime::unlocked(),
+            expiry_height: block::Height(0),
+            joinsplit_data: None,
+            sapling_shielded_data: None,
+        });
+        retained_and_bound(&v5(outputs(usize::try_from(count).expect("fits usize"))));
+        retained_and_bound(&v7(outputs(usize::try_from(count).expect("fits usize"))));
+    }
+    // A body of empty-script outputs comes close to the bound, so the bound
+    // asks for little more than the worst body holds.
+    let (retained, bound) = retained_and_bound(&v5(outputs(200_000)));
+    assert!(
+        retained * 10 >= bound * 8,
+        "{retained} retained bytes are far below the bound of {bound}",
+    );
+}
+
 /// Build a mock output list for pre-V5 transactions, with (index+1)
 /// copies of `output`, which is used to computed the sighash.
 ///

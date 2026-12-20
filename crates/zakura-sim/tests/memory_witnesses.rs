@@ -1,13 +1,15 @@
 //! Simulator witnesses for tip priority, pressure and benefit caps (`mem-5`,
 //! `mem-9`, `mem-10`):
 //!
-//! - `mem-5` (`memory/tip-never-waits`): a direct pool run saturates every
-//!   bulk consumer, and propagation, consensus and control still reach their
-//!   full reserves without waiting. A simulated run can't violate the
-//!   property: the pool reports a wait only on contention, and it refuses a
-//!   reserved consumer only at that consumer's own limit. BPv1's
-//!   `zakura-network` integration test witnesses `Propagation` with real BPv1
-//!   leases.
+//! - `mem-5` (`memory/tip-never-waits`): a direct pool run leases every bulk
+//!   consumer (`Sessions`, `Serving`, `BlockSync` and `Tx`) until `S` is
+//!   full, and propagation, consensus and control still reach their full
+//!   reserves without waiting. A `block-sync/storage` run at `S = 0` checks
+//!   that one stalled serving peer holds at most one largest response. A
+//!   simulated run can't violate the property: the pool reports a wait only
+//!   on contention, and it refuses a reserved consumer only at that
+//!   consumer's own limit. BPv1's `zakura-network` integration test
+//!   witnesses `Propagation` with real BPv1 leases.
 //! - `mem-9` (`pressure-never-faults`): at the smallest accepted budget `B`,
 //!   with more peers than the plan funds, no local memory limit causes a
 //!   fault close or a penalty. The test checks the node's close decisions
@@ -31,7 +33,10 @@ use support::memory::{
 };
 use zakura_chain::parameters::Network;
 use zakura_network::{
-    zakura::memory::{Consumer, LeaseDenied, MemoryPlan, PoolEvent, PoolObserver},
+    zakura::{
+        memory::{Consumer, LeaseDenied, MemoryPlan, PoolEvent, PoolObserver},
+        ZakuraPeerId,
+    },
     Config,
 };
 use zakura_sim::{
@@ -78,12 +83,16 @@ impl PoolObserver for RecordingPoolObserver {
 ///    checks that serving's peak stays within that per-peer cap and that
 ///    the pool stays bounded. It doesn't judge `memory/tip-never-waits`,
 ///    because no run can violate it (see the module docs).
-/// 2. Drives a real `MemoryPool` with `PoolObserver` to full bulk saturation
-///    across every bulk consumer (`Serving` stalled readers, `BlockSync`
-///    withheld responses, `Tx` pending fetches, and `Sessions` peer bases)
-///    until `shared_used == S` and bulk consumers hit `PoolFull`, then proves
-///    `Propagation`, `Consensus`, and `Control` all reach 100% of their
-///    reserves without emitting a single `PoolFact::Waited`.
+/// 2. Drives a real `MemoryPool` with `PoolObserver` at the smallest
+///    accepted budget plus 256 MiB of `S`. `Sessions` peer bases fill their
+///    protected share, `BlockSync` withheld responses and `Tx` pending
+///    fetches fill their floors, and `Serving` stalled readers fill
+///    serving's protected share, each peer up to the per-peer cap.
+///    `BlockSync` and `Tx` then take the rest of `S`. Once
+///    `shared_used == S`, the pool refuses another `BlockSync` lease and a
+///    new serving peer's lease. `Propagation`, `Consensus`, and `Control`
+///    then all reach 100% of their reserves without a single reserved
+///    `PoolFact::Waited`.
 #[test]
 fn tip_never_waits_under_full_bulk_saturation() {
     // Part 1: a real `block-sync/storage` run with a held serving read and a
@@ -120,11 +129,12 @@ fn tip_never_waits_under_full_bulk_saturation() {
          peaked at {serving_peak} B"
     );
 
-    // Part 2: Full saturation of the generic bulk consumers (`BlockSync`,
-    // `Tx`, `Sessions`) to 100% of `S` while proving `Propagation`,
+    // Part 2: Full saturation of every bulk consumer (`Sessions`, `Serving`,
+    // `BlockSync`, `Tx`) to 100% of `S` while proving `Propagation`,
     // `Consensus`, and `Control` reach their full reserves with zero waits.
-    // `Serving` leases name a serving peer, so the generic entry points
-    // refuse it.
+    // `Serving` leases name a serving peer, so the test takes them through
+    // `try_acquire_serving`, which makes the serve path's two-level decision
+    // without waiting.
     let budget_b = min_b.saturating_add(256 * MIB);
     let plan = MemoryPlan::size_for_node(budget_b, &config, &network, None, &[])
         .expect("plan fits with 256 MiB shared space");
@@ -141,7 +151,7 @@ fn tip_never_waits_under_full_bulk_saturation() {
         );
     }
     // 2. Fill `BlockSync` (withheld responses) and `Tx` (pending fetches)
-    //    until every byte of `S` and their floors are occupied.
+    //    to their floors.
     for consumer in [Consumer::BlockSync, Consumer::Tx] {
         let floor = plan.pool_config.consumers[consumer.index()].floor;
         if floor > 0 {
@@ -151,9 +161,29 @@ fn tip_never_waits_under_full_bulk_saturation() {
             );
         }
     }
-    // Drain the remaining shared space `S` across bulk consumers in 1 MiB chunks,
-    // plus whatever remainder fits, until `BlockSync` and `Tx` actually hit
-    // pool saturation (`PoolFull` / `CapExceeded`).
+    // 3. Fill `Serving` (stalled readers) to its protected share. Each
+    //    stalled peer leases up to the per-peer cap, with one largest
+    //    response as its floor, as the serve path does. At `S = 0` the
+    //    per-peer cap is one largest response (Part 1).
+    let largest_response = min_plan.serving_per_peer_cap;
+    let serving_peer = |n: u8| ZakuraPeerId::new(vec![n; 32]).expect("32 bytes is a valid peer id");
+    let serving_share = pool.protected_share(Consumer::Serving);
+    let mut serving_peers = 0;
+    let mut serving_leased = 0;
+    while serving_leased < serving_share {
+        serving_peers += 1;
+        let bytes = plan
+            .serving_per_peer_cap
+            .min(serving_share - serving_leased);
+        held_bulk.push(
+            pool.try_acquire_serving(&serving_peer(serving_peers), None, largest_response, bytes)
+                .expect("a stalled peer leases up to its cap within serving's protected share"),
+        );
+        serving_leased += bytes;
+    }
+    // Drain the remaining shared space `S` across bulk consumers in chunks of
+    // at most 4 MiB, plus whatever remainder fits, until `BlockSync` and `Tx`
+    // actually hit pool saturation (`PoolFull` / `CapExceeded`).
     for consumer in [Consumer::BlockSync, Consumer::Tx] {
         loop {
             let avail = pool.available_for(consumer);
@@ -180,6 +210,15 @@ fn tip_never_waits_under_full_bulk_saturation() {
         bulk_denied,
         LeaseDenied::PoolFull | LeaseDenied::CapExceeded | LeaseDenied::BelowShareWaiting
     ));
+    let serving_denied = pool
+        .try_acquire_serving(
+            &serving_peer(serving_peers + 1),
+            None,
+            largest_response,
+            4096,
+        )
+        .expect_err("saturated pool refuses an extra serving lease from a new peer");
+    assert_eq!(serving_denied, LeaseDenied::PoolFull);
 
     // Now drive every reserved consumer (`Propagation`, `Consensus`, `Control`)
     // all the way to its exact full reserve bound while bulk remains 100% full!

@@ -36,7 +36,7 @@ use super::{
         VerifierVerdict,
     },
     close::{Bpv1CloseCause, Bpv1CloseRow},
-    codec::{decode_and_check_stripe, encode_body},
+    codec::{coding_threads, decode_and_check_stripe, encode_body, CoderPool},
     commitment::{
         check_txid_path, coinbase_paths, commitment_payload, extract_single_commitment,
         template_paths, verify_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
@@ -370,6 +370,8 @@ struct SharedNode {
     seed_verify_sem: Arc<Semaphore>,
     /// Stripe job permits: decodes go before checks.
     stripe_jobs: Arc<StripeJobGate>,
+    /// The Reed–Solomon coders that stripe jobs share.
+    coders: Arc<CoderPool>,
     driver_tx: DriverTx,
     /// Inputs the driver takes before any queued on `driver_tx`: the
     /// [`DriverLane::Urgent`] inputs.
@@ -890,8 +892,10 @@ impl SharedNode {
                         "stripe_job_started");
                     let started = Instant::now();
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).increment(1.0);
+                    let coders = Arc::clone(&node.coders);
                     let res = task::spawn_blocking(move || {
-                        decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
+                        decode_and_check_stripe(&coding, &enc_id, stripe, &held, &coders)
+                            .map_err(|_| ())
                     })
                     .await
                     .unwrap_or(Err(()));
@@ -919,7 +923,7 @@ impl SharedNode {
                 let node = Arc::clone(self);
                 drop(task::spawn_named("bpv1-assemble-verify", async move {
                     let profile = node.profile;
-                    let assembled = match task::spawn_blocking(move || {
+                    let assembled = task::spawn_blocking(move || {
                         assemble_for_verifier(
                             &profile,
                             &header_bytes,
@@ -929,13 +933,13 @@ impl SharedNode {
                         )
                         .ok()
                     })
-                    .await
-                    {
-                        Ok(assembled) => assembled,
-                        Err(_) => return,
-                    };
+                    .await;
                     let verdict = match assembled {
-                        Some(block) => {
+                        // The assembly task ended without a result, which says
+                        // nothing about the body. The table still needs a
+                        // verdict to end verification and free the slot.
+                        Err(_) => VerifierVerdict::LocalCapacity,
+                        Ok(Some(block)) => {
                             tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
                             // BlockTable sends BlockDone only after canonical assembly succeeds.
                             node.drive(BlockInput::BlockAssembled { work_id, block_id });
@@ -948,7 +952,7 @@ impl SharedNode {
                                 Err(_) => VerifierVerdict::LocalCapacity,
                             }
                         }
-                        None => VerifierVerdict::RootMismatch,
+                        Ok(None) => VerifierVerdict::RootMismatch,
                     };
                     tracing::info!(target: "bpv1_measure", %block_id, ?verdict, "bpv1_verifier_result");
                     node.drive(BlockInput::VerifierVerdict {
@@ -1507,6 +1511,41 @@ impl fmt::Debug for Bpv1Service {
     }
 }
 
+/// What BPv1 needs to start, apart from the memory pool. The endpoint starts
+/// BPv1 once it has built the pool that funds it (`02 §4`).
+pub struct Bpv1Startup {
+    /// The operator's `[network.zakura.bpv1]` settings.
+    pub config: ZakuraBpv1Config,
+    /// Block gossip's advertisement pacing, which unflagged `Have`s follow
+    /// (decision-26).
+    pub have_pacing: HavePacing,
+    /// The coding profile.
+    pub profile: Profile,
+    /// The network the node runs on.
+    pub network: Network,
+    /// The endpoint's node id.
+    pub local_node: NodeId,
+    /// The node-service ports.
+    pub ports: Bpv1Ports,
+    /// Ends BPv1's tasks.
+    pub shutdown: CancellationToken,
+}
+
+impl Bpv1Startup {
+    /// Starts the service after the endpoint builds the node pool.
+    pub fn start(self, _pool: crate::zakura::memory::MemoryPool) -> (CustomService, Bpv1Handle) {
+        bpv1_custom_service(
+            self.config,
+            self.have_pacing,
+            self.profile,
+            self.network,
+            self.local_node,
+            self.ports,
+            self.shutdown,
+        )
+    }
+}
+
 impl Bpv1Service {
     /// Creates a new [`Bpv1Service`] and its control [`Bpv1Handle`], spawning the
     /// node-wide BPv1 driver task.
@@ -1535,6 +1574,7 @@ impl Bpv1Service {
             verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
             seed_verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
             stripe_jobs: StripeJobGate::new(config.decode_concurrency),
+            coders: Arc::new(CoderPool::new(config.decode_concurrency, coding_threads())),
             config,
             profile,
             network,
@@ -1626,7 +1666,9 @@ impl Service for Bpv1Service {
         _negotiated: u64,
         _direction: ServicePeerDirection,
     ) -> bool {
-        self.node.lock_sessions().len() < self.node.config.max_sessions
+        self.node
+            .config
+            .admits_session(self.node.lock_sessions().len())
     }
 
     fn owns_connection_for_peer(&self, peer: &ZakuraPeerId, conn_id: ZakuraConnId) -> bool {
@@ -1659,7 +1701,8 @@ impl Service for Bpv1Service {
         // sessions enter the map in generation order.
         let (session_gen, snapshot, early_data_bytes) = {
             let mut sessions = self.node.lock_sessions();
-            if sessions.len() >= self.node.config.max_sessions && !sessions.contains_key(&peer_node)
+            if !self.node.config.admits_session(sessions.len())
+                && !sessions.contains_key(&peer_node)
             {
                 session_cancel.cancel();
                 return;

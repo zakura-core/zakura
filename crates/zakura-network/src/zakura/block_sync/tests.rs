@@ -208,6 +208,7 @@ fn header_tip_startup(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         config,
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
     startup.committed_views = Some(startup_committed_view(frontiers, best_header_tip));
     startup
@@ -354,6 +355,7 @@ fn committed_block_sync_startup(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         config,
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
 
     (snapshots, startup)
@@ -555,6 +557,7 @@ async fn committed_views_are_the_sole_production_frontier_source() {
         snapshot_rx,
         test_decoded_pool(),
         ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
     assert!(startup.header_tip.is_none());
 
@@ -644,6 +647,7 @@ async fn empty_state_body_queries_bound_the_header_bootstrap_wait() {
         snapshot_rx,
         test_decoded_pool(),
         ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
     let (_handle, mut actions, reactor_task) =
         spawn_block_sync_reactor(startup).expect("valid block-sync config");
@@ -733,6 +737,7 @@ async fn past_genesis_body_queries_ignore_far_ahead_header_quiet_period() {
         snapshot_rx,
         test_decoded_pool(),
         ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
     let (_handle, mut actions, reactor_task) =
         spawn_block_sync_reactor(startup).expect("valid block-sync config");
@@ -803,7 +808,11 @@ async fn startup_body_cooldown_survives_the_first_work_refresh() {
     let view = committed_view(snapshot, 0);
     let scope = zakura_header_chain::BodyWorkAuthority::for_view(&view);
     let (_snapshots, receiver) = watch::channel(Some(view));
-    let mut startup = BlockSyncStartup::inert(ZakuraBlockSyncConfig::default()).unwrap();
+    let mut startup = BlockSyncStartup::inert(
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .unwrap();
     startup.committed_views = Some(receiver);
     let (handle, _actions, reactor_task) =
         spawn_block_sync_reactor(startup).expect("valid block-sync config");
@@ -835,7 +844,11 @@ async fn operator_body_retry_is_exact_deduplicated_and_requires_a_supplier() {
     let view = committed_view(snapshot, 0);
     let scope = zakura_header_chain::BodyWorkAuthority::for_view(&view);
     let (snapshot_tx, snapshot_rx) = watch::channel(Some(view));
-    let mut startup = BlockSyncStartup::inert(ZakuraBlockSyncConfig::default()).unwrap();
+    let mut startup = BlockSyncStartup::inert(
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .unwrap();
     startup.frontiers = BlockSyncFrontiers {
         finalized_height: block::Height(9),
         verified_block_tip: block::Height(9),
@@ -965,7 +978,9 @@ async fn newly_eligible_supplier_preserves_persistent_body_alarm_once() {
         .expect("the fixture contains a persistent body alarm");
     let (_snapshot_tx, snapshot_rx) = watch::channel(Some(committed_view(snapshot, 0)));
     let config = ZakuraBlockSyncConfig::default();
-    let mut startup = BlockSyncStartup::inert(config.clone()).unwrap();
+    let mut startup =
+        BlockSyncStartup::inert(config.clone(), crate::zakura::BlockSyncMemory::for_tests())
+            .unwrap();
     startup.frontiers = BlockSyncFrontiers {
         finalized_height: block::Height(9),
         verified_block_tip: block::Height(9),
@@ -1054,7 +1069,11 @@ async fn dropped_status_received_still_restarts_body_alarm_on_requery() {
     let header = zakura_header_chain::Frontier::new(block::Height(10), block::Hash([0x55; 32]));
     let (_snapshot_tx, snapshot_rx) =
         watch::channel(Some(committed_view(alarmed_committed_snapshot(header), 0)));
-    let mut startup = BlockSyncStartup::inert(ZakuraBlockSyncConfig::default()).unwrap();
+    let mut startup = BlockSyncStartup::inert(
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .unwrap();
     startup.frontiers = BlockSyncFrontiers {
         finalized_height: block::Height(9),
         verified_block_tip: block::Height(9),
@@ -2186,14 +2205,12 @@ fn config_validate_rejects_degenerate_values() {
     };
     assert!(config.validate().is_err());
 
-    // Above 3,633 session slots, even one request per session exceeds the
-    // GetBlocks bookkeeping budget.
+    // Each session funds its own GetBlocks bookkeeping inside block sync's
+    // share (`02 §8`), so session slots past the former 3,633 limit validate.
     config = ZakuraBlockSyncConfig::default();
-    config.peer_limits.max_inbound_peers = 3_000;
-    config.peer_limits.max_outbound_peers = 633;
+    config.peer_limits.max_inbound_peers = Some(3_000);
+    config.peer_limits.max_outbound_peers = Some(634);
     assert!(config.validate().is_ok());
-    config.peer_limits.max_outbound_peers = 634;
-    assert!(config.validate().is_err());
 }
 
 #[test]
@@ -7908,7 +7925,11 @@ fn block_sync_stream_declares_kind_capability_version_and_frame_cap() {
 #[tokio::test]
 async fn service_registry_routes_block_sync_by_exact_capability_and_version() {
     let service = Arc::new(
-        BlockSyncService::new(ZakuraBlockSyncConfig::default()).expect("valid block-sync config"),
+        BlockSyncService::new(
+            ZakuraBlockSyncConfig::default(),
+            crate::zakura::BlockSyncMemory::for_tests(),
+        )
+        .expect("valid block-sync config"),
     );
     let registry =
         ServiceRegistry::new(vec![service]).expect("block-sync service declares unique kind");
@@ -7946,8 +7967,11 @@ async fn service_registry_routes_block_sync_by_exact_capability_and_version() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn inert_reactor_parks_after_header_tip_watch_closes() {
-    let _service =
-        BlockSyncService::new(ZakuraBlockSyncConfig::default()).expect("valid block-sync config");
+    let _service = BlockSyncService::new(
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .expect("valid block-sync config");
 
     let elapsed = tokio::time::timeout(Duration::from_secs(1), future::pending::<()>()).await;
 
@@ -7962,7 +7986,11 @@ async fn inert_reactor_parks_after_header_tip_watch_closes() {
 #[tokio::test]
 async fn reactor_drops_a_session_cancelled_before_it_connects() {
     let (handle, _actions, reactor_task) = spawn_block_sync_reactor(
-        BlockSyncStartup::inert(ZakuraBlockSyncConfig::default()).unwrap(),
+        BlockSyncStartup::inert(
+            ZakuraBlockSyncConfig::default(),
+            crate::zakura::BlockSyncMemory::for_tests(),
+        )
+        .unwrap(),
     )
     .expect("valid block-sync config");
     let (send, mut outbound) = framed_channel(1);
@@ -8345,7 +8373,7 @@ async fn disconnect_of_a_skipped_replacement_removes_the_older_handle() {
 #[tokio::test]
 async fn a_rejected_session_leaves_its_registry_entry_to_its_teardown() {
     let mut config = ZakuraBlockSyncConfig::default();
-    config.peer_limits.max_outbound_peers = 1;
+    config.peer_limits.max_outbound_peers = Some(1);
     let mut relayed = RelayedBlockSync::spawn(config);
     let (holder, rejected) = (peer(0x54), peer(0x55));
 
@@ -8582,8 +8610,8 @@ async fn registry_add_peer_requires_negotiated_block_sync_capability() {
 async fn wants_peer_rejects_when_configured_slot_cap_is_reached() {
     let config = ZakuraBlockSyncConfig {
         peer_limits: ServicePeerLimits {
-            max_inbound_peers: 0,
-            max_outbound_peers: 2,
+            max_inbound_peers: Some(0),
+            max_outbound_peers: Some(2),
             ..ServicePeerLimits::default()
         },
         ..ZakuraBlockSyncConfig::default()
@@ -9248,8 +9276,8 @@ fn add_outbound_block_sync_peer(
 #[tokio::test]
 async fn block_sync_add_peer_replaces_same_peer_even_at_full_cap() {
     let mut config = immediate_body_download_config();
-    config.peer_limits.max_outbound_peers = 1;
-    config.peer_limits.max_inbound_peers = 0;
+    config.peer_limits.max_outbound_peers = Some(1);
+    config.peer_limits.max_inbound_peers = Some(0);
     let (service, mut events) = BlockSyncService::new_for_test(config);
 
     // Keep every stream handle alive so the per-peer pipes are not torn down.
@@ -10087,7 +10115,7 @@ async fn routine_disconnect_returns_outstanding_and_releases_budget() {
     // be offered it.
     let mut config = immediate_body_download_config();
     config.request_timeout = Duration::from_secs(300);
-    config.peer_limits.max_outbound_peers = 4;
+    config.peer_limits.max_outbound_peers = Some(4);
     let blocks = mainnet_blocks_1_to_3();
     let (tip_tx, handle, mut actions, reactor_task, service) = spawn_genesis_service(config);
     let (peer_a, _a_in, mut a_out) = connect_peer_with_status(
@@ -10319,7 +10347,7 @@ async fn reactor_keeps_block_sync_peer_after_catch_up_and_reuses_later() {
     // bodies, so closing the stream after every local catch-up would starve fresh
     // Zakura-only nodes between checkpoint windows.
     let mut config = fill_loop_mechanics_config();
-    config.peer_limits.max_outbound_peers = 1;
+    config.peer_limits.max_outbound_peers = Some(1);
     let (_tip_tx, tip_rx) = watch::channel((block::Height(4), block::Hash([4; 32])));
     let startup = header_tip_startup(
         genesis_frontiers(),
@@ -10904,7 +10932,7 @@ async fn checkpoint_hole_disconnect_retries_first_missing_height_with_fresh_peer
     let mut config = immediate_body_download_config();
     config.max_inflight_block_bytes = Some(u64::MAX);
     config.request_timeout = Duration::from_secs(300);
-    config.peer_limits.max_outbound_peers = 1;
+    config.peer_limits.max_outbound_peers = Some(1);
     config.peer_limits.inbound_queue_depth = 128;
     // Keep the outbound queue wide enough that a fill pass never overflows it
     // and cancels the peer.

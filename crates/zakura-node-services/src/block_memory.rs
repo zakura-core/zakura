@@ -905,11 +905,20 @@ pub fn is_read_capacity_refusal(error: &(dyn std::error::Error + 'static)) -> bo
 struct ByteGauge {
     limit: u64,
     used: AtomicU64,
-    /// Reservations and growths this gauge refused, for observation only.
-    refused: AtomicU64,
+    /// Reservations and growths refused, for observation only. A cap from
+    /// [`ReadMemoryBudget::capped`] counts into its budget's counter.
+    refused: Arc<AtomicU64>,
 }
 
 impl ByteGauge {
+    fn new(limit: NonZeroU64, refused: Arc<AtomicU64>) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.get(),
+            used: AtomicU64::new(0),
+            refused,
+        })
+    }
+
     /// Add `bytes` for a holder that already owns `held`. The gauge refuses growth
     /// past its limit only while another holder exists, so a lone reader finishes.
     fn try_add(&self, held: u64, bytes: u64) -> Result<(), ReadMemoryExhausted> {
@@ -932,10 +941,10 @@ impl ByteGauge {
     }
 }
 
-/// Bytes charged to one gauge until this lease drops.
+/// Bytes charged to one budget until this lease drops.
 #[derive(Debug)]
 struct ByteLease {
-    gauge: Arc<ByteGauge>,
+    budget: ReadMemoryBudget,
     bytes: u64,
 }
 
@@ -943,9 +952,9 @@ impl ByteLease {
     /// Change the charge to `bytes`. A refused increase drops the lease and its charge.
     fn settle(mut self, bytes: u64) -> Result<Self, ReadMemoryExhausted> {
         if let Some(growth) = bytes.checked_sub(self.bytes) {
-            self.gauge.try_add(self.bytes, growth)?;
+            self.budget.try_add(self.bytes, growth)?;
         } else {
-            self.gauge.release(self.bytes - bytes);
+            self.budget.release(self.bytes - bytes);
         }
         self.bytes = bytes;
         Ok(self)
@@ -954,7 +963,7 @@ impl ByteLease {
 
 impl Drop for ByteLease {
     fn drop(&mut self) {
-        self.gauge.release(self.bytes);
+        self.budget.release(self.bytes);
     }
 }
 
@@ -963,39 +972,73 @@ impl Drop for ByteLease {
 /// A read reserves an upper bound before it materializes a result, then settles the
 /// reservation to the result's measured bytes. Transient parser memory is not charged
 /// here: each read worker parses one result at a time, so the worker count bounds it.
-/// Clones share the limit.
+/// Clones share the limit. A view from [`Self::capped`] shares it too.
 #[derive(Clone, Debug)]
-pub struct ReadMemoryBudget(Arc<ByteGauge>);
+pub struct ReadMemoryBudget {
+    limit: Arc<ByteGauge>,
+    /// The cap of a view from [`Self::capped`]. The view's reads charge it and `limit`.
+    cap: Option<Arc<ByteGauge>>,
+}
 
 impl ReadMemoryBudget {
     /// Create one budget. Callers check that the limit funds a legal payload.
     pub fn new(limit: NonZeroU64) -> Self {
-        Self(Arc::new(ByteGauge {
-            limit: limit.get(),
-            used: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
-        }))
+        Self {
+            limit: ByteGauge::new(limit, Arc::new(AtomicU64::new(0))),
+            cap: None,
+        }
     }
 
-    /// Bytes currently charged to reservations and retained results.
+    /// A view of this budget whose reads also stay within `cap`, so its readers
+    /// leave the rest of the limit to the budget's other readers. The cap refuses
+    /// like the limit: only while another of the view's holders exists. A view of
+    /// a view replaces the cap.
+    pub fn capped(&self, cap: NonZeroU64) -> Self {
+        Self {
+            limit: self.limit.clone(),
+            cap: Some(ByteGauge::new(cap, self.limit.refused.clone())),
+        }
+    }
+
+    /// Bytes currently charged to reservations and retained results, through
+    /// every view of the limit.
     pub fn retained_bytes(&self) -> u64 {
-        self.0.used.load(Ordering::Acquire)
+        self.limit.used.load(Ordering::Acquire)
     }
 
     /// Reservations and growths refused since this budget was created, so an
-    /// operator can see whether the limit binds.
+    /// operator can see whether the limit or a view's cap binds.
     pub fn refused_reservations(&self) -> u64 {
-        self.0.refused.load(Ordering::Relaxed)
+        self.limit.refused.load(Ordering::Relaxed)
     }
 
     /// Reserve `bytes` before a read materializes its result. Refusal proves that
     /// another holder exists, so its release allows a retry.
     pub fn try_reserve(&self, bytes: u64) -> Result<ReadReservation, ReadMemoryExhausted> {
-        self.0.try_add(0, bytes)?;
+        self.try_add(0, bytes)?;
         Ok(ReadReservation(ByteLease {
-            gauge: self.0.clone(),
+            budget: self.clone(),
             bytes,
         }))
+    }
+
+    /// Add `bytes` for a holder that already owns `held`, to the cap and then the
+    /// limit. A refusal by the limit takes the bytes back off the cap.
+    fn try_add(&self, held: u64, bytes: u64) -> Result<(), ReadMemoryExhausted> {
+        let Some(cap) = &self.cap else {
+            return self.limit.try_add(held, bytes);
+        };
+        cap.try_add(held, bytes)?;
+        self.limit
+            .try_add(held, bytes)
+            .inspect_err(|_| cap.release(bytes))
+    }
+
+    fn release(&self, bytes: u64) {
+        if let Some(cap) = &self.cap {
+            cap.release(bytes);
+        }
+        self.limit.release(bytes);
     }
 }
 
@@ -1160,6 +1203,37 @@ mod tests {
         assert_eq!(budget.try_reserve(1).unwrap_err(), ReadMemoryExhausted);
         drop(oversized);
         assert_eq!(budget.retained_bytes(), 0);
+    }
+
+    /// F-1166: a capped view's readers refuse past their cap while the limit has
+    /// room, so the rest of the limit stays for the budget's other readers.
+    #[test]
+    fn a_capped_view_leaves_the_rest_of_the_limit_to_other_readers() {
+        let budget = memory(3);
+        let capped = budget.capped(NonZeroU64::new(2).unwrap());
+        let first = capped.try_reserve(1).unwrap();
+        let _second = capped.try_reserve(1).unwrap();
+        assert_eq!(capped.try_reserve(1).unwrap_err(), ReadMemoryExhausted);
+        let other = budget.try_reserve(1).unwrap();
+        assert_eq!(budget.retained_bytes(), 3);
+
+        // A refusal by the limit takes the bytes back off the cap.
+        drop(first);
+        let _third = budget.try_reserve(1).unwrap();
+        assert_eq!(capped.try_reserve(1).unwrap_err(), ReadMemoryExhausted);
+        drop(other);
+        let _fourth = capped.try_reserve(1).unwrap();
+        assert_eq!(
+            budget.refused_reservations(),
+            2,
+            "the budget counts its views' refusals"
+        );
+
+        // A lone holder within the cap passes it while the limit has room.
+        let budget = memory(4);
+        let capped = budget.capped(NonZeroU64::MIN);
+        let _lone = capped.try_reserve(2).unwrap();
+        assert_eq!(capped.try_reserve(1).unwrap_err(), ReadMemoryExhausted);
     }
 
     #[test]

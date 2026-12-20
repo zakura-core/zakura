@@ -78,7 +78,7 @@ use crate::zakura::{
             BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult, MetaEnvelope,
             PartProofKey, PullPeerState, VerifierVerdict, WorkId,
         },
-        codec::{decode_and_check_stripe, encode_body, EncodedBody},
+        codec::{decode_and_check_stripe, encode_body, CoderPool, EncodedBody, COLUMNS},
         commitment::coinbase_paths,
         config::{HavePacing, ZakuraBpv1Config},
         paths::PathEstimate,
@@ -107,6 +107,9 @@ use crate::zakura::{
     wire_codec::encode_frame,
     Frame,
 };
+
+/// The coders the mesh's stripe jobs share.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 /// The block a `HeaderMeta` names.
 fn header_meta_block(message: &Bpv1Message) -> block::Hash {
@@ -618,7 +621,8 @@ impl Mesh {
                 let result = if local_failure {
                     Err(())
                 } else {
-                    decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
+                    decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
+                        .map_err(|_| ())
                 };
                 self.step_table(
                     node,

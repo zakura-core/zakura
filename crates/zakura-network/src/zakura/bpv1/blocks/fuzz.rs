@@ -28,7 +28,7 @@ use super::{
 };
 use crate::zakura::bpv1::{
     close::Bpv1CloseRow,
-    codec::decode_and_check_stripe,
+    codec::{decode_and_check_stripe, CoderPool, COLUMNS},
     commitment::CoinbaseBinding,
     config::{HavePacing, ZakuraBpv1Config},
     fuzz::{
@@ -155,6 +155,9 @@ impl Work {
         }
     }
 }
+
+/// The coders the replay's stripe jobs share, as one node's do.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 /// The table's work, recorded from its outputs.
 #[derive(Default)]
@@ -593,7 +596,7 @@ fn step(
                 Work::Stripe {
                     block_id,
                     stripe,
-                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
                         .map_err(|_| ()),
                 },
             )),

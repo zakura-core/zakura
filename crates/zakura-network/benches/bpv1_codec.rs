@@ -37,8 +37,8 @@ use std::{
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use zakura_network::zakura::bpv1::{
-    decode_and_check_stripe, encode_body, stripe_gate::StripeJobGate, Coding, EncodedBody, Profile,
-    StripeJob, VerifiedPart,
+    coding_threads, decode_and_check_stripe, encode_body, stripe_gate::StripeJobGate, CoderPool,
+    Coding, EncodedBody, Profile, StripeJob, VerifiedPart,
 };
 
 /// Deterministic body bytes.
@@ -72,9 +72,10 @@ fn bench_body(c: &mut Criterion, group: &str, len: usize) {
     {
         *entry = Some(encoded.parts[slot].clone());
     }
+    let coders = CoderPool::new(1, coding_threads());
     group.bench_function("decode_and_reencode_check", |b| {
         b.iter(|| {
-            decode_and_check_stripe(&coding, &encoded.encoding_id, 0, &held)
+            decode_and_check_stripe(&coding, &encoded.encoding_id, 0, &held, &coders)
                 .expect("decode and re-encode check")
         });
     });
@@ -124,8 +125,12 @@ fn bench_stripe_check(c: &mut Criterion, group: &str, profile: &Profile, len: us
     let held: Vec<_> = (0..coding.stripes)
         .map(|stripe| held_parts(&encoded, stripe))
         .collect();
+    // Two checks at once, as the default `decode_concurrency` runs.
+    let coders = CoderPool::new(2, coding_threads());
     group.bench_function("stripe0", |b| {
-        b.iter(|| decode_and_check_stripe(&coding, &enc_id, 0, &held[0]).expect("stripe check"));
+        b.iter(|| {
+            decode_and_check_stripe(&coding, &enc_id, 0, &held[0], &coders).expect("stripe check")
+        });
     });
     if coding.stripes == 2 {
         group.throughput(Throughput::Bytes(2 * stripe_bytes));
@@ -135,8 +140,9 @@ fn bench_stripe_check(c: &mut Criterion, group: &str, profile: &Profile, len: us
                     let jobs: Vec<_> = (0..2u32)
                         .zip(&held)
                         .map(|(stripe, held)| {
+                            let coders = &coders;
                             scope.spawn(move || {
-                                decode_and_check_stripe(&coding, &enc_id, stripe, held)
+                                decode_and_check_stripe(&coding, &enc_id, stripe, held, coders)
                                     .expect("stripe check")
                             })
                         })
@@ -170,6 +176,13 @@ enum Admission {
     Gate(Arc<StripeJobGate>),
 }
 
+/// One admission case: its permits and the coders its jobs share.
+struct Case {
+    name: &'static str,
+    admission: Admission,
+    coders: Arc<CoderPool>,
+}
+
 /// One queued stripe job: its kind, stripe and held parts.
 struct Job {
     kind: StripeJob,
@@ -181,7 +194,7 @@ struct Job {
 /// returns when the last decode and the last job finished.
 fn run_stripe_jobs(
     runtime: &tokio::runtime::Runtime,
-    admission: &Admission,
+    case: &Case,
     coding: Coding,
     enc_id: [u8; 32],
     jobs: &[Job],
@@ -191,7 +204,8 @@ fn run_stripe_jobs(
         let tasks: Vec<_> = jobs
             .iter()
             .map(|job| {
-                let admission = admission.clone();
+                let admission = case.admission.clone();
+                let coders = Arc::clone(&case.coders);
                 let (kind, stripe, held) = (job.kind, job.stripe, Arc::clone(&job.held));
                 tokio::spawn(async move {
                     let _permit = match &admission {
@@ -202,7 +216,7 @@ fn run_stripe_jobs(
                         Admission::Gate(gate) => (None, Some(gate.acquire(kind).await)),
                     };
                     tokio::task::spawn_blocking(move || {
-                        decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                        decode_and_check_stripe(&coding, &enc_id, stripe, &held, &coders)
                             .expect("stripe check")
                     })
                     .await
@@ -270,23 +284,28 @@ fn bench_stripe_jobs_8mb(c: &mut Criterion) {
         .build()
         .expect("runtime");
     let fifo = |permits| Admission::Fifo(Arc::new(tokio::sync::Semaphore::new(permits)));
+    let case = |name, permits, admission| Case {
+        name,
+        admission,
+        coders: Arc::new(CoderPool::new(permits, coding_threads())),
+    };
     let cases = [
-        ("fifo_2", fifo(2)),
-        ("fifo_4", fifo(4)),
-        ("gate_2", Admission::Gate(StripeJobGate::new(2))),
-        ("gate_4", Admission::Gate(StripeJobGate::new(4))),
+        case("fifo_2", 2, fifo(2)),
+        case("fifo_4", 4, fifo(4)),
+        case("gate_2", 2, Admission::Gate(StripeJobGate::new(2))),
+        case("gate_4", 4, Admission::Gate(StripeJobGate::new(4))),
     ];
     let mut group = c.benchmark_group("bpv1_stripe_jobs_8mb");
     group.sample_size(20);
     for (workload_name, jobs) in [("checks_2", workload(1)), ("checks_4", workload(2))] {
-        for (name, admission) in &cases {
+        for case in &cases {
+            let name = case.name;
             for (metric, pick) in [("decodes_done", 0), ("all_done", 1)] {
                 group.bench_function(format!("{workload_name}/{name}/{metric}"), |b| {
                     b.iter_custom(|iters| {
                         (0..iters)
                             .map(|_| {
-                                let done =
-                                    run_stripe_jobs(&runtime, admission, coding, enc_id, &jobs);
+                                let done = run_stripe_jobs(&runtime, case, coding, enc_id, &jobs);
                                 if pick == 0 {
                                     done.0
                                 } else {

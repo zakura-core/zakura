@@ -341,7 +341,7 @@ fn configs(
 ) -> (zakura_network::Config, zakura_network::Config) {
     let (mut node, mut mirror) = (wire_config_for(network), wire_config_for(network));
     if let Some(windows) = windows {
-        node.zakura.quic.receive_window_bytes = windows.node_receive_window_bytes;
+        node.zakura.quic.receive_window_bytes = Some(windows.node_receive_window_bytes);
         mirror.zakura.quic.send_window_bytes = windows.mirror_send_window_bytes;
         if let Some(initial) = windows.mirror_initial_window_bytes {
             mirror.zakura.quic.initial_window_bytes = Some(initial);
@@ -396,6 +396,7 @@ impl Services {
             vec![ZakuraServiceId::discovery(), ZakuraServiceId::header_sync()],
             handshake,
             limits.max_connections,
+            limits.total_connections(),
             0,
             supervisor.subscribe(),
         )

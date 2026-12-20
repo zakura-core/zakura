@@ -267,6 +267,7 @@ fn work_shared_with_bpv1() -> (Fixture, SharedBodyClaims) {
         tip_rx,
         DecodedBlockPool::for_block_count(NonZeroU64::new(8).unwrap()),
         ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
     )
     .with_body_claims(claims.clone());
     let work = BlockSyncState::new(&startup).work_queue;

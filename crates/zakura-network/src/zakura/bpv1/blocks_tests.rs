@@ -17,7 +17,10 @@ use zakura_chain::{
 };
 use zakura_node_services::body_claims::SharedBodyClaims;
 use zakura_quic::NodeId;
-use zakura_rt::{collections::HashSet, time::Instant};
+use zakura_rt::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use super::{
     blocks::*,
@@ -27,7 +30,9 @@ use super::{
     paths::{PathDirection, PathEstimate, PeerPaths, DEFAULT_UNMEASURED_RATE_BPS},
     peer::{PartAuth, PeerConfig},
     ports::BlockFallbackPort,
-    profile::{Coding, Profile},
+    profile::{
+        Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
+    },
     proposer::*,
     test_support::{
         admit_meta, admit_meta_seeded, admit_work, assert_claim_precedes_admission,
@@ -646,6 +651,189 @@ fn bpv1_75_running_unknown_parent_checks_never_refuse_viable_metadata() {
     assert!(committed
         .events
         .contains(&BlockEvent::BlockAdmitted { block_id: viable }));
+    table.assert_invariants();
+}
+
+/// Steps `MetaReceived` for `envelope` from `peer`, then answers its header
+/// admission with an unknown parent. The step starts the unknown-parent
+/// checks of a held entry.
+fn park_checking(
+    table: &mut BlockTable,
+    now: Instant,
+    envelope: Box<MetaEnvelope>,
+    peer: NodeId,
+) -> BlockStep {
+    let received = table.step(
+        now,
+        BlockInput::MetaReceived {
+            envelope,
+            from_peer: peer,
+            session_gen: 1,
+        },
+    );
+    header_result(
+        table,
+        now,
+        &received,
+        HeaderAdmissionResult::MissingParent {
+            parent_hash: block::Hash([0xEE; 32]),
+        },
+    )
+}
+
+/// Unknown-parent checks hold a copy of the envelope until their verdict.
+/// The entry's charge covers that copy while the entry lives. An entry that
+/// ages out during its checks leaves its envelope's bytes charged until the
+/// verdict.
+#[test]
+fn a_pending_entry_aged_out_during_its_checks_stays_charged_until_their_verdict() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    let block_id = block::Hash([0xF3; 32]);
+    let envelope = make_envelope(block_id, coding, [0xAA; 32], node_id(2));
+    // Widening usize to u64 is lossless on supported targets.
+    let bytes = envelope.estimated_bytes() as u64;
+    let checking = park_checking(&mut table, now, envelope, node_id(2));
+    assert_eq!(table.retained_bytes(), bytes);
+    table.assert_invariants();
+
+    let later = now + PENDING_META_AGE;
+    let aged = tick(&mut table, later, &[]);
+    assert!(aged
+        .events
+        .contains(&BlockEvent::MetaPendingAged { block_id }));
+    assert_eq!(table.pending_meta_len(), 0);
+    assert_eq!(table.retained_bytes(), bytes, "the running checks' copy");
+    table.assert_invariants();
+
+    unknown_parent_checked(&mut table, later, &checking, UnknownParentVerdict::Park);
+    assert_eq!(table.retained_bytes(), 0);
+    table.assert_invariants();
+}
+
+/// An entry evicted during its unknown-parent checks frees its count at
+/// once, and its envelope's bytes at the checks' verdict.
+#[test]
+fn a_pending_entry_evicted_during_its_checks_stays_charged_until_their_verdict() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    let envelope = |peer: u8, index: u8| {
+        let mut id = [0xF4; 32];
+        (id[0], id[1]) = (peer, index);
+        make_envelope(block::Hash(id), coding, [0xAA; 32], node_id(1))
+    };
+    // Widening usize to u64 is lossless on supported targets.
+    let bytes = envelope(0, 0).estimated_bytes() as u64;
+    // Sixteen peers fill the pending count, and every entry's checks run.
+    let peers = MAX_PENDING_META_COUNT / MAX_PENDING_META_PER_PEER;
+    let mut checking = HashMap::new();
+    for peer in 0..peers {
+        // Narrowing is lossless: the pending count bounds both indices.
+        let (peer, max) = (peer as u8 + 10, MAX_PENDING_META_PER_PEER as u8);
+        for index in 0..max {
+            let step = park_checking(&mut table, now, envelope(peer, index), node_id(peer));
+            checking.insert(envelope(peer, index).block_id, step);
+        }
+    }
+    let full = table.retained_bytes();
+    assert_eq!(full, MAX_PENDING_META_COUNT as u64 * bytes);
+
+    let newcomer = park_checking(&mut table, now, envelope(0xF0, 0), node_id(0xF0));
+    let evicted = newcomer
+        .events
+        .iter()
+        .find_map(|e| match e {
+            BlockEvent::MetaPendingDropped { block_id } => Some(*block_id),
+            _ => None,
+        })
+        .expect("the heaviest peer loses its oldest entry");
+    assert_eq!(table.pending_meta_len(), MAX_PENDING_META_COUNT);
+    assert_eq!(
+        table.retained_bytes(),
+        full + bytes,
+        "the evicted checks' copy"
+    );
+    table.assert_invariants();
+
+    unknown_parent_checked(
+        &mut table,
+        now,
+        &checking[&evicted],
+        UnknownParentVerdict::Park,
+    );
+    assert_eq!(table.retained_bytes(), full);
+    table.assert_invariants();
+}
+
+/// decision-23: the pending budget holds four maximum envelopes while their
+/// unknown-parent checks run.
+#[test]
+fn four_maximum_envelopes_fit_the_pending_budget_while_their_checks_run() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    let coding = Profile::W2.derive_coding(64, 2).unwrap();
+    for peer in 2..6 {
+        let mut envelope = make_envelope(block::Hash([peer; 32]), coding, [0xAA; 32], node_id(1));
+        // The largest header, paths, and the coinbase that fills the rest of
+        // a maximum block: the count prefix is one byte.
+        envelope.header_bytes.resize(W2_MAX_HEADER_BYTES, 0);
+        let body = usize::try_from(coding.body_bytes).unwrap();
+        let coinbase = W2_MAX_COINBASE_BYTES - W2_MAX_HEADER_BYTES - 1 - body;
+        envelope.binding.coinbase = vec![0x01; coinbase];
+        envelope.binding.txid_siblings = vec![[0; 32]; W2_MAX_COMMITMENT_PATH_DEPTH];
+        envelope.binding.auth_siblings = vec![[0; 32]; W2_MAX_COMMITMENT_PATH_DEPTH];
+        assert!(envelope.estimated_bytes() > MetaEnvelope::MAX_ESTIMATED_BYTES - 8 * 1024);
+        let parked = park_checking(&mut table, now, envelope, node_id(peer));
+        assert!(parked
+            .outputs
+            .iter()
+            .any(|o| matches!(o, BlockOutput::CheckUnknownParent { .. })));
+        assert!(parked
+            .events
+            .iter()
+            .all(|e| !matches!(e, BlockEvent::MetaPendingDropped { .. })));
+    }
+    assert_eq!(table.pending_meta_len(), 4);
+    table.assert_invariants();
+}
+
+/// A local solve ends a peer copy's admission while its commitment check
+/// runs. The check holds a copy of the envelope, so the admitting budget
+/// keeps the envelope's bytes charged until the check's verdict.
+#[test]
+fn a_local_solve_during_a_commitment_check_keeps_its_envelope_charged() {
+    let encoded = encode_body(&Profile::TINY, &[0x22; 128], 2).unwrap();
+    let block_id = block::Hash([44; 32]);
+    let envelope = || make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1));
+    // Widening usize to u64 is lossless on supported targets.
+    let bytes = envelope().estimated_bytes() as u64;
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let received = receive(&mut table, now, envelope());
+    let checking = header_result(
+        &mut table,
+        now,
+        &received,
+        HeaderAdmissionResult::Admitted {
+            height: 1,
+            parent_hash: TEST_TIP_HASH,
+        },
+    );
+    table.step(
+        now,
+        BlockInput::BlockAdmittedLocal {
+            height: 1,
+            envelope: envelope(),
+            parts: encoded.parts.clone(),
+        },
+    );
+    let solved = table.retained_bytes();
+    table.assert_invariants();
+
+    commitment_ok(&mut table, now, &checking);
+    assert_eq!(table.retained_bytes(), solved - bytes);
     table.assert_invariants();
 }
 
@@ -2579,6 +2767,223 @@ fn bpv1_57_fallback_blocks_yield_to_a_new_block_at_the_cap() {
     assert_eq!(table.block_phase(&h(60)), Some(BlockPhase::Retired));
 }
 
+/// mem-5: the `Propagation` reserve funds one assembled block per concurrent
+/// block until its verdict. A block retired while its verdict is owed still
+/// holds its assembled lease, so it keeps its slot from peer blocks until
+/// the verdict arrives. A local solve assembles nothing and still admits.
+#[test]
+fn mem5_a_retired_block_keeps_its_slot_until_its_verdict() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x56; 128], 2).unwrap();
+    let mut cfg = BlockConfig::for_profile(Profile::TINY);
+    cfg.max_concurrent_blocks = 1;
+    let mut table = BlockTable::new(cfg);
+    let verifying = block::Hash([0x71; 32]);
+    admit(
+        &mut table,
+        now,
+        verifying,
+        encoded.coding,
+        encoded.part_root,
+    );
+    let (verify, _) = assemble(&mut table, now, verifying, &encoded);
+
+    // A local solve takes the only slot and retires the verifying block.
+    let solved = block::Hash([0x72; 32]);
+    table.step(
+        now,
+        BlockInput::BlockAdmittedLocal {
+            height: 2,
+            envelope: make_envelope(solved, encoded.coding, encoded.part_root, node_id(1)),
+            parts: encoded.parts.clone(),
+        },
+    );
+    assert_eq!(table.block_phase(&verifying), Some(BlockPhase::Retired));
+    assert_eq!(table.block_phase(&solved), Some(BlockPhase::Done));
+
+    // The retired block's verdict is owed, so a peer block finds no slot.
+    let peer_block = || {
+        make_envelope(
+            block::Hash([0x73; 32]),
+            encoded.coding,
+            encoded.part_root,
+            node_id(1),
+        )
+    };
+    let try_admit = |table: &mut BlockTable| {
+        let received = receive(table, now, peer_block());
+        let admitted = header_result(
+            table,
+            now,
+            &received,
+            HeaderAdmissionResult::Admitted {
+                height: 3,
+                parent_hash: TEST_TIP_HASH,
+            },
+        );
+        commitment_ok(table, now, &admitted)
+    };
+    let refused = try_admit(&mut table);
+    assert!(
+        !refused
+            .events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::BlockAdmitted { .. })),
+        "an owed verdict holds the slot"
+    );
+    table.assert_invariants();
+
+    // The verdict frees the slot.
+    table.step(
+        now,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id: verifying,
+            verdict: VerifierVerdict::Valid,
+        },
+    );
+    let admitted = try_admit(&mut table);
+    assert!(admitted.events.contains(&BlockEvent::BlockAdmitted {
+        block_id: block::Hash([0x73; 32])
+    }));
+    table.assert_invariants();
+}
+
+/// mem-5: a block that passes its verification deadline falls back, but the
+/// verifier still holds its assembled block until the verdict. The verdict
+/// is owed, so it keeps a slot from peer blocks until it arrives.
+#[test]
+fn mem5_a_block_past_its_verification_deadline_keeps_its_slot_until_its_verdict() {
+    let t0 = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x57; 128], 2).unwrap();
+    let (coding, root) = (encoded.coding, encoded.part_root);
+    let mut cfg = BlockConfig::for_profile(Profile::TINY);
+    cfg.max_concurrent_blocks = 2;
+    let mut table = BlockTable::new(cfg);
+    let late = block::Hash([0x74; 32]);
+    admit(&mut table, t0, late, coding, root);
+    let (verify, _) = assemble(&mut table, t0, late, &encoded);
+
+    let at = t0 + VERIFY_DEADLINE;
+    let expired = tick(&mut table, at, &[]);
+    assert!(expired.events.contains(&BlockEvent::FallbackStarted {
+        block_id: late,
+        reason: FallbackReason::VerifyDeadline,
+    }));
+    table.assert_invariants();
+
+    // The owed verdict holds one of the two slots, so one peer block
+    // admits and the next finds no slot.
+    let first = block::Hash([0x75; 32]);
+    assert!(was_admitted(
+        &offer(&mut table, at, first, 2, coding, root),
+        first
+    ));
+    let second = block::Hash([0x76; 32]);
+    assert!(
+        !was_admitted(&offer(&mut table, at, second, 3, coding, root), second),
+        "the owed verdict holds a slot"
+    );
+    table.assert_invariants();
+
+    // The late verdict frees the slot and changes nothing else.
+    let verdict = table.step(
+        at,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id: late,
+            verdict: VerifierVerdict::Valid,
+        },
+    );
+    assert!(verdict.events.is_empty() && verdict.outputs.is_empty());
+    assert!(was_admitted(
+        &offer(&mut table, at, second, 3, coding, root),
+        second
+    ));
+    table.assert_invariants();
+}
+
+/// The parts a stripe job regenerates stay in the table, so the retained
+/// bytes, and the `Propagation` lease sized from them, count them.
+#[test]
+fn retained_bytes_count_the_parts_a_stripe_job_regenerates() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let block_id = block::Hash([0x77; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x58; 128], 2).unwrap();
+    assert_eq!(encoded.coding.stripes, 1);
+    admit(&mut table, now, block_id, encoded.coding, encoded.part_root);
+    let (_, check) = assemble(&mut table, now, block_id, &encoded);
+    table.step(
+        now,
+        BlockInput::StripeJobDone {
+            work_id: check,
+            block_id,
+            stripe: 0,
+            result: Ok(encoded.parts.clone()),
+        },
+    );
+    assert_eq!(table.retained_part_count(), encoded.parts.len());
+
+    let meta = make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1));
+    // Widening usize to u64 is lossless on supported targets.
+    let held = encoded
+        .parts
+        .iter()
+        .map(|part| part.payload().len() as u64)
+        .sum::<u64>()
+        + meta.estimated_bytes() as u64;
+    assert!(
+        table.retained_bytes() >= held,
+        "retained {} < held {held}",
+        table.retained_bytes()
+    );
+    table.assert_invariants();
+}
+
+/// A stripe job holds the parts it cloned until it reports. Retirement drops
+/// the table's copies, but the part buffer budget, and the retained bytes
+/// the `Propagation` lease covers, keep the job's parts charged until its
+/// `StripeJobDone`, so no new part reuses their bytes first.
+#[test]
+fn a_retired_blocks_stripe_job_keeps_its_parts_charged_until_it_reports() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let block_id = block::Hash([0x7A; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x5A; 128], 2).unwrap();
+    assert_eq!(encoded.coding.stripes, 1);
+    admit(&mut table, now, block_id, encoded.coding, encoded.part_root);
+    let (verify, check) = assemble(&mut table, now, block_id, &encoded);
+    let held = table.part_buffer_bytes();
+    assert!(held > 0);
+
+    table.step(
+        now,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id,
+            verdict: VerifierVerdict::Invalid,
+        },
+    );
+    assert_eq!(table.block_phase(&block_id), Some(BlockPhase::Retired));
+    assert_eq!(table.part_buffer_bytes(), held, "the check holds its parts");
+    assert_eq!(table.retained_bytes(), held);
+    table.assert_invariants();
+
+    table.step(
+        now,
+        BlockInput::StripeJobDone {
+            work_id: check,
+            block_id,
+            stripe: 0,
+            result: Ok(encoded.parts.clone()),
+        },
+    );
+    assert_eq!(table.part_buffer_bytes(), 0);
+    assert_eq!(table.retained_bytes(), 0);
+    table.assert_invariants();
+}
+
 /// A Valid verdict is terminal over a late failed stripe check: the block
 /// starts no fallback and no second verification (bpv1-44). The failed check
 /// still stops coded propagation (bpv1-41), so the encoding retires and its
@@ -2684,6 +3089,104 @@ fn bpv1_2_reused_encoding_keeps_c_and_each_solve_finds_its_light_client_root() {
     assert!(unknown.outputs.is_empty());
 }
 
+/// A failed encode ends the body's pending entry. Its templates get no
+/// commitment, a late completion for it is stale, and the next template for
+/// the body starts a fresh encode instead of joining the dead one.
+#[test]
+fn failed_encode_lets_the_next_template_for_its_body_encode() {
+    let body = vec![0x66; 128];
+    let body_identity = compute_body_identity(2, &body);
+    let mut proposer = ProposerState::new(ProposerConfig::new([0x33; 32], node_id(1)));
+    let build = |proposer: &mut ProposerState, id: u64| {
+        proposer.step(ProposerInput::TemplateBuilt {
+            template_id: TemplateId(id),
+            body_identity,
+            light_client_root: [0; 32],
+        })
+    };
+
+    let first = start_encode(&build(&mut proposer, 1).outputs).expect("a new body encodes");
+    assert!(
+        build(&mut proposer, 2).outputs.is_empty(),
+        "a template for the same body joins the encode"
+    );
+    let failed = proposer.step(ProposerInput::EncodeFailed { work_id: first });
+    assert!(
+        failed.outputs.is_empty(),
+        "the failed encode commits nothing"
+    );
+    let late = proposer.step(ProposerInput::EncodeDone {
+        work_id: first,
+        encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
+    });
+    assert!(
+        late.outputs.is_empty(),
+        "a completion after the failure is stale"
+    );
+    assert_eq!(proposer.prepared_bytes(), 0);
+
+    let retry = start_encode(&build(&mut proposer, 3).outputs)
+        .expect("the next template starts a fresh encode");
+    let done = proposer.step(ProposerInput::EncodeDone {
+        work_id: retry,
+        encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
+    });
+    let committed: Vec<TemplateId> = done
+        .outputs
+        .iter()
+        .filter_map(|o| match o {
+            ProposerOutput::SetCommitment { template_id, .. } => Some(*template_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        committed,
+        [TemplateId(3)],
+        "only the retry's template commits"
+    );
+}
+
+/// mem-5: the `Propagation` reserve funds `MAX_PREPARED_ENCODINGS` encodes
+/// in flight. A template for another body gets no encode until one of them
+/// ends, so the shell never holds more encode leases than the reserve covers.
+#[test]
+fn mem5_encodes_in_flight_stay_within_the_reserve() {
+    let mut proposer = ProposerState::new(ProposerConfig::new([0x44; 32], node_id(1)));
+    let build = |proposer: &mut ProposerState, body: u8| {
+        proposer.step(ProposerInput::TemplateBuilt {
+            template_id: TemplateId(u64::from(body)),
+            body_identity: compute_body_identity(2, &[body; 128]),
+            light_client_root: [0; 32],
+        })
+    };
+    let max = u8::try_from(MAX_PREPARED_ENCODINGS).unwrap();
+    let in_flight: Vec<WorkId> = (0..max)
+        .map(|body| start_encode(&build(&mut proposer, body).outputs).expect("room to encode"))
+        .collect();
+    assert!(
+        build(&mut proposer, max).outputs.is_empty(),
+        "a body past the bound gets no encode"
+    );
+
+    proposer.step(ProposerInput::EncodeFailed {
+        work_id: in_flight[0],
+    });
+    assert!(
+        start_encode(&build(&mut proposer, max).outputs).is_some(),
+        "an ended encode frees its place"
+    );
+}
+
+/// The work id of the `StartEncode` in `outputs`, if any.
+fn start_encode(outputs: &[ProposerOutput]) -> Option<WorkId> {
+    outputs.iter().find_map(|o| match o {
+        ProposerOutput::StartEncode { work_id } => Some(*work_id),
+        _ => None,
+    })
+}
+
 /// A proposer that built template 1 for `body` under `light_client_root`
 /// and encoded it on `profile`. Returns the proposer and its commitment.
 fn encoded_proposer(
@@ -2785,6 +3288,16 @@ fn template_paths_live_and_die_with_their_encoding() {
     }
     // Body 2 finished first, so it went first.
     assert_eq!(proposer.prepared_paths(commitments[0].1, 2), None);
+
+    // The proposer's `Propagation` lease covers each held encoding's parts
+    // and its two 32-byte siblings.
+    let encoded_bytes = encode_body(&Profile::TINY, &body(1), 2)
+        .unwrap()
+        .coding
+        .encoded_bytes();
+    // Widening usize to u64 is lossless on supported targets.
+    let held = MAX_PREPARED_ENCODINGS as u64;
+    assert_eq!(proposer.prepared_bytes(), held * (encoded_bytes + 2 * 32));
 }
 
 /// Steps `Solved` for a block at height 100 whose coinbase commits

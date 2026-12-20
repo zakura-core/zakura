@@ -152,6 +152,7 @@ impl Spend {
                     sequence: 0,
                     unlock_script: Script::new(&[]),
                 }],
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs: vec![pq_coin(10_000)],
             }),
         };
@@ -1552,6 +1553,7 @@ fn sigop_mix(
             },
             coinbase: None,
             pq_inputs,
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -1732,6 +1734,7 @@ fn relayed_pq_spend(body: &Code, signatures: usize) -> (Transaction, HashMap<Out
                 sequence: 0,
                 unlock_script: Script::new(&[]),
             }],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -2066,6 +2069,7 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
                 sequence: 0,
                 unlock_script: Script::new(&[]),
             }],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -2221,6 +2225,7 @@ fn signed_pq_spend_with_fee(pq_output_value: Option<u64>, fee: i64) -> (Transact
                 sequence: u32::MAX,
                 unlock_script: Script::new(&[]),
             }],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs,
         }),
     };
@@ -2303,6 +2308,7 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: vec![pq_coin(90_000)],
         }),
     };
@@ -2332,6 +2338,7 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -3294,6 +3301,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
                     sequence: u32::MAX,
                     unlock_script: Script::new(&[]),
                 }],
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs: pq_out_value.map(pq_coin).into_iter().collect(),
             }),
         };
@@ -3532,6 +3540,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
                 sequence: u32::MAX,
                 unlock_script: Script::new(&[]),
             }],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -3741,6 +3750,7 @@ async fn mempool_preverify_sigop_gate_counts_pq_checks_before_script_verificatio
             },
             coinbase: None,
             pq_inputs: vec![pq_input],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -3946,6 +3956,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
                     },
                     coinbase: None,
                     pq_inputs,
+                    pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                     pq_outputs: Vec::new(),
                 }),
             };
@@ -4112,6 +4123,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: vec![pq_coin(190_000)],
         }),
     };

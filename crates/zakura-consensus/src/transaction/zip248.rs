@@ -76,6 +76,16 @@ pub(crate) fn check_bundles_and_deltas(
     // `zcash_primitives` checks these when decoding, so they run before
     // `transaction_rules_hold` converts the transaction, and their errors name the rule.
     bundles_are_active(tx, network_upgrade)?;
+    // Decoding a shared authorization must not enable it before the verifier can
+    // check all of the spent outputs together.
+    if !matches!(
+        fields.pq_sighash_variant,
+        transparent::PqSighashVariant::Individual
+    ) {
+        return Err(TransactionError::V7RuleViolated(
+            "only individual post-quantum authorizations are supported".to_owned(),
+        ));
+    }
     deltas_have_bundles(tx, &fields.value_deltas)?;
     transaction_rules_hold(tx, network_upgrade)
 }

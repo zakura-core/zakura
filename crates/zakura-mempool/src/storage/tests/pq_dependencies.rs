@@ -44,6 +44,7 @@ fn pq_tx(spends: OutPoint, pq_outputs: usize, expiry: u32) -> VerifiedUnminedTx 
                 sequence: u32::MAX,
                 unlock_script: transparent::Script::new(&[0x51]),
             }],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: vec![
                 PqOutput {
                     value: Amount::new(1_000),

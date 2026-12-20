@@ -101,6 +101,7 @@ fn v7_transparent_transaction_object() {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         },
     );
@@ -155,6 +156,7 @@ fn v7_coinbase_transaction_object() {
             },
             coinbase: Some(coinbase),
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         },
     );
@@ -196,6 +198,7 @@ fn v7_shielded_transaction_object() {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         },
     );
@@ -250,6 +253,7 @@ fn v7_pq_transaction_object() {
                 sequence: 7,
                 unlock_script: transparent::Script::new(&[0x05, 1, 2, 3, 4, 5]),
             }],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: vec![pq_output(20_000, 0xaa), pq_output(10_000, 0xbb)],
         },
     );

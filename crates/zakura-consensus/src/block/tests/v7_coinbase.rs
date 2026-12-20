@@ -167,6 +167,7 @@ fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
                 .expect("the coinbase fields are in range"),
             ),
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     }
@@ -547,6 +548,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -922,6 +924,7 @@ fn v7_transaction(
             },
             coinbase: None,
             pq_inputs,
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs,
         }),
     }
@@ -1058,6 +1061,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
                     sequence: 0,
                     unlock_script: transparent::Script::new(&[]),
                 }],
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs: Vec::new(),
             }),
         };

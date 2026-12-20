@@ -866,6 +866,13 @@ impl Transaction {
             .map_or(&[], |fields| fields.pq_inputs.as_slice())
     }
 
+    /// How the post-quantum (PQ) inputs of a v7 transaction are authorized: individually
+    /// for a transaction without PQ inputs and for other transaction versions.
+    pub fn pq_sighash_variant(&self) -> transparent::PqSighashVariant {
+        self.v7_fields()
+            .map_or_else(Default::default, |fields| fields.pq_sighash_variant)
+    }
+
     /// Access the post-quantum (PQ) outputs of a v7 transaction's transparent bundle, or
     /// nothing for other transactions.
     ///

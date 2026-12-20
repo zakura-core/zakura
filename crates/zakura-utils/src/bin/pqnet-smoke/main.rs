@@ -1238,6 +1238,7 @@ fn v7(
             },
             coinbase: None,
             pq_inputs,
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs,
         }),
     })

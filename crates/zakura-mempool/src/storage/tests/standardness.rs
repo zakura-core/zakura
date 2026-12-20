@@ -651,6 +651,7 @@ fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
                 sequence: u32::MAX,
                 unlock_script: transparent::Script::new(&vec![0; script_len]),
             }],
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: vec![PqOutput {
                 value: Amount::new(pq_value),
                 lock,
@@ -740,6 +741,7 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
                     sequence: u32::MAX,
                     unlock_script: transparent::Script::new(&[0x51]),
                 }],
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs: vec![PqOutput {
                     value: Amount::new(1_000),
                     lock: pq_lock,
@@ -896,6 +898,7 @@ fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_lookup() {
                     sequence: u32::MAX,
                     unlock_script: transparent::Script::new(&unlock),
                 }],
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs: vec![PqOutput {
                     value: Amount::new(pq_value),
                     lock: pq_lock,

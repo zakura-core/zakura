@@ -183,7 +183,7 @@ impl TxLease {
         let charge = wiring
             .peer_tx
             .try_charge(peer, bytes)
-            .ok_or(Unfunded::OwnLimit)?;
+            .ok_or(Unfunded::PeerPart)?;
         let lease = wiring
             .memory_pool
             .try_acquire(Consumer::Tx, Some(conn), bytes)
@@ -219,7 +219,7 @@ impl TxLease {
                 .charge
                 .tally
                 .try_charge(self.charge.peer, extra)
-                .ok_or(Unfunded::OwnLimit)?;
+                .ok_or(Unfunded::PeerPart)?;
             if self.lease.try_grow_to(decoded).is_err() {
                 self.lease.shrink_to(0);
                 return Err(shortfall(self.lease.pool(), decoded));

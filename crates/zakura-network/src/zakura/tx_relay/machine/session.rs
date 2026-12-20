@@ -261,8 +261,10 @@ impl PeerMachine {
     /// `funded` says whether the IO leased the body's bytes from
     /// `Consumer::Tx` and charged them to the peer's part of it (`02 §7`
     /// item 7). A body the checks pass that is not funded is dropped unread
-    /// too, as a cooling peer's is. The full memory is this node's doing,
-    /// so the peer had no try and is not charged.
+    /// too, as a cooling peer's is, and the peer is not charged. Memory that
+    /// other consumers or `Consumer::Tx`'s own cap hold is this node's
+    /// doing, so the peer had no try. A full part is the peer's own, so the
+    /// peer had its try.
     pub(crate) fn tx_arrived(
         &mut self,
         shared: &mut Shared,
@@ -313,9 +315,15 @@ impl PeerMachine {
 
     /// Drops the body for `id`, which answers a request that holds its
     /// reservation, unread and with no penalty: the request ends and the
-    /// reservation goes back. The id waits until memory frees if `unfunded`
-    /// says other consumers hold it, and a retry delay otherwise. `decoded`
-    /// says the body decoded to `id`, which proves the bytes it needs.
+    /// reservation goes back. `unfunded` says why the IO could not fund the
+    /// body, and `None` that the peer started cooling. `decoded` says the
+    /// body decoded to `id`, which proves the bytes it needs.
+    ///
+    /// Only a refusal that holds for every holder delays the id: it waits
+    /// until memory frees if other consumers hold it, and a retry delay if
+    /// `Consumer::Tx`'s own cap refused it. A refusal that holds for this
+    /// peer alone delays no other holder. A full part is the peer's try, and
+    /// a cooling peer claims nothing until its cooldown ends.
     fn drop_unread(
         &mut self,
         shared: &mut Shared,
@@ -341,10 +349,21 @@ impl PeerMachine {
                     .wanted
                     .release_short(id, request.generation, session, now, bytes, decoded);
             }
-            Some(Unfunded::OwnLimit) | None => {
+            Some(Unfunded::OwnLimit) => {
                 shared
                     .wanted
                     .release(id, request.generation, session, now, true);
+            }
+            Some(Unfunded::PeerPart) => {
+                self.tried(shared, id, request.generation);
+                shared
+                    .wanted
+                    .release(id, request.generation, session, now, false);
+            }
+            None => {
+                shared
+                    .wanted
+                    .release(id, request.generation, session, now, false);
             }
         }
     }
@@ -1583,11 +1602,13 @@ impl PeerMachine {
                     shared.effects.push(RelayEffect::Ask { session, id });
                 } else {
                     // The peer started cooling, the pool turned off, or the
-                    // claim is gone: nothing is asked for.
+                    // claim is gone: nothing is asked for. A cooling peer
+                    // claims nothing until its cooldown ends, so the id
+                    // needs no delay for it.
                     shared.give_back(granted.reservation);
                     shared
                         .wanted
-                        .release(id, pending.generation, session, now, cooling);
+                        .release(id, pending.generation, session, now, false);
                 }
                 return_probe(&mut shared.wanted, probe);
             }

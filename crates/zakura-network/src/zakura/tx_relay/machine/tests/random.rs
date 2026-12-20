@@ -461,18 +461,20 @@ impl Run {
         let lease = wanted.map_or(body_lease(size), |entry| entry.memory.lease(size));
         let unfunded = match unfunded {
             Unfunded::Contended(_) => Unfunded::Contended(lease),
-            Unfunded::OwnLimit => Unfunded::OwnLimit,
+            refusal @ (Unfunded::OwnLimit | Unfunded::PeerPart) => refusal,
         };
         self.bench.arrived_funded(session, id, size, Err(unfunded));
     }
 
     /// Why the IO could not lease a body's bytes.
     fn unfunded(&mut self) -> Unfunded {
-        if self.rng.one_in(2) {
-            Unfunded::OwnLimit
-        } else {
-            let times = 1 + u64::try_from(self.rng.below(3)).expect("small");
-            Unfunded::Contended(times * u64::from(SIZE))
+        match self.rng.below(4) {
+            0 => Unfunded::OwnLimit,
+            1 => Unfunded::PeerPart,
+            _ => {
+                let times = 1 + u64::try_from(self.rng.below(3)).expect("small");
+                Unfunded::Contended(times * u64::from(SIZE))
+            }
         }
     }
 

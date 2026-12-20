@@ -971,9 +971,11 @@ async fn a_short_body_from_a_cooling_peer_is_dropped_unleased() {
 }
 
 /// F-901: a peer holds at most a quarter of the `Consumer::Tx` cap, and at
-/// least one largest body's arrival lease, in the bodies it delivered. A body past that is
-/// dropped unread with its reservation, and the peer is not faulted. Another
-/// peer's body still leases its bytes.
+/// least one largest body's arrival lease, in the bodies it delivered. A body
+/// past that is dropped unread with its reservation, and the peer is not
+/// faulted. The full part was the peer's try (F-1160), so the id, which no
+/// other peer holds, leaves the table rather than wait a retry delay for the
+/// same peer. Another peer's body still leases its bytes.
 #[tokio::test]
 async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     let mut txs = transactions(2);
@@ -1005,6 +1007,17 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     .await;
     assert_eq!(full.cause.get(), None, "the peer is not faulted");
     assert!(!full.routine.machine.state.requests.contains_key(&id_a));
+    assert!(
+        wiring
+            .node
+            .lock()
+            .expect("the node is never poisoned")
+            .shared
+            .wanted
+            .entry(id_a)
+            .is_none(),
+        "the full part was the peer's try"
+    );
     assert_eq!(tx_leased(&memory_pool), 0);
     assert!(
         !memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting,

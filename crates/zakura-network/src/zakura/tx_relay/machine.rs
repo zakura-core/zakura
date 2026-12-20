@@ -78,13 +78,14 @@
 //!   most they can decode to ([`body_lease`]), or all of its decoded bytes
 //!   once a body of it decoded past that. A body refused before it decoded
 //!   proves no size, so a holder that announced less may still claim the
-//!   id. Memory that frees wakes only
-//!   the ids whose need fits. While an id waits so, or a session claims it
-//!   to fetch it again after it did, the IO marks `Consumer::Tx` waiting,
-//!   so the pool's rule 3 holds other consumers to their shares (`02 §5`). A
-//!   body that `Consumer::Tx`'s own cap or the peer's part refuses, or that
-//!   `Consumer::Tx` can never hold, waits a retry delay instead. A stopped
-//!   core or a pool that is off needs no memory.
+//!   id. Memory that frees wakes only the ids whose need fits. While an id
+//!   waits so, or a session claims it to fetch it again after it did, the
+//!   IO marks `Consumer::Tx` waiting, so the pool's rule 3 holds other
+//!   consumers to their shares (`02 §5`). A body that `Consumer::Tx`'s own
+//!   cap refuses, or that `Consumer::Tx` can never hold, waits a retry delay
+//!   instead. A body the peer's part refuses is the peer's try (see the next
+//!   rule), so only that peer is held back. A stopped core or a pool that is
+//!   off needs no memory.
 //! - **One attempt at a time.** A claim lasts from the reserve call until
 //!   the body's verdict, even if the session ends meanwhile, so no other
 //!   fetch of the same entry starts while the pool decides it. A verdict
@@ -114,14 +115,15 @@
 //!   while another holder hasn't tried, so delaying an honest holder costs
 //!   an attacker one peer per try. A peer has tried an entry when it
 //!   answered `NotFound`, reached the deadline without an answer, ended a
-//!   session with the claim out, or supplied a body the pool rejected
-//!   without settling the id. What this node caused is no try: a `NoRoom`
-//!   answer, a body this node had no memory for, a stopped core, a local
-//!   fault, a cancelled fetch, a reserve call given up, or an admission a
-//!   pool restart erased. The table keeps
-//!   the tries on the entry, by peer, for its life, so announcing the id
-//!   again or reconnecting gives no second try, and every session of the
-//!   peer drops its reference when it reads the ring. Past [`TRIED_PER_ENTRY`] peers at an entry
+//!   session with the claim out, supplied a body the pool rejected without
+//!   settling the id, or supplied a body its part of `Consumer::Tx` had no
+//!   room for. What this node caused is no try: a `NoRoom` answer, a body
+//!   other consumers or `Consumer::Tx`'s own cap left no memory for, a
+//!   stopped core, a local fault, a cancelled fetch, a reserve call given
+//!   up, or an admission a pool restart erased. The table keeps the tries on
+//!   the entry, by peer, for its life, so announcing the id again or
+//!   reconnecting gives no second try, and every session of the peer drops
+//!   its reference when it reads the ring. Past [`TRIED_PER_ENTRY`] peers at an entry
 //!   it forgets the oldest one with no session left, and none while every
 //!   one is connected. So a peer can try an entry again only after it
 //!   disconnected and that many others tried it, and its new session is
@@ -584,10 +586,13 @@ pub(crate) enum Unfunded {
     /// `Consumer::Tx` can lease them, for every holder whose body needs as
     /// much.
     Contended(u64),
-    /// `Consumer::Tx`'s own cap, or the peer's part of it, holds the bytes,
-    /// or `Consumer::Tx` can never lease that many. The id waits a retry
-    /// delay.
+    /// `Consumer::Tx`'s own cap holds the bytes, or `Consumer::Tx` can never
+    /// lease that many. The id waits a retry delay.
     OwnLimit,
+    /// The peer's part of `Consumer::Tx` holds the bodies of its that the
+    /// core has not decided. Only this peer is short: it has had its try at
+    /// the id, and another holder may claim the id at once.
+    PeerPart,
 }
 
 /// Why the node closes a peer's connection. Each names its row of the

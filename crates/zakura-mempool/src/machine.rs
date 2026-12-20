@@ -138,6 +138,11 @@ pub enum Effect {
         /// for a transaction it retries after a tip reset, and neither does
         /// the core's verifier. Bans still apply.
         after_reset: bool,
+        /// The relayed fetch whose memory lease holds the transaction's
+        /// bytes, if a relayed fetch brought them. The verification keeps
+        /// that lease until all of its work ends, even after a
+        /// [`Effect::Cancel`] or [`Effect::EndTxLease`].
+        tx_lease: Option<ReservationId>,
     },
     /// Cancel a verification. Its outcome is ignored.
     Cancel(JobId),
@@ -1567,6 +1572,8 @@ impl<E: VerifyError> MempoolState<E> {
         admission.stage = Stage::Verifying { job, deadline };
         let tx_id = admission.tx_id;
         let after_reset = admission.after_reset;
+        // `end_tx_lease` ends the same lease.
+        let tx_lease = admission.relayed.and(admission.owner);
         let tx = admission
             .body
             .clone()
@@ -1578,6 +1585,7 @@ impl<E: VerifyError> MempoolState<E> {
             tx,
             tip: self.tip,
             after_reset,
+            tx_lease,
         });
     }
 

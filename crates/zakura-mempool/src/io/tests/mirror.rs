@@ -31,7 +31,7 @@ use zakura_node_services::{
     block_memory::TransactionHandle,
     mempool::port::{
         pool_port, ChainEvent, ChainTip, Change, ChangeSeq, ChangesSince, Charge, ConnectedBlock,
-        PoolHandle, PoolSnapshot, Reservation, ReservationId, Verdict,
+        PoolHandle, PoolSnapshot, Reservation, ReservationId, TxLeaseHold, Verdict,
     },
 };
 use zakura_rt::{
@@ -77,6 +77,7 @@ impl Verifier<TestVerifyError> for HeldVerifier {
         tx: UnminedTx,
         tip: ChainTip,
         after_reset: bool,
+        tx_lease: Option<Arc<TxLeaseHold>>,
     ) -> Pin<Box<dyn Future<Output = Outcome<TestVerifyError>> + Send>> {
         let (answer, held) = oneshot::channel();
         self.calls
@@ -93,6 +94,8 @@ impl Verifier<TestVerifyError> for HeldVerifier {
                 answer,
             });
         Box::pin(async move {
+            // The job keeps the lease as long as it runs, as a real one does.
+            let _tx_lease = tx_lease;
             match held.await {
                 Ok(outcome) => outcome,
                 // The run ended with this job still held.
@@ -255,6 +258,7 @@ impl Mirror {
                     tx,
                     tip,
                     after_reset,
+                    ..
                 } => self.started.push((job, tx.id(), tip, after_reset)),
                 Effect::Cancel(job) => self.cancelled.push(job),
                 Effect::CancelFetch(reservation) => {

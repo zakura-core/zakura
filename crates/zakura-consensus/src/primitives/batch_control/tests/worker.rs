@@ -533,3 +533,35 @@ async fn a_dropped_batch_leaves_its_holds_with_its_rayon_task() {
     release.send(()).expect("the task waits for the release");
     wait_until_released(&watch);
 }
+
+/// The inner service flushes pending items on drop. Model its detached task
+/// by sending the closure to the test and running it after the worker exits.
+#[tokio::test]
+async fn a_workers_final_flush_keeps_pending_holds() {
+    type Work = Box<dyn FnOnce() + Send>;
+    struct FlushOnDrop(Option<oneshot::Sender<Work>>);
+    impl Drop for FlushOnDrop {
+        fn drop(&mut self) {
+            let work = crate::primitives::retaining_work(|| ());
+            let _ = self.0.take().unwrap().send(Box::new(work));
+        }
+    }
+
+    let (send, receive) = oneshot::channel();
+    let flush = FlushOnDrop(Some(send));
+    let inner = tower::service_fn(move |request: BatchControl<()>| {
+        let _keep = &flush;
+        assert!(matches!(request, BatchControl::Item(())));
+        futures::future::ready(Ok::<(), BoxError>(()))
+    });
+    let (service, worker) = Batch::pair(inner, 10, 1, Duration::from_secs(1000));
+    let worker = tokio::spawn(worker.run());
+    let (hold, watch) = watched_hold();
+    retaining(hold, service.clone().oneshot(())).await.unwrap();
+    worker.abort();
+    let _ = worker.await;
+    let work = receive.await.unwrap();
+    assert!(watch.upgrade().is_some(), "the final flush owns the hold");
+    work();
+    assert!(watch.upgrade().is_none());
+}

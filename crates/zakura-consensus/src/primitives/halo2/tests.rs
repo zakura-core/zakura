@@ -323,6 +323,27 @@ async fn a_batched_proof_keeps_a_cancelled_callers_hold_until_its_batch_ends() {
     wait_until_released(&watch);
 }
 
+/// The blocking thread owns each hold until the prepared batch releases its data.
+#[tokio::test]
+async fn preparation_keeps_each_items_hold_without_a_flush_future() {
+    let _init_guard = zakura_test::init();
+    let mut verifier = Verifier::new(&VERIFYING_KEY_PRE_NU6_2);
+    let mut watches = Vec::new();
+    for _ in 0..2 {
+        let (bundle, sighash) = pre_nu6_2_bundle_and_sighash();
+        let (hold, watch) = watched_hold();
+        watches.push(watch);
+        crate::primitives::RETAINED.sync_scope(hold, || {
+            drop(verifier.call(super::BatchControl::Item(Item::new(bundle, sighash))));
+        });
+    }
+    let (prepared, _sender) = verifier.take();
+    let batch = prepared.unwrap().await.unwrap();
+    assert!(watches.iter().all(|watch| watch.upgrade().is_some()));
+    drop(batch);
+    assert!(watches.iter().all(|watch| watch.upgrade().is_none()));
+}
+
 // Cache key completeness.
 //
 // [`Cached`] reuses a previous `Ok` for any item whose key matches, so the key

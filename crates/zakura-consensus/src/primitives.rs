@@ -105,6 +105,16 @@ pub(crate) fn retained() -> Option<Hold> {
     RETAINED.try_with(Arc::clone).ok()
 }
 
+/// Keep the caller's hold with detached work even if the caller stops waiting.
+fn retaining_work<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let hold = retained();
+    move || {
+        let result = work();
+        drop(hold);
+        result
+    }
+}
+
 /// Fires off a task into the Rayon threadpool and awaits the result through a oneshot channel.
 ///
 /// The task keeps the hold of the [`retaining`] future that started it until the task ends. It

@@ -51,7 +51,8 @@ where
     rx: mpsc::UnboundedReceiver<Message<Request, T::Future>>,
 
     /// The wrapped service that processes batches.
-    service: T,
+    /// The worker takes it on drop so the final flush can inherit pending holds.
+    service: Option<T>,
 
     /// The total weight of pending requests sent to `service`, since the last batch flush.
     pending_items_weight: usize,
@@ -128,7 +129,7 @@ where
 
         let worker = Worker {
             rx,
-            service,
+            service: Some(service),
             pending_items_weight: 0,
             pending_holds: Vec::new(),
             pending_batch_timer: None,
@@ -163,7 +164,13 @@ where
             return;
         }
 
-        match self.service.ready().await {
+        match self
+            .service
+            .as_mut()
+            .expect("only Drop takes the service")
+            .ready()
+            .await
+        {
             Ok(svc) => {
                 // Floor each item at weight 1 so `pending_items_weight == 0` always
                 // means "no queued items": a zero-weight item must still start the
@@ -178,7 +185,12 @@ where
                 self.pending_items_weight = self
                     .pending_items_weight
                     .saturating_add(req.request_weight().max(1));
-                let rsp = svc.call(req.into());
+                // Halo2 starts preparing items before the worker flushes the batch.
+                let call = || svc.call(req.into());
+                let rsp = match &retained {
+                    Some(hold) => super::super::RETAINED.sync_scope(hold.clone(), call),
+                    None => call(),
+                };
                 self.pending_holds.extend(retained);
                 let _ = tx.send(Ok(rsp));
             }
@@ -209,7 +221,13 @@ where
             return;
         }
 
-        match self.service.ready().await {
+        match self
+            .service
+            .as_mut()
+            .expect("only Drop takes the service")
+            .ready()
+            .await
+        {
             Ok(ready_service) => {
                 let flush_future = ready_service.call(BatchControl::Flush);
                 let holds = mem::take(&mut self.pending_holds);
@@ -449,6 +467,15 @@ where
             if let Message::Item { tx, .. } = msg {
                 let _ = tx.send(Err(self.failed.as_ref().expect("just set failed").clone()));
             }
+        }
+
+        // Verifiers flush pending items on drop. Pass their holds to the detached work.
+        let service = self.service.take();
+        if self.pending_holds.is_empty() {
+            drop(service);
+        } else {
+            let holds = mem::take(&mut self.pending_holds);
+            super::super::RETAINED.sync_scope(Arc::new(holds), || drop(service));
         }
 
         // Clear any finished batches, ignoring any errors.

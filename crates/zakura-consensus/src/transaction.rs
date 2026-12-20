@@ -715,21 +715,35 @@ where
                 (Some(spent_utxos), None)
             };
 
-            let cached_ffi_transaction = {
+            let is_block = !req.is_mempool();
+            let (cached_ffi_transaction, block_sigops) = {
                 let tx = tx.clone();
                 let network = network.clone();
                 let height = req.height();
+                let mined_txid = tx_id.mined_id();
                 run_transaction_work(offload_pq, move || {
                     let version = tx.version();
-                    CachedFfiTransaction::new_for_network(
-                        tx,
+                    let cached = CachedFfiTransaction::new_for_network_with_txid(
+                        tx.clone(),
+                        Some(mined_txid),
                         spent_outputs,
                         spent_pq_outputs,
                         &network,
                         height,
                     )
-                    .map(Arc::new)
-                    .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(version, nu))
+                    .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(version, nu))?;
+                    // In block validation, the consensus sigop total must include P2SH
+                    // redeem-script and PQ sigops, matching zcashd's `ConnectBlock` which sums
+                    // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
+                    // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
+                    // sigops. See
+                    // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
+                    //
+                    // Computing sigops here alongside transaction preparation avoids a third
+                    // Rayon FIFO round-trip after script verification completes.
+                    let sigops =
+                        is_block.then(|| tx.sigops().saturating_add(cached.p2sh_sigops()));
+                    Ok((Arc::new(cached), sigops))
                 })
                 .await?
             };
@@ -803,16 +817,7 @@ where
                         )?)
                     };
 
-                    // In block validation, the consensus sigop total must include P2SH
-                    // redeem-script sigops, matching zcashd's `ConnectBlock` which sums
-                    // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
-                    // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
-                    // sigops. See
-                    // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
-                    let sigops = run_transaction_work(offload_pq, move || {
-                        Ok(tx.sigops().saturating_add(cached_ffi_transaction.p2sh_sigops()))
-                    })
-                    .await?;
+                    let sigops = block_sigops.expect("block requests compute sigops during prep");
 
                     Response::Block {
                         tx_id,

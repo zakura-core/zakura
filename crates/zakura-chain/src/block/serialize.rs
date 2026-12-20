@@ -175,7 +175,24 @@ impl ZcashDeserialize for CountedHeader {
 }
 
 impl ZcashSerialize for Block {
-    crate::serialization::compile_serialize_entry_points_here!();
+    #[inline(never)]
+    fn zcash_serialize_into_vec(&self, out: &mut Vec<u8>) -> Result<(), std::io::Error> {
+        self.zcash_serialize(out)
+    }
+
+    #[inline(never)]
+    fn zcash_serialized_size(&self) -> usize {
+        let tx_count: CompactSizeMessage = self
+            .transactions
+            .len()
+            .try_into()
+            .expect("transaction count fits in MAX_PROTOCOL_MESSAGE_LEN");
+        let mut size = self.header.zcash_serialized_size() + tx_count.zcash_serialized_size();
+        for tx in &self.transactions {
+            size += tx.zcash_serialized_size();
+        }
+        size
+    }
 
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
         // All block structs are validated when they are parsed.

@@ -230,7 +230,7 @@ async fn two_and_513_built_shared_inputs_verify_with_one_script_check() {
             )
         });
         let block = block.expect("a built shared spend is valid under NU9");
-        assert_eq!(jobs, [1, 1, 1], "{} inputs", built.coins.len());
+        assert_eq!(jobs, [1, 1], "{} inputs", built.coins.len());
         assert_eq!(block.sigops(), 1);
     }
 
@@ -481,7 +481,7 @@ async fn an_individual_signature_does_not_authorize_the_shared_form() {
         )
     });
     result.expect("the individually signed form is valid");
-    assert_eq!(jobs, [1, 3, 1]);
+    assert_eq!(jobs, [1, 3]);
 
     let mut mixed = shared.transaction.clone();
     v7_fields_mut(&mut mixed).pq_inputs[0].unlock_script =

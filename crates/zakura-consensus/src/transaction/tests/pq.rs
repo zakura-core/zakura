@@ -4018,7 +4018,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     assert_eq!(verified_mempool_tx.p2sh_sigop_count, 31);
     assert_eq!(verified_mempool_tx.block_sigop_count(), 32);
 
-    // Block verification prepares sighashes, checks each input, then counts sigops.
+    // Block verification prepares sighashes and sigops together, then checks each input.
     let (mempool_in_block_result, mempool_in_block_jobs) = rayon_jobs(|| verify_transaction(
         &mempool_tx,
         mempool_coins.clone(),
@@ -4028,7 +4028,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     ));
     let mempool_in_block =
         mempool_in_block_result.expect("320 KB V7 PQ transaction passes block verification");
-    assert_eq!(mempool_in_block_jobs, [1, mempool_input_count, 1]);
+    assert_eq!(mempool_in_block_jobs, [1, mempool_input_count]);
     assert_eq!(
         mempool_in_block.sigops(),
         verified_mempool_tx.block_sigop_count()
@@ -4043,7 +4043,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     ));
     let block_response =
         block_result.expect("valid ~1.96 MB V7 PQ transaction passes block verification");
-    assert_eq!(block_jobs, [1, block_tx.pq_inputs().len(), 1]);
+    assert_eq!(block_jobs, [1, block_tx.pq_inputs().len()]);
     assert_eq!(block_response.sigops(), 196);
 
     // Both invalid requests stop after the mempool prechecks.

@@ -607,7 +607,18 @@ impl<T: reddsa::SigType> ZcashDeserialize for reddsa::Signature<T> {
 }
 
 impl ZcashSerialize for Transaction {
-    crate::serialization::compile_serialize_entry_points_here!();
+    #[inline(never)]
+    fn zcash_serialize_into_vec(&self, out: &mut Vec<u8>) -> Result<(), std::io::Error> {
+        self.zcash_serialize(out)
+    }
+
+    #[inline(never)]
+    fn zcash_serialized_size(&self) -> usize {
+        if let Some(v7) = super::v7::V7Ref::of(self) {
+            return v7.serialized_size().expect("writer should never fail");
+        }
+        crate::serialization::serialized_size_with_fake_writer(self)
+    }
 
     #[allow(clippy::unwrap_in_result)]
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {

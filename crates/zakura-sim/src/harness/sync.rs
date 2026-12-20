@@ -29,6 +29,10 @@
 //! ID properties, block sync's resource and semantic properties, and the
 //! cross properties.
 
+/// Default logical P2P budget `B` (16 GiB) used by simulator harnesses unless
+/// a scenario sets an explicit `memory_budget_bytes`.
+pub const DEFAULT_SIM_MEMORY_BUDGET_B: u64 = 16 * 1024 * 1024 * 1024;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,

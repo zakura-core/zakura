@@ -1074,7 +1074,7 @@ impl<'a> Request<'a> {
     }
 
     /// [`Self::serving`] for send-window growth, which must leave serving's
-    /// node floor free for a response.
+    /// node floor free for responses.
     fn send_window(
         peer: &'a ZakuraPeerId,
         conn: Option<ZakuraConnId>,
@@ -1637,8 +1637,8 @@ impl MemoryPool {
     /// `peer_floor` is the peer's serving floor.
     ///
     /// Growth isn't a response, so the node level grants it only while
-    /// serving keeps its floor free for one (`02 §5`). A refusal marks
-    /// nothing waiting.
+    /// serving keeps its floor free for responses (`02 §5`). A refusal
+    /// marks nothing waiting.
     pub(crate) fn try_acquire_send_window(
         &self,
         peer: &ZakuraPeerId,

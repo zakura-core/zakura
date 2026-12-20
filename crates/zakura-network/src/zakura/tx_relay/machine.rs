@@ -72,12 +72,14 @@
 //!   bytes from `Consumer::Tx` when it arrives, and grows the lease once
 //!   the body decodes. It drops a body it can't fund unread, with no try
 //!   and no charge. When other consumers hold the memory, the id keeps its
-//!   place in line, and nobody claims it until the IO finds that
-//!   `Consumer::Tx` can lease what its next body needs: its wire bytes, or
-//!   all of its decoded bytes once a body of it decoded. Memory that frees
-//!   wakes only the ids whose next body fits. While an id waits so, or is
-//!   fetched again after it did, the IO marks `Consumer::Tx` waiting, so
-//!   the pool's rule 3 holds other consumers to their shares (`02 §5`). A
+//!   place in line, and no holder whose body needs as much claims it until
+//!   the IO finds that `Consumer::Tx` can lease that much. A body needs its
+//!   wire bytes, or all of its decoded bytes once a body of it decoded. A
+//!   body refused before it decoded proves no size, so a holder that
+//!   announced less may still claim the id. Memory that frees wakes only
+//!   the ids whose need fits. While an id waits so, or a session claims it
+//!   to fetch it again after it did, the IO marks `Consumer::Tx` waiting,
+//!   so the pool's rule 3 holds other consumers to their shares (`02 §5`). A
 //!   body that `Consumer::Tx`'s own cap or the peer's part refuses, or that
 //!   `Consumer::Tx` can never hold, waits a retry delay instead. A stopped
 //!   core or a pool that is off needs no memory.
@@ -562,9 +564,10 @@ pub(crate) enum Verdict {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Unfunded {
     /// Other consumers hold the memory, and the body's lease needs this
-    /// many bytes: its wire bytes at its arrival, or all of its decoded
-    /// bytes once it decodes. The id waits until `Consumer::Tx` can lease
-    /// them.
+    /// many bytes: what `WantedIds::lease` gives at its arrival, or all of
+    /// its decoded bytes once it decodes. The id waits until
+    /// `Consumer::Tx` can lease them, for every holder whose body needs as
+    /// much.
     Contended(u64),
     /// `Consumer::Tx`'s own cap, or the peer's part of it, holds the bytes,
     /// or `Consumer::Tx` can never lease that many. The id waits a retry
@@ -1942,7 +1945,7 @@ impl RelayMachine {
                 assert!(once.insert(pending.id), "relay/one-reference-per-id");
                 let tried = entry.tried.contains(&state.peer);
                 assert!(!tried, "relay/one-try-per-peer");
-                if entry.claim.is_none() && !entry.memory.waits() {
+                if entry.claim.is_none() && !entry.memory.blocks(pending.size) {
                     claimable.insert(pending.id, ready_key(entry));
                 }
             }
@@ -1977,19 +1980,28 @@ impl RelayMachine {
             assert_eq!(entry.holders, counted.unwrap_or(0), "relay/holder-count");
             let alive = entry.holders > 0 || entry.claim.is_some();
             assert!(alive, "relay/entry-held-or-claimed");
-            let unclaimed = !entry.memory.waits() || entry.claim.is_none();
-            assert!(unclaimed, "relay/memory-wait-holds-no-claim");
+            // Only a holder whose body needs less than a waiting entry's need
+            // claims it.
+            if let (Memory::Waiting { .. }, Some(claim)) = (entry.memory, entry.claim) {
+                let state = self.machines.get(&claim).map(|machine| &machine.state);
+                let size = state.and_then(|state| {
+                    let reserving = state.reserving.get(id).map(|call| call.pending.size);
+                    reserving.or_else(|| state.requests.get(id).map(|request| request.size))
+                });
+                let below = size.is_some_and(|size| !entry.memory.blocks(size));
+                assert!(below, "relay/memory-wait-claimed-below-its-need");
+            }
         }
         let waiting: Vec<u64> = wanted
             .entries()
             .filter_map(|(_, entry)| match entry.memory {
-                Memory::Waiting(need) => Some(need),
+                Memory::Waiting { need, .. } => Some(need),
                 _ => None,
             })
             .collect();
         let refetching: Vec<_> = wanted
             .entries()
-            .filter(|(_, entry)| matches!(entry.memory, Memory::Refetching(_)))
+            .filter(|(_, entry)| matches!(entry.memory, Memory::Refetching { .. }))
             .collect();
         let unclaimed = refetching.iter().filter(|(_, entry)| entry.claim.is_none());
         let counts = (
@@ -2145,11 +2157,14 @@ fn ready_key(entry: &Entry) -> ReadyKey {
 
 /// Files `id` in `state` if its session may claim it now, apart from timing
 /// and its own calls, and unfiles it otherwise. It may when the session
-/// holds the current entry pending, nobody claims it, and it does not wait
-/// for memory.
+/// holds the current entry pending, nobody claims it, and its peer's body
+/// does not wait for memory.
 fn file(state: &mut PeerState, wanted: &WantedIds, id: UnminedTxId) {
     let claimable = wanted.entry(id).filter(|entry| {
-        entry.claim.is_none() && !entry.memory.waits() && state.pending.holds(id, entry.generation)
+        let pending = state.pending.of(id);
+        let pending = pending.filter(|pending| pending.generation == entry.generation);
+        let fetchable = pending.is_some_and(|pending| !entry.memory.blocks(pending.size));
+        entry.claim.is_none() && fetchable
     });
     match claimable {
         Some(entry) => state.pending.file(id, ready_key(entry)),

@@ -1912,8 +1912,9 @@ fn freed_memory_wakes_only_the_ids_whose_bodies_fit() {
     let wanted = bench.machine.wanted();
     assert_eq!(wanted.memory_wait(), Some(u64::from(2 * SIZE)));
     let memory = |id| wanted.entry(id).expect("still wanted").memory;
-    assert_eq!(memory(small_id), Memory::Refetching(u64::from(SIZE)));
-    assert_eq!(memory(large_id), Memory::Waiting(u64::from(2 * SIZE)));
+    assert_eq!(memory(small_id), Memory::Refetching { decoded: 0 });
+    let need = u64::from(2 * SIZE);
+    assert_eq!(memory(large_id), Memory::Waiting { need, decoded: 0 });
     assert_eq!(called(&bench), vec![small_id], "only the small id is asked");
     bench.fetch(small, small_id);
 
@@ -1984,6 +1985,36 @@ fn an_unclaimable_woken_id_ends_the_memory_wait() {
         bench.machine.wanted().short_of_memory(),
         "the claimed refetch marks Tx waiting"
     );
+}
+
+/// `02 §5`: a body refused before it decoded proves no size, so it holds
+/// back only the holders that announced as much (F-1158). A liar announces
+/// a real id with an inflated size and sends junk of that length while
+/// memory is contended. The honest holder, which announced less, fetches
+/// the id at once. Its own refusal lowers the need to its size, after which
+/// neither holder claims until that much frees.
+#[test]
+fn an_inflated_size_refused_at_arrival_holds_no_smaller_holder_back() {
+    let mut bench = Bench::new();
+    let id = bench.id(0);
+    let (liar, honest) = (bench.join(1), bench.join(2));
+    let inflated = 4 * SIZE;
+    bench.have_sized(liar, &[(id, inflated)]);
+    bench.have(honest, &[id]);
+    bench.fetch(liar, id);
+    let refusal = Unfunded::Contended(u64::from(inflated));
+    assert!(!bench.arrived_funded(liar, id, inflated, Err(refusal)));
+
+    assert_eq!(called(&bench), vec![id], "the honest holder claims at once");
+    bench.fetch(honest, id);
+    let refusal = Unfunded::Contended(u64::from(SIZE));
+    assert!(!bench.arrived_funded(honest, id, SIZE, Err(refusal)));
+    assert!(called(&bench).is_empty(), "no holder claims again");
+    let wanted = bench.machine.wanted();
+    assert_eq!(wanted.memory_wait(), Some(u64::from(SIZE)));
+
+    bench.memory_freed_up_to(u64::from(SIZE));
+    assert_eq!(called(&bench), vec![id]);
 }
 
 /// A refetch whose body finds no memory at its arrival knows only its wire

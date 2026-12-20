@@ -415,8 +415,14 @@ impl Run {
             }
             (Peer::Honest, 5) => self.bench.undecodable(session, id),
             (Peer::Honest, 6) => {
-                // This node has no memory for the body.
-                let unfunded = self.unfunded();
+                // This node has no memory for the lease the IO takes as the
+                // body arrives.
+                let wanted = self.bench.machine.wanted().entry(id);
+                let lease = wanted.map_or(u64::from(SIZE), |entry| entry.memory.lease(SIZE));
+                let unfunded = match self.unfunded() {
+                    Unfunded::Contended(_) => Unfunded::Contended(lease),
+                    Unfunded::OwnLimit => Unfunded::OwnLimit,
+                };
                 self.bench.arrived_funded(session, id, SIZE, Err(unfunded));
             }
             (Peer::Honest, 7) => {

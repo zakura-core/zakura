@@ -1365,22 +1365,26 @@ impl Routine {
     /// the peer's part, and holds the lease until the core ends it. Returns
     /// why not if it did not.
     ///
-    /// A refetch of an id that waited for memory leases all that its body
-    /// needs at once. The pool then decides the whole body under the rule
-    /// that the memory wait asked about. Leasing the wire bytes first and
-    /// growing them later could pass that wait and still be refused, so the
-    /// id would be fetched again for the same refusal.
+    /// A body of an id whose body decoded before leases all its decoded
+    /// bytes at once (`Memory::lease`). The pool then decides the whole body
+    /// under the rule that the memory wait asked about. Leasing the wire
+    /// bytes first and growing them later could pass that wait and still be
+    /// refused, so the id would be fetched again for the same refusal.
     fn lease_body(
         &mut self,
         id: UnminedTxId,
         reservation: ReservationId,
         size: u32,
     ) -> Result<(), Unfunded> {
-        let need = self.machine.state.requests.get(&id).and_then(|request| {
-            let node = self.wiring.node.lock().expect("the node is never poisoned");
-            node.shared.wanted.refetch_need(id, request.generation)
-        });
-        let bytes = need.map_or(size.into(), |need| need.max(size.into()));
+        let bytes = self
+            .machine
+            .state
+            .requests
+            .get(&id)
+            .map_or(size.into(), |request| {
+                let node = self.wiring.node.lock().expect("the node is never poisoned");
+                node.shared.wanted.lease(id, request.generation, size)
+            });
         let Some(held) = self.reservations.get_mut(&reservation) else {
             return Err(Unfunded::OwnLimit);
         };

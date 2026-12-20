@@ -103,7 +103,7 @@ pub(crate) async fn run_scenario(
         )));
 
     let shutdown = CancellationToken::new();
-    let block_sync_peak = Arc::new(BlockSyncPeak::default());
+    let block_sync_cap_gap = Arc::new(BlockSyncCapGap::default());
     let mut startup = crate::zakura::BlockSyncStartup::new_with_committed_views(
         BlockSyncFrontiers {
             finalized_height: block::Height(0),
@@ -116,7 +116,7 @@ pub(crate) async fn run_scenario(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         scenario.config.clone(),
-        scenario.block_sync_memory(block_sync_peak.clone()),
+        scenario.block_sync_memory(block_sync_cap_gap.clone()),
     )
     .with_checkpoints(Network::new_regtest(Default::default()).checkpoint_list());
     startup.trace = trace.clone();
@@ -189,29 +189,36 @@ pub(crate) async fn run_scenario(
     Ok(FuzzOutcome {
         committed_tip,
         target,
-        peak_block_sync_leased: block_sync_peak.0.load(Ordering::Relaxed),
+        block_sync_cap_gap: block_sync_cap_gap.0.load(Ordering::Relaxed),
     })
 }
 
-/// The most bytes `Consumer::BlockSync` held after a grant or a growth, which
-/// the pool decides under the consumer's cap.
-#[derive(Debug, Default)]
-struct BlockSyncPeak(AtomicU64);
+/// The least room `Consumer::BlockSync` had under its effective cap after a
+/// grant, such as a request's lease, which the pool decides under that cap.
+/// The cap is the plan's until the sequencer's benefit cap (`02 §4`) sets it
+/// from the peers' congestion windows.
+#[derive(Debug)]
+struct BlockSyncCapGap(AtomicU64);
 
-impl PoolObserver for BlockSyncPeak {
+impl Default for BlockSyncCapGap {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+
+impl PoolObserver for BlockSyncCapGap {
     fn observe(&self, event: PoolEvent) {
         if let PoolEvent::Granted {
             consumer: Consumer::BlockSync,
             consumer_leased,
-            ..
-        }
-        | PoolEvent::Resized {
-            consumer: Consumer::BlockSync,
-            consumer_leased,
+            consumer_cap,
             ..
         } = event
         {
-            self.0.fetch_max(consumer_leased, Ordering::Relaxed);
+            self.0.fetch_min(
+                consumer_cap.saturating_sub(consumer_leased),
+                Ordering::Relaxed,
+            );
         }
     }
 }

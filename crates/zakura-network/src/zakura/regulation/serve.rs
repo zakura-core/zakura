@@ -319,8 +319,8 @@ pub(super) struct OutputGrants {
 #[derive(Debug)]
 enum NodeOutputGrant {
     /// The memory pool's lease, which replaces the node-wide output and
-    /// response gates.
-    Pool(PoolLease),
+    /// response gates. It never shrinks below `min_bytes`.
+    Pool { lease: PoolLease, min_bytes: u64 },
     /// The node-wide static grant, taken only without a memory pool.
     Static(OutputGrant),
 }
@@ -328,7 +328,7 @@ enum NodeOutputGrant {
 impl NodeOutputGrant {
     fn shrink_to(&mut self, bytes: u64) {
         match self {
-            Self::Pool(lease) => lease.shrink_to(bytes),
+            Self::Pool { lease, min_bytes } => lease.shrink_to(bytes.max(*min_bytes)),
             Self::Static(grant) => grant.shrink_to(bytes),
         }
     }
@@ -387,6 +387,8 @@ impl ResponseGrants {
     /// With a memory pool, the pool's lease replaces the node-wide response
     /// and output gates, so a stalled reader holds only its own peer's gates
     /// and its pool part while it waits (`#1888`). The per-peer gates stay.
+    /// A `Serving` lease holds at least one response slot's bytes, so the
+    /// pool's byte cap also bounds the count of unsent responses node-wide.
     async fn acquire(
         capacity: &ServeCapacity,
         peer: &PeerBudgets,
@@ -421,14 +423,16 @@ impl ResponseGrants {
         gates.took_budget();
         let node = match backing {
             // The pool's lease changes no budget that `Push::in_use` reads.
-            Some(backing) => NodeOutputGrant::Pool(
-                gates
+            Some(backing) => {
+                let min_bytes = backing.min_response_bytes();
+                let lease = gates
                     .wait(
                         "memory_pool_output",
-                        ServeCapacity::acquire_pool_lease(backing, peer_id, bytes),
+                        ServeCapacity::acquire_pool_lease(backing, peer_id, bytes.max(min_bytes)),
                     )
-                    .await?,
-            ),
+                    .await?;
+                NodeOutputGrant::Pool { lease, min_bytes }
+            }
             None => {
                 let node_output = &capacity.node_output;
                 let grant = gates

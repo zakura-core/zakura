@@ -14,7 +14,7 @@
 //!     NU6.3-onward).
 
 use std::{
-    future,
+    future::{self, Future},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -25,6 +25,10 @@ use std::{
 
 use crate::primitives::batch_control::Batch;
 use crate::primitives::fallback::Fallback;
+use crate::primitives::{
+    retaining,
+    tests::{wait_until_released, watched_hold},
+};
 use futures::future::join_all;
 use orchard::{
     builder::{Builder, BundleType},
@@ -282,6 +286,41 @@ async fn explicit_flush_rejects_single_proof_under_each_wrong_era_key() {
         .await
         .expect("explicitly flushed Orchard verification must complete");
     }
+}
+
+/// F-1159: the Orchard verifier keeps the hold of a cancelled caller while the caller's proof
+/// waits in a batch and while that batch verifies, and releases it when the batch ends. The
+/// batch holds the bundle, and the validator data prepared from it, after the caller leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batched_proof_keeps_a_cancelled_callers_hold_until_its_batch_ends() {
+    let _init_guard = zakura_test::init();
+    let vk = &*VERIFYING_KEY_PRE_NU6_2;
+    let (bundle, sighash) = pre_nu6_2_bundle_and_sighash();
+    let (hold, watch) = watched_hold();
+    let verifier = Cached::new(explicit_flush_verifier(vk), 8, TEST_CACHE_VERIFIER_LABEL);
+    let mut primary = verifier.inner().primary().clone();
+
+    // One poll sends the item to the batch worker, then the caller leaves.
+    let mut caller = Box::pin(retaining(
+        hold,
+        verifier.oneshot(Item::new(bundle, sighash)),
+    ));
+    let waker = futures::task::noop_waker();
+    assert!(caller
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    drop(caller);
+    assert!(
+        watch.upgrade().is_some(),
+        "the pending batch keeps the hold"
+    );
+
+    assert!(
+        primary.try_flush().expect("the worker runs"),
+        "the queue has room for the flush"
+    );
+    wait_until_released(&watch);
 }
 
 // Cache key completeness.

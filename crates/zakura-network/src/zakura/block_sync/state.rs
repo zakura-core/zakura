@@ -92,16 +92,20 @@ impl BlockSyncMemory {
 
     /// Block sync's memory on a pool that reserves `consensus` bytes and caps
     /// block sync at `block_sync` bytes, for tests and fuzzers that bound
-    /// block sync's leases.
-    #[cfg(any(test, zakura_sim, feature = "zakura-testkit"))]
-    pub fn with_block_bytes(consensus: u64, block_sync: u64) -> Self {
+    /// block sync's leases. `observer` sees the pool's lease events.
+    #[cfg(any(test, zakura_sim))]
+    pub fn with_block_bytes(
+        consensus: u64,
+        block_sync: u64,
+        observer: Option<std::sync::Arc<dyn crate::zakura::memory::PoolObserver>>,
+    ) -> Self {
         use crate::zakura::memory::{Consumer, ConsumerSpec, PoolConfig};
         let config = PoolConfig::new(consensus.saturating_add(block_sync.saturating_mul(2)), 0)
             .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(consensus))
             .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, block_sync, 1))
             .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, block_sync, 1))
             .with_serving_per_peer_cap(block_sync);
-        Self::new(MemoryPool::new(config), None)
+        Self::new(MemoryPool::new(config).with_observer(observer), None)
     }
 
     /// Block sync's memory on a 16 GiB default node's plan, for tests.

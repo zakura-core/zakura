@@ -18,7 +18,9 @@ use zakura_chain::{
 };
 
 use crate::zakura::{
-    wire_codec::{BoundedReader, LeU16, LeU32, LeU64, List, Wire, WireError, WireMessage},
+    wire_codec::{
+        decode_frame, BoundedReader, LeU16, LeU32, LeU64, List, Wire, WireError, WireMessage,
+    },
     ByteRate, Cadence, Frame, LocalRole, MessageRole, MessageRule, PayloadLen, ReactorBudget,
     ReceiveBudget, Stream, StreamQueueDepths,
 };
@@ -124,8 +126,20 @@ impl Wire for TxIdItem {
 }
 
 /// A transaction's serialized bytes, the rest of the payload.
+/// [`TxRelayMessage::decode_received`] keeps a received body in its frame
+/// instead of copying it as [`Wire::decode`] does.
 #[derive(Debug)]
 pub(crate) enum TxBody {}
+
+impl TxBody {
+    /// Checks a body of `len` bytes against the row.
+    fn check_len(len: usize) -> Result<(), WireError> {
+        if len == 0 || len > Self::MAX_LEN {
+            return Err(WireError::OutOfRange("transaction body"));
+        }
+        Ok(())
+    }
+}
 
 impl Wire for TxBody {
     type Value = Vec<u8>;
@@ -138,18 +152,14 @@ impl Wire for TxBody {
     }
 
     fn encode(value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
-        if value.is_empty() || value.len() > Self::MAX_LEN {
-            return Err(WireError::OutOfRange("transaction body"));
-        }
+        Self::check_len(value.len())?;
         out.extend_from_slice(value);
         Ok(())
     }
 
     fn decode(reader: &mut BoundedReader<'_>) -> Result<Vec<u8>, WireError> {
         let bytes = reader.take_remaining();
-        if bytes.is_empty() || bytes.len() > Self::MAX_LEN {
-            return Err(WireError::OutOfRange("transaction body"));
-        }
+        Self::check_len(bytes.len())?;
         Ok(bytes.to_vec())
     }
 }
@@ -377,6 +387,26 @@ pub enum TxRelayMessage {
 }
 
 impl TxRelayMessage {
+    /// Decodes a received `frame` as [`decode_frame`] does, except that a
+    /// `Tx` keeps the frame's payload as its body instead of copying it. The
+    /// id comes off the payload's front in place, so a body costs no
+    /// allocation beyond its frame. The frame's receive grant funds those
+    /// bytes until the session reads its next frame.
+    pub(crate) fn decode_received(frame: Frame) -> Result<Self, WireError> {
+        if frame.message_type != message_type::TX {
+            return decode_frame(&frame);
+        }
+        if frame.flags != 0 {
+            return Err(WireError::ReservedFlags(frame.flags));
+        }
+        let mut reader = BoundedReader::new(&frame.payload);
+        let id = reader.read::<TxIdItem>()?;
+        TxBody::check_len(reader.take_remaining().len())?;
+        let mut body = frame.payload;
+        body.drain(..TX_ID_BYTES);
+        Ok(Self::Tx { id, body })
+    }
+
     /// The stream kind this message travels on.
     #[cfg(test)]
     pub(crate) fn stream_kind(&self) -> u16 {

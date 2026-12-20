@@ -9,6 +9,7 @@ use zakura_chain::{
 use super::wire::{TxRelayMessage, MAX_HAVE_ENTRIES, MAX_TX_BYTES, TX_RELAY_STREAMS};
 use crate::zakura::{
     wire_codec::{
+        decode_frame, encode_frame,
         message_suite::{check_layout_carries_family, message_suite, MessageSample, Violation},
         WireError, WireMessage,
     },
@@ -178,5 +179,64 @@ fn a_served_frame_is_the_encoded_tx() {
         // The buffer holds no spare capacity beyond the frame.
         assert_eq!(frame.payload.capacity(), frame.payload.len());
         assert_eq!(Some(frame), Some(encoded));
+    }
+}
+
+/// A received `Tx` keeps its frame's payload as its body, so decoding a
+/// body allocates no second copy of it. Every message decodes to what it
+/// encoded.
+#[test]
+fn a_received_tx_body_is_its_frame_payload() {
+    for message in TxRelayMessage::samples() {
+        let frame = encode_frame(&message).expect("each sample fits its row");
+        let payload = frame.payload.as_ptr();
+        let received = TxRelayMessage::decode_received(frame).expect("each sample decodes");
+        if let TxRelayMessage::Tx { body, .. } = &received {
+            assert_eq!(body.as_ptr(), payload, "the body is the frame's buffer");
+        }
+        assert_eq!(received, message);
+    }
+}
+
+/// A `Tx` frame at each edge of its row decodes as `decode_frame` decodes
+/// it, with or without reserved flags.
+#[test]
+fn a_received_tx_at_its_row_edges_decodes_as_decode_frame_does() {
+    let tx = TxRelayMessage::Tx {
+        id: witnessed(1),
+        body: vec![1],
+    }
+    .message_type();
+    // A `u32` limit always fits a `usize` on the platforms the node runs on.
+    let largest = 64 + MAX_TX_BYTES as usize;
+    for len in [0, 63, 64, 65, largest, largest + 1] {
+        for flags in [0, 1] {
+            let frame = Frame {
+                message_type: tx,
+                flags,
+                payload: vec![7; len],
+            };
+            let expected = decode_frame::<TxRelayMessage>(&frame).ok();
+            assert_eq!(
+                TxRelayMessage::decode_received(frame).ok(),
+                expected,
+                "payload of {len} bytes, flags {flags}"
+            );
+        }
+    }
+}
+
+proptest! {
+    /// Any frame decodes to the message `decode_frame` finds in it, or to
+    /// no message when `decode_frame` rejects it.
+    #[test]
+    fn a_received_frame_decodes_as_decode_frame_does(
+        message_type in 0u16..=6,
+        flags in prop_oneof![Just(0u16), any::<u16>()],
+        payload in prop::collection::vec(any::<u8>(), 0..160),
+    ) {
+        let frame = Frame { message_type, flags, payload };
+        let expected = decode_frame::<TxRelayMessage>(&frame).ok();
+        prop_assert_eq!(TxRelayMessage::decode_received(frame).ok(), expected);
     }
 }

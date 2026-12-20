@@ -532,7 +532,7 @@ async fn queued_have_frames_reach_the_machine_as_one() {
 
     let open = session
         .routine
-        .data_frame(&have(&announced[0]), &mut data)
+        .data_frame(have(&announced[0]), &mut data)
         .await;
     assert!(open, "every frame decodes");
     assert!(data.try_recv().is_err(), "every queued frame is taken");

@@ -876,9 +876,12 @@ fn decoded_byte_totals_follow_raw_to_decoded_changes() {
 }
 
 /// A sequencer task with blocks 1 and 2 submitted from raw bodies on
-/// `BlockSync` leases, which decode onto Consensus. Returns the task, its
-/// action receiver, the submissions and each block's decoded bytes.
-async fn two_submitted_bodies() -> (
+/// `BlockSync` leases, which decode onto Consensus. Its memory pool reports
+/// its lease events to `observer`. Returns the task, its action receiver, the
+/// submissions and each block's decoded bytes.
+async fn two_submitted_bodies(
+    observer: Option<Arc<dyn crate::zakura::memory::PoolObserver>>,
+) -> (
     SequencerIO,
     mpsc::Receiver<BlockSyncAction>,
     Vec<Submitted>,
@@ -895,9 +898,10 @@ async fn two_submitted_bodies() -> (
     let (view_tx, _view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
     let mut task = SequencerIO::new(
         Sequencer::new(block::Height(0), 2),
-        Arc::new(WorkQueue::with_test_pool(
+        Arc::new(WorkQueue::new(
             block::Height(0),
-            ByteBudget::new(1 << 30),
+            ByteBudget::new(TWO_BODY_POOL_BYTES),
+            test_memory_pool(TWO_BODY_POOL_BYTES).with_observer(observer),
         )),
         Arc::new(PeerRegistry::new()),
         actions,
@@ -965,6 +969,9 @@ async fn two_submitted_bodies() -> (
     (task, actions_rx, submitted, decoded)
 }
 
+/// `BlockSync`'s cap and the shared space in [`two_submitted_bodies`]'s pool.
+const TWO_BODY_POOL_BYTES: u64 = 1 << 30;
+
 /// The bytes the pool's `BlockSync` and `Consensus` leases hold.
 fn block_leased(pool: &crate::zakura::memory::MemoryPool) -> u64 {
     use crate::zakura::memory::Consumer;
@@ -981,7 +988,7 @@ fn block_leased(pool: &crate::zakura::memory::MemoryPool) -> u64 {
 async fn detached_submissions_keep_their_leases_while_their_blocks_live() {
     use crate::zakura::memory::Consumer;
 
-    let (mut task, _actions_rx, submitted, decoded) = two_submitted_bodies().await;
+    let (mut task, _actions_rx, submitted, decoded) = two_submitted_bodies(None).await;
     let pool = task.work.memory_pool().clone();
     let leased = block_leased;
     assert!(
@@ -1060,7 +1067,7 @@ async fn detached_submissions_keep_their_leases_while_their_blocks_live() {
 async fn a_failed_apply_keeps_its_lease_while_verifier_work_holds_the_block() {
     use crate::zakura::memory::Consumer;
 
-    let (mut task, _actions_rx, mut submitted, decoded) = two_submitted_bodies().await;
+    let (mut task, _actions_rx, mut submitted, decoded) = two_submitted_bodies(None).await;
     let pool = task.work.memory_pool().clone();
     let (owner, source, token, block) = submitted.remove(0);
     let script_check = block.transaction(0).unwrap();
@@ -1109,6 +1116,100 @@ async fn a_failed_apply_keeps_its_lease_while_verifier_work_holds_the_block() {
     );
     drop(submitted);
     assert_eq!(block_leased(&pool), 0);
+}
+
+/// A committed block leaves the pipeline before the driver reports the
+/// commit, and state can still hold it then. The body's release drops its
+/// lease at once (F-902): no part moves to `BlockSync`, which the move would
+/// charge above its cap, and a full pool counts no unmoved drain.
+#[tokio::test]
+async fn a_committed_release_drops_its_lease_while_state_holds_the_block() {
+    use crate::zakura::memory::{Consumer, PoolEvent, PoolObserver};
+
+    /// The bytes moves from `Consensus` to `BlockSync` took.
+    #[derive(Debug, Default)]
+    struct MovedToBlockSync(std::sync::atomic::AtomicU64);
+
+    impl PoolObserver for MovedToBlockSync {
+        fn observe(&self, event: PoolEvent) {
+            if let PoolEvent::Moved {
+                from: Consumer::Consensus,
+                to: Consumer::BlockSync,
+                bytes,
+                ..
+            } = event
+            {
+                self.0
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    for shared_space_full in [false, true] {
+        let recorder = super::super::super::tests::gauge_recorder::GaugeRecorder::default();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let moved = Arc::new(MovedToBlockSync::default());
+        let (mut task, _actions_rx, mut submitted, _) =
+            two_submitted_bodies(Some(moved.clone())).await;
+        let pool = task.work.memory_pool().clone();
+        let filler = shared_space_full.then(|| {
+            pool.try_acquire(
+                Consumer::BlockSync,
+                None,
+                TWO_BODY_POOL_BYTES - pool.consumer_leased(Consumer::BlockSync),
+            )
+            .expect("block sync's cap is the whole shared space")
+        });
+        let filled = filler.as_ref().map_or(0, |filler| filler.bytes());
+
+        let (owner, source, token, state_block) = submitted.remove(0);
+        // The driver takes the committed block out of the pipeline, and then
+        // reports the commit while state still holds the block.
+        state_block.leave_pipeline();
+        let height = state_block.coinbase_height().unwrap();
+        let hash = state_block.hash();
+        let outcome = BlockApplyOutcome::committed(zakura_header_chain::VerifiedBodyEvidence {
+            hash,
+            evidence: zakura_header_chain::EvidenceId::from_digest([0xa4; 32]),
+        });
+        finish_apply(
+            &mut task,
+            owner,
+            source,
+            token,
+            height,
+            hash,
+            outcome,
+            BTreeSet::new(),
+            None,
+            Some((owner, zakura_header_chain::StateVersion::new(8))),
+            Some(owner.authority.body_work_epoch),
+        )
+        .await;
+
+        assert_eq!(task.payloads.entries.len(), 1, "block 1's body left");
+        assert_eq!(
+            block_leased(&pool) - filled,
+            task.payloads
+                .leases
+                .values()
+                .map(|(_, lease)| lease.bytes())
+                .sum::<u64>(),
+            "only block 2's body holds a lease while state holds block 1"
+        );
+        assert_eq!(
+            moved.0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "no part of a committed block's lease moves to block sync"
+        );
+        assert_eq!(
+            recorder.bytes("sync.block.consensus.drain_unmoved_bytes"),
+            0,
+            "a committed block's lease counts no unmoved drain"
+        );
+        drop(state_block);
+        drop(filler);
+    }
 }
 
 /// A submitted body as the driver receives it.

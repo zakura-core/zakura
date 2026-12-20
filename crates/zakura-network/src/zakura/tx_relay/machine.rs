@@ -1459,7 +1459,8 @@ impl RelayMachine {
     pub(crate) fn memory_freed(&mut self, now: Time, fits: impl FnMut(u64) -> bool) {
         self.now = self.now.max(now);
         let marks = Marks::of(&self.shared);
-        self.shared.wanted.memory_freed(fits);
+        let claimers = self.shared.reactor.fetchers();
+        self.shared.wanted.memory_freed(fits, claimers);
         let woken = self.owe(marks, None);
         self.wake(woken);
     }
@@ -1986,11 +1987,16 @@ impl RelayMachine {
                 _ => None,
             })
             .collect();
-        let refetching = wanted
+        let refetching: Vec<_> = wanted
             .entries()
             .filter(|(_, entry)| matches!(entry.memory, Memory::Refetching(_)))
-            .count();
-        let counts = (waiting.len() + refetching, waiting.len());
+            .collect();
+        let unclaimed = refetching.iter().filter(|(_, entry)| entry.claim.is_none());
+        let counts = (
+            waiting.len() + refetching.len(),
+            waiting.len(),
+            unclaimed.count(),
+        );
         assert_eq!(wanted.memory_counts(), counts, "relay/memory-counts");
         let smallest = waiting.iter().min().copied();
         assert_eq!(

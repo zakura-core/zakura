@@ -1105,6 +1105,88 @@ async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_
     }
 }
 
+/// `02 §5`: a woken id that no session can claim stops marking
+/// `Consumer::Tx` waiting, so rule 3 stops holding block sync to its share
+/// for a refetch with no body on its way (F-1157). When memory frees, the
+/// session's one-request window holds a request its peer leaves unanswered.
+#[tokio::test]
+async fn an_unclaimable_woken_id_gives_block_sync_its_ceiling_back() {
+    use crate::zakura::memory::{ConsumerSpec, LeaseDenied, PoolConfig};
+
+    let mut txs = transactions(2).into_iter().map(|tx| tx.transaction);
+    let (stuck, unanswered) = (txs.next().unwrap(), txs.next().unwrap());
+    let have = |tx: &UnminedTx| {
+        let size = u32::try_from(tx.size()).expect("fits u32");
+        TxRelayMessage::Have(vec![(tx.id(), size, Amount::zero())])
+    };
+    // `S` is all of the budget, and each consumer's share is half of it.
+    let budget = 1 << 20;
+    let memory_pool = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+    );
+    let waiting = || memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting;
+    let mut block_sync = memory_pool
+        .try_acquire(Consumer::BlockSync, None, budget)
+        .expect("block sync may borrow `S`");
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, handed) = wiring_with(handle, memory_pool.clone());
+    let reactor = tokio::spawn(run_reactor(
+        wiring.node.clone(),
+        wiring.pool.reader(),
+        memory_pool.clone(),
+        wiring.may_cool.clone(),
+        wiring.base,
+        handed,
+    ));
+    let mut session = Session::open(&wiring);
+    session
+        .deliver(TxRelayMessage::Hello {
+            serves: 1,
+            max_tx_bytes: MAX_TX_BYTES,
+        })
+        .await;
+    session.deliver(have(&stuck)).await;
+    let _hold = grant(&mut session, &mut inbox, stuck.id(), 1).await;
+    session
+        .deliver(TxRelayMessage::Tx {
+            id: stuck.id(),
+            body: wire(&stuck),
+        })
+        .await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Released(ReservationId(1))
+    ));
+    assert!(waiting(), "contention marks Tx waiting");
+    session.deliver(have(&unanswered)).await;
+    let _unanswered = grant(&mut session, &mut inbox, unanswered.id(), 2).await;
+    let _ = futures::FutureExt::now_or_never(session.routine.wake.notified());
+
+    // Block sync returns the stuck body's bytes and stays above its share,
+    // so rule 3 keeps it from borrowing them back.
+    block_sync.shrink_by(stuck.size().try_into().expect("fits u64"));
+    assert_eq!(
+        memory_pool.try_acquire(Consumer::BlockSync, None, 1).err(),
+        Some(LeaseDenied::BelowShareWaiting)
+    );
+    tokio::time::timeout(Duration::from_secs(5), session.routine.wake.notified())
+        .await
+        .expect("the reactor task wakes the session");
+    session.routine.tick();
+
+    assert!(!waiting(), "the unclaimed refetch marks nothing");
+    assert!(
+        memory_pool
+            .try_acquire(Consumer::BlockSync, None, 1)
+            .is_ok(),
+        "block sync borrows again"
+    );
+    reactor.abort();
+}
+
 /// `02 §5`: a refetch leases all that its body needs when the body arrives,
 /// so the pool decides the whole body under the rule its memory wait asked
 /// about.

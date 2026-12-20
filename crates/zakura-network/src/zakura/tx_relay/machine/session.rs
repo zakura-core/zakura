@@ -857,6 +857,7 @@ impl PeerMachine {
             return;
         }
         self.fill(shared, pool);
+        shared.wanted.stepped(self.session);
         self.drop_stale_timers();
     }
 
@@ -1147,6 +1148,7 @@ impl PeerMachine {
         if let Some(next) = shared.reactor.end(peer, session, handed) {
             shared.node.push(NodeEffect::Go(next));
         }
+        shared.wanted.stepped(session);
     }
 
     /// This session got the go: it announces the whole pool, less what its

@@ -1952,6 +1952,40 @@ fn an_unclaimable_woken_id_holds_no_other_waiting_id_back() {
     assert_eq!(bench.machine.wanted().memory_wait(), None);
 }
 
+/// `02 §5`: a woken id that no session can claim has no body on its way,
+/// so once every session looked at it, it no longer marks `Consumer::Tx`
+/// waiting (F-1157). Its only peer fills its one-request window with a
+/// request it leaves unanswered. Once the peer answers it, the session
+/// claims the id, and the claim marks `Consumer::Tx` waiting again.
+#[test]
+fn an_unclaimable_woken_id_ends_the_memory_wait() {
+    let mut bench = Bench::new();
+    let (stuck_id, unanswered) = (bench.id(0), bench.id(1));
+    let stuck = bench.connect(1, false);
+    bench.hello(stuck, hello_of(1, MAX_TX_BYTES));
+    bench.have(stuck, &[stuck_id]);
+    bench.fetch(stuck, stuck_id);
+    let refusal = Unfunded::Contended(u64::from(SIZE));
+    assert!(!bench.arrived_funded(stuck, stuck_id, SIZE, Err(refusal)));
+    bench.have(stuck, &[unanswered]);
+    bench.fetch(stuck, unanswered);
+    assert!(bench.machine.wanted().short_of_memory());
+
+    bench.memory_freed();
+    assert!(called(&bench).is_empty(), "the full window claims nothing");
+    assert!(
+        !bench.machine.wanted().short_of_memory(),
+        "the unclaimed refetch marks nothing"
+    );
+
+    bench.not_found(stuck, unanswered);
+    assert_eq!(called(&bench), vec![stuck_id]);
+    assert!(
+        bench.machine.wanted().short_of_memory(),
+        "the claimed refetch marks Tx waiting"
+    );
+}
+
 /// A refetch whose body finds no memory at its arrival knows only its wire
 /// bytes. Its id keeps waiting for all the decoded bytes its body needed
 /// before, so room for the wire bytes alone wakes nothing.

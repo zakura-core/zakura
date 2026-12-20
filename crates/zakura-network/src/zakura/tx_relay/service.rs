@@ -316,12 +316,11 @@ struct Node {
 }
 
 impl Node {
-    /// Marks `memory_pool`'s `Consumer::Tx` waiting while a wanted id waits
-    /// for memory that other consumers hold, or is fetched again after it
-    /// did, and stops once none is (`02 §5`). Rule 3 then holds the
-    /// consumers above their shares back for `Consumer::Tx` while it is
-    /// below its share. A body refused by `Consumer::Tx`'s own cap, or by
-    /// its peer's part, marks nothing.
+    /// Marks `memory_pool`'s `Consumer::Tx` waiting while the wanted table is
+    /// short of memory (`WantedIds::short_of_memory`), and stops once it
+    /// isn't (`02 §5`). Rule 3 then holds the consumers above their shares
+    /// back for `Consumer::Tx` while it is below its share. A body refused
+    /// by `Consumer::Tx`'s own cap, or by its peer's part, marks nothing.
     fn mark_tx_waiting(&mut self, memory_pool: &MemoryPool) {
         if !self.shared.wanted.short_of_memory() {
             self.tx_wait = None;
@@ -1942,9 +1941,11 @@ fn memory_freed(node: &Arc<Mutex<Node>>, memory_pool: &MemoryPool) {
         let mut node = node.lock().expect("the node is never poisoned");
         let node = &mut *node;
         let marks = Marks::of(&node.shared);
-        node.shared
-            .wanted
-            .memory_freed(|need| memory_pool.poll_available(Consumer::Tx, need).is_ok());
+        let claimers = node.shared.reactor.fetchers();
+        node.shared.wanted.memory_freed(
+            |need| memory_pool.poll_available(Consumer::Tx, need).is_ok(),
+            claimers,
+        );
         node.mark_tx_waiting(memory_pool);
         route(node, marks, None)
     };

@@ -13,7 +13,7 @@
 //! id it holds again.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 
@@ -83,7 +83,8 @@ pub(crate) enum Memory {
     Waiting(u64),
     /// `Consumer::Tx` could lease the bytes it waited for. It stays so, with
     /// the bytes its next body needs, until a claim on it ends or a body of
-    /// it goes to the pool.
+    /// it goes to the pool. Until a session claims it, no body is on its
+    /// way. See [`WantedIds::short_of_memory`].
     Refetching(u64),
 }
 
@@ -147,6 +148,11 @@ pub(crate) struct WantedIds {
     openings: u64,
     /// Entries whose memory is not [`Memory::Fine`].
     short: usize,
+    /// Entries in [`Memory::Refetching`] that no session claims.
+    unclaimed_refetches: usize,
+    /// The sessions that may claim and haven't stepped since the last wake
+    /// moved entries to [`Memory::Refetching`].
+    unstepped: BTreeSet<SessionId>,
     /// How many entries wait for memory with each need, in bytes, smallest
     /// first. See [`Memory::Waiting`].
     waiting: BTreeMap<u64, usize>,
@@ -241,6 +247,9 @@ impl WantedIds {
         assert!(entry.claim.is_none(), "one claim per id");
         entry.claim = Some(session);
         entry.waits_for_other = false;
+        if matches!(entry.memory, Memory::Refetching(_)) {
+            self.unclaimed_refetches -= 1;
+        }
         self.note(id);
     }
 
@@ -331,14 +340,15 @@ impl WantedIds {
         };
         let need = entry.memory.need().map_or(bytes, |had| had.max(bytes));
         let was = std::mem::replace(&mut entry.memory, Memory::Waiting(need));
-        self.recount(was, Memory::Waiting(need));
+        self.recount(was, Memory::Waiting(need), true);
         self.end_claim(id, generation, session, now, false, false);
     }
 
     /// Memory freed for waiting entries' bodies. Each entry whose need
     /// `fits` may be claimed again where it stood in line, and stays
     /// [`Memory::Refetching`] until a claim on it ends or a body of it is
-    /// submitted. The others keep waiting.
+    /// submitted. The others keep waiting. `claimers` are the sessions that
+    /// may claim, each of which looks at the woken entries in its next step.
     ///
     /// The wake keeps no memory for the entries it moves. Each body's lease
     /// decides at its arrival, so an entry that no session can fetch, or
@@ -348,7 +358,11 @@ impl WantedIds {
     /// `fits` is asked about each need, smallest first, until it says no.
     /// A pool's room fits every need up to some size, so the needs past the
     /// first that doesn't fit don't fit either.
-    pub(crate) fn memory_freed(&mut self, mut fits: impl FnMut(u64) -> bool) {
+    pub(crate) fn memory_freed(
+        &mut self,
+        mut fits: impl FnMut(u64) -> bool,
+        claimers: impl IntoIterator<Item = SessionId>,
+    ) {
         let needs = self.waiting.keys().copied();
         let Some(largest) = needs.take_while(|need| fits(*need)).last() else {
             return;
@@ -357,6 +371,13 @@ impl WantedIds {
             Memory::Waiting(need) if need <= largest => Some(Memory::Refetching(need)),
             _ => None,
         });
+        self.unstepped = claimers.into_iter().collect();
+    }
+
+    /// `session` stepped, or ended, so it claimed every woken entry it
+    /// could. See [`Self::short_of_memory`].
+    pub(crate) fn stepped(&mut self, session: SessionId) {
+        self.unstepped.remove(&session);
     }
 
     /// Nothing is fetched now, so no entry is short of memory, and a waiting
@@ -370,16 +391,17 @@ impl WantedIds {
     /// Moves every entry to the memory that `to` gives for its memory, and
     /// leaves an entry for which it gives none.
     fn move_memory(&mut self, to: impl Fn(Memory) -> Option<Memory>) {
-        let moved: Vec<(UnminedTxId, Memory, Memory)> = self
+        let moved: Vec<(UnminedTxId, Memory, Memory, bool)> = self
             .entries
             .iter_mut()
             .filter_map(|(id, entry)| {
                 let now = to(entry.memory)?;
-                Some((*id, std::mem::replace(&mut entry.memory, now), now))
+                let was = std::mem::replace(&mut entry.memory, now);
+                Some((*id, was, now, entry.claim.is_some()))
             })
             .collect();
-        for (id, was, now) in moved {
-            self.recount(was, now);
+        for (id, was, now, claimed) in moved {
+            self.recount(was, now, claimed);
             self.note(id);
         }
     }
@@ -394,7 +416,8 @@ impl WantedIds {
             return;
         };
         let was = std::mem::take(&mut entry.memory);
-        self.recount(was, Memory::Fine);
+        let claimed = entry.claim.is_some();
+        self.recount(was, Memory::Fine, claimed);
     }
 
     /// The bytes the next body of `id` in `generation` needs, while the id
@@ -407,12 +430,20 @@ impl WantedIds {
         }
     }
 
-    /// Whether an entry waits for memory that other consumers hold, or is
-    /// fetched again after it did. The IO marks `Consumer::Tx` waiting
-    /// meanwhile, so rule 3 holds consumers above their shares back for it
-    /// (`02 §5`).
+    /// Whether `Consumer::Tx` waits for memory: an entry waits for memory
+    /// that other consumers hold, or a session claimed an entry to fetch it
+    /// again after it did. The IO marks `Consumer::Tx` waiting meanwhile, so
+    /// rule 3 holds consumers above their shares back for it (`02 §5`).
+    ///
+    /// A woken entry that no session claims has no body on its way, so it
+    /// counts only until every session that may claim has stepped since the
+    /// wake. A session that can claim it does so in that step, so the room
+    /// stays held from the wake to the claim. One that can't, such as one
+    /// whose window is full, would otherwise hold other consumers back for
+    /// no lease.
     pub(crate) fn short_of_memory(&self) -> bool {
-        self.short > 0
+        let unclaimed = self.unclaimed_refetches;
+        self.short > unclaimed || (unclaimed > 0 && !self.unstepped.is_empty())
     }
 
     /// The fewest bytes `Consumer::Tx` must be able to lease before a
@@ -421,12 +452,19 @@ impl WantedIds {
         self.waiting.keys().next().copied()
     }
 
-    /// Counts an entry whose memory went from `was` to `now`.
-    fn recount(&mut self, was: Memory, now: Memory) {
+    /// Counts an entry whose memory went from `was` to `now`, which a
+    /// session claims if `claimed`.
+    fn recount(&mut self, was: Memory, now: Memory, claimed: bool) {
         let short = |memory| usize::from(memory != Memory::Fine);
         self.short = (self.short + short(now))
             .checked_sub(short(was))
             .expect("an entry that was short is counted");
+        if !claimed {
+            let refetch = |memory| usize::from(matches!(memory, Memory::Refetching(_)));
+            self.unclaimed_refetches = (self.unclaimed_refetches + refetch(now))
+                .checked_sub(refetch(was))
+                .expect("an unclaimed refetch is counted");
+        }
         if let Memory::Waiting(need) = was {
             let count = self
                 .waiting
@@ -478,7 +516,7 @@ impl WantedIds {
             entry.retry_at = now.saturating_add(delay);
         }
         if let Some(was) = refetched {
-            self.recount(was, Memory::Fine);
+            self.recount(was, Memory::Fine, true);
         }
         self.note(id);
         self.collect(id);
@@ -606,7 +644,7 @@ impl WantedIds {
     /// Takes `id`'s entry out of the table and its counts.
     fn remove(&mut self, id: UnminedTxId) {
         if let Some(entry) = self.entries.remove(&id) {
-            self.recount(entry.memory, Memory::Fine);
+            self.recount(entry.memory, Memory::Fine, entry.claim.is_some());
         }
     }
 
@@ -685,9 +723,14 @@ impl WantedIds {
         self.entries.iter()
     }
 
-    /// How many entries are short of memory, and how many of them wait.
-    pub(crate) fn memory_counts(&self) -> (usize, usize) {
-        (self.short, self.waiting.values().sum())
+    /// How many entries are short of memory, how many of them wait, and how
+    /// many are refetches no session claims.
+    pub(crate) fn memory_counts(&self) -> (usize, usize, usize) {
+        (
+            self.short,
+            self.waiting.values().sum(),
+            self.unclaimed_refetches,
+        )
     }
 
     /// The session holding the probe permit, with its backoff's name.

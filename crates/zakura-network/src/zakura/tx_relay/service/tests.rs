@@ -1055,14 +1055,24 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     assert_eq!(reservation.tx_lease_bytes(), Some(decoded));
     assert_eq!(tx_leased(&memory_pool), decoded);
 
+    // The session's own loop hears the release, with no other input.
+    let Session {
+        routine,
+        cancel: _cancel,
+        data: _data,
+        _state,
+        _reports,
+        ..
+    } = full;
+    let (_to_data, data_recv) = framed_channel(8);
+    let (_to_state, state_recv) = framed_channel(8);
+    let run = tokio::spawn(routine.run(data_recv, state_recv));
     drop(held);
-    tokio::time::timeout(Duration::from_secs(5), full.routine.part_wake.notified())
-        .await
-        .expect("the release wakes the session");
-    full.routine.part_freed();
-    assert!(!full.routine.machine.state.part_full);
-    let _refetch = grant(&mut full, &mut inbox, id_a, 3).await;
-    assert!(full.routine.machine.state.requests.contains_key(&id_a));
+    let PoolCommand::Reserve { tx_id, .. } = next_command(&mut inbox).await else {
+        panic!("the session asks for the id again");
+    };
+    assert_eq!(tx_id, id_a);
+    run.abort();
 }
 
 /// `02 §5`: a body that finds no memory at its arrival because block sync

@@ -392,6 +392,16 @@ impl WantedIds {
         self.recount(was, Memory::Fine);
     }
 
+    /// The bytes the next body of `id` in `generation` needs, while the id
+    /// is fetched again after it waited for memory
+    /// ([`Memory::Refetching`]).
+    pub(crate) fn refetch_need(&self, id: UnminedTxId, generation: EntryGen) -> Option<u64> {
+        match self.current(id, generation)?.memory {
+            Memory::Refetching(need) => Some(need),
+            Memory::Fine | Memory::Waiting(_) => None,
+        }
+    }
+
     /// Whether an entry waits for memory that other consumers hold, or is
     /// fetched again after it did. The IO marks `Consumer::Tx` waiting
     /// meanwhile, so rule 3 holds consumers above their shares back for it

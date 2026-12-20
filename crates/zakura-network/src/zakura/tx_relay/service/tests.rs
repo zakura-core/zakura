@@ -1105,6 +1105,91 @@ async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_
     }
 }
 
+/// `02 §5`: a refetch leases all that its body needs when the body arrives,
+/// so the pool decides the whole body under the rule its memory wait asked
+/// about.
+///
+/// `Consumer::Tx` sits half a wire size below its share, block sync waits
+/// below its share, and `S` has room. The first body's wire lease takes Tx
+/// past its share, so rule 3 refuses the growth to the decoded size. The
+/// refusal returns the wire bytes, and from there the pool can lease the
+/// whole body, so the reactor task wakes the id at once. The refetch leases
+/// the whole body in one call from below Tx's share, and the body reaches
+/// the core. Leasing its wire bytes first would meet the same refusal on
+/// every refetch.
+#[tokio::test]
+async fn a_refetch_leases_its_whole_body_when_it_arrives() {
+    use crate::zakura::memory::{ConsumerSpec, PoolConfig};
+
+    let tx = transactions(1).remove(0).transaction;
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
+    let decoded = tx.transaction().retained_memory_size_bytes();
+    // `S` is all of the budget, and each consumer's share is half of it.
+    let budget = 1 << 20;
+    let share = budget / 2;
+    let memory_pool = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+    );
+    let _tx_held = memory_pool
+        .try_acquire(Consumer::Tx, None, share - u64::from(size) / 2)
+        .expect("`S` has room");
+    let _block_sync_waits = memory_pool.wait_token(Consumer::BlockSync);
+    assert!(memory_pool.poll_available(Consumer::Tx, decoded).is_ok());
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, handed) = wiring_with(handle, memory_pool.clone());
+    let reactor = tokio::spawn(run_reactor(
+        wiring.node.clone(),
+        wiring.pool.reader(),
+        memory_pool.clone(),
+        wiring.may_cool.clone(),
+        wiring.base,
+        handed,
+    ));
+    let mut session = Session::open(&wiring);
+    session.deliver(hello()).await;
+    session
+        .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
+        .await;
+    let hold = grant(&mut session, &mut inbox, id, 1).await;
+    session
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    assert!(
+        matches!(
+            next_command(&mut inbox).await,
+            PoolCommand::Released(ReservationId(1))
+        ),
+        "rule 3 refuses the first body's growth"
+    );
+    drop(hold);
+    lease_ended(&mut session).await;
+
+    // The whole body fits from where the refusal left Tx, so the reactor
+    // task wakes the session to fetch the id again.
+    tokio::time::timeout(Duration::from_secs(5), session.routine.wake.notified())
+        .await
+        .expect("the reactor task wakes the session");
+    session.routine.tick();
+    let _hold = grant(&mut session, &mut inbox, id, 2).await;
+    session
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    let PoolCommand::Submit { reservation, .. } = next_command(&mut inbox).await else {
+        panic!("the refetched body is submitted, not refused again");
+    };
+    assert_eq!(reservation.tx_lease_bytes(), Some(decoded));
+    reactor.abort();
+}
+
 /// `02 §5`: a body whose decoded bytes exceed all that `Consumer::Tx` can
 /// ever lease, its floor and all of `S`, never fits. Its id waits a retry
 /// delay, as one refused by the consumer's own cap does. It never waits for

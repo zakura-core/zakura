@@ -1268,7 +1268,7 @@ impl Routine {
                 // A body with no reservation is late or unrequested, and the
                 // machine reads neither.
                 let funded = reservation.map_or(Err(Unfunded::OwnLimit), |reservation| {
-                    self.lease_body(reservation, size)
+                    self.lease_body(id, reservation, size)
                 });
                 // The body is judged as of when it arrived, before and after
                 // it decodes. A body on time when it came is not late because
@@ -1359,16 +1359,32 @@ impl Routine {
         }
     }
 
-    /// Leases `size` bytes of `Consumer::Tx` for the body that arrived for
-    /// the fetch under `reservation`, charges them to the peer's part, and
-    /// holds the lease until the core ends it. Returns why not if it did
-    /// not.
-    fn lease_body(&mut self, reservation: ReservationId, size: u32) -> Result<(), Unfunded> {
+    /// Leases `Consumer::Tx` bytes for the body of `id`, `size` bytes on the
+    /// wire, that arrived for the fetch under `reservation`, charges them to
+    /// the peer's part, and holds the lease until the core ends it. Returns
+    /// why not if it did not.
+    ///
+    /// A refetch of an id that waited for memory leases all that its body
+    /// needs at once. The pool then decides the whole body under the rule
+    /// that the memory wait asked about. Leasing the wire bytes first and
+    /// growing them later could pass that wait and still be refused, so the
+    /// id would be fetched again for the same refusal.
+    fn lease_body(
+        &mut self,
+        id: UnminedTxId,
+        reservation: ReservationId,
+        size: u32,
+    ) -> Result<(), Unfunded> {
+        let need = self.machine.state.requests.get(&id).and_then(|request| {
+            let node = self.wiring.node.lock().expect("the node is never poisoned");
+            node.shared.wanted.refetch_need(id, request.generation)
+        });
+        let bytes = need.map_or(size.into(), |need| need.max(size.into()));
         let Some(held) = self.reservations.get_mut(&reservation) else {
             return Err(Unfunded::OwnLimit);
         };
         let peer = self.machine.state.peer;
-        let lease = TxLease::take(&self.wiring, peer, self.io.connection.1, size.into())?;
+        let lease = TxLease::take(&self.wiring, peer, self.io.connection.1, bytes)?;
         let ended = held.take_tx_lease_end();
         self.tx_leases.insert(reservation, lease);
         self.calls.push(Box::pin(async move {

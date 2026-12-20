@@ -396,6 +396,7 @@ impl Services {
             vec![ZakuraServiceId::discovery(), ZakuraServiceId::header_sync()],
             handshake,
             limits.max_connections,
+            limits.total_connections(),
             0,
             supervisor.subscribe(),
         )

@@ -612,6 +612,7 @@ mod tests {
             default_advertised_services(),
             &ZakuraHandshakeConfig::for_network(&zakura_chain::parameters::Network::Mainnet),
             92,
+            92 + crate::zakura::MAX_PREFERRED_GATEWAYS,
             0,
             connected,
         )

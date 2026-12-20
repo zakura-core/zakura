@@ -90,6 +90,7 @@ async fn a_seed_is_dialed_at_its_record_address_too() {
         discovery::default_advertised_services(),
         &ZakuraHandshakeConfig::for_network(&regtest),
         dialer.limits().max_connections,
+        dialer.limits().total_connections(),
         0,
         watch::channel(Vec::new()).1,
     )

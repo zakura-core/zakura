@@ -26,6 +26,7 @@ pub fn build_discovery_handle(
     advertised_services: Vec<ZakuraServiceId>,
     handshake: &ZakuraHandshakeConfig,
     max_zakura_connections: usize,
+    admitted_connections: usize,
     bootstrap_peer_count: usize,
     connected: watch::Receiver<Vec<ZakuraPeerId>>,
 ) -> Result<ZakuraDiscoveryHandle, DiscoveryWireError> {
@@ -36,6 +37,7 @@ pub fn build_discovery_handle(
         advertised_services,
         handshake,
         max_zakura_connections,
+        admitted_connections,
         bootstrap_peer_count,
         connected,
     )

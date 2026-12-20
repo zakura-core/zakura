@@ -5,9 +5,7 @@ use std::net::SocketAddr;
 use zakura_quic::NodeSecretKey;
 use zakura_rt::sync::watch;
 
-use crate::zakura::{
-    ServicePeerLimits, ZakuraHandshakeConfig, ZakuraPeerId, MAX_PREFERRED_GATEWAYS,
-};
+use crate::zakura::{ServicePeerLimits, ZakuraHandshakeConfig, ZakuraPeerId};
 
 use super::protocol::{
     DiscoveryWireError, ZakuraDiscoveryConfig, ZakuraDiscoveryHandle, ZakuraDiscoveryLocalConfig,
@@ -35,6 +33,13 @@ pub(crate) fn effective_discovery_connection_headroom(bootstrap_peer_count: usiz
 /// negotiated network parameters. With a `sequence_file`, the handle seeds its
 /// first self-record sequence from the stored one and stores each sequence it
 /// authors.
+///
+/// `max_zakura_connections` is the ordinary connection cap, which sets
+/// discovery's soft cap. `admitted_connections` is every connection the node
+/// admits, preferred gateways' places included
+/// ([`ZakuraLocalLimits::total_connections`](crate::zakura::ZakuraLocalLimits::total_connections)).
+/// Every one of them may run a discovery session, so the unset peer caps
+/// resolve to it, as header sync's and block sync's do.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_discovery_handle(
     secret_key: NodeSecretKey,
@@ -43,6 +48,7 @@ pub(crate) fn build_discovery_handle(
     advertised_services: Vec<ZakuraServiceId>,
     handshake: &ZakuraHandshakeConfig,
     max_zakura_connections: usize,
+    admitted_connections: usize,
     bootstrap_peer_count: usize,
     connected: watch::Receiver<Vec<ZakuraPeerId>>,
 ) -> Result<ZakuraDiscoveryHandle, DiscoveryWireError> {
@@ -61,13 +67,7 @@ pub(crate) fn build_discovery_handle(
         discovery_connection_headroom: effective_discovery_connection_headroom(
             bootstrap_peer_count,
         ),
-        // Every connection may run a discovery session, a preferred
-        // gateway's included, so the unset peer caps resolve to every
-        // connection the node admits, as `ZakuraLocalLimits::total_connections`
-        // counts them.
-        peer_limits: ServicePeerLimits::default().resolved_for_connections(
-            max_zakura_connections.saturating_add(MAX_PREFERRED_GATEWAYS),
-        ),
+        peer_limits: ServicePeerLimits::default().resolved_for_connections(admitted_connections),
         ..ZakuraDiscoveryConfig::default()
     };
     let handle = ZakuraDiscoveryHandle::new(local_config, config, connected)?;
@@ -100,6 +100,7 @@ mod tests {
             default_advertised_services(),
             &ZakuraHandshakeConfig::for_network(&Network::Mainnet),
             8,
+            8,
             0,
             connected,
         )
@@ -108,11 +109,15 @@ mod tests {
         assert_eq!(file().load(), Some(stored + 1));
     }
 
-    /// Review 4986063963 (F-1140): production discovery caps its sessions in
-    /// each direction at every connection the node admits, preferred
-    /// gateways' places included, and not at the 256 fallback for unset caps.
+    /// Review 4986063963 (F-1140): discovery caps its sessions in each
+    /// direction at every connection the node admits, preferred gateways'
+    /// places included, as production passes them, and not at the 256
+    /// fallback for unset caps.
     #[test]
     fn discovery_peer_caps_follow_the_node_connection_cap() {
+        let mut config = crate::Config::default();
+        config.zakura.max_connections = Some(300);
+        let limits = crate::zakura::ZakuraLocalLimits::from_config(&config);
         let (_connected_tx, connected) = watch::channel(Vec::new());
         let handle = build_discovery_handle(
             NodeSecretKey::generate(),
@@ -120,13 +125,15 @@ mod tests {
             Vec::new(),
             default_advertised_services(),
             &ZakuraHandshakeConfig::for_network(&Network::Mainnet),
-            300,
+            limits.max_connections,
+            limits.total_connections(),
             0,
             connected,
         )
         .unwrap();
         let snapshot = handle.peer_snapshot();
-        let admitted = 300 + MAX_PREFERRED_GATEWAYS;
+        let admitted = limits.total_connections();
+        assert!(admitted > 300, "the gateways' places count: {admitted}");
         assert_eq!(snapshot.inbound_slots_free, admitted);
         assert_eq!(snapshot.outbound_slots_free, admitted);
     }

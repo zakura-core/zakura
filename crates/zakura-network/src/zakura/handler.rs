@@ -6358,6 +6358,7 @@ async fn spawn_zakura_endpoint_inner(
         provided_services_with_custom(&custom_services),
         &handshake_config,
         limits.max_connections,
+        limits.total_connections(),
         remote_bootstrap_peer_count(&config.zakura.bootstrap_peers, local_node_id),
         supervisor.subscribe(),
     )?;
@@ -9191,6 +9192,7 @@ mod tests {
                 Vec::new(),
                 &ZakuraHandshakeConfig::for_network_with_dev_cohort(&config.network, None),
                 config.zakura.effective_max_connections(),
+                ZakuraLocalLimits::from_config(config).total_connections(),
                 0,
                 connected,
             )
@@ -10593,6 +10595,7 @@ mod tests {
             crate::zakura::discovery::default_advertised_services(),
             &handshake,
             limits.max_connections,
+            limits.total_connections(),
             0,
             endpoint.supervisor().subscribe(),
         )?;

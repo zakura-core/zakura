@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(
             artifact.runtime_binary_url,
             format!(
-                "https://github.com/valargroup/zcashd/releases/download/{tag}/zcashd-zebra-compat-{tag}-linux-x86_64",
+                "https://github.com/valargroup/zcashd/releases/download/{tag}/zcashd-zakura-compat-{tag}-linux-x86_64",
                 tag = EMBEDDED_ZCASHD_RELEASE_MANIFEST.release_tag
             )
         );

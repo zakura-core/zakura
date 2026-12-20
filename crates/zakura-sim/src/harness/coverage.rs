@@ -212,6 +212,10 @@ const fn header_unreachable(
 /// patch no longer applied or its input no longer reached the bug.
 const REMOVED_BY_2604: &str = "#2604 removed its planted case; #2639 re-evaluates it";
 
+/// The bypass of a memory-pool property: the memory budget PR adds no
+/// planted case for it.
+const NO_MEMORY_PLANTED_CASE: &str = "the memory budget PR adds no planted case; #1970 tracks one";
+
 /// The scripted bypass that violates every header-sync generated ID.
 const HEADER_BYPASS: Bypass = Bypass::Test(sim_test(
     HEADER_WITNESSES,
@@ -1450,24 +1454,13 @@ pub static COVERAGE: &[Coverage] = &[
         ),
         bypass: Bypass::Pending(REMOVED_BY_2604),
     },
-    // The stuck floor's witness test is ignored, since one debug run takes
-    // minutes. `cargo xtask planted` runs its seed unpatched as a
-    // witness test that expects a hold, before it runs the patch.
     Coverage {
         property: crate::domain::block_sync::RETAINED_BYTE_BOUND,
         passing: passes(
             "tests/block_resource_properties.rs",
             "honest_runs_hold_every_resource_bound_a_b_a",
         ),
-        bypass: Bypass::Planted("wide-commit-window"),
-    },
-    Coverage {
-        property: crate::domain::block_sync::RESERVED_BYTE_BOUND,
-        passing: passes(
-            "tests/block_resource_properties.rs",
-            "the_paused_handoffs_input_holds_reserved_byte_bound",
-        ),
-        bypass: Bypass::Planted("above-floor-charge"),
+        bypass: Bypass::Pending(NO_MEMORY_PLANTED_CASE),
     },
     Coverage {
         property: crate::domain::block_sync::BUDGET_LEDGERS_AGREE,
@@ -1477,25 +1470,45 @@ pub static COVERAGE: &[Coverage] = &[
         ),
         bypass: Bypass::Planted("handoff-keeps-charge"),
     },
-    // The above-window witness test is ignored, since one debug run takes
-    // over a minute, and runs only on demand. `cargo xtask planted` runs its
-    // committed input unpatched as a witness test that expects a hold, before
-    // it runs the patch.
     Coverage {
-        property: crate::domain::block_sync::LOOKAHEAD_OVERSHOOT_BOUND,
-        passing: Passing::Test(on_demand_test(
-            "tests/block_resource_properties.rs",
-            "the_above_window_input_holds_lookahead_overshoot_bound",
-        )),
-        bypass: Bypass::Planted("omit-outstanding-estimates"),
+        property: crate::domain::memory_pool::POOL_BOUNDED,
+        passing: passes(
+            "tests/memory_pool_gauge.rs",
+            "pool_gauge_bounds_and_teardown_hold_on_sync",
+        ),
+        bypass: Bypass::Pending(NO_MEMORY_PLANTED_CASE),
     },
     Coverage {
-        property: crate::domain::block_sync::TEARDOWN_RETURNS_BASELINE,
+        property: crate::domain::memory_pool::TEARDOWN_RETURNS_ZERO,
+        passing: passes(
+            "tests/memory_pool_gauge.rs",
+            "pool_teardown_returns_zero_after_peers_leave",
+        ),
+        bypass: Bypass::Pending(NO_MEMORY_PLANTED_CASE),
+    },
+    Coverage {
+        property: crate::domain::memory_pool::SESSIONS_WITHIN_SHARE,
+        passing: passes(
+            "tests/memory_pool_gauge.rs",
+            "sessions_stay_within_share_at_small_budget_with_mixed_reactors",
+        ),
+        bypass: Bypass::Pending(NO_MEMORY_PLANTED_CASE),
+    },
+    Coverage {
+        property: crate::domain::memory_pool::CONSENSUS_ONCE_PER_HEIGHT,
         passing: passes(
             "tests/block_resource_properties.rs",
-            "block_sync_teardown_returns_baseline",
+            "the_floor_churn_holds_the_pool_and_ledger_bounds",
         ),
-        bypass: Bypass::Planted("skip-return-on-drop"),
+        bypass: Bypass::Pending(NO_MEMORY_PLANTED_CASE),
+    },
+    Coverage {
+        property: crate::domain::memory_pool::TIP_NEVER_WAITS,
+        passing: passes(
+            "tests/memory_witnesses.rs",
+            "tip_never_waits_under_full_bulk_saturation",
+        ),
+        bypass: Bypass::Pending(NO_MEMORY_PLANTED_CASE),
     },
     Coverage {
         property: crate::domain::block_sync_semantic::SUBMIT_ONLY_REQUESTED,
@@ -1549,14 +1562,6 @@ pub static COVERAGE: &[Coverage] = &[
             "a_replaced_connection_reopens_every_service_under_fresh_ids",
         ),
         bypass: Bypass::Planted("stream-scoped-session-ids"),
-    },
-    Coverage {
-        property: crate::domain::cross::TEARDOWN_RETURNS_BASELINE,
-        passing: passes(
-            "tests/sync_properties.rs",
-            "teardown_across_held_work_returns_baseline",
-        ),
-        bypass: Bypass::Planted("leaked-reservation-entry"),
     },
     Coverage {
         property: crate::domain::session::STALLED_SERVICE_ISOLATED,
@@ -1700,50 +1705,54 @@ pub static COVERAGE: &[Coverage] = &[
         "fault_close_names_a_broken_row_holds_in_its_witness",
         "fault_close_names_a_broken_row_breaks_in_its_bypass",
     ),
-    tx_relay_table("tx-relay/s9v1/conformant-never-closes"),
-    tx_relay_table("tx-relay/s9v1/undeclared-type-closes"),
-    tx_relay_table("tx-relay/s9v1/have/reserved-flags-closes"),
-    tx_relay_table("tx-relay/s9v1/have/short-payload-closes"),
-    tx_relay_table("tx-relay/s9v1/have/long-payload-closes"),
+    tx_relay_table("tx-relay/s9v3/conformant-never-closes"),
+    tx_relay_table("tx-relay/s9v3/undeclared-type-closes"),
+    tx_relay_table("tx-relay/s9v3/have/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s9v3/have/short-payload-closes"),
+    tx_relay_table("tx-relay/s9v3/have/long-payload-closes"),
     tx_relay_unreachable(
-        "tx-relay/s9v1/have/over-rate-closes",
+        "tx-relay/s9v3/have/over-rate-closes",
         "no peer can tell which flooded Have overran the node's byte bucket: the node refills it while it reads the flood, by an amount the run's schedule sets",
     ),
-    tx_relay_table("tx-relay/s9v1/have/bad-content-closes"),
-    tx_relay_table("tx-relay/s9v1/tx/reserved-flags-closes"),
-    tx_relay_table("tx-relay/s9v1/tx/short-payload-closes"),
-    tx_relay_table("tx-relay/s9v1/tx/long-payload-closes"),
-    tx_relay_table("tx-relay/s9v1/tx/unsolicited-closes"),
+    tx_relay_table("tx-relay/s9v3/have/bad-content-closes"),
+    tx_relay_table("tx-relay/s9v3/tx/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s9v3/tx/short-payload-closes"),
+    tx_relay_table("tx-relay/s9v3/tx/long-payload-closes"),
+    tx_relay_table("tx-relay/s9v3/tx/unsolicited-closes"),
     tx_relay_unreachable(
-        "tx-relay/s9v1/tx/over-owed-closes",
+        "tx-relay/s9v3/tx/over-owed-closes",
         "each request owes one answer, and a second answer to it is unrequested, so the peer labels it unsolicited, never over-owed",
     ),
-    tx_relay_table("tx-relay/s9v1/tx/bad-content-closes"),
-    tx_relay_table("tx-relay/s10v1/conformant-never-closes"),
-    tx_relay_table("tx-relay/s10v1/undeclared-type-closes"),
-    tx_relay_table("tx-relay/s10v1/hello/reserved-flags-closes"),
-    tx_relay_table("tx-relay/s10v1/hello/short-payload-closes"),
-    tx_relay_table("tx-relay/s10v1/hello/long-payload-closes"),
-    tx_relay_table("tx-relay/s10v1/hello/bad-content-closes"),
-    tx_relay_table("tx-relay/s10v1/hello/cadence-never-closes"),
-    tx_relay_table("tx-relay/s10v1/get-txs/reserved-flags-closes"),
-    tx_relay_table("tx-relay/s10v1/get-txs/short-payload-closes"),
-    tx_relay_table("tx-relay/s10v1/get-txs/long-payload-closes"),
+    tx_relay_table("tx-relay/s9v3/tx/bad-content-closes"),
+    tx_relay_table("tx-relay/s10v3/conformant-never-closes"),
+    tx_relay_table("tx-relay/s10v3/undeclared-type-closes"),
+    tx_relay_table("tx-relay/s10v3/hello/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s10v3/hello/short-payload-closes"),
+    tx_relay_table("tx-relay/s10v3/hello/long-payload-closes"),
+    tx_relay_table("tx-relay/s10v3/hello/bad-content-closes"),
+    tx_relay_table("tx-relay/s10v3/hello/cadence-never-closes"),
+    tx_relay_table("tx-relay/s10v3/get-txs/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s10v3/get-txs/short-payload-closes"),
+    tx_relay_table("tx-relay/s10v3/get-txs/long-payload-closes"),
     tx_relay_unreachable(
-        "tx-relay/s10v1/get-txs/over-margin-closes",
+        "tx-relay/s10v3/get-txs/over-margin-closes",
         "a request past the node's Hello is refused only while the node's writer holds the earlier ones unstarted, which no peer sees, so the peer labels it conformant and the node's close is neutral",
     ),
-    tx_relay_table("tx-relay/s10v1/get-txs/bad-content-closes"),
-    tx_relay_table("tx-relay/s10v1/not-found/reserved-flags-closes"),
-    tx_relay_table("tx-relay/s10v1/not-found/short-payload-closes"),
-    tx_relay_table("tx-relay/s10v1/not-found/long-payload-closes"),
-    tx_relay_table("tx-relay/s10v1/not-found/unsolicited-closes"),
+    tx_relay_table("tx-relay/s10v3/get-txs/bad-content-closes"),
+    tx_relay_table("tx-relay/s10v3/have-credit/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s10v3/have-credit/short-payload-closes"),
+    tx_relay_table("tx-relay/s10v3/have-credit/long-payload-closes"),
+    tx_relay_unreachable("tx-relay/s10v3/have-credit/cadence-never-closes", "a valid grant needs 128 entries the node sent, so no peer runs the cadence's 2,402 dry before row 18 closes it"),
+    tx_relay_table("tx-relay/s10v3/not-found/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s10v3/not-found/short-payload-closes"),
+    tx_relay_table("tx-relay/s10v3/not-found/long-payload-closes"),
+    tx_relay_table("tx-relay/s10v3/not-found/unsolicited-closes"),
     tx_relay_unreachable(
-        "tx-relay/s10v1/not-found/over-owed-closes",
+        "tx-relay/s10v3/not-found/over-owed-closes",
         "each request owes one answer, and a second answer to it is unrequested, so the peer labels it unsolicited, never over-owed",
     ),
     tx_relay_unreachable(
-        "tx-relay/s10v1/not-found/bad-content-closes",
+        "tx-relay/s10v3/not-found/bad-content-closes",
         "a NotFound has no content rule of its own: one for an id the node never asked for breaks row 9, which the peer labels unsolicited",
     ),
 ];

@@ -4,7 +4,10 @@
 //! endian. Its `Tx` answer carries that id and a one-byte body, and its
 //! `NotFound` answer names it.
 
-use zakura_chain::transaction::{self, UnminedTxId};
+use zakura_chain::{
+    amount::Amount,
+    transaction::{self, UnminedTxId},
+};
 
 use super::wire::{TxRelayMessage, MAX_TX_BYTES, TX_RELAY_STREAMS};
 use crate::zakura::{
@@ -39,7 +42,7 @@ impl StreamConformance for TxRelayConformance {
                 serves: 16,
                 max_tx_bytes: MAX_TX_BYTES,
             },
-            2 => TxRelayMessage::Have(vec![(id(exchange), 1)]),
+            2 => TxRelayMessage::Have(vec![(id(exchange), 1, Amount::zero())]),
             3 => TxRelayMessage::GetTxs(id(exchange)),
             4 => TxRelayMessage::Tx {
                 id: id(exchange),
@@ -56,7 +59,7 @@ impl StreamConformance for TxRelayConformance {
             TxRelayMessage::GetTxs(id)
             | TxRelayMessage::NotFound(id)
             | TxRelayMessage::Tx { id, .. } => exchange_of(id),
-            TxRelayMessage::Have(entries) => entries.first().map_or(0, |(id, _)| exchange_of(id)),
+            TxRelayMessage::Have(entries) => entries.first().map_or(0, |(id, ..)| exchange_of(id)),
             TxRelayMessage::Hello { .. } | TxRelayMessage::HaveCredit(_) => 0,
         }
     }

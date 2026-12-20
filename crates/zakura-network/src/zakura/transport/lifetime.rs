@@ -19,11 +19,6 @@
 //! - An [`OwnerGuard`] counts one handshake or stream in one [`OwnerPhase`], so
 //!   a reader of [`OwnerLedger`] sees setup, installed, and retiring owners
 //!   together across reconnects.
-//! - A [`CompatResponseGrant`] funds one outbound compatibility exchange from
-//!   its connection's exchange gate. The requester holds it from before it
-//!   opens the stream until its decoder finishes, so a response's frames and
-//!   reassembly copies never wait on the gates of the connection's stream kinds.
-//!   The grant can outlive its connection, but not its requester's client slot.
 //!
 //! One connection's QUIC receive window is the handshake share plus the
 //! receive share of every kind it negotiated. Unread QUIC bytes and held raw
@@ -56,44 +51,28 @@ use zakura_rt::{
 
 use crate::zakura::{
     regulation::{OutputByteBudget, OutputGrant, WeakOutputByteBudget},
-    ReactorBudget, Stream, FRAME_HEADER_BYTES,
+    ReactorBudget, ReceiveBudget, Stream, FRAME_HEADER_BYTES,
 };
 use zakura_chain::serialization::MAX_PROTOCOL_MESSAGE_LEN;
 
-/// The most response frame bytes one compatibility exchange may retain, on either
-/// side.
+/// The most response frame bytes one request-response exchange may retain.
 ///
-/// A request can name up to `MAX_TX_INV_IN_SENT_MESSAGE` hashes. Without this cap,
-/// `encode_response` would retain a whole multi-frame response before its first write,
-/// and a hostile responder could fill a requester with tens of GiB of accepted frames
-/// before any decode. The local service emits far less, because `zakurad` caps
-/// `getdata` at about 1 MiB, so an honest peer never exceeds it.
-pub(crate) const COMPAT_RESPONSE_MAX_AGGREGATE_BYTES: usize = 8 * MAX_PROTOCOL_MESSAGE_LEN;
+/// Without this cap, `encode_response` would retain a whole multi-frame response before
+/// its first write, and a hostile responder could fill a requester with accepted frames
+/// before any decode. No production service uses the request-response mode.
+pub(crate) const RESPONSE_MAX_AGGREGATE_BYTES: usize = 8 * MAX_PROTOCOL_MESSAGE_LEN;
 
-/// The most bytes one compatibility exchange may charge: its whole serialized
-/// response plus two item-sized working buffers for chunk reassembly.
+/// One legacy TCP connection's ingress: the decoder holds at most one incomplete
+/// message of `MAX_INCOMPLETE_MESSAGE_BYTES`, a header and a protocol-maximum body.
 ///
-/// The charge lasts until the requester hands the decoded response to its caller.
-/// Completed inventory items replace their chunks. This conservative charge
-/// counts serialized bytes, so decoded payloads are outside it.
-pub(crate) const COMPAT_EXCHANGE_MAX_BYTES: u64 =
-    (COMPAT_RESPONSE_MAX_AGGREGATE_BYTES + 2 * MAX_PROTOCOL_MESSAGE_LEN) as u64;
-
-/// The outbound compatibility exchanges one connection may hold: one exchange
-/// at [`COMPAT_EXCHANGE_MAX_BYTES`].
-///
-/// A connection's serving loop runs one exchange at a time, so one exchange is
-/// on the wire while earlier ones finish decoding. A one-object exchange at the
-/// protocol's message limit charges three message lengths, so a connection can
-/// decode two of those while it fetches a third. A request writes its one frame
-/// straight to its stream, so the exchange queues no output.
-///
-/// A grant can outlive its connection while its requester decodes, so a
-/// replacement connection's gate runs beside it. The node bound therefore comes
-/// from the compatibility client's concurrent requests, which each hold at most
-/// one grant, not from the connection count.
-pub const COMPAT_EXCHANGE_BUDGET: ReactorBudget = ReactorBudget {
-    receive: COMPAT_EXCHANGE_MAX_BYTES,
+/// TCP is not a Zakura stream kind, so this budget never enters
+/// [`ReactorShares`]. [`crate::config::Config::tcp_ingress_bound_bytes`] multiplies
+/// it by the TCP connection limit. TCP output is outside this budget.
+pub const TCP_INGRESS_BUDGET: ReactorBudget = ReactorBudget {
+    // Widening usize to u64 is lossless on supported targets.
+    receive: ReceiveBudget::unsolicited_only(
+        crate::protocol::external::MAX_INCOMPLETE_MESSAGE_BYTES as u64,
+    ),
     output: 0,
 };
 
@@ -124,10 +103,12 @@ impl ReactorShares {
     /// of received frames and [`DEFAULT_REACTOR_OUTPUT_BYTES`] of output.
     pub fn from_quic(quic: &QuicConfig) -> Self {
         Self {
-            control_receive_bytes: u64::from(quic.receive_window_bytes),
+            control_receive_bytes: u64::from(quic.receive_window()),
             kinds: Vec::new(),
             other: ReactorBudget {
-                receive: u64::from(quic.stream_receive_window_bytes),
+                receive: ReceiveBudget::unsolicited_only(u64::from(
+                    quic.stream_receive_window_bytes,
+                )),
                 output: DEFAULT_REACTOR_OUTPUT_BYTES,
             },
         }
@@ -142,22 +123,32 @@ impl ReactorShares {
     }
 
     /// The QUIC receive window of a connection that negotiated `kinds`: the
-    /// handshake window plus each kind's receive share.
+    /// control share plus each kind's total receive share.
     pub fn receive_window(&self, kinds: impl IntoIterator<Item = u16>) -> u64 {
         kinds
             .into_iter()
             .fold(self.control_receive_bytes, |window, kind| {
-                window.saturating_add(self.share(kind).receive)
+                window.saturating_add(self.share(kind).receive_total())
             })
     }
 
-    /// The QUIC stream receive window: the largest receive share, so one
+    /// The static base receive window of a connection that negotiated `kinds`:
+    /// the control share plus each kind's unsolicited receive bytes.
+    pub fn base_receive_window(&self, kinds: impl IntoIterator<Item = u16>) -> u64 {
+        kinds
+            .into_iter()
+            .fold(self.control_receive_bytes, |window, kind| {
+                window.saturating_add(self.share(kind).receive.unsolicited)
+            })
+    }
+
+    /// The QUIC stream receive window: the largest total receive share, so one
     /// stream can carry its whole kind's share.
     pub fn stream_receive_window(&self) -> u64 {
         self.kinds
             .iter()
-            .map(|(_, share)| share.receive)
-            .fold(self.other.receive, u64::max)
+            .map(|(_, share)| share.receive_total())
+            .fold(self.other.receive_total(), u64::max)
     }
 }
 
@@ -170,13 +161,10 @@ pub(crate) struct TransportLimits {
     pub(crate) control_receive_bytes: u64,
     /// The shares of one connection that negotiated every registered kind.
     pub(crate) connection_shares: ReactorBudget,
-    /// The outbound compatibility exchange bytes the node may hold:
-    /// [`COMPAT_EXCHANGE_BUDGET`]'s receive share per concurrent request of its
-    /// compatibility client on a node that registers the legacy request kind, and
-    /// zero otherwise.
-    pub(crate) compat_exchange_bytes: u64,
-    /// The QUIC send window of one connection.
+    /// The QUIC send window of one admitted connection.
     pub(crate) send_window: u64,
+    /// The QUIC send window of one pending handshake connection.
+    pub(crate) handshake_send_window: u64,
     /// Connections the node admits.
     pub(crate) max_connections: usize,
     /// QUIC connections the node holds beyond the admitted ones.
@@ -186,16 +174,19 @@ pub(crate) struct TransportLimits {
 /// The node's transport byte bounds, derived from its transport limits.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResourceEnvelope {
-    /// Raw inbound frame bytes that one connection may retain.
+    /// Raw inbound frame bytes that one connection's raw gates may retain.
+    ///
+    /// Every held raw frame carries a QUIC `CreditHold` (API-10), so its bytes
+    /// sit inside [`Self::transport_credit_bytes`] and are not counted again in
+    /// [`Self::retained_frame_bytes`].
     pub(crate) connection_raw_bytes: u64,
-    /// Raw inbound frame bytes that all connections may retain together.
-    pub(crate) node_raw_bytes: u64,
-    /// Queued frame bytes without another owner that one connection may retain.
+    /// Queued unguarded frame bytes that one connection may retain.
+    ///
+    /// Guarded `Serve` and `Push` frames skip `FrameGate.output` and are counted
+    /// once in the serving envelope instead.
     pub(crate) connection_output_bytes: u64,
-    /// Queued frame bytes without another owner that the node may retain.
+    /// Queued unguarded frame bytes that the node may retain.
     pub(crate) node_output_bytes: u64,
-    /// Outbound compatibility exchange bytes that the node may retain.
-    pub(crate) compat_response_bytes: u64,
     /// Request-stream executions that open streams allow at once across the node.
     pub(crate) request_executions: usize,
     /// The QUIC windows of every live connection, in bytes.
@@ -206,8 +197,7 @@ impl ResourceEnvelope {
     /// Bounds for a node with these transport limits.
     ///
     /// A connection's budgets are the sums of its kinds' shares, and the node's
-    /// are the connections' sums, except the compatibility exchange bytes, which
-    /// the limits give for the whole node. Admitted connections hold the full
+    /// are the connections' sums. Admitted connections hold the full
     /// window, and pending handshakes hold the handshake window.
     pub(crate) fn new(limits: TransportLimits) -> Self {
         let connections = limits.max_connections.max(1);
@@ -215,34 +205,33 @@ impl ResourceEnvelope {
         let node_bytes =
             |connection_bytes: u64| connection_bytes.saturating_mul(connections as u64);
         let shares = limits.connection_shares;
-        let window = |receive: u64| u128::from(receive) + u128::from(limits.send_window);
+        let receive_total = shares.receive_total();
+        let admitted_window =
+            u128::from(limits.control_receive_bytes.saturating_add(receive_total))
+                + u128::from(limits.send_window);
+        let handshake_window =
+            u128::from(limits.control_receive_bytes) + u128::from(limits.handshake_send_window);
         Self {
-            connection_raw_bytes: shares.receive,
-            node_raw_bytes: node_bytes(shares.receive),
+            connection_raw_bytes: receive_total,
             connection_output_bytes: shares.output,
             node_output_bytes: node_bytes(shares.output),
-            compat_response_bytes: limits.compat_exchange_bytes,
             request_executions: connections.saturating_mul(usize::from(limits.max_open_streams)),
-            transport_credit_bytes: connections as u128
-                * window(limits.control_receive_bytes.saturating_add(shares.receive))
-                + limits.max_pending_handshakes as u128 * window(limits.control_receive_bytes),
+            transport_credit_bytes: connections as u128 * admitted_window
+                + limits.max_pending_handshakes as u128 * handshake_window,
         }
     }
 
-    /// The most frame bytes these bounds allow this module's owners to retain:
-    /// the kinds' gates and the compatibility exchange gates.
+    /// The most frame bytes these bounds allow this module's owners to retain
+    /// outside QUIC receive credit: the kinds' output gates.
+    ///
+    /// Held raw frames sit inside [`Self::transport_credit_bytes`] via API-10
+    /// `CreditHold`, so they are counted once there.
     pub(crate) fn retained_frame_bytes(&self) -> u128 {
-        u128::from(self.node_raw_bytes)
-            + u128::from(self.node_output_bytes)
-            + u128::from(self.compat_response_bytes)
+        u128::from(self.node_output_bytes)
     }
 
-    /// The most transport memory these bounds allow: retained frames, plus the
-    /// bytes QUIC buffers under the windows.
-    ///
-    /// A held raw frame's bytes also sit inside its connection's receive
-    /// window, so the sum counts them twice. The second count funds a payload
-    /// buffer that the reader allocates before its bytes arrive.
+    /// The most transport memory these bounds allow: unguarded retained output,
+    /// plus the QUIC credit windows that also cover held raw frames.
     pub(crate) fn transport_memory_bytes(&self) -> u128 {
         self.retained_frame_bytes() + self.transport_credit_bytes
     }
@@ -300,7 +289,7 @@ fn check_kind_shares(
 ) -> Result<(), ShareBelowFrame> {
     for &(kind, _, frame) in kinds {
         let ReactorBudget { receive, output } = shares.share(kind);
-        for (direction, share) in [("receive", receive), ("output", output)] {
+        for (direction, share) in [("receive", receive.unsolicited), ("output", output)] {
             if share < frame {
                 return Err(ShareBelowFrame {
                     kind,
@@ -371,14 +360,9 @@ impl NodeResources {
                 ..KindUsage::default()
             })
             .collect();
-        let mut compat_response_bytes = 0;
         let mut live = self.live.lock().expect("no usage report panics");
         live.retain(|connection| {
             let mut alive = false;
-            if let Some(compat) = connection.compat_exchanges.upgrade() {
-                compat_response_bytes += compat.granted();
-                alive = true;
-            }
             for (kind, raw, output) in &connection.gates {
                 let Some(usage) = kinds.iter_mut().find(|usage| usage.kind == *kind) else {
                     continue;
@@ -400,22 +384,25 @@ impl NodeResources {
         NodeUsage {
             owners: self.owners.counts(),
             kinds,
-            compat_response_bytes,
         }
     }
 
-    /// Count a breach of `bound` in [`Self::usage`], so reconnect churn that
-    /// outlives its admission slot stays visible.
+    /// Count a breach of `bound` in [`Self::usage`] (conn-17), so reconnect
+    /// churn that outlives its admission slot stays visible.
     ///
-    /// This only observes. It never refuses an owner, because a stuck worker that
-    /// outlived its drain timeout already holds what it holds. Connections call it
-    /// when they start and end. The endpoint's usage timer sets the byte gauges
-    /// with [`NodeUsage::record`].
+    /// Outside the simulator this only observes. It never refuses an owner,
+    /// because a stuck worker that outlived its drain timeout already holds
+    /// what it holds. The simulator's drain timeout can't be outlived, so
+    /// there a breach is a bug and panics. Connections call it when they
+    /// start and end. The endpoint's usage timer sets the byte gauges with
+    /// [`NodeUsage::record`].
     pub(crate) fn report_usage(&self, bound: OwnerBound) -> NodeUsage {
         let usage = self.usage();
         if !bound.admits(&usage.owners) {
             metrics::counter!("zakura.p2p.owners.over_bound").increment(1);
             debug!(?usage, ?bound, "Zakura owners exceed their admission bound");
+            #[cfg(zakura_sim)]
+            panic!("Zakura owners exceed their admission bound: usage={usage:?}, bound={bound:?}");
         }
         usage
     }
@@ -429,7 +416,6 @@ impl NodeResources {
             .filter(|(_, kind_capabilities, _)| capabilities & kind_capabilities != 0)
             .map(|(kind, ..)| (*kind, KindGates::new(self.shares.share(*kind))))
             .collect();
-        let compat_exchanges = FrameGate::new(COMPAT_EXCHANGE_BUDGET.receive);
         self.live
             .lock()
             .expect("no usage report panics")
@@ -444,7 +430,6 @@ impl NodeResources {
                         )
                     })
                     .collect(),
-                compat_exchanges: compat_exchanges.budget.downgrade(),
             });
         ConnectionResources {
             owners: self.owners.clone(),
@@ -453,8 +438,10 @@ impl NodeResources {
             receive_window: self
                 .shares
                 .receive_window(gates.iter().map(|(kind, _)| *kind)),
+            base_receive_window: self
+                .shares
+                .base_receive_window(gates.iter().map(|(kind, _)| *kind)),
             gates: gates.into(),
-            compat_exchanges,
         }
     }
 }
@@ -465,7 +452,6 @@ impl NodeResources {
 struct LiveConnection {
     /// Each kind's raw and output gate.
     gates: Vec<(u16, WeakOutputByteBudget, WeakOutputByteBudget)>,
-    compat_exchanges: WeakOutputByteBudget,
 }
 
 /// One kind's gates on one connection.
@@ -478,7 +464,7 @@ struct KindGates {
 impl KindGates {
     fn new(share: ReactorBudget) -> Self {
         Self {
-            raw: FrameGate::new(share.receive),
+            raw: FrameGate::new(share.receive_total()),
             output: FrameGate::new(share.output),
         }
     }
@@ -499,8 +485,7 @@ pub(crate) struct ConnectionResources {
     stream_owners: Arc<[AtomicUsize; OWNER_PHASES]>,
     gates: Arc<[(u16, KindGates)]>,
     receive_window: u64,
-    /// Funds this connection's outbound compatibility exchanges.
-    compat_exchanges: FrameGate,
+    base_receive_window: u64,
 }
 
 impl ConnectionResources {
@@ -510,18 +495,26 @@ impl ConnectionResources {
         self.receive_window
     }
 
+    /// The static base QUIC receive window for pool-backed connections (`02 §3`):
+    /// the control share plus each negotiated kind's unsolicited receive bytes.
+    pub(crate) fn base_receive_window(&self) -> u64 {
+        self.base_receive_window
+    }
+
     /// A probe of this connection's gates and of `quic`, the connection's
     /// QUIC load.
     #[cfg(zakura_sim)]
     pub(crate) fn probe(
         &self,
         quic: zakura_quic::LoadProbe,
+        live_receive_window: Option<Arc<zakura_rt::sync::counter::AtomicU64>>,
         streams: &Arc<zakura_rt::sync::Semaphore>,
         limits: super::super::ZakuraConnectionLimits,
     ) -> super::ConnectionProbe {
         super::ConnectionProbe::new(
             quic,
             self.receive_window,
+            live_receive_window,
             streams,
             &self.stream_owners,
             limits,
@@ -555,40 +548,6 @@ impl ConnectionResources {
             owner,
         })
     }
-
-    /// Fund one outbound compatibility exchange of at most `bytes` from this
-    /// connection's exchange gate. Cancelling the wait takes nothing.
-    ///
-    /// The exchange counts as an installed stream until its grant drops. A response
-    /// cannot wait for bytes that it already holds, because this single grant covers
-    /// the whole response before the stream opens. An exchange above the gate takes
-    /// the whole gate, so it waits for the connection's earlier exchanges to finish
-    /// decoding.
-    pub(crate) async fn admit_compat_response(&self, bytes: u64) -> CompatResponseGrant {
-        CompatResponseGrant {
-            _bytes: self.compat_exchanges.admit(bytes).await,
-            _owner: self.owners.enter(OwnerPhase::Installed),
-        }
-    }
-
-    /// The budget of this connection's compatibility exchange gate.
-    #[cfg(test)]
-    pub(crate) fn compat_exchanges(&self) -> &OutputByteBudget {
-        &self.compat_exchanges.budget
-    }
-}
-
-/// The funding of one outbound compatibility exchange. Dropping it returns the
-/// exchange's bytes and ends its owner count.
-///
-/// The connection's exchange ends when its requester gives up, and the requester
-/// drops the grant once it decodes, so each grant lives within one request of the
-/// compatibility client, even after its connection closes.
-#[derive(Debug)]
-#[must_use = "dropping a compatibility grant releases its capacity"]
-pub(crate) struct CompatResponseGrant {
-    _bytes: FrameGrant,
-    _owner: OwnerGuard,
 }
 
 /// One stream's admission gates and its place in the owner count.
@@ -608,7 +567,7 @@ impl ConnectionResources {
     /// behavior.
     pub(crate) fn unconstrained(kinds: &[u16]) -> Self {
         let share = ReactorBudget {
-            receive: 1 << 30,
+            receive: ReceiveBudget::unsolicited_only(1 << 30),
             output: 1 << 30,
         };
         Self {
@@ -620,7 +579,7 @@ impl ConnectionResources {
                 .map(|kind| (*kind, KindGates::new(share)))
                 .collect(),
             receive_window: u64::MAX,
-            compat_exchanges: FrameGate::new(COMPAT_EXCHANGE_BUDGET.receive),
+            base_receive_window: u64::MAX,
         }
     }
 }
@@ -798,8 +757,7 @@ impl OwnerCounts {
 pub(crate) struct OwnerBound {
     /// Control handshakes, which each hold a pending-handshake permit.
     pub(crate) handshakes: usize,
-    /// Stream owners: each connection's stream permits, plus its one outbound
-    /// compatibility exchange.
+    /// Stream owners: each connection's stream permits.
     pub(crate) streams: usize,
 }
 
@@ -812,7 +770,7 @@ impl OwnerBound {
     ) -> Option<Self> {
         Some(Self {
             handshakes: max_pending_handshakes,
-            streams: max_connections.checked_mul(usize::from(max_open_streams) + 1)?,
+            streams: max_connections.checked_mul(usize::from(max_open_streams))?,
         })
     }
 
@@ -831,8 +789,6 @@ pub(crate) struct NodeUsage {
     pub(crate) owners: OwnerCounts,
     /// Each registered kind's gates, summed over every live connection.
     pub(crate) kinds: Vec<KindUsage>,
-    /// Bytes the outbound compatibility exchanges hold, over every connection.
-    pub(crate) compat_response_bytes: u64,
 }
 
 impl NodeUsage {
@@ -851,9 +807,6 @@ impl NodeUsage {
     /// Set the held and bound gauges of every kind.
     #[cfg_attr(zakura_sim, allow(dead_code))]
     pub(crate) fn record(&self) {
-        let compat = self.compat_response_bytes;
-        // Byte counts stay far below 2^53, so f64 represents them exactly.
-        metrics::gauge!("zakura.p2p.compat_exchange.held_bytes").set(compat as f64);
         for kind in &self.kinds {
             let label = kind.kind.to_string();
             for (gate, held, bound) in [
@@ -946,11 +899,12 @@ pub(crate) struct OwnerGuard {
 }
 
 impl OwnerGuard {
-    /// Move this owner to `phase`.
+    /// Move this owner to `phase`. It leaves its old phase first, so a
+    /// concurrent [`NodeResources::report_usage`] never counts it twice.
     pub(crate) fn advance(&self, phase: OwnerPhase) {
         let previous = self.phase.swap(phase as usize, Ordering::Relaxed);
-        self.ledger.add(phase);
         self.ledger.remove(owner_phase(previous));
+        self.ledger.add(phase);
         #[cfg(zakura_sim)]
         if let Some(owners) = &self.stream_owners {
             owners[previous].fetch_sub(1, Ordering::Relaxed);

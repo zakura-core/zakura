@@ -215,6 +215,7 @@ async fn durable_header_sync_restart_requests_only_missing_suffix() {
             state_config.clone(),
             &network,
             block::Height(0),
+            zakura_chain::parameters::ShieldedPoolFreezes::builtin(&network),
             2,
         )
         .await
@@ -317,6 +318,7 @@ async fn durable_header_sync_restart_requests_only_missing_suffix() {
             state_config,
             &network,
             block::Height(0),
+            zakura_chain::parameters::ShieldedPoolFreezes::builtin(&network),
             2,
         )
         .await
@@ -448,6 +450,7 @@ fn block_sync_startup_with_snapshot(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         config,
+        zakura_network::zakura::BlockSyncMemory::for_tests(),
     );
     startup.committed_views = Some(test_committed_views(frontiers, best_header_tip));
     startup

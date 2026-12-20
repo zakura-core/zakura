@@ -10,7 +10,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{body::Body, codegen::http, transport::server::TcpIncoming, Response};
 use tower::Service;
-use zakura_chain::{chain_tip::ChainTip, serialization::ZcashDeserializeInto};
+use zakura_chain::{
+    chain_tip::ChainTip,
+    parameters::{
+        subsidy::{block_subsidy, funding_stream_values, FundingStreamReceiver},
+        testnet::{ConfiguredFundingStreamRecipient, ConfiguredFundingStreams},
+    },
+    serialization::ZcashDeserializeInto,
+};
 
 use super::*;
 
@@ -68,7 +75,9 @@ impl tonic::server::ServerStreamingService<NonFinalizedStateChangeRequest> for S
     }
 }
 
-fn chain_fixture() -> (Network, Arc<Block>, Arc<Block>) {
+fn chain_fixture(
+    funding_streams: Vec<ConfiguredFundingStreams>,
+) -> (Network, Arc<Block>, Arc<Block>) {
     use zakura_chain::{
         parameters::{
             testnet::{ConfiguredActivationHeights, ConfiguredCheckpoints, Parameters},
@@ -98,6 +107,7 @@ fn chain_fixture() -> (Network, Arc<Block>, Arc<Block>) {
         .with_disable_pow(true)
         .with_target_difficulty_limit(genesis.header.difficulty_threshold.to_expanded().unwrap())
         .unwrap()
+        .with_funding_streams(funding_streams)
         .to_network()
         .unwrap();
     let mut block: Block = zakura_test::vectors::BLOCK_MAINNET_1_BYTES
@@ -142,7 +152,7 @@ async fn receipt_sessions_reset_orders_before_replaying_known_blocks() {
                     .await
                     .unwrap();
             });
-            let (network, genesis, block) = chain_fixture();
+            let (network, genesis, block) = chain_fixture(Vec::new());
             let mut finalized =
                 zakura_state::FinalizedState::new(&zakura_state::Config::ephemeral(), &network)
                     .unwrap();
@@ -260,7 +270,7 @@ async fn empty_new_session_clears_old_orders_and_tracks_finalized_tip() {
                     .await
                     .unwrap();
             });
-            let (network, genesis, block) = chain_fixture();
+            let (network, genesis, block) = chain_fixture(Vec::new());
             let mut finalized =
                 zakura_state::FinalizedState::new(&zakura_state::Config::ephemeral(), &network)
                     .unwrap();
@@ -359,7 +369,7 @@ async fn mirror_prefers_primary_receipt_over_delivery_order_and_hash() {
                 .await
                 .unwrap();
         });
-        let (network, genesis, block) = chain_fixture();
+        let (network, genesis, block) = chain_fixture(Vec::new());
         let mut alternative = block.as_ref().clone();
         Arc::make_mut(&mut alternative.header).nonce.0[0] ^= 1;
         let alternative = Arc::new(alternative);
@@ -418,4 +428,91 @@ async fn mirror_prefers_primary_receipt_over_delivery_order_and_hash() {
     })
     .await
     .expect("the mirror must apply the primary's receipt order before timeout");
+}
+
+/// A streamed block's deferred funding stream lands in the secondary's lockbox pool, as it
+/// does on the primary, whose block verifier computes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_block_credits_deferred_pool() {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, mut received) = mpsc::channel(1);
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .serve_with_incoming(SubscriptionServer(requests), TcpIncoming::from(listener))
+                .await
+                .unwrap();
+        });
+        let (network, genesis, block) = chain_fixture(vec![ConfiguredFundingStreams {
+            height_range: Some(Height(1)..Height(100)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: FundingStreamReceiver::Deferred,
+                numerator: 12,
+                addresses: None,
+            }]),
+        }]);
+        let height = Height(1);
+        let expected_deferred = funding_stream_values(
+            height,
+            &network,
+            block_subsidy(height, &network, None).unwrap(),
+        )
+        .unwrap()
+        .remove(&FundingStreamReceiver::Deferred)
+        .unwrap();
+        assert!(!expected_deferred.is_zero());
+
+        let mut finalized =
+            zakura_state::FinalizedState::new(&zakura_state::Config::ephemeral(), &network)
+                .unwrap();
+        finalized
+            .commit_finalized_direct(
+                CheckpointVerifiedBlock::from(genesis).into(),
+                None,
+                None,
+                "deferred pool test",
+            )
+            .unwrap();
+        let (tip_sender, _tip, _tip_change) = ChainTipSender::new(None, &network);
+        let state = NonFinalizedState::new(&network);
+        let (state_sender, mut state_receiver) = watch::channel(state.clone());
+        let (started, _) = watch::channel(true);
+        let mut syncer = TrustedChainSync {
+            indexer_rpc_client: IndexerClient::connect(endpoint).await.unwrap(),
+            db: finalized.db.clone(),
+            non_finalized_state: state,
+            chain_tip_sender: tip_sender,
+            non_finalized_state_sender: state_sender,
+            started_sync_sender: started,
+            finalized_tip_updater: None,
+            receipt_session: None,
+        };
+        let sync = tokio::spawn(async move { syncer.sync().await });
+        let (_, response) = received.recv().await.unwrap();
+        let (blocks, stream) = mpsc::channel(1);
+        response
+            .send(Response::new(ReceiverStream::new(stream)))
+            .unwrap();
+        blocks
+            .send(Ok(BlockAndHash::new(block.hash(), block)))
+            .await
+            .unwrap();
+
+        let state = state_receiver
+            .wait_for(|state| state.best_chain().is_some())
+            .await
+            .unwrap();
+        let (_, _, pools) = state
+            .best_chain()
+            .unwrap()
+            .non_finalized_tip_with_value_balance();
+        assert_eq!(pools.deferred_amount(), expected_deferred);
+        drop(state);
+        sync.abort();
+        server.abort();
+    })
+    .await
+    .expect("the secondary must commit the streamed block before timeout");
 }

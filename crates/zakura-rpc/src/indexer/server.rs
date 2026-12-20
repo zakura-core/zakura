@@ -162,7 +162,7 @@ fn limited_tcp_incoming(
     listener: TcpListener,
     max_connections: usize,
 ) -> impl Stream<Item = io::Result<LimitedTcpStream>> {
-    let incoming = TcpIncoming::from(listener);
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     let connection_permits = Arc::new(Semaphore::new(max_connections));
 
     stream::unfold(
@@ -241,6 +241,35 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{limited_tcp_incoming, validate_transport};
+
+    #[tokio::test]
+    async fn enables_nodelay_on_accepted_connections() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("test listener should bind");
+            let listen_addr = listener
+                .local_addr()
+                .expect("bound listener should have an address");
+            let mut incoming = Box::pin(limited_tcp_incoming(listener, 1));
+
+            let _client = TcpStream::connect(listen_addr)
+                .await
+                .expect("test client should connect");
+            let server = incoming
+                .next()
+                .await
+                .expect("listener should remain open")
+                .expect("listener should accept the connection");
+
+            assert!(server
+                .inner
+                .nodelay()
+                .expect("TCP_NODELAY should be readable"));
+        })
+        .await
+        .expect("accepting a local test connection should finish within five seconds");
+    }
 
     #[tokio::test]
     async fn limits_accepted_connections() {

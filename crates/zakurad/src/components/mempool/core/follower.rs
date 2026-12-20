@@ -173,13 +173,15 @@ impl Announcer {
         }
         let count = u64::try_from(ids.len()).expect("one advertisement fits in u64");
         let response = network.call(zn::Request::AdvertiseTransactionIds(ids, None));
+        metrics::counter!("mempool.gossip.pending.transactions.total").increment(count);
+        // Only an advertisement that reached the peer set's peers counts as gossiped. A
+        // `zakura`-only node has no legacy peers, so its advertisements fail at once.
         tokio::spawn(async move {
-            if let Err(error) = response.await {
-                tracing::debug!(%error, "transaction broadcast did not finish");
+            match response.await {
+                Ok(_) => metrics::counter!("mempool.gossiped.transactions.total").increment(count),
+                Err(error) => tracing::debug!(%error, "transaction broadcast did not finish"),
             }
         });
-        metrics::counter!("mempool.gossip.pending.transactions.total").increment(count);
-        metrics::counter!("mempool.gossiped.transactions.total").increment(count);
     }
 
     /// Reads the log from the cursor to the latest snapshot, and keeps the

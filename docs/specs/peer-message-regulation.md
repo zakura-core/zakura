@@ -189,8 +189,7 @@ Cadence MUST run before expensive verification, sampling, or handler work. Stale
 unchanged messages MUST count toward cadence.
 
 - The sender MUST obey the declared minimum interval, including across configurable refreshes.
-  It MAY send one initial message where the message rules permit it, and earlier messages only
-  where a message rule says so, as block-sync `Status` does for a new tip.
+  It MAY send one initial message where the message rules permit it.
 - Receiver capacity MUST tolerate the allowed initial send, jitter, coalescing, and buffered
   arrivals after transport stalls or intentional read pauses.
 - A sender rate below half the receiver refill rate does not by itself prove burst tolerance.
@@ -680,6 +679,19 @@ work before yielding to other runnable work. Grant processing MUST NOT allocate 
 of response jobs. Credit authorizes future responses; it does not allocate executing workers.
 The implementation MUST preserve control progress while response output is blocked.
 
+Before its first page, an `Open` walks the initial target's ancestry down to the nearest locator.
+After the subscription reaches its target, its first following page walks again, from the selected
+tip down to the target. A page pays for itself in output bytes, but a walk deeper than its page does
+not. The publisher MAY meter `Open` walks per connection and hold an `Open` until the meter allows
+it. A near-tip `Open` without auxiliary records costs about as much as a small page: its first page
+reaches the initial target within a few headers, and the selected tip is within as many headers
+above the target. The meter SHOULD NOT hold a subscriber that opens a new subscription a few headers
+behind each new tip.
+
+Zakura charges an `Open` one walk token when its first page job starts, and returns it when that
+first page reaches the target within 16 headers, the selected tip is at most 16 headers above the
+target, and the `Open` asks for no auxiliary records.
+
 `Open` MUST carry `1..=13` unique locator hashes. Its acknowledged cursor MUST be the start
 cursor. It MUST add nonzero header and byte credit. The byte credit MUST fit the fixed response
 fields and one entry under the selected schema. The subscriber MUST select the target from a
@@ -945,27 +957,23 @@ there.
   - `max_response_bytes` = 1..=33,554,432
   - exact consumption
 - **Cadence**
-  - capacity = 22
-  - refill = 1 message / 15 seconds
+  - capacity = 602
+  - refill = 2 messages/s
   - on_empty = record and forward (exhaustion is not a violation)
 
-The sender MUST send at most one `Status` every 30 seconds, including range corrections, with one
-exception. A `Status` that announces a new tip, meaning a higher `servable_high`, MAY follow the
-previous `Status` after one second. A different `tip_hash` at the same height is not a new tip:
-receivers do not act on it, so it keeps the 30-second interval. It MAY do so only
-while the sender's own copy of the receiver's bucket, charged one token for every `Status` it
-queues, holds more than half the capacity. Range corrections, such as a pruned low end or a lower
-tip, keep the 30-second interval. It MAY send one immediate `Status` when the connection opens. The
-handler MUST retain bounded latest-status state and SHOULD suppress redundant candidate-selection
-work without requiring a separate relevance snapshot.
+The sender MUST NOT send two `Status` messages less than one second apart. A `Status` that
+announces a new tip, meaning a higher `servable_high`, MAY follow the previous `Status` after one
+second. Any other `Status` MUST wait at least 30 seconds after the previous one. That covers range
+corrections, such as a pruned low end or a lower tip, and a different `tip_hash` at the same
+height, which receivers do not act on. It MAY send one immediate `Status` when the connection
+opens. The handler MUST retain bounded latest-status state and SHOULD suppress redundant
+candidate-selection work without requiring a separate relevance snapshot.
 
-The receiver capacity allows 20 messages buffered over the maximum ten-minute transport outage at
-the 30-second interval, plus the initial message and one message of jitter. Early tip sends leave
-at least 11 tokens in the sender's copy, so at most 11 go out back to back one second apart, and
-later ones follow the 15-second refill. The sender spends tokens when it queues a `Status`, not
-when the receiver reads it, so a transport stall that buffers early sends can still deliver more
-than the capacity at once. The receiver records that exhaustion and does not treat it as a
-violation.
+This is header sync's `Status` cadence, so at any block pace the latest tip may go out within a
+second of the previous `Status`. Heights that arrive closer together share one `Status`, and a full
+outbound queue can delay it. The receiver capacity allows 600 messages buffered over the maximum
+ten-minute transport outage at the one-second interval, plus the initial message and one message
+of jitter. The refill runs at twice the sender rate.
 
 #### `GetBlocks` — Request, discriminator 2
 
@@ -1083,16 +1091,16 @@ The ending closes the entire original range. The handler MUST requeue every unre
 that original range, not just the reported count. A retry policy MAY avoid this peer for the
 immediate retry.
 
-### Transaction relay — streams 9 and 10, version 2 (experimental)
+### Transaction relay — streams 9 and 10, version 3 (experimental)
 
-`tx-relay` uses capability bit 14 and two stream kinds negotiated together as one session. A node
+`tx-relay` uses capability bit 18 and two stream kinds negotiated together as one session. A node
 runs it only with the v2 stack and the pool core. The source is
 `crates/zakura-network/src/zakura/tx_relay/`, and its contract is the module docs of
-`tx_relay/machine.rs`. Discovery advertises it as `txrelay2`.
+`tx_relay/machine.rs`. Discovery advertises it as `txrelay3`.
 
-Version 1 used capability bit 11 and had no `Have` credit. It is retired, and bit 11 is not
-reused. A version 1 node and a version 2 node open no `tx-relay` session, so the legacy adapter
-keeps moving their transactions.
+Version 1 used bit 11. Version 2 added fees on bit 14. Neither supports credit.
+A version 3 node opens no transaction relay session with either version.
+Other services negotiate independently.
 
 | Stream | Kind | Carries | Frame cap |
 |--------|------|---------|-----------|
@@ -1120,11 +1128,16 @@ GRANT_MIN         = 128       the fewest entries one HaveCredit adds
 | Message | Stream | Payload | Rule | Breach |
 |---------|--------|---------|------|--------|
 | `Hello` | State | requests served at once (`u16`), largest transaction accepted (`u32`) | First on the state stream, once. Served requests 1 to the table's maximum. Size at most `MAX_TX_BYTES`. | Close rows 4 and 5 |
-| `Have` | Data | 1 to 1,024 entries, each an exact id and the serialized size (`u32`) | Well formed. Within the connection's `Have` byte rate. Within the credit the receiver granted. | Close rows 2, 3 and 17 |
+| `Have` | Data | 1 to 1,024 entries, each an exact id, the serialized size (`u32`) and the fee in zatoshis (`u64`) | Well formed. Each fee at most `MAX_MONEY`. Within the connection's `Have` byte rate. Within the credit the receiver granted. | Close rows 2, 3 and 17 |
 | `GetTxs` | State | one exact id | Sent only after the receiver's `Hello`. Within the requests that `Hello` serves. No id outstanding twice. The receiver counts a request it serves until it starts writing the `Tx`. One it answers `NotFound` takes no place, since that answer is queued at once. | Close rows 6 to 8 |
 | `Tx` | Data | the requested id, then the body | Answers a request outstanding to that peer, once. Exactly the announced size, at most the requester's limit, hashes to the id, and decodes as one transaction. | Close rows 9 to 12 |
 | `NotFound` | State | the requested id | Answers a request outstanding to that peer | Close row 9 |
 | `HaveCredit` | State | entries added (`u32`), at least 1 | At least `GRANT_MIN`, and the sender's credit stays within `HAVE_CREDIT`, so a grant never adds more than the entries the sender spent. | Close rows 3 and 18 |
+
+A `Have` fee is the transaction's full fee as the sender's pool verified it, before the block's
+aggregate fee split. With the size, it lets a node rank a peer's transactions by advertised fee rate
+before fetching them. The receiver checks only that each fee is a valid amount: no rule compares the
+fee with the body yet, so a wrong fee costs the sender nothing.
 
 The sender serves an id only once it has queued a `Have` carrying it on the data stream. The body
 then follows that `Have` on the same ordered stream, so the peer always reads the `Have` first. It
@@ -1194,12 +1207,12 @@ charge.
     `GRANT_MIN` entries this node sent it.
   - on_empty = record and forward (exhaustion is not a violation)
 - **Byte rate**
-  - `Have`: 256,000 payload bytes a second, an opening allowance of 544,000 bytes (8,000
+  - `Have`: 256,000 payload bytes a second, an opening allowance of 608,000 bytes (8,000
     entries) and a sender allowance of 512 KiB, all provisional. The receiver's depth adds the
     stream receive window this node granted on the connection.
   - The sender sends new ids at once and folds new ones into the frame it holds only while it
     waits for the rate, so it batches only under load. It keeps one `Have` unwritten at most,
-    about 70 KB, which with 64 KiB of write-ahead keeps it within the allowance.
+    about 78 KB, which with 64 KiB of write-ahead keeps it within the allowance.
   - on_empty = close the connection (`ordered_byte_rate_overrun`), row 2
 - **Capacity**
   - requester: ids requested or awaiting a verdict per peer within a window that starts at 5,
@@ -1221,11 +1234,8 @@ charge.
   - per-connection receive and output shares: 4 MiB for the data stream and 64 KiB for the state
     stream, both provisional
 
-While a peer has a live `tx-relay` session, the legacy adapter leaves that peer's transactions to
-it. It drops the peer's transaction id adverts, answers its transaction and mempool requests as
-missing or empty, and neither advertises nor requests transactions from it. Block traffic is
-unchanged. A session counts as live once `tx-relay` holds a view of the pool, and stops when the
-session ends or the pool stops.
+`tx-relay` is the only path that moves transactions between Zakura peers. A session counts as
+live once `tx-relay` holds a view of the pool, and stops when the session ends or the pool stops.
 
 ### Block sync successor (planned)
 

@@ -462,33 +462,61 @@ async fn an_authorized_block_after_local_retirement_is_not_a_peer_violation() {
     assert!(!connection.is_cancelled());
 }
 
+/// A body above its request's estimate is the local estimate's error, not
+/// the supplier's. Its lease grows from the estimate to the bytes the body
+/// holds, whether the routine keeps a decoded copy or only the raw bytes, so
+/// no retained byte goes unleased.
 #[tokio::test]
 async fn an_authorized_body_above_its_size_estimate_is_not_a_peer_violation() {
     let block = mainnet_block(&zakura_test::vectors::BLOCK_MAINNET_1046401_BYTES);
     let height = block.coinbase_height().unwrap();
-    let (mut routine, mut outbound, _pool, _connection, mut events) =
-        requester_routine(block.hash());
-    // Queue this 73 KB body behind the smallest estimate, far beyond tolerance.
-    routine.io.work.reset_above(block::Height(0));
-    routine.io.work.extend(
-        super::super::test_work_scope(),
-        [(height, block.hash(), BlockSizeEstimate::Confirmed(500))],
-    );
-    routine.state.servable_high = height;
-    let (body_sender, mut bodies) = mpsc::channel(1);
-    routine.io.sequencer_input = body_sender;
-    routine.try_fill();
-    next_sent(&mut outbound).await;
-    while events.try_recv().is_ok() {}
+    let wire_bytes = u64::try_from(zakura_test::vectors::BLOCK_MAINNET_1046401_BYTES.len())
+        .expect("a test vector's length fits u64");
+    for decoded_window_full in [false, true] {
+        let (mut routine, mut outbound, _pool, _connection, mut events) =
+            requester_routine(block.hash());
+        if decoded_window_full {
+            routine
+                .io
+                .sequencer_input_decoded_attributed_memory_bytes
+                .store(
+                    super::super::config::BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES,
+                    zakura_rt::sync::atomic::Ordering::Release,
+                );
+        }
+        // Queue this 73 KB body behind the smallest estimate, far beyond tolerance.
+        routine.io.work.reset_above(block::Height(0));
+        routine.io.work.extend(
+            super::super::test_work_scope(),
+            [(height, block.hash(), BlockSizeEstimate::Confirmed(500))],
+        );
+        routine.state.servable_high = height;
+        let (body_sender, mut bodies) = mpsc::channel(1);
+        routine.io.sequencer_input = body_sender;
+        routine.try_fill();
+        next_sent(&mut outbound).await;
+        while events.try_recv().is_ok() {}
 
-    deliver(&mut routine, BlockSyncMessage::Block(block)).await;
-    assert!(bodies.try_recv().is_ok(), "the body is still sequenced");
-    let reported = std::iter::from_fn(|| events.try_recv().ok())
-        .any(|event| matches!(event, RoutineToReactor::Misbehavior { .. }));
-    assert!(
-        !reported,
-        "a wrong local estimate is not the supplier's fault"
-    );
+        deliver(&mut routine, BlockSyncMessage::Block(block.clone())).await;
+        let body = bodies.try_recv().expect("the body is still sequenced");
+        assert_eq!(body.body.is_decoded(), !decoded_window_full);
+        let leased = body
+            .body_lease
+            .as_ref()
+            .expect("the routine leases each body")
+            .bytes();
+        assert_eq!(
+            leased,
+            wire_bytes + body.body.decoded_attributed_memory_size_bytes(),
+            "the lease covers the body (decoded window full: {decoded_window_full})"
+        );
+        let reported = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, RoutineToReactor::Misbehavior { .. }));
+        assert!(
+            !reported,
+            "a wrong local estimate is not the supplier's fault"
+        );
+    }
 }
 
 /// A body that keeps the expected header but not its transactions is junk that
@@ -1131,6 +1159,65 @@ async fn authorized_block_with_another_coinbase_height_is_a_protocol_violation()
     assert!(matches!(error, SinkReject::Protocol(..)), "{error:?}");
     assert!(error.to_string().contains("coinbase height"));
     assert!(received.try_recv().is_err());
+}
+
+/// A body large enough to decode on the blocking pool gets the verdicts the
+/// inline decode gives: another coinbase height is close-16, and a truncated
+/// body is `MalformedMessage` misbehavior and close-15.
+#[tokio::test]
+async fn a_large_body_decoded_on_the_blocking_pool_keeps_its_close_rows() {
+    // Height 1 expects this block's header, but its coinbase names 1,046,401.
+    let block = mainnet_block(&zakura_test::vectors::BLOCK_MAINNET_1046401_BYTES);
+    let encoded = block.zcash_serialize_to_vec().unwrap();
+    assert!(encoded.len() >= BLOCKING_BODY_DECODE_MIN_BYTES);
+    let truncated = {
+        let mut payload = vec![MSG_BS_BLOCK];
+        payload.extend_from_slice(&encoded[..encoded.len() - 1]);
+        crate::zakura::Frame {
+            message_type: 3,
+            flags: 0,
+            payload,
+        }
+    };
+    let whole = BlockSyncMessage::Block(block.clone())
+        .encode_frame()
+        .unwrap();
+
+    for (frame, row, misbehavior) in [
+        (whole, CloseRow::BSYNC_CLOSE_16, None),
+        (
+            truncated,
+            CloseRow::BSYNC_CLOSE_15,
+            Some(BlockSyncMisbehavior::MalformedMessage),
+        ),
+    ] {
+        let (mut routine, mut outbound, _pool, _connection, mut events) =
+            requester_routine(block.hash());
+        let (bodies, mut received) = mpsc::channel(1);
+        routine.io.sequencer_input = bodies;
+        routine.try_fill();
+        next_sent(&mut outbound).await;
+        while events.try_recv().is_ok() {}
+
+        let error = routine
+            .handle_frame(&mut block_sync_guard(), frame)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SinkReject::Protocol(closed, _) if closed == row),
+            "{error:?}"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "no body reaches the sequencer"
+        );
+        let reported =
+            std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+                RoutineToReactor::Misbehavior { reason, .. } => Some(reason),
+                _ => None,
+            });
+        assert_eq!(reported, misbehavior);
+    }
 }
 
 /// Our requester asks for one block per `GetBlocks`, whatever an old config or the

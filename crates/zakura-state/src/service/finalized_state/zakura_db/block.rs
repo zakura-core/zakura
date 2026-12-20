@@ -38,7 +38,7 @@ use zakura_chain::{
 use crate::{
     config::MAX_DECODED_BYTES_PER_WIRE_BYTE,
     constants::MAX_PRUNE_HEIGHTS_PER_COMMIT,
-    error::CommitCheckpointVerifiedError,
+    error::{CommitCheckpointVerifiedError, ValidateContextError},
     request::FinalizedBlock,
     service::finalized_state::{
         disk_db::{DiskWriteBatch, ReadDisk, WriteDisk},
@@ -295,8 +295,9 @@ impl ZakuraDb {
 
     /// Decode a stored block without read admission, and report its serialized size.
     ///
-    /// Only startup migrations, offline tools, and fixed partitions may call this:
-    /// network reads use [`Self::block_and_size`]. Missing or pruned bodies return `None`.
+    /// Only startup migrations, offline tools, fixed partitions, and reads whose
+    /// block never leaves its read worker may call this: other network reads use
+    /// [`Self::block_and_size`]. Missing or pruned bodies return `None`.
     #[allow(clippy::unwrap_in_result)]
     pub(in crate::service::finalized_state) fn stored_block_and_size(
         &self,
@@ -1284,8 +1285,7 @@ impl ZakuraDb {
             .block
             .view()
             .transactions()
-            .flat_map(|tx| tx.inputs().iter())
-            .flat_map(|input| input.outpoint())
+            .flat_map(|tx| tx.spent_outpoints())
             .collect();
 
         // Serialize the raw transaction bytes for `tx_by_loc` concurrently with the
@@ -1356,6 +1356,38 @@ impl ZakuraDb {
                 .iter()
                 .map(|(outpoint, _output_loc, utxo)| (*outpoint, utxo.clone()))
                 .collect();
+
+        // Contextual validation already checked that each input spends a coin of its own
+        // kind. Checkpoint-verified blocks skip that validation, so check it here, before
+        // anything is written: the PQ key index writes below rely on it.
+        if finalized.spent_outputs.is_none() {
+            for transaction in finalized.block.view().transactions() {
+                let spends = transaction
+                    .inputs()
+                    .iter()
+                    .filter_map(transparent::Input::outpoint)
+                    .map(|outpoint| (outpoint, false))
+                    .chain(
+                        transaction
+                            .pq_inputs()
+                            .iter()
+                            .map(|input| (input.outpoint, true)),
+                    );
+                for (outpoint, pq_input) in spends {
+                    let spent_is_pq = spent_utxos_by_outpoint
+                        .get(&outpoint)
+                        .expect("every spent outpoint was read above")
+                        .is_pq();
+                    if spent_is_pq != pq_input {
+                        return Err(ValidateContextError::TransparentSpendKindMismatch {
+                            outpoint,
+                            pq_input,
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
 
         // TODO: Add `OutputLocation`s to the values in `spent_utxos_by_outpoint` to avoid creating a second hashmap with the same keys
         #[cfg(feature = "indexer")]

@@ -70,17 +70,6 @@ impl ZakuraTestNode {
         self.endpoint.supervisor()
     }
 
-    /// Wrap a test legacy service with the node's production dual-stack inventory router.
-    pub fn dual_stack_inventory(
-        &self,
-        legacy: tower::util::BoxCloneService<crate::Request, crate::Response, BoxError>,
-    ) -> tower::util::BoxCloneService<crate::Request, crate::Response, BoxError> {
-        tower::util::BoxCloneService::new(crate::zakura::ZakuraDualStackService::new_with_trace(
-            legacy, self.supervisor(), true, ZakuraTrace::noop(),
-            Config::default().zakura.stream_open_rate_per_second,
-        ))
-    }
-
     /// Clone the underlying endpoint for test-only external drivers.
     #[cfg(test)]
     pub(crate) fn endpoint(&self) -> ZakuraEndpoint {
@@ -394,10 +383,7 @@ impl ZakuraTestNodeBuilder {
     }
 
     /// Register `service` beside the base service, as the application
-    /// registers its own. A `tx-relay` service's live-session record reaches
-    /// the node's supervisor, so a legacy adapter installed with
-    /// [`Self::service_from_supervisor`] leaves each peer with a live session
-    /// to it.
+    /// registers its own.
     pub fn custom_service(mut self, service: crate::zakura::CustomService) -> Self {
         self.custom_services.push(service);
         self
@@ -543,12 +529,6 @@ impl ZakuraTestNodeBuilder {
             ),
             None => supervisor,
         };
-        let supervisor = supervisor
-            .with_tx_relay_sessions(
-                self.custom_services
-                    .iter()
-                    .find_map(|custom| custom.tx_relay_sessions.clone()),
-            );
         let recorder = InboundRecorder::new(usize::from(self.limits.max_inbound_queue_depth));
         let base_service = if let Some(factory) = self.service_factory {
             factory(supervisor.clone())
@@ -566,12 +546,15 @@ impl ZakuraTestNodeBuilder {
             advertised_services,
             &handshake_config,
             self.limits.max_connections,
+            self.limits.total_connections(),
             0,
             supervisor.subscribe(),
         )?;
 
         let mut header_sync_handle = None;
         let mut header_sync_actions = None;
+        // One memory for the node's block-sync reactor and service.
+        let block_sync_memory = crate::zakura::BlockSyncMemory::for_tests();
         let mut block_sync_handle = None;
         let mut block_sync_actions = None;
         let mut header_sync_tasks = Vec::new();
@@ -584,6 +567,7 @@ impl ZakuraTestNodeBuilder {
                 verified_block_tip_hash,
                 state_driver,
             } = header_sync;
+            let checkpoints = network.checkpoint_list();
             let mut startup = HeaderSyncStartup::new(
                 network,
                 anchor,
@@ -663,7 +647,9 @@ impl ZakuraTestNodeBuilder {
                     .decoded_block_pool(10_000)
                     .expect("fixture decoded allowance fits"),
                 self.block_sync_config.clone(),
-            );
+                block_sync_memory.clone(),
+            )
+            .with_checkpoints(checkpoints);
             // Block sync schedules body work only under committed authority.
             startup.committed_views =
                 Some(startup_committed_view(block_frontiers, block_header_tip));
@@ -707,7 +693,8 @@ impl ZakuraTestNodeBuilder {
             header_sync,
             block_sync_handle.clone(),
             self.block_sync_config.clone(),
-            base_service,
+            block_sync_memory,
+            Some(base_service),
             discovery_service,
             None,
             self.custom_services,

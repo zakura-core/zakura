@@ -79,6 +79,7 @@ pub fn peer_input_name(input: &PeerInput) -> &'static str {
         PeerInput::RecvStripeDone { .. } => "peer-in:RecvStripeDone",
         PeerInput::RecvBlockDone { .. } => "peer-in:RecvBlockDone",
         PeerInput::Retire(_) => "peer-in:Retire",
+        PeerInput::MetaNeedsParent { .. } => "peer-in:MetaNeedsParent",
         PeerInput::MetaRejected { .. } => "peer-in:MetaRejected",
         PeerInput::EvictRetired { .. } => "peer-in:EvictRetired",
         PeerInput::TopRaised { .. } => "peer-in:TopRaised",
@@ -160,7 +161,7 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
         BlockInput::CommitmentChecked { .. } => "block-in:CommitmentChecked",
         BlockInput::BlockAdmittedLocal { .. } => "block-in:BlockAdmittedLocal",
         BlockInput::PushFlagged { .. } => "block-in:PushFlagged",
-        BlockInput::PathObserved { .. } => "block-in:PathObserved",
+        BlockInput::PathsObservedBatch { .. } => "block-in:PathsObservedBatch",
         BlockInput::RateSample { .. } => "block-in:RateSample",
         BlockInput::MetaSessionEnded { .. } => "block-in:MetaSessionEnded",
         BlockInput::SessionEnded { .. } => "block-in:SessionEnded",
@@ -170,7 +171,6 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
         BlockInput::ReleaseClaims { .. } => "block-in:ReleaseClaims",
         BlockInput::InsertPart { .. } => "block-in:InsertPart",
         BlockInput::ReleasePartCharge { .. } => "block-in:ReleasePartCharge",
-        BlockInput::PartUploaded { .. } => "block-in:PartUploaded",
         BlockInput::StripeJobDone { .. } => "block-in:StripeJobDone",
         BlockInput::BlockAssembled { .. } => "block-in:BlockAssembled",
         BlockInput::VerifierVerdict { .. } => "block-in:VerifierVerdict",
@@ -181,7 +181,7 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
 }
 
 /// Every name [`block_input_name`] returns.
-pub const BLOCK_INPUTS: [&str; 25] = [
+pub const BLOCK_INPUTS: [&str; 24] = [
     "block-in:TipHeight",
     "block-in:ParentAdmitted",
     "block-in:MetaReceived",
@@ -190,7 +190,7 @@ pub const BLOCK_INPUTS: [&str; 25] = [
     "block-in:CommitmentChecked",
     "block-in:BlockAdmittedLocal",
     "block-in:PushFlagged",
-    "block-in:PathObserved",
+    "block-in:PathsObservedBatch",
     "block-in:RateSample",
     "block-in:MetaSessionEnded",
     "block-in:SessionEnded",
@@ -200,7 +200,6 @@ pub const BLOCK_INPUTS: [&str; 25] = [
     "block-in:ReleaseClaims",
     "block-in:InsertPart",
     "block-in:ReleasePartCharge",
-    "block-in:PartUploaded",
     "block-in:StripeJobDone",
     "block-in:BlockAssembled",
     "block-in:VerifierVerdict",
@@ -227,6 +226,7 @@ pub fn block_output_name(output: &BlockOutput) -> &'static str {
         BlockOutput::StartStripeJob { .. } => "block-out:StartStripeJob",
         BlockOutput::SubmitVerifier { .. } => "block-out:SubmitVerifier",
         BlockOutput::PublishRetire { .. } => "block-out:PublishRetire",
+        BlockOutput::MetaNeedsParent { .. } => "block-out:MetaNeedsParent",
         BlockOutput::MetaRejected { .. } => "block-out:MetaRejected",
         BlockOutput::PublishEvictRetired { .. } => "block-out:PublishEvictRetired",
         BlockOutput::PublishTopRaised { .. } => "block-out:PublishTopRaised",
@@ -238,6 +238,7 @@ pub fn proposer_input_name(input: &ProposerInput) -> &'static str {
     match input {
         ProposerInput::TemplateBuilt { .. } => "proposer-in:TemplateBuilt",
         ProposerInput::EncodeDone { .. } => "proposer-in:EncodeDone",
+        ProposerInput::EncodeFailed { .. } => "proposer-in:EncodeFailed",
         ProposerInput::Solved { .. } => "proposer-in:Solved",
     }
 }

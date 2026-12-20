@@ -93,7 +93,7 @@ mod tests {
 
     use super::*;
 
-    /// Native sync tuning and the experimental `tx-relay` and BPv1 switches stay
+    /// Native sync tuning and the `tx-relay` and BPv1 switches stay
     /// out of the generated skeleton; absent sections use their defaults from code.
     fn expected_default_config(config: &ZakuradConfig) -> toml::Value {
         let mut expected = toml::Value::try_from(config).expect("the default config serializes");

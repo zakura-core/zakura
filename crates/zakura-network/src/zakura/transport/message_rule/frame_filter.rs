@@ -84,6 +84,11 @@ pub(crate) enum InboundReader {
     /// The responder's end of a request/response stream.
     Responder,
     /// The requester's end of a request/response stream.
+    #[allow(
+        dead_code,
+        reason = "no production stream reads responses since legacy requests left Zakura; \
+                  the testkit and the frame suite still read with it"
+    )]
     Requester,
 }
 

@@ -19,6 +19,7 @@ use zakura_chain::{
 use zakura_quic::{NodeId, NodeSecretKey};
 
 use super::{
+    commitment::template_paths,
     test_support::{build_v6_coinbase, build_v6_tx, node_id, regtest_nu7},
     wire::{HAVE_BITMAP_MAX_BYTES, HAVE_FLAG_BITMAP},
     *,
@@ -32,6 +33,11 @@ use crate::zakura::{
     },
     Frame,
 };
+
+/// A coder pool for one stripe check at a time on rayon's global pool.
+fn pool() -> CoderPool {
+    CoderPool::new(1, coding_threads())
+}
 
 /// A complete post-NU7 block with a committed v6 coinbase.
 struct Committed {
@@ -241,9 +247,63 @@ fn padding_part_decodes_as_zeros() {
     let mut held: Vec<Option<VerifiedPart>> = vec![None; n];
     held[1] = Some(encoded.parts[n + 1].clone());
     held[3] = Some(encoded.parts[n + 3].clone());
-    let checked = decode_and_check_stripe(&coding, &encoded.encoding_id, 1, &held)
+    let checked = decode_and_check_stripe(&coding, &encoded.encoding_id, 1, &held, &pool())
         .expect("two real parts and the padding reach k");
     assert_eq!(checked, encoded.parts[n..2 * n].to_vec());
+}
+
+#[test]
+fn decode_and_check_stripe_reuses_verified_leaf_hashes_and_rejects_mismatches() {
+    let body: Vec<u8> = (0..220u8).collect();
+    let encoded = encode_body(&Profile::TINY, &body, 3).unwrap();
+    let coding = encoded.coding;
+    let enc_id = encoded.encoding_id;
+    let n = coding.n as usize;
+    let k = coding.k as usize;
+
+    // Verified parts cache the exact leaf digest both from encoding and from proof verification.
+    for part in &encoded.parts[..n] {
+        let expected_leaf = tree::leaf_hash(&enc_id, part.index(), part.payload());
+        assert_eq!(part.leaf_hash(), expected_leaf);
+        let verified = verify_part_proof(
+            &coding,
+            &enc_id,
+            &encoded.part_root,
+            part.index(),
+            part.siblings().to_vec(),
+            part.wire_payload(),
+        )
+        .unwrap();
+        assert_eq!(verified.leaf_hash(), expected_leaf);
+        assert_eq!(verified.encoding_id(), enc_id);
+    }
+
+    // Mix k-1 source parts and 1 parity part; decode_and_check_stripe should
+    // reuse held Arc buffers (source + matching parity) and match encoded parts.
+    let mut held: Vec<Option<VerifiedPart>> = vec![None; n];
+    for (dst, part) in held.iter_mut().zip(&encoded.parts[..k - 1]) {
+        *dst = Some(part.clone());
+    }
+    held[k] = Some(encoded.parts[k].clone());
+
+    let checked = decode_and_check_stripe(&coding, &enc_id, 0, &held, &pool()).unwrap();
+    assert_eq!(checked, encoded.parts[..n].to_vec());
+    assert!(Arc::ptr_eq(
+        &checked[0].payload_arc(),
+        &held[0].as_ref().unwrap().payload_arc(),
+    ));
+    assert!(Arc::ptr_eq(
+        &checked[k].payload_arc(),
+        &held[k].as_ref().unwrap().payload_arc(),
+    ));
+
+    // A mismatched encoding_id must never trust cached leaf hashes.
+    let mut wrong_enc_id = enc_id;
+    wrong_enc_id[0] ^= 0xFF;
+    assert_eq!(
+        decode_and_check_stripe(&coding, &wrong_enc_id, 0, &held, &pool()),
+        Err(CodecError::CodewordCheckFailed)
+    );
 }
 
 #[test]
@@ -295,6 +355,46 @@ fn deterministic_codec_tree_and_v6_commitment_vectors() {
     assert_eq!(raw, block.zcash_serialize_to_vec().unwrap());
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Plan 15 Fix 4.6: the verifier's assembly from the admitted header
+    /// bytes parses the same block as the canonical assembly, byte for byte,
+    /// across one or more stripes. A header with a trailing byte misaligns
+    /// the parse and fails.
+    #[test]
+    fn verifier_assembly_from_header_bytes_matches_the_canonical_block(extra in 1usize..48) {
+        let committed = build_committed_nu7_block(&Profile::TINY, extra);
+        let Committed { block, encoded, binding, .. } = &committed;
+        let header = block.header.zcash_serialize_to_vec().unwrap();
+        let sources = committed.source_parts();
+        let assemble = |header: &[u8]| {
+            assemble::assemble_for_verifier(
+                &Profile::TINY,
+                header,
+                &encoded.coding,
+                &binding.coinbase,
+                &sources,
+            )
+        };
+        let assembled = assemble(&header).expect("the verifier's assembly succeeds");
+        let (raw, _) = assemble_block(
+            &Profile::TINY,
+            &block.header,
+            &encoded.coding,
+            &binding.coinbase,
+            &sources,
+        )
+        .expect("the canonical assembly succeeds");
+        prop_assert_eq!(&assembled, block);
+        prop_assert_eq!(&raw, &block.zcash_serialize_to_vec().unwrap());
+        prop_assert_eq!(assembled.zcash_serialize_to_vec().unwrap(), raw);
+        let mut long_header = header;
+        long_header.push(0);
+        prop_assert!(assemble(&long_header).is_err());
+    }
+}
+
 /// bpv1-68: a coinbase far above a few KB, which consensus accepts, still
 /// takes the fast path. Its `HeaderMeta` encodes, decodes, passes the layout
 /// check, and verifies (decision-23).
@@ -333,6 +433,35 @@ fn large_coinbase_keeps_the_fast_path() {
     committed
         .verify(binding)
         .expect("a large coinbase verifies");
+}
+
+/// A template's Merkle paths hold for every coinbase: they equal the paths
+/// built from the solved block, whichever coinbase it carries.
+#[test]
+fn template_paths_match_coinbase_paths_for_every_coinbase() {
+    let height = Height(12);
+    for tx_count in [1usize, 2, 3, 5, 19, 64] {
+        let after_coinbase: Vec<_> = (1..tx_count)
+            .map(|tag| Arc::new(build_v6_tx(height, u8::try_from(tag).unwrap())))
+            .collect();
+        let ids: Vec<_> = after_coinbase.iter().map(|tx| tx.unmined_id()).collect();
+        let expected = template_paths(&ids);
+        for (script, value) in [([0x51].as_slice(), 1_000), ([0x52, 0x53].as_slice(), 7)] {
+            let coinbase = build_v6_coinbase(height, script, value, vec![], &[]);
+            let mut transactions = vec![Arc::new(coinbase)];
+            transactions.extend(after_coinbase.iter().cloned());
+            let block = Block {
+                header: Arc::clone(&zakura_chain::block::genesis::regtest_genesis_block().header),
+                transactions,
+            };
+            let paths = coinbase_paths(&block).expect("the block has a coinbase");
+            assert_eq!(
+                (paths.txid_siblings, paths.auth_siblings),
+                expected,
+                "{tx_count} transactions"
+            );
+        }
+    }
 }
 
 #[test]
@@ -503,6 +632,89 @@ fn commitment_and_miner_mesh_outputs_stay_distinct_in_one_coinbase() {
     assert_eq!(&mesh_script[2..4], b"MR");
 }
 
+/// From NU8 a block's coinbase can be a ZIP 248 v7 transaction, which has no coinbase
+/// input. Its txid and auth digest bind it to the header like a v6 coinbase, and its
+/// transparent outputs carry the commitment.
+#[test]
+fn commitment_binds_a_v7_coinbase() {
+    use zakura_chain::{
+        parameters::{testnet::ConfiguredActivationHeights, NetworkUpgrade},
+        transaction::{
+            v7::{CoinbaseBundle, V7Fields, ValueDeltas},
+            LockTime, Transaction,
+        },
+    };
+
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu8: Some(2),
+            nu9: None,
+            ..Default::default()
+        }
+        .into(),
+    );
+    let height = Height(10);
+    let fields = build_committed_nu7_block(&Profile::TINY, 0).fields;
+    let paid = Amount::try_from(1_000_000).unwrap();
+    let v7_coinbase = |coinbase: Option<CoinbaseBundle>| Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: height,
+        inputs: Vec::new(),
+        outputs: vec![
+            Output::new(paid.constrain().unwrap(), Script::new(&[0x51])),
+            Output::new(
+                Amount::zero(),
+                Script::new(&commitment_script(commit_hash(&fields))),
+            ),
+        ],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: -paid,
+                coinbase: paid,
+                ..ValueDeltas::default()
+            },
+            coinbase,
+            pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
+            pq_outputs: Vec::new(),
+        }),
+    };
+    let bundle = CoinbaseBundle::new(
+        height,
+        paid.constrain().unwrap(),
+        Vec::new(),
+        b"miner".to_vec(),
+        None,
+    )
+    .unwrap();
+    let coinbase = v7_coinbase(Some(bundle));
+
+    let block = super::fuzz::chain::block_of([0x42; 32], vec![Arc::new(coinbase.clone())]);
+    let paths = coinbase_paths(&block).expect("the block has a coinbase");
+    let binding = CoinbaseBinding {
+        coinbase: paths.coinbase,
+        txid_siblings: paths.txid_siblings,
+        auth_siblings: paths.auth_siblings,
+        light_client_root: [0x42; 32],
+    };
+    assert_eq!(
+        verify_commitment(&network, height, &block.header, &binding, &fields),
+        Ok(coinbase)
+    );
+
+    // A v7 transaction without a coinbase bundle is not a coinbase.
+    let not_coinbase = v7_coinbase(None).zcash_serialize_to_vec().unwrap();
+    assert_eq!(
+        commitment::decode_coinbase(&not_coinbase),
+        Err(CommitmentError::NotCoinbase)
+    );
+}
+
 #[test]
 fn corrupted_parity_under_valid_proofs_fails_reencode_check() {
     // Named scenario (05 §3): proposer commits valid Merkle proofs over an
@@ -541,7 +753,7 @@ fn corrupted_parity_under_valid_proofs_fails_reencode_check() {
     }
 
     // Decoding + re-encoding detects the invalid codeword (bpv1-41).
-    let result = decode_and_check_stripe(&coding, &bad_enc_id, 0, &held);
+    let result = decode_and_check_stripe(&coding, &bad_enc_id, 0, &held, &pool());
     assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
 }
 
@@ -550,8 +762,8 @@ fn restored_source_part_with_a_nonzero_tail_fails_reencode_check() {
     // A malicious proposer commits a consistent codeword whose trimmed source
     // part has nonzero bytes past its wire length. That part never verifies on
     // the wire, so every node restores it from parity.
-    let body = vec![0x5Au8; 10];
-    let encoded = encode_body(&Profile::TINY, &body, 2).expect("encode succeeds");
+    let body = vec![0x5Au8; 1_990_000];
+    let encoded = encode_body(&Profile::W2, &body, 2).expect("encode succeeds");
     let coding = encoded.coding;
     assert_eq!(coding.stripes, 1);
     let k = coding.k as usize;
@@ -589,8 +801,18 @@ fn restored_source_part_with_a_nonzero_tail_fails_reencode_check() {
         }
     }
 
-    let result = decode_and_check_stripe(&coding, &enc_id, 0, &held);
-    assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
+    assert!(coding.wire_len(trimmed as u32).unwrap() > coding.part_bytes * 3 / 4);
+    for columns in [1, 4] {
+        let result = super::codec::decode_and_check_stripe_in_columns(
+            &coding,
+            &enc_id,
+            0,
+            &held,
+            columns,
+            &pool(),
+        );
+        assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
+    }
 }
 
 #[test]
@@ -746,7 +968,6 @@ fn fifo_queue_keeps_every_item_and_cancels_parts_but_never_ends() {
             block_id: block,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     queue.push_back(DataQueueItem::Have {
@@ -785,14 +1006,21 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
     let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).expect("TINY body encodes");
     let part = |index: usize| encoded.parts[index].clone();
     let mut queue = Bpv1FifoQueue::default();
-    for (index, push) in [(0, true), (0, false), (1, true)] {
-        queue.push_back(DataQueueItem::Part {
-            block_id: block,
-            stripe: 0,
-            part: part(index),
-            push,
-        });
-    }
+    let push = |index: usize| DataQueueItem::FlaggedPart {
+        block_id: block,
+        stripe: 0,
+        part: part(index),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    queue.push_back(push(0));
+    queue.push_back(DataQueueItem::Part {
+        block_id: block,
+        stripe: 0,
+        part: part(0),
+    });
+    queue.push_back(push(1));
     assert_eq!(queue.cancel_push(block, 0), 1);
     assert_eq!(queue.cancel_push(block, 0), 0);
     assert!(matches!(
@@ -801,14 +1029,147 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
     ));
     assert!(matches!(
         queue.pop_front(),
-        Some(DataQueueItem::Part { push: true, ref part, .. }) if part.index() == 1
+        Some(DataQueueItem::FlaggedPart { ref part, .. }) if part.index() == 1
     ));
+}
+
+/// A `Want` reply overtakes queued holder pushes, and replies
+/// keep their order, so the `WantEnd` still follows its part.
+#[test]
+fn fifo_queue_promotes_want_replies_in_order() {
+    let block = zakura_chain::block::Hash([1u8; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).expect("TINY body encodes");
+    let part = |index: usize| encoded.parts[index].clone();
+    let holder = |index: usize| DataQueueItem::FlaggedPart {
+        block_id: block,
+        stripe: 0,
+        part: part(index),
+        flags: HaveFlags::Plain,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    let mut queue = Bpv1FifoQueue::default();
+    queue.push_back(holder(0));
+    queue.push_back(holder(1));
+    queue.push_back(DataQueueItem::Part {
+        block_id: block,
+        stripe: 0,
+        part: part(2),
+    });
+    queue.push_back(DataQueueItem::WantEnd {
+        want_id: 3,
+        sent: 1,
+        reason: WantEndReason::Served,
+    });
+    let bytes = queue.part_bytes();
+    assert!(matches!(
+        queue.pop_for_write(),
+        Some(DataQueueItem::Part { ref part, .. }) if part.index() == 2
+    ));
+    assert_eq!(queue.part_bytes(), bytes - part(2).wire_payload().len());
+    assert!(matches!(
+        queue.pop_for_write(),
+        Some(DataQueueItem::WantEnd { want_id: 3, .. })
+    ));
+    assert!(
+        matches!(
+            queue.pop_for_write(),
+            Some(DataQueueItem::FlaggedPart { ref part, .. }) if part.index() == 0
+        ),
+        "only holder pushes remain, in order"
+    );
+}
+
+/// A holder queues its pushes to one peer in the peer's stripe
+/// rotation, so peers with different offsets get different first stripes.
+#[test]
+fn fifo_queue_rotates_holder_push_stripes_per_peer() {
+    let block = zakura_chain::block::Hash([1u8; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).expect("TINY body encodes");
+    let push = |stripe: u32| DataQueueItem::FlaggedPart {
+        block_id: block,
+        stripe,
+        part: encoded.parts[0].clone(),
+        flags: HaveFlags::Plain,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    let order = |offset: u32| {
+        let mut queue = Bpv1FifoQueue::default();
+        for stripe in [0, 1, 2] {
+            queue.push_holder_interleaved(push(stripe), offset, 3);
+        }
+        std::iter::from_fn(|| queue.pop_front())
+            .map(|item| match item {
+                DataQueueItem::FlaggedPart { stripe, .. } => stripe,
+                _ => unreachable!("only pushes were queued"),
+            })
+            .collect::<Vec<u32>>()
+    };
+    assert_eq!(order(0), [0, 1, 2]);
+    assert_eq!(order(1), [2, 0, 1]);
+    assert_eq!(order(2), [1, 2, 0]);
+}
+
+#[test]
+fn holder_rotation_preserves_reply_priority() {
+    let block_id = zakura_chain::block::Hash([1; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).unwrap();
+    let part = encoded.parts[0].clone();
+    let mut queue = Bpv1FifoQueue::default();
+    for stripe in [0, 1] {
+        queue.push_holder_interleaved(
+            DataQueueItem::FlaggedPart {
+                block_id,
+                stripe,
+                part: part.clone(),
+                flags: HaveFlags::Push,
+                form: HaveForm::List,
+                holder_push: true,
+            },
+            1,
+            2,
+        );
+    }
+    queue.push_back(DataQueueItem::Part {
+        block_id,
+        stripe: 0,
+        part,
+    });
+    assert!(matches!(
+        queue.pop_for_write(),
+        Some(DataQueueItem::Part { .. })
+    ));
+    for expected in [1, 0] {
+        assert!(
+            matches!(queue.pop_for_write(), Some(DataQueueItem::FlaggedPart { stripe, .. }) if stripe == expected)
+        );
+    }
 }
 
 #[test]
 fn bpv1_layout_passes_frame_suite_and_matches_family() {
     check_frame_filter(&BPV1_STREAMS);
     check_layout_carries_family::<Bpv1Message>(&BPV1_STREAMS);
+}
+
+/// The control stream outranks the data stream (spec: "The control stream
+/// MUST have higher write priority than the data stream"), and a block in
+/// flight outranks header sync, block sync and tx relay on one connection.
+#[test]
+fn bpv1_streams_outrank_the_other_services() {
+    use crate::zakura::{
+        block_sync::BLOCK_SYNC_SERVICE_STREAMS, header_sync::v9::CommonMessage,
+        tx_relay::wire::TX_RELAY_STREAMS,
+    };
+    let [control, data] = BPV1_STREAMS;
+    assert!(control.priority > data.priority);
+    let header_sync = CommonMessage::LAYOUT[0].priority;
+    assert!(data.priority > header_sync);
+    for bulk in BLOCK_SYNC_SERVICE_STREAMS.iter().chain(&TX_RELAY_STREAMS) {
+        assert!(header_sync > bulk.priority, "kind {}", bulk.kind);
+        assert_eq!(bulk.priority, 0);
+    }
 }
 
 proptest! {
@@ -839,7 +1200,7 @@ proptest! {
             for &slot in slots.iter().take(k) {
                 held[slot] = Some(encoded.parts[base + slot].clone());
             }
-            let checked = decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+            let checked = decode_and_check_stripe(&coding, &enc_id, stripe, &held, &pool())
                 .expect("any k verified parts decode and pass re-encode check");
             for (part, source) in checked.iter().zip(&encoded.parts[base..base + k]) {
                 prop_assert_eq!(part.payload(), source.payload());

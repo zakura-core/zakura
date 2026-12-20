@@ -146,6 +146,7 @@ pub(crate) fn core_config(config: &Config) -> zakura_mempool::Config {
         max_datacarrier_bytes: config
             .max_datacarrier_bytes
             .unwrap_or(super::config::DEFAULT_MAX_DATACARRIER_BYTES),
+        reject_shielded_pools: config.reject_shielded_pools.clone(),
     }
 }
 

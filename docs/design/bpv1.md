@@ -111,7 +111,70 @@ block.
    announces the part, finishes the stripe, or can already decode it.
    An empty writer can still have frames queued in QUIC. Direct copies need an
    endpoint-wide spare upload estimate before they can use the shared uplink
-   safely by default.
+   safely by default. A block whose body fits one part is the exception: its
+   part is at most 4 KiB, about what each neighbour's `HeaderMeta` costs, so
+   the proposer always copies it to every neighbour that holds no part, and
+   the block reaches every neighbour in one hop.
+
+The experimental `network.zakura.bpv1.proposer_source_first_push` setting
+defaults to `false`. When enabled, the pushed seeds are the source parts only,
+and one neighbour holds each stripe's parity without pushing it. A node whose
+holders all deliver then holds only source parts at `k` and skips the
+Reed–Solomon decode. Holders push about a quarter fewer bytes. In exchange,
+one withholding or late holder stalls its stripe at every node it serves until
+that node pulls the missing part or a parity part.
+
+The `network.zakura.bpv1.holder_policy` setting defaults to `spread`. The
+`legacy` policy uses the median seed-arrival rule. The `spread` policy admits
+near, low-loss neighbours first, one per pushed part. It gives each holder at
+most its even share of a stripe's pushed parts, at most two at 2 MB over 79
+neighbours or one with source-first push, and prices each holder's fanout with
+its path loss at no more than 80 MB/s. It deals the pushed parts slot by slot
+across the stripes and starts the seeds of the longest links first. B5 found
+that a holder with three pushed parts of a 2 MB block delivered its third part
+about 60 ms after its first.
+
+`network.zakura.bpv1.holder_max_loss_ppm` defaults to 25,000 (2.5%). A peer
+whose path loss exceeds the median peer loss by more than it, or whose
+deadline-miss score reaches three, is degraded. Each path's loss is an
+average of samples of at least 64 packets, weighted 1/4 per sample, that
+halves every 60 s while the path is idle. Counting loss from the median
+keeps a proposer that drops its own outbound packets from blaming its
+peers. Each late pull or push deadline adds one to the peer's score, however
+many parts it covers. The score halves every 90 s, and each miss halves the
+peer's recent delivery rate. The pull planner
+uses `rate / (1 + 8 × excess loss + 0.5 × misses)` only to rank suppliers.
+It keeps the measured rate for deadlines and pull limits. It ranks arrivals in
+2 ms steps, prefers healthy peers within a step, and breaks the remaining
+ties in each node's own random order, so nearby receivers spread over equal
+suppliers. Under `spread`, the proposer leaves degraded holders out while the
+healthy ones suffice, but at most `max_degraded_holder_ppm` of them,
+default 200,000 ppm (20%), the worst first. The `seed_plan_audit` trace line counts the
+exclusions of each block. The planner never asks a second peer for a part whose
+copy waits for its proof. Pipelined pulls (`pipeline_pulls`) keep an arrived
+part owed while the node holds four times `verify_concurrency` unverified
+parts, which also pauses the nearby rescue's takeover of distant pushes
+outside repair.
+
+The `network.zakura.bpv1.nearby_backup_pull_rtt_ms` setting defaults to 25 ms.
+Zero turns the rescue off. A peer whose RTT is at most this, at most 50 ms, is
+nearby. When set, the `Have` initial group takes the nearby peers first,
+nearest first, but every fourth slot stays random. A node asks a nearby peer
+that sent `BlockDone`, but never the proposer, for a missing source part
+without waiting for a repair round. Once a stripe needs at most four more
+parts, it pulls a missing source part from a nearby peer that holds it, even
+while the push of that part from a peer more than 50 ms away is still pending,
+or while such a peer's pull of it is still open. Only nearby pulls count
+toward the stripe's `k` there, so open distant `Want`s no longer block the
+rescue; the distant `Want` stays live. Trace joins showed that a nearby peer
+already held the last missing source part about 20 ms before the distant push
+delivered it.
+
+The `network.zakura.bpv1.pipeline_pulls` setting defaults to `true`. When
+set, a pulled part frees its room when it arrives, before its
+proof finishes. If the peer then owes less than one bandwidth-delay product,
+the node plans its next pull at once, so a second `Want` is in flight while
+the first part verifies. The pull cap stays `max(2 parts, 2 × bw × rtt)`.
 
 On each neighbour's data stream, the proposer writes a `Have` with the push
 flag and then the parts it lists. The relay flag marks the pushed seeds. The
@@ -143,7 +206,8 @@ time and delivery rate. It stops at `k` parts per stripe. Parity therefore lets
 a pulling node skip slow neighbours instead of receiving extra bytes.
 
 Each `Want` that ends with parts gives one delivery-rate sample. A peer's rate
-is the windowed maximum of its samples and the transport's estimate. A node
+is the larger of a recency-weighted average of its samples and the
+transport's estimate, or the average alone after a recent miss. A node
 commits at most `max(2 parts, 2 × rate × rtt)` of pulls to one peer.
 
 ## Bounding what peers can send
@@ -196,7 +260,10 @@ Recovery proceeds in one direction:
 1. **Normal delivery:** seeds, holder pushes, and pulls collect `k` parts per
    stripe. A late push or pull is released to other announcers.
 2. **Repair:** after an interval scaled from one part's estimated arrival
-   without a new part, request missing parts in rounds that double their wait.
+   without a new part of a stripe, request that stripe's missing parts in
+   rounds that double their wait. Each stripe keeps its own clock and its
+   own round count, so a stripe one part short repairs while another stripe
+   still fills, and another stripe's stall never stretches its wait.
    Repair also asks peers that reported `BlockDone`, including the proposer.
    The first repair round lets native block sync race for the body; the first
    commit wins.

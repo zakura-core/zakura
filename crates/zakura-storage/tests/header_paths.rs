@@ -197,11 +197,11 @@ fn bad_requests_are_refused() {
     let (port, main, _) = chain();
     assert_eq!(
         acquire(&port, peer(1), block::Hash([0xee; 32]), vec![main[0].hash]).expect("runs"),
-        AcquirePathReply::TargetNotRetained
+        AcquirePathReply::TargetNotRetained { walked: 0 }
     );
     assert_eq!(
         acquire(&port, peer(1), main[4].hash, vec![block::Hash([0xee; 32])]).expect("runs"),
-        AcquirePathReply::NoLocatorIntersection
+        AcquirePathReply::NoLocatorIntersection { walked: 5 }
     );
     let mut scoped = AcquirePath {
         source: peer(1),
@@ -437,10 +437,11 @@ fn page_hashes(reply: Result<ReadPathReply, PortError>) -> (Vec<block::Hash>, bo
 }
 
 /// The continuation cache. A matching acquire continues from the cached
-/// cursor. A session, target or locator mismatch drops the cursor and walks
-/// the graph instead, which shows in the lease each one gets. A full cache
-/// evicts its lowest lease ID, and a late release of a consumed handle can't
-/// end its replacement.
+/// cursor. A session, target or locator mismatch walks the graph instead,
+/// which shows in the lease each one gets, and leaves the cursor for the
+/// peer's other subscription. A peer keeps two cursors, a full cache evicts
+/// its lowest lease ID, and a late release of a consumed handle can't end its
+/// replacement.
 #[test]
 fn the_continuation_cache_matches_production() {
     let (port, main, _) = chain();
@@ -451,6 +452,12 @@ fn the_continuation_cache_matches_production() {
         let path = acquired(acquire(&port, peer(n), main[4].hash, vec![anchor.hash]));
         page(read(&port, &path, anchor.hash, 1));
         path
+    };
+    let cached_for = |n: u8| {
+        port.continued_peers()
+            .iter()
+            .filter(|cached| **cached == peer(n))
+            .count()
     };
 
     // A session mismatch walks the graph. A walk from main[0] builds the
@@ -469,11 +476,12 @@ fn the_continuation_cache_matches_production() {
         hits,
         "the session mismatch walked"
     );
+    assert_eq!(wrong_session.walked, 4);
     assert_eq!(
         (wrong_session.common_ancestor, wrong_session.target),
         (main[0], main[4])
     );
-    assert!(!port.continued_peers().contains(&peer(1)));
+    assert_eq!(cached_for(1), 1, "the mismatch left the cursor");
     ready(port.release_header_path(wrong_session)).expect("a release succeeds");
 
     // A target mismatch gets the requested target. Reusing the cursor
@@ -489,11 +497,13 @@ fn the_continuation_cache_matches_production() {
         page_hashes(read(&port, &wrong_target, main[0].hash, 10)),
         (vec![main[1].hash, main[2].hash, main[3].hash], true)
     );
-    assert!(!port.continued_peers().contains(&peer(1)));
+    assert_eq!(cached_for(1), 2);
 
     // A locator that isn't the cursor's last header starts from that
-    // locator. Reusing the cursor would start after main[0].
+    // locator. Reusing the cursor would start after main[0]. A third cursor
+    // evicts the peer's oldest.
     consume(1);
+    assert_eq!(cached_for(1), 2);
     let wrong_locator = acquired(acquire(&port, peer(1), main[4].hash, vec![anchor.hash]));
     assert_eq!(port.continuation_hits(), hits);
     assert_eq!(
@@ -504,16 +514,14 @@ fn the_continuation_cache_matches_production() {
         page_hashes(read(&port, &wrong_locator, anchor.hash, 1)),
         (vec![main[0].hash], false)
     );
-    assert!(
-        port.continued_peers().contains(&peer(1)),
-        "the read cached a new cursor"
-    );
+    assert_eq!(cached_for(1), 2, "the read cached a new cursor");
 
     // A matching acquire continues: it's a hit, and it serves the rest of
     // the cached path. The late release of the consumed handle doesn't end
     // the new lease.
     let old = acquired(acquire(&port, peer(1), main[4].hash, vec![main[0].hash]));
     assert_eq!(port.continuation_hits(), hits + 1, "the match continued");
+    assert_eq!(old.walked, 0);
     assert_eq!((old.common_ancestor, old.target), (main[0], main[4]));
     page(read(&port, &old, main[0].hash, 1));
     let next = acquired(acquire(&port, peer(1), main[4].hash, vec![main[1].hash]));

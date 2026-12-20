@@ -203,6 +203,22 @@ pub struct Stream {
     /// A stream that allows indefinite writes relies on its service's bounded
     /// progress policy. Cancelling the session always interrupts a pending write.
     pub write_policy: StreamWritePolicy,
+    /// The stream's local send priority on its QUIC connection.
+    ///
+    /// The transport sends a higher priority's queued data first and shares
+    /// the congestion window round-robin among streams of equal priority.
+    /// Each side sets its own priority, so it is never on the wire. Block
+    /// propagation runs above 0, and bulk transfer stays at 0.
+    pub priority: i32,
+    /// Bytes of this stream's frames that may wait at the QUIC connection
+    /// when a frame write returns, at most
+    /// [`zakura_quic::MAX_WRITE_AHEAD_BYTES`].
+    ///
+    /// A frame write that returns counts as written, so a peer that stops
+    /// reading takes up to this much more of the stream's output before a
+    /// write waits. Streams whose output budgets, stall checks or write
+    /// deadlines rely on completed writes keep the default.
+    pub write_ahead_bytes: usize,
 }
 
 impl Stream {
@@ -217,6 +233,8 @@ impl Stream {
         messages: None,
         queue_depths: None,
         write_policy: StreamWritePolicy::Timeout(Duration::from_secs(10)),
+        priority: 0,
+        write_ahead_bytes: zakura_quic::WRITE_AHEAD_BYTES,
     };
 
     /// Defaults for a request/response stream.
@@ -338,6 +356,9 @@ pub struct Peer {
     /// Reads the connection's smoothed round-trip time, when the transport
     /// has a QUIC connection to read it from.
     rtt: Option<zakura_quic::RttReader>,
+    /// Per-connection dynamic receive-credit and send-window controller when
+    /// the endpoint runs with a [`crate::zakura::memory::MemoryPool`].
+    credit: Option<crate::zakura::memory::ConnectionCredit>,
 }
 
 impl Peer {
@@ -533,6 +554,7 @@ impl Peer {
             close_cause,
             load: None,
             rtt: None,
+            credit: None,
         }
     }
 
@@ -557,6 +579,21 @@ impl Peer {
     /// transport gave one.
     pub(crate) fn rtt_reader(&self) -> Option<zakura_quic::RttReader> {
         self.rtt.clone()
+    }
+
+    /// Attach the per-connection credit controller used by leased reactors.
+    pub(crate) fn with_connection_credit(
+        mut self,
+        credit: Option<crate::zakura::memory::ConnectionCredit>,
+    ) -> Self {
+        self.credit = credit;
+        self
+    }
+
+    /// Per-connection credit controller, when the transport runs with a
+    /// [`crate::zakura::memory::MemoryPool`].
+    pub(crate) fn connection_credit(&self) -> Option<crate::zakura::memory::ConnectionCredit> {
+        self.credit.clone()
     }
 
     /// This peer, with every stream it carries reporting `origin` as where

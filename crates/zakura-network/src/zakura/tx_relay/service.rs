@@ -19,6 +19,7 @@ use std::{fmt, future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration}
 use futures::{stream::FuturesUnordered, StreamExt};
 use rand_10::Rng;
 use zakura_chain::{
+    amount::{Amount, NonNegative},
     block,
     transaction::{self, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
 };
@@ -511,7 +512,7 @@ struct SessionIo {
     /// A writer's queue was full at this step: the peer stopped reading.
     stalled: bool,
     /// Pays the connection's `Have` byte rate and keeps one `Have` unwritten
-    /// at most. One unwritten `Have` of at most about 70 KB, with the
+    /// at most. One unwritten `Have` of at most about 78 KB, with the
     /// transport's 64 KiB of write-ahead, stays within the row's 512 KiB
     /// sender allowance.
     have: MeteredSender,
@@ -791,7 +792,7 @@ impl Routine {
                 () = self.cancel.cancelled() => break,
                 frame = data.recv() => {
                     let Some(frame) = frame else { break };
-                    if !self.data_frame(&frame, &mut data).await {
+                    if !self.data_frame(frame, &mut data).await {
                         break;
                     }
                 }
@@ -960,15 +961,17 @@ impl Routine {
     /// frames already queued behind it, up to [`MAX_HAVE_ENTRIES`] entries in
     /// all, and hands them to the machine as one, so a peer that sends
     /// one-entry frames costs a lock step per queued run, not per frame. The
-    /// first frame that does not join is handled after them, in order.
+    /// first frame that does not join is handled after them, in order. A
+    /// `Tx` body stays in its frame's payload through its decode, and the
+    /// stream's receive grant funds those bytes until the next read.
     /// Returns `false` as [`Self::frame`] does.
-    async fn data_frame(&mut self, frame: &Frame, data: &mut FramedRecv) -> bool {
-        let mut first = decode_frame::<TxRelayMessage>(frame);
+    async fn data_frame(&mut self, frame: Frame, data: &mut FramedRecv) -> bool {
+        let mut first = TxRelayMessage::decode_received(frame);
         let mut next = None;
         if let Ok(TxRelayMessage::Have(entries)) = &mut first {
             // The data stream's inbound queue bounds how many frames wait.
             while let Ok(frame) = data.try_recv() {
-                match decode_frame::<TxRelayMessage>(&frame) {
+                match TxRelayMessage::decode_received(frame) {
                     Ok(TxRelayMessage::Have(more))
                         if entries.len() + more.len() <= MAX_HAVE_ENTRIES =>
                     {
@@ -1020,6 +1023,12 @@ impl Routine {
                 self.step(|machine, shared, pool, now| machine.hello(shared, pool, hello, now));
             }
             TxRelayMessage::Have(entries) => {
+                // The decode checked each fee's range, and nothing on this
+                // node reads a fee yet.
+                let entries: Vec<_> = entries
+                    .into_iter()
+                    .map(|(id, size, _fee)| (id, size))
+                    .collect();
                 self.step(|machine, shared, pool, now| machine.have(shared, pool, &entries, now));
             }
             TxRelayMessage::GetTxs(id) => {
@@ -1172,8 +1181,7 @@ impl Routine {
     }
 
     /// The core is gone. Its receiver stays ready, so this routine stops
-    /// watching it, and hands its peer's transactions back to the legacy
-    /// adapter.
+    /// watching it, and leaves the live-session record.
     fn pool_stopped(&mut self) {
         self.pool_open = false;
         self.io.live = None;
@@ -1222,7 +1230,9 @@ impl Routine {
         };
         let message = match message {
             TxRelayMessage::Hello { .. } => Received::Hello,
-            TxRelayMessage::Have(entries) => Received::Have(entries.clone()),
+            TxRelayMessage::Have(entries) => {
+                Received::Have(entries.iter().map(|(id, size, _)| (*id, *size)).collect())
+            }
             TxRelayMessage::GetTxs(id) => Received::GetTxs(*id),
             TxRelayMessage::Tx { id, body } => Received::Tx {
                 id: *id,
@@ -1450,7 +1460,7 @@ impl Routine {
             if entries.is_empty() {
                 return;
             }
-            let message = TxRelayMessage::Have(entries);
+            let message = TxRelayMessage::Have(with_fees(&self.view.0, entries));
             let Ok(frame) = encode_frame(&message) else {
                 return;
             };
@@ -1476,7 +1486,7 @@ impl Routine {
                 {
                     observer(TxRelayEvent::HaveSent {
                         session: self.machine.session().0,
-                        entries: entries.clone(),
+                        entries: entries.iter().map(|(id, size, _)| (*id, *size)).collect(),
                     });
                 }
             }
@@ -1740,6 +1750,23 @@ fn close_outcome(reason: CloseReason) -> CloseOutcome {
             CloseOutcome::neutral(StallPolicy, "tx-relay: peer stopped reading")
         }
     }
+}
+
+/// `entries` with the fee of each transaction `snapshot` holds, the
+/// snapshot that [`PeerMachine::next_have`] took the entries and their
+/// sizes from.
+fn with_fees(
+    snapshot: &PoolSnapshot,
+    entries: Vec<(UnminedTxId, u32)>,
+) -> Vec<(UnminedTxId, u32, Amount<NonNegative>)> {
+    entries
+        .into_iter()
+        .map(|(id, size)| {
+            let tx = exact(snapshot, id)
+                .expect("the machine announces only ids the snapshot holds exactly");
+            (id, size, tx.miner_fee)
+        })
+        .collect()
 }
 
 /// The snapshot's transaction with exactly `id`.

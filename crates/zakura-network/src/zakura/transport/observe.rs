@@ -224,6 +224,8 @@ pub enum TransportEvent {
         inbound_depth: usize,
         /// Frames the service may queue for the writer.
         outbound_depth: usize,
+        /// The QUIC stream's local send priority.
+        priority: i32,
     },
     /// A service session lifecycle moved one step, with its exact identities.
     SessionLifecycle {

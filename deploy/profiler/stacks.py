@@ -67,6 +67,7 @@ CATEGORIES = (
             "zakura_network::peer::block_gossip::",
             "send_block_advert",
             "route_block_broadcast",
+            # v1.9.0 and older carried legacy gossip over P2P v2 in these frames.
             "legacy_gossip::LegacyGossipAdapter",
             "legacy_gossip::send_to_sessions",
             "legacy_gossip::try_send_advertise_block",

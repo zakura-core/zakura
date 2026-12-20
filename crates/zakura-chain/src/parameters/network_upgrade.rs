@@ -65,12 +65,19 @@ pub enum NetworkUpgrade {
     /// The Zcash protocol after the NU7 upgrade.
     #[serde(rename = "NU7")]
     Nu7,
-    /// The Zcash protocol after the NU7.1 upgrade.
+    /// The Zcash protocol after the NU8 upgrade.
     ///
-    /// Its rules are being prepared ahead of the NU7.1 coinholder poll and will
-    /// change to match the result. It has no Mainnet or Testnet activation height.
-    #[serde(rename = "NU7.1")]
-    Nu7_1,
+    /// This implementation covers a subset of the draft NU8 rules. NU8 activates on
+    /// Testnet and Mainnet at the heights [ZIP 280](https://zips.z.cash/zip-0280) sets.
+    #[serde(rename = "NU8")]
+    Nu8,
+    /// The Zcash protocol after the NU9 upgrade.
+    ///
+    /// NU9 keeps the NU8 rules and lets the post-quantum inputs of a v7 transaction share
+    /// one authorization. Mainnet and Testnet have no NU9 height; only configured Testnets
+    /// and Regtest can activate it.
+    #[serde(rename = "NU9")]
+    Nu9,
 
     #[cfg(zcash_unstable = "zfuture")]
     ZFuture,
@@ -91,7 +98,8 @@ const NETWORK_UPGRADES: &[NetworkUpgrade] = &[
     Nu6_2,
     Nu6_3,
     Nu7,
-    Nu7_1,
+    Nu8,
+    Nu9,
     #[cfg(zcash_unstable = "zfuture")]
     ZFuture,
 ];
@@ -151,6 +159,7 @@ pub(super) const MAINNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] 
         (NU6_2, Nu6_2),
         (NU6_3, Nu6_3),
         (NU7, Nu7),
+        (NU8, Nu8),
     ]
 };
 /// Testnet network upgrade activation heights.
@@ -178,6 +187,7 @@ pub(super) const TESTNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] 
         (NU6_2, Nu6_2),
         (NU6_3, Nu6_3),
         (NU7, Nu7),
+        (NU8, Nu8),
     ]
 };
 
@@ -275,10 +285,11 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     (Nu6_3, ConsensusBranchId(0x37a5165b)),
     // The NU7 consensus branch ID from ZIP 259, matching zcash_protocol's `BranchId::Nu7`.
     (Nu7, ConsensusBranchId(0x77190ad9)),
-    // Placeholder until the NU7.1 deployment ZIP assigns a branch ID. Test builds only, so
-    // release builds reject NU7.1 blocks on networks that configure it.
-    #[cfg(any(test, feature = "zakura-test"))]
-    (Nu7_1, ConsensusBranchId(0xfffffffe)),
+    // The NU8 branch ID from the NU8 deployment ZIP draft, matching zcash_protocol's
+    // `BranchId::Nu8`.
+    (Nu8, ConsensusBranchId(0x42e13092)),
+    // A placeholder NU9 branch ID for test networks, matching zcash_protocol's `BranchId::Nu9`.
+    (Nu9, ConsensusBranchId(0x3d9f4c21)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
 ];
@@ -529,7 +540,7 @@ impl NetworkUpgrade {
             Blossom | Heartwood | Canopy | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 => {
                 POST_BLOSSOM_POW_TARGET_SPACING.into()
             }
-            Nu7 | Nu7_1 => POST_NU7_POW_TARGET_SPACING.into(),
+            Nu7 | Nu8 | Nu9 => POST_NU7_POW_TARGET_SPACING.into(),
 
             #[cfg(zcash_unstable = "zfuture")]
             ZFuture => POST_NU7_POW_TARGET_SPACING.into(),
@@ -633,7 +644,7 @@ impl NetworkUpgrade {
         match self {
             Genesis | BeforeOverwinter | Overwinter | Sapling | Blossom | Heartwood | Canopy
             | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 => PRE_NU7_POW_AVERAGING_WINDOW,
-            Nu7 | Nu7_1 => POST_NU7_POW_AVERAGING_WINDOW,
+            Nu7 | Nu8 | Nu9 => POST_NU7_POW_AVERAGING_WINDOW,
 
             #[cfg(zcash_unstable = "zfuture")]
             ZFuture => POST_NU7_POW_AVERAGING_WINDOW,
@@ -694,7 +705,8 @@ impl From<zcash_protocol::consensus::NetworkUpgrade> for NetworkUpgrade {
             zcash_protocol::consensus::NetworkUpgrade::Nu6_2 => Self::Nu6_2,
             zcash_protocol::consensus::NetworkUpgrade::Nu6_3 => Self::Nu6_3,
             zcash_protocol::consensus::NetworkUpgrade::Nu7 => Self::Nu7,
-            zcash_protocol::consensus::NetworkUpgrade::Nu7_1 => Self::Nu7_1,
+            zcash_protocol::consensus::NetworkUpgrade::Nu8 => Self::Nu8,
+            zcash_protocol::consensus::NetworkUpgrade::Nu9 => Self::Nu9,
             #[cfg(zcash_unstable = "zfuture")]
             zcash_protocol::consensus::NetworkUpgrade::ZFuture => Self::ZFuture,
         }

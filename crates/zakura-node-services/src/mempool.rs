@@ -108,8 +108,8 @@ pub enum Request {
     /// the [`AuthDigest`](zakura_chain::transaction::AuthDigest).
     TransactionsByMinedId(HashSet<transaction::Hash>),
 
-    /// Request a [`transparent::Output`] identified by the given [`OutPoint`](transparent::OutPoint),
-    /// waiting until it becomes available if it is unknown.
+    /// Request the output, legacy or post-quantum (PQ), identified by the given
+    /// [`OutPoint`](transparent::OutPoint), waiting until it becomes available if it is unknown.
     ///
     /// This request is purely informational, and there are no guarantees about
     /// whether the UTXO remains unspent or is on the best chain, or any chain.
@@ -201,8 +201,9 @@ pub enum Response {
     /// different transactions with different mined IDs.
     Transactions(Vec<UnminedTx>),
 
-    /// Response to [`Request::AwaitOutput`] with the transparent output
-    UnspentOutput(transparent::Output),
+    /// Response to [`Request::AwaitOutput`] with the transparent output, legacy or
+    /// post-quantum (PQ), so the caller checks the input's kind against it.
+    UnspentOutput(transparent::CreatedOutput),
 
     /// Response to [`Request::TransactionWithDepsByMinedId`].
     TransactionWithDeps {

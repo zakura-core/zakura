@@ -97,17 +97,18 @@ use tower::{load_shed::LoadShed, timeout::Timeout, util::BoxService, ServiceExt}
 use tracing::Instrument;
 
 use zakura_chain::{
-    block::{self, genesis::regtest_genesis_block},
+    block::{self, genesis::bundled_genesis_block},
     chain_tip::ChainTip,
     miner_mesh::{GatewayId, MinerMeshCommitment},
 };
 use zakura_consensus::router::BackgroundTaskHandles;
 use zakura_jsonl_trace::{JsonlEventEmitter, JsonlTracer};
+use zakura_mempool::ShieldedPool;
 use zakura_network::types::PeerServices;
 use zakura_node_services::task::{spawn_buffer, spawn_erased};
 use zakura_rpc::{
     config::mining::{Config as MiningConfig, MAX_MINER_MESH_TEMPLATE_NODES},
-    EarlyMinedBlockChannel,
+    EarlyMinedBlockChannel, MinerAddress,
 };
 use zakura_state::StorageMode;
 
@@ -121,6 +122,7 @@ use crate::{
     components::{
         health,
         inbound::{self, InboundSetupData, MAX_INBOUND_RESPONSE_TIME},
+        memory_probe::{detect_host_memory, HostMemory, ProcessCgroup},
         mempool::{self, Mempool},
         miner_mesh,
         sync::{self, show_block_chain_progress, VERIFICATION_PIPELINE_SCALING_MULTIPLIER},
@@ -191,6 +193,16 @@ pub struct StartCmd {
     /// Continue startup even when zcashd-compat preflight detects minimum hardware shortfalls.
     #[clap(long = "unsafe-low-specs")]
     unsafe_low_specs: bool,
+
+    /// Shielded pools the mempool refuses, added to `mempool.reject_shielded_pools`.
+    #[clap(
+        long = "reject-shielded-pool",
+        value_name = "POOL",
+        value_delimiter = ',',
+        help = "refuse this shielded pool's transactions in the mempool: sapling, orchard or \
+                ironwood (repeatable)"
+    )]
+    reject_shielded_pools: Vec<ShieldedPool>,
 }
 
 /// Warns if Linux TCP slow-start-after-idle is enabled, which significantly
@@ -359,6 +371,54 @@ impl StartCmd {
             .map_err(|error| eyre!("invalid consensus configuration: {error}"))
     }
 
+    /// Refuses the classic pool on a `zakura`-only stack. The classic pool relays
+    /// transactions only through legacy peers, and a `zakura`-only node has none.
+    fn validate_mempool_config(config: &ZakuradConfig) -> Result<(), Report> {
+        if config.mempool.implementation == mempool::config::Implementation::Classic
+            && !config.network.legacy_p2p()
+        {
+            return Err(eyre!(
+                "mempool.implementation = \"classic\" relays transactions only through legacy \
+                 peers, and network.p2p_stack = \"zakura\" has none; set \
+                 mempool.implementation to \"core\" or \"default\", or network.p2p_stack to \
+                 \"dual\""
+            ));
+        }
+        Ok(())
+    }
+
+    /// Says which peers this node cannot exchange transactions with, when it runs P2P v2
+    /// without `tx-relay`. Over P2P v2 only `tx-relay` carries transactions.
+    ///
+    /// The node still starts, because the operator chose the config. `validate_mempool_config`
+    /// refuses the classic pool on a `zakura`-only stack.
+    fn transaction_relay_gap(
+        config: &ZakuradConfig,
+        pool: mempool::config::Implementation,
+    ) -> Option<String> {
+        let network = &config.network;
+        let runs_tx_relay =
+            network.zakura.tx_relay.enabled && pool == mempool::config::Implementation::Core;
+        if !network.v2_p2p() || runs_tx_relay {
+            return None;
+        }
+        let reason = if pool == mempool::config::Implementation::Classic {
+            "mempool.implementation = \"classic\" runs without tx-relay"
+        } else {
+            "network.zakura.tx_relay.enabled = false"
+        };
+        Some(if network.legacy_p2p() {
+            format!(
+                "{reason}, so this node exchanges transactions only with legacy TCP peers; \
+                 its P2P v2 peers get none from it and send it none"
+            )
+        } else {
+            format!(
+                "{reason} on network.p2p_stack = \"zakura\", so this node relays no transactions"
+            )
+        })
+    }
+
     /// Refuses miner mesh settings that cannot work together, and warns when the gateway
     /// would be of no use to other miners.
     ///
@@ -435,6 +495,68 @@ impl StartCmd {
         }
 
         Ok(())
+    }
+
+    /// Resolves `[memory] budget` (probing host and cgroup limits for `"auto"`),
+    /// publishes `zakura.memory.budget_bytes{source}`, and derives `B` for `zakura-network`
+    /// (`02 §2`, `03 §5`, decision-2).
+    ///
+    /// A fixed budget probes too, best effort, and warns when the budget is
+    /// above the detected limit.
+    fn resolve_memory_budget(
+        config: &ZakuradConfig,
+    ) -> Result<zakura_network::zakura::memory::ResolvedMemoryBudget, Report> {
+        config.memory.validate().map_err(|error| eyre!(error))?;
+        let (host_budget_bytes, source) = match config.memory.budget {
+            zakura_network::zakura::memory::MemoryBudget::Auto => {
+                let (host_budget_bytes, warning) = auto_host_budget(detect_host_memory())?;
+                if let Some(warning) = warning {
+                    warn!(host_budget_bytes, "{warning}");
+                }
+                (host_budget_bytes, "auto")
+            }
+            zakura_network::zakura::memory::MemoryBudget::Fixed(size) => {
+                if let Some(detected_bytes) =
+                    limit_below_fixed_budget(size.bytes(), detect_host_memory())
+                {
+                    warn!(
+                        budget_bytes = size.bytes(),
+                        detected_bytes,
+                        "[memory] budget is above the memory this host or its cgroup allows, \
+                         so the node can be throttled or killed before it reaches its budget"
+                    );
+                }
+                (size.bytes(), "config")
+            }
+        };
+        metrics::gauge!("zakura.memory.budget_bytes", "source" => source)
+            .set(host_budget_bytes as f64);
+        let managed_zcashd = config.zcashd_compat.enabled && config.zcashd_compat.manage_zcashd;
+        let mut resolved = config
+            .memory
+            .resolve(host_budget_bytes, source, managed_zcashd);
+        resolved.mempool_tx_cost_limit = config.mempool.tx_cost_limit;
+        // The plan counts state reads as one fixed term (`02 §4`).
+        let state_config = config.mirrored_state_config();
+        resolved.state_read_parser_bytes = state_config
+            .read_parser_bytes()
+            .map_err(|error| eyre!(error))?;
+        resolved.read_result_byte_limit = config
+            .state
+            .read_result_byte_limit
+            .map(std::num::NonZeroU64::get);
+        // BPv1's stripe checks code on rayon's global pool, which the
+        // application built before the start command runs.
+        resolved.coding_threads = zakura_network::zakura::bpv1::coding_threads();
+        info!(
+            source,
+            host_budget_bytes = resolved.derivation.host_budget_bytes,
+            base_bytes = resolved.derivation.base_bytes,
+            sidecar_bytes = resolved.derivation.sidecar_bytes,
+            p2p_budget_b = resolved.p2p_budget_b(),
+            "resolved [memory] budget"
+        );
+        Ok(resolved)
     }
 
     /// Refuses a `mining.miner_mesh_template_nodes` list that cannot work: on a node that is
@@ -538,9 +660,30 @@ impl StartCmd {
     }
 
     /// Prepares the endpoint config, pinning a persistent identity for a node that coinbases
-    /// name as a gateway.
+    /// name as a gateway and passing the resolved pure P2P memory budget `B` into `zakura-network`.
     fn network_config_for_start(config: &ZakuradConfig) -> Result<zakura_network::Config, Report> {
         let mut network = config.network.clone();
+        if config
+            .network
+            .zakura
+            .deprecated_peer_memory_budget_bytes
+            .is_some()
+        {
+            warn!(
+                "[network.zakura] peer_memory_budget_bytes is deprecated and ignored; \
+                 [memory] budget sizes the v2 P2P stack from host memory"
+            );
+        }
+        // The budget governs the v2 stack only, so a legacy node neither probes the host
+        // nor fails on an unreadable cgroup (`02 §2`).
+        if config.network.v2_p2p() {
+            network.zakura.memory_budget = Self::resolve_memory_budget(config)?;
+        } else if config.memory != zakura_network::zakura::memory::MemoryConfig::default() {
+            warn!(
+                "[memory] settings have no effect on the legacy P2P stack; \
+                 set network.p2p_stack to \"zakura\" or \"dual\" to use them"
+            );
+        }
         if Self::is_own_gateway(config) {
             network.pin_stable_zakura_identity().map_err(|error| {
                 eyre!(
@@ -652,7 +795,7 @@ impl StartCmd {
     pub(crate) async fn start(
         &self,
         config: Arc<ZakuradConfig>,
-        mut custom_services: Vec<zakura_network::zakura::CustomService>,
+        custom_services: Vec<zakura_network::zakura::CustomService>,
         ready: Option<tokio::sync::oneshot::Sender<crate::node::NodeServices>>,
         shutdown: CancellationToken,
         shutdown_cleanup_required: CancellationToken,
@@ -662,13 +805,9 @@ impl StartCmd {
         let is_regtest = config.network.network.is_regtest();
 
         let config = if is_regtest {
-            Arc::new(ZakuradConfig {
-                mempool: mempool::Config {
-                    debug_enable_at_height: Some(0),
-                    ..config.mempool
-                },
-                ..Arc::unwrap_or_clone(config)
-            })
+            let mut config = Arc::unwrap_or_clone(config);
+            config.mempool.debug_enable_at_height = Some(0);
+            Arc::new(config)
         } else {
             config
         };
@@ -691,6 +830,7 @@ impl StartCmd {
 
         Self::validate_consensus_config(&config)?;
         Self::validate_debug_blocksync_throughput_config(&config)?;
+        Self::validate_mempool_config(&config)?;
         Self::validate_miner_mesh_config(&config)?;
         let mut network_config = Self::network_config_for_start(&config)?;
         config.rpc.validate().map_err(|error| eyre!(error))?;
@@ -735,10 +875,46 @@ impl StartCmd {
             .validate_storage_mode(&config.network.network)
             .map_err(|error| eyre!("invalid state storage configuration: {error}"))?;
 
-        let (_, max_checkpoint_height) = zakura_consensus::router::init_checkpoint_list(
-            config.consensus.clone(),
-            &config.network.network,
-        );
+        let (checkpoint_list, max_checkpoint_height) =
+            zakura_consensus::router::init_checkpoint_list(
+                config.consensus.clone(),
+                &config.network.network,
+            );
+
+        // The state, the verifiers, and block templates must apply the same shielded pool freeze
+        // heights. `override_config()` has already refused the configured heights that this
+        // release rejects.
+        let shielded_pool_freezes = config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)?;
+        for (pool, freeze) in shielded_pool_freezes.iter() {
+            info!(
+                %pool,
+                height = ?freeze.height,
+                source = %freeze.source,
+                "the {pool} pool is frozen from height {}",
+                freeze.height.0,
+            );
+        }
+        if let (Some(freeze), Some(address)) = (
+            shielded_pool_freezes.get(ShieldedPool::Ironwood),
+            &config.mining.miner_address,
+        ) {
+            let decoded =
+                MinerAddress::try_from_zcash_address(&config.network.network, address.clone());
+            if decoded.is_ok_and(|address| {
+                !address
+                    .has_transparent_coinbase_receiver_at(&config.network.network, freeze.height)
+            }) {
+                warn!(
+                    "the Ironwood pool is frozen from height {}, and mining.miner_address has no \
+                     transparent receiver that the coinbase at that height can pay, so \
+                     getblocktemplate will fail from that height. Use a unified address with a \
+                     transparent receiver",
+                    freeze.height.0,
+                );
+            }
+        }
 
         if config.network.v2_p2p() {
             // Report boundaries from this binary's effective network configuration.
@@ -786,6 +962,7 @@ impl StartCmd {
             state_config,
             &config.network.network,
             max_checkpoint_height,
+            shielded_pool_freezes,
             config.sync.checkpoint_verify_concurrency_limit
                 * (VERIFICATION_PIPELINE_SCALING_MULTIPLIER + 1),
         )
@@ -800,6 +977,16 @@ impl StartCmd {
 
         info!("logging database metrics on startup");
         read_only_state_service.log_db_metrics();
+
+        // Zakura doesn't verify the blocks that it already has, so check that they follow the
+        // freezes before syncing on top of them. The check skips the blocks up to a checkpoint
+        // in the full checkpoint list that the stored chain has.
+        read_only_state_service
+            .check_stored_chain_shielded_pool_freezes(
+                shielded_pool_freezes,
+                checkpoint_list.clone(),
+            )
+            .await?;
 
         let (blocksync_throughput_probe, mut blocksync_throughput_completion_rx) =
             if let Some(target_height) = config.sync.debug_blocksync_throughput_target_height {
@@ -897,6 +1084,28 @@ impl StartCmd {
             .boxed()
             .await;
         node_tasks.track(&consensus_task_handles.state_checkpoint_verify_handle);
+        #[cfg(target_os = "linux")]
+        {
+            let rss_shutdown = shutdown.clone();
+            let rss_task = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    select! {
+                        _ = rss_shutdown.cancelled() => break,
+                        _ = tick.tick() => {
+                            if let Some(rss) =
+                                crate::components::memory_probe::read_process_rss_bytes()
+                            {
+                                metrics::gauge!("zakura.memory.process_rss_bytes")
+                                    .set(rss as f64);
+                            }
+                        }
+                    }
+                }
+            });
+            node_tasks.track(&rss_task);
+        }
 
         info!("initializing network");
         // The service that our node uses to respond to requests by peers. The
@@ -949,20 +1158,22 @@ impl StartCmd {
 
         // The pool is chosen once, at startup. `tx-relay` needs the pool
         // core's port before the network starts, so it is built here and
-        // handed to the core below.
+        // handed to the core below. The endpoint starts `tx-relay` once it
+        // has built the memory pool its fetches lease from.
         let v2_p2p = config.network.v2_p2p();
         let pool_implementation = config.mempool.implementation.resolve(v2_p2p);
+        let mut tx_relay = None;
         // The service is registered on the v2 endpoint, which a legacy-only
-        // stack never starts, so a legacy-only core keeps the adapter path.
+        // stack never starts.
         let tx_relay_port = if config.network.zakura.tx_relay.enabled && v2_p2p {
             if pool_implementation == mempool::config::Implementation::Core {
                 let port = mempool::core::TxRelayPort::new();
-                custom_services.push(zakura_network::zakura::tx_relay_service(
-                    port.handle(),
-                    port.may_cool(),
-                    &config.network.zakura.tx_relay,
-                    config.network.unconditional_peers.clone(),
-                ));
+                tx_relay = Some(zakura_network::zakura::TxRelayStartup {
+                    pool: port.handle(),
+                    may_cool: port.may_cool(),
+                    config: config.network.zakura.tx_relay.clone(),
+                    unconditional: config.network.unconditional_peers.clone(),
+                });
                 Some(port)
             } else {
                 // `tx-relay` is on by default, so this is the `classic` rollback.
@@ -972,11 +1183,14 @@ impl StartCmd {
         } else {
             None
         };
+        if let Some(gap) = Self::transaction_relay_gap(&config, pool_implementation) {
+            warn!("{gap}");
+        }
 
-        // BPv1 runs only when explicitly enabled AND headerchain is attached
+        // BPv1 runs when enabled, which is the default, and headerchain is attached
         // (`Zakura` or `Dual` p2p_stack — strictly absent in `Legacy`, `dual-1`).
         let mut zakura_header_sync_driver_startup = zakura_header_sync_driver_startup;
-        let bpv1_handle = if config.network.zakura.bpv1.enabled {
+        let bpv1 = if config.network.zakura.bpv1.enabled {
             if let Some(driver_startup) = zakura_header_sync_driver_startup.as_mut() {
                 config
                     .network
@@ -989,7 +1203,7 @@ impl StartCmd {
                     .zakura_secret_key()
                     .map_err(|error| eyre!(error))?;
                 network_config.zakura_node_secret_key = Some((&secret_key).into());
-                let (svc, handle) = zakura::bpv1_wiring::build_bpv1_service(
+                Some(zakura::bpv1_wiring::bpv1_startup(
                     &config.network.zakura.bpv1,
                     // decision-26: `Have`s follow block gossip's advertisement pacing.
                     zakura_network::zakura::bpv1::HavePacing::from_network_config(&config.network),
@@ -1002,11 +1216,11 @@ impl StartCmd {
                     driver_startup,
                     // Child token so disabling/shutting down BPv1 never shuts down the daemon.
                     shutdown.child_token(),
-                );
-                custom_services.push(svc);
-                Some(handle)
+                ))
             } else {
-                warn!(
+                // `enabled` is the default, so a legacy-only node reaches this
+                // branch without asking for BPv1.
+                debug!(
                     "bpv1 requires `Zakura` or `Dual` p2p_stack (headerchain attached), so it stays off"
                 );
                 None
@@ -1016,8 +1230,8 @@ impl StartCmd {
         };
 
         // The network counts `bpv1` memory shares only when it is registered,
-        // not merely enabled.
-        network_config.zakura.bpv1.enabled = bpv1_handle.is_some();
+        // not merely enabled. The endpoint decides `tx-relay`'s the same way.
+        network_config.zakura.bpv1.enabled = bpv1.is_some();
         let tx_relay_registered = tx_relay_port.is_some();
         info!(
             configured = config.network.zakura.tx_relay.enabled,
@@ -1054,10 +1268,16 @@ impl StartCmd {
                     claims: announcement_claims.clone(),
                     latest_chain_tip: latest_chain_tip.clone(),
                 }),
+                tx_relay,
+                bpv1,
                 Some(miner_gateways),
             )
             .await
             .map_err(|error| eyre!(error))?;
+        // The endpoint starts BPv1 once it has built the memory pool BPv1 leases from.
+        let bpv1_handle = zakura_endpoint
+            .as_ref()
+            .and_then(zakura_network::zakura::ZakuraEndpoint::bpv1);
 
         let mut header_sync_fatal_events = match zakura_endpoint.as_ref() {
             Some(endpoint) => endpoint.take_header_sync_fatal_events().await,
@@ -1211,23 +1431,37 @@ impl StartCmd {
             warn!("error setting up the transaction verifier with a handle to the mempool service");
         };
 
-        info!("fully initializing inbound peer request handler");
-        // Fully start the inbound service as soon as possible
-        let setup_data = InboundSetupData {
-            address_book: address_book.clone(),
-            block_download_peer_set: peer_set.clone(),
-            block_verifier: block_verifier_router.clone(),
-            mempool: mempool.clone(),
-            state: state.clone(),
-            latest_chain_tip: latest_chain_tip.clone(),
-            network: config.network.network.clone(),
-            misbehavior,
-        };
-        setup_tx
-            .send(setup_data)
-            .map_err(|_| eyre!("could not send setup data to inbound service"))?;
-        // And give it time to clear its queue
-        tokio::task::yield_now().await;
+        // Only legacy TCP peers send requests to the inbound service. A `zakura`-only node
+        // has none, so the network drops the service and nothing receives its setup data.
+        if config.network.legacy_p2p() {
+            info!("fully initializing inbound peer request handler");
+            // In `Dual` mode, legacy peers' reads hold at most legacy serving's
+            // share of the read limit, so they leave the other readers' terms.
+            let inbound_state = match config.legacy_read_result_share() {
+                Some(share) => inbound::with_reads(
+                    state.clone(),
+                    read_only_state_service.with_capped_read_memory(share),
+                    Self::state_buffer_bound(&config),
+                ),
+                None => state.clone(),
+            };
+            // Fully start the inbound service as soon as possible
+            let setup_data = InboundSetupData {
+                address_book: address_book.clone(),
+                block_download_peer_set: peer_set.clone(),
+                block_verifier: block_verifier_router.clone(),
+                mempool: mempool.clone(),
+                state: inbound_state,
+                latest_chain_tip: latest_chain_tip.clone(),
+                network: config.network.network.clone(),
+                misbehavior,
+            };
+            setup_tx
+                .send(setup_data)
+                .map_err(|_| eyre!("could not send setup data to inbound service"))?;
+            // And give it time to clear its queue
+            tokio::task::yield_now().await;
+        }
 
         // Create a channel to send mined blocks to the gossip task
         let submit_block_channel = EarlyMinedBlockChannel::new();
@@ -1260,6 +1494,7 @@ impl StartCmd {
             sync::end_of_support::end_of_support_height(&config.network.network),
         );
         let rpc_impl = rpc_impl
+            .with_shielded_pool_freezes(shielded_pool_freezes)
             .with_template_trace(template_path_trace)
             .with_local_services(config.network.handshake_services(advertised_services));
         let rpc_impl = if let Some(bpv1) = bpv1_handle.as_ref() {
@@ -1274,6 +1509,22 @@ impl StartCmd {
         let rpc_impl = if let Some(gateway) = local_mesh_gateway.announced {
             info!(%gateway, "coinbases this node builds name this miner's gateway");
             rpc_impl.with_mesh_commitment(MinerMeshCommitment::new(gateway))
+        } else {
+            rpc_impl
+        };
+        if !config.mempool.reject_shielded_pools.is_empty() {
+            info!(
+                pools = ?config.mempool.reject_shielded_pools,
+                "the mempool refuses transactions with bundles in these shielded pools"
+            );
+        }
+        let rpc_impl = if config
+            .mempool
+            .reject_shielded_pools
+            .contains(&ShieldedPool::Ironwood)
+        {
+            info!("coinbases this node builds pay the miner's transparent receiver");
+            rpc_impl.with_ironwood_rewards_disabled()
         } else {
             rpc_impl
         };
@@ -1366,23 +1617,32 @@ impl StartCmd {
         }
 
         // Start concurrent tasks which don't add load to other tasks
-        info!("spawning block gossip task");
-        let block_gossip_task_handle = spawn_erased(
-            sync::gossip_best_tip_block_hashes(
-                sync_status.clone(),
-                latest_chain_tip.clone(),
-                block_announcements,
-                block_adverts,
-                read_only_state_service.clone(),
-                Some(submit_block_channel.receiver()),
-            )
-            .in_current_span(),
-        );
-        node_tasks.supervise(
-            "chain tip block gossip",
-            block_gossip_task_handle,
-            error_exit_status,
-        );
+        //
+        // Block gossip advertises to legacy TCP peers only; BPv1 and header sync carry new
+        // blocks over v2. A `zakura`-only node has no legacy peers, so it runs no gossip task.
+        // It drops the state's announcement feed and the mined-block channel, so neither
+        // queues events, and a submission withdraws its early relay at once.
+        if config.network.legacy_p2p() {
+            info!("spawning block gossip task");
+            let block_gossip_task_handle = spawn_erased(
+                sync::gossip_best_tip_block_hashes(
+                    sync_status.clone(),
+                    latest_chain_tip.clone(),
+                    block_announcements,
+                    block_adverts,
+                    read_only_state_service.clone(),
+                    Some(submit_block_channel.receiver()),
+                )
+                .in_current_span(),
+            );
+            node_tasks.supervise(
+                "chain tip block gossip",
+                block_gossip_task_handle,
+                error_exit_status,
+            );
+        } else {
+            drop((block_announcements, block_adverts, submit_block_channel));
+        }
 
         // The pool core decides and announces in its own tasks, so it runs
         // them in the queue checker's and the gossip task's places.
@@ -1498,44 +1758,50 @@ impl StartCmd {
         }
 
         info!("spawning syncer task");
-        // In regtest, commit the genesis block directly (bypassing the syncer's genesis
-        // download, which requires a connected peer). Then run the syncer normally so
-        // that multi-hop block propagation works: gossiped blocks that arrive out of
-        // order (e.g. only the latest tip hash was gossiped) will be recovered by the
-        // syncer using block locators within REGTEST_SYNC_RESTART_DELAY (2 seconds).
+        // Commit the bundled genesis block directly on Mainnet, the default Testnet, and
+        // Regtest, so a fresh node never asks a peer for genesis. A configured network
+        // with its own genesis hash has no bundled block, so the syncer still fetches it
+        // from legacy TCP peers. A node without one, such as a `zakura`-only node, needs
+        // `submitblock`.
+        // On Regtest, the syncer then runs normally so that multi-hop block propagation
+        // works: gossiped blocks that arrive out of order (e.g. only the latest tip hash
+        // was gossiped) will be recovered by the syncer using block locators within
+        // REGTEST_SYNC_RESTART_DELAY (2 seconds).
         //
-        // `debug_skip_regtest_genesis_self_seed` opts a node out of this shortcut so it
-        // downloads genesis from a peer instead, exercising the production
-        // genesis-bootstrap path (e.g. a Zakura-only node fetching genesis over Zakura).
-        if is_regtest
-            && !config.sync.debug_skip_regtest_genesis_self_seed
-            && !syncer
-                .state_contains(config.network.network.genesis_hash())
-                .await?
+        // `debug_skip_regtest_genesis_self_seed` opts a Regtest node out of this shortcut
+        // so it downloads genesis from a legacy TCP peer instead, exercising the
+        // genesis-fetch path.
+        let skip_bundled_genesis = is_regtest && config.sync.debug_skip_regtest_genesis_self_seed;
+        if let Some(genesis_block) =
+            bundled_genesis_block(&config.network.network).filter(|_| !skip_bundled_genesis)
         {
-            let genesis_hash = block_verifier_router
-                .clone()
-                .oneshot(zakura_consensus::Request::Commit(
-                    regtest_genesis_block().into(),
-                ))
-                .await
-                .expect("should validate Regtest genesis block");
+            let network_genesis_hash = config.network.network.genesis_hash();
+            if !syncer.state_contains(network_genesis_hash).await? {
+                let genesis_hash = block_verifier_router
+                    .clone()
+                    .oneshot(zakura_consensus::Request::Commit(genesis_block.into()))
+                    .await
+                    .map_err(|error| {
+                        eyre!("failed to commit the bundled genesis block: {error}")
+                    })?;
 
-            assert_eq!(
-                genesis_hash,
-                config.network.network.genesis_hash(),
-                "validated block hash should match network genesis hash"
-            )
+                assert_eq!(
+                    genesis_hash, network_genesis_hash,
+                    "bundled genesis block hash matches the network genesis hash by construction"
+                );
+                info!(?genesis_hash, "committed the bundled genesis block");
+            }
         }
         let syncer_task_handle = if use_zakura_block_sync(&config.network) {
             info!(
-                "legacy-compatible genesis fetch will complete before Zakura block sync takes \
+                "genesis bootstrap will complete before Zakura block sync takes \
                  ownership at height 1"
             );
             // Only dual-stack nodes (Zakura + legacy peers) fall back to legacy ChainSync on a
             // Zakura stall; a Zakura-only node has no legacy peers to drive body sync. The
-            // fallback resumes legacy ChainSync as the body-sync driver while the Zakura
-            // reactors stay alive as a serving/advertising bridge for zakura-only peers.
+            // fallback resumes legacy ChainSync over legacy TCP peers only, so it helps only
+            // when this node has TCP peers that do not upgrade to P2P v2. The Zakura reactors
+            // stay alive meanwhile and keep serving v2 peers.
             let legacy_fallback = config.network.v2_p2p() && config.network.legacy_p2p();
             spawn_erased(
                 syncer
@@ -1882,6 +2148,46 @@ impl StartCmd {
             config.zcashd_compat.enabled = true;
         }
 
+        for pool in &self.reject_shielded_pools {
+            if !config.mempool.reject_shielded_pools.contains(pool) {
+                config.mempool.reject_shielded_pools.push(*pool);
+            }
+        }
+
+        // Coinbases then pay the transparent receiver, or from NU8 the post-quantum one. An
+        // address that doesn't decode starts the node without miner parameters, as it does
+        // without this setting.
+        if config
+            .mempool
+            .reject_shielded_pools
+            .contains(&ShieldedPool::Ironwood)
+        {
+            if let Some(address) = &config.mining.miner_address {
+                let decoded =
+                    MinerAddress::try_from_zcash_address(&config.network.network, address.clone());
+                if decoded.is_ok_and(|address| {
+                    address.transparent_receiver().is_none()
+                        && !matches!(
+                            address,
+                            MinerAddress::Unified {
+                                pq_transparent: Some(_),
+                                ..
+                            }
+                        )
+                }) {
+                    return Err(config_error(
+                        "mempool.reject_shielded_pools lists ironwood, so coinbases pay the \
+                         miner address's transparent receiver, but mining.miner_address has none",
+                    ));
+                }
+            }
+        }
+
+        config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)
+            .map_err(config_error)?;
+
         if !config.zcashd_compat.enabled && !config.zcashd_compat.block_gossip_peer_ips.is_empty() {
             return Err(config_error(
                 "zcashd_compat.block_gossip_peer_ips requires zcashd_compat.enabled = true",
@@ -1922,11 +2228,59 @@ impl StartCmd {
 
         Self::validate_consensus_config(&config).map_err(config_error)?;
         Self::validate_debug_blocksync_throughput_config(&config).map_err(config_error)?;
+        Self::validate_mempool_config(&config).map_err(config_error)?;
         Self::validate_miner_mesh_config(&config).map_err(config_error)?;
         config.rpc.validate().map_err(config_error)?;
 
         Ok(config)
     }
+}
+
+/// The host budget `[memory] budget = "auto"` sizes from: the probe's budget
+/// limit, `memory.high` included (`02 §2`), and the warning startup logs
+/// with it, if any.
+///
+/// Refuses, naming `[memory] budget`, when the probe fails, or when a cgroup
+/// hierarchy is mounted but doesn't show the process's cgroup, since the
+/// probe can then miss the process's limit. Warns, naming `[memory] budget`,
+/// when the limits the probe read apply but a tighter one can hide: with no
+/// cgroup mount, the budget uses host RAM, and a cgroup v2 subtree mount
+/// hides the parent cgroups above its root.
+fn auto_host_budget(
+    probe: Result<HostMemory, Report>,
+) -> Result<(u64, Option<&'static str>), Report> {
+    let host = probe.map_err(with_budget_hint)?;
+    let warning = match host.cgroup {
+        ProcessCgroup::Unmapped => {
+            return Err(with_budget_hint(eyre!(
+                "the mounted cgroup hierarchy doesn't show this process's cgroup, so the memory \
+                 probe can't read its memory limit"
+            )))
+        }
+        ProcessCgroup::Unmounted => Some(
+            "no cgroup mount shows this process's memory cgroup, so the budget uses host RAM; \
+             set [memory] budget explicitly if the process has a memory limit",
+        ),
+        ProcessCgroup::MappedSubtree => Some(
+            "the cgroup mount hides the parent cgroups above its root, so the budget can miss \
+             a tighter limit on one of them; set [memory] budget explicitly if one applies",
+        ),
+        ProcessCgroup::Absent | ProcessCgroup::Mapped => None,
+    };
+    Ok((host.budget_bytes(), warning))
+}
+
+/// The detected memory limit, when a fixed `[memory] budget` of
+/// `budget_bytes` exceeds it. A failed probe gives `None`: a fixed budget is
+/// the workaround where the probe fails.
+fn limit_below_fixed_budget(budget_bytes: u64, probe: Result<HostMemory, Report>) -> Option<u64> {
+    let detected_bytes = probe.ok()?.budget_bytes();
+    (budget_bytes > detected_bytes).then_some(detected_bytes)
+}
+
+/// `error`, with how to set `[memory] budget` explicitly instead.
+fn with_budget_hint(error: Report) -> Report {
+    eyre!("{error}; set [memory] budget explicitly in zakura.toml")
 }
 
 #[cfg(test)]

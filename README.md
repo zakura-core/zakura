@@ -49,7 +49,7 @@ The installer can set up either standard Zakura or its
 You can run Zakura using our [Docker
 image](https://hub.docker.com/r/zakuracore/zakura/tags) or install it manually.
 The zcashd-compatible split-container mode uses the
-[zakuracore/zcashd:v1.3.1 image](https://hub.docker.com/r/zakuracore/zcashd/tags).
+[zakuracore/zcashd:v1.4.1 image](https://hub.docker.com/r/zakuracore/zcashd/tags).
 
 This command will run our latest release and sync it to the tip:
 
@@ -108,7 +108,7 @@ cargo install --locked zakura
 Alternatively, you can install it from GitHub:
 
 ```sh
-cargo install --git https://github.com/zakura-core/zakura --tag v1.9.0 zakura
+cargo install --git https://github.com/zakura-core/zakura --tag v1.10.2 zakura
 ```
 
 Sprout JoinSplit proof and signature verification is disabled by default. When
@@ -166,6 +166,9 @@ Run `zakurad start --help` for optional features and configuration details.
 The Zakura maintainers provide the following resources:
 
 - The [Zakura website](https://zakura.com/) for user guides and announcements.
+
+- The [PQ transparent mining guide](docs/pq-transparent-mining.md) for pools
+  using Zakura's coinbase or building their own.
 
 - The [trusted block submission guide](docs/trusted-block-submission.md) for
   authenticated early relay and the recommended upstream-validation workflow.

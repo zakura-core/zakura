@@ -140,6 +140,9 @@ pub struct Storage {
 
     /// Maximum allowed size of OP_RETURN scripts, in bytes.
     max_datacarrier_bytes: u32,
+
+    /// Same as [`config::Config::reject_shielded_pools`].
+    reject_shielded_pools: Vec<zakura_mempool::ShieldedPool>,
 }
 
 impl Drop for Storage {
@@ -175,6 +178,7 @@ impl Storage {
             max_datacarrier_bytes: config
                 .max_datacarrier_bytes
                 .unwrap_or(config::DEFAULT_MAX_DATACARRIER_BYTES),
+            reject_shielded_pools: config.reject_shielded_pools.clone(),
             verified: Default::default(),
             pending_outputs: Default::default(),
             tip_rejected_exact: Default::default(),
@@ -186,7 +190,11 @@ impl Storage {
     /// Checks `tx` against the standardness rules both pools share, and
     /// caches the rejection if it breaks one. See [`zakura_mempool::standardness`].
     fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
-        let Err(error) = zakura_mempool::standardness(tx, self.max_datacarrier_bytes) else {
+        let Err(error) = zakura_mempool::standardness(
+            tx,
+            self.max_datacarrier_bytes,
+            &self.reject_shielded_pools,
+        ) else {
             return Ok(());
         };
         let inputs = tx.transaction.transaction().inputs().len();
@@ -558,9 +566,12 @@ impl Storage {
         self.verified.transaction_dependencies()
     }
 
-    /// Returns a [`transparent::Output`] created by a mempool transaction for the provided
-    /// [`transparent::OutPoint`] if one exists, or None otherwise.
-    pub fn created_output(&self, outpoint: &transparent::OutPoint) -> Option<transparent::Output> {
+    /// Returns the output, legacy or post-quantum (PQ), created by a mempool transaction
+    /// for the provided [`transparent::OutPoint`] if one exists, or None otherwise.
+    pub fn created_output(
+        &self,
+        outpoint: &transparent::OutPoint,
+    ) -> Option<transparent::CreatedOutput> {
         self.verified.created_output(outpoint)
     }
 

@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+pub use zakura_chain::shielded_pool::ShieldedPool;
+
 /// What the pool core's storage is limited by.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
@@ -20,6 +22,10 @@ pub struct Config {
     /// The largest standard `OP_RETURN` output script, in bytes, including the
     /// opcode and the push overhead.
     pub max_datacarrier_bytes: u32,
+
+    /// The shielded pools whose transactions the pool refuses. See
+    /// [`standardness`](crate::standardness).
+    pub reject_shielded_pools: Vec<ShieldedPool>,
 }
 
 impl Default for Config {
@@ -37,6 +43,7 @@ impl Default for Config {
             tx_cost_limit: 80_000_000,
             eviction_memory_time: Duration::from_secs(60 * 60),
             max_datacarrier_bytes: DEFAULT_MAX_DATACARRIER_BYTES,
+            reject_shielded_pools: Vec::new(),
         }
     }
 }

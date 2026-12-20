@@ -2,8 +2,15 @@ use eyre::eyre;
 use tokio_util::sync::CancellationToken;
 use zakura_chain::{block, miner_mesh::GatewayId};
 
-use super::{error_exit_status, supervise_block_sync_driver, NodeTasks, StartCmd};
-use crate::components::{miner_mesh::LocalGateway, zcashd_compat};
+use super::{
+    auto_host_budget, error_exit_status, limit_below_fixed_budget, supervise_block_sync_driver,
+    NodeTasks, StartCmd,
+};
+use crate::components::{
+    memory_probe::{HostMemory, ProcessCgroup},
+    miner_mesh::LocalGateway,
+    zcashd_compat,
+};
 use crate::config::ZakuradConfig;
 use zakura_network::types::PeerServices;
 use zakura_network::P2pStack;
@@ -83,6 +90,7 @@ fn zcashd_compat_flag_enables_mode() {
         filters: Vec::new(),
         zcashd_compat: true,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.manage_zcashd = false;
@@ -100,6 +108,7 @@ fn zcashd_compat_config_enables_mode() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.enabled = true;
@@ -112,12 +121,84 @@ fn zcashd_compat_config_enables_mode() {
     assert!(config.zcashd_compat.enabled);
 }
 
+/// A `zakura`-only node has no legacy peers, so it refuses the classic pool,
+/// which relays only through them. Every other stack and pool starts.
+#[test]
+fn the_classic_pool_needs_legacy_peers() {
+    use crate::components::mempool::config::Implementation;
+
+    let cmd = StartCmd {
+        filters: Vec::new(),
+        zcashd_compat: false,
+        unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
+    };
+    for stack in [P2pStack::Legacy, P2pStack::Dual, P2pStack::Zakura] {
+        for implementation in [
+            Implementation::Default,
+            Implementation::Classic,
+            Implementation::Core,
+        ] {
+            let mut config = ZakuradConfig::default();
+            config.network.p2p_stack = stack;
+            config.mempool.implementation = implementation;
+            let result = cmd.override_config(config);
+            if stack == P2pStack::Zakura && implementation == Implementation::Classic {
+                let error = result.expect_err("a zakura-only stack refuses the classic pool");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("mempool.implementation = \"classic\" relays transactions"),
+                    "unexpected error: {error}"
+                );
+            } else {
+                result.unwrap_or_else(|error| {
+                    panic!("{stack:?} with {implementation:?} starts: {error}")
+                });
+            }
+        }
+    }
+}
+
+/// A node that runs P2P v2 without `tx-relay` warns which peers it cannot exchange
+/// transactions with: none on `zakura`, only legacy TCP peers on `dual`.
+#[test]
+fn a_node_without_tx_relay_names_its_transaction_relay_gap() {
+    use crate::components::mempool::config::Implementation;
+
+    for stack in [P2pStack::Legacy, P2pStack::Dual, P2pStack::Zakura] {
+        for pool in [Implementation::Classic, Implementation::Core] {
+            for tx_relay in [true, false] {
+                let mut config = ZakuradConfig::default();
+                config.network.p2p_stack = stack;
+                config.network.zakura.tx_relay.enabled = tx_relay;
+                let gap = StartCmd::transaction_relay_gap(&config, pool);
+                let runs_tx_relay = tx_relay && pool == Implementation::Core;
+                match (stack, runs_tx_relay) {
+                    (P2pStack::Legacy, _) | (_, true) => assert_eq!(gap, None),
+                    (P2pStack::Dual, false) => assert!(
+                        gap.as_deref()
+                            .is_some_and(|gap| gap.contains("only with legacy TCP peers")),
+                        "{stack:?}, {pool:?}, tx_relay = {tx_relay}: {gap:?}"
+                    ),
+                    (_, false) => assert!(
+                        gap.as_deref()
+                            .is_some_and(|gap| gap.contains("relays no transactions")),
+                        "{stack:?}, {pool:?}, tx_relay = {tx_relay}: {gap:?}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn blocksync_throughput_probe_requires_v2_p2p() {
     let cmd = StartCmd {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.network.p2p_stack = P2pStack::Legacy;
@@ -141,6 +222,7 @@ fn announcing_a_gateway_requires_v2_p2p() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.network.p2p_stack = P2pStack::Legacy;
@@ -222,12 +304,66 @@ fn announcing_a_gateway_requires_a_key_that_survives_restarts() {
     );
 }
 
+/// `--reject-shielded-pool` adds to the configured pools without repeating one. With
+/// Ironwood listed, startup needs a miner address with a transparent or post-quantum
+/// receiver.
+#[test]
+fn reject_shielded_pool_flag_and_ironwood_miner_address() {
+    use zakura_chain::{
+        parameters::NetworkKind,
+        transparent::{PqAddress, PqLock, PqParameters},
+    };
+    use zakura_mempool::ShieldedPool::{Ironwood, Sapling};
+    use zakura_rpc::config::mining::{default_miner_address, MinerAddressType};
+
+    let cmd = StartCmd {
+        reject_shielded_pools: vec![Sapling, Ironwood],
+        ..plain_start()
+    };
+    let mut config = ZakuradConfig::default();
+    config.mempool.reject_shielded_pools = vec![Sapling];
+    let config = cmd
+        .override_config(config)
+        .expect("a node without a miner address starts");
+    assert_eq!(
+        config.mempool.reject_shielded_pools,
+        vec![Sapling, Ironwood]
+    );
+
+    let default =
+        |address_type| default_miner_address(NetworkKind::Mainnet, &address_type).to_string();
+    let pq_only = PqAddress::new(
+        NetworkKind::Mainnet,
+        PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [0x5a; 32],
+        },
+    )
+    .to_string();
+    for (address, starts) in [
+        (default(MinerAddressType::Unified), true),
+        (default(MinerAddressType::Transparent), true),
+        (default(MinerAddressType::Sapling), false),
+        (pq_only, true),
+    ] {
+        let mut config = config.clone();
+        config.mining.miner_address =
+            Some(address.parse().expect("the test miner addresses parse"));
+        assert_eq!(
+            plain_start().override_config(config).is_ok(),
+            starts,
+            "{address}",
+        );
+    }
+}
+
 /// A start command with no flags, for checking a config the way `zakurad start` does.
 fn plain_start() -> StartCmd {
     StartCmd {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     }
 }
 
@@ -554,6 +690,7 @@ fn vct_fast_sync_requires_checkpoint_sync_at_startup() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.consensus.checkpoint_sync = false;
@@ -576,6 +713,7 @@ fn vct_fast_sync_requires_checkpoint_sync_at_startup() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.consensus.checkpoint_sync = false;
@@ -591,6 +729,7 @@ fn block_gossip_peer_ips_require_zcashd_compat() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.block_gossip_peer_ips =
@@ -614,6 +753,7 @@ fn zcashd_compat_config_rejects_disabled_legacy_p2p() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.enabled = true;
@@ -637,6 +777,7 @@ fn zcashd_compat_config_rejects_peer_selection_extra_args() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.enabled = true;
@@ -659,6 +800,7 @@ fn zcashd_compat_manage_zcashd_requires_resolvable_path() {
         filters: Vec::new(),
         zcashd_compat: true,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.manage_zcashd = true;
@@ -682,6 +824,7 @@ fn zcashd_compat_path_source_requires_explicit_path() {
         filters: Vec::new(),
         zcashd_compat: true,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.manage_zcashd = true;
@@ -703,6 +846,7 @@ fn zcashd_compat_embedded_source_allows_missing_local_path() {
         filters: Vec::new(),
         zcashd_compat: true,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.manage_zcashd = true;
@@ -719,6 +863,7 @@ fn zcashd_compat_config_manage_zcashd_requires_resolvable_path() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.enabled = true;
@@ -997,4 +1142,177 @@ async fn dropping_node_tasks_aborts_supervised_tasks() {
 
     drop(node_tasks);
     assert_aborted(supervised_aborted).await;
+}
+
+const GIB: u64 = 1 << 30;
+
+/// `auto` sizes from the probe's budget limit, `memory.high` included, and
+/// with no cgroup mount from host RAM.
+#[test]
+fn auto_budget_uses_the_probe_budget_limit() {
+    let host = HostMemory {
+        hard_bytes: 24 * GIB,
+        high_bytes: Some(12 * GIB),
+        cgroup: ProcessCgroup::Mapped,
+    };
+    assert_eq!(auto_host_budget(Ok(host)).unwrap(), (12 * GIB, None));
+    for cgroup in [ProcessCgroup::Absent, ProcessCgroup::Unmounted] {
+        let host = HostMemory {
+            hard_bytes: 64 * GIB,
+            high_bytes: None,
+            cgroup,
+        };
+        assert_eq!(auto_host_budget(Ok(host)).unwrap().0, 64 * GIB);
+    }
+}
+
+/// `auto` starts from the limits the probe read, and warns, naming
+/// `[memory] budget`, when a tighter limit can hide: with no cgroup mount, or
+/// behind a cgroup v2 mount that hides the parent cgroups (F-1137).
+#[test]
+fn auto_budget_warns_when_a_limit_can_hide() {
+    for (cgroup, warns) in [
+        (ProcessCgroup::Absent, false),
+        (ProcessCgroup::Mapped, false),
+        (ProcessCgroup::MappedSubtree, true),
+        (ProcessCgroup::Unmounted, true),
+    ] {
+        let host = HostMemory {
+            hard_bytes: 64 * GIB,
+            high_bytes: Some(8 * GIB),
+            cgroup,
+        };
+        let (budget_bytes, warning) = auto_host_budget(Ok(host)).unwrap();
+        assert_eq!(budget_bytes, 8 * GIB, "{cgroup:?}");
+        assert_eq!(warning.is_some(), warns, "{cgroup:?}: {warning:?}");
+        if let Some(warning) = warning {
+            assert!(warning.contains("[memory] budget"), "{cgroup:?}: {warning}");
+        }
+    }
+}
+
+/// An unreadable probe fails startup and names `[memory] budget` (`02 §2`).
+#[test]
+fn unreadable_probe_names_memory_budget_setting() {
+    let error = auto_host_budget(Err(eyre!("failed to read /proc/meminfo")))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("/proc/meminfo"), "{error}");
+    assert!(error.contains("[memory] budget"), "{error}");
+}
+
+/// A mounted cgroup hierarchy that doesn't show the process's cgroup fails
+/// startup and names `[memory] budget`: the probe could miss the limit.
+#[test]
+fn unmapped_cgroup_names_memory_budget_setting() {
+    let host = HostMemory {
+        hard_bytes: 64 * GIB,
+        high_bytes: None,
+        cgroup: ProcessCgroup::Unmapped,
+    };
+    let error = auto_host_budget(Ok(host)).unwrap_err().to_string();
+    assert!(error.contains("[memory] budget"), "{error}");
+}
+
+/// A fixed budget warns when it is above the detected budget limit, and
+/// ignores a failed probe.
+#[test]
+fn fixed_budget_warns_above_the_detected_limit() {
+    let host = || {
+        Ok(HostMemory {
+            hard_bytes: 24 * GIB,
+            high_bytes: Some(12 * GIB),
+            cgroup: ProcessCgroup::Mapped,
+        })
+    };
+    assert_eq!(limit_below_fixed_budget(16 * GIB, host()), Some(12 * GIB));
+    assert_eq!(limit_below_fixed_budget(12 * GIB, host()), None);
+    assert_eq!(
+        limit_below_fixed_budget(16 * GIB, Err(eyre!("unsupported platform"))),
+        None
+    );
+}
+
+/// The budget governs only the v2 stack (`02 §2`): a legacy node starts with a
+/// `[memory]` section that a v2 node refuses, and doesn't resolve it. A v2 node
+/// counts the state's parser allowance and an operator-set read limit.
+#[test]
+fn memory_budget_resolves_only_on_the_v2_stack() {
+    use zakura_network::zakura::memory::{
+        ByteSize, MemoryBudget, ResolvedMemoryBudget, DEFAULT_STATE_READ_PARSER_BYTES,
+    };
+
+    let mut config = ZakuradConfig::default();
+    config.network.p2p_stack = P2pStack::Legacy;
+    config.memory.budget = MemoryBudget::Fixed(ByteSize(0));
+    let network =
+        StartCmd::network_config_for_start(&config).expect("the legacy stack ignores [memory]");
+    assert_eq!(
+        network.zakura.memory_budget,
+        ResolvedMemoryBudget::default()
+    );
+
+    config.network.p2p_stack = P2pStack::Zakura;
+    let error =
+        StartCmd::network_config_for_start(&config).expect_err("the v2 stack validates [memory]");
+    assert!(error.to_string().contains("[memory] budget"), "{error}");
+
+    config.memory.budget = MemoryBudget::Fixed(ByteSize(16 << 30));
+    config.state.read_result_byte_limit = std::num::NonZeroU64::new(1 << 30);
+    let resolved = StartCmd::network_config_for_start(&config)
+        .expect("a fixed budget resolves")
+        .zakura
+        .memory_budget;
+    assert_eq!(resolved.derivation.host_budget_bytes, 16 << 30);
+    assert_eq!(resolved.read_result_byte_limit, Some(1 << 30));
+    // The plan's default allowance is the state's default.
+    assert_eq!(
+        resolved.state_read_parser_bytes,
+        zakura_state::Config::default()
+            .read_parser_bytes()
+            .expect("the default state config fits")
+    );
+    assert_eq!(
+        resolved.state_read_parser_bytes,
+        DEFAULT_STATE_READ_PARSER_BYTES
+    );
+}
+
+/// Zakura refuses to start with a configured shielded pool freeze height at or below the last
+/// checkpoint, including when checkpoint sync is off, and starts with a higher one.
+#[test]
+fn configured_shielded_pool_freeze_heights_are_checked_at_startup() {
+    for checkpoint_sync in [true, false] {
+        let mut config = ZakuradConfig::default();
+        config.consensus.checkpoint_sync = checkpoint_sync;
+        let max_checkpoint = config.network.network.checkpoint_list().max_height();
+
+        config.consensus.shielded_pool_freeze_heights.ironwood = Some(max_checkpoint);
+        let error = StartCmd::default()
+            .override_config(config.clone())
+            .expect_err("the height is at the last checkpoint");
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("consensus.shielded_pool_freeze_heights.ironwood")
+                && error.contains("at or below the last checkpoint"),
+            "{error}"
+        );
+
+        let above = (max_checkpoint + 1).expect("the height is valid");
+        config.consensus.shielded_pool_freeze_heights.ironwood = Some(above);
+        let config = StartCmd::default()
+            .override_config(config)
+            .expect("the height is above the last checkpoint");
+        let freezes = config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)
+            .expect("the height is valid");
+        assert_eq!(
+            freezes
+                .iter()
+                .map(|(_, freeze)| freeze.height)
+                .collect::<Vec<_>>(),
+            [above]
+        );
+    }
 }

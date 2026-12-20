@@ -28,6 +28,11 @@ use zakura_rt::time::Instant;
 /// Most leases held at once, zakura-state's `MAX_RETAINED_PATH_LEASES`.
 pub const MAX_RETAINED_PATH_LEASES: usize = zakura_header_chain::MAX_STAGED_TARGETS_V1;
 
+/// Most cached continuations one peer keeps, zakura-state's
+/// `MAX_PEER_CONTINUATIONS`: one per header sync subscription a session may
+/// hold at once.
+pub const MAX_PEER_CONTINUATIONS: usize = 2;
+
 /// How long a lease lives without a read, zakura-state's
 /// `RETAINED_PATH_LEASE_IDLE`.
 pub const RETAINED_PATH_LEASE_IDLE: Duration = Duration::from_secs(30);
@@ -139,6 +144,9 @@ pub(super) struct Spec {
     pub(super) capacity: Capacity,
     /// The controlled transaction creating the lease, if one is.
     pub(super) leased_txn: Option<u64>,
+    /// Retained headers the acquisition walked, as state's
+    /// `RetainedPathLease::walked`.
+    pub(super) walked: u32,
 }
 
 /// A lease that ended, and why.
@@ -201,9 +209,9 @@ pub(super) struct Registry {
     by_peer: BTreeMap<SourceId, Cursor>,
     general_capacity: Option<ServingCapacitySignal>,
     fallback_capacity: Option<ServingCapacitySignal>,
-    /// Consumed cursors kept so a peer's next page needs no new walk. They
-    /// hold no capacity.
-    continuations: BTreeMap<SourceId, Cursor>,
+    /// Consumed cursors kept so a subscription's next page needs no new
+    /// walk, by the lease each came from. They hold no capacity.
+    continuations: BTreeMap<LeaseKey, Cursor>,
     /// How many acquires continued from a cached cursor.
     continuation_hits: u64,
     /// What changes since the last [`Registry::take_effects`] left to do.
@@ -369,13 +377,22 @@ impl Registry {
         AcquirePathReply::CapacityBusy(signal)
     }
 
-    /// Takes `peer`'s continuation, if it has one. A caller that then
-    /// doesn't continue from it drops it, as production does, and calls
+    /// Takes the continuation with the lowest lease ID among `peer`'s that
+    /// `matches`, if any, and leaves the rest. A caller that then doesn't
+    /// continue from it drops it, as production does, and calls
     /// [`Self::discard`].
-    pub(super) fn take_continuation(&mut self, peer: SourceId) -> Option<(LeaseKey, Cursor)> {
-        self.continuations
-            .remove(&peer)
-            .map(|cursor| (Self::key(peer, &cursor), cursor))
+    pub(super) fn take_continuation(
+        &mut self,
+        peer: SourceId,
+        matches: impl Fn(&Cursor) -> bool,
+    ) -> Option<(LeaseKey, Cursor)> {
+        let key = self
+            .continuations
+            .iter()
+            .filter(|(key, cursor)| key.peer == peer && matches(cursor))
+            .min_by_key(|(key, _)| key.lease_id)
+            .map(|(key, _)| *key)?;
+        self.continuations.remove(&key).map(|cursor| (key, cursor))
     }
 
     /// Records that a taken continuation's path was dropped without
@@ -465,8 +482,10 @@ impl Registry {
 
     /// Consumes `peer`'s lease after a page that ended at `last_frontier`, as
     /// `finish_page` does. An unfinished cursor moves to the continuation
-    /// cache, which evicts its lowest lease ID when full. Returns `false` if
-    /// the lease changed or expired, so the page isn't served.
+    /// cache. If `peer` already holds [`MAX_PEER_CONTINUATIONS`], the cache
+    /// evicts the lowest lease ID among them, and otherwise, when full, its
+    /// lowest lease ID. Returns `false` if the lease changed or expired, so
+    /// the page isn't served.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_page(
         &mut self,
@@ -507,19 +526,22 @@ impl Registry {
                 why: RetentionEnd::WithCapability,
             });
         } else {
-            if self.continuations.len() >= MAX_RETAINED_PATH_LEASES {
-                let oldest = self
+            let peer_full = self
+                .continuations
+                .keys()
+                .filter(|cached| cached.peer == peer)
+                .count()
+                >= MAX_PEER_CONTINUATIONS;
+            if peer_full || self.continuations.len() >= MAX_RETAINED_PATH_LEASES {
+                let oldest = *self
                     .continuations
-                    .iter()
-                    .min_by_key(|(_, cursor)| cursor.lease_id)
-                    .map(|(peer, _)| *peer)
+                    .keys()
+                    .filter(|cached| !peer_full || cached.peer == peer)
+                    .min_by_key(|cached| cached.lease_id)
                     .expect("a full continuation cache is nonempty");
-                let evicted = self
-                    .continuations
-                    .remove(&oldest)
-                    .expect("the oldest continuation was found above");
+                self.continuations.remove(&oldest);
                 self.effects.facts.push(LeaseFact::RetentionEnded {
-                    lease: Self::key(oldest, &evicted),
+                    lease: oldest,
                     why: RetentionEnd::Evicted,
                 });
             }
@@ -528,7 +550,7 @@ impl Registry {
                 last_frontier: cursor.last_frontier,
                 position: cursor.position.evidence(),
             });
-            self.continuations.insert(peer, cursor);
+            self.continuations.insert(lease, cursor);
         }
         true
     }
@@ -559,9 +581,9 @@ impl Registry {
         for peer in peers {
             self.end_with_capability(peer, Release::Shutdown);
         }
-        for (peer, cursor) in std::mem::take(&mut self.continuations) {
+        for lease in std::mem::take(&mut self.continuations).into_keys() {
             self.effects.facts.push(LeaseFact::RetentionEnded {
-                lease: Self::key(peer, &cursor),
+                lease,
                 why: RetentionEnd::ShutdownCleared,
             });
         }
@@ -572,17 +594,23 @@ impl Registry {
         std::mem::take(&mut self.effects)
     }
 
-    /// Feeds the live leases and the continuation cache to `out`, in peer
+    /// Feeds the live leases and the continuation cache to `out`, in key
     /// order, for a state digest. Idle deadlines are left out, since an
     /// `Instant`'s value depends on the process.
     pub(super) fn digest_into(&self, out: &mut impl FnMut(&[u8])) {
         out(&self.next_lease_id.to_le_bytes());
         out(&self.continuation_hits.to_le_bytes());
-        for (tag, map) in [(b'L', &self.by_peer), (b'C', &self.continuations)] {
+        let live: Vec<_> = self.by_peer.iter().map(|(peer, c)| (*peer, c)).collect();
+        let cached: Vec<_> = self
+            .continuations
+            .iter()
+            .map(|(k, c)| (k.peer, c))
+            .collect();
+        for (tag, cursors) in [(b'L', live), (b'C', cached)] {
             out(&[tag]);
             // usize always fits in u64 on supported targets.
-            out(&(map.len() as u64).to_le_bytes());
-            for (peer, cursor) in map {
+            out(&(cursors.len() as u64).to_le_bytes());
+            for (peer, cursor) in cursors {
                 out(&peer.digest());
                 out(format!(
                     "{:?}",
@@ -636,8 +664,8 @@ impl Registry {
         state.continuations = self
             .continuations
             .iter()
-            .map(|(peer, cursor)| {
-                let (lease, scope, target, last_frontier) = projected(peer, cursor);
+            .map(|(key, cursor)| {
+                let (lease, scope, target, last_frontier) = projected(&key.peer, cursor);
                 ContinuationState {
                     lease,
                     scope,
@@ -673,9 +701,10 @@ impl Registry {
         self.by_peer.len()
     }
 
-    /// The peers with a cached continuation, in peer order.
+    /// The peer of each cached continuation, in peer order. A peer with two
+    /// appears twice.
     pub(super) fn continued(&self) -> Vec<SourceId> {
-        self.continuations.keys().copied().collect()
+        self.continuations.keys().map(|key| key.peer).collect()
     }
 
     /// How many acquires continued from a cached cursor.
@@ -686,7 +715,7 @@ impl Registry {
     /// Panics unless the registry keeps its invariants:
     /// - at most [`MAX_RETAINED_PATH_LEASES`] live leases, of which all but
     ///   one slot may be ordinary, and at most as many cached paths;
-    /// - a peer holds a live lease or a cached path, never both;
+    /// - a peer holds at most [`MAX_PEER_CONTINUATIONS`] cached paths;
     /// - every lease ID was issued, once;
     /// - a lease in the reserve class has a path of at most one page;
     /// - a cursor's position matches its last frontier and its target, and a
@@ -707,7 +736,8 @@ impl Registry {
             self.continuations.len()
         );
         let mut ids = std::collections::BTreeSet::new();
-        for (peer, cursor) in self.by_peer.iter().chain(&self.continuations) {
+        let cached = self.continuations.iter().map(|(key, c)| (&key.peer, c));
+        for (peer, cursor) in self.by_peer.iter().chain(cached) {
             assert!(
                 (1..=self.next_lease_id).contains(&cursor.lease_id) && ids.insert(cursor.lease_id),
                 "lease {} of {peer:?} wasn't issued once",
@@ -716,10 +746,6 @@ impl Registry {
             cursor.assert_position();
         }
         for (peer, cursor) in &self.by_peer {
-            assert!(
-                !self.continuations.contains_key(peer),
-                "{peer:?} holds a lease and a cached path"
-            );
             if cursor.capacity == Capacity::Bounded {
                 assert_eq!(
                     Capacity::for_range(cursor.last_frontier, cursor.target),
@@ -728,10 +754,16 @@ impl Registry {
                 );
             }
         }
-        for (peer, cursor) in &self.continuations {
+        for (key, cursor) in &self.continuations {
+            let peer = key.peer;
             assert!(
                 matches!(cursor.position, Position::Retained { .. }),
                 "the cached path of {peer:?} has no header left"
+            );
+            let held = self.continuations.keys().filter(|k| k.peer == peer).count();
+            assert!(
+                held <= MAX_PEER_CONTINUATIONS,
+                "{peer:?} holds {held} cached paths"
             );
         }
         assert!(

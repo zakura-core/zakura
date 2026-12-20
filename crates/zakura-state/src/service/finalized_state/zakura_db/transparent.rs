@@ -35,7 +35,7 @@ use crate::{
             transparent::{
                 AddressBalanceLocation, AddressBalanceLocationChange, AddressBalanceLocationInner,
                 AddressBalanceLocationUpdates, AddressLocation, AddressTransaction,
-                AddressUnspentOutput, OutputLocation,
+                AddressUnspentOutput, OutputLocation, StoredCoin,
             },
             TransactionLocation,
         },
@@ -49,6 +49,11 @@ use super::super::TypedColumnFamily;
 
 #[cfg(test)]
 mod contention;
+#[cfg(test)]
+mod pq_coins;
+pub(crate) mod pq_index;
+
+pub use pq_index::BALANCE_BY_PQ_KEY;
 
 /// The name of the transaction hash by spent outpoints column family.
 pub const TX_LOC_BY_SPENT_OUT_LOC: &str = "tx_loc_by_spent_out_loc";
@@ -259,15 +264,9 @@ impl ZakuraDb {
     ) -> Option<transparent::OrderedUtxo> {
         let utxo_by_out_loc = self.db.cf_handle("utxo_by_out_loc").unwrap();
 
-        let output = self.db.zs_get(&utxo_by_out_loc, &output_location)?;
+        let coin: StoredCoin = self.db.zs_get(&utxo_by_out_loc, &output_location)?;
 
-        let utxo = transparent::OrderedUtxo::new(
-            output,
-            output_location.height(),
-            output_location.transaction_index().as_usize(),
-        );
-
-        Some(utxo)
+        Some(coin.into_ordered_utxo(output_location))
     }
 
     /// Returns the unspent transparent outputs for a [`transparent::Address`],
@@ -549,8 +548,9 @@ impl DiskWriteBatch {
     /// and the batch should not be written to the database.
     ///
     /// If `skip_transparent_indexes` is true, only the canonical UTXO set is updated. The
-    /// transparent address balances, address UTXO and transaction indexes, and transparent
-    /// spender indexes are left untouched, and `address_balances` is ignored.
+    /// transparent address balances, address UTXO and transaction indexes, transparent
+    /// spender indexes, and the PQ key index are left untouched, and `address_balances` is
+    /// ignored.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_transparent_transaction_batch(
         &mut self,
@@ -620,6 +620,21 @@ impl DiskWriteBatch {
         }
 
         self.prepare_transparent_balances_batch(db, address_balances);
+
+        // Index the PQ coins this block creates and spends, by key.
+        let pq_key_balances = zakura_db.pq_key_balances_before_block(
+            new_outputs_by_out_loc.values(),
+            spent_utxos_by_out_loc.values(),
+        );
+        self.prepare_pq_key_index_batch(
+            db,
+            *height,
+            block.view(),
+            new_outputs_by_out_loc,
+            spent_utxos_by_outpoint,
+            spent_utxos_by_out_loc,
+            pq_key_balances,
+        );
     }
 
     /// Prepare a database batch that only updates the canonical UTXO set for a block: insert its
@@ -637,7 +652,7 @@ impl DiskWriteBatch {
         let utxo_by_out_loc = db.cf_handle("utxo_by_out_loc").unwrap();
 
         for (new_output_location, utxo) in new_outputs_by_out_loc {
-            self.zs_insert(&utxo_by_out_loc, new_output_location, &utxo.output);
+            self.zs_insert(&utxo_by_out_loc, new_output_location, utxo);
         }
 
         for spent_output_location in spent_utxos_by_out_loc.keys() {
@@ -776,10 +791,11 @@ impl DiskWriteBatch {
         let tx_loc_by_transparent_addr_loc =
             db.cf_handle("tx_loc_by_transparent_addr_loc").unwrap();
 
-        // Index all new transparent outputs
+        // Index all new transparent outputs. PQ coins have no address, so the address
+        // indexes skip them.
         for (new_output_location, utxo) in new_outputs_by_out_loc {
             let unspent_output = &utxo.output;
-            let receiving_address = unspent_output.address(network);
+            let receiving_address = unspent_output.address(network).filter(|_| !utxo.is_pq());
 
             if let Some(receiving_address) = receiving_address {
                 let receiving_address_location = match address_balances {
@@ -814,7 +830,7 @@ impl DiskWriteBatch {
             // Use the OutputLocation to store a copy of the new Output in the database.
             // (For performance reasons, we don't want to deserialize the whole transaction
             // to get an output.)
-            self.zs_insert(&utxo_by_out_loc, new_output_location, unspent_output);
+            self.zs_insert(&utxo_by_out_loc, new_output_location, utxo);
         }
     }
 
@@ -907,10 +923,11 @@ impl DiskWriteBatch {
         let tx_loc_by_transparent_addr_loc =
             db.cf_handle("tx_loc_by_transparent_addr_loc").unwrap();
 
-        // Index the transparent addresses that spent in this transaction.
+        // Index the transparent addresses that spent in this transaction, and the
+        // spenders of its legacy and PQ inputs. PQ coins have no address.
         //
         // Coinbase inputs represent new coins, so there are no UTXOs to mark as spent.
-        for spent_outpoint in transaction.inputs().iter().filter_map(Input::outpoint) {
+        for spent_outpoint in transaction.spent_outpoints() {
             let spent_utxo = spent_utxos_by_outpoint
                 .get(&spent_outpoint)
                 .expect("unexpected missing spent output");

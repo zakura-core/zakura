@@ -41,7 +41,7 @@ pub(crate) const READ_BATCH_BYTES: usize = 256 * 1024;
 /// Datagram bytes the endpoint queues for one connection before it drops more
 /// (SPEC §6a). The peer retransmits anything dropped, but each drop costs it a
 /// congestion event, so the budget covers the bursts one endpoint wakeup routes
-/// at 10 Gbit/s (32 receive calls of up to 64 KiB). Counting bytes rather than
+/// at 10 Gbit/s (64 datagrams or GRO batches of up to 64 KiB). Counting bytes rather than
 /// datagrams also bounds memory when a peer sends 64 KiB datagrams.
 pub(crate) const CONNECTION_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -112,6 +112,9 @@ pub(crate) enum ConnCmd {
     },
     SetLimits {
         limits: crate::conn::ConnLimits,
+        /// This call's place in the order of [`crate::Conn::set_limits`]
+        /// calls, which [`crate::ConnLoad::limits_applied`] reports.
+        seq: u64,
     },
     SetPriority {
         id: StreamId,
@@ -159,6 +162,9 @@ pub(crate) struct ConnShared {
     released_credit: AtomicU64,
     /// Wakes the task when `released_credit` leaves zero.
     credit_released: Notify,
+    /// The sequence number of the last `SetLimits` command sent. The lock
+    /// spans the send, so sequence numbers follow the command order.
+    limits_sent: Mutex<u64>,
     /// The ID both ends derive from the TLS handshake, set when the
     /// handshake completes ([`crate::Conn::shared_id`]).
     #[cfg(any(test, zakura_sim, feature = "test-support"))]
@@ -182,6 +188,7 @@ impl ConnShared {
             socket_queued_bytes,
             released_credit: AtomicU64::new(0),
             credit_released: Notify::new(),
+            limits_sent: Mutex::new(0),
             #[cfg(any(test, zakura_sim, feature = "test-support"))]
             shared_id: std::sync::OnceLock::new(),
         })
@@ -220,8 +227,8 @@ impl ConnShared {
     }
 
     /// Returns `bytes` of a dropped hold to the connection's window. Only the
-    /// release that finds nothing pending wakes the task, which adds back
-    /// every release since its last drive at once.
+    /// release that finds nothing pending wakes the task, which takes every
+    /// release since its last drive at once (API-10).
     pub(crate) fn release_credit(&self, bytes: u64) {
         if bytes > 0 && self.released_credit.fetch_add(bytes, Ordering::AcqRel) == 0 {
             self.credit_released.notify_one();
@@ -273,6 +280,23 @@ impl ConnRef {
     /// Sends a command, or returns the close reason if the task has ended.
     pub(crate) fn send(&self, cmd: ConnCmd) -> Result<(), ConnectionError> {
         self.cmds.send(cmd).map_err(|_| self.shared.close_reason())
+    }
+
+    /// Sends `limits` to the task with the next sequence number, and returns
+    /// that number.
+    pub(crate) fn send_limits(
+        &self,
+        limits: crate::conn::ConnLimits,
+    ) -> Result<u64, ConnectionError> {
+        let mut sent = self
+            .shared
+            .limits_sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let seq = *sent + 1;
+        self.send(ConnCmd::SetLimits { limits, seq })?;
+        *sent = seq;
+        Ok(seq)
     }
 }
 

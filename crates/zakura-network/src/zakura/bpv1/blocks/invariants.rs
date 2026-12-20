@@ -22,10 +22,13 @@ impl BlockTable {
             self.pending_bytes,
             MAX_PENDING_META_BYTES
         );
+        // Envelopes that running checks hold stay charged after their
+        // entries leave.
         let recomputed_pending: usize = self
             .pending
             .values()
             .map(PendingMetaEntry::charged_bytes)
+            .chain(self.pending_checks.values().copied())
             .sum();
         assert_eq!(
             self.pending_bytes, recomputed_pending,
@@ -52,12 +55,52 @@ impl BlockTable {
             self.admitting_bytes(),
             MAX_ADMITTING_META_BYTES
         );
+        // Each stripe's verifying counts are its part charges by slot.
+        for (block_id, block) in &self.blocks {
+            let mut charged: HashMap<(u32, u32), u32> = HashMap::new();
+            for &(index, _, _) in block.part_charges.keys() {
+                if let Some(at) = block.meta.coding.split_index(index) {
+                    *charged.entry(at).or_default() += 1;
+                }
+            }
+            // A stripe job's input charge is its stripe's share of the
+            // block's stored charge.
+            assert_eq!(
+                block.stored_charge,
+                block.stripes.iter().map(|st| st.stored_charge).sum::<u64>(),
+                "{BLOCK_REPLAY}: stored charge of {block_id:?} differs from its stripes' sum"
+            );
+            for (s_idx, st) in block.stripes.iter().enumerate() {
+                for (&slot, &count) in &st.verifying {
+                    assert_eq!(
+                        charged.remove(&(s_idx as u32, slot)),
+                        Some(count),
+                        "{BLOCK_REPLAY}: verifying count of {block_id:?} stripe {s_idx} slot {slot}"
+                    );
+                }
+            }
+            assert!(
+                charged.is_empty(),
+                "{BLOCK_REPLAY}: part charges of {block_id:?} without a verifying count: {charged:?}"
+            );
+        }
         // bpv1-52: charged part bytes stay within the part buffer budget.
         assert!(
             self.part_buffer_bytes() <= self.config.part_buffer_bytes,
             "{BLOCK_REPLAY}: bpv1-52 part buffer {} > budget {}",
             self.part_buffer_bytes(),
             self.config.part_buffer_bytes
+        );
+
+        // The `Propagation` lease the IO shell holds covers every retained
+        // byte, and the reserve sized from `retained_bound` covers the lease.
+        assert!(
+            self.retained_bytes() <= self.lease_bytes()
+                && self.lease_bytes() <= Self::retained_bound(&self.config),
+            "{BLOCK_REPLAY}: retained bytes {} > lease {} or lease > bound {}",
+            self.retained_bytes(),
+            self.lease_bytes(),
+            Self::retained_bound(&self.config)
         );
 
         // bpv1-50: every indexed header, unknown-parent, or commitment job
@@ -86,6 +129,20 @@ impl BlockTable {
             "{BLOCK_REPLAY}: concurrent non-retired blocks {} > cap {}",
             non_retired,
             self.config.max_concurrent_blocks
+        );
+
+        // mem-5: the reserve funds every assembled block until its verdict.
+        let verdicts = self
+            .blocks
+            .values()
+            .filter(|b| b.verify_work_id.is_some())
+            .count()
+            .saturating_add(self.owed_verdicts.len());
+        assert!(
+            verdicts <= Self::max_owed_verdicts(&self.config),
+            "{BLOCK_REPLAY}: owed verdicts {} > bound {}",
+            verdicts,
+            Self::max_owed_verdicts(&self.config)
         );
 
         for block in self.blocks.values() {
@@ -128,6 +185,14 @@ impl BlockTable {
                 "{BLOCK_REPLAY}: bpv1-82 a verifying block has no deadline"
             );
             for st in &block.stripes {
+                // Only a collecting block owes parts, so only its claims and
+                // pending pushes hold a peer's pull room.
+                assert!(
+                    block.phase == BlockPhase::Collecting
+                        || (st.claims.is_empty() && st.incoming.is_empty()),
+                    "{BLOCK_REPLAY}: a {:?} block holds pull claims or pending pushes",
+                    block.phase
+                );
                 // bpv1-28 budgets pulls. A decode may end with more than `k`
                 // parts held, and a `Fallback` block keeps them to serve but
                 // pulls nothing, so only a collecting stripe is bound.

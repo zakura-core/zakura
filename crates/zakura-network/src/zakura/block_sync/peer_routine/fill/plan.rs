@@ -2,19 +2,16 @@
 //! retry filtering.
 //! Nothing here acquires a resource, reads a clock, or takes a lock; the routine
 //! passes in every observation. The work queue derives funding from the retained
-//! take ([`TakenRequest::admit`](crate::zakura::block_sync::work_queue::TakenRequest::admit)).
+//! take ([`TakenRequest::admit_for_connection`](crate::zakura::block_sync::work_queue::TakenRequest::admit_for_connection)).
 
 use std::ops::Range;
 
 use zakura_chain::block;
 use zakura_rt::time::Instant;
 
-use crate::zakura::block_sync::{
-    admission::{
-        admit, floor_rescue_high, request_priority, AdmissionOutcome, AdmissionSnapshot,
-        RequestPriority,
-    },
-    ZakuraBlockSyncConfig,
+use crate::zakura::block_sync::admission::{
+    admit, floor_rescue_high, request_priority, AdmissionOutcome, AdmissionSnapshot,
+    RequestPriority,
 };
 
 use super::{FillLimits, FillStop};
@@ -45,17 +42,16 @@ pub(super) struct TakePlan {
 /// `floor_start` is the first pending height this peer can serve in the
 /// floor-rescue window, or `None` when there is none or a preferred carrier
 /// should serve it. `admit` is the single authority for the commit-window
-/// exemption, the resident-memory gate, and take geometry and sizing. The plan
+/// exemption, the look-ahead block cap, and take geometry and sizing. The plan
 /// layers the per-peer congestion window's byte headroom on top, so a saturated
 /// window cannot fund a large speculative tail. The floor bypass adds its bodies
 /// of headroom. The one-byte minimum preserves the always-take-first-item
 /// floor-progress guarantee even at zero headroom: that single body is the only
-/// permitted overshoot, and the floor overdraft funds it.
+/// permitted overshoot, and its lease waits for the pool.
 ///
 /// The take starts at `servable_low`, not at `floor_start`. Another routine can
 /// return a lower height before the take.
 pub(super) fn plan_floor(
-    config: &ZakuraBlockSyncConfig,
     limits: &FillLimits,
     snapshot: AdmissionSnapshot,
     floor_start: Option<block::Height>,
@@ -67,7 +63,6 @@ pub(super) fn plan_floor(
         return Ok(None);
     }
     match admit(
-        config,
         snapshot,
         floor_start,
         limits.servable_high,
@@ -85,7 +80,9 @@ pub(super) fn plan_floor(
         AdmissionOutcome::LookaheadAtCap => Err(FillStop::LookaheadCap),
         // Unreachable for floor-priority starts (their cap is floored at one
         // byte); attribute honestly if it ever fires.
-        AdmissionOutcome::InflightBudgetEmpty => Err(FillStop::InflightBudget),
+        AdmissionOutcome::InflightBudgetEmpty(shortfall) => {
+            Err(FillStop::InflightBudget(shortfall))
+        }
     }
 }
 
@@ -98,7 +95,6 @@ pub(super) fn plan_floor(
 /// headroom without the floor bypass, so an above-floor request never overshoots
 /// the byte window beyond the one always-taken item.
 pub(super) fn plan_above_floor(
-    config: &ZakuraBlockSyncConfig,
     limits: &FillLimits,
     snapshot: AdmissionSnapshot,
     start: Option<block::Height>,
@@ -107,7 +103,6 @@ pub(super) fn plan_above_floor(
         return Err(FillStop::NoWork);
     };
     match admit(
-        config,
         snapshot,
         start,
         limits.servable_high,
@@ -125,7 +120,9 @@ pub(super) fn plan_above_floor(
         }
         AdmissionOutcome::Admit(_) => Err(FillStop::NoWork),
         AdmissionOutcome::LookaheadAtCap => Err(FillStop::LookaheadCap),
-        AdmissionOutcome::InflightBudgetEmpty => Err(FillStop::InflightBudget),
+        AdmissionOutcome::InflightBudgetEmpty(shortfall) => {
+            Err(FillStop::InflightBudget(shortfall))
+        }
     }
 }
 
@@ -142,23 +139,24 @@ pub(super) enum Lane {
 /// else from the first pending height above the floor.
 ///
 /// `take` takes a lane's plan from the work queue and returns the run's first
-/// height, or `None` for an empty run. `first_pending` finds the above-floor
-/// lane's start, and runs only when that lane plans.
+/// height, or `None` for an empty run. It returns a stop instead when the
+/// routine must not take the run at all, which ends the attempt.
+/// `first_pending` finds the above-floor lane's start, and runs only when that
+/// lane plans.
 ///
 /// The probe and the take run at separate synchronization points, so another
 /// routine can take `floor_start` first. The floor take then starts above the
 /// floor, and it needs an above-floor slot like the above-floor lane. On a
 /// refusal the caller drops the take, which returns its run.
 pub(super) fn take_lanes(
-    config: &ZakuraBlockSyncConfig,
     limits: &FillLimits,
     snapshot: AdmissionSnapshot,
     floor_start: Option<block::Height>,
-    mut take: impl FnMut(Lane, TakePlan) -> Option<block::Height>,
+    mut take: impl FnMut(Lane, TakePlan) -> Result<Option<block::Height>, FillStop>,
     first_pending: impl FnOnce() -> Option<block::Height>,
 ) -> Result<Lane, FillStop> {
-    if let Some(plan) = plan_floor(config, limits, snapshot, floor_start)? {
-        if let Some(first) = take(Lane::Floor, plan) {
+    if let Some(plan) = plan_floor(limits, snapshot, floor_start)? {
+        if let Some(first) = take(Lane::Floor, plan)? {
             if request_priority(snapshot.download_floor, first) == RequestPriority::AboveFloor {
                 limits.above_floor_slot()?;
             }
@@ -167,8 +165,8 @@ pub(super) fn take_lanes(
     }
 
     limits.above_floor_slot()?;
-    let plan = plan_above_floor(config, limits, snapshot, first_pending())?;
-    take(Lane::AboveFloor, plan)
+    let plan = plan_above_floor(limits, snapshot, first_pending())?;
+    take(Lane::AboveFloor, plan)?
         .map(|_| Lane::AboveFloor)
         .ok_or(FillStop::NoWork)
 }

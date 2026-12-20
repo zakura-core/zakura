@@ -1325,6 +1325,7 @@ fn a_connection_is_observed_from_handshake_to_admission() {
                 negotiated_limits: limits.clamp(&limits.initial_limits()),
                 inbound_depth: 4,
                 outbound_depth: usize::from(limits.max_inbound_queue_depth),
+                priority: 10,
             },
             TransportEvent::SessionLifecycle {
                 conn_id,

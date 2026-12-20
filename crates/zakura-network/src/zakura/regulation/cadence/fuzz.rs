@@ -12,7 +12,7 @@ use std::{collections::VecDeque, time::Duration};
 
 use zakura_rt::time::Instant;
 
-use super::{cadence, send_slot, Bucket, RowSend, Slot};
+use super::{send_slot, RowSend, Slot};
 use crate::zakura::{
     framed_channel,
     machine_test::MAX_HISTORY_BYTES,
@@ -59,10 +59,6 @@ fn replay(data: &[u8], mut before_send: impl FnMut(&mut Slot<Probe>)) -> Cadence
         latest: None,
         last_sent: None,
         unwritten: zakura_rt::sync::Weak::new(),
-        mirror: Bucket::new(
-            cadence(&rule).expect("the replayed rows declare a cadence"),
-            origin,
-        ),
     });
     let (send, mut recv) = framed_channel(QUEUE);
     // The latest value updated on each row since it last queued.
@@ -83,7 +79,8 @@ fn replay(data: &[u8], mut before_send: impl FnMut(&mut Slot<Probe>)) -> Cadence
             1 => now += u64::from(byte >> 2),
             2 => {
                 before_send(&mut slots[row]);
-                let result = send_slot(&mut slots[row], origin + Duration::from_secs(now), &send)
+                let at = origin + Duration::from_secs(now);
+                let result = send_slot(&mut slots[row], at, &send, Duration::ZERO)
                     .expect("the replay's queue stays open and its values encode");
                 let due = sent_at[row].map(|at| at + INTERVAL);
                 let paced = due.is_some_and(|due| now < due);

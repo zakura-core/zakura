@@ -78,8 +78,6 @@ fn typical_body(secret: &NodeSecretKey) -> ZakuraNodeRecordBody {
             ZakuraServiceId::discovery(),
             ZakuraServiceId::block_sync(),
             ZakuraServiceId::header_sync(),
-            ZakuraServiceId::legacy_gossip(),
-            ZakuraServiceId::legacy_requests(),
             ZakuraServiceId::service_discovery(),
             service("tx-relay"),
         ],

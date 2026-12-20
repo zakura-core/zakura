@@ -265,7 +265,7 @@ body download. Header arrival order and full-block receipt order can still diffe
 The header engine's preference has no time bound. If the selected equal-work
 header's body is withheld, the engine keeps that header selected and raises the
 body-unavailable alarm, and native block sync does not fetch the competing
-body. Legacy gossip can still deliver the competitor. Bounding this preference
+body. Legacy TCP gossip can still deliver the competitor. Bounding this preference
 the way the body deadline bounds full-state priority is follow-up work.
 
 Peers also serve retained bodies on the selected header branch. A node can keep

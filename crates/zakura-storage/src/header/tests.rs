@@ -93,7 +93,7 @@ fn requests(key: &AdapterKey) -> Vec<HeaderRequest> {
     let ancestor = Frontier::new(block::Height(1), block::Hash([1; 32]));
     let target = Frontier::new(block::Height(2), block::Hash([2; 32]));
     let scope = owner().header_authority();
-    let path = RetainedHeaderPath::from_adapter(key, 7, source, 8, ancestor, target, scope);
+    let path = RetainedHeaderPath::from_adapter(key, 7, source, 8, ancestor, target, scope, 1);
     vec![
         HeaderRequest::ContinuationLocator,
         HeaderRequest::VctRepairContext {

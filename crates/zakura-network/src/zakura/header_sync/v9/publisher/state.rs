@@ -17,7 +17,8 @@
 //!
 //! A job that leases from an `Open`'s locators walks the target's ancestry
 //! in storage, and output bytes don't pay for that walk. [`OPEN_WALKS`]
-//! meters those jobs, and the task waits until [`PublisherState::walk_due`].
+//! meters those walks, and while the meter owes a token, no page job starts
+//! before [`PublisherState::walk_due`].
 //!
 //! State holds values only. The runtime owner holds each permit, frame, and
 //! capacity signal, and tells state about them by identity: a [`SlotOffer`]
@@ -53,24 +54,59 @@ use crate::zakura::{
     Cadence,
 };
 
-/// The meter on jobs that lease from an `Open`'s locators: four back to back,
-/// then one every five seconds per connection. The connection keeps it, so
-/// a reopened session gets no fresh burst (F-801).
+/// The meter on retained ancestry walks that no page pays for: four back to
+/// back, then one every five seconds per connection. The connection keeps
+/// it, so a reopened session gets no fresh burst (F-801).
 ///
-/// Such a lease walks the target's retained ancestry down to the nearest
+/// A lease walks the target's retained ancestry down to the nearest
 /// locator. At a locator below the retained headers (at most 65,536), that
 /// walk took 143 ms in release, against 13 ms to read a full 4,000-header
 /// page and 27 µs for a one-header page. Pages pay for themselves in output
-/// bytes, and the walk doesn't, so a peer could repeat `Open`s for walks.
+/// bytes, and a walk no longer than its page costs no more than the page.
 ///
-/// A session holds one live subscription, so at most one `Open` waits, for
-/// at most one refill interval: far below a subscriber's 30 s request
-/// timeout. A subscriber that opens once per refill interval never waits.
+/// - An `Open`'s first job spends a token when it starts. A peer could close
+///   the subscription before its page is written and open again, so nothing
+///   that job writes pays for it.
+/// - A later job leases from the last header sent and usually continues the
+///   path state cached for it, without a walk. State caches a bounded number
+///   of paths across all peers, so peers that take turns can evict each
+///   other's, and a page with no record to send can wait and retry. Each
+///   later job whose leases walked more retained headers than its page
+///   carries spends a token after the walk, and so does one whose lease
+///   storage refuses after walking.
+///
+/// The token an `Open`'s first job spends is a deposit on the one job a peer
+/// can make run and then leave unwritten, and each condition below bounds
+/// what that job and the walk after it can cost. A near-tip `Open` without
+/// auxiliary records gets its token back: when its first page reaches the
+/// target in at most [`NEAR_TIP_HEADERS`] headers, and the selected tip the
+/// job read is at most that many headers above the target, the `Open`'s walk,
+/// that page, and the walk down from that tip each cover at most
+/// [`NEAR_TIP_HEADERS`] headers. That is about what a small page costs, and
+/// it doesn't depend on the page being written, so a peer that resets streams
+/// to repeat such `Open`s gets only that much work each time. A schema-1 page
+/// stays charged, because a record below the commitment-roots index can need
+/// a block read. A subscriber that reopens a few headers behind each new tip,
+/// as the reactor does, asks for no records there and keeps its tokens. An
+/// `Open` whose locator already is its target ends without a page, so its
+/// token isn't returned.
+///
+/// With no token left, a spend leaves the meter owing one, and no page job
+/// starts until a refill pays it. Every page job waits for the same refill
+/// and the subscriptions take turns, so a waiting `Open` waits at most about
+/// two refill intervals: far below a subscriber's 30 s request timeout. A
+/// subscriber that opens once per refill interval never waits.
 pub(crate) const OPEN_WALKS: Cadence = Cadence {
     capacity: 4,
     refill_interval: Duration::from_secs(5),
     send_interval: Duration::from_secs(5),
 };
+
+/// The most headers a near-tip `Open` walks, sends in its first page, and
+/// follows to the selected tip while its [`OPEN_WALKS`] token comes back; see
+/// there. At the walk rate measured for `OPEN_WALKS`, 16 steps take about
+/// 35 µs (estimated, not measured).
+pub(super) const NEAR_TIP_HEADERS: u32 = 16;
 
 /// The fields an update must repeat from its `Open`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -159,6 +195,8 @@ struct InProgress {
     subscription: u64,
     /// The selected chain the job read.
     seen: Option<EngineSnapshot>,
+    /// Whether the job spent an [`OPEN_WALKS`] token.
+    walked: bool,
 }
 
 /// One page's work: the lease to take and the page it may produce.
@@ -489,9 +527,9 @@ impl PublisherState {
     /// the selected tip is no higher than its last header and differs from
     /// it.
     ///
-    /// A job that leases from the `Open`'s locators spends an [`OPEN_WALKS`]
-    /// token at `now`. Without one, its subscription waits until
-    /// [`Self::walk_due`], and another subscription may go first.
+    /// While the [`OPEN_WALKS`] meter owes a token at `now`, no page job
+    /// starts before [`Self::walk_due`]. An `Open`'s first job spends a token
+    /// when it starts, which [`Self::commit`] may return.
     pub(super) fn next_job<const HEADER_BYTES: usize>(
         &mut self,
         selected: Option<&EngineSnapshot>,
@@ -540,6 +578,7 @@ impl PublisherState {
                 continue;
             }
             let key = JobKey(self.jobs_started);
+            let mut walked = false;
             let job = if let Position::Following(last) = subscription.position {
                 let Some(selected) = selected else {
                     continue;
@@ -574,12 +613,6 @@ impl PublisherState {
                 }
                 let target = subscription.fixed.target;
                 let last = subscription.position.last();
-                if last.is_none() {
-                    if let Err(due) = self.open_walks.take(now) {
-                        self.walk_due = Some(due);
-                        continue;
-                    }
-                }
                 Job {
                     key,
                     id,
@@ -602,12 +635,25 @@ impl PublisherState {
                     selected: selected.cloned(),
                 }
             };
+            // A check leases nothing.
+            if job.count > 0 {
+                if let Err(due) = self.open_walks.paid_up(now) {
+                    self.walk_due = Some(self.walk_due.map_or(due, |held| held.min(due)));
+                    continue;
+                }
+                // Only an `Open`'s first job has no parent.
+                if job.parent.is_none() {
+                    self.open_walks.charge(now);
+                    walked = true;
+                }
+            }
             self.last_served = Some(id);
             self.jobs_started = self.jobs_started.wrapping_add(1);
             self.in_progress = Some(InProgress {
                 key,
                 subscription: id,
                 seen: job.selected.clone(),
+                walked,
             });
             return Some(job);
         }
@@ -677,7 +723,8 @@ impl PublisherState {
     ///
     /// A page of any job but the one in progress spends nothing. Neither does
     /// a page whose subscription ended, is closing, or has its own outcome
-    /// queued.
+    /// queued. A sent first page of a near-tip `Open` without auxiliary
+    /// records returns its job's [`OPEN_WALKS`] token; see there.
     pub(super) fn commit(&mut self, key: JobKey, page: &Page) -> bool {
         let Some(job) = self.settle(key) else {
             return false;
@@ -717,6 +764,18 @@ impl PublisherState {
             .is_err()
         {
             return false;
+        }
+        let near_tip = job.seen.as_ref().is_some_and(|seen| {
+            let tip = seen.frontiers.header_best.height.0;
+            tip.saturating_sub(page.target.height.0) <= NEAR_TIP_HEADERS
+        });
+        if job.walked
+            && page.reaches_target
+            && page.count <= NEAR_TIP_HEADERS
+            && near_tip
+            && subscription.fixed.schema == AuxSchema::None
+        {
+            self.open_walks.refund();
         }
         subscription.checked_tip = None;
         subscription.position = if page.reaches_target || subscription.position.reached() {

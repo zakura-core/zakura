@@ -152,6 +152,13 @@ impl VerifyBlockError {
                     | BlockError::TargetDifficultyLimit(..)
                     | BlockError::DifficultyFilter(..),
             } => true,
+            // Header sync retries frozen-pool bodies so a moved freeze can reorganise (see
+            // `TransactionError::body_verification_class`), but under this node's freezes the
+            // proposal is invalid.
+            Self::Transaction(TransactionError::FrozenShieldedPool { .. })
+            | Self::Block {
+                source: BlockError::Transaction(TransactionError::FrozenShieldedPool { .. }),
+            } => true,
             // Header failures cannot condemn a peer's body, but the server must withdraw a
             // template whose default header fails proposal validation.
             Self::ValidateProposal(source) => {
@@ -641,8 +648,26 @@ where
                 }
 
                 // Hash each transaction's authorizing data once, for the transaction requests
-                // and the state's authorizing-data check.
-                let auth_data_digests = block.view().auth_data_digests();
+                // and the state's authorizing-data check. Offload onto Rayon when the block
+                // carries post-quantum inputs, so hashing up to ~2 MB of PQ unlock scripts
+                // never blocks a Tokio worker thread.
+                let auth_data_digests = if block
+                    .view()
+                    .transactions()
+                    .any(|tx| !tx.pq_inputs().is_empty())
+                {
+                    let block_for_auth = block.clone();
+                    primitives::spawn_fifo(move || block_for_auth.view().auth_data_digests())
+                        .await
+                        .map_err(|_| VerifyBlockError::Block {
+                            source: BlockError::Other(
+                                "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?"
+                                    .to_owned(),
+                            ),
+                        })?
+                } else {
+                    block.view().auth_data_digests()
+                };
                 auth_data_root = Some(auth_data_digests.root);
 
                 // ZIP 234 derives the block subsidy from the NSM value balance after the parent
@@ -695,8 +720,7 @@ where
                 )?;
 
                 // See [ZIP-1015](https://zips.z.cash/zip-1015).
-                let deferred_pool_balance_change =
-                    check::subsidy_is_valid(&block, &network, expected_block_subsidy)?;
+                let lockbox = check::subsidy_is_valid(&block, &network, expected_block_subsidy)?;
 
                 // Now do the slower checks
 
@@ -714,8 +738,7 @@ where
                 let external_inputs: Arc<[transparent::OutPoint]> = block
                     .view()
                     .transactions()
-                    .flat_map(|transaction| transaction.inputs())
-                    .filter_map(transparent::Input::outpoint)
+                    .flat_map(|transaction| transaction.spent_outpoints().collect::<Vec<_>>())
                     .filter(|outpoint| !known_utxos.contains_key(outpoint))
                     .collect();
                 let parent = block.header().previous_block_hash;
@@ -783,7 +806,7 @@ where
                 // Get the transaction results back from the transaction verifier.
 
                 // Sum up some block totals from the transaction responses.
-                let mut sigops = 0;
+                let mut sigops: u32 = 0;
                 let mut block_transaction_fees = Ok(Amount::zero());
 
                 // Returning the first error abandons the checks still running, and abandoning a
@@ -860,7 +883,7 @@ where
                         "unexpected response from transaction verifier: {response:?}"
                     );
 
-                    sigops += response.sigops();
+                    sigops = sigops.saturating_add(response.sigops());
 
                     // Sum full non-coinbase fees before applying the aggregate NSM split.
                     if let Some(miner_fee) = response.miner_fee() {
@@ -895,7 +918,7 @@ where
                     height,
                     block_transaction_fees,
                     expected_block_subsidy,
-                    deferred_pool_balance_change,
+                    lockbox,
                     &network,
                 )?;
 
@@ -907,7 +930,7 @@ where
                     height,
                     new_outputs: known_utxos,
                     transaction_hashes,
-                    deferred_pool_balance_change: Some(deferred_pool_balance_change),
+                    deferred_pool_balance_change: Some(lockbox.balance_change()),
                     auth_data_root: Some(auth_data_digests.root),
                     receipt_order,
                 };

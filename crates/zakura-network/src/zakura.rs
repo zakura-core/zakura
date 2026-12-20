@@ -26,9 +26,9 @@ mod handler;
 mod handshake;
 mod header_sync;
 mod ip;
-mod legacy_gossip;
 #[cfg(any(test, feature = "p2p-fuzz"))]
 pub(crate) mod machine_test;
+pub mod memory;
 mod node_envelope;
 mod peer_memory;
 mod regulation;
@@ -42,7 +42,7 @@ pub mod wire_codec;
 
 pub use block_sync::*;
 pub use bpv1::{
-    bpv1_custom_service, bpv1_service_id, Bpv1Handle, Bpv1Ports, Bpv1Service, ZakuraBpv1Config,
+    bpv1_service_id, Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup, ZakuraBpv1Config,
     ZAKURA_CAP_BPV1,
 };
 pub use discovery::*;
@@ -50,7 +50,6 @@ pub use handler::*;
 pub use handshake::*;
 pub use header_sync::*;
 pub(crate) use ip::{admission_host, canonical_ip};
-pub use legacy_gossip::*;
 pub use peer_memory::*;
 #[cfg(any(test, feature = "p2p-fuzz"))]
 pub use regulation::{replay_cadence_bytes, CadenceReplaySummary};
@@ -61,13 +60,14 @@ pub use trace::{
     commit_state_trace, peer_label as zakura_trace_peer_label,
     reject_reason_label as zakura_trace_reject_reason_label, ZakuraTrace, ZakuraTraceEvent,
     BLOCK_SYNC_TABLE, COMMIT_STATE_TABLE, CONN_TABLE, HANDSHAKE_TABLE, HEADER_SYNC_TABLE,
-    LEGACY_REQUEST_TABLE, QUEUE_SEND_TABLE, QUIC_CONN_TABLE, RATELIMIT_TABLE, STREAM_TABLE,
+    MEMORY_TABLE, QUEUE_SEND_TABLE, QUIC_CONN_TABLE, RATELIMIT_TABLE, STREAM_TABLE,
 };
 pub use transport::*;
 #[cfg(zakura_sim)]
 pub use tx_relay::sim as tx_relay_sim;
 pub use tx_relay::{
-    tx_relay_service, tx_relay_service_id, MayCool, TxRelaySessions, ZakuraTxRelayConfig,
+    tx_relay_service, tx_relay_service_id, MayCool, TxRelaySessions, TxRelayStartup,
+    ZakuraTxRelayConfig,
 };
 
 #[cfg(any(test, feature = "zakura-testkit"))]
@@ -79,9 +79,7 @@ use std::sync::{
     Arc,
 };
 
-/// Capability bit for the legacy gossip compatibility service.
-pub const ZAKURA_CAP_LEGACY_GOSSIP: u64 = 1 << 0;
-
+/// Capability bit 0 belonged to legacy gossip over Zakura streams and remains unused.
 /// Capability bit for the native discovery service (stream version 2).
 pub const ZAKURA_CAP_DISCOVERY: u64 = 1 << 9;
 
@@ -111,13 +109,19 @@ pub const DEFAULT_SERVICE_OUTBOUND_QUEUE_DEPTH: usize = 128;
 pub const DEFAULT_SERVICE_MAX_PENDING_ESCALATIONS: usize = 32;
 
 /// Per-service peer and queue limits owned by a Zakura service reactor.
+///
+/// `max_inbound_peers` and `max_outbound_peers` default to `None` (unset),
+/// meaning the node's connection cap `N_cap` (`DEFAULT_SERVICE_MAX_PEERS` = 256
+/// when `[network.zakura] max_connections` is also unset, `02 §8`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServicePeerLimits {
-    /// Maximum inbound peers this service admits.
-    pub max_inbound_peers: usize,
-    /// Maximum outbound peers this service admits.
-    pub max_outbound_peers: usize,
+    /// Maximum inbound peers this service admits (`None` = node connection cap `N_cap`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_inbound_peers: Option<usize>,
+    /// Maximum outbound peers this service admits (`None` = node connection cap `N_cap`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_outbound_peers: Option<usize>,
     /// Inbound queue depth reserved for this service.
     ///
     /// Reserved for future transport queue wiring; not enforced in this phase.
@@ -135,12 +139,72 @@ pub struct ServicePeerLimits {
 impl Default for ServicePeerLimits {
     fn default() -> Self {
         Self {
-            max_inbound_peers: DEFAULT_SERVICE_MAX_PEERS,
-            max_outbound_peers: DEFAULT_SERVICE_MAX_PEERS,
+            max_inbound_peers: None,
+            max_outbound_peers: None,
             inbound_queue_depth: DEFAULT_SERVICE_INBOUND_QUEUE_DEPTH,
             outbound_queue_depth: DEFAULT_SERVICE_OUTBOUND_QUEUE_DEPTH,
             max_pending_escalations: DEFAULT_SERVICE_MAX_PENDING_ESCALATIONS,
         }
+    }
+}
+
+impl ServicePeerLimits {
+    /// Effective inbound peer cap when the node connection cap is `connection_cap`.
+    #[inline]
+    pub const fn effective_max_inbound_peers(&self, connection_cap: usize) -> usize {
+        match self.max_inbound_peers {
+            Some(limit) => limit,
+            None => connection_cap,
+        }
+    }
+
+    /// Effective outbound peer cap when the node connection cap is `connection_cap`.
+    #[inline]
+    pub const fn effective_max_outbound_peers(&self, connection_cap: usize) -> usize {
+        match self.max_outbound_peers {
+            Some(limit) => limit,
+            None => connection_cap,
+        }
+    }
+
+    /// Effective inbound peer cap using [`DEFAULT_SERVICE_MAX_PEERS`] when unset.
+    #[inline]
+    pub const fn max_inbound(&self) -> usize {
+        self.effective_max_inbound_peers(DEFAULT_SERVICE_MAX_PEERS)
+    }
+
+    /// Effective outbound peer cap using [`DEFAULT_SERVICE_MAX_PEERS`] when unset.
+    #[inline]
+    pub const fn max_outbound(&self) -> usize {
+        self.effective_max_outbound_peers(DEFAULT_SERVICE_MAX_PEERS)
+    }
+
+    /// Effective peer cap in `direction`, using [`DEFAULT_SERVICE_MAX_PEERS`]
+    /// when unset.
+    #[inline]
+    pub const fn max_for(&self, direction: ServicePeerDirection) -> usize {
+        match direction {
+            ServicePeerDirection::Inbound => self.max_inbound(),
+            ServicePeerDirection::Outbound => self.max_outbound(),
+        }
+    }
+
+    /// Whether the operator explicitly configured either inbound or outbound peer limits.
+    #[inline]
+    pub const fn has_explicit_peer_caps(&self) -> bool {
+        self.max_inbound_peers.is_some() || self.max_outbound_peers.is_some()
+    }
+
+    /// Resolve unset (`None`) peer caps to `connection_cap` (`02 §8`).
+    #[inline]
+    pub const fn resolved_for_connections(mut self, connection_cap: usize) -> Self {
+        if self.max_inbound_peers.is_none() {
+            self.max_inbound_peers = Some(connection_cap);
+        }
+        if self.max_outbound_peers.is_none() {
+            self.max_outbound_peers = Some(connection_cap);
+        }
+        self
     }
 }
 
@@ -195,8 +259,8 @@ impl ServicePeerSnapshot {
         Self {
             inbound_peers,
             outbound_peers,
-            inbound_slots_free: limits.max_inbound_peers.saturating_sub(inbound_peers),
-            outbound_slots_free: limits.max_outbound_peers.saturating_sub(outbound_peers),
+            inbound_slots_free: limits.max_inbound().saturating_sub(inbound_peers),
+            outbound_slots_free: limits.max_outbound().saturating_sub(outbound_peers),
         }
     }
 }
@@ -206,15 +270,6 @@ impl Default for ServicePeerSnapshot {
         Self::new(0, 0, ServicePeerLimits::default())
     }
 }
-
-/// How long the legacy->Zakura liveness keeper waits for the upgraded QUIC
-/// connection to register with the supervisor before giving up.
-///
-/// The native dial spawned by the upgrade is asynchronous, so the peer only
-/// appears in the supervisor's registered set a little later. If it never
-/// registers (the dial failed), the keeper exits without marking the peer live,
-/// so the outbound crawler reconnects to it normally.
-const ZAKURA_LIVENESS_APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often the keeper refreshes an upgraded peer's legacy address-book entry.
 ///
@@ -348,12 +403,14 @@ impl ZakuraHandshakeConnector {
     ///
     /// The legacy side drops its TCP connection once the upgrade is selected, so
     /// the Zakura request adapter must have a usable outbound handle before the
-    /// handoff reports success.
+    /// handoff reports success. A connection that hasn't registered within
+    /// `handoff_timeout` fails the handoff and cancels the dial.
     pub(crate) async fn spawn_zakura_dial_to_hints_and_wait(
         &self,
         peer_id: &ZakuraPeerId,
         node_id: &[u8],
         direct_addresses: &[Vec<u8>],
+        handoff_timeout: Duration,
     ) -> ZakuraNativeHandoff {
         let Some(endpoint) = self.endpoint.as_ref() else {
             return ZakuraNativeHandoff::Failed;
@@ -375,12 +432,12 @@ impl ZakuraHandshakeConnector {
             }
         };
         let dial_start = endpoint.start_upgrade_native_dial(node_addr);
-        // The legacy handshake runs this hand-off inside `HANDSHAKE_TIMEOUT`,
-        // which is shorter than the registration wait, so the timeout can drop
-        // this future before it returns. Cancel the dial we started from a drop
-        // guard, so that path also stops it. Otherwise a malicious legacy
-        // responder could repeat failed upgrades with distinct node ids and
-        // leak a redialing task and its outbound QUIC traffic per upgrade.
+        // The legacy handshake drops this future at its hand-off deadline if it
+        // hasn't returned, for example while it waits for the supervisor lock.
+        // Cancel the dial we started from a drop guard, so that path also stops
+        // it. Otherwise a malicious
+        // legacy responder could repeat failed upgrades with distinct node ids
+        // and leak a redialing task and its outbound QUIC traffic per upgrade.
         let cancel_guard = match dial_start {
             ZakuraUpgradeDialStart::Started => Some(UpgradeDialCancelGuard { endpoint, peer_id }),
             ZakuraUpgradeDialStart::AlreadyRunning => None,
@@ -388,7 +445,7 @@ impl ZakuraHandshakeConnector {
                 return ZakuraNativeHandoff::Failed;
             }
         };
-        let conn_id = registration_wait.wait(ZAKURA_LIVENESS_APPEAR_TIMEOUT).await;
+        let conn_id = registration_wait.wait(handoff_timeout).await;
         match (cancel_guard, conn_id) {
             // The peer registered, so the dial now owns a live connection.
             (Some(cancel_guard), Some(conn_id)) => {
@@ -409,13 +466,13 @@ impl ZakuraHandshakeConnector {
     /// endpoint, and our iroh router registers that connection separately. The
     /// outer handshake drops the legacy TCP connection once the upgrade is
     /// reported, so the responder must confirm a usable Zakura replacement
-    /// exists first. Returns [`ZakuraNativeHandoff::Failed`] if the peer never
-    /// registers within [`ZAKURA_LIVENESS_APPEAR_TIMEOUT`] or this node has no
-    /// live endpoint. The caller retains the legacy connection after a failed
-    /// handoff.
+    /// exists first. Returns [`ZakuraNativeHandoff::Failed`] if the peer doesn't
+    /// register within `handoff_timeout` or this node has no live endpoint. The
+    /// caller retains the legacy connection after a failed handoff.
     pub(crate) async fn wait_for_zakura_registration(
         &self,
         peer_id: &ZakuraPeerId,
+        handoff_timeout: Duration,
     ) -> ZakuraNativeHandoff {
         let Some(endpoint) = self.endpoint.as_ref() else {
             return ZakuraNativeHandoff::Failed;
@@ -434,7 +491,7 @@ impl ZakuraHandshakeConnector {
             }
         };
         registration_wait
-            .wait(ZAKURA_LIVENESS_APPEAR_TIMEOUT)
+            .wait(handoff_timeout)
             .await
             .map_or(ZakuraNativeHandoff::Failed, ZakuraNativeHandoff::Registered)
     }

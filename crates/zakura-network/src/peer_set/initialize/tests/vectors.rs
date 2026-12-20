@@ -2718,6 +2718,7 @@ async fn listener_peer_limit_one_handshake_ok_then_drop() {
                 data_stream: tcp_stream,
                 connected_addr: _,
                 connection_tracker,
+                ..
             } = req;
 
             let (fake_client, _harness) = ClientTestHarness::build().finish();
@@ -2770,6 +2771,7 @@ async fn listener_peer_limit_one_handshake_ok_stay_open() {
                     data_stream: tcp_stream,
                     connected_addr: _,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let (fake_client, _harness) = ClientTestHarness::build().finish();
@@ -2848,6 +2850,7 @@ async fn listener_reserves_one_zcashd_compat_inbound_slot() {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let ConnectedAddr::InboundDirect { addr } = connected_addr else {
@@ -2958,6 +2961,7 @@ async fn listener_zcashd_compat_reconnect_bypasses_recent_ip_limit() {
                 data_stream: tcp_stream,
                 connected_addr,
                 connection_tracker,
+                ..
             } = req;
 
             let (fake_client, _harness) = ClientTestHarness::build()
@@ -3035,6 +3039,7 @@ async fn listener_unconditional_peer_reconnect_bypasses_recent_ip_limit() {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let (fake_client, _harness) = ClientTestHarness::build()
@@ -3451,6 +3456,7 @@ async fn listener_zcashd_compat_accept_bypasses_success_delay() {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
                 let (fake_client, _harness) = ClientTestHarness::build()
                     .with_connected_addr(connected_addr)
@@ -3529,6 +3535,7 @@ async fn listener_drains_ready_accept_burst_with_short_pacing() {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
                 let (fake_client, _harness) = ClientTestHarness::build()
                     .with_connected_addr(connected_addr)
@@ -3690,6 +3697,7 @@ async fn listener_peer_limit_many_handshake_ok_then_drop() {
                 data_stream: tcp_stream,
                 connected_addr: _,
                 connection_tracker,
+                ..
             } = req;
 
             let (fake_client, _harness) = ClientTestHarness::build().finish();
@@ -3742,6 +3750,7 @@ async fn listener_peer_limit_many_handshake_ok_stay_open() {
                     data_stream: tcp_stream,
                     connected_addr: _,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let (fake_client, _harness) = ClientTestHarness::build().finish();
@@ -4108,6 +4117,57 @@ async fn add_initial_peers_deadlock() {
     tokio::time::timeout(TIME_LIMIT, init_future)
         .await
         .expect("should not timeout");
+}
+
+/// `init` returns while a startup dial is still waiting for its handshake.
+///
+/// The only initial peer accepts TCP connections and never answers, so its
+/// handshake lasts until `HANDSHAKE_TIMEOUT`. The node's other services must not
+/// wait for it.
+#[tokio::test]
+async fn init_returns_before_startup_dials_finish() {
+    let _init_guard = zakura_test::init();
+
+    // This test requires an IPv4 network stack. Localhost should be enough.
+    if zakura_test::net::zebra_skip_network_tests() {
+        return;
+    }
+
+    let silent_peer = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a localhost listener binds");
+    let silent_peer_addr = silent_peer
+        .local_addr()
+        .expect("the listener has an address");
+    let _silent_peer_task = tokio::spawn(async move {
+        let mut held_streams = Vec::new();
+        while let Ok((stream, _)) = silent_peer.accept().await {
+            held_streams.push(stream);
+        }
+    });
+
+    let mut config = Config {
+        initial_mainnet_peers: [silent_peer_addr.to_string()].into_iter().collect(),
+        peerset_initial_target_size: 1,
+        network: Network::Mainnet,
+        listen_addr: "127.0.0.1:0".parse().expect("valid test bind address"),
+        cache_dir: CacheDir::disabled(),
+        ..test_defaults()
+    };
+    config.zakura.listen_addr = Some("127.0.0.1:0".parse().expect("valid test bind address"));
+
+    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
+    let init_future = init(
+        config,
+        tower::util::BoxCloneSyncService::new(nil_inbound_service),
+        NoChainTip,
+        "Test user agent".to_string(),
+        PeerServices::NODE_NETWORK,
+    );
+
+    tokio::time::timeout(constants::HANDSHAKE_TIMEOUT / 2, init_future)
+        .await
+        .expect("init returns before the pending startup handshake times out");
 }
 
 /// Open a local listener on `listen_addr` for `network`.
@@ -4896,6 +4956,7 @@ impl UnconditionalPeerListener {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let (fake_client, _harness) = ClientTestHarness::build()
@@ -5345,4 +5406,68 @@ where
     let add_task_handle = tokio::spawn(add_fut);
 
     (add_task_handle, peerset_rx, address_book_updater_guard)
+}
+
+/// A `zakura`-only node has no legacy TCP peers, so its peer set and its block advertiser stay
+/// ready and fail every request at once. Before, the legacy peer set stopped once startup
+/// dropped the last address book updater sender, and its readiness failed. The mempool
+/// crawler ends on a readiness error, which stops the node.
+#[tokio::test]
+async fn zakura_only_peer_set_fails_requests_at_once() {
+    let _init_guard = zakura_test::init();
+
+    let mut config = Config::for_test(crate::P2pStack::Zakura);
+    config.network = Network::new_regtest(Default::default());
+    config.zakura.bootstrap_peers = Vec::new();
+    let inbound = tower::util::BoxCloneSyncService::new(service_fn(|_: Request| async {
+        Ok::<Response, BoxError>(Response::Nil)
+    }));
+
+    let (peer_set, _address_book, _misbehavior, endpoint, block_adverts) = crate::init_with_zakura(
+        config,
+        inbound,
+        NoChainTip,
+        "Test user agent".to_string(),
+        PeerServices::NODE_NETWORK,
+        Vec::new(),
+        None,
+        Vec::new(),
+        peer::BlockAnnouncementHook::default(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the Zakura endpoint starts on a loopback address");
+
+    // Let the background tasks that startup leaves behind settle.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let prompt = Duration::from_secs(5);
+    let fetch = tokio::time::timeout(prompt, peer_set.oneshot(Request::MempoolTransactionIds))
+        .await
+        .expect("a zakura-only peer set answers at once");
+    let advert = tokio::time::timeout(
+        prompt,
+        block_adverts.oneshot(Request::AdvertiseMinedBlock(crate::AdvertisedBlock::new(
+            block::Hash([7; 32]),
+            1_000,
+        ))),
+    )
+    .await
+    .expect("a zakura-only block advertiser answers at once");
+
+    for result in [fetch, advert] {
+        let error = result.expect_err("a zakura-only node has no legacy peer to ask");
+        assert!(
+            error
+                .downcast_ref::<crate::peer_set::no_legacy_peers::NoLegacyPeersError>()
+                .is_some(),
+            "unexpected error: {error}",
+        );
+    }
+
+    if let Some(endpoint) = endpoint {
+        endpoint.shutdown().await;
+    }
 }

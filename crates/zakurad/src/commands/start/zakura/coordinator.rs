@@ -115,7 +115,7 @@ impl SyncCoordinator {
         })
     }
 
-    /// Start with the legacy-compatible genesis fetch authorized until native handoff.
+    /// Start with the legacy TCP genesis fetch authorized until native handoff.
     pub(crate) fn new_legacy_bootstrap() -> Arc<Self> {
         Self::new_with_phase(ApplyPhase::LegacyBootstrap {
             epoch: LifecycleEpoch::INITIAL,

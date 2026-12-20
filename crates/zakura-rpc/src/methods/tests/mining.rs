@@ -221,6 +221,167 @@ async fn subsidy_before_activation_does_not_read_parent() {
         .is_ok());
 }
 
+/// Every upgrade from NU6 onwards keeps the NU6-era funding stream metadata, while pre-NU6
+/// upgrades keep the ZIP 214 metadata, and NU8 lists lockboxes in ZIP 248 `lockboxId` order.
+#[tokio::test]
+async fn subsidy_uses_post_nu6_metadata_and_orders_lockboxes_by_id() {
+    let read_zero_pools = || {
+        tower::service_fn(|request| async move {
+            assert!(matches!(request, ReadRequest::BlockInfo(_)));
+            Ok::<_, BoxError>(ReadResponse::BlockInfo(Some(BlockInfo::new(
+                Default::default(),
+                0,
+            ))))
+        })
+    };
+
+    // Pre-NU6 (NU5) keeps the pre-NU6 Major Grants label and ZIP 214 URL.
+    let (tip, _) = MockChainTip::new();
+    let (mainnet_rpc, _) = rpc(
+        Network::Mainnet,
+        MockService::build().for_unit_tests(),
+        read_zero_pools(),
+        tip,
+    );
+    let nu5_height = NetworkUpgrade::Nu5
+        .activation_height(&Network::Mainnet)
+        .expect("NU5 is activated on Mainnet");
+    let nu5_subsidy = mainnet_rpc
+        .get_block_subsidy(Some(nu5_height.0))
+        .await
+        .expect("NU5 subsidy should succeed");
+    assert!(
+        nu5_subsidy.funding_streams().iter().any(|stream| {
+            stream.recipient() == "Major Grants"
+                && stream.specification() == "https://zips.z.cash/zip-0214"
+        }),
+        "NU5 must keep pre-NU6 metadata: {:?}",
+        nu5_subsidy.funding_streams()
+    );
+
+    // NU6, NU6.1, NU6.2, NU6.3, and NU7 all keep the NU6-era ZIP 1015 metadata.
+    for upgrade in [
+        NetworkUpgrade::Nu6,
+        NetworkUpgrade::Nu6_1,
+        NetworkUpgrade::Nu6_2,
+        NetworkUpgrade::Nu6_3,
+        NetworkUpgrade::Nu7,
+    ] {
+        let Some(height) = upgrade.activation_height(&Network::Mainnet) else {
+            continue;
+        };
+        let subsidy = mainnet_rpc
+            .get_block_subsidy(Some(height.0))
+            .await
+            .expect("post-NU6 subsidy should succeed");
+
+        assert!(
+            subsidy.funding_streams().iter().any(|stream| {
+                stream.recipient() == "Zcash Community Grants NU6"
+                    && stream.specification() == "https://zips.z.cash/zip-1015"
+            }),
+            "{upgrade:?} must keep post-NU6 ZCG metadata: {:?}",
+            subsidy.funding_streams()
+        );
+        assert!(
+            subsidy.lockbox_streams().iter().any(|stream| {
+                stream.recipient() == "Lockbox NU6"
+                    && stream.specification() == "https://zips.z.cash/zip-1015"
+            }),
+            "{upgrade:?} must keep post-NU6 lockbox metadata: {:?}",
+            subsidy.lockbox_streams()
+        );
+    }
+
+    // At NU8 with both lockboxes active, Deferred (ID 0, ZIP 1015) precedes FDLDF (ID 1, ZIP 1018).
+    let mut activation_heights: ConfiguredActivationHeights = Network::new_default_testnet()
+        .parameters()
+        .expect("Testnet has parameters")
+        .activation_heights()
+        .into();
+    activation_heights.nu7 = Some(4_386_000);
+    activation_heights.nu8 = Some(4_400_000);
+    let nu8_net = zakura_chain::parameters::testnet::Parameters::build()
+        .with_activation_heights(activation_heights)
+        .expect("activation heights are valid")
+        .to_network()
+        .expect("configured network is valid");
+    let (tip, _) = MockChainTip::new();
+    let (nu8_rpc, _) = rpc(
+        nu8_net,
+        MockService::build().for_unit_tests(),
+        read_zero_pools(),
+        tip,
+    );
+    let nu8_subsidy = nu8_rpc
+        .get_block_subsidy(Some(4_400_000))
+        .await
+        .expect("NU8 subsidy should succeed");
+    assert!(nu8_subsidy.funding_streams().is_empty());
+    let lockbox_meta: Vec<(&str, &str)> = nu8_subsidy
+        .lockbox_streams()
+        .iter()
+        .map(|s| (s.recipient().as_str(), s.specification().as_str()))
+        .collect();
+    assert_eq!(
+        lockbox_meta,
+        vec![
+            ("Lockbox NU6", "https://zips.z.cash/zip-1015"),
+            (
+                "Future Dev and Legal Defense Fund Lockbox",
+                "https://zips.z.cash/zip-1018",
+            ),
+        ]
+    );
+}
+
+/// From NU8 on Mainnet every active stream pays a lockbox, so the reply has an empty
+/// `fundingstreams` list, and a client parses it back with or without that field.
+#[tokio::test]
+async fn mainnet_nu8_subsidy_keeps_empty_funding_streams_and_round_trips() {
+    let read = tower::service_fn(|request| async move {
+        assert!(matches!(request, ReadRequest::BlockInfo(_)));
+        Ok::<_, BoxError>(ReadResponse::BlockInfo(Some(BlockInfo::new(
+            Default::default(),
+            0,
+        ))))
+    });
+    let (tip, _) = MockChainTip::new();
+    let (rpc, _) = rpc(
+        Network::Mainnet,
+        MockService::build().for_unit_tests(),
+        read,
+        tip,
+    );
+    let nu8_height = NetworkUpgrade::Nu8
+        .activation_height(&Network::Mainnet)
+        .expect("NU8 activates on Mainnet");
+
+    let subsidy = rpc
+        .get_block_subsidy(Some(nu8_height.0))
+        .await
+        .expect("the NU8 subsidy is available");
+    assert!(subsidy.funding_streams().is_empty());
+    assert_eq!(subsidy.lockbox_streams().len(), 2);
+
+    let mut json = serde_json::to_value(&subsidy).expect("the reply serializes");
+    assert_eq!(json["fundingstreams"], serde_json::json!([]));
+    assert_eq!(json["fundingstreamstotal"], serde_json::json!(0.0));
+    assert_eq!(json["lockboxstreams"].as_array().map(Vec::len), Some(2));
+
+    let parsed: GetBlockSubsidyResponse =
+        serde_json::from_value(json.clone()).expect("a client parses the reply");
+    assert_eq!(parsed, subsidy);
+
+    // zcashd omits the field when it is empty.
+    json.as_object_mut()
+        .expect("the reply is an object")
+        .remove("fundingstreams");
+    let parsed: GetBlockSubsidyResponse =
+        serde_json::from_value(json).expect("a client parses a zcashd-style reply");
+    assert_eq!(parsed, subsidy);
+}
+
 fn chain_info(height: u32, hash: u8, balance: i64) -> GetBlockTemplateChainInfo {
     let mut pools = ValueBalance::default();
     pools.set_nsm_value_balance_amount(balance.try_into().unwrap());
@@ -541,9 +702,9 @@ fn precomputed_template_does_not_wait_for_proof_capacity() {
 const BPV1_PAYLOAD: [u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN] =
     [0x42; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN];
 
-/// One `prepare_template_commitment` call: the light-client root, the height, the transaction
-/// count and the length of the body after the coinbase.
-type PreparedTemplate = ([u8; 32], Height, u32, usize);
+/// One `prepare_template_commitment` call: the light-client root, the height, the number of
+/// transactions after the coinbase and the length of their serialization.
+type PreparedTemplate = ([u8; 32], Height, usize, usize);
 
 /// A BPv1 proposer that accepts every template, commits it to [`BPV1_PAYLOAD`] and records
 /// each preparation.
@@ -563,13 +724,13 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         &self,
         light_client_root: [u8; 32],
         height: Height,
-        tx_count: u32,
+        after_coinbase: &[zakura_chain::transaction::UnminedTxId],
         body_after_coinbase: &[u8],
     ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
         self.prepared.lock().unwrap().push((
             light_client_root,
             height,
-            tx_count,
+            after_coinbase.len(),
             body_after_coinbase.len(),
         ));
         Some(BPV1_PAYLOAD)
@@ -647,7 +808,7 @@ fn precomputed_bpv1_template_does_not_wait_for_proof_capacity() {
         assert_eq!(template.coinbase_txn.data, expected_coinbase);
         assert_eq!(template.previous_block_hash, chain.tip_hash);
         let root: [u8; 32] = chain.chain_history_root.unwrap().into();
-        assert_eq!(proposer.prepared(), vec![(root, Height(2), 1, 0)]);
+        assert_eq!(proposer.prepared(), vec![(root, Height(2), 0, 0)]);
         gate.release().await;
         bounded(proof).await.unwrap();
     });
@@ -734,7 +895,7 @@ fn long_poll_keeps_the_precomputed_bpv1_coinbase_on_a_new_parent() {
         let old_root: [u8; 32] = old.chain_history_root.unwrap().into();
         assert_eq!(
             proposer.prepared(),
-            [(old_root, Height(1), 1, 0), ([0x5a; 32], Height(2), 1, 0)]
+            [(old_root, Height(1), 0, 0), ([0x5a; 32], Height(2), 0, 0)]
         );
     });
 }
@@ -1757,7 +1918,7 @@ fn bpv1_6_submit_block_publishes_only_after_consensus_admission_or_commit() {
             &self,
             _light_client_root: [u8; 32],
             _height: Height,
-            _tx_count: u32,
+            _after_coinbase: &[zakura_chain::transaction::UnminedTxId],
             _body_after_coinbase: &[u8],
         ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]> {
             None
@@ -1874,7 +2035,7 @@ fn bpv1_commitment_follows_the_selection_decision() {
             &self,
             _light_client_root: [u8; 32],
             _height: Height,
-            _tx_count: u32,
+            _after_coinbase: &[zakura_chain::transaction::UnminedTxId],
             _body_after_coinbase: &[u8],
         ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]> {
             self.prepared.fetch_add(1, Ordering::SeqCst);

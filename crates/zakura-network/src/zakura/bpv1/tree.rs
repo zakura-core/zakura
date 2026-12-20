@@ -16,6 +16,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(not(zakura_sim))]
+use rayon::prelude::*;
 use thiserror::Error;
 
 use super::profile::Coding;
@@ -140,6 +142,7 @@ pub fn build_part_tree(
         let upper_siblings: Vec<[u8; 32]> = path(&upper, stripe as usize).collect();
         parts.extend(stripe_parts(
             coding,
+            enc_id,
             stripe,
             levels,
             &upper_siblings,
@@ -161,6 +164,21 @@ pub fn build_stripe_verified_parts(
     anchor: &VerifiedPart,
     payloads: Vec<Arc<[u8]>>,
 ) -> Result<Vec<VerifiedPart>, ProofError> {
+    build_stripe_verified_parts_with_leaves(coding, enc_id, stripe, anchor, payloads, &[])
+}
+
+/// Same as [`build_stripe_verified_parts`], reusing any already-verified leaf
+/// hashes supplied in `precomputed_leaves` (indexed by slot `0..n`) so callers
+/// that already hashed received parts under `enc_id` skip redundant BLAKE3
+/// leaf hashing while still enforcing `bpv1-41`.
+pub(crate) fn build_stripe_verified_parts_with_leaves(
+    coding: &Coding,
+    enc_id: &[u8; 32],
+    stripe: u32,
+    anchor: &VerifiedPart,
+    payloads: Vec<Arc<[u8]>>,
+    precomputed_leaves: &[Option<[u8; 32]>],
+) -> Result<Vec<VerifiedPart>, ProofError> {
     if coding.split_index(anchor.index).map(|(s, _)| s) != Some(stripe) {
         return Err(ProofError::IndexOutOfRange);
     }
@@ -171,12 +189,19 @@ pub fn build_stripe_verified_parts(
             actual: payloads.len(),
         });
     }
-    let levels = levels(stripe_leaves(coding, enc_id, stripe, &payloads)?);
+    let levels = levels(stripe_leaves_with_precomputed(
+        coding,
+        enc_id,
+        stripe,
+        &payloads,
+        precomputed_leaves,
+    )?);
     if root(&levels) != anchor.stripe_root {
         return Err(ProofError::RootMismatch);
     }
     Ok(stripe_parts(
         coding,
+        enc_id,
         stripe,
         &levels,
         anchor.upper_siblings(coding),
@@ -193,21 +218,65 @@ fn stripe_leaves(
     stripe: u32,
     payloads: &[Arc<[u8]>],
 ) -> Result<Vec<[u8; 32]>, ProofError> {
+    stripe_leaves_with_precomputed(coding, enc_id, stripe, payloads, &[])
+}
+
+/// Same as [`stripe_leaves`], reusing any `Some(leaf)` in `precomputed_leaves`
+/// whose payload length matches `coding.part_bytes`.
+///
+/// Parts of at least [`PARALLEL_MIN_LEAF_BYTES`] hash in parallel on rayon's
+/// global pool, except in the simulator build, where every task shares one
+/// OS thread.
+fn stripe_leaves_with_precomputed(
+    coding: &Coding,
+    enc_id: &[u8; 32],
+    stripe: u32,
+    payloads: &[Arc<[u8]>],
+    precomputed_leaves: &[Option<[u8; 32]>],
+) -> Result<Vec<[u8; 32]>, ProofError> {
     let part_len = coding.part_bytes as usize;
     let width = coding.stripe_width();
     // A validated coding's tree positions fit in u32, and widening u32 to
     // usize is lossless on supported targets.
-    (0..width)
-        .map(|slot| match payloads.get(slot as usize) {
-            Some(payload) if payload.len() != part_len => Err(ProofError::WrongPayloadLength {
-                expected: part_len,
-                actual: payload.len(),
-            }),
-            Some(payload) => Ok(leaf_hash(enc_id, stripe * coding.n + slot, payload)),
-            None => Ok(pad_hash(enc_id, stripe * width + slot)),
-        })
-        .collect()
+    let leaf = |slot: u32| match payloads.get(slot as usize) {
+        Some(payload) if payload.len() != part_len => Err(ProofError::WrongPayloadLength {
+            expected: part_len,
+            actual: payload.len(),
+        }),
+        Some(payload) => {
+            if let Some(cached) = precomputed_leaves.get(slot as usize).copied().flatten() {
+                debug_assert_eq!(cached, leaf_hash(enc_id, stripe * coding.n + slot, payload));
+                Ok(cached)
+            } else {
+                Ok(leaf_hash(enc_id, stripe * coding.n + slot, payload))
+            }
+        }
+        None => Ok(pad_hash(enc_id, stripe * width + slot)),
+    };
+    #[cfg(not(zakura_sim))]
+    if part_len >= PARALLEL_MIN_LEAF_BYTES {
+        // Cached leaves and padding need no payload hash. Give each
+        // parallel job at least a quarter of the tree.
+        let cached = precomputed_leaves
+            .iter()
+            .take(payloads.len())
+            .flatten()
+            .count();
+        if payloads.len() - cached >= 4 && rayon::current_num_threads() > 1 {
+            return (0..width)
+                .into_par_iter()
+                .with_min_len((width as usize).div_ceil(4))
+                .map(leaf)
+                .collect();
+        }
+    }
+    (0..width).map(leaf).collect()
 }
+
+/// Parts at least this long hash their leaves in parallel. A shorter leaf
+/// hashes in about the time rayon takes to hand it to another thread.
+#[cfg(not(zakura_sim))]
+const PARALLEL_MIN_LEAF_BYTES: usize = 16 * 1024;
 
 /// Every level of the subtree over a power-of-two run of `leaves`, from the
 /// leaves up to the root.
@@ -260,6 +329,7 @@ fn fold(mut node: [u8; 32], pos: u32, siblings: &[[u8; 32]]) -> [u8; 32] {
 /// subtree `levels`, then `upper_siblings` up to `part_root`.
 fn stripe_parts(
     coding: &Coding,
+    enc_id: &[u8; 32],
     stripe: u32,
     levels: &[Vec<[u8; 32]>],
     upper_siblings: &[[u8; 32]],
@@ -267,6 +337,7 @@ fn stripe_parts(
     payloads: impl IntoIterator<Item = Arc<[u8]>>,
 ) -> Vec<VerifiedPart> {
     let stripe_root = root(levels);
+    let leaves = &levels[0];
     (0..)
         .zip(payloads)
         // Widening u32 to usize is lossless on supported targets.
@@ -279,6 +350,8 @@ fn stripe_parts(
             siblings: path(levels, slot as usize)
                 .chain(upper_siblings.iter().copied())
                 .collect(),
+            leaf_hash: leaves[slot as usize],
+            encoding_id: *enc_id,
             stripe_root,
             part_root,
         })
@@ -297,6 +370,10 @@ pub struct VerifiedPart {
     wire_len: u32,
     payload: Arc<[u8]>,
     siblings: Arc<[[u8; 32]]>,
+    /// Verified leaf digest `T("leaf", encoding_id || u32(index) || payload)`.
+    leaf_hash: [u8; 32],
+    /// `encoding_id` under which `leaf_hash` was computed.
+    encoding_id: [u8; 32],
     stripe_root: [u8; 32],
     part_root: [u8; 32],
 }
@@ -327,6 +404,16 @@ impl VerifiedPart {
     /// Verified Merkle proof siblings in leaf-to-root order (forwarded as-is, opt-1).
     pub fn siblings(&self) -> &[[u8; 32]] {
         &self.siblings
+    }
+
+    /// Verified leaf digest `T("leaf", encoding_id || u32(index) || payload)`.
+    pub(crate) fn leaf_hash(&self) -> [u8; 32] {
+        self.leaf_hash
+    }
+
+    /// `encoding_id` under which [`Self::leaf_hash`] was computed.
+    pub(crate) fn encoding_id(&self) -> [u8; 32] {
+        self.encoding_id
     }
 
     /// Verified `stripe_root(s)` yielded by the first `log2(next_pow2(n))` levels.
@@ -370,9 +457,6 @@ pub fn verify_part_proof(
             actual: wire_payload.len(),
         });
     }
-    let mut padded = vec![0u8; coding.part_bytes as usize];
-    padded[..wire_payload.len()].copy_from_slice(wire_payload);
-    let payload: Arc<[u8]> = padded.into();
     let expected_depth = coding.tree_depth();
     if siblings.len() != expected_depth {
         return Err(ProofError::WrongProofDepth {
@@ -380,6 +464,8 @@ pub fn verify_part_proof(
             actual: siblings.len(),
         });
     }
+    // Widening u32 to usize is lossless on supported targets.
+    let payload = padded_payload(wire_payload, coding.part_bytes as usize);
 
     let stripe_depth = coding.stripe_tree_depth();
     let leaf = leaf_hash(enc_id, index, &payload);
@@ -393,9 +479,25 @@ pub fn verify_part_proof(
         wire_len,
         payload,
         siblings: siblings.into(),
+        leaf_hash: leaf,
+        encoding_id: *enc_id,
         stripe_root,
         part_root: *part_root,
     })
+}
+
+/// `wire_payload` padded with zeros to `part_bytes`, written once into its
+/// `Arc` with no intermediate buffer.
+fn padded_payload(wire_payload: &[u8], part_bytes: usize) -> Arc<[u8]> {
+    let padding = part_bytes.saturating_sub(wire_payload.len());
+    if padding == 0 {
+        return Arc::from(wire_payload);
+    }
+    wire_payload
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(0, padding))
+        .collect()
 }
 
 /// Errors returned by part-tree construction or Merkle proof verification.

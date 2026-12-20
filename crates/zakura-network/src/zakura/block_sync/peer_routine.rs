@@ -9,12 +9,12 @@
 //! misbehavior. The routine owns its `BlockSyncPeerSession`, outstanding requests,
 //! adaptive outbound window, timeout-recovery slots, servable caps, and fill loop.
 //!
-//! The per-peer task acquires a sequencer input permit before it decodes a body,
-//! and it waits only there. Sequencer backpressure therefore stalls only one
-//! routine. Decode, receipt settlement, and the body send then run synchronously
-//! under that permit, so no suspension point separates a request's funding from
-//! the body that replaces it. The download decision uses the byte budget and
-//! per-peer slots.
+//! The per-peer task acquires a sequencer input permit before it decodes a body.
+//! Sequencer backpressure therefore stalls only one routine. A large body then
+//! decodes on the blocking pool while the routine waits under that permit.
+//! Receipt settlement and the body send run synchronously after decode, so no
+//! suspension point separates a request's funding from the body that replaces
+//! it. The download decision uses the byte budget and per-peer slots.
 //! [`WorkQueue::take_request`] uses `servable_high` as its upper bound.
 //!
 //! The routine or shared [`PeerRegistry`] owns all per-peer download state. The
@@ -153,6 +153,33 @@ fn check_frame_body(block: &block::Block, height: block::Height) -> Result<(), F
     Ok(())
 }
 
+/// Bodies at least this large decode and run their frame checks on the
+/// blocking pool. Parsing and hashing a large body holds a thread for
+/// milliseconds, which would stall the async worker's other tasks. Smaller
+/// bodies stay inline, where the thread hop costs about as much as the work.
+const BLOCKING_BODY_DECODE_MIN_BYTES: usize = 64 * 1024;
+
+/// Why a routine rejects a block frame's payload.
+#[derive(Debug)]
+enum FrameBodyDecodeReject {
+    /// The payload is not one canonical block.
+    Malformed(super::BlockSyncWireError),
+    /// The decoded body fails a frame check.
+    Checks(FrameBodyReject),
+}
+
+/// Decodes a block frame's payload and runs [`check_frame_body`] for the
+/// `height` its frame was authorized for.
+fn decode_frame_body(
+    payload: Vec<u8>,
+    height: block::Height,
+) -> Result<(Arc<block::Block>, super::wire::DecodedBlockPayload), FrameBodyDecodeReject> {
+    let (block, raw_payload) =
+        super::wire::decode_block_payload(payload).map_err(FrameBodyDecodeReject::Malformed)?;
+    check_frame_body(&block, height).map_err(FrameBodyDecodeReject::Checks)?;
+    Ok((block, raw_payload))
+}
+
 /// Whether a routine accepts a decoded body from a frame authorized for
 /// `height`, when its outstanding request expects `expected` there: the
 /// checks on frame receipt, then the requested-hash check in
@@ -253,6 +280,7 @@ impl PeerRoutine {
         );
         let handoff_blocked = registry.handoff_blocked_flag(&peer, generation);
         registry.attach_outbound(&peer, generation, &session.request_sender());
+        let memory_pool = work.memory_pool().clone();
         PeerRoutine {
             io: PeerIO {
                 decoded_pool,
@@ -278,6 +306,9 @@ impl PeerRoutine {
                 sequencer_view,
                 cancel,
                 trace,
+                memory_pool,
+                conn_credit: None,
+                pool_wait: None,
                 #[cfg(any(test, zakura_sim))]
                 observer: Default::default(),
                 #[cfg(any(test, zakura_sim))]
@@ -286,6 +317,15 @@ impl PeerRoutine {
             config,
             state,
         }
+    }
+
+    /// Attach the connection's QUIC receive credit (`02 §3`, `02 §6`).
+    pub(super) fn with_conn_credit(
+        mut self,
+        conn_credit: Option<crate::zakura::memory::ConnectionCredit>,
+    ) -> Self {
+        self.io.conn_credit = conn_credit;
+        self
     }
 
     /// This routine, reporting to `observer`.
@@ -412,6 +452,7 @@ impl PeerRoutine {
         let work = self.io.work.clone();
         let registry = Arc::clone(&self.io.registry);
         let request_pool = self.io.requester.pool.clone();
+        let memory_pool = self.io.memory_pool.clone();
         // Per-peer BBR heartbeat cadence. `Skip` so a routine busy past a tick emits one
         // fresh sample rather than a catch-up burst. Observability only.
         let mut bbr_trace_ticks = time::interval(BBR_TRACE_INTERVAL);
@@ -425,6 +466,9 @@ impl PeerRoutine {
             // `Notify`s use `notify_waiters` (no stored permit), so a
             // release/extend that lands between the fill-check and the await
             // would be lost if we registered after — the routine would stall.
+            // Registering stores no waker, so the floor ranking wakes the
+            // routine only when the select below polls it.
+            let pool_version_before = memory_pool.capacity_version();
             let capacity = budget.subscribe_capacity().notified();
             let available = work.subscribe_available().notified();
             let floor_ranking = registry.subscribe_floor_ranking().notified();
@@ -446,12 +490,12 @@ impl PeerRoutine {
                 self.handle_deadlines(now)?;
             }
             self.flush_pending_status();
-            let retry_filter_deadline = if self.io.session.outbound_capacity() > 0 {
-                self.try_fill().retry_at
-            } else {
-                self.gc_skipped_outstanding();
-                None
-            };
+            let (retry_filter_deadline, floor_deferred) = self
+                .fill_unless_outbound_full()
+                .map_or((None, false), |report| {
+                    (report.retry_at, report.floor_deferred)
+                });
+            let waiting_on = self.io.pool_wait_consumer();
             let outbound_queue_has_capacity = self.io.session.outbound_capacity() > 0;
             self.follow_outbound_capacity(outbound_queue_has_capacity);
             // Track the start of the current continuous outbound-full stretch so the
@@ -505,10 +549,29 @@ impl PeerRoutine {
                 _ = &mut capacity => {
                     self.trace_wake("budget_capacity");
                 }
+                _ = async {
+                    // A refusal stopped the fill on the consumer it waits on;
+                    // otherwise bulk releases are what open new requests.
+                    let notified = memory_pool
+                        .notifier(waiting_on.unwrap_or(crate::zakura::memory::Consumer::BlockSync))
+                        .notified();
+                    zakura_rt::pin!(notified);
+                    Notified::enable(notified.as_mut());
+                    if memory_pool.capacity_version() != pool_version_before {
+                        return;
+                    }
+                    notified.await;
+                } => {
+                    self.trace_wake("pool_capacity");
+                }
                 _ = &mut available => {
                     self.trace_wake("work_added");
                 }
-                _ = &mut floor_ranking => {
+                // Only a pass that deferred the floor can gain work from a
+                // ranking change. Every `Status` that moves a peer's servable
+                // range changes the ranking, so waking every routine for it
+                // costs one wake per routine per status.
+                _ = &mut floor_ranking, if floor_deferred => {
                     self.trace_wake("floor_ranking_changed");
                 }
                 entry = request_pool.entry(), if self.state.request_pool_waiting => { drop(entry); }
@@ -529,6 +592,9 @@ impl PeerRoutine {
         guard: &mut crate::zakura::SessionGuard,
         frame: crate::zakura::Frame,
     ) -> Result<(), SinkReject> {
+        if let Some(credit) = &self.io.conn_credit {
+            credit.poll_drain();
+        }
         #[cfg(any(test, zakura_sim))]
         {
             self.io.frames_judged += 1;
@@ -613,10 +679,13 @@ impl PeerRoutine {
                 ));
             }
         };
+        // The reservation ends the pool wait if it parks, so the wait leaves
+        // `io` until the reservation returns.
+        let mut pool_wait = self.io.pool_wait.take();
         let permit = {
             let permit = self
                 .io
-                .reserve_body_decode_permit(self.state.published_free_slots);
+                .reserve_body_decode_permit(self.state.published_free_slots, &mut pool_wait);
             zakura_rt::pin!(permit);
             zakura_rt::select! {
                 biased;
@@ -631,6 +700,7 @@ impl PeerRoutine {
                 permit = &mut permit => permit?,
             }
         };
+        self.io.pool_wait = pool_wait;
         // Authorization checked the envelope, so the body is the payload after
         // its type byte. Measured here, on the per-peer task, so the body size
         // never has to be recomputed by re-serializing the block on another thread.
@@ -641,9 +711,22 @@ impl PeerRoutine {
                 .saturating_sub(super::wire::BLOCK_SYNC_MESSAGE_TYPE_BYTES),
         )
         .unwrap_or(u64::MAX);
-        let (block, raw_payload) = match super::wire::decode_block_payload(frame.payload) {
-            Ok(decoded) => decoded,
-            Err(error) => {
+        let payload = frame.payload;
+        let decoded = if payload.len() < BLOCKING_BODY_DECODE_MIN_BYTES {
+            decode_frame_body(payload, height)
+        } else {
+            zakura_rt::task::spawn_blocking_named("block-sync-body-decode", move || {
+                decode_frame_body(payload, height)
+            })
+            .await
+            .map_err(|_| SinkReject::local("block-sync body decode task ended without a result"))?
+        };
+        let (block, raw_payload) = match decoded {
+            Ok(decoded) => {
+                self.trace_message_received("block");
+                decoded
+            }
+            Err(FrameBodyDecodeReject::Malformed(error)) => {
                 // A malformed body is `MalformedMessage` misbehavior AND a fatal
                 // protocol reject for the whole connection. Report via the shared
                 // channel, then reject; the report is best-effort and never blocks.
@@ -662,30 +745,31 @@ impl PeerRoutine {
                     protocol_error,
                 ));
             }
+            Err(FrameBodyDecodeReject::Checks(reject)) => {
+                self.trace_message_received("block");
+                match reject {
+                    FrameBodyReject::CoinbaseHeight => {
+                        return Err(SinkReject::protocol(
+                            CloseRow::BSYNC_CLOSE_16,
+                            "authorized block has a different coinbase height",
+                        ));
+                    }
+                    FrameBodyReject::Transactions => {
+                        let _ =
+                            self.io
+                                .routine_to_reactor
+                                .try_send(RoutineToReactor::Misbehavior {
+                                    peer: self.io.peer.clone(),
+                                    reason: BlockSyncMisbehavior::InvalidBlock,
+                                });
+                        return Err(SinkReject::protocol(
+                            CloseRow::BSYNC_CLOSE_17,
+                            "authorized block's transactions do not match its header",
+                        ));
+                    }
+                }
+            }
         };
-        self.trace_message_received("block");
-        match check_frame_body(&block, height) {
-            Ok(()) => {}
-            Err(FrameBodyReject::CoinbaseHeight) => {
-                return Err(SinkReject::protocol(
-                    CloseRow::BSYNC_CLOSE_16,
-                    "authorized block has a different coinbase height",
-                ));
-            }
-            Err(FrameBodyReject::Transactions) => {
-                let _ = self
-                    .io
-                    .routine_to_reactor
-                    .try_send(RoutineToReactor::Misbehavior {
-                        peer: self.io.peer.clone(),
-                        reason: BlockSyncMisbehavior::InvalidBlock,
-                    });
-                return Err(SinkReject::protocol(
-                    CloseRow::BSYNC_CLOSE_17,
-                    "authorized block's transactions do not match its header",
-                ));
-            }
-        }
         self.trace_wake("own_body");
         self.handle_body(ReceivedBody {
             height,
@@ -815,9 +899,9 @@ impl PeerRoutine {
     /// Sleep future resolving at the earliest wake the routine schedules for
     /// itself: the soonest outstanding request deadline (own-timeout), block
     /// liveness deadline, pending status refresh, or the soonest retry-avoid expiry
-    /// (local failure bias or registry-owned floor-watchdog hard exclude), so a routine that quiet-returned
-    /// its only work re-runs want-work once the bias lifts even if no external event
-    /// arrives. Defaults to a long idle sleep when none exists.
+    /// (local failure bias or registry-owned floor-watchdog hard exclude), so a routine whose
+    /// retry filter refused its only work re-runs want-work once the bias lifts even if no
+    /// external event arrives. Defaults to a long idle sleep when none exists.
     fn earliest_deadline_sleep(&self, retry_filter_deadline: Option<Instant>) -> time::Sleep {
         let now = Instant::now();
         let floor_watchdog_avoid = self
@@ -1199,7 +1283,17 @@ impl PeerRoutine {
             self.accept_already_settled_height(key, outstanding_owner, height, serialized_bytes);
             return;
         };
-        let Ok((body, decoded_attributed_memory_size_bytes)) = self.io.admit_decoded_body(body)
+        let mut body_lease = self.io.settle_received_body_lease(
+            receipt_settlement.charge,
+            serialized_bytes,
+            receipt_settlement.pool_lease,
+            receipt_settlement.conn_credit,
+        );
+        if let Some(lease) = body_lease.as_mut() {
+            lease.label_height(height.0);
+        }
+        let Ok((body, decoded_attributed_memory_size_bytes)) =
+            self.io.admit_decoded_body(body, &mut body_lease)
         else {
             return;
         };
@@ -1238,6 +1332,7 @@ impl PeerRoutine {
                 delivery_snapshot,
             );
         }
+        let fetch_elapsed = completed.is_some().then_some(request_elapsed);
         if let Some((outstanding, write)) = completed {
             self.finish_detached(outstanding, write, Disposition::Satisfied);
         } else {
@@ -1250,7 +1345,9 @@ impl PeerRoutine {
             body,
             outstanding_owner,
             receipt_settlement.funding,
+            body_lease,
             Some(estimated_bytes),
+            fetch_elapsed,
         );
         // This body opened only this peer's slots; the want-work loop runs at the
         // top of the next iteration.
@@ -1290,8 +1387,18 @@ impl PeerRoutine {
             .record_block_body_received(hash, BlockBodySource::Zakura);
         metrics::counter!("sync.block.response.unmatched_active_accepted").increment(1);
         let (funding, admitted_estimate_bytes) = (settlement.funding, Some(settlement.charge));
+        let mut body_lease = self.io.settle_received_body_lease(
+            settlement.charge,
+            serialized_bytes,
+            settlement.pool_lease,
+            settlement.conn_credit,
+        );
+        if let Some(lease) = body_lease.as_mut() {
+            lease.label_height(height.0);
+        }
 
-        let Ok((body, decoded_attributed_memory_size_bytes)) = self.io.admit_decoded_body(body)
+        let Ok((body, decoded_attributed_memory_size_bytes)) =
+            self.io.admit_decoded_body(body, &mut body_lease)
         else {
             return true;
         };
@@ -1330,8 +1437,14 @@ impl PeerRoutine {
         // the floor to this peer again.
         self.publish_slot_diagnostics();
 
-        self.io
-            .send_under_receipt(body, owner, funding, admitted_estimate_bytes);
+        self.io.send_under_receipt(
+            body,
+            owner,
+            funding,
+            body_lease,
+            admitted_estimate_bytes,
+            None,
+        );
         true
     }
 
@@ -1638,7 +1751,12 @@ mod tests {
             recv,
             session.request_sender(),
         );
-        let serving = Serving::new(Arc::new(EmptyBlockRangeSource), config).session(
+        let serving = Serving::new(
+            Arc::new(EmptyBlockRangeSource),
+            config,
+            crate::zakura::BlockSyncMemory::for_tests().pool,
+        )
+        .session(
             session.peer_id(),
             super::super::block_sync_observe::SessionKey::default(),
             session.request_sender(),
@@ -1703,7 +1821,7 @@ mod tests {
                 out_send,
                 failure_cause: None,
                 channels: 16,
-                view: initial_view(genesis_frontiers()),
+                view: initial_view(genesis_frontiers(), &Default::default()),
                 view_rx: None,
                 input_decoded_bytes: Arc::new(AtomicU64::new(0)),
                 decoded_pool: super::super::test_decoded_pool(),
@@ -1734,7 +1852,7 @@ mod tests {
             });
             let work = self.work.unwrap_or_else(|| {
                 let budget = ByteBudget::new(self.config.inflight_block_bytes());
-                Arc::new(WorkQueue::new(block::Height(0), budget))
+                Arc::new(WorkQueue::with_test_pool(block::Height(0), budget))
             });
             let (sequencer_input, bodies) = mpsc::channel(self.channels);
             let (routine_to_reactor, events) = mpsc::channel(self.channels);
@@ -2067,6 +2185,253 @@ mod tests {
             .await
             .unwrap()
             .is_ok());
+    }
+
+    /// Counts the wakes of a task.
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A routine whose fill deferred no floor work cannot gain work from a
+    /// floor ranking change, so a ranking change does not wake it. Every
+    /// peer `Status` that moves a servable range changes the ranking.
+    #[tokio::test(start_paused = true)]
+    async fn floor_ranking_change_does_not_wake_a_routine_that_deferred_nothing() {
+        use std::future::Future;
+
+        let (mut routine, _outbound, _reactor_events) = status_test_routine();
+        // Keep the input streams open while driving the real wait loop.
+        let (_in_send, in_recv) = framed_channel(16);
+        routine.io.recv = in_recv;
+        let (_view_tx, view_rx) = watch::channel(*routine.io.sequencer_view.borrow());
+        routine.io.sequencer_view = view_rx;
+        routine.state.received_status = true;
+        routine.state.servable_low = block::Height(1);
+        routine.state.servable_high = block::Height(10);
+        let registry = Arc::clone(&routine.io.registry);
+        let peer = routine.io.peer.clone();
+        let generation = routine.io.generation;
+        let cancel = routine.io.cancel.clone();
+        assert_eq!(routine.io.work.pending_len(), 0);
+
+        let mut running = Box::pin(routine.run());
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        // Consume the initial heartbeat.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(running.as_mut()).is_pending());
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        for high in 11..31 {
+            registry.upsert_status(
+                &peer,
+                generation,
+                BlockSyncStatus {
+                    servable_low: block::Height(0),
+                    servable_high: block::Height(high),
+                    ..BlockSyncStatus::default()
+                },
+            );
+            registry.notify_floor_ranking_changed();
+        }
+        assert_eq!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a ranking change must not wake a routine that deferred nothing"
+        );
+
+        cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .is_ok());
+    }
+
+    /// F-152: while another routine holds a height provisionally, this
+    /// routine's fill sees no work and defers nothing, so it ignores floor
+    /// ranking changes. When the other routine's retry filter returns the
+    /// height, that return must wake this routine.
+    #[tokio::test(start_paused = true)]
+    async fn work_a_retry_filter_returns_wakes_a_routine_that_missed_it() {
+        use std::future::Future;
+
+        let (mut routine, mut outbound, _reactor_events) = status_test_routine();
+        // Keep the input streams open while driving the real wait loop.
+        let (_in_send, in_recv) = framed_channel(16);
+        routine.io.recv = in_recv;
+        let (_view_tx, view_rx) = watch::channel(*routine.io.sequencer_view.borrow());
+        routine.io.sequencer_view = view_rx;
+        routine.state.received_status = true;
+        routine.state.servable_low = block::Height(1);
+        routine.state.servable_high = block::Height(10);
+        let work = Arc::clone(&routine.io.work);
+        let cancel = routine.io.cancel.clone();
+        work.extend(
+            super::super::test_work_scope(),
+            [(
+                block::Height(1),
+                block::Hash([1; 32]),
+                BlockSizeEstimate::Advertised(1_000),
+            )],
+        );
+        // Another routine holds height 1 for an attempt it has not published.
+        let mut rival = work.take_request(
+            block::Height(1),
+            block::Height(1),
+            1,
+            u64::MAX,
+            routine.io.generation + 1,
+            std::num::NonZeroU64::new(1).unwrap(),
+        );
+        assert_eq!(rival.items().len(), 1);
+
+        let mut running = Box::pin(routine.run());
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        // Consume the initial heartbeat.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        assert!(
+            outbound.try_recv().is_err(),
+            "the held height is not visible"
+        );
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        // The rival's retry filter refuses the height and returns it.
+        rival.retain_range(0..0);
+        assert!(work.pending_contains(block::Height(1)));
+        assert!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "returned work must wake a routine that missed it"
+        );
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        let frame = outbound
+            .try_recv()
+            .expect("the woken routine requests the returned height");
+        assert!(matches!(
+            BlockSyncMessage::decode_frame(frame).unwrap(),
+            BlockSyncMessage::GetBlocks {
+                start_height: block::Height(1),
+                count: 1
+            }
+        ));
+
+        cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .is_ok());
+    }
+
+    /// A fill that stops because `Consumer::BlockSync` has no bytes arms the
+    /// pool's notifier. The release that frees the bytes then wakes the
+    /// routine, with no commit and no ledger event (`02 §5`). Contention marks
+    /// BlockSync waiting for rule 3, and BlockSync's own cap marks nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_release_wakes_a_routine_that_stopped_on_an_empty_budget() {
+        use std::future::Future;
+
+        use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
+
+        const MB: u64 = 1_000_000;
+        for contended in [true, false] {
+            // `S` is 16 MB, and BlockSync may hold 8 MB of it.
+            let memory = MemoryPool::new(
+                PoolConfig::new(20 * MB, 0)
+                    .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(4 * MB))
+                    .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, 8 * MB, 1))
+                    .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, 16 * MB, 1)),
+            );
+            // Serving fills `S`, or another request fills BlockSync's cap.
+            let starving = if contended {
+                let peer = crate::zakura::ZakuraPeerId::new(vec![1; 32])
+                    .expect("32 bytes is a valid peer id");
+                memory.try_acquire_serving(&peer, None, 0, 16 * MB)
+            } else {
+                memory.try_acquire(Consumer::BlockSync, None, 8 * MB)
+            }
+            .expect("the pool has room for the starving lease");
+            assert_eq!(memory.available_for(Consumer::BlockSync), 0);
+
+            let (out_send, mut outbound) = framed_channel(16);
+            let mut view = initial_view(genesis_frontiers(), &Default::default());
+            // Every height above the floor's rescue height leases from BlockSync.
+            view.commit_window_top = block::Height(1);
+            let (mut routine, _ends) = TestRoutine {
+                work: Some(Arc::new(WorkQueue::new(
+                    block::Height(0),
+                    ByteBudget::new(u64::MAX),
+                    memory.clone(),
+                ))),
+                view,
+                ..TestRoutine::new(out_send)
+            }
+            .build();
+            routine.state.received_status = true;
+            routine.state.servable_low = block::Height(1);
+            routine.state.servable_high = block::Height(10);
+            routine.io.work.extend(
+                super::super::test_work_scope(),
+                [(
+                    block::Height(5),
+                    block::Hash([5; 32]),
+                    BlockSizeEstimate::Advertised(1_000),
+                )],
+            );
+            let cancel = routine.io.cancel.clone();
+
+            let mut running = Box::pin(routine.run());
+            assert!(futures::poll!(running.as_mut()).is_pending());
+            // Consume the initial heartbeat.
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(futures::poll!(running.as_mut()).is_pending());
+            assert!(outbound.try_recv().is_err(), "BlockSync has no bytes");
+            assert_eq!(
+                memory.snapshot().consumers[Consumer::BlockSync.index()].waiting,
+                contended,
+                "only contention marks BlockSync waiting"
+            );
+
+            let wakes = Arc::new(WakeCount::default());
+            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(running.as_mut().poll(&mut cx).is_pending());
+            drop(starving);
+            assert!(
+                wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                "the release must wake the routine (contended: {contended})"
+            );
+            assert!(futures::poll!(running.as_mut()).is_pending());
+            let frame = outbound
+                .try_recv()
+                .expect("the woken routine requests the height");
+            assert!(matches!(
+                BlockSyncMessage::decode_frame(frame).unwrap(),
+                BlockSyncMessage::GetBlocks {
+                    start_height: block::Height(5),
+                    count: 1
+                }
+            ));
+
+            cancel.cancel();
+            assert!(timeout(Duration::from_secs(1), running)
+                .await
+                .unwrap()
+                .is_ok());
+        }
     }
 
     #[tokio::test]
@@ -2463,7 +2828,7 @@ mod tests {
     async fn retry_filter_carries_the_checked_deadline_to_the_waiter() {
         let config = ZakuraBlockSyncConfig::default();
         let budget = ByteBudget::new(1_000_000);
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         let scope = super::super::test_work_scope();
         let hash = block::Hash([1; 32]);
         work.extend(
@@ -2541,12 +2906,12 @@ mod tests {
 
         // A byte budget reserved down to exactly zero free: the case that used to wedge.
         let budget = ByteBudget::new(8_192);
-        let _unrelated = budget.reserve_owned(8_192).unwrap();
+        let _unrelated = budget.charge_owned(8_192).unwrap();
         assert_eq!(budget.available(), 0, "the budget is exactly full");
 
         // The floor height (1) is pending and servable by this peer; the download floor
         // is 0 so height 1 is the floor.
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         assert_eq!(
             work.extend(
                 super::super::test_work_scope(),
@@ -2665,7 +3030,7 @@ mod tests {
     #[tokio::test]
     async fn request_owners_agree_across_routine_registry_and_queue() {
         let budget = ByteBudget::new(1_000_000);
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.extend(
             super::super::test_work_scope(),
             (1u8..=4).map(|height| {
@@ -2677,7 +3042,8 @@ mod tests {
             }),
         );
         let registry = Arc::new(PeerRegistry::new());
-        let (_view_tx, view_rx) = watch::channel(initial_view(genesis_frontiers()));
+        let (_view_tx, view_rx) =
+            watch::channel(initial_view(genesis_frontiers(), &Default::default()));
         let (mut routine, mut out_recv) = shared_floor_routine(7, &work, &registry, view_rx);
         let _ = routine.try_fill();
 
@@ -2767,7 +3133,7 @@ mod tests {
         }
 
         let budget = ByteBudget::new(1_000_000);
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.extend(
             super::super::test_work_scope(),
             [(
@@ -2777,7 +3143,8 @@ mod tests {
             )],
         );
         let registry = Arc::new(PeerRegistry::new());
-        let (_view_tx, view_rx) = watch::channel(initial_view(genesis_frontiers()));
+        let (_view_tx, view_rx) =
+            watch::channel(initial_view(genesis_frontiers(), &Default::default()));
         let (routine, _out_recv) = shared_floor_routine(7, &work, &registry, view_rx);
         let log = Arc::new(Log::default());
         let mut routine = routine.with_observer(ObserverSlot(Some(log.clone())));
@@ -2831,7 +3198,7 @@ mod tests {
         let liveness_timeout = config.effective_liveness_timeout();
         let mut expected_window = super::DownloadWindow::new(&config);
         let budget = ByteBudget::new(1_000_000);
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.set_estimate_floor_for_tests(1);
         let cancel = CancellationToken::new();
         let (out_send, mut out_recv) = crate::zakura::transport::worker_framed_channel(16);
@@ -3062,7 +3429,7 @@ mod tests {
         };
         let liveness_timeout = config.effective_liveness_timeout();
         let budget = ByteBudget::new(1_000_000);
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.set_estimate_floor_for_tests(1);
         let add_work = |height: u8| {
             work.extend(
@@ -3245,7 +3612,7 @@ mod tests {
         let budget_probe = budget.clone();
 
         // Height 1 is the floor (download floor is 0) and this peer's only work item.
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.set_estimate_floor_for_tests(1);
         assert_eq!(
             work.extend(
@@ -3514,7 +3881,7 @@ mod tests {
         );
         let config = ZakuraBlockSyncConfig::default();
         let budget = ByteBudget::new(1_000_000);
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.set_estimate_floor_for_tests(1);
         if unanswered {
             work.extend(
@@ -3812,7 +4179,7 @@ mod tests {
         let observer = ObserverSlot(Some(log.clone()));
         let config = ZakuraBlockSyncConfig::default();
         let budget = ByteBudget::new(1_000_000).with_observer(observer.budget_observer());
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.set_estimate_floor_for_tests(1);
         work.extend(
             super::super::test_work_scope(),
@@ -3834,7 +4201,8 @@ mod tests {
         let session = BlockSyncPeerSession::for_test(peer.clone(), out_send, cancel.clone());
         let (sequencer_input, mut sequencer_recv) = mpsc::channel(4);
         let (reactor_input, _reactor_recv) = mpsc::channel(4);
-        let (_view_tx, view_rx) = watch::channel(initial_view(genesis_frontiers()));
+        let (_view_tx, view_rx) =
+            watch::channel(initial_view(genesis_frontiers(), &Default::default()));
         let (requester, serving) = test_authorization(
             &session,
             &in_recv,
@@ -3963,7 +4331,7 @@ mod tests {
         );
         let config = ZakuraBlockSyncConfig::default();
         let budget = ByteBudget::new(1_000_000);
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.set_estimate_floor_for_tests(1);
         // 500 B advertised at the default 200 % tolerance means anything over 1 000 B
         // mismatches; the block header alone is 1 487 B.
@@ -4083,7 +4451,7 @@ mod tests {
         );
         let config = ZakuraBlockSyncConfig::default();
         let budget = ByteBudget::new(1_000_000);
-        let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
         work.extend(
             super::super::test_work_scope(),
             [(
@@ -4098,7 +4466,7 @@ mod tests {
         let registry = Arc::new(PeerRegistry::new());
         let cancel = CancellationToken::new();
         let (out_send, mut out_recv) = crate::zakura::transport::worker_framed_channel(4);
-        let mut view = initial_view(genesis_frontiers());
+        let mut view = initial_view(genesis_frontiers(), &Default::default());
         view.applying_decoded_attributed_memory_bytes = applying_decoded_bytes;
         let input_decoded_bytes = Arc::new(AtomicU64::new(queued_decoded_bytes));
         let (mut routine, mut ends) = TestRoutine {
@@ -4152,7 +4520,13 @@ mod tests {
                         9_001,
                         std::num::NonZeroU64::new(1).unwrap(),
                     )
-                    .admit(block::Height(0), CancellationToken::new())
+                    .admit_for_connection(
+                        block::Height(0),
+                        crate::zakura::CommitWindow::default().top(block::Height(0)),
+                        0,
+                        None,
+                        CancellationToken::new(),
+                    )
                     .unwrap()
                     .publish(|_| {})
                     .unwrap(),
@@ -4469,11 +4843,11 @@ mod tests {
         let (body_tx, body_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::unbounded_channel();
         let (actions, mut actions_rx) = mpsc::channel(1);
-        let (view_tx, _view_rx) = watch::channel(initial_view(frontiers));
+        let (view_tx, _view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
         let budget = ByteBudget::new(1_000_000);
         let task = SequencerIO::new(
             Sequencer::new(block::Height(0), 1),
-            Arc::new(WorkQueue::new(block::Height(0), budget)),
+            Arc::new(WorkQueue::with_test_pool(block::Height(0), budget)),
             Arc::new(PeerRegistry::new()),
             actions,
             ThroughputMeter::new(Instant::now()),

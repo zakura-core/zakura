@@ -14,7 +14,7 @@ use zakura_rt::time::Instant;
 use super::{PeerIO, PeerRoutine};
 use crate::zakura::{
     block_sync::{
-        admission::{floor_rescue_high, AdmissionSnapshot},
+        admission::{floor_rescue_high, AdmissionSnapshot, PoolShortfall},
         events::RoutineToReactor,
         regulated::live_requester::FencedRequest,
         request::{BlockRangeRequest, ExpectedBlock},
@@ -45,11 +45,10 @@ pub(super) enum FillStop {
     NoWork,
     /// The resident look-ahead gate refused an above-window take (either lane: the floor lane or the speculative lane / above floor lane).
     LookaheadCap,
-    /// The gate has headroom but the in-flight byte budget funds zero bytes.
-    /// This can happen when the in-flight byte budget is exhausted
-    /// but the resident look-ahead gate is not full.
-    /// This status is for the above floor speculative lane.
-    InflightBudget,
+    /// The gate has headroom, but the pool consumer the take leases from
+    /// can't fund one byte. Only the above-floor lane stops here. The routine
+    /// waits until the consumer can fund the shortfall.
+    InflightBudget(PoolShortfall),
     RetryAvoid,
     Budget,
     /// The byte budget closed after an accounting drift, so no request may
@@ -81,7 +80,7 @@ impl FillStop {
             FillStop::CwndSaturated => "cwnd_saturated",
             FillStop::NoWork => "no_work",
             FillStop::LookaheadCap => "lookahead_cap",
-            FillStop::InflightBudget => "inflight_budget",
+            FillStop::InflightBudget(_) => "inflight_budget",
             FillStop::RetryAvoid => "retry_avoid",
             FillStop::Budget => "budget",
             FillStop::AccountingClosed => "accounting_closed",
@@ -139,11 +138,38 @@ pub(super) struct FillReport {
     pub(super) stop: FillStop,
     /// Requests the pass published.
     pub(super) sent: u32,
-    /// Taken heights the retry filter returned to the queue. These heights made
-    /// no progress in this pass; `retry_at` schedules their next attempt.
+    /// Heights the retry filter refused, before or after the take. These
+    /// heights made no progress in this pass; `retry_at` schedules their next
+    /// attempt.
     pub(super) filtered_heights: usize,
-    /// When to retry work that the retry filter returned, if it returned any.
+    /// When to retry work that the retry filter refused, if it refused any.
     pub(super) retry_at: Option<Instant>,
+    /// Whether a floor probe deferred to a preferred carrier. Only a floor
+    /// ranking change can then hand this routine that work.
+    pub(super) floor_deferred: bool,
+}
+
+impl FillReport {
+    /// A pass that has issued nothing yet. It holds the empty-queue stop.
+    fn new() -> Self {
+        Self {
+            stop: FillStop::NoWork,
+            sent: 0,
+            filtered_heights: 0,
+            retry_at: None,
+            floor_deferred: false,
+        }
+    }
+}
+
+/// What a floor probe found.
+enum FloorProbe {
+    /// No pending height this peer serves in the floor-rescue window.
+    Empty,
+    /// A preferred carrier should serve the first such height.
+    Deferred,
+    /// This peer takes the floor lane from this height.
+    Take(block::Height),
 }
 
 /// Requester and transport capacity for one request, acquired before any work
@@ -164,6 +190,8 @@ struct RequestCapacity<'a> {
 struct TakenWork {
     /// The download floor that both lanes planned against.
     download_floor: block::Height,
+    /// The commit-window top that planned the take.
+    commit_window_top: block::Height,
     request: TakenRequest,
 }
 
@@ -184,6 +212,19 @@ enum PublishOutcome {
 }
 
 impl PeerRoutine {
+    /// Run a fill pass unless this peer's outbound queue is full. A full queue
+    /// publishes nothing, so the routine waits for the queue, not the pool.
+    pub(super) fn fill_unless_outbound_full(&mut self) -> Option<FillReport> {
+        if self.io.session.outbound_capacity() > 0 {
+            return Some(self.try_fill());
+        }
+        self.gc_skipped_outstanding();
+        // A wait token would hold other consumers back for this routine
+        // until the queue drains (rule 3, `02 §5`).
+        self.io.release_pool_wait();
+        None
+    }
+
     /// Fill this peer's available slots in a single pass, letting the byte budget
     /// (re-checked by each attempt's funding) be the congestion window.
     ///
@@ -210,16 +251,18 @@ impl PeerRoutine {
         // Eligibility, floor ranking, and retry checks all use this one sample.
         let now = Instant::now();
         self.state.prune_retry_avoid(now);
-        let mut report = FillReport {
-            stop: FillStop::NoWork,
-            sent: 0,
-            filtered_heights: 0,
-            retry_at: None,
-        };
+        let mut report = FillReport::new();
         let request_sender = self.io.session.request_sender();
         report.stop = loop {
             match self.try_issue_one(&request_sender, now, &mut report) {
                 Ok(()) => report.sent = report.sent.saturating_add(1),
+                Err(FillStop::InflightBudget(shortfall)) => {
+                    // Admission read the pool before this check, so an
+                    // attempt retries only after the pool gained the bytes.
+                    if !self.io.wait_on_pool(shortfall) {
+                        break FillStop::InflightBudget(shortfall);
+                    }
+                }
                 Err(stop) => break stop,
             }
         };
@@ -254,8 +297,9 @@ impl PeerRoutine {
         // Selection: the floor lane, then the above-floor lane.
         let TakenWork {
             download_floor,
+            commit_window_top,
             mut request,
-        } = self.select_work(&limits, request_id, now)?;
+        } = self.select_work(&limits, request_id, now, report)?;
         // Retry filter: keep the first allowed contiguous run.
         self.filter_retry(&mut request, now, report)?;
         self.trace_work_taken(
@@ -266,7 +310,7 @@ impl PeerRoutine {
 
         // Funding: the queue derives the charge and floor exception from the
         // retained run, never from the probe.
-        let unpublished = self.io.fund(request, download_floor)?;
+        let unpublished = self.io.fund(request, download_floor, commit_window_top)?;
         self.trace_request_funded(&unpublished);
 
         // Preparation: the request, its response authorization, and its frame.
@@ -320,8 +364,21 @@ impl PeerRoutine {
         }
     }
 
-    /// Attribute the pass's stop and ask for more work if pending work runs low.
+    /// Attribute the pass's stop, end a stale memory wait, and ask for more
+    /// work if pending work runs low.
     fn finish_fill_pass(&mut self, report: FillReport) {
+        // The routine waits on the pool only while its latest pass stopped on
+        // a memory shortfall. Any other stop leaves it no refused request, and
+        // its wait would hold other consumers back for nothing (rule 3,
+        // `02 §5`). The requester pool's refusal is the other `Budget` stop.
+        let memory_refused = match report.stop {
+            FillStop::Budget => !self.state.request_pool_waiting,
+            FillStop::InflightBudget(_) => true,
+            _ => false,
+        };
+        if !memory_refused {
+            self.io.release_pool_wait();
+        }
         // A pass that issued nothing is a candidate bubble; the reason + the live
         // slot/budget/work snapshot let a trace tell a legitimate stop (no_work with
         // empty queue, cwnd_saturated) from a recoverable one (slots + budget + work
@@ -353,7 +410,8 @@ impl PeerRoutine {
     }
 
     /// Take one contiguous run for `request_id`: the floor lane first, then the
-    /// above-floor lane.
+    /// above-floor lane. Sets `report.floor_deferred` if the floor lane
+    /// deferred to a preferred carrier.
     ///
     /// Both lanes plan against one admission snapshot, so they decide against
     /// the same memory picture.
@@ -362,25 +420,38 @@ impl PeerRoutine {
         limits: &FillLimits,
         request_id: NonZeroU64,
         now: Instant,
+        report: &mut FillReport,
     ) -> Result<TakenWork, FillStop> {
         let view = *self.io.sequencer_view.borrow();
         let snapshot = self.io.admission_snapshot(&view);
-        let floor_start = self.probe_floor(limits, view.download_floor, now);
-        self.take_selected(limits, request_id, snapshot, floor_start)
+        let floor_start = match self.probe_floor(limits, view.download_floor, now) {
+            FloorProbe::Empty => None,
+            FloorProbe::Deferred => {
+                report.floor_deferred = true;
+                None
+            }
+            FloorProbe::Take(start) => Some(start),
+        };
+        self.take_selected(limits, request_id, snapshot, floor_start, now, report)
     }
 
     /// Take the run that `snapshot` admits through [`plan::take_lanes`]. A
     /// refusal drops the take, which returns its run.
+    ///
+    /// The retry filter first tests the height the take would start with. A
+    /// take hides its run from every other routine's probe until it publishes
+    /// or returns the run, so this routine never takes a run it would refuse.
     fn take_selected(
         &self,
         limits: &FillLimits,
         request_id: NonZeroU64,
         snapshot: AdmissionSnapshot,
         floor_start: Option<block::Height>,
+        now: Instant,
+        report: &mut FillReport,
     ) -> Result<TakenWork, FillStop> {
         let mut taken = None;
         plan::take_lanes(
-            &self.config,
             limits,
             snapshot,
             floor_start,
@@ -390,10 +461,22 @@ impl PeerRoutine {
                     // `finish_fill_pass` latches the gauge at cap.
                     metrics::gauge!("sync.block.backlog.at_cap").set(0.0);
                 }
+                if let Some(first) = self
+                    .io
+                    .work
+                    .first_pending_item_in_range(take.low, take.high)
+                {
+                    let run = plan::select_retry_run(&[first], |(height, item)| {
+                        self.retry_fact(*height, item, now)
+                    });
+                    if run.keep.is_none() {
+                        return Err(self.refuse_retry(report, now, 1, run.timed_rejection));
+                    }
+                }
                 let request = self.io.take_work(take, request_id);
                 let first = request.items().first().map(|(height, _)| *height);
                 taken = Some(request);
-                first
+                Ok(first)
             },
             || {
                 self.io
@@ -403,6 +486,7 @@ impl PeerRoutine {
         )?;
         Ok(TakenWork {
             download_floor: snapshot.download_floor,
+            commit_window_top: snapshot.commit_window_top,
             request: taken.expect("`take_lanes` succeeds only after a take returned work"),
         })
     }
@@ -416,31 +500,39 @@ impl PeerRoutine {
         limits: &FillLimits,
         download_floor: block::Height,
         now: Instant,
-    ) -> Option<block::Height> {
+    ) -> FloorProbe {
         let floor_high = floor_rescue_high(download_floor);
-        let start = self
+        let Some(start) = self
             .io
             .work
-            .first_pending_in_range(limits.servable_low, limits.servable_high.min(floor_high))?;
+            .first_pending_in_range(limits.servable_low, limits.servable_high.min(floor_high))
+        else {
+            return FloorProbe::Empty;
+        };
         let deferred = self.io.registry.floor_has_preferred_unsaturated_server(
             start,
             &self.io.peer,
             self.state.window.bbr_rtprop_ms(now),
             limits.floor_bypass_only,
         );
-        (!deferred).then_some(start)
+        if deferred {
+            FloorProbe::Deferred
+        } else {
+            FloorProbe::Take(start)
+        }
     }
 
-    /// Peer-local retry bias: if the contiguous chunk we just took leads with
+    /// Peer-local retry bias: if the contiguous chunk we just took holds
     /// heights this routine recently *failed* (RangeUnavailable / timeout /
-    /// send-failure), quietly put those back so another peer can contest them
-    /// first, and only keep the run this routine is allowed to re-take.
+    /// send-failure), put those back so another peer can contest them first,
+    /// and only keep the run this routine is allowed to re-take.
     ///
-    /// Returning unpublished items does NOT notify (the other peers were already
-    /// woken by the original failure return), so this cannot self-wake into a
-    /// take/return spin. If the whole chunk is still avoided, the pass stops and
-    /// dropping the take returns it; the routine wakes to retry when the avoid
-    /// window expires (see `earliest_deadline_sleep`).
+    /// [`Self::take_selected`] already refused a run whose first height the
+    /// filter excludes, so this filter returns work only when the take started
+    /// at another height or ran past the first. Returning the work wakes the
+    /// routines waiting for it, which could not see it while this take held
+    /// it. If the whole chunk is excluded, the pass stops; the routine wakes to
+    /// retry when the avoid window expires (see `earliest_deadline_sleep`).
     ///
     /// Production requests one block at a time (`BS_BLOCKS_PER_RESPONSE`), so a
     /// partially filtered run is unreachable today. The partial branch stays,
@@ -456,10 +548,9 @@ impl PeerRoutine {
             self.retry_fact(*height, item, now)
         });
         let Some(keep) = run.keep else {
-            report.filtered_heights += request.items().len();
-            // The pass stops here, and this wake replaces any earlier attempt's.
-            report.retry_at = self.retry_filter_wake_deadline(now, run.timed_rejection);
-            return Err(FillStop::RetryAvoid);
+            let heights = request.items().len();
+            request.retain_range(0..0);
+            return Err(self.refuse_retry(report, now, heights, run.timed_rejection));
         };
         let filtered = request.items().len() - keep.len();
         if filtered > 0 {
@@ -476,7 +567,22 @@ impl PeerRoutine {
         Ok(())
     }
 
-    /// Read one taken item's retry facts from their owners.
+    /// Stop the pass on `heights` heights that the retry filter refused, and
+    /// schedule their retry.
+    fn refuse_retry(
+        &self,
+        report: &mut FillReport,
+        now: Instant,
+        heights: usize,
+        timed_rejection: bool,
+    ) -> FillStop {
+        report.filtered_heights += heights;
+        // The pass stops here, and this wake replaces any earlier attempt's.
+        report.retry_at = self.retry_filter_wake_deadline(now, timed_rejection);
+        FillStop::RetryAvoid
+    }
+
+    /// Read one item's retry facts from their owners.
     fn retry_fact(&self, height: block::Height, item: &WorkItem, now: Instant) -> RetryFact {
         if self.io.requester.blocks_retry(height) {
             return RetryFact::ProtocolBlocked;
@@ -655,15 +761,30 @@ impl PeerIO {
     /// into a take/return spin, and any peer waiting on budget capacity wakes
     /// when capacity actually returns.
     fn fund(
-        &self,
+        &mut self,
         request: TakenRequest,
         download_floor: block::Height,
+        commit_window_top: block::Height,
     ) -> Result<UnpublishedRequest, FillStop> {
-        request
-            .admit(download_floor, self.session.cancel_token())
+        let funded = request
+            .admit_for_connection(
+                download_floor,
+                commit_window_top,
+                self.conn_id,
+                self.conn_credit.clone(),
+                self.session.cancel_token(),
+            )
             .map_err(|refusal| match refusal {
                 AdmitRefusal::AccountingClosed => FillStop::AccountingClosed,
-                AdmitRefusal::Capacity => FillStop::Budget,
+                AdmitRefusal::Capacity(shortfall) => {
+                    // The routine retries when the pool changes, and waits
+                    // until a request leases or a later pass stops for
+                    // another reason (`02 §5`). The refusal armed the
+                    // consumer's poll, so a release before this check also
+                    // wakes the routine.
+                    self.wait_on_pool(shortfall);
+                    FillStop::Budget
+                }
                 AdmitRefusal::Cancelled => FillStop::Cancelled,
                 AdmitRefusal::StaleClaim => FillStop::StaleWork,
                 // The owner cap is the byte cwnd's hard ceiling.
@@ -671,7 +792,9 @@ impl PeerIO {
                 AdmitRefusal::Empty | AdmitRefusal::MissingOwner | AdmitRefusal::AmountOverflow => {
                     FillStop::Internal
                 }
-            })
+            })?;
+        self.release_pool_wait();
+        Ok(funded)
     }
 
     /// Reserve response authorization for `request`, up to this peer's

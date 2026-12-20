@@ -40,7 +40,7 @@ use zakura_chain::{
     miner_mesh::MinerMeshCommitment,
     parameters::{
         subsidy::{is_zip234_active, parent_nsm_value_balance},
-        Network,
+        Network, ShieldedPoolFreezes,
     },
     serialization::DateTime32,
     transaction::VerifiedUnminedTx,
@@ -630,9 +630,7 @@ impl BlockTemplateResponse {
                         proposer.as_ref(),
                         chain_info.chain_history_root,
                         height,
-                        mempool_txs
-                            .iter()
-                            .map(|tx| tx.transaction.transaction().as_ref()),
+                        &mempool_txs,
                     )
                 });
                 // ZIP 234 derives the subsidy from the money reserve after the parent, which
@@ -733,21 +731,30 @@ pub(crate) struct PrecomputedCoinbase {
 ///
 /// Returns `None` when the parent has no light-client root, a transaction does not
 /// serialize, or `proposer` declines.
-pub(crate) fn bpv1_template_commitment<'a>(
+pub(crate) fn bpv1_template_commitment(
     proposer: &dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook,
     light_client_root: Option<block::ChainHistoryMmrRootHash>,
     height: block::Height,
-    body: impl ExactSizeIterator<Item = &'a zakura_chain::transaction::Transaction>,
+    body: &[VerifiedUnminedTx],
 ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
     use zakura_chain::serialization::ZcashSerialize;
 
     let light_client_root: [u8; 32] = light_client_root?.into();
-    let tx_count = u32::try_from(body.len().saturating_add(1)).ok()?;
+    let mut after_coinbase = Vec::with_capacity(body.len());
     let mut body_after_coinbase = Vec::new();
     for tx in body {
-        tx.zcash_serialize(&mut body_after_coinbase).ok()?;
+        after_coinbase.push(tx.transaction.id());
+        tx.transaction
+            .transaction()
+            .zcash_serialize(&mut body_after_coinbase)
+            .ok()?;
     }
-    proposer.prepare_template_commitment(light_client_root, height, tx_count, &body_after_coinbase)
+    proposer.prepare_template_commitment(
+        light_client_root,
+        height,
+        &after_coinbase,
+        &body_after_coinbase,
+    )
 }
 
 fn new_work_id() -> String {
@@ -793,6 +800,13 @@ pub struct MinerParams {
 
     /// The gateway the coinbase names, when the miner announces one.
     mesh_commitment: Option<MinerMeshCommitment>,
+
+    /// Whether coinbases may pay the miner through Ironwood. See
+    /// [`Self::disable_ironwood_rewards`].
+    ironwood_rewards: bool,
+
+    /// The shielded pool freezes. No block template has a component in a frozen pool.
+    shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 /// Builds the coinbase input data for a block Zakura constructs.
@@ -841,6 +855,8 @@ impl MinerParams {
             // The gateway is set at startup: this node's ID or the relay
             // `mining.miner_mesh_gateways` names.
             mesh_commitment: None,
+            ironwood_rewards: true,
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(net),
         })
     }
 
@@ -869,6 +885,30 @@ impl MinerParams {
         self.mesh_commitment = Some(commitment);
     }
 
+    /// Returns whether coinbases may pay the miner through Ironwood.
+    pub(crate) fn ironwood_rewards(&self) -> bool {
+        self.ironwood_rewards
+    }
+
+    /// Makes every coinbase pay the miner address's transparent receiver, even after NU6.3,
+    /// when it would otherwise pay the address's Ironwood receiver. A coinbase for an address
+    /// without a transparent receiver then fails to build.
+    pub fn disable_ironwood_rewards(&mut self) {
+        self.ironwood_rewards = false;
+    }
+
+    /// Returns the shielded pool freezes that the block templates follow.
+    pub(crate) fn shielded_pool_freezes(&self) -> &ShieldedPoolFreezes {
+        &self.shielded_pool_freezes
+    }
+
+    /// Sets the shielded pool freezes, which default to the built-in freeze heights of the
+    /// network. From a freeze height, coinbases don't pay into the frozen pool, and templates
+    /// leave out mempool transactions with a component in it.
+    pub fn set_shielded_pool_freezes(&mut self, shielded_pool_freezes: ShieldedPoolFreezes) {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+    }
+
     /// Randomizes the memo.
     pub fn randomize_memo(&mut self) {
         let mut random = [0u8; 512];
@@ -891,6 +931,8 @@ impl From<MinerAddress> for MinerParams {
             data: None,
             memo: None,
             mesh_commitment: None,
+            ironwood_rewards: true,
+            shielded_pool_freezes: ShieldedPoolFreezes::default(),
         }
     }
 }
@@ -981,8 +1023,18 @@ where
         mined_block_sender: Option<mpsc::UnboundedSender<EarlyMinedBlock>>,
     ) -> Self {
         let optimistic_block_inventory = conf.optimistic_block_inventory;
+        let miner_params = MinerParams::new(net, conf)
+            .inspect_err(|error| {
+                if !matches!(error, MinerParamsError::MissingAddr) {
+                    tracing::warn!(
+                        %error,
+                        "refused the configured mining.miner_address: getblocktemplate is unavailable"
+                    );
+                }
+            })
+            .ok();
         Self {
-            miner_params: MinerParams::new(net, conf).ok(),
+            miner_params,
             block_verifier_router,
             prepared_candidates: PreparedCandidateResolver::default(),
             sync_status,
@@ -1143,6 +1195,24 @@ where
     pub(crate) fn set_mesh_commitment(&mut self, commitment: MinerMeshCommitment) {
         if let Some(miner_params) = &mut self.miner_params {
             miner_params.set_mesh_commitment(commitment);
+        }
+    }
+
+    /// Makes every coinbase this handler builds pay the miner's transparent receiver. See
+    /// [`MinerParams::disable_ironwood_rewards`].
+    pub(crate) fn disable_ironwood_rewards(&mut self) {
+        if let Some(miner_params) = &mut self.miner_params {
+            miner_params.disable_ironwood_rewards();
+        }
+    }
+
+    /// Sets the shielded pool freezes that the coinbases and templates this handler builds follow.
+    /// See [`MinerParams::set_shielded_pool_freezes`].
+    ///
+    /// Does nothing without miner parameters, because the handler then builds no template.
+    pub(crate) fn set_shielded_pool_freezes(&mut self, shielded_pool_freezes: ShieldedPoolFreezes) {
+        if let Some(miner_params) = &mut self.miner_params {
+            miner_params.set_shielded_pool_freezes(shielded_pool_freezes);
         }
     }
 

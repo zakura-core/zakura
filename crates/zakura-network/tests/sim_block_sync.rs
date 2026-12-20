@@ -22,7 +22,6 @@ use zakura_chain::{
     block,
     parameters::Network,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
-    transaction::Transaction,
     transparent,
 };
 use zakura_header_chain::{
@@ -188,7 +187,9 @@ fn startup(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         ZakuraBlockSyncConfig::default(),
-    );
+        zakura_network::zakura::BlockSyncMemory::for_tests(),
+    )
+    .with_checkpoints(Network::new_regtest(Default::default()).checkpoint_list());
     assert!(startup.state_queries_enabled, "the constructor's default");
     startup.shutdown = shutdown;
     startup
@@ -483,11 +484,12 @@ fn block_sync_timers_ignore_the_host_clock() {
 }
 
 /// A closed action channel can never accept a query, so the reactor arms no
-/// retry and only its metrics tick wakes it.
+/// retry. Only its periodic ticks wake it, and the sequencer's one-second
+/// look-ahead cap refresh is the first of them.
 #[test]
 fn a_closed_action_channel_arms_no_query_retry() {
     let observed = run(behind(ActionSeam::Close), 3, 2);
-    let tick = ZakuraBlockSyncConfig::default().request_timeout;
+    let tick = Duration::from_secs(1);
     assert_eq!(observed.deadlines[..3], [tick, tick * 2, tick * 3]);
     assert_no_panic(&observed);
 }
@@ -646,14 +648,7 @@ fn fixture_block(height: u32) -> Arc<block::Block> {
         .zcash_deserialize_into()
         .expect("mainnet block 1 decodes");
     let coinbase = Arc::make_mut(&mut block.transactions[0]);
-    let input = match coinbase {
-        Transaction::V1 { inputs, .. }
-        | Transaction::V2 { inputs, .. }
-        | Transaction::V3 { inputs, .. }
-        | Transaction::V4 { inputs, .. }
-        | Transaction::V5 { inputs, .. }
-        | Transaction::V6 { inputs, .. } => &mut inputs[0],
-    };
+    let input = &mut coinbase.inputs_mut()[0];
     let transparent::Input::Coinbase {
         height: coinbase_height,
         ..

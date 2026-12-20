@@ -612,7 +612,7 @@ async fn raw_connection() -> Result<(QuicEndpoint, QuicEndpoint, Connection, Con
     let factory = || {
         LocalEndpointFactory::with_limits(&local).quic_config(QuicConfig {
             stream_receive_window_bytes: 64 * 1024,
-            receive_window_bytes: 128 * 1024,
+            receive_window_bytes: Some(128 * 1024),
             send_window_bytes: 64 * 1024,
             ..local.quic.clone()
         })
@@ -639,7 +639,7 @@ async fn raw_connection() -> Result<(QuicEndpoint, QuicEndpoint, Connection, Con
 async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxError> {
     const KIB: u64 = 1024;
     let budget = |receive| ReactorBudget {
-        receive,
+        receive: ReceiveBudget::unsolicited_only(receive),
         output: 4 << 20,
     };
     let shares = ReactorShares {
@@ -649,7 +649,7 @@ async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxErr
         other: budget(2 * 1024 * KIB),
     };
     let local = ZakuraLocalLimits::from_config(&Config::default()).with_reactor_shares(shares);
-    assert_eq!(u64::from(local.quic.receive_window_bytes), 256 * KIB);
+    assert_eq!(u64::from(local.quic.receive_window()), 256 * KIB);
     assert_eq!(
         u64::from(local.quic.stream_receive_window_bytes),
         3 * 1024 * KIB
@@ -670,12 +670,17 @@ async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxErr
     let remote = timeout(TEST_TIMEOUT, connections.recv())
         .await?
         .ok_or("missing connection")?;
-    // The handshake is over, and nothing raised the window yet.
+    // The handshake is over, and nothing raised the windows yet.
     tokio::time::sleep(zakura_quic::LOAD_INTERVAL * 2).await;
     assert_eq!(
         remote.load().receive_window,
         256 * KIB,
-        "the handshake share"
+        "the handshake receive share"
+    );
+    assert_eq!(
+        remote.load().send_window,
+        HANDSHAKE_SEND_WINDOW_BYTES,
+        "the small handshake send window"
     );
 
     let (sessions, _sessions) = mpsc::channel(1);
@@ -709,6 +714,7 @@ async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxErr
     );
     let remote_ip = Some(remote.admitted_ip());
     let served = remote.clone();
+    let admitted_send_window = local.admitted_send_window_bytes;
     let serving = AbortOnDropHandle::new(tokio::spawn(async move {
         handler
             .register_and_serve(
@@ -726,6 +732,9 @@ async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxErr
                     transcript_hash,
                     i_open_collision_winner: false,
                     conn: ZakuraConnTrace::without_peer(1),
+                    pending_handshake: handler
+                        .claim_pending_handshake(true)
+                        .expect("a new handler has a free pending-handshake permit"),
                     control_handshake: None,
                     registration_report: None,
                     connection_token: None,
@@ -734,7 +743,9 @@ async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxErr
             .await
     }));
     timeout(TEST_TIMEOUT, async {
-        while remote.load().receive_window != (256 + 3 * 1024) * KIB {
+        while remote.load().receive_window != (256 + 3 * 1024) * KIB
+            || remote.load().send_window != admitted_send_window
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -888,6 +899,9 @@ impl RawFixture {
                         transcript_hash,
                         i_open_collision_winner: false,
                         conn: ZakuraConnTrace::without_peer(1),
+                        pending_handshake: handler
+                            .claim_pending_handshake(true)
+                            .expect("a new handler has a free pending-handshake permit"),
                         control_handshake: None,
                         registration_report: None,
                         connection_token: None,
@@ -1481,7 +1495,7 @@ async fn paired_request_reader_close_interrupts_a_blocked_write() -> Result<(), 
 
 const PING: MessageRule = MessageRule {
     name: "ping",
-    message_type: LEGACY_REQUEST_PING,
+    message_type: 1,
     payload: PayloadLen::exact(8),
     role: MessageRole::Request {
         max_in_flight: 1,
@@ -1490,7 +1504,7 @@ const PING: MessageRule = MessageRule {
 };
 const PONG: MessageRule = MessageRule {
     name: "pong",
-    message_type: LEGACY_RESPONSE_PONG,
+    message_type: 2,
     payload: PayloadLen::exact(8),
     role: MessageRole::Response {
         request: PING.message_type,
@@ -1498,14 +1512,14 @@ const PONG: MessageRule = MessageRule {
     },
 };
 
-/// Each end of a request/response stream admits only its role: the responder
-/// reads requests, and the requester reads responses.
+/// The responder end of a request/response stream admits only requests, so it
+/// rejects a response row before its payload.
 #[tokio::test]
 async fn request_response_tables_reject_the_other_role_before_payloads() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
     let (server, client, connection, remote) = raw_connection().await?;
     let stream = Stream {
-        kind: LEGACY_REQUEST_STREAM_KIND,
+        kind: 915,
         mode: StreamMode::RequestResponse,
         messages: Some(&[PING, PONG]),
         ..DATA
@@ -1522,7 +1536,6 @@ async fn request_response_tables_reject_the_other_role_before_payloads() -> Resu
     let mut context = raw_worker_context(&client, Arc::new(Semaphore::new(1)));
     context.messages = stream.messages;
     let cancel = context.connection_token.clone();
-    let limits = context.limits;
     let prelude = StreamPrelude {
         magic: STREAM_PRELUDE_MAGIC,
         stream_kind: stream.kind,
@@ -1543,154 +1556,6 @@ async fn request_response_tables_reject_the_other_role_before_payloads() -> Resu
     .await
     .expect("the request header is rejected without waiting for its absent payload");
     assert!(cancel.is_cancelled());
-
-    let resources = ConnectionResources::unconstrained(&[]);
-    let response = write_outbound_request_frame(
-        &connection,
-        &resources,
-        limits,
-        stream,
-        42,
-        PING.message_type,
-        0,
-        vec![0; 8],
-    );
-    let responder = async {
-        let (mut send, mut recv) = remote.accept_bi().await?;
-        read_stream_prelude(&mut recv, TEST_TIMEOUT).await?;
-        let request = read_frame(
-            &mut recv,
-            stream.frame_cap,
-            FrameFilter::new(stream.messages, InboundReader::Responder),
-            TEST_TIMEOUT,
-            Some(TEST_TIMEOUT),
-        )
-        .await?;
-        assert_eq!(request.message_type, PING.message_type);
-        // A request row sent as a response.
-        let mut header = Vec::new();
-        header.extend_from_slice(&PING.message_type.to_le_bytes());
-        header.extend_from_slice(&0u16.to_le_bytes());
-        header.extend_from_slice(&8u32.to_le_bytes());
-        send.write_all(&header).await?;
-        Ok::<_, BoxError>((send, recv))
-    };
-    let (result, held_stream) = tokio::join!(timeout(Duration::from_secs(2), response), responder);
-    let _held_stream = held_stream?;
-    assert!(
-        matches!(result.expect("the response header is rejected before its absent payload"),
-            Err(OutboundRequestError::Fatal(error))
-                if matches!(
-                    error.downcast_ref::<ZakuraHandlerError>(),
-                    Some(ZakuraHandlerError::RejectedFrame {
-                        message_type: LEGACY_REQUEST_PING,
-                        rejection: FrameRejection::UnknownMessageType,
-                    })
-                )
-        )
-    );
-    connection.close(0u32.into(), b"done");
-    timeout(TEST_TIMEOUT, client.shutdown()).await?;
-    timeout(TEST_TIMEOUT, server.shutdown()).await?;
-    Ok(())
-}
-
-/// The requester funds a response before it opens the stream, keeps that funding
-/// through a complete response, and returns it when the frames' owner drops. A
-/// failed exchange returns it at once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_compat_response_stays_funded_until_its_frames_drop() -> Result<(), BoxError> {
-    use crate::zakura::transport::NodeResources;
-    let _guard = zakura_test::init();
-    let (server, client, connection, remote) = raw_connection().await?;
-    let stream = Stream {
-        kind: LEGACY_REQUEST_STREAM_KIND,
-        mode: StreamMode::RequestResponse,
-        messages: Some(&[PING, PONG]),
-        ..DATA
-    };
-    Stream::check_layout(&[stream])?;
-    let limits = raw_worker_context(&client, Arc::new(Semaphore::new(1))).limits;
-    let node = NodeResources::new(
-        ReactorShares::from_quic(&QuicConfig::default()),
-        [stream],
-        stream.frame_cap,
-    );
-    let resources = node.connection(stream.capability);
-
-    // A full exchange gate holds the exchange back before its stream opens.
-    let capacity = COMPAT_EXCHANGE_BUDGET.receive;
-    let saturated = resources.admit_compat_response(capacity).await;
-    let blocked = write_outbound_request_frame(
-        &connection,
-        &resources,
-        limits,
-        stream,
-        41,
-        PING.message_type,
-        0,
-        vec![0; 8],
-    );
-    assert!(timeout(Duration::from_millis(50), blocked).await.is_err());
-    assert!(
-        timeout(Duration::from_millis(50), remote.accept_bi())
-            .await
-            .is_err(),
-        "an unfunded exchange opens no stream"
-    );
-    drop(saturated);
-    assert_eq!(resources.compat_exchanges().granted(), 0);
-
-    let response = write_outbound_request_frame(
-        &connection,
-        &resources,
-        limits,
-        stream,
-        42,
-        PING.message_type,
-        0,
-        vec![0; 8],
-    );
-    let responder = async {
-        let (mut send, mut recv) = remote.accept_bi().await?;
-        read_stream_prelude(&mut recv, TEST_TIMEOUT).await?;
-        read_frame(
-            &mut recv,
-            stream.frame_cap,
-            FrameFilter::new(stream.messages, InboundReader::Responder),
-            TEST_TIMEOUT,
-            Some(TEST_TIMEOUT),
-        )
-        .await?;
-        assert!(
-            resources.compat_exchanges().granted() > 0,
-            "the requester funded the response before the responder saw the request"
-        );
-        let frame = Frame {
-            message_type: PONG.message_type,
-            flags: 0,
-            payload: 42u64.to_le_bytes().to_vec(),
-        };
-        send.write_all(&frame.encode(stream.frame_cap)?).await?;
-        send.finish()?;
-        Ok::<_, BoxError>((send, recv))
-    };
-    let (result, held_stream) = tokio::join!(timeout(TEST_TIMEOUT, response), responder);
-    let _held_stream = held_stream?;
-    let frames = match result? {
-        Ok(frames) => frames,
-        Err(_) => panic!("the peer sent a valid response"),
-    };
-    assert_eq!(node.owners().counts().installed, 1);
-    let (frames, grant) = frames.into_parts();
-    assert_eq!(frames.len(), 1);
-    assert!(
-        resources.compat_exchanges().granted() > 0,
-        "the grant funds the frames until the decoder finishes"
-    );
-    drop(grant);
-    assert_eq!(resources.compat_exchanges().granted(), 0);
-    assert_eq!(node.owners().counts().total(), 0);
 
     connection.close(0u32.into(), b"done");
     timeout(TEST_TIMEOUT, client.shutdown()).await?;

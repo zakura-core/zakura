@@ -54,7 +54,7 @@ pub enum HistoryTreeDecodeError {
 }
 
 impl IntoDisk for ValueBalance<NonNegative> {
-    type Bytes = [u8; 56];
+    type Bytes = [u8; 64];
 
     fn as_bytes(&self) -> Self::Bytes {
         self.to_bytes()
@@ -204,22 +204,38 @@ impl IntoDisk for BlockInfo {
 
 impl FromDisk for BlockInfo {
     fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
-        // We have three different DB formats: NU6_1 (Lockbox), Ironwood, and the ZIP 234
-        // NSM value balance.
+        // We have four different DB formats: NU6_1 (Lockbox), Ironwood, the ZIP 234
+        // NSM value balance, and the NU8 FDLDF lockbox.
         const NU6_1_VALUE_BALANCE_LEN: usize = 40;
         const IRONWOOD_VALUE_BALANCE_LEN: usize = 48;
         const NU7_VALUE_BALANCE_LEN: usize = 56;
+        const FDLDF_VALUE_BALANCE_LEN: usize = 64;
         const BLOCK_SIZE_LEN: usize = 4;
         const NU6_1_BLOCK_INFO_LEN: usize = NU6_1_VALUE_BALANCE_LEN + BLOCK_SIZE_LEN;
         const IRONWOOD_BLOCK_INFO_LEN: usize = IRONWOOD_VALUE_BALANCE_LEN + BLOCK_SIZE_LEN;
         const NU7_BLOCK_INFO_LEN: usize = NU7_VALUE_BALANCE_LEN + BLOCK_SIZE_LEN;
+        const FDLDF_BLOCK_INFO_LEN: usize = FDLDF_VALUE_BALANCE_LEN + BLOCK_SIZE_LEN;
 
         let bytes = bytes.as_ref();
 
-        // We want to be forward-compatible, so this must work even if the
-        // size of the buffer is larger than expected.
+        // Historical `BlockInfo` layouts have exact frozen widths (44, 52, 60 bytes); only the
+        // current layout (`FDLDF_BLOCK_INFO_LEN..`) tolerates trailing bytes appended by a later
+        // format for downgrade/forward compatibility. Matching exact widths on legacy arms stops
+        // truncated rows (e.g. a 67-byte truncated v35 row) from silently decoding as an older
+        // format with zeroed pools.
         match bytes.len() {
-            NU7_BLOCK_INFO_LEN.. => {
+            FDLDF_BLOCK_INFO_LEN.. => {
+                let value_pools =
+                    ValueBalance::<NonNegative>::from_bytes(&bytes[..FDLDF_VALUE_BALANCE_LEN])
+                        .expect("must work for 64 bytes");
+                let size = u32::from_le_bytes(
+                    bytes[FDLDF_VALUE_BALANCE_LEN..FDLDF_VALUE_BALANCE_LEN + BLOCK_SIZE_LEN]
+                        .try_into()
+                        .expect("must be 4 bytes"),
+                );
+                BlockInfo::new(value_pools, size)
+            }
+            NU7_BLOCK_INFO_LEN => {
                 let value_pools =
                     ValueBalance::<NonNegative>::from_bytes(&bytes[..NU7_VALUE_BALANCE_LEN])
                         .expect("must work for 56 bytes");
@@ -230,7 +246,7 @@ impl FromDisk for BlockInfo {
                 );
                 BlockInfo::new(value_pools, size)
             }
-            IRONWOOD_BLOCK_INFO_LEN.. => {
+            IRONWOOD_BLOCK_INFO_LEN => {
                 let value_pools =
                     ValueBalance::<NonNegative>::from_bytes(&bytes[..IRONWOOD_VALUE_BALANCE_LEN])
                         .expect("must work for 48 bytes");
@@ -241,7 +257,7 @@ impl FromDisk for BlockInfo {
                 );
                 BlockInfo::new(value_pools, size)
             }
-            NU6_1_BLOCK_INFO_LEN.. => {
+            NU6_1_BLOCK_INFO_LEN => {
                 let value_pools =
                     ValueBalance::<NonNegative>::from_bytes(&bytes[..NU6_1_VALUE_BALANCE_LEN])
                         .expect("must work for 40 bytes");

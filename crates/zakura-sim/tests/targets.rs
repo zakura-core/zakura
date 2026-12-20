@@ -77,6 +77,9 @@ fn manifest() -> String {
 /// applies fails the test until it leaves the list, so the list only
 /// shrinks.
 ///
+/// `memory/consensus-once-per-height` applies only at rest with a live
+/// `Consensus` lease, and every `sync/composed` input rests with none.
+///
 /// `tx-relay/stalled-peers-parked` applies only after a parked peer's
 /// readmission, three virtual minutes in. That witness runs too long for a
 /// fuzz input, and `tests/tx_relay_wire.rs` applies the property.
@@ -254,6 +257,7 @@ const UNAPPLIED: &[(&str, &[&str])] = &[
         "sync_composed",
         &[
             "block-sync/frontier-work-consistent",
+            "memory/consensus-once-per-height",
             "session/connection-shares-bound",
             "session/credit-isolated",
             "session/replacement-preserves-authorization",
@@ -264,34 +268,35 @@ const UNAPPLIED: &[(&str, &[&str])] = &[
     (
         "tx_relay_wire",
         &[
-            "tx-relay/s10v2/get-txs/long-payload-closes",
-            "tx-relay/s10v2/get-txs/over-margin-closes",
-            "tx-relay/s10v2/get-txs/reserved-flags-closes",
-            "tx-relay/s10v2/get-txs/short-payload-closes",
-            "tx-relay/s10v2/have-credit/cadence-never-closes",
-            "tx-relay/s10v2/have-credit/long-payload-closes",
-            "tx-relay/s10v2/have-credit/reserved-flags-closes",
-            "tx-relay/s10v2/have-credit/short-payload-closes",
-            "tx-relay/s10v2/hello/cadence-never-closes",
-            "tx-relay/s10v2/hello/long-payload-closes",
-            "tx-relay/s10v2/hello/reserved-flags-closes",
-            "tx-relay/s10v2/hello/short-payload-closes",
-            "tx-relay/s10v2/not-found/bad-content-closes",
-            "tx-relay/s10v2/not-found/long-payload-closes",
-            "tx-relay/s10v2/not-found/over-owed-closes",
-            "tx-relay/s10v2/not-found/reserved-flags-closes",
-            "tx-relay/s10v2/not-found/short-payload-closes",
-            "tx-relay/s10v2/undeclared-type-closes",
-            "tx-relay/s9v2/have/long-payload-closes",
-            "tx-relay/s9v2/have/over-rate-closes",
-            "tx-relay/s9v2/have/reserved-flags-closes",
-            "tx-relay/s9v2/have/short-payload-closes",
-            "tx-relay/s9v2/tx/long-payload-closes",
-            "tx-relay/s9v2/tx/over-owed-closes",
-            "tx-relay/s9v2/tx/reserved-flags-closes",
-            "tx-relay/s9v2/tx/short-payload-closes",
-            "tx-relay/s9v2/tx/unsolicited-closes",
-            "tx-relay/s9v2/undeclared-type-closes",
+            "tx-relay/s10v3/get-txs/long-payload-closes",
+            "tx-relay/s10v3/get-txs/over-margin-closes",
+            "tx-relay/s10v3/get-txs/reserved-flags-closes",
+            "tx-relay/s10v3/get-txs/short-payload-closes",
+            "tx-relay/s10v3/have-credit/cadence-never-closes",
+            "tx-relay/s10v3/have-credit/long-payload-closes",
+            "tx-relay/s10v3/have-credit/reserved-flags-closes",
+            "tx-relay/s10v3/have-credit/short-payload-closes",
+            "tx-relay/s10v3/hello/cadence-never-closes",
+            "tx-relay/s10v3/hello/long-payload-closes",
+            "tx-relay/s10v3/hello/reserved-flags-closes",
+            "tx-relay/s10v3/hello/short-payload-closes",
+            "tx-relay/s10v3/not-found/bad-content-closes",
+            "tx-relay/s10v3/not-found/long-payload-closes",
+            "tx-relay/s10v3/not-found/over-owed-closes",
+            "tx-relay/s10v3/not-found/reserved-flags-closes",
+            "tx-relay/s10v3/not-found/short-payload-closes",
+            "tx-relay/s10v3/undeclared-type-closes",
+            "tx-relay/s9v3/have/long-payload-closes",
+            "tx-relay/s9v3/have/over-rate-closes",
+            "tx-relay/s9v3/have/reserved-flags-closes",
+            "tx-relay/s9v3/have/short-payload-closes",
+            "tx-relay/s9v3/tx/long-payload-closes",
+            "tx-relay/s9v3/tx/over-owed-closes",
+            "tx-relay/s9v3/tx/reserved-flags-closes",
+            "tx-relay/s9v3/tx/short-payload-closes",
+            "tx-relay/s9v3/tx/unsolicited-closes",
+            "tx-relay/s9v3/undeclared-type-closes",
+            "tx-relay/stalled-peers-parked",
         ],
     ),
 ];

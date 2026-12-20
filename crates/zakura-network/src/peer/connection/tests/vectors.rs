@@ -2325,56 +2325,6 @@ async fn request_slot_records_unanswered_block_requests() {
     connection_task.abort();
 }
 
-/// Only a dual-stack deadline that interrupts a written advertiser request counts as a miss.
-#[tokio::test(start_paused = true)]
-async fn legacy_deadline_charges_only_a_written_advertised_request() {
-    for written in [false, true] {
-        let (mut peer_tx, peer_rx) = mpsc::channel(4);
-        let (connection, mut client_tx, _inbound, mut outbound, _error) = new_test_connection();
-        let slot = connection.request_slot.clone();
-        let task = tokio::spawn(connection.run(peer_rx));
-        let (tx, block) = response_vectors();
-        let attempt = crate::BlockHedge::new(tokio::time::Instant::now());
-        let (mut request, response) = client_request(Request::BlocksByHash([block.hash()].into()));
-        request.advertised_block = Some(crate::peer::AdvertisedBlockRequest::TimedPrimary(
-            attempt.clone(),
-        ));
-        if written {
-            client_tx.send(request).await.unwrap();
-            outbound.next().await.unwrap();
-            settle().await;
-            tokio::time::advance(Duration::from_secs(3)).await;
-            attempt.legacy_timeout();
-            drop(response);
-        } else {
-            let (busy, busy_response) = client_request(Request::TransactionsById([tx.id()].into()));
-            client_tx.send(busy).await.unwrap();
-            assert_eq!(
-                outbound.next().await,
-                Some(Message::GetData(vec![tx.id().into()]))
-            );
-            client_tx
-                .try_send(request)
-                .expect("block request fits in the queue");
-            settle().await;
-            tokio::time::advance(Duration::from_secs(3)).await;
-            attempt.legacy_timeout();
-            drop(response);
-            peer_tx.send(Ok(Message::Tx(tx))).await.unwrap();
-            busy_response.await.unwrap().unwrap();
-            settle().await;
-            assert!(
-                outbound.next().now_or_never().is_none(),
-                "the canceled block request was never written"
-            );
-        }
-        settle().await;
-        assert_eq!(slot.announced_block_missed(), written);
-        assert!(!slot.block_request_unanswered());
-        task.abort();
-    }
-}
-
 /// A verified delivery clears a missed announcement, and an outstanding miss lapses
 /// after `ANNOUNCED_BLOCK_MISS_LIFETIME` without one.
 #[tokio::test(start_paused = true)]

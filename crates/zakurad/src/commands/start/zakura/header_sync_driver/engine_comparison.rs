@@ -79,6 +79,7 @@ impl ProductionState {
             config,
             &network,
             block::Height(0),
+            zakura_chain::parameters::ShieldedPoolFreezes::builtin(&network),
             2,
         )
         .await
@@ -747,27 +748,26 @@ async fn idle_eviction_matches() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn adapter_deadlines_match_the_contract() {
     assert_eq!(ZAKURA_HEADER_SYNC_DRIVER_TIMEOUT, ADAPTER_DEADLINE);
-    let key = port::AdapterKey::new();
-    let wedged = HeaderChainServicePort {
-        state: tower::service_fn(|_: zakura_state::Request| async {
+    let wedged = HeaderChainServicePort::new(
+        tower::service_fn(|_: zakura_state::Request| async {
             std::future::pending::<Result<zakura_state::Response, zakura_state::BoxError>>().await
         }),
-        read_state: tower::service_fn(|_: zakura_state::ReadRequest| async {
+        tower::service_fn(|_: zakura_state::ReadRequest| async {
             std::future::pending::<Result<zakura_state::ReadResponse, zakura_state::BoxError>>()
                 .await
         }),
-        authority: zakura_state::HeaderChainBodyEvidenceAuthority::new_test(),
-        network: HeaderFixture::regtest().network().clone(),
-        adapter_key: key.clone(),
-        selected_chain: tokio::sync::watch::channel(None).1,
-        announcement_claims: Default::default(),
-    };
+        zakura_state::HeaderChainBodyEvidenceAuthority::new_test(),
+        HeaderFixture::regtest().network().clone(),
+        tokio::sync::watch::channel(None).1,
+        Default::default(),
+    );
+    let key = wedged.adapter_key.clone();
     let anchor = HeaderFixture::regtest().anchor();
     let scope = HeaderWorkAuthority {
         header_generation: zakura_header_chain::HeaderGeneration::new(1),
         branch: zakura_header_chain::BranchId::new(anchor.hash, anchor.hash),
     };
-    let path = RetainedHeaderPath::from_adapter(&key, 1, peer(1), 1, anchor, anchor, scope);
+    let path = RetainedHeaderPath::from_adapter(&key, 1, peer(1), 1, anchor, anchor, scope, 0);
     let permit = LocatorReadPermit::new(
         Arc::new(tokio::sync::Semaphore::new(1))
             .try_acquire_owned()

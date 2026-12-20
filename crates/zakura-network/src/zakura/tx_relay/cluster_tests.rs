@@ -1,5 +1,5 @@
-//! `tx-relay` on a cluster of real v2 nodes, each with the legacy adapter
-//! beside it: the cases the rollout names and the ones review added.
+//! `tx-relay` on a cluster of real v2 nodes: the cases the rollout names and
+//! the ones review added.
 //!
 //! Most cases face a node with a raw peer: a real QUIC connection and
 //! handshake, with `tx-relay`'s two streams opened by hand, so a case can
@@ -15,7 +15,7 @@ use std::{
 
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use zakura_chain::{
-    amount::Amount,
+    amount::{Amount, NonNegative},
     block::Height,
     parameters::Network,
     serialization::ZcashSerialize,
@@ -40,12 +40,11 @@ use crate::{
     zakura::{
         testkit::{await_until, stream_conformance::RawLayoutPeer, HostilePeer, TEST_NET_TIMEOUT},
         wire_codec::{decode_frame, encode_frame},
-        CloseOutcome, CloseRow, LegacyGossipFrame, SessionStep, TransportEvent, TransportObserver,
-        ZakuraConnId, ZakuraLocalLimits, ZakuraPeerId, ZAKURA_CAP_DISCOVERY,
-        ZAKURA_DISCOVERY_STREAM_VERSION, ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE,
-        ZAKURA_STREAM_DISCOVERY, ZAKURA_STREAM_GOSSIP,
+        CloseOutcome, CloseRow, SessionStep, TransportEvent, TransportObserver, ZakuraConnId,
+        ZakuraLocalLimits, ZakuraPeerId, ZAKURA_CAP_DISCOVERY, ZAKURA_DISCOVERY_STREAM_VERSION,
+        ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE, ZAKURA_STREAM_DISCOVERY,
     },
-    BoxError, Config, Request,
+    BoxError, Config,
 };
 
 /// A fault of `row` on the `tx-relay` session's first stream.
@@ -115,8 +114,8 @@ fn size(tx: &VerifiedUnminedTx) -> u32 {
 }
 
 /// The `Have` entry for `tx`.
-fn entry(tx: &VerifiedUnminedTx) -> (UnminedTxId, u32) {
-    (id(tx), size(tx))
+fn entry(tx: &VerifiedUnminedTx) -> (UnminedTxId, u32, Amount<NonNegative>) {
+    (id(tx), size(tx), tx.miner_fee)
 }
 
 /// The `Tx` answer carrying `tx`.
@@ -608,7 +607,7 @@ impl RawRelay {
     async fn announced(&mut self, id: UnminedTxId) -> Result<(), BoxError> {
         loop {
             if let TxRelayMessage::Have(entries) = self.next_data().await? {
-                if entries.iter().any(|(announced, _)| *announced == id) {
+                if entries.iter().any(|(announced, ..)| *announced == id) {
                     return Ok(());
                 }
             }
@@ -709,11 +708,10 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<Got>) -> Result<TxRelayMessage, B
     }
 }
 
-/// With the adapter running beside `tx-relay` on both nodes, a transaction
-/// still moves on `tx-relay`, and the session is published as live, which
-/// takes the peer's transactions off the adapter.
+/// A transaction moves on `tx-relay` between two nodes, and the session is
+/// published as live.
 #[tokio::test]
-async fn a_transaction_moves_with_the_adapter_on_both_nodes() -> Result<(), BoxError> {
+async fn a_transaction_moves_between_two_relay_nodes() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
     let tx = transaction();
     let id = tx.transaction.id();
@@ -743,10 +741,28 @@ async fn a_transaction_moves_with_the_adapter_on_both_nodes() -> Result<(), BoxE
     Ok(())
 }
 
-/// One side without `tx-relay`: no session opens, the adapter keeps the
-/// peer's transactions, and the connection stays up.
+/// The cutover from version 1: a peer offering only bit 11, as a version 1
+/// node does, negotiates no `tx-relay` with a version 3 node, so no session
+/// opens even when it opens the streams.
 #[tokio::test]
-async fn a_peer_without_tx_relay_keeps_the_adapter() -> Result<(), BoxError> {
+async fn a_version_1_peer_opens_no_session() -> Result<(), BoxError> {
+    let _guard = zakura_test::init();
+    let victim = RelayNode::spawn(147, Some(TestPool::new(Held::default()))).await?;
+    let sessions = victim.sessions.clone().expect("the node runs tx-relay");
+    let mut peer = RawRelay::connect_with(&victim, 1_147, 1 << 11, None).await?;
+    // The node may refuse the streams it never negotiated.
+    let _ = peer.open().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!sessions.is_live(&peer.id()));
+    peer.shutdown().await;
+    victim.node.shutdown().await;
+    Ok(())
+}
+
+/// One side without `tx-relay`: no session opens, and the connection stays
+/// up.
+#[tokio::test]
+async fn a_peer_without_tx_relay_opens_no_session() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
     let a = RelayNode::spawn(83, Some(TestPool::new(Held::default()))).await?;
     let b = RelayNode::spawn(84, None).await?;
@@ -761,16 +777,13 @@ async fn a_peer_without_tx_relay_keeps_the_adapter() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// The cutover from version 1: a peer offering only bit 11, as a version 1
-/// node does, negotiates no `tx-relay` with a version 2 node, so no session
-/// opens even when it opens the streams, and the adapter keeps its
-/// transactions.
+/// Fee-only peers cannot negotiate credit-aware relay.
 #[tokio::test]
-async fn a_version_1_peer_opens_no_session() -> Result<(), BoxError> {
+async fn a_version_2_peer_opens_no_session() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
-    let victim = RelayNode::spawn(147, Some(TestPool::new(Held::default()))).await?;
+    let victim = RelayNode::spawn(148, Some(TestPool::new(Held::default()))).await?;
     let sessions = victim.sessions.clone().expect("the node runs tx-relay");
-    let mut peer = RawRelay::connect_with(&victim, 1_147, 1 << 11, None).await?;
+    let mut peer = RawRelay::connect_with(&victim, 1_148, 1 << 14, None).await?;
     // The node may refuse the streams it never negotiated.
     let _ = peer.open().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -822,10 +835,16 @@ async fn a_session_that_ends_and_comes_back_is_live_again() -> Result<(), BoxErr
     let _guard = zakura_test::init();
     let (handle, _inbox) = zakura_node_services::mempool::port::pool_port();
     assert!(
-        tx_relay_service(handle, cools(), &Default::default(), Default::default())
-            .service
-            .session_policy()
-            .reopen
+        tx_relay_service(
+            handle,
+            super::test_memory_pool(),
+            cools(),
+            &Default::default(),
+            Default::default()
+        )
+        .service
+        .session_policy()
+        .reopen
     );
 
     let tx = transaction();
@@ -1040,66 +1059,8 @@ async fn discovery_keeps_a_tx_relay_connection_while_the_pool_attaches_and_betwe
     Ok(())
 }
 
-/// A peer that restarts on a build without `tx-relay` leaves the live
-/// record when it goes. Its new connection opens no session, and the
-/// adapter carries the transactions it advertises.
-///
-/// The restarted build is a raw peer with the same identity that speaks
-/// only legacy gossip, so the case can make it advertise a transaction.
-#[tokio::test]
-async fn a_peer_that_restarts_without_tx_relay_falls_back_to_the_adapter() -> Result<(), BoxError> {
-    let _guard = zakura_test::init();
-    let mut a = RelayNode::spawn(105, Some(TestPool::new(Held::default()))).await?;
-    let b = RelayNode::spawn(106, Some(TestPool::new(Held::default()))).await?;
-    let sessions = a.sessions.clone().expect("A runs tx-relay");
-    let b_id = peer_id(&b).await?;
-    a.node.connect_native(&b.node, NET).await?;
-    await_until("B is live at A", NET, || sessions.is_live(&b_id)).await?;
-
-    b.node.shutdown().await;
-    drop(b);
-    await_until("B leaves A's record", NET, || !sessions.is_live(&b_id)).await?;
-    let supervisor = a.node.supervisor();
-    tokio::time::timeout(NET, async {
-        while supervisor.registered_ids().await.contains(&b_id) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .map_err(|_| "B's old connection stays registered")?;
-
-    let restarted = HostilePeer::connect_native(&a.node, 106).await?;
-    assert_eq!(restarted.id()?, b_id);
-    let tx = transaction();
-    restarted
-        .send_raw_frame(
-            ZAKURA_STREAM_GOSSIP,
-            LegacyGossipFrame::AdvertiseTransactionIds(vec![id(&tx)]).encode_frame()?,
-        )
-        .await?;
-    let advertised = tokio::time::timeout(NET, async {
-        while let Some(request) = a.inbound.recv().await {
-            if let Request::AdvertiseTransactionIds(ids, _) = request {
-                return ids.contains(&id(&tx));
-            }
-        }
-        false
-    })
-    .await
-    .map_err(|_| "the adapter never handed on the advert")?;
-    assert!(
-        advertised,
-        "the adapter carries the restarted peer's advert"
-    );
-    assert!(!sessions.is_live(&b_id));
-
-    restarted.shutdown().await;
-    a.node.shutdown().await;
-    Ok(())
-}
-
-/// A peer that connects before the pool attaches keeps the adapter until
-/// it does: its session is not live, and nothing is fetched from it. Once
+/// A peer that connects before the pool attaches waits until it does: its
+/// session is not live, and nothing is fetched from it. Once
 /// the pool attaches, the session goes live and the peer's transaction
 /// moves on `tx-relay`.
 #[tokio::test]
@@ -1308,8 +1269,8 @@ async fn a_slow_honest_peer_has_every_body_accepted() -> Result<(), BoxError> {
         .await?;
     peer.asked_all(&bodies.iter().map(id).collect::<Vec<_>>())
         .await?;
-    // Seven frames of about 70 KB, under the 512 KiB sender allowance.
-    let mut paced = have_backlog(&held, 7);
+    // Six frames of about 78 KB, under the 512 KiB sender allowance.
+    let mut paced = have_backlog(&held, 6);
     paced.extend(bodies.iter().rev().map(answer));
     peer.send_paced(&paced, SLOW_RATE).await?;
 
@@ -1353,7 +1314,7 @@ async fn a_sole_announcer_behind_a_deep_backlog_is_asked_again_without_charge(
     let body = large(9, 10_000);
     peer.send(&TxRelayMessage::Have(vec![entry(&body)])).await?;
     peer.asked(id(&body)).await?;
-    // About 770 KB at 50 KB/s, so the body arrives about 15.5 seconds after
+    // About 866 KB at 50 KB/s, so the body arrives about 17.3 seconds after
     // the ask: past its 13.3 second deadline, before the second one.
     let mut paced = have_backlog(&held, 11);
     paced.push(answer(&body));
@@ -1835,7 +1796,11 @@ async fn a_wire_violation_closes_the_connection() -> Result<(), BoxError> {
     let mut resized = RawRelay::connect(&victim, 1_129).await?;
     resized.start().await?;
     resized
-        .send(&TxRelayMessage::Have(vec![(id(&tx), size(&tx) + 1)]))
+        .send(&TxRelayMessage::Have(vec![(
+            id(&tx),
+            size(&tx) + 1,
+            tx.miner_fee,
+        )]))
         .await?;
     resized.asked(id(&tx)).await?;
     resized.send(&answer(&tx)).await?;
@@ -1863,7 +1828,7 @@ async fn an_undecodable_body_closes_the_connection() -> Result<(), BoxError> {
     let garbage = unknown(1);
     let mut peer = RawRelay::connect(&victim, 1_145).await?;
     peer.start().await?;
-    peer.send(&TxRelayMessage::Have(vec![(garbage, 200)]))
+    peer.send(&TxRelayMessage::Have(vec![(garbage, 200, Amount::zero())]))
         .await?;
     peer.asked(garbage).await?;
     peer.send(&TxRelayMessage::Tx {
@@ -1884,7 +1849,11 @@ async fn an_undecodable_body_closes_the_connection() -> Result<(), BoxError> {
     let mut trailing = RawRelay::connect(&victim, 1_146).await?;
     trailing.start().await?;
     trailing
-        .send(&TxRelayMessage::Have(vec![(id(&tx), size(&tx) + 1)]))
+        .send(&TxRelayMessage::Have(vec![(
+            id(&tx),
+            size(&tx) + 1,
+            tx.miner_fee,
+        )]))
         .await?;
     trailing.asked(id(&tx)).await?;
     trailing

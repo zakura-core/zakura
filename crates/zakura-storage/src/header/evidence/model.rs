@@ -147,7 +147,7 @@ pub struct OwnerModel {
     ops: BTreeMap<OpId, ReplayOp>,
     permits: BTreeSet<OpId>,
     leases: BTreeMap<SourceId, ReplayLease>,
-    continuations: BTreeMap<SourceId, ContinuationState>,
+    continuations: BTreeMap<LeaseKey, ContinuationState>,
     class_waiters: ClassWaiters,
     last_lease_id: u64,
     /// Acquires that continued from a cached path, which `continuation_hits`
@@ -490,11 +490,8 @@ impl OwnerModel {
             LeaseFact::RetentionEnded { lease, why } => {
                 let cached = self
                     .continuations
-                    .get(&lease.peer)
-                    .filter(|cached| cached.lease == *lease)
+                    .remove(lease)
                     .ok_or_else(|| unknown(Owner::Continuation(*lease)))?;
-                let cached = cached.clone();
-                self.continuations.remove(&lease.peer);
                 match why {
                     RetentionEnd::Continued { into } => {
                         if open.continuing.is_some() || *into <= self.last_lease_id {
@@ -516,13 +513,13 @@ impl OwnerModel {
                 let ended = self.end_path(txn, lease, open)?;
                 // Only a path with headers left is cached.
                 if !matches!(position, PathPosition::Retained { .. })
-                    || self.continuations.contains_key(&lease.peer)
+                    || self.continuations.contains_key(lease)
                 {
                     return Err(unexpected());
                 }
                 let state = &ended.lease.state;
                 self.continuations.insert(
-                    lease.peer,
+                    *lease,
                     ContinuationState {
                         lease: *lease,
                         scope: state.scope,
@@ -854,10 +851,7 @@ impl OwnerModel {
                     }));
                 };
                 let state = &ended.lease.state;
-                let cached = self
-                    .continuations
-                    .get(&lease.peer)
-                    .filter(|c| c.lease == *lease);
+                let cached = self.continuations.get(lease);
                 let advanced = match state.position {
                     PathPosition::Retained { next } => next.saturating_add(u64::from(*count)),
                     PathPosition::Complete => ended.lease.retained,
@@ -916,11 +910,7 @@ impl OwnerModel {
                 actual
                     .continuations
                     .iter()
-                    .find(|cached| {
-                        self.continuations
-                            .get(&cached.lease.peer)
-                            .is_none_or(|known| known.lease != cached.lease)
-                    })
+                    .find(|cached| !self.continuations.contains_key(&cached.lease))
                     .map(|cached| Owner::Continuation(cached.lease))
             });
         if let Some(owner) = unknown {

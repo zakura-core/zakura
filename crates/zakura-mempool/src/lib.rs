@@ -17,7 +17,7 @@ pub mod storage;
 #[cfg(test)]
 mod arbitrary;
 
-pub use config::Config;
+pub use config::{Config, ShieldedPool};
 pub use error::MempoolError;
 pub use storage::{
     standardness, EffectsRejection, ExactTipRejectionError, NonStandardTransactionError,

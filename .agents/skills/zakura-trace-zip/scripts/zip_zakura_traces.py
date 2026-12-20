@@ -18,6 +18,7 @@ TRACE_FILE_NAMES = {
     "conn.jsonl",
     "handshake.jsonl",
     "discovery.jsonl",
+    # Written by v1.9.0 and older nodes, which carried legacy requests over P2P v2.
     "legacy_request.jsonl",
 }
 

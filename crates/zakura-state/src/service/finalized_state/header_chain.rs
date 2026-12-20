@@ -69,6 +69,10 @@ const FINALITY_WITNESS_LIMIT: usize = 2 * FINALITY_HISTORY_LIMIT + 1_000;
 const TOMBSTONE_LIMIT: usize = 65_536;
 const RECONSTRUCTION_PROGRESS_KEY: &[u8] = b"reconstruction-progress-v1";
 const RETAINED_PATH_LEASE_IDLE: Duration = Duration::from_secs(30);
+/// Most cached continuations one peer keeps, one for each of the two header sync
+/// subscriptions a session may hold at once. With one per peer, two subscriptions
+/// taking turns displace each other, and every page walks the ancestry again.
+const MAX_PEER_CONTINUATIONS: usize = 2;
 
 #[cfg(test)]
 thread_local! {
@@ -985,7 +989,7 @@ struct RetainedPathLeaseRegistry {
     general_capacity: Option<ServingCapacitySignal>,
     fallback_capacity: Option<ServingCapacitySignal>,
     // Idle hash indexes hold no serving capacity, retention roots, or disk snapshots.
-    continuations: HashMap<SourceId, CanonicalHeaderPathCursor>,
+    continuations: Vec<CanonicalHeaderPathCursor>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1041,7 +1045,9 @@ struct CanonicalHeaderPathCursor {
 }
 
 impl CanonicalHeaderPathCursor {
-    fn lease(&self) -> RetainedPathLease {
+    /// The lease this cursor backs, reporting the retained headers its
+    /// acquisition `walked`.
+    fn lease(&self, walked: u32) -> RetainedPathLease {
         RetainedPathLease {
             lease_id: self.lease_id,
             peer: self.peer,
@@ -1050,6 +1056,7 @@ impl CanonicalHeaderPathCursor {
             common_ancestor: self.common_ancestor,
             scope: self.scope,
             idle_deadline: self.idle_deadline,
+            walked,
         }
     }
 }
@@ -1064,6 +1071,8 @@ struct RetainedPathLeaseSpec {
     position: CanonicalHeaderPathPosition,
     retained_path: Arc<[block::Hash]>,
     capacity: RetainedPathCapacity,
+    /// Retained headers the acquisition walked; see [`RetainedPathLease::walked`].
+    walked: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1325,7 +1334,7 @@ impl RetainedPathLeaseRegistry {
             idle_deadline: now + RETAINED_PATH_LEASE_IDLE,
             capacity: spec.capacity,
         };
-        let lease = cursor.lease();
+        let lease = cursor.lease(spec.walked);
         self.by_peer.insert(spec.peer, cursor);
         RetainedPathLeaseOutcome::Acquired(Box::new(lease))
     }
@@ -1377,18 +1386,27 @@ impl RetainedPathLeaseRegistry {
             .remove_peer(peer)
             .expect("the completed lease was checked above");
         if cursor.position != CanonicalHeaderPathPosition::Complete {
-            // Bound cached indexes separately from active leases. Eviction only requires
-            // a later requester to reconstruct its path, so idle peers cannot veto it.
-            if self.continuations.len() >= MAX_RETAINED_PATH_LEASES {
+            // Bound cached indexes separately from active leases, and per peer. Eviction
+            // only requires a later requester to reconstruct its path, so idle peers
+            // cannot veto it.
+            let peer_full = self
+                .continuations
+                .iter()
+                .filter(|cached| cached.peer == peer)
+                .count()
+                >= MAX_PEER_CONTINUATIONS;
+            if peer_full || self.continuations.len() >= MAX_RETAINED_PATH_LEASES {
                 let oldest = self
                     .continuations
                     .iter()
-                    .min_by_key(|(_, cursor)| cursor.lease_id)
-                    .map(|(peer, _)| *peer)
+                    .enumerate()
+                    .filter(|(_, cached)| !peer_full || cached.peer == peer)
+                    .min_by_key(|(_, cached)| cached.lease_id)
+                    .map(|(index, _)| index)
                     .expect("a full continuation cache is nonempty");
-                self.continuations.remove(&oldest);
+                self.continuations.swap_remove(oldest);
             }
-            self.continuations.insert(peer, cursor);
+            self.continuations.push(cursor);
         }
         true
     }
@@ -1643,13 +1661,45 @@ impl HeaderChainReader {
             .writer
             .lock()
             .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
-        if self.store.header_node(parent_hash)?.is_none() {
+        if self
+            .store
+            .header_node_hashed_without_reasons(parent_hash)?
+            .is_none()
+        {
             return Ok(None);
         }
         self.store
             .validation_context(parent_hash, self.config.network())
             .map(Some)
             .map_err(HeaderChainStoreError::Store)
+    }
+
+    pub(crate) fn retained_header_frontier(
+        &self,
+        hash: block::Hash,
+    ) -> Result<Option<(Frontier, zakura_header_chain::HeaderRules)>, HeaderChainStoreError> {
+        let Some(frontier) = self.graph_frontier(hash)? else {
+            return Ok(None);
+        };
+        let rules = zakura_header_chain::HeaderRules::from_engine_config(&self.config)
+            .map_err(|_| HeaderChainStoreError::Incoherent("invalid header preparation rules"))?;
+        Ok(Some((frontier, rules)))
+    }
+
+    fn graph_frontier(&self, hash: block::Hash) -> Result<Option<Frontier>, HeaderChainStoreError> {
+        let _writer = self
+            .store
+            .writer
+            .lock()
+            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+        let engine = self
+            .transition_engine
+            .lock()
+            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+        Ok(engine
+            .graph()
+            .header_node(hash)
+            .map(|node| Frontier::new(node.height, node.hash)))
     }
 
     pub(crate) fn selected_tip(&self) -> Result<Frontier, HeaderChainStoreError> {
@@ -2258,7 +2308,9 @@ impl HeaderChainReader {
                 .finalized_frontier(spec.target.hash)?
                 != Some(spec.target)
         {
-            return Ok(RetainedPathLeaseOutcome::TargetNotRetained);
+            return Ok(RetainedPathLeaseOutcome::TargetNotRetained {
+                walked: spec.walked,
+            });
         }
         // Hash ancestry is immutable, but retention can evict this path before the page read.
         // Serving cursors never protect peer-selected forks from local retention policy.
@@ -2331,20 +2383,31 @@ impl HeaderChainReader {
         {
             return Ok(RetainedPathLeaseOutcome::Busy);
         }
-        let continuation = self
-            .leases
-            .lock()
-            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?
-            .continuations
-            .remove(&peer);
+        // A miss leaves the peer's other cursors for its other subscription.
+        let continuation = {
+            let mut leases = self
+                .leases
+                .lock()
+                .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+            leases
+                .continuations
+                .iter()
+                .enumerate()
+                .filter(|(_, cursor)| {
+                    cursor.peer == peer
+                        && cursor.session_id == session_id
+                        && cursor.target.hash == target_tip_hash
+                        && locator_hashes == [cursor.last_frontier.hash]
+                })
+                .min_by_key(|(_, cursor)| cursor.lease_id)
+                .map(|(index, _)| index)
+                .map(|index| leases.continuations.swap_remove(index))
+        };
         if let Some(cursor) = continuation.filter(|cursor| {
-            cursor.session_id == session_id
-                && cursor.target.hash == target_tip_hash
-                && locator_hashes == [cursor.last_frontier.hash]
-                // A continuation cannot extend the range that its admitted class permits.
-                && (capacity == RetainedPathCapacity::General
-                    || RetainedPathCapacity::for_range(cursor.last_frontier, cursor.target)
-                        == RetainedPathCapacity::Bounded)
+            // A continuation cannot extend the range that its admitted class permits.
+            capacity == RetainedPathCapacity::General
+                || RetainedPathCapacity::for_range(cursor.last_frontier, cursor.target)
+                    == RetainedPathCapacity::Bounded
         }) {
             return self.commit_path_lease(
                 reservation,
@@ -2357,6 +2420,7 @@ impl HeaderChainReader {
                     position: cursor.position,
                     retained_path: cursor.retained_path,
                     capacity,
+                    walked: 0,
                 },
             );
         }
@@ -2370,8 +2434,8 @@ impl HeaderChainReader {
                     .then_some(crate::constants::MAX_HEADER_SYNC_HEIGHT_RANGE),
             )? {
                 serving_snapshot::RetainedAncestry::Path(path) => path,
-                serving_snapshot::RetainedAncestry::Pruned => {
-                    return Ok(RetainedPathLeaseOutcome::HistoryPruned)
+                serving_snapshot::RetainedAncestry::Pruned { walked } => {
+                    return Ok(RetainedPathLeaseOutcome::HistoryPruned { walked })
                 }
                 serving_snapshot::RetainedAncestry::BeyondReserve => {
                     return reservation.reject_beyond_reserve()
@@ -2379,11 +2443,12 @@ impl HeaderChainReader {
             },
             None => Vec::new(),
         };
+        let walked = serving_snapshot::walked(&path);
         let target = match path.first().copied() {
             Some(target) => target,
             None => match read.finalized_frontier(target_tip_hash)? {
                 Some(target) if target.height < snapshot.frontiers.finalized.height => target,
-                _ => return Ok(RetainedPathLeaseOutcome::TargetNotRetained),
+                _ => return Ok(RetainedPathLeaseOutcome::TargetNotRetained { walked }),
             },
         };
         path.reverse();
@@ -2410,7 +2475,7 @@ impl HeaderChainReader {
             }
         }
         let Some(common_ancestor) = common_ancestor else {
-            return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection);
+            return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection { walked });
         };
         if capacity == RetainedPathCapacity::Bounded
             && RetainedPathCapacity::for_range(common_ancestor, target)
@@ -2448,6 +2513,7 @@ impl HeaderChainReader {
                 position,
                 retained_path,
                 capacity,
+                walked,
             },
         )
     }
@@ -3113,7 +3179,10 @@ impl HeaderChainRuntime {
                 let mut validation_leases = Vec::new();
                 // A parent this store does not hold has no lease; the planner rejects its headers.
                 if engine.needs_validation_lease(event.parent_hash, context)
-                    && self.store.header_node(event.parent_hash)?.is_some()
+                    && self
+                        .store
+                        .header_node_hashed_without_reasons(event.parent_hash)?
+                        .is_some()
                 {
                     validation_leases.push(
                         self.store
@@ -4450,14 +4519,14 @@ impl HeaderChainStore {
                     .ok_or(HeaderChainStoreError::Incoherent(
                         "oversized reconciliation has an empty finalized chunk",
                     ))?;
-                self.reconcile_verified_path(config, chunk)?;
+                self.reconcile_verified_path(config, chunk, false)?;
                 self.reconcile_finalized(config, chunk_tip)?;
             }
-            self.reconcile_verified_path(config, restored_path)?;
+            self.reconcile_verified_path(config, restored_path, true)?;
         } else {
             let mut authoritative_path = finalized_path;
             authoritative_path.extend(restored_path);
-            self.reconcile_verified_path(config, authoritative_path)?;
+            self.reconcile_verified_path(config, authoritative_path, true)?;
             self.reconcile_finalized(config, full_state_finalized)?;
         }
 
@@ -4642,7 +4711,7 @@ impl HeaderChainStore {
                     .ok_or(HeaderChainStoreError::Incoherent(
                         "header reconstruction produced an empty chunk",
                     ))?;
-                self.reconcile_verified_path(config, chunk)?;
+                self.reconcile_verified_path(config, chunk, false)?;
                 progress.last_committed = chunk_tip;
                 progress.next_height = chunk_tip.height.next().unwrap_or(chunk_tip.height);
                 self.reconcile_finalized_with_progress(config, chunk_tip, Some(&progress))?;
@@ -4658,7 +4727,7 @@ impl HeaderChainStore {
 
         progress.phase = HeaderReconstructionPhaseDisk::RestoredPath;
         self.write_reconstruction_progress(&progress)?;
-        self.reconcile_verified_path(config, restored_path)?;
+        self.reconcile_verified_path(config, restored_path, true)?;
         progress.phase = HeaderReconstructionPhaseDisk::FinalAudit;
         self.write_reconstruction_progress(&progress)?;
         report_progress(HeaderReconstructionProgress {
@@ -4707,19 +4776,36 @@ impl HeaderChainStore {
         ))
     }
 
+    /// Resets the verified path to `authoritative_path`, above the finalized frontier.
+    ///
+    /// With `forget_unrestored`, it also forgets the verified bodies above the finalized frontier
+    /// that aren't on `authoritative_path`. Full state doesn't hold those bodies after a restart,
+    /// so block sync downloads them again, and their verdict can change: a newly configured
+    /// shielded pool freeze rejects a body that this node verified before. Startup restores the
+    /// verified side paths that full state still holds after this.
     fn reconcile_verified_path(
         &self,
         config: &EngineConfig,
         authoritative_path: Vec<VerifiedHeaderRef>,
+        forget_unrestored: bool,
     ) -> Result<(), HeaderChainStoreError> {
         struct Authority {
             event: zakura_header_chain::TransitionFingerprint,
             validation_context: [u8; 32],
+            unrestored_bodies: Vec<block::Hash>,
         }
 
         impl FullStateEvidenceAuthority for Authority {
             fn authorizes_full_state(&self, event: &TransitionEvent) -> bool {
                 event.fingerprint() == Some(self.event)
+            }
+
+            fn evicted_bodies(&self, event: &TransitionEvent) -> &[block::Hash] {
+                if self.authorizes_full_state(event) {
+                    &self.unrestored_bodies
+                } else {
+                    &[]
+                }
             }
 
             fn authorizes_validation_lease(&self, lease: &ValidationLease) -> bool {
@@ -4734,7 +4820,27 @@ impl HeaderChainStore {
                 .iter()
                 .map(|header| Frontier::new(header.height, header.hash)),
         );
-        if self.verified_projection()? == expected_projection {
+        let unrestored_bodies: Vec<block::Hash> = if forget_unrestored {
+            let restored: HashSet<block::Hash> = authoritative_path
+                .iter()
+                .map(|header| header.hash)
+                .collect();
+            self.load_header_nodes()?
+                .into_iter()
+                .filter(|node| {
+                    node.height > snapshot.frontiers.finalized.height
+                        && matches!(
+                            node.body_validation_state,
+                            zakura_header_chain::BodyValidationState::Verified { .. }
+                        )
+                        && !restored.contains(&node.hash)
+                })
+                .map(|node| node.hash)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if unrestored_bodies.is_empty() && self.verified_projection()? == expected_projection {
             return Ok(());
         }
         let mut hasher = Sha256::new();
@@ -4759,6 +4865,7 @@ impl HeaderChainStore {
                 .fingerprint()
                 .expect("startup reconciliation carries stable evidence"),
             validation_context: validation_context.context_digest(),
+            unrestored_bodies,
         };
         let context = TransitionContext {
             config,
@@ -6357,6 +6464,23 @@ impl HeaderChainStore {
         &self,
         hash: block::Hash,
     ) -> Result<Option<(HeaderNode, zakura_header_chain::HashedHeader)>, StoreError> {
+        self.header_node_hashed_inner(hash, true)
+    }
+
+    /// Like [`Self::header_node_hashed`], without scanning `HEADER_ELIGIBILITY_ROOT` for callers
+    /// that only consume header identity, linkage, work, and height fields.
+    fn header_node_hashed_without_reasons(
+        &self,
+        hash: block::Hash,
+    ) -> Result<Option<(HeaderNode, zakura_header_chain::HashedHeader)>, StoreError> {
+        self.header_node_hashed_inner(hash, false)
+    }
+
+    fn header_node_hashed_inner(
+        &self,
+        hash: block::Hash,
+        load_direct_reasons: bool,
+    ) -> Result<Option<(HeaderNode, zakura_header_chain::HashedHeader)>, StoreError> {
         #[cfg(test)]
         TEST_HEADER_NODE_DISK_READS.with(|reads| {
             reads.set(
@@ -6380,7 +6504,11 @@ impl HeaderChainStore {
                 if value.hash != hash {
                     return Err(StoreError::Incoherent("node key/hash mismatch"));
                 }
-                let reasons = self.direct_reasons(hash).map_err(store_error)?;
+                let reasons = if load_direct_reasons {
+                    self.direct_reasons(hash).map_err(store_error)?
+                } else {
+                    Vec::new()
+                };
                 let evidence = hashed.clone();
                 value
                     .into_domain_hashed(hashed, reasons)
@@ -6430,7 +6558,7 @@ impl HeaderChainStore {
     ) -> Result<ValidationLease, StoreError> {
         let metadata = self.metadata()?;
         let (parent_node, parent_header) = self
-            .header_node_hashed(parent)?
+            .header_node_hashed_without_reasons(parent)?
             .ok_or(StoreError::Incoherent("validation parent is not retained"))?;
         let parent_frontier = Frontier::new(parent_node.height, parent);
         let mut predecessors = vec![(parent_frontier, parent_header)];
@@ -6591,7 +6719,9 @@ fn authenticated_context_headers_with_hashes(
 > {
     let staged_parent = staged_nodes.and_then(|nodes| nodes.get(&parent).copied());
     let stored_parent = if staged_parent.is_none() {
-        store.header_node(parent)?
+        store
+            .header_node_hashed_without_reasons(parent)?
+            .map(|(node, _)| node)
     } else {
         None
     };
@@ -6611,7 +6741,7 @@ fn authenticated_context_headers_with_hashes(
             .map_err(|_| StoreError::Incoherent("validation context height underflow"))?;
         let staged_node = staged_nodes.and_then(|nodes| nodes.get(&current_hash).copied());
         let stored_node = if staged_node.is_none() {
-            store.header_node_hashed(current_hash)?
+            store.header_node_hashed_without_reasons(current_hash)?
         } else {
             None
         };

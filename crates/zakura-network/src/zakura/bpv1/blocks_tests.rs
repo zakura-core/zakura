@@ -17,20 +17,27 @@ use zakura_chain::{
 };
 use zakura_node_services::body_claims::SharedBodyClaims;
 use zakura_quic::NodeId;
-use zakura_rt::{collections::HashSet, time::Instant};
+use zakura_rt::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use super::{
     blocks::*,
     codec::{encode_body, EncodedBody},
     commitment::commitment_script,
+    config::ZakuraBpv1Config,
     paths::{PathDirection, PathEstimate, PeerPaths, DEFAULT_UNMEASURED_RATE_BPS},
     peer::{PartAuth, PeerConfig},
     ports::BlockFallbackPort,
-    profile::{Coding, Profile},
+    profile::{
+        Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
+    },
     proposer::*,
     test_support::{
-        admit_meta, admit_work, assert_claim_precedes_admission, build_v6_coinbase, commit_work,
-        make_envelope, node_id, Adversary, LinkProfile, MachineMesh, TEST_TIP_HASH,
+        admit_meta, admit_meta_seeded, admit_work, assert_claim_precedes_admission,
+        build_v6_coinbase, commit_work, make_envelope, node_id, Adversary, LinkProfile,
+        MachineMesh, TEST_TIP_HASH,
     },
     tree::VerifiedPart,
     unknown_parent::UnknownParentVerdict,
@@ -97,13 +104,16 @@ fn admit(
 fn observe(table: &mut BlockTable, now: Instant, peer: NodeId, rtt_ms: u64, rate_in: u64) {
     table.step(
         now,
-        BlockInput::PathObserved {
-            peer,
-            estimate: PathEstimate {
-                min_rtt: Some(Duration::from_millis(rtt_ms)),
-                rate_in: Some(rate_in),
-                rate_out: None,
-            },
+        BlockInput::PathsObservedBatch {
+            estimates: vec![(
+                peer,
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(rtt_ms)),
+                    rate_in: Some(rate_in),
+                    rate_out: None,
+                    loss_ppm: None,
+                },
+            )],
         },
     );
 }
@@ -644,6 +654,189 @@ fn bpv1_75_running_unknown_parent_checks_never_refuse_viable_metadata() {
     table.assert_invariants();
 }
 
+/// Steps `MetaReceived` for `envelope` from `peer`, then answers its header
+/// admission with an unknown parent. The step starts the unknown-parent
+/// checks of a held entry.
+fn park_checking(
+    table: &mut BlockTable,
+    now: Instant,
+    envelope: Box<MetaEnvelope>,
+    peer: NodeId,
+) -> BlockStep {
+    let received = table.step(
+        now,
+        BlockInput::MetaReceived {
+            envelope,
+            from_peer: peer,
+            session_gen: 1,
+        },
+    );
+    header_result(
+        table,
+        now,
+        &received,
+        HeaderAdmissionResult::MissingParent {
+            parent_hash: block::Hash([0xEE; 32]),
+        },
+    )
+}
+
+/// Unknown-parent checks hold a copy of the envelope until their verdict.
+/// The entry's charge covers that copy while the entry lives. An entry that
+/// ages out during its checks leaves its envelope's bytes charged until the
+/// verdict.
+#[test]
+fn a_pending_entry_aged_out_during_its_checks_stays_charged_until_their_verdict() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    let block_id = block::Hash([0xF3; 32]);
+    let envelope = make_envelope(block_id, coding, [0xAA; 32], node_id(2));
+    // Widening usize to u64 is lossless on supported targets.
+    let bytes = envelope.estimated_bytes() as u64;
+    let checking = park_checking(&mut table, now, envelope, node_id(2));
+    assert_eq!(table.retained_bytes(), bytes);
+    table.assert_invariants();
+
+    let later = now + PENDING_META_AGE;
+    let aged = tick(&mut table, later, &[]);
+    assert!(aged
+        .events
+        .contains(&BlockEvent::MetaPendingAged { block_id }));
+    assert_eq!(table.pending_meta_len(), 0);
+    assert_eq!(table.retained_bytes(), bytes, "the running checks' copy");
+    table.assert_invariants();
+
+    unknown_parent_checked(&mut table, later, &checking, UnknownParentVerdict::Park);
+    assert_eq!(table.retained_bytes(), 0);
+    table.assert_invariants();
+}
+
+/// An entry evicted during its unknown-parent checks frees its count at
+/// once, and its envelope's bytes at the checks' verdict.
+#[test]
+fn a_pending_entry_evicted_during_its_checks_stays_charged_until_their_verdict() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    let envelope = |peer: u8, index: u8| {
+        let mut id = [0xF4; 32];
+        (id[0], id[1]) = (peer, index);
+        make_envelope(block::Hash(id), coding, [0xAA; 32], node_id(1))
+    };
+    // Widening usize to u64 is lossless on supported targets.
+    let bytes = envelope(0, 0).estimated_bytes() as u64;
+    // Sixteen peers fill the pending count, and every entry's checks run.
+    let peers = MAX_PENDING_META_COUNT / MAX_PENDING_META_PER_PEER;
+    let mut checking = HashMap::new();
+    for peer in 0..peers {
+        // Narrowing is lossless: the pending count bounds both indices.
+        let (peer, max) = (peer as u8 + 10, MAX_PENDING_META_PER_PEER as u8);
+        for index in 0..max {
+            let step = park_checking(&mut table, now, envelope(peer, index), node_id(peer));
+            checking.insert(envelope(peer, index).block_id, step);
+        }
+    }
+    let full = table.retained_bytes();
+    assert_eq!(full, MAX_PENDING_META_COUNT as u64 * bytes);
+
+    let newcomer = park_checking(&mut table, now, envelope(0xF0, 0), node_id(0xF0));
+    let evicted = newcomer
+        .events
+        .iter()
+        .find_map(|e| match e {
+            BlockEvent::MetaPendingDropped { block_id } => Some(*block_id),
+            _ => None,
+        })
+        .expect("the heaviest peer loses its oldest entry");
+    assert_eq!(table.pending_meta_len(), MAX_PENDING_META_COUNT);
+    assert_eq!(
+        table.retained_bytes(),
+        full + bytes,
+        "the evicted checks' copy"
+    );
+    table.assert_invariants();
+
+    unknown_parent_checked(
+        &mut table,
+        now,
+        &checking[&evicted],
+        UnknownParentVerdict::Park,
+    );
+    assert_eq!(table.retained_bytes(), full);
+    table.assert_invariants();
+}
+
+/// decision-23: the pending budget holds four maximum envelopes while their
+/// unknown-parent checks run.
+#[test]
+fn four_maximum_envelopes_fit_the_pending_budget_while_their_checks_run() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    let coding = Profile::W2.derive_coding(64, 2).unwrap();
+    for peer in 2..6 {
+        let mut envelope = make_envelope(block::Hash([peer; 32]), coding, [0xAA; 32], node_id(1));
+        // The largest header, paths, and the coinbase that fills the rest of
+        // a maximum block: the count prefix is one byte.
+        envelope.header_bytes.resize(W2_MAX_HEADER_BYTES, 0);
+        let body = usize::try_from(coding.body_bytes).unwrap();
+        let coinbase = W2_MAX_COINBASE_BYTES - W2_MAX_HEADER_BYTES - 1 - body;
+        envelope.binding.coinbase = vec![0x01; coinbase];
+        envelope.binding.txid_siblings = vec![[0; 32]; W2_MAX_COMMITMENT_PATH_DEPTH];
+        envelope.binding.auth_siblings = vec![[0; 32]; W2_MAX_COMMITMENT_PATH_DEPTH];
+        assert!(envelope.estimated_bytes() > MetaEnvelope::MAX_ESTIMATED_BYTES - 8 * 1024);
+        let parked = park_checking(&mut table, now, envelope, node_id(peer));
+        assert!(parked
+            .outputs
+            .iter()
+            .any(|o| matches!(o, BlockOutput::CheckUnknownParent { .. })));
+        assert!(parked
+            .events
+            .iter()
+            .all(|e| !matches!(e, BlockEvent::MetaPendingDropped { .. })));
+    }
+    assert_eq!(table.pending_meta_len(), 4);
+    table.assert_invariants();
+}
+
+/// A local solve ends a peer copy's admission while its commitment check
+/// runs. The check holds a copy of the envelope, so the admitting budget
+/// keeps the envelope's bytes charged until the check's verdict.
+#[test]
+fn a_local_solve_during_a_commitment_check_keeps_its_envelope_charged() {
+    let encoded = encode_body(&Profile::TINY, &[0x22; 128], 2).unwrap();
+    let block_id = block::Hash([44; 32]);
+    let envelope = || make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1));
+    // Widening usize to u64 is lossless on supported targets.
+    let bytes = envelope().estimated_bytes() as u64;
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let received = receive(&mut table, now, envelope());
+    let checking = header_result(
+        &mut table,
+        now,
+        &received,
+        HeaderAdmissionResult::Admitted {
+            height: 1,
+            parent_hash: TEST_TIP_HASH,
+        },
+    );
+    table.step(
+        now,
+        BlockInput::BlockAdmittedLocal {
+            height: 1,
+            envelope: envelope(),
+            parts: encoded.parts.clone(),
+        },
+    );
+    let solved = table.retained_bytes();
+    table.assert_invariants();
+
+    commitment_ok(&mut table, now, &checking);
+    assert_eq!(table.retained_bytes(), solved - bytes);
+    table.assert_invariants();
+}
+
 /// A made-up header with an unknown parent costs its sender only bytes, so
 /// waiting metadata is bounded per peer and per node (bpv1-11), and it never
 /// costs viable metadata its place (bpv1-75). Here sixteen peers fill the
@@ -1116,6 +1309,332 @@ fn scenario_equal_height_forks_and_stale_headerchain_completion() {
     table.assert_invariants();
 }
 
+/// Root cause of the multi-stripe `Want` overcommit: every stripe that one
+/// input planned read the same snapshot, so each stripe spent the peer's
+/// whole window again: two stripes took 4 parts each from a 4-part window.
+/// The planner now counts the table's own claims, so the stripes share one
+/// window.
+#[test]
+fn one_announce_plans_every_stripe_against_one_window() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x61; 32]);
+    let coding = Profile::TINY.derive_coding(200, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k), (2, 4));
+    let part = u64::from(coding.part_bytes);
+    let peer = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x66; 32]);
+    // 2 x BDP holds 16 parts, so only the window limits the plan.
+    observe(&mut table, now, peer, 100, 80 * part);
+    let all = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let s = announce(
+        &mut table,
+        now,
+        peer,
+        block_id,
+        all,
+        &[pull_window(peer, 4)],
+    );
+    assert_eq!(granted_slots(&s, peer).len(), 4);
+    table.assert_invariants();
+}
+
+/// A stripe with `k` parts held or pending plans nothing on later
+/// announcements: the table skips its room and plan, and the stripe stops
+/// waiting for the room of a peer it waited on before.
+#[test]
+fn announcements_for_a_fully_pending_stripe_grant_nothing() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x63; 32]);
+    let coding = Profile::TINY.derive_coding(200, 2).unwrap();
+    let (full, free) = (node_id(10), node_id(11));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x67; 32]);
+    for peer in [full, free] {
+        observe(
+            &mut table,
+            now,
+            peer,
+            100,
+            80 * u64::from(coding.part_bytes),
+        );
+    }
+    let all: Vec<u32> = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    // `full` has no room, so every stripe waits for it.
+    let s = announce(
+        &mut table,
+        now,
+        full,
+        block_id,
+        all.clone(),
+        &[pull_window(full, 0)],
+    );
+    assert!(granted_slots(&s, full).is_empty());
+    let states = [pull_window(full, 0), pull_window(free, 16)];
+    let s = announce(&mut table, now, free, block_id, all.clone(), &states);
+    // `free` takes every part each stripe lacks; the padding needs none.
+    assert!(!granted_slots(&s, free).is_empty());
+    // Room on `full` now plans nothing: every slot is pending from `free`.
+    let states = [pull_window(full, 16), pull_window(free, 0)];
+    let s = announce(&mut table, now, full, block_id, all, &states);
+    assert!(granted_slots(&s, full).is_empty());
+    assert!(granted_slots(&s, free).is_empty());
+    table.assert_invariants();
+}
+
+/// Root cause of the stale-snapshot `Want` overcommit: a session counts a
+/// grant only once it takes the `GrantPull`, so a second input planned
+/// against a snapshot with nothing ahead and spent the 2 x BDP cap again.
+/// The planner now counts the grants the table already made.
+#[test]
+fn a_stale_snapshot_still_counts_the_tables_earlier_grants() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x62; 32]);
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    assert_eq!((coding.stripes, coding.k), (1, 64));
+    let part = u64::from(coding.part_bytes);
+    let peer = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    admit(&mut table, now, block_id, coding, [0x66; 32]);
+    // 2 x BDP holds 16 parts.
+    observe(&mut table, now, peer, 100, 80 * part);
+    let stale = [pull_window(peer, 32)];
+    let first = announce(&mut table, now, peer, block_id, (0..10).collect(), &stale);
+    assert_eq!(granted_slots(&first, peer).len(), 10);
+    let second = announce(&mut table, now, peer, block_id, (10..40).collect(), &stale);
+    assert_eq!(
+        granted_slots(&second, peer).len(),
+        6,
+        "the second plan fills only the rest of the cap"
+    );
+    table.assert_invariants();
+}
+
+/// A session's later push batch arrives behind the parts it already owes,
+/// so it turns late after them. Its late time once ignored them, so a
+/// holder's second batch turned late while its first still crossed the link.
+#[test]
+fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
+    let coding = Profile::TINY.derive_coding(2_048, 2).unwrap();
+    assert_eq!(coding.part_bytes, 32);
+    let block_id = block::Hash([0xAB; 32]);
+    let p = node_id(2);
+    let t0 = Instant::now();
+    let target = coding.wire_index(1, 0).unwrap();
+    // Whether the push of `target` turns late 200 ms after its flag, behind
+    // flagged pushes of stripe 0's `ahead` slots.
+    let late_at_200ms = |ahead: u32| {
+        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+        admit(&mut table, t0, block_id, coding, [0xAB; 32]);
+        // 10 ms and 1 KB/s: one 32-byte part arrives in 42 ms. A holder push
+        // turns late at the later of 84 ms and the 170 ms holder deadline.
+        // Slow peers keep the stall interval, and so repair, far off.
+        for (peer, rtt, rate) in [
+            (p, 10, 1_000),
+            (node_id(23), 500, 1_000),
+            (node_id(24), 500, 1_000),
+        ] {
+            observe(&mut table, t0, peer, rtt, rate);
+        }
+        let flag = |table: &mut BlockTable, indices: Vec<u32>| {
+            table.step(
+                t0,
+                BlockInput::PushFlagged {
+                    peer: p,
+                    session_gen: 1,
+                    block_id,
+                    indices,
+                    relay: false,
+                    live: true,
+                },
+            );
+        };
+        if ahead > 0 {
+            flag(
+                &mut table,
+                (0..ahead)
+                    .map(|slot| coding.wire_index(0, slot).unwrap())
+                    .collect(),
+            );
+        }
+        flag(&mut table, vec![target]);
+        table.assert_invariants();
+        let s = tick(&mut table, t0 + Duration::from_millis(200), &[]);
+        assert!(!s
+            .events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { .. })));
+        s.events.iter().any(
+            |e| matches!(e, BlockEvent::PullLate { peer, stripe: 1, slot: 0, .. } if *peer == p),
+        )
+    };
+    assert!(late_at_200ms(0), "a lone part turns late at 170 ms");
+    assert!(
+        !late_at_200ms(4),
+        "four parts ahead delay the batch past 200 ms"
+    );
+}
+
+/// Every slot of `block_id` that the step grants `to`.
+fn granted_on(step: &BlockStep, to: NodeId, block: block::Hash) -> Vec<u32> {
+    step.outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::GrantPull {
+                peer,
+                block_id,
+                requested,
+                ..
+            } if *peer == to && *block_id == block => Some(requested.iter().collect::<Vec<u32>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// F-993: blocks share a peer's pull room, so block B waits while block A
+/// holds the room. A part of A from that peer frees room, and the table
+/// plans B with it, not only A's stripe.
+#[test]
+fn room_freed_on_one_block_plans_another_that_waits_for_it() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x55; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let (a, b) = (block::Hash([0x71; 32]), block::Hash([0x72; 32]));
+    let p = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    table.step(
+        now,
+        BlockInput::TipHeight {
+            height: 99,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    admit_block(&mut table, now, a, 100, coding, encoded.part_root);
+    admit_block(&mut table, now, b, 101, coding, [0x72; 32]);
+    // 2 x BDP holds 16 parts, so only the window limits the plans.
+    observe(&mut table, now, p, 100, 80 * u64::from(coding.part_bytes));
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    let need = sources.len() as u32;
+    assert!(need >= 2);
+    let s = announce(
+        &mut table,
+        now,
+        p,
+        a,
+        sources.clone(),
+        &[pull_window(p, need)],
+    );
+    assert_eq!(granted_on(&s, p, a), sources);
+    // The session took A's grants, so its window is full and B waits.
+    let s = announce(&mut table, now, p, b, sources.clone(), &[pull_window(p, 0)]);
+    assert!(granted_on(&s, p, b).is_empty());
+    // A's first part frees one part of room, and B takes it.
+    let part = &encoded.parts[sources[0] as usize];
+    let _ = table.charge_part(now, &a, part.index(), p, 1, part.payload().len() as u64);
+    let s = table.step(
+        now,
+        BlockInput::InsertPart {
+            block_id: a,
+            part: part.clone(),
+            from_peer: p,
+            session_gen: 1,
+            auth: PartAuth::Want(1),
+            peer_states: vec![pull_window(p, 1)],
+        },
+    );
+    assert!(
+        granted_on(&s, p, a).is_empty(),
+        "A has all it needs pending"
+    );
+    assert_eq!(granted_on(&s, p, b).len(), 1, "B takes the freed room");
+    table.assert_invariants();
+}
+
+/// F-992: one tick both releases a late push and starts a repair round on
+/// the same stripe. The tick clears the round's claims before it plans, so
+/// it never erases a grant it just made, and it grants each slot once.
+#[test]
+fn a_tick_with_a_late_push_and_a_repair_grants_each_slot_once() {
+    let t0 = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let block_id = block::Hash([0x73; 32]);
+    let (p, q) = (node_id(10), node_id(11));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, t0, block_id, coding, [0x73; 32]);
+    for peer in [p, q] {
+        observe(&mut table, t0, peer, 10, 10_000_000);
+    }
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    // `p` flags every source slot, so `q`'s announcement plans nothing.
+    flag_push(&mut table, t0, p, block_id, sources.clone(), false);
+    let s = announce(
+        &mut table,
+        t0,
+        q,
+        block_id,
+        (0..coding.n).collect(),
+        &[pull_state(q)],
+    );
+    assert!(s.outputs.is_empty());
+    // By 5 s the pushes are late and the stripe has stalled.
+    let s = tick(&mut table, t0 + Duration::from_secs(5), &[pull_state(q)]);
+    assert!(s
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::RepairRound { round: 1, .. })));
+    let mut granted = granted_slots(&s, q);
+    let total = granted.len();
+    granted.sort_unstable();
+    granted.dedup();
+    assert_eq!(granted.len(), total, "a slot is granted twice in one tick");
+    assert_eq!(granted, sources);
+    table.assert_invariants();
+}
+
+/// F-995: a block in fallback owes nothing, so the pushes a peer flagged for
+/// it never hold that peer's pull room on another block.
+#[test]
+fn a_fallback_blocks_pushes_hold_no_pull_room() {
+    let t0 = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let (a, b) = (block::Hash([0x74; 32]), block::Hash([0x75; 32]));
+    let p = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    table.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 99,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    admit_block(&mut table, t0, a, 100, coding, [0x74; 32]);
+    // 10 ms and 1 KB/s: the pull cap is the 2-part floor, and a flagged
+    // push turns late long after the 1 ms before A's deadline.
+    observe(&mut table, t0, p, 10, 1_000);
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    assert!(sources.len() >= 2);
+    let deadline = t0 + RECONSTRUCTION_DEADLINE;
+    let t1 = deadline - Duration::from_millis(1);
+    flag_push(&mut table, t1, p, a, sources.clone(), false);
+    admit_block(&mut table, t1, b, 101, coding, [0x75; 32]);
+    tick(&mut table, deadline, &[]);
+    assert_eq!(table.block_phase(&a), Some(BlockPhase::Fallback));
+    assert_eq!(table.block_phase(&b), Some(BlockPhase::Collecting));
+    let s = announce(&mut table, deadline, p, b, sources, &[pull_state(p)]);
+    assert_eq!(
+        granted_on(&s, p, b).len(),
+        2,
+        "A's pushes no longer count ahead of B's pulls"
+    );
+    table.assert_invariants();
+}
+
 /// decision-21: an announcer's pull cap is twice its bandwidth-delay product,
 /// with a 2-part floor. With no estimate at all a peer routes on the
 /// unmeasured median: 0 RTT, so the floor. A later announcer then takes the
@@ -1200,6 +1719,36 @@ fn pull_cap_is_two_bdp_with_a_two_part_floor() {
     table.assert_invariants();
 }
 
+/// A holder's pushes count against its pull room, and a holder push turns
+/// late only after twice the holder's RTT plus the fanout grace.
+#[test]
+fn holder_pushes_count_against_pulls_and_keep_the_fanout_deadline() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x63; 32]);
+    let coding = Profile::TINY.derive_coding(160, 2).unwrap();
+    let peer = node_id(20);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x6a; 32]);
+    observe(&mut table, now, peer, 5, 1_000);
+    flag_push(&mut table, now, peer, block_id, vec![0, 1], false);
+    let snapshot = [pull_window(peer, super::peer::PULL_WINDOW)];
+    let step = announce(&mut table, now, peer, block_id, vec![coding.k], &snapshot);
+    assert!(granted_slots(&step, peer).is_empty());
+    let early = tick(&mut table, now + Duration::from_millis(25), &snapshot);
+    assert!(!early
+        .events
+        .iter()
+        .any(|event| matches!(event, BlockEvent::PushLate { .. })));
+    let late = table.next_deadline().unwrap();
+    assert!(late >= now + 2 * Duration::from_millis(5) + super::blocks::HOLDER_PUSH_LATE_GRACE);
+    let step = tick(&mut table, late, &snapshot);
+    assert!(step
+        .events
+        .iter()
+        .any(|event| matches!(event, BlockEvent::PushLate { .. })));
+    table.assert_invariants();
+}
+
 #[test]
 fn scenario_peer_paths_under_connection_churn() {
     let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
@@ -1210,13 +1759,16 @@ fn scenario_peer_paths_under_connection_churn() {
         let p = node_id(i);
         table.step(
             now,
-            BlockInput::PathObserved {
-                peer: p,
-                estimate: PathEstimate {
-                    min_rtt: Some(Duration::from_millis(u64::from(i) * 5)),
-                    rate_in: Some(u64::from(i) * 100_000),
-                    rate_out: Some(u64::from(i) * 100_000),
-                },
+            BlockInput::PathsObservedBatch {
+                estimates: vec![(
+                    p,
+                    PathEstimate {
+                        min_rtt: Some(Duration::from_millis(u64::from(i) * 5)),
+                        rate_in: Some(u64::from(i) * 100_000),
+                        rate_out: Some(u64::from(i) * 100_000),
+                        loss_ppm: None,
+                    },
+                )],
             },
         );
         live.insert(p);
@@ -1311,6 +1863,7 @@ fn scenario_proposer_reuse_recompute_entry_filter_solve_and_disconnect() {
             min_rtt: Some(Duration::from_millis(rtt)),
             rate_in: None,
             rate_out: Some(rate_out),
+            loss_ppm: None,
         };
         paths.observe(peer, estimate);
     }
@@ -1334,6 +1887,7 @@ fn scenario_proposer_reuse_recompute_entry_filter_solve_and_disconnect() {
     let stale = proposer.step(ProposerInput::EncodeDone {
         work_id: WorkId(999),
         encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     assert!(stale.outputs.is_empty());
 
@@ -1401,6 +1955,7 @@ fn proposer_does_not_publish_a_v5_coinbase_that_receivers_refuse() {
                 min_rtt: Some(Duration::from_millis(20)),
                 rate_in: None,
                 rate_out: Some(10_000_000),
+                loss_ppm: None,
             },
         );
     }
@@ -1436,7 +1991,13 @@ fn proposer_does_not_publish_a_v5_coinbase_that_receivers_refuse() {
         paths: Box::new(paths),
     });
     assert!(solved.outputs.is_empty(), "a v5 coinbase publishes nothing");
-    assert!(solved.events.is_empty());
+    assert_eq!(
+        solved.events,
+        [ProposerEvent::PublishSkipped {
+            block_id: block::Hash([0xCC; 32]),
+            reason: Bpv1PublishSkip::CoinbaseDecode,
+        }]
+    );
 }
 
 #[test]
@@ -1456,11 +2017,13 @@ fn tool4_sixteen_node_mesh_seeded_pull_converges_with_adversary_and_wrong_estima
         min_rtt: Some(Duration::from_millis(30)),
         rate_in: Some(1_000_000),
         rate_out: Some(1_000_000),
+        loss_ppm: None,
     };
     let wrong_fast_est = PathEstimate {
         min_rtt: Some(Duration::from_millis(10)),
         rate_in: Some(5_000_000),
         rate_out: Some(5_000_000),
+        loss_ppm: None,
     };
     let est = Some(fast_est);
 
@@ -1552,11 +2115,13 @@ fn bpv1_59_lying_and_empty_announcers_cannot_stop_honest_fetches() {
         min_rtt: Some(Duration::from_millis(60)),
         rate_in: Some(500_000),
         rate_out: Some(500_000),
+        loss_ppm: None,
     });
     let lying_est = Some(PathEstimate {
         min_rtt: Some(Duration::from_millis(5)),
         rate_in: Some(50_000_000),
         rate_out: Some(50_000_000),
+        loss_ppm: None,
     });
     for e in [1, 2] {
         mesh.connect(0, e, honest, honest, peer_cfg, honest_est, honest_est);
@@ -2202,6 +2767,223 @@ fn bpv1_57_fallback_blocks_yield_to_a_new_block_at_the_cap() {
     assert_eq!(table.block_phase(&h(60)), Some(BlockPhase::Retired));
 }
 
+/// mem-5: the `Propagation` reserve funds one assembled block per concurrent
+/// block until its verdict. A block retired while its verdict is owed still
+/// holds its assembled lease, so it keeps its slot from peer blocks until
+/// the verdict arrives. A local solve assembles nothing and still admits.
+#[test]
+fn mem5_a_retired_block_keeps_its_slot_until_its_verdict() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x56; 128], 2).unwrap();
+    let mut cfg = BlockConfig::for_profile(Profile::TINY);
+    cfg.max_concurrent_blocks = 1;
+    let mut table = BlockTable::new(cfg);
+    let verifying = block::Hash([0x71; 32]);
+    admit(
+        &mut table,
+        now,
+        verifying,
+        encoded.coding,
+        encoded.part_root,
+    );
+    let (verify, _) = assemble(&mut table, now, verifying, &encoded);
+
+    // A local solve takes the only slot and retires the verifying block.
+    let solved = block::Hash([0x72; 32]);
+    table.step(
+        now,
+        BlockInput::BlockAdmittedLocal {
+            height: 2,
+            envelope: make_envelope(solved, encoded.coding, encoded.part_root, node_id(1)),
+            parts: encoded.parts.clone(),
+        },
+    );
+    assert_eq!(table.block_phase(&verifying), Some(BlockPhase::Retired));
+    assert_eq!(table.block_phase(&solved), Some(BlockPhase::Done));
+
+    // The retired block's verdict is owed, so a peer block finds no slot.
+    let peer_block = || {
+        make_envelope(
+            block::Hash([0x73; 32]),
+            encoded.coding,
+            encoded.part_root,
+            node_id(1),
+        )
+    };
+    let try_admit = |table: &mut BlockTable| {
+        let received = receive(table, now, peer_block());
+        let admitted = header_result(
+            table,
+            now,
+            &received,
+            HeaderAdmissionResult::Admitted {
+                height: 3,
+                parent_hash: TEST_TIP_HASH,
+            },
+        );
+        commitment_ok(table, now, &admitted)
+    };
+    let refused = try_admit(&mut table);
+    assert!(
+        !refused
+            .events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::BlockAdmitted { .. })),
+        "an owed verdict holds the slot"
+    );
+    table.assert_invariants();
+
+    // The verdict frees the slot.
+    table.step(
+        now,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id: verifying,
+            verdict: VerifierVerdict::Valid,
+        },
+    );
+    let admitted = try_admit(&mut table);
+    assert!(admitted.events.contains(&BlockEvent::BlockAdmitted {
+        block_id: block::Hash([0x73; 32])
+    }));
+    table.assert_invariants();
+}
+
+/// mem-5: a block that passes its verification deadline falls back, but the
+/// verifier still holds its assembled block until the verdict. The verdict
+/// is owed, so it keeps a slot from peer blocks until it arrives.
+#[test]
+fn mem5_a_block_past_its_verification_deadline_keeps_its_slot_until_its_verdict() {
+    let t0 = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x57; 128], 2).unwrap();
+    let (coding, root) = (encoded.coding, encoded.part_root);
+    let mut cfg = BlockConfig::for_profile(Profile::TINY);
+    cfg.max_concurrent_blocks = 2;
+    let mut table = BlockTable::new(cfg);
+    let late = block::Hash([0x74; 32]);
+    admit(&mut table, t0, late, coding, root);
+    let (verify, _) = assemble(&mut table, t0, late, &encoded);
+
+    let at = t0 + VERIFY_DEADLINE;
+    let expired = tick(&mut table, at, &[]);
+    assert!(expired.events.contains(&BlockEvent::FallbackStarted {
+        block_id: late,
+        reason: FallbackReason::VerifyDeadline,
+    }));
+    table.assert_invariants();
+
+    // The owed verdict holds one of the two slots, so one peer block
+    // admits and the next finds no slot.
+    let first = block::Hash([0x75; 32]);
+    assert!(was_admitted(
+        &offer(&mut table, at, first, 2, coding, root),
+        first
+    ));
+    let second = block::Hash([0x76; 32]);
+    assert!(
+        !was_admitted(&offer(&mut table, at, second, 3, coding, root), second),
+        "the owed verdict holds a slot"
+    );
+    table.assert_invariants();
+
+    // The late verdict frees the slot and changes nothing else.
+    let verdict = table.step(
+        at,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id: late,
+            verdict: VerifierVerdict::Valid,
+        },
+    );
+    assert!(verdict.events.is_empty() && verdict.outputs.is_empty());
+    assert!(was_admitted(
+        &offer(&mut table, at, second, 3, coding, root),
+        second
+    ));
+    table.assert_invariants();
+}
+
+/// The parts a stripe job regenerates stay in the table, so the retained
+/// bytes, and the `Propagation` lease sized from them, count them.
+#[test]
+fn retained_bytes_count_the_parts_a_stripe_job_regenerates() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let block_id = block::Hash([0x77; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x58; 128], 2).unwrap();
+    assert_eq!(encoded.coding.stripes, 1);
+    admit(&mut table, now, block_id, encoded.coding, encoded.part_root);
+    let (_, check) = assemble(&mut table, now, block_id, &encoded);
+    table.step(
+        now,
+        BlockInput::StripeJobDone {
+            work_id: check,
+            block_id,
+            stripe: 0,
+            result: Ok(encoded.parts.clone()),
+        },
+    );
+    assert_eq!(table.retained_part_count(), encoded.parts.len());
+
+    let meta = make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1));
+    // Widening usize to u64 is lossless on supported targets.
+    let held = encoded
+        .parts
+        .iter()
+        .map(|part| part.payload().len() as u64)
+        .sum::<u64>()
+        + meta.estimated_bytes() as u64;
+    assert!(
+        table.retained_bytes() >= held,
+        "retained {} < held {held}",
+        table.retained_bytes()
+    );
+    table.assert_invariants();
+}
+
+/// A stripe job holds the parts it cloned until it reports. Retirement drops
+/// the table's copies, but the part buffer budget, and the retained bytes
+/// the `Propagation` lease covers, keep the job's parts charged until its
+/// `StripeJobDone`, so no new part reuses their bytes first.
+#[test]
+fn a_retired_blocks_stripe_job_keeps_its_parts_charged_until_it_reports() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let block_id = block::Hash([0x7A; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x5A; 128], 2).unwrap();
+    assert_eq!(encoded.coding.stripes, 1);
+    admit(&mut table, now, block_id, encoded.coding, encoded.part_root);
+    let (verify, check) = assemble(&mut table, now, block_id, &encoded);
+    let held = table.part_buffer_bytes();
+    assert!(held > 0);
+
+    table.step(
+        now,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id,
+            verdict: VerifierVerdict::Invalid,
+        },
+    );
+    assert_eq!(table.block_phase(&block_id), Some(BlockPhase::Retired));
+    assert_eq!(table.part_buffer_bytes(), held, "the check holds its parts");
+    assert_eq!(table.retained_bytes(), held);
+    table.assert_invariants();
+
+    table.step(
+        now,
+        BlockInput::StripeJobDone {
+            work_id: check,
+            block_id,
+            stripe: 0,
+            result: Ok(encoded.parts.clone()),
+        },
+    );
+    assert_eq!(table.part_buffer_bytes(), 0);
+    assert_eq!(table.retained_bytes(), 0);
+    table.assert_invariants();
+}
+
 /// A Valid verdict is terminal over a late failed stripe check: the block
 /// starts no fallback and no second verification (bpv1-44). The failed check
 /// still stops coded propagation (bpv1-41), so the encoding retires and its
@@ -2307,6 +3089,104 @@ fn bpv1_2_reused_encoding_keeps_c_and_each_solve_finds_its_light_client_root() {
     assert!(unknown.outputs.is_empty());
 }
 
+/// A failed encode ends the body's pending entry. Its templates get no
+/// commitment, a late completion for it is stale, and the next template for
+/// the body starts a fresh encode instead of joining the dead one.
+#[test]
+fn failed_encode_lets_the_next_template_for_its_body_encode() {
+    let body = vec![0x66; 128];
+    let body_identity = compute_body_identity(2, &body);
+    let mut proposer = ProposerState::new(ProposerConfig::new([0x33; 32], node_id(1)));
+    let build = |proposer: &mut ProposerState, id: u64| {
+        proposer.step(ProposerInput::TemplateBuilt {
+            template_id: TemplateId(id),
+            body_identity,
+            light_client_root: [0; 32],
+        })
+    };
+
+    let first = start_encode(&build(&mut proposer, 1).outputs).expect("a new body encodes");
+    assert!(
+        build(&mut proposer, 2).outputs.is_empty(),
+        "a template for the same body joins the encode"
+    );
+    let failed = proposer.step(ProposerInput::EncodeFailed { work_id: first });
+    assert!(
+        failed.outputs.is_empty(),
+        "the failed encode commits nothing"
+    );
+    let late = proposer.step(ProposerInput::EncodeDone {
+        work_id: first,
+        encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
+    });
+    assert!(
+        late.outputs.is_empty(),
+        "a completion after the failure is stale"
+    );
+    assert_eq!(proposer.prepared_bytes(), 0);
+
+    let retry = start_encode(&build(&mut proposer, 3).outputs)
+        .expect("the next template starts a fresh encode");
+    let done = proposer.step(ProposerInput::EncodeDone {
+        work_id: retry,
+        encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
+    });
+    let committed: Vec<TemplateId> = done
+        .outputs
+        .iter()
+        .filter_map(|o| match o {
+            ProposerOutput::SetCommitment { template_id, .. } => Some(*template_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        committed,
+        [TemplateId(3)],
+        "only the retry's template commits"
+    );
+}
+
+/// mem-5: the `Propagation` reserve funds `MAX_PREPARED_ENCODINGS` encodes
+/// in flight. A template for another body gets no encode until one of them
+/// ends, so the shell never holds more encode leases than the reserve covers.
+#[test]
+fn mem5_encodes_in_flight_stay_within_the_reserve() {
+    let mut proposer = ProposerState::new(ProposerConfig::new([0x44; 32], node_id(1)));
+    let build = |proposer: &mut ProposerState, body: u8| {
+        proposer.step(ProposerInput::TemplateBuilt {
+            template_id: TemplateId(u64::from(body)),
+            body_identity: compute_body_identity(2, &[body; 128]),
+            light_client_root: [0; 32],
+        })
+    };
+    let max = u8::try_from(MAX_PREPARED_ENCODINGS).unwrap();
+    let in_flight: Vec<WorkId> = (0..max)
+        .map(|body| start_encode(&build(&mut proposer, body).outputs).expect("room to encode"))
+        .collect();
+    assert!(
+        build(&mut proposer, max).outputs.is_empty(),
+        "a body past the bound gets no encode"
+    );
+
+    proposer.step(ProposerInput::EncodeFailed {
+        work_id: in_flight[0],
+    });
+    assert!(
+        start_encode(&build(&mut proposer, max).outputs).is_some(),
+        "an ended encode frees its place"
+    );
+}
+
+/// The work id of the `StartEncode` in `outputs`, if any.
+fn start_encode(outputs: &[ProposerOutput]) -> Option<WorkId> {
+    outputs.iter().find_map(|o| match o {
+        ProposerOutput::StartEncode { work_id } => Some(*work_id),
+        _ => None,
+    })
+}
+
 /// A proposer that built template 1 for `body` under `light_client_root`
 /// and encoded it on `profile`. Returns the proposer and its commitment.
 fn encoded_proposer(
@@ -2332,9 +3212,92 @@ fn encoded_proposer(
     let done = proposer.step(ProposerInput::EncodeDone {
         work_id,
         encoded: encode_body(profile, body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     let commitment = set_commitment(&done.outputs);
     (proposer, commitment)
+}
+
+/// F-988: a body's Merkle paths live in its prepared encoding. Encodes that
+/// finish out of order, then evictions, keep the paths of exactly the
+/// encodings the proposer still holds.
+#[test]
+fn template_paths_live_and_die_with_their_encoding() {
+    let mut proposer = ProposerState::new(ProposerConfig::new([0x22; 32], node_id(1)));
+    let body = |tag: u8| vec![tag; 64];
+    let paths = |tag: u8| TemplatePaths {
+        tx_count: 2,
+        txid_siblings: vec![[tag; 32]],
+        auth_siblings: vec![[tag; 32]],
+    };
+    let build = |proposer: &mut ProposerState, tag: u8| {
+        let built = proposer.step(ProposerInput::TemplateBuilt {
+            template_id: TemplateId(u64::from(tag)),
+            body_identity: compute_body_identity(2, &body(tag)),
+            light_client_root: [0; 32],
+        });
+        built
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                ProposerOutput::StartEncode { work_id } => Some(*work_id),
+                _ => None,
+            })
+            .expect("a new body starts an encode")
+    };
+    let finish = |proposer: &mut ProposerState, tag: u8, work_id| {
+        let done = proposer.step(ProposerInput::EncodeDone {
+            work_id,
+            encoded: encode_body(&Profile::TINY, &body(tag), 2).unwrap(),
+            paths: paths(tag),
+        });
+        set_commitment(&done.outputs).commitment_hash
+    };
+
+    // Bodies 1 and 2 encode at once, and 2 finishes first.
+    let (work_1, work_2) = (build(&mut proposer, 1), build(&mut proposer, 2));
+    let mut commitments = vec![(2, finish(&mut proposer, 2, work_2))];
+    commitments.push((1, finish(&mut proposer, 1, work_1)));
+    // Later bodies evict the oldest encodings.
+    for tag in 3..=u8::try_from(MAX_PREPARED_ENCODINGS + 2).unwrap() {
+        let work_id = build(&mut proposer, tag);
+        commitments.push((tag, finish(&mut proposer, tag, work_id)));
+
+        for &(tag, commitment_hash) in &commitments {
+            // A header-only refresh reuses the encoding only while it is held.
+            let held = proposer
+                .clone()
+                .step(ProposerInput::TemplateBuilt {
+                    template_id: TemplateId(1_000),
+                    body_identity: compute_body_identity(2, &body(tag)),
+                    light_client_root: [0; 32],
+                })
+                .events
+                .iter()
+                .any(|e| matches!(e, ProposerEvent::EncodeReused { .. }));
+            let found = proposer
+                .prepared_paths(commitment_hash, 2)
+                .map(|(body_identity, paths)| (body_identity, paths.clone()));
+            assert_eq!(
+                found,
+                held.then(|| (compute_body_identity(2, &body(tag)), paths(tag))),
+                "body {tag}: the paths follow the encoding"
+            );
+            assert_eq!(proposer.prepared_paths(commitment_hash, 3), None);
+        }
+    }
+    // Body 2 finished first, so it went first.
+    assert_eq!(proposer.prepared_paths(commitments[0].1, 2), None);
+
+    // The proposer's `Propagation` lease covers each held encoding's parts
+    // and its two 32-byte siblings.
+    let encoded_bytes = encode_body(&Profile::TINY, &body(1), 2)
+        .unwrap()
+        .coding
+        .encoded_bytes();
+    // Widening usize to u64 is lossless on supported targets.
+    let held = MAX_PREPARED_ENCODINGS as u64;
+    assert_eq!(proposer.prepared_bytes(), held * (encoded_bytes + 2 * 32));
 }
 
 /// Steps `Solved` for a block at height 100 whose coinbase commits
@@ -2437,6 +3400,7 @@ fn released_slot_moves_to_another_announcer_unless_refused() {
         let s = table.step(
             now,
             BlockInput::PlanPulls {
+                peer: fast,
                 block_id,
                 stripe: 0,
                 peer_states: both.to_vec(),
@@ -3062,6 +4026,7 @@ fn fix14_templates_during_one_encode_share_it_and_each_get_a_commitment() {
     let done = proposer.step(ProposerInput::EncodeDone {
         work_id: encodes[0],
         encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     let mut committed: Vec<u64> = done
         .outputs
@@ -3197,6 +4162,7 @@ fn fix8_part_charge_before_proof_bounds_the_part_buffer() {
             index: 1,
             from_peer: a,
             session_gen: 1,
+            peer_states: Vec::new(),
         },
     );
     assert_eq!(table.part_buffer_bytes(), part_len, "failed proof releases");
@@ -3759,6 +4725,7 @@ fn padding_part_is_held_at_admission_and_never_pulled() {
     let job = table.step(
         now,
         BlockInput::PlanPulls {
+            peer,
             block_id,
             stripe: 1,
             peer_states: states,
@@ -3780,6 +4747,17 @@ fn solved_with_paths(
         direct_copies,
         ..ProposerConfig::new([0x19; 32], node_id(1))
     };
+    solved_with_config(config, peers, paths, body_bytes)
+}
+
+/// The `Solved` outputs of a W2 proposer with `config` that encoded a
+/// `body_bytes` body and solved it with `peers` live.
+fn solved_with_config(
+    config: ProposerConfig,
+    peers: &[NodeId],
+    paths: &PeerPaths,
+    body_bytes: usize,
+) -> Vec<ProposerOutput> {
     let body = vec![0x5A; body_bytes];
     let (mut proposer, commitment) = encoded_proposer(config, &Profile::W2, &body, [0; 32]);
     let block_id = block::Hash([0x19; 32]);
@@ -3850,10 +4828,113 @@ fn plan_paths(peers: &[(NodeId, u64, u64)], rtt: Duration) -> PeerPaths {
                 min_rtt: Some(rtt),
                 rate_in: Some(rate_in),
                 rate_out: Some(rate_out),
+                loss_ppm: None,
             },
         );
     }
     paths
+}
+
+/// Each neighbour's seeds take their stripes in turn, source seeds before
+/// parity seeds, for any stripe count, and the leading stripe rotates
+/// across neighbours. The proposer's link once wrote every stripe-0 seed
+/// before the first stripe-1 seed, so receivers finished stripe 0 about
+/// 100 ms before stripe 1 on 8 MB blocks.
+#[test]
+fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
+    let local = node_id(1);
+    for (body_bytes, stripes) in [(64, 1), (200, 2), (480, 4), (1_000, 8)] {
+        let encoded = encode_body(&Profile::TINY, &vec![0x5A; body_bytes], 2).unwrap();
+        let coding = encoded.coding;
+        assert_eq!(coding.stripes, stripes, "{body_bytes} bytes");
+        let stripe = |index: u32| coding.split_index(index).unwrap().0;
+        let peers: Vec<NodeId> = (2..5).map(node_id).collect();
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
+        let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
+        let mut multi_stripe = [0u32; 2];
+        for (output, (peer, planned)) in outputs.iter().zip(by_peer(&plan.covering)) {
+            let ProposerOutput::QueueSeeds {
+                peer: queued_peer,
+                seeds,
+                ..
+            } = output
+            else {
+                unreachable!("queue_seeds emits QueueSeeds only");
+            };
+            assert_eq!(*queued_peer, peer);
+            let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
+
+            let mut expected = Vec::new();
+            for (class, turns) in multi_stripe.iter_mut().enumerate() {
+                let mut by_stripe = vec![Vec::new(); stripes as usize];
+                for seed in &planned {
+                    let slot = coding.split_index(seed.index).unwrap().1;
+                    if usize::from(slot >= coding.k) == class {
+                        by_stripe[stripe(seed.index) as usize].push(seed.index);
+                    }
+                }
+                let lead = *turns % stripes;
+                if by_stripe.iter().filter(|s| !s.is_empty()).count() > 1 {
+                    *turns += 1;
+                }
+                for round in 0..by_stripe.iter().map(Vec::len).max().unwrap_or(0) {
+                    for turn in 0..stripes {
+                        if let Some(&index) =
+                            by_stripe[((lead + turn) % stripes) as usize].get(round)
+                        {
+                            expected.push(index);
+                        }
+                    }
+                }
+            }
+            assert_eq!(queued, expected, "{stripes} stripes");
+        }
+        if stripes > 1 {
+            assert!(
+                multi_stripe.iter().sum::<u32>() > 1,
+                "several neighbours hold several stripes"
+            );
+        }
+    }
+}
+
+/// A neighbour's source seeds leave before its parity seeds even when the
+/// stripe turns would put a parity seed first: the B9 32 MB proposer queued
+/// 127 parity parts among its first 496 seeds, which delayed the last
+/// stripe's `k`-th seed.
+#[test]
+fn queue_seeds_puts_parity_after_every_source_seed() {
+    let encoded = encode_body(&Profile::TINY, &[0x5A; 200], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 2);
+    let peer = node_id(2);
+    let seed = |stripe: u32, slot: u32| PlannedSeed {
+        peer,
+        index: coding.wire_index(stripe, slot).unwrap(),
+        pushed: true,
+        deal: SeedDeal::One,
+    };
+    // Stripe 0 has two extra sources. Rotating before separating the
+    // classes would queue both parity parts of stripe 1 together.
+    let plan = SeedPlan {
+        covering: vec![
+            seed(0, 0),
+            seed(0, 1),
+            seed(0, coding.k),
+            seed(1, coding.k),
+            seed(1, coding.k + 1),
+        ],
+        ..SeedPlan::default()
+    };
+    let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
+    let [ProposerOutput::QueueSeeds { seeds, .. }] = outputs.as_slice() else {
+        unreachable!("one neighbour gets one QueueSeeds");
+    };
+    let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
+    assert_eq!(
+        queued,
+        vec![0, 1, coding.k, coding.n + coding.k, coding.n + coding.k + 1]
+    );
 }
 
 /// decision-19 seed plan: deal-1 pushes every part once within the `n − k`
@@ -3871,7 +4952,7 @@ fn decision19_seed_plan_pushes_every_part_once_and_survives_one_loss() {
     let enough = coding.n.div_ceil(parity) as usize;
     for count in 1..=6u8 {
         let peers: Vec<NodeId> = (2..2 + count).map(node_id).collect();
-        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false);
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
         assert_eq!(plan.holders.len(), peers.len());
         let deal1: Vec<u32> = plan
             .covering
@@ -3958,7 +5039,7 @@ fn decision19_a_faster_holder_takes_only_its_even_share() {
     peers.extend((3..18).map(|b| (node_id(b), 1_000_000_000, 10_000_000)));
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, false);
+    let plan = seed_plan(&coding, local, &ids, &paths, false, false);
     assert_eq!(plan.holders.len(), ids.len());
     let pushed = pushed_seeds(&plan);
     for stripe in 0..coding.stripes {
@@ -3987,7 +5068,7 @@ fn decision19_thirty_two_neighbours_hold_at_most_three_pushed_seeds_a_stripe() {
         .collect();
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, false);
+    let plan = seed_plan(&coding, local, &ids, &paths, false, false);
     assert_eq!(plan.holders.len(), 32, "every neighbour is eligible");
     assert!(most_pushed_in_a_stripe(&plan, &coding) <= 3);
     let real = (0..coding.total_parts().unwrap())
@@ -4015,7 +5096,7 @@ proptest! {
             .collect();
         let paths = plan_paths(&peers, Duration::from_millis(50));
         let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-        let plan = seed_plan(&coding, local, &ids, &paths, false);
+        let plan = seed_plan(&coding, local, &ids, &paths, false, false);
         let eligible = plan.holders.len();
         let parity = coding.n - coding.k;
         // Widening u32 to usize is lossless on supported targets.
@@ -4062,7 +5143,7 @@ fn decision19_each_neighbour_gets_copies_up_to_k_parts_a_stripe() {
     peers.extend((3..9).map(|b| (node_id(b), 5_000_000, 5_000_000)));
     let paths = plan_paths(&peers, Duration::from_millis(40));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, true);
+    let plan = seed_plan(&coding, local, &ids, &paths, true, false);
     assert_eq!(plan.direct.first().map(|seed| seed.peer), Some(fast));
     assert!(plan.direct.iter().all(|seed| !seed.pushed));
     for &peer in &ids {
@@ -4136,6 +5217,51 @@ fn default_proposer_seeds_the_mesh_without_direct_copies() {
     );
 }
 
+/// A block whose body fits one part reaches every neighbour in one hop under
+/// each holder policy, with direct copies off. With `source_first_push` one
+/// holder can take both parts, and the copies keep the block at every other
+/// neighbour if that holder is lost (bpv1-67).
+#[test]
+fn a_one_part_block_reaches_every_neighbour_in_one_hop() {
+    use super::{config::HolderPolicy, proposer::seed_plan_with_holders};
+    let local = node_id(1);
+    let peers: Vec<(NodeId, u64, u64)> = (2..81)
+        .map(|id| (node_id(id), 50_000_000, 50_000_000))
+        .collect();
+    let paths = plan_paths(&peers, Duration::from_millis(40));
+    let ids: Vec<NodeId> = peers.iter().map(|peer| peer.0).collect();
+    let coding = Profile::W2.derive_coding(2_000, 3).unwrap();
+    assert_eq!((coding.stripes, coding.k), (1, 1));
+    for (policy, source_first) in [
+        (HolderPolicy::Legacy, false),
+        (HolderPolicy::Spread, false),
+        (HolderPolicy::Spread, true),
+    ] {
+        let plan =
+            seed_plan_with_holders(&coding, local, &ids, &paths, false, source_first, policy);
+        let lists = seed_lists(&plan);
+        for &peer in &ids {
+            assert!(
+                lists
+                    .iter()
+                    .any(|(p, pushed, other)| *p == peer && pushed.len() + other.len() >= 1),
+                "{policy:?}, source first {source_first}: {peer:?} gets the block"
+            );
+        }
+        assert!(
+            plan.covering.iter().any(|seed| seed.pushed),
+            "holders still push the block onward"
+        );
+        for copy in &plan.direct {
+            assert_eq!((copy.index, copy.pushed), (0, false));
+            assert!(
+                !plan.covering.iter().any(|seed| seed.peer == copy.peer),
+                "only a neighbour the plan seeded nothing gets a copy"
+            );
+        }
+    }
+}
+
 /// 05 §3 "Small block, 50 neighbours": nearly every neighbour gets the whole
 /// block from the proposer, by its own seeds and direct copies.
 #[test]
@@ -4147,7 +5273,7 @@ fn decision19_small_block_reaches_nearly_every_neighbour_whole() {
         .collect();
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, true);
+    let plan = seed_plan(&coding, local, &ids, &paths, true, false);
     let whole = seed_lists(&plan)
         .iter()
         .filter(|(_, pushed, other)| {
@@ -4165,9 +5291,634 @@ fn decision19_small_block_reaches_nearly_every_neighbour_whole() {
     assert!(whole >= 45, "{whole} of 50 neighbours get the block whole");
 }
 
+/// A stripe's non-padding source parts and its parity parts.
+fn source_and_parity(coding: &Coding, stripe: u32) -> (Vec<u32>, Vec<u32>) {
+    let index = |slot| coding.wire_index(stripe, slot).unwrap();
+    let source = (0..coding.k)
+        .map(index)
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let parity = (coding.k..coding.n).map(index).collect();
+    (source, parity)
+}
+
+/// Checks a `source_first_push` plan: deal-1 gives every part once and
+/// pushes only source parts within the even share, one neighbour holds each
+/// stripe's parity unpushed, and losing any one neighbour leaves every
+/// stripe `k` parts at the others (bpv1-67).
+fn assert_source_first_plan(plan: &SeedPlan, coding: &Coding) {
+    let real: Vec<u32> = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let mut deal1: Vec<u32> = plan
+        .covering
+        .iter()
+        .filter(|seed| seed.deal == SeedDeal::One)
+        .map(|seed| seed.index)
+        .collect();
+    deal1.sort_unstable();
+    assert_eq!(deal1, real, "deal-1 gives every part once");
+    // A test plan has far fewer than u32::MAX neighbours.
+    let eligible = plan.holders.len() as u32;
+    let parity_count = coding.n - coding.k;
+    let pushed = pushed_seeds(plan);
+    for stripe in 0..coding.stripes {
+        let (source, parity) = source_and_parity(coding, stripe);
+        let in_stripe = |index: u32| coding.split_index(index).unwrap().0 == stripe;
+        let pushed_in: Vec<u32> = pushed
+            .iter()
+            .map(|&(_, index)| index)
+            .filter(|&index| in_stripe(index))
+            .collect();
+        assert!(
+            pushed_in.iter().all(|index| source.contains(index)),
+            "stripe {stripe}: only source parts are pushed"
+        );
+        // A stripe has at most `MAX_N` parts, so the count fits u32.
+        let source_count = source.len() as u32;
+        let cap = parity_count.min(source_count.div_ceil(eligible));
+        // Widening u32 to usize is lossless on supported targets.
+        let room = (parity_count * eligible) as usize;
+        assert_eq!(pushed_in.len(), source.len().min(room), "stripe {stripe}");
+        for holder in &plan.holders {
+            let held = pushed
+                .iter()
+                .filter(|&&(peer, index)| peer == holder.peer && in_stripe(index))
+                .count();
+            // Widening u32 to usize is lossless on supported targets.
+            assert!(held <= cap as usize, "stripe {stripe}: even share");
+        }
+        let parity_seeds: Vec<&PlannedSeed> = plan
+            .covering
+            .iter()
+            .filter(|seed| seed.deal == SeedDeal::One && parity.contains(&seed.index))
+            .collect();
+        assert_eq!(parity_seeds.len(), parity.len());
+        assert!(parity_seeds.iter().all(|seed| !seed.pushed));
+        let reserve = parity_seeds[0].peer;
+        assert!(
+            parity_seeds.iter().all(|seed| seed.peer == reserve),
+            "stripe {stripe}: one neighbour holds the parity"
+        );
+        if eligible > source_count {
+            assert!(
+                pushed
+                    .iter()
+                    .all(|&(peer, index)| peer != reserve || !in_stripe(index)),
+                "stripe {stripe}: the parity goes to a neighbour that pushes none of it"
+            );
+        }
+    }
+    if plan.holders.len() < 2 {
+        return;
+    }
+    for holder in &plan.holders {
+        for stripe in 0..coding.stripes {
+            assert!(
+                held_after_loss(plan, coding, stripe, &[holder.peer]) >= coding.k,
+                "losing one neighbour strands stripe {stripe}"
+            );
+        }
+    }
+}
+
+/// The distinct parts of `stripe` that the plan's neighbours outside `lost`
+/// hold, counting padding.
+fn held_after_loss(plan: &SeedPlan, coding: &Coding, stripe: u32, lost: &[NodeId]) -> u32 {
+    let lists = seed_lists(plan);
+    // A stripe has at most `MAX_N` parts, so the count fits u32.
+    (0..coding.n)
+        .filter(|&slot| {
+            let index = coding.wire_index(stripe, slot).unwrap();
+            coding.is_padding(index)
+                || lists.iter().any(|(peer, pushed, other)| {
+                    !lost.contains(peer) && (pushed.contains(&index) || other.contains(&index))
+                })
+        })
+        .count() as u32
+}
+
+/// The fewest distinct parts of any stripe left at the other neighbours
+/// after any two neighbours of the plan are lost.
+fn fewest_after_two_losses(plan: &SeedPlan, coding: &Coding) -> u32 {
+    let peers: Vec<NodeId> = plan.holders.iter().map(|holder| holder.peer).collect();
+    let mut fewest = u32::MAX;
+    for (at, &a) in peers.iter().enumerate() {
+        for &b in &peers[at + 1..] {
+            for stripe in 0..coding.stripes {
+                fewest = fewest.min(held_after_loss(plan, coding, stripe, &[a, b]));
+            }
+        }
+    }
+    fewest
+}
+
+/// `proposer_source_first_push`: a 2 MB W2 block over 79 neighbours pushes
+/// its 64 source parts one to a holder, and one neighbour that pushes
+/// nothing holds all 22 parity parts. The proposer flags only the source
+/// parts for relay.
+#[test]
+fn source_first_push_plan_pushes_only_source_parts() {
+    let local = node_id(1);
+    let coding = Profile::W2.derive_coding(1_989_000, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k, coding.n), (1, 64, 86));
+    let peers: Vec<(NodeId, u64, u64)> = (2..81)
+        .map(|b| (node_id(b), 50_000_000, 50_000_000))
+        .collect();
+    let paths = plan_paths(&peers, Duration::from_millis(40));
+    let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+    let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+    assert_eq!(plan.holders.len(), 79, "every neighbour is eligible");
+    assert_source_first_plan(&plan, &coding);
+    let (source, _) = source_and_parity(&coding, 0);
+    assert_eq!(pushed_seeds(&plan).len(), source.len());
+    assert_eq!(most_pushed_in_a_stripe(&plan, &coding), 1);
+
+    // The default plan pushes every part.
+    let default = seed_plan(&coding, local, &ids, &paths, false, false);
+    assert_eq!(pushed_seeds(&default).len(), 86);
+
+    // The solve flags exactly the source parts for relay.
+    let config = ProposerConfig {
+        source_first_push: true,
+        ..ProposerConfig::new([0x19; 32], node_id(1))
+    };
+    let mut relayed: Vec<u32> = solved_with_config(config, &ids, &paths, 1_989_000)
+        .iter()
+        .flat_map(|output| match output {
+            ProposerOutput::QueueSeeds { seeds, .. } => seeds
+                .iter()
+                .filter(|seed| seed.relay)
+                .map(|seed| seed.part.index())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    relayed.sort_unstable();
+    assert_eq!(relayed, source);
+}
+
+/// `proposer_source_first_push` keeps bpv1-67 for any neighbour count: a
+/// TINY two-stripe block pushes only source parts, and losing any one
+/// neighbour leaves every stripe recoverable.
+#[test]
+fn source_first_push_plan_survives_one_loss_for_any_neighbour_count() {
+    let local = node_id(1);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    assert_eq!(coding.stripes, 2);
+    for count in 1..=8u8 {
+        let peers: Vec<NodeId> = (2..2 + count).map(node_id).collect();
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, true);
+        assert_eq!(plan.holders.len(), peers.len());
+        assert_source_first_plan(&plan, &coding);
+    }
+}
+
+/// `Spread` gives each holder at most its even share of a stripe's pushed
+/// parts: with more neighbours than pushed parts, one part each, so every
+/// stripe's pushed parts go to as many distinct holders. B5 found a
+/// near-holder policy without this cap piling three 2 MB-block seeds on each
+/// of its nearest holders.
+#[test]
+fn spread_pushes_one_part_per_holder_per_stripe_when_holders_suffice() {
+    use super::{config::HolderPolicy, proposer::seed_plan_with_holders};
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    let mut paths = PeerPaths::new();
+    for (i, &peer) in peers.iter().enumerate() {
+        let i = i as u64;
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(1 + i * 3)),
+                rate_in: Some(250_000_000),
+                rate_out: Some(250_000_000),
+                loss_ppm: Some(0),
+            },
+        );
+    }
+    for coding in [
+        Profile::W2.derive_coding(1_950_000, 100).unwrap(),
+        Profile::W2
+            .derive_coding(block::MAX_BLOCK_BYTES, 100)
+            .unwrap(),
+    ] {
+        assert!(coding.k <= peers.len() as u32);
+        let spread = seed_plan_with_holders(
+            &coding,
+            local,
+            &peers,
+            &paths,
+            false,
+            true,
+            HolderPolicy::Spread,
+        );
+        assert_source_first_plan(&spread, &coding);
+        assert_eq!(most_pushed_in_a_stripe(&spread, &coding), 1);
+        for stripe in 0..coding.stripes {
+            let in_stripe = |index: u32| coding.split_index(index).unwrap().0 == stripe;
+            let pushed: Vec<(NodeId, u32)> = pushed_seeds(&spread)
+                .into_iter()
+                .filter(|&(_, index)| in_stripe(index))
+                .collect();
+            let holders: HashSet<NodeId> = pushed.iter().map(|&(peer, _)| peer).collect();
+            assert_eq!(holders.len(), pushed.len());
+        }
+    }
+}
+
+/// `Spread` keeps bpv1-67 for any neighbour count, with or without
+/// `proposer_source_first_push`: losing any one neighbour leaves every
+/// stripe recoverable.
+#[test]
+fn spread_plan_survives_one_loss_for_any_neighbour_count() {
+    use super::{config::HolderPolicy, proposer::seed_plan_with_holders};
+    let local = node_id(1);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    let real: Vec<u32> = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    for count in 1..=8u8 {
+        let peers: Vec<NodeId> = (2..2 + count).map(node_id).collect();
+        let mut paths = PeerPaths::new();
+        for (i, &peer) in peers.iter().enumerate() {
+            paths.observe(
+                peer,
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(5 + 20 * i as u64)),
+                    rate_in: Some(10_000_000),
+                    rate_out: Some(10_000_000),
+                    loss_ppm: Some(if i % 3 == 0 { 200_000 } else { 0 }),
+                },
+            );
+        }
+        let plan = |source_first| {
+            seed_plan_with_holders(
+                &coding,
+                local,
+                &peers,
+                &paths,
+                false,
+                source_first,
+                HolderPolicy::Spread,
+            )
+        };
+        assert_source_first_plan(&plan(true), &coding);
+        let all = plan(false);
+        let mut deal1: Vec<u32> = all
+            .covering
+            .iter()
+            .filter(|seed| seed.deal == SeedDeal::One)
+            .map(|seed| seed.index)
+            .collect();
+        deal1.sort_unstable();
+        assert_eq!(deal1, real, "deal-1 gives every part once");
+        assert!(most_pushed_in_a_stripe(&all, &coding) <= coding.n - coding.k);
+        if all.holders.len() >= 2 {
+            for holder in &all.holders {
+                for stripe in 0..coding.stripes {
+                    assert!(
+                        held_after_loss(&all, &coding, stripe, &[holder.peer]) >= coding.k,
+                        "losing one neighbour strands stripe {stripe}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+proptest! {
+    /// `proposer_source_first_push` over random W2 bodies and neighbour
+    /// rates: only source parts are pushed, one neighbour holds each
+    /// stripe's parity, and bpv1-67 holds.
+    #[test]
+    fn source_first_push_plan_holds_for_any_body_and_rates(
+        body_bytes in 1_000u64..2_000_000,
+        rates in prop::collection::vec((1u64..=8, 1u64..=8), 1..80),
+    ) {
+        let local = node_id(1);
+        let coding = Profile::W2.derive_coding(body_bytes, 2).unwrap();
+        let peers: Vec<(NodeId, u64, u64)> = rates
+            .iter()
+            .enumerate()
+            // At most 80 neighbours, so the index fits u8 past node 1.
+            .map(|(i, &(out, push))| (node_id(2 + i as u8), out * 10_000_000, push * 5_000_000))
+            .collect();
+        let paths = plan_paths(&peers, Duration::from_millis(50));
+        let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+        let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+        assert_source_first_plan(&plan, &coding);
+    }
+}
+
+/// A full mesh of `count` TINY nodes on equal links, every path measured.
+/// Each node in `silent` sends nothing to any node but node 0.
+fn equal_full_mesh(count: u8, silent: &[usize]) -> MachineMesh {
+    let peer_cfg = PeerConfig::for_profile(Profile::TINY);
+    let mut mesh = MachineMesh::new(count, BlockConfig::for_profile(Profile::TINY));
+    let link = LinkProfile::new(Duration::from_millis(20), 1_000_000);
+    let estimate = Some(PathEstimate {
+        min_rtt: Some(Duration::from_millis(40)),
+        rate_in: Some(1_000_000),
+        rate_out: Some(1_000_000),
+        loss_ppm: None,
+    });
+    let out = |from: usize, to: usize| {
+        if silent.contains(&from) && to != 0 {
+            link.silent()
+        } else {
+            link
+        }
+    };
+    let count = usize::from(count);
+    for a in 0..count {
+        for b in a + 1..count {
+            mesh.connect(a, b, out(a, b), out(b, a), peer_cfg, estimate, estimate);
+        }
+    }
+    mesh
+}
+
+/// Proposes a TINY two-stripe block from mesh node `proposer`. Each
+/// `block_id` gets its own body, so two blocks never share a part root.
+fn propose_tiny_block(mesh: &mut MachineMesh, proposer: usize, block_id: block::Hash) -> Coding {
+    let encoded = encode_body(&Profile::TINY, &[block_id.0[0]; 256], 5).unwrap();
+    assert_eq!(encoded.coding.stripes, 2);
+    let envelope = make_envelope(
+        block_id,
+        encoded.coding,
+        encoded.part_root,
+        mesh.nodes[proposer].id,
+    );
+    mesh.propose(proposer, envelope, encoded.parts);
+    encoded.coding
+}
+
+/// The kinds of the stripe jobs `node` started for `block_id`, in order.
+fn stripe_job_kinds(mesh: &MachineMesh, node: usize, block_id: &block::Hash) -> Vec<StripeJob> {
+    mesh.nodes[node]
+        .stripe_jobs
+        .iter()
+        .filter(|(b, ..)| b == block_id)
+        .map(|&(.., kind)| kind)
+        .collect()
+}
+
+/// decision-10 with `proposer_source_first_push`: holders flag only source
+/// parts, and every node the proposer sent no parity reaches `k` on each
+/// stripe with its source parts and takes the systematic fast path. Under
+/// the default plan the same mesh decodes.
+#[test]
+fn source_first_push_mesh_takes_the_systematic_fast_path() {
+    let block_id = block::Hash([0x07; 32]);
+    let run = |source_first_push: bool| {
+        let mut mesh = equal_full_mesh(8, &[]);
+        mesh.nodes[0].source_first_push = source_first_push;
+        let coding = propose_tiny_block(&mut mesh, 0, block_id);
+        let start = mesh.now;
+        mesh.run_until(start + Duration::from_secs(5));
+        mesh.assert_honest_links_open();
+        for node in 0..8 {
+            assert!(mesh.verified(node, &block_id), "node {node} assembled");
+        }
+        (mesh, coding)
+    };
+
+    let (mesh, coding) = run(true);
+    let is_parity = |index: &u32| coding.split_index(*index).unwrap().1 >= coding.k;
+    let mut fast = 0;
+    for node in 1..8 {
+        for peer in (1..8).filter(|&peer| peer != node) {
+            assert!(
+                !mesh.flagged(node, peer, &block_id).iter().any(is_parity),
+                "node {node} pushed parity"
+            );
+        }
+        if mesh.sent_parts(0, node, &block_id).iter().any(is_parity) {
+            continue;
+        }
+        let kinds = stripe_job_kinds(&mesh, node, &block_id);
+        assert_eq!(kinds, [StripeJob::Check; 2], "node {node} decoded");
+        fast += 1;
+    }
+    // One neighbour holds each stripe's parity.
+    assert!(fast >= 5, "{fast} of 7 nodes took the fast path");
+
+    let (mesh, _) = run(false);
+    let decoded = (1..8)
+        .filter(|&node| stripe_job_kinds(&mesh, node, &block_id).contains(&StripeJob::Decode))
+        .count();
+    assert!(decoded > 0, "the default plan decodes");
+}
+
+/// `proposer_source_first_push` trades the withholding margin. A holder
+/// that pushes nothing costs the default plan no time, since the others
+/// push `k` parts anyway. Under the source-first plan every other node
+/// still assembles, but only after it pulls the withheld source parts,
+/// once a parity holder has decoded and announced them.
+#[test]
+fn source_first_push_mesh_recovers_from_a_withholding_holder() {
+    let block_id = block::Hash([0x08; 32]);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    // The slowest node's assembly time, with the holder of the plan's first
+    // pushed seed withholding when `withhold` is set, and the withheld parts.
+    let run = |source_first_push: bool, withhold: bool| {
+        let plan_mesh = equal_full_mesh(8, &[]);
+        let peers: Vec<NodeId> = (1..8).map(|node| plan_mesh.nodes[node].id).collect();
+        let plan = seed_plan(
+            &coding,
+            plan_mesh.nodes[0].id,
+            &peers,
+            plan_mesh.nodes[0].table.paths(),
+            false,
+            source_first_push,
+        );
+        let (holder, _) = pushed_seeds(&plan)[0];
+        let withholder = (1..8)
+            .find(|&node| plan_mesh.nodes[node].id == holder)
+            .unwrap();
+        let withheld: Vec<u32> = pushed_seeds(&plan)
+            .into_iter()
+            .filter(|&(peer, _)| peer == holder)
+            .map(|(_, index)| index)
+            .collect();
+
+        let mut mesh = equal_full_mesh(
+            8,
+            if withhold {
+                std::slice::from_ref(&withholder)
+            } else {
+                &[]
+            },
+        );
+        mesh.nodes[0].source_first_push = source_first_push;
+        propose_tiny_block(&mut mesh, 0, block_id);
+        let start = mesh.now;
+        mesh.run_until(start + Duration::from_secs(5));
+        let others: Vec<usize> = (1..8).filter(|&node| node != withholder).collect();
+        let slowest = others
+            .iter()
+            .map(|&node| {
+                let at = mesh.nodes[node].verified.get(&block_id);
+                *at.unwrap_or_else(|| panic!("node {node} assembled")) - start
+            })
+            .max()
+            .unwrap();
+        (mesh, others, withheld, slowest)
+    };
+
+    let (_, _, _, honest) = run(false, false);
+    let (_, _, _, default_withheld) = run(false, true);
+    assert_eq!(
+        default_withheld, honest,
+        "the default plan absorbs one withholder"
+    );
+
+    let (_, _, _, honest) = run(true, false);
+    let (mesh, others, withheld, slowest) = run(true, true);
+    assert!(slowest > honest, "{slowest:?} vs {honest:?}");
+    for node in others {
+        for &index in &withheld {
+            let pulled = mesh.nodes[node].block_events.iter().any(|(_, event)| {
+                matches!(
+                    event,
+                    BlockEvent::PartInserted { block_id: b, index: i, first: true, source: PartSource::Pull | PartSource::Repair, .. }
+                        if *b == block_id && *i == index
+                )
+            });
+            let decoded = stripe_job_kinds(&mesh, node, &block_id).contains(&StripeJob::Decode);
+            assert!(pulled || decoded, "node {node} recovered part {index}");
+        }
+    }
+}
+
+/// F-997: bpv1-67 promises that the other neighbours keep `k` parts of a
+/// stripe after one loss, and both plans keep it. The default deal-1 also
+/// survives two losses through its even share. The source-first plan gives
+/// that margin up: on a 2 MB W2 block over 79 neighbours, losing the parity
+/// holder and one source holder leaves the others `k - 1` parts.
+#[test]
+fn source_first_push_plan_trades_the_two_loss_margin() {
+    let local = node_id(1);
+    let coding = Profile::W2.derive_coding(1_989_000, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k, coding.n), (1, 64, 86));
+    let peers: Vec<(NodeId, u64, u64)> = (2..81)
+        .map(|b| (node_id(b), 50_000_000, 50_000_000))
+        .collect();
+    let paths = plan_paths(&peers, Duration::from_millis(40));
+    let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+
+    // The default cap is min(22, ceil(86 / 79)) = 2, so any 11 holders
+    // withhold at most 22 parts.
+    let default = seed_plan(&coding, local, &ids, &paths, false, false);
+    assert_eq!(most_pushed_in_a_stripe(&default, &coding), 2);
+    assert_eq!(fewest_after_two_losses(&default, &coding), coding.n - 4);
+
+    let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+    assert_eq!(fewest_after_two_losses(&plan, &coding), coding.k - 1);
+}
+
+/// F-997: when the source-first plan loses a stripe's parity holder and one
+/// of its source holders before they relay, no other neighbour can reach
+/// `k` parts of the stripe. The others repair from the proposer through its
+/// `BlockDone` (decision-20) and still assemble.
+#[test]
+fn source_first_push_mesh_repairs_from_the_proposer_after_two_losses() {
+    let block_id = block::Hash([0x0B; 32]);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    let plan_mesh = equal_full_mesh(8, &[]);
+    let node_of = |peer: NodeId| {
+        (1..8)
+            .find(|&node| plan_mesh.nodes[node].id == peer)
+            .unwrap()
+    };
+    let peers: Vec<NodeId> = (1..8).map(|node| plan_mesh.nodes[node].id).collect();
+    let plan = seed_plan(
+        &coding,
+        plan_mesh.nodes[0].id,
+        &peers,
+        plan_mesh.nodes[0].table.paths(),
+        false,
+        true,
+    );
+    // A parity holder and a source holder whose loss strands a stripe.
+    let lost = peers
+        .iter()
+        .flat_map(|&a| peers.iter().map(move |&b| (a, b)))
+        .find(|&(a, b)| {
+            a < b
+                && (0..coding.stripes)
+                    .any(|stripe| held_after_loss(&plan, &coding, stripe, &[a, b]) < coding.k)
+        })
+        .expect("two losses strand a stripe");
+    let lost = [node_of(lost.0), node_of(lost.1)];
+
+    let mut mesh = equal_full_mesh(8, &lost);
+    mesh.nodes[0].source_first_push = true;
+    propose_tiny_block(&mut mesh, 0, block_id);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    let proposer = mesh.nodes[0].id;
+    let mut from_proposer = 0;
+    for node in (1..8).filter(|node| !lost.contains(node)) {
+        assert!(mesh.verified(node, &block_id), "node {node} assembled");
+        let repairs: Vec<NodeId> = mesh.nodes[node]
+            .block_events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                BlockEvent::PartInserted {
+                    block_id: b,
+                    first: true,
+                    from_peer,
+                    source: PartSource::Repair,
+                    ..
+                } if *b == block_id => Some(*from_peer),
+                _ => None,
+            })
+            .collect();
+        assert!(!repairs.is_empty(), "node {node} repaired");
+        from_proposer += usize::from(repairs.contains(&proposer));
+    }
+    // A node whose repair round runs later may repair from a node that the
+    // proposer already repaired.
+    assert!(from_proposer > 0, "a node repaired from the proposer");
+}
+
+/// `proposer_source_first_push` is local to the proposer: in one mesh, a
+/// block from an opted-in proposer and a block from a default proposer both
+/// reach every node.
+#[test]
+fn source_first_push_mixed_proposers_both_deliver() {
+    let mut mesh = equal_full_mesh(8, &[]);
+    mesh.nodes[0].source_first_push = true;
+    let first = block::Hash([0x09; 32]);
+    let second = block::Hash([0x0A; 32]);
+    propose_tiny_block(&mut mesh, 0, first);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    propose_tiny_block(&mut mesh, 1, second);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    mesh.assert_honest_links_open();
+    for node in 0..8 {
+        for block_id in [first, second] {
+            assert!(
+                mesh.verified(node, &block_id),
+                "node {node} assembled {block_id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn source_first_push_is_off_by_default() {
+    assert!(!ZakuraBpv1Config::default().proposer_source_first_push);
+    assert!(!ProposerConfig::new([0; 32], node_id(1)).source_first_push);
+}
+
 /// decision-21: `transfer = max(t_last − t_sent − min_rtt, t_last − t_first)`;
-/// `bw` is the windowed max of samples and `rate_in`, and one fast response
-/// lifts the pull cap.
+/// `bw` is the larger of the samples' recency-weighted rate and `rate_in`,
+/// and one fast response lifts the pull cap.
 #[test]
 fn decision21_rate_samples_set_bw_and_lift_the_pull_cap() {
     let t0 = Instant::now();
@@ -4179,6 +5930,7 @@ fn decision21_rate_samples_set_bw_and_lift_the_pull_cap() {
             min_rtt: Some(Duration::from_millis(100)),
             rate_in: Some(100_000),
             rate_out: None,
+            loss_ppm: None,
         },
     );
     // 1 MB over 200 ms after one RTT: 1 MB / 100 ms = 10 MB/s.
@@ -4194,9 +5946,9 @@ fn decision21_rate_samples_set_bw_and_lift_the_pull_cap() {
         arrival.rate_bps, 10_000_000,
         "bw is the max of samples and rate_in"
     );
-    // A lower sample does not lower the windowed max.
+    // A lower sample moves the rate a quarter of the way down.
     assert_eq!(paths.record_sample(peer, sample(t0, 100_000)), 1_000_000);
-    assert_eq!(paths.pull_arrival(&peer, 0, 1, t0).rate_bps, 10_000_000);
+    assert_eq!(paths.pull_arrival(&peer, 0, 1, t0).rate_bps, 7_750_000);
     // When the second term dominates: first and last 500 ms apart.
     let slow = super::paths::RateSample {
         bytes: 1_000_000,
@@ -4297,7 +6049,7 @@ fn unclaimed_arrival_drops_excess_claims() {
 
 /// decision-24: flagged pushes are pending claims held by the holder, so no
 /// one is asked for them until they turn late; the late rule then releases
-/// each once and names the holder.
+/// each once and names the holder. The late batch is one miss (F-1011).
 #[test]
 fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
@@ -4308,8 +6060,8 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     let holder = node_id(21);
     let other = node_id(22);
     let states = vec![pull_state(holder), pull_state(other)];
-    // Two slow neighbours lift the median, so the pushes turn late (about
-    // 20 ms) well before the stall interval starts repair (about 510 ms).
+    // Two slow neighbours lift the median, so the 170 ms holder deadline
+    // still expires before repair starts at about 510 ms.
     for (peer, rtt) in [
         (holder, 10),
         (other, 10),
@@ -4329,6 +6081,7 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     // Repair rounds re-plan on their own, so count grants until the first one.
     let mut late = Vec::new();
     let mut push_late = 0;
+    let mut misses_at_late = None;
     let mut granted = Vec::new();
     for ms in (10..1_000).step_by(10) {
         let s = tick(&mut table, now + Duration::from_millis(ms), &states);
@@ -4341,7 +6094,10 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
         for e in &s.events {
             match e {
                 BlockEvent::PullLate { peer, slot, .. } if *peer == holder => late.push(*slot),
-                BlockEvent::PushLate { peer, .. } if *peer == holder => push_late += 1,
+                BlockEvent::PushLate { peer, .. } if *peer == holder => {
+                    push_late += 1;
+                    misses_at_late = Some(table.paths().decayed_misses_milli(&holder));
+                }
                 _ => {}
             }
         }
@@ -4354,6 +6110,11 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     }
     assert_eq!(late, vec![0, 1], "each push turns late once");
     assert_eq!(push_late, 1, "one PushLate per late holder");
+    assert_eq!(
+        misses_at_late,
+        Some(1_000),
+        "two late slots and their PushLate count as one miss"
+    );
     // The pull cap may hold the second slot until the first arrives.
     assert!(!granted.is_empty() && granted.iter().all(|s| *s <= 1));
     let mut once = granted.clone();
@@ -4410,11 +6171,9 @@ fn decision24_later_flags_never_delay_a_withheld_push() {
         }
         table.assert_invariants();
     }
-    // Its estimate is about 10 ms, so it turns late near 20 ms.
-    assert!(
-        released_at.is_some_and(|ms| ms <= 50),
-        "the withheld push turned late at {released_at:?} ms"
-    );
+    // The original flag's 10 ms RTT sets its 170 ms holder deadline.
+    // Later flags leave that deadline unchanged.
+    assert_eq!(released_at, Some(2 * 10 + 150));
 }
 
 /// bpv1-71: a pushed seed goes on from whichever source delivered it first:
@@ -4533,6 +6292,65 @@ fn decision24_pushed_seeds_go_on_from_any_source() {
         })
         .collect();
     assert_eq!(ready, vec![(vec![0], true)]);
+    table.assert_invariants();
+}
+
+/// A relay flag that reaches the table after the block's other parts made it
+/// assemblable still relays the seeds this holder holds. The urgent lane
+/// lets inserts overtake the flag, so the block can be `Verifying` by then.
+#[test]
+fn a_relay_flag_after_assembly_still_relays_the_held_seeds() {
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let t0 = Instant::now();
+    let block_id = block::Hash([0xD7; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x47; 128], 2).unwrap();
+    let coding = encoded.coding;
+    let proposer = node_id(1);
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    let wire = |stripe: u32, slot: u32| coding.wire_index(stripe, slot).unwrap();
+    // Every stripe's source parts arrive by pull, and each check passes.
+    for stripe in 0..coding.stripes {
+        let mut work = None;
+        for slot in 0..coding.k {
+            let s = insert(
+                &mut table,
+                t0,
+                block_id,
+                &encoded.parts[wire(stripe, slot) as usize],
+                node_id(5),
+                PartAuth::Want(slot),
+            );
+            work = work.or(s.outputs.iter().find_map(|o| match o {
+                BlockOutput::StartStripeJob { work_id, .. } => Some(*work_id),
+                _ => None,
+            }));
+        }
+        table.step(
+            t0,
+            BlockInput::StripeJobDone {
+                work_id: work.expect("the stripe reached k"),
+                block_id,
+                stripe,
+                result: Ok((0..coding.n)
+                    .map(|slot| encoded.parts[wire(stripe, slot) as usize].clone())
+                    .collect()),
+            },
+        );
+    }
+    assert_eq!(table.block_phase(&block_id), Some(BlockPhase::Verifying));
+
+    // The proposer's relay flag for a source and a parity slot comes last.
+    let seeds = vec![wire(0, 0), wire(0, coding.n - 1)];
+    let listed = flag_push(&mut table, t0, proposer, block_id, seeds.clone(), true);
+    let ready: Vec<(Vec<u32>, bool)> = listed
+        .outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::PartReady { indices, push, .. } => Some((indices.clone(), *push)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, vec![(seeds, true)]);
     table.assert_invariants();
 }
 
@@ -5713,4 +7531,1373 @@ fn the_published_window_is_the_admission_window() {
     }
     let slow = table.take_window_change().expect("the grace changed");
     assert_eq!(slow.grace, META_GRACE_MAX, "the grace has a ceiling");
+}
+
+/// The source slots of `stripe` that carry data, as wire indices.
+fn data_sources(coding: &Coding, stripe: u32) -> Vec<u32> {
+    (0..coding.k)
+        .filter_map(|slot| coding.wire_index(stripe, slot))
+        .filter(|&index| !coding.is_padding(index))
+        .collect()
+}
+
+/// The part of `encoded` at wire `index`.
+fn part_at(encoded: &EncodedBody, index: u32) -> &VerifiedPart {
+    encoded
+        .parts
+        .iter()
+        .find(|part| part.index() == index)
+        .expect("the body has a part at every wire index")
+}
+
+/// Every `(stripe, slot)` that the step grants `to`.
+fn granted_stripe_slots(step: &BlockStep, to: NodeId) -> Vec<(u32, u32)> {
+    step.outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::GrantPull {
+                peer,
+                stripe,
+                requested,
+                ..
+            } if *peer == to => Some(
+                requested
+                    .iter()
+                    .map(|slot| (*stripe, slot))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// A stripe one part short repairs on its own clock while another
+/// stripe still trickles in. With one block-wide clock, each part of
+/// stripe 1 restarted the stall interval, so stripe 0 waited at `k - 1`
+/// until stripe 1 stopped.
+#[test]
+fn per_stripe_repair_does_not_starve_stripe0_during_stripe1_trickle() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x5B; 200], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 2);
+    let block_id = block::Hash([0x5B; 32]);
+    let (holder, done) = (node_id(10), node_id(30));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    // Fast paths keep the stall interval at its 250 ms floor.
+    for peer in [holder, done] {
+        observe(&mut table, t0, peer, 10, 10_000_000);
+    }
+    let states = [pull_state(done)];
+    table.step(
+        t0,
+        BlockInput::PeerBlockDone {
+            peer: done,
+            block_id,
+            peer_states: states.to_vec(),
+        },
+    );
+    // Stripe 0 stops one source part short at 10 ms.
+    let stripe0 = data_sources(&coding, 0);
+    let (&missing, held) = stripe0.split_last().unwrap();
+    for &index in held {
+        insert(
+            &mut table,
+            ms(10),
+            block_id,
+            part_at(&encoded, index),
+            holder,
+            PartAuth::Push,
+        );
+    }
+    // Stripe 1 gets a part every 100 ms and stays short of `k`.
+    let stripe1 = data_sources(&coding, 1);
+    assert!(stripe1.len() >= 3);
+    for (i, &index) in stripe1.iter().take(2).enumerate() {
+        let at = ms(100 * (i as u64 + 1));
+        insert(
+            &mut table,
+            at,
+            block_id,
+            part_at(&encoded, index),
+            holder,
+            PartAuth::Push,
+        );
+        assert!(!tick(&mut table, at, &states)
+            .events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { .. })));
+    }
+    table.assert_invariants();
+
+    // 260 ms after stripe 0's last part, it repairs although stripe 1 got a
+    // part 70 ms ago.
+    let s = tick(&mut table, ms(270), &states);
+    assert!(
+        s.events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { round: 1, .. })),
+        "stripe 0 stalled on its own clock"
+    );
+    let (_, missing_slot) = coding.split_index(missing).unwrap();
+    assert_eq!(
+        granted_stripe_slots(&s, done),
+        vec![(0, missing_slot)],
+        "repair asks the BlockDone peer for stripe 0's part only"
+    );
+    table.assert_invariants();
+}
+
+/// F-1009: a stripe's stall interval doubles only with the repair rounds it
+/// stalled into itself. Stripe 0's round must not stretch stripe 1, which
+/// stalls one base interval after its own last part.
+#[test]
+fn another_stripes_repair_round_does_not_stretch_a_stripes_stall_interval() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x5C; 200], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 2);
+    let block_id = block::Hash([0x5C; 32]);
+    let (holder, done) = (node_id(10), node_id(30));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    // Fast paths keep the stall interval at its 250 ms floor.
+    for peer in [holder, done] {
+        observe(&mut table, t0, peer, 10, 10_000_000);
+    }
+    assert_eq!(
+        stall_base(table.paths(), &coding),
+        Duration::from_millis(250)
+    );
+    let states = [pull_state(done)];
+    table.step(
+        t0,
+        BlockInput::PeerBlockDone {
+            peer: done,
+            block_id,
+            peer_states: states.to_vec(),
+        },
+    );
+    let stripe0 = data_sources(&coding, 0);
+    for &index in &stripe0[..stripe0.len() - 1] {
+        let part = part_at(&encoded, index);
+        insert(&mut table, ms(10), block_id, part, holder, PartAuth::Push);
+    }
+    let stripe1 = data_sources(&coding, 1);
+    assert!(stripe1.len() >= 3);
+    for (i, &index) in stripe1.iter().take(2).enumerate() {
+        let part = part_at(&encoded, index);
+        let at = ms(100 * (i as u64 + 1));
+        insert(&mut table, at, block_id, part, holder, PartAuth::Push);
+    }
+    // Round 1 repairs stripe 0 alone.
+    let s = tick(&mut table, ms(270), &states);
+    assert!(s
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::RepairRound { round: 1, .. })));
+    assert!(granted_stripe_slots(&s, done)
+        .iter()
+        .all(|&(st, _)| st == 0));
+
+    // Stripe 1 stalls 250 ms after its last part at 200 ms, not 500 ms.
+    let s = tick(&mut table, ms(460), &states);
+    assert!(
+        s.events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { round: 2, .. })),
+        "stripe 1 stalls on its own round-0 interval"
+    );
+    let grants = granted_stripe_slots(&s, done);
+    assert!(!grants.is_empty());
+    assert!(
+        grants.iter().all(|&(st, _)| st == 1),
+        "stripe 0 waits for its own doubled interval: {grants:?}"
+    );
+    table.assert_invariants();
+}
+
+/// Records `peer`'s path with `rtt_ms` and both directions' rates.
+fn observe_both(table: &mut BlockTable, now: Instant, peer: NodeId, rtt_ms: u64, rate: u64) {
+    table.step(
+        now,
+        BlockInput::PathsObservedBatch {
+            estimates: vec![(
+                peer,
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(rtt_ms)),
+                    rate_in: Some(rate),
+                    rate_out: Some(rate),
+                    loss_ppm: None,
+                },
+            )],
+        },
+    );
+}
+
+/// A block config with a four-peer `Have` initial group and the nearby
+/// rescue at `nearby_ms`.
+fn nearby_config(nearby_ms: u64) -> BlockConfig {
+    let mut config = BlockConfig::for_profile(Profile::TINY);
+    config.have_pacing.full_block_window = 4;
+    config.have_pacing.small_block_window = 4;
+    config.nearby_backup_pull_rtt = Duration::from_millis(nearby_ms);
+    config
+}
+
+/// With the nearby rescue on, the `Have` initial group takes
+/// the nearby peers first, nearest first, even when slow upload estimates
+/// rank them last. Off, the group follows main's arrival ranking.
+#[test]
+fn have_group_prioritizes_lowest_rtt_peers() {
+    let now = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let block_id = block::Hash([0x5D; 32]);
+    let near: Vec<NodeId> = (20..23).map(node_id).collect();
+    let far: Vec<NodeId> = (30..36).map(node_id).collect();
+    let group = |nearby_ms: u64| {
+        let mut table = BlockTable::new(nearby_config(nearby_ms));
+        // Same-region peers measure a slow upload, so main's ranking puts
+        // every far peer ahead of them.
+        for (i, &peer) in near.iter().enumerate() {
+            observe_both(&mut table, now, peer, 4 - i as u64, 100);
+        }
+        for &peer in &far {
+            observe_both(&mut table, now, peer, 90, 1_000_000_000);
+        }
+        let peers: Vec<NodeId> = far.iter().chain(near.iter()).copied().collect();
+        let envelope = make_envelope(block_id, coding, [0x5D; 32], node_id(1));
+        let s = admit_meta(&mut table, now, envelope, 1, &peers);
+        s.outputs
+            .iter()
+            .find_map(|o| match o {
+                BlockOutput::PublishAdmitted { admitted } => Some(admitted.have_group.clone()),
+                _ => None,
+            })
+            .expect("admission publishes the block")
+    };
+    let on = group(25);
+    assert_eq!(on.len(), 4);
+    assert_eq!(
+        on[..3],
+        [near[2], near[1], near[0]],
+        "nearby peers come first, nearest first"
+    );
+    assert!(far.contains(&on[3]), "a far peer takes the last slot");
+    let off = group(0);
+    assert_eq!(off.len(), 4);
+    assert!(
+        off[..3].iter().all(|peer| far.contains(peer)),
+        "off, main's ranking leads with fast uploads: {off:?}"
+    );
+}
+
+/// F-1016: nearby peers take the ranked slots of the `Have` initial group,
+/// but every `ADVERT_RANDOM_INTERVAL`th slot stays random, so more nearby
+/// peers than the window never fill the whole group.
+#[test]
+fn nearby_peers_never_take_the_random_have_group_slot() {
+    let now = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let block_id = block::Hash([0x62; 32]);
+    let near: Vec<NodeId> = (20..26).map(node_id).collect();
+    let far: Vec<NodeId> = (30..36).map(node_id).collect();
+    let peers: Vec<NodeId> = far.iter().chain(near.iter()).copied().collect();
+    let mut far_picks = 0;
+    for seed in 0..32 {
+        let mut table = BlockTable::new(nearby_config(25));
+        for (i, &peer) in near.iter().enumerate() {
+            observe_both(&mut table, now, peer, 2 + 3 * i as u64, 1_000_000);
+        }
+        for &peer in &far {
+            observe_both(&mut table, now, peer, 90, 1_000_000_000);
+        }
+        let envelope = make_envelope(block_id, coding, [0x62; 32], node_id(1));
+        let s = admit_meta_seeded(&mut table, now, envelope, 1, &peers, seed);
+        let group = s
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                BlockOutput::PublishAdmitted { admitted } => Some(admitted.have_group.clone()),
+                _ => None,
+            })
+            .expect("admission publishes the block");
+        assert_eq!(group.len(), 4);
+        assert_eq!(group[..3], near[..3], "the nearest peers take ranked slots");
+        assert!(!near[..3].contains(&group[3]));
+        far_picks += usize::from(far.contains(&group[3]));
+    }
+    assert!(
+        far_picks > 0,
+        "the fourth slot is random over every peer left"
+    );
+}
+
+/// In a stripe's tail, a nearby peer that announced a missing
+/// source part, or a nearby `BlockDone` peer, serves it at once, although a
+/// distant holder's push of it is still pending and its late time is
+/// 390 ms off. The proposer is never asked, and no repair round runs. Off,
+/// both parts wait for the push.
+#[test]
+fn nearby_done_or_have_peer_rescues_tail_overriding_wan_push_late() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x5E; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x5E; 32]);
+    let proposer = node_id(1);
+    let (wan, have, done, holder) = (node_id(40), node_id(41), node_id(42), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    let (a, b) = (sources[sources.len() - 2], sources[sources.len() - 1]);
+    let (_, slot_a) = coding.split_index(a).unwrap();
+    let (_, slot_b) = coding.split_index(b).unwrap();
+    let states = [
+        pull_state(proposer),
+        pull_state(have),
+        pull_state(done),
+        pull_state(wan),
+    ];
+    let run = |nearby_ms: u64| {
+        let mut table = BlockTable::new(nearby_config(nearby_ms));
+        admit(&mut table, t0, block_id, coding, encoded.part_root);
+        for (peer, rtt) in [
+            (proposer, 2),
+            (have, 3),
+            (done, 4),
+            (holder, 30),
+            (wan, 120),
+        ] {
+            observe(&mut table, t0, peer, rtt, 10_000_000);
+        }
+        for &index in &sources[..sources.len() - 2] {
+            insert(
+                &mut table,
+                ms(5),
+                block_id,
+                part_at(&encoded, index),
+                holder,
+                PartAuth::Push,
+            );
+        }
+        // The distant holder flags both missing source parts.
+        flag_push(&mut table, ms(10), wan, block_id, vec![a, b], false);
+        let proposer_done = table.step(
+            ms(15),
+            BlockInput::PeerBlockDone {
+                peer: proposer,
+                block_id,
+                peer_states: states.to_vec(),
+            },
+        );
+        assert!(granted_slots(&proposer_done, proposer).is_empty());
+        let announced = announce(&mut table, ms(20), have, block_id, vec![a], &states);
+        let finished = table.step(
+            ms(25),
+            BlockInput::PeerBlockDone {
+                peer: done,
+                block_id,
+                peer_states: states.to_vec(),
+            },
+        );
+        table.assert_invariants();
+        let ticked = tick(&mut table, ms(30), &states);
+        assert!(!ticked.events.iter().any(|e| matches!(
+            e,
+            BlockEvent::RepairRound { .. } | BlockEvent::PushLate { .. }
+        )));
+        for step in [&proposer_done, &announced, &finished, &ticked] {
+            assert!(
+                granted_slots(step, proposer).is_empty(),
+                "the proposer is never asked"
+            );
+            assert!(granted_slots(step, wan).is_empty());
+        }
+        (
+            granted_slots(&announced, have),
+            granted_slots(&finished, done),
+        )
+    };
+    assert_eq!(run(25), (vec![slot_a], vec![slot_b]));
+    assert_eq!(run(0), (vec![], vec![]), "off, the pending push holds both");
+}
+
+/// F-1012: a nearby `BlockDone` peer whose pull window is full when the
+/// stripe's tail plans waits for room. Room freed on that peer by another
+/// block plans the tail rescue again, although `held + pending` already
+/// covers `k`.
+#[test]
+fn a_full_nearby_window_waits_for_room_and_retries_the_tail_rescue() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x60; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x60; 32]);
+    let (wan, done, holder) = (node_id(40), node_id(42), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    let missing = sources[sources.len() - 1];
+    let (_, slot) = coding.split_index(missing).unwrap();
+    let mut table = BlockTable::new(nearby_config(25));
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    for (peer, rtt) in [(done, 4), (holder, 30), (wan, 120)] {
+        observe(&mut table, t0, peer, rtt, 10_000_000);
+    }
+    for &index in &sources[..sources.len() - 1] {
+        let part = part_at(&encoded, index);
+        insert(&mut table, ms(5), block_id, part, holder, PartAuth::Push);
+    }
+    flag_push(&mut table, ms(10), wan, block_id, vec![missing], false);
+    let full = table.step(
+        ms(15),
+        BlockInput::PeerBlockDone {
+            peer: done,
+            block_id,
+            peer_states: vec![pull_window(done, 0), pull_state(wan)],
+        },
+    );
+    assert!(granted_slots(&full, done).is_empty());
+    table.assert_invariants();
+
+    // Room frees on `done` through another block's pull.
+    let freed = table.step(
+        ms(20),
+        BlockInput::PlanPulls {
+            peer: done,
+            block_id: block::Hash([0x61; 32]),
+            stripe: 0,
+            peer_states: vec![pull_state(done), pull_state(wan)],
+        },
+    );
+    assert_eq!(granted_slots(&freed, done), vec![slot]);
+    table.assert_invariants();
+}
+
+/// In a stripe's tail, open distant `Want`s that fill
+/// `k` no longer block the nearby rescue. A nearby peer that announced a
+/// part, and a nearby `BlockDone` peer, each race a distant claim, the
+/// distant peer counts as tried for that slot, and `held + claims` stays
+/// within `k`. Off, the distant claims hold both slots.
+#[test]
+fn nearby_rescue_races_distant_pull_claims_in_the_tail() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x5F; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x5F; 32]);
+    let proposer = node_id(1);
+    let (wan, have, done, holder) = (node_id(40), node_id(41), node_id(42), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    let (a, b) = (sources[sources.len() - 2], sources[sources.len() - 1]);
+    let (_, slot_a) = coding.split_index(a).unwrap();
+    let (_, slot_b) = coding.split_index(b).unwrap();
+    let states = [pull_state(have), pull_state(done), pull_state(wan)];
+    let run = |nearby_ms: u64| {
+        let mut table = BlockTable::new(nearby_config(nearby_ms));
+        admit(&mut table, t0, block_id, coding, encoded.part_root);
+        for (peer, rtt) in [
+            (proposer, 2),
+            (have, 3),
+            (done, 4),
+            (holder, 30),
+            (wan, 120),
+        ] {
+            observe(&mut table, t0, peer, rtt, 10_000_000);
+        }
+        for &index in &sources[..sources.len() - 2] {
+            let part = part_at(&encoded, index);
+            insert(&mut table, ms(5), block_id, part, holder, PartAuth::Push);
+        }
+        // Only the distant peer holds the missing parts yet: it claims both.
+        let claimed = announce(&mut table, ms(10), wan, block_id, vec![a, b], &states);
+        assert_eq!(granted_slots(&claimed, wan), vec![slot_a, slot_b]);
+        let announced = announce(&mut table, ms(20), have, block_id, vec![a], &states);
+        table.assert_invariants();
+        let finished = table.step(
+            ms(25),
+            BlockInput::PeerBlockDone {
+                peer: done,
+                block_id,
+                peer_states: states.to_vec(),
+            },
+        );
+        table.assert_invariants();
+        for step in [&announced, &finished] {
+            assert!(granted_slots(step, wan).is_empty());
+            assert!(granted_slots(step, proposer).is_empty());
+        }
+        (
+            granted_slots(&announced, have),
+            granted_slots(&finished, done),
+        )
+    };
+    assert_eq!(run(25), (vec![slot_a], vec![slot_b]));
+    assert_eq!(
+        run(0),
+        (vec![], vec![]),
+        "off, the distant claims hold both"
+    );
+}
+
+#[test]
+fn proof_queue_time_does_not_count_against_a_holder() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x63; 128], 2).unwrap();
+    let id = block::Hash([0x63; 32]);
+    let holder = node_id(40);
+    let mut table = BlockTable::new(nearby_config(25));
+    admit(&mut table, now, id, encoded.coding, encoded.part_root);
+    observe(&mut table, now, holder, 10, 10_000_000);
+    flag_push(&mut table, now, holder, id, vec![0], false);
+    table
+        .charge_part(now, &id, 0, holder, 1, u64::from(encoded.coding.part_bytes))
+        .unwrap();
+    let step = tick(&mut table, now + Duration::from_secs(1), &[]);
+    assert!(!step
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::PushLate { .. })));
+    assert_eq!(table.paths().decayed_misses_milli(&holder), 0);
+    table.assert_invariants();
+}
+
+/// A push flag that doesn't relay waits on the driver's normal lane, so the
+/// copy it announces can charge first. The holder delivered on time, so the
+/// late flag sets no deadline and the proof queue gives the holder no miss.
+#[test]
+fn a_flag_after_its_copy_charged_sets_no_deadline() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x63; 128], 2).unwrap();
+    let id = block::Hash([0x63; 32]);
+    let holder = node_id(40);
+    let mut table = BlockTable::new(nearby_config(25));
+    admit(&mut table, now, id, encoded.coding, encoded.part_root);
+    observe(&mut table, now, holder, 10, 10_000_000);
+    table
+        .charge_part(now, &id, 0, holder, 1, u64::from(encoded.coding.part_bytes))
+        .unwrap();
+    flag_push(&mut table, now, holder, id, vec![0], false);
+    let step = tick(&mut table, now + Duration::from_secs(1), &[]);
+    assert!(!step
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::PushLate { .. } | BlockEvent::PullLate { .. })));
+    assert_eq!(table.paths().decayed_misses_milli(&holder), 0);
+    table.assert_invariants();
+}
+
+/// A push the nearby rescue takes over still has its deadline. The distant
+/// holder counts as tried for the slot, so a late nearby pull reopens the
+/// slot to other peers only. If the holder's copy is still missing at its
+/// late time, the holder takes its `PushLate` and its miss, as it would
+/// unrescued. A copy that arrives in time clears it.
+#[test]
+fn a_rescued_distant_push_still_turns_late_and_stays_tried() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x63; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x63; 32]);
+    let (wan, have, holder) = (node_id(40), node_id(41), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    // `a` is pushed by `wan`; nobody holds `b`, so the stripe keeps
+    // collecting after `a` arrives.
+    let a = sources[sources.len() - 2];
+    let (_, slot_a) = coding.split_index(a).unwrap();
+    let states = [pull_state(have), pull_state(wan)];
+    let run = |wan_delivers: bool| {
+        let mut table = BlockTable::new(nearby_config(25));
+        admit(&mut table, t0, block_id, coding, encoded.part_root);
+        for (peer, rtt) in [(have, 3), (holder, 30), (wan, 120)] {
+            observe(&mut table, t0, peer, rtt, 10_000_000);
+        }
+        for &index in &sources[..sources.len() - 2] {
+            let part = part_at(&encoded, index);
+            insert(&mut table, ms(5), block_id, part, holder, PartAuth::Push);
+        }
+        flag_push(&mut table, ms(10), wan, block_id, vec![a], false);
+        announce(&mut table, ms(10), wan, block_id, vec![a], &states);
+        let rescued = announce(&mut table, ms(20), have, block_id, vec![a], &states);
+        assert_eq!(granted_slots(&rescued, have), vec![slot_a]);
+        // The nearby pull turns late: the slot reopens, but not to `wan`.
+        let reopened = release(
+            &mut table,
+            ms(60),
+            have,
+            block_id,
+            vec![slot_a],
+            ReleaseReason::Late,
+            &states,
+        );
+        assert!(
+            granted_slots(&reopened, wan).is_empty(),
+            "the rescued holder counts as tried"
+        );
+        table.assert_invariants();
+        if wan_delivers {
+            let part = part_at(&encoded, a);
+            insert(&mut table, ms(100), block_id, part, wan, PartAuth::Push);
+        }
+        let mut late_misses = None;
+        for at in (110..2_000).step_by(10) {
+            let s = tick(&mut table, ms(at), &states);
+            if s.events
+                .iter()
+                .any(|e| matches!(e, BlockEvent::PushLate { peer, .. } if *peer == wan))
+            {
+                late_misses = Some(table.paths().decayed_misses_milli(&wan));
+                break;
+            }
+            table.assert_invariants();
+        }
+        late_misses
+    };
+    assert_eq!(run(false), Some(1_000), "the missing push is one miss");
+    assert_eq!(run(true), None, "a copy in time clears the deadline");
+}
+
+/// A distant `Want` the nearby rescue races stays live. When its session
+/// reports it late, the distant peer takes the `PullLate` and the miss it
+/// would have taken unraced, although the claim moved to the nearby peer.
+#[test]
+fn a_raced_distant_want_still_counts_late() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x64; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x64; 32]);
+    let (wan, have, holder) = (node_id(40), node_id(41), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    let (a, b) = (sources[sources.len() - 2], sources[sources.len() - 1]);
+    let (_, slot_a) = coding.split_index(a).unwrap();
+    let states = [pull_state(have), pull_state(wan)];
+    let mut table = BlockTable::new(nearby_config(25));
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    for (peer, rtt) in [(have, 3), (holder, 30), (wan, 120)] {
+        observe(&mut table, t0, peer, rtt, 10_000_000);
+    }
+    for &index in &sources[..sources.len() - 2] {
+        let part = part_at(&encoded, index);
+        insert(&mut table, ms(5), block_id, part, holder, PartAuth::Push);
+    }
+    let claimed = announce(&mut table, ms(10), wan, block_id, vec![a, b], &states);
+    assert!(granted_slots(&claimed, wan).contains(&slot_a));
+    let raced = announce(&mut table, ms(20), have, block_id, vec![a], &states);
+    assert_eq!(granted_slots(&raced, have), vec![slot_a]);
+    let late = release(
+        &mut table,
+        ms(200),
+        wan,
+        block_id,
+        vec![slot_a],
+        ReleaseReason::Late,
+        &states,
+    );
+    assert!(late.events.iter().any(|e| matches!(
+        e,
+        BlockEvent::PullLate { peer, slot, .. } if *peer == wan && *slot == slot_a
+    )));
+    assert_eq!(table.paths().decayed_misses_milli(&wan), 1_000);
+    table.assert_invariants();
+}
+
+/// With `pipeline_pulls`, a part that arrived under a `Want`
+/// frees its peer's room before its proof finishes, so the plan its arrival
+/// triggers pipelines the next `Want` within the 2-part cold-start cap. Off,
+/// the arrived part still holds the room until it is inserted.
+#[test]
+fn pipeline_pulls_sends_a_second_want_before_proof() {
+    let now = Instant::now();
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    assert_eq!((coding.stripes, coding.k), (1, 64));
+    let part = u64::from(coding.part_bytes);
+    let block_id = block::Hash([0x5F; 32]);
+    let peer = node_id(10);
+    let run = |pipeline_pulls: bool| {
+        let mut config = BlockConfig::for_profile(Profile::W2);
+        config.pipeline_pulls = pipeline_pulls;
+        let mut table = BlockTable::new(config);
+        admit(&mut table, now, block_id, coding, [0x5F; 32]);
+        // A tenth of a part per RTT: the floor alone sets the cap.
+        observe(&mut table, now, peer, 100, part);
+        let first = granted_slots(
+            &announce(
+                &mut table,
+                now,
+                peer,
+                block_id,
+                (0..64).collect(),
+                &[pull_window(peer, 64)],
+            ),
+            peer,
+        );
+        // The first granted part arrives and waits for its proof; the
+        // session no longer counts it.
+        table
+            .charge_part(now, &block_id, first[0], peer, 1, part)
+            .expect("the block is admitted");
+        let owes = first.len() as u64 - 1;
+        let after = table.step(
+            now,
+            BlockInput::PlanPulls {
+                peer,
+                block_id,
+                stripe: 0,
+                peer_states: vec![PullPeerState {
+                    ahead_bytes: owes * part,
+                    ..pull_window(peer, 64 - owes as u32)
+                }],
+            },
+        );
+        table.assert_invariants();
+        (first.len(), granted_slots(&after, peer).len())
+    };
+    assert_eq!(run(false), (2, 0), "off, the arrived part holds its room");
+    assert_eq!(
+        run(true),
+        (2, 1),
+        "the arrived part's room pipelines one more"
+    );
+}
+
+/// A slot whose copy from one peer waits for its proof is not
+/// asked of another peer. A failed proof of that copy reopens the slot and
+/// plans the stripe again at once.
+#[test]
+fn pending_proof_dedup_suppresses_duplicate_want() {
+    let now = Instant::now();
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    assert_eq!((coding.stripes, coding.k), (1, 64));
+    let part = u64::from(coding.part_bytes);
+    let block_id = block::Hash([0x71; 32]);
+    let (pusher, supplier) = (node_id(10), node_id(11));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    admit(&mut table, now, block_id, coding, [0x71; 32]);
+    // A fast path: the pull cap is far above the 64-part window.
+    observe(&mut table, now, supplier, 100, 1_000 * part);
+    // Slot 0 arrived unasked from `pusher` and waits for its proof.
+    table
+        .charge_part(now, &block_id, 0, pusher, 1, part)
+        .expect("the block is admitted");
+    let first = granted_slots(
+        &announce(
+            &mut table,
+            now,
+            supplier,
+            block_id,
+            (0..64).collect(),
+            &[pull_window(supplier, 64)],
+        ),
+        supplier,
+    );
+    table.assert_invariants();
+    assert!(!first.contains(&0), "the verifying slot is not asked again");
+    assert_eq!(first, (1..64).collect::<Vec<u32>>());
+    // The copy fails its proof: the slot reopens and the planner asks the
+    // supplier for it in the same step.
+    let replan = table.step(
+        now,
+        BlockInput::ReleasePartCharge {
+            block_id,
+            index: 0,
+            from_peer: pusher,
+            session_gen: 1,
+            peer_states: vec![pull_window(supplier, 1)],
+        },
+    );
+    table.assert_invariants();
+    assert_eq!(granted_slots(&replan, supplier), vec![0]);
+}
+
+/// With `pipeline_pulls`, a part that arrived under a
+/// `Want` frees its room before its proof while the node's unverified
+/// parts stay below four times `verify_concurrency`. At that backlog the
+/// arrived part stays owed, and the room returns once proofs drain.
+#[test]
+fn owed_by_session_restores_backpressure_under_proof_backlog() {
+    let now = Instant::now();
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    let part = u64::from(coding.part_bytes);
+    let block_id = block::Hash([0x72; 32]);
+    let peer = node_id(10);
+    let mut config = BlockConfig::for_profile(Profile::W2);
+    config.pipeline_pulls = true;
+    config.verify_concurrency = 2;
+    let threshold: u32 = 8;
+    let mut table = BlockTable::new(config);
+    admit(&mut table, now, block_id, coding, [0x72; 32]);
+    // A tenth of a part per RTT: the floor alone sets the cap.
+    observe(&mut table, now, peer, 100, part);
+    let first = granted_slots(
+        &announce(
+            &mut table,
+            now,
+            peer,
+            block_id,
+            (0..64).collect(),
+            &[pull_window(peer, 64)],
+        ),
+        peer,
+    );
+    assert_eq!(first.len(), 2);
+    let plan = |table: &mut BlockTable, arrived: u64| {
+        let owes = first.len() as u64 - arrived;
+        let step = table.step(
+            now,
+            BlockInput::PlanPulls {
+                peer,
+                block_id,
+                stripe: 0,
+                peer_states: vec![PullPeerState {
+                    ahead_bytes: owes * part,
+                    ..pull_window(peer, 64 - owes as u32)
+                }],
+            },
+        );
+        table.assert_invariants();
+        granted_slots(&step, peer).len()
+    };
+    // Below the backlog, the arrived part's room pipelines one more pull.
+    table
+        .charge_part(now, &block_id, first[0], peer, 1, part)
+        .unwrap();
+    assert_eq!(plan(&mut table, 1), 1, "a healthy node pipelines");
+    // Unasked copies from other peers fill the proof queue to the threshold.
+    let backlog: Vec<(u32, NodeId)> = (0..threshold - 2)
+        .map(|i| (40 + i, node_id(20 + i as u8)))
+        .collect();
+    for &(index, from) in &backlog {
+        table
+            .charge_part(now, &block_id, index, from, 1, part)
+            .unwrap();
+    }
+    table
+        .charge_part(now, &block_id, first[1], peer, 1, part)
+        .unwrap();
+    assert_eq!(
+        plan(&mut table, 2),
+        0,
+        "the backlog keeps arrived parts owed"
+    );
+    // Proofs drain: the copies fail and release their charges.
+    for &(index, from) in &backlog {
+        table.step(
+            now,
+            BlockInput::ReleasePartCharge {
+                block_id,
+                index,
+                from_peer: from,
+                session_gen: 1,
+                peer_states: Vec::new(),
+            },
+        );
+    }
+    table.assert_invariants();
+    assert!(plan(&mut table, 2) > 0, "the drained queue pipelines again");
+}
+
+/// A fast supplier that turns pulls late, or loses packets, falls
+/// behind a healthy supplier of the same RTT at once. Three misses mark it
+/// degraded; the score halves every 90 s, and the mark clears. A lower
+/// delivery rate lowers the recency-weighted rate within a few samples.
+#[test]
+fn peer_paths_ewma_and_miss_decay_demote_degraded_supplier() {
+    use super::paths::{RateSample, MISS_HALF_LIFE};
+    let t0 = Instant::now();
+    let (fast, missed, lossy) = (node_id(10), node_id(11), node_id(12));
+    let mut paths = PeerPaths::new();
+    for (peer, loss) in [(fast, 1_000), (missed, 1_000), (lossy, 50_000)] {
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(10)),
+                rate_in: Some(50_000_000),
+                rate_out: Some(50_000_000),
+                loss_ppm: Some(loss),
+            },
+        );
+    }
+    paths.tick(t0);
+    let part = 65_536;
+    let at = |paths: &PeerPaths, peer: NodeId| {
+        let arrival = paths.pull_arrival(&peer, 0, part, t0);
+        paths.ranked_duration(&peer, &arrival, part)
+    };
+    assert_eq!(at(&paths, fast), at(&paths, missed));
+    assert_eq!(
+        paths.pull_arrival(&lossy, 0, part, t0),
+        paths.pull_arrival(&fast, 0, part, t0)
+    );
+    assert!(!paths.is_degraded(&fast), "0.1% loss is healthy");
+    assert!(paths.is_degraded(&lossy), "5% loss exceeds 2.5%");
+    assert!(
+        at(&paths, lossy) > at(&paths, fast),
+        "loss slows the estimate"
+    );
+
+    paths.record_miss(missed, t0);
+    assert!(
+        at(&paths, missed) > at(&paths, fast),
+        "one miss demotes at once"
+    );
+    assert!(!paths.is_degraded(&missed));
+    paths.record_miss(missed, t0);
+    paths.record_miss(missed, t0);
+    assert!(paths.is_degraded(&missed), "three misses degrade");
+    paths.tick(t0 + MISS_HALF_LIFE);
+    assert_eq!(paths.decayed_misses_milli(&missed), 1_500);
+    assert!(!paths.is_degraded(&missed), "the score halves in 90 s");
+    // Three misses keep more than half their score across a 75 s block
+    // gap, where a 30 s half-life forgot most of it.
+    let mut gap = PeerPaths::new();
+    for _ in 0..3 {
+        gap.record_miss(missed, t0);
+    }
+    gap.tick(t0 + Duration::from_secs(75));
+    assert!(gap.decayed_misses_milli(&missed) > 1_500);
+
+    // A supplier measured at 50 MB/s that now delivers at 5 MB/s drops
+    // below 25 MB/s within three samples.
+    let sample = |at: Instant, bytes: u64| RateSample {
+        bytes,
+        sent_at: at,
+        first_at: at,
+        last_at: at + Duration::from_millis(1_000),
+    };
+    let ewma = node_id(13);
+    paths.observe(
+        ewma,
+        PathEstimate {
+            min_rtt: Some(Duration::ZERO),
+            ..PathEstimate::default()
+        },
+    );
+    paths.record_sample(ewma, sample(t0, 50_000_000));
+    for _ in 0..3 {
+        paths.record_sample(ewma, sample(t0, 5_000_000));
+    }
+    assert!(paths.pull_arrival(&ewma, 0, part, t0).rate_bps < 25_000_000);
+}
+
+/// Nearby receivers whose suppliers tie on RTT and arrival spread
+/// over them. Twenty receivers with their own block seeds pick varied
+/// `Have` group heads and first pull suppliers, where `NodeId` order sent
+/// all of them to the same peer.
+#[test]
+fn have_group_and_plan_stripe_spread_equal_rtt_ties() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x73; 400], 2).unwrap();
+    let coding = encoded.coding;
+    let block_id = block::Hash([0x73; 32]);
+    let suppliers: Vec<NodeId> = (20..24).map(node_id).collect();
+    let mut heads: std::collections::HashMap<NodeId, u32> = Default::default();
+    let mut firsts: std::collections::HashMap<NodeId, u32> = Default::default();
+    for receiver in 0..20u64 {
+        let mut config = nearby_config(25);
+        config.have_pacing.full_block_window = 1;
+        config.have_pacing.small_block_window = 1;
+        let mut table = BlockTable::new(config);
+        for &peer in &suppliers {
+            observe_both(&mut table, now, peer, 5, 100_000_000);
+        }
+        let envelope = make_envelope(block_id, coding, encoded.part_root, node_id(1));
+        let seed = 0x5EED_0000 + receiver * 0x9E37_79B9;
+        let s = admit_meta_seeded(&mut table, now, envelope, 1, &suppliers, seed);
+        let group = s
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                BlockOutput::PublishAdmitted { admitted } => Some(admitted.have_group.clone()),
+                _ => None,
+            })
+            .expect("admission publishes the block");
+        *heads.entry(group[0]).or_default() += 1;
+        // Every supplier announces every part; the receiver's first pull
+        // goes to one of them.
+        let states: Vec<PullPeerState> = suppliers.iter().map(|&p| pull_window(p, 1)).collect();
+        let all: Vec<u32> = (0..coding.total_parts().unwrap())
+            .filter(|&i| !coding.is_padding(i))
+            .collect();
+        // Every supplier announces every part before any has room, so one
+        // plan compares them all.
+        let full: Vec<PullPeerState> = suppliers.iter().map(|&p| pull_window(p, 0)).collect();
+        for &peer in &suppliers {
+            announce(&mut table, now, peer, block_id, all.clone(), &full);
+        }
+        let step = table.step(
+            now,
+            BlockInput::PlanPulls {
+                peer: suppliers[0],
+                block_id,
+                stripe: 0,
+                peer_states: states,
+            },
+        );
+        table.assert_invariants();
+        let first = suppliers
+            .iter()
+            .copied()
+            .find(|&p| granted_slots(&step, p).contains(&0))
+            .expect("slot 0 is granted");
+        *firsts.entry(first).or_default() += 1;
+    }
+    for counts in [&heads, &firsts] {
+        assert!(
+            counts.len() >= 3,
+            "ties spread over the suppliers: {heads:?} {firsts:?}"
+        );
+        assert!(
+            counts.values().all(|&n| n <= 10),
+            "no supplier takes most receivers: {counts:?}"
+        );
+    }
+}
+
+/// Under `holder_policy = "spread"`, five holders with 5% loss and
+/// three recent late pushes get no pushed seeds when 74 healthy holders can
+/// each push at most two parts per stripe. Every stripe still survives the
+/// loss of any one holder (deal-2).
+#[test]
+fn proposer_spread_excludes_degraded_holders_keeping_deal2() {
+    use super::{config::HolderPolicy, proposer::seed_plan_with_holders};
+    let now = Instant::now();
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    let degraded: Vec<NodeId> = peers[..5].to_vec();
+    let mut paths = PeerPaths::new();
+    paths.tick(now);
+    for (i, &peer) in peers.iter().enumerate() {
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(1 + i as u64)),
+                rate_in: Some(250_000_000),
+                rate_out: Some(250_000_000),
+                loss_ppm: Some(if degraded.contains(&peer) {
+                    50_000
+                } else {
+                    500
+                }),
+            },
+        );
+    }
+    for &peer in &degraded {
+        for _ in 0..3 {
+            paths.record_miss(peer, now);
+        }
+        assert!(paths.is_degraded(&peer));
+    }
+    for coding in [
+        Profile::W2.derive_coding(1_950_000, 100).unwrap(),
+        Profile::W2
+            .derive_coding(block::MAX_BLOCK_BYTES, 100)
+            .unwrap(),
+    ] {
+        let plan = seed_plan_with_holders(
+            &coding,
+            local,
+            &peers,
+            &paths,
+            false,
+            false,
+            HolderPolicy::Spread,
+        );
+        assert!(
+            plan.covering
+                .iter()
+                .all(|seed| !degraded.contains(&seed.peer)),
+            "degraded holders get no seeds"
+        );
+        assert!(most_pushed_in_a_stripe(&plan, &coding) <= 2);
+        // deal-2: without any one holder, every stripe keeps `k` parts.
+        let held: Vec<(NodeId, u32)> = plan.covering.iter().map(|s| (s.peer, s.index)).collect();
+        for &lost in &peers[5..] {
+            for stripe in 0..coding.stripes {
+                let others: HashSet<u32> = held
+                    .iter()
+                    .filter(|&&(peer, index)| {
+                        peer != lost && coding.split_index(index).unwrap().0 == stripe
+                    })
+                    .map(|&(_, index)| index)
+                    .collect();
+                let padding = (0..coding.n)
+                    .filter(|&slot| {
+                        coding
+                            .wire_index(stripe, slot)
+                            .is_some_and(|index| coding.is_padding(index))
+                    })
+                    .count();
+                assert!(others.len() + padding >= coding.k as usize);
+            }
+        }
+    }
+    // Too few healthy holders: the degraded ones push again.
+    let few: Vec<NodeId> = peers[..20].to_vec();
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    let plan = seed_plan_with_holders(
+        &coding,
+        local,
+        &few,
+        &paths,
+        false,
+        false,
+        HolderPolicy::Spread,
+    );
+    assert!(plan
+        .covering
+        .iter()
+        .any(|seed| degraded.contains(&seed.peer)));
+}
+
+/// Paths to `peers`, neighbour `i` at `1 + i` ms with loss `loss(i)`.
+fn lossy_paths(peers: &[NodeId], loss: impl Fn(usize) -> u32) -> PeerPaths {
+    let mut paths = PeerPaths::new();
+    for (i, &peer) in peers.iter().enumerate() {
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(1 + i as u64)),
+                rate_in: Some(250_000_000),
+                rate_out: Some(250_000_000),
+                loss_ppm: Some(loss(i)),
+            },
+        );
+    }
+    paths
+}
+
+/// Regression: a proposer that drops about 3% of its own
+/// outbound packets sees 1.5–4.5% loss to every neighbour. Loss counts
+/// from the median peer loss, so no neighbour is degraded and every one of
+/// the 79 holders still pushes. Under the old absolute 2.5% rule about half
+/// of them dropped out (B7-2 `h=325`: 35 of 79). A neighbour far above the
+/// median still drops out.
+#[test]
+fn proposer_self_loss_does_not_collapse_active_holders() {
+    use super::{
+        config::HolderPolicy,
+        proposer::{seed_plan_with_options, SpreadOptions},
+    };
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    let coding = Profile::W2.derive_coding(122 * 65_536, 100).unwrap();
+    let plan = |paths: &PeerPaths| {
+        seed_plan_with_options(
+            &coding,
+            local,
+            &peers,
+            paths,
+            false,
+            false,
+            HolderPolicy::Spread,
+            SpreadOptions::default(),
+        )
+    };
+    // 15,000 to 46,200 ppm, median about 30,600.
+    let self_loss = |i: usize| 15_000 + 400 * i as u32;
+    let paths = lossy_paths(&peers, self_loss);
+    assert!((30_000..31_000).contains(&paths.median_loss_ppm()));
+    let over_absolute = peers
+        .iter()
+        .filter(|peer| paths.get(peer).unwrap().loss_ppm.unwrap() > 25_000)
+        .count();
+    assert!(over_absolute > 40, "the old rule degraded {over_absolute}");
+    assert!(peers.iter().all(|peer| !paths.is_degraded(peer)));
+    let audit = plan(&paths).audit;
+    assert_eq!(audit.excluded_total, 0, "{audit:?}");
+    assert_eq!(audit.active_holders, 79, "{audit:?}");
+    assert_eq!(audit.max_pushed_per_block, 3, "{audit:?}");
+    assert_eq!(audit.median_peer_loss_ppm, paths.median_loss_ppm());
+
+    // One neighbour at 9% loss sits 2.5% above the median and drops out.
+    let bad = peers[40];
+    let paths = lossy_paths(&peers, |i| if i == 40 { 90_000 } else { self_loss(i) });
+    assert!(paths.is_loss_degraded(&bad));
+    let degraded_plan = plan(&paths);
+    let audit = degraded_plan.audit;
+    assert_eq!(
+        (
+            audit.excluded_total,
+            audit.excluded_loss,
+            audit.excluded_miss
+        ),
+        (1, 1, 0),
+        "{audit:?}"
+    );
+    assert_eq!(audit.active_holders, 78, "{audit:?}");
+    assert!(degraded_plan.covering.iter().all(|seed| seed.peer != bad));
+}
+
+/// When 30 of 79 holders are degraded, exclusion drops
+/// only the worst 20% of the eligible holders (15), by excess loss then by
+/// recent misses, and the audit counts the 15 it kept.
+#[test]
+fn proposer_degraded_exclusion_is_capped_at_the_worst_fifth() {
+    use super::{
+        config::HolderPolicy,
+        proposer::{seed_plan_with_options, SpreadOptions},
+    };
+    let now = Instant::now();
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    // 20 lossy neighbours at 5–24% loss, 10 with three recent misses each.
+    let lossy = |i: usize| (10..30).contains(&i);
+    let mut paths = lossy_paths(&peers, |i| {
+        if lossy(i) {
+            50_000 + 10_000 * (i as u32 - 10)
+        } else {
+            500
+        }
+    });
+    paths.tick(now);
+    let missed: Vec<NodeId> = peers[50..60].to_vec();
+    for &peer in &missed {
+        for _ in 0..3 {
+            paths.record_miss(peer, now);
+        }
+    }
+    let degraded = peers.iter().filter(|p| paths.is_degraded(p)).count();
+    assert_eq!(degraded, 30);
+    let coding = Profile::W2.derive_coding(122 * 65_536, 100).unwrap();
+    let plan = seed_plan_with_options(
+        &coding,
+        local,
+        &peers,
+        &paths,
+        false,
+        false,
+        HolderPolicy::Spread,
+        SpreadOptions::default(),
+    );
+    let audit = plan.audit;
+    assert_eq!(audit.eligible, 79);
+    assert_eq!(
+        (audit.excluded_total, audit.capped_exclusions),
+        (15, 15),
+        "{audit:?}"
+    );
+    assert_eq!((audit.excluded_loss, audit.excluded_miss), (15, 0));
+    // The 15 lossiest neighbours drop out; the rest stay holders.
+    let holders: HashSet<NodeId> = plan.holders.iter().map(|holder| holder.peer).collect();
+    assert_eq!(holders.len(), 64);
+    for (i, peer) in peers.iter().enumerate().take(30).skip(10) {
+        assert_eq!(holders.contains(peer), i < 15, "neighbour {i}");
+    }
+    assert!(missed.iter().all(|peer| holders.contains(peer)));
+    assert!(plan
+        .covering
+        .iter()
+        .all(|seed| holders.contains(&seed.peer)));
+    let active = plan
+        .holders
+        .iter()
+        .filter(|holder| holder.pushed > 0)
+        .count();
+    assert_eq!(audit.active_holders, active, "{audit:?}");
+}
+
+/// Stress: a 12-node mesh where three nodes are throttled
+/// (slow, lossy outgoing links) and hold some of the proposer's source
+/// parts. Every node, the throttled ones included, reconstructs the block.
+/// Healthy receivers fill the gaps by pulling from healthy suppliers, ask
+/// the throttled nodes for almost nothing, and see no `WantLate` storm.
+#[test]
+fn plan14_throttled_nodes_stay_out_of_pulls_without_late_storm() {
+    let mut block_cfg = BlockConfig::for_profile(Profile::TINY);
+    block_cfg.nearby_backup_pull_rtt = Duration::from_millis(25);
+    block_cfg.pipeline_pulls = true;
+    let peer_cfg = PeerConfig::for_profile(Profile::TINY);
+    let count = 12;
+    let mut mesh = MachineMesh::new(count, block_cfg);
+    let throttled = [9usize, 10, 11];
+    let fast = LinkProfile::new(Duration::from_millis(5), 2_000_000);
+    let slow = LinkProfile::new(Duration::from_millis(1_500), 50);
+    let estimate = |to: usize| {
+        let lossy = throttled.contains(&to);
+        Some(PathEstimate {
+            min_rtt: Some(Duration::from_millis(10)),
+            rate_in: Some(2_000_000),
+            rate_out: Some(2_000_000),
+            // Throttled hosts lost 6–12% in B6-2.
+            loss_ppm: Some(if lossy { 80_000 } else { 1_000 }),
+        })
+    };
+    // The proposer links only to nodes 1..=4 and the throttled nodes, so
+    // receivers 5..=8 get every part from those holders.
+    for a in 0..count as usize {
+        for b in a + 1..count as usize {
+            if a == 0 && (5..=8).contains(&b) {
+                continue;
+            }
+            let link = |from: usize| {
+                if throttled.contains(&from) {
+                    slow
+                } else {
+                    fast
+                }
+            };
+            mesh.connect(a, b, link(a), link(b), peer_cfg, estimate(b), estimate(a));
+        }
+    }
+    // The proposer pushes source parts only, so a stripe whose source part
+    // sits on a throttled holder needs a pull or a decode.
+    mesh.nodes[0].source_first_push = true;
+    let block_id = propose_two_stripe_block(&mut mesh);
+    let deadline = mesh.now + Duration::from_secs(10);
+    mesh.run_until(deadline);
+    mesh.assert_honest_links_open();
+    for idx in 0..count as usize {
+        assert!(
+            mesh.verified(idx, &block_id),
+            "node {idx} reconstructs; phase={:?}",
+            mesh.nodes[idx].table.block_phase(&block_id)
+        );
+    }
+    let healthy: Vec<usize> = (1..count as usize)
+        .filter(|idx| !throttled.contains(idx))
+        .collect();
+    let id_of = |idx: usize| mesh.nodes[idx].id;
+    let mut to_throttled = 0usize;
+    // Pulls from the healthy suppliers, by supplier.
+    let mut to_tied: std::collections::HashMap<NodeId, usize> = Default::default();
+    let mut late = 0usize;
+    for &idx in &healthy {
+        let node = &mesh.nodes[idx];
+        for (_, peer, _, _, slots) in &node.grants {
+            let parts = slots.iter().count();
+            if throttled.iter().any(|&t| id_of(t) == *peer) {
+                to_throttled += parts;
+            }
+            if !throttled.iter().any(|&t| id_of(t) == *peer) {
+                *to_tied.entry(*peer).or_default() += parts;
+            }
+        }
+        late += node
+            .block_events
+            .iter()
+            .filter(|(_, event)| matches!(event, BlockEvent::PullLate { .. }))
+            .count();
+    }
+    let pulled: usize = to_tied.values().sum();
+    assert!(pulled > 0, "the gaps need pulls");
+    assert!(
+        to_throttled * 10 <= pulled,
+        "healthy receivers rarely pull from throttled nodes: {to_throttled} vs {pulled}"
+    );
+    assert!(
+        late <= healthy.len(),
+        "no WantLate storm: {late} late pulls"
+    );
 }

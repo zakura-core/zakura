@@ -10,13 +10,12 @@ use zakura_rt::time::Instant;
 
 use super::{
     blocks::{
-        AdmittedBlock, BlockInput, BlockOutput, BlockTable, PartRefusal, PullPeerState,
-        ReleaseReason,
+        AdmittedBlock, BlockInput, BlockOutput, BlockTable, PartProofKey, PartRefusal,
+        PullPeerState, ReleaseReason,
     },
     peer::{
         BlockAdmitted, DropReason, PartToken, PeerInput, PeerOutput, PeerState, PullGranted, Retire,
     },
-    profile::Coding,
     tree::VerifiedPart,
 };
 
@@ -99,6 +98,7 @@ pub(crate) fn route_peer_output(
             unreceived_slots,
             ..
         } if unreceived_slots.is_empty() => BlockInput::PlanPulls {
+            peer,
             block_id,
             stripe,
             peer_states: peer_states(),
@@ -160,7 +160,7 @@ pub(crate) fn charge_part(
     peer: NodeId,
     token: PartToken,
     bytes: u64,
-) -> Result<(Coding, [u8; 32]), PeerInput> {
+) -> Result<PartProofKey, PeerInput> {
     table
         .charge_part(
             now,
@@ -224,6 +224,11 @@ impl Broadcast {
     pub(crate) fn admits(&self) -> bool {
         matches!(self.input, PeerInput::BlockAdmitted(_))
     }
+
+    /// Whether this triggers a holder push (`Ready { push: true }`).
+    pub(crate) fn is_push_ready(&self) -> bool {
+        matches!(self.input, PeerInput::Ready { push: true, .. })
+    }
 }
 
 /// Routes one [`BlockTable`] output.
@@ -255,6 +260,15 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
                 requested,
                 arrival,
             }),
+        },
+        BlockOutput::MetaNeedsParent {
+            block_id,
+            peer,
+            session_gen,
+        } => BlockRoute::Peer {
+            peer,
+            session_gen: Some(session_gen),
+            input: PeerInput::MetaNeedsParent { block_id },
         },
         BlockOutput::MetaRejected {
             block_id,

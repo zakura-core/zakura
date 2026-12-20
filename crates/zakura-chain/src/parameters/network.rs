@@ -254,7 +254,8 @@ impl Network {
     pub fn default_port(&self) -> u16 {
         match self {
             Network::Mainnet => 8233,
-            // TODO: Add a `default_port` field to `testnet::Parameters` to return here. (zcashd uses 18344 for Regtest)
+            // zcashd uses 18344 for Regtest.
+            Network::Testnet(params) if params.is_regtest() => 18344,
             Network::Testnet(_params) => 18233,
         }
     }

@@ -110,6 +110,11 @@ impl ConfiguredFundingStreamRecipient {
                 numerator: 0,
                 addresses: None,
             },
+            Fdldf => Self {
+                receiver,
+                numerator: 8,
+                addresses: None,
+            },
         }
     }
 
@@ -196,7 +201,8 @@ impl From<&BTreeMap<Height, NetworkUpgrade>> for ConfiguredActivationHeights {
                 NetworkUpgrade::Nu6_2 => &mut configured_activation_heights.nu6_2,
                 NetworkUpgrade::Nu6_3 => &mut configured_activation_heights.nu6_3,
                 NetworkUpgrade::Nu7 => &mut configured_activation_heights.nu7,
-                NetworkUpgrade::Nu7_1 => &mut configured_activation_heights.nu7_1,
+                NetworkUpgrade::Nu8 => &mut configured_activation_heights.nu8,
+                NetworkUpgrade::Nu9 => &mut configured_activation_heights.nu9,
                 #[cfg(zcash_unstable = "zfuture")]
                 NetworkUpgrade::ZFuture => &mut configured_activation_heights.zfuture,
                 NetworkUpgrade::Genesis => continue,
@@ -342,8 +348,8 @@ fn check_funding_stream_address_period(funding_streams: &FundingStreams, network
     );
 
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver doesn't need any addresses.
+        if receiver.is_lockbox() {
+            // Lockbox receivers don't need any addresses.
             continue;
         }
 
@@ -400,8 +406,8 @@ fn check_funding_stream_address_types(
     funding_streams: &FundingStreams,
 ) -> Result<(), ParametersBuilderError> {
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver has no addresses, and pays no outputs.
+        if receiver.is_lockbox() {
+            // Lockbox receivers have no addresses, and pay no outputs.
             continue;
         }
 
@@ -580,9 +586,12 @@ pub struct ConfiguredActivationHeights {
     /// Activation height for `NU7` network upgrade.
     #[serde(rename = "NU7")]
     pub nu7: Option<u32>,
-    /// Activation height for `NU7.1` network upgrade.
-    #[serde(rename = "NU7.1")]
-    pub nu7_1: Option<u32>,
+    /// Activation height for `NU8` network upgrade.
+    #[serde(rename = "NU8")]
+    pub nu8: Option<u32>,
+    /// Activation height for `NU9` network upgrade.
+    #[serde(rename = "NU9")]
+    pub nu9: Option<u32>,
     /// Activation height for `ZFuture` network upgrade.
     #[serde(rename = "ZFuture")]
     #[cfg(zcash_unstable = "zfuture")]
@@ -592,72 +601,41 @@ pub struct ConfiguredActivationHeights {
 impl ConfiguredActivationHeights {
     /// Converts a [`ConfiguredActivationHeights`] to one that uses the default values for Regtest where
     /// no activation heights are specified.
-    fn for_regtest(self) -> Self {
-        let Self {
-            before_overwinter,
-            overwinter,
-            sapling,
-            blossom,
-            heartwood,
-            canopy,
-            nu5,
-            nu6,
-            nu6_1,
-            nu6_2,
-            nu6_3,
-            nu7,
-            nu7_1,
-            #[cfg(zcash_unstable = "zfuture")]
-            zfuture,
-        } = self;
-
-        let overwinter = overwinter.or(before_overwinter).or(Some(1));
-        let sapling = sapling.or(overwinter);
-        let blossom = blossom.or(sapling);
-        let heartwood = heartwood.or(blossom);
-        let canopy = canopy.or(heartwood);
-
-        Self {
-            before_overwinter,
-            overwinter,
-            sapling,
-            blossom,
-            heartwood,
-            canopy,
-            nu5,
-            nu6,
-            nu6_1,
-            nu6_2,
-            nu6_3,
-            nu7,
-            nu7_1,
-            #[cfg(zcash_unstable = "zfuture")]
-            zfuture,
-        }
+    fn for_regtest(mut self) -> Self {
+        self.overwinter = self.overwinter.or(self.before_overwinter).or(Some(1));
+        self.sapling = self.sapling.or(self.overwinter);
+        self.blossom = self.blossom.or(self.sapling);
+        self.heartwood = self.heartwood.or(self.blossom);
+        self.canopy = self.canopy.or(self.heartwood);
+        self
     }
 
-    /// Returns every configured activation height, in upgrade order.
-    fn heights(&self) -> Vec<u32> {
-        [
-            self.before_overwinter,
-            self.overwinter,
-            self.sapling,
-            self.blossom,
-            self.heartwood,
-            self.canopy,
-            self.nu5,
-            self.nu6,
-            self.nu6_1,
-            self.nu6_2,
-            self.nu6_3,
-            self.nu7,
-            self.nu7_1,
-            #[cfg(zcash_unstable = "zfuture")]
-            self.zfuture,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+    /// Yields configured upgrades in protocol order, including those at the same height.
+    fn activations(&self) -> impl Iterator<Item = (NetworkUpgrade, u32)> + '_ {
+        use NetworkUpgrade::*;
+
+        NetworkUpgrade::iter().filter_map(|upgrade| {
+            let height = match upgrade {
+                Genesis => None,
+                BeforeOverwinter => self.before_overwinter,
+                Overwinter => self.overwinter,
+                Sapling => self.sapling,
+                Blossom => self.blossom,
+                Heartwood => self.heartwood,
+                Canopy => self.canopy,
+                Nu5 => self.nu5,
+                Nu6 => self.nu6,
+                Nu6_1 => self.nu6_1,
+                Nu6_2 => self.nu6_2,
+                Nu6_3 => self.nu6_3,
+                Nu7 => self.nu7,
+                Nu8 => self.nu8,
+                Nu9 => self.nu9,
+                #[cfg(zcash_unstable = "zfuture")]
+                ZFuture => self.zfuture,
+            };
+            Some((upgrade, height?))
+        })
     }
 
     /// Returns these activation heights, with any upgrade they omit taken from `base`.
@@ -675,7 +653,8 @@ impl ConfiguredActivationHeights {
             nu6_2: self.nu6_2.or(base.nu6_2),
             nu6_3: self.nu6_3.or(base.nu6_3),
             nu7: self.nu7.or(base.nu7),
-            nu7_1: self.nu7_1.or(base.nu7_1),
+            nu8: self.nu8.or(base.nu8),
+            nu9: self.nu9.or(base.nu9),
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: self.zfuture.or(base.zfuture),
         }
@@ -908,64 +887,21 @@ impl ParametersBuilder {
     /// sets them as the new network upgrade activation heights.
     pub fn with_activation_heights(
         mut self,
-        ConfiguredActivationHeights {
-            before_overwinter,
-            overwinter,
-            sapling,
-            blossom,
-            heartwood,
-            canopy,
-            nu5,
-            nu6,
-            nu6_1,
-            nu6_2,
-            nu6_3,
-            nu7,
-            nu7_1,
-            #[cfg(zcash_unstable = "zfuture")]
-            zfuture,
-        }: ConfiguredActivationHeights,
+        configured: ConfiguredActivationHeights,
     ) -> Result<Self, ParametersBuilderError> {
-        use NetworkUpgrade::*;
-
         if self.should_lock_funding_stream_address_period {
             return Err(ParametersBuilderError::LockFundingStreams);
         }
 
-        // # Correctness
-        //
-        // These must be in order so that later network upgrades overwrite prior ones
-        // if multiple network upgrades are configured with the same activation height.
-        let activation_heights: BTreeMap<_, _> = {
-            let activation_heights = before_overwinter
-                .into_iter()
-                .map(|h| (h, BeforeOverwinter))
-                .chain(overwinter.into_iter().map(|h| (h, Overwinter)))
-                .chain(sapling.into_iter().map(|h| (h, Sapling)))
-                .chain(blossom.into_iter().map(|h| (h, Blossom)))
-                .chain(heartwood.into_iter().map(|h| (h, Heartwood)))
-                .chain(canopy.into_iter().map(|h| (h, Canopy)))
-                .chain(nu5.into_iter().map(|h| (h, Nu5)))
-                .chain(nu6.into_iter().map(|h| (h, Nu6)))
-                .chain(nu6_1.into_iter().map(|h| (h, Nu6_1)))
-                .chain(nu6_2.into_iter().map(|h| (h, Nu6_2)))
-                .chain(nu6_3.into_iter().map(|h| (h, Nu6_3)))
-                .chain(nu7.into_iter().map(|h| (h, Nu7)))
-                .chain(nu7_1.into_iter().map(|h| (h, Nu7_1)));
-
-            #[cfg(zcash_unstable = "zfuture")]
-            let activation_heights =
-                activation_heights.chain(zfuture.into_iter().map(|h| (h, ZFuture)));
-
-            activation_heights
-                .map(|(h, nu)| {
-                    let height = h
-                        .try_into()
-                        .map_err(|_| ParametersBuilderError::InvalidActivationHeight)?;
-                    Ok((height, nu))
-                })
-                .collect::<Result<BTreeMap<_, _>, _>>()?
-        };
+        // At a shared height, the last upgrade in protocol order takes effect.
+        let activation_heights = configured
+            .activations()
+            .map(|(upgrade, height)| {
+                let height = Height::try_from(height)
+                    .map_err(|_| ParametersBuilderError::InvalidActivationHeight)?;
+                Ok((height, upgrade))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
 
         let network_upgrades: Vec<_> = activation_heights.iter().map(|(_h, &nu)| nu).collect();
 
@@ -1009,8 +945,11 @@ impl ParametersBuilder {
     ) -> Result<Self, ParametersBuilderError> {
         let current = ConfiguredActivationHeights::from(&self.activation_heights);
         let combined = overlay.or(current);
-        let heights = combined.heights();
-        if heights.iter().collect::<HashSet<_>>().len() != heights.len() {
+        let mut seen = HashSet::new();
+        if combined
+            .activations()
+            .any(|(_, height)| !seen.insert(height))
+        {
             return Err(ParametersBuilderError::InvalidActivationHeight);
         }
         self.with_activation_heights(combined)
@@ -1275,9 +1214,12 @@ impl ParametersBuilder {
         };
 
         // ZIP 218 moves the third halving, and ZIP 214 Revision 3 moves the end of the
-        // Revision 2 streams there. Explicitly configured height ranges stay as configured.
-        let nu7_activation = NetworkUpgrade::Nu7
-            .activation_height(&Network::new_configured_testnet(parameters.clone()));
+        // Revision 2 streams there. At NU8, ZIP 1018 moves the Major Grants share to its
+        // lockbox. Explicitly configured height ranges stay as configured.
+        let configured = Network::new_configured_testnet(parameters.clone());
+        let nu7_activation = NetworkUpgrade::Nu7.activation_height(&configured);
+        let nu8_activation = NetworkUpgrade::Nu8.activation_height(&configured);
+        let mut fdldf_streams = None;
         if let Some(funding_streams) = parameters
             .funding_streams
             .get_mut(REVISION_2_FUNDING_STREAMS_INDEX)
@@ -1287,10 +1229,15 @@ impl ParametersBuilder {
                     .is_some_and(|is_range_inherited| *is_range_inherited)
             })
         {
-            *funding_streams = funding_streams
+            let revision_2;
+            (revision_2, fdldf_streams) = funding_streams
                 .clone()
-                .with_nu7_adjusted_end_height(nu7_activation);
+                .with_nu7_adjusted_end_height(nu7_activation)
+                .with_fdldf_split(nu8_activation);
+            *funding_streams = revision_2;
         }
+        // Appending keeps the configured streams at their indexes.
+        parameters.funding_streams.extend(fdldf_streams);
 
         parameters
     }
@@ -1300,10 +1247,36 @@ impl ParametersBuilder {
         Network::new_configured_testnet(self.clone().finish())
     }
 
+    /// Reject ambiguous custom recipients before checking address counts in the split ranges.
+    fn check_fdldf_split(&self, network: &Network) -> Result<(), ParametersBuilderError> {
+        use FundingStreamReceiver::{Fdldf, MajorGrants};
+
+        let index = REVISION_2_FUNDING_STREAMS_INDEX;
+        let Some(original) = self.funding_streams.get(index) else {
+            return Ok(());
+        };
+        let streams = network.all_funding_streams();
+        let split = streams.len() > self.funding_streams.len();
+        let replaced = original.recipient(MajorGrants).is_some()
+            && streams[index].recipient(MajorGrants).is_none();
+
+        if (split || replaced) && original.recipient(Fdldf).is_some()
+            || split
+                && original
+                    .recipients()
+                    .keys()
+                    .any(|r| !r.is_lockbox() && *r != MajorGrants)
+        {
+            return Err(ParametersBuilderError::AmbiguousFdldfSplit);
+        }
+        Ok(())
+    }
+
     /// Checks that funding stream ranges do not overlap, validates each stream, and converts the
     /// builder to a configured [`Network::Testnet`].
     pub fn to_network(self) -> Result<Network, ParametersBuilderError> {
         let network = self.to_network_unchecked();
+        self.check_fdldf_split(&network)?;
         if NetworkUpgrade::Nu7.activation_height(&network).is_some() {
             super::subsidy::block_subsidy_fraction_numerator(&network)
                 .map_err(|_| ParametersBuilderError::InvalidReissuanceFraction)?;
@@ -1577,6 +1550,8 @@ impl Parameters {
         if let Some(balance) = initial_nsm_value_balance {
             parameters = parameters.with_initial_nsm_value_balance(balance);
         }
+
+        parameters.check_fdldf_split(&parameters.to_network_unchecked())?;
 
         // Regtest does not run the `to_network()` checks, so run them here: block validation
         // panics on a funding stream or lockbox disbursement address that is not P2SH.

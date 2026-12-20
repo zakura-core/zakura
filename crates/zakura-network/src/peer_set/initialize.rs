@@ -30,7 +30,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tower::{
     discover::Change,
     layer::Layer,
-    util::{BoxCloneService, BoxCloneSyncService, BoxService},
+    util::{BoxCloneService, BoxCloneSyncService},
     Service, ServiceExt,
 };
 use tracing::Instrument;
@@ -39,7 +39,7 @@ use zakura_chain::{
     chain_tip::ChainTip,
     diagnostic::task::{CheckForPanics, WaitForPanics},
 };
-use zakura_node_services::task::{erased, spawn_buffer};
+use zakura_node_services::task::erased;
 
 use crate::{
     address_book_updater::AddressBookUpdater,
@@ -51,7 +51,10 @@ use crate::{
     },
     peer_cache_updater::peer_cache_updater,
     peer_registry::PeerRegistry,
-    peer_set::{set::MorePeers, ActiveConnectionCounter, CandidateSet, ConnectionTracker, PeerSet},
+    peer_set::{
+        no_legacy_peers::NoLegacyPeers, set::MorePeers, ActiveConnectionCounter, CandidateSet,
+        ConnectionTracker, PeerSet,
+    },
     protocol::external::{
         canonical_peer_addr, canonical_socket_addr, types::PeerServices, BlockChecksums,
     },
@@ -177,6 +180,8 @@ where
         Vec::new(),
         peer::BlockAnnouncementHook::default(),
         None,
+        None,
+        None,
     )
     .await
     .map(
@@ -192,9 +197,10 @@ where
 /// Legacy connections pass each block a peer announces in a single-block `inv` to
 /// `block_announcement_hook`.
 ///
-/// `miner_gateways` ranks the mining gateways the v2 discovery dialer prefers
-/// to stay connected to. Without it, or once its sender is gone, the dialer
-/// prefers none.
+/// The endpoint starts `tx-relay` from `tx_relay` and BPv1 from `bpv1` once
+/// it has built the memory pool. `miner_gateways` ranks the mining gateways
+/// the v2 discovery dialer prefers to stay connected to. Without it, or once
+/// its sender is gone, the dialer prefers none.
 #[allow(clippy::too_many_arguments)]
 pub async fn init_with_zakura<S, C>(
     config: Config,
@@ -206,6 +212,8 @@ pub async fn init_with_zakura<S, C>(
     header_sync_driver_startup: Option<ZakuraHeaderSyncDriverStartup>,
     custom_services: Vec<CustomService>,
     block_announcement_hook: peer::BlockAnnouncementHook,
+    tx_relay: Option<crate::zakura::TxRelayStartup>,
+    bpv1: Option<crate::zakura::Bpv1Startup>,
     miner_gateways: Option<zakura_rt::sync::watch::Receiver<crate::zakura::MinerGatewayRanking>>,
 ) -> Result<
     (
@@ -231,12 +239,6 @@ where
     };
     let mut config = config;
     leave_out_undialable_unconditional_peers(&mut config, listen_addr);
-    // Clone the inbound service for the Zakura legacy-gossip sink before the
-    // handshake builder consumes the original below. The factory only runs when
-    // `v2_p2p` is enabled; otherwise the endpoint is `None` and the clone drops.
-    // TCP and compatibility ingress reach the backend through clones of this one
-    // service, so its load-shedding buffer is their shared admission.
-    let inbound_for_zakura_sink = inbound_service.clone();
     // Block advertisement looks up advertised blocks through the same service that answers
     // peers' `getdata`, so it precomputes checksums of the bodies connections will send.
     let inbound_for_checksum_warmup = inbound_service.clone();
@@ -244,15 +246,10 @@ where
     let peer_registry = PeerRegistry::default();
     let zakura_endpoint = crate::zakura::spawn_zakura_endpoint_with_peer_registry(
         &config,
-        move |supervisor, trace| {
-            Arc::new(crate::zakura::LegacyGossipSink::spawn_with_trace(
-                inbound_for_zakura_sink,
-                supervisor,
-                trace,
-            )) as Arc<dyn crate::zakura::Service>
-        },
         header_sync_driver_startup,
         custom_services,
+        tx_relay,
+        bpv1,
         peer_registry.clone(),
         miner_gateways,
     )
@@ -360,7 +357,7 @@ where
 
     // Create an mpsc channel for peerset demand signaling,
     // based on the maximum number of outbound peers.
-    let (mut demand_tx, demand_rx) =
+    let (demand_tx, demand_rx) =
         futures::channel::mpsc::channel::<MorePeers>(config.peerset_outbound_connection_limit());
 
     // Create a oneshot to send background task JoinHandles to the peer set
@@ -442,58 +439,23 @@ where
             peerset_tx.clone(),
             address_book_updater.clone(),
         );
-        let initial_peers_join =
-            AbortOnDropHandle::new(tokio::spawn(erased(initial_peers_fut.in_current_span())));
-
         // 4. Outgoing peers we connect to in response to load.
-        let mut candidates = CandidateSet::new(address_book.clone(), peer_set.clone());
+        let candidates = CandidateSet::new(address_book.clone(), peer_set.clone());
 
-        // Wait for the initial seed peer count
-        let mut active_outbound_connections = initial_peers_join
-            .await
-            .panic_if_task_has_panicked()
-            .expect("initial peer task is not cancelled")
-            .expect("unexpected error connecting to initial peers");
-        let active_initial_peer_count = active_outbound_connections.update_count();
-
-        // We need to await candidates.update() here,
-        // because zcashd rate-limits `addr`/`addrv2` messages per connection,
-        // and if we only have one initial peer,
-        // we need to ensure that its `Response::Addr` is used by the crawler.
-        //
-        // TODO: this might not be needed after we added the Connection peer address cache,
-        //       try removing it in a future release?
-        info!(
-            ?active_initial_peer_count,
-            "sending initial request for peers"
-        );
-        let _ = candidates
-            .update_initial(active_initial_peer_count)
-            .boxed()
-            .await;
-
-        // Compute remaining connections to open.
-        let demand_count = config
-            .peerset_initial_target_size
-            .saturating_sub(active_outbound_connections.update_count());
-
-        for _ in 0..demand_count {
-            let _ = demand_tx.try_send(MorePeers);
-        }
-
-        // Start the peer crawler
-        let crawl_fut = crawl_and_dial(
+        // Startup dials, the initial address request and the crawler run in the
+        // background, so the node starts its other services while dials finish.
+        let legacy_outbound_fut = legacy_outbound_peers(
             config.clone(),
+            initial_peers_fut,
+            candidates,
             demand_tx,
             demand_rx,
-            candidates,
             outbound_connector,
             peerset_tx,
-            active_outbound_connections,
             address_book_updater,
         );
         task_handles.push(AbortOnDropHandle::new(tokio::spawn(erased(
-            crawl_fut.in_current_span(),
+            legacy_outbound_fut.in_current_span(),
         ))));
     } else {
         task_handles.push(AbortOnDropHandle::new(tokio::spawn(erased(
@@ -510,12 +472,6 @@ where
             .in_current_span(),
         ))));
     }
-
-    // Capture the supervisor before the endpoint is moved into the keep-alive
-    // task, so we can back the dual-stack adapters with the same first-seen cache.
-    let zakura_supervisor_and_trace = zakura_endpoint
-        .as_ref()
-        .map(|endpoint| (endpoint.supervisor(), endpoint.trace()));
 
     let returned_zakura_endpoint = zakura_endpoint.clone();
     if let Some(zakura_endpoint) = zakura_endpoint {
@@ -534,38 +490,16 @@ where
         )
         .unwrap();
 
-    // When the Zakura endpoint is active, wrap the legacy peer set so locally
-    // originated gossip and inventory fetches also flow over Zakura. The internal
-    // candidate set and crawler keep using the unwrapped legacy peer set above;
-    // only the service handed to the syncer/mempool/inbound becomes dual-stack.
-    //
-    // Block advertisements get their own service, so they reach busy peers without waiting for an
-    // idle one, while every other request keeps the peer set's readiness backpressure.
-    let (peer_set, block_adverts) = match zakura_supervisor_and_trace {
-        Some((supervisor, trace)) => {
-            let dual_stack = crate::zakura::ZakuraDualStackService::new_with_trace(
-                peer_set,
-                supervisor.clone(),
-                config.legacy_p2p(),
-                trace.clone(),
-                config.zakura.stream_open_rate_per_second,
-            );
-            let advert_dual_stack = crate::zakura::ZakuraDualStackService::new_with_trace(
-                block_advertiser,
-                supervisor,
-                config.legacy_p2p(),
-                trace,
-                config.zakura.stream_open_rate_per_second,
-            );
-            (
-                BoxCloneSyncService::new(spawn_buffer(
-                    BoxService::new(dual_stack),
-                    constants::PEERSET_BUFFER_SIZE,
-                )),
-                BoxCloneService::new(advert_dual_stack),
-            )
-        }
-        None => (peer_set, BoxCloneService::new(block_advertiser)),
+    // Local gossip and inventory fetches reach legacy TCP peers only. A `zakura`-only node
+    // has none, and its legacy peer set stops once startup drops the last address book
+    // updater sender. Its callers get handles that stay ready and fail every request at once.
+    let (peer_set, block_adverts) = if config.legacy_p2p() {
+        (peer_set, BoxCloneService::new(block_advertiser))
+    } else {
+        (
+            BoxCloneSyncService::new(NoLegacyPeers),
+            BoxCloneService::new(NoLegacyPeers),
+        )
     };
 
     if let Some(shutdown) = zakura_startup_shutdown {
@@ -579,6 +513,75 @@ where
         returned_zakura_endpoint,
         block_adverts,
     ))
+}
+
+/// Runs the legacy outbound side of the peer set: waits for `initial_peers`, sends
+/// the initial address request, requests the remaining outbound peers, then runs
+/// the crawler.
+///
+/// `init` spawns this task and returns without waiting for startup dials.
+#[allow(clippy::too_many_arguments)]
+async fn legacy_outbound_peers<C, S>(
+    config: Config,
+    initial_peers: impl Future<Output = Result<ActiveConnectionCounter, BoxError>>,
+    mut candidates: CandidateSet<S>,
+    mut demand_tx: futures::channel::mpsc::Sender<MorePeers>,
+    demand_rx: futures::channel::mpsc::Receiver<MorePeers>,
+    outbound_connector: C,
+    peerset_tx: futures::channel::mpsc::Sender<DiscoveredPeer>,
+    address_book_updater: tokio::sync::mpsc::Sender<MetaAddrChange>,
+) -> Result<(), BoxError>
+where
+    C: Service<
+            OutboundConnectorRequest,
+            Response = (PeerSocketAddr, peer::Client),
+            Error = BoxError,
+        > + Clone
+        + Send
+        + 'static,
+    C::Future: Send + 'static,
+    S: Service<Request, Response = Response, Error = BoxError> + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    let mut active_outbound_connections = initial_peers.await?;
+    let active_initial_peer_count = active_outbound_connections.update_count();
+
+    // We need to await candidates.update() here,
+    // because zcashd rate-limits `addr`/`addrv2` messages per connection,
+    // and if we only have one initial peer,
+    // we need to ensure that its `Response::Addr` is used by the crawler.
+    //
+    // TODO: this might not be needed after we added the Connection peer address cache,
+    //       try removing it in a future release?
+    info!(
+        ?active_initial_peer_count,
+        "sending initial request for peers"
+    );
+    let _ = candidates
+        .update_initial(active_initial_peer_count)
+        .boxed()
+        .await;
+
+    // Compute remaining connections to open.
+    let demand_count = config
+        .peerset_initial_target_size
+        .saturating_sub(active_outbound_connections.update_count());
+
+    for _ in 0..demand_count {
+        let _ = demand_tx.try_send(MorePeers);
+    }
+
+    crawl_and_dial(
+        config,
+        demand_tx,
+        demand_rx,
+        candidates,
+        outbound_connector,
+        peerset_tx,
+        active_outbound_connections,
+        address_book_updater,
+    )
+    .await
 }
 
 /// Use the provided `outbound_connector` to connect to the configured DNS seeder and
@@ -1112,6 +1115,7 @@ where
         data_stream: tcp_stream,
         connected_addr,
         connection_tracker,
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     });
     // ... instead, spawn a new task to handle this connection
     let mut peerset_tx = peerset_tx.clone();

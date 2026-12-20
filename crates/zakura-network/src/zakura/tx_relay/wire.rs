@@ -10,19 +10,22 @@
 use std::time::Duration;
 
 use zakura_chain::{
+    amount::{Amount, NonNegative},
     serialization::ZcashSerialize,
     transaction::{AuthDigest, Hash, UnminedTx, UnminedTxId, WtxId},
 };
 
 use crate::zakura::{
-    wire_codec::{BoundedReader, LeU16, LeU32, List, Wire, WireError, WireMessage},
-    ByteRate, Cadence, Frame, MessageRole, MessageRule, PayloadLen, ReactorBudget, Stream,
-    StreamQueueDepths,
+    wire_codec::{
+        decode_frame, BoundedReader, LeU16, LeU32, LeU64, List, Wire, WireError, WireMessage,
+    },
+    ByteRate, Cadence, Frame, LocalRole, MessageRole, MessageRule, PayloadLen, ReactorBudget,
+    ReceiveBudget, Stream, StreamQueueDepths,
 };
 
-/// Capability bit for `tx-relay` (stream version 2). Bit `1 << 11`
-/// identified version 1, which had no `Have` credit. Do not reuse it.
-pub const ZAKURA_CAP_TX_RELAY: u64 = 1 << 14;
+/// Capability bit for `tx-relay` (stream version 3). Bit `1 << 11`
+/// identified fee-less v1. Bit 14 identified v2 with fees but no credit.
+pub const ZAKURA_CAP_TX_RELAY: u64 = 1 << 18;
 
 /// The data stream's kind: `Have` and `Tx`.
 pub const TX_RELAY_DATA_KIND: u16 = 9;
@@ -61,9 +64,9 @@ pub(crate) fn tx_frame(id: UnminedTxId, transaction: &UnminedTx) -> Option<Frame
 }
 
 /// The most payload bytes a `Have` of `entries` ids takes: a count of at
-/// most 3 bytes, then 68 bytes for each id and its size.
+/// most 3 bytes, then each entry.
 pub(crate) const fn have_payload_bound(entries: usize) -> usize {
-    3 + entries * 68
+    3 + entries * HaveEntry::MAX_LEN
 }
 
 /// The bytes of an exact id on the wire: the mined id, then the
@@ -122,8 +125,20 @@ impl Wire for TxIdItem {
 }
 
 /// A transaction's serialized bytes, the rest of the payload.
+/// [`TxRelayMessage::decode_received`] keeps a received body in its frame
+/// instead of copying it as [`Wire::decode`] does.
 #[derive(Debug)]
 pub(crate) enum TxBody {}
+
+impl TxBody {
+    /// Checks a body of `len` bytes against the row.
+    fn check_len(len: usize) -> Result<(), WireError> {
+        if len == 0 || len > Self::MAX_LEN {
+            return Err(WireError::OutOfRange("transaction body"));
+        }
+        Ok(())
+    }
+}
 
 impl Wire for TxBody {
     type Value = Vec<u8>;
@@ -136,26 +151,46 @@ impl Wire for TxBody {
     }
 
     fn encode(value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
-        if value.is_empty() || value.len() > Self::MAX_LEN {
-            return Err(WireError::OutOfRange("transaction body"));
-        }
+        Self::check_len(value.len())?;
         out.extend_from_slice(value);
         Ok(())
     }
 
     fn decode(reader: &mut BoundedReader<'_>) -> Result<Vec<u8>, WireError> {
         let bytes = reader.take_remaining();
-        if bytes.is_empty() || bytes.len() > Self::MAX_LEN {
-            return Err(WireError::OutOfRange("transaction body"));
-        }
+        Self::check_len(bytes.len())?;
         Ok(bytes.to_vec())
+    }
+}
+
+/// A transaction's fee in zatoshis: the full fee its verification found,
+/// before the block's aggregate fee split. At most `MAX_MONEY`.
+#[derive(Debug)]
+pub(crate) enum FeeItem {}
+
+impl Wire for FeeItem {
+    type Value = Amount<NonNegative>;
+    const MIN_LEN: usize = 8;
+    const MAX_LEN: usize = 8;
+
+    fn max_heap_bytes(_input_len: usize) -> usize {
+        0
+    }
+
+    fn encode(value: &Amount<NonNegative>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        LeU64::encode(&u64::from(*value), out)
+    }
+
+    fn decode(reader: &mut BoundedReader<'_>) -> Result<Amount<NonNegative>, WireError> {
+        Amount::try_from(LeU64::decode(reader)?)
+            .map_err(|_| WireError::OutOfRange("transaction fee"))
     }
 }
 
 /// `Hello`: requests the sender serves at once, and its largest transaction.
 type HelloPayload = (LeU16, LeU32);
-/// One announced id and its serialized size.
-type HaveEntry = (TxIdItem, LeU32);
+/// One announced id, its serialized size and its fee.
+type HaveEntry = (TxIdItem, LeU32, FeeItem);
 /// `Have`: 1 to 1,024 announced ids.
 type HavePayload = List<HaveEntry, 1, MAX_HAVE_ENTRIES>;
 /// `Tx`: the requested id, then its body.
@@ -176,12 +211,12 @@ const HELLO: MessageRule = MessageRule {
     },
 };
 
-/// `Have`'s byte rate: 256 KB a second, about 3,800 ids, far above Zcash's
+/// `Have`'s byte rate: 256 KB a second, about 3,400 ids, far above Zcash's
 /// transaction rate. A sender opens with 8,000 entries and holds at most
 /// 512 KiB of paid frames unwritten. *Provisional.*
 pub const HAVE_RATE: ByteRate = ByteRate {
     bytes_per_second: 256_000,
-    opening_allowance: 8_000 * 68,
+    opening_allowance: 8_000 * 76,
     sender_allowance: 512 * 1024,
 };
 
@@ -262,19 +297,51 @@ pub(crate) const SESSION_HELD_OUTPUT_BYTES: u64 =
 /// The state stream's frame cap.
 const STATE_FRAME_CAP: u32 = 4 * 1024;
 
-/// The data stream's share of one connection: room for the largest body
-/// with space to spare, for both what the peer sends and what this node
-/// queues. *Provisional.*
+/// The unsolicited bytes a peer may send on `layout`'s rows, on a session
+/// where this node both asks and serves.
+const fn unsolicited_rows(layout: &[Stream]) -> u64 {
+    match Stream::receive_bound_split(layout, LocalRole::Both) {
+        Ok(bytes) => bytes.unsolicited,
+        Err(error) => panic!("{}", error.rule()),
+    }
+}
+
+/// The state stream's unsolicited rows: the `Hello` cadence and the peer's
+/// `GetTxs` in flight.
+const TX_RELAY_STATE_ROWS: u64 = unsolicited_rows(&[TX_RELAY_STREAMS[1]]);
+
+/// The data stream's unsolicited receive base: its rows, the `Have` metered
+/// allowances, plus one maximal `Tx` frame of slack so the stream always
+/// passes `check_frame_cap`. Its `Tx` answers the state stream's `GetTxs`,
+/// so its rows are the session's less the state stream's.
+// Widening `u32` to `u64` is lossless.
+const TX_RELAY_DATA_UNSOLICITED: u64 =
+    unsolicited_rows(&TX_RELAY_STREAMS) - TX_RELAY_STATE_ROWS + DATA_FRAME_CAP as u64;
+
+/// The data stream's share of one connection: unsolicited `Have` allowances
+/// plus one maximal `Tx` frame in the static base, and the remainder of the
+/// 4 MiB provisional window in `per_request`.
 pub(crate) const TX_RELAY_DATA_BUDGET: ReactorBudget = ReactorBudget {
-    receive: 4 * 1024 * 1024,
+    receive: ReceiveBudget {
+        unsolicited: TX_RELAY_DATA_UNSOLICITED,
+        per_request: (4 * 1024 * 1024) - TX_RELAY_DATA_UNSOLICITED,
+    },
     output: 4 * 1024 * 1024,
 }
 .assert_frame_cap(DATA_FRAME_CAP);
 
+/// The state stream's unsolicited receive base: its rows and one maximal
+/// state frame.
+// Widening `u32` to `u64` is lossless.
+const TX_RELAY_STATE_UNSOLICITED: u64 = TX_RELAY_STATE_ROWS + STATE_FRAME_CAP as u64;
+
 /// The state stream's share of one connection. Its frames are small and
-/// bounded in number by the per-peer request limits. *Provisional.*
+/// bounded in number by the per-peer request limits.
 pub(crate) const TX_RELAY_STATE_BUDGET: ReactorBudget = ReactorBudget {
-    receive: 64 * 1024,
+    receive: ReceiveBudget {
+        unsolicited: TX_RELAY_STATE_UNSOLICITED,
+        per_request: (64 * 1024) - TX_RELAY_STATE_UNSOLICITED,
+    },
     output: 64 * 1024,
 }
 .assert_frame_cap(STATE_FRAME_CAP);
@@ -283,7 +350,7 @@ pub(crate) const TX_RELAY_STATE_BUDGET: ReactorBudget = ReactorBudget {
 pub const TX_RELAY_STREAMS: [Stream; 2] = [
     Stream {
         kind: TX_RELAY_DATA_KIND,
-        version: 2,
+        version: 3,
         frame_cap: DATA_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
         messages: Some(&[HAVE, TX]),
@@ -297,7 +364,7 @@ pub const TX_RELAY_STREAMS: [Stream; 2] = [
     },
     Stream {
         kind: TX_RELAY_STATE_KIND,
-        version: 2,
+        version: 3,
         frame_cap: STATE_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
         messages: Some(&[HELLO, GET_TXS, NOT_FOUND, HAVE_CREDIT]),
@@ -321,8 +388,8 @@ pub enum TxRelayMessage {
         /// The sender's largest transaction, in bytes.
         max_tx_bytes: u32,
     },
-    /// Announced ids with their serialized sizes.
-    Have(Vec<(UnminedTxId, u32)>),
+    /// Announced ids with their serialized sizes and fees.
+    Have(Vec<(UnminedTxId, u32, Amount<NonNegative>)>),
     /// A request for one exact id.
     GetTxs(UnminedTxId),
     /// The requested id and its body.
@@ -339,6 +406,26 @@ pub enum TxRelayMessage {
 }
 
 impl TxRelayMessage {
+    /// Decodes a received `frame` as [`decode_frame`] does, except that a
+    /// `Tx` keeps the frame's payload as its body instead of copying it. The
+    /// id comes off the payload's front in place, so a body costs no
+    /// allocation beyond its frame. The frame's receive grant funds those
+    /// bytes until the session reads its next frame.
+    pub(crate) fn decode_received(frame: Frame) -> Result<Self, WireError> {
+        if frame.message_type != message_type::TX {
+            return decode_frame(&frame);
+        }
+        if frame.flags != 0 {
+            return Err(WireError::ReservedFlags(frame.flags));
+        }
+        let mut reader = BoundedReader::new(&frame.payload);
+        let id = reader.read::<TxIdItem>()?;
+        TxBody::check_len(reader.take_remaining().len())?;
+        let mut body = frame.payload;
+        body.drain(..TX_ID_BYTES);
+        Ok(Self::Tx { id, body })
+    }
+
     /// The stream kind this message travels on.
     #[cfg(test)]
     pub(crate) fn stream_kind(&self) -> u16 {

@@ -1205,9 +1205,10 @@ impl From<ContextuallyVerifiedBlock> for SemanticallyVerifiedBlock {
             height: valid.height,
             new_outputs: valid.new_outputs,
             transaction_hashes: valid.transaction_hashes,
-            deferred_pool_balance_change: Some(DeferredPoolBalanceChange::new(
-                valid.chain_value_pool_change.deferred_amount(),
-            )),
+            deferred_pool_balance_change: Some(
+                DeferredPoolBalanceChange::new(valid.chain_value_pool_change.deferred_amount())
+                    .with_fdldf(valid.chain_value_pool_change.fdldf_amount()),
+            ),
             origin: crate::BlockOrigin::Network,
             auth_data_root: None,
             receipt_order: valid.receipt_order,
@@ -2150,6 +2151,12 @@ pub enum ReadRequest {
         parent_hash: block::Hash,
     },
 
+    /// Get the retained frontier and preparation rules without reading predecessors.
+    RetainedHeaderFrontier {
+        /// Hash on the selected chain or a retained fork.
+        hash: block::Hash,
+    },
+
     /// Resolve one current branch-owned VCT repair to its exact selected request context.
     VctRepairContext {
         /// Complete owner that the scheduler captured when it scheduled the repair.
@@ -2379,6 +2386,31 @@ pub enum ReadRequest {
     /// Returns a type with found utxos and transaction information.
     UtxosByAddresses(HashSet<transparent::Address>),
 
+    /// Looks up the unspent post-quantum (PQ) coins locked to the provided PQ keys, in the
+    /// best chain.
+    ///
+    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, and the IDs of the
+    /// transactions that create them.
+    UtxosByPqKeys(HashSet<transparent::PqLock>),
+
+    /// Looks up the total balance of the post-quantum (PQ) coins locked to the provided PQ
+    /// keys, in the best chain.
+    ///
+    /// Returns [`ReadResponse::PqKeyBalance`] with the balance and the total received funds.
+    PqKeyBalance(HashSet<transparent::PqLock>),
+
+    /// Looks up the IDs of the best chain transactions that send to or spend from the
+    /// provided PQ keys, in an inclusive height range.
+    ///
+    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order.
+    TransactionIdsByPqKeys {
+        /// The requested PQ keys.
+        keys: HashSet<transparent::PqLock>,
+
+        /// The blocks to be queried for transactions.
+        height_range: RangeInclusive<block::Height>,
+    },
+
     /// Contextually validates anchors and nullifiers of a transaction on the best chain
     ///
     /// Returns [`ReadResponse::ValidBestChainTipNullifiersAndAnchors`].
@@ -2497,6 +2529,7 @@ impl ReadRequest {
             ReadRequest::HeaderChainSnapshot => "header_chain_snapshot",
             ReadRequest::HeaderLocator { .. } => "header_locator",
             ReadRequest::HeaderValidationLease { .. } => "header_validation_lease",
+            ReadRequest::RetainedHeaderFrontier { .. } => "retained_header_frontier",
             ReadRequest::VctRepairContext { .. } => "vct_repair_context",
             ReadRequest::AcquireRetainedHeaderPath { .. } => "acquire_retained_header_path",
             ReadRequest::ReadRetainedHeaderPath { .. } => "read_retained_header_path",
@@ -2518,6 +2551,9 @@ impl ReadRequest {
             ReadRequest::AddressBalance { .. } => "address_balance",
             ReadRequest::TransactionIdsByAddresses { .. } => "transaction_ids_by_addresses",
             ReadRequest::UtxosByAddresses(_) => "utxos_by_addresses",
+            ReadRequest::UtxosByPqKeys(_) => "utxos_by_pq_keys",
+            ReadRequest::PqKeyBalance(_) => "pq_key_balance",
+            ReadRequest::TransactionIdsByPqKeys { .. } => "transaction_ids_by_pq_keys",
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
                 "best_chain_tip_nullifiers_anchors"
             }

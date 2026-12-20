@@ -1,0 +1,87 @@
+---
+source: crates/zakura-rpc/src/methods/types/transaction/v7_tests.rs
+expression: json
+---
+{
+  "in_active_chain": true,
+  "hex": "0700008020a387879230e142e8030000030000e09a37dfffffffff0100103ec82000000000050010270000000000000200000e00012065c8200000000001510000010036e803000040be4025000000000100c0687804000000000af09f8cb83a20706f6f6c0201020300abababababababababababababababab00",
+  "height": 1000,
+  "confirmations": 1,
+  "vin": [],
+  "vout": [
+    {
+      "value": 5.50004,
+      "valueZat": 550004000,
+      "n": 0,
+      "scriptPubKey": {
+        "asm": "1",
+        "hex": "51",
+        "type": "nonstandard"
+      }
+    }
+  ],
+  "vShieldedSpend": [],
+  "vShieldedOutput": [],
+  "vjoinsplit": [],
+  "orchard": {
+    "actions": [],
+    "valueBalance": 0.0,
+    "valueBalanceZat": 0
+  },
+  "valuePoolDeltas": [
+    {
+      "bundleType": 0,
+      "bundleVariant": 0,
+      "value": -5.50004,
+      "valueZat": -550004000
+    },
+    {
+      "bundleType": 1,
+      "bundleVariant": 0,
+      "value": 5.49994,
+      "valueZat": 549994000
+    },
+    {
+      "bundleType": 5,
+      "bundleVariant": 0,
+      "value": 0.0001,
+      "valueZat": 10000
+    }
+  ],
+  "coinbase": {
+    "blockHeight": 1000,
+    "blockSubsidy": 6.25,
+    "blockSubsidyZat": 625000000,
+    "lockboxDeposits": [
+      {
+        "lockboxId": 0,
+        "value": 0.75,
+        "valueZat": 75000000
+      }
+    ],
+    "coinbaseData": "f09f8cb83a20706f6f6c",
+    "minerPoll": {
+      "pollDigest": "abababababababababababababababab",
+      "signals": [
+        {
+          "signalCode": 1,
+          "levelOfSupport": 2
+        },
+        {
+          "signalCode": 3,
+          "levelOfSupport": 0
+        }
+      ]
+    }
+  },
+  "valueBalance": 0.0,
+  "valueBalanceZat": 0,
+  "size": 123,
+  "txid": "3cc5bd3fd5c3e40422fe8f88c1189da93d0697c200578a74ca2fa8b936f59552",
+  "authdigest": "91220e8ae1fb8984cb269ffed543d3997e8fa7fd321bce1a1d0a8e3e681b89a5",
+  "overwintered": true,
+  "version": 7,
+  "versiongroupid": "8787a320",
+  "locktime": 0,
+  "expiryheight": 1000
+}

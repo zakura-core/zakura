@@ -6,13 +6,14 @@ use std::{
 };
 
 use futures::prelude::*;
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, time::Instant};
 use tower::{Service, ServiceExt};
 use tracing::{debug, Instrument};
 
 use zakura_chain::chain_tip::{ChainTip, NoChainTip};
 
 use crate::{
+    constants,
     peer::{Client, ConnectedAddr, Handshake, HandshakeRequest},
     peer_set::ConnectionTracker,
     BoxError, PeerSocketAddr, Request, Response,
@@ -96,6 +97,11 @@ where
             connection_kind = connected_addr.get_short_kind_label(),
         );
 
+        // `zakura_network::init()` times this whole future out after
+        // `HANDSHAKE_TIMEOUT`, TCP connect included, so the handshake gets the
+        // same deadline.
+        let deadline = Instant::now() + constants::HANDSHAKE_TIMEOUT;
+
         // # Security
         //
         // `zakura_network::init()` implements a connection timeout on this future.
@@ -108,6 +114,7 @@ where
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    deadline,
                 })
                 .await?;
             Ok((addr, client))

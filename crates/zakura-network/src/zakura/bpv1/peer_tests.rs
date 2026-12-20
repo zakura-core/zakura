@@ -245,7 +245,11 @@ fn scenario_part_after_want_end_closes_14_and_after_block_done_drops_surplus() {
     // WantEnd arrives with sent=1 (matching attributed=1).
     peer.step(
         now,
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 1 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 1,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(!peer.is_closed());
     assert_eq!(peer.live_wants_out(), 0);
@@ -271,6 +275,27 @@ fn control_stall_closes_neutrally() {
     assert_eq!(peer.close_cause(), None);
     let ended = peer.step(t0, PeerInput::SessionEnd);
     assert!(ended.outputs.is_empty(), "{:?}", ended.outputs);
+}
+
+#[test]
+fn pull_late_waits_for_rtt_plus_grace() {
+    let now = Instant::now();
+    let id = block::Hash([3; 32]);
+    let mut peer = tiny_session(id, now);
+    let PeerInput::PullGranted(mut grant) = pull(id, 0, &[0], now) else {
+        unreachable!()
+    };
+    grant.arrival.at = now + grant.arrival.rtt;
+    let due = grant.arrival.at + super::peer::PULL_LATE_GRACE;
+    peer.step(now, PeerInput::PullGranted(grant));
+    let mut late = |at| {
+        peer.step(at, PeerInput::Tick)
+            .events
+            .iter()
+            .any(|e| matches!(e, PeerEvent::WantLate { .. }))
+    };
+    assert!(!late(due - Duration::from_millis(1)));
+    assert!(late(due));
 }
 
 #[test]
@@ -580,7 +605,11 @@ fn scenario_partial_want_server_ends_early_without_closing() {
     );
     let end = b.step(
         now,
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 1 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 1,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(end.outputs.iter().any(|o| matches!(
         o,
@@ -695,7 +724,13 @@ fn empty_body_session_sends_block_done_and_closes_on_part_traffic() {
 fn tool6_lying_relay_adversary_close_rows() {
     let now = Instant::now();
     let block_id = block::Hash([0xDE; 32]);
-    let want_end = |sent| PeerInput::RecvWantEnd(RecvWantEnd { want_id: 1, sent });
+    let want_end = |sent| {
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id: 1,
+            sent,
+            reason: WantEndReason::Served,
+        })
+    };
     let stripe_done = || PeerInput::RecvStripeDone {
         block_id,
         stripe: 0,
@@ -931,6 +966,209 @@ fn scenario_early_record_refusals_emit_part_dropped() {
     let full = peer.step(now, prefix(1, 40));
     assert!(peer.is_data_paused());
     assert_eq!(dropped(&full, 1), Some(DropReason::EarlyFull));
+}
+
+/// A flagged Have and two seeds leave too little room for a third seed.
+#[test]
+fn w2_early_record_pauses_before_a_part_it_cannot_hold() {
+    let config = PeerConfig::for_profile(Profile::W2);
+    let max_part = Profile::W2.max_part_payload_bytes();
+    let mut peer = PeerState::new(config, node_id(2), 1);
+    let t0 = Instant::now();
+    let block_id = block::Hash([0x4F; 32]);
+    // An 8 MB block's parts carry a depth-8 proof and a full payload.
+    let seed = |index| {
+        PeerInput::RecvPartPrefix(RecvPartPrefix {
+            block_id,
+            index,
+            payload: vec![0; max_part - 8 * 32],
+        })
+    };
+    let dropped = |step: &PeerStep| {
+        step.events
+            .iter()
+            .any(|e| matches!(e, PeerEvent::PartDropped { .. }))
+    };
+
+    peer.step(t0, recv_meta(block_id));
+    peer.step(t0, have_with(block_id, HaveFlags::Push, vec![0, 1, 2]));
+    let first = peer.step(t0, seed(0));
+    assert!(!dropped(&first));
+    assert!(!peer.is_data_paused(), "room remains for a largest part");
+
+    let second = peer.step(t0, seed(1));
+    assert!(!dropped(&second));
+    assert!(peer.is_data_paused(), "no room remains for a largest part");
+    assert!(second.outputs.contains(&PeerOutput::PauseDataReads));
+    assert!(peer.early_data_bytes() + max_part > config.early_peer_bytes_cap);
+    peer.assert_invariants();
+
+    // Entries that leave the record free room for a largest part again.
+    let aged = peer.step(t0 + DEFAULT_EARLY_AGE, PeerInput::Tick);
+    assert!(aged.outputs.contains(&PeerOutput::ResumeDataReads));
+    assert!(!peer.is_data_paused());
+}
+
+#[test]
+fn one_part_cap_pauses_after_a_flagged_have() {
+    let mut config = PeerConfig::for_profile(Profile::W2);
+    config.early_peer_bytes_cap = config.profile.max_part_payload_bytes();
+    let mut peer = PeerState::new(config, node_id(2), 1);
+    let now = Instant::now();
+    let block_id = block::Hash([0x4F; 32]);
+    peer.step(now, recv_meta(block_id));
+    let held = peer.step(now, have_with(block_id, HaveFlags::Push, vec![0]));
+    assert!(held.outputs.contains(&PeerOutput::PauseDataReads));
+    let expired = peer.step(now + DEFAULT_EARLY_AGE, PeerInput::Tick);
+    assert!(expired.outputs.contains(&PeerOutput::ResumeDataReads));
+}
+
+/// A missing parent wakes the paused session while its child's early data stays charged.
+#[test]
+fn parked_child_keeps_the_data_stream_open_for_its_parent() {
+    use super::{
+        blocks::{BlockTable, HeaderAdmissionResult},
+        blocks_tests::header_result,
+        route::{route_block_output, BlockRoute},
+    };
+    let now = Instant::now();
+    let child = block::Hash([1; 32]);
+    let parent = block::Hash([2; 32]);
+    let sender = node_id(2);
+    let mut config = PeerConfig::for_profile(Profile::TINY);
+    config.early_peer_bytes_cap = config.profile.max_part_payload_bytes();
+    let mut session = PeerState::new(config, sender, 1);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    session.step(now, recv_meta(child));
+    let received = table.step(
+        now,
+        BlockInput::MetaReceived {
+            envelope: make_envelope(child, tiny(), [0xAA; 32], node_id(1)),
+            from_peer: sender,
+            session_gen: 1,
+        },
+    );
+    session.step(now, have_with(child, HaveFlags::Push, vec![0]));
+    let held = session.early_data_bytes();
+    assert!(session.is_data_paused());
+    let checking = header_result(
+        &mut table,
+        now,
+        &received,
+        HeaderAdmissionResult::MissingParent {
+            parent_hash: parent,
+        },
+    );
+    for output in checking.outputs {
+        if let BlockRoute::Peer {
+            peer,
+            session_gen,
+            input,
+        } = route_block_output(output)
+        {
+            assert_eq!((peer, session_gen), (sender, Some(1)));
+            let resumed = session.step(now, input);
+            assert!(resumed.outputs.contains(&PeerOutput::ResumeDataReads));
+        }
+    }
+    assert!(!session.is_data_paused());
+    let overflow = session.step(
+        now,
+        PeerInput::RecvPartPrefix(RecvPartPrefix {
+            block_id: child,
+            index: 0,
+            payload: vec![0; config.early_peer_bytes_cap],
+        }),
+    );
+    assert!(overflow.events.iter().any(|event| matches!(
+        event,
+        PeerEvent::PartDropped {
+            reason: DropReason::EarlyFull,
+            ..
+        }
+    )));
+    assert_eq!(session.early_data_bytes(), held);
+    assert!(!session.is_data_paused());
+    let submitted = session.step(now, recv_meta(parent));
+    assert!(submitted.outputs.iter().any(
+        |out| matches!(out, PeerOutput::SubmitHeaderMeta { block_id, .. } if *block_id == parent)
+    ));
+    session.step(now, admitted(child, tiny(), node_id(1)));
+    assert_eq!(session.early_data_bytes(), 0);
+    session.step(now, have_with(parent, HaveFlags::Push, vec![0]));
+    assert!(session.is_data_paused());
+}
+
+/// A missing parent also wakes every later sender of the child's header:
+/// one whose copy arrived during header admission, and one whose copy
+/// arrived after the child parked.
+#[test]
+fn parked_child_keeps_every_senders_data_stream_open() {
+    use super::{
+        blocks::{BlockTable, HeaderAdmissionResult},
+        blocks_tests::header_result,
+        route::{route_block_output, BlockRoute},
+    };
+    let now = Instant::now();
+    let child = block::Hash([1; 32]);
+    let parent = block::Hash([2; 32]);
+    let mut config = PeerConfig::for_profile(Profile::TINY);
+    config.early_peer_bytes_cap = config.profile.max_part_payload_bytes();
+    let senders = [node_id(2), node_id(3), node_id(4)];
+    let mut sessions: Vec<PeerState> = senders
+        .iter()
+        .map(|&sender| {
+            let mut session = PeerState::new(config, sender, 1);
+            session.step(now, recv_meta(child));
+            session.step(now, have_with(child, HaveFlags::Push, vec![0]));
+            assert!(session.is_data_paused());
+            session
+        })
+        .collect();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let receive = |table: &mut BlockTable, from_peer| {
+        table.step(
+            now,
+            BlockInput::MetaReceived {
+                envelope: make_envelope(child, tiny(), [0xAA; 32], node_id(1)),
+                from_peer,
+                session_gen: 1,
+            },
+        )
+    };
+    let first = receive(&mut table, senders[0]);
+    let during_admission = receive(&mut table, senders[1]);
+    let checking = header_result(
+        &mut table,
+        now,
+        &first,
+        HeaderAdmissionResult::MissingParent {
+            parent_hash: parent,
+        },
+    );
+    let after_parking = receive(&mut table, senders[2]);
+    for output in during_admission
+        .outputs
+        .into_iter()
+        .chain(checking.outputs)
+        .chain(after_parking.outputs)
+    {
+        if let BlockRoute::Peer {
+            peer,
+            session_gen: Some(1),
+            input,
+        } = route_block_output(output)
+        {
+            let index = senders
+                .iter()
+                .position(|sender| *sender == peer)
+                .expect("the table answers only the child's senders");
+            sessions[index].step(now, input);
+        }
+    }
+    for session in &sessions {
+        assert!(!session.is_data_paused());
+    }
 }
 
 /// The `Have` row's declared `send_interval` holds for the sender's real
@@ -1266,7 +1504,11 @@ fn decision21_want_end_with_parts_emits_one_rate_sample() {
     }
     let end = peer.step(
         t0 + Duration::from_millis(46),
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 2 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 2,
+            reason: WantEndReason::Served,
+        }),
     );
     assert_eq!(
         samples(&end),
@@ -1295,7 +1537,11 @@ fn decision21_want_end_with_parts_emits_one_rate_sample() {
     let want_id = want(&mut peer, &[2]);
     let end = peer.step(
         t0 + Duration::from_millis(60),
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 0 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 0,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(samples(&end).is_empty(), "an empty Want yields no sample");
 }
@@ -1358,9 +1604,13 @@ fn decision32_a_pushed_seed_is_announced_to_the_proposer_not_pushed() {
     let now = Instant::now();
 
     let mut to_proposer = push_session(node_id(2), block_id);
+    assert!(to_proposer
+        .step(now, ready(block_id, vec![0], true))
+        .outputs
+        .is_empty());
     assert_eq!(
         to_proposer
-            .step(now, ready(block_id, vec![0], true))
+            .step(now + super::wire::HAVE_FLUSH_INTERVAL, PeerInput::Tick)
             .outputs,
         vec![PeerOutput::SendHave {
             block_id,
@@ -1370,6 +1620,46 @@ fn decision32_a_pushed_seed_is_announced_to_the_proposer_not_pushed() {
         }]
     );
     to_proposer.assert_invariants();
+}
+
+/// decision-32: `Have`s to the proposer batch like any other `Have`, at
+/// `HAVE_FLUSH_COUNT` indices or after `HAVE_FLUSH_INTERVAL`. They once went
+/// out one frame per verified part, about 9,500 frames per 8 MB block. They
+/// skip decision-26's deadline, and the proposer's `BlockDone` drops none.
+#[test]
+fn decision32_haves_to_the_proposer_batch_without_pacing() {
+    use super::wire::HAVE_FLUSH_INTERVAL;
+    let coding = Profile::TINY.derive_coding(4096, 2).unwrap();
+    let block_id = block::Hash([0x6E; 32]);
+    let now = Instant::now();
+    let proposer = node_id(2);
+    let mut peer = session(
+        proposer,
+        now,
+        PeerInput::BlockAdmitted(BlockAdmitted {
+            have_held_until: Some(now + Duration::from_secs(1)),
+            ..block_admitted(block_id, coding, proposer)
+        }),
+    );
+    peer.step(now, PeerInput::RecvBlockDone { block_id });
+
+    // One part waits for the flush interval, not the advertisement deadline.
+    assert!(haves(&peer.step(now, ready(block_id, vec![0], false))).is_empty());
+    let flushed = peer.step(now + HAVE_FLUSH_INTERVAL, PeerInput::Tick);
+    assert_eq!(haves(&flushed), vec![vec![0]]);
+    assert!(flushed
+        .events
+        .contains(&PeerEvent::HaveSentToProposer { block_id, count: 1 }));
+
+    // `HAVE_FLUSH_COUNT` parts go out at once in one frame; a repeat does not.
+    let later = now + HAVE_FLUSH_INTERVAL;
+    // `HAVE_FLUSH_COUNT` (32) fits in a `u32`.
+    let batch: Vec<u32> = (0..=HAVE_FLUSH_COUNT as u32).collect();
+    assert_eq!(
+        haves(&peer.step(later, ready(block_id, batch.clone(), false))),
+        vec![batch[1..].to_vec()]
+    );
+    peer.assert_invariants();
 }
 
 /// 03 §5.4: when the peer announces or sends a part this node pushes to
@@ -2811,6 +3101,7 @@ fn copies_start_before_a_slower_neighbours_seeds_finish() {
             min_rtt: Some(Duration::from_millis(20)),
             rate_in: Some(rate),
             rate_out: Some(rate),
+            loss_ppm: None,
         })
     };
     mesh.connect(

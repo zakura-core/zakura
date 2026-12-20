@@ -764,6 +764,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         activation_heights: ConfiguredActivationHeights {
             nu5: Some(1),
             nu8: Some(nu8.0),
+            nu9: None,
             ..Default::default()
         },
         // NU8 is also this chain's NU6.1 activation block, whose coinbase pays a lockbox

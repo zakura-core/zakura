@@ -46,6 +46,7 @@ fn network(nu8: Option<Height>) -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu8: nu8.map(|height| height.0),
+            nu9: None,
             ..Default::default()
         },
         ..Default::default()
@@ -472,6 +473,7 @@ fn configured_testnet(nu8: Height) -> Network {
     Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu8: Some(nu8.0),
+            nu9: None,
             ..Default::default()
         })
         .expect("one activation height is ordered")
@@ -502,6 +504,7 @@ async fn a_devnet_starting_at_nu8_accepts_pq_entries_from_its_first_block() {
         Parameters::build()
             .with_activation_heights(ConfiguredActivationHeights {
                 nu8: Some(0),
+                nu9: None,
                 ..Default::default()
             })
             .is_err(),
@@ -1885,6 +1888,7 @@ async fn a_valid_pq_spend_one_block_before_nu8_fails_without_a_script_error() {
                 nu6_3: earlier,
                 nu7: earlier,
                 nu8: Some(ACTIVATION.0),
+                nu9: None,
                 ..Default::default()
             },
             ..Default::default()

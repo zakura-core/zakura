@@ -199,6 +199,9 @@ fn rule_error(tx: &Transaction, rule: TransactionRuleError) -> TransactionError 
         TransactionRuleError::PqInputScriptTooLarge(_) => TransactionError::Script(
             zakura_script::Error::Pq(zcash_script::pq::Error::InputSize.to_string()),
         ),
+        TransactionRuleError::SharedPqAuthorization(error) => {
+            TransactionError::V7RuleViolated(error.to_string())
+        }
         TransactionRuleError::NoInputs => TransactionError::NoInputs,
         TransactionRuleError::NoOutputs => TransactionError::NoOutputs,
         TransactionRuleError::OrchardBalanceNegative => TransactionError::DisabledAddToOrchardPool,

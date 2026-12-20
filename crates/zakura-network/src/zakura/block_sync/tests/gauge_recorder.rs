@@ -5,14 +5,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Records the current value of every gauge. Install it with
-/// [`metrics::set_default_local_recorder`] to capture this thread's writes.
+/// Records the current value of every gauge and the total of every counter.
+/// Install it with [`metrics::set_default_local_recorder`] to capture this
+/// thread's writes.
 #[derive(Clone, Debug, Default)]
 pub(in crate::zakura::block_sync) struct GaugeRecorder(Arc<Mutex<BTreeMap<String, f64>>>);
 
 impl GaugeRecorder {
-    /// The value of gauge `name`, as whole bytes. A gauge nobody wrote reads 0,
-    /// as it does in an exporter.
+    /// The value of gauge or counter `name`, as whole bytes. A metric nobody
+    /// wrote reads 0, as it does in an exporter.
     pub(in crate::zakura::block_sync) fn bytes(&self, name: &str) -> u64 {
         let value = self
             .0
@@ -54,6 +55,18 @@ impl metrics::GaugeFn for RecordedGauge {
     }
 }
 
+impl metrics::CounterFn for RecordedGauge {
+    fn increment(&self, value: u64) {
+        // Test byte quantities are small whole numbers, which f64 holds exactly.
+        metrics::GaugeFn::increment(self, value as f64);
+    }
+
+    fn absolute(&self, value: u64) {
+        // Test byte quantities are small whole numbers, which f64 holds exactly.
+        metrics::GaugeFn::set(self, value as f64);
+    }
+}
+
 impl metrics::Recorder for GaugeRecorder {
     fn describe_counter(
         &self,
@@ -79,8 +92,11 @@ impl metrics::Recorder for GaugeRecorder {
     ) {
     }
 
-    fn register_counter(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
-        metrics::Counter::noop()
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        metrics::Counter::from_arc(Arc::new(RecordedGauge {
+            name: key.name().to_owned(),
+            values: Arc::clone(&self.0),
+        }))
     }
 
     fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {

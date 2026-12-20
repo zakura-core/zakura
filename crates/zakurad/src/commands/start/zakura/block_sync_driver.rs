@@ -132,6 +132,23 @@ pub(crate) async fn drive_block_sync_actions<ReadState, BlockVerifier>(
                 &trace,
             );
         }
+        if !shutting_down
+            && matches!(
+                block_sync_handoff.apply_phase(),
+                zakura_node_services::sync_lifecycle::ApplyPhase::Failed { .. }
+            )
+        {
+            error!("stopping the critical block-sync driver after apply lifecycle failed");
+            shutting_down = true;
+            begin_shutdown(
+                &block_sync_handoff,
+                &block_sync,
+                &mut pending_applies,
+                &mut pending_probe_applies,
+                &mut deferred_actions,
+                &trace,
+            );
+        }
         if block_sync_handoff.is_yielded_to_legacy() {
             release_pending_applies(&block_sync, &mut pending_applies, &trace);
             release_pending_probe_applies(&block_sync, &mut pending_probe_applies, &trace);
@@ -260,8 +277,10 @@ pub(crate) async fn drive_block_sync_actions<ReadState, BlockVerifier>(
                     continue;
                 },
                 _ = block_sync_handoff.wait_for_zakura_ownership(),
-                    if !block_sync_handoff.zakura_owns_applies()
-                        && !block_sync_handoff.is_yielded_to_legacy() =>
+                    if matches!(
+                        block_sync_handoff.apply_phase(),
+                        zakura_node_services::sync_lifecycle::ApplyPhase::LegacyBootstrap { .. }
+                    ) =>
                 {
                     continue;
                 }
@@ -1135,13 +1154,11 @@ fn drain_pending_block_applies<ReadState, BlockVerifier>(
                 tokio::select! {
                     biased;
                     completed = &mut apply => {
-                        // Only a committed block's remaining holders belong to the
-                        // backend. After any other result, detached verifier work such
-                        // as a queued script check can still hold the block, so its last
-                        // holder ends the pipeline share when it drops.
-                        if completed.result == BlockApplyResult::Committed {
-                            transfer_block.leave_pipeline();
-                        }
+                        // The apply took a committed block out of the pipeline. After
+                        // any other result, detached verifier work such as a queued
+                        // script check can still hold the block, so its last holder
+                        // ends the pipeline share, and the block-sync lease that rides
+                        // with it, when it drops.
                         accepted
                             .take()
                             .expect("accepted operation has one terminal result")
@@ -1431,7 +1448,7 @@ where
         None => {
             commit_block_sync_body_with_stall_trace(
                 block_verifier.clone(),
-                block,
+                block.clone(),
                 class,
                 &trace,
                 owner,
@@ -1444,6 +1461,13 @@ where
         }
     };
     let result = outcome.result();
+    // Only a committed block's remaining holders belong to the backend. It
+    // leaves the pipeline before block sync hears of the commit, so the body's
+    // release finds it out of the pipeline and drops the body's lease.
+    if result == BlockApplyResult::Committed {
+        block.leave_pipeline();
+    }
+    drop(block);
     trace.trace_block_commit_finished(token, class, height, expected_hash, result, started);
     let _ = block_sync.send_control(BlockSyncEvent::BlockApplyFinished {
         owner,
@@ -1971,6 +1995,7 @@ mod tests {
                 .decoded_block_pool(10_000)
                 .expect("fixture decoded allowance fits"),
             zakura_network::zakura::ZakuraBlockSyncConfig::default(),
+            zakura_network::zakura::BlockSyncMemory::for_tests(),
         );
         let (block_sync, _reactor_actions, reactor_task) =
             zakura_network::zakura::spawn_block_sync_reactor(startup)
@@ -2330,6 +2355,87 @@ mod tests {
         driver.shutdown().await;
     }
 
+    /// A committed block leaves the pipeline before block sync hears of the
+    /// commit, so the body's release finds it out of the pipeline and drops
+    /// the body's lease instead of moving it (F-902).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_committed_block_leaves_the_pipeline_before_its_completion_is_sent() {
+        use zakura_network::zakura::{BlockSyncHandle, DetachedHandleEvents};
+        use zakura_node_services::block_memory::{Admission, DecodedBlockPool};
+
+        /// Records, when the block leaves the pipeline, whether block sync
+        /// had heard of the completion yet.
+        struct CompletionSeen(
+            Arc<std::sync::Mutex<DetachedHandleEvents>>,
+            Arc<std::sync::OnceLock<bool>>,
+        );
+
+        impl Drop for CompletionSeen {
+            fn drop(&mut self) {
+                let seen = self
+                    .0
+                    .lock()
+                    .expect("no control read panics")
+                    .try_next_control()
+                    .is_some();
+                let _ = self.1.set(seen);
+            }
+        }
+
+        let block: block::Block = BLOCK_MAINNET_1_BYTES
+            .zcash_deserialize_into()
+            .expect("block vector parses");
+        let bytes = block.attributed_memory_size_bytes();
+        let pool = DecodedBlockPool::for_pipeline(std::num::NonZeroU64::MAX, bytes);
+        let block = pool.try_admit(block, Admission::WithinLimit).unwrap();
+        let (block_sync, controls) = BlockSyncHandle::detached();
+        let controls = Arc::new(std::sync::Mutex::new(controls));
+        let seen_at_leave = Arc::new(std::sync::OnceLock::new());
+        block.keep_in_pipeline(CompletionSeen(controls.clone(), seen_at_leave.clone()));
+        let state_holder = block.clone();
+        let verifier = service_fn(|request: zakura_consensus::Request| async move {
+            let zakura_consensus::Request::Commit(block) = request else {
+                panic!("unexpected consensus request: {request:?}");
+            };
+            Ok::<_, zakura_consensus::BoxError>(block.hash())
+        });
+        let read_state = service_fn(|request: zakura_state::ReadRequest| async move {
+            panic!("unexpected read request: {request:?}");
+            #[allow(unreachable_code)]
+            Ok::<_, zakura_state::BoxError>(zakura_state::ReadResponse::Tip(None))
+        });
+
+        let completed = apply_block_sync_body(
+            verifier,
+            zakura_chain::chain_tip::NoChainTip,
+            None,
+            read_state,
+            block_sync,
+            test_owner(),
+            test_source(),
+            4,
+            block.into(),
+            BlockApplyClass::Full,
+            ZakuraTrace::noop(),
+            None,
+        )
+        .await;
+
+        assert_eq!(completed.result, BlockApplyResult::Committed);
+        assert_eq!(
+            seen_at_leave.get(),
+            Some(&false),
+            "the block leaves the pipeline before the completion is sent"
+        );
+        assert!(matches!(
+            controls.lock().unwrap().try_next_control(),
+            Some(BlockSyncEvent::BlockApplyFinished { token: 4, .. })
+        ));
+        assert_eq!(pool.pipeline_bytes(), 0);
+        assert_eq!(pool.reserved_bytes(), bytes, "state still holds the block");
+        drop(state_holder);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn completed_checkpoint_apply_wins_over_ready_fallback_transfer() {
         let (release_tx, release_rx) = watch::channel(false);
@@ -2390,6 +2496,48 @@ mod tests {
 
         drop(lease);
         driver.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn apply_phase_failed_exits_driver_without_spinning() {
+        let verifier = service_fn(|request: zakura_consensus::Request| async move {
+            let zakura_consensus::Request::Commit(block) = request else {
+                panic!("unexpected consensus request: {request:?}");
+            };
+            Ok::<_, zakura_consensus::BoxError>(block.hash())
+        });
+
+        // Case 1: coordinator transitions to `ApplyPhase::Failed` while the driver is parked.
+        let handoff = SyncCoordinator::new();
+        let driver = spawn_checkpoint_driver(verifier, handoff.clone(), ZakuraTrace::noop());
+        tokio::task::yield_now().await;
+
+        let accepted = handoff
+            .queue_apply()
+            .expect("native coordinator accepts queued apply")
+            .accept()
+            .expect("queued apply transitions to accepted");
+        drop(accepted);
+        assert!(matches!(
+            handoff.apply_phase(),
+            zakura_node_services::sync_lifecycle::ApplyPhase::Failed { .. }
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), driver.driver_task)
+            .await
+            .expect("driver exits cleanly instead of busy-spinning on ApplyPhase::Failed")
+            .expect("driver task finishes without panicking");
+        driver.reactor_task.abort();
+        let _ = driver.reactor_task.await;
+
+        // Case 2: coordinator is already `ApplyPhase::Failed` when the driver starts.
+        let driver = spawn_checkpoint_driver(verifier, handoff, ZakuraTrace::noop());
+        tokio::time::timeout(Duration::from_secs(1), driver.driver_task)
+            .await
+            .expect("driver exits immediately when starting in ApplyPhase::Failed")
+            .expect("driver task finishes without panicking");
+        driver.reactor_task.abort();
+        let _ = driver.reactor_task.await;
     }
 
     #[test]

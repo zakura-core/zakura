@@ -23,13 +23,14 @@ use zakura_quic::NodeId;
 use zakura_rt::time::Instant;
 
 use super::{
-    BlockConfig, BlockInput, BlockOutput, BlockTable, HeaderAdmissionResult, MetaEnvelope,
-    PullPeerState, ReleaseReason, VerifierVerdict, WorkId,
+    BlockInput, BlockOutput, BlockTable, HeaderAdmissionResult, MetaEnvelope, PullPeerState,
+    ReleaseReason, VerifierVerdict, WorkId,
 };
 use crate::zakura::bpv1::{
     close::Bpv1CloseRow,
-    codec::decode_and_check_stripe,
+    codec::{decode_and_check_stripe, CoderPool, COLUMNS},
     commitment::CoinbaseBinding,
+    config::{HavePacing, ZakuraBpv1Config},
     fuzz::{
         fuzz_node, geometries,
         quality::{hit_block_step, phase_name, Reached},
@@ -158,6 +159,9 @@ impl Work {
     }
 }
 
+/// The coders the replay's stripe jobs share, as one node's do.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
+
 /// The table's work, recorded from its outputs.
 #[derive(Default)]
 struct Ledger {
@@ -201,7 +205,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
     } else {
         Profile::TINY
     };
-    let mut config = BlockConfig::for_profile(profile);
+    let mut config = ZakuraBpv1Config::default().block_config(profile, HavePacing::default());
     if head & 0x80 != 0 {
         config.max_concurrent_blocks = 2;
         config.part_buffer_bytes = u64::from(profile.s_max);
@@ -366,13 +370,8 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                 relay: b & 1 != 0,
                 live: true,
             },
-            8 => BlockInput::PathObserved {
-                peer,
-                estimate: PathEstimate {
-                    min_rtt: (b & 1 == 0).then(|| Duration::from_millis(u64::from(b) + 1)),
-                    rate_in: (b & 2 == 0).then(|| (u64::from(a) + 1) * 50_000),
-                    rate_out: (b & 4 == 0).then(|| (u64::from(a) + 1) * 50_000),
-                },
+            8 => BlockInput::PathsObservedBatch {
+                estimates: vec![(peer, path_estimate(a, b))],
             },
             9 => BlockInput::RateSample {
                 peer,
@@ -475,11 +474,21 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                     index,
                     from_peer: peer,
                     session_gen: 1,
+                    peer_states: Vec::new(),
                 }
             }
-            17 => BlockInput::PartUploaded {
-                block_id: block.id,
-                bytes: u64::from(b) * 64,
+            // One path poll of every peer, each with its own estimate.
+            17 => BlockInput::PathsObservedBatch {
+                estimates: peers
+                    .iter()
+                    .zip(0u8..)
+                    .map(|(&p, i)| {
+                        (
+                            p,
+                            path_estimate(a.wrapping_add(i), b.rotate_left(u32::from(i))),
+                        )
+                    })
+                    .collect(),
             },
             // The decoder's answer, or a failure when `a` bit 6 is set, as a
             // canceled or panicked job reports.
@@ -564,6 +573,17 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
     summary
 }
 
+/// A peer's path estimate from the op's bytes: `b` bits 0–2 leave out the
+/// RTT and the rates.
+fn path_estimate(a: u8, b: u8) -> PathEstimate {
+    PathEstimate {
+        min_rtt: (b & 1 == 0).then(|| Duration::from_millis(u64::from(b) + 1)),
+        rate_in: (b & 2 == 0).then(|| (u64::from(a) + 1) * 50_000),
+        rate_out: (b & 4 == 0).then(|| (u64::from(a) + 1) * 50_000),
+        loss_ppm: None,
+    }
+}
+
 /// A work id the table never issued: its ids count up from one.
 fn unknown_work(reached: &mut Reached, b: u8) -> WorkId {
     reached.hit("work:unknown");
@@ -616,7 +636,7 @@ fn step(
                 Work::Stripe {
                     block_id,
                     stripe,
-                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
                         .map_err(|_| ()),
                 },
             )),

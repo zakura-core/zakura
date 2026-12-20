@@ -167,6 +167,9 @@ The Zakura maintainers provide the following resources:
 
 - The [Zakura website](https://zakura.com/) for user guides and announcements.
 
+- The [PQ transparent mining guide](docs/pq-transparent-mining.md) for pools
+  using Zakura's coinbase or building their own.
+
 - The [trusted block submission guide](docs/trusted-block-submission.md) for
   authenticated early relay and the recommended upstream-validation workflow.
 

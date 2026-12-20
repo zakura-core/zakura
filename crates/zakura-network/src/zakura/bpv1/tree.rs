@@ -16,6 +16,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(not(zakura_sim))]
+use rayon::prelude::*;
 use thiserror::Error;
 
 use super::profile::Coding;
@@ -221,6 +223,10 @@ fn stripe_leaves(
 
 /// Same as [`stripe_leaves`], reusing any `Some(leaf)` in `precomputed_leaves`
 /// whose payload length matches `coding.part_bytes`.
+///
+/// Parts of at least [`PARALLEL_MIN_LEAF_BYTES`] hash in parallel on rayon's
+/// global pool, except in the simulator build, where every task shares one
+/// OS thread.
 fn stripe_leaves_with_precomputed(
     coding: &Coding,
     enc_id: &[u8; 32],
@@ -232,24 +238,45 @@ fn stripe_leaves_with_precomputed(
     let width = coding.stripe_width();
     // A validated coding's tree positions fit in u32, and widening u32 to
     // usize is lossless on supported targets.
-    (0..width)
-        .map(|slot| match payloads.get(slot as usize) {
-            Some(payload) if payload.len() != part_len => Err(ProofError::WrongPayloadLength {
-                expected: part_len,
-                actual: payload.len(),
-            }),
-            Some(payload) => {
-                if let Some(cached) = precomputed_leaves.get(slot as usize).copied().flatten() {
-                    debug_assert_eq!(cached, leaf_hash(enc_id, stripe * coding.n + slot, payload));
-                    Ok(cached)
-                } else {
-                    Ok(leaf_hash(enc_id, stripe * coding.n + slot, payload))
-                }
+    let leaf = |slot: u32| match payloads.get(slot as usize) {
+        Some(payload) if payload.len() != part_len => Err(ProofError::WrongPayloadLength {
+            expected: part_len,
+            actual: payload.len(),
+        }),
+        Some(payload) => {
+            if let Some(cached) = precomputed_leaves.get(slot as usize).copied().flatten() {
+                debug_assert_eq!(cached, leaf_hash(enc_id, stripe * coding.n + slot, payload));
+                Ok(cached)
+            } else {
+                Ok(leaf_hash(enc_id, stripe * coding.n + slot, payload))
             }
-            None => Ok(pad_hash(enc_id, stripe * width + slot)),
-        })
-        .collect()
+        }
+        None => Ok(pad_hash(enc_id, stripe * width + slot)),
+    };
+    #[cfg(not(zakura_sim))]
+    if part_len >= PARALLEL_MIN_LEAF_BYTES {
+        // Cached leaves and padding need no payload hash. Give each
+        // parallel job at least a quarter of the tree.
+        let cached = precomputed_leaves
+            .iter()
+            .take(payloads.len())
+            .flatten()
+            .count();
+        if payloads.len() - cached >= 4 && rayon::current_num_threads() > 1 {
+            return (0..width)
+                .into_par_iter()
+                .with_min_len((width as usize).div_ceil(4))
+                .map(leaf)
+                .collect();
+        }
+    }
+    (0..width).map(leaf).collect()
 }
+
+/// Parts at least this long hash their leaves in parallel. A shorter leaf
+/// hashes in about the time rayon takes to hand it to another thread.
+#[cfg(not(zakura_sim))]
+const PARALLEL_MIN_LEAF_BYTES: usize = 16 * 1024;
 
 /// Every level of the subtree over a power-of-two run of `leaves`, from the
 /// leaves up to the root.
@@ -430,9 +457,6 @@ pub fn verify_part_proof(
             actual: wire_payload.len(),
         });
     }
-    let mut padded = vec![0u8; coding.part_bytes as usize];
-    padded[..wire_payload.len()].copy_from_slice(wire_payload);
-    let payload: Arc<[u8]> = padded.into();
     let expected_depth = coding.tree_depth();
     if siblings.len() != expected_depth {
         return Err(ProofError::WrongProofDepth {
@@ -440,6 +464,8 @@ pub fn verify_part_proof(
             actual: siblings.len(),
         });
     }
+    // Widening u32 to usize is lossless on supported targets.
+    let payload = padded_payload(wire_payload, coding.part_bytes as usize);
 
     let stripe_depth = coding.stripe_tree_depth();
     let leaf = leaf_hash(enc_id, index, &payload);
@@ -458,6 +484,20 @@ pub fn verify_part_proof(
         stripe_root,
         part_root: *part_root,
     })
+}
+
+/// `wire_payload` padded with zeros to `part_bytes`, written once into its
+/// `Arc` with no intermediate buffer.
+fn padded_payload(wire_payload: &[u8], part_bytes: usize) -> Arc<[u8]> {
+    let padding = part_bytes.saturating_sub(wire_payload.len());
+    if padding == 0 {
+        return Arc::from(wire_payload);
+    }
+    wire_payload
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(0, padding))
+        .collect()
 }
 
 /// Errors returned by part-tree construction or Merkle proof verification.

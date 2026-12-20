@@ -295,8 +295,9 @@ impl ZakuraDb {
 
     /// Decode a stored block without read admission, and report its serialized size.
     ///
-    /// Only startup migrations, offline tools, and fixed partitions may call this:
-    /// network reads use [`Self::block_and_size`]. Missing or pruned bodies return `None`.
+    /// Only startup migrations, offline tools, fixed partitions, and reads whose
+    /// block never leaves its read worker may call this: other network reads use
+    /// [`Self::block_and_size`]. Missing or pruned bodies return `None`.
     #[allow(clippy::unwrap_in_result)]
     pub(in crate::service::finalized_state) fn stored_block_and_size(
         &self,

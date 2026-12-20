@@ -53,6 +53,7 @@ fn network() -> Network {
             nu6_3: Some(1),
             nu7: Some(5),
             nu8: Some(NU8_HEIGHT.0),
+            nu9: None,
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
@@ -130,6 +131,7 @@ fn v7_transfer(fee: i64) -> VerifiedUnminedTx {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };

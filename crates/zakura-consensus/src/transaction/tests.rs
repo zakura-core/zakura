@@ -64,11 +64,16 @@ mod zip219;
 /// The post-quantum transparent output, once per signature scheme: the file is written
 /// against `crypto` and `PARAMETERS`, so each scheme runs every case. One is defined.
 mod pq {
+    mod fixtures;
+
     mod bonsai {
+        use super::fixtures::{shared_outpoint, utxos_of, v7_fields_mut};
         use zcash_transparent::pq::bonsai as crypto;
         const PARAMETERS: zcash_transparent::pq::ParameterSet =
             zcash_transparent::pq::ParameterSet::Bonsai;
         include!("tests/pq.rs");
+        include!("tests/shared_pq.rs");
+        include!("tests/shared_pq_built.rs");
     }
 }
 
@@ -4939,6 +4944,7 @@ fn configured_network_with_nu7(nu7: Option<Height>) -> Network {
             nu6_3: Some(11),
             nu7: nu7.map(|height| height.0),
             nu8: None,
+            nu9: None,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })

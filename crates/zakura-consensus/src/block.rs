@@ -806,7 +806,7 @@ where
                 // Get the transaction results back from the transaction verifier.
 
                 // Sum up some block totals from the transaction responses.
-                let mut sigops = 0;
+                let mut sigops: u32 = 0;
                 let mut block_transaction_fees = Ok(Amount::zero());
 
                 // Returning the first error abandons the checks still running, and abandoning a
@@ -883,7 +883,7 @@ where
                         "unexpected response from transaction verifier: {response:?}"
                     );
 
-                    sigops += response.sigops();
+                    sigops = sigops.saturating_add(response.sigops());
 
                     // Sum full non-coinbase fees before applying the aggregate NSM split.
                     if let Some(miner_fee) = response.miner_fee() {

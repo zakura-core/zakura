@@ -899,7 +899,6 @@ mod tests {
 
         let root_at = |height: Height| {
             serve_block_roots(&archive_db, height..=height)
-                .unwrap()
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| panic!("served root is missing at {height:?}"))
@@ -944,7 +943,7 @@ mod tests {
         let mut checked = 0usize;
         for &(start, end) in &ranges {
             let range = format!("{start}-{end}");
-            let roots = serve_block_roots(&archive_db, Height(start)..=Height(end)).unwrap();
+            let roots = serve_block_roots(&archive_db, Height(start)..=Height(end));
             let expected_len = usize::try_from(end - start + 1)
                 .expect("a u32 range length fits in usize on supported targets");
             assert_eq!(

@@ -273,6 +273,7 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
             },
         )
     };
+    let mut checks = Vec::new();
     for i in [1, 0] {
         let (_, id, parts) = &jobs[i];
         let peer = node_id(3);
@@ -289,6 +290,17 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
             table.step(now, network.clone());
         }
         let step = finish(&mut table, i);
+        for output in &step.outputs {
+            if let BlockOutput::StartStripeJob {
+                work_id,
+                block_id,
+                stripe,
+                ..
+            } = output
+            {
+                checks.push((*work_id, *block_id, *stripe));
+            }
+        }
         assert_eq!(
             step.events
                 .iter()
@@ -318,6 +330,21 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
     );
     let late = finish(&mut table, 2);
     assert!(late.outputs.is_empty() && late.events.is_empty());
+    // Retired blocks still charge the parts that their stripe checks hold.
+    assert_eq!(checks.len(), 2);
+    assert!(table.part_buffer_bytes() > 0);
+    for (work_id, block_id, stripe) in checks {
+        table.step(
+            now,
+            BlockInput::StripeJobDone {
+                work_id,
+                block_id,
+                stripe,
+                result: Err(()),
+            },
+        );
+    }
+    assert_eq!(table.retained_bytes(), 0);
     assert_eq!(table.part_buffer_bytes(), 0);
     table.assert_invariants();
 }
@@ -408,8 +435,14 @@ fn compact_comparisons() {
                 let mut times = Vec::new();
                 for _ in 0..9 {
                     let start = Instant::now();
-                    let decoded =
-                        decode_and_check_stripe(c, &encoded.encoding_id, 0, &held).unwrap();
+                    let decoded = decode_and_check_stripe(
+                        c,
+                        &encoded.encoding_id,
+                        0,
+                        &held,
+                        &super::codec::CoderPool::new(1, 1),
+                    )
+                    .unwrap();
                     times.push(start.elapsed());
                     assert_eq!(decoded, encoded.parts);
                 }
@@ -478,6 +511,7 @@ fn compact_comparisons() {
             mesh.immediate_compact_have = arm == "early";
             let link = LinkProfile::new(Duration::from_millis(20), 1_250_000);
             let estimate = Some(PathEstimate {
+                loss_ppm: None,
                 min_rtt: Some(Duration::from_millis(40)),
                 rate_in: Some(1_250_000),
                 rate_out: Some(1_250_000),

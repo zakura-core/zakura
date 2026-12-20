@@ -67,6 +67,9 @@ pub struct HeaderSyncStartup {
     pub body_claims: Option<zakura_node_services::body_claims::SharedBodyClaims>,
     /// Private fatal notifications consumed by the node root.
     pub(crate) fatal_events: Option<mpsc::UnboundedSender<HeaderSyncFatalEvent>>,
+    /// Optional shared per-peer serving pool (`02 §4–5`, `#1888`) funding
+    /// published header-sync pages from `Consumer::Serving`.
+    pub(crate) serving_pool: Option<crate::zakura::memory::MemoryPool>,
     /// Receives the reactor's events in test and simulator builds.
     #[cfg(any(test, zakura_sim))]
     pub observer: super::observe::ObserverSlot,
@@ -110,6 +113,7 @@ impl HeaderSyncStartup {
             shutdown: CancellationToken::new(),
             body_claims: None,
             fatal_events: None,
+            serving_pool: None,
             #[cfg(any(test, zakura_sim))]
             observer: super::observe::ObserverSlot::default(),
         }

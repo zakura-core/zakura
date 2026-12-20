@@ -16,8 +16,8 @@ use zakura_header_chain::Frontier;
 use zakura_network::zakura::bpv1::{
     encode_body, encode_part_frame, Arrival, BlockAdmitted, BlockPhase, Bpv1Message,
     CoinbaseBinding, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, Profile,
-    PullGranted, RecvPartPrefix, RecvWantEnd, VerifiedPart, WantBitmap, LIVENESS_COOLDOWN,
-    PROPAGATION_DEPTH,
+    PullGranted, RecvPartPrefix, RecvWantEnd, VerifiedPart, WantBitmap, WantEndReason,
+    ZakuraBpv1Config, LIVENESS_COOLDOWN, PROPAGATION_DEPTH,
 };
 use zakura_quic::{NodeId, NodeSecretKey};
 use zakura_rt::{
@@ -162,8 +162,11 @@ fn bpv1_56_58_62_stalled_session_parks_then_closes_beside_a_live_one() {
                         index: 0,
                         payload: frame.clone(),
                     }));
-                    let _ =
-                        to_session.send(PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 1 }));
+                    let _ = to_session.send(PeerInput::RecvWantEnd(RecvWantEnd {
+                        want_id,
+                        sent: 1,
+                        reason: WantEndReason::Served,
+                    }));
                 }
             });
             let done = live_done.clone();
@@ -475,6 +478,8 @@ fn bpv1_76_82_a_node_far_behind_catches_up_and_hands_off_to_bpv1() {
         mirrors: 2,
         body_bytes: 2_000,
         verify_delay: Duration::from_millis(20),
+        bpv1: ZakuraBpv1Config::default(),
+        data_delays: Vec::new(),
     };
     let seen = run_mesh(scenario, |director| async move {
         let mesh = &director.mesh;
@@ -542,6 +547,8 @@ fn at_tip() -> MeshScenario {
         mirrors: 2,
         body_bytes: 2_000,
         verify_delay: Duration::from_millis(20),
+        bpv1: ZakuraBpv1Config::default(),
+        data_delays: Vec::new(),
     }
 }
 
@@ -743,4 +750,48 @@ fn bpv1_57_a_repair_round_race_commits_once() {
         [Answer::Committed, Answer::Duplicate],
         "the first delivery commits and the other is a duplicate\n{summary}"
     );
+}
+
+/// With the node's default BPv1 configuration and three mirrors, mirror 0
+/// mines three blocks whose 32 KiB bodies each code to more than one source
+/// part, while its link holds every data frame but `HeaderMeta` for 40 ms.
+/// BPv1 commits every block, and block sync fetches none.
+#[test]
+fn a_throttled_proposer_link_still_commits_through_bpv1() {
+    let scenario = MeshScenario {
+        mirrors: 3,
+        body_bytes: 32_768,
+        data_delays: vec![Duration::from_millis(40)],
+        ..at_tip()
+    };
+    let seen = run_mesh(scenario, |director| async move {
+        let mesh = &director.mesh;
+        until("BPv1 path estimates", Duration::from_secs(1), || {
+            mesh.node.bpv1.path_entries() == 3 && mesh.mirrors[0].bpv1.path_entries() == 1
+        })
+        .await?;
+        for _ in 0..3 {
+            let block = director.mine().await;
+            director.committed(block).await?;
+            let coding = mesh.node.bpv1.block_coding(&block.hash);
+            if !coding.is_some_and(|coding| coding.stripes * coding.k > 1) {
+                return Err(format!(
+                    "the node holds no multi-part coding for h{}: {coding:?}",
+                    block.height.0
+                ));
+            }
+        }
+        Ok(())
+    });
+    let summary = summary(&seen);
+    assert_clean(&seen);
+    for block in &seen.mined {
+        assert_eq!(
+            seen.tally.committed.get(&block.hash),
+            Some(&Via::Bpv1),
+            "BPv1 commits h{}\n{summary}",
+            block.height.0
+        );
+        assert_eq!(seen.tally.fetches(block.height), 0, "no fetch\n{summary}");
+    }
 }

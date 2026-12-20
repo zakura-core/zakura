@@ -47,6 +47,13 @@ impl<R: Read> ZcashReader<R> {
         self.remaining
     }
 
+    pub(crate) fn from_bounded_stream(inner: R, remaining: usize) -> Self {
+        Self {
+            inner,
+            remaining: Some(remaining),
+        }
+    }
+
     /// Decode one value, letting its decoder see how many bytes remain.
     ///
     /// The value decodes on this same reader, so nested decoders are not

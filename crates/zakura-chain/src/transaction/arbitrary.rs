@@ -883,7 +883,9 @@ impl Arbitrary for Transaction {
                 Self::v5_strategy(ledger_state)
             ]
             .boxed(),
-            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => Self::v5_strategy(ledger_state),
+            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 | NetworkUpgrade::Nu9 => {
+                Self::v5_strategy(ledger_state)
+            }
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Self::v5_strategy(ledger_state),
@@ -1020,6 +1022,7 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
                 },
                 coinbase,
                 pq_inputs: Vec::new(),
+                pq_sighash_variant: transparent::PqSighashVariant::Individual,
                 pq_outputs: Vec::new(),
             },
         )

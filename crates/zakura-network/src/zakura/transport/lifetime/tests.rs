@@ -147,6 +147,8 @@ fn a_connection_window_reserves_credit_beside_one_full_stream() {
     let node = node();
     let headers_only = node.connection(HEADERS.capability);
     assert_eq!(headers_only.receive_window(), 100 + 30);
+    // The pool grants only unsolicited bytes before a request leases more.
+    assert_eq!(headers_only.base_receive_window(), 100 + 20);
     assert!(headers_only
         .stream(BLOCKS.kind, headers_only.owner())
         .is_none());
@@ -219,7 +221,7 @@ fn the_envelope_sums_the_shares_of_every_connection() {
             output: 96 * MIB,
         },
         send_window: 16 * MIB,
-        handshake_send_window: 16 * MIB,
+        handshake_send_window: 64 * 1024,
         max_connections: 256,
         max_pending_handshakes: 32,
     });
@@ -229,7 +231,7 @@ fn the_envelope_sums_the_shares_of_every_connection() {
     assert_eq!(envelope.request_executions, 256 * 1024);
     assert_eq!(
         envelope.transport_credit_bytes,
-        u128::from(256 * (32 + 64 + 16) * MIB + 32 * (32 + 16) * MIB)
+        u128::from(256 * (32 + 64 + 16) * MIB + 32 * (32 * MIB + 64 * 1024))
     );
     assert_eq!(
         envelope.retained_frame_bytes(),

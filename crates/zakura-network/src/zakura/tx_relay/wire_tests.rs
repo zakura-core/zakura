@@ -248,3 +248,12 @@ proptest! {
         prop_assert_eq!(TxRelayMessage::decode_received(frame).ok(), expected);
     }
 }
+
+#[test]
+fn discovery_and_both_streams_identify_credit_aware_relay() {
+    assert_eq!(super::tx_relay_service_id().as_str(), "txrelay3");
+    for stream in TX_RELAY_STREAMS {
+        assert_eq!(stream.version, 3);
+        assert_eq!(stream.capability, 1 << 18);
+    }
+}

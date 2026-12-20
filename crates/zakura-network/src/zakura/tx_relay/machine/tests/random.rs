@@ -433,9 +433,13 @@ impl Run {
                 self.refused_at_arrival(session, id, announced, unfunded);
             }
             // A peer that announced a wrong size sends a body of that size,
-            // and contended memory drops it unread.
+            // and short memory drops it unread.
             (Peer::Honest, 8..=11) if announced != SIZE => {
-                let unfunded = Unfunded::Contended(0);
+                let unfunded = if self.rng.one_in(2) {
+                    Unfunded::Contended(0)
+                } else {
+                    Unfunded::OwnLimit(0)
+                };
                 self.refused_at_arrival(session, id, announced, unfunded);
             }
             (Peer::Honest, 7) => {
@@ -452,8 +456,8 @@ impl Run {
     }
 
     /// A body of `size` bytes, as `session`'s peer announced `id`, arrives,
-    /// and the IO can't take its lease, as `unfunded` says. A contended
-    /// refusal is of the lease the IO takes then.
+    /// and the IO can't take its lease, as `unfunded` says. A memory refusal
+    /// is of the lease the IO takes then.
     fn refused_at_arrival(
         &mut self,
         session: SessionId,
@@ -465,20 +469,21 @@ impl Run {
         let lease = wanted.map_or(body_lease(size), |entry| entry.memory.lease(size));
         let unfunded = match unfunded {
             Unfunded::Contended(_) => Unfunded::Contended(lease),
-            refusal @ (Unfunded::OwnLimit | Unfunded::PeerPart) => refusal,
+            Unfunded::OwnLimit(_) => Unfunded::OwnLimit(lease),
+            Unfunded::PeerPart => Unfunded::PeerPart,
         };
         self.bench.arrived_funded(session, id, size, Err(unfunded));
     }
 
     /// Why the IO could not lease a body's bytes.
     fn unfunded(&mut self) -> Unfunded {
-        match self.rng.below(4) {
-            0 => Unfunded::OwnLimit,
-            1 => Unfunded::PeerPart,
-            _ => {
-                let times = 1 + u64::try_from(self.rng.below(3)).expect("small");
-                Unfunded::Contended(times * u64::from(SIZE))
-            }
+        let kind = self.rng.below(4);
+        let times = 1 + u64::try_from(self.rng.below(3)).expect("small");
+        let need = times * u64::from(SIZE);
+        match kind {
+            0 => Unfunded::PeerPart,
+            1 => Unfunded::OwnLimit(need),
+            _ => Unfunded::Contended(need),
         }
     }
 

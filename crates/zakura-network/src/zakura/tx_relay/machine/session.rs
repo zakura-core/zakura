@@ -324,11 +324,12 @@ impl PeerMachine {
     /// body, and `None` that the peer started cooling. `decoded` says the
     /// body decoded to `id`, which proves the bytes it needs.
     ///
-    /// Only a refusal that holds for every holder delays the id: it waits
-    /// until memory frees if other consumers hold it, and a retry delay if
-    /// `Consumer::Tx`'s own cap refused it. A refusal that holds for this
-    /// peer alone is no try and delays no other holder: the peer keeps the
-    /// id and claims nothing until its part has room again, or until its
+    /// No refusal is a try or a retry delay. A body `Consumer::Tx` has no
+    /// room for leaves the id waiting until it has room for what the body
+    /// needs, for the holders whose bodies need as much, whether other
+    /// consumers or `Consumer::Tx`'s own leases hold the memory. A refusal
+    /// that holds for this peer alone delays no other holder: the peer keeps
+    /// the id and claims nothing until its part has room again, or until its
     /// cooldown ends.
     fn drop_unread(
         &mut self,
@@ -351,14 +352,12 @@ impl PeerMachine {
         let (session, now) = (self.session, self.now);
         match unfunded {
             Some(Unfunded::Contended(bytes)) => {
-                shared
-                    .wanted
-                    .release_short(id, request.generation, session, now, bytes, decoded);
+                let wanted = &mut shared.wanted;
+                wanted.release_short(id, request.generation, session, now, bytes, decoded, true);
             }
-            Some(Unfunded::OwnLimit) => {
-                shared
-                    .wanted
-                    .release(id, request.generation, session, now, true);
+            Some(Unfunded::OwnLimit(bytes)) => {
+                let wanted = &mut shared.wanted;
+                wanted.release_short(id, request.generation, session, now, bytes, decoded, false);
             }
             Some(Unfunded::PeerPart) => {
                 self.state.part_full = true;

@@ -71,22 +71,24 @@
 //! - **A body short of memory waits for memory.** The IO leases a body's
 //!   bytes from `Consumer::Tx` when it arrives, before it decodes the body,
 //!   and settles the lease at the decoded size once the body decodes. It
-//!   drops a body it can't fund unread, with no try and no charge. When
-//!   other consumers hold the memory, the id keeps its place in line, and no
-//!   holder whose body needs as much claims it until the IO finds that
-//!   `Consumer::Tx` can lease that much. A body needs its wire bytes and the
-//!   most they can decode to ([`body_lease`]), or all of its decoded bytes
-//!   once a body of it decoded past that. A body refused before it decoded
-//!   proves no size, so a holder that announced less may still claim the
-//!   id. Memory that frees wakes only the ids whose need fits. While an id
-//!   waits so, or a session claims it to fetch it again after it did, the
-//!   IO marks `Consumer::Tx` waiting, so the pool's rule 3 holds other
-//!   consumers to their shares (`02 §5`). A body that `Consumer::Tx`'s own
-//!   cap refuses, or that `Consumer::Tx` can never hold, waits a retry delay
-//!   instead. A body its peer's part refuses holds back that peer's session
-//!   only: the session claims nothing until a release of the peer's bodies
-//!   leaves room for that body, and the id waits for no one. A stopped core
-//!   or a pool that is off needs no memory.
+//!   drops a body it can't fund unread, with no try, no charge and no
+//!   retry delay. When other consumers or `Consumer::Tx`'s own leases hold
+//!   the memory, the id keeps its place in line, and no holder whose body
+//!   needs as much claims it until the IO finds that `Consumer::Tx` can
+//!   lease that much. A body needs its wire bytes and the most they can
+//!   decode to ([`body_lease`]), or all of its decoded bytes once a body of
+//!   it decoded past that. A body refused before it decoded proves no size,
+//!   so a holder that announced less may still claim the id. Memory that
+//!   frees wakes only the ids whose need fits. While an id waits for memory
+//!   other consumers hold, or a session claims it to fetch it again after
+//!   it did, the IO marks `Consumer::Tx` waiting, so the pool's rule 3 holds
+//!   other consumers to their shares (`02 §5`). A wait on `Consumer::Tx`'s
+//!   own leases marks nothing, since only their release makes room.
+//!   `Consumer::Tx` can hold any body: its floor is one largest body's
+//!   arrival lease. A body its peer's part refuses holds back that peer's
+//!   session only: the session claims nothing until a release of the peer's
+//!   bodies leaves room for that body, and the id waits for no one. A
+//!   stopped core or a pool that is off needs no memory.
 //! - **One attempt at a time.** A claim lasts from the reserve call until
 //!   the body's verdict, even if the session ends meanwhile, so no other
 //!   fetch of the same entry starts while the pool decides it. A verdict
@@ -587,11 +589,13 @@ pub(crate) enum Unfunded {
     /// many bytes: what `WantedIds::lease` gives at its arrival, or all of
     /// its decoded bytes if it decodes past that. The id waits until
     /// `Consumer::Tx` can lease them, for every holder whose body needs as
-    /// much.
+    /// much, and marks `Consumer::Tx` waiting meanwhile.
     Contended(u64),
-    /// `Consumer::Tx`'s own cap holds the bytes, or `Consumer::Tx` can never
-    /// lease that many. The id waits a retry delay.
-    OwnLimit,
+    /// `Consumer::Tx`'s own leases fill its cap, and the body's lease needs
+    /// this many bytes, as for [`Self::Contended`]. The id waits the same
+    /// way, but marks nothing: only `Consumer::Tx`'s own releases make room
+    /// (`02 §5`).
+    OwnLimit(u64),
     /// The peer's part of `Consumer::Tx` holds the bodies of its that the
     /// core has not decided. Only this peer is short, so it is no try and
     /// holds no other holder back. The peer keeps the id, and its session
@@ -2036,11 +2040,8 @@ impl RelayMachine {
             .filter(|(_, entry)| matches!(entry.memory, Memory::Refetching { .. }))
             .collect();
         let unclaimed = refetching.iter().filter(|(_, entry)| entry.claim.is_none());
-        let counts = (
-            waiting.len() + refetching.len(),
-            waiting.len(),
-            unclaimed.count(),
-        );
+        let marking = wanted.entries().filter(|(_, entry)| entry.memory.marks());
+        let counts = (marking.count(), waiting.len(), unclaimed.count());
         assert_eq!(wanted.memory_counts(), counts, "relay/memory-counts");
         let smallest = waiting.iter().min().copied();
         assert_eq!(

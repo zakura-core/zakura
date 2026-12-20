@@ -229,9 +229,8 @@ impl TxLease {
     /// has no room. The node drops a body it can't cover. A refetch of the
     /// body leases all of its decoded bytes again, so a refusal from
     /// `Consumer::Tx` returns the lease's bytes and asks the pool about all of
-    /// `decoded`. A body that `Consumer::Tx` can never hold then meets its own
-    /// limit and waits a retry delay, not memory. A full part notifies
-    /// `part_wake` once it has room for the growth.
+    /// `decoded`. A full part notifies `part_wake` once it has room for the
+    /// growth.
     fn cover_decoded(&mut self, body: &UnminedTx, part_wake: &Arc<Notify>) -> Result<(), Unfunded> {
         let decoded = body.transaction().retained_memory_size_bytes();
         let settled = decoded.max(u64::try_from(body.size()).unwrap_or(u64::MAX));
@@ -261,13 +260,15 @@ impl TxLease {
 /// read again under the pool's lock (`02 §5`). The read arms the consumer's
 /// notifier.
 ///
-/// The consumer's own cap, its share for a consumer that can't borrow, and
-/// a request larger than the consumer can ever lease are its own limits.
-/// When the read finds the bytes, another lease released them after the
-/// refusal, and the reactor's wait for them ends at its first check.
+/// The consumer's own cap and its share for a consumer that can't borrow
+/// are its own limits. A request larger than the consumer can ever lease
+/// would be one too, but no body's lease is: `Consumer::Tx`'s floor is one
+/// largest body's arrival lease. When the read finds the bytes, another
+/// lease released them after the refusal, and the reactor's wait for them
+/// ends at its first check.
 fn shortfall(memory_pool: &MemoryPool, bytes: u64) -> Unfunded {
     match memory_pool.poll_available(Consumer::Tx, bytes) {
-        Err(Refusal::OwnLimit(_) | Refusal::Final(_)) => Unfunded::OwnLimit,
+        Err(Refusal::OwnLimit(_) | Refusal::Final(_)) => Unfunded::OwnLimit(bytes),
         Ok(()) | Err(Refusal::Contended(_)) => Unfunded::Contended(bytes),
     }
 }
@@ -1330,7 +1331,8 @@ impl Routine {
                 let reservation = self.reserved_for(id);
                 // A body with no reservation is late or unrequested, and the
                 // machine reads neither.
-                let funded = reservation.map_or(Err(Unfunded::OwnLimit), |reservation| {
+                let unleased = Err(Unfunded::OwnLimit(body_lease(size)));
+                let funded = reservation.map_or(unleased, |reservation| {
                     self.lease_body(id, reservation, size)
                 });
                 // The body is judged as of when it arrived, before and after
@@ -1374,7 +1376,7 @@ impl Routine {
                         // one, and the id is fetched again later.
                         let funded = reservation
                             .and_then(|reservation| self.tx_leases.get_mut(&reservation))
-                            .map_or(Err(Unfunded::OwnLimit), |fetch| {
+                            .map_or(Err(Unfunded::OwnLimit(body_lease(size))), |fetch| {
                                 fetch.cover_decoded(&body, &self.part_wake)
                             });
                         self.step(|machine, shared, pool, _| {
@@ -1454,7 +1456,7 @@ impl Routine {
                 node.shared.wanted.lease(id, request.generation, size)
             });
         let Some(held) = self.reservations.get_mut(&reservation) else {
-            return Err(Unfunded::OwnLimit);
+            return Err(Unfunded::OwnLimit(bytes));
         };
         let peer = self.machine.state.peer;
         let conn = self.io.connection.1;

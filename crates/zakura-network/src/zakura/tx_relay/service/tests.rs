@@ -1422,6 +1422,74 @@ async fn a_refetch_leases_its_own_body_not_a_refused_inflated_size() {
     reactor.abort();
 }
 
+/// F-1160: a body that `Consumer::Tx`'s own cap refuses before it decoded
+/// proves no size, so it holds back only the holders that announced as
+/// much, and puts no retry delay on the id. Only `Consumer::Tx`'s own
+/// releases make room, so the wait marks `Consumer::Tx` waiting for
+/// nothing. A liar announces a real id with an inflated size and sends junk
+/// of that length while `Consumer::Tx`'s leases fill its cap but for less
+/// than the junk's lease. An honest peer that announces the real size
+/// claims the id at once, and its body reaches the core.
+#[tokio::test]
+async fn a_tx_cap_refusal_of_an_inflated_size_holds_no_honest_holder_back() {
+    use crate::zakura::memory::{ConsumerSpec, PoolConfig};
+
+    let tx = transactions(1).remove(0).transaction;
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
+    let inflated = 4 * size;
+    let have = |size| TxRelayMessage::Have(vec![(id, size, Amount::zero())]);
+    // `Consumer::Tx`'s cap is a quarter of the budget, below its half share.
+    let budget = 1 << 24;
+    let cap = budget / 4;
+    let memory_pool = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, cap, 1))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+    );
+    let _filled = memory_pool
+        .try_acquire(Consumer::Tx, None, cap - body_lease(inflated) + 1)
+        .expect("the cap has room");
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
+
+    let mut liar = Session::open(&wiring);
+    liar.deliver(hello()).await;
+    liar.deliver(have(inflated)).await;
+    let _refused = grant(&mut liar, &mut inbox, id, 1).await;
+    let junk = vec![0; usize::try_from(inflated).expect("fits usize")];
+    liar.deliver(TxRelayMessage::Tx { id, body: junk }).await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Released(ReservationId(1))
+    ));
+    assert_eq!(liar.cause.get(), None, "a full cap charges no one");
+    assert!(
+        !memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting,
+        "a wait on `Consumer::Tx`'s own leases marks nothing"
+    );
+
+    let peer = ZakuraPeerId::new(vec![2; 32]).expect("a valid id");
+    let mut honest = Session::open_as(&wiring, PeerKey(2), (peer, 2));
+    honest.deliver(hello()).await;
+    honest.deliver(have(size)).await;
+    assert!(
+        honest.routine.machine.state.reserving.contains_key(&id),
+        "the honest holder claims at once"
+    );
+    let _hold = grant(&mut honest, &mut inbox, id, 2).await;
+    honest
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Submit { .. }
+    ));
+}
+
 /// `02 §5`, F-1156: a body leases all that its decoded transaction can
 /// retain when it arrives, so the pool decides the whole body under one
 /// rule, before the decode runs.
@@ -1476,14 +1544,14 @@ async fn a_body_leases_its_whole_need_when_it_arrives() {
 }
 
 /// `02 §5`: a body whose decoded bytes exceed all that `Consumer::Tx` can
-/// ever lease, its floor and all of `S`, never fits. Its id waits a retry
-/// delay, as one refused by the consumer's own cap does. It never waits for
-/// memory, which no release can free, and marks `Consumer::Tx` waiting for
-/// nothing.
+/// ever lease, its floor and all of `S`, never fits. The plan rules this
+/// out, since `Consumer::Tx`'s floor is one largest body's arrival lease,
+/// so this pool gives it no floor. Its id waits for memory with no retry
+/// delay, as one refused by the consumer's own cap does, and marks
+/// `Consumer::Tx` waiting for nothing.
 #[tokio::test]
-async fn a_body_tx_can_never_hold_waits_a_retry_delay_not_memory() {
+async fn a_body_tx_can_never_hold_waits_as_its_own_cap_refused_it() {
     use crate::zakura::memory::{ConsumerSpec, PoolConfig};
-    use crate::zakura::tx_relay::machine::RETRY_FIRST;
 
     let tx = transactions(1).remove(0).transaction;
     let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
@@ -1533,14 +1601,10 @@ async fn a_body_tx_can_never_hold_waits_a_retry_delay_not_memory() {
     );
     let node = wiring.node.lock().expect("the node is never poisoned");
     let wanted = &node.shared.wanted;
-    assert_eq!(wanted.memory_wait(), None, "the id waits for no memory");
+    assert_eq!(wanted.memory_wait(), Some(body_lease(size)));
     assert!(!wanted.short_of_memory());
     let entry = wanted.entry(id).expect("the session still holds the id");
-    assert_eq!(
-        entry.retry_delay,
-        Some(RETRY_FIRST),
-        "the id waits a retry delay"
-    );
+    assert_eq!(entry.retry_delay, None, "the id waits no retry delay");
 }
 
 /// Sessions on a real connection. The simulator has no local QUIC endpoint.

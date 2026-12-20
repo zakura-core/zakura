@@ -1987,6 +1987,48 @@ fn an_unclaimable_woken_id_ends_the_memory_wait() {
     );
 }
 
+/// `02 §5`: a woken id whose only holder is cooling has no body on its way,
+/// so once the holder's session stepped, it no longer marks `Consumer::Tx`
+/// waiting (F-1157). A cooling session keeps its pending ids but claims
+/// none, so the wait would otherwise last the whole cooldown. Once the
+/// cooldown ends, the session claims the id, and the claim marks
+/// `Consumer::Tx` waiting again.
+#[test]
+fn a_woken_id_whose_only_holder_cools_ends_the_memory_wait() {
+    let mut bench = Bench::new();
+    let id = bench.id(0);
+    let holder = bench.join(1);
+    bench.have(holder, &[id]);
+    bench.fetch(holder, id);
+    let refusal = Unfunded::Contended(u64::from(SIZE));
+    assert!(!bench.arrived_funded(holder, id, SIZE, Err(refusal)));
+    let waiter = bench.supply(holder, 5);
+    let cooldown = bench.rejection(RejectionScope::ExactTip, Charge::Cooldown);
+    bench.verdict(waiter, cooldown);
+    assert!(bench.closes().is_empty(), "a first cooldown closes nothing");
+    assert!(bench.machine.wanted().short_of_memory());
+
+    bench.memory_freed();
+    assert!(
+        called(&bench).is_empty(),
+        "the cooling holder claims nothing"
+    );
+    assert!(
+        !bench.machine.wanted().short_of_memory(),
+        "the unclaimed refetch marks nothing"
+    );
+
+    bench.tick(BASE_COOLDOWN - Duration::from_secs(1));
+    assert!(called(&bench).is_empty(), "the holder still cools");
+    assert!(!bench.machine.wanted().short_of_memory());
+    bench.tick(Duration::from_secs(2));
+    assert_eq!(called(&bench), vec![id], "the holder claims once it cooled");
+    assert!(
+        bench.machine.wanted().short_of_memory(),
+        "the claimed refetch marks Tx waiting"
+    );
+}
+
 /// `02 §5`: a body refused before it decoded proves no size, so it holds
 /// back only the holders that announced as much (F-1158). A liar announces
 /// a real id with an inflated size and sends junk of that length while

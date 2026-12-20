@@ -470,11 +470,15 @@ impl WantedIds {
     /// rule 3 holds consumers above their shares back for it (`02 §5`).
     ///
     /// A woken entry that no session claims has no body on its way, so it
-    /// counts only until every session that may claim has stepped since the
-    /// wake. A session that can claim it does so in that step, so the room
-    /// stays held from the wake to the claim. One that can't, such as one
-    /// whose window is full, would otherwise hold other consumers back for
-    /// no lease.
+    /// counts only until every session that had the go at the wake has
+    /// stepped since. Each of them fills in that step, so the room stays
+    /// held until they have had their turn to claim. A session fills the
+    /// oldest ready ids first, up to its window, so it may step without
+    /// claiming a woken entry it holds. A session that gets the go after
+    /// the wake isn't waited for. Either way the entry stays claimable, and
+    /// its claim marks `Consumer::Tx` waiting again. A session that can't
+    /// claim at all, such as a cooling one or one whose window is full,
+    /// would otherwise hold other consumers back for no lease.
     pub(crate) fn short_of_memory(&self) -> bool {
         let unclaimed = self.unclaimed_refetches;
         self.short > unclaimed || (unclaimed > 0 && !self.unstepped.is_empty())

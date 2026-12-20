@@ -1187,6 +1187,93 @@ async fn an_unclaimable_woken_id_gives_block_sync_its_ceiling_back() {
     reactor.abort();
 }
 
+/// `02 §5`: a woken id keeps `Consumer::Tx` waiting until every session that
+/// had the go at the wake has stepped, in whatever order (F-1157). A session
+/// that holds nothing steps first, and rule 3 still holds block sync to its
+/// share. The holder then steps and claims the id, and its refetch keeps
+/// `Consumer::Tx` waiting until the body goes to the core.
+#[tokio::test]
+async fn a_woken_id_keeps_the_memory_wait_until_its_holder_steps() {
+    use crate::zakura::memory::{ConsumerSpec, LeaseDenied, PoolConfig};
+
+    let tx = transactions(1).remove(0).transaction;
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
+    let decoded = tx.transaction().retained_memory_size_bytes();
+    // `S` is all of the budget, and each consumer's share is half of it.
+    let budget = 1 << 20;
+    let memory_pool = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+    );
+    let waiting = || memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting;
+    let held_back = || {
+        memory_pool.try_acquire(Consumer::BlockSync, None, 1).err()
+            == Some(LeaseDenied::BelowShareWaiting)
+    };
+    let mut block_sync = memory_pool
+        .try_acquire(Consumer::BlockSync, None, budget)
+        .expect("block sync may borrow `S`");
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, handed) = wiring_with(handle, memory_pool.clone());
+    let reactor = tokio::spawn(run_reactor(
+        wiring.node.clone(),
+        wiring.pool.reader(),
+        memory_pool.clone(),
+        wiring.may_cool.clone(),
+        wiring.base,
+        handed,
+    ));
+    let mut holder = Session::open(&wiring);
+    holder.deliver(hello()).await;
+    holder
+        .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
+        .await;
+    let _refused = grant(&mut holder, &mut inbox, id, 1).await;
+    holder
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Released(ReservationId(1))
+    ));
+    assert!(waiting(), "contention marks Tx waiting");
+    let peer = ZakuraPeerId::new(vec![2; 32]).expect("a valid id");
+    let mut other = Session::open_as(&wiring, PeerKey(2), (peer, 2));
+    other.deliver(hello()).await;
+    let _ = futures::FutureExt::now_or_never(other.routine.wake.notified());
+
+    // Block sync returns the whole body's bytes and stays above its share.
+    block_sync.shrink_by(decoded);
+    tokio::time::timeout(Duration::from_secs(5), other.routine.wake.notified())
+        .await
+        .expect("the reactor task wakes the sessions");
+    other.routine.tick();
+    assert!(waiting(), "the holder has not stepped");
+    assert!(held_back(), "rule 3 holds block sync to its share");
+
+    holder.routine.tick();
+    assert!(waiting(), "the claimed refetch marks Tx waiting");
+    assert!(held_back());
+    let _hold = grant(&mut holder, &mut inbox, id, 2).await;
+    holder
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Submit { .. }
+    ));
+    assert!(!waiting(), "the body went to the core");
+    reactor.abort();
+}
+
 /// `02 §5`: a refetch leases all that its body needs when the body arrives,
 /// so the pool decides the whole body under the rule its memory wait asked
 /// about.

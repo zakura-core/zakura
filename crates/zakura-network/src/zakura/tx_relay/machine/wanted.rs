@@ -408,8 +408,9 @@ impl WantedIds {
     /// on it ends or a body of it is submitted. One that waited for
     /// `Consumer::Tx`'s own leases marks nothing, so it is [`Memory::Fine`]
     /// again: its next body leases what its arrival gives, and grows to its
-    /// decoded bytes after the decode. The others keep waiting. `claimers` are the sessions that may
-    /// claim, each of which looks at the woken entries in its next step.
+    /// decoded bytes after the decode. The others keep waiting. `claimers`
+    /// are the sessions that may claim, each of which looks at the woken
+    /// entries in its next step.
     ///
     /// The wake keeps no memory for the entries it moves. Each body's lease
     /// decides at its arrival, so an entry that no session can fetch, or

@@ -395,9 +395,10 @@ pub(crate) struct FuzzOutcome {
     pub(crate) committed_tip: block::Height,
     /// The target the corpus defined.
     pub(crate) target: block::Height,
-    /// The most bytes `Consumer::BlockSync` held after a lease the pool
-    /// decided under its cap: a grant or a growth.
-    pub(crate) peak_block_sync_leased: u64,
+    /// The least room `Consumer::BlockSync` had under its effective cap
+    /// after a grant, such as a request's lease. `u64::MAX` when it was
+    /// granted nothing.
+    pub(crate) block_sync_cap_gap: u64,
 }
 
 impl FuzzOutcome {

@@ -1318,6 +1318,12 @@ impl ControlledBlockService {
                     verdict,
                     result: outcome.result(),
                 };
+                // A committed body's remaining holders belong to state, so it
+                // leaves the pipeline before the reply reports the commit, as
+                // `zakurad`'s driver does.
+                if verdict == Verdict::Committed {
+                    block.leave_pipeline();
+                }
                 // The driver reports a body by its coinbase height, so it
                 // sends no reply for a body without one.
                 let reply = match block.coinbase_height() {
@@ -1335,11 +1341,6 @@ impl ControlledBlockService {
                     ),
                     None => Reply::None,
                 };
-                // A committed body's remaining holders belong to state, so it
-                // leaves the pipeline, as `zakurad`'s driver does.
-                if verdict == Verdict::Committed {
-                    block.leave_pipeline();
-                }
                 // The body leaves the service here.
                 drop(block);
                 Ok((result, reply))

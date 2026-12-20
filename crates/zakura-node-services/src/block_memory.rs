@@ -555,6 +555,11 @@ impl PipelineHolds {
     fn leave(&self) -> Vec<Box<dyn Any + Send>> {
         self.lock().take().unwrap_or_default()
     }
+
+    /// Whether the block is still in the pipeline.
+    fn in_pipeline(&self) -> bool {
+        self.lock().is_some()
+    }
 }
 
 impl Drop for Charge {
@@ -657,6 +662,12 @@ impl OwnedBlock {
     /// charge. Repeating the call changes nothing.
     pub fn leave_pipeline(&self) {
         self.0.charge.leave_pipeline();
+    }
+
+    /// Whether the block is still in the pipeline: no caller has called
+    /// [`Self::leave_pipeline`] yet.
+    pub fn in_pipeline(&self) -> bool {
+        self.0.charge.pipeline_holds.in_pipeline()
     }
 
     /// Whether a handle other than this one holds the block, such as

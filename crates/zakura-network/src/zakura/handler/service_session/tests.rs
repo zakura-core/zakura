@@ -732,6 +732,9 @@ async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxErr
                     transcript_hash,
                     i_open_collision_winner: false,
                     conn: ZakuraConnTrace::without_peer(1),
+                    pending_handshake: handler
+                        .claim_pending_handshake(true)
+                        .expect("a new handler has a free pending-handshake permit"),
                     control_handshake: None,
                     registration_report: None,
                     connection_token: None,
@@ -896,6 +899,9 @@ impl RawFixture {
                         transcript_hash,
                         i_open_collision_winner: false,
                         conn: ZakuraConnTrace::without_peer(1),
+                        pending_handshake: handler
+                            .claim_pending_handshake(true)
+                            .expect("a new handler has a free pending-handshake permit"),
                         control_handshake: None,
                         registration_report: None,
                         connection_token: None,

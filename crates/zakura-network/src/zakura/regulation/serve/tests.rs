@@ -1914,3 +1914,76 @@ async fn pool_backed_responses_each_hold_a_response_slot_until_written() {
     assert_eq!(mem_pool.consumer_leased(Consumer::Serving), 0);
     session.cancel.cancel();
 }
+
+/// With serving capped at its floor, a peer that stops reading holds its
+/// unwritten responses, and another peer's response of the same size is
+/// still served (F-102).
+#[tokio::test]
+async fn a_peer_that_stops_reading_leaves_room_for_another_peers_largest_response() {
+    use zakura_chain::parameters::Network;
+
+    use crate::{
+        config::{Config, P2pStack},
+        zakura::{
+            block_sync::LARGEST_SERVED_BLOCK_RESPONSE_BYTES,
+            header_sync::v9::largest_header_page_bytes, memory::MemoryPlan,
+        },
+    };
+
+    // A set value of one byte rises to serving's floor.
+    let mut config = Config {
+        network: Network::Mainnet,
+        p2p_stack: P2pStack::Zakura,
+        ..Config::default()
+    };
+    config.zakura.block_sync.node_serve_output_bytes = Some(1);
+    let plan = MemoryPlan::size(16 << 30, &config, &Network::Mainnet).expect("16 GiB fits");
+    let mem_pool = plan.build_pool();
+
+    // The test family's largest response within one largest block response:
+    // as many 64-byte parts as fit.
+    let parts = |parts| Job {
+        parts,
+        part_len: 64,
+        ..job()
+    };
+    let empty = Scripted.response_cap(&parts(0)).output_bytes();
+    let per_part = Scripted.response_cap(&parts(1)).output_bytes() - empty;
+    let count = u32::try_from((LARGEST_SERVED_BLOCK_RESPONSE_BYTES - empty) / per_part)
+        .expect("a block response holds fewer than 2^32 parts");
+    let large = parts(count);
+    let bytes = Scripted.response_cap(&large).output_bytes();
+    assert!(bytes <= LARGEST_SERVED_BLOCK_RESPONSE_BYTES);
+    assert!(
+        2 * bytes > largest_header_page_bytes(&Network::Mainnet),
+        "two such responses exceed one largest response"
+    );
+
+    let capacity = capacity(ServeLimits {
+        peer_output_bytes: 4 * bytes,
+        node_output_bytes: 8 * bytes,
+        ..LIMITS
+    })
+    .with_pool_backing(ServePoolBacking::Serving {
+        pool: mem_pool.clone(),
+        peer_floor: LARGEST_SERVED_BLOCK_RESPONSE_BYTES,
+    });
+    let stalled = session(&capacity, 1, 4);
+    let mut reader = session(&capacity, 2, 4);
+
+    // Peer 1 never reads, so its first response fills the frame queue and
+    // keeps its output lease, and its second response waits for that lease.
+    stalled.serve.admit(large.clone()).unwrap();
+    stalled.serve.admit(large.clone()).unwrap();
+    settle().await;
+    assert_eq!(mem_pool.serving_peer_leased(&peer(1)), bytes);
+
+    // Peer 2's response of the same size is still served whole.
+    reader.serve.admit(large).unwrap();
+    for _ in 0..count {
+        assert_eq!(next(&mut reader.output).await, Probe::Part(vec![7; 64]));
+    }
+    assert_eq!(next(&mut reader.output).await, Probe::Done(count));
+    stalled.cancel.cancel();
+    reader.cancel.cancel();
+}

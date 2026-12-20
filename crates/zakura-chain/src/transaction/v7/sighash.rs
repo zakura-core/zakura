@@ -104,7 +104,7 @@ impl V7SighashCache {
         previous_outputs: &[transparent::Output],
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Option<Self> {
-        let v7 = V7Ref::of(tx).filter(|_| tx.delivery_is_encodable())?;
+        let v7 = V7Ref::of(tx).filter(|_| tx.opaque_payloads_are_encodable())?;
         let spent_outputs_match = previous_outputs.len() == v7.inputs.len()
             && previous_pq_outputs.len() == v7.fields.pq_inputs.len();
         let prefix = spent_outputs_match.then(|| {

@@ -6,11 +6,10 @@
 //! rules on each bundle's own encoding: exact payload lengths, canonical omission of
 //! empty bundles, authorizing data present exactly when required, sighash variant 0 for
 //! every signature except those of post-quantum (PQ) inputs, which all select variant 0
-//! or all select variant 1, the coinbase fields, Orchard flags per pool, and the canonical Orchard
-//! proof size, and in the delivery variant of the Ironwood bundle one bounded entry
-//! length and one `delivery` entry of that length per action. Rules that relate the parts of a transaction to each other or to the
-//! chain are consensus checks, including the conditions of a shared PQ authorization, which
-//! the common library checks as transaction rules.
+//! or all select variant 1, the coinbase fields, Orchard flags per pool and the canonical
+//! Orchard proof size. Ironwood variant 2 adds a bounded length and one opaque payload
+//! of that length per action. Consensus checks how the parts relate to each other and to
+//! the chain, including the conditions for shared PQ authorization.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
@@ -785,8 +784,8 @@ impl<'a> V7Ref<'a> {
 
 /// Decodes a v7 Orchard or Ironwood bundle from its effecting and authorizing payloads.
 ///
-/// The effecting data of the delivery variant of the Ironwood bundle ends with one
-/// `opaquePayloadLen` and one `delivery` entry of that length per action, with no count of its
+/// The effecting data of the opaque payload variant of the Ironwood bundle ends with one
+/// `opaquePayloadLen` and one opaque payload of that length per action, with no count of its
 /// own.
 fn read_orchard(
     effect: &[u8],
@@ -794,7 +793,7 @@ fn read_orchard(
     value_balance: Amount<NegativeAllowed>,
     pool: Pool,
 ) -> Result<orchard::ShieldedData, SerializationError> {
-    let (actions, flags, delivery) = decode_payload(effect, |reader| {
+    let (actions, flags, opaque_payloads) = decode_payload(effect, |reader| {
         // The actions' points are decompressed together once the whole list is read.
         let encodings: Vec<orchard::ActionEncoding> = reader.read_value()?;
         let actions = orchard::ActionEncoding::decompress(encodings)?;
@@ -805,13 +804,17 @@ fn read_orchard(
         if bits & !pool.allowed_flag_bits() != 0 {
             return Err(parse("invalid reserved orchard flags"));
         }
-        let delivery = match pool {
-            Pool::Ironwood(IronwoodVariant::Delivery) => {
-                Some(orchard::Delivery::read_for_actions(reader, actions.len())?)
-            }
+        let opaque_payloads = match pool {
+            Pool::Ironwood(IronwoodVariant::OpaquePayloads) => Some(
+                orchard::OpaquePayloads::read_for_actions(reader, actions.len())?,
+            ),
             Pool::Orchard | Pool::Ironwood(IronwoodVariant::Base) => None,
         };
-        Ok((actions, orchard::Flags::from_bits_retain(bits), delivery))
+        Ok((
+            actions,
+            orchard::Flags::from_bits_retain(bits),
+            opaque_payloads,
+        ))
     })?;
     let (shared_anchor, proof, sigs, binding_sig) = decode_payload(auth, |reader| {
         let shared_anchor: orchard::tree::Root = reader.read_value()?;
@@ -838,11 +841,11 @@ fn read_orchard(
         actions,
         binding_sig,
     );
-    match delivery {
+    match opaque_payloads {
         None => Ok(bundle),
-        Some(delivery) => bundle
-            .with_delivery(delivery)
-            .map_err(|_| parse("an Ironwood bundle needs exactly one delivery entry per action")),
+        Some(opaque_payloads) => bundle
+            .with_opaque_payloads(opaque_payloads)
+            .map_err(|_| parse("an Ironwood bundle needs exactly one opaque payload per action")),
     }
 }
 
@@ -1127,20 +1130,20 @@ fn write_orchard_effects<W: io::Write + ?Sized>(
         ));
     }
     writer.write_u8(bundle.flags.bits())?;
-    match (pool, bundle.delivery()) {
+    match (pool, bundle.opaque_payloads()) {
         (_, None) => Ok(()),
-        (Pool::Ironwood(IronwoodVariant::Delivery), Some(delivery))
-            if bundle.delivery_matches_actions() =>
+        (Pool::Ironwood(IronwoodVariant::OpaquePayloads), Some(opaque_payloads))
+            if bundle.opaque_payloads_match_actions() =>
         {
-            delivery.zcash_serialize(&mut *writer)
+            opaque_payloads.zcash_serialize(&mut *writer)
         }
-        (Pool::Ironwood(IronwoodVariant::Delivery), Some(_)) => Err(io::Error::new(
+        (Pool::Ironwood(IronwoodVariant::OpaquePayloads), Some(_)) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "an Ironwood bundle needs exactly one delivery entry per action",
+            "an Ironwood bundle needs exactly one opaque payload per action",
         )),
         (_, Some(_)) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "only the Ironwood bundle encodes delivery entries",
+            "only the Ironwood bundle encodes opaque payloads",
         )),
     }
 }

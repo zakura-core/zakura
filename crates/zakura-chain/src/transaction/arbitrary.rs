@@ -191,27 +191,27 @@ impl Transaction {
     /// ledger state.
     ///
     /// The Ironwood bundle, when present, is either variant: a transaction with the
-    /// delivery variant is in NU9, which activates it, and any other is in NU8 or NU9.
-    /// [`Self::v7_ironwood_delivery_strategy`] always generates the delivery variant.
+    /// opaque payload variant is in NU9, which activates it, and any other is in NU8 or NU9.
+    /// [`Self::v7_ironwood_opaque_payloads_strategy`] always generates the opaque payload variant.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_strategy() -> BoxedStrategy<Self> {
         Self::v7_strategy_with_ironwood(
             option::of(prop_oneof![
                 v7_ironwood_strategy().boxed(),
-                v7_ironwood_delivery_bundle_strategy(),
+                v7_ironwood_opaque_payload_bundle_strategy(),
             ])
             .boxed(),
         )
     }
 
     /// Generate a proptest strategy for V7 transactions as [`Self::v7_strategy`] does,
-    /// whose Ironwood bundle is always present and is the delivery variant: each of its
-    /// actions has a `delivery` entry, all of one length from 0 to
-    /// [`orchard::MAX_DELIVERY_LEN`] bytes.
-    pub fn v7_ironwood_delivery_strategy() -> BoxedStrategy<Self> {
+    /// whose Ironwood bundle is always present and is the opaque payload variant: each of its
+    /// actions has an opaque payload, all of one length from 0 to
+    /// [`orchard::MAX_OPAQUE_PAYLOAD_LEN`] bytes.
+    pub fn v7_ironwood_opaque_payloads_strategy() -> BoxedStrategy<Self> {
         Self::v7_strategy_with_ironwood(
-            v7_ironwood_delivery_bundle_strategy()
+            v7_ironwood_opaque_payload_bundle_strategy()
                 .prop_map(Some)
                 .boxed(),
         )
@@ -284,11 +284,11 @@ impl Transaction {
                     } else {
                         lock_time
                     };
-                    // zcash_primitives decodes the delivery variant only from NU9.
-                    let has_delivery = ironwood_shielded_data
+                    // zcash_primitives decodes the opaque payload variant only from NU9.
+                    let has_opaque_payloads = ironwood_shielded_data
                         .as_ref()
-                        .is_some_and(|data| data.delivery().is_some());
-                    let network_upgrade = if has_delivery || in_nu9 {
+                        .is_some_and(|data| data.opaque_payloads().is_some());
+                    let network_upgrade = if has_opaque_payloads || in_nu9 {
                         NetworkUpgrade::Nu9
                     } else {
                         NetworkUpgrade::Nu8
@@ -999,20 +999,20 @@ impl Arbitrary for VerifiedUnminedTx {
 
 // Utility functions
 
-/// Generates a v7 Ironwood bundle of the delivery variant: [`v7_ironwood_strategy`]'s
-/// bundle with a `delivery` entry for each action, all of one length.
-fn v7_ironwood_delivery_bundle_strategy() -> BoxedStrategy<orchard::ShieldedData> {
+/// Generates a v7 Ironwood bundle of the opaque payload variant: [`v7_ironwood_strategy`]'s
+/// bundle with an opaque payload for each action, all of one length.
+fn v7_ironwood_opaque_payload_bundle_strategy() -> BoxedStrategy<orchard::ShieldedData> {
     v7_ironwood_strategy()
         .prop_flat_map(|data| {
             let actions = data.actions.len();
             (
                 Just(data),
-                orchard::Delivery::arbitrary_for_actions(actions),
+                orchard::OpaquePayloads::arbitrary_for_actions(actions),
             )
         })
-        .prop_map(|(data, delivery)| {
-            data.with_delivery(delivery)
-                .expect("the strategy makes one delivery entry per action")
+        .prop_map(|(data, opaque_payloads)| {
+            data.with_opaque_payloads(opaque_payloads)
+                .expect("the strategy makes one opaque payload per action")
         })
         .boxed()
 }

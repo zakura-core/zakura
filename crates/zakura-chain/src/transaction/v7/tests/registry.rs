@@ -38,16 +38,16 @@ fn registered_pairs_round_trip_in_type_order() {
     }
 }
 
-/// The delivery variant of the Ironwood bundle is `(4, 2)`, another variant of the
+/// The opaque payload variant of the Ironwood bundle is `(4, 2)`, another variant of the
 /// Ironwood type that every map may contain, like variant 0.
 #[test]
-fn ironwood_delivery_is_a_second_ironwood_variant() {
+fn ironwood_opaque_payloads_are_a_second_ironwood_variant() {
     let base = BundleKind::Ironwood(IronwoodVariant::Base);
-    let delivery = BundleKind::Ironwood(IronwoodVariant::Delivery);
-    assert_eq!(BundleKind::OTHER_VARIANTS, [delivery]);
-    assert_eq!((base.id(), delivery.id()), ((4, 0), (4, 2)));
-    assert_eq!(BundleKind::of((4, 2)), Some(delivery));
-    assert_eq!(delivery.registration(), base.registration());
+    let opaque_payloads = BundleKind::Ironwood(IronwoodVariant::OpaquePayloads);
+    assert_eq!(BundleKind::OTHER_VARIANTS, [opaque_payloads]);
+    assert_eq!((base.id(), opaque_payloads.id()), ((4, 0), (4, 2)));
+    assert_eq!(BundleKind::of((4, 2)), Some(opaque_payloads));
+    assert_eq!(opaque_payloads.registration(), base.registration());
 }
 
 #[test]
@@ -65,13 +65,13 @@ fn each_bundle_has_its_own_delta_field() {
     // The Ironwood delta is encoded with the variant its caller names, its bundle's.
     let mut deltas = PoolDeltas::default();
     *deltas.get_mut(BundleKind::Ironwood(IronwoodVariant::Base)) = 1.try_into().expect("in range");
-    for variant in [IronwoodVariant::Base, IronwoodVariant::Delivery] {
+    for variant in [IronwoodVariant::Base, IronwoodVariant::OpaquePayloads] {
         assert_eq!(deltas.nonzero(variant)[0].0, BundleKind::Ironwood(variant));
     }
 }
 
 /// Errors name bundles as they did before Ironwood had a second variant, and name the
-/// delivery variant in their own words.
+/// opaque payload variant in their own words.
 #[test]
 fn bundles_keep_their_names_in_messages() {
     let names: Vec<String> = BundleKind::ALL.iter().map(ToString::to_string).collect();
@@ -88,7 +88,7 @@ fn bundles_keep_their_names_in_messages() {
         ]
     );
     assert_eq!(
-        BundleKind::Ironwood(IronwoodVariant::Delivery).to_string(),
-        "Ironwood with delivery fields"
+        BundleKind::Ironwood(IronwoodVariant::OpaquePayloads).to_string(),
+        "Ironwood with opaque payloads"
     );
 }

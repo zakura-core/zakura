@@ -11,8 +11,8 @@ use std::{convert::Infallible, sync::Arc};
 use eyre::{eyre, Result};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
-    builder::delivery::{FixedEntries, NonPaymentEntry},
-    bundle::delivery::{DeliveryEntry, DeliveryLen},
+    builder::opaque_payloads::{FixedPayloads, NonPaymentPayload},
+    bundle::opaque_payloads::{OpaquePayload, OpaquePayloadLen},
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     tree::MerkleHashOrchard,
     Note,
@@ -186,18 +186,18 @@ pub(crate) struct CommonBuilt {
     pub common_bytes: Vec<u8>,
     pub common_txid: [u8; 32],
     pub common_auth_digest: [u8; 32],
-    /// The delivery entries the builder was asked for, or `None` for variant 0.
-    pub requested_delivery: Option<RequestedDelivery>,
+    /// The opaque payloads the builder was asked for, or `None` for variant 0.
+    pub requested_opaque_payloads: Option<RequestedPayloads>,
     result: BuildResult,
 }
 
-/// The delivery entries a transfer asked the builder for.
-pub(crate) struct RequestedDelivery {
-    /// Each payment's entry, in the order the payments were added.
+/// The opaque payloads a transfer asked the builder for.
+pub(crate) struct RequestedPayloads {
+    /// Each payment's payload, in the order the payments were added.
     pub payments: Vec<Vec<u8>>,
-    /// The length of every entry. Each action that pays no requested output gets random
+    /// The length of every payload. Each action that pays no requested output gets random
     /// bytes of this length.
-    pub entry_len: usize,
+    pub payload_len: usize,
 }
 
 impl CommonBuilt {
@@ -213,7 +213,7 @@ impl CommonBuilt {
                 .auth_commitment()
                 .as_bytes()
                 .try_into()?,
-            requested_delivery: None,
+            requested_opaque_payloads: None,
             result,
         })
     }
@@ -593,7 +593,7 @@ impl sapling_crypto::prover::OutputProver for NoSaplingProver {
     }
 }
 
-/// An Ironwood key that the delivery tests pay and spend from.
+/// An Ironwood key that the opaque payload tests pay and spend from.
 #[derive(Clone)]
 pub(crate) struct IronwoodKey(SpendingKey);
 
@@ -715,23 +715,23 @@ impl Source<'_> {
     }
 }
 
-/// An Ironwood output of a transfer, with the delivery entry of its action.
+/// An Ironwood output of a transfer, with the opaque payload of its action.
 #[derive(Clone)]
 pub(crate) struct Payment {
     pub to: orchard::Address,
     pub value: u64,
-    pub entry: Vec<u8>,
+    pub payload: Vec<u8>,
 }
 
 /// The Ironwood bundle variant a transfer builds.
 #[derive(Clone)]
 pub(crate) enum Variant {
-    /// Variant 0, without delivery entries. The payments' entries are ignored.
+    /// Variant 0, without opaque payloads. The payments' payloads are ignored.
     Base,
-    /// The delivery variant with entries of this many bytes: each payment's action
-    /// carries its entry, which must have that length, and every other action carries
+    /// The opaque payload variant with payloads of this many bytes: each payment's action
+    /// carries its payload, which must have that length, and every other action carries
     /// random bytes of that length.
-    Delivery(usize),
+    OpaquePayloads(usize),
 }
 
 /// The fee a transfer pays.
@@ -797,17 +797,18 @@ pub(crate) fn ironwood_transfer(
         builder
             .propose_version::<Infallible>(TxVersion::V7)
             .map_err(|error| eyre!("{error:?}"))?;
-        if let Variant::Delivery(entry_len) = variant {
-            let entries = payments
+        if let Variant::OpaquePayloads(payload_len) = variant {
+            let payloads = payments
                 .iter()
-                .map(|payment| DeliveryEntry::from_bytes(payment.entry.clone()))
+                .map(|payment| OpaquePayload::from_bytes(payment.payload.clone()))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| eyre!("{error:?}"))?;
-            let entry_len = DeliveryLen::new(*entry_len).map_err(|error| eyre!("{error:?}"))?;
-            let scheme = FixedEntries::new(entry_len, entries, NonPaymentEntry::Random)
+            let payload_len =
+                OpaquePayloadLen::new(*payload_len).map_err(|error| eyre!("{error:?}"))?;
+            let scheme = FixedPayloads::new(payload_len, payloads, NonPaymentPayload::Random)
                 .map_err(|error| eyre!("{error:?}"))?;
             builder
-                .enable_ironwood_delivery::<Infallible>(Box::new(scheme))
+                .enable_ironwood_opaque_payloads::<Infallible>(Box::new(scheme))
                 .map_err(|error| eyre!("{error:?}"))?;
         }
         let mut signing_set = TransparentSigningSet::new();
@@ -871,27 +872,27 @@ pub(crate) fn ironwood_transfer(
         &spend_keys,
         &fixed::FeeRule::non_standard(zatoshis(fee)?),
     )?;
-    if let Variant::Delivery(entry_len) = variant {
-        built.requested_delivery = Some(RequestedDelivery {
+    if let Variant::OpaquePayloads(payload_len) = variant {
+        built.requested_opaque_payloads = Some(RequestedPayloads {
             payments: payments
                 .iter()
-                .map(|payment| payment.entry.clone())
+                .map(|payment| payment.payload.clone())
                 .collect(),
-            entry_len: *entry_len,
+            payload_len: *payload_len,
         });
     }
     Ok(built)
 }
 
 impl CommonBuilt {
-    /// The delivery entries of the Ironwood bundle Common built, in action order, or
+    /// The opaque payloads of the Ironwood bundle Common built, in action order, or
     /// `None` for variant 0.
-    pub fn delivery_fields(&self) -> Option<Vec<Vec<u8>>> {
+    pub fn opaque_payloads(&self) -> Option<Vec<Vec<u8>>> {
         self.result
             .transaction()
             .ironwood_bundle()?
-            .delivery()
-            .map(|delivery| delivery.entries().map(<[u8]>::to_vec).collect())
+            .opaque_payloads()
+            .map(|opaque_payloads| opaque_payloads.payloads().map(<[u8]>::to_vec).collect())
     }
 }
 
@@ -926,9 +927,13 @@ pub(crate) fn coinbase_with_payload(net: &Network, template: &Transaction) -> Re
         .ironwood_bundle()
         .ok_or_else(|| eyre!("expected an Ironwood reward"))?;
     let value = zatoshis(u64::try_from(-i64::from(*reward.value_balance()))?)?;
-    let payload = DeliveryEntry::from_bytes(vec![0xd1])?;
-    let scheme = FixedEntries::new(payload.entry_len(), vec![payload], NonPaymentEntry::Random)?;
-    builder.enable_ironwood_delivery::<Infallible>(Box::new(scheme))?;
+    let payload = OpaquePayload::from_bytes(vec![0xd1])?;
+    let scheme = FixedPayloads::new(
+        payload.payload_len(),
+        vec![payload],
+        NonPaymentPayload::Random,
+    )?;
+    builder.enable_ironwood_opaque_payloads::<Infallible>(Box::new(scheme))?;
     builder.add_ironwood_output::<Infallible>(
         Some(orchard::keys::OutgoingViewingKey::from([0; 32])),
         ironwood_address(),

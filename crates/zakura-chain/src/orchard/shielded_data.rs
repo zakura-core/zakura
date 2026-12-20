@@ -40,8 +40,8 @@ pub(crate) fn expected_proof_size(num_actions: usize) -> usize {
 
 /// A bundle of [`Action`] descriptions and signature data.
 ///
-/// Deserializing one checks that it has a `delivery` entry per action, as
-/// [`ShieldedData::with_delivery`] does.
+/// Deserializing one checks that it has an opaque payload per action, as
+/// [`ShieldedData::with_opaque_payloads`] does.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "UncheckedShieldedData")]
 pub struct ShieldedData {
@@ -63,23 +63,23 @@ pub struct ShieldedData {
     /// A signature on the transaction `sighash`.
     /// Denoted as `bindingSigOrchard` in the spec.
     pub binding_sig: Signature<Binding>,
-    /// The `delivery` entry of each action, in action order, or `None` for a bundle
+    /// The opaque payload of each action, in action order, or `None` for a bundle
     /// without them. They are boxed so that bundles without them stay small.
     ///
-    /// Only the delivery variant of the v7 Ironwood bundle encodes these entries, and it
-    /// is the variant exactly when they are present. [`ShieldedData::with_delivery`] and
+    /// Only the opaque payload variant of the v7 Ironwood bundle encodes these payloads, and it
+    /// is the variant exactly when they are present. [`ShieldedData::with_opaque_payloads`] and
     /// deserialization are the only ways to add them, and both check there is one per
     /// action. `actions` stays public, so the transaction encoder and the txid,
     /// authorizing digest and signature digest paths check the count again, and also
-    /// refuse the entries on an Orchard bundle or in a v5 or v6 transaction.
+    /// refuse the payloads on an Orchard bundle or in a v5 or v6 transaction.
     //
     // Omitting `None` is only safe in self-describing serde formats, which can tell an
     // absent field from the next one. No non-self-describing format serializes this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    delivery: Option<Box<Delivery>>,
+    opaque_payloads: Option<Box<OpaquePayloads>>,
 }
 
-/// The serde form of [`ShieldedData`], before the delivery entry count is checked.
+/// The serde form of [`ShieldedData`], before the opaque payload count is checked.
 #[derive(Deserialize)]
 struct UncheckedShieldedData {
     flags: Flags,
@@ -89,11 +89,11 @@ struct UncheckedShieldedData {
     actions: AtLeastOne<AuthorizedAction>,
     binding_sig: Signature<Binding>,
     #[serde(default)]
-    delivery: Option<Box<Delivery>>,
+    opaque_payloads: Option<Box<OpaquePayloads>>,
 }
 
 impl TryFrom<UncheckedShieldedData> for ShieldedData {
-    type Error = DeliveryCountMismatch;
+    type Error = PayloadCountMismatch;
 
     fn try_from(unchecked: UncheckedShieldedData) -> Result<Self, Self::Error> {
         let UncheckedShieldedData {
@@ -103,7 +103,7 @@ impl TryFrom<UncheckedShieldedData> for ShieldedData {
             proof,
             actions,
             binding_sig,
-            delivery,
+            opaque_payloads,
         } = unchecked;
         let bundle = Self {
             flags,
@@ -112,10 +112,10 @@ impl TryFrom<UncheckedShieldedData> for ShieldedData {
             proof,
             actions,
             binding_sig,
-            delivery: None,
+            opaque_payloads: None,
         };
-        match delivery {
-            Some(delivery) => bundle.with_delivery(*delivery),
+        match opaque_payloads {
+            Some(opaque_payloads) => bundle.with_opaque_payloads(*opaque_payloads),
             None => Ok(bundle),
         }
     }
@@ -123,12 +123,13 @@ impl TryFrom<UncheckedShieldedData> for ShieldedData {
 
 impl AttributedMemorySize for ShieldedData {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        let delivery = self.delivery.as_ref().map_or(0, |delivery| {
-            inline_size_bytes::<Delivery>().saturating_add(vec_capacity_bytes(&delivery.bytes))
+        let opaque_payloads = self.opaque_payloads.as_ref().map_or(0, |opaque_payloads| {
+            inline_size_bytes::<OpaquePayloads>()
+                .saturating_add(vec_capacity_bytes(&opaque_payloads.bytes))
         });
         bounded_vec_capacity_bytes(&self.actions)
             .saturating_add(vec_capacity_bytes(&self.proof.0))
-            .saturating_add(delivery)
+            .saturating_add(opaque_payloads)
     }
 }
 
@@ -149,7 +150,7 @@ impl fmt::Display for ShieldedData {
 }
 
 impl ShieldedData {
-    /// Returns a bundle without delivery fields.
+    /// Returns a bundle without opaque payloads.
     pub fn new(
         flags: Flags,
         value_balance: Amount,
@@ -165,39 +166,42 @@ impl ShieldedData {
             proof,
             actions,
             binding_sig,
-            delivery: None,
+            opaque_payloads: None,
         }
     }
 
-    /// Returns this bundle carrying `delivery`, one entry per action in action order, or
+    /// Returns this bundle carrying `opaque_payloads`, one payload per action in action order, or
     /// an error if the counts differ.
     ///
-    /// Only an Ironwood bundle in a v7 transaction can carry delivery entries: see
-    /// [`ShieldedData::delivery_matches_actions`].
-    pub fn with_delivery(self, delivery: Delivery) -> Result<Self, DeliveryCountMismatch> {
-        if delivery.entry_count() != self.actions.len() {
-            return Err(DeliveryCountMismatch {
+    /// Only an Ironwood bundle in a v7 transaction can carry opaque payloads: see
+    /// [`ShieldedData::opaque_payloads_match_actions`].
+    pub fn with_opaque_payloads(
+        self,
+        opaque_payloads: OpaquePayloads,
+    ) -> Result<Self, PayloadCountMismatch> {
+        if opaque_payloads.payload_count() != self.actions.len() {
+            return Err(PayloadCountMismatch {
                 actions: self.actions.len(),
-                entries: delivery.entry_count(),
+                payloads: opaque_payloads.payload_count(),
             });
         }
         Ok(Self {
-            delivery: Some(Box::new(delivery)),
+            opaque_payloads: Some(Box::new(opaque_payloads)),
             ..self
         })
     }
 
-    /// Returns the `delivery` entries of the actions, or `None` for a bundle without them.
-    pub fn delivery(&self) -> Option<&Delivery> {
-        self.delivery.as_deref()
+    /// Returns the opaque payloads of the actions, or `None` for a bundle without them.
+    pub fn opaque_payloads(&self) -> Option<&OpaquePayloads> {
+        self.opaque_payloads.as_deref()
     }
 
-    /// Returns `true` unless the bundle has delivery entries and a different number of
+    /// Returns `true` unless the bundle has opaque payloads and a different number of
     /// actions, which can only happen if `actions` changed after
-    /// [`ShieldedData::with_delivery`].
-    pub fn delivery_matches_actions(&self) -> bool {
-        self.delivery()
-            .is_none_or(|delivery| delivery.entry_count() == self.actions.len())
+    /// [`ShieldedData::with_opaque_payloads`].
+    pub fn opaque_payloads_match_actions(&self) -> bool {
+        self.opaque_payloads()
+            .is_none_or(|opaque_payloads| opaque_payloads.payload_count() == self.actions.len())
     }
 
     /// Iterate over the [`Action`]s for the [`AuthorizedAction`]s in this
@@ -277,148 +281,149 @@ impl AuthorizedAction {
     }
 }
 
-/// The most bytes that each `delivery` entry of an Ironwood bundle may hold.
-pub const MAX_DELIVERY_LEN: usize = 2048;
+/// The most bytes that each opaque payload of an Ironwood bundle may hold.
+pub const MAX_OPAQUE_PAYLOAD_LEN: usize = 2048;
 
-/// The `delivery` entries of an Ironwood bundle: one opaque entry per action, in action
+/// The opaque payloads of an Ironwood bundle: one per action, in action
 /// order, for the action's recipient, such as a key encapsulation ciphertext. Consensus
 /// never interprets them.
 ///
-/// One canonical CompactSize `opaquePayloadLen` (0 to [`MAX_DELIVERY_LEN`] bytes)
+/// One canonical CompactSize `opaquePayloadLen` (0 to [`MAX_OPAQUE_PAYLOAD_LEN`] bytes)
 /// precedes `vOpaquePayloads`. A zero length still commits to one empty payload per
 /// action and selects variant 2. Variant 0 omits the length and payloads entirely.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "Vec<Vec<u8>>", into = "Vec<Vec<u8>>")]
-pub struct Delivery {
-    /// The length of every entry, `opaquePayloadLen`.
-    entry_len: usize,
+pub struct OpaquePayloads {
+    /// The length of every payload, `opaquePayloadLen`.
+    payload_len: usize,
     /// Empty payloads take no space, so the byte length cannot tell us their count.
-    entry_count: usize,
-    /// The entries concatenated in action order.
+    payload_count: usize,
+    /// The payloads concatenated in action order.
     bytes: Vec<u8>,
 }
 
-/// How many leading bytes of the first entry the `Debug` output of [`Delivery`] shows.
-const DELIVERY_DEBUG_PREFIX: usize = 8;
+/// How many leading bytes of the first payload the `Debug` output of [`OpaquePayloads`] shows.
+const OPAQUE_PAYLOAD_DEBUG_PREFIX: usize = 8;
 
-impl fmt::Debug for Delivery {
-    /// Shows the entry length, the entry count and the first few bytes, so logs stay
-    /// short however long the entries are.
+impl fmt::Debug for OpaquePayloads {
+    /// Shows the payload length, the payload count and the first few bytes, so logs stay
+    /// short however long the payloads are.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let prefix = &self.bytes[..self.bytes.len().min(DELIVERY_DEBUG_PREFIX)];
-        f.debug_struct("Delivery")
-            .field("entry_len", &self.entry_len)
-            .field("entries", &self.entry_count())
+        let prefix = &self.bytes[..self.bytes.len().min(OPAQUE_PAYLOAD_DEBUG_PREFIX)];
+        f.debug_struct("OpaquePayloads")
+            .field("payload_len", &self.payload_len)
+            .field("payload_count", &self.payload_count())
             .field("prefix", &hex::encode(prefix))
             .finish()
     }
 }
 
-/// Delivery entries whose count differs from the bundle's action count.
+/// The payload count differs from the bundle's action count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "an Ironwood bundle with {actions} actions needs {actions} delivery entries, not {entries}"
+    "an Ironwood bundle with {actions} actions needs {actions} opaque payloads, not {payloads}"
 )]
-pub struct DeliveryCountMismatch {
+pub struct PayloadCountMismatch {
     /// The number of actions in the bundle.
     pub actions: usize,
-    /// The number of delivery entries offered for it.
-    pub entries: usize,
+    /// The number of opaque payloads offered for it.
+    pub payloads: usize,
 }
 
-/// Entries that [`Delivery::new`] refuses.
+/// Payloads that [`OpaquePayloads::from_payloads`] refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum DeliveryError {
-    /// There are no entries, so there is no entry length.
-    #[error("an Ironwood bundle has at least one delivery entry")]
-    NoEntries,
-    /// The entries are longer than [`MAX_DELIVERY_LEN`] bytes.
-    #[error("Ironwood delivery entries hold at most {MAX_DELIVERY_LEN} bytes, not {len}")]
+pub enum OpaquePayloadError {
+    /// There are no payloads, so there is no payload length.
+    #[error("an Ironwood bundle has at least one opaque payload")]
+    NoPayloads,
+    /// The payloads are longer than [`MAX_OPAQUE_PAYLOAD_LEN`] bytes.
+    #[error("Ironwood opaque payloads hold at most {MAX_OPAQUE_PAYLOAD_LEN} bytes, not {len}")]
     TooLong {
-        /// The length of the first entry.
+        /// The length of the first payload.
         len: usize,
     },
-    /// An entry's length differs from the first entry's.
-    #[error("every Ironwood delivery entry has {expected} bytes, but entry {index} has {len}")]
+    /// A payload's length differs from the first payload's.
+    #[error("every Ironwood opaque payload has {expected} bytes, but payload {index} has {len}")]
     UnequalLengths {
-        /// The length of the first entry.
+        /// The length of the first payload.
         expected: usize,
-        /// The position of the first entry with another length.
+        /// The position of the first payload with another length.
         index: usize,
         /// Its length.
         len: usize,
     },
 }
 
-impl Delivery {
-    /// Returns the delivery entries `entries`, in action order, or an error if there are
-    /// none, if they are longer than [`MAX_DELIVERY_LEN`] bytes, or if their
+impl OpaquePayloads {
+    /// Returns the payloads, in action order, or an error if there are
+    /// none, if they are longer than [`MAX_OPAQUE_PAYLOAD_LEN`] bytes, or if their
     /// lengths differ.
-    pub fn new<E: AsRef<[u8]>>(
-        entries: impl IntoIterator<Item = E>,
-    ) -> Result<Self, DeliveryError> {
-        let mut entries = entries.into_iter();
-        let first = entries.next().ok_or(DeliveryError::NoEntries)?;
-        let entry_len = Self::check_entry_len(first.as_ref().len())?;
-        // The entries' own allocations bound the hint, which is exact for collections.
-        let mut bytes =
-            Vec::with_capacity(entry_len.saturating_mul(entries.size_hint().0.saturating_add(1)));
+    pub fn from_payloads<E: AsRef<[u8]>>(
+        payloads: impl IntoIterator<Item = E>,
+    ) -> Result<Self, OpaquePayloadError> {
+        let mut payloads = payloads.into_iter();
+        let first = payloads.next().ok_or(OpaquePayloadError::NoPayloads)?;
+        let payload_len = Self::check_payload_len(first.as_ref().len())?;
+        // The payloads' own allocations bound the hint, which is exact for collections.
+        let mut bytes = Vec::with_capacity(
+            payload_len.saturating_mul(payloads.size_hint().0.saturating_add(1)),
+        );
         bytes.extend_from_slice(first.as_ref());
-        let mut entry_count = 1;
-        for entry in entries {
-            let entry = entry.as_ref();
-            if entry.len() != entry_len {
-                return Err(DeliveryError::UnequalLengths {
-                    expected: entry_len,
-                    index: entry_count,
-                    len: entry.len(),
+        let mut payload_count = 1;
+        for payload in payloads {
+            let payload = payload.as_ref();
+            if payload.len() != payload_len {
+                return Err(OpaquePayloadError::UnequalLengths {
+                    expected: payload_len,
+                    index: payload_count,
+                    len: payload.len(),
                 });
             }
-            bytes.extend_from_slice(entry);
-            entry_count += 1;
+            bytes.extend_from_slice(payload);
+            payload_count += 1;
         }
         Ok(Self {
-            entry_len,
-            entry_count,
+            payload_len,
+            payload_count,
             bytes,
         })
     }
 
-    /// Returns `len` if it is a valid entry length, from 0 to [`MAX_DELIVERY_LEN`].
-    fn check_entry_len(len: usize) -> Result<usize, DeliveryError> {
+    /// Returns `len` if it is a valid payload length, from 0 to [`MAX_OPAQUE_PAYLOAD_LEN`].
+    fn check_payload_len(len: usize) -> Result<usize, OpaquePayloadError> {
         match len {
-            len if len > MAX_DELIVERY_LEN => Err(DeliveryError::TooLong { len }),
+            len if len > MAX_OPAQUE_PAYLOAD_LEN => Err(OpaquePayloadError::TooLong { len }),
             len => Ok(len),
         }
     }
 
-    /// Returns the length of every entry, `opaquePayloadLen`.
-    pub fn entry_len(&self) -> usize {
-        self.entry_len
+    /// Returns the length of every payload, `opaquePayloadLen`.
+    pub fn payload_len(&self) -> usize {
+        self.payload_len
     }
 
-    /// Returns the number of entries.
-    pub fn entry_count(&self) -> usize {
-        self.entry_count
+    /// Returns the number of payloads.
+    pub fn payload_count(&self) -> usize {
+        self.payload_count
     }
 
-    /// Returns the entries, in action order.
-    pub fn entries(&self) -> impl ExactSizeIterator<Item = &[u8]> + DoubleEndedIterator + Clone {
-        let len = self.entry_len;
-        (0..self.entry_count).map(move |i| &self.bytes[i * len..(i + 1) * len])
+    /// Returns the payloads, in action order.
+    pub fn payloads(&self) -> impl ExactSizeIterator<Item = &[u8]> + DoubleEndedIterator + Clone {
+        let len = self.payload_len;
+        (0..self.payload_count).map(move |i| &self.bytes[i * len..(i + 1) * len])
     }
 
-    /// Reads delivery entries for `actions` actions: a canonical `compactSize`
-    /// `opaquePayloadLen`, which is checked against [`MAX_DELIVERY_LEN`] before
-    /// any entry is read or allocated, then `actions` entries of that length.
+    /// Reads opaque payloads for `actions` actions: a canonical `compactSize`
+    /// `opaquePayloadLen`, which is checked against [`MAX_OPAQUE_PAYLOAD_LEN`] before
+    /// any payload is read or allocated, then `actions` payloads of that length.
     pub(crate) fn read_for_actions<R: io::Read>(
         reader: &mut ZcashReader<R>,
         actions: usize,
     ) -> Result<Self, SerializationError> {
         let len = usize::from(reader.read_value::<CompactSizeMessage>()?);
-        let entry_len = Self::check_entry_len(len).map_err(|_| {
+        let payload_len = Self::check_payload_len(len).map_err(|_| {
             SerializationError::Parse(
-                "an Ironwood bundle's delivery entry length is above MAX_DELIVERY_LEN",
+                "an Ironwood bundle's opaque payload length is above MAX_OPAQUE_PAYLOAD_LEN",
             )
         })?;
         if actions == 0 {
@@ -430,36 +435,36 @@ impl Delivery {
         // overflow; `read_bytes` checks the product against the bytes that remain before
         // allocating it.
         let total = actions
-            .checked_mul(entry_len)
+            .checked_mul(payload_len)
             .ok_or(SerializationError::Parse(
-                "the Ironwood delivery entries are longer than the input",
+                "the Ironwood opaque payloads are longer than the input",
             ))?;
         Ok(Self {
-            entry_len,
-            entry_count: actions,
+            payload_len,
+            payload_count: actions,
             bytes: reader.read_bytes(total)?,
         })
     }
 }
 
-impl TryFrom<Vec<Vec<u8>>> for Delivery {
-    type Error = DeliveryError;
+impl TryFrom<Vec<Vec<u8>>> for OpaquePayloads {
+    type Error = OpaquePayloadError;
 
-    fn try_from(entries: Vec<Vec<u8>>) -> Result<Self, Self::Error> {
-        Self::new(entries)
+    fn try_from(payloads: Vec<Vec<u8>>) -> Result<Self, Self::Error> {
+        Self::from_payloads(payloads)
     }
 }
 
-impl From<Delivery> for Vec<Vec<u8>> {
-    fn from(delivery: Delivery) -> Self {
-        delivery.entries().map(<[u8]>::to_vec).collect()
+impl From<OpaquePayloads> for Vec<Vec<u8>> {
+    fn from(opaque_payloads: OpaquePayloads) -> Self {
+        opaque_payloads.payloads().map(<[u8]>::to_vec).collect()
     }
 }
 
-impl ZcashSerialize for Delivery {
-    /// Writes `opaquePayloadLen` as a `compactSize`, then the entries in action order.
+impl ZcashSerialize for OpaquePayloads {
+    /// Writes `opaquePayloadLen` as a `compactSize`, then the payloads in action order.
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
-        CompactSizeMessage::try_from(self.entry_len)?.zcash_serialize(&mut *writer)?;
+        CompactSizeMessage::try_from(self.payload_len)?.zcash_serialize(&mut *writer)?;
         writer.write_all(&self.bytes)
     }
 }

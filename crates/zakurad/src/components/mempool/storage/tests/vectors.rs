@@ -650,9 +650,9 @@ fn mempool_rejects_v7_spend_conflicts() {
     );
 }
 
-/// A NU9 v7 transaction whose Ironwood bundle has two actions with 1,088-byte delivery
+/// A NU9 v7 transaction whose Ironwood bundle has two actions with 1,088-byte opaque payloads
 /// entries, and which states a fee of `fee` zatoshis from the Ironwood pool.
-fn v7_delivery_tx(fee: i64) -> zakura_chain::transaction::UnminedTx {
+fn v7_opaque_payload_tx(fee: i64) -> zakura_chain::transaction::UnminedTx {
     use zakura_chain::{
         ironwood,
         orchard::{self, tree},
@@ -680,7 +680,10 @@ fn v7_delivery_tx(fee: i64) -> zakura_chain::transaction::UnminedTx {
         actions.try_into().expect("two actions"),
         [0u8; 64].into(),
     )
-    .with_delivery(ironwood::Delivery::new([[0xd1; 1088], [0xd2; 1088]]).expect("valid entries"))
+    .with_opaque_payloads(
+        ironwood::OpaquePayloads::from_payloads([[0xd1; 1088], [0xd2; 1088]])
+            .expect("valid entries"),
+    )
     .expect("one entry per action");
     std::sync::Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,
@@ -705,16 +708,16 @@ fn v7_delivery_tx(fee: i64) -> zakura_chain::transaction::UnminedTx {
 }
 
 /// A `(4, 2)` transaction that pays the marginal fee for each of its actions, but not for
-/// its delivery entries, underpays by exactly its delivery chunks: three per 1,088-byte
+/// its opaque payloads, underpays by exactly its payload chunks: three per 1,088-byte
 /// entry. The mempool refuses it, and accepts the same transaction paying for them too.
 #[test]
-fn mempool_charges_delivery_chunks_as_unpaid_actions() {
+fn mempool_charges_payload_chunks_as_unpaid_actions() {
     use zakura_chain::transaction::zip317::{self, MARGINAL_FEE};
 
     let _init_guard = zakura_test::init();
     let per_action = 2 * MARGINAL_FEE;
-    let underpaying = v7_delivery_tx(i64::try_from(per_action).expect("small fee"));
-    assert_eq!(zip317::delivery_chunks(underpaying.transaction()), 6);
+    let underpaying = v7_opaque_payload_tx(i64::try_from(per_action).expect("small fee"));
+    assert_eq!(zip317::payload_chunks(underpaying.transaction()), 6);
     assert_eq!(
         underpaying.conventional_fee(),
         Amount::<NonNegative>::try_from(8 * MARGINAL_FEE).expect("valid fee")
@@ -733,11 +736,11 @@ fn mempool_charges_delivery_chunks_as_unpaid_actions() {
     );
 
     let full_fee = 8 * MARGINAL_FEE;
-    let paying = v7_delivery_tx(i64::try_from(full_fee).expect("small fee"));
+    let paying = v7_opaque_payload_tx(i64::try_from(full_fee).expect("small fee"));
     let full_fee = Amount::try_from(full_fee).expect("valid fee");
     assert_eq!(zip317::unpaid_actions(&paying, full_fee), 0);
     let verified = VerifiedUnminedTx::new(paying, full_fee, 0, 0, std::sync::Arc::new(Vec::new()))
-        .expect("a transaction paying for its delivery chunks passes the fee checks");
+        .expect("a transaction paying for its payload chunks passes the fee checks");
     assert_eq!(verified.conventional_actions, 8);
     assert_eq!(verified.unpaid_actions, 0);
 

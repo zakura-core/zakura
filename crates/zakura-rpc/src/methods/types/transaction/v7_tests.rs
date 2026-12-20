@@ -211,10 +211,10 @@ fn v7_shielded_transaction_object() {
     insta::assert_json_snapshot!("v7_shielded_transaction", json);
 }
 
-/// In the delivery variant of the Ironwood bundle, each action shows its delivery entry
+/// In the opaque payload variant of the Ironwood bundle, each action shows its opaque payload
 /// as one hex string. Actions of variant 0 have no such key.
 #[test]
-fn v7_delivery_transaction_object() {
+fn v7_opaque_payload_transaction_object() {
     let _init_guard = zakura_test::init();
     let mut runner = TestRunner::deterministic();
     let mut action = || ironwood::AuthorizedAction {
@@ -232,11 +232,14 @@ fn v7_delivery_transaction_object() {
         at_least_one![action(), action()],
         [9u8; 64].into(),
     );
-    let entries = ironwood::Delivery::new([[0xca, 0xfe, 0xf0, 0x0d], [0xde, 0xad, 0xbe, 0xef]])
-        .expect("the entries have one valid length");
+    let payloads = ironwood::OpaquePayloads::from_payloads([
+        [0xca, 0xfe, 0xf0, 0x0d],
+        [0xde, 0xad, 0xbe, 0xef],
+    ])
+    .expect("the payloads have one valid length");
     let ironwood = ironwood
-        .with_delivery(entries)
-        .expect("there is one entry per action");
+        .with_opaque_payloads(payloads)
+        .expect("there is one payload per action");
     let mut tx = v7(
         Vec::new(),
         Vec::new(),
@@ -260,29 +263,29 @@ fn v7_delivery_transaction_object() {
 
     let mut json = transaction_json(tx);
     let actions = &json["ironwood"]["actions"];
-    assert_eq!(actions[0]["delivery"], "cafef00d");
-    assert_eq!(actions[1]["delivery"], "deadbeef");
+    assert_eq!(actions[0]["opaquePayload"], "cafef00d");
+    assert_eq!(actions[1]["opaquePayload"], "deadbeef");
     let object: TransactionObject =
         serde_json::from_value(json.clone()).expect("the transaction object deserializes");
     let ironwood = object.ironwood().as_ref().expect("the bundle is shown");
     assert_eq!(
-        ironwood.actions()[0].delivery(),
+        ironwood.actions()[0].opaque_payload(),
         Some(&[0xca, 0xfe, 0xf0, 0x0d][..])
     );
     assert_eq!(
-        ironwood.actions()[1].delivery(),
+        ironwood.actions()[1].opaque_payload(),
         Some(&[0xde, 0xad, 0xbe, 0xef][..])
     );
 
     // The txid and auth digest commit to these bulk bytes.
     json["hex"] = "[elided]".into();
     json["ironwood"]["proof"] = "[elided]".into();
-    insta::assert_json_snapshot!("v7_delivery_transaction", json);
+    insta::assert_json_snapshot!("v7_opaque_payload_transaction", json);
 }
 
-/// Verbose output distinguishes an absent delivery field from an empty payload.
+/// Verbose output distinguishes an absent opaque payload from an empty payload.
 #[test]
-fn v7_ironwood_distinguishes_empty_and_absent_delivery() {
+fn v7_ironwood_distinguishes_empty_and_absent_opaque_payloads() {
     let _init_guard = zakura_test::init();
     let action = any::<ironwood::Action>()
         .new_tree(&mut TestRunner::deterministic())
@@ -318,14 +321,19 @@ fn v7_ironwood_distinguishes_empty_and_absent_delivery() {
     let action = json["ironwood"]["actions"][0]
         .as_object()
         .expect("the action is an object");
-    assert!(!action.contains_key("delivery"), "{action:?}");
+    assert!(!action.contains_key("opaquePayload"), "{action:?}");
 
-    let empty = ironwood::Delivery::new([Vec::<u8>::new()]).expect("one empty payload");
-    let json = verbose(ironwood.with_delivery(empty).expect("one entry per action"));
-    assert_eq!(json["ironwood"]["actions"][0]["delivery"], "");
+    let empty =
+        ironwood::OpaquePayloads::from_payloads([Vec::<u8>::new()]).expect("one empty payload");
+    let json = verbose(
+        ironwood
+            .with_opaque_payloads(empty)
+            .expect("one payload per action"),
+    );
+    assert_eq!(json["ironwood"]["actions"][0]["opaquePayload"], "");
     let object: TransactionObject = serde_json::from_value(json).expect("valid verbose output");
     let bundle = object.ironwood().as_ref().expect("Ironwood bundle");
-    assert_eq!(bundle.actions()[0].delivery(), Some([].as_slice()));
+    assert_eq!(bundle.actions()[0].opaque_payload(), Some([].as_slice()));
 }
 
 fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {

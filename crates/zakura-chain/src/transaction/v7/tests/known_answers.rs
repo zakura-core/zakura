@@ -5,9 +5,9 @@ use crate::{parameters::NetworkUpgrade, serialization::ZcashSerialize, transacti
 
 use super::{
     super::{BundleKind, IronwoodVariant},
-    common_read,
-    delivery_vectors::TEST_VECTORS as DELIVERY_VECTORS,
-    encode, native_sighashes, previous_output, vector_transaction,
+    common_read, encode, native_sighashes,
+    opaque_payload_vectors::TEST_VECTORS as OPAQUE_PAYLOAD_VECTORS,
+    previous_output, vector_transaction,
     vectors::{TestVector, TEST_VECTORS},
 };
 
@@ -65,30 +65,30 @@ fn vectors_round_trip_and_match_known_digests() {
     assert_known_answers(TEST_VECTORS);
 }
 
-/// Common's frozen vectors for the Ironwood delivery variant `(4, 2)` in NU9, which its
+/// Common's frozen vectors for the Ironwood opaque payload variant `(4, 2)` in NU9, which its
 /// Python oracle computes from the variant's specification.
 #[test]
-fn delivery_vectors_round_trip_and_match_known_digests() {
+fn opaque_payload_vectors_round_trip_and_match_known_digests() {
     let _init_guard = zakura_test::init();
     // The last two vectors commit to one and two empty entries respectively.
-    let mut entry_lengths = Vec::new();
-    for vector in DELIVERY_VECTORS {
+    let mut payload_lengths = Vec::new();
+    for vector in OPAQUE_PAYLOAD_VECTORS {
         let tx = vector_transaction(&hex::decode(vector.tx).expect("vectors are hex"));
         assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu9));
         assert!(
             tx.v7_bundles()
-                .contains(&BundleKind::Ironwood(IronwoodVariant::Delivery)),
+                .contains(&BundleKind::Ironwood(IronwoodVariant::OpaquePayloads)),
             "{}",
             vector.bundles
         );
-        let delivery = tx
+        let opaque_payloads = tx
             .ironwood_shielded_data()
-            .and_then(|bundle| bundle.delivery())
-            .expect("a delivery vector has delivery entries");
-        entry_lengths.push(delivery.entry_len());
+            .and_then(|bundle| bundle.opaque_payloads())
+            .expect("an opaque_payloads vector has opaque payloads");
+        payload_lengths.push(opaque_payloads.payload_len());
     }
-    assert_eq!(entry_lengths, [2048, 1, 253, 1088, 0, 0]);
-    assert_known_answers(DELIVERY_VECTORS);
+    assert_eq!(payload_lengths, [2048, 1, 253, 1088, 0, 0]);
+    assert_known_answers(OPAQUE_PAYLOAD_VECTORS);
 }
 
 #[test]

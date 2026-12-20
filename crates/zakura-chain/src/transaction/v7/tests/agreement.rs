@@ -9,11 +9,11 @@
 //!   `zcash_primitives` checks when decoding. These are the ZIP 248 bundle-local rules (a
 //!   transparent or coinbase delta without its bundle, and a coinbase transaction that
 //!   spends from a pool, except Sapling spends, which both decoders reject), bundle
-//!   availability (an NSM delta, and the Ironwood delivery variant before NU9), and
+//!   availability (an NSM delta, and the Ironwood opaque payload variant before NU9), and
 //!   the ZIP 203 expiry height range.
 //!
-//! The mutations start from both the variant 0 vectors and the Ironwood delivery variant
-//! vectors, and the delivery data, its entry length and entries, gets every mutation at
+//! The mutations start from both the variant 0 vectors and the Ironwood opaque payload variant
+//! vectors, and the opaque payloads, its entry length and entries, gets every mutation at
 //! every byte: the two decoders decode `(4, 2)` alike.
 //! - The decoder rejects a coinbase `blockHeight` above `Height::MAX`, which
 //!   `zcash_primitives` accepts up to 2^32 - 1. Consensus requires the block's own
@@ -27,8 +27,8 @@ use crate::{
 
 use super::{
     breaks_rule_checked_at_consensus, coinbase::v7_coinbase_envelope, common_read, decode,
-    delivery_vectors::TEST_VECTORS as DELIVERY_VECTORS, is_bundle_rule_error, transparent_envelope,
-    usize_to_u64, vectors::TEST_VECTORS, Envelope, OUTPOINT,
+    is_bundle_rule_error, opaque_payload_vectors::TEST_VECTORS as OPAQUE_PAYLOAD_VECTORS,
+    transparent_envelope, usize_to_u64, vectors::TEST_VECTORS, Envelope, OUTPOINT,
 };
 
 /// A small deterministic generator, so the mutations are the same on every run.
@@ -169,23 +169,23 @@ fn compare(bytes: &[u8]) -> Result<Outcome, String> {
 }
 
 /// The encodings that the mutations start from: the known-answer vectors, then the
-/// Ironwood delivery variant vectors.
+/// Ironwood opaque payload variant vectors.
 fn bases() -> Vec<Envelope> {
     TEST_VECTORS
         .iter()
-        .chain(DELIVERY_VECTORS)
+        .chain(OPAQUE_PAYLOAD_VECTORS)
         .map(|vector| Envelope::parse(&hex::decode(vector.tx).expect("vectors are hex")))
         .collect()
 }
 
-/// The length of the delivery data at the end of the Ironwood effecting data of `bytes`,
-/// its entry length and entries, which decodes to a transaction of the delivery variant.
-fn delivery_fields_len(bytes: &[u8]) -> usize {
+/// The length of the opaque payloads at the end of the Ironwood effecting data of `bytes`,
+/// its entry length and entries, which decodes to a transaction of the opaque payload variant.
+fn opaque_payloads_len(bytes: &[u8]) -> usize {
     decode(bytes)
         .expect("the vector decodes")
         .ironwood_shielded_data()
-        .and_then(crate::orchard::ShieldedData::delivery)
-        .expect("the vector has delivery entries")
+        .and_then(crate::orchard::ShieldedData::opaque_payloads)
+        .expect("the vector has opaque payloads")
         .zcash_serialized_size()
 }
 
@@ -240,10 +240,10 @@ fn mutated_vectors_decode_alike() {
         }
     }
 
-    // Every byte of the delivery data of each delivery variant vector.
-    let mut delivery_outcomes = Vec::new();
+    // Every payload byte in each variant 2 vector.
+    let mut opaque_payloads_outcomes = Vec::new();
     for (index, base) in bases().into_iter().enumerate().skip(TEST_VECTORS.len()) {
-        let fields_len = delivery_fields_len(&base.encode());
+        let fields_len = opaque_payloads_len(&base.encode());
         let payload = base
             .effects
             .iter()
@@ -258,9 +258,9 @@ fn mutated_vectors_decode_alike() {
                 let mut envelope = base.clone();
                 *envelope.effect_mut(4) = mutated;
                 match compare(&envelope.encode()) {
-                    Ok(outcome) => delivery_outcomes.push(outcome),
+                    Ok(outcome) => opaque_payloads_outcomes.push(outcome),
                     Err(divergence) => divergences.push(format!(
-                        "base {index}, delivery data {description}: {divergence}"
+                        "base {index}, opaque payloads {description}: {divergence}"
                     )),
                 }
             }
@@ -297,8 +297,8 @@ fn mutated_vectors_decode_alike() {
     );
     assert!(count(&coinbase_outcomes, Outcome::BothAccept) > 10);
     assert!(count(&coinbase_outcomes, Outcome::BothReject) > 10);
-    assert!(count(&delivery_outcomes, Outcome::BothAccept) > 100);
-    assert!(count(&delivery_outcomes, Outcome::BothReject) > 100);
+    assert!(count(&opaque_payloads_outcomes, Outcome::BothAccept) > 100);
+    assert!(count(&opaque_payloads_outcomes, Outcome::BothReject) > 100);
 }
 
 /// Each ZIP 248 bundle-local rule is the known divergence, apart from a coinbase
@@ -355,17 +355,17 @@ fn bundle_local_rules_are_the_known_divergence() {
         cases.push((case, envelope));
     }
 
-    // The delivery variant before NU9, which only NU9 activates.
-    let delivery = bases().remove(TEST_VECTORS.len());
-    let mut before_nu9 = delivery.clone();
+    // The opaque payload variant before NU9, which only NU9 activates.
+    let opaque_payloads = bases().remove(TEST_VECTORS.len());
+    let mut before_nu9 = opaque_payloads.clone();
     let nu8 = u32::from(zcash_protocol::consensus::BranchId::Nu8);
     before_nu9.header[8..12].copy_from_slice(&nu8.to_le_bytes());
-    cases.push(("the delivery variant in NU8", before_nu9));
+    cases.push(("the opaque payload variant in NU8", before_nu9));
 
-    // The delivery variant in a coinbase transaction: only its Ironwood bundle, with
+    // The opaque payload variant in a coinbase transaction: only its Ironwood bundle, with
     // spends disabled, and a coinbase bundle.
-    let fields_len = delivery_fields_len(&delivery.encode());
-    let mut coinbase = delivery;
+    let fields_len = opaque_payloads_len(&opaque_payloads.encode());
+    let mut coinbase = opaque_payloads;
     coinbase.deltas.retain(|(t, _, _)| *t == 4);
     coinbase.effects.retain(|(t, _, _)| *t == 4);
     coinbase.auths.retain(|(t, _, _)| *t == 4);

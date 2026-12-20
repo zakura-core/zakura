@@ -4282,15 +4282,15 @@ fn a_valid_v7_spend_one_block_before_nu8_after_a_pre_nu5_upgrade_bans_its_relaye
     ));
 }
 
-/// The delivery variant of the Ironwood bundle follows the same peer rules across NU9 as
-/// the v7 bundles across NU8. An honest peer one block ahead relays a delivery transaction
+/// The opaque payload variant of the Ironwood bundle follows the same peer rules across NU9 as
+/// the v7 bundles across NU8. An honest peer one block ahead relays an opaque payload transaction
 /// that commits to the NU9 branch ID, which a node still verifying for an NU8 block
 /// refuses as the wrong branch ID, without banning or cooling down the peer. A transaction
-/// that carries delivery fields while committing to the NU8 branch ID is one no honest
+/// that carries opaque payloads while committing to the NU8 branch ID is one no honest
 /// node builds, so it bans the peer, like any other inactive bundle. zakura-consensus's
-/// delivery tests pin which error each case returns.
+/// opaque payload tests pin which error each case returns.
 #[test]
-fn delivery_variant_failures_across_nu9_ban_only_dishonest_relayers() {
+fn opaque_payload_variant_failures_across_nu9_ban_only_dishonest_relayers() {
     use zakura_chain::{
         parameters::NetworkUpgrade::{Nu8, Nu9},
         transaction::v7::{BundleKind, IronwoodVariant},
@@ -4304,7 +4304,7 @@ fn delivery_variant_failures_across_nu9_ban_only_dishonest_relayers() {
     assert!(!failure_cools_down(&wrong_branch, 7, Some(Nu9), Nu8, None));
 
     let inactive =
-        TransactionError::V7BundleNotActive(BundleKind::Ironwood(IronwoodVariant::Delivery));
+        TransactionError::V7BundleNotActive(BundleKind::Ironwood(IronwoodVariant::OpaquePayloads));
     assert!(failure_bans(&inactive, 7));
 
     // A peer can legitimately use a different relay policy.

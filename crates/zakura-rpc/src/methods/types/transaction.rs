@@ -1736,17 +1736,18 @@ pub struct OrchardAction {
     )]
     #[getset(get_copy = "pub")]
     out_ciphertext: [u8; 80],
-    /// The delivery entry of this action, present only in the delivery variant of the
+    /// The opaque payload of this action, present only in the opaque payload variant of the
     /// v7 Ironwood bundle. Entries share a length of 0 to 2,048 bytes. An empty
     /// entry is the empty hex string, while the base variant omits this field.
     #[serde(
+        rename = "opaquePayload",
         default,
         skip_serializing_if = "Option::is_none",
         serialize_with = "crate::methods::hex_serde::serialize_option",
         deserialize_with = "crate::methods::hex_serde::deserialize_option"
     )]
     #[new(default)]
-    delivery: Option<Vec<u8>>,
+    opaque_payload: Option<Vec<u8>>,
 }
 
 impl Orchard {
@@ -1771,7 +1772,9 @@ impl Orchard {
     ) -> Self {
         Self {
             actions: shielded_data.map_or_else(Vec::new, |data| {
-                let mut delivery = data.delivery().map(orchard::Delivery::entries);
+                let mut opaque_payloads = data
+                    .opaque_payloads()
+                    .map(orchard::OpaquePayloads::payloads);
                 data.actions
                     .iter()
                     .map(|authorized_action| {
@@ -1779,9 +1782,9 @@ impl Orchard {
                             &authorized_action.action,
                             authorized_action.spend_auth_sig.into(),
                         );
-                        // A decoded bundle has one delivery entry per action, or none.
-                        match delivery.as_mut().and_then(Iterator::next) {
-                            Some(entry) => action.with_delivery(entry.to_vec()),
+                        // A decoded bundle has one opaque payload per action, or none.
+                        match opaque_payloads.as_mut().and_then(Iterator::next) {
+                            Some(entry) => action.with_opaque_payload(entry.to_vec()),
                             None => action,
                         }
                     })
@@ -1829,20 +1832,20 @@ impl OrchardAction {
             enc_ciphertext,
             spend_auth_sig,
             out_ciphertext,
-            delivery: None,
+            opaque_payload: None,
         }
     }
 
-    /// Returns the delivery field of this action, if its bundle is the delivery variant
+    /// Returns the opaque payload of this action, if its bundle is the opaque payload variant
     /// of the v7 Ironwood bundle.
-    pub fn delivery(&self) -> Option<&[u8]> {
-        self.delivery.as_deref()
+    pub fn opaque_payload(&self) -> Option<&[u8]> {
+        self.opaque_payload.as_deref()
     }
 
-    /// Returns this action with the delivery field it carries in the delivery variant of
+    /// Returns this action with the opaque payload it carries in the opaque payload variant of
     /// the v7 Ironwood bundle.
-    pub fn with_delivery(mut self, delivery: Vec<u8>) -> Self {
-        self.delivery = Some(delivery);
+    pub fn with_opaque_payload(mut self, opaque_payload: Vec<u8>) -> Self {
+        self.opaque_payload = Some(opaque_payload);
         self
     }
 }

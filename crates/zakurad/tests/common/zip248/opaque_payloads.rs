@@ -1,10 +1,10 @@
-//! End-to-end Regtest tests of the delivery variant `(4, 2)` of the v7 Ironwood bundle
+//! End-to-end Regtest tests of the opaque payload variant `(4, 2)` of the v7 Ironwood bundle
 //! ([ZIP 248]), with real proofs, on each side of NU9.
 //!
-//! The transactions come from the `zcash_primitives` builder with a delivery scheme that
-//! gives each payment a chosen entry, so every test that mines one shows that Zakura
-//! accepts, stores and serves the delivery entries Common built, byte for byte. Every
-//! entry of a bundle has the same length.
+//! The transactions come from the `zcash_primitives` builder with a payload scheme that
+//! gives each payment a chosen payload, so every test that mines one shows that Zakura
+//! accepts, stores and serves the opaque payloads Common built, byte for byte. Every
+//! payload of a bundle has the same length.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
@@ -14,7 +14,7 @@ use zakura_state::constants::MAX_BLOCK_REORG_HEIGHT;
 
 use super::{
     wallet::{
-        ironwood_transfer, Fee, IronwoodKey, IronwoodTree, OwnedNote, Payment, RequestedDelivery,
+        ironwood_transfer, Fee, IronwoodKey, IronwoodTree, OwnedNote, Payment, RequestedPayloads,
         Source, Variant,
     },
     *,
@@ -30,33 +30,33 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The value of each Ironwood payment the tests make, in zatoshis.
 const PAYMENT: u64 = 100_000;
 
-/// The entry lengths that the delivery variant must carry unchanged: the shortest, the
+/// The payload lengths that the opaque payload variant must carry unchanged: the shortest, the
 /// lengths on each side of the one-byte `compactSize` boundary and of the first fee
 /// chunk, an ML-KEM ciphertext with and without padding, and the longest.
-const ENTRY_LENGTHS: [usize; 10] = [0, 1, 252, 253, 499, 500, 501, 1088, 1120, 2048];
+const PAYLOAD_LENGTHS: [usize; 10] = [0, 1, 252, 253, 499, 500, 501, 1088, 1120, 2048];
 
 /// A Regtest network with NU8 from height 1 and NU9 at `nu9`.
 fn nu9_regtest(nu9: u32) -> Network {
-    regtest_with(1, Some(nu9))
+    regtest_activating(1, Some(nu9))
 }
 
-/// An entry of `len` bytes, each `fill`.
-fn entry(len: usize, fill: u8) -> Vec<u8> {
+/// A payload of `len` bytes, each `fill`.
+fn payload(len: usize, fill: u8) -> Vec<u8> {
     vec![fill; len]
 }
 
-/// A payment of [`PAYMENT`] to `to`, whose action carries `entry`.
-fn pay(to: &IronwoodKey, entry: Vec<u8>) -> Payment {
+/// A payment of [`PAYMENT`] to `to`, whose action carries `payload`.
+fn pay(to: &IronwoodKey, payload: Vec<u8>) -> Payment {
     Payment {
         to: to.address(),
         value: PAYMENT,
-        entry,
+        payload,
     }
 }
 
-/// The Regtest chain of a delivery test, mined to the test key, with the Ironwood note
+/// The Regtest chain of opaque payloads test, mined to the test key, with the Ironwood note
 /// commitment tree of its best chain.
-struct DeliveryChain {
+struct PayloadChain {
     net: Network,
     node: Node,
     /// The node's state config, which reads its database while it runs.
@@ -64,11 +64,11 @@ struct DeliveryChain {
     key: TestKey,
     tree: IronwoodTree,
     tip: u32,
-    /// The height of the last coinbase whose output [`DeliveryChain::coin`] handed out.
+    /// The height of the last coinbase whose output [`PayloadChain::coin`] handed out.
     spent_coinbases: u32,
 }
 
-impl DeliveryChain {
+impl PayloadChain {
     /// Starts a node on [`nu9_regtest`] and mines until the coinbase outputs of the first
     /// `coins` blocks are spendable in the next block.
     async fn start(nu9: u32, coins: u32) -> Result<Self> {
@@ -216,16 +216,16 @@ impl DeliveryChain {
         Ok(built)
     }
 
-    /// Checks that the node serves `built` with the bytes Common built and the delivery
-    /// entries the builder was asked for.
+    /// Checks that the node serves `built` with the bytes Common built and the opaque payloads
+    /// payloads the builder was asked for.
     async fn assert_reads_back(&self, built: &CommonBuilt) -> Result<()> {
         assert_reads_back(&self.node, built).await
     }
 }
 
-/// Checks that `node` serves `built` with the bytes Common built, and the delivery entries
-/// Common built in action order in the verbose output, which are the entries the builder
-/// was asked for, all of one length. Actions of variant 0 have no delivery key.
+/// Checks that `node` serves `built` with the bytes Common built, and the opaque payloads
+/// Common built in action order in the verbose output, which are the payloads the builder
+/// was asked for, all of one length. Actions of variant 0 have no opaque payloads key.
 async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
     let hash = built.tx.hash();
     let raw = node
@@ -242,20 +242,20 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
         .as_array()
         .ok_or_else(|| eyre!("{hash} has Ironwood actions"))?;
     let variant = value_pool_variant(&json, IRONWOOD)?;
-    match (built.delivery_fields(), &built.requested_delivery) {
+    match (built.opaque_payloads(), &built.requested_opaque_payloads) {
         (Some(fields), Some(requested)) => {
-            assert_eq!(variant, 2, "{hash} has the delivery variant");
+            assert_eq!(variant, 2, "{hash} has the opaque payload variant");
             assert_fields_follow_request(&fields, requested);
             assert_eq!(actions.len(), fields.len());
             assert!(
                 fields.iter().all(|field| field.len() == fields[0].len()),
-                "the entries of {hash} have one length",
+                "the payloads of {hash} have one length",
             );
             for (index, (action, field)) in actions.iter().zip(&fields).enumerate() {
                 assert_eq!(
-                    action["delivery"].as_str(),
+                    action["opaquePayload"].as_str(),
                     Some(hex::encode(field).as_str()),
-                    "action {index} of {hash} carries the entry Common built",
+                    "action {index} of {hash} carries the payload Common built",
                 );
             }
         }
@@ -264,13 +264,13 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
             assert!(
                 actions
                     .iter()
-                    .all(|action| action.get("delivery").is_none()),
-                "the actions of {hash} have no delivery entries",
+                    .all(|action| action.get("opaquePayload").is_none()),
+                "the actions of {hash} have no opaque payloads",
             );
         }
         (fields, requested) => {
             return Err(eyre!(
-                "{hash} was built with delivery entries {} but asked for {}",
+                "{hash} was built with opaque payloads {} but asked for {}",
                 fields.is_some(),
                 requested.is_some(),
             ))
@@ -279,23 +279,23 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
     Ok(())
 }
 
-/// Checks that `fields`, in action order, hold each requested payment entry once and
+/// Checks that `fields`, in action order, hold each requested payment payload once and
 /// filler of the requested length in every other action. The builder shuffles the
-/// actions, so the payments' entries can be in any order.
-fn assert_fields_follow_request(fields: &[Vec<u8>], requested: &RequestedDelivery) {
+/// actions, so the payments' payloads can be in any order.
+fn assert_fields_follow_request(fields: &[Vec<u8>], requested: &RequestedPayloads) {
     let mut unmatched: Vec<&Vec<u8>> = fields.iter().collect();
-    for (index, entry) in requested.payments.iter().enumerate() {
+    for (index, payload) in requested.payments.iter().enumerate() {
         let position = unmatched
             .iter()
-            .position(|field| *field == entry)
-            .unwrap_or_else(|| panic!("payment {index}'s entry is in an action"));
+            .position(|field| *field == payload)
+            .unwrap_or_else(|| panic!("payment {index}'s payload is in an action"));
         unmatched.swap_remove(position);
     }
     for field in unmatched {
         assert_eq!(
             field.len(),
-            requested.entry_len,
-            "a non-payment entry has the requested length"
+            requested.payload_len,
+            "a non-payment payload has the requested length"
         );
     }
 }
@@ -322,13 +322,13 @@ async fn mempool(node: &Node) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Returns `tx` with the delivery entries of `with` on its Ironwood bundle, keeping
-/// everything else, including the signatures that the entries invalidate.
-fn with_delivery_of(tx: &Transaction, with: &Transaction) -> Result<Transaction> {
-    let entries = with
+/// Returns `tx` with the opaque payloads of `with` on its Ironwood bundle, keeping
+/// everything else, including the signatures that the payloads invalidate.
+fn with_opaque_payloads_of(tx: &Transaction, with: &Transaction) -> Result<Transaction> {
+    let payloads = with
         .ironwood_shielded_data()
-        .and_then(|bundle| bundle.delivery())
-        .ok_or_else(|| eyre!("the donor has delivery entries"))?
+        .and_then(|bundle| bundle.opaque_payloads())
+        .ok_or_else(|| eyre!("the donor has opaque payloads"))?
         .clone();
     let mut tx = tx.clone();
     let Transaction::V7 {
@@ -341,33 +341,33 @@ fn with_delivery_of(tx: &Transaction, with: &Transaction) -> Result<Transaction>
     **bundle = bundle
         .as_ref()
         .clone()
-        .with_delivery(entries)
+        .with_opaque_payloads(payloads)
         .map_err(|error| eyre!("{error}"))?;
     Ok(tx)
 }
 
-/// Returns the encoding of `tx`, a transaction of the delivery variant, with its entry
-/// length set to zero and everything else unchanged, so the entries that follow are bytes
-/// left over after decoding all the empty entries.
+/// Returns the encoding of `tx`, a transaction of the opaque payload variant, with its payload
+/// length set to zero and everything else unchanged, so the payloads that follow are bytes
+/// left over after decoding all the empty payloads.
 ///
 /// The encoding must occur only once so that the mutation targets the payload length.
-fn with_zero_entry_length(tx: &Transaction) -> Result<Vec<u8>> {
-    let delivery = tx
+fn with_zero_payload_length(tx: &Transaction) -> Result<Vec<u8>> {
+    let opaque_payloads = tx
         .ironwood_shielded_data()
-        .and_then(|bundle| bundle.delivery())
-        .ok_or_else(|| eyre!("the transaction has delivery entries"))?;
-    let encoded_delivery = delivery.zcash_serialize_to_vec()?;
+        .and_then(|bundle| bundle.opaque_payloads())
+        .ok_or_else(|| eyre!("the transaction has opaque payloads"))?;
+    let encoded_opaque_payloads = opaque_payloads.zcash_serialize_to_vec()?;
     let mut bytes = tx.zcash_serialize_to_vec()?;
     let mut found = bytes
-        .windows(encoded_delivery.len())
+        .windows(encoded_opaque_payloads.len())
         .enumerate()
-        .filter(|(_, window)| *window == encoded_delivery.as_slice())
+        .filter(|(_, window)| *window == encoded_opaque_payloads.as_slice())
         .map(|(position, _)| position);
     let position = found
         .next()
-        .ok_or_else(|| eyre!("the encoding holds the delivery entries"))?;
+        .ok_or_else(|| eyre!("the encoding holds the opaque payloads"))?;
     if found.next().is_some() {
-        return Err(eyre!("the encoded entries must be unique"));
+        return Err(eyre!("the encoded payloads must be unique"));
     }
     bytes[position] = 0;
     Ok(bytes)
@@ -507,10 +507,10 @@ async fn assert_block_rejected(
 /// branch ID, as an honest wallet a block early builds it, or to the NU8 one, as only a
 /// faulty or hostile builder can, and a block holding either is rejected. The node stays
 /// up and still accepts a `(4, 0)` transaction at that height.
-pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()> {
+pub(crate) async fn opaque_payload_variant_is_rejected_before_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(150, 2).await?;
+        let mut chain = PayloadChain::start(150, 2).await?;
         let recipient = IronwoodKey::new(1);
         let next = chain.next_height();
 
@@ -520,25 +520,25 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
         let early = chain.transfer_on(
             &early_net,
             &[Source::Coin(&coin)],
-            &[pay(&recipient, entry(32, 0xe1))],
-            &Variant::Delivery(32),
+            &[pay(&recipient, payload(32, 0xe1))],
+            &Variant::OpaquePayloads(32),
             2,
             Fee::Standard,
         )?;
         let message = chain.node.send_rejected(&early.tx).await?;
         assert!(message.contains("branch"), "{message}");
 
-        // The same entries on a transaction that commits to the NU8 branch ID.
+        // The same payloads on a transaction that commits to the NU8 branch ID.
         let base = chain.transfer(
             &[Source::Coin(&coin)],
             &[pay(&recipient, Vec::new())],
             &Variant::Base,
             2,
         )?;
-        let inactive = with_delivery_of(&base.tx, &early.tx)?;
+        let inactive = with_opaque_payloads_of(&base.tx, &early.tx)?;
         let message = chain.node.send_rejected(&inactive).await?;
         assert!(
-            message.contains("Ironwood with delivery fields"),
+            message.contains("Ironwood with opaque payloads"),
             "{message}"
         );
         assert!(mempool(&chain.node).await?.is_empty());
@@ -553,8 +553,8 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
             ),
             (
                 &inactive,
-                "block-source-transaction-v7bundlenotactive-ironwood-delivery",
-                r"V7BundleNotActive\(Ironwood\(Delivery\)\)",
+                "block-source-transaction-v7bundlenotactive-ironwood-opaquepayloads",
+                r"V7BundleNotActive\(Ironwood\(OpaquePayloads\)\)",
             ),
         ] {
             let block = with_transaction(&template, &chain.net, tx)?;
@@ -572,40 +572,43 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
 }
 
 /// After NU9 `(4, 2)` transactions are accepted, mined and served back with every
-/// delivery entry unchanged: one transaction for each length in [`ENTRY_LENGTHS`], each
-/// with two payments' entries and random filler of that length. Bytes following a zero
-/// entry length are rejected.
-pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> Result<()> {
+/// opaque payload unchanged: one transaction for each length in [`PAYLOAD_LENGTHS`], each
+/// with two payments' payloads and random filler of that length. Bytes following a zero
+/// payload length are rejected.
+pub(crate) async fn opaque_payload_variant_is_mined_and_read_back_after_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let coins = u32::try_from(ENTRY_LENGTHS.len())? + 1;
-        let mut chain = DeliveryChain::start(2, coins).await?;
+        let coins = u32::try_from(PAYLOAD_LENGTHS.len())? + 1;
+        let mut chain = PayloadChain::start(2, coins).await?;
 
         let mut built = Vec::new();
-        for (len, fill) in ENTRY_LENGTHS.into_iter().zip(1u8..) {
+        for (len, fill) in PAYLOAD_LENGTHS.into_iter().zip(1u8..) {
             let coin = chain.coin().await?;
             built.push(chain.transfer(
                 &[Source::Coin(&coin)],
                 &[
-                    pay(&IronwoodKey::new(fill), entry(len, fill)),
-                    pay(&IronwoodKey::new(fill), entry(len, fill.wrapping_add(100))),
+                    pay(&IronwoodKey::new(fill), payload(len, fill)),
+                    pay(
+                        &IronwoodKey::new(fill),
+                        payload(len, fill.wrapping_add(100)),
+                    ),
                 ],
-                &Variant::Delivery(len),
+                &Variant::OpaquePayloads(len),
                 3,
             )?);
         }
 
-        // Declare empty entries but leave the original bytes in the effects.
+        // Declare empty payloads but leave the original bytes in the effects.
         let coin = chain.coin().await?;
         let one_length = chain.transfer(
             &[Source::Coin(&coin)],
-            &[pay(&IronwoodKey::new(9), entry(1120, 9))],
-            &Variant::Delivery(1120),
+            &[pay(&IronwoodKey::new(9), payload(1120, 9))],
+            &Variant::OpaquePayloads(1120),
             2,
         )?;
         let message = chain
             .node
-            .send_rejected_bytes(&with_zero_entry_length(&one_length.tx)?)
+            .send_rejected_bytes(&with_zero_payload_length(&one_length.tx)?)
             .await?;
         assert!(
             message.contains("trailing bytes in a v7 bundle payload"),
@@ -613,7 +616,7 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
         );
         assert!(mempool(&chain.node).await?.is_empty());
 
-        for (built, len) in built.iter().zip(ENTRY_LENGTHS) {
+        for (built, len) in built.iter().zip(PAYLOAD_LENGTHS) {
             if matches!(len, 0 | 1120) {
                 chain.mine(&[&built.tx]).await?;
             } else {
@@ -630,11 +633,11 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
             }
             chain.assert_reads_back(built).await?;
             let fields = built
-                .delivery_fields()
-                .ok_or_else(|| eyre!("the transaction has delivery entries"))?;
+                .opaque_payloads()
+                .ok_or_else(|| eyre!("the transaction has opaque payloads"))?;
             assert!(
                 fields.iter().all(|field| field.len() == len),
-                "every entry of the transaction has {len} bytes"
+                "every payload of the transaction has {len} bytes"
             );
         }
 
@@ -649,31 +652,31 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
 }
 
 /// A `(4, 2)` transaction that pays this node's marginal fee for each of its actions but
-/// not for its delivery chunks underpays by exactly those chunks, so the mempool rejects
+/// not for its payload chunks underpays by exactly those chunks, so the mempool rejects
 /// it. The fee rule is policy, not consensus: a block holding that transaction is valid.
 /// A transaction paying for the chunks too is accepted by the mempool and mined from a
 /// block template.
-pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> Result<()> {
+pub(crate) async fn opaque_payload_transaction_pays_for_its_payload_chunks_test() -> Result<()> {
     use zakura_chain::transaction::{zip317, UnminedTx};
 
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 2).await?;
-        let build = |chain: &DeliveryChain, coin: &Coin, fee: Fee| {
+        let mut chain = PayloadChain::start(2, 2).await?;
+        let build = |chain: &PayloadChain, coin: &Coin, fee: Fee| {
             chain.transfer_on(
                 &chain.net,
                 &[Source::Coin(coin)],
-                &[pay(&IronwoodKey::new(1), entry(1120, 1))],
-                &Variant::Delivery(1120),
+                &[pay(&IronwoodKey::new(1), payload(1120, 1))],
+                &Variant::OpaquePayloads(1120),
                 2,
                 fee,
             )
         };
 
-        // Two actions with 1,120-byte entries add three logical actions each.
+        // Two actions with 1,120-byte payloads add three logical actions each.
         let coin = chain.coin().await?;
         let probe = build(&chain, &coin, Fee::Standard)?;
-        let chunks = u32::try_from(zip317::delivery_chunks(&probe.tx))?;
+        let chunks = u32::try_from(zip317::payload_chunks(&probe.tx))?;
         assert_eq!(chunks, 6);
         let actions = zip317::conventional_actions(&probe.tx);
         let marginal = zip317::MARGINAL_FEE;
@@ -712,23 +715,24 @@ pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> 
 }
 
 /// One block holds three `(4, 2)` transactions, each with several actions and a standard
-/// entry length, a `(4, 0)` transaction, and a transparent one.
-pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test() -> Result<()> {
+/// payload length, a `(4, 0)` transaction, and a transparent one.
+pub(crate) async fn block_mixes_opaque_payloads_base_and_transparent_transactions_test(
+) -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 5).await?;
+        let mut chain = PayloadChain::start(2, 5).await?;
         let to = |seed| IronwoodKey::new(seed);
 
         let mut built = Vec::new();
         for (len, payments, actions) in [(1120, 3, 4), (0, 3, 3), (1120, 4, 6)] {
             let coin = chain.coin().await?;
             let payments: Vec<_> = (1u8..=payments)
-                .map(|fill| pay(&to(fill), entry(len, fill)))
+                .map(|fill| pay(&to(fill), payload(len, fill)))
                 .collect();
             built.push(chain.transfer(
                 &[Source::Coin(&coin)],
                 &payments,
-                &Variant::Delivery(len),
+                &Variant::OpaquePayloads(len),
                 actions,
             )?);
         }
@@ -759,20 +763,20 @@ pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test(
             chain.assert_reads_back(built).await?;
         }
 
-        let delivery_bytes: Vec<usize> = built
+        let opaque_payloads_bytes: Vec<usize> = built
             .iter()
-            .filter_map(CommonBuilt::delivery_fields)
-            .map(|entries| entries.iter().map(Vec::len).sum())
+            .filter_map(CommonBuilt::opaque_payloads)
+            .map(|payloads| payloads.iter().map(Vec::len).sum())
             .collect();
         let sizes: Vec<usize> = txs
             .iter()
             .map(|tx| tx.zcash_serialize_to_vec().map(|bytes| bytes.len()))
             .collect::<Result<_, _>>()?;
         tracing::info!(
-            ?delivery_bytes,
+            ?opaque_payloads_bytes,
             ?sizes,
             block_size = block.zcash_serialize_to_vec()?.len(),
-            "the delivery entries and sizes of the mixed block",
+            "the opaque payloads and sizes of the mixed block",
         );
 
         chain.node.stop()?;
@@ -783,10 +787,10 @@ pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test(
 
 /// The notes a `(4, 2)` transaction creates are spent later, one into another `(4, 2)`
 /// transaction and one into a `(4, 0)` transaction.
-pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
+pub(crate) async fn notes_with_opaque_payloads_are_spent_later_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 1).await?;
+        let mut chain = PayloadChain::start(2, 1).await?;
         let owner = IronwoodKey::new(1);
         let next_owner = IronwoodKey::new(2);
 
@@ -796,24 +800,24 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
             &[
                 Payment {
                     value: 3 * PAYMENT,
-                    ..pay(&owner, entry(1120, 1))
+                    ..pay(&owner, payload(1120, 1))
                 },
                 Payment {
                     value: 3 * PAYMENT,
-                    ..pay(&owner, entry(1120, 2))
+                    ..pay(&owner, payload(1120, 2))
                 },
             ],
-            &Variant::Delivery(1120),
+            &Variant::OpaquePayloads(1120),
             2,
         )?;
         chain.mine(&[&shield.tx]).await?;
         let notes: Vec<OwnedNote> = owner.notes_in(&shield)?;
         assert_eq!(notes.len(), 2, "the owner receives both payments");
 
-        let into_delivery = chain.transfer(
+        let into_opaque_payloads = chain.transfer(
             &[Source::Note(&notes[0])],
-            &[pay(&next_owner, entry(1120, 0xd2))],
-            &Variant::Delivery(1120),
+            &[pay(&next_owner, payload(1120, 0xd2))],
+            &Variant::OpaquePayloads(1120),
             2,
         )?;
         let into_base = chain.transfer(
@@ -822,11 +826,13 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
             &Variant::Base,
             2,
         )?;
-        chain.mine(&[&into_delivery.tx, &into_base.tx]).await?;
-        for built in [&into_delivery, &into_base] {
+        chain
+            .mine(&[&into_opaque_payloads.tx, &into_base.tx])
+            .await?;
+        for built in [&into_opaque_payloads, &into_base] {
             chain.assert_reads_back(built).await?;
         }
-        assert_eq!(next_owner.notes_in(&into_delivery)?.len(), 1);
+        assert_eq!(next_owner.notes_in(&into_opaque_payloads)?.len(), 1);
         assert_eq!(next_owner.notes_in(&into_base)?.len(), 1);
 
         chain.node.stop()?;
@@ -839,7 +845,7 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
 pub(crate) async fn base_ironwood_still_works_after_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 1).await?;
+        let mut chain = PayloadChain::start(2, 1).await?;
         let owner = IronwoodKey::new(1);
 
         let coin = chain.coin().await?;
@@ -872,21 +878,21 @@ pub(crate) async fn base_ironwood_still_works_after_nu9_test() -> Result<()> {
 }
 
 /// After `(4, 2)` and `(4, 0)` transactions are mined, a restarted node has the same
-/// best chain and serves every transaction, its delivery entries included, unchanged.
+/// best chain and serves every transaction, its opaque payloads included, unchanged.
 ///
 /// The blocks are recent, so the node restores them from its backup of the blocks it has
-/// not finalized yet; [`delivery_fields_survive_a_restart_from_the_finalized_state_test`]
+/// not finalized yet; [`opaque_payloads_survive_a_restart_from_the_finalized_state_test`]
 /// covers the permanent database.
-pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
+pub(crate) async fn opaque_payloads_survive_a_restart_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 3).await?;
+        let mut chain = PayloadChain::start(2, 3).await?;
         let owner = IronwoodKey::new(1);
 
         let mut built = Vec::new();
         for (variant, lengths) in [
-            (Variant::Delivery(1120), vec![1120, 1120]),
-            (Variant::Delivery(0), vec![0, 0]),
+            (Variant::OpaquePayloads(1120), vec![1120, 1120]),
+            (Variant::OpaquePayloads(0), vec![0, 0]),
             (Variant::Base, vec![0]),
         ] {
             let coin = chain.coin().await?;
@@ -896,7 +902,7 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
                 // Each note pays for a later spend of `PAYMENT` and its fee.
                 .map(|(len, fill)| Payment {
                     value: 3 * PAYMENT,
-                    ..pay(&owner, entry(len, fill))
+                    ..pay(&owner, payload(len, fill))
                 })
                 .collect();
             built.push(chain.transfer(&[Source::Coin(&coin)], &payments, &variant, 3)?);
@@ -907,8 +913,8 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         let notes = owner.notes_in(&built[0])?;
         let spend = chain.transfer(
             &[Source::Note(&notes[0])],
-            &[pay(&IronwoodKey::new(2), entry(1120, 2))],
-            &Variant::Delivery(1120),
+            &[pay(&IronwoodKey::new(2), payload(1120, 2))],
+            &Variant::OpaquePayloads(1120),
             2,
         )?;
         chain.mine(&[&spend.tx]).await?;
@@ -934,8 +940,8 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         let notes = owner.notes_in(&built[1])?;
         let after = chain.transfer(
             &[Source::Note(&notes[0])],
-            &[pay(&IronwoodKey::new(3), entry(1120, 3))],
-            &Variant::Delivery(1120),
+            &[pay(&IronwoodKey::new(3), payload(1120, 3))],
+            &Variant::OpaquePayloads(1120),
             2,
         )?;
         chain.mine(&[&after.tx]).await?;
@@ -949,20 +955,20 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
 
 /// A `(4, 2)` transaction mined more than [`MAX_BLOCK_REORG_HEIGHT`] blocks below the tip
 /// is written to the node's permanent (finalized) database, and after a restart the node
-/// serves it from there with the bytes and delivery entries Common built.
-pub(crate) async fn delivery_fields_survive_a_restart_from_the_finalized_state_test() -> Result<()>
+/// serves it from there with the bytes and opaque payloads Common built.
+pub(crate) async fn opaque_payloads_survive_a_restart_from_the_finalized_state_test() -> Result<()>
 {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 1).await?;
+        let mut chain = PayloadChain::start(2, 1).await?;
         let coin = chain.coin().await?;
         let payments: Vec<_> = (1u8..=3)
-            .map(|fill| pay(&IronwoodKey::new(fill), entry(1120, fill)))
+            .map(|fill| pay(&IronwoodKey::new(fill), payload(1120, fill)))
             .collect();
         let built = chain.transfer(
             &[Source::Coin(&coin)],
             &payments,
-            &Variant::Delivery(1120),
+            &Variant::OpaquePayloads(1120),
             4,
         )?;
         chain.mine(&[&built.tx]).await?;
@@ -997,29 +1003,29 @@ pub(crate) async fn delivery_fields_survive_a_restart_from_the_finalized_state_t
 /// A chain with `(4, 2)` transactions after NU9 is rolled back below NU9, and a competing
 /// chain replaces it. The pending `(4, 2)` transactions leave the mempool exactly as a
 /// `(4, 0)` transaction built for the same blocks does, since both commit to the NU9
-/// branch ID. Below NU9 again, the delivery variant itself is not active: delivery entries
+/// branch ID. Below NU9 again, the opaque payload variant itself is not active: opaque payloads
 /// on a transaction that commits to the NU8 branch ID are rejected for that. One `(4, 2)`
 /// transaction is mined again once the new chain passes NU9.
-pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Result<()> {
+pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         // The coins mature at heights 101 to 104, before NU9 at 106.
         const NU9: u32 = 106;
-        let mut chain = DeliveryChain::start(NU9, 5).await?;
+        let mut chain = PayloadChain::start(NU9, 5).await?;
         chain.generate(NU9 - 1 - chain.tip).await?;
         assert_eq!(chain.next_height(), Height(NU9));
         let owner = IronwoodKey::new(1);
-        let delivery = Variant::Delivery(1120);
+        let opaque_payloads = Variant::OpaquePayloads(1120);
 
         // Block NU9 mines a (4, 2) and a (4, 0) transaction.
         let mut coins = Vec::new();
         for _ in 0..5 {
             coins.push(chain.coin().await?);
         }
-        let mined_delivery = chain.transfer(
+        let mined_opaque_payloads = chain.transfer(
             &[Source::Coin(&coins[0])],
-            &[pay(&owner, entry(1120, 1))],
-            &delivery,
+            &[pay(&owner, payload(1120, 1))],
+            &opaque_payloads,
             2,
         )?;
         let mined_base = chain.transfer(
@@ -1028,13 +1034,15 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
             &Variant::Base,
             2,
         )?;
-        let first_nu9_block = chain.mine(&[&mined_delivery.tx, &mined_base.tx]).await?;
+        let first_nu9_block = chain
+            .mine(&[&mined_opaque_payloads.tx, &mined_base.tx])
+            .await?;
 
         // A (4, 2) and a (4, 0) transaction wait in the mempool for the next block.
-        let pending_delivery = chain.transfer(
+        let pending_opaque_payloads = chain.transfer(
             &[Source::Coin(&coins[2])],
-            &[pay(&owner, entry(1120, 2))],
-            &delivery,
+            &[pay(&owner, payload(1120, 2))],
+            &opaque_payloads,
             2,
         )?;
         let pending_base = chain.transfer(
@@ -1043,7 +1051,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
             &Variant::Base,
             2,
         )?;
-        for pending in [&pending_delivery, &pending_base] {
+        for pending in [&pending_opaque_payloads, &pending_base] {
             chain.node.rpc.send_raw_transaction(&pending.tx).await?;
         }
         let pool = mempool(&chain.node).await?;
@@ -1064,13 +1072,13 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
 
         // The mempool resets at the new tip and verifies the two pending transactions
         // again. Every transaction built for NU9 commits to its branch ID, so none of them
-        // is valid in the next block: both are rejected, variant 0 and the delivery variant
+        // is valid in the next block: both are rejected, variant 0 and the opaque payload variant
         // alike, and the rolled-back ones do not return.
         chain.node.expect_log(&format!(
             r"resetting mempool.*tip_height=.*Height\({}\).*requeued_transactions=2",
             chain.tip
         ))?;
-        for pending in [&pending_delivery, &pending_base] {
+        for pending in [&pending_opaque_payloads, &pending_base] {
             let message = settled_rejection(&chain.node, &pending.tx).await?;
             assert!(
                 message.contains("incorrect consensus branch id"),
@@ -1086,8 +1094,8 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         let fresh = chain.transfer_on(
             &nu9_regtest(chain.next_height().0),
             &[Source::Coin(&coins[4])],
-            &[pay(&owner, entry(1120, 5))],
-            &delivery,
+            &[pay(&owner, payload(1120, 5))],
+            &opaque_payloads,
             2,
             Fee::Standard,
         )?;
@@ -1098,19 +1106,19 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         );
         assert!(mempool(&chain.node).await?.is_empty());
 
-        // The delivery activation rule applies below NU9 again: a transaction for the next
-        // block, which commits to the NU8 branch ID, is rejected for carrying delivery
-        // entries.
+        // The opaque payloads activation rule applies below NU9 again: a transaction for the next
+        // block, which commits to the NU8 branch ID, is rejected for carrying opaque payloads
+        // payloads.
         let base_below_nu9 = chain.transfer(
             &[Source::Coin(&coins[4])],
             &[pay(&owner, Vec::new())],
             &Variant::Base,
             2,
         )?;
-        let inactive = with_delivery_of(&base_below_nu9.tx, &pending_delivery.tx)?;
+        let inactive = with_opaque_payloads_of(&base_below_nu9.tx, &pending_opaque_payloads.tx)?;
         let message = chain.node.send_rejected(&inactive).await?;
         assert!(
-            message.contains("Ironwood with delivery fields"),
+            message.contains("Ironwood with opaque payloads"),
             "{message}"
         );
         assert!(mempool(&chain.node).await?.is_empty());
@@ -1124,7 +1132,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         // A competing chain passes the old tip and NU9.
         chain.generate(4).await?;
         assert!(chain.tip > NU9);
-        for rolled_back in [&mined_delivery, &mined_base] {
+        for rolled_back in [&mined_opaque_payloads, &mined_base] {
             let hash = rolled_back.tx.hash();
             let error = chain
                 .node
@@ -1142,8 +1150,8 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         // Its coin is unspent in the new chain, so a new (4, 2) transaction spends it.
         let again = chain.transfer(
             &[Source::Coin(&coins[0])],
-            &[pay(&owner, entry(1120, 3))],
-            &delivery,
+            &[pay(&owner, payload(1120, 3))],
+            &opaque_payloads,
             2,
         )?;
         chain.mine(&[&again.tx]).await?;
@@ -1182,7 +1190,7 @@ fn json_number(value: u32) -> Value {
 }
 
 /// A miner can attach a nonstandard payload before signing an ordinary recoverable reward.
-pub(crate) async fn coinbase_with_delivery_fields_is_mined_after_nu9_test() -> Result<()> {
+pub(crate) async fn coinbase_with_opaque_payloads_is_mined_after_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         let net = nu9_regtest(2);
@@ -1207,7 +1215,7 @@ pub(crate) async fn coinbase_with_delivery_fields_is_mined_after_nu9_test() -> R
         );
         let json = node.verbose_tx(block.transactions[0].hash()).await?;
         assert_eq!(value_pool_variant(&json, IRONWOOD)?, 2);
-        assert_eq!(json["ironwood"]["actions"][0]["delivery"], "d1");
+        assert_eq!(json["ironwood"]["actions"][0]["opaquePayload"], "d1");
 
         node.stop()?;
         Ok(())

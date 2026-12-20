@@ -571,8 +571,8 @@ fn zip317_counts_shared_pq_inputs_by_their_bytes() {
 }
 
 /// A v7 transaction whose only part is an Ironwood bundle of `actions` actions, each with
-/// a `delivery` entry of `entry_len` bytes.
-fn delivery_transaction(actions: usize, entry_len: usize) -> Transaction {
+/// an opaque payload of `payload_len` bytes.
+fn opaque_payload_transaction(actions: usize, payload_len: usize) -> Transaction {
     use proptest::{
         prelude::any,
         strategy::{Strategy, ValueTree},
@@ -581,7 +581,7 @@ fn delivery_transaction(actions: usize, entry_len: usize) -> Transaction {
 
     use crate::{
         amount::NegativeAllowed,
-        ironwood::{self, Delivery},
+        ironwood::{self, OpaquePayloads},
         primitives::Halo2Proof,
     };
 
@@ -589,8 +589,8 @@ fn delivery_transaction(actions: usize, entry_len: usize) -> Transaction {
         .new_tree(&mut TestRunner::default())
         .expect("test action strategy creates a value")
         .current();
-    let delivery =
-        Delivery::new(vec![vec![0xd1; entry_len]; actions]).expect("the test entries are valid");
+    let opaque_payloads = OpaquePayloads::from_payloads(vec![vec![0xd1; payload_len]; actions])
+        .expect("the test payloads are valid");
     let bundle = ironwood::ShieldedData::new(
         ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
         Amount::<NegativeAllowed>::zero(),
@@ -601,8 +601,8 @@ fn delivery_transaction(actions: usize, entry_len: usize) -> Transaction {
             .expect("the tests use at least one action"),
         [0u8; 64].into(),
     )
-    .with_delivery(delivery)
-    .expect("there is one entry per action");
+    .with_opaque_payloads(opaque_payloads)
+    .expect("there is one payload per action");
     let mut transaction = pq_only_transaction(0, 0, 0);
     let Transaction::V7 {
         network_upgrade,
@@ -617,15 +617,15 @@ fn delivery_transaction(actions: usize, entry_len: usize) -> Transaction {
     transaction
 }
 
-/// Each action of the delivery variant adds one logical action per started 500 bytes of
-/// its entry, to the conventional fee and to the unpaid actions of a transaction that
+/// Each action of the opaque payload variant adds one logical action per started 500 bytes of
+/// its payload, to the conventional fee and to the unpaid actions of a transaction that
 /// pays only for its actions.
 #[test]
-fn zip317_counts_delivery_chunks() {
-    use super::{delivery_chunks, MARGINAL_FEE};
+fn zip317_counts_payload_chunks() {
+    use super::{payload_chunks, MARGINAL_FEE};
 
     let _init_guard = zakura_test::init();
-    for (entry_len, chunks_per_entry) in [
+    for (payload_len, chunks_per_payload) in [
         (0, 0),
         (1, 1),
         (499, 1),
@@ -639,29 +639,30 @@ fn zip317_counts_delivery_chunks() {
         (2001, 5),
         (2048, 5),
     ] {
-        let transaction = delivery_transaction(3, entry_len);
-        let chunks = 3 * chunks_per_entry;
-        assert_eq!(delivery_chunks(&transaction), chunks, "{entry_len} bytes");
-        let entry_len_of_library =
-            ::orchard::bundle::delivery::DeliveryLen::new(entry_len).expect("a valid length");
+        let transaction = opaque_payload_transaction(3, payload_len);
+        let chunks = 3 * chunks_per_payload;
+        assert_eq!(payload_chunks(&transaction), chunks, "{payload_len} bytes");
+        let payload_len_of_library =
+            ::orchard::bundle::opaque_payloads::OpaquePayloadLen::new(payload_len)
+                .expect("a valid length");
         assert_eq!(
             zcash_primitives::transaction::fees::zip317::ironwood_logical_actions(
                 3,
-                Some(entry_len_of_library),
+                Some(payload_len_of_library),
             ),
             3 + chunks,
-            "zcash_primitives counts the same logical actions for {entry_len} bytes",
+            "zcash_primitives counts the same logical actions for {payload_len} bytes",
         );
         let actions = 3 + u32::try_from(chunks).expect("few chunks");
         assert_eq!(
             conventional_actions(&transaction),
             actions,
-            "{entry_len} bytes"
+            "{payload_len} bytes"
         );
         assert_eq!(
             conventional_fee(&transaction),
             Amount::<NonNegative>::try_from(u64::from(actions) * MARGINAL_FEE).unwrap(),
-            "{entry_len} bytes"
+            "{payload_len} bytes"
         );
 
         let unmined = UnminedTx::from(transaction);
@@ -669,25 +670,25 @@ fn zip317_counts_delivery_chunks() {
         assert_eq!(
             unpaid_actions(&unmined, per_action_fee),
             actions - 3,
-            "{entry_len} bytes"
+            "{payload_len} bytes"
         );
         assert_eq!(
             unpaid_actions(&unmined, unmined.conventional_fee()),
             0,
-            "{entry_len} bytes"
+            "{payload_len} bytes"
         );
     }
 
-    // The same bundle without delivery entries adds nothing.
-    let mut base = delivery_transaction(3, 1);
+    // The same bundle without opaque payloads adds nothing.
+    let mut base = opaque_payload_transaction(3, 1);
     if let Transaction::V7 {
         ironwood_shielded_data: Some(bundle),
         ..
     } = &mut base
     {
-        **bundle = ironwood_without_delivery(bundle);
+        **bundle = ironwood_without_opaque_payloads(bundle);
     }
-    assert_eq!(delivery_chunks(&base), 0);
+    assert_eq!(payload_chunks(&base), 0);
     assert_eq!(conventional_actions(&base), 3);
     assert_eq!(
         zcash_primitives::transaction::fees::zip317::ironwood_logical_actions(3, None),
@@ -695,8 +696,8 @@ fn zip317_counts_delivery_chunks() {
     );
 }
 
-/// `bundle` without its delivery entries.
-fn ironwood_without_delivery(
+/// `bundle` without its opaque payloads.
+fn ironwood_without_opaque_payloads(
     bundle: &crate::ironwood::ShieldedData,
 ) -> crate::ironwood::ShieldedData {
     crate::ironwood::ShieldedData::new(

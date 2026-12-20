@@ -56,8 +56,8 @@ use super::{
     regtest::MiningRpcMethods,
 };
 
+pub(crate) mod opaque_payloads;
 pub(crate) mod shared;
-pub(crate) mod delivery;
 pub(crate) mod threshold;
 mod wallet;
 

@@ -551,8 +551,8 @@ impl Transaction {
     /// Compute the authorizing data commitment of this transaction as specified
     /// in [ZIP-244].
     ///
-    /// Returns None for pre-v5 transactions, and for transactions whose Ironwood delivery
-    /// fields have no encoding (see `Transaction::delivery_is_encodable`).
+    /// Returns None for pre-v5 transactions, and for transactions whose Ironwood opaque payload
+    /// fields have no encoding (see `Transaction::opaque_payloads_are_encodable`).
     ///
     /// [ZIP-244]: https://zips.z.cash/zip-0244.
     pub fn auth_digest(&self) -> Option<AuthDigest> {
@@ -561,9 +561,9 @@ impl Transaction {
             | Transaction::V2 { .. }
             | Transaction::V3 { .. }
             | Transaction::V4 { .. } => None,
-            Transaction::V5 { .. } | Transaction::V6 { .. } | Transaction::V7 { .. } => {
-                self.delivery_is_encodable().then(|| AuthDigest::from(self))
-            }
+            Transaction::V5 { .. } | Transaction::V6 { .. } | Transaction::V7 { .. } => self
+                .opaque_payloads_are_encodable()
+                .then(|| AuthDigest::from(self)),
         }
     }
 
@@ -1693,21 +1693,21 @@ impl Transaction {
 
     // ironwood
 
-    /// Returns `false` if the transaction holds Ironwood delivery fields that no
+    /// Returns `false` if the transaction holds Ironwood opaque payloads that no
     /// transaction encoding can carry: on an Orchard bundle, in a transaction before v7,
     /// or on a v7 Ironwood bundle with a different number of actions.
     ///
     /// Decoded transactions always pass. A transaction that fails has no encoding, so it
     /// has no transaction ID, authorizing data commitment or signature digests either.
-    pub(crate) fn delivery_is_encodable(&self) -> bool {
+    pub(crate) fn opaque_payloads_are_encodable(&self) -> bool {
         let orchard_has_none = self
             .orchard_shielded_data()
-            .is_none_or(|orchard| orchard.delivery().is_none());
+            .is_none_or(|orchard| orchard.opaque_payloads().is_none());
         let ironwood_fits = self
             .ironwood_shielded_data()
             .is_none_or(|ironwood| match self {
-                Transaction::V7 { .. } => ironwood.delivery_matches_actions(),
-                _ => ironwood.delivery().is_none(),
+                Transaction::V7 { .. } => ironwood.opaque_payloads_match_actions(),
+                _ => ironwood.opaque_payloads().is_none(),
             });
         orchard_has_none && ironwood_fits
     }

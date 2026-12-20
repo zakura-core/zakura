@@ -40,7 +40,7 @@ use crate::{
 
 use super::{mock_transparent_transfer, TestVerifier};
 
-mod delivery;
+mod opaque_payloads;
 
 /// The height at which [`network`] activates NU8.
 pub(super) const NU8_HEIGHT: Height = Height(13);

@@ -3,9 +3,9 @@
 use crate::{serialization::ZcashSerialize, transaction::Transaction};
 
 use super::{
-    common_read, compact_size, decode, delivery_vectors::TEST_VECTORS as DELIVERY_VECTORS,
-    drop_input, encode, transparent_auth, transparent_envelope, vectors::TEST_VECTORS, Envelope,
-    OUTPOINT,
+    common_read, compact_size, decode, drop_input, encode,
+    opaque_payload_vectors::TEST_VECTORS as OPAQUE_PAYLOAD_VECTORS, transparent_auth,
+    transparent_envelope, vectors::TEST_VECTORS, Envelope, OUTPOINT,
 };
 
 #[track_caller]
@@ -470,51 +470,51 @@ fn rejects_coinbase_sapling_spends_early() {
     )));
 }
 
-/// The first Ironwood delivery variant vector, with its delivery data replaced by
+/// The first Ironwood opaque payload variant vector, with its opaque payloads replaced by
 /// one-byte entries, and its number of Ironwood actions.
-fn delivery_vector() -> (Envelope, usize) {
-    let mut envelope = Envelope::parse(&hex::decode(DELIVERY_VECTORS[0].tx).expect("hex"));
+fn opaque_payload_vector() -> (Envelope, usize) {
+    let mut envelope = Envelope::parse(&hex::decode(OPAQUE_PAYLOAD_VECTORS[0].tx).expect("hex"));
     let ironwood = decode(&envelope.encode())
         .expect("the vector decodes")
         .ironwood_shielded_data()
         .expect("the vector has an Ironwood bundle")
         .clone();
-    let delivery_len = ironwood
-        .delivery()
-        .expect("the vector has delivery entries")
+    let opaque_payload_len = ironwood
+        .opaque_payloads()
+        .expect("the vector has opaque payloads")
         .zcash_serialized_size();
     let actions = ironwood.actions.len();
     let effect = envelope.effect_mut(4);
-    effect.truncate(effect.len() - delivery_len);
+    effect.truncate(effect.len() - opaque_payload_len);
     effect.extend(one_byte_entries(actions));
     (envelope, actions)
 }
 
-/// The delivery data of `actions` one-byte entries.
+/// The opaque payloads of `actions` one-byte entries.
 fn one_byte_entries(actions: usize) -> Vec<u8> {
     [vec![1], vec![0; actions]].concat()
 }
 
-/// The delivery vector with its delivery data replaced by `delivery`.
-fn with_delivery(base: &Envelope, actions: usize, delivery: &[u8]) -> Vec<u8> {
+/// The opaque payloads vector with its opaque payloads replaced by `opaque_payloads`.
+fn with_opaque_payloads(base: &Envelope, actions: usize, opaque_payloads: &[u8]) -> Vec<u8> {
     let mut envelope = base.clone();
     let effect = envelope.effect_mut(4);
     effect.truncate(effect.len() - one_byte_entries(actions).len());
-    effect.extend_from_slice(delivery);
+    effect.extend_from_slice(opaque_payloads);
     envelope.encode()
 }
 
-/// The delivery data of `actions` entries of `len` bytes, each byte 7.
+/// The opaque payloads of `actions` entries of `len` bytes, each byte 7.
 fn entries_of(len: u64, actions: usize) -> Vec<u8> {
     let bytes = usize::try_from(len).expect("test lengths fit in a usize") * actions;
     [compact_size(len), vec![7; bytes]].concat()
 }
 
 #[test]
-fn rejects_malformed_delivery_entries() {
+fn rejects_malformed_opaque_payloads() {
     let _init_guard = zakura_test::init();
 
-    let (base, actions) = delivery_vector();
+    let (base, actions) = opaque_payload_vector();
     assert!(actions >= 2, "the vector has several Ironwood actions");
     assert_accepted(&base.encode(), "one-byte entries");
     for (len, case) in [
@@ -524,7 +524,7 @@ fn rejects_malformed_delivery_entries() {
         (2048, "2048-byte entries"),
     ] {
         assert_accepted(
-            &with_delivery(&base, actions, &entries_of(len, actions)),
+            &with_opaque_payloads(&base, actions, &entries_of(len, actions)),
             case,
         );
     }
@@ -560,8 +560,11 @@ fn rejects_malformed_delivery_entries() {
         two_byte[..two_byte.len() - 1].to_vec(),
         "a truncated last entry",
     ));
-    for (delivery, case) in cases {
-        assert_rejected(&with_delivery(&base, actions, &delivery), case);
+    for (opaque_payloads, case) in cases {
+        assert_rejected(
+            &with_opaque_payloads(&base, actions, &opaque_payloads),
+            case,
+        );
     }
 }
 
@@ -569,7 +572,7 @@ fn rejects_malformed_delivery_entries() {
 fn rejects_mismatched_and_unregistered_ironwood_variants() {
     let _init_guard = zakura_test::init();
 
-    let (base, _) = delivery_vector();
+    let (base, _) = opaque_payload_vector();
     let set_variant = |envelope: &mut Envelope, maps: [bool; 3], variant: u64| {
         for (t, v, _) in envelope.deltas.iter_mut().filter(|_| maps[0]) {
             if *t == 4 {
@@ -600,7 +603,7 @@ fn rejects_mismatched_and_unregistered_ironwood_variants() {
     set_variant(&mut base_variant, [true; 3], 0);
     assert_rejected(
         &base_variant.encode(),
-        "variant 0 followed by delivery fields",
+        "variant 0 followed by opaque payloads",
     );
     for variant in [1, 3] {
         let mut unregistered = base.clone();

@@ -1,31 +1,23 @@
-//! The delivery variant `(4, 2)` of the v7 Ironwood bundle in the transaction verifier,
+//! The opaque payload variant `(4, 2)` of the v7 Ironwood bundle in the transaction verifier,
 //! on each side of NU9.
 
 use zakura_chain::{ironwood, serialization::ZcashSerialize, transaction::v7::IronwoodVariant};
 
 use super::*;
 
-/// The height at which [`nu9_network`] activates NU9, the block after [`NU8_HEIGHT`].
-const NU9_HEIGHT: Height = Height(14);
-
-/// The delivery variant of the Ironwood bundle.
-const DELIVERY: BundleKind = BundleKind::Ironwood(IronwoodVariant::Delivery);
-
-/// A network like [`network`] that activates NU9 at [`NU9_HEIGHT`].
-fn nu9_network() -> Network {
-    network_with_nu9(Some(NU9_HEIGHT))
-}
+/// The opaque payload variant of the Ironwood bundle.
+const OPAQUE_PAYLOAD: BundleKind = BundleKind::Ironwood(IronwoodVariant::OpaquePayloads);
 
 /// The transaction of [`SHIELDING_TO_IRONWOOD`], built for the block at [`NU9_HEIGHT`]
-/// of [`nu9_network`], so it commits to the NU9 branch ID.
+/// of [`network_with_nu9`], so it commits to the NU9 branch ID.
 static SHIELDING_AT_NU9: LazyLock<Signed> =
-    LazyLock::new(|| build_ironwood_shielding_at(nu9_network(), NU9_HEIGHT));
+    LazyLock::new(|| build_ironwood_shielding_at(network_with_nu9(), NU9_HEIGHT));
 
-/// `tx` with one 1,120-byte delivery entry per Ironwood action and the branch ID of
+/// `tx` with one 1,120-byte opaque payload per Ironwood action and the branch ID of
 /// `network_upgrade`, after a round trip through its encoding, as a peer sends it.
 ///
-/// The entries change the transaction's digests, so its signatures no longer verify.
-fn carrying_delivery(tx: &Transaction, network_upgrade: NetworkUpgrade) -> Transaction {
+/// The payloads change the transaction's digests, so its signatures no longer verify.
+fn carrying_opaque_payloads(tx: &Transaction, network_upgrade: NetworkUpgrade) -> Transaction {
     carrying_payloads(tx, network_upgrade, 1120)
 }
 
@@ -40,21 +32,22 @@ fn carrying_payloads(tx: &Transaction, network_upgrade: NetworkUpgrade, len: usi
         unreachable!("the fixtures are v7 transactions with an Ironwood bundle");
     };
     *upgrade = network_upgrade;
-    let entries = ironwood::Delivery::new(vec![vec![0xd1; len]; bundle.actions.len()])
-        .expect("an Ironwood bundle has an action, and the entries have one valid length");
+    let payloads =
+        ironwood::OpaquePayloads::from_payloads(vec![vec![0xd1; len]; bundle.actions.len()])
+            .expect("an Ironwood bundle has an action, and the payloads have one valid length");
     **bundle = bundle
         .as_ref()
         .clone()
-        .with_delivery(entries)
-        .expect("there is one entry per action");
-    assert!(tx.v7_bundles().contains(&DELIVERY));
+        .with_opaque_payloads(payloads)
+        .expect("there is one payload per action");
+    assert!(tx.v7_bundles().contains(&OPAQUE_PAYLOAD));
 
     let bytes = tx
         .zcash_serialize_to_vec()
         .expect("a bundle with one field per action encodes");
     bytes
         .zcash_deserialize_into()
-        .expect("Zakura decodes the delivery variant in any epoch")
+        .expect("Zakura decodes the opaque payload variant in any epoch")
 }
 
 /// The spent output of a fixture, as the known output of its block.
@@ -69,7 +62,7 @@ fn known_utxos(signed: &Signed) -> HashMap<transparent::OutPoint, transparent::O
 }
 
 /// Returns `true` if `error` is the failure of a signature over the transaction's
-/// digests, the only check that delivery fields added after signing break.
+/// digests, the only check that opaque payloads added after signing break.
 fn is_signature_failure(error: &TransactionError) -> bool {
     matches!(
         error,
@@ -77,16 +70,19 @@ fn is_signature_failure(error: &TransactionError) -> bool {
     )
 }
 
-/// NU9 activates the delivery variant, and variant 0 stays active from NU8.
+/// NU9 activates the opaque payload variant, and variant 0 stays active from NU8.
 #[test]
-fn delivery_variant_activates_at_nu9() {
+fn opaque_payload_variant_activates_at_nu9() {
     let _init_guard = zakura_test::init();
     let base = BundleKind::Ironwood(IronwoodVariant::Base);
-    assert_eq!(zip248::activation(DELIVERY), Some(NetworkUpgrade::Nu9));
+    assert_eq!(
+        zip248::activation(OPAQUE_PAYLOAD),
+        Some(NetworkUpgrade::Nu9)
+    );
     assert_eq!(zip248::activation(base), Some(NetworkUpgrade::Nu8));
     for network_upgrade in NetworkUpgrade::iter() {
         assert_eq!(
-            zip248::is_active(DELIVERY, network_upgrade),
+            zip248::is_active(OPAQUE_PAYLOAD, network_upgrade),
             network_upgrade >= NetworkUpgrade::Nu9,
             "{network_upgrade:?}"
         );
@@ -97,12 +93,12 @@ fn delivery_variant_activates_at_nu9() {
         );
     }
 
-    let before = carrying_delivery(&SHIELDING_TO_IRONWOOD.tx, NetworkUpgrade::Nu8);
+    let before = carrying_opaque_payloads(&SHIELDING_TO_IRONWOOD.tx, NetworkUpgrade::Nu8);
     assert_eq!(
         zip248::check_bundles_and_deltas(&before, NetworkUpgrade::Nu8),
-        Err(TransactionError::V7BundleNotActive(DELIVERY))
+        Err(TransactionError::V7BundleNotActive(OPAQUE_PAYLOAD))
     );
-    let after = carrying_delivery(&SHIELDING_AT_NU9.tx, NetworkUpgrade::Nu9);
+    let after = carrying_opaque_payloads(&SHIELDING_AT_NU9.tx, NetworkUpgrade::Nu9);
     assert_eq!(
         zip248::check_bundles_and_deltas(&after, NetworkUpgrade::Nu9),
         Ok(())
@@ -113,7 +109,7 @@ fn delivery_variant_activates_at_nu9() {
     );
 }
 
-/// The verifier rejects the delivery variant before NU9 with the bundle availability
+/// The verifier rejects the opaque payload variant before NU9 with the bundle availability
 /// rule, in a block and in the mempool, and from NU9 checks the transaction to its
 /// signatures, which the added fields break. Variant 0 verifies in full at NU9.
 ///
@@ -121,52 +117,52 @@ fn delivery_variant_activates_at_nu9() {
 /// proof and signature verifiers, whose batch workers run on whichever runtime first
 /// touches them, so a per-test runtime would cancel them for every later test.
 #[test]
-fn verifier_checks_the_delivery_variant_against_nu9() {
+fn verifier_checks_the_opaque_payload_variant_against_nu9() {
     let _init_guard = zakura_test::init();
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
-        let network = nu9_network();
-        block_requests_check_the_delivery_variant(&network).await;
-        mempool_requests_check_the_delivery_variant(&network).await;
+        let network = network_with_nu9();
+        block_requests_check_the_opaque_payload_variant(&network).await;
+        mempool_requests_check_the_opaque_payload_variant(&network).await;
     });
 }
 
-async fn block_requests_check_the_delivery_variant(network: &Network) {
+async fn block_requests_check_the_opaque_payload_variant(network: &Network) {
     let base = &*SHIELDING_AT_NU9;
     assert_eq!(
-        verify_in_block_of(network, base.tx.clone(), known_utxos(base), NU9_HEIGHT).await,
+        verify_in_block_on(network, base.tx.clone(), known_utxos(base), NU9_HEIGHT).await,
         Ok(Some(15_000.try_into().expect("valid")))
     );
 
-    let before = carrying_delivery(&SHIELDING_TO_IRONWOOD.tx, NetworkUpgrade::Nu8);
+    let before = carrying_opaque_payloads(&SHIELDING_TO_IRONWOOD.tx, NetworkUpgrade::Nu8);
     assert_eq!(
-        verify_in_block_of(
+        verify_in_block_on(
             network,
             before,
             known_utxos(&SHIELDING_TO_IRONWOOD),
             NU8_HEIGHT
         )
         .await,
-        Err(TransactionError::V7BundleNotActive(DELIVERY))
+        Err(TransactionError::V7BundleNotActive(OPAQUE_PAYLOAD))
     );
 
     // A transaction for NU9 in the last NU8 block commits to the wrong branch ID.
-    let after = carrying_delivery(&base.tx, NetworkUpgrade::Nu9);
+    let after = carrying_opaque_payloads(&base.tx, NetworkUpgrade::Nu9);
     assert_eq!(
-        verify_in_block_of(network, after.clone(), known_utxos(base), NU8_HEIGHT).await,
+        verify_in_block_on(network, after.clone(), known_utxos(base), NU8_HEIGHT).await,
         Err(TransactionError::WrongConsensusBranchId)
     );
 
-    let error = verify_in_block_of(network, after, known_utxos(base), NU9_HEIGHT)
+    let error = verify_in_block_on(network, after, known_utxos(base), NU9_HEIGHT)
         .await
         .expect_err("the fields were added after signing");
     assert!(is_signature_failure(&error), "{error:?}");
 }
 
-/// The mempool rejects the delivery variant before NU9 without a state lookup.
-async fn mempool_requests_check_the_delivery_variant(network: &Network) {
+/// The mempool rejects the opaque payload variant before NU9 without a state lookup.
+async fn mempool_requests_check_the_opaque_payload_variant(network: &Network) {
     use zakura_test::mock_service::MockService;
 
-    let before = carrying_delivery(&SHIELDING_TO_IRONWOOD.tx, NetworkUpgrade::Nu8);
+    let before = carrying_opaque_payloads(&SHIELDING_TO_IRONWOOD.tx, NetworkUpgrade::Nu8);
     let verifier = Verifier::new_for_tests(
         network,
         service_fn(|_| async { unreachable!("an inactive bundle fails before any lookup") }),
@@ -179,11 +175,11 @@ async fn mempool_requests_check_the_delivery_variant(network: &Network) {
         .await;
     assert_eq!(
         result.map(|_| ()),
-        Err(TransactionError::V7BundleNotActive(DELIVERY))
+        Err(TransactionError::V7BundleNotActive(OPAQUE_PAYLOAD))
     );
 
     let base = &*SHIELDING_AT_NU9;
-    let after = carrying_delivery(&base.tx, NetworkUpgrade::Nu9);
+    let after = carrying_opaque_payloads(&base.tx, NetworkUpgrade::Nu9);
     let transparent::Input::PrevOut { outpoint, .. } = after.inputs()[0] else {
         unreachable!("the fixture spends a transparent output");
     };
@@ -219,8 +215,8 @@ async fn mempool_requests_check_the_delivery_variant(network: &Network) {
 }
 
 /// A v7 coinbase transaction in the block at [`NU9_HEIGHT`] with an Ironwood bundle,
-/// with delivery fields if `delivery` is set.
-fn coinbase_with_ironwood(delivery: bool) -> Transaction {
+/// with opaque payloads if `opaque_payloads` is set.
+fn coinbase_with_ironwood(opaque_payloads: bool) -> Transaction {
     let mut tx = coinbase_at(
         NU9_HEIGHT,
         ValueDeltas {
@@ -231,12 +227,12 @@ fn coinbase_with_ironwood(delivery: bool) -> Transaction {
     );
     let mut bundle =
         super::super::ironwood_shielded_data(0, zakura_chain::orchard::Flags::ENABLE_OUTPUTS);
-    if delivery {
-        let entries = ironwood::Delivery::new(vec![[0xd1]; bundle.actions.len()])
+    if opaque_payloads {
+        let payloads = ironwood::OpaquePayloads::from_payloads(vec![[0xd1]; bundle.actions.len()])
             .expect("the fixture has an action");
         bundle = bundle
-            .with_delivery(entries)
-            .expect("there is one entry per action");
+            .with_opaque_payloads(payloads)
+            .expect("there is one payload per action");
     }
     let Transaction::V7 {
         network_upgrade,
@@ -253,8 +249,8 @@ fn coinbase_with_ironwood(delivery: bool) -> Transaction {
 
 #[test]
 fn coinbase_checks_and_relay_policy_are_independent() {
-    for delivery in [false, true] {
-        let tx = coinbase_with_ironwood(delivery);
+    for opaque_payloads in [false, true] {
+        let tx = coinbase_with_ironwood(opaque_payloads);
         assert_eq!(check::coinbase_tx_no_prevout_joinsplit_spend(&tx), Ok(()));
         assert_eq!(
             zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu9),

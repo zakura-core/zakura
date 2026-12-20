@@ -46,19 +46,19 @@ pub enum IronwoodVariant {
     #[default]
     Base,
     /// Variant 2: variant 0's effecting data followed by one entry length, `opaquePayloadLen`,
-    /// and one opaque `delivery` entry of that length per action, in action order.
+    /// and one opaque payload of that length per action, in action order.
     ///
     /// The number 2 is a prototype placeholder: variant 1 is provisionally ZIP 231's, and
     /// neither is assigned in ZIP 248 yet.
-    Delivery,
+    OpaquePayloads,
 }
 
 impl IronwoodVariant {
-    /// Returns the variant that encodes `bundle`: the delivery variant exactly when the
-    /// bundle carries delivery entries.
+    /// Returns the variant that encodes `bundle`: the opaque payload variant exactly when the
+    /// bundle carries opaque payloads.
     pub(super) fn of(bundle: &orchard::ShieldedData) -> Self {
-        if bundle.delivery().is_some() {
-            Self::Delivery
+        if bundle.opaque_payloads().is_some() {
+            Self::OpaquePayloads
         } else {
             Self::Base
         }
@@ -100,7 +100,9 @@ impl std::fmt::Display for BundleKind {
             BundleKind::Sapling => "Sapling",
             BundleKind::Orchard => "Orchard",
             BundleKind::Ironwood(IronwoodVariant::Base) => "Ironwood",
-            BundleKind::Ironwood(IronwoodVariant::Delivery) => "Ironwood with delivery fields",
+            BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => {
+                "Ironwood with opaque payloads"
+            }
             BundleKind::Fee => "Fee",
             BundleKind::Nsm => "Nsm",
         })
@@ -127,7 +129,7 @@ impl BundleKind {
     /// Every registered pair that is not in [`Self::ALL`]: the other variants of its
     /// bundle types.
     pub(super) const OTHER_VARIANTS: [BundleKind; 1] =
-        [BundleKind::Ironwood(IronwoodVariant::Delivery)];
+        [BundleKind::Ironwood(IronwoodVariant::OpaquePayloads)];
 
     /// Returns the `(bundleType, bundleVariant)` pair that identifies this bundle.
     pub fn id(self) -> (u32, u32) {
@@ -137,7 +139,7 @@ impl BundleKind {
             BundleKind::Sapling => (2, 0),
             BundleKind::Orchard => (3, 0),
             BundleKind::Ironwood(IronwoodVariant::Base) => (4, 0),
-            BundleKind::Ironwood(IronwoodVariant::Delivery) => (4, 2),
+            BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => (4, 2),
             BundleKind::Fee => (5, 0),
             BundleKind::Nsm => (6, 0),
         }

@@ -8220,9 +8220,10 @@ where
 
 /// Reads a frame's `payload_len` payload bytes.
 ///
-/// The payload holds only the bytes received, which the frame's QUIC credit
-/// hold covers ([`PayloadParts`]). A peer that announces a large frame and
-/// stalls makes the node hold only what it sent.
+/// The payload's parts hold exactly the bytes received, which the frame's QUIC
+/// credit hold covers, plus at most 3/64 of bookkeeping ([`PayloadParts`]). A
+/// peer that announces a large frame and stalls makes the node hold only what
+/// it sent.
 async fn read_frame_payload(
     recv: &mut RecvStream,
     payload_len: usize,
@@ -8259,6 +8260,10 @@ async fn read_frame_payload(
 /// capacity. One growing buffer would either keep spare capacity while it
 /// waits for the next chunk or copy every byte again at each chunk. Parts
 /// copy each byte twice: once on arrival and once when they join.
+///
+/// Every part but the last holds at least [`Self::MIN_PART_BYTES`], and the
+/// list of parts at most doubles its capacity, so the list takes at most
+/// `2 * size_of::<Vec<u8>>() / MIN_PART_BYTES` (3/64) of the bytes received.
 #[derive(Debug, Default)]
 struct PayloadParts {
     parts: Vec<Vec<u8>>,

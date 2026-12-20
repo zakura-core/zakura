@@ -83,10 +83,10 @@
 //!   IO marks `Consumer::Tx` waiting, so the pool's rule 3 holds other
 //!   consumers to their shares (`02 §5`). A body that `Consumer::Tx`'s own
 //!   cap refuses, or that `Consumer::Tx` can never hold, waits a retry delay
-//!   instead. A body the peer's part refuses is the peer's try (see the next
-//!   rule) while another holder holds the id, so only that peer is held
-//!   back. A sole holder waits a retry delay and keeps the id. A stopped
-//!   core or a pool that is off needs no memory.
+//!   instead. A body its peer's part refuses holds back that peer's session
+//!   only: the session claims nothing until a release of the peer's bodies
+//!   leaves room for that body, and the id waits for no one. A stopped core
+//!   or a pool that is off needs no memory.
 //! - **One attempt at a time.** A claim lasts from the reserve call until
 //!   the body's verdict, even if the session ends meanwhile, so no other
 //!   fetch of the same entry starts while the pool decides it. A verdict
@@ -116,12 +116,12 @@
 //!   while another holder hasn't tried, so delaying an honest holder costs
 //!   an attacker one peer per try. A peer has tried an entry when it
 //!   answered `NotFound`, reached the deadline without an answer, ended a
-//!   session with the claim out, supplied a body the pool rejected without
-//!   settling the id, or supplied a body its part of `Consumer::Tx` had no
-//!   room for while another holder held the id. What this node caused is no
-//!   try: a `NoRoom` answer, a body other consumers or `Consumer::Tx`'s own
-//!   cap left no memory for, a stopped core, a local fault, a cancelled
-//!   fetch, a reserve call given up, or an admission a pool restart erased.
+//!   session with the claim out, or supplied a body the pool rejected
+//!   without settling the id. What this node caused, or what only waits for
+//!   the peer's own bodies to be decided, is no try: a `NoRoom` answer, a
+//!   body other consumers, `Consumer::Tx`'s own cap or the peer's part of it
+//!   left no memory for, a stopped core, a local fault, a cancelled fetch, a
+//!   reserve call given up, or an admission a pool restart erased.
 //!   The table keeps the tries on the entry, by peer, for its life, so
 //!   announcing the id again or reconnecting gives no second try, and every
 //!   session of the peer drops its reference when it reads the ring. Past
@@ -141,10 +141,11 @@
 //!   beyond the id's own retry delay: a holder that has not tried claims
 //!   the id at its next free slot, after its own older ids. So two holders
 //!   can still keep an entry going for a while: one that cools keeps its
-//!   references for up to [`BASE_COOLDOWN`], and one with a deep backlog of
-//!   older ids reaches the id only after them. A late body is dropped
-//!   before it reaches the pool, and a timeout never doubles a deadline,
-//!   since that peer is not asked for the entry again.
+//!   references for up to [`BASE_COOLDOWN`], one whose part is full keeps
+//!   them until the core decides its earlier bodies, and one with a deep
+//!   backlog of older ids reaches the id only after them. A late body is
+//!   dropped before it reaches the pool, and a timeout never doubles a
+//!   deadline, since that peer is not asked for the entry again.
 //! - **A peer that leaves a request unanswered loses the session.** From
 //!   its deadline on, a request keeps its peer's slot and its answer is
 //!   dropped unread. If one more deadline passes without an answer, the
@@ -592,10 +593,9 @@ pub(crate) enum Unfunded {
     /// lease that many. The id waits a retry delay.
     OwnLimit,
     /// The peer's part of `Consumer::Tx` holds the bodies of its that the
-    /// core has not decided. Only this peer is short. While another holder
-    /// holds the id, this peer has had its try and the other may claim the
-    /// id at once. A sole holder waits a retry delay and keeps the id, so it
-    /// is asked again once its part may have room.
+    /// core has not decided. Only this peer is short, so it is no try and
+    /// holds no other holder back. The peer keeps the id, and its session
+    /// claims nothing until the IO finds room in the part for this body.
     PeerPart,
 }
 
@@ -1431,6 +1431,14 @@ impl RelayMachine {
             read = machine.tx_arrived(shared, pool, id, size, funded, now);
         });
         read
+    }
+
+    /// `session`'s peer's part of `Consumer::Tx` has room again. See
+    /// [`PeerMachine::part_freed`].
+    pub(crate) fn part_freed(&mut self, session: SessionId, now: Time) {
+        self.on(session, now, |machine, shared, pool, now| {
+            machine.part_freed(shared, pool, now);
+        });
     }
 
     /// A `NotFound` arrived.

@@ -276,6 +276,12 @@ impl Bench {
         self.took(Cause::Other);
     }
 
+    /// The IO finds room in `session`'s peer's part of `Consumer::Tx`.
+    pub(super) fn part_freed(&mut self, session: SessionId) {
+        self.machine.part_freed(session, self.now);
+        self.took(Cause::Other);
+    }
+
     /// `session`'s peer answers `NotFound` for `id`.
     pub(super) fn not_found(&mut self, session: SessionId, id: UnminedTxId) {
         self.machine.not_found(session, id, self.now);

@@ -147,7 +147,9 @@ fn one_attempt_at_a_time_then_the_next_announcer() {
 /// What this node caused is no try: after a full pool, a body this node had
 /// no memory for, or a local fault the same peer is asked again, and after a
 /// cancelled fetch it keeps the id, though its request on the wire holds it
-/// back.
+/// back. A body its peer's part had no room for is no try either: the peer
+/// keeps the id, and the other holder is asked while the peer waits for its
+/// part.
 #[test]
 fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
     /// How the first peer's attempt ends.
@@ -205,7 +207,7 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
             }
             NoRoom => {}
         }
-        let tried = !matches!(end, NoRoom | Unfunded | Fault | Cancelled);
+        let tried = !matches!(end, NoRoom | Unfunded | PartFull | Fault | Cancelled);
         assert_eq!(holds(&bench, first, id), !tried, "{end:?}: a try drops it");
         while bench.calls().is_empty() {
             assert!(bench.next(), "{end:?}: the id is asked about again");
@@ -220,47 +222,81 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
     }
 }
 
-/// F-1160: a body that its peer's part of `Consumer::Tx` has no room for is
-/// that peer's try, and holds back no other holder. The first holder's part
-/// is full when its body arrives. The second holder is asked at once, with
-/// no retry delay, and the first holder is not asked again.
+/// F-1162: a body that its peer's part of `Consumer::Tx` has no room for
+/// holds back only that peer, and is no try. The honest holder's part is
+/// full when its body arrives. The other holder, which never answers, is
+/// asked at once, with no retry delay, and its deadline is its try. Time
+/// alone asks the honest holder nothing. Once its part has room, it is
+/// asked again.
 #[test]
-fn a_full_peer_part_is_its_try_and_delays_no_other_holder() {
+fn a_full_peer_part_holds_back_only_that_peer() {
     let mut bench = Bench::new();
     let id = bench.id(0);
-    let (first, second) = (bench.join(1), bench.join(2));
-    bench.have(first, &[id]);
-    bench.have(second, &[id]);
-    bench.fetch(first, id);
+    let (honest, silent) = (bench.join(1), bench.join(2));
+    bench.have(honest, &[id]);
+    bench.have(silent, &[id]);
+    bench.fetch(honest, id);
 
-    assert!(!bench.arrived_funded(first, id, SIZE, Err(Unfunded::PeerPart)));
+    assert!(!bench.arrived_funded(honest, id, SIZE, Err(Unfunded::PeerPart)));
     assert!(bench.closes().is_empty(), "the peer did nothing wrong");
-    assert!(!holds(&bench, first, id), "the full part was its try");
-    assert_eq!(called(&bench), vec![id], "the id is asked about at once");
-    bench.fetch(second, id);
+    assert!(holds(&bench, honest, id), "a full part is no try");
+    assert_eq!(
+        called(&bench),
+        vec![id],
+        "the other holder is asked at once"
+    );
+    bench.fetch(silent, id);
+    assert!(bench.next(), "the silent holder's deadline passes");
+    assert!(!holds(&bench, silent, id), "the missed deadline is its try");
+
+    bench.tick(60 * RETRY_FIRST);
+    assert!(
+        called(&bench).is_empty(),
+        "the honest holder waits for its part"
+    );
+    bench.part_freed(honest);
+    bench.fetch(honest, id);
 }
 
-/// F-1160: a sole holder whose part of `Consumer::Tx` is full keeps the id.
-/// No other holder waits behind it, so it waits a retry delay rather than
-/// spend its try, and the same peer is asked again once its part may have
-/// room.
+/// F-1160: a sole holder whose part of `Consumer::Tx` is full keeps the id,
+/// and waits for room in its part, not for time. Once its part has room,
+/// the same peer is asked again.
 #[test]
-fn a_sole_holders_full_part_keeps_the_id_for_a_retry() {
+fn a_sole_holders_full_part_waits_for_its_part() {
     let mut bench = Bench::new();
     let id = bench.id(0);
     let holder = bench.join(1);
     bench.have(holder, &[id]);
     bench.fetch(holder, id);
-    let refused_at = bench.now;
 
     assert!(!bench.arrived_funded(holder, id, SIZE, Err(Unfunded::PeerPart)));
     assert!(holds(&bench, holder, id), "the sole holder keeps the id");
-    assert!(called(&bench).is_empty(), "the id waits a retry delay");
-    while bench.calls().is_empty() {
-        assert!(bench.next(), "the retry delay ends");
-    }
-    assert!(bench.now >= refused_at + RETRY_FIRST);
+    bench.tick(60 * RETRY_FIRST);
+    assert!(called(&bench).is_empty(), "time alone asks nothing");
+    bench.part_freed(holder);
     bench.fetch(holder, id);
+}
+
+/// A reserve call that a session made before its peer's part filled asks
+/// for nothing once granted, and is no try. The session claims the id again
+/// once its part has room.
+#[test]
+fn a_grant_after_the_part_filled_asks_for_nothing() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.id(0), bench.id(1));
+    let holder = bench.join(1);
+    bench.have(holder, &[first, second]);
+    bench.fetch(holder, first);
+    let call = bench.call(second);
+    assert!(!bench.arrived_funded(holder, first, SIZE, Err(Unfunded::PeerPart)));
+
+    let granted = bench.granted(false);
+    bench.answer(call, granted);
+    assert!(bench.asked().is_empty(), "a full part asks for nothing");
+    assert!(holds(&bench, holder, second), "the grant is no try");
+    assert!(called(&bench).is_empty(), "the session claims nothing");
+    bench.part_freed(holder);
+    assert_eq!(called(&bench), vec![first, second]);
 }
 
 /// A peer that starts cooling claims nothing until its cooldown ends, so a

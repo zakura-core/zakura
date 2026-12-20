@@ -261,10 +261,7 @@ impl PeerMachine {
     /// `funded` says whether the IO leased the body's bytes from
     /// `Consumer::Tx` and charged them to the peer's part of it (`02 §7`
     /// item 7). A body the checks pass that is not funded is dropped unread
-    /// too, as a cooling peer's is, and the peer is not charged. Memory that
-    /// other consumers or `Consumer::Tx`'s own cap hold is this node's
-    /// doing, so the peer had no try. A full part is the peer's own, so the
-    /// peer had its try if another holder holds the id.
+    /// too, as a cooling peer's is, and the peer is not charged or tried.
     pub(crate) fn tx_arrived(
         &mut self,
         shared: &mut Shared,
@@ -282,6 +279,14 @@ impl PeerMachine {
         }
         self.settle(shared, pool);
         read
+    }
+
+    /// Its peer's part of `Consumer::Tx` has room for the body it last had
+    /// no room for, so it may claim again.
+    pub(crate) fn part_freed(&mut self, shared: &mut Shared, pool: &dyn PoolView, now: Time) {
+        self.enter(shared, pool, now);
+        self.state.part_full = false;
+        self.settle(shared, pool);
     }
 
     /// The checks on a body that need only its id and size, in [`Self::tx`]'s
@@ -322,10 +327,9 @@ impl PeerMachine {
     /// Only a refusal that holds for every holder delays the id: it waits
     /// until memory frees if other consumers hold it, and a retry delay if
     /// `Consumer::Tx`'s own cap refused it. A refusal that holds for this
-    /// peer alone delays no other holder. A full part is the peer's try
-    /// while another holder holds the id, and a sole holder waits a retry
-    /// delay and keeps the id. A cooling peer claims nothing until its
-    /// cooldown ends, so its id waits for no delay and the peer keeps it.
+    /// peer alone is no try and delays no other holder: the peer keeps the
+    /// id and claims nothing until its part has room again, or until its
+    /// cooldown ends.
     fn drop_unread(
         &mut self,
         shared: &mut Shared,
@@ -357,20 +361,10 @@ impl PeerMachine {
                     .release(id, request.generation, session, now, true);
             }
             Some(Unfunded::PeerPart) => {
-                // Another holder's peer may have room, so this peer had its
-                // try and the id waits for no one. A sole holder is asked
-                // again after a retry delay, once its part may have room.
-                let own = usize::from(self.state.holds(id, request.generation));
-                let others = shared
-                    .wanted
-                    .current(id, request.generation)
-                    .is_some_and(|entry| entry.holders > own);
-                if others {
-                    self.tried(shared, id, request.generation);
-                }
+                self.state.part_full = true;
                 shared
                     .wanted
-                    .release(id, request.generation, session, now, !others);
+                    .release(id, request.generation, session, now, false);
             }
             None => {
                 shared
@@ -1602,7 +1596,8 @@ impl PeerMachine {
             Ok(granted) => {
                 wanted.room();
                 let cooling = shared.reactor.is_cooling(peer, now);
-                if still_claimed && pool.live() && !cooling {
+                let full = self.state.part_full;
+                if still_claimed && pool.live() && !cooling && !full {
                     self.state.send(pending, granted.reservation, now);
                     // Sending moves every unmissed deadline of the session.
                     for (id, request) in &self.state.requests {
@@ -1613,10 +1608,11 @@ impl PeerMachine {
                     self.reservations.insert(granted.reservation, id);
                     shared.effects.push(RelayEffect::Ask { session, id });
                 } else {
-                    // The peer started cooling, the pool turned off, or the
-                    // claim is gone: nothing is asked for. A cooling peer
-                    // claims nothing until its cooldown ends, so the id
-                    // needs no delay for it.
+                    // The peer started cooling, its part is full, the pool
+                    // turned off, or the claim is gone: nothing is asked
+                    // for. A cooling peer, or one whose part is full, claims
+                    // nothing until that ends, so the id needs no delay for
+                    // it.
                     shared.give_back(granted.reservation);
                     shared
                         .wanted
@@ -1675,7 +1671,10 @@ impl PeerMachine {
     /// The oldest id this session may claim now, if it has a free slot.
     fn next_claim(&self, shared: &Shared) -> Option<Pending> {
         let (peer, session, state) = (self.state.peer, self.session, &self.state);
-        if !shared.reactor.has_go(peer, session) || shared.reactor.is_cooling(peer, self.now) {
+        if !shared.reactor.has_go(peer, session)
+            || shared.reactor.is_cooling(peer, self.now)
+            || state.part_full
+        {
             return None;
         }
         let hello = state.hello?;

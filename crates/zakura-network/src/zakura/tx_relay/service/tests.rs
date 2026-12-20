@@ -813,7 +813,7 @@ async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
                 "the lease funds what the decode retains, then settles at the decoded size"
             );
             assert_eq!(
-                wiring.peer_tx.lock().get(&PeerKey(1)).copied(),
+                wiring.peer_tx.lock().held.get(&PeerKey(1)).copied(),
                 Some(decoded),
                 "the peer's charge settles with the lease"
             );
@@ -973,9 +973,11 @@ async fn a_short_body_from_a_cooling_peer_is_dropped_unleased() {
 /// F-901: a peer holds at most a quarter of the `Consumer::Tx` cap, and at
 /// least one largest body's arrival lease, in the bodies it delivered. A body
 /// past that is dropped unread with its reservation, and the peer is not
-/// faulted. No other peer holds the id, so the full part is no try
-/// (F-1160): the peer keeps the id, and the id waits a retry delay. Another
-/// peer's body still leases its bytes.
+/// faulted. A full part is no try and puts no delay on the id (F-1160,
+/// F-1162): the peer keeps the id, and its session claims nothing until a
+/// release leaves room in its part. Another peer's body still leases its
+/// bytes. Once the core lets go of a body that held the part, the release
+/// wakes the session, which asks for the id again.
 #[tokio::test]
 async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     let mut txs = transactions(2);
@@ -991,9 +993,9 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     // Bodies the core holds fill peer 1's part but for less than `tx_a`'s
     // arrival lease.
     let held = wiring.peer_tx.limit - body_lease(size_a) + 1;
-    let _held = wiring
+    let held = wiring
         .peer_tx
-        .try_charge(PeerKey(1), held)
+        .try_charge(PeerKey(1), held, &Arc::new(Notify::new()))
         .expect("the peer's part is empty");
     let mut full = Session::open(&wiring);
     full.deliver(hello()).await;
@@ -1015,8 +1017,12 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
             .shared
             .wanted
             .entry(id_a)
-            .is_some_and(|entry| entry.tried.is_empty() && entry.retry_delay.is_some()),
-        "the sole holder keeps the id for a retry"
+            .is_some_and(|entry| entry.tried.is_empty() && entry.retry_delay.is_none()),
+        "the peer keeps the id, and the id waits for no time"
+    );
+    assert!(
+        full.routine.machine.state.part_full,
+        "the session waits for its part"
     );
     assert_eq!(tx_leased(&memory_pool), 0);
     assert!(
@@ -1048,6 +1054,15 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     let decoded = tx_b.transaction().retained_memory_size_bytes();
     assert_eq!(reservation.tx_lease_bytes(), Some(decoded));
     assert_eq!(tx_leased(&memory_pool), decoded);
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), full.routine.part_wake.notified())
+        .await
+        .expect("the release wakes the session");
+    full.routine.part_freed();
+    assert!(!full.routine.machine.state.part_full);
+    let _refetch = grant(&mut full, &mut inbox, id_a, 3).await;
+    assert!(full.routine.machine.state.requests.contains_key(&id_a));
 }
 
 /// `02 §5`: a body that finds no memory at its arrival because block sync

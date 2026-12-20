@@ -63,7 +63,7 @@ const REACHED: &str = "reserve; ask; submit; release; fetch failed; advert; have
     verdict Rejected cached, Cooldown; verdict Rejected cached, Ban; verdict NoRoom;
     verdict LocalFault; verdict LocalFault(Stopped); request ended: body read;
     request ended: body not read; request ended: not found; request ended: session ended;
-    claim below the need;
+    claim below the need; part full;
     added; removed Mined; removed Evicted; removed Reset; removed Deactivated; refused;
     resync; pool off; pool on";
 
@@ -293,6 +293,7 @@ impl Run {
             24 | 25 => self.served(),
             26 if self.rng.one_in(2) => self.stopped_reading(),
             27 => self.memory_freed_some(),
+            28 => self.part_freed(),
             29..=34 => self.answer_call(near_end),
             35..=38 => self.verdict(near_end),
             39 => self.cancel(),
@@ -314,6 +315,9 @@ impl Run {
         });
         if claimed_below {
             self.bench.tracker.saw("claim below the need");
+        }
+        if !self.parts_full().is_empty() {
+            self.bench.tracker.saw("part full");
         }
         self.flush();
     }
@@ -491,6 +495,27 @@ impl Run {
         let room = u64::try_from(self.rng.below(4)).expect("small") * u64::from(SIZE);
         self.note(|_| format!("the reactor task finds {room} bytes free"));
         self.bench.memory_freed_up_to(room);
+    }
+
+    /// The sessions whose peer's part of `Consumer::Tx` is full.
+    fn parts_full(&self) -> Vec<SessionId> {
+        let open = self.bench.tracker.open.keys();
+        let full = |session: &&SessionId| {
+            let state = self.bench.machine.session(**session);
+            state.is_some_and(|state| state.part_full)
+        };
+        open.filter(full).copied().collect()
+    }
+
+    /// The IO finds room in a full part.
+    fn part_freed(&mut self) {
+        let full = self.parts_full();
+        if full.is_empty() {
+            return self.tick();
+        }
+        let session = self.rng.pick(&full);
+        self.note(|_| format!("{}'s part has room", session.0));
+        self.bench.part_freed(session);
     }
 
     /// A peer answers something it was not asked for.
@@ -882,6 +907,10 @@ impl Run {
             }
             if self.bench.machine.wanted().memory_wait().is_some() {
                 self.memory_freed();
+                continue;
+            }
+            if !self.parts_full().is_empty() {
+                self.part_freed();
                 continue;
             }
             self.note(|_| "time moves to the next deadline".to_owned());

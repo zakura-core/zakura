@@ -24,10 +24,7 @@ use zakura_rt::sync::{oneshot, CancellationToken, Mutex};
 
 use super::{test_memory_pool as memory_pool, tx_relay_service, MayCool, TxRelaySessions};
 use crate::{
-    zakura::{
-        memory::MemoryPool,
-        testkit::{ZakuraTestNode, ZakuraTestNodeBuilder},
-    },
+    zakura::testkit::{ZakuraTestNode, ZakuraTestNodeBuilder},
     BoxError,
 };
 
@@ -303,24 +300,12 @@ impl RelayNode {
         may_cool: MayCool,
         configure: impl FnOnce(ZakuraTestNodeBuilder) -> ZakuraTestNodeBuilder,
     ) -> Result<Self, BoxError> {
-        Self::spawn_funded(seed, pool, may_cool, memory_pool(), configure).await
-    }
-
-    /// Spawns node `seed` as [`Self::spawn_with`] does, with each fetched
-    /// body leasing its bytes from `memory`.
-    pub(super) async fn spawn_funded(
-        seed: u64,
-        pool: Option<TestPool>,
-        may_cool: MayCool,
-        memory: MemoryPool,
-        configure: impl FnOnce(ZakuraTestNodeBuilder) -> ZakuraTestNodeBuilder,
-    ) -> Result<Self, BoxError> {
         let mut builder = configure(ZakuraTestNode::builder(seed));
         let mut sessions = None;
         if let Some(pool) = &pool {
             let relay = tx_relay_service(
                 pool.handle.clone(),
-                memory,
+                memory_pool(),
                 may_cool,
                 &Default::default(),
                 Default::default(),

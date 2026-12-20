@@ -11,10 +11,8 @@
 //! and all of them once the wanted table's ring moved or claims opened up.
 //! See [`Marks`] and [`NodeEffect::reach`](super::machine::NodeEffect::reach).
 //! A session that ends hands its unanswered reserve calls and verdicts to
-//! the reactor task, which applies them to the shared state. The reactor
-//! task also waits, for every session, until `Consumer::Tx` can lease the
-//! memory that bodies short of it need. So all the rules live in the
-//! machines, and this file only moves data.
+//! the reactor task, which applies them to the shared state. So all the
+//! rules live in the machines, and this file only moves data.
 
 use std::{fmt, future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 
@@ -31,7 +29,7 @@ use zakura_node_services::mempool::port::{
     Verdict as PortVerdict,
 };
 use zakura_rt::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{mpsc, CancellationToken, Mutex, Notify},
     task,
     time::{self, Instant},
@@ -82,16 +80,15 @@ struct PeerTxBytes {
 struct Parts {
     /// The bytes each peer holds.
     held: HashMap<PeerKey, u64>,
-    /// The peers whose last body found no room: the bytes it needed, and
-    /// the wake of the routine that waits for them. A body's lease fits an
-    /// empty part, so a peer that found no room holds bytes. Each of its
-    /// leases ends, so a release wakes it once the bytes fit.
-    waiting: HashMap<PeerKey, (u64, Arc<Notify>)>,
+    /// The peers whose part refused a body since their last release. A peer
+    /// is refused only while it holds bytes, so a release always follows.
+    full: HashSet<PeerKey>,
 }
 
 impl PeerTxBytes {
     /// A tally that lets each peer hold a quarter of `memory_pool`'s
-    /// `Consumer::Tx` cap, and at least one largest body's arrival lease.
+    /// `Consumer::Tx` cap, and at least one largest body's arrival lease,
+    /// so a peer that holds nothing can always deliver a body.
     fn new(memory_pool: &MemoryPool) -> Self {
         let cap = memory_pool.snapshot().consumers[Consumer::Tx.index()].cap;
         Self {
@@ -100,17 +97,17 @@ impl PeerTxBytes {
         }
     }
 
-    /// Charges `bytes` to `peer`. If that would take the peer past the
-    /// limit, returns `None` and notifies `wake` once a release leaves room
-    /// for `bytes`.
-    fn try_charge(&self, peer: PeerKey, bytes: u64, wake: &Arc<Notify>) -> Option<TxCharge> {
+    /// Charges `bytes` to `peer`, or returns `None` if that would take the
+    /// peer past the limit and notes the peer's part full until its next
+    /// release.
+    fn try_charge(&self, peer: PeerKey, bytes: u64) -> Option<TxCharge> {
         let mut parts = self.lock();
         let total = parts
             .held
             .get(&peer)
             .map_or(bytes, |held| held.saturating_add(bytes));
         if total > self.limit {
-            parts.waiting.insert(peer, (bytes, wake.clone()));
+            parts.full.insert(peer);
             return None;
         }
         parts.held.insert(peer, total);
@@ -119,6 +116,12 @@ impl PeerTxBytes {
             peer,
             bytes,
         })
+    }
+
+    /// Whether `peer`'s part refused a body and none of its bytes were
+    /// released since.
+    fn is_full(&self, peer: PeerKey) -> bool {
+        self.lock().full.contains(&peer)
     }
 
     /// Locks the tally.
@@ -151,27 +154,19 @@ impl TxCharge {
         self.release(excess);
     }
 
-    /// Takes `bytes` off the peer's tally, and wakes the routine that waits
-    /// for room in the peer's part once what it needs fits.
+    /// Takes `bytes` off the peer's tally, which leaves its part with room.
     fn release(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
         let mut parts = self.tally.lock();
-        let mut left = 0;
         if let Some(held) = parts.held.get_mut(&self.peer) {
             *held = held.saturating_sub(bytes);
-            left = *held;
-            if left == 0 {
+            if *held == 0 {
                 parts.held.remove(&self.peer);
             }
         }
-        let fits = |(need, _): &(u64, Arc<Notify>)| left.saturating_add(*need) <= self.tally.limit;
-        if parts.waiting.get(&self.peer).is_some_and(fits) {
-            if let Some((_, wake)) = parts.waiting.remove(&self.peer) {
-                wake.notify_one();
-            }
-        }
+        parts.full.remove(&self.peer);
     }
 }
 
@@ -197,18 +192,16 @@ struct TxLease {
 impl TxLease {
     /// Leases `bytes` of `wiring`'s `Consumer::Tx` for a body that `peer`
     /// sent on connection `conn`, and charges them to the peer's part.
-    /// Returns why not if either has no room. A full part notifies
-    /// `part_wake` once it has room for `bytes`.
+    /// Returns why not if either has no room.
     fn take(
         wiring: &Wiring,
         peer: PeerKey,
         conn: ZakuraConnId,
         bytes: u64,
-        part_wake: &Arc<Notify>,
     ) -> Result<Self, Unfunded> {
         let charge = wiring
             .peer_tx
-            .try_charge(peer, bytes, part_wake)
+            .try_charge(peer, bytes)
             .ok_or(Unfunded::PeerPart)?;
         let lease = wiring
             .memory_pool
@@ -219,72 +212,42 @@ impl TxLease {
 
     /// Settles the lease and its charge at what `body` holds decoded, or at
     /// its wire bytes if more, since the core checks the lease against those
-    /// (`mem-7`). The arrival lease funds the wire bytes and the most their
-    /// decoded transaction can retain ([`body_lease`]), so the decoded body
-    /// retains nothing the lease does not fund, and this gives back the rest.
-    /// The decode's transient scratch is not leased (see [`body_lease`]).
+    /// (`mem-7`), and returns the bytes the lease holds. The arrival lease
+    /// funds the wire bytes and the most their decode can retain
+    /// ([`body_lease`]), so this gives back the rest. The decode's transient
+    /// scratch is not leased.
     ///
-    /// A body that decodes past its arrival lease grows the lease and its
-    /// charge instead, and gets why not if the peer's part or `Consumer::Tx`
-    /// has no room. The node drops a body it can't cover. A refetch of the
-    /// body leases all of its decoded bytes again, so a refusal from
-    /// `Consumer::Tx` returns the lease's bytes and asks the pool about all of
-    /// `decoded`. A full part notifies `part_wake` once it has room for the
-    /// growth.
-    fn cover_decoded(&mut self, body: &UnminedTx, part_wake: &Arc<Notify>) -> Result<(), Unfunded> {
+    /// A body that decoded past its arrival lease, which the bound rules
+    /// out, grows the lease and its charge instead, and gets `None` if the
+    /// peer's part or `Consumer::Tx` has no room.
+    fn settle_decoded(&mut self, body: &UnminedTx) -> Option<u64> {
         let decoded = body.transaction().retained_memory_size_bytes();
         let settled = decoded.max(u64::try_from(body.size()).unwrap_or(u64::MAX));
-        if settled < self.lease.bytes() {
+        if settled <= self.lease.bytes() {
             self.lease.shrink_to(settled);
             self.charge.shrink_to(settled);
-            return Ok(());
-        }
-        let extra = decoded.saturating_sub(self.lease.bytes());
-        if extra > 0 {
-            let more = self
-                .charge
-                .tally
-                .try_charge(self.charge.peer, extra, part_wake)
-                .ok_or(Unfunded::PeerPart)?;
-            if self.lease.try_grow_to(decoded).is_err() {
-                self.lease.shrink_to(0);
-                return Err(shortfall(self.lease.pool(), decoded));
-            }
+        } else {
+            let extra = settled - self.lease.bytes();
+            let more = self.charge.tally.try_charge(self.charge.peer, extra)?;
+            self.lease.try_grow_to(settled).ok()?;
             self.charge.absorb(more);
         }
-        Ok(())
+        Some(self.lease.bytes())
     }
 }
 
 /// Why `memory_pool`'s `Consumer::Tx` refused a body's lease of `bytes`,
-/// read again under the pool's lock (`02 §5`). The read arms the consumer's
-/// notifier.
+/// read again under the pool's lock (`02 §5`).
 ///
-/// The consumer's own cap and its share for a consumer that can't borrow
-/// are its own limits. A request larger than the consumer can ever lease
-/// would be one too, but no body's lease is: `Consumer::Tx`'s floor is one
-/// largest body's arrival lease. When the read finds the bytes, another
-/// lease released them after the refusal, and the reactor's wait for them
-/// ends at its first check.
+/// Its own cap, or its share for a consumer that can't borrow, refuses as
+/// [`Unfunded::OwnLimit`]: waiting for other consumers can't help. Other
+/// consumers' use of the pool refuses as [`Unfunded::Contended`]. When the
+/// read finds the bytes, another lease released them after the refusal,
+/// which the retry delay covers as a contended refusal.
 fn shortfall(memory_pool: &MemoryPool, bytes: u64) -> Unfunded {
     match memory_pool.poll_available(Consumer::Tx, bytes) {
-        Err(Refusal::OwnLimit(_) | Refusal::Final(_)) => Unfunded::OwnLimit(bytes),
-        Ok(()) | Err(Refusal::Contended(_)) => Unfunded::Contended(bytes),
-    }
-}
-
-/// Resolves once `memory_pool`'s `Consumer::Tx` can lease `bytes` more. Each
-/// check arms the consumer's notifier first, so no release between the
-/// check and the wait goes unheard.
-async fn tx_memory(memory_pool: &MemoryPool, bytes: u64) {
-    loop {
-        let notified = memory_pool.notifier(Consumer::Tx).notified();
-        zakura_rt::pin!(notified);
-        notified.as_mut().enable();
-        if memory_pool.poll_available(Consumer::Tx, bytes).is_ok() {
-            return;
-        }
-        notified.await;
+        Err(Refusal::OwnLimit(_) | Refusal::Final(_)) => Unfunded::OwnLimit,
+        Ok(()) | Err(Refusal::Contended(_)) => Unfunded::Contended,
     }
 }
 
@@ -354,28 +317,27 @@ struct Node {
     shared: Shared,
     /// Each live session's handle.
     sessions: HashMap<SessionId, Handle>,
-    /// Marks `Consumer::Tx` waiting on pool contention while the wanted
-    /// table is short of memory. See [`Self::mark_tx_waiting`].
+    /// The pool whose `Consumer::Tx` leases relayed bodies.
+    memory_pool: MemoryPool,
+    /// Marks `Consumer::Tx` waiting while the wanted table holds an id whose
+    /// body other consumers' use of the pool refused. See
+    /// [`Self::mark_tx_waiting`].
     tx_wait: Option<PoolWaitToken>,
-    /// Wakes the reactor task to read the wanted table's memory wait again.
-    /// A wake before the reactor waits is kept, so none is lost.
-    memory_wake: Arc<Notify>,
-    /// The wanted table's memory wait as of the last [`route`], which wakes
-    /// the reactor task when it changes.
-    memory_wait: Option<u64>,
 }
 
 impl Node {
-    /// Marks `memory_pool`'s `Consumer::Tx` waiting while the wanted table is
-    /// short of memory (`WantedIds::short_of_memory`), and stops once it
-    /// isn't (`02 §5`). Rule 3 then holds the consumers above their shares
-    /// back for `Consumer::Tx` while it is below its share. A body refused
-    /// by `Consumer::Tx`'s own cap, or by its peer's part, marks nothing.
-    fn mark_tx_waiting(&mut self, memory_pool: &MemoryPool) {
+    /// Marks `Consumer::Tx` waiting while an id waits its retry delay after
+    /// other consumers' use of the pool refused its body
+    /// (`WantedIds::short_of_memory`), and stops once none does. A caller
+    /// that retries a refused `try_acquire` holds a wait token meanwhile, so
+    /// the pool's rule 3 holds consumers at or above their shares back for
+    /// `Consumer::Tx` (`02 §5`). A refusal by `Consumer::Tx`'s own cap, or by
+    /// a peer's part, marks nothing.
+    fn mark_tx_waiting(&mut self) {
         if !self.shared.wanted.short_of_memory() {
             self.tx_wait = None;
         } else if self.tx_wait.is_none() {
-            self.tx_wait = Some(memory_pool.wait_token(Consumer::Tx));
+            self.tx_wait = Some(self.memory_pool.wait_token(Consumer::Tx));
         }
     }
 }
@@ -495,9 +457,8 @@ impl TxRelayService {
                 short_id_key: u64::from_le_bytes(key),
             }),
             sessions: HashMap::default(),
+            memory_pool: memory_pool.clone(),
             tx_wait: None,
-            memory_wake: Arc::new(Notify::new()),
-            memory_wait: None,
         };
         let (handoff, handed) = mpsc::unbounded_channel();
         let wiring = Wiring {
@@ -523,7 +484,6 @@ impl TxRelayService {
             run_reactor(
                 wiring.node.clone(),
                 wiring.pool.reader(),
-                wiring.memory_pool.clone(),
                 wiring.may_cool.clone(),
                 wiring.base,
                 handed,
@@ -939,9 +899,6 @@ struct Routine {
     /// Wakes this routine to look again: for its mail, a moved ring, or
     /// claims that opened up.
     wake: Arc<Notify>,
-    /// Wakes this routine once its peer's part of `Consumer::Tx` has room
-    /// for the body it last had no room for. See [`PeerTxBytes`].
-    part_wake: Arc<Notify>,
     io: SessionIo,
     /// The session's cancellation, which stops its writers too.
     cancel: CancellationToken,
@@ -1004,7 +961,6 @@ impl Routine {
                 },
             );
             count_sessions(node);
-            node.mark_tx_waiting(&wiring.memory_pool);
             let effects = std::mem::take(&mut node.shared.effects);
             let wakes = route(node, marks, Some(machine.session()));
             (machine, effects, wakes)
@@ -1025,7 +981,6 @@ impl Routine {
             wiring,
             remote_ip,
             wake,
-            part_wake: Arc::new(Notify::new()),
             io,
             cancel,
             rtt,
@@ -1065,7 +1020,6 @@ impl Routine {
         self.after_step();
         while !self.machine.is_ended() {
             let wake = self.wake.clone();
-            let part_wake = self.part_wake.clone();
             let deadline = self.next_wake();
             zakura_rt::select! {
                 () = self.cancel.cancelled() => break,
@@ -1093,7 +1047,6 @@ impl Routine {
                 }
                 Some(report) = self.io.reports.recv() => self.writer_report(report),
                 () = wake.notified() => self.tick(),
-                () = part_wake.notified() => self.part_freed(),
                 () = time::sleep_until(deadline) => self.tick(),
             }
             self.after_step();
@@ -1143,7 +1096,10 @@ impl Routine {
                 self.machine.read_mail(&mut node.shared, &view, mail);
             }
             let result = input(&mut self.machine, &mut node.shared, &view, now);
-            node.mark_tx_waiting(&self.wiring.memory_pool);
+            let peer = self.machine.state.peer;
+            if self.machine.part_full() && !self.wiring.peer_tx.is_full(peer) {
+                self.machine.part_freed(&mut node.shared, &view, now);
+            }
             let effects = std::mem::take(&mut node.shared.effects);
             #[cfg(zakura_sim)]
             self.report_step(&node.shared, &effects);
@@ -1181,12 +1137,6 @@ impl Routine {
             }),
             None => self.step(|machine, shared, pool, now| machine.tick(shared, pool, now)),
         }
-    }
-
-    /// The peer's part of `Consumer::Tx` has room for the body this session
-    /// last had no room for, so the session may claim again.
-    fn part_freed(&mut self) {
-        self.step(|machine, shared, pool, now| machine.part_freed(shared, pool, now));
     }
 
     /// The connection's round-trip time, if a report is due, and when the
@@ -1324,17 +1274,15 @@ impl Routine {
             TxRelayMessage::Tx { id, body } => {
                 // A frame's body is at most the data stream's cap.
                 let size = u32::try_from(body.len()).unwrap_or(u32::MAX);
-                // The body leases its wire bytes and the most they can decode
-                // to as it arrives, and holds the lease until the core decides
-                // it (`02 §7` item 7, `mem-7`). The machine drops a body this
-                // node has no memory for.
+                // The body leases its bytes and the most they decode to as it
+                // arrives, before it decodes, and holds them until the core
+                // decides it (`02 §7` item 7, `mem-7`). The machine drops a
+                // body this node has no memory for.
                 let reservation = self.reserved_for(id);
-                // A body with no reservation is late or unrequested, and the
-                // machine reads neither.
-                let unleased = Err(Unfunded::OwnLimit(body_lease(size)));
-                let funded = reservation.map_or(unleased, |reservation| {
-                    self.lease_body(id, reservation, size)
-                });
+                let funding = reservation
+                    .ok_or(Unfunded::OwnLimit)
+                    .and_then(|id| self.lease_body(id, size).map(|lease| (id, lease)));
+                let funded = funding.as_ref().map(|_| ()).map_err(|reason| *reason);
                 // The body is judged as of when it arrived, before and after
                 // it decodes. A body on time when it came is not late because
                 // its decode took time, and its supplier keeps the exemption
@@ -1345,42 +1293,32 @@ impl Routine {
                     machine.tx_arrived(shared, pool, id, size, funded, arrived)
                 });
                 if !read {
-                    // A body the machine dropped gives its lease back now.
-                    if let Some(reservation) = reservation {
-                        self.tx_leases.remove(&reservation);
-                    }
                     return;
                 }
+                // The blocking task can outlive the session during shutdown.
+                // It owns the lease until it returns the decoded body.
+                let (reservation, lease) = funding.expect("the machine reads only funded bodies");
                 // Decoding checks the body's curve points and `UnminedTx`
                 // hashes it, so both run on the blocking pool, outside the
                 // shared lock, and this routine waits for its peer's one body.
                 let decoded = task::spawn_blocking_named("tx-relay-decode", move || {
                     let mut bytes = body.as_slice();
-                    match Transaction::zcash_deserialize_bounded(&mut bytes) {
+                    let decoded = match Transaction::zcash_deserialize_bounded(&mut bytes) {
                         Ok(transaction) if bytes.is_empty() => Some(UnminedTx::from(transaction)),
                         _ => None,
-                    }
+                    };
+                    (decoded, lease)
                 })
                 .await;
                 // A decode is cancelled only when the runtime shuts down.
-                let Ok(decoded) = resume_task_panic(decoded) else {
+                let Ok((decoded, lease)) = resume_task_panic(decoded) else {
                     return;
                 };
                 match decoded {
                     Some(body) => {
-                        // The lease settles at the decoded body's bytes before
-                        // the machine hands the body to the core. A body that
-                        // decodes past its lease finds no room for the rest,
-                        // in `Consumer::Tx` or the peer's part, by this node's
-                        // doing: the machine drops the body, which charges no
-                        // one, and the id is fetched again later.
-                        let funded = reservation
-                            .and_then(|reservation| self.tx_leases.get_mut(&reservation))
-                            .map_or(Err(Unfunded::OwnLimit(body_lease(size))), |fetch| {
-                                fetch.cover_decoded(&body, &self.part_wake)
-                            });
+                        self.tx_leases.insert(reservation, lease);
                         self.step(|machine, shared, pool, _| {
-                            machine.tx(shared, pool, id, body, funded, exempt, arrived);
+                            machine.tx(shared, pool, id, body, exempt, arrived);
                         });
                     }
                     None => {
@@ -1422,52 +1360,29 @@ impl Routine {
             }
             PoolResult::TxLeaseEnded { reservation } => {
                 self.tx_leases.remove(&reservation);
+                if self.machine.part_full() {
+                    // The step looks whether its peer's part has room now.
+                    self.step(|_, _, _, _| {});
+                }
             }
             PoolResult::Done => {}
         }
     }
 
-    /// Leases `Consumer::Tx` bytes for the body of `id`, `size` bytes on the
-    /// wire, that arrived for the fetch under `reservation`, charges them to
-    /// the peer's part, and holds the lease until the core ends it. Returns
-    /// why not if it did not.
-    ///
-    /// The lease covers the body's wire bytes and the most their decoded
-    /// transaction can retain ([`body_lease`]), or all the decoded bytes of
-    /// an earlier body of the id if more (`Memory::lease`), before the body
-    /// decodes. The pool then decides the whole body under the rule that the
-    /// memory wait asked about. Leasing less and growing it after the decode
-    /// could pass that wait and still be refused, so the id would be fetched
-    /// again for the same refusal, and the decoded body would retain memory
-    /// no lease funds.
-    fn lease_body(
-        &mut self,
-        id: UnminedTxId,
-        reservation: ReservationId,
-        size: u32,
-    ) -> Result<(), Unfunded> {
-        let bytes = self
-            .machine
-            .state
-            .requests
-            .get(&id)
-            .map_or(body_lease(size), |request| {
-                let node = self.wiring.node.lock().expect("the node is never poisoned");
-                node.shared.wanted.lease(id, request.generation, size)
-            });
+    /// Charge the arrival lease to the peer and watch for the core's release.
+    fn lease_body(&mut self, reservation: ReservationId, size: u32) -> Result<TxLease, Unfunded> {
         let Some(held) = self.reservations.get_mut(&reservation) else {
-            return Err(Unfunded::OwnLimit(bytes));
+            // The machine finds the fetch late and drops the body first.
+            return Err(Unfunded::OwnLimit);
         };
         let peer = self.machine.state.peer;
-        let conn = self.io.connection.1;
-        let lease = TxLease::take(&self.wiring, peer, conn, bytes, &self.part_wake)?;
+        let lease = TxLease::take(&self.wiring, peer, self.io.connection.1, body_lease(size))?;
         let ended = held.take_tx_lease_end();
-        self.tx_leases.insert(reservation, lease);
         self.calls.push(Box::pin(async move {
             ended.ended().await;
             PoolResult::TxLeaseEnded { reservation }
         }));
-        Ok(())
+        Ok(lease)
     }
 
     /// The reservation of the request out for `id`, while it holds one.
@@ -1718,12 +1633,15 @@ impl Routine {
                 let Some(mut reservation) = self.take_reservation(reservation) else {
                     return;
                 };
-                // The machine submits only a body whose decoded bytes the
-                // routine leased.
+                // The lease settles at the decoded body's bytes before the
+                // core holds it. A body its arrival lease did not cover and
+                // no room could grow it for is this node's doing: it is
+                // dropped with a `NoRoom` verdict, which charges no one, and
+                // the id is fetched again later.
                 let leased = self
                     .tx_leases
-                    .get(&reservation.id())
-                    .map(|fetch| fetch.lease.bytes());
+                    .get_mut(&reservation.id())
+                    .and_then(|fetch| fetch.settle_decoded(&body));
                 let Some(bytes) = leased else {
                     self.calls.push(Box::pin(async move {
                         PoolResult::Verdict {
@@ -1919,15 +1837,11 @@ fn closers(
 /// reaches, and returns the wakes the step owes, by the machine's rules:
 /// each session an effect reaches, and every session but `stepped` once
 /// [`Marks::wake_all`] says so. `stepped` read the ring in its own step.
-/// The reactor task wakes too once the wanted table's memory wait changed,
-/// since it alone waits for that memory.
+/// Every step that changes the shared state routes, so the wait mark on
+/// `Consumer::Tx` follows the wanted table here.
 fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Vec<Arc<Notify>> {
+    node.mark_tx_waiting();
     let mut wakes = Vec::new();
-    let memory_wait = node.shared.wanted.memory_wait();
-    if memory_wait != node.memory_wait {
-        node.memory_wait = memory_wait;
-        wakes.push(node.memory_wake.clone());
-    }
     for effect in std::mem::take(&mut node.shared.node) {
         let live = node.sessions.iter();
         let (to, mail) = effect.reach(live.map(|(session, handle)| (*session, handle.peer)));
@@ -1956,13 +1870,10 @@ fn count_sessions(node: &Node) {
 
 /// The reactor task: answers the reserve calls and verdicts of sessions
 /// that ended, as they arrive. A grant goes straight back, and a verdict's
-/// charge reaches its peer's live sessions. While the service or a routine
-/// lives, it also waits until `Consumer::Tx` can lease what the bodies
-/// short of memory need, so no routine waits for that memory.
+/// charge reaches its peer's live sessions.
 async fn run_reactor(
     node: Arc<Mutex<Node>>,
     pool: PoolReader,
-    memory_pool: MemoryPool,
     may_cool: MayCool,
     base: Instant,
     mut handed: mpsc::UnboundedReceiver<Handoff>,
@@ -1970,18 +1881,7 @@ async fn run_reactor(
     let mut calls: Calls = FuturesUnordered::new();
     let mut tx_leases: HashMap<ReservationId, TxLease> = HashMap::default();
     let mut open = true;
-    let memory_wake = node
-        .lock()
-        .expect("the node is never poisoned")
-        .memory_wake
-        .clone();
     loop {
-        let memory_wait = node
-            .lock()
-            .expect("the node is never poisoned")
-            .shared
-            .wanted
-            .memory_wait();
         zakura_rt::select! {
             batch = handed.recv(), if open => match batch {
                 Some(batch) => {
@@ -1990,42 +1890,16 @@ async fn run_reactor(
                 }
                 None => open = false,
             },
-            // The memory wait changed: read it again.
-            () = memory_wake.notified(), if open => {}
-            () = tx_memory(&memory_pool, memory_wait.unwrap_or(0)),
-                if open && memory_wait.is_some() => memory_freed(&node, &memory_pool),
             Some(result) = calls.next(), if !calls.is_empty() => {
                 if let PoolResult::TxLeaseEnded { reservation } = result {
                     tx_leases.remove(&reservation);
                     continue;
                 }
                 let now = Instant::now().saturating_duration_since(base);
-                ended_result(&node, &pool, &memory_pool, &may_cool, result, now);
+                ended_result(&node, &pool, &may_cool, result, now);
             }
             else => return,
         }
-    }
-}
-
-/// `Consumer::Tx` can lease what the smallest waiting body needs. Each id
-/// whose next body fits now may be claimed again, as the pool decides a
-/// lease. Moving them back in line wakes every session to fetch them. The
-/// others keep waiting, and the reactor task waits for the next need.
-fn memory_freed(node: &Arc<Mutex<Node>>, memory_pool: &MemoryPool) {
-    let wakes = {
-        let mut node = node.lock().expect("the node is never poisoned");
-        let node = &mut *node;
-        let marks = Marks::of(&node.shared);
-        let claimers = node.shared.reactor.fetchers();
-        node.shared.wanted.memory_freed(
-            |need| memory_pool.poll_available(Consumer::Tx, need).is_ok(),
-            claimers,
-        );
-        node.mark_tx_waiting(memory_pool);
-        route(node, marks, None)
-    };
-    for wake in wakes {
-        wake.notify_one();
     }
 }
 
@@ -2033,7 +1907,6 @@ fn memory_freed(node: &Arc<Mutex<Node>>, memory_pool: &MemoryPool) {
 fn ended_result(
     node: &Arc<Mutex<Node>>,
     pool: &PoolReader,
-    memory_pool: &MemoryPool,
     may_cool: &MayCool,
     result: PoolResult,
     now: Time,
@@ -2071,7 +1944,6 @@ fn ended_result(
             }
             PoolResult::Cancelled { .. } | PoolResult::TxLeaseEnded { .. } | PoolResult::Done => {}
         }
-        node.mark_tx_waiting(memory_pool);
         let effects = std::mem::take(&mut node.shared.effects);
         let closes = closers(node, &effects, None);
         let wakes = route(node, marks, None);

@@ -175,11 +175,6 @@ impl Reactor {
         self.go.get(&peer) == Some(&session)
     }
 
-    /// The sessions that may announce and fetch, one per peer.
-    pub(crate) fn fetchers(&self) -> impl Iterator<Item = SessionId> + '_ {
-        self.go.values().copied()
-    }
-
     /// Whether `peer` has a session.
     pub(crate) fn has_sessions(&self, peer: PeerKey) -> bool {
         self.sessions.contains_key(&peer)

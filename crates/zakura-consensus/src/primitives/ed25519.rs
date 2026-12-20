@@ -142,7 +142,8 @@ impl Verifier {
         // Correctness: Do CPU-intensive work on a dedicated thread, to avoid blocking other futures.
         //
         // We don't care about execution order here, because this method is only called on drop.
-        tokio::task::block_in_place(|| rayon::spawn_fifo(|| Self::verify(batch, tx)));
+        let verify = super::retaining_work(move || Self::verify(batch, tx));
+        tokio::task::block_in_place(|| rayon::spawn_fifo(verify));
     }
 
     /// Flush the batch using a thread pool, and return the result via the channel.

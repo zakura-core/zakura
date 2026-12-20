@@ -68,32 +68,25 @@
 //!   outstanding requests end by their deadlines or bodies, and nothing goes
 //!   back to the core. An `Inactive` answer while the snapshot shows an
 //!   active pool waits a retry delay, so a missed restart costs one delay.
-//! - **A body short of memory waits for memory.** The IO leases a body's
-//!   bytes from `Consumer::Tx` when it arrives, before it decodes the body,
-//!   and settles the lease at the decoded size once the body decodes. It
-//!   drops a body it can't fund unread, with no try, no charge and no
-//!   retry delay. When other consumers or `Consumer::Tx`'s own leases hold
-//!   the memory, the id keeps its place in line, and no holder whose body
-//!   needs as much claims it until the IO finds that `Consumer::Tx` can
-//!   lease that much. A body needs its wire bytes and the most they can
-//!   decode to ([`body_lease`]), or all of its decoded bytes once a body of
-//!   it decoded past that. A body refused before it decoded proves no size,
-//!   so a holder that announced less may still claim the id. Memory that
-//!   frees wakes only the ids whose need fits. While an id waits for memory
-//!   other consumers hold, or a session claims it to fetch it again after
-//!   it did, the IO marks `Consumer::Tx` waiting, so the pool's rule 3 holds
-//!   other consumers to their shares (`02 §5`). A wait on `Consumer::Tx`'s
-//!   own leases marks nothing, since only their release makes room.
-//!   `Consumer::Tx` can hold any body: its floor is one largest body's
-//!   arrival lease. A body its peer's part refuses holds back that peer's
-//!   session only: the session claims nothing until a release of the peer's
-//!   bodies leaves room for that body, and the id waits for no one. A
-//!   stopped core or a pool that is off needs no memory.
 //! - **One attempt at a time.** A claim lasts from the reserve call until
 //!   the body's verdict, even if the session ends meanwhile, so no other
 //!   fetch of the same entry starts while the pool decides it. A verdict
 //!   acts only on the entry its body was fetched for and releases only its
 //!   own claim.
+//! - **A body leases its memory when it arrives.** A fetch leases nothing
+//!   and adds no receive credit. The IO leases a body's wire bytes and the
+//!   most they can decode to ([`body_lease`]) from `Consumer::Tx` when it
+//!   arrives, charged to its peer's quarter of that cap, and settles both at
+//!   the decoded size. The core holds the lease until it decides the body
+//!   and the last verification work that holds its bytes ends (`02 §7`
+//!   item 7). A body the IO could not lease is dropped unread, with no try
+//!   and no charge ([`Unfunded`]). When `Consumer::Tx` refused it, the id
+//!   waits a retry delay, and while a refusal by other consumers' use of
+//!   the pool stands, the IO marks `Consumer::Tx` waiting, so the pool's
+//!   rule 3 holds those consumers to their shares (`02 §5`). When the
+//!   peer's quarter refused it, the id waits for nothing, so another holder
+//!   may fetch it at once, and the session claims nothing more until a lease
+//!   of its peer ends.
 //! - **One request limit, counted once.** Ids reserving, requested or
 //!   awaiting a verdict on a session, plus the reserve calls and unsettled
 //!   submissions its peer's ended sessions left, stay within the session's
@@ -119,16 +112,14 @@
 //!   an attacker one peer per try. A peer has tried an entry when it
 //!   answered `NotFound`, reached the deadline without an answer, ended a
 //!   session with the claim out, or supplied a body the pool rejected
-//!   without settling the id. What this node caused, or what only waits for
-//!   the peer's own bodies to be decided, is no try: a `NoRoom` answer, a
-//!   body other consumers, `Consumer::Tx`'s own cap or the peer's part of it
-//!   left no memory for, a stopped core, a local fault, a cancelled fetch, a
-//!   reserve call given up, or an admission a pool restart erased.
-//!   The table keeps the tries on the entry, by peer, for its life, so
-//!   announcing the id again or reconnecting gives no second try, and every
-//!   session of the peer drops its reference when it reads the ring. Past
-//!   [`TRIED_PER_ENTRY`] peers at an entry it forgets the oldest one with no
-//!   session left, and none while every
+//!   without settling the id. What this node caused is no try: a `NoRoom`
+//!   answer, a body this node had no memory for, a stopped core, a local
+//!   fault, a cancelled fetch, a reserve call given up, or an admission a
+//!   pool restart erased. The table keeps
+//!   the tries on the entry, by peer, for its life, so announcing the id
+//!   again or reconnecting gives no second try, and every session of the
+//!   peer drops its reference when it reads the ring. Past [`TRIED_PER_ENTRY`] peers at an entry
+//!   it forgets the oldest one with no session left, and none while every
 //!   one is connected. So a peer can try an entry again only after it
 //!   disconnected and that many others tried it, and its new session is
 //!   younger than every holder that waited, which goes first. Each try
@@ -143,11 +134,10 @@
 //!   beyond the id's own retry delay: a holder that has not tried claims
 //!   the id at its next free slot, after its own older ids. So two holders
 //!   can still keep an entry going for a while: one that cools keeps its
-//!   references for up to [`BASE_COOLDOWN`], one whose part is full keeps
-//!   them until the core decides its earlier bodies, and one with a deep
-//!   backlog of older ids reaches the id only after them. A late body is
-//!   dropped before it reaches the pool, and a timeout never doubles a
-//!   deadline, since that peer is not asked for the entry again.
+//!   references for up to [`BASE_COOLDOWN`], and one with a deep backlog of
+//!   older ids reaches the id only after them. A late body is dropped
+//!   before it reaches the pool, and a timeout never doubles a deadline,
+//!   since that peer is not asked for the entry again.
 //! - **A peer that leaves a request unanswered loses the session.** From
 //!   its deadline on, a request keeps its peer's slot and its answer is
 //!   dropped unread. If one more deadline passes without an answer, the
@@ -298,9 +288,9 @@ use zakura_node_services::mempool::port::{
 };
 use zakura_rt::collections::HashMap;
 
-pub(crate) use self::session::PeerMachine;
 #[cfg(test)]
-use self::{peer::Hello, wanted::Memory};
+use self::peer::Hello;
+pub(crate) use self::session::PeerMachine;
 use self::{
     peer::{PeerState, ReadyKey},
     reactor::{Reactor, Recorded},
@@ -569,37 +559,29 @@ pub(crate) enum Verdict {
 }
 
 /// The bytes a body of `size` wire bytes leases at its arrival: its wire
-/// bytes and the most its decoded transaction can retain, since both exist
-/// until the decode ends. The IO gives back the rest once the body decodes.
-///
-/// The lease covers what the decode retains, not its transient scratch. A v7
-/// body's decode copies each bundle into a `RawBundle`, and `UnminedTx::from`
-/// encodes a v7 transaction again to measure it. That scratch is not leased.
+/// bytes and the most its decode can retain, since both exist until the
+/// decode ends. The decode then allocates nothing the lease does not fund.
+/// The IO gives back the rest once the body decodes.
 pub(crate) fn body_lease(size: u32) -> u64 {
     u64::from(size).saturating_add(transaction::Transaction::max_retained_memory_size_bytes(
         size.into(),
     ))
 }
 
-/// Why the IO could not lease a body's bytes from `Consumer::Tx`, which
-/// holds every fetched body from its arrival (`02 §5`, `02 §7` item 7).
+/// Why the IO could not lease an arriving body's bytes (`02 §7` item 7).
+/// Each is this node's doing, so the body is dropped unread with no try and
+/// no charge.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Unfunded {
-    /// Other consumers hold the memory, and the body's lease needs this
-    /// many bytes: what `WantedIds::lease` gives at its arrival, or all of
-    /// its decoded bytes if it decodes past that. The id waits until
-    /// `Consumer::Tx` can lease them, for every holder whose body needs as
-    /// much, and marks `Consumer::Tx` waiting meanwhile.
-    Contended(u64),
-    /// `Consumer::Tx`'s own leases fill its cap, and the body's lease needs
-    /// this many bytes, as for [`Self::Contended`]. The id waits the same
-    /// way, but marks nothing: only `Consumer::Tx`'s own releases make room
-    /// (`02 §5`).
-    OwnLimit(u64),
-    /// The peer's part of `Consumer::Tx` holds the bodies of its that the
-    /// core has not decided. Only this peer is short, so it is no try and
-    /// holds no other holder back. The peer keeps the id, and its session
-    /// claims nothing until the IO finds room in the part for this body.
+    /// Other consumers' use of the pool left `Consumer::Tx` no room. Waiting
+    /// helps: the IO marks `Consumer::Tx` waiting while the id waits its
+    /// retry delay (`02 §5` rule 3).
+    Contended,
+    /// `Consumer::Tx` is at its own cap. Only the core deciding bodies helps,
+    /// so the id waits its retry delay and nothing is marked.
+    OwnLimit,
+    /// The peer's quarter of `Consumer::Tx` is full. Its own bodies hold it,
+    /// so the session claims nothing until one of its peer's leases ends.
     PeerPart,
 }
 
@@ -1402,25 +1384,16 @@ impl RelayMachine {
         });
     }
 
-    /// A `Tx` arrived answering the request for `id`, carrying `body`, and
-    /// the IO could lease its decoded bytes unless `funded` says why not.
-    /// See [`PeerMachine::tx`].
-    pub(crate) fn tx(
-        &mut self,
-        session: SessionId,
-        id: UnminedTxId,
-        body: UnminedTx,
-        funded: Result<(), Unfunded>,
-        now: Time,
-    ) {
+    /// A `Tx` arrived answering the request for `id`, carrying `body`.
+    pub(crate) fn tx(&mut self, session: SessionId, id: UnminedTxId, body: UnminedTx, now: Time) {
         let exempt = self.exempt.contains(&session);
         self.on(session, now, |machine, shared, pool, now| {
-            machine.tx(shared, pool, id, body, funded, exempt, now);
+            machine.tx(shared, pool, id, body, exempt, now);
         });
     }
 
     /// A `Tx` for `id` with a body of `size` bytes arrived, not yet decoded,
-    /// and the IO could lease its bytes unless `funded` says why not. See
+    /// and the IO leased its bytes, or says why not. See
     /// [`PeerMachine::tx_arrived`].
     pub(crate) fn tx_arrived(
         &mut self,
@@ -1437,12 +1410,20 @@ impl RelayMachine {
         read
     }
 
-    /// `session`'s peer's part of `Consumer::Tx` has room again. See
+    /// One of `session`'s peer's `Consumer::Tx` leases ended. See
     /// [`PeerMachine::part_freed`].
     pub(crate) fn part_freed(&mut self, session: SessionId, now: Time) {
         self.on(session, now, |machine, shared, pool, now| {
             machine.part_freed(shared, pool, now);
         });
+    }
+
+    /// Whether `session` claims nothing until its peer's part frees. See
+    /// [`PeerMachine::part_full`].
+    pub(crate) fn part_full(&self, session: SessionId) -> bool {
+        self.machines
+            .get(&session)
+            .is_some_and(PeerMachine::part_full)
     }
 
     /// A `NotFound` arrived.
@@ -1491,18 +1472,6 @@ impl RelayMachine {
     }
 
     // Inputs from the node and the pool.
-
-    /// The service's reactor task found that memory freed for bodies that
-    /// waited for it. The ids whose next body `fits` move back in line,
-    /// which wakes every session. See [`WantedIds::memory_freed`].
-    pub(crate) fn memory_freed(&mut self, now: Time, fits: impl FnMut(u64) -> bool) {
-        self.now = self.now.max(now);
-        let marks = Marks::of(&self.shared);
-        let claimers = self.shared.reactor.fetchers();
-        self.shared.wanted.memory_freed(fits, claimers);
-        let woken = self.owe(marks, None);
-        self.wake(woken);
-    }
 
     /// Time passed: each session with something due by now wakes, as its
     /// routine's timer does.
@@ -1981,7 +1950,7 @@ impl RelayMachine {
                 assert!(once.insert(pending.id), "relay/one-reference-per-id");
                 let tried = entry.tried.contains(&state.peer);
                 assert!(!tried, "relay/one-try-per-peer");
-                if entry.claim.is_none() && !entry.memory.blocks(pending.size) {
+                if entry.claim.is_none() {
                     claimable.insert(pending.id, ready_key(entry));
                 }
             }
@@ -2016,39 +1985,12 @@ impl RelayMachine {
             assert_eq!(entry.holders, counted.unwrap_or(0), "relay/holder-count");
             let alive = entry.holders > 0 || entry.claim.is_some();
             assert!(alive, "relay/entry-held-or-claimed");
-            // Only a holder whose body needs less than a waiting entry's need
-            // claims it.
-            if let (Memory::Waiting { .. }, Some(claim)) = (entry.memory, entry.claim) {
-                let state = self.machines.get(&claim).map(|machine| &machine.state);
-                let size = state.and_then(|state| {
-                    let reserving = state.reserving.get(id).map(|call| call.pending.size);
-                    reserving.or_else(|| state.requests.get(id).map(|request| request.size))
-                });
-                let below = size.is_some_and(|size| !entry.memory.blocks(size));
-                assert!(below, "relay/memory-wait-claimed-below-its-need");
-            }
         }
-        let waiting: Vec<u64> = wanted
+        let contended = wanted
             .entries()
-            .filter_map(|(_, entry)| match entry.memory {
-                Memory::Waiting { need, .. } => Some(need),
-                _ => None,
-            })
-            .collect();
-        let refetching: Vec<_> = wanted
-            .entries()
-            .filter(|(_, entry)| matches!(entry.memory, Memory::Refetching { .. }))
-            .collect();
-        let unclaimed = refetching.iter().filter(|(_, entry)| entry.claim.is_none());
-        let marking = wanted.entries().filter(|(_, entry)| entry.memory.marks());
-        let counts = (marking.count(), waiting.len(), unclaimed.count());
-        assert_eq!(wanted.memory_counts(), counts, "relay/memory-counts");
-        let smallest = waiting.iter().min().copied();
-        assert_eq!(
-            wanted.memory_wait(),
-            smallest,
-            "relay/memory-wait-is-the-smallest-need"
-        );
+            .filter(|(_, entry)| entry.contended)
+            .count();
+        assert_eq!(wanted.contended_count(), contended, "relay/contended-count");
 
         // One attempt at a time: each attempt holds its entry's claim, and
         // each claim covers one attempt. A body awaiting its verdict has one
@@ -2190,15 +2132,11 @@ fn ready_key(entry: &Entry) -> ReadyKey {
 
 /// Files `id` in `state` if its session may claim it now, apart from timing
 /// and its own calls, and unfiles it otherwise. It may when the session
-/// holds the current entry pending, nobody claims it, and its peer's body
-/// does not wait for memory.
+/// holds the current entry pending and nobody claims it.
 fn file(state: &mut PeerState, wanted: &WantedIds, id: UnminedTxId) {
-    let claimable = wanted.entry(id).filter(|entry| {
-        let pending = state.pending.of(id);
-        let pending = pending.filter(|pending| pending.generation == entry.generation);
-        let fetchable = pending.is_some_and(|pending| !entry.memory.blocks(pending.size));
-        entry.claim.is_none() && fetchable
-    });
+    let claimable = wanted
+        .entry(id)
+        .filter(|entry| entry.claim.is_none() && state.pending.holds(id, entry.generation));
     match claimable {
         Some(entry) => state.pending.file(id, ready_key(entry)),
         None => state.pending.unfile(id),

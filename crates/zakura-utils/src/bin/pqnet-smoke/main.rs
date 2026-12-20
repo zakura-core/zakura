@@ -1040,8 +1040,8 @@ fn check_funding_fields(
     Ok(())
 }
 
-/// Checks the spend's verbose `pqvin`: one input spending `pq_outpoint` with `unlock`, and
-/// no `pqvout`.
+/// Checks the spend's verbose `pqvin`: one individually authorized input spending
+/// `pq_outpoint` with `unlock`, and no `pqvout`.
 fn check_spend_fields(verbose: &Value, pq_outpoint: OutPoint, unlock: &Script) -> Result<()> {
     let pqvin: Vec<Value> = field(verbose, "pqvin")?;
     let expected = json!([{
@@ -1049,6 +1049,7 @@ fn check_spend_fields(verbose: &Value, pq_outpoint: OutPoint, unlock: &Script) -
         "vout": pq_outpoint.index,
         "sequence": u32::MAX,
         "scriptSig": { "hex": hex::encode(unlock.as_raw_bytes()) },
+        "sighashVariant": "individual",
     }]);
     ensure!(
         Value::Array(pqvin.clone()) == expected,
@@ -1413,6 +1414,7 @@ mod tests {
                 "txid": outpoint().hash.to_string(),
                 "vout": 1,
                 "scriptSig": { "hex": "02abcd" },
+                "sighashVariant": "individual",
                 "sequence": 4_294_967_295u32,
             }],
         });

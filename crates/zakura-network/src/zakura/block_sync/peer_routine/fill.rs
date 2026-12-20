@@ -212,6 +212,19 @@ enum PublishOutcome {
 }
 
 impl PeerRoutine {
+    /// Run a fill pass unless this peer's outbound queue is full. A full queue
+    /// publishes nothing, so the routine waits for the queue, not the pool.
+    pub(super) fn fill_unless_outbound_full(&mut self) -> Option<FillReport> {
+        if self.io.session.outbound_capacity() > 0 {
+            return Some(self.try_fill());
+        }
+        self.gc_skipped_outstanding();
+        // A wait token would hold other consumers back for this routine
+        // until the queue drains (rule 3, `02 §5`).
+        self.io.release_pool_wait();
+        None
+    }
+
     /// Fill this peer's available slots in a single pass, letting the byte budget
     /// (re-checked by each attempt's funding) be the congestion window.
     ///

@@ -150,9 +150,6 @@ pub(crate) struct WantedIds {
     /// How many entries wait for memory with each need, in bytes, smallest
     /// first. See [`Memory::Waiting`].
     waiting: BTreeMap<u64, usize>,
-    /// The bytes that the next bodies of [`Memory::Refetching`] entries
-    /// need, summed. Those bodies come before any waiting entry's.
-    refetching: u64,
 }
 
 /// What a routine reads from the ring.
@@ -338,43 +335,28 @@ impl WantedIds {
         self.end_claim(id, generation, session, now, false, false);
     }
 
-    /// Memory freed for waiting entries' bodies. The waiting entries move,
-    /// smallest need first and then in line, while `fits` says the freed
-    /// memory holds their needs together with those of the entries fetched
-    /// again before them. Each entry that moves may be claimed again where
-    /// it stood in line, and stays [`Memory::Refetching`] until a claim on
-    /// it ends or a body of it is submitted. The others keep waiting.
+    /// Memory freed for waiting entries' bodies. Each entry whose need
+    /// `fits` may be claimed again where it stood in line, and stays
+    /// [`Memory::Refetching`] until a claim on it ends or a body of it is
+    /// submitted. The others keep waiting.
     ///
-    /// `fits` is asked about each running total until it says no. A pool's
-    /// room fits every total up to some size, so the totals past the first
-    /// that doesn't fit don't fit either.
+    /// The wake keeps no memory for the entries it moves. Each body's lease
+    /// decides at its arrival, so an entry that no session can fetch, or
+    /// whose peer withholds its body, holds no other entry back. A body that
+    /// arrives after the room is gone waits again.
+    ///
+    /// `fits` is asked about each need, smallest first, until it says no.
+    /// A pool's room fits every need up to some size, so the needs past the
+    /// first that doesn't fit don't fit either.
     pub(crate) fn memory_freed(&mut self, mut fits: impl FnMut(u64) -> bool) {
-        if self.waiting.is_empty() {
+        let needs = self.waiting.keys().copied();
+        let Some(largest) = needs.take_while(|need| fits(*need)).last() else {
             return;
-        }
-        let mut waiting: Vec<(u64, u64, UnminedTxId)> = self
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| match entry.memory {
-                Memory::Waiting(need) => Some((need, entry.order, *id)),
-                Memory::Fine | Memory::Refetching(_) => None,
-            })
-            .collect();
-        waiting.sort_unstable_by_key(|(need, order, _)| (*need, *order));
-        let mut total = self.refetching;
-        for (need, _, id) in waiting {
-            total = total.saturating_add(need);
-            if !fits(total) {
-                break;
-            }
-            let entry = self
-                .entries
-                .get_mut(&id)
-                .expect("the waiting entry was just read from the table");
-            let was = std::mem::replace(&mut entry.memory, Memory::Refetching(need));
-            self.recount(was, Memory::Refetching(need));
-            self.note(id);
-        }
+        };
+        self.move_memory(|memory| match memory {
+            Memory::Waiting(need) if need <= largest => Some(Memory::Refetching(need)),
+            _ => None,
+        });
     }
 
     /// Nothing is fetched now, so no entry is short of memory, and a waiting
@@ -434,12 +416,9 @@ impl WantedIds {
     }
 
     /// The fewest bytes `Consumer::Tx` must be able to lease before a
-    /// waiting entry's body can fit, if an entry waits for memory. The
-    /// bodies of [`Memory::Refetching`] entries come first, so their needs
-    /// count too.
+    /// waiting entry's body can fit, if an entry waits for memory.
     pub(crate) fn memory_wait(&self) -> Option<u64> {
-        let need = self.waiting.keys().next()?;
-        Some(self.refetching.saturating_add(*need))
+        self.waiting.keys().next().copied()
     }
 
     /// Counts an entry whose memory went from `was` to `now`.
@@ -460,15 +439,6 @@ impl WantedIds {
         }
         if let Memory::Waiting(need) = now {
             *self.waiting.entry(need).or_default() += 1;
-        }
-        if let Memory::Refetching(need) = was {
-            self.refetching = self
-                .refetching
-                .checked_sub(need)
-                .expect("an entry fetched again is counted");
-        }
-        if let Memory::Refetching(need) = now {
-            self.refetching += need;
         }
     }
 

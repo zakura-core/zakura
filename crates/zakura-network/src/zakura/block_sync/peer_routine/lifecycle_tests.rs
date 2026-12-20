@@ -214,6 +214,52 @@ async fn a_late_body_that_clears_the_probe_cap_republishes_free_slots() {
     );
 }
 
+/// A routine parked on its sequencer handoff can't fill, so the park ends its
+/// memory wait (rule 3, `02 §5`). A handoff that doesn't park keeps it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_parked_handoff_ends_the_memory_wait() {
+    use crate::zakura::memory::Consumer;
+    for parks in [false, true] {
+        let Probe {
+            mut routine,
+            mut outbound,
+            blocks,
+            ..
+        } = probe(1);
+        routine.try_fill();
+        outbound.recv().await.unwrap();
+        let pool = routine.io.memory_pool.clone();
+        let waiting = || pool.snapshot().consumers[Consumer::BlockSync.index()].waiting;
+        routine.io.pool_wait = Some((
+            Consumer::BlockSync,
+            Some(pool.wait_token(Consumer::BlockSync)),
+        ));
+        let (sender, _receiver) = mpsc::channel(1);
+        let slot = sender.clone().reserve_owned().await.unwrap();
+        routine.io.sequencer_input = sender;
+        if !parks {
+            drop(slot);
+            deliver(&mut routine, BlockSyncMessage::Block(blocks[0].clone())).await;
+            assert_eq!(routine.io.pool_wait_consumer(), Some(Consumer::BlockSync));
+            assert!(waiting(), "a handoff that didn't park keeps the wait");
+            continue;
+        }
+        let frame = BlockSyncMessage::Block(blocks[0].clone())
+            .encode_frame()
+            .unwrap();
+        let mut guard = block_sync_guard();
+        let mut handoff = Box::pin(routine.handle_frame(&mut guard, frame));
+        assert!(futures::poll!(&mut handoff).is_pending());
+        assert!(!waiting(), "a parked routine doesn't wait on the pool");
+        drop(slot);
+        tokio::time::timeout(Duration::from_secs(1), handoff)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(routine.io.pool_wait_consumer(), None);
+    }
+}
+
 /// How a body waiting for its sequencer slot stops waiting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaitEnd {

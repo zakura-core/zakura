@@ -1986,17 +1986,21 @@ impl RelayMachine {
                 _ => None,
             })
             .collect();
-        let refetching = wanted
+        let refetching: Vec<u64> = wanted
             .entries()
-            .filter(|(_, entry)| matches!(entry.memory, Memory::Refetching(_)))
-            .count();
-        let counts = (waiting.len() + refetching, waiting.len());
+            .filter_map(|(_, entry)| match entry.memory {
+                Memory::Refetching(need) => Some(need),
+                _ => None,
+            })
+            .collect();
+        let counts = (waiting.len() + refetching.len(), waiting.len());
         assert_eq!(wanted.memory_counts(), counts, "relay/memory-counts");
-        let smallest = waiting.iter().min().copied();
+        let refetched_needs = refetching.iter().sum::<u64>();
+        let smallest = waiting.iter().min().map(|need| refetched_needs + need);
         assert_eq!(
             wanted.memory_wait(),
             smallest,
-            "relay/memory-wait-is-the-smallest-need"
+            "relay/memory-wait-is-the-smallest-need-after-the-refetches"
         );
 
         // One attempt at a time: each attempt holds its entry's claim, and

@@ -11,7 +11,10 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
 };
 use zakura_node_services::block_memory::BlockHandle;
@@ -65,6 +68,42 @@ pub struct SemanticBlockVerifier<S, V> {
     prepared_candidates: prepared::PreparedCandidateCache,
     receipt_orders: receipt::ReceiptRegistry,
     committed_chains: Option<zs::WatchReceiver<zs::NonFinalizedState>>,
+    /// Number of non-proposal block commits (`Commit` / `CommitMined`) currently
+    /// running semantic verification, used to preempt speculative
+    /// `ServerTemplate` preparations so they do not stall live blocks on Rayon.
+    active_commits: Arc<AtomicUsize>,
+}
+
+/// Keeps `active_commits` elevated for the duration of a live block verification.
+struct ActiveCommitGuard(Arc<AtomicUsize>);
+
+impl ActiveCommitGuard {
+    fn acquire(active_commits: &Arc<AtomicUsize>) -> Self {
+        active_commits.fetch_add(1, Ordering::Release);
+        Self(Arc::clone(active_commits))
+    }
+}
+
+impl Drop for ActiveCommitGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Bounds how many transaction verifications a speculative `ServerTemplate`
+/// preparation keeps in flight at once. Enough to saturate the Rayon pool when
+/// the node is idle, while bounding the FIFO work ahead of an arriving peer
+/// block when preempted.
+fn server_template_tx_concurrency() -> usize {
+    rayon::current_num_threads().clamp(4, 16).saturating_mul(2)
+}
+
+fn server_template_preempted_error() -> VerifyBlockError {
+    VerifyBlockError::Block {
+        source: BlockError::Other(
+            "server template preparation preempted by block commit".to_owned(),
+        ),
+    }
 }
 
 /// Block verification errors.
@@ -422,6 +461,7 @@ where
             prepared_candidates: Default::default(),
             receipt_orders: Default::default(),
             committed_chains: None,
+            active_commits: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -481,6 +521,7 @@ where
         let mut transaction_verifier = self.transaction_verifier.clone();
         let network = self.network.clone();
         let prepared_candidates = self.prepared_candidates.clone();
+        let active_commits = self.active_commits.clone();
 
         // We don't include the block hash, because it's likely already in a parent span
         let span = tracing::debug_span!("block", height = ?block.coinbase_height());
@@ -508,6 +549,16 @@ where
                     Request::Prepare { source, .. } => (None, Some(*source)),
                     Request::Commit(_) | Request::CheckProposal(_) => (None, None),
                 };
+                let _active_commit = (!request.is_proposal())
+                    .then(|| ActiveCommitGuard::acquire(&active_commits));
+                let is_server_template =
+                    prepared_source == Some(PreparedCandidateSource::ServerTemplate);
+                let is_preempted = || {
+                    is_server_template && active_commits.load(Ordering::Acquire) > 0
+                };
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
+                }
                 // Check that this block is actually a new block.
                 tracing::trace!("checking that block is not already in state");
                 let pending_commit_deadline =
@@ -633,6 +684,9 @@ where
                 // The Merkle root check needs only transaction IDs. Authorizing data is hashed
                 // after it and after the quick checks, so a body that does not match its
                 // header, or fails a cheap rule, never has its proofs and signatures hashed.
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
+                }
                 let transaction_hashes = block.view().transaction_hashes();
                 check::merkle_root_validity(&network, &block, &transaction_hashes)?;
                 let check::CoinbaseSummary {
@@ -651,6 +705,9 @@ where
                 // and the state's authorizing-data check. Offload onto Rayon when the block
                 // carries post-quantum inputs, so hashing up to ~2 MB of PQ unlock scripts
                 // never blocks a Tokio worker thread.
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
+                }
                 let auth_data_digests = if block
                     .view()
                     .transactions()
@@ -775,6 +832,10 @@ where
                     .zip(block.transactions())
                     .partition(|(_, tx)| tx.has_shielded_data());
 
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
+                }
+
                 // Flush the shielded batches once this block's shielded transactions have queued
                 // their items, instead of after every transaction starts. See `primitives::flush`.
                 // Keep this guard after `known_outpoint_hashes` so its `Drop` removes the
@@ -783,7 +844,31 @@ where
                     primitives::flush::BlockFlush::register(&known_outpoint_hashes, shielded.len())
                 });
 
-                for (transaction_id, transaction) in shielded.into_iter().chain(transparent) {
+                // Returning the first error abandons the checks still running, and abandoning a
+                // check does not stop the batch work it already dispatched. A server template's
+                // caller reads this response as the signal that the block's verification is over,
+                // and bounds its speculative work on that, so this path must not report completion
+                // while nested work continues. Every other caller keeps failing fast: they do not
+                // account for the compute, and an invalid block should cost as little as possible.
+                let account_for_dispatched_work = is_server_template;
+                // Keep all shielded transactions inside the initial window so `BlockFlush`
+                // flushes their batches immediately rather than waiting on a windowed refill.
+                let tx_concurrency_limit = if is_server_template {
+                    server_template_tx_concurrency().max(shielded.len())
+                } else {
+                    usize::MAX
+                };
+                let mut pending_txs = shielded.into_iter().chain(transparent);
+                let mut first_error = None;
+
+                while async_checks.len() < tx_concurrency_limit {
+                    if is_preempted() {
+                        first_error.get_or_insert_with(server_template_preempted_error);
+                        break;
+                    }
+                    let Some((transaction_id, transaction)) = pending_txs.next() else {
+                        break;
+                    };
                     let rsp = transaction_verifier
                         .ready()
                         .await
@@ -799,8 +884,6 @@ where
                         });
                     async_checks.push(rsp);
                 }
-                // Free the outputs as soon as the last transaction check finishes with them.
-                drop(parent_utxos);
                 tracing::trace!(len = async_checks.len(), "built async tx checks");
 
                 // Get the transaction results back from the transaction verifier.
@@ -808,21 +891,6 @@ where
                 // Sum up some block totals from the transaction responses.
                 let mut sigops: u32 = 0;
                 let mut block_transaction_fees = Ok(Amount::zero());
-
-                // Returning the first error abandons the checks still running, and abandoning a
-                // check does not stop the batch work it already dispatched. A server template's
-                // caller reads this response as the signal that the block's verification is over,
-                // and bounds its speculative work on that, so this path must not report completion
-                // while nested work continues. Every other caller keeps failing fast: they do not
-                // account for the compute, and an invalid block should cost as little as possible.
-                let account_for_dispatched_work = matches!(
-                    request,
-                    Request::Prepare {
-                        source: PreparedCandidateSource::ServerTemplate,
-                        ..
-                    }
-                );
-                let mut first_error = None;
 
                 use futures::StreamExt;
                 // Collect results outside Tokio's cooperative budget. Each result is a channel
@@ -832,6 +900,26 @@ where
                 // result and still yields whenever no result is ready.
                 while let Some(result) = tokio::task::unconstrained(async_checks.next()).await {
                     tracing::trace!(?result, remaining = async_checks.len());
+                    if first_error.is_none() {
+                        if is_preempted() {
+                            first_error = Some(server_template_preempted_error());
+                        } else if let Some((transaction_id, transaction)) = pending_txs.next() {
+                            let rsp = transaction_verifier
+                                .ready()
+                                .await
+                                .expect("transaction verifier is always ready")
+                                .call(tx::Request::Block {
+                                    transaction_id,
+                                    transaction,
+                                    known_outpoint_hashes: known_outpoint_hashes.clone(),
+                                    known_utxos: known_utxos.clone(),
+                                    parent_utxos: parent_utxos.clone(),
+                                    height,
+                                    time: block.header().time,
+                                });
+                            async_checks.push(rsp);
+                        }
+                    }
                     let response = match result {
                         Ok(response) => response,
                         Err(error) => {
@@ -890,9 +978,14 @@ where
                         block_transaction_fees += miner_fee;
                     }
                 }
+                // Free the outputs as soon as the last transaction check finishes with them.
+                drop(parent_utxos);
 
                 if let Some(error) = first_error {
                     return Err(error);
+                }
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
                 }
 
                 // Check the summed block totals

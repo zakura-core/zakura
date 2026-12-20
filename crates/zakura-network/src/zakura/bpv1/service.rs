@@ -31,9 +31,9 @@ use zakura_rt::{
 use super::{
     assemble::assemble_for_verifier,
     blocks::{
-        peer_tiebreak, BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockStep, BlockTable,
-        FallbackReason, MetaEnvelope, PartProofKey, PartSource, PullPeerState, StripeJob,
-        VerifierVerdict,
+        peer_tiebreak, BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockPhase, BlockStep,
+        BlockTable, FallbackReason, MetaEnvelope, PartProofKey, PartSource, PullPeerState,
+        StripeJob, VerifierVerdict,
     },
     close::{Bpv1CloseCause, Bpv1CloseRow},
     codec::{coding_threads, decode_and_check_stripe, encode_body, CoderPool},
@@ -60,7 +60,7 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
         route_peer_output, BlockRoute, Broadcast, PeerRoute,
     },
-    stripe_gate::StripeJobGate,
+    stripe_gate::{StripeJobGate, VerificationGuard},
     tree::{verify_part_proof, VerifiedPart},
     unknown_parent::{
         check_binding_and_height, check_proof_of_work, check_target_bound, target_bound_applies,
@@ -752,8 +752,17 @@ impl SharedNode {
             self.track_uploads(&event);
             record_block_event(&event);
         }
+        // Reserve verification guards before spawning any output in this step so
+        // `StripeJob::Check` emitted alongside `SubmitVerifier` waits until
+        // verification finishes instead of competing on the shared Rayon pool.
+        let mut verification_guards: VecDeque<VerificationGuard> = step
+            .outputs
+            .iter()
+            .filter(|output| matches!(output, BlockOutput::SubmitVerifier { .. }))
+            .map(|_| self.stripe_jobs.begin_verification())
+            .collect();
         for output in step.outputs {
-            self.execute_block_output(output);
+            self.execute_block_output(output, &mut verification_guards);
         }
     }
 
@@ -768,7 +777,11 @@ impl SharedNode {
         }
     }
 
-    fn execute_block_output(self: &Arc<Self>, output: BlockOutput) {
+    fn execute_block_output(
+        self: &Arc<Self>,
+        output: BlockOutput,
+        verification_guards: &mut VecDeque<VerificationGuard>,
+    ) {
         if let BlockOutput::MetaRejected {
             block_id,
             peer,
@@ -798,12 +811,16 @@ impl SharedNode {
                     self.driver_tx.send(DriverMsg::WakeTick);
                 }
             }
-            BlockRoute::Shell(output) => self.run_shell_output(output),
+            BlockRoute::Shell(output) => self.run_shell_output(output, verification_guards),
         }
     }
 
     /// Runs one [`BlockRoute::Shell`] output.
-    fn run_shell_output(self: &Arc<Self>, output: BlockOutput) {
+    fn run_shell_output(
+        self: &Arc<Self>,
+        output: BlockOutput,
+        verification_guards: &mut VecDeque<VerificationGuard>,
+    ) {
         match output {
             BlockOutput::AdmitHeader {
                 work_id,
@@ -921,6 +938,21 @@ impl SharedNode {
                 metrics::counter!("zakura.p2p.bpv1.stripe.jobs", "kind" => label).increment(1);
                 drop(task::spawn_named("bpv1-stripe-job", async move {
                     let _permit = node.stripe_jobs.acquire(kind).await;
+                    if matches!(kind, StripeJob::Check)
+                        && matches!(
+                            node.lock_table().block_phase(&block_id),
+                            None | Some(BlockPhase::Retired | BlockPhase::Fallback)
+                        )
+                    {
+                        drop(held);
+                        node.drive(BlockInput::StripeJobDone {
+                            work_id,
+                            block_id,
+                            stripe,
+                            result: Err(()),
+                        });
+                        return;
+                    }
                     tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
                         "stripe_job_started");
                     let started = Instant::now();
@@ -954,10 +986,15 @@ impl SharedNode {
                 stripe_sources,
             } => {
                 let node = Arc::clone(self);
+                let verification_guard = verification_guards.pop_front().expect(
+                    "dispatch_block_step reserved one verification guard per SubmitVerifier output",
+                );
                 drop(task::spawn_named("bpv1-assemble-verify", async move {
+                    let verification_guard = verification_guard;
                     // The lease covers the assembled block until its verdict.
                     // Without one, the block falls back as a local limit.
                     let Some(assembled_lease) = node.memory.lease(ASSEMBLED_BLOCK_BYTES) else {
+                        drop(verification_guard);
                         node.drive(BlockInput::VerifierVerdict {
                             work_id,
                             block_id,
@@ -997,6 +1034,8 @@ impl SharedNode {
                         }
                         Ok(None) => VerifierVerdict::RootMismatch,
                     };
+                    // Validation work is finished; release deferred stripe checks now.
+                    drop(verification_guard);
                     tracing::info!(target: "bpv1_measure", %block_id, ?verdict, "bpv1_verifier_result");
                     // The verdict frees the block's slot, so the lease ends
                     // first and the slot's next block finds it free.

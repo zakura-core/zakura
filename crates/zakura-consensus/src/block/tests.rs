@@ -1424,6 +1424,110 @@ async fn unchanged_server_template_polls_reuse_the_prepared_candidate() {
     assert_eq!(proposal_calls.load(Ordering::Relaxed), 2);
 }
 
+/// Speculative `ServerTemplate` preparation must preempt immediately when a live
+/// block commit is in flight so it does not compete on the shared Rayon pool,
+/// and the preemption error must not condemn the template.
+#[tokio::test]
+async fn server_template_preparation_preempts_when_commit_is_active() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let _init_guard = zakura_test::init();
+    let network = Network::Mainnet;
+    let candidate = Arc::new(
+        Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..])
+            .expect("the genesis block deserializes"),
+    );
+    let mut live_block = (*candidate).clone();
+    Arc::make_mut(&mut live_block.header).previous_block_hash = block::Hash([7; 32]);
+    let live_block = Arc::new(live_block);
+    let live_hash = live_block.hash();
+
+    let commit_entered = Arc::new(Notify::new());
+    let release_commit = Arc::new(Notify::new());
+    let transaction_calls = Arc::new(AtomicUsize::new(0));
+    let proposal_calls = Arc::new(AtomicUsize::new(0));
+
+    let transaction = service_fn({
+        let transaction_calls = transaction_calls.clone();
+        move |request| {
+            transaction_calls.fetch_add(1, Ordering::Relaxed);
+            async move { Ok::<_, BoxError>(accept_block_transaction(request)) }
+        }
+    });
+    let state = service_fn({
+        let commit_entered = commit_entered.clone();
+        let release_commit = release_commit.clone();
+        let proposal_calls = proposal_calls.clone();
+        move |request: zs::Request| {
+            let commit_entered = commit_entered.clone();
+            let release_commit = release_commit.clone();
+            let proposal_calls = proposal_calls.clone();
+            async move {
+                match request {
+                    zs::Request::KnownBlock(hash) if hash == live_hash => {
+                        commit_entered.notify_one();
+                        release_commit.notified().await;
+                        Ok::<_, BoxError>(zs::Response::KnownBlock(Some(zs::KnownBlock::BestChain)))
+                    }
+                    zs::Request::KnownBlock(_) => Ok(zs::Response::KnownBlock(None)),
+                    zs::Request::CheckBlockProposalValidity(_) => {
+                        proposal_calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(zs::Response::ValidBlockProposal)
+                    }
+                    other => panic!("preemption test received unexpected state request: {other:?}"),
+                }
+            }
+        }
+    });
+
+    let mut verifier = SemanticBlockVerifier::new(
+        &network,
+        crate::transaction::boxed_state(state),
+        crate::transaction::boxed_transaction_verifier(transaction),
+    );
+
+    // Start a live `Request::Commit` and pause it inside state lookup.
+    let commit_fut = verifier
+        .ready()
+        .await
+        .expect("the verifier is ready")
+        .call(Request::Commit(live_block.into()));
+    let commit_task = tokio::spawn(commit_fut);
+    commit_entered.notified().await;
+
+    // While that commit is active, a `ServerTemplate` prepare yields before
+    // dispatching any transactions and does not condemn the template.
+    let err = verifier
+        .ready()
+        .await
+        .expect("the verifier is ready")
+        .call(Request::Prepare {
+            block: candidate.clone().into(),
+            source: PreparedCandidateSource::ServerTemplate,
+        })
+        .await
+        .expect_err("server template preparation must yield while a live commit is active");
+    assert!(
+        !err.rejects_template(),
+        "preemption must not reject the mining template: {err:?}"
+    );
+    assert_eq!(
+        transaction_calls.load(Ordering::Relaxed),
+        0,
+        "preempted template must dispatch no transaction checks"
+    );
+    assert_eq!(proposal_calls.load(Ordering::Relaxed), 0);
+
+    // Release the live commit; template preparation now succeeds normally.
+    release_commit.notify_one();
+    let _ = commit_task.await.expect("commit task finished");
+
+    prepare_server_candidate(&mut verifier, candidate).await;
+    assert_eq!(transaction_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(proposal_calls.load(Ordering::Relaxed), 1);
+}
+
 /// A client proposal's response is a verdict the client acts on, so it is verified even when an
 /// equivalent server candidate is already prepared.
 #[tokio::test]

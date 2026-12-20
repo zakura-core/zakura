@@ -71,8 +71,9 @@ pub const DEFAULT_STATE_READ_PARSER_BYTES: u64 =
 ///
 /// - v2 serving: every `NODE_EXECUTION` slot holding one largest response;
 /// - legacy serving in `Dual` mode: one largest `getdata` response. Only the
-///   legacy connection count bounds legacy reads, so further legacy reads
-///   wait on the limit, and a refused read answers `notfound`;
+///   legacy connection count bounds legacy reads, and they share this limit
+///   with every other reader. The limit refuses a read instead of queueing
+///   it, and legacy `getdata` answers a refused read with `notfound`;
 /// - RPC: one largest decoded block.
 pub fn derived_read_result_byte_limit(config: &Config, network: &Network) -> u64 {
     let v2_serving = (BLOCK_SYNC_SERVE_NODE_EXECUTION as u64)

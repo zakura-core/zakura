@@ -1274,6 +1274,87 @@ async fn a_woken_id_keeps_the_memory_wait_until_its_holder_steps() {
     reactor.abort();
 }
 
+/// `02 §5`: a refetch leases its own body's bytes, not the size a refused
+/// body claimed (F-1158). A liar announces a real id with an inflated size
+/// and sends junk of that length while block sync holds the memory. Its
+/// one-request window then holds a request it leaves unanswered, so it
+/// can't fetch the id again once the memory frees. An honest peer that
+/// announces the real size fetches it, and the body leases its own wire
+/// bytes, grown to its decoded bytes.
+#[tokio::test]
+async fn a_refetch_leases_its_own_body_not_a_refused_inflated_size() {
+    use crate::zakura::memory::{ConsumerSpec, PoolConfig};
+
+    let mut txs = transactions(2).into_iter().map(|tx| tx.transaction);
+    let (tx, unanswered) = (txs.next().unwrap(), txs.next().unwrap());
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
+    let decoded = tx.transaction().retained_memory_size_bytes();
+    let own = u64::from(size).max(decoded);
+    let inflated = u32::try_from(4 * own).expect("fits u32");
+    let have = |id, size| TxRelayMessage::Have(vec![(id, size, Amount::zero())]);
+    let budget = 1 << 20;
+    let memory_pool = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+    );
+    let block_sync = memory_pool
+        .try_acquire(Consumer::BlockSync, None, budget)
+        .expect("block sync may borrow `S`");
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, handed) = wiring_with(handle, memory_pool.clone());
+    let reactor = tokio::spawn(run_reactor(
+        wiring.node.clone(),
+        wiring.pool.reader(),
+        memory_pool.clone(),
+        wiring.may_cool.clone(),
+        wiring.base,
+        handed,
+    ));
+    let mut liar = Session::open(&wiring);
+    liar.deliver(TxRelayMessage::Hello {
+        serves: 1,
+        max_tx_bytes: MAX_TX_BYTES,
+    })
+    .await;
+    liar.deliver(have(id, inflated)).await;
+    let _refused = grant(&mut liar, &mut inbox, id, 1).await;
+    let junk = vec![0; usize::try_from(inflated).expect("fits usize")];
+    liar.deliver(TxRelayMessage::Tx { id, body: junk }).await;
+    assert!(matches!(
+        next_command(&mut inbox).await,
+        PoolCommand::Released(ReservationId(1))
+    ));
+    let size_of = |tx: &UnminedTx| u32::try_from(tx.size()).expect("fits u32");
+    liar.deliver(have(unanswered.id(), size_of(&unanswered)))
+        .await;
+    let _unanswered = grant(&mut liar, &mut inbox, unanswered.id(), 2).await;
+    let _ = futures::FutureExt::now_or_never(liar.routine.wake.notified());
+
+    drop(block_sync);
+    tokio::time::timeout(Duration::from_secs(5), liar.routine.wake.notified())
+        .await
+        .expect("the reactor task wakes the session");
+    liar.routine.tick();
+    let peer = ZakuraPeerId::new(vec![2; 32]).expect("a valid id");
+    let mut honest = Session::open_as(&wiring, PeerKey(2), (peer, 2));
+    honest.deliver(hello()).await;
+    honest.deliver(have(id, size)).await;
+    let _hold = grant(&mut honest, &mut inbox, id, 3).await;
+    honest
+        .deliver(TxRelayMessage::Tx {
+            id,
+            body: wire(&tx),
+        })
+        .await;
+    let PoolCommand::Submit { reservation, .. } = next_command(&mut inbox).await else {
+        panic!("the honest body is submitted");
+    };
+    assert_eq!(reservation.tx_lease_bytes(), Some(own));
+    reactor.abort();
+}
+
 /// `02 §5`: a refetch leases all that its body needs when the body arrives,
 /// so the pool decides the whole body under the rule its memory wait asked
 /// about.

@@ -13,6 +13,7 @@ use zakura_rt::{
 
 use crate::zakura::{
     regulation::{
+        sizing,
         slots::{WeakOutputByteBudget, WeakSlotBudget},
         OutputByteBudget, SlotBudget,
     },
@@ -192,6 +193,22 @@ pub(crate) enum ServePoolBacking {
     },
     /// Reserved control consumer (`Consumer::Control`, e.g. discovery serving).
     Control(crate::zakura::memory::MemoryPool),
+}
+
+impl ServePoolBacking {
+    /// The fewest bytes one response leases from this backing, from its
+    /// admission until its last frame is written.
+    pub(super) fn min_response_bytes(&self) -> u64 {
+        match self {
+            // A peer may hold thousands of unsent responses on a `Serving`
+            // row. Each leases one response slot, so the consumer's byte cap
+            // bounds their count node-wide as the static response slots do.
+            Self::Serving { .. } => sizing::RESPONSE_SLOT_BYTES,
+            // Discovery holds two answers per peer on each row, and the
+            // `Control` reserve covers their largest bytes.
+            Self::Control(_) => 0,
+        }
+    }
 }
 
 /// Serving capacity for one request row, shared by every session of the node.

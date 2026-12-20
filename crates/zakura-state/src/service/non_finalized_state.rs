@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use tokio::sync::watch;
 use zakura_chain::{
     block::{self, merkle::AuthDataRoot, Hash, Height},
-    parameters::Network,
+    parameters::{Network, ShieldedPoolFreezes},
     sprout::{self},
     transparent,
 };
@@ -29,7 +29,6 @@ use crate::{
     SemanticallyVerifiedBlock, ValidateContextError, WatchReceiver,
 };
 
-mod address_transfers;
 mod backup;
 mod chain;
 mod proposal_results;
@@ -41,10 +40,14 @@ pub(crate) use backup::MIN_DURATION_BETWEEN_BACKUP_UPDATES;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use address_transfers::AddressTransfers;
 pub(crate) use backup::write_semantically_verified_backup_block;
 #[cfg(feature = "internal-bench")]
-pub use chain::{benchmark_height_map, HeightMapBenchmarkSample};
+pub use chain::{
+    benchmark_chain_snapshot_cycle, benchmark_height_map, benchmark_transparent_indexes,
+    benchmark_transparent_spend_check, AllocationProbe, ChainSnapshotBenchmarkConfig,
+    ChainSnapshotBenchmarkSample, HeightMapBenchmarkSample, TransparentIndexBenchmarkConfig,
+    TransparentIndexBenchmarkSample,
+};
 pub(crate) use chain::{Chain, SpendingTransactionId};
 use proposal_results::{NotPrepared, PreparedProposal, ProposalResults};
 pub(crate) use shared_map::SharedMap;
@@ -230,6 +233,9 @@ impl NonFinalizedState {
     /// - Unless `skip_backup_task` is true, spawns a task that updates the non-finalized
     ///   backup cache with the latest non-finalized state sent to the returned watch channel.
     ///
+    /// Doesn't restore a block with a component in a pool that `shielded_pool_freezes` freezes at
+    /// its height.
+    ///
     /// Returns the non-finalized state with a watch channel sender and receiver.
     pub async fn with_backup(
         self,
@@ -237,6 +243,7 @@ impl NonFinalizedState {
         finalized_state: &ZakuraDb,
         should_restore_backup: bool,
         skip_backup_task: bool,
+        shielded_pool_freezes: ShieldedPoolFreezes,
     ) -> (
         Self,
         watch::Sender<NonFinalizedState>,
@@ -275,7 +282,12 @@ impl NonFinalizedState {
                     .expect("failed to create non-finalized state backup directory");
 
                 if should_restore_backup {
-                    backup::restore_backup(self, &backup_dir_path, &finalized_state)
+                    backup::restore_backup(
+                        self,
+                        &backup_dir_path,
+                        &finalized_state,
+                        &shielded_pool_freezes,
+                    )
                 } else {
                     self
                 }
@@ -871,7 +883,11 @@ impl NonFinalizedState {
     /// when there is one, so this skips looking every spent output up again. The caller takes
     /// that result and records the chain this returns, because only the caller knows which parent
     /// chain identity it can offer a later solved block.
-    #[tracing::instrument(level = "debug", skip(self, finalized_state, new_chain))]
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, new_chain, prepared, finalized_state, contextual_metrics, cached_spends),
+        fields(height = ?prepared.height, hash = %prepared.hash)
+    )]
     fn validate_and_commit(
         &self,
         new_chain: Arc<Chain>,
@@ -885,13 +901,8 @@ impl NonFinalizedState {
         let transparent_spend_start = Instant::now();
         let spent_utxos = match cached_spends {
             Some(spent_utxos) => Ok(spent_utxos),
-            None => check::utxo::transparent_spend(
-                &prepared,
-                |outpoint| new_chain.created_ordered_utxo(outpoint),
-                &new_chain.spent_utxos,
-                finalized_state,
-            )
-            .map(Arc::new),
+            None => check::utxo::transparent_spend(&prepared, Some(&new_chain), finalized_state)
+                .map(Arc::new),
         };
         contextual_metrics.record_duration(
             "state.contextual.transparent_spend.duration_seconds",
@@ -1227,6 +1238,15 @@ impl NonFinalizedState {
             .iter()
             .rev()
             .any(|chain| chain.height_by_hash.contains_key(hash))
+    }
+
+    /// Returns the committed body on any retained non-finalized branch.
+    pub fn block_by_hash(
+        &self,
+        hash: block::Hash,
+    ) -> Option<zakura_node_services::block_memory::BlockHandle> {
+        self.chain_iter()
+            .find_map(|chain| chain.block(hash.into()).map(|block| block.block.clone()))
     }
 
     /// Returns the first chain satisfying the given predicate.

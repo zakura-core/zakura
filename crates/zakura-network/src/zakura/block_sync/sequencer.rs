@@ -16,7 +16,15 @@
 //! Keeping the Sequencer free of download-side state is what lets it run on its
 //! own serial task ([`super::sequencer_task`]), off the reactor's thread.
 
-use super::{admission::DESERIALIZED_MEM_FACTOR, events::BlockApplyToken, reorder::*, state::*, *};
+use super::events::BlockSupplier;
+
+use super::{
+    admission::{CommitWindow, DESERIALIZED_MEM_FACTOR},
+    events::BlockApplyToken,
+    reorder::*,
+    state::*,
+    *,
+};
 
 /// A received body draining contiguously toward the verified tip, awaiting (or
 /// undergoing) verifier submission.
@@ -44,7 +52,7 @@ pub(super) struct ApplyingBlock {
     pub(super) submitted: bool,
     /// The peer that delivered this body, used to attribute an apply rejection
     /// for misbehavior scoring.
-    pub(super) source_peer: ZakuraPeerId,
+    pub(super) supplier: BlockSupplier,
 }
 
 /// Outcome of offering a received body to the commit pipeline.
@@ -197,6 +205,8 @@ pub(super) struct Sequencer {
     submitted_apply_limit: usize,
     /// Decoded-byte cap above the last checkpoint, or `None` for a count-only window.
     decoded_window_cap: Option<DecodedWindowCap>,
+    /// Where the commit window ends above `verified_block_tip`.
+    commit_window: CommitWindow,
 }
 
 /// Decoded-byte cap on the submission window; see
@@ -246,7 +256,14 @@ impl Sequencer {
             verified_block_tip,
             submitted_apply_limit,
             decoded_window_cap: None,
+            commit_window: CommitWindow::default(),
         }
+    }
+
+    /// End the commit window where `commit_window` says.
+    pub(super) fn with_commit_window(mut self, commit_window: CommitWindow) -> Self {
+        self.commit_window = commit_window;
+        self
     }
 
     /// Cap the decoded heap of the submission window at `max_decoded_bytes` for
@@ -289,6 +306,11 @@ impl Sequencer {
 
     pub(super) fn verified_tip(&self) -> block::Height {
         self.verified_block_tip
+    }
+
+    /// The top of the commit window above the verified tip.
+    pub(super) fn commit_window_top(&self) -> block::Height {
+        self.commit_window.top(self.verified_block_tip)
     }
 
     #[cfg(any(test, feature = "p2p-fuzz"))]
@@ -400,6 +422,51 @@ impl Sequencer {
     /// Number of decoded submissions the driver can still retain.
     pub(super) fn in_flight_submission_count(&self) -> usize {
         self.in_flight_submission_count
+    }
+
+    /// Check the maintained totals against the maps they summarize, and that
+    /// every applying body is at or below the download floor.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        let applying_bytes = self
+            .applying
+            .values()
+            .map(|applying| applying.bytes)
+            .fold(0u64, u64::saturating_add);
+        assert_eq!(
+            self.applying_buffered_bytes, applying_bytes,
+            "applying bytes"
+        );
+        let attached = self
+            .applying
+            .values()
+            .filter(|applying| applying.submitted)
+            .count();
+        assert_eq!(
+            self.attached_submission_count, attached,
+            "attached submissions"
+        );
+        assert_eq!(
+            self.in_flight_submission_count,
+            self.in_flight_submissions.len(),
+            "in-flight submissions"
+        );
+        let submission_bytes = self
+            .in_flight_submissions
+            .values()
+            .map(|submission| submission.bytes)
+            .fold(0u64, u64::saturating_add);
+        assert_eq!(
+            self.in_flight_submission_bytes, submission_bytes,
+            "in-flight submission bytes"
+        );
+        if let Some((height, _)) = self.applying.last_key_value() {
+            assert!(
+                *height <= self.body_download_floor,
+                "{height:?} is applying above the floor {:?}",
+                self.body_download_floor
+            );
+        }
     }
 
     /// Ground-truth recomputations of the in-flight-submission counters, for tests.
@@ -573,7 +640,7 @@ impl Sequencer {
         mut body: BodyFacts,
         bytes: u64,
         admitted_estimate_bytes: Option<u64>,
-        source_peer: ZakuraPeerId,
+        supplier: BlockSupplier,
     ) -> AcceptOutcome {
         if self.already_retains(height, hash) {
             return AcceptOutcome::Redundant {
@@ -600,7 +667,7 @@ impl Sequencer {
             body,
             bytes,
             admitted_estimate_bytes,
-            source_peer,
+            supplier,
         ) {
             ReorderInsertResult::Inserted => AcceptOutcome::Buffered { covered: height },
             ReorderInsertResult::Duplicate => AcceptOutcome::Redundant {
@@ -662,7 +729,7 @@ impl Sequencer {
                     bytes: drained.bytes,
                     admitted_estimate_bytes: drained.admitted_estimate_bytes,
                     submitted: false,
-                    source_peer: drained.source_peer,
+                    supplier: drained.supplier,
                 },
             );
             // New bodies enter `applying` unsubmitted, so only the total grows.
@@ -923,7 +990,6 @@ impl Sequencer {
 
     /// Read the cached wire size only for the exact live submission identity.
     /// The record survives applying-queue cleanup until its completion arrives.
-    #[cfg(feature = "sync-metrics")]
     pub(super) fn submission_bytes(
         &self,
         owner: zakura_header_chain::BodyWorkOwner,
@@ -1091,8 +1157,8 @@ impl Sequencer {
 
     pub(super) fn remove_applying(&mut self, height: block::Height) -> Option<ApplyingBlock> {
         let removed = self.applying.remove(&height)?;
-        self.payload_changes
-            .push(PayloadChange::Release(removed.body.id));
+        let change = self.leave_applying(&removed);
+        self.payload_changes.push(change);
         let decoded_attributed_memory_bytes = removed.body.decoded_attributed_memory_size_bytes();
         self.set_applying_buffered_bytes(
             self.applying_buffered_bytes.saturating_sub(removed.bytes),
@@ -1102,16 +1168,40 @@ impl Sequencer {
             .saturating_sub(decoded_attributed_memory_bytes);
         if removed.submitted {
             self.attached_submission_count = self.attached_submission_count.saturating_sub(1);
-            if let Some(submission) = self.in_flight_submissions.get_mut(&removed.token) {
-                if !submission.detached {
-                    submission.detached = true;
-                    self.detached_submission_decoded_attributed_memory_bytes = self
-                        .detached_submission_decoded_attributed_memory_bytes
-                        .saturating_add(submission.decoded_attributed_memory_bytes);
-                }
-            }
         }
         Some(removed)
+    }
+
+    /// The payload change for `applying` leaving `applying`. While the
+    /// driver still holds its submission, the submission detaches and the
+    /// body's lease follows the driver's decoded block. Otherwise the payload
+    /// releases.
+    fn leave_applying(&mut self, applying: &ApplyingBlock) -> PayloadChange {
+        let detached = applying
+            .submitted
+            .then(|| self.detach_submission(applying.token))
+            .flatten();
+        match detached {
+            Some(decoded_bytes) => PayloadChange::Detach {
+                id: applying.body.id,
+                decoded_bytes,
+            },
+            None => PayloadChange::Release(applying.body.id),
+        }
+    }
+
+    /// Mark submission `token` detached from `applying`. Returns the decoded
+    /// bytes the driver can still hold, or `None` when no submission with
+    /// that token is in flight.
+    fn detach_submission(&mut self, token: BlockApplyToken) -> Option<u64> {
+        let submission = self.in_flight_submissions.get_mut(&token)?;
+        if !submission.detached {
+            submission.detached = true;
+            self.detached_submission_decoded_attributed_memory_bytes = self
+                .detached_submission_decoded_attributed_memory_bytes
+                .saturating_add(submission.decoded_attributed_memory_bytes);
+        }
+        Some(submission.decoded_attributed_memory_bytes)
     }
 
     /// After a rejected/timed-out apply at `height`, roll the download floor back
@@ -1213,25 +1303,13 @@ impl Sequencer {
 
     fn release_all_applying_for_reset(&mut self, keep_submitted_applies: bool) -> u64 {
         let released = self.applying.values().map(|applying| applying.bytes).sum();
-        for applying in self.applying.values().filter(|applying| applying.submitted) {
-            if let Some(submission) = self.in_flight_submissions.get_mut(&applying.token) {
-                if !submission.detached {
-                    submission.detached = true;
-                    self.detached_submission_decoded_attributed_memory_bytes = self
-                        .detached_submission_decoded_attributed_memory_bytes
-                        .saturating_add(submission.decoded_attributed_memory_bytes);
-                }
-            }
-        }
         if !keep_submitted_applies {
             self.clear_submitted_applies_from(block::Height::MIN);
         }
-        self.payload_changes.extend(
-            self.applying
-                .values()
-                .map(|entry| PayloadChange::Release(entry.body.id)),
-        );
-        self.applying.clear();
+        for (_, applying) in std::mem::take(&mut self.applying) {
+            let change = self.leave_applying(&applying);
+            self.payload_changes.push(change);
+        }
         self.set_applying_buffered_bytes(0);
         self.applying_decoded_attributed_memory_bytes = 0;
         self.attached_submission_count = 0;

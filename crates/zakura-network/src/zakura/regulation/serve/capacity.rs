@@ -13,6 +13,7 @@ use zakura_rt::{
 
 use crate::zakura::{
     regulation::{
+        sizing,
         slots::{WeakOutputByteBudget, WeakSlotBudget},
         OutputByteBudget, SlotBudget,
     },
@@ -181,6 +182,35 @@ impl Drop for Tally {
     }
 }
 
+/// Optional node-wide memory-pool backing for [`ServeCapacity`] output leases (`02 §4–5`).
+#[derive(Clone, Debug)]
+pub(crate) enum ServePoolBacking {
+    /// Bulk serving consumer (`Consumer::Serving`) with per-peer fairness (`PeerSubPool`, `#1888`).
+    Serving {
+        pool: crate::zakura::memory::MemoryPool,
+        /// Per-peer floor (one largest response for this reactor).
+        peer_floor: u64,
+    },
+    /// Reserved control consumer (`Consumer::Control`, e.g. discovery serving).
+    Control(crate::zakura::memory::MemoryPool),
+}
+
+impl ServePoolBacking {
+    /// The fewest bytes one response leases from this backing, from its
+    /// admission until its last frame is written.
+    pub(super) fn min_response_bytes(&self) -> u64 {
+        match self {
+            // A peer may hold thousands of unsent responses on a `Serving`
+            // row. Each leases one response slot, so the consumer's byte cap
+            // bounds their count node-wide as the static response slots do.
+            Self::Serving { .. } => sizing::RESPONSE_SLOT_BYTES,
+            // Discovery holds two answers per peer on each row, and the
+            // `Control` reserve covers their largest bytes.
+            Self::Control(_) => 0,
+        }
+    }
+}
+
 /// Serving capacity for one request row, shared by every session of the node.
 ///
 /// A peer's budgets live as long as any session or unfinished response holds
@@ -194,8 +224,51 @@ pub(crate) struct ServeCapacity {
     pub(super) node_execution: SlotBudget,
     pub(super) node_output: OutputByteBudget,
     pub(super) node_output_responses: SlotBudget,
+    pub(super) pool_backing: Option<Arc<ServePoolBacking>>,
     peers: Arc<Mutex<HashMap<ZakuraPeerId, WeakPeerBudgets>>>,
     pub(super) metrics: Arc<ServeMetrics>,
+    /// Told each lookup's pruning and each push's acquisition, in test and
+    /// simulator builds.
+    #[cfg(any(test, zakura_sim))]
+    pub(super) reports: Option<ServeReports>,
+}
+
+/// What a [`ServeCapacity`] tells in test and simulator builds: after each
+/// lookup's pruning, the peers whose budgets had expired just before it, the
+/// peers it removed and those of them with any budget still alive, after a
+/// lookup that replaces budgets any of which is still alive, that peer as
+/// removed and alive,
+/// and after each budget a push takes, the
+/// pushing peer and the budgets in use then. An expired entry never comes
+/// alive again, so an honest pruning removes every peer it found expired.
+#[cfg(any(test, zakura_sim))]
+#[derive(Clone)]
+pub(crate) struct ServeReports {
+    pruned: Arc<dyn Fn(Vec<ZakuraPeerId>, Vec<ZakuraPeerId>, Vec<ZakuraPeerId>) + Send + Sync>,
+    pub(super) acquired: Arc<dyn Fn(&ZakuraPeerId, super::push::ServeInUse) + Send + Sync>,
+}
+
+#[cfg(any(test, zakura_sim))]
+impl ServeReports {
+    /// Reports that call `pruned` with the expired peers, the removed ones
+    /// and the removed ones still alive, and `acquired` with each acquiring
+    /// peer and the budgets in use.
+    pub(crate) fn new(
+        pruned: impl Fn(Vec<ZakuraPeerId>, Vec<ZakuraPeerId>, Vec<ZakuraPeerId>) + Send + Sync + 'static,
+        acquired: impl Fn(&ZakuraPeerId, super::push::ServeInUse) + Send + Sync + 'static,
+    ) -> Self {
+        ServeReports {
+            pruned: Arc::new(pruned),
+            acquired: Arc::new(acquired),
+        }
+    }
+}
+
+#[cfg(any(test, zakura_sim))]
+impl std::fmt::Debug for ServeReports {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ServeReports")
+    }
 }
 
 impl ServeCapacity {
@@ -232,6 +305,7 @@ impl ServeCapacity {
                 .map_err(|_| limit("node_output_bytes"))?,
             node_output_responses: SlotBudget::new(limits.node_output_responses)
                 .map_err(|_| limit("node_output_responses"))?,
+            pool_backing: None,
             peers: Arc::default(),
             metrics: Arc::new(ServeMetrics {
                 service,
@@ -240,14 +314,88 @@ impl ServeCapacity {
                 waiting: AtomicUsize::new(0),
                 over_limit: AtomicU64::new(0),
             }),
+            #[cfg(any(test, zakura_sim))]
+            reports: None,
         })
+    }
+
+    /// Back output bytes by the node-wide memory pool (`02 §4–5`).
+    pub(crate) fn with_pool_backing(mut self, backing: ServePoolBacking) -> Self {
+        self.pool_backing = Some(Arc::new(backing));
+        self
+    }
+
+    /// Wait for an output lease from the memory pool `backing`.
+    ///
+    /// A response is never served unleased. A final refusal means the plan
+    /// can't fit this response at all (a plan invariant), so the wait never
+    /// ends; the session's cancellation or the caller's drop ends it.
+    pub(super) async fn acquire_pool_lease(
+        backing: &ServePoolBacking,
+        peer: &ZakuraPeerId,
+        bytes: u64,
+    ) -> crate::zakura::memory::PoolLease {
+        let leased = match backing {
+            ServePoolBacking::Serving { pool, peer_floor } => {
+                pool.acquire_serving(peer, None, *peer_floor, bytes).await
+            }
+            ServePoolBacking::Control(pool) => {
+                pool.acquire(crate::zakura::memory::Consumer::Control, None, bytes)
+                    .await
+            }
+        };
+        match leased {
+            Ok(lease) => lease,
+            Err(denied) => {
+                tracing::error!(
+                    ?denied,
+                    bytes,
+                    "the memory plan cannot lease this serving output; holding the response"
+                );
+                std::future::pending().await
+            }
+        }
+    }
+
+    /// This capacity, telling `reports` each lookup's pruning and each
+    /// push's acquisition.
+    #[cfg(any(test, zakura_sim))]
+    pub(crate) fn with_reports(self, reports: Option<ServeReports>) -> Self {
+        Self { reports, ..self }
     }
 
     /// The live budgets for `peer`, created if none are live.
     pub(super) fn peer(&self, peer: &ZakuraPeerId) -> PeerBudgets {
         let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         // Drop expired identities on each lookup so churn cannot grow the map.
-        peers.retain(|_, budgets| budgets.execution.is_alive());
+        // The report's reads peek, so they add no scheduling point.
+        #[cfg(any(test, zakura_sim))]
+        let expired: Vec<ZakuraPeerId> = peers
+            .iter()
+            .filter(|(_, budgets)| !budgets.execution.peek_alive())
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        #[cfg(any(test, zakura_sim))]
+        let (mut removed, mut removed_live) = (Vec::new(), Vec::new());
+        peers.retain(|peer, budgets| {
+            let keep = budgets.execution.is_alive();
+            // Each removal, with its liveness at its own decision, since
+            // the other entries' checks are scheduling points.
+            #[cfg(any(test, zakura_sim))]
+            if !keep {
+                if budgets.peek_any_alive() {
+                    removed_live.push(peer.clone());
+                }
+                removed.push(peer.clone());
+            }
+            #[cfg(not(any(test, zakura_sim)))]
+            let _ = peer;
+            keep
+        });
+        #[cfg(any(test, zakura_sim))]
+        if let Some(reports) = &self.reports {
+            (reports.pruned)(expired, removed, removed_live);
+        }
         if let Some(budgets) = peers.get(peer).and_then(WeakPeerBudgets::upgrade) {
             return budgets;
         }
@@ -259,8 +407,26 @@ impl ServeCapacity {
             output: OutputByteBudget::new(self.limits.peer_output_bytes)
                 .expect("peer output bytes were validated when the capacity was built"),
         };
+        #[cfg(not(any(test, zakura_sim)))]
         peers.insert(peer.clone(), budgets.downgrade());
+        #[cfg(any(test, zakura_sim))]
+        {
+            let replaced = peers.insert(peer.clone(), budgets.downgrade());
+            // Any live budget of the replaced family is live work's, which
+            // the new family now serves apart from.
+            if let (Some(reports), Some(replaced)) = (&self.reports, replaced) {
+                if replaced.peek_any_alive() {
+                    (reports.pruned)(Vec::new(), vec![peer.clone()], vec![peer.clone()]);
+                }
+            }
+        }
         budgets
+    }
+
+    /// The limits this capacity was built with.
+    #[cfg(test)]
+    pub(crate) fn limits(&self) -> ServeLimits {
+        self.limits
     }
 
     /// Node execution slots in use.
@@ -342,6 +508,17 @@ struct WeakPeerBudgets {
 }
 
 impl WeakPeerBudgets {
+    /// Whether any of these budgets is still alive, read with no simulator
+    /// preemption point, for an observer's report. Every permit and grant
+    /// drops before the family it keeps, so an honest family's budgets live
+    /// and die together.
+    #[cfg(any(test, zakura_sim))]
+    fn peek_any_alive(&self) -> bool {
+        self.output_responses.peek_alive()
+            || self.execution.peek_alive()
+            || self.output.peek_alive()
+    }
+
     fn upgrade(&self) -> Option<PeerBudgets> {
         Some(PeerBudgets {
             output_responses: self.output_responses.upgrade()?,

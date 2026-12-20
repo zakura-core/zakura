@@ -1,4 +1,4 @@
-//! Node-wide owners for work that legacy TCP and compatibility peers can start.
+//! Node-wide owners for work that legacy TCP peers can start.
 //!
 //! # Capacity and progress contract
 //!
@@ -16,22 +16,17 @@
 //! Two limits need no counter here, because their callers' own limits derive them.
 //!
 //! **Inbound service calls (C.1 to C.4, C.9 to C.11, L.mempool).** Every caller holds
-//! a clone of one inbound service. These callers can run at once:
+//! a clone of one inbound service. One call per TCP connection can run at once,
+//! because `Connection` awaits each call before it reads the next message.
+//! `peerset_total_connection_limit` bounds the connections.
 //!
-//! - One call per TCP connection, because `Connection` awaits each call before it reads
-//!   the next message. `peerset_total_connection_limit` bounds the connections.
-//! - One call per permit of the compatibility request worker. The worker refuses a
-//!   request locally when its `LEGACY_REQUEST_IN_FLIGHT_LIMIT` permits run out.
-//! - One call from the compatibility gossip worker, which awaits each call.
-//!
-//! Every request kind therefore has at most `peerset_total_connection_limit +
-//! LEGACY_REQUEST_IN_FLIGHT_LIMIT + 1` calls at once. A semaphore of that size per kind
-//! could never refuse a conformant caller, so this module has none. The `LoadShed`
+//! Every request kind therefore has at most `peerset_total_connection_limit` calls at
+//! once. A semaphore of that size per kind could never refuse a conformant caller, so
+//! this module has none. The `LoadShed`
 //! buffer in `zakurad` sheds calls above its queue, and the state's read pools own each
 //! lookup's backend work, including work that outlives a dropped caller.
 //!
-//! `a_tcp_connection_runs_one_inbound_call_at_a_time` and
-//! `the_compat_worker_holds_its_caller_bound` test these boundaries.
+//! `a_tcp_connection_runs_one_inbound_call_at_a_time` tests this boundary.
 //!
 //! **TCP handshakes (L.handshake).** The `ActiveConnectionCounter`s own the aggregate
 //! bound. The accept loop and the crawler reserve a connection before its handshake
@@ -54,7 +49,7 @@ use zakura_rt::sync::atomic::{AtomicU64, Ordering};
 /// Later owners, such as mempool verification, keep the decoded payload outside this
 /// budget. A connection handles one message at a time, so this bound applies only to a
 /// node whose connections all hold large transactions at once. This is an unmeasured
-/// choice, and it matches the compatibility partition.
+/// choice.
 pub(crate) const TCP_INBOUND_RETAINED_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The heap bytes of a vector's own allocation.
@@ -105,11 +100,23 @@ impl InboundBudget {
     /// capacity. Unsolicited work then refuses until this charge ends.
     ///
     /// The caller bounds this work itself. A TCP connection has one outstanding
-    /// request and serves one request at a time.
+    /// request and serves one request at a time. Additions saturate at `u64::MAX`
+    /// and record only the delta added to `used`, keeping `used` equal to the sum
+    /// of live charges without wrapping.
+    #[allow(deprecated)]
     pub(crate) fn charge_committed(&self, bytes: u64) -> InboundCharge {
-        // Each charge covers live memory, so the sum cannot reach `u64::MAX`.
-        self.used.fetch_add(bytes, Ordering::AcqRel);
-        self.charge_of(bytes)
+        if bytes == 0 {
+            return self.charge_of(0);
+        }
+        match self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let next = used.saturating_add(bytes);
+                (next != used).then_some(next)
+            }) {
+            Ok(prev) => self.charge_of(prev.saturating_add(bytes) - prev),
+            Err(_) => self.charge_of(0),
+        }
     }
 
     fn charge_of(&self, bytes: u64) -> InboundCharge {
@@ -143,6 +150,7 @@ impl InboundCharge {
     /// Combine `other`, which must come from this charge's budget.
     pub(crate) fn merge(&mut self, mut other: InboundCharge) {
         debug_assert!(Arc::ptr_eq(&self.used, &other.used));
+        debug_assert!(self.bytes.checked_add(other.bytes).is_some());
         self.bytes = self.bytes.saturating_add(other.bytes);
         other.bytes = 0;
     }
@@ -150,7 +158,9 @@ impl InboundCharge {
 
 impl Drop for InboundCharge {
     fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        if self.bytes != 0 {
+            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
     }
 }
 
@@ -199,5 +209,34 @@ mod tests {
         assert!(budget.try_charge(1).is_none());
         drop(held);
         assert_eq!(budget.available(), 10);
+    }
+
+    /// Committed charges near `u64::MAX` saturate without wrapping `used`, continue
+    /// refusing unsolicited work, and release back to zero cleanly after `merge`.
+    #[test]
+    fn committed_charges_saturate_without_wrapping_or_leaking_on_merge() {
+        let budget = InboundBudget::new(10);
+        let mut first = budget.charge_committed(u64::MAX - 5);
+        let second = budget.charge_committed(10);
+        let third = budget.charge_committed(10);
+
+        assert_eq!(budget.used(), u64::MAX);
+        assert_eq!(budget.available(), 0);
+        assert!(
+            budget.try_charge(1).is_none(),
+            "a saturated budget must never wrap and admit unsolicited work"
+        );
+
+        first.merge(second);
+        first.merge(third);
+        drop(first);
+
+        assert_eq!(
+            budget.used(),
+            0,
+            "dropping merged saturated charges must not leak accounting"
+        );
+        assert_eq!(budget.available(), 10);
+        assert!(budget.try_charge(1).is_some());
     }
 }

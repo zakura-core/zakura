@@ -10,8 +10,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use zakura_chain::parameters::Network;
 use zakura_network::{
     zakura::{
-        TransportEvent, TransportObserver, ZakuraLocalLimits, ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC, ZAKURA_CAP_LEGACY_GOSSIP,
+        CloseOutcome, NeutralCause, TransportEvent, TransportObserver, ZakuraLocalLimits,
+        ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC,
         ZAKURA_DISCOVERY_STREAM_VERSION, ZAKURA_HEADER_SYNC_STREAM_VERSION,
         ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION, ZAKURA_STREAM_BLOCK_SYNC,
         ZAKURA_STREAM_DISCOVERY, ZAKURA_STREAM_HEADER_SYNC,
@@ -33,10 +33,8 @@ use zakura_sim::{
 };
 
 /// Every capability bit the node's code defines.
-const EVERY_CAPABILITY: u64 = ZAKURA_CAP_LEGACY_GOSSIP
-    | ZAKURA_CAP_BLOCK_SYNC_REGULATED
-    | ZAKURA_CAP_DISCOVERY
-    | ZAKURA_CAP_HEADER_SYNC;
+const EVERY_CAPABILITY: u64 =
+    ZAKURA_CAP_BLOCK_SYNC_REGULATED | ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_HEADER_SYNC;
 
 /// Header sync plus the other two native services.
 const BROAD: u64 = ZAKURA_CAP_HEADER_SYNC | ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_BLOCK_SYNC_REGULATED;
@@ -264,12 +262,12 @@ fn refusals(events: &[Event], connection: u64) -> Vec<(u16, u16, String)> {
 }
 
 /// The close decisions on `connection`, with the event.
-fn closes(events: &[Event], connection: u64) -> Vec<(Event, Option<String>)> {
+fn closes(events: &[Event], connection: u64) -> Vec<(Event, Option<CloseOutcome>)> {
     events
         .iter()
         .filter(|event| event.connection == Some(connection))
         .filter_map(|event| match &event.fact {
-            TransportFact::CloseDecided { cause } => Some((event.clone(), cause.clone())),
+            TransportFact::CloseDecided { cause } => Some((event.clone(), *cause)),
             _ => None,
         })
         .collect()
@@ -570,7 +568,13 @@ fn only_the_dialer_opens_the_header_stream() {
             .into_iter()
             .map(|(_, cause)| cause)
             .collect();
-        assert_eq!(causes, [Some("unexpected_stream".to_owned())]);
+        assert_eq!(
+            causes,
+            [Some(CloseOutcome::neutral(
+                NeutralCause::IncompatibleConfiguration,
+                "unexpected_stream"
+            ))]
+        );
     }
 }
 
@@ -585,8 +589,33 @@ fn a_bad_nonce_echo_is_refused() {
     }]);
     for plan in plans() {
         let (events, sessions) = read(&run(&scenario, plan));
+        // The ack fails validation, and the handshake releases its claims
+        // without reaching registration.
+        let stages: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.fact {
+                TransportFact::Handshake {
+                    stage, validation, ..
+                } => Some((stage.as_str(), validation.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                ("ack", Some("bad-nonce-echo")),
+                ("pending-released", None),
+                ("connection-released", None),
+            ]
+        );
         let seen: Vec<_> = events
             .iter()
+            .filter(|event| {
+                !matches!(
+                    event.fact,
+                    TransportFact::Handshake { .. } | TransportFact::HandshakeCapabilities { .. }
+                )
+            })
             .map(|event| (event.connection, event.remote.clone(), event.fact.clone()))
             .collect();
         // The node's dial then fails with the same error.
@@ -802,6 +831,21 @@ impl ActionSource for Rewrite {
         }
         Ok(())
     }
+
+    /// Forwards to `inner`.
+    fn recovery(&self, now: SimInstant, out: &mut zakura_sim::RecoveryOffer) {
+        self.inner.recovery(now, out);
+    }
+
+    /// Forwards to `inner`.
+    fn enter_drain(&mut self, log: &mut ObservationLog) {
+        self.inner.enter_drain(log);
+    }
+
+    /// Forwards to `inner`.
+    fn holds_work(&self) -> Option<String> {
+        self.inner.holds_work()
+    }
 }
 
 /// Runs a transport tap, wrapped to apply `edit` to what it delivers, on
@@ -826,6 +870,7 @@ fn tap_run(edit: fn(Vec<Observation>) -> Vec<Observation>) -> RunReport {
         reporter.observe(TransportEvent::Registered {
             conn_id: 1,
             remote: peer_addr(0, 0),
+            shared_id: [0; 16],
         });
         reporter.observe(TransportEvent::Admitted {
             conn_id: 1,
@@ -836,6 +881,7 @@ fn tap_run(edit: fn(Vec<Observation>) -> Vec<Observation>) -> RunReport {
             negotiated_limits: limits.clamp(&limits.initial_limits()),
             inbound_depth: 4,
             outbound_depth: 4_096,
+            priority: 10,
         });
     });
     let report = sim.run(&mut NoChecks, &mut MemorySink::default());

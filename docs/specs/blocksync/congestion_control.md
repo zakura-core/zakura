@@ -132,11 +132,25 @@ still delivering the earlier response.
 
 **Unbounded memory under attacker-controlled bodies or stalls.**
 
-- Outstanding request reservations MUST stay within `max_inflight_block_bytes`
-  (unset: `x × C`, the block-sync connections times the cwnd cap), apart from the single bounded floor overdraft; each reservation MUST be
-  released when its body arrives or the request otherwise terminates.
+- Outstanding request reservations MUST stay within the node-wide memory pool's leases: the
+  `BlockSync` consumer above the commit window and the reserved `Consensus` consumer inside it.
+  The commit window ends at the next listed checkpoint above the verified tip. Past the last
+  listed checkpoint, it ends 53 heights above the verified tip (`CommitWindow`). A set
+  `max_inflight_block_bytes` replaces the derived `BlockSync` cap, raised to the consumer's floor,
+  with a startup warning when the floor raised it. That cap MUST hold while the node runs. The
+  `Consensus` reserve funds the commit window separately, so the setting doesn't bound
+  commit-window requests. Each reservation MUST raise the peer's QUIC receive window (API-9) before the request goes out.
+  A request that ends short MUST lower the window by its unspent bytes and keep them leased until
+  the peer can no longer spend them. When the node's `[memory] budget` is smaller than demand, the
+  pool MAY defer requests above the commit window. That costs throughput and never penalizes a
+  peer. Commit-window requests MUST NOT wait on bulk demand.
 - The resident look-ahead gate MUST be the sole authority for speculative bodies
   retained by, or reserved to enter, the reorder, applying, and sequencer-input pools.
+  The pool caps `BlockSync` at its benefit: the sum of the peers' BBR congestion windows plus
+  `2 × commit_rate × p99_range_fetch_time` of look-ahead. The cap is at least one minimum-cwnd
+  request. It is at most the planned cap: the in-flight cap plus `max_reorder_lookahead_bytes`.
+  A large host therefore prefetches only what commits can
+  drain.
   Serialized pools MUST be charged at wire size, while bounded decoded pools MUST also
   pay the calibrated decoded-memory charge. Commit-window work remains exempt so a
   checkpoint range can always assemble.
@@ -152,7 +166,16 @@ still delivering the earlier response.
 **An unbounded wait wedges a peer.** Every outbound request MUST have a finite network
 deadline. Admission bounds the outstanding byte estimate, and the minimum rate bounds
 its transfer allowance. The separate block-progress deadline still retires a silent
-session even when queued responses have later individual deadlines.
+session even when queued responses have later individual deadlines. It starts with the
+first request or the last accepted body. It adds the base liveness allowance of four
+request timeouts, transfer time at 256 KiB/s for the next owed body, and up to one
+request timeout of local-write grace. Responses share an ordered stream, so the next
+accepted body is at most one protocol-maximum body away. The owed bytes come from the
+live response authorizations, so a range whose request timed out keeps counting while
+the peer may still answer it. They are capped by the remaining response-byte
+authorization and by the remaining bodies at the maximum body size. Completed ranges
+stop counting at once, and later requests add no time. A range that owes only its
+ending uses the separate ending deadline.
 
 **A peer accepts requests but never delivers bodies (probe-first).** Admission in front
 of the window MUST enforce a no-progress policy:
@@ -160,15 +183,13 @@ of the window MUST enforce a no-progress policy:
 - An **unproven** peer MUST get at most `initial_block_probe_requests` (1) before its
   first accepted body, so the cold-start window isn't spent as one burst.
 - Once proven, `max_requests_without_block_progress` (64) caps requests without an
-  accepted body before the liveness deadline disconnects it (then parked for
-  `no_progress_peer_cooldown`, 180 s).
+  accepted body. At the liveness deadline the first stall parks the session for
+  `no_progress_peer_cooldown` (180 s). A second stall closes the same connection.
 - The streak resets on any accepted body; only genuine silence is penalised:
   - a body accepted through the late/unmatched path MUST count as progress;
   - a destructive view reset MUST clear the streak so an unproven peer can re-probe;
-  - a would-be disconnect attributable to **local** outbound backpressure MAY extend the
-    deadline, but only while the outbound queue has been full for less than
-    `request_timeout`; beyond that the peer MUST be disconnected regardless (an unbounded
-    extend would let a non-reading peer dodge the timer until the transport idle timeout).
+  - **local** outbound backpressure MAY add one `request_timeout` per no-progress episode,
+    while the queue has been full for less than `request_timeout`.
 
 **<a id="wedged-vs-slow"></a>Distinguishing a wedged peer from a merely-slow one.** Both
 miss deadlines; only the wedged one is disconnected, with no slowness-based disconnect:
@@ -212,6 +233,6 @@ window.
 | `no_progress_peer_cooldown` | 180 s | park after a no-progress disconnect |
 | `floor_rescue_timeout` | 2 s | floor leash before rescue |
 | `floor_bypass_slots` | 2 | floor borrow beyond the window |
-| `max_inflight_block_bytes` | `x × C` (2,944 MiB) | global in-flight byte ceiling |
+| `max_inflight_block_bytes` | unset: the memory plan's derived `BlockSync` cap | a set value replaces that cap, raised to the consumer's floor |
 | timeout dip / delay-cap down / delay EWMA α / reliability EWMA α | ×0.85 / ×0.9 / 0.25 / 0.1 | (constants) |
 | `block_peer_bbr` heartbeat | 10 s | per-peer controller-state trace cadence |

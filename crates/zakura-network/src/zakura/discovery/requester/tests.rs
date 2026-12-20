@@ -1,14 +1,19 @@
-//! Unit tests and witnesses for the requester's queries and their settlement.
+//! Named scenarios for the requester's queries and their settlement, and the
+//! `discovery_query` machine target under both decoders.
+//!
+//! The replays drive the production [`QueryState`] and [`Queries`] and check
+//! their invariants after every operation (see `replay.rs`). The scenarios
+//! pin each rule with literal inputs and outputs.
 
-use super::model::*;
+use super::replay::*;
 use super::*;
 use crate::zakura::{
     discovery::protocol::{
         DiscoveryServiceSummary, ServiceSummaryEnvelope, Services, ZakuraServiceId,
     },
     framed_channel,
-    regulation::{PrecheckSlot, UNFINISHED_EXCHANGE},
-    CloseCause,
+    machine_test::machine_target_tests,
+    regulation::PrecheckSlot,
 };
 
 const PEERS: u16 = MSG_DISCOVERY_PEERS as u16;
@@ -23,6 +28,10 @@ impl Queries {
     ) -> Result<Option<Asked>, ClaimRefused> {
         self.claim(message_type, payload_len)
             .map(|answer| answer.map(|answer| answer.admitted.asked.clone()))
+            .map_err(|unclaimed| match unclaimed {
+                Unclaimed::Refused(refused) => refused,
+                Unclaimed::Retired => panic!("the session's queries are live"),
+            })
     }
 }
 
@@ -36,7 +45,6 @@ struct Session {
     /// The peer's end of the stream that carries this node's queries.
     written: FramedRecv,
     connection: CancellationToken,
-    close_cause: CloseCause,
     cancel: CancellationToken,
 }
 
@@ -44,14 +52,12 @@ struct Session {
 fn session_with(pool: ReservationPool, recv: &FramedRecv) -> Session {
     let (send, written) = framed_channel(4);
     let connection = CancellationToken::new();
-    let close_cause = CloseCause::new();
-    let cancel = CancellationToken::new();
-    let fence = WriterFence::new(connection.clone(), close_cause.clone());
+    let cancel = connection.child_token();
+    let fence = WriterFence::new(cancel.clone());
     Session {
         queries: Queries::new(pool, fence, recv, send, cancel.clone()),
         written,
         connection,
-        close_cause,
         cancel,
     }
 }
@@ -290,6 +296,10 @@ async fn the_transport_reader_queues_at_most_the_owed_peers() {
     written.recv().await.expect("GetServices was queued");
     written.recv().await.expect("the query was queued");
 
+    assert!(matches!(
+        precheck.check(PEERS, peers_len(1) + 1),
+        Err(FrameRejection::AboveReservation { .. })
+    ));
     precheck
         .check(PEERS, peers_len(1))
         .expect("the owed answer queues");
@@ -332,7 +342,7 @@ async fn an_unwritten_query_gives_its_reservation_back() {
         Err(QueryUnsent::Closed)
     ));
     assert_eq!(pool.held(), 0);
-    assert_eq!(queries.lock().state.len(), 0);
+    assert_eq!(queries.lock().state.live.len(), 0);
 
     let Session {
         queries, written, ..
@@ -343,7 +353,37 @@ async fn an_unwritten_query_gives_its_reservation_back() {
         Err(QueryUnsent::Closed)
     ));
     assert_eq!(pool.held(), 0);
-    assert_eq!(queries.lock().state.len(), 0);
+    assert_eq!(queries.lock().state.live.len(), 0);
+}
+
+/// A retired session sends nothing more: its writer fence refuses the next
+/// query, so no frame reaches a replacement session on the connection.
+#[tokio::test]
+async fn a_retired_session_refuses_the_next_query() {
+    let pool = reservation_pool();
+    // The session keeps its stream and cancellation open.
+    let session = session(&pool);
+    session.queries.retire();
+    assert!(matches!(
+        session.queries.send_get_peers(get_peers(1)).await,
+        Err(QueryUnsent::Closed)
+    ));
+    assert_eq!(pool.held(), 0);
+}
+
+/// disco-14: silent sessions cannot starve the query pool. A session holds
+/// at most one reservation per query kind, so 92 sessions (the default
+/// connection limit) hold at most 184 entries. The derived pool covers twice
+/// that, 368 entries, so an honest session always reserves at once.
+#[test]
+fn the_query_pool_covers_twice_every_sessions_queries() {
+    let pool = reservation_pool();
+    let needed = 2 * crate::zakura::DEFAULT_ZAKURA_MAX_CONNECTIONS * QUERY_KINDS.len();
+    assert_eq!(needed, 368);
+    let entries: Vec<_> = std::iter::from_fn(|| pool.try_entry())
+        .take(needed)
+        .collect();
+    assert_eq!(entries.len(), needed);
 }
 
 /// A full node-wide pool defers the query to the next exchange.
@@ -401,12 +441,12 @@ async fn retiring_closes_the_connection_only_for_an_unanswered_written_query() {
     queries.retire();
     assert!(!connection.is_cancelled());
 
-    // Written and unanswered.
+    // Written and unanswered: the session resets, and the connection stays.
     let Session {
         queries,
         mut written,
         connection,
-        close_cause,
+        cancel,
         ..
     } = session(&pool);
     queries
@@ -415,9 +455,49 @@ async fn retiring_closes_the_connection_only_for_an_unanswered_written_query() {
         .expect("the query is queued");
     written.recv().await.expect("the query is written");
     queries.retire();
-    assert!(connection.is_cancelled());
-    assert_eq!(close_cause.get_or("none"), UNFINISHED_EXCHANGE);
+    assert!(cancel.is_cancelled());
+    assert!(!connection.is_cancelled());
     assert_eq!(pool.held(), 0, "retiring returns every reservation");
+}
+
+/// The transport reader can queue an answer just before the session retires
+/// its queries, and the reader can take it just after (#2632). The claim
+/// finds the queries retired and judges nothing, so a conformant peer's
+/// answer neither trips the queue's ledger nor counts as unsolicited. The
+/// same holds for an answer whose header the transport reader checks after
+/// the retirement.
+#[tokio::test]
+async fn an_answer_queued_before_retirement_claims_nothing() {
+    let pool = reservation_pool();
+    let slot = PrecheckSlot::default();
+    let (_peer, recv) = framed_channel(1);
+    let recv = recv.with_precheck(slot.clone());
+    let Session {
+        queries,
+        mut written,
+        ..
+    } = session_with(pool.clone(), &recv);
+    queries.send_get_peers(get_peers(1)).await.unwrap();
+    written.recv().await.expect("the query is written");
+    let precheck = slot.get().expect("the session attached its precheck");
+    precheck
+        .check(PEERS, peers_len(1))
+        .expect("the transport admits the owed answer");
+
+    queries.retire();
+    assert!(matches!(
+        queries.claim(PEERS, peers_len(1)),
+        Err(Unclaimed::Retired)
+    ));
+    assert_eq!(pool.held(), 0, "retiring returns every reservation");
+
+    // A transport reader inside a read can check the next answer's header
+    // after the retirement too. It reaches the reader, which drops it.
+    assert_eq!(precheck.check(PEERS, peers_len(1)), Ok(()));
+    assert!(matches!(
+        queries.claim(PEERS, peers_len(1)),
+        Err(Unclaimed::Retired)
+    ));
 }
 
 /// A claim ends the query's protocol authority. The answer keeps the pool
@@ -441,7 +521,7 @@ async fn a_claimed_answer_holds_its_entry_and_kind_until_it_settles() {
     assert_eq!(pool.held(), 1, "the claimed answer keeps its pool entry");
     assert!(matches!(
         queries.claim(PEERS, 2),
-        Err(ClaimRefused::Unsolicited { .. })
+        Err(Unclaimed::Refused(ClaimRefused::Unsolicited { .. }))
     ));
     assert!(
         matches!(
@@ -467,7 +547,7 @@ async fn a_claimed_answer_holds_its_entry_and_kind_until_it_settles() {
 /// Spawns `answers_settled` and checks that something holds it.
 async fn held_settled_wait(queries: &Queries) -> zakura_rt::task::JoinHandle<()> {
     let waiting = queries.clone();
-    let settled = zakura_rt::task::spawn(async move { waiting.answers_settled().await });
+    let settled = zakura_rt::task::spawn(async move { waiting.answers_settled(false).await });
     zakura_rt::task::yield_now().await;
     assert!(!settled.is_finished(), "the hold keeps the wait open");
     settled
@@ -517,9 +597,12 @@ async fn answers_settled_waits_for_a_claimed_answer_only() {
         .send_get_services(get_services(Vec::new()))
         .await
         .unwrap();
-    zakura_rt::time::timeout(std::time::Duration::from_secs(5), queries.answers_settled())
-        .await
-        .expect("an unanswered query holds nothing");
+    zakura_rt::time::timeout(
+        std::time::Duration::from_secs(5),
+        queries.answers_settled(false),
+    )
+    .await
+    .expect("an unanswered query holds nothing");
 
     let answer = queries.claim(PEERS, peers_len(1)).unwrap().unwrap();
     let settled = held_settled_wait(&queries).await;
@@ -573,7 +656,7 @@ async fn answers_settled_sees_a_claim_that_takes_the_queued_frame() {
     let mut live = queries.lock();
     let waiting = queries.clone();
     let settled =
-        std::thread::spawn(move || futures::executor::block_on(waiting.answers_settled()));
+        std::thread::spawn(move || futures::executor::block_on(waiting.answers_settled(false)));
     // Let the wait reach the lock this test holds.
     std::thread::sleep(std::time::Duration::from_millis(100));
     let answer = queries
@@ -594,66 +677,36 @@ async fn answers_settled_sees_a_claim_that_takes_the_queued_frame() {
     settled.join().expect("the wait does not panic");
 }
 
-fn query_kind() -> impl proptest::strategy::Strategy<Value = QueryKind> {
-    proptest::sample::select(QUERY_KINDS.to_vec())
-}
-
-fn query_op() -> impl proptest::strategy::Strategy<Value = QueryOp> {
-    use proptest::prelude::*;
-    prop_oneof![
-        3 => (query_kind(), 0usize..4).prop_map(|(kind, size)| QueryOp::Reserve { kind, size }),
-        2 => query_kind().prop_map(QueryOp::Queued),
-        1 => query_kind().prop_map(QueryOp::ReleaseUnsent),
-        3 => (query_kind(), proptest::option::of(0u64..2))
-            .prop_map(|(kind, excess)| QueryOp::Claim { kind, excess }),
-    ]
-}
-
-proptest::proptest! {
-    #[test]
-    fn settlement_bytes_match_the_model(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=SETTLEMENT_MAX_OPS)) {
-        replay_discovery_settlement_bytes(&bytes);
-    }
-}
-
 /// Exercises each hold: a live query and an unsettled answer each refuse
 /// the next query of their kind, an answer outlives its retired session, a
 /// retirement with a written unanswered query closes its connection, and the
-/// transport and the claim each refuse an answer.
+/// transport refuses oversized and duplicate answers.
 const SETTLEMENT_WITNESS: [u8; 21] = [
     16, 2, 4, 16, 6, 16, 10, 14, 12, 16, 2, 14, 24, 17, 21, 7, 16, 4, 4, 10, 12,
 ];
 
-#[test]
-#[allow(
-    clippy::print_stdout,
-    reason = "CI retains these applicability counters"
-)]
-fn settlement_witness_exercises_holds_and_retirement() {
-    let summary = replay_discovery_settlement_bytes(&SETTLEMENT_WITNESS);
-    assert_eq!(
-        summary,
-        DiscoverySettlementReplaySummary {
+mod settlement_target {
+    use super::*;
+
+    machine_target_tests! {
+        replay: replay_discovery_settlement_bytes,
+        target: "discovery_query",
+        decoder: 2,
+        witness: &SETTLEMENT_WITNESS => DiscoverySettlementReplaySummary {
             transitions: 21,
             sent: 4,
             not_due: 2,
             written: 2,
-            delivered: 3,
-            refused: 1,
+            delivered: 2,
+            refused: 2,
             claimed: 1,
-            oversized: 1,
             settled: 1,
             hellos: 2,
-            stale: 1,
+            stale: 2,
             retired: 2,
             closed: 1,
-        }
-    );
-    assert_eq!(
-        replay_discovery_settlement_bytes(&[]),
-        DiscoverySettlementReplaySummary::default()
-    );
-    println!("tier=Machine target=discovery_query decoder=2 {summary:?}");
+        },
+    }
 }
 
 /// The pool bounds a session's queries while answers of retired sessions
@@ -674,7 +727,8 @@ fn settlement_pool_defers_a_query_behind_retired_answers() {
 #[test]
 #[should_panic(expected = "discovery/answer-settlement")]
 fn settlement_witness_rejects_a_ledger_that_counts_a_phantom_hello() {
-    run_settlement(decode_settlement(&[10]), |queries, _| {
+    // A `Hello` begins and settles, so nothing should hold the close wait.
+    run_settlement(decode_settlement(&[10, 12]), |queries, _| {
         queries
             .settling
             .send_modify(|settling| settling.hellos += 1);
@@ -689,28 +743,20 @@ fn settlement_witness_rejects_leaking_a_pool_entry() {
     });
 }
 
-proptest::proptest! {
-    #[test]
-    fn live_queries_match_independent_model(ops in proptest::collection::vec(query_op(), 1..96)) {
-        run(ops, |_| {});
-    }
+/// Reserves `Peers`, refuses a second, queues it so it cannot be released,
+/// and admits its answer at its cap. The next `Peers` claim finds no live
+/// query, a `Services` answer above its cap is refused, and an unsent `Peers`
+/// is reserved and released.
+const QUERY_WITNESS: &[u8] = &[8, 24, 2, 4, 14, 6, 1, 23, 0, 4];
 
-    #[test]
-    fn query_bytes_match_the_same_model(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=512)) {
-        replay_discovery_query_bytes(&bytes);
-    }
-}
+mod query_target {
+    use super::*;
 
-#[test]
-#[allow(
-    clippy::print_stdout,
-    reason = "CI retains these applicability counters"
-)]
-fn query_witness_exercises_ownership_and_caps() {
-    let summary = replay_discovery_query_bytes(&[8, 24, 2, 4, 14, 6, 1, 23, 0, 4]);
-    assert_eq!(
-        summary,
-        DiscoveryQueryReplaySummary {
+    machine_target_tests! {
+        replay: replay_discovery_query_bytes,
+        target: "discovery_query",
+        decoder: 1,
+        witness: QUERY_WITNESS => DiscoveryQueryReplaySummary {
             transitions: 10,
             reserved: 3,
             refused: 1,
@@ -718,19 +764,31 @@ fn query_witness_exercises_ownership_and_caps() {
             admitted: 1,
             oversized: 1,
             stale: 1,
-        }
-    );
-    assert_eq!(
-        replay_discovery_query_bytes(&[]),
-        DiscoveryQueryReplaySummary::default()
-    );
-    println!("tier=Machine target=discovery_query decoder=1 {summary:?}");
+        },
+    }
+}
+
+/// The peer can answer before the writer learns that the queue accepted the
+/// query. The claim ends the unsent query, so the later `queued` changes
+/// nothing and `release_unsent` releases nothing.
+#[test]
+fn an_answer_that_claims_an_unsent_query_ends_it() {
+    let mut state = QueryState::default();
+    state
+        .reserve(Asked::Peers { limit: 1 })
+        .expect("a fresh state has no live query");
+    assert!(matches!(state.claim(QueryKind::Peers, 0), Some(Ok(_))));
+    state.queued(QueryKind::Peers);
+    assert!(!state.release_unsent(QueryKind::Peers));
+    assert!(state.claim(QueryKind::Peers, 0).is_none());
+    assert_eq!(state.reserve(Asked::Peers { limit: 1 }), Ok(()));
 }
 
 #[test]
 #[should_panic(expected = "discovery/query-ownership")]
 fn query_witness_rejects_losing_a_reservation() {
-    run(decode(&[0]), |state| {
+    // Reserve `Peers`, then claim it.
+    run(decode(&[0, 6]), |state| {
         state.live.clear();
     });
 }
@@ -738,7 +796,8 @@ fn query_witness_rejects_losing_a_reservation() {
 #[test]
 #[should_panic(expected = "discovery/query-ownership")]
 fn query_witness_rejects_releasing_a_queued_query() {
-    run(decode(&[0, 2]), |state| {
+    // Reserve `Peers`, queue it, then claim it.
+    run(decode(&[0, 2, 6]), |state| {
         state
             .live
             .retain(|_, query| query.phase != QueryPhase::Queued);

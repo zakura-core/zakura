@@ -24,10 +24,10 @@ use zakura_network::{
             RegtestMessage, SubscribeHeaders,
         },
         wire_codec::{decode_frame, encode_frame},
-        zakura_protocol_for_alpn, AuxSchema, Credit, FullStateFrontiers, HeaderEntry,
-        HeaderSyncService, HeaderSyncStartup, MessageRule, Peer, Service, ServicePeerDirection,
-        ServiceRegistry, SessionStep, StreamPrelude, TransportEvent, TransportObserver,
-        ZakuraControlAck, ZakuraControlHello, ZakuraControlRole, ZakuraEndpoint,
+        zakura_protocol_for_alpn, AuxSchema, CloseOutcome, CloseRow, Credit, FullStateFrontiers,
+        HeaderEntry, HeaderSyncService, HeaderSyncStartup, MessageRule, NeutralCause, Peer,
+        Service, ServicePeerDirection, ServiceRegistry, SessionStep, StreamPrelude, TransportEvent,
+        TransportObserver, ZakuraControlAck, ZakuraControlHello, ZakuraControlRole, ZakuraEndpoint,
         ZakuraHandshakeConfig, ZakuraHandshakePath, ZakuraHeaderSyncConfig, ZakuraLocalLimits,
         ZakuraPeerId, ZakuraProtocolHandler, ZakuraSupervisorHandle, ZakuraTrace,
         CONTROL_ACK_MAGIC, CONTROL_HELLO_MAGIC, CONTROL_VERSION, LOCAL_MAX_MESSAGE_BYTES,
@@ -99,6 +99,7 @@ fn startup(shutdown: CancellationToken) -> HeaderSyncStartup {
         Some(anchor),
         ZakuraHeaderSyncConfig::default(),
         LOCAL_MAX_MESSAGE_BYTES,
+        zakura_network::zakura::DEFAULT_ZAKURA_MAX_CONNECTIONS,
     );
     startup.header_chain_port = Arc::new(InertHeaderChainPort);
     startup.shutdown = shutdown;
@@ -429,6 +430,7 @@ fn bind_config(addr: SocketAddr) -> QuicBindConfig {
         max_bidi_streams: 16,
         max_connections: 16,
         dial_reserve: 0,
+        max_inbound_connections: None,
         max_closing_connections: 16,
     }
 }
@@ -865,6 +867,33 @@ fn frame_header(message_type: u16, payload_len: u32) -> Vec<u8> {
     .concat()
 }
 
+/// The plans a wire test runs under, so its outcome can't hang on one
+/// plan's order of racing tasks.
+const PLANS: std::ops::Range<u64> = 0..16;
+
+/// A `Status` frame from a peer at Regtest genesis. Encoding runs the checks
+/// the node's decoder applies, so the node accepts it.
+fn genesis_status_frame() -> Vec<u8> {
+    let network = Network::new_regtest(Default::default());
+    let genesis = (zakura_chain::block::Height(0), network.genesis_hash());
+    let status = v9::Status {
+        work_anchor_height: genesis.0,
+        work_anchor_hash: genesis.1,
+        selected_tip_height: genesis.0,
+        selected_tip_hash: genesis.1,
+        suffix_cumulative_work: Default::default(),
+        oldest_retained_height: genesis.0,
+        max_headers_per_response: 160,
+        max_subscriptions: 1,
+        max_message_bytes: 1 << 20,
+        tree_aux_schema_mask: 0,
+    };
+    encode_frame(&RegtestMessage::Status(status))
+        .expect("the status encodes")
+        .encode(RegtestMessage::LAYOUT[0].frame_cap)
+        .expect("a status fits the frame cap")
+}
+
 /// The `Status` row's payload length.
 fn status_len() -> u32 {
     let row = RegtestMessage::ROWS
@@ -877,8 +906,12 @@ fn status_len() -> u32 {
 /// A header cut after 5 bytes reaches neither reader stage, and a frame cut
 /// mid-payload reaches only `HeaderRead`, at a point after all ready work
 /// ran and before the reader's deadline for the missing bytes. Past that
-/// deadline, under production timeouts, each closes with the reader's
-/// neutral timeout cause.
+/// deadline, under production timeouts, each closes with a neutral timeout
+/// cause, under every plan in [`PLANS`].
+///
+/// No frame is admitted, so the connection's freshness reaper and the
+/// reader's deadline both run out the idle timeout, here from the same
+/// instant. Which one records its cause is the plan's choice.
 ///
 /// This fails if `HeaderRead` moves before the header is read, or if a
 /// partial frame gets a fault cause.
@@ -894,11 +927,15 @@ fn partial_frames_reach_only_their_stage() {
             1,
         ),
     ];
-    for (case, bytes, stages) in cases {
+    for ((case, bytes, stages), seed) in cases
+        .iter()
+        .flat_map(|case| PLANS.map(move |seed| (case, seed)))
+    {
+        let (case, stages) = (format!("{case}, plan {seed}"), *stages);
         let mut wire = Wire::start(
-            11,
+            seed,
             Script {
-                first: bytes,
+                first: bytes.clone(),
                 ..Script::default()
             },
         );
@@ -921,14 +958,20 @@ fn partial_frames_reach_only_their_stage() {
         wire.run_until(Duration::from_secs(160));
         let events = wire.events();
         assert_eq!(reads(&events, quic_stream), expected[..stages], "{case}");
-        assert_eq!(
-            closes(&events),
-            vec![TransportEvent::CloseDecided {
-                remote: peer_addr(),
-                conn_id: Some(conn_id),
-                cause: Some("ordered_read_timeout"),
-            }],
-            "{case}: the timeout is neutral"
+        let closes = closes(&events);
+        assert!(
+            matches!(
+                closes[..],
+                [TransportEvent::CloseDecided {
+                    remote,
+                    conn_id: Some(closed),
+                    cause: Some(CloseOutcome::Neutral {
+                        cause: NeutralCause::Timeout,
+                        ..
+                    }),
+                }] if remote == peer_addr() && closed == conn_id
+            ),
+            "{case}: the timeout is neutral: {closes:?}"
         );
         wire.finish();
     }
@@ -972,7 +1015,11 @@ fn close_is_observed_before_teardown() {
         vec![TransportEvent::CloseDecided {
             remote: peer_addr(),
             conn_id: Some(conn_id),
-            cause: Some("ordered_read_rejected"),
+            cause: Some(CloseOutcome::fault(
+                ZAKURA_STREAM_HEADER_SYNC,
+                ZAKURA_HEADER_SYNC_STREAM_VERSION,
+                CloseRow::REG_CLOSE_1,
+            )),
         }],
         "the close is decided while teardown is held"
     );
@@ -1196,7 +1243,9 @@ fn codec_builds_every_row_from_outside_the_crate() {
 /// admission and its session's lifecycle are each observed, keyed as the
 /// identity rules say: the handshake by the remote address, the rest by the
 /// registered connection. The peer opened the session, so its generation names
-/// no local attempt.
+/// no local attempt. The handshake's stage, cadence and stream-setup events
+/// have their own tests in the handler's `transport_observer` tests, so this
+/// one reads only the kinds above.
 #[test]
 fn a_connection_is_observed_from_handshake_to_admission() {
     // Kind 4 is discovery, which this node doesn't register.
@@ -1208,7 +1257,20 @@ fn a_connection_is_observed_from_handshake_to_admission() {
         },
     );
     wire.run_until(Duration::from_secs(5));
-    let events = wire.events();
+    let events: Vec<TransportEvent> = wire
+        .events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                TransportEvent::Negotiated { .. }
+                    | TransportEvent::Registered { .. }
+                    | TransportEvent::StreamRefused { .. }
+                    | TransportEvent::SessionLifecycle { .. }
+                    | TransportEvent::Admitted { .. }
+            )
+        })
+        .collect();
     let (conn_id, quic_stream) = header_stream(&events);
     let limits = ZakuraLocalLimits::from_config(&regtest_config());
     let TransportEvent::StreamRefused {
@@ -1222,6 +1284,9 @@ fn a_connection_is_observed_from_handshake_to_admission() {
     let TransportEvent::Admitted { session_id, .. } = events[4] else {
         panic!("the header stream is admitted once its member arrives: {events:?}");
     };
+    let TransportEvent::Registered { shared_id, .. } = events[1] else {
+        panic!("the connection registers after its handshake: {events:?}");
+    };
     assert_eq!(
         events,
         vec![
@@ -1234,6 +1299,7 @@ fn a_connection_is_observed_from_handshake_to_admission() {
             TransportEvent::Registered {
                 conn_id,
                 remote: peer_addr(),
+                shared_id,
             },
             TransportEvent::StreamRefused {
                 conn_id,
@@ -1259,6 +1325,7 @@ fn a_connection_is_observed_from_handshake_to_admission() {
                 negotiated_limits: limits.clamp(&limits.initial_limits()),
                 inbound_depth: 4,
                 outbound_depth: usize::from(limits.max_inbound_queue_depth),
+                priority: 10,
             },
             TransportEvent::SessionLifecycle {
                 conn_id,
@@ -1368,38 +1435,37 @@ fn a_timed_out_drain_reports_no_teardown() {
     wire.finish();
 }
 
-/// Installing the transport observer adds no scheduling point: one plan takes
-/// the same steps with and without it, through the handshake, admission,
-/// a whole frame and the regulation checks of a page header.
+/// Installing the transport observer adds no scheduling point: each plan in
+/// [`PLANS`] takes the same steps with and without it, through the handshake,
+/// admission, a whole frame and the regulation checks of a page header.
+///
+/// The whole frame is a valid `Status`, so header sync never closes the
+/// connection before the reader checks the page header.
 ///
 /// This fails if attaching a tap takes a simulator lock.
 #[test]
 fn the_observer_adds_no_scheduling_point() {
-    let status = status_len();
     let script = Script {
-        first: [
-            frame_header(1, status),
-            vec![0; usize::try_from(status).expect("u32 fits usize")],
-            frame_header(3, 300),
-        ]
-        .concat(),
+        first: [genesis_status_frame(), frame_header(3, 300)].concat(),
         ..Script::default()
     };
-    let mut steps = Vec::new();
-    for observed in [true, false] {
-        let mut wire = Wire::start_observed(29, script.clone(), observed);
-        wire.run_until(Duration::from_secs(5));
-        assert_eq!(
-            wire.events()
-                .iter()
-                .any(|event| matches!(event, TransportEvent::Regulated { .. })),
-            observed,
-            "only the observed run reports, and it reached the regulation checks"
-        );
-        steps.push(std::mem::take(&mut wire.steps));
-        wire.finish();
+    for seed in PLANS {
+        let mut steps = Vec::new();
+        for observed in [true, false] {
+            let mut wire = Wire::start_observed(seed, script.clone(), observed);
+            wire.run_until(Duration::from_secs(5));
+            assert_eq!(
+                wire.events()
+                    .iter()
+                    .any(|event| matches!(event, TransportEvent::Regulated { .. })),
+                observed,
+                "plan {seed}: only the observed run reports, and it reached the regulation checks"
+            );
+            steps.push(std::mem::take(&mut wire.steps));
+            wire.finish();
+        }
+        assert_eq!(steps[0], steps[1], "plan {seed}");
     }
-    assert_eq!(steps[0], steps[1]);
 }
 
 /// A peer that answers the node's dial: it acks the node's hello with the

@@ -15,8 +15,8 @@ use zakura_node_services::header_chain::Port;
 use zakura_scheduler::SchedulerConfig;
 use zakura_sim::{
     harness::header_node::{
-        adoption::Acceptance,
-        fault::{owed, CooldownEvidence, FaultEvidence, OwedPenalty},
+        ends::EndEvidence,
+        fault::{owed, CooldownEvidence, FaultEnd, FaultEvidence, OwedPenalty},
     },
     observe::{StorageFact, StorageResult},
     storage::{Blame, HeaderStorage},
@@ -91,6 +91,7 @@ fn attempt(
             faults = Some(FaultEvidence::new(
                 storage.attributions(),
                 CooldownEvidence::default(),
+                EndEvidence::default(),
                 Duration::ZERO,
             ));
             sim.add_source(Box::new(storage));
@@ -203,7 +204,7 @@ fn assert_one_attributed(
     // No reactor runs here, so nothing penalizes the supplier, and the
     // settled run shows it.
     assert!(
-        matches!(faults.penalized(report.log.entries()), Acceptance::Violated(why)
+        matches!(faults.penalized(report.log.entries()).violated.as_slice(), [why]
             if why.starts_with("UnpenalizedFault")),
         "{:?}",
         faults.penalized(report.log.entries())
@@ -275,6 +276,6 @@ fn an_unattributed_failure_owes_nothing() {
             owed(report.log.entries(), faults.attributions()).unwrap(),
             Vec::new()
         );
-        assert_eq!(faults.penalized(report.log.entries()), Acceptance::Holds);
+        assert_eq!(faults.penalized(report.log.entries()), FaultEnd::default());
     }
 }

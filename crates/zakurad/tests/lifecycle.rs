@@ -749,6 +749,41 @@ fn invalid_config_combination_is_rejected() {
     );
 }
 
+/// A node told to name itself as a mining gateway refuses to start when its node key file
+/// does not hold a key, and leaves that file as it is. It would otherwise start with a new
+/// node ID while recent blocks still name the old one.
+#[test]
+fn gateway_announcement_with_a_broken_node_key_is_rejected() {
+    let scratch = Scratch::new();
+    let identity_dir = scratch.path().join("identity");
+    let key_file = identity_dir.join("regtest.zakura-iroh-secret-key");
+    fs::create_dir_all(&identity_dir).expect("create the identity directory");
+    fs::write(&key_file, "not a key").expect("write a broken key file");
+
+    let config = scratch.write_config("zakura.toml", &{
+        let mut config = scratch.regtest_config();
+        config.network.p2p_stack = zakura_network::P2pStack::Zakura;
+        config.network.identity_dir = identity_dir;
+        config.mining.miner_mesh = true;
+        config
+    });
+
+    let run = scratch.run(&mut scratch.command([
+        OsStr::new("-c"),
+        config.as_os_str(),
+        OsStr::new("start"),
+    ]));
+
+    // The node reports an error found while starting on its log, not on stderr.
+    run.assert_status(1).assert_stdout_contains(
+        "mining.miner_mesh needs a node key that stays the same across restarts",
+    );
+    assert_eq!(
+        fs::read_to_string(&key_file).expect("read the key file"),
+        "not a key",
+    );
+}
+
 /// A log file that can't be opened stops startup before the node starts.
 #[test]
 fn tracing_setup_failure_is_reported() {
@@ -1101,20 +1136,22 @@ fn generate_reports_file_creation_failure() {
 fn failing_utility_command_exits_with_failure() {
     let scratch = Scratch::new();
     let config = scratch.write_config("zakura.toml", &scratch.regtest_config());
-    let missing = scratch.path().join("missing-subtrees.bin");
+    let missing = scratch.path().join("missing-state");
 
     let run = scratch.run(&mut scratch.command([
         OsStr::new("-c"),
         config.as_os_str(),
-        OsStr::new("verify-historical-treestates"),
+        OsStr::new("rollback-state"),
+        OsStr::new("--height"),
+        OsStr::new("5"),
         OsStr::new("--network"),
-        OsStr::new("Mainnet"),
-        OsStr::new("--subtree-input"),
+        OsStr::new("Testnet"),
+        OsStr::new("--cache-dir"),
         missing.as_os_str(),
     ]));
 
     run.assert_status(1)
-        .assert_stdout_contains("Subtree-root artifact verification failed")
+        .assert_stdout_contains("Failed to roll back finalized state")
         .assert_stdout_lacks("Starting zakurad");
 }
 
@@ -1135,15 +1172,20 @@ fn help_and_version_are_printed() {
     let scratch = Scratch::new();
 
     let mut help_args = vec![vec!["--help"], vec!["help"]];
-    for subcommand in [
-        "audit-historical-treestates",
+    let mut subcommands = vec![
         "generate",
         "prune-state",
         "rollback-state",
         "start",
         "tip-height",
-        "verify-historical-treestates",
-    ] {
+    ];
+    if cfg!(feature = "debug-commands") {
+        subcommands.extend([
+            "audit-historical-treestates",
+            "verify-historical-treestates",
+        ]);
+    }
+    for subcommand in subcommands {
         help_args.push(vec![subcommand, "--help"]);
     }
 
@@ -1174,14 +1216,33 @@ fn missing_arguments_use_parser_exit_status() {
         (&["-c"][..], "a value is required for '--config <CONFIG>'"),
         (&["rollback-state"][..], "--height <HEIGHT>"),
         (&["prune-state"][..], "--tx-retention <TX_RETENTION>"),
-        (
-            &["verify-historical-treestates"][..],
-            "--subtree-input <SUBTREE_INPUT>",
-        ),
     ] {
         let run = scratch.run(&mut scratch.command(args));
 
         run.assert_status(2).assert_stderr_contains(expected);
         assert_eq!(run.stdout, "", "parse errors write nothing to stdout");
+    }
+
+    #[cfg(feature = "debug-commands")]
+    scratch
+        .run(&mut scratch.command(["verify-historical-treestates"]))
+        .assert_status(2)
+        .assert_stderr_contains("--subtree-input <SUBTREE_INPUT>");
+}
+
+/// Builds without `debug-commands` reject its subcommands as unknown.
+#[cfg(not(feature = "debug-commands"))]
+#[test]
+fn debug_commands_need_their_feature() {
+    let scratch = Scratch::new();
+
+    for subcommand in [
+        "audit-historical-treestates",
+        "verify-historical-treestates",
+    ] {
+        scratch
+            .run(&mut scratch.command([subcommand]))
+            .assert_status(2)
+            .assert_stderr_contains("unrecognized subcommand");
     }
 }

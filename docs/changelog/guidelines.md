@@ -71,6 +71,11 @@ the pending fragments. The `C-exclude-from-changelog` label remains useful
 release metadata, but does not replace the explicit fragment for Rust or
 `Cargo.toml` PRs.
 
+A revert of an unreleased PR deletes that PR's fragment along with its change
+and adds its own fragment. The check allows the deletion when one of the PR's
+commits names, in git's `This reverts commit <sha>.` line, the commit that
+added the fragment.
+
 Run `./scripts/changelog.py check` locally. CI validates the syntax and checks
 that the fragment filename matches the PR number. The concise format reference
 is in
@@ -94,18 +99,10 @@ is in
 - A change to a node tunable parameter gets a row in `docs/changelog/params.md` _in
   addition to_ a changelog entry when it is user-visible.
 
-`Added` and `Changed` entries normally require a minor `zakura` release. A
-release may intentionally keep a patch version when every such entry is
-backwards compatible and the release team records one explanation in a
-fragment:
-
-```markdown
-<!-- release-readiness: allow-patch; reason: All additions and behavior changes are backwards compatible. -->
-```
-
-The waiver applies to the node release level only; changed library crates still
-receive their independently required SemVer bumps. It cannot waive
-`Deprecated`, `Removed`, or Mainnet network-upgrade entries.
+The release owner chooses the `zakura` patch or minor level. Release
+preparation only enforces a major release for a Mainnet network upgrade.
+Changed library crates still receive their independently required SemVer
+bumps.
 
 ## Library crates
 
@@ -129,7 +126,7 @@ workspace version is already above it, the pending bump covers further
 changes of the same or lower level, and a change needing a bigger bump
 raises the pending bump's level in place (a pending `7.1.0` over a published
 `7.0.0` becomes `8.0.0`, not `7.1.0 -> 8.0.0` stacked as `9.0.0`). The
-`crates.io publish graph` CI job fails versions that skip numbers the
+`make pre-release` publication check rejects versions that skip numbers the
 project never published. Never hand-write `-rcN` suffixes; release
 preparation owns them.
 

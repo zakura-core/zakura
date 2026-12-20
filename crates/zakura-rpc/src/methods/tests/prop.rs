@@ -237,6 +237,39 @@ proptest! {
         })?;
     }
 
+    /// Test that the method rejects a transaction followed by more bytes.
+    ///
+    /// The same transaction without the extra byte is accepted by `mempool_receives_raw_tx`.
+    #[test]
+    fn trailing_bytes_after_a_tx_result_in_an_error(transaction in any::<Transaction>(), extra in any::<u8>(), network in any::<Network>()) {
+        let (runtime, _init_guard) = zakura_test::init_async();
+        let _guard = runtime.enter();
+        let (mut mempool, mut state, rpc, mempool_tx_queue) = mock_services(network, NoChainTip);
+
+        // CORRECTNESS: Nothing in this test depends on real time, so we can speed it up.
+        tokio::time::pause();
+
+        runtime.block_on(async move {
+            let mut transaction_bytes = transaction.zcash_serialize_to_vec()?;
+            transaction_bytes.push(extra);
+
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                rpc.send_raw_transaction(hex::encode(transaction_bytes), None),
+            )
+            .await?;
+            check_err_code(result, ErrorCode::ServerError(-22))?;
+
+            mempool.expect_no_requests().await?;
+            state.expect_no_requests().await?;
+
+            // The queue task should continue without errors or panics
+            prop_assert!(mempool_tx_queue.now_or_never().is_none());
+
+            Ok(())
+        })?;
+    }
+
     /// Test that the `getrawmempool` method forwards the transactions in the mempool.
     ///
     /// Make the mock mempool service return a list of transaction IDs, and check that the RPC call
@@ -362,6 +395,21 @@ proptest! {
 
             check_err_code(rpc_rsp, ErrorCode::ServerError(-5))?;
 
+            // And the unknown TXID with verbosity 0, which reads the raw transaction.
+            let mempool_query = mempool
+                .expect_request(mempool::Request::TransactionsByMinedId([unknown_txid].into()))
+                .map_ok(|r| r.respond(mempool::Response::Transactions(vec![])));
+
+            let state_query = state
+                .expect_request(zakura_state::ReadRequest::AnyChainRawTransaction(unknown_txid))
+                .map_ok(|r| r.respond(zakura_state::ReadResponse::RawTransaction(None)));
+
+            let rpc_query = rpc.get_raw_transaction(unknown_txid.encode_hex(), Some(0), None);
+
+            let (rpc_rsp, _, _) = tokio::join!(rpc_query, mempool_query, state_query);
+
+            check_err_code(rpc_rsp, ErrorCode::ServerError(-5))?;
+
             // The queue task should continue without errors or panics
             prop_assert!(mempool_tx_queue.now_or_never().is_none());
 
@@ -436,6 +484,7 @@ proptest! {
 
             // TipPoolValues failed, so the NSM counter is omitted rather than reported as zero.
             prop_assert_eq!(response.nsm_value_balance_zat(), None);
+            prop_assert_eq!(response.nsm_value_balance(), &None);
             prop_assert_eq!(
                 response.best_block_hash,
                 genesis_hash
@@ -559,6 +608,10 @@ proptest! {
                     // TipPoolValues succeeded with a known zero NSM balance; report Some(0),
                     // which must stay distinguishable from omitting the field.
                     prop_assert_eq!(info.nsm_value_balance_zat(), Some(Amount::zero()));
+                    prop_assert_eq!(
+                        info.nsm_value_balance(),
+                        &Some(GetBlockchainInfoBalance::nsm(&network, block_height, Amount::zero(), None))
+                    );
                     prop_assert_eq!(info.chain, network.bip70_network_name());
                     prop_assert_eq!(info.blocks, block_height);
                     prop_assert_eq!(info.best_block_hash, block_hash);
@@ -683,6 +736,7 @@ proptest! {
 
             // TipPoolValues failed, so the NSM counter is omitted rather than reported as zero.
             prop_assert_eq!(response.nsm_value_balance_zat(), None);
+            prop_assert_eq!(response.nsm_value_balance(), &None);
             prop_assert_eq!(response.best_block_hash, genesis_block.header.hash());
             prop_assert_eq!(response.chain, network.bip70_network_name());
             prop_assert_eq!(response.blocks, Height::MIN);
@@ -860,8 +914,9 @@ proptest! {
                 .respond(response);
 
             // the runner will also query the state again for the transaction
-            let expected_request = zakura_state::ReadRequest::Transaction(transaction_hash);
-            let response = zakura_state::ReadResponse::Transaction(None);
+            let expected_request =
+                zakura_state::ReadRequest::MinedTransactionIds([transaction_hash].into());
+            let response = zakura_state::ReadResponse::MinedTransactionIds(HashSet::new());
 
             state
                 .expect_request(expected_request)
@@ -942,18 +997,16 @@ proptest! {
                 .await?
                 .respond(response);
 
-            // the runner will also query the state again for each transaction
-            for _tx in txs.clone() {
-                let response = zakura_state::ReadResponse::Transaction(None);
+            // the runner will also query the state again for all transactions at once
+            let expected_request = zakura_state::ReadRequest::MinedTransactionIds(
+                txs.iter().map(|tx| tx.hash()).collect(),
+            );
+            let response = zakura_state::ReadResponse::MinedTransactionIds(HashSet::new());
 
-                // we use `expect_request_that` because we can't guarantee the state request order
-                state
-                    .expect_request_that(|request| {
-                        matches!(request, zakura_state::ReadRequest::Transaction(_))
-                    })
-                    .await?
-                    .respond(response);
-            }
+            state
+                .expect_request(expected_request)
+                .await?
+                .respond(response);
 
             // each transaction will be retried
             for tx in txs.clone() {

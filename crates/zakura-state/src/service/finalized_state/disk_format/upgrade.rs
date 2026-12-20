@@ -159,7 +159,42 @@ fn format_upgrades(
             "allow transparent index updates to stop in place",
             Version::new(30, 0, 0),
         )),
-    ] as [Box<dyn DiskFormatUpgrade>; 13])
+        // Reuse the existing cache, but keep binaries that always verify Sprout JoinSplits, and
+        // do not understand an incomplete Sprout tree, from opening it through their older
+        // version directory.
+        Box::new(no_migration::NoMigration::new(
+            "allow Sprout note commitment tree updates to stop in place",
+            Version::new(31, 0, 0),
+        )),
+        // Reuse the existing cache. Finalized transaction bodies move from `tx_by_loc`
+        // into static files as blocks commit, and older binaries can't read them there.
+        Box::new(no_migration::NoMigration::new(
+            "move finalized transaction bodies into static files",
+            Version::new(32, 0, 0),
+        )),
+        // Reuse the existing cache: existing UTXO entries keep their encoding, and
+        // post-quantum coins get an encoding of their own that no earlier entry can have,
+        // so nothing needs rewriting. Format 32 binaries can't read a post-quantum coin, so
+        // this is a major version, which keeps them from opening the database.
+        Box::new(no_migration::NoMigration::new(
+            "record post-quantum coins in the UTXO set",
+            Version::new(33, 0, 0),
+        )),
+        // Only Regtest and configured Testnets could activate PQ before this index existed.
+        // Cache selection doesn't reuse their format 33 databases, so their chains restart at
+        // genesis and every PQ block they commit writes its index rows.
+        Box::new(no_migration::NoMigration::new(
+            "index post-quantum coins by key",
+            Version::new(34, 0, 0),
+        )),
+        // Reuse the existing cache. Value pool records gain the FDLDF lockbox, which older
+        // binaries can't read. Records without it hold a zero FDLDF balance, which is correct,
+        // because no earlier version had an FDLDF stream.
+        Box::new(no_migration::NoMigration::new(
+            "add the FDLDF lockbox chain value pool",
+            Version::new(35, 0, 0),
+        )),
+    ] as [Box<dyn DiskFormatUpgrade>; 18])
         .into_iter()
         .filter(move |upgrade| upgrade.version() > min_version())
 }
@@ -1155,7 +1190,7 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
 
     let upgrades: Vec<_> = format_upgrades(Some(Version::new(27, 3, 0))).collect();
 
-    assert_eq!(upgrades.len(), 9);
+    assert_eq!(upgrades.len(), 14);
     assert_eq!(upgrades[0].version(), Version::new(28, 0, 0));
     assert_eq!(upgrades[1].version(), Version::new(28, 0, 1));
     assert_eq!(upgrades[2].version(), Version::new(28, 0, 2));
@@ -1166,6 +1201,18 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
     assert_eq!(upgrades[7].version(), Version::new(29, 1, 0));
     assert_eq!(upgrades[8].version(), Version::new(30, 0, 0));
     assert!(upgrades[8].is_reusable_major_upgrade());
+    assert_eq!(upgrades[9].version(), Version::new(31, 0, 0));
+    assert!(upgrades[9].is_reusable_major_upgrade());
+    assert_eq!(upgrades[10].version(), Version::new(32, 0, 0));
+    assert!(upgrades[10].is_reusable_major_upgrade());
+    assert!(!upgrades[10].needs_migration());
+    assert_eq!(upgrades[11].version(), Version::new(33, 0, 0));
+    assert!(upgrades[11].is_reusable_major_upgrade());
+    assert!(!upgrades[11].needs_migration());
+    assert_eq!(upgrades[12].version(), Version::new(34, 0, 0));
+    assert_eq!(upgrades[13].version(), Version::new(35, 0, 0));
+    assert!(upgrades[13].is_reusable_major_upgrade());
+    assert!(!upgrades[13].needs_migration());
     assert!(
         !upgrades[3].needs_migration(),
         "the header-chain column families are created on open without rebasing authenticated roots"

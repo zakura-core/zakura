@@ -690,7 +690,7 @@ async fn checkpoint_sync_crosses_zip234_activation() -> Result<(), Report> {
 /// has advanced past it, so the commit task must reset the verifier to the state tip.
 #[tokio::test(flavor = "multi_thread")]
 async fn checkpoint_negative_parent_deficit_resets_the_verifier() -> Result<(), Report> {
-    use zakura_chain::{block_info::BlockInfo, value_balance::ValueBalance};
+    use zakura_chain::{amount::Amount, block_info::BlockInfo, value_balance::ValueBalance};
 
     let _init_guard = zakura_test::init();
     let (network, block0, block1) = zip234_crossing_fixture()?;

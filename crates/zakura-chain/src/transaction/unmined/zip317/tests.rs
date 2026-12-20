@@ -9,6 +9,7 @@ use crate::{
     amount::NonNegative,
     block::Height,
     parameters::NetworkUpgrade,
+    serialization::ZcashSerialize,
     transaction::{LockTime, Transaction, UnminedTx},
 };
 
@@ -71,7 +72,7 @@ fn legacy_relay_fee_cannot_exceed_two_action_fee() {
 }
 
 #[test]
-fn zip317_caps_weight_ratio_at_thirteen() {
+fn zip317_weight_ratio_is_uncapped() {
     let transaction = UnminedTx::from(Transaction::V5 {
         network_upgrade: NetworkUpgrade::Nu5,
         lock_time: LockTime::unlocked(),
@@ -89,7 +90,10 @@ fn zip317_caps_weight_ratio_at_thirteen() {
     );
 
     let miner_fee = Amount::try_from(200_000).expect("fee is a valid amount");
-    assert_eq!(conventional_fee_weight_ratio(&transaction, miner_fee), 13.0);
+    assert_eq!(
+        conventional_fee_weight_ratio(&transaction, miner_fee),
+        250.0
+    );
 }
 
 #[test]
@@ -127,7 +131,7 @@ fn zip317_counts_ironwood_actions() {
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(ironwood_shielded_data),
+        ironwood_shielded_data: Some(ironwood_shielded_data.clone()),
     };
 
     assert_eq!(conventional_actions(&transaction), 3);
@@ -135,4 +139,361 @@ fn zip317_counts_ironwood_actions() {
         conventional_fee(&transaction),
         Amount::<NonNegative>::try_from(1_200).unwrap()
     );
+
+    // Add the one PQ action before applying the two-action minimum.
+    let mut mixed = pq_only_transaction(1, 755, 0);
+    let Transaction::V7 {
+        ironwood_shielded_data: data,
+        ..
+    } = &mut mixed
+    else {
+        unreachable!()
+    };
+    *data = Some(Box::new(ironwood_shielded_data));
+    assert_eq!(conventional_actions(&mixed), 4);
+}
+
+/// A v7 transaction whose only transparent parts are `inputs` PQ inputs, each with a
+/// `script_len`-byte script, and `outputs` PQ outputs.
+fn pq_only_transaction(inputs: usize, script_len: usize, outputs: usize) -> Transaction {
+    use crate::{transaction::v7::V7Fields, transparent};
+
+    let input = transparent::PqInput {
+        outpoint: transparent::OutPoint {
+            hash: crate::transaction::Hash([1; 32]),
+            index: 0,
+        },
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&vec![0x51; script_len]),
+    };
+    let output = transparent::PqOutput {
+        value: Amount::try_from(1_000).unwrap(),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [2; 32],
+        },
+    };
+    Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            pq_inputs: vec![input; inputs],
+            pq_outputs: vec![output; outputs],
+            ..V7Fields::default()
+        }),
+    }
+}
+
+#[test]
+fn legacy_inputs_use_160_bytes_per_action_across_versions() {
+    use crate::transparent::{Input, OutPoint, Script};
+
+    // Two 160-byte legacy inputs exactly fill two actions before v7.
+    let input = Input::PrevOut {
+        outpoint: OutPoint {
+            hash: crate::transaction::Hash([1; 32]),
+            index: 0,
+        },
+        sequence: u32::MAX,
+        unlock_script: Script::new(&[0x51; 119]),
+    };
+    let inputs = vec![input; 2];
+    let v5 = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: inputs.clone(),
+        outputs: vec![],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+    };
+    let mut v7 = pq_only_transaction(0, 0, 0);
+    if let Transaction::V7 {
+        inputs: legacy_inputs,
+        ..
+    } = &mut v7
+    {
+        *legacy_inputs = inputs;
+    }
+    assert_eq!(conventional_actions(&v5), 2);
+    // V7 encodes two additional sighash bytes per input, crossing the boundary.
+    assert_eq!(conventional_actions(&v7), 3);
+}
+
+#[test]
+fn zip317_counts_pq_inputs_and_outputs() {
+    // Five 42-byte outputs are 210 bytes, which is seven 34-byte standard outputs.
+    assert_eq!(conventional_actions(&pq_only_transaction(0, 0, 5)), 7);
+    // Three 755-byte scripts plus 45 bytes each exactly fill 2,400 bytes.
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 755, 0)), 3);
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 756, 0)), 4);
+}
+
+#[test]
+fn zip317_rounds_once_across_transparent_inputs() {
+    use crate::transparent::{Input, OutPoint, Script};
+
+    for (script_len, actions) in [(1_460, 3), (1_461, 4)] {
+        let mut tx = pq_only_transaction(1, script_len, 0);
+        let Transaction::V7 { inputs, .. } = &mut tx else {
+            unreachable!()
+        };
+        // 179 legacy bytes and 1,505 PQ bytes exactly fill three actions.
+        inputs.push(Input::PrevOut {
+            outpoint: OutPoint {
+                hash: crate::transaction::Hash([2; 32]),
+                index: 0,
+            },
+            sequence: u32::MAX,
+            unlock_script: Script::new(&[0x51; 136]),
+        });
+        assert_eq!(conventional_actions(&tx), actions);
+    }
+
+    // 801 + 1,599 bytes also fill three actions. Rounding each input would charge four.
+    let mut tx = pq_only_transaction(2, 756, 0);
+    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        unreachable!()
+    };
+    v7_fields.pq_inputs[1].unlock_script = Script::new(&[0x51; 1_554]);
+    assert_eq!(conventional_actions(&tx), 3);
+}
+
+#[test]
+fn pq_inputs_and_outputs_are_transparent() {
+    let outputs_only = pq_only_transaction(0, 0, 1);
+    assert!(outputs_only.has_transparent_outputs());
+    assert!(!outputs_only.has_transparent_inputs());
+
+    let inputs_only = pq_only_transaction(1, 1, 0);
+    assert!(inputs_only.has_transparent_inputs());
+    assert!(!inputs_only.has_transparent_outputs());
+
+    // A coinbase coin spent into PQ outputs alone is not shielded.
+    let network = crate::parameters::Network::Mainnet;
+    assert_eq!(
+        outputs_only.coinbase_spend_restriction(&network, Height(10)),
+        crate::transparent::CoinbaseSpendRestriction::DisallowCoinbaseSpend
+    );
+}
+
+/// Exact ZIP 317 input/output byte sizes and action boundaries for PQ entries across
+/// CompactSize thresholds (252/253, 65,535/65,536), the single-key 7,858-byte spend,
+/// and the 8/9 PQ-output threshold beside one single-key input.
+///
+/// Properties: N-T15, PP-94, PP-95, PP-96.
+#[test]
+fn zip317_pq_input_and_output_size_vectors() {
+    // Each PQ input contributes 36 (outpoint) + 4 (sequence) + 2 (sighashInfo)
+    // + CompactSizeLen(L) + L bytes; 800 bytes per input action.
+    for (script_len, expected_input_bytes, expected_actions) in [
+        (252usize, 295usize, 2u32),
+        (253, 298, 2),
+        (7_858, 7_903, 10),
+        (15_761, 15_806, 20),
+        (7_955, 8_000, 10),
+        (7_956, 8_001, 11),
+        (65_535, 65_580, 82),
+        (65_536, 65_583, 82),
+    ] {
+        let tx = pq_only_transaction(1, script_len, 0);
+        assert_eq!(
+            42 + tx.pq_inputs()[0].unlock_script.zcash_serialized_size(),
+            expected_input_bytes
+        );
+        assert_eq!(
+            conventional_actions(&tx),
+            expected_actions,
+            "script_len = {script_len}"
+        );
+    }
+
+    // Eight outputs occupy 336 bytes. Nine occupy 378 bytes and require 12 actions.
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 8)), 10);
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 9)), 12);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
+
+    /// Check mixed inputs against the weighted byte formula and Common's fee rule
+    /// with an adapter for the aggregate PQ size.
+    ///
+    /// Properties: N-T15, PP-94, PP-95, PP-96.
+    #[test]
+    fn prop_zip317_conventional_actions_matches_common_fee_rule(
+        legacy_in_lens in proptest::collection::vec(0usize..=200, 0..=4),
+        legacy_out_lens in proptest::collection::vec(0usize..=64, 0..=4),
+        pq_in_lens in proptest::collection::vec(0usize..=8_000, 0..=4),
+        n_pq_out in 0usize..=10,
+    ) {
+        use crate::{
+            transaction::{v7::V7Fields, Hash},
+            transparent,
+        };
+        use zcash_primitives::transaction::fees::{
+            transparent::InputSize, zip317::FeeRule, FeeRule as _,
+        };
+        use zcash_protocol::consensus::{BlockHeight, MainNetwork};
+
+        let inputs: Vec<transparent::Input> = legacy_in_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([0x10 + i as u8; 32]),
+                    index: i as u32,
+                },
+                unlock_script: transparent::Script::new(&vec![0x51; len]),
+                sequence: u32::MAX,
+            })
+            .collect();
+        let outputs: Vec<transparent::Output> = legacy_out_lens
+            .iter()
+            .map(|&len| {
+                transparent::Output::new(
+                    Amount::try_from(1_000).unwrap(),
+                    transparent::Script::new(&vec![0x51; len]),
+                )
+            })
+            .collect();
+        let pq_inputs: Vec<transparent::PqInput> = pq_in_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| transparent::PqInput {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([0x40 + i as u8; 32]),
+                    index: i as u32,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&vec![0x51; len]),
+            })
+            .collect();
+        let pq_outputs: Vec<transparent::PqOutput> = (0..n_pq_out)
+            .map(|i| transparent::PqOutput {
+                value: Amount::try_from(1_000).unwrap(),
+                lock: transparent::PqLock {
+                    parameters: transparent::PqParameters::Bonsai,
+                    commitment: [i as u8; 32],
+                },
+            })
+            .collect();
+
+        // These legacy scripts have one-byte lengths. PQ lengths need one or three bytes.
+        let legacy_bytes: usize = legacy_in_lens.iter().map(|len| 43 + len).sum();
+        let pq_bytes: usize = pq_in_lens.iter()
+            .map(|&len| 42 + if len < 253 { 1 } else { 3 } + len)
+            .sum();
+        let input_actions = (5 * legacy_bytes + pq_bytes).div_ceil(800);
+        let output_bytes = legacy_out_lens.iter().map(|len| 9 + len).sum::<usize>() + 42 * n_pq_out;
+        let expected = input_actions.max(output_bytes.div_ceil(34)).max(2);
+
+        // Common's InputSize has no PQ variant. Supply one effective size for all PQ inputs.
+        let input_sizes: Vec<InputSize> = inputs
+            .iter()
+            .map(|i| InputSize::Known(i.zcash_serialized_size() + 2))
+            .chain((pq_bytes > 0).then(|| InputSize::Known(pq_bytes.div_ceil(5))))
+            .collect();
+        let output_sizes: Vec<usize> = outputs
+            .iter()
+            .map(|o| o.zcash_serialized_size())
+            .chain(pq_outputs.iter().map(|_| transparent::PQ_OUTPUT_BYTES))
+            .collect();
+
+        let tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(1),
+            inputs,
+            outputs,
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                pq_inputs,
+                pq_outputs,
+                ..V7Fields::default()
+            }),
+        };
+
+        // The published Common dependency supports the updated divisors via its configurable rule.
+        let standard = FeeRule::standard();
+        let fee_rule = FeeRule::non_standard(standard.marginal_fee(), standard.grace_actions(), 160, 34).unwrap();
+        let common_fee = fee_rule
+            .fee_required(
+                &MainNetwork,
+                BlockHeight::from_u32(1),
+                input_sizes,
+                output_sizes,
+                0,
+                0,
+                0,
+                0,
+            )
+            .expect("common ZIP 317 fee calculation succeeds");
+        let common_actions =
+            u32::try_from(u64::from(common_fee) / u64::from(fee_rule.marginal_fee())).unwrap();
+
+        let actions = conventional_actions(&tx);
+        proptest::prop_assert_eq!(actions as usize, expected);
+        proptest::prop_assert_eq!(actions, common_actions);
+    }
+}
+
+/// [`pq_only_transaction`] with `inputs` PQ inputs that share one authorization: the first
+/// carries a `script_len`-byte script and every later one an empty script.
+fn shared_pq_transaction(inputs: usize, script_len: usize, outputs: usize) -> Transaction {
+    let mut tx = pq_only_transaction(inputs, 0, outputs);
+    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        unreachable!("`pq_only_transaction` builds a v7 transaction");
+    };
+    v7_fields.pq_sighash_variant = crate::transparent::PqSighashVariant::Shared;
+    v7_fields.pq_inputs[0].unlock_script = crate::transparent::Script::new(&vec![0x51; script_len]);
+    tx
+}
+
+/// The bytes that the PQ inputs of `tx` occupy: each input's outpoint, sequence number,
+/// `sighashInfo` and length-prefixed script.
+fn pq_input_bytes(tx: &Transaction) -> usize {
+    tx.pq_inputs()
+        .iter()
+        .map(|input| 36 + 4 + 2 + input.unlock_script.zcash_serialized_size())
+        .sum()
+}
+
+/// A later shared input is 43 bytes and counts at the legacy weight of 160 bytes per
+/// action, while the first input's bytes count at the PQ weight of 800. The figures are
+/// those of the shared authorization ZIP: ten single-key inputs take 99 input actions
+/// individually and 13 shared, three shared take 11, and 7,250 shared inputs take 319,610
+/// bytes, 1,959 input actions. One PQ output takes two output actions, fewer than the inputs.
+#[test]
+fn zip317_counts_shared_pq_inputs_by_their_bytes() {
+    const SINGLE_KEY_SCRIPT_BYTES: usize = 7_858;
+
+    let individual = pq_only_transaction(10, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&individual), 79_030);
+    assert_eq!(conventional_actions(&individual), 99);
+
+    let shared = shared_pq_transaction(10, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&shared), 8_290);
+    assert_eq!(conventional_actions(&shared), 13);
+
+    let three = shared_pq_transaction(3, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&three), 7_989);
+    assert_eq!(conventional_actions(&three), 11);
+
+    let large = shared_pq_transaction(7_250, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(
+        pq_input_bytes(&large)
+            - pq_input_bytes(&shared_pq_transaction(7_249, SINGLE_KEY_SCRIPT_BYTES, 1)),
+        43
+    );
+    assert_eq!(pq_input_bytes(&large), 319_610);
+    assert_eq!(conventional_actions(&large), 1_959);
 }

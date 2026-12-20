@@ -81,6 +81,14 @@ client's first QUIC Initial packet, before it starts the TLS handshake.
 
 The wallet MUST send a ClientHello that fits in one Initial packet.
 
+Open: a ClientHello that offers the hybrid key-exchange group
+X25519MLKEM1024, as `zakura-quic`'s default provider does (`zakura-quic`
+spec TLS-9), spans two Initial packets, and rustls orders its extensions at
+random, so the ALPN list is in the first packet on some connections only. A
+wallet built on that provider can't meet the rule above and lands in rule 3.
+This draft must choose between a wallet that offers only classical groups
+and admission that waits for the whole ClientHello.
+
 Wallet sessions MUST NOT count toward peer connection limits
 (`DEFAULT_ZAKURA_MAX_CONNECTIONS`, `max_connections_per_ip`, or
 `ServicePeerLimits`). Peer connections MUST NOT use wallet slots.
@@ -507,7 +515,7 @@ provisional.
 | `W` | 2,048 |
 | `F` | 16 (128 slots per source) |
 | `V` | 32 |
-| `Btx` | 250,000 (the default size policy) |
+| `Btx` | 256 KiB (limited by `Binflight` with the default size policy) |
 | `Binflight` | 256 KiB |
 | `K` | 4 |
 | `Nsession` | 16 |
@@ -518,7 +526,7 @@ provisional.
 | `Tdrain` | 2 s |
 
 With `C_quic` at most 64 KiB, the section 6.4 bound is about 1.3 GiB: 1.19 GiB
-of session state, 84 MiB of decoded transactions, and under 1 MiB of results,
+of session state, 88.125 MiB of decoded transactions, and under 1 MiB of results,
 plus `V × U`.
 
 ## 7. Wallet behavior

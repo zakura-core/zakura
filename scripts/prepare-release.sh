@@ -337,16 +337,15 @@ pending_fragments="$(jq -r '.changelog.pending_fragments' <<<"$version_readiness
 unreleased_category_count="$(
   jq -r '.changelog.unreleased_categories | length' <<<"$version_readiness"
 )"
+old_tag_ref="refs/tags/v${zakura_old}"
+# Only reuse an unpublished release section. A tagged release keeps its
+# entries even when there are no new changelog entries for this candidate.
 if [ -n "$suffix" ] \
   && [ "$zakura_old" != "$version" ] \
   && [ "$latest_changelog_version" = "$zakura_old" ] \
   && [ "$pending_fragments" -eq 0 ] \
-  && [ "$unreleased_category_count" -eq 0 ]; then
-  old_tag_ref="refs/tags/v${zakura_old}"
-  if git show-ref --verify --quiet "$old_tag_ref"; then
-    echo "ERROR: cannot retarget v${zakura_old}; the local tag exists." >&2
-    exit 1
-  fi
+  && [ "$unreleased_category_count" -eq 0 ] \
+  && ! git show-ref --verify --quiet "$old_tag_ref"; then
   if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
     echo "ERROR: cannot retarget an unpublished release from a shallow repository." >&2
     exit 1
@@ -355,10 +354,7 @@ if [ -n "$suffix" ] \
   git ls-remote --exit-code --refs "$tag_remote" "$old_tag_ref" >/dev/null 2>&1 \
     || remote_tag_status=$?
   case "$remote_tag_status" in
-    0)
-      echo "ERROR: cannot retarget v${zakura_old}; the tag exists on ${tag_remote}." >&2
-      exit 1
-      ;;
+    0) ;; # The canonical remote already has the previous release tag.
     2)
       retarget_unpublished=1
       echo "Retargeting unpublished release preparation v${zakura_old} to ${release_tag}."
@@ -682,11 +678,11 @@ fi
 
 # The workflow projects the release height from a digest-verified
 # release-state bundle. Local callers retain the committed checkpoint plus
-# three days as a fail-safe floor.
+# three days of blocks at target spacing as a fail-safe floor.
 eos_file="crates/zakurad/src/components/sync/end_of_support.rs"
 checkpoint_file="crates/zakura-chain/src/parameters/checkpoint/main-checkpoints.txt"
 committed_height="$(tail -1 "$checkpoint_file" | cut -d' ' -f1)"
-eos_floor=$((committed_height + 3456))
+eos_floor="$(python3 scripts/release-readiness.py eos-floor --height "$committed_height")"
 if [ -n "$latest_release_state_height" ] \
   && [ "$latest_release_state_height" -gt "$committed_height" ] \
   && [ -z "$release_state_waiver" ]; then
@@ -705,7 +701,7 @@ eos_old="$(
     | grep -oE '[0-9_]+$' | tr -d '_'
 )"
 eos_target="$eos_floor"
-eos_basis="committed checkpoint ${committed_height} + 3456"
+eos_basis="committed checkpoint ${committed_height} + three days of blocks"
 if [ -n "$estimated_release_height" ] \
   && [ "$estimated_release_height" -gt "$eos_target" ]; then
   eos_target="$estimated_release_height"

@@ -25,7 +25,9 @@ use zakura_chain::{
 
 use crate::{
     service::{
-        finalized_state::ZakuraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZakuraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError, OutputLocation, TransactionLocation, TransparentIndexesUnavailable,
 };
@@ -34,6 +36,7 @@ use crate::{
 ///
 /// The genesis coinbase transactions are ignored by a consensus rule,
 /// so they are not included in any address indexes.
+#[cfg(test)]
 pub const ADDRESS_HEIGHTS_FULL_RANGE: RangeInclusive<Height> = Height(1)..=Height::MAX;
 
 /// A convenience wrapper that efficiently stores unspent transparent outputs,
@@ -75,7 +78,6 @@ impl AddressUtxos {
     /// its location in the chain, and the address it was sent to.
     ///
     /// The UTXOs are returned in chain order, across all addresses.
-    #[allow(dead_code)]
     pub fn utxos(
         &self,
     ) -> impl Iterator<
@@ -131,7 +133,10 @@ where
     for attempt in 0..=FINALIZED_STATE_QUERY_RETRIES {
         debug!(?attempt, ?address_count, "starting address UTXO query");
 
-        let (finalized_utxos, finalized_tip_range) = finalized_address_utxos(db, &addresses)?;
+        let (finalized_utxos, finalized_tip_range, finalized_tip) =
+            finalized_address_utxos(db, &addresses)?;
+        // Ignore the chain if finalization committed a different fork after the query took it.
+        let chain = chain_extending_finalized_tip(chain.as_ref(), finalized_tip);
 
         debug!(
             finalized_utxo_count = ?finalized_utxos.len(),
@@ -156,9 +161,18 @@ where
                     "chain address UTXO response",
                 );
 
+                let chain_transaction_locations = created_chain_utxos
+                    .keys()
+                    .map(|output_location| output_location.transaction_location())
+                    .collect();
                 let utxos =
                     apply_utxo_changes(finalized_utxos, created_chain_utxos, spent_chain_utxos);
-                let tx_ids = lookup_tx_ids_for_utxos(chain.as_ref(), db, &addresses, &utxos);
+                let tx_ids = lookup_tx_ids_for_utxos(
+                    chain.as_ref(),
+                    db,
+                    &chain_transaction_locations,
+                    &utxos,
+                );
 
                 debug!(
                     full_utxo_count = ?utxos.len(),
@@ -203,7 +217,7 @@ where
 }
 
 /// Returns the unspent transparent outputs (UTXOs) for `addresses` in the finalized chain,
-/// and the finalized tip heights the UTXOs were queried at.
+/// the finalized tip heights the UTXOs were queried at, and the last finalized tip.
 ///
 /// If the addresses do not exist in the finalized `db`, returns an empty list.
 //
@@ -215,6 +229,7 @@ fn finalized_address_utxos(
     (
         BTreeMap<OutputLocation, transparent::Output>,
         Option<RangeInclusive<Height>>,
+        Option<(Height, block::Hash)>,
     ),
     TransparentIndexesUnavailable,
 > {
@@ -227,9 +242,9 @@ fn finalized_address_utxos(
 
     let finalized_utxos = db.partial_finalized_address_utxos(addresses)?;
 
-    let end_finalized_tip = db.finalized_tip_height();
+    let end_finalized_tip = db.tip();
 
-    let finalized_tip_range = if let (Some(start_finalized_tip), Some(end_finalized_tip)) =
+    let finalized_tip_range = if let (Some(start_finalized_tip), Some((end_finalized_tip, _))) =
         (start_finalized_tip, end_finalized_tip)
     {
         Some(start_finalized_tip..=end_finalized_tip)
@@ -238,7 +253,7 @@ fn finalized_address_utxos(
         None
     };
 
-    Ok((finalized_utxos, finalized_tip_range))
+    Ok((finalized_utxos, finalized_tip_range, end_finalized_tip))
 }
 
 /// Returns the UTXO changes (created and spent) for `addresses` in the
@@ -423,8 +438,12 @@ fn apply_utxo_changes(
         .collect()
 }
 
-/// Returns the [`transaction::Hash`]es containing the supplied UTXOs,
-/// from the non-finalized `chain` and finalized `db`.
+/// Returns the [`transaction::Hash`]es containing the supplied UTXOs.
+///
+/// A transaction in `chain_transaction_locations` is read from the non-finalized `chain`,
+/// and every other transaction from the finalized `db`. `chain_transaction_locations` must be
+/// the locations of the UTXOs that `chain` created, so a UTXO read from `db` never gets the
+/// hash of a `chain` block that a different finalized block has replaced at the same height.
 ///
 /// # Panics
 ///
@@ -432,7 +451,7 @@ fn apply_utxo_changes(
 fn lookup_tx_ids_for_utxos<C>(
     chain: Option<C>,
     db: &ZakuraDb,
-    addresses: &HashSet<transparent::Address>,
+    chain_transaction_locations: &BTreeSet<TransactionLocation>,
     utxos: &BTreeMap<OutputLocation, transparent::Output>,
 ) -> BTreeMap<TransactionLocation, transaction::Hash>
 where
@@ -444,26 +463,22 @@ where
         .map(|output_location| output_location.transaction_location())
         .collect();
 
-    let chain_tx_ids = chain
-        .as_ref()
-        .map(|chain| {
-            chain
-                .as_ref()
-                .partial_transparent_tx_ids(addresses, ADDRESS_HEIGHTS_FULL_RANGE)
-        })
-        .unwrap_or_default();
-
-    // First try the in-memory chain, then the disk database
+    // Each location is looked up on its own, so the work is bounded by the number of UTXOs,
+    // not by the number of transactions the addresses have in the chain.
     transaction_locations
         .iter()
         .map(|tx_loc| {
-            (
-                *tx_loc,
-                chain_tx_ids.get(tx_loc).cloned().unwrap_or_else(|| {
-                    db.transaction_hash(*tx_loc)
-                        .expect("unexpected inconsistent UTXO indexes")
-                }),
-            )
+            let hash = if chain_transaction_locations.contains(tx_loc) {
+                chain
+                    .as_ref()
+                    .and_then(|chain| chain.as_ref().transaction_hash_by_loc(*tx_loc))
+                    .expect("the chain contains the transactions of the UTXOs it created")
+            } else {
+                db.transaction_hash(*tx_loc)
+                    .expect("unexpected inconsistent UTXO indexes")
+            };
+
+            (*tx_loc, hash)
         })
         .collect()
 }

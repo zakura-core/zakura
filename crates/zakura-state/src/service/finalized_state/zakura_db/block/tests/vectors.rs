@@ -411,6 +411,62 @@ async fn find_block_headers_results_keep_their_read_admission() {
     assert_eq!(budget.retained_bytes(), 0);
 }
 
+/// F-1166: a capped handle's readers refuse past their cap, so another handle's
+/// reader still gets capacity. Without the cap, they fill the whole limit and
+/// the other reader is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn capped_reads_leave_the_rest_of_the_read_limit_to_other_readers() {
+    use crate::{ReadRequest, ReadResponse};
+    use std::{num::NonZeroU64, time::Duration};
+    use tokio::time::timeout;
+    use tower::ServiceExt;
+    use zakura_node_services::block_memory::{
+        is_read_capacity_refusal, MAX_DECODED_BYTES_PER_WIRE_BYTE,
+    };
+
+    let _guard = zakura_test::init();
+    let deadline = Duration::from_secs(10);
+    let (_state, mut read, genesis) = genesis_read_state(Config::ephemeral()).await;
+    // A block read reserves its recorded size times the decode bound, then
+    // settles to the measured block.
+    let reservation =
+        u64::try_from(genesis.zcash_serialized_size()).unwrap() * MAX_DECODED_BYTES_PER_WIRE_BYTE;
+    let budget = with_budget(&mut read, 3 * reservation);
+    let legacy = read.with_capped_read_memory(NonZeroU64::new(2 * reservation).unwrap());
+
+    let mut held = Vec::new();
+    loop {
+        let request = legacy
+            .clone()
+            .oneshot(ReadRequest::AnyChainBlock(Height(0).into()));
+        match timeout(deadline, request).await.unwrap() {
+            Ok(ReadResponse::Block(Some(block))) => held.push(block),
+            Ok(response) => panic!("the disk holds genesis, got {response:?}"),
+            Err(error) => {
+                assert!(is_read_capacity_refusal(&*error), "{error}");
+                break;
+            }
+        }
+    }
+    assert!(
+        budget.retained_bytes() <= 2 * reservation,
+        "{} capped reads hold {} bytes",
+        held.len(),
+        budget.retained_bytes(),
+    );
+
+    let other = timeout(
+        deadline,
+        read.clone().oneshot(ReadRequest::Block(Height(0).into())),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(other, Ok(ReadResponse::Block(Some(_)))),
+        "the other reader gets capacity: {other:?}"
+    );
+}
+
 /// Header and serialized block results retain shared charges through final holders.
 #[tokio::test(flavor = "multi_thread")]
 async fn disk_header_and_raw_block_results_keep_shared_admission() {
@@ -709,6 +765,34 @@ fn test_block_db_round_trip_with(
                 .expect("serialization to vec never fails"),
             "raw block bytes must match the block's consensus serialization",
         );
+
+        for transaction in &original_block.transactions {
+            assert_eq!(
+                state
+                    .raw_transaction_result(transaction.hash())
+                    .unwrap()
+                    .expect("raw transaction was stored with its block")
+                    .to_vec(),
+                transaction
+                    .zcash_serialize_to_vec()
+                    .expect("serialization to vec never fails"),
+                "raw transaction bytes must match the transaction's consensus serialization",
+            );
+
+            let (decoded, raw, height, _) = state
+                .transaction_and_raw(transaction.hash())
+                .unwrap()
+                .expect("transaction was stored with its block");
+            assert_eq!(*decoded, **transaction);
+            assert_eq!(height, finalized.height);
+            assert_eq!(
+                raw.to_vec(),
+                transaction
+                    .zcash_serialize_to_vec()
+                    .expect("serialization to vec never fails"),
+                "the stored bytes must match the decoded transaction",
+            );
+        }
     }
 }
 
@@ -910,6 +994,10 @@ async fn disk_results_charge_retained_bytes_until_their_final_holders_drop() {
     );
     let hash = genesis.transactions[0].hash();
     assert_eq!(db.transaction(hash).unwrap_err(), ReadMemoryExhausted);
+    assert_eq!(
+        db.raw_transaction_result(hash).unwrap_err(),
+        ReadMemoryExhausted
+    );
     assert_eq!(budget.retained_bytes(), decoded, "refusals leave no charge");
 
     let transaction = block.transaction(0).unwrap();
@@ -929,6 +1017,25 @@ async fn disk_results_charge_retained_bytes_until_their_final_holders_drop() {
     );
     let stored_size = raw.len();
     drop(raw);
+
+    let raw = db.raw_transaction_result(hash).unwrap().unwrap();
+    assert_eq!(
+        raw.as_slice(),
+        genesis.transactions[0].zcash_serialize_to_vec().unwrap()
+    );
+    assert_eq!(
+        budget.retained_bytes(),
+        u64::try_from(raw.capacity()).unwrap()
+    );
+    let clone = raw.clone();
+    drop(raw);
+    assert_ne!(budget.retained_bytes(), 0, "a clone keeps the charge");
+    drop(clone);
+    assert_eq!(budget.retained_bytes(), 0);
+    assert!(db
+        .raw_transaction_result(zakura_chain::transaction::Hash([0xff; 32]))
+        .unwrap()
+        .is_none());
 
     let (_, size) = db.block_and_size(height).unwrap().unwrap();
     assert_eq!(size, stored_size, "both read paths report the stored size");

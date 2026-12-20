@@ -44,7 +44,7 @@ pub(super) enum SequencerEvidence {
         invalid: zakura_header_chain::ConsensusBodyInvalid,
     },
     Misbehavior {
-        peer: ZakuraPeerId,
+        supplier: BlockSupplier,
         reason: BlockSyncMisbehavior,
     },
 }
@@ -128,7 +128,7 @@ pub(super) struct ReceivedBody {
     pub(super) body: super::super::reorder::BodyFacts,
     pub(super) bytes: u64,
     pub(super) admitted_estimate_bytes: Option<u64>,
-    pub(super) peer: ZakuraPeerId,
+    pub(super) supplier: BlockSupplier,
 }
 
 /// How a chain-tip reset was classified.
@@ -239,7 +239,6 @@ impl zakura_header_chain::Clock for WallClock {
 #[derive(Debug)]
 pub(super) struct SequencerState {
     sequencer: Sequencer,
-    retained_body_limit: u64,
     /// Tracks the finalized height so the published view carries it forward; the
     /// reactor folds it into its `finalized_height` mirror with a `max`.
     finalized_height: block::Height,
@@ -265,8 +264,6 @@ impl SequencerState {
     ) -> Self {
         Self {
             sequencer,
-            retained_body_limit: ZakuraBlockSyncConfig::default()
-                .effective_max_reorder_lookahead_bytes(),
             finalized_height: frontiers.finalized_height,
             verified_block_hash: frontiers.verified_block_hash,
             reset_epoch: 0,
@@ -279,10 +276,6 @@ impl SequencerState {
             submission_retry: SubmissionRetry::default(),
             pending_evidence: VecDeque::new(),
         }
-    }
-
-    pub(super) fn set_retained_body_limit(&mut self, limit: u64) {
-        self.retained_body_limit = limit;
     }
 
     /// Seed the synchronous state-write coordinate from the startup snapshot.
@@ -348,6 +341,25 @@ impl SequencerState {
         self.pending_evidence.len()
     }
 
+    /// Check the sequencer's maintained totals and the retry episode: a
+    /// scheduled retry belongs to an episode, and an episode exactly when it
+    /// has counted a refusal.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        self.sequencer.assert_invariants();
+        if self.submission_retry.at.is_some() {
+            assert!(
+                self.submission_retry.started_at.is_some(),
+                "a submission retry is scheduled outside a retry episode"
+            );
+        }
+        assert_eq!(
+            self.submission_retry.attempt > 0,
+            self.submission_retry.started_at.is_some(),
+            "a retry episode counts its refusals"
+        );
+    }
+
     /// Build the progress view from this state and IO's observations.
     pub(super) fn view(
         &self,
@@ -362,6 +374,7 @@ impl SequencerState {
         SequencerView {
             verified_tip: self.sequencer.verified_tip(),
             verified_hash: self.verified_block_hash,
+            commit_window_top: self.sequencer.commit_window_top(),
             download_floor: self.sequencer.floor(),
             finalized: self.finalized_height,
             reset_epoch: self.reset_epoch,
@@ -411,11 +424,7 @@ impl SequencerState {
             return BodyAcceptance::StaleScope;
         }
         if !super::super::admission::retain_received_body(
-            self.retained_body_limit,
-            self.sequencer.verified_tip(),
-            self.sequencer
-                .reorder_buffered_bytes()
-                .saturating_add(self.sequencer.applying_buffered_bytes()),
+            self.sequencer.commit_window_top(),
             u64::try_from(
                 self.sequencer
                     .reorder_len()
@@ -423,7 +432,6 @@ impl SequencerState {
             )
             .unwrap_or(u64::MAX),
             body.height,
-            body.bytes,
         ) && !self.sequencer.already_retains(body.height, body.hash)
         {
             return BodyAcceptance::RetentionDeferred {
@@ -446,7 +454,7 @@ impl SequencerState {
             body.body,
             body.bytes,
             body.admitted_estimate_bytes,
-            body.peer,
+            body.supplier,
         ) {
             AcceptOutcome::Buffered { .. } => BodyAcceptance::Buffered,
             AcceptOutcome::Redundant { .. } => BodyAcceptance::Redundant,
@@ -812,10 +820,12 @@ impl SequencerState {
         if matches!(result, BlockApplyResult::Rejected) {
             self.sequencer.forget_measured_decoded_bytes(height, hash);
         }
-        // Frontier updates can remove applying entries before their completions.
-        // Every committed exit below retires the exact submission, so a repeated
-        // completion cannot count its cached wire size again.
-        #[cfg(feature = "sync-metrics")]
+        // A `Committed` result newly extended the chain, so its wire size counts
+        // toward commit throughput, which sizes the look-ahead cap in every
+        // build. Frontier updates can remove applying entries before their
+        // completions, so the size comes from the exact live submission. Every
+        // committed exit below retires that submission, so a repeated
+        // completion cannot count its size again.
         if matches!(result, BlockApplyResult::Committed) {
             outputs.committed_bytes = self
                 .sequencer
@@ -861,9 +871,11 @@ impl SequencerState {
             return (false, released);
         }
         let Some((semantic_owner, semantic_state_version)) = semantic_completion else {
-            let _ = self.sequencer.remove_applying(height);
+            // Finish the submission first, so its body releases rather than
+            // detaches.
             self.sequencer
                 .finish_submission(owner, source, token, height, hash);
+            let _ = self.sequencer.remove_applying(height);
             // Removing this submitted body can leave the decoded-cap window with
             // nothing submitted, so wake its pending work (see
             // `Sequencer::submission_admitted`). With nothing pending, a stale
@@ -918,18 +930,15 @@ impl SequencerState {
                 .finish_attached_submission(owner, source, token, height, hash);
             return (false, true);
         }
+        // Finish the submission first, so its body releases rather than
+        // detaches.
+        self.sequencer
+            .finish_submission(owner, source, token, height, hash);
         let applying = self
             .sequencer
             .remove_applying(height)
             .expect("applying entry exists because it was just checked");
 
-        // A `Committed` result is a body that newly extended the chain; count it
-        // toward commit throughput (the apply rate the download path is racing).
-        if !cfg!(feature = "sync-metrics") && matches!(result, BlockApplyResult::Committed) {
-            outputs.committed_bytes = Some(applying.bytes);
-        }
-        self.sequencer
-            .finish_submission(owner, source, token, height, hash);
         match result {
             BlockApplyResult::Committed | BlockApplyResult::Duplicate => {}
             BlockApplyResult::Rejected
@@ -963,7 +972,7 @@ impl SequencerState {
                     };
                     let disconnects = reason.proves_tampered_body();
                     let action = SequencerEvidence::Misbehavior {
-                        peer: applying.source_peer.clone(),
+                        supplier: applying.supplier.clone(),
                         reason,
                     };
                     // The driver disconnects a proven tampering supplier, so that
@@ -1142,7 +1151,7 @@ impl SequencerState {
         Some(SubmissionBody {
             id: facts.id,
             admission: super::super::admission::submission_decode_admission(
-                self.sequencer.verified_tip(),
+                self.sequencer.commit_window_top(),
                 height,
             ),
         })

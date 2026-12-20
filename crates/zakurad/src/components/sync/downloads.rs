@@ -917,7 +917,7 @@ where
                     verify_start = std::time::Instant::now();
                     let mut rsp = verifier
                         .map_err(|error| BlockDownloadVerifyError::VerifierServiceError { error })?
-                        .call(zakura_consensus::Request::Commit(block.clone())).boxed();
+                        .call(zakura_consensus::Request::Commit(block.clone().into_block())).boxed();
 
                     // Add a shorter timeout to workaround a known bug (#5125)
                     let short_timeout_max = (max_checkpoint_height + FINAL_CHECKPOINT_BLOCK_VERIFY_TIMEOUT_LIMIT).unwrap_or(Height::MAX);
@@ -966,6 +966,7 @@ where
                     .record(verify_elapsed.as_secs_f64());
 
                 if verification.is_ok() {
+                    block.record_verified();
                     metrics::counter!("sync.verified.block.count").increment(1);
                 }
 
@@ -1057,11 +1058,5 @@ where
             .keys()
             .map(|hash| (*hash, states.get(hash).and_then(|state| state.height)))
             .collect()
-    }
-
-    /// Returns true if there are no in-flight download and verify tasks.
-    #[allow(dead_code)]
-    pub fn is_empty(&mut self) -> bool {
-        self.pending.is_empty()
     }
 }

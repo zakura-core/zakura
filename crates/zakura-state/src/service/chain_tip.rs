@@ -16,7 +16,7 @@ use tracing::{field, instrument};
 use zakura_chain::{
     block,
     chain_tip::ChainTip,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     transaction::{self},
 };
 
@@ -42,7 +42,11 @@ mod tests;
 
 /// The internal watch channel data type for [`ChainTipSender`], [`LatestChainTip`],
 /// and [`ChainTipChange`].
-type ChainTipData = Option<ChainTipBlock>;
+///
+/// The block is shared, because each tip read clones the channel value to release the
+/// channel's read lock early. Without the `Arc`, every read of a tip height or hash would
+/// copy the tip block's transaction list.
+type ChainTipData = Option<Arc<ChainTipBlock>>;
 
 /// A chain tip block, with precalculated block data.
 ///
@@ -199,7 +203,7 @@ impl ChainTipSender {
         committed: CommittedBlockAnnouncement,
     ) {
         self.use_non_finalized_tip = true;
-        self.update_with_commit(Some(tip), Some(committed));
+        self.update_with_commit(Some(Arc::new(tip)), Some(committed));
     }
 
     /// Publish a successful checkpoint commit after the database write is visible.
@@ -211,7 +215,7 @@ impl ChainTipSender {
         let selected_tip = if self.use_non_finalized_tip {
             self.sender.borrow().clone()
         } else {
-            Some(tip)
+            Some(Arc::new(tip))
         };
         self.update_with_commit(selected_tip, Some(committed));
     }
@@ -250,6 +254,11 @@ impl ChainTipSender {
             sender: self.sender.clone(),
             announcements: self.announcements.clone(),
         }
+    }
+
+    /// Returns the hash of the last published best tip.
+    pub(crate) fn best_tip_hash(&self) -> Option<block::Hash> {
+        self.sender.borrow().as_ref().map(|tip| tip.hash)
     }
 
     /// Update the latest finalized tip.
@@ -305,12 +314,12 @@ impl ChainTipSender {
     /// An update is only sent if the current best tip is different from the last best tip
     /// that was sent.
     fn update(&mut self, new_tip: Option<ChainTipBlock>) {
-        self.update_with_commit(new_tip, None);
+        self.update_with_commit(new_tip.map(Arc::new), None);
     }
 
     fn update_with_commit(
         &mut self,
-        new_tip: Option<ChainTipBlock>,
+        new_tip: ChainTipData,
         committed: Option<CommittedBlockAnnouncement>,
     ) {
         // Correctness: the `self.sender.borrow()` must not be placed in a `let` binding to prevent
@@ -344,7 +353,7 @@ impl ChainTipSender {
     ///
     /// Callers should create a new span with empty `new_height` and `new_hash` fields.
     fn record_new_tip(new_tip: &Option<ChainTipBlock>) {
-        Self::record_tip(&tracing::Span::current(), "new", new_tip);
+        Self::record_tip(&tracing::Span::current(), "new", new_tip.as_ref());
     }
 
     /// Record `new_tip` and the fields from `self` in the current span.
@@ -363,8 +372,8 @@ impl ChainTipSender {
 
         let old_tip = &*self.sender.borrow();
 
-        Self::record_tip(&span, "new", new_tip);
-        Self::record_tip(&span, "old", old_tip);
+        Self::record_tip(&span, "new", new_tip.as_ref());
+        Self::record_tip(&span, "old", old_tip.as_deref());
 
         span.record(
             "old_use_non_finalized_tip",
@@ -375,9 +384,9 @@ impl ChainTipSender {
     /// Record `tip` into `span` using the `prefix` to name the fields.
     ///
     /// Callers should create a new span with empty `{prefix}_height` and `{prefix}_hash` fields.
-    fn record_tip(span: &tracing::Span, prefix: &str, tip: &Option<ChainTipBlock>) {
-        let height = tip.as_ref().map(|block| block.height);
-        let hash = tip.as_ref().map(|block| block.hash);
+    fn record_tip(span: &tracing::Span, prefix: &str, tip: Option<&ChainTipBlock>) {
+        let height = tip.map(|block| block.height);
+        let hash = tip.map(|block| block.hash);
 
         span.record(format!("{prefix}_height").as_str(), field::debug(height));
         span.record(format!("{prefix}_hash").as_str(), field::debug(hash));
@@ -433,7 +442,7 @@ impl LatestChainTip {
         F: FnOnce(&ChainTipBlock) -> U,
     {
         self.receiver
-            .with_watch_data(|chain_tip_block| chain_tip_block.as_ref().map(f))
+            .with_watch_data(|chain_tip_block| chain_tip_block.as_deref().map(f))
     }
 }
 
@@ -510,6 +519,9 @@ pub struct ChainTipChange {
 
     /// The network for the chain tip.
     network: Network,
+
+    /// The shielded pool freeze heights, which reset the chain tip like activation heights.
+    shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 /// Actions that we can take in response to a [`ChainTipChange`].
@@ -590,7 +602,11 @@ impl ChainTipChange {
     /// - `None` if there has been no change.
     ///
     /// See [`Self::wait_for_tip_change`] for details.
+    //
+    // The mempool calls this every time it is polled, so the span is trace level:
+    // at any other log level it is not created and its fields are not formatted.
     #[instrument(
+        level = "trace",
         skip(self),
         fields(
             last_change_hash = ?self.last_change_hash,
@@ -630,6 +646,7 @@ impl ChainTipChange {
             latest_chain_tip: self.latest_chain_tip.clone(),
             last_change_hash: self.last_change_hash,
             network: self.network.clone(),
+            shielded_pool_freezes: self.shielded_pool_freezes,
         }
     }
 
@@ -696,7 +713,12 @@ impl ChainTipChange {
         // The soft fork that temporarily disables Orchard actions is not a network
         // upgrade, but it has the same memory-pool requirement: once the chain tip
         // reaches its activation height, the mempool must drop any transactions
-        // that are no longer valid under the new rule. So we also reset there.
+        // that are no longer valid under the new rule. So we also reset there, and at
+        // each shielded pool freeze height for the same reason.
+        //
+        // Post-quantum (PQ) inputs and outputs activate with NU8, so the network upgrade
+        // reset covers them: the pool is checked again under the new rules rather than
+        // carried across.
         // The next height is what the mempool verifies against; it always exists because the
         // chain tip height is far below `Height::MAX`.
         // TODO: confirm whether resetting at `activation_height - 1` (the `.next()` semantics
@@ -711,6 +733,7 @@ impl ChainTipChange {
             || self
                 .network
                 .is_temporary_orchard_disabling_soft_fork_activation_height(next_height)
+            || self.shielded_pool_freezes.is_freeze_height(next_height)
         {
             TipAction::reset_with(block)
         } else {
@@ -718,13 +741,27 @@ impl ChainTipChange {
         }
     }
 
-    /// Create a new [`ChainTipChange`] from a [`LatestChainTip`] receiver and [`Network`].
+    /// Create a new [`ChainTipChange`] from a [`LatestChainTip`] receiver and [`Network`], with
+    /// the shielded pool freeze heights built into this release for `network`.
     fn new(latest_chain_tip: LatestChainTip, network: &Network) -> Self {
         Self {
             latest_chain_tip,
             last_change_hash: None,
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
         }
+    }
+
+    /// Returns this chain tip change monitor, resetting at `shielded_pool_freezes` instead of the
+    /// built-in freeze heights.
+    ///
+    /// Clones made before this call keep the freeze heights they had.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 
     /// Wait until the next chain tip change, then return the corresponding [`ChainTipBlock`].
@@ -779,6 +816,7 @@ impl Clone for ChainTipChange {
             last_change_hash: None,
 
             network: self.network.clone(),
+            shielded_pool_freezes: self.shielded_pool_freezes,
         }
     }
 }

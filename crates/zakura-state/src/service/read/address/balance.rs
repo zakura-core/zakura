@@ -15,13 +15,15 @@ use std::{collections::HashSet, sync::Arc};
 
 use zakura_chain::{
     amount::{self, Amount, NegativeAllowed, NonNegative},
-    block::Height,
+    block::{self, Height},
     transparent,
 };
 
 use crate::{
     service::{
-        finalized_state::ZakuraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZakuraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError,
 };
@@ -56,8 +58,10 @@ pub fn transparent_balance(
 
     let (mut balance, finalized_tip) = balance_result?;
 
-    // Apply the non-finalized balance changes
-    if let Some(chain) = chain {
+    // Apply the non-finalized balance changes, ignoring the chain if finalization committed a
+    // different fork after the query took it.
+    if let Some(chain) = chain_extending_finalized_tip(chain, finalized_tip) {
+        let finalized_tip = finalized_tip.map(|(height, _hash)| height);
         let chain_balance_change =
             chain_transparent_balance_change(chain, &addresses, finalized_tip);
 
@@ -68,7 +72,7 @@ pub fn transparent_balance(
 }
 
 /// Returns the total transparent balance for `addresses` in the finalized chain,
-/// and the finalized tip height the balances were queried at.
+/// and the finalized tip the balances were queried at.
 ///
 /// If the addresses do not exist in the finalized `db`, returns zero.
 //
@@ -76,7 +80,7 @@ pub fn transparent_balance(
 fn finalized_transparent_balance(
     db: &ZakuraDb,
     addresses: &HashSet<transparent::Address>,
-) -> Result<((Amount<NonNegative>, u64), Option<Height>), BoxError> {
+) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError> {
     // # Correctness
     //
     // The StateService can commit additional blocks while we are querying address balances.
@@ -93,8 +97,6 @@ fn finalized_transparent_balance(
         return Err("unable to get balance: state was committing a block".into());
     }
 
-    let finalized_tip = finalized_tip.map(|(height, _hash)| height);
-
     Ok((finalized_balance, finalized_tip))
 }
 
@@ -103,7 +105,7 @@ fn finalized_transparent_balance(
 ///
 /// If the addresses do not exist in the non-finalized `chain`, returns zero.
 fn chain_transparent_balance_change(
-    mut chain: Arc<Chain>,
+    chain: Arc<Chain>,
     addresses: &HashSet<transparent::Address>,
     finalized_tip: Option<Height>,
 ) -> (Amount<NegativeAllowed>, u64) {
@@ -116,34 +118,20 @@ fn chain_transparent_balance_change(
         .map(|tip| (tip + 1).unwrap())
         .unwrap_or(Height(0));
 
-    let chain = Arc::make_mut(&mut chain);
-
     assert!(
         chain.non_finalized_root_height() <= required_chain_root,
         "unexpected chain gap: the best chain is updated after its previous root is finalized"
     );
 
-    let chain_tip = chain.non_finalized_tip_height();
-
-    // If we've already committed this entire chain, ignore its balance changes.
-    // This is more likely if the non-finalized state is just getting started.
-    if chain_tip < required_chain_root {
-        return (Amount::zero(), 0);
-    }
-
-    // Correctness: some balances might have duplicate creates or spends,
-    // so we pop root blocks from `chain` until the chain root is a child of the finalized tip.
-    while chain.non_finalized_root_height() < required_chain_root {
-        // TODO: just revert the transparent balances, to improve performance
-        chain.pop_root();
-    }
-
-    chain.partial_transparent_balance_change(addresses)
+    // Correctness: blocks below `required_chain_root` are already in the finalized balance,
+    // so only the blocks from the child of the finalized tip are added.
+    // If we've already committed this entire chain, there are none.
+    chain.partial_transparent_balance_change(addresses, required_chain_root)
 }
 
 /// Add the supplied finalized and non-finalized balances together,
 /// and return the result.
-fn apply_balance_change(
+pub(crate) fn apply_balance_change(
     (finalized_balance, finalized_received): (Amount<NonNegative>, u64),
     (chain_balance_change, chain_received_change): (Amount<NegativeAllowed>, u64),
 ) -> amount::Result<(Amount<NonNegative>, u64)> {

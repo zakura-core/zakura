@@ -442,7 +442,9 @@ impl Version for zakura_mmr_tree::V1 {
             | NetworkUpgrade::Nu6_1
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
-            | NetworkUpgrade::Nu7 => {}
+            | NetworkUpgrade::Nu7
+            | NetworkUpgrade::Nu8
+            | NetworkUpgrade::Nu9 => {}
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => {}
         };

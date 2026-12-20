@@ -40,6 +40,7 @@ mod receipt;
 pub mod request;
 pub mod subsidy;
 
+pub use receipt::{AnnouncementClaims, PendingClaims};
 pub use request::{PreparedCandidateSource, Request};
 
 #[cfg(test)]
@@ -63,6 +64,7 @@ pub struct SemanticBlockVerifier<S, V> {
     transaction_verifier: V,
     prepared_candidates: prepared::PreparedCandidateCache,
     receipt_orders: receipt::ReceiptRegistry,
+    committed_chains: Option<zs::WatchReceiver<zs::NonFinalizedState>>,
 }
 
 /// Block verification errors.
@@ -149,6 +151,13 @@ impl VerifyBlockError {
                     | BlockError::InvalidDifficulty(..)
                     | BlockError::TargetDifficultyLimit(..)
                     | BlockError::DifficultyFilter(..),
+            } => true,
+            // Header sync retries frozen-pool bodies so a moved freeze can reorganise (see
+            // `TransactionError::body_verification_class`), but under this node's freezes the
+            // proposal is invalid.
+            Self::Transaction(TransactionError::FrozenShieldedPool { .. })
+            | Self::Block {
+                source: BlockError::Transaction(TransactionError::FrozenShieldedPool { .. }),
             } => true,
             // Header failures cannot condemn a peer's body, but the server must withdraw a
             // template whose default header fails proposal validation.
@@ -401,7 +410,10 @@ where
     V: Service<tx::Request, Response = tx::Response, Error = BoxError> + Send + Clone + 'static,
     V::Future: Send + 'static,
 {
-    /// Creates a new SemanticBlockVerifier
+    /// Creates a new SemanticBlockVerifier.
+    ///
+    /// It holds no announcement claims, so every block is ranked by the arrival of its body
+    /// until [`Self::with_announcement_claims`] supplies the table header sync writes to.
     pub fn new(network: &Network, state_service: S, transaction_verifier: V) -> Self {
         Self {
             network: network.clone(),
@@ -409,7 +421,20 @@ where
             transaction_verifier,
             prepared_candidates: Default::default(),
             receipt_orders: Default::default(),
+            committed_chains: None,
         }
+    }
+
+    /// Ranks blocks by the claims in `claims`, which header sync creates as it admits headers.
+    /// The published chains identify blocks already present when a miner submits a body.
+    pub fn with_announcement_claims(
+        mut self,
+        claims: AnnouncementClaims,
+        committed_chains: zs::WatchReceiver<zs::NonFinalizedState>,
+    ) -> Self {
+        self.committed_chains = Some(committed_chains);
+        self.receipt_orders = receipt::ReceiptRegistry::new(claims);
+        self
     }
 }
 
@@ -438,7 +463,20 @@ where
             Ok(hash) => hash,
             Err(error) => return async move { Err(BlockError::from(error).into()) }.boxed(),
         };
+        // Capture membership at submission. State can finish a peer's write before this
+        // request is first polled, even after the peer stopped waiting for it.
+        let new_mined_block = self.committed_chains.as_ref().filter(|chains| {
+            request.is_mined_commit()
+                && !chains.borrow_mapped(|state| state.any_chain_contains(&hash))
+        });
         let receipt = (!request.is_proposal()).then(|| self.receipt_orders.register(hash, &block));
+        let mined_record = match (new_mined_block, &receipt, block.coinbase_height()) {
+            (Some(chains), Some(receipt), Some(height)) => Some((
+                self.receipt_orders.mark_mined(hash, height, receipt.order),
+                chains.clone(),
+            )),
+            _ => None,
+        };
         let mut state_service = self.state_service.clone();
         let mut transaction_verifier = self.transaction_verifier.clone();
         let network = self.network.clone();
@@ -452,7 +490,15 @@ where
             let mut auth_data_root = None;
             let result: Result<block::Hash, VerifyBlockError> = async {
                 // Keep this receipt registered until verification finishes or is cancelled.
-                let _receipt = receipt;
+                let receipt = receipt;
+                // Another delivery of this body may be verifying. Wait for it, so this one
+                // finds the block in state instead of verifying it again. A mined submission
+                // never waits (see `ReceiptGuard::try_verification_turn`).
+                let _turn = match &receipt {
+                    Some(receipt) if request.is_mined_commit() => receipt.try_verification_turn(),
+                    Some(receipt) => receipt.verification_turn().await,
+                    None => None,
+                };
                 // Preparing a template costs everything below, not just the contextual check at
                 // the end. The bound on speculative preparation is set from this measurement, so
                 // it must start where the work does.
@@ -602,8 +648,26 @@ where
                 }
 
                 // Hash each transaction's authorizing data once, for the transaction requests
-                // and the state's authorizing-data check.
-                let auth_data_digests = block.view().auth_data_digests();
+                // and the state's authorizing-data check. Offload onto Rayon when the block
+                // carries post-quantum inputs, so hashing up to ~2 MB of PQ unlock scripts
+                // never blocks a Tokio worker thread.
+                let auth_data_digests = if block
+                    .view()
+                    .transactions()
+                    .any(|tx| !tx.pq_inputs().is_empty())
+                {
+                    let block_for_auth = block.clone();
+                    primitives::spawn_fifo(move || block_for_auth.view().auth_data_digests())
+                        .await
+                        .map_err(|_| VerifyBlockError::Block {
+                            source: BlockError::Other(
+                                "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?"
+                                    .to_owned(),
+                            ),
+                        })?
+                } else {
+                    block.view().auth_data_digests()
+                };
                 auth_data_root = Some(auth_data_digests.root);
 
                 // ZIP 234 derives the block subsidy from the NSM value balance after the parent
@@ -656,8 +720,7 @@ where
                 )?;
 
                 // See [ZIP-1015](https://zips.z.cash/zip-1015).
-                let deferred_pool_balance_change =
-                    check::subsidy_is_valid(&block, &network, expected_block_subsidy)?;
+                let lockbox = check::subsidy_is_valid(&block, &network, expected_block_subsidy)?;
 
                 // Now do the slower checks
 
@@ -675,8 +738,7 @@ where
                 let external_inputs: Arc<[transparent::OutPoint]> = block
                     .view()
                     .transactions()
-                    .flat_map(|transaction| transaction.inputs())
-                    .filter_map(transparent::Input::outpoint)
+                    .flat_map(|transaction| transaction.spent_outpoints().collect::<Vec<_>>())
                     .filter(|outpoint| !known_utxos.contains_key(outpoint))
                     .collect();
                 let parent = block.header().previous_block_hash;
@@ -742,7 +804,7 @@ where
                 // Get the transaction results back from the transaction verifier.
 
                 // Sum up some block totals from the transaction responses.
-                let mut sigops = 0;
+                let mut sigops: u32 = 0;
                 let mut block_transaction_fees = Ok(Amount::zero());
 
                 // Returning the first error abandons the checks still running, and abandoning a
@@ -819,7 +881,7 @@ where
                         "unexpected response from transaction verifier: {response:?}"
                     );
 
-                    sigops += response.sigops();
+                    sigops = sigops.saturating_add(response.sigops());
 
                     // Sum full non-coinbase fees before applying the aggregate NSM split.
                     if let Some(miner_fee) = response.miner_fee() {
@@ -854,7 +916,7 @@ where
                     height,
                     block_transaction_fees,
                     expected_block_subsidy,
-                    deferred_pool_balance_change,
+                    lockbox,
                     &network,
                 )?;
 
@@ -866,7 +928,7 @@ where
                     height,
                     new_outputs: known_utxos,
                     transaction_hashes,
-                    deferred_pool_balance_change: Some(deferred_pool_balance_change),
+                    deferred_pool_balance_change: Some(lockbox.balance_change()),
                     auth_data_root: Some(auth_data_digests.root),
                     receipt_order,
                     // Contextual validation reuses these outputs instead of reading them again.
@@ -890,6 +952,25 @@ where
                 commit_prepared_block(&mut state_service, prepared_block, mined).await
             }
             .await;
+
+            // A duplicate describes this request. A racing peer may have committed the mined body.
+            if let Some((mined, chains)) = mined_record {
+                let duplicate = result
+                    .as_ref()
+                    .is_err_and(|error| error.is_duplicate_request());
+                if result.is_ok()
+                    || (duplicate
+                        && committed_mined_body(
+                            state_service.clone(),
+                            &chains,
+                            hash,
+                            request.block(),
+                        )
+                        .await)
+                {
+                    mined.keep();
+                }
+            }
 
             match result {
                 // Proposals never become body evidence, so they keep the first failure.
@@ -1034,6 +1115,37 @@ where
         zs::Response::PreparedMinedRelayEligibility(eligibility) => Ok(eligibility),
         _ => unreachable!("wrong response for prepared mined-block relay eligibility"),
     }
+}
+
+/// Confirms that state committed the exact locally submitted body. A competing writer can
+/// outlive its caller or still be pending when state answers the local request as a duplicate.
+async fn committed_mined_body<S>(
+    state: S,
+    chains: &zs::WatchReceiver<zs::NonFinalizedState>,
+    hash: block::Hash,
+    submitted: BlockHandle,
+) -> bool
+where
+    S: Service<zs::Request, Response = zs::Response, Error = BoxError> + Send + Clone + 'static,
+    S::Future: Send + 'static,
+{
+    let confirm = async {
+        if !matches!(
+            state.oneshot(zs::Request::AwaitBlockInfo(hash)).await,
+            Ok(zs::Response::BlockInfo(Some(_)))
+        ) {
+            return false;
+        }
+        // Only a block on a retained fork can need equal-work protection. Compare the body
+        // outside the snapshot lock so the state writer can continue publishing.
+        chains
+            .borrow_mapped(|state| state.block_by_hash(hash))
+            .is_some_and(|body| body == submitted)
+    };
+    // Any rival claim older than this submission expires within one body deadline.
+    tokio::time::timeout(receipt::CLAIM_BODY_DEADLINE, confirm)
+        .await
+        .unwrap_or(false)
 }
 
 async fn commit_prepared_block<S>(

@@ -2,8 +2,9 @@
 
 use std::{
     fmt,
-    io::{Cursor, Read, Write},
+    io::{BufWriter, Cursor, Read, Write},
     panic::{self, AssertUnwindSafe},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[cfg(test)]
@@ -12,6 +13,7 @@ use std::cell::Cell;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use bytes::{BufMut, BytesMut};
 use chrono::{TimeZone, Utc};
+use indexmap::IndexMap;
 use tokio_util::codec::{Decoder, Encoder};
 
 use zakura_chain::{
@@ -24,6 +26,9 @@ use zakura_chain::{
     },
     transaction::Transaction,
 };
+use zakura_node_services::block_relay::AttemptChecksum;
+
+use zakura_node_services::block_memory::BlockHandle;
 
 use crate::constants;
 
@@ -41,6 +46,9 @@ mod tests;
 
 /// The length of a Bitcoin message header.
 const HEADER_LEN: usize = 24usize;
+
+/// The command of a `block` message.
+const BLOCK_COMMAND: &[u8; 12] = b"block\0\0\0\0\0\0\0";
 
 /// Bloom filter commands accepted and discarded for peer compatibility.
 const BLOOM_FILTER_COMMANDS: [[u8; 12]; 3] =
@@ -63,6 +71,20 @@ pub(crate) const MAX_INCOMPLETE_MESSAGE_BYTES: usize = HEADER_LEN + MAX_PROTOCOL
 /// verack is 0 bytes. 1 KB provides headroom for future protocol changes.
 const MAX_HANDSHAKE_BODY_LEN: usize = 1024;
 
+/// The smallest `block` message body whose checksum is shared between connections.
+///
+/// Sharing avoids hashing the body on each send, at the cost of a shared cache lookup. The
+/// message already carries its block hash, so the lookup does not hash the header again.
+/// The `block_checksum_threshold` benchmark compares the lookup and body-hashing costs;
+/// this conservative threshold keeps small messages off the shared checksum path.
+pub(crate) const MIN_SHARED_CHECKSUM_BODY_LEN: usize = 8 * 1024;
+
+/// The number of blocks whose checksums are remembered.
+///
+/// Peers request the newest few blocks in bursts. The rest of the room keeps those entries
+/// while syncing peers request older large blocks in between.
+const SHARED_CHECKSUM_BLOCKS: usize = 32;
+
 /// The parse error returned when a legacy message body parser panics.
 const PANICKED_MESSAGE_BODY_PARSE_ERROR: &str = "panic while parsing peer message body";
 
@@ -82,12 +104,164 @@ fn escape_command(command: &[u8; 12]) -> String {
         .collect()
 }
 
+/// Writes `count` zero bytes to `writer`.
+fn write_zeros<W: Write + ?Sized>(writer: &mut W, count: u32) -> Result<(), Error> {
+    const ZEROS: [u8; 4096] = [0; 4096];
+    // Widening u32 to usize is lossless on supported targets.
+    let mut remaining = count as usize;
+    while remaining > 0 {
+        let len = remaining.min(ZEROS.len());
+        writer.write_all(&ZEROS[..len])?;
+        remaining -= len;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum BodyDecodePanic {
     CommandDispatch,
     AfterBlockConversion,
     AfterTransactionConversion,
+}
+
+/// Checksums of the large `block` messages this node sent or is about to send.
+///
+/// Sending the same block body to multiple peers uses the same message checksum.
+/// Hashing a full block takes milliseconds, and many peers request a new block at the same
+/// moment. Connections that share one `BlockChecksums` hash each block once: concurrent sends
+/// of a block wait for the one send that is hashing it, then reuse its checksum. Block
+/// advertisement can also [`precompute`](Self::precompute) a checksum before peers request
+/// the block.
+///
+/// A checksum is found by the block's hash. Bodies using this cache come from committed
+/// state or from state-authorized early relay after their body commitments were checked.
+/// Trusted early submissions use [`Message::UncachedBlock`] instead, even when
+/// they later commit, and neither read nor populate this cache; they share a checksum
+/// only across sends of the same submission attempt. Before contextual
+/// verification checks `hashBlockCommitments`, different v5 authorization data can produce
+/// bodies with the same block hash and length, even when their proofs and signatures verify.
+/// Untrusted bodies served before that check must not use this cache: they could leave a
+/// checksum that is later reused for a different body. Cache hits refresh the entry's recency,
+/// so repeated requests can keep such an entry present.
+///
+/// The body length is checked as well, so a body of another length is hashed again. This check
+/// does not distinguish different bodies of the same length or replace commitment validation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlockChecksums(Arc<Mutex<IndexMap<block::Hash, (usize, ChecksumSlot)>>>);
+
+/// The checksum of one block body, set once by whichever send or precomputation hashes it
+/// first. Others that need it meanwhile wait for that hash instead of repeating it.
+type ChecksumSlot = Arc<OnceLock<sha256d::Checksum>>;
+
+impl BlockChecksums {
+    /// Returns the body length and checksum remembered for the block `hash`, if hashing has
+    /// finished.
+    ///
+    /// A block that is found becomes the last one to be forgotten.
+    pub(crate) fn get(&self, hash: block::Hash) -> Option<(usize, sha256d::Checksum)> {
+        let mut checksums = self
+            .0
+            .lock()
+            .expect("the lock is only held for map operations, which do not panic");
+        let (remembered_len, slot) = checksums.shift_remove(&hash)?;
+        let remembered = slot
+            .get()
+            .copied()
+            .map(|checksum| (remembered_len, checksum));
+        checksums.insert(hash, (remembered_len, slot));
+        remembered
+    }
+
+    /// Returns the checksum of the `body_len` byte body of the block `hash`.
+    ///
+    /// Calls `compute` only if no other caller has hashed this body or is hashing it. Callers
+    /// that arrive while another one hashes the body block until it finishes, which takes no
+    /// longer than hashing the body themselves. The map lock is never held while hashing.
+    ///
+    /// The block becomes the last one to be forgotten. If there is no room, the block that was
+    /// used least recently is forgotten.
+    pub(crate) fn checksum_with(
+        &self,
+        hash: block::Hash,
+        body_len: usize,
+        compute: impl FnOnce() -> sha256d::Checksum,
+    ) -> sha256d::Checksum {
+        let slot = self.slot(hash, body_len);
+        *slot.get_or_init(compute)
+    }
+
+    /// Hashes the `block` message body of `block` and remembers its checksum, unless the body
+    /// is too small to share or its checksum is already known or being calculated.
+    ///
+    /// The body is hashed as it is serialized, so the full body is never held in memory. This
+    /// takes milliseconds for a large block, so async callers must run it on a blocking thread.
+    pub(crate) fn precompute(&self, block: &BlockHandle) {
+        let body_len = block.zcash_serialized_size();
+        if body_len < MIN_SHARED_CHECKSUM_BODY_LEN {
+            return;
+        }
+
+        let mut precomputed = false;
+        self.checksum_with(block.hash(), body_len, || {
+            precomputed = true;
+            serialized_block_checksum(block)
+        });
+        if precomputed {
+            metrics::counter!("peer.block_checksum.precomputed").increment(1);
+        }
+    }
+
+    /// Returns the slot for the `body_len` byte body of the block `hash`, adding an empty one
+    /// if the block is unknown or was remembered with another body length.
+    fn slot(&self, hash: block::Hash, body_len: usize) -> ChecksumSlot {
+        let mut checksums = self
+            .0
+            .lock()
+            .expect("the lock is only held for map operations, which do not panic");
+        let slot = match checksums.shift_remove(&hash) {
+            Some((remembered_len, slot)) if remembered_len == body_len => slot,
+            _ => ChecksumSlot::default(),
+        };
+        if checksums.len() >= SHARED_CHECKSUM_BLOCKS {
+            checksums.shift_remove_index(0);
+        }
+        checksums.insert(hash, (body_len, slot.clone()));
+        slot
+    }
+}
+
+/// Returns the message checksum of `block`'s serialized body, without buffering the body.
+fn serialized_block_checksum(block: &BlockHandle) -> sha256d::Checksum {
+    /// Feeds written bytes into a SHA-256 digest.
+    struct DigestWriter(ring::digest::Context);
+
+    impl Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Serialization writes many small fields. Buffering them keeps each digest update large.
+    let mut writer = BufWriter::with_capacity(
+        MIN_SHARED_CHECKSUM_BODY_LEN,
+        DigestWriter(ring::digest::Context::new(&ring::digest::SHA256)),
+    );
+    block
+        .zcash_serialize(&mut writer)
+        .expect("writing to a digest does not fail");
+    let first = writer
+        .into_inner()
+        .map_err(|error| error.into_error())
+        .expect("flushing to a digest does not fail")
+        .0
+        .finish();
+    sha256d_checksum_of_digest(first)
 }
 
 /// A codec which produces Bitcoin messages from byte streams and vice versa.
@@ -106,7 +280,16 @@ pub struct Builder {
     version: Version,
     /// The maximum allowable message length.
     max_len: usize,
+    /// The block checksums this codec reuses. A codec has its own unless it is given shared ones.
+    block_checksums: BlockChecksums,
+    /// Called with the hash of the block header that starts each received `block` message.
+    /// Unset until the handshake is done.
+    block_header_hook: Option<BlockHeaderHook>,
 }
+
+/// Called with the hash of the block header that starts a received `block` message, as soon as
+/// that header has arrived.
+pub(crate) type BlockHeaderHook = Arc<dyn Fn(block::Hash) + Send + Sync>;
 
 impl Codec {
     /// Return a builder for constructing a [`Codec`].
@@ -115,6 +298,8 @@ impl Codec {
             network: Network::Mainnet,
             version: constants::CURRENT_NETWORK_PROTOCOL_VERSION,
             max_len: MAX_HANDSHAKE_BODY_LEN,
+            block_checksums: BlockChecksums::default(),
+            block_header_hook: None,
         }
     }
 
@@ -129,6 +314,19 @@ impl Codec {
     /// transactions) can use the full `MAX_PROTOCOL_MESSAGE_LEN`.
     pub fn reconfigure_full_body_len(&mut self) {
         self.builder.max_len = MAX_PROTOCOL_MESSAGE_LEN;
+    }
+
+    /// Start calling `block_header_hook` with the block hash once the block header of each
+    /// received `block` message has arrived, before the block's transactions. Does nothing if
+    /// it is `None`.
+    ///
+    /// Called after a successful handshake, so a peer that has not completed one reports
+    /// nothing, as its `inv`s would not be read either.
+    ///
+    /// The hash is of header bytes already received. The message header alone names no block:
+    /// its four-byte checksum can be matched by padding a block mined later.
+    pub(crate) fn report_block_headers_to(&mut self, block_header_hook: Option<BlockHeaderHook>) {
+        self.builder.block_header_hook = block_header_hook;
     }
 }
 
@@ -155,6 +353,33 @@ impl Builder {
         self.max_len = len;
         self
     }
+
+    /// Share `block_checksums` with the other codecs that were given a clone of it, so later
+    /// sends can reuse a block's remembered checksum.
+    pub(crate) fn with_block_checksums(mut self, block_checksums: BlockChecksums) -> Self {
+        self.block_checksums = block_checksums;
+        self
+    }
+}
+
+/// Returns the checksum in a message header: the first four bytes of SHA-256 applied twice to
+/// `body`.
+///
+/// This is the same value as [`sha256d::Checksum::from`]. It is calculated with `ring`, whose
+/// SHA-256 uses assembly for the instructions each CPU has. On CPUs without SHA instructions it
+/// hashes about twice as fast as `sha2`. Every message sent or received is hashed on its
+/// connection's task, and blocks are the largest messages, so this hash bounds how fast one
+/// connection can send or receive blocks.
+fn message_checksum(body: &[u8]) -> sha256d::Checksum {
+    sha256d_checksum_of_digest(ring::digest::digest(&ring::digest::SHA256, body))
+}
+
+/// Returns the message checksum whose first SHA-256 pass produced `first`.
+fn sha256d_checksum_of_digest(first: ring::digest::Digest) -> sha256d::Checksum {
+    let second = ring::digest::digest(&ring::digest::SHA256, first.as_ref());
+    let mut checksum = [0; 4];
+    checksum.copy_from_slice(&second.as_ref()[..4]);
+    sha256d::Checksum(checksum)
 }
 
 // ======== Encoding =========
@@ -164,17 +389,6 @@ impl Encoder<Message> for Codec {
 
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {
         use Error::Parse;
-
-        let body_length = self.body_length(&item);
-
-        if body_length > self.builder.max_len {
-            return Err(Parse("body length exceeded maximum size"));
-        }
-
-        // Aggregate totals only: per-addr labels are never pruned by the Prometheus
-        // exporter and grow without bound on public listeners.
-        metrics::counter!("zcash.net.out.bytes.total").increment((body_length + HEADER_LEN) as u64);
-
         use Message::*;
         // Note: because all match arms must have
         // the same type, and the array length is
@@ -184,13 +398,13 @@ impl Encoder<Message> for Codec {
         let command = match item {
             Version { .. } => b"version\0\0\0\0\0",
             Verack => b"verack\0\0\0\0\0\0",
-            Ping { .. } => b"ping\0\0\0\0\0\0\0\0",
+            Ping { .. } | PaddedPing { .. } => b"ping\0\0\0\0\0\0\0\0",
             Pong { .. } => b"pong\0\0\0\0\0\0\0\0",
             Reject { .. } => b"reject\0\0\0\0\0\0",
             P2pV2Upgrade(_) => crate::zakura::P2P_V2_UPGRADE_COMMAND_BYTES,
             Addr { .. } => b"addr\0\0\0\0\0\0\0\0",
             GetAddr => b"getaddr\0\0\0\0\0",
-            Block { .. } => b"block\0\0\0\0\0\0\0",
+            Block { .. } | UncachedBlock { .. } => BLOCK_COMMAND,
             GetBlocks { .. } => b"getblocks\0\0\0",
             Headers { .. } => b"headers\0\0\0\0\0",
             GetHeaders { .. } => b"getheaders\0\0",
@@ -200,23 +414,71 @@ impl Encoder<Message> for Codec {
             Tx { .. } => b"tx\0\0\0\0\0\0\0\0\0\0",
             Mempool => b"mempool\0\0\0\0\0",
         };
-        trace!(?item, len = body_length);
 
-        dst.reserve(HEADER_LEN + body_length);
+        // Reserve the whole frame before writing: growing `dst` while the body is written
+        // copies it again at each step, which costs more than measuring it first. A block
+        // that was sent before has its body length remembered with its checksum, so it is
+        // serialized only once; every other message is measured first.
+        // Trusted early submission bodies never read or populate the shared cache.
+        let block_hash = match &item {
+            Message::Block(block) => Some(block.hash()),
+            _ => None,
+        };
+        // One lookup gives both the length to reserve and, once the body is written, its
+        // checksum. A remembered length only sizes the reservation; the size limit is checked
+        // against the bytes actually written below.
+        let remembered = block_hash.and_then(|hash| self.builder.block_checksums.get(hash));
+        let expected_len = match remembered {
+            Some((len, _)) => len.min(self.builder.max_len),
+            None => {
+                let len = self.body_length(&item)?;
+                if len > self.builder.max_len {
+                    return Err(Parse("body length exceeded maximum size"));
+                }
+                len
+            }
+        };
+
+        // The header's length and checksum are zero until the body is written, then filled
+        // in from the bytes actually written.
         let start_len = dst.len();
-        {
+        dst.reserve(HEADER_LEN + expected_len);
+        let written = (|| {
             let dst = &mut dst.writer();
             dst.write_all(&self.builder.network.magic().0[..])?;
             dst.write_all(command)?;
-            dst.write_u32::<LittleEndian>(body_length as u32)?;
-
-            // We zero the checksum at first, and compute it later
-            // after the body has been written.
             dst.write_u32::<LittleEndian>(0)?;
+            dst.write_u32::<LittleEndian>(0)?;
+            self.write_body(&item, dst)
+        })();
 
-            self.write_body(&item, dst)?;
+        let body_length = dst.len() - start_len - HEADER_LEN;
+        if let Err(error) = written {
+            dst.truncate(start_len);
+            return Err(error);
         }
-        let checksum = sha256d::Checksum::from(&dst[start_len + HEADER_LEN..]);
+        if body_length > self.builder.max_len {
+            dst.truncate(start_len);
+            return Err(Parse("body length exceeded maximum size"));
+        }
+
+        trace!(?item, len = body_length);
+        // Aggregate totals only: per-addr labels are never pruned by the Prometheus
+        // exporter and grow without bound on public listeners.
+        metrics::counter!("zcash.net.out.bytes.total").increment((body_length + HEADER_LEN) as u64);
+
+        // Production codecs cap bodies at `MAX_PROTOCOL_MESSAGE_LEN`, which fits in a u32.
+        dst[start_len + 16..][..4].copy_from_slice(&(body_length as u32).to_le_bytes());
+        let attempt = match &item {
+            Message::UncachedBlock(_, attempt) => Some(attempt),
+            _ => None,
+        };
+        let checksum = self.body_checksum(
+            block_hash,
+            remembered,
+            attempt,
+            &dst[start_len + HEADER_LEN..],
+        );
         dst[start_len + 20..][..4].copy_from_slice(&checksum.0);
 
         Ok(())
@@ -227,16 +489,60 @@ impl Codec {
     /// Obtain the size of the body of a given message. This will match the
     /// number of bytes written to the writer provided to `write_body` for the
     /// same message.
-    // # Performance TODO
-    //
-    // If this code shows up in profiles, replace with a size estimate or cached size,
-    // to avoid multiple serializations for large data structures like lists, blocks, and transactions.
-    fn body_length(&self, msg: &Message) -> usize {
+    ///
+    /// Returns the error `write_body` would return for a message it refuses to write.
+    fn body_length(&self, msg: &Message) -> Result<usize, Error> {
         let mut writer = FakeWriter(0);
+        self.write_body(msg, &mut writer)?;
+        Ok(writer.0)
+    }
 
-        self.write_body(msg, &mut writer)
-            .expect("writer should never fail");
-        writer.0
+    /// Returns the checksum of `body`, the serialized body of a message, where `block_hash`
+    /// is the hash of the block the message carries, if it carries one, and `remembered` is
+    /// what [`BlockChecksums`] held for that block before the body was written.
+    ///
+    /// A large block's remembered checksum is used when its body length matches. Otherwise
+    /// the send shares any calculation already in progress, or hashes and remembers the body.
+    /// A temporary block bypasses the shared cache and shares a checksum only with
+    /// other sends of the same submission attempt.
+    fn body_checksum(
+        &self,
+        block_hash: Option<block::Hash>,
+        remembered: Option<(usize, sha256d::Checksum)>,
+        attempt: Option<&AttemptChecksum>,
+        body: &[u8],
+    ) -> sha256d::Checksum {
+        if body.len() >= MIN_SHARED_CHECKSUM_BODY_LEN {
+            if let Some(attempt) = attempt {
+                return attempt.get_or_compute(body, message_checksum);
+            }
+        }
+        let hash = match block_hash {
+            Some(hash) if body.len() >= MIN_SHARED_CHECKSUM_BODY_LEN => hash,
+            _ => return message_checksum(body),
+        };
+
+        if let Some((remembered_len, checksum)) = remembered {
+            if remembered_len == body.len() {
+                metrics::counter!("peer.block_checksum.hit").increment(1);
+                return checksum;
+            }
+        }
+
+        let mut hashed_here = false;
+        let checksum = self
+            .builder
+            .block_checksums
+            .checksum_with(hash, body.len(), || {
+                hashed_here = true;
+                message_checksum(body)
+            });
+        if hashed_here {
+            metrics::counter!("peer.block_checksum.miss").increment(1);
+        } else {
+            metrics::counter!("peer.block_checksum.hit").increment(1);
+        }
+        checksum
     }
 
     /// Write the body of the message into the given writer. This allows writing
@@ -281,6 +587,10 @@ impl Codec {
             Message::Verack => { /* Empty payload -- no-op */ }
             Message::Ping(nonce) => {
                 writer.write_u64::<LittleEndian>(nonce.0)?;
+            }
+            Message::PaddedPing { nonce, padding } => {
+                writer.write_u64::<LittleEndian>(nonce.0)?;
+                write_zeros(writer, *padding)?;
             }
             Message::Pong(nonce) => {
                 writer.write_u64::<LittleEndian>(nonce.0)?;
@@ -333,6 +643,11 @@ impl Codec {
                 v1_addrs.zcash_serialize(writer)?
             }
             Message::GetAddr => { /* Empty payload -- no-op */ }
+            // A prepared attempt carries the block's exact serialization.
+            Message::UncachedBlock(block, attempt) => match attempt.prepared_bytes() {
+                Some(bytes) => writer.write_all(bytes)?,
+                None => block.zcash_serialize(writer)?,
+            },
             Message::Block(block) => block.zcash_serialize(writer)?,
             Message::GetBlocks { known_blocks, stop } => {
                 writer.write_u32::<LittleEndian>(self.builder.version.0)?;
@@ -365,6 +680,9 @@ enum DecodeState {
         body_len: usize,
         command: [u8; 12],
         checksum: sha256d::Checksum,
+        /// Whether this is a `block` message whose block header has not yet been reported to
+        /// the block header hook.
+        block_header_pending: bool,
     },
 }
 
@@ -376,11 +694,13 @@ impl fmt::Debug for DecodeState {
                 body_len,
                 command,
                 checksum,
+                block_header_pending,
             } => f
                 .debug_struct("DecodeState::Body")
                 .field("body_len", &body_len)
                 .field("command", &String::from_utf8_lossy(command))
                 .field("checksum", &checksum)
+                .field("block_header_pending", &block_header_pending)
                 .finish(),
         }
     }
@@ -400,6 +720,7 @@ impl Decoder for Codec {
         // `max_len`, and one call only discards bytes already buffered, so the work
         // per call stays bounded without a separate count.
         'messages: loop {
+            self.report_block_header(src)?;
             match self.state {
                 DecodeState::Head => {
                     // First check that the src buffer contains an entire header.
@@ -449,6 +770,8 @@ impl Decoder for Codec {
                         body_len,
                         command,
                         checksum,
+                        block_header_pending: command == *BLOCK_COMMAND
+                            && self.builder.block_header_hook.is_some(),
                     };
 
                     // Now that the state is updated, attempt body decoding.
@@ -458,6 +781,7 @@ impl Decoder for Codec {
                     body_len,
                     command,
                     checksum,
+                    ..
                 } => {
                     if src.len() < body_len {
                         // Need to wait for the full body
@@ -471,7 +795,7 @@ impl Decoder for Codec {
                     let body = src.split_to(body_len);
                     self.state = DecodeState::Head;
 
-                    if checksum != sha256d::Checksum::from(&body[..]) {
+                    if checksum != message_checksum(&body[..]) {
                         return Err(Parse(
                             "supplied message checksum does not match computed checksum",
                         ));
@@ -510,7 +834,7 @@ impl Decoder for Codec {
                             b"addr\0\0\0\0\0\0\0\0" => self.read_addr(&mut body_reader),
                             b"addrv2\0\0\0\0\0\0" => self.read_addrv2(&mut body_reader),
                             b"getaddr\0\0\0\0\0" => self.read_getaddr(&mut body_reader),
-                            b"block\0\0\0\0\0\0\0" => self.read_block(&mut body_reader),
+                            BLOCK_COMMAND => self.read_block(&mut body_reader),
                             b"getblocks\0\0\0" => self.read_getblocks(&mut body_reader),
                             b"headers\0\0\0\0\0" => self.read_headers(&mut body_reader),
                             b"getheaders\0\0" => self.read_getheaders(&mut body_reader),
@@ -762,6 +1086,53 @@ impl Codec {
         Ok(Message::GetAddr)
     }
 
+    /// Reports the block header of the `block` message being received to the block header
+    /// hook, once the first bytes of the message body, which are that header, are in `src`.
+    /// Does nothing for other messages, and reports at most once per message however slowly
+    /// the bytes arrive.
+    ///
+    /// Only this message's body is parsed, never bytes of a following message, and a body that
+    /// does not start with a block header reports nothing: decoding the whole message reports
+    /// that error. Regtest headers are shorter than [`block::MAX_SERIALIZED_HEADER_BYTES`], so
+    /// a Regtest block smaller than that is reported when its whole body has arrived.
+    ///
+    /// Returns an error, which ends the connection, only if the header parser panics.
+    fn report_block_header(&mut self, src: &BytesMut) -> Result<(), Error> {
+        let DecodeState::Body {
+            body_len,
+            block_header_pending,
+            ..
+        } = &mut self.state
+        else {
+            return Ok(());
+        };
+        if !*block_header_pending || src.len() < (*body_len).min(block::MAX_SERIALIZED_HEADER_BYTES)
+        {
+            return Ok(());
+        }
+        *block_header_pending = false;
+
+        let body = &src[..(*body_len).min(src.len())];
+        // As for whole bodies in `decode`: these are peer bytes, and the parser only reads them.
+        let hash = panic::catch_unwind(|| {
+            block::Header::zcash_deserialize(body)
+                .ok()
+                .map(|header| header.hash())
+        })
+        .map_err(|_panic_payload| {
+            metrics::counter!("peer.message.parse.panics", "parser" => "legacy_block_header")
+                .increment(1);
+            tracing::error!(
+                "peer-controlled block header parser panicked; disconnecting legacy peer"
+            );
+            Error::Parse(PANICKED_MESSAGE_BODY_PARSE_ERROR)
+        })?;
+        if let (Some(hash), Some(hook)) = (hash, &self.builder.block_header_hook) {
+            hook(hash);
+        }
+        Ok(())
+    }
+
     fn read_block(&self, reader: &mut &[u8]) -> Result<Message, Error> {
         let result = self.deserialize_block_spawning(reader);
         let block: std::sync::Arc<Block> = result?.into();
@@ -875,7 +1246,7 @@ impl Codec {
         // - There is no way to check the blocking task's future for panics
         tokio::task::block_in_place(|| {
             rayon::in_place_scope_fifo(|s| {
-                s.spawn_fifo(|_s| result = Some(Transaction::zcash_deserialize_from_slice(reader)))
+                s.spawn_fifo(|_s| result = Some(Transaction::zcash_deserialize_bounded(reader)))
             })
         });
 
@@ -897,10 +1268,53 @@ impl Codec {
         // - There is no way to check the blocking task's future for panics
         tokio::task::block_in_place(|| {
             rayon::in_place_scope_fifo(|s| {
-                s.spawn_fifo(|_s| result = Some(Block::zcash_deserialize_from_slice(reader)))
+                s.spawn_fifo(|_s| result = Some(Block::zcash_deserialize_bounded(reader)))
             })
         });
 
         result.expect("scope has already finished")
+    }
+}
+
+/// Benchmark access to the two ways a `block` message body's checksum is obtained, used to
+/// choose [`MIN_SHARED_CHECKSUM_BODY_LEN`]. Not part of the production API.
+#[cfg(feature = "internal-bench")]
+pub mod checksum_bench {
+    use super::*;
+
+    /// The smallest `block` message body whose checksum is shared between connections.
+    pub const MIN_SHARED_BODY_LEN: usize = MIN_SHARED_CHECKSUM_BODY_LEN;
+
+    /// Hashes `body` the way every unshared message body is hashed.
+    pub fn hash_body(body: &[u8]) -> sha256d::Checksum {
+        message_checksum(body)
+    }
+
+    /// A full shared checksum cache that remembers `block`'s checksum.
+    pub struct CachedBlock {
+        checksums: BlockChecksums,
+    }
+
+    impl CachedBlock {
+        /// Fills a cache to capacity with other blocks, then remembers `block`'s checksum.
+        pub fn new(block: &Block, body_len: usize) -> Self {
+            let checksums = BlockChecksums::default();
+            for i in 0..SHARED_CHECKSUM_BLOCKS {
+                let mut other = [0; 32];
+                // Widening usize to u64 is lossless on supported targets.
+                other[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                checksums.checksum_with(block::Hash(other), body_len, || sha256d::Checksum([0; 4]));
+            }
+            checksums.checksum_with(block.hash(), body_len, || sha256d::Checksum([1; 4]));
+            Self { checksums }
+        }
+
+        /// Finds the checksum using the hash already carried by an outgoing block message.
+        pub fn lookup(&self, hash: block::Hash) -> sha256d::Checksum {
+            self.checksums
+                .get(hash)
+                .expect("the benchmark block's checksum is remembered")
+                .1
+        }
     }
 }

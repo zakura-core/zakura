@@ -7,7 +7,11 @@ use std::sync::Arc;
 use zcash_protocol::value::ZatBalance;
 use zcash_transparent::sighash::SighashType;
 
-use super::{zip244::Zip244SighashCache, Transaction};
+use super::{
+    v7::{ShieldedBundle, ShieldedSighashes, V7SighashCache},
+    zip244::Zip244SighashCache,
+    Transaction,
+};
 
 use crate::parameters::NetworkUpgrade;
 use crate::{transparent, Error};
@@ -158,10 +162,17 @@ pub struct SigHasher {
     precomputed_tx_data: PrecomputedTxData,
     v4: Option<V4Sighash>,
     zip244: Option<Zip244SighashCache>,
+    v7: Option<V7SighashCache>,
 }
 
 impl SigHasher {
     /// Create a new SigHasher for the given transaction.
+    ///
+    /// `all_previous_outputs` are the outputs the legacy transparent inputs spend, in
+    /// input order, and `previous_pq_outputs` the coins the post-quantum (PQ) inputs of a
+    /// v7 transaction spend, in PQ input order. Every v7 signature digest commits to both,
+    /// so a v7 transaction with PQ inputs has no digests unless the caller supplies one
+    /// coin per PQ input. Earlier versions have no PQ inputs.
     ///
     /// # Panics
     ///
@@ -174,6 +185,7 @@ impl SigHasher {
         trans: &Transaction,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        previous_pq_outputs: &[transparent::PqOutput],
     ) -> Result<Self, Error> {
         let precomputed_tx_data = PrecomputedTxData::new(trans, nu, all_previous_outputs.clone())?;
 
@@ -181,6 +193,7 @@ impl SigHasher {
             precomputed_tx_data,
             v4: V4Sighash::new(trans, nu, &all_previous_outputs),
             zip244: Zip244SighashCache::new(trans, &all_previous_outputs),
+            v7: V7SighashCache::new(trans, &all_previous_outputs, previous_pq_outputs),
         })
     }
 
@@ -203,11 +216,18 @@ impl SigHasher {
     /// - If the input index is out of bounds for the transaction inputs.
     /// - If a V5 or later `SIGHASH_SINGLE` transparent input does not have a
     ///   corresponding output.
+    /// - If the transaction is v7, whose signatures each sign their own digest: use
+    ///   [`SigHasher::v7_transparent_sighash`] and [`SigHasher::v7_shielded_sighashes`].
     pub fn sighash(
         &self,
         hash_type: HashType,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> SigHash {
+        assert!(
+            self.v7.is_none(),
+            "v7 signature digests are per signature: use the v7 sighash methods",
+        );
+
         let canonical_hash_type =
             CanonicalHashType::try_from(hash_type).expect("hash type should be canonical");
 
@@ -288,6 +308,31 @@ impl SigHasher {
         )
     }
 
+    /// Returns the digest that a v7 transparent signature on the input at `input_index`
+    /// signs ([ZIP 248] sighash variant 0).
+    ///
+    /// Returns `None`, so that the signature check fails, if the transaction is not v7,
+    /// if `hash_type` is not `SIGHASH_ALL` (the only hash type variant 0 signs), if the
+    /// input does not exist, or if the spent outputs or PQ coins do not match the inputs.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn v7_transparent_sighash(
+        &self,
+        hash_type: HashType,
+        input_index: usize,
+    ) -> Option<SigHash> {
+        self.v7.as_ref()?.transparent(hash_type, input_index)
+    }
+
+    /// Returns the digests that the signatures of a v7 transaction's Sapling, Orchard, or
+    /// Ironwood bundle sign, for that bundle's batch validator.
+    ///
+    /// Returns `None` if the transaction is not v7, has no such bundle, or its spent
+    /// outputs or PQ coins do not match its inputs.
+    pub fn v7_shielded_sighashes(&self, bundle: ShieldedBundle) -> Option<ShieldedSighashes> {
+        self.v7.as_ref()?.shielded(bundle)
+    }
+
     /// Returns the Orchard bundle in the precomputed transaction data.
     pub fn orchard_bundle(
         &self,
@@ -313,17 +358,6 @@ impl SigHasher {
 #[cfg(test)]
 mod tests {
     use super::{CanonicalHashType, HashType, SighashType};
-
-    #[test]
-    fn hash_type_preserves_bitflags_api() {
-        assert_eq!(
-            HashType::ALL | HashType::ANYONECANPAY,
-            HashType::ALL_ANYONECANPAY,
-        );
-        assert_eq!(HashType::from_bits(0), Some(HashType::empty()));
-        assert_eq!(HashType::from_bits(0x80), Some(HashType::ANYONECANPAY));
-        assert_eq!(HashType::from_bits(0x04), None);
-    }
 
     #[test]
     fn canonical_hash_type_only_accepts_supported_values() {

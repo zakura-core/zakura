@@ -5,12 +5,18 @@
 //! option (b)), so `bad-content-closes` owes a consequence from then on and
 //! `conformant-never-closes` accepts the node's punishment. The penalty rule
 //! then wants a `Misbehavior` against the work's session, also when the peer
-//! disconnected while the node was preparing the page.
+//! disconnected while the node was preparing the page. That disconnect
+//! retires the round, so the failed prepare ends stale, and
+//! `header-sync/stale-completion-inert` holds through its penalty.
+//!
+//! That late fault is built in code: the scenario and the default Plan
+//! steered over it. No Plan bytes reach it unsteered, since the peer's
+//! disconnect is enabled from its first page.
 #![cfg(zakura_sim)]
 
 mod support;
 
-use std::process::Command;
+use std::{fs, process::Command};
 
 use support::{
     inputs,
@@ -18,16 +24,22 @@ use support::{
     steer::steer,
 };
 use zakura_sim::{
+    domain::header_sync::STALE_COMPLETION_INERT,
     harness::{
-        header_node::adoption::Acceptance,
-        header_sync::{StorageView, WirePorts, WireScenario, HEADER_FAULT_PENALIZED},
-        run_prepared, HarnessError, Subsystem,
+        header_node::{
+            fault::FaultEnd,
+            stale::{StaleWindow, Staleness},
+        },
+        header_sync::{HeaderWire, StorageView, WirePorts, WireScenario, HEADER_FAULT_PENALIZED},
+        run_prepared, HarnessError, Subsystem, WITNESS_FILE,
     },
     model::Label,
     observe::{ReactorFact, StorageFact, StorageRequest, StorageResult},
     peer::{honest::HonestChain, PeerAction},
     property::HasView,
-    Checker, MemorySink, NoChecks, Observation, Plan, PlanInput, RunReport,
+    witness::{check_witness, Expect, WitnessScenario},
+    Checker, MemorySink, NoChecks, Observation, Plan, PlanInput, PropertyOutcome, RecordSink,
+    RunReport,
 };
 use zakura_storage::header::fixture::HeaderFixture;
 
@@ -169,7 +181,7 @@ fn assert_penalized(label: &str, report: &RunReport, view: &StorageView) -> Shap
     );
     assert_eq!(
         view.faults.penalized(report.log.entries()),
-        Acceptance::Holds,
+        FaultEnd::default(),
         "{label}"
     );
     let shape = shape(report);
@@ -215,7 +227,8 @@ fn an_invalid_page_is_judged_at_prepare_and_penalized() {
 
 /// The peer disconnects while the node prepares its invalid tip. The prepare
 /// fails after the session ended, and the node still penalizes the session
-/// that sent the page.
+/// that sent the page. That prepare is a stale peer fault, and
+/// [`assert_stale_fault_inert`] checks it.
 #[test]
 fn a_disconnect_mid_prepare_is_still_penalized() {
     for (index, plan) in plans().into_iter().enumerate() {
@@ -233,7 +246,73 @@ fn a_disconnect_mid_prepare_is_still_penalized() {
             shape.misbehavior.contains(&(Some(session), None)),
             "plan {index}: the penalty came after the session ended: {shape:?}"
         );
+        assert_stale_fault_inert(index, &report, &view, &shape);
     }
+}
+
+/// Checks the stale peer fault in a [`disconnect_mid_prepare`] run, end
+/// to end: the disconnect retired the round, so the prepare that failed
+/// `invalid_header` ended stale, the only stale call. Its handler reported
+/// the `Misbehavior`, between the call's `CallEnded` and its `Handled`,
+/// which `header-sync/stale-completion-inert` allows, and the property
+/// applied and held.
+fn assert_stale_fault_inert(index: usize, report: &RunReport, view: &StorageView, shape: &Shape) {
+    let outcome = report
+        .properties
+        .iter()
+        .find(|property| property.property == STALE_COMPLETION_INERT)
+        .map(|property| property.outcome.clone());
+    assert!(
+        matches!(outcome, Some(PropertyOutcome::Held { .. })),
+        "plan {index}: {outcome:?}"
+    );
+
+    let (op, _, _) = shape.prepare.expect("checked above");
+    let facts: Vec<&ReactorFact> = report
+        .log
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.obs {
+            Observation::Reactor { event, .. } => Some(event),
+            _ => None,
+        })
+        .collect();
+    let call = facts
+        .iter()
+        .find_map(|fact| match fact {
+            ReactorFact::CallEnded {
+                call,
+                op: Some(ended),
+                ..
+            } if *ended == op => Some(*call),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("plan {index}: the invalid tip's prepare ends"));
+    let windows = view.stale_calls.windows();
+    let [StaleWindow {
+        call: stale,
+        apply: false,
+        why: Staleness::RoundRetired,
+        handled: true,
+        ..
+    }] = windows[..]
+    else {
+        panic!("plan {index}: only the invalid tip's prepare ends stale: {windows:?}");
+    };
+    assert_eq!(stale, call, "plan {index}");
+    let at = |found: &dyn Fn(&ReactorFact) -> bool| {
+        facts
+            .iter()
+            .position(|fact| found(fact))
+            .unwrap_or_else(|| panic!("plan {index}: {facts:?}"))
+    };
+    let ended = at(&|fact| matches!(fact, ReactorFact::CallEnded { call: c, .. } if *c == call));
+    let handled = at(&|fact| matches!(fact, ReactorFact::Handled { call: c, .. } if *c == call));
+    let penalty = at(&|fact| matches!(fact, ReactorFact::Misbehavior { .. }));
+    assert!(
+        ended < penalty && penalty < handled,
+        "plan {index}: the stale handler reports the penalty: {ended} {penalty} {handled}"
+    );
 }
 
 /// The penalty rule's planted bypass: the same disconnect, judged by a view
@@ -329,4 +408,135 @@ fn the_evidence_replays_in_a_fresh_process() {
     };
     assert_eq!(line("ATTRIBUTIONS "), attributions);
     assert_eq!(line("LOG "), log);
+}
+
+/// The late-fault scenario: the peer disconnects after serving its invalid
+/// tip, and the node's first preparation is held.
+fn late_fault_scenario() -> WireScenario {
+    scenario(vec![PeerAction::Disconnect], true)
+}
+
+/// Runs `scenario` under `plan` on `header-sync/wire` itself, with
+/// `extra` beside the registered properties, keeping a run that ended in a
+/// harness failure. Returns the report and its records.
+fn run_wire(
+    scenario: &WireScenario,
+    plan: PlanInput,
+    extra: Option<&mut dyn Checker>,
+) -> (RunReport, Vec<String>) {
+    let mut sink = MemorySink::default();
+    let report = run_wire_into(scenario, plan, &mut sink, extra);
+    (report, sink.lines())
+}
+
+/// [`run_wire`], recording into `sink` and returning only the report.
+fn run_wire_into(
+    scenario: &WireScenario,
+    plan: PlanInput,
+    sink: &mut dyn RecordSink,
+    extra: Option<&mut dyn Checker>,
+) -> RunReport {
+    match run_prepared::<HeaderWire>(scenario, HeaderWire::prepare(scenario), plan, sink, extra) {
+        Ok(report) => report,
+        Err(HarnessError::Run { report, .. }) => *report,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// The default Plan on `header-sync/wire`, steered by
+/// [`disconnect_mid_prepare`] over [`late_fault_scenario`]: the script a
+/// late fault's planted case runs.
+fn late_fault_script() -> Plan {
+    let scenario = late_fault_scenario();
+    let (_, plan, _) = steer(
+        Plan::from_fuzz(&[]),
+        &disconnect_mid_prepare,
+        &mut |plan, checker| run_wire(&scenario, plan, Some(checker)),
+    );
+    let PlanInput::Script(plan) = plan else {
+        panic!("the default Plan disconnects before the prepare, so steering scripts it");
+    };
+    plan
+}
+
+/// On `header-sync/wire` itself, the late fault holds
+/// `header-sync/header-fault-penalized` with its trigger history and no
+/// violation. The fault is late: the node penalized the session that sent
+/// the invalid page after it ended.
+#[test]
+fn a_late_fault_penalizes_after_the_session_ended() {
+    let (scenario, script) = (late_fault_scenario(), late_fault_script());
+    check_witness::<HeaderWire>(
+        WitnessScenario {
+            scenario: scenario.clone(),
+            input: PlanInput::Script(script.clone()),
+        },
+        HEADER_FAULT_PENALIZED,
+        Expect::Holds,
+    );
+    let (report, _) = run_wire(&scenario, PlanInput::Script(script), None);
+    let shape = shape(&report);
+    let (_, session, _) = shape.prepare.expect("the node prepared the invalid tip");
+    assert_eq!(
+        shape.result,
+        Some(StorageResult::PrepareFailed {
+            category: "invalid_header".to_owned()
+        })
+    );
+    assert!(
+        shape.misbehavior.contains(&(Some(session), None)),
+        "the penalty came after the session ended: {shape:?}"
+    );
+}
+
+/// `record --witness` judges the late fault from the scenario's text and
+/// `--script`, expecting a hold, and `replay` reruns its trace Exact in a
+/// fresh process.
+#[test]
+fn a_late_fault_records_and_replays_in_a_fresh_process() {
+    let zakura_sim = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zakura-sim"))
+            .args(args)
+            .output()
+            .expect("the binary runs")
+    };
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let trace = dir.path().join("trace");
+    let scenario = serde_json::to_string(&late_fault_scenario()).expect("scenarios serialize");
+    let script = dir.path().join("script.json");
+    fs::write(
+        &script,
+        serde_json::to_string(&late_fault_script()).expect("Plans serialize"),
+    )
+    .expect("the temporary directory takes a file");
+    let recorded = zakura_sim(&[
+        "record",
+        "--sim",
+        HeaderWire::NAME,
+        "--scenario",
+        &scenario,
+        "--script",
+        script.to_str().expect("the path is UTF-8"),
+        "--out",
+        trace.to_str().expect("the path is UTF-8"),
+        "--witness",
+        HEADER_FAULT_PENALIZED,
+        "--expect",
+        "holds",
+    ]);
+    assert!(recorded.status.success(), "{recorded:?}");
+    let witness: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(trace.join(WITNESS_FILE)).expect("witness.json"))
+            .expect("witness.json is JSON");
+    assert_eq!(
+        witness["passed"],
+        serde_json::Value::Bool(true),
+        "{witness}"
+    );
+    let replayed = zakura_sim(&["replay", trace.to_str().expect("the path is UTF-8")]);
+    let stdout = String::from_utf8_lossy(&replayed.stdout);
+    assert!(
+        replayed.status.success() && stdout.contains("every pick, draw and observation matched"),
+        "{replayed:?}"
+    );
 }

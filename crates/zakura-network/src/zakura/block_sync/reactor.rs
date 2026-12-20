@@ -16,7 +16,6 @@ use state::{
 };
 use std::num::NonZeroU64;
 use zakura_node_services::task::spawn_erased_named;
-use zakura_quic::NodeId;
 use zakura_rt::sync::atomic::{AtomicU64, Ordering};
 
 mod state;
@@ -164,9 +163,9 @@ pub fn spawn_block_sync_reactor(
     let progress = ReactorProgress::new(
         startup.frontiers,
         startup.best_header_tip,
-        initial_view(startup.frontiers),
+        initial_view(startup.frontiers, &startup.commit_window),
     );
-    let mut local_status = progress.local_status(&startup.config);
+    let mut local_status = progress.local_status(&startup.config, committed_view.as_ref());
     if let Some(retention) = &body_retention {
         local_status = retention.apply(local_status);
     }
@@ -199,7 +198,8 @@ pub fn spawn_block_sync_reactor(
     let mut sequencer = Sequencer::new(
         startup.frontiers.verified_block_tip,
         startup.config.submitted_apply_limit(),
-    );
+    )
+    .with_commit_window(startup.commit_window.clone());
     if let Some(max_checkpoint_height) = startup.max_checkpoint_height {
         sequencer = sequencer.with_decoded_window_cap(
             max_checkpoint_height,
@@ -221,9 +221,13 @@ pub fn spawn_block_sync_reactor(
         .map(|snapshot| snapshot.state_version);
     let sequencer_input_bytes = Arc::new(AtomicU64::new(0));
     let sequencer_input_decoded_attributed_memory_bytes = Arc::new(AtomicU64::new(0));
-    let (sequencer_view_tx, sequencer_view_rx) = watch::channel(initial_view(startup.frontiers));
+    let (sequencer_view_tx, sequencer_view_rx) =
+        watch::channel(initial_view(startup.frontiers, &startup.commit_window));
     // Shared peer facts are also the exact per-supplier body-retry admission gate.
-    let registry = Arc::new(PeerRegistry::new());
+    let registry = PeerRegistry::new();
+    #[cfg(any(test, zakura_sim))]
+    let registry = registry.with_observer(startup.observer.clone());
+    let registry = Arc::new(registry);
     registry.retain_body_retry_scope(initial_body_scope);
     synchronize_persisted_body_alarm(&registry, committed_view.as_ref());
     let mut retry_jitter_seed = [0u8; 32];
@@ -249,7 +253,7 @@ pub fn spawn_block_sync_reactor(
         startup.decoded_pool.clone(),
     )
     .with_initial_state_version(initial_state_version)
-    .with_retained_body_limit(startup.config.effective_max_reorder_lookahead_bytes());
+    .with_memory_limits(&startup.memory);
     #[cfg(any(test, zakura_sim))]
     let sequencer_task = sequencer_task.with_observer(startup.observer.clone());
     spawn_erased_named("block_sync_sequencer", sequencer_task.run());
@@ -271,6 +275,7 @@ pub fn spawn_block_sync_reactor(
         serving: Arc::new(super::regulated::session::Serving::new(
             startup.range_source.clone(),
             &startup.config,
+            startup.memory.pool.clone(),
         )),
         config: startup.config.clone(),
         work: state.work_queue.clone(),
@@ -412,6 +417,11 @@ impl ReactorIO {
         let mut header_tip = self.startup.header_tip.clone();
         let mut header_tip_open = header_tip.is_some();
         let mut committed_views = self.startup.committed_views.clone();
+        let mut body_claim_generation = self
+            .startup
+            .body_claims
+            .as_ref()
+            .map(|claims| claims.subscribe());
         let mut retained_height = self
             .body_retention
             .as_ref()
@@ -449,8 +459,53 @@ impl ReactorIO {
                 }
             };
             zakura_rt::pin!(status_refresh);
+            let body_claim_expiry_at = self
+                .startup
+                .body_claims
+                .as_ref()
+                .and_then(|claims| claims.next_expiry());
+            let body_claim_expiry = async move {
+                match body_claim_expiry_at {
+                    Some(deadline) => time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            zakura_rt::pin!(body_claim_expiry);
             zakura_rt::select! {
                 _ = self.startup.shutdown.cancelled() => break,
+                // `Some` is a generation change: a fallback release, or a new
+                // claim with an earlier expiry, which the next
+                // iteration re-arms `body_claim_expiry` for. `None` is that timer.
+                wake = async {
+                    let generation = async {
+                        match body_claim_generation.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    zakura_rt::select! {
+                        changed = generation => Some(changed),
+                        () = &mut body_claim_expiry => None,
+                    }
+                } => {
+                    if let Some(Err(_)) = wake {
+                        body_claim_generation = None;
+                    }
+                    if let Some(claims) = self.startup.body_claims.as_ref() {
+                        let expired = claims.prune_expired(Instant::now()) > 0;
+                        // The query below reads every change so far, so the
+                        // generation this prune bumped needs no second pass.
+                        if let Some(rx) = body_claim_generation.as_mut() {
+                            rx.borrow_and_update();
+                        }
+                        // A release or expiry can free a pending height that
+                        // selection skipped, so wake the routines.
+                        if expired || !matches!(wake, Some(Err(_))) {
+                            self.resources.work_queue.wake_after_body_claim_change();
+                            self.query_needed_blocks_with_options(true).await;
+                        }
+                    }
+                }
                 event = self.lifecycle.recv() => {
                     let Some(event) = event else { break };
                     self.handle_event(event).await;
@@ -735,7 +790,7 @@ impl ReactorIO {
                         return None;
                     }
                 }
-                node_id_from_block_peer_id(&peer_id)
+                peer_id.node_id()
             })
             .collect();
         admitted_node_ids.sort_unstable();
@@ -832,10 +887,14 @@ impl ReactorIO {
         &mut self,
         view: zakura_header_chain::CommittedHeaderChainView,
     ) {
+        let previous_status = self.local_status();
         synchronize_persisted_body_alarm(&self.registry, Some(&view));
         let update = self
             .state
             .observe_committed_view(view, time::Instant::now());
+        if self.local_status() != previous_status {
+            self.flush_status_refresh();
+        }
         if let Some(gate_change) = update.gate_change {
             self.report_transition(gate_change);
         }
@@ -1129,6 +1188,7 @@ impl ReactorIO {
         // are sufficient: `BodyWorkEpochChanged` bumps `reset_epoch`, and every
         // routine clears its outstanding in place on that bump, so no entry from an
         // invalidated lineage survives into the current epoch.
+        let now = Instant::now();
         let blocks: Vec<_> = blocks
             .into_iter()
             .filter(|block| {
@@ -1137,6 +1197,12 @@ impl ReactorIO {
                     && !self
                         .registry
                         .has_outstanding_request(block.height, block.hash)
+                    // A BPv1 claim, or a reservation for BPv1's metadata,
+                    // holds the body. The claims' expiry timer and release
+                    // wake re-run this query.
+                    && !self.startup.body_claims.as_ref().is_some_and(|claims| {
+                        claims.defer_to_bpv1(block.hash, block.height.0, now)
+                    })
             })
             .collect();
 
@@ -1529,7 +1595,7 @@ impl ReactorIO {
         let started = Instant::now();
         let error = match session.offer_status(status) {
             Ok(StatusSend::Queued) => {
-                delivery.queued(status);
+                delivery.queued(status, now);
                 self.trace_message_sent(peer, &msg, "queued", started.elapsed());
                 self.trace_status_sent(peer, reason, sent);
                 return true;
@@ -1537,7 +1603,7 @@ impl ReactorIO {
             // The connection's cadence allows the next Status later.
             // Legal pacing is not queue pressure.
             Ok(StatusSend::Deferred(at)) => {
-                delivery.deferred_until(at);
+                delivery.deferred_until(status, now, at);
                 self.trace_message_sent(peer, &msg, "deferred", started.elapsed());
                 return false;
             }
@@ -1773,7 +1839,10 @@ impl ReactorIO {
     }
 
     fn local_status(&self) -> BlockSyncStatus {
-        let status = self.state.progress.local_status(&self.startup.config);
+        let status = self
+            .state
+            .progress
+            .local_status(&self.startup.config, self.state.committed_view());
         self.body_retention
             .as_ref()
             .map_or(status, |retention| retention.apply(status))
@@ -1845,7 +1914,11 @@ impl ReactorIO {
         // channel here was the backpressure stall that delayed request timeouts and
         // lifecycle draining whenever the action driver was slow. `try_send` keeps
         // the reactor live.
-        let action = BlockSyncAction::Misbehavior { peer, reason };
+        let action = BlockSyncAction::Misbehavior {
+            peer,
+            conn_id: None,
+            reason,
+        };
         if self.dispatch_action(action).is_err() {
             metrics::counter!("sync.block.peer.violation.action_dropped").increment(1);
         }
@@ -1884,11 +1957,6 @@ fn cancel_expired_floor_claims(
         }
         cancelled(&claim, released);
     }
-}
-
-pub(super) fn node_id_from_block_peer_id(peer_id: &ZakuraPeerId) -> Option<NodeId> {
-    let bytes: [u8; 32] = peer_id.as_bytes().try_into().ok()?;
-    NodeId::from_bytes(&bytes).ok()
 }
 
 fn elapsed_ms_u64(duration: Duration) -> u64 {

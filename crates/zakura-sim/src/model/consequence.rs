@@ -29,29 +29,9 @@ pub const fn consequence(label: Label) -> Consequence {
         | Label::OverLive
         | Label::OverCredit
         | Label::AfterClose
-        | Label::BadCursor => Consequence::FaultClose,
+        | Label::BadCursor
+        | Label::OverRate => Consequence::FaultClose,
         Label::BadContent => Consequence::FamilyContent,
         Label::Conformant => Consequence::NoPunishment,
     }
-}
-
-/// The close causes that assign the peer a fault (properties.md, Close
-/// cause until P3c). Until P3c sends close code 6, a fault close is a close
-/// whose first recorded cause is one of these. Timeouts, transport errors
-/// and resource decisions are neutral.
-pub const FAULT_CAUSES: &[&str] = &[
-    "service_protocol_reject",
-    "header_peer_fault",
-    "request_protocol_reject",
-    "ordered_oversize",
-    "request_oversize",
-    "ordered_read_rejected",
-    "request_read_rejected",
-    "undersized_frame_cap",
-];
-
-/// True if a close with first recorded cause `cause` assigns the peer a
-/// fault.
-pub fn is_fault_cause(cause: &str) -> bool {
-    FAULT_CAUSES.contains(&cause)
 }

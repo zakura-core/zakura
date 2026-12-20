@@ -117,6 +117,10 @@ impl Version {
             // Regtest and custom testnets use the Testnet version.
             (Testnet(_), Nu7) => 170_180,
             (Mainnet, Nu7) => 170_190,
+            // NU9 is a test-network prototype without a ZIP 204 assignment, so it keeps NU8's
+            // versions and NU9 nodes still accept the NU8 version Zakura advertises.
+            (Testnet(_), Nu8 | Nu9) => 170_200,
+            (Mainnet, Nu8 | Nu9) => 170_210,
 
             #[cfg(zcash_unstable = "zfuture")]
             (Testnet(_), ZFuture) => constants::CURRENT_NETWORK_PROTOCOL_VERSION.0,
@@ -145,6 +149,22 @@ bitflags! {
         ///
         /// This bit is in the temporary experiment range until a permanent service bit is assigned.
         const NODE_P2P_V2 = 1 << 24;
+
+        /// NODE_PRUNED indicates that historical block bodies may have been pruned.
+        ///
+        /// This experimental storage-mode hint accompanies `NODE_NETWORK` for compatibility
+        /// with older peers. It promises no particular retention window or current tip height.
+        const NODE_PRUNED = 1 << 25;
+
+        /// NODE_BLOCK_PUSH means that the node verifies a block that a peer sends it
+        /// without a request.
+        ///
+        /// A node pushes the blocks it mines, and relayed blocks if configured, only to peers
+        /// that advertise this bit. Other peers drop unrequested blocks, so they get only the
+        /// block's `inv`.
+        ///
+        /// This bit is in the temporary experiment range until a permanent service bit is assigned.
+        const NODE_BLOCK_PUSH = 1 << 26;
     }
 }
 
@@ -210,7 +230,10 @@ mod test {
 
         let highest_network_upgrade = NetworkUpgrade::current(network, block::Height::MAX);
         assert!(
-            matches!(highest_network_upgrade, Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7),
+            matches!(
+                highest_network_upgrade,
+                Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8 | Nu9
+            ),
             "expected coverage of all network upgrades: \
             add the new network upgrade to the list in this test"
         );
@@ -228,6 +251,8 @@ mod test {
             Nu6_2,
             Nu6_3,
             Nu7,
+            Nu8,
+            Nu9,
         ] {
             let height = network_upgrade.activation_height(network);
             if let Some(height) = height {
@@ -239,22 +264,40 @@ mod test {
         }
     }
 
-    /// Checks that Zakura advertises the Mainnet NU7 version, which meets the NU7
-    /// minimum on every network.
+    /// Checks that Zakura advertises ZIP 204's NU8 Mainnet version. It meets the minimum
+    /// of the latest upgrade scheduled on every network, and of NU8 on any Regtest that
+    /// schedules it.
     #[test]
-    fn nu7_protocol_versions_match_current_version() {
+    fn current_protocol_version_is_the_nu8_mainnet_version() {
         let _init_guard = zakura_test::init();
 
+        let testnet = Network::new_default_testnet();
+        let regtest = Network::new_regtest(Default::default());
+
         assert_eq!(
-            Version::min_specified_for_upgrade(&Mainnet, Nu7),
-            CURRENT_NETWORK_PROTOCOL_VERSION
+            CURRENT_NETWORK_PROTOCOL_VERSION,
+            Version::min_specified_for_upgrade(&Mainnet, Nu8)
         );
-        for network in [
-            Network::new_default_testnet(),
-            Network::new_regtest(Default::default()),
-        ] {
+        assert!(
+            Version::min_specified_for_upgrade(&testnet, Nu8) <= CURRENT_NETWORK_PROTOCOL_VERSION
+        );
+        assert!(
+            Version::min_specified_for_upgrade(&regtest, Nu8) <= CURRENT_NETWORK_PROTOCOL_VERSION
+        );
+        let nu9_regtest = Network::new_regtest(
+            zakura_chain::parameters::testnet::ConfiguredActivationHeights {
+                nu9: Some(1),
+                ..Default::default()
+            }
+            .into(),
+        );
+        assert!(
+            Version::min_specified_for_upgrade(&nu9_regtest, Nu9)
+                <= CURRENT_NETWORK_PROTOCOL_VERSION
+        );
+        for network in [&Mainnet, &testnet, &regtest, &nu9_regtest] {
             assert!(
-                Version::min_specified_for_upgrade(&network, Nu7)
+                Version::min_specified_for_height(network, block::Height::MAX)
                     <= CURRENT_NETWORK_PROTOCOL_VERSION
             );
         }
@@ -291,6 +334,17 @@ mod test {
         );
         assert_eq!(
             Version::min_specified_for_upgrade(&Mainnet, Nu7),
+            Version(base + 10)
+        );
+
+        // NU8 follows the same rule from NU7's Mainnet version.
+        let base = base + 20;
+        assert_eq!(
+            Version::min_specified_for_upgrade(&testnet, Nu8),
+            Version(base)
+        );
+        assert_eq!(
+            Version::min_specified_for_upgrade(&Mainnet, Nu8),
             Version(base + 10)
         );
     }
@@ -354,7 +408,9 @@ mod test {
         assert_eq!(PeerServices::NODE_P2P_V2.bits(), 1 << 24);
 
         let decoded =
-            PeerServices::from_bits_truncate(PeerServices::NODE_NETWORK.bits() | (1 << 25));
+            PeerServices::from_bits_truncate(PeerServices::NODE_NETWORK.bits() | (1 << 27));
         assert_eq!(decoded, PeerServices::NODE_NETWORK);
+        assert_eq!(PeerServices::NODE_PRUNED.bits(), 1 << 25);
+        assert_eq!(PeerServices::NODE_BLOCK_PUSH.bits(), 1 << 26);
     }
 }

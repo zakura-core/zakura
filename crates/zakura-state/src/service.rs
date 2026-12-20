@@ -39,7 +39,7 @@ use zakura_chain::{
     block::{self, HeightDiff},
     diagnostic::CodeTimer,
     parallel::commitment_aux::BlockCommitmentRoots,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::ZcashSerialize,
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
 };
@@ -376,23 +376,22 @@ impl Drop for ReadStateService {
         // TODO: move this into a try_shutdown() method
         if let Some(block_write_task) = self.block_write_task.take() {
             if let Some(block_write_task_handle) = Arc::into_inner(block_write_task) {
+                // This state owns the last reference to the thread, so it waits for the block
+                // write task before shutting the database down. The task's own shutdown then
+                // runs the format check after its last commit.
+                // (We'd also like to abort the thread, but std::thread::JoinHandle can't do that.)
+
+                info!("waiting for the block write task to finish");
+                let block_write_task_result = block_write_task_handle.join();
+
                 // We're the last database user, so we can tell it to shut down (blocking):
-                // - flushes the database to disk, and
+                // - flushes the database to disk, even if the block write task panicked or
+                //   returned early without shutting the database down, and
                 // - drops the database, which cleans up any database tasks correctly.
                 self.db.shutdown(true);
 
-                // This state owns the last reference to the thread.
-                // The state can wait for the block write task and then check for panics.
-                // (We'd also like to abort the thread, but std::thread::JoinHandle can't do that.)
-
-                // This log is verbose during tests.
-                #[cfg(not(test))]
-                info!("waiting for the block write task to finish");
-                #[cfg(test)]
-                debug!("waiting for the block write task to finish");
-
                 // TODO: move this into a check_for_panics() method
-                match block_write_task_handle.join() {
+                match block_write_task_result {
                     Err(thread_panic) => std::panic::resume_unwind(thread_panic),
                     Ok(write::BlockWriteTaskExit::HeaderChainAttachmentFailed(error)) => {
                         tracing::error!(?error, "block write task stopped during header attachment")
@@ -416,13 +415,44 @@ impl Drop for ReadStateService {
 
 impl StateService {
     const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
+    /// How often the state service exports RocksDB metrics and refreshes the disk usage
+    /// estimate returned for [`ReadRequest::UsageInfo`].
+    ///
+    /// These figures are for diagnosis, not detection: slow writes show up on every commit in
+    /// `zakura.state.rocksdb.batch_commit.duration_seconds`.
+    const ROCKSDB_METRICS_EXPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
     // The 1,000-block reorg bound fits every supported usize target.
     const FAILED_ANCESTOR_LIMIT: usize = MAX_BLOCK_REORG_HEIGHT as usize * 2;
+
+    /// Creates a new state service for the state `config` and `network`, with the shielded pool
+    /// freeze heights built into this release for `network`.
+    ///
+    /// See [`Self::new_with_shielded_pool_freezes`].
+    #[cfg(any(test, feature = "proptest-impl"))]
+    pub async fn new(
+        config: Config,
+        network: &Network,
+        max_checkpoint_height: block::Height,
+        checkpoint_verify_concurrency_limit: usize,
+    ) -> Result<InitializedState<Self>, StateInitError> {
+        Self::new_with_shielded_pool_freezes(
+            config,
+            network,
+            max_checkpoint_height,
+            ShieldedPoolFreezes::builtin(network),
+            checkpoint_verify_concurrency_limit,
+        )
+        .await
+    }
 
     /// Creates a new state service for the state `config` and `network`.
     ///
     /// Uses the `max_checkpoint_height` and `checkpoint_verify_concurrency_limit`
     /// to work out when it is near the final checkpoint.
+    ///
+    /// The chain tip change resets at the `shielded_pool_freezes` heights, and the non-finalized
+    /// state doesn't restore a backup block in a frozen pool, so the freeze heights must be the
+    /// ones that the verifiers apply.
     ///
     /// Returns the state services and update receivers in [`InitializedState`].
     ///
@@ -430,10 +460,11 @@ impl StateService {
     ///
     /// Returns a [`StateInitError`] if historical tree derivation is misconfigured or its
     /// frontier artifact cannot be loaded.
-    pub async fn new(
+    async fn new_with_shielded_pool_freezes(
         config: Config,
         network: &Network,
         max_checkpoint_height: block::Height,
+        shielded_pool_freezes: ShieldedPoolFreezes,
         checkpoint_verify_concurrency_limit: usize,
     ) -> Result<InitializedState<Self>, StateInitError> {
         let (finalized_state, finalized_tip, historical_trees, timer) = {
@@ -448,6 +479,7 @@ impl StateService {
                         // This database cannot be repaired, and the generic hint below would
                         // send the operator looking at permissions and disk space instead.
                         error @ (StateInitError::VctSproutHistoryUnrepairable
+                        | StateInitError::SproutTreeNotMaintained { .. }
                         | StateInitError::TransparentIndexesMissingInArchiveMode {
                             ..
                         }) => {
@@ -503,6 +535,7 @@ impl StateService {
                     &finalized_state.db,
                     is_finalized_tip_past_max_checkpoint,
                     config.debug_skip_non_finalized_state_backup_task,
+                    shielded_pool_freezes,
                 )
                 .await;
 
@@ -523,6 +556,7 @@ impl StateService {
 
         let (chain_tip_sender, latest_chain_tip, chain_tip_change) =
             ChainTipSender::new(initial_tip, network);
+        let chain_tip_change = chain_tip_change.with_shielded_pool_freezes(shielded_pool_freezes);
         let (chain_tip_sender, block_announcements) = chain_tip_sender.with_block_announcements();
 
         let finalized_state_for_writing = finalized_state.clone();
@@ -667,13 +701,32 @@ impl StateService {
         tracing::info!("cached state consensus branch is valid: no legacy chain found");
         timer.finish_desc("legacy chain check");
 
-        // Spawn a background task to periodically export RocksDB metrics to Prometheus
+        // Spawn a background task to periodically export RocksDB metrics to Prometheus.
+        //
+        // # Performance
+        //
+        // The export reads database sizes from RocksDB synchronously, which takes milliseconds
+        // on a large database. It runs on the blocking pool, so it never holds an async worker
+        // thread. We have observed stalls when threads on critical paths, such as block
+        // processing, wait for a thread switch, and this less important read of the state
+        // should not be what a useful thread waits behind.
         let db_for_metrics = read_service.db.clone();
         spawn_erased(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            let mut interval = tokio::time::interval(Self::ROCKSDB_METRICS_EXPORT_INTERVAL);
             loop {
                 interval.tick().await;
-                db_for_metrics.export_metrics();
+
+                // Waiting for each export to finish means two exports never run at once.
+                let db = db_for_metrics.clone();
+                let export = tokio::task::spawn_blocking(move || db.export_metrics());
+
+                if let Err(error) = export.await {
+                    // A cancelled export means the runtime is shutting down, which is expected.
+                    if error.is_panic() {
+                        tracing::warn!(?error, "RocksDB metrics export panicked, stopping it");
+                    }
+                    return;
+                }
             }
         });
 
@@ -1775,6 +1828,11 @@ impl ReadStateService {
         artifact_checkpoint.is_some()
     }
 
+    /// Subscribe to committed non-finalized chains, including equal-work side branches.
+    pub fn subscribe_non_finalized_state(&self) -> WatchReceiver<NonFinalizedState> {
+        self.non_finalized_state_receiver.clone()
+    }
+
     /// Subscribe to the lowest height at and above which block bodies are retained.
     ///
     /// The initial value reflects persisted pruning. Later values follow successful
@@ -1835,6 +1893,15 @@ impl ReadStateService {
     /// Logs rocksdb metrics using the read only state service.
     pub fn log_db_metrics(&self) {
         self.db.print_db_metrics();
+    }
+
+    /// Returns a clone whose read results hold at most `cap` bytes of the shared
+    /// read limit and refuse past it, so its readers cannot take the rest of the
+    /// limit from other clones' readers.
+    pub fn with_capped_read_memory(&self, cap: std::num::NonZeroU64) -> Self {
+        let mut service = self.clone();
+        service.db = self.db.with_capped_read_memory(cap);
+        service
     }
 }
 
@@ -2769,7 +2836,7 @@ where
             .finalized_tip_height()
             .is_some_and(|finalized_tip| height <= finalized_tip)
         {
-            finalized_state::serve_block_roots(db, height..=height)?
+            finalized_state::serve_block_roots(db, height..=height)
                 .into_iter()
                 .next()
         } else if let Some(chain) = chain
@@ -2893,6 +2960,7 @@ impl Service<ReadRequest> for ReadStateService {
     #[instrument(name = "read_state", level = "debug", skip(self, req))]
     fn call(&mut self, req: ReadRequest) -> Self::Future {
         req.count_metric();
+        self.db.publish_read_memory_metrics();
         let timer = CodeTimer::start_desc(req.variant_name());
         let span = Span::current();
         let timed_span = TimedSpan::new(timer, span);
@@ -2934,7 +3002,7 @@ impl Service<ReadRequest> for ReadStateService {
             let Some(reader) = reader else {
                 return async {
                     Ok(ReadResponse::RetainedHeaderPathLease(
-                        crate::RetainedPathLeaseOutcome::TargetNotRetained,
+                        crate::RetainedPathLeaseOutcome::TargetNotRetained { walked: 0 },
                     ))
                 }
                 .boxed();
@@ -3015,7 +3083,7 @@ impl Service<ReadRequest> for ReadStateService {
                 ))
             }
 
-            // Used by the get_block (raw) RPC and the StateService.
+            // Used by the indexer and the StateService.
             ReadRequest::Block(hash_or_height) => Ok(ReadResponse::Block(read::block(
                 state.latest_best_chain(),
                 &state.db,
@@ -3028,10 +3096,17 @@ impl Service<ReadRequest> for ReadStateService {
                 hash_or_height,
             )?)),
 
-            // Used by the get_block (raw) RPC and the StateService.
+            // Used by the get_block (verbose) RPC.
             ReadRequest::BlockAndSize(hash_or_height) => Ok(ReadResponse::BlockAndSize(
                 read::block_and_size(state.latest_best_chain(), &state.db, hash_or_height)?,
             )),
+
+            // Used by the get_block (raw) RPC.
+            ReadRequest::RawBlock(hash_or_height) => Ok(ReadResponse::RawBlock(read::raw_block(
+                state.latest_best_chain(),
+                &state.db,
+                hash_or_height,
+            )?)),
 
             // Used by the get_block (verbose) RPC and the StateService.
             ReadRequest::BlockHeader(hash_or_height) => {
@@ -3077,6 +3152,15 @@ impl Service<ReadRequest> for ReadStateService {
                 )?))
             }
 
+            // Used by the get_raw_transaction (raw) RPC.
+            ReadRequest::AnyChainRawTransaction(hash) => {
+                Ok(ReadResponse::RawTransaction(read::any_raw_transaction(
+                    state.latest_non_finalized_state().chain_iter(),
+                    &state.db,
+                    hash,
+                )?))
+            }
+
             // Used by the getblock (verbose) RPC.
             ReadRequest::TransactionIdsForBlock(hash_or_height) => Ok(
                 ReadResponse::TransactionIdsForBlock(read::transaction_hashes_for_block(
@@ -3095,6 +3179,11 @@ impl Service<ReadRequest> for ReadStateService {
                     ),
                 ))
             }
+
+            // Used by the RPC retry queue.
+            ReadRequest::MinedTransactionIds(hashes) => Ok(ReadResponse::MinedTransactionIds(
+                read::mined_transaction_ids(state.latest_best_chain(), &state.db, &hashes),
+            )),
 
             #[cfg(feature = "indexer")]
             ReadRequest::SpendingTransactionId(spend) => Ok(ReadResponse::TransactionId(
@@ -3175,6 +3264,15 @@ impl Service<ReadRequest> for ReadStateService {
                     .transpose()?
                     .flatten();
                 Ok(ReadResponse::HeaderValidationLease(lease))
+            }
+
+            ReadRequest::RetainedHeaderFrontier { hash } => {
+                let reader = state.header_chain_reader_receiver.borrow().clone();
+                let frontier = reader
+                    .map(|reader| reader.retained_header_frontier(hash))
+                    .transpose()?
+                    .flatten();
+                Ok(ReadResponse::RetainedHeaderFrontier(frontier))
             }
 
             ReadRequest::VctRepairContext { owner, height } => {
@@ -3560,6 +3658,25 @@ impl Service<ReadRequest> for ReadStateService {
             )
             .map(ReadResponse::AddressUtxos),
 
+            // For the get_address_utxos RPC.
+            ReadRequest::UtxosByPqKeys(keys) => {
+                read::pq_key_utxos(state.latest_best_chain(), &state.db, keys)
+                    .map(ReadResponse::PqKeyUtxos)
+            }
+
+            // For the get_address_balance RPC.
+            ReadRequest::PqKeyBalance(keys) => {
+                let (balance, received) =
+                    read::pq_key_balance(state.latest_best_chain(), &state.db, keys)?;
+                Ok(ReadResponse::PqKeyBalance { balance, received })
+            }
+
+            // For the get_address_tx_ids RPC.
+            ReadRequest::TransactionIdsByPqKeys { keys, height_range } => {
+                read::pq_key_tx_ids(state.latest_best_chain(), &state.db, keys, height_range)
+                    .map(ReadResponse::PqKeysTransactionIds)
+            }
+
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(unmined_tx) => {
                 let latest_non_finalized_best_chain = state.latest_best_chain();
 
@@ -3890,16 +4007,37 @@ pub async fn init(
     max_checkpoint_height: block::Height,
     checkpoint_verify_concurrency_limit: usize,
 ) -> Result<InitializedState<BoxService<Request, Response, BoxError>>, StateInitError> {
+    init_with_shielded_pool_freezes(
+        config,
+        network,
+        max_checkpoint_height,
+        ShieldedPoolFreezes::builtin(network),
+        checkpoint_verify_concurrency_limit,
+    )
+    .await
+}
+
+/// Initializes the state like [`init`], with `shielded_pool_freezes`.
+///
+/// See [`StateService::new_with_shielded_pool_freezes`].
+async fn init_with_shielded_pool_freezes(
+    config: Config,
+    network: &Network,
+    max_checkpoint_height: block::Height,
+    shielded_pool_freezes: ShieldedPoolFreezes,
+    checkpoint_verify_concurrency_limit: usize,
+) -> Result<InitializedState<BoxService<Request, Response, BoxError>>, StateInitError> {
     let InitializedState {
         state,
         read_state,
         latest_chain_tip,
         chain_tip_change,
         block_announcements,
-    } = StateService::new(
+    } = StateService::new_with_shielded_pool_freezes(
         config,
         network,
         max_checkpoint_height,
+        shielded_pool_freezes,
         checkpoint_verify_concurrency_limit,
     )
     .await?;
@@ -3916,6 +4054,10 @@ pub async fn init(
 /// Initialize state and return the separate capability used to seal completion-gated body
 /// evidence before it enters the general-purpose state request service.
 ///
+/// The returned [`ChainTipChange`] resets at the `shielded_pool_freezes` heights, and the state
+/// doesn't restore a non-finalized backup block in a frozen pool. They must be the freeze heights
+/// that the verifiers apply.
+///
 /// # Errors
 ///
 /// Returns a [`StateInitError`] if historical tree derivation is misconfigured or its frontier
@@ -3924,6 +4066,7 @@ pub async fn init_with_header_chain_body_evidence(
     config: Config,
     network: &Network,
     max_checkpoint_height: block::Height,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     checkpoint_verify_concurrency_limit: usize,
 ) -> Result<
     (
@@ -3932,10 +4075,11 @@ pub async fn init_with_header_chain_body_evidence(
     ),
     StateInitError,
 > {
-    let initialized = init(
+    let initialized = init_with_shielded_pool_freezes(
         config,
         network,
         max_checkpoint_height,
+        shielded_pool_freezes,
         checkpoint_verify_concurrency_limit,
     )
     .await?;

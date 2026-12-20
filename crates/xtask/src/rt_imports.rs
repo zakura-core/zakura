@@ -2,7 +2,7 @@
 //! `zakura-rt`.
 //!
 //! The check parses every production module under `zakura-network`'s
-//! `zakura` module and in `zakura-quic`, and flags paths to tokio, the std mutex and atomics, std's
+//! `zakura` module, in `zakura-quic` and in `zakura-mempool`, and flags paths to tokio, the std mutex and atomics, std's
 //! hashed collections, and the thread RNG. It also flags the std blocking
 //! primitives and channels, `futures::select!` and `tokio_util::time`, which
 //! `zakura-rt` has no names for: under the simulator a blocking wait hangs the
@@ -74,12 +74,10 @@ use crate::BoxError;
 
 /// The root modules the check walks, each with the child modules under it
 /// that are not v2 production code.
-const ROOTS: [(&str, &[&str]); 2] = [
-    (
-        "crates/zakura-network/src/zakura.rs",
-        &["legacy_gossip", "testkit"],
-    ),
+const ROOTS: [(&str, &[&str]); 3] = [
+    ("crates/zakura-network/src/zakura.rs", &["testkit"]),
     ("crates/zakura-quic/src/lib.rs", &[]),
+    ("crates/zakura-mempool/src/lib.rs", &[]),
 ];
 
 const RT_LIB: &str = "crates/zakura-rt/src/lib.rs";
@@ -130,11 +128,51 @@ const THREAD_ITEMS: [&str; 7] = [
 /// interface watcher reads the host's interfaces through `getifaddrs`, but it
 /// starts only for a wildcard socket, and `bind_with` refuses one inside a
 /// simulated run.
-const ALLOWED: [(&str, &str, &str); 32] = [
+const ALLOWED: [(&str, &str, &str); 47] = [
     (
-        "crates/zakura-network/src/zakura/handler.rs",
-        "tokio::sync::oneshot::Sender",
-        "legacy gossip's exchange-start signal, and legacy code stays on tokio",
+        "crates/zakura-network/src/zakura/regulation/session_capacity.rs",
+        "Arc::downgrade",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-network/src/zakura/regulation/session_capacity.rs",
+        "std::sync::Mutex",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-network/src/zakura/regulation/session_capacity.rs",
+        "std::sync::Weak",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-network/src/zakura/regulation/session_capacity.rs",
+        "std::sync::Arc::downgrade",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-quic/src/endpoint.rs",
+        "std::sync::Mutex",
+        TRANSPORT_TAP,
+    ),
+    (
+        "crates/zakura-quic/src/endpoint.rs",
+        "std::sync::Mutex::new",
+        TRANSPORT_TAP,
+    ),
+    (
+        "crates/zakura-quic/src/endpoint.rs",
+        "Arc::downgrade",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-quic/src/endpoint.rs",
+        "std::sync::Weak",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-quic/src/endpoint.rs",
+        "std::sync::Arc::downgrade",
+        TRANSPORT_PROBE,
     ),
     (
         "crates/zakura-network/src/zakura.rs",
@@ -247,6 +285,36 @@ const ALLOWED: [(&str, &str, &str); 32] = [
         RESOURCE_PROBE,
     ),
     (
+        "crates/zakura-network/src/zakura/transport/probe.rs",
+        "std::sync::Weak",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-network/src/zakura/transport/probe.rs",
+        "std::sync::Arc::downgrade",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-network/src/zakura/transport/probe.rs",
+        "Arc::downgrade",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-quic/src/probe.rs",
+        "std::sync::Weak",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-quic/src/probe.rs",
+        "std::sync::Arc::downgrade",
+        TRANSPORT_PROBE,
+    ),
+    (
+        "crates/zakura-quic/src/probe.rs",
+        "Arc::downgrade",
+        TRANSPORT_PROBE,
+    ),
+    (
         "crates/zakura-network/src/zakura/transport/observe.rs",
         "std::sync::Mutex",
         TRANSPORT_TAP,
@@ -273,6 +341,11 @@ const ALLOWED: [(&str, &str, &str); 32] = [
     ),
     (
         "crates/zakura-quic/src/congestion.rs",
+        "std::time::Instant",
+        QUINN_INSTANT,
+    ),
+    (
+        "crates/zakura-quic/src/cubic.rs",
         "std::time::Instant",
         QUINN_INSTANT,
     ),
@@ -324,6 +397,13 @@ const TRANSPORT_TAP: &str = "the transport observer's own state, which must add 
 const RESOURCE_PROBE: &str = "the header resource probe's handles, which a boundary \
      read upgrades and so must take no scheduling point, not code under test";
 
+/// Why the transport probes may use std's `Weak`. They compile only under
+/// `cfg(zakura_sim)`, and read only inside a boundary read, which
+/// `zakura_rt`'s `Weak::upgrade` would fail with its preemption point.
+const TRANSPORT_PROBE: &str = "a transport probe's handles to a connection's gates and \
+     load: a simulated run's boundary read upgrades them, so they must take no scheduling \
+     point, and they are harness code, not code under test";
+
 const MISSING_NAME: &str = "a zakura_rt name (add one if it's missing)";
 
 const MODULE_IMPORT: &str = "zakura_rt names, imported by item";
@@ -370,14 +450,24 @@ pub fn check(repo_root: &Path) -> Result<(), BoxError> {
     .into())
 }
 
-#[derive(Default)]
 struct Findings {
     files: usize,
     violations: Vec<Violation>,
     allowances_used: [bool; ALLOWED.len()],
 }
 
-fn parse_file(repo_root: &Path, path: &Path) -> Result<syn::File, BoxError> {
+// Std derives `Default` only for arrays of at most 32 elements.
+impl Default for Findings {
+    fn default() -> Self {
+        Findings {
+            files: 0,
+            violations: Vec::new(),
+            allowances_used: [false; ALLOWED.len()],
+        }
+    }
+}
+
+pub(crate) fn parse_file(repo_root: &Path, path: &Path) -> Result<syn::File, BoxError> {
     let relative = relative_path(repo_root, path);
     let source = fs::read_to_string(path).map_err(|e| format!("{relative}: {e}"))?;
     syn::parse_file(&source).map_err(|e| {
@@ -386,7 +476,7 @@ fn parse_file(repo_root: &Path, path: &Path) -> Result<syn::File, BoxError> {
     })
 }
 
-fn relative_path(repo_root: &Path, path: &Path) -> String {
+pub(crate) fn relative_path(repo_root: &Path, path: &Path) -> String {
     path.strip_prefix(repo_root)
         .unwrap_or(path)
         .to_string_lossy()
@@ -470,7 +560,7 @@ fn check_child_modules(
     Ok(())
 }
 
-fn module_file(repo_root: &Path, dir: &Path, name: &str) -> Result<PathBuf, BoxError> {
+pub(crate) fn module_file(repo_root: &Path, dir: &Path, name: &str) -> Result<PathBuf, BoxError> {
     [
         dir.join(format!("{name}.rs")),
         dir.join(name).join("mod.rs"),
@@ -487,7 +577,7 @@ fn module_file(repo_root: &Path, dir: &Path, name: &str) -> Result<PathBuf, BoxE
 }
 
 /// Whether a `cfg` attribute compiles the item only in tests.
-fn is_test_only(attrs: &[Attribute]) -> bool {
+pub(crate) fn is_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg")
             && attr
@@ -1095,7 +1185,7 @@ fn expr_path_segments(expr: &syn::ExprPath) -> Option<(Vec<String>, bool)> {
     Some((idents(&mut segments), path.leading_colon.is_some()))
 }
 
-fn item_attrs(item: &Item) -> Option<&[Attribute]> {
+pub(crate) fn item_attrs(item: &Item) -> Option<&[Attribute]> {
     Some(match item {
         Item::Const(item) => &item.attrs,
         Item::Enum(item) => &item.attrs,

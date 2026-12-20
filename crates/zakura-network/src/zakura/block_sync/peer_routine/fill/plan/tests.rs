@@ -1,17 +1,20 @@
 //! Machine tests for the pure fill planners.
 //!
-//! The proptest runs one attempt's selection, retry filter, and funding in the
-//! production order against a simple work-queue environment. Another routine
-//! can take the probed floor height between the probe and the take. An
-//! independent model checks each decision. It never calls the planners or the
-//! admission helpers they use.
+//! The proptest runs one attempt's selection, retry filter, and funding through
+//! production's [`take_lanes`] against a real work queue. Another routine can
+//! take the probed floor height between the probe and the take. As in
+//! production, the retry filter tests a take's first height before the take,
+//! so a refused height is never taken. The checks
+//! bound each plan by the limits the test chose, and
+//! [`expected_retry_run`](super::model::expected_retry_run) recomputes the
+//! retry filter's run the slow, obvious way.
 //!
 //! Production requests one block at a time (`BS_BLOCKS_PER_RESPONSE`), so a
 //! production take holds one item. The tests prefixed `multi_item_` exercise
 //! planner behavior for longer takes, which the wire protocol permits but no
 //! current production path reaches. They do not claim production reachability.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 use proptest::prelude::*;
 
@@ -19,10 +22,13 @@ use super::model::{expected_retry_run, fund_through_queue};
 use super::*;
 use crate::zakura::{
     block_sync::{
+        admission::{request_priority, FLOOR_CONSENSUS_HEADROOM_BYTES, LOOKAHEAD_BLOCK_HARD_CAP},
         config::{BS_BLOCKS_PER_RESPONSE, MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES},
         request::BlockSizeEstimate,
+        test_work_scope,
         work_queue::WorkQueue,
     },
+    memory::Consumer,
     transport::ByteBudget,
 };
 
@@ -73,7 +79,8 @@ fn above_commit_window() -> u32 {
     u32::try_from(MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES).unwrap() + 1
 }
 
-/// One attempt's inputs. Raw heights are offsets from `base`.
+/// One attempt's inputs. Raw heights are offsets from `base`, which is above
+/// genesis, since the work queue owns no genesis height.
 #[derive(Clone, Debug)]
 struct Scenario {
     /// Whether every height sits above the commit window, so the resident
@@ -104,7 +111,7 @@ impl Scenario {
         if self.above_window {
             above_commit_window()
         } else {
-            0
+            1
         }
     }
 
@@ -131,17 +138,26 @@ impl Scenario {
     fn snapshot(&self) -> AdmissionSnapshot {
         AdmissionSnapshot {
             download_floor: self.height(self.floor),
-            verified_block_tip: block::Height(0),
+            commit_window_top: crate::zakura::CommitWindow::default().top(block::Height(0)),
             reorder_buffered_bytes: 0,
             reorder_buffered_blocks: 0,
             applying_buffered_bytes: 0,
             applying_buffered_blocks: 0,
             sequencer_input_queued_bytes: 0,
             in_flight_submission_bytes: 0,
-            decoded_resident_bytes: if self.lookahead_full { u64::MAX } else { 0 },
+            decoded_resident_bytes: 0,
             reserved_above_floor_bytes: 0,
-            reserved_above_floor_blocks: 0,
+            reserved_above_floor_blocks: if self.lookahead_full {
+                LOOKAHEAD_BLOCK_HARD_CAP
+            } else {
+                0
+            },
             budget_available: self.budget_available,
+            // An above-floor commit-window take leaves the floor's headroom,
+            // so it can spend `budget_available`, as an above-window take can.
+            consensus_available: self
+                .budget_available
+                .saturating_add(FLOOR_CONSENSUS_HEADROOM_BYTES),
         }
     }
 }
@@ -198,52 +214,17 @@ fn scenario() -> impl Strategy<Value = Scenario> {
     )
 }
 
-/// The work-queue environment: pending heights and their estimates.
-struct Queue(BTreeMap<u32, u64>);
-
-impl Queue {
-    fn first_pending(&self, low: u32, high: u32) -> Option<u32> {
-        (low <= high)
-            .then(|| self.0.range(low..=high).next().map(|(raw, _)| *raw))
-            .flatten()
-    }
-
-    /// A contiguous ascending take that always admits its first item.
-    fn take(&mut self, scenario: &Scenario, plan: TakePlan) -> Vec<(u32, u64)> {
-        let (low, high) = (scenario.raw(plan.low), scenario.raw(plan.high));
-        let mut taken: Vec<(u32, u64)> = Vec::new();
-        let mut bytes = 0u64;
-        for (raw, estimate) in self.0.range(low..=high) {
-            if taken.last().is_some_and(|(last, _)| raw - last != 1)
-                || taken.len() >= plan.max_count
-                || (!taken.is_empty() && bytes + estimate > plan.max_bytes)
-            {
-                break;
-            }
-            bytes += estimate;
-            taken.push((*raw, *estimate));
-        }
-        for (raw, _) in &taken {
-            self.0.remove(raw);
-        }
-        taken
-    }
-}
-
-/// Which lane produced the take.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Lane {
-    Floor,
-    AboveFloor,
-}
-
 /// One attempt through selection, retry filtering, and funding.
 #[derive(Clone, Debug)]
 struct Attempt {
+    /// The probed floor height, unless a preferred carrier serves it.
+    floor_start: Option<u32>,
     floor_plan: Result<Option<TakePlan>, FillStop>,
     above_floor_plan: Option<Result<TakePlan, FillStop>>,
     above_floor_start: Option<u32>,
     selected: Result<(Lane, Vec<(u32, u64)>), FillStop>,
+    /// The first height of a run the retry filter refused before the take.
+    refused_before_take: Option<u32>,
     retry: Option<RetryRun>,
     visits: Vec<u32>,
     funding: Option<Funded>,
@@ -254,8 +235,6 @@ struct Attempt {
 struct Funded {
     priority: RequestPriority,
     reserved_bytes: u64,
-    /// Whether the run would be funded by an already exhausted budget.
-    overdrafts: bool,
 }
 
 /// Take `kept` from a real queue and admit it against `budget_bytes`.
@@ -264,103 +243,140 @@ fn admit_kept(
     kept: &[(block::Height, u64)],
     budget_bytes: u64,
 ) -> Option<Funded> {
-    let queue = std::sync::Arc::new(WorkQueue::new(
+    let queue = Arc::new(WorkQueue::with_test_pool(
         block::Height(0),
         ByteBudget::new(budget_bytes),
     ));
     queue.set_estimate_floor_for_tests(1);
-    // The queue owns only heights above genesis, and raw scenario heights can be
-    // zero. Shifting the floor and the run together keeps their priority.
-    let shifted = |height: block::Height| block::Height(height.0 + 1);
     let wanted: Vec<_> = kept
         .iter()
         .map(|(height, estimate)| {
             (
-                shifted(*height),
+                *height,
                 BlockSizeEstimate::Confirmed(u32::try_from(*estimate).unwrap()),
             )
         })
         .collect();
-    let (_, funding) = fund_through_queue(
-        &queue,
-        shifted(download_floor),
-        &[],
-        &wanted,
-        0..wanted.len(),
-    )?;
+    let (_, funding) = fund_through_queue(&queue, download_floor, &[], &wanted, 0..wanted.len())?;
     Some(Funded {
         priority: funding.priority,
         reserved_bytes: funding.reserved_bytes,
-        overdrafts: false,
     })
 }
 
 /// Fund a retained run the way `PeerIO::fund` does.
 fn fund_retained(download_floor: block::Height, kept: &[(block::Height, u64)]) -> Funded {
-    let funded = admit_kept(download_floor, kept, u64::MAX / 2)
-        .expect("a run with an ample budget always funds");
-    Funded {
-        overdrafts: admit_kept(download_floor, kept, 0).is_some(),
-        ..funded
-    }
+    admit_kept(download_floor, kept, u64::MAX / 2).expect("a run with an ample budget always funds")
 }
 
-/// Run the planners in the order `PeerRoutine::select_work`, `filter_retry`,
-/// and `try_issue_one` call them.
-fn attempt(config: &ZakuraBlockSyncConfig, scenario: &Scenario) -> Attempt {
+fn request_id(id: u64) -> NonZeroU64 {
+    NonZeroU64::new(id).expect("request IDs start at one")
+}
+
+/// Run one attempt the way `PeerRoutine::select_work`, `filter_retry`, and
+/// `try_issue_one` do, against a real work queue.
+fn attempt(scenario: &Scenario) -> Attempt {
     let limits = scenario.limits();
     let snapshot = scenario.snapshot();
-    let mut queue = Queue(scenario.pending.clone());
-    let probe = queue.first_pending(
-        scenario.servable_low,
-        scenario.servable_high.min(scenario.floor + 1),
+    let work = Arc::new(WorkQueue::with_test_pool(
+        block::Height(0),
+        ByteBudget::new(u64::MAX / 2),
+    ));
+    work.set_estimate_floor_for_tests(1);
+    let _ = work.extend(
+        test_work_scope(),
+        scenario.pending.iter().map(|(raw, estimate)| {
+            (
+                scenario.height(*raw),
+                block::Hash([7; 32]),
+                BlockSizeEstimate::Confirmed(u32::try_from(*estimate).unwrap()),
+            )
+        }),
     );
-    let floor_start = probe
-        .filter(|_| !scenario.floor_deferred)
-        .map(|raw| scenario.height(raw));
-    if let (Some(raw), true) = (probe, scenario.floor_raced) {
-        queue.0.remove(&raw);
-    }
+    // `PeerRoutine::probe_floor`, with the preferred-carrier answer the
+    // scenario chose.
+    let probe = work.first_pending_in_range(
+        limits.servable_low,
+        limits
+            .servable_high
+            .min(floor_rescue_high(snapshot.download_floor)),
+    );
+    let floor_start = probe.filter(|_| !scenario.floor_deferred);
+    // Another routine takes the probed height before this attempt's take.
+    let rival = probe
+        .filter(|_| scenario.floor_raced)
+        .map(|height| work.take_request(height, height, 1, u64::MAX, 1, request_id(1)));
 
+    let fact = |raw: u32| {
+        scenario
+            .facts
+            .get(&raw)
+            .copied()
+            .unwrap_or(RetryFact::Allowed)
+    };
+    let mut taken = None;
+    let mut above_floor_start = None;
+    let mut refused_before_take = None;
+    let lane = take_lanes(
+        &limits,
+        snapshot,
+        floor_start,
+        |_, plan| {
+            // `PeerRoutine::take_selected` tests the first height before the take.
+            if let Some((height, _)) = work.first_pending_item_in_range(plan.low, plan.high) {
+                if fact(scenario.raw(height)) != RetryFact::Allowed {
+                    refused_before_take = Some(scenario.raw(height));
+                    return Err(FillStop::RetryAvoid);
+                }
+            }
+            let request = work.take_request(
+                plan.low,
+                plan.high,
+                plan.max_count,
+                plan.max_bytes,
+                2,
+                request_id(2),
+            );
+            let first = request.items().first().map(|(height, _)| *height);
+            taken = Some(request);
+            Ok(first)
+        },
+        || {
+            above_floor_start =
+                Some(work.first_pending_in_range(limits.servable_low, limits.servable_high));
+            above_floor_start.flatten()
+        },
+    );
     let mut attempt = Attempt {
-        floor_plan: plan_floor(config, &limits, snapshot, floor_start),
-        above_floor_plan: None,
-        above_floor_start: None,
-        selected: Err(FillStop::NoWork),
+        floor_start: floor_start.map(|height| scenario.raw(height)),
+        floor_plan: plan_floor(&limits, snapshot, floor_start),
+        above_floor_plan: above_floor_start.map(|start| plan_above_floor(&limits, snapshot, start)),
+        above_floor_start: above_floor_start
+            .flatten()
+            .map(|height| scenario.raw(height)),
+        selected: lane.map(|lane| {
+            let items = taken
+                .as_ref()
+                .expect("`take_lanes` succeeds only after a take returned work")
+                .items()
+                .iter()
+                .map(|(height, item)| (scenario.raw(*height), item.estimated_bytes))
+                .collect();
+            (lane, items)
+        }),
+        refused_before_take,
         retry: None,
         visits: Vec::new(),
         funding: None,
     };
-    attempt.selected = (|| {
-        if let Some(plan) = attempt.floor_plan? {
-            let items = queue.take(scenario, plan);
-            if !items.is_empty() {
-                return Ok((Lane::Floor, items));
-            }
-        }
-        limits.above_floor_slot()?;
-        attempt.above_floor_start =
-            queue.first_pending(scenario.servable_low, scenario.servable_high);
-        let start = attempt.above_floor_start.map(|raw| scenario.height(raw));
-        let plan = plan_above_floor(config, &limits, snapshot, start);
-        attempt.above_floor_plan = Some(plan);
-        let items = queue.take(scenario, plan?);
-        if items.is_empty() {
-            return Err(FillStop::NoWork);
-        }
-        Ok((Lane::AboveFloor, items))
-    })();
+    drop((taken, rival));
 
     let Ok((_, items)) = &attempt.selected else {
         return attempt;
     };
     let run = select_retry_run(items, |(raw, _)| {
         attempt.visits.push(*raw);
-        scenario
-            .facts
-            .get(raw)
-            .copied()
-            .unwrap_or(RetryFact::Allowed)
+        fact(*raw)
     });
     if let Some(keep) = run.keep.clone() {
         let kept = &items[keep];
@@ -374,30 +390,27 @@ fn attempt(config: &ZakuraBlockSyncConfig, scenario: &Scenario) -> Attempt {
     attempt
 }
 
-/// Check one attempt against the model.
+/// Check one attempt's plans against the limits the scenario chose.
 fn check(scenario: &Scenario, attempt: &Attempt) {
-    let floor_rescue_high = scenario.floor + 1;
+    let floor_rescue_high = scenario.raw(floor_rescue_high(scenario.height(scenario.floor)));
     // Lookahead refusal needs a start above the commit window and a full gate.
     let gated = scenario.above_window && scenario.lookahead_full;
-    let min_cap = |cwnd: Option<u64>| {
+    let min_cap = |budget: u64, cwnd: Option<u64>| {
         scenario
             .response_byte_cap
-            .min(scenario.budget_available)
+            .min(budget)
             .min(cwnd.unwrap_or(u64::MAX))
     };
+    // A floor take in the commit window may also spend the floor's headroom.
+    let floor_budget = if scenario.above_window {
+        scenario.budget_available
+    } else {
+        scenario.snapshot().consensus_available
+    };
 
-    // The floor lane plans only for an undeferred floor height this peer can reach.
-    let floor_high = scenario.servable_high.min(floor_rescue_high);
-    let floor_start = (scenario.servable_low <= floor_high && !scenario.floor_deferred)
-        .then(|| {
-            scenario
-                .pending
-                .range(scenario.servable_low..=floor_high)
-                .next()
-                .map(|(raw, _)| *raw)
-        })
-        .flatten();
-    match (&attempt.floor_plan, floor_start) {
+    // The floor lane plans exactly when the probe found an undeferred floor
+    // height.
+    match (&attempt.floor_plan, attempt.floor_start) {
         (Ok(None), None) => {}
         (Ok(None), Some(_)) => panic!("an undeferred floor height must be planned"),
         (Ok(Some(_)) | Err(_), None) => panic!("no floor height may be planned"),
@@ -407,7 +420,7 @@ fn check(scenario: &Scenario, attempt: &Attempt) {
             assert!(plan.high <= scenario.height(scenario.servable_high));
             assert_eq!(plan.max_count, scenario.max_count);
             assert!(plan.max_bytes >= 1, "a floor take always funds one body");
-            assert!(plan.max_bytes <= min_cap(scenario.floor_cwnd_bytes).max(1));
+            assert!(plan.max_bytes <= min_cap(floor_budget, scenario.floor_cwnd_bytes).max(1));
         }
         (Err(stop), Some(_)) => {
             assert_eq!(*stop, FillStop::LookaheadCap);
@@ -431,30 +444,66 @@ fn check(scenario: &Scenario, attempt: &Attempt) {
                 assert_eq!(plan.low, scenario.height(scenario.servable_low));
                 assert!(scenario.height(start) <= plan.high);
                 assert!(plan.high <= scenario.height(scenario.servable_high));
-                assert!(plan.max_bytes <= min_cap(scenario.above_floor_cwnd_bytes));
+                assert!(
+                    plan.max_bytes
+                        <= min_cap(scenario.budget_available, scenario.above_floor_cwnd_bytes)
+                );
             }
             Err(FillStop::NoWork) => {
                 assert!(start.is_none_or(|start| start <= floor_rescue_high));
             }
             Err(FillStop::LookaheadCap) => assert!(gated),
-            Err(FillStop::InflightBudget) => {
+            Err(FillStop::InflightBudget(shortfall)) => {
                 assert!(start.is_some_and(|start| start > floor_rescue_high));
                 assert_eq!(scenario.budget_available, 0);
+                // The take needs one byte past what it must leave free.
+                let kept = match shortfall.consumer {
+                    Consumer::Consensus => FLOOR_CONSENSUS_HEADROOM_BYTES,
+                    _ => 0,
+                };
+                assert_eq!(shortfall.bytes, kept + 1);
             }
             Err(stop) => panic!("unexpected above-floor refusal {stop:?}"),
         }
     }
+    // A floor-bypass slot takes only floor work, whichever lane took it.
     match &attempt.selected {
-        Ok((Lane::AboveFloor, _)) => assert!(!scenario.floor_bypass_only),
+        Ok((_, items)) if scenario.floor_bypass_only => {
+            assert!(
+                items[0].0 <= floor_rescue_high,
+                "the floor bypass took above-floor work"
+            );
+        }
         Err(FillStop::CwndSaturated) => assert!(scenario.floor_bypass_only),
         _ => {}
     }
 
+    let fact = |raw: &u32| {
+        scenario
+            .facts
+            .get(raw)
+            .copied()
+            .unwrap_or(RetryFact::Allowed)
+    };
+    // The attempt stops before the take exactly when the filter refused the
+    // run's first height.
+    assert_eq!(
+        attempt.selected == Err(FillStop::RetryAvoid),
+        attempt.refused_before_take.is_some()
+    );
+    if let Some(raw) = &attempt.refused_before_take {
+        assert_ne!(fact(raw), RetryFact::Allowed);
+    }
     let Ok((_, items)) = &attempt.selected else {
         assert!(attempt.retry.is_none() && attempt.funding.is_none());
         return;
     };
     assert!(!items.is_empty());
+    assert_eq!(
+        fact(&items[0].0),
+        RetryFact::Allowed,
+        "a take never starts with a height the filter refuses"
+    );
     assert!(
         items.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
         "a take is one contiguous run"
@@ -462,16 +511,7 @@ fn check(scenario: &Scenario, attempt: &Attempt) {
 
     // The retry filter keeps the first allowed contiguous run and reads each
     // visited item once, stopping after that run.
-    let facts: Vec<_> = items
-        .iter()
-        .map(|(raw, _)| {
-            scenario
-                .facts
-                .get(raw)
-                .copied()
-                .unwrap_or(RetryFact::Allowed)
-        })
-        .collect();
+    let facts: Vec<_> = items.iter().map(|(raw, _)| fact(raw)).collect();
     let expected = expected_retry_run(&facts);
     let expected_keep = expected.keep;
     let expected_visits: Vec<_> = items[..expected.visited]
@@ -483,14 +523,16 @@ fn check(scenario: &Scenario, attempt: &Attempt) {
     assert_eq!(attempt.visits, expected_visits);
     assert_eq!(retry.timed_rejection, expected.timed_rejection);
 
-    // Funding follows the retained run's first height, never the lane or the probe.
+    // Funding follows the retained run's first height, never the lane or the
+    // probe.
     match (&expected_keep, attempt.funding) {
         (None, None) => {}
         (Some(keep), Some(funding)) => {
             let kept = &items[keep.clone()];
-            let floor_work = kept[0].0 <= floor_rescue_high;
-            assert_eq!(funding.priority == RequestPriority::Floor, floor_work);
-            assert_eq!(funding.overdrafts, floor_work);
+            assert_eq!(
+                funding.priority,
+                request_priority(scenario.height(scenario.floor), scenario.height(kept[0].0))
+            );
             assert_eq!(
                 funding.reserved_bytes,
                 kept.iter().map(|(_, estimate)| estimate).sum::<u64>()
@@ -506,23 +548,22 @@ proptest! {
     /// Every production take: one block, because the production request cap
     /// is `BS_BLOCKS_PER_RESPONSE`.
     #[test]
-    fn one_block_fill_attempt_decisions_match_an_independent_model(
+    fn one_block_fill_attempts_keep_their_limits(
         mut scenario in scenario(),
     ) {
         scenario.max_count = usize::try_from(BS_BLOCKS_PER_RESPONSE).unwrap();
-        let attempt = attempt(&ZakuraBlockSyncConfig::default(), &scenario);
+        let attempt = attempt(&scenario);
         check(&scenario, &attempt);
         if let Ok((_, items)) = &attempt.selected {
             prop_assert_eq!(items.len(), 1);
         }
     }
 
-    /// Lane selection, retry filtering, and funding match an independent model,
+    /// Lane selection, retry filtering, and funding keep their limits,
     /// including when another routine takes the probed floor height first.
     #[test]
-    fn multi_item_fill_attempt_decisions_match_an_independent_model(scenario in scenario()) {
-        let config = ZakuraBlockSyncConfig::default();
-        check(&scenario, &attempt(&config, &scenario));
+    fn multi_item_fill_attempts_keep_their_limits(scenario in scenario()) {
+        check(&scenario, &attempt(&scenario));
     }
 
     /// The retry wake is the earliest timed avoidance, or now when a timed
@@ -575,10 +616,9 @@ fn worked_scenario(pending: &[u32]) -> Scenario {
 /// take. The floor lane's take gets 3..=5, which funds as above-floor work.
 #[test]
 fn multi_item_a_raced_floor_probe_funds_the_run_it_actually_took() {
-    let config = ZakuraBlockSyncConfig::default();
     let mut scenario = worked_scenario(&[1, 3, 4, 5]);
     scenario.floor_raced = true;
-    let attempt = attempt(&config, &scenario);
+    let attempt = attempt(&scenario);
     check(&scenario, &attempt);
     let Ok((lane, items)) = &attempt.selected else {
         panic!("the floor lane takes the remaining run");
@@ -587,35 +627,83 @@ fn multi_item_a_raced_floor_probe_funds_the_run_it_actually_took() {
     assert_eq!(items.first().map(|(raw, _)| *raw), Some(3));
     let funding = attempt.funding.unwrap();
     assert_eq!(funding.priority, RequestPriority::AboveFloor);
-    assert!(!funding.overdrafts);
 }
 
-/// The retry filter removes the floor item, so the retained run starts above
-/// the floor-rescue window and funds as above-floor work.
+/// The retry filter refuses the floor item before the take, so the attempt
+/// takes nothing and the run stays visible to other routines.
 #[test]
-fn multi_item_a_retry_filter_that_removes_the_floor_item_funds_above_floor() {
-    let config = ZakuraBlockSyncConfig::default();
+fn multi_item_a_refused_floor_item_stops_the_attempt_before_the_take() {
     let mut scenario = worked_scenario(&[1, 2, 3, 4]);
     scenario.facts = [(1, RetryFact::Avoided), (2, RetryFact::ProtocolBlocked)].into();
-    let attempt = attempt(&config, &scenario);
+    let attempt = attempt(&scenario);
+    check(&scenario, &attempt);
+    assert_eq!(attempt.selected, Err(FillStop::RetryAvoid));
+    assert_eq!(attempt.refused_before_take, Some(1));
+    assert!(attempt.funding.is_none());
+}
+
+/// The retry filter removes the run's refused tail and keeps its allowed
+/// floor prefix.
+#[test]
+fn multi_item_a_retry_filter_keeps_the_allowed_prefix() {
+    let mut scenario = worked_scenario(&[1, 2, 3, 4]);
+    scenario.facts = [(3, RetryFact::Avoided)].into();
+    let attempt = attempt(&scenario);
     check(&scenario, &attempt);
     let retry = attempt.retry.as_ref().unwrap();
-    assert_eq!(retry.keep, Some(2..4));
+    assert_eq!(retry.keep, Some(0..2));
     assert!(retry.timed_rejection);
     let funding = attempt.funding.unwrap();
-    assert_eq!(funding.priority, RequestPriority::AboveFloor);
+    assert_eq!(funding.priority, RequestPriority::Floor);
     assert_eq!(funding.reserved_bytes, 2_000);
+}
+
+/// A floor take with no congestion headroom still asks for one byte, so it
+/// takes the floor body and waits for the pool.
+#[test]
+fn a_floor_take_without_headroom_still_takes_one_body() {
+    let mut scenario = worked_scenario(&[1, 2, 3]);
+    scenario.floor_cwnd_bytes = Some(0);
+    let attempt = attempt(&scenario);
+    check(&scenario, &attempt);
+    assert_eq!(
+        attempt
+            .floor_plan
+            .map(|plan| plan.map(|plan| plan.max_bytes)),
+        Ok(Some(1))
+    );
+    let Ok((lane, items)) = &attempt.selected else {
+        panic!("the floor lane takes the floor body");
+    };
+    assert_eq!(*lane, Lane::Floor);
+    assert_eq!(items, &[(1, 1_000)]);
+    assert_eq!(attempt.funding.unwrap().priority, RequestPriority::Floor);
+}
+
+/// A peer that serves nothing in the floor-rescue window plans no floor take,
+/// even from a start the caller probed outside that window.
+#[test]
+fn a_peer_above_the_rescue_window_plans_no_floor_take() {
+    let mut scenario = worked_scenario(&[3]);
+    scenario.servable_low = 2;
+    assert_eq!(
+        plan_floor(
+            &scenario.limits(),
+            scenario.snapshot(),
+            Some(scenario.height(3))
+        ),
+        Ok(None)
+    );
 }
 
 /// A floor-bypass slot cannot fall back to above-floor work when the floor
 /// lane defers to a preferred carrier.
 #[test]
 fn a_floor_bypass_slot_never_takes_above_floor_work() {
-    let config = ZakuraBlockSyncConfig::default();
     let mut scenario = worked_scenario(&[1, 2, 3, 4]);
     scenario.floor_bypass_only = true;
     scenario.floor_deferred = true;
-    let attempt = attempt(&config, &scenario);
+    let attempt = attempt(&scenario);
     check(&scenario, &attempt);
     assert_eq!(attempt.selected, Err(FillStop::CwndSaturated));
     assert!(attempt.above_floor_plan.is_none());

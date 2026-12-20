@@ -14,15 +14,37 @@ serves both the existing fleet dashboard and a narrow public API:
 
 - `GET /ironwood-status.json` returns a fresh, verified website response.
 - `OPTIONS /ironwood-status.json` handles the allow-listed CORS preflight.
+- `GET /bonsai-status.json` returns NU8 progress (tip, activation height, blocks
+  remaining, tip time) and the transparent pool split into legacy and post-quantum
+  (PQ) coins, with the same agreement, freshness and rate limits as the Ironwood
+  response. `OPTIONS` handles its preflight.
 - `GET /healthz` reports service liveness.
 - `GET /data` retains the existing fleet dashboard and watchdog response.
 - `GET /node/<name>` serves the per-node detail page.
 - `GET /data/node/<name>` returns that node's detail payload.
+- For a node that runs the [continuous profiler](../profiler/README.md) (its entry
+  sets `monitor = { profiler_url = "http://host:port" }`), the fleet table marks
+  it "profiled" and its node page adds a "CPU profile" section, whose requests
+  `GET /profile/<name>/api/...` forwards to the profiler. `GET /profile/<name>`
+  redirects to `/node/<name>#profile`.
 
 The public Ironwood response is unavailable with HTTP `503` if the service
 cannot verify a matching network, Ironwood pool, tip, or source client, or if
 the most recent complete observation is more than 120 seconds old. The endpoint
-is rate-limited and permits cross-origin reads from `https://zakura.com`.
+is rate-limited and permits cross-origin reads from `https://zakura.com`, and on
+mainnet also from the Bonsai explainer sites (`https://bonsai.zakura.com`,
+`https://pq-transparent.valargroup.dev`) and their local preview on port 4160.
+
+The node reports one transparent pool that already includes PQ coins, and keeps
+no PQ total of its own. With `--bonsai-rpc <node RPC URL>` the service counts
+them itself: from NU8 activation it reads each block with `getblock <hash> 2`,
+keeps the unspent PQ outputs (`pqvout`) and drops the ones PQ inputs (`pqvin`)
+spend. Only a PQ input can spend a PQ output and it can spend nothing else, so
+that total is exact. The count is saved to `--bonsai-state` after each pass and
+resumes from there after a restart; a reorg up to 100 blocks deep rolls back in
+place and a deeper one recounts from activation. `pq_scanned_height` names the
+last block counted. After activation and without `--bonsai-rpc`, the response is
+`503` with `pq_pool_unavailable`.
 Testnet additionally permits the two development origins on port `1111`.
 
 ### Per-Node Detail
@@ -52,6 +74,111 @@ The probe collects a redacted tail of the node's `ERROR`/`WARN` log lines, but
 the page does not serve it unless the dashboard runs with `--expose-logs`. These
 dashboards are public and unauthenticated, so log text stays off by default even
 though peer addresses are already redacted on the node.
+
+### Block Propagation
+
+On a fleet whose nodes run the continuous profiler (`deploy/profiler/`), the
+dashboard also serves `/propagation`: for each recent block, when each node
+first heard of it and from which of our nodes or from outside, how long it
+then waited to ask, downloaded, verified, committed and told its peers, and
+every announcement between two of our nodes. Below that are medians per node
+and per pair of nodes over the blocks shown. The fleet page links to it, and
+every node name on it links to that node's own page (`/node/<name>`).
+Selecting a block in the list of recent blocks shows its path and puts it in
+the page address (`/propagation#block=<hash>`), which then leads to that block
+for as long as the nodes still report it.
+
+`/propagation/data` is the same as JSON. The dashboard asks each node's
+profiler for its recent blocks (`/api/propagation`) at most once every 10
+seconds, and `propagation.py` joins them by block hash on one time axis that
+starts when the first node heard of the block. A node that did not answer is
+listed as unreachable and the rest are still joined. Coverage counts include only
+configured profiled nodes. A block can be absent even when its profiler answers;
+only blocks recorded by every profiled node contribute to the complete-coverage
+timing summary.
+
+Times come from each node's own clock. The page shows each node's clock error
+as its time service reports it and marks a time between two nodes that is smaller than
+their combined error. A node whose trace clock disagrees with its log by more
+than 50 ms, as builds before the trace clock fix do, is placed by its log
+instead and marked.
+
+The page also says who served each block. In the selected block's table every
+node has a "Downloaded from" column, and its "First heard from" column names
+the outside peer that announced the block first when the node has written that
+connection's address (in a request it sent the same connection, matched by the
+connection's number). "Slowest downloads" lists the 50 slowest
+single attempts over the blocks shown, with the node that made it, the peer,
+its software, the block and its size; selecting one shows its block. "Peers
+outside the fleet" has one row per outside IP address, slowest first: its
+software (`/Zakura:1.8.7/` reads "Zakura 1.8.7", and zcashd's `/MagicBean:6.2.0/`
+reads "zcashd 6.2.0"), which of our nodes
+downloaded from it, how many attempts were recorded and how many legacy attempts
+failed, and the median, 9-in-10 and slowest time of the ones that delivered a block.
+"By software" groups the same downloads by the exact software name each peer
+sent, most peers first, with each version's peer count and the times of all its
+downloads.
+
+A peer is one of four kinds. One of our nodes, recognised by its Zakura label
+or by the address the node list reaches it at, is shown by name. A peer whose
+address the node did not record reads "address hidden": that is every peer
+until a node runs a build that writes download rows and has restarted with
+`expose_peer_addresses` on (`deploy/profiler/README.md`). A peer whose address
+is on the dashboard's private list (below) reads "private peer". Any other is
+an outside peer, shown by IP address.
+
+A peer's software is the name it sent in the legacy handshake. A peer that
+sent an empty name reads "no name sent". A Zakura peer the node dialled
+directly, without a legacy handshake first, sends no name at all and gets no
+upgrade row, so its downloads read "address hidden" and "Zakura, version not
+recorded".
+
+An outside peer's location (city and country) comes from DB-IP's free "IP to
+City Lite" database, read on the dashboard host with the `python3-maxminddb`
+package (`peer_location.py`, `--geo-db`); no address is sent anywhere to be
+located. The mainnet deploy keeps the database in
+`/var/lib/zakura-mainnet-dashboard/geo/` and downloads a new one when the
+installed copy is not this month's. Locations are approximate and the page
+credits DB-IP, as its licence asks. Only peers that may be shown are located,
+so a private peer has no location. Without the database or the reader, the
+column reads "unknown" and the page is otherwise unchanged.
+
+Limits: a legacy download time is in whole milliseconds and includes any wait
+behind other requests on the same connection. A peer that connects to us does
+so from a temporary port, so peers are told apart by IP address alone and two
+nodes behind one address are one row.
+
+The failure column is explicitly **Legacy failures**. Zakura downloads are recorded
+when a body arrives, so zero does not establish that a Zakura peer had no failed
+requests. Its existing range-unavailable event describes an entire request, which
+can include bodies already delivered; expanding it into per-block failures would
+overcount. Timeouts and range endings need request-level correlation before they
+can contribute comparable failure counts.
+
+**Private addresses.** The addresses in
+`/etc/zakura-mainnet-dashboard/private/addresses.json` are never shown. The
+list exists only on the dashboard host, so that is where they are dropped:
+when the nodes' records are joined, a download from such an address keeps its
+time and loses its address, its software and its Zakura label, however the
+node wrote the address (with a port, or as IPv4 inside IPv6). If the list is
+required and cannot be read, `/propagation/data` answers 503 and serves
+nothing. Like every JSON response, the result then passes the dashboard's
+address filter. The privacy check that runs after a Mac dashboard deploy
+(`audit_public_privacy` in `deploy/deployer/zakura-mac-cranelift-manager.py`)
+fetches `/propagation` and `/propagation/data` and fails if the address
+appears. Like the other fleet pages, both need the dashboard password when one
+is set. Anything new that shows peer addresses must do the same three things:
+drop the private ones where the list is, refuse to serve without it, and be
+added to that check.
+
+Legacy announcements between our nodes are only visible when the nodes run a
+build that writes `legacy_gossip.jsonl` and know each other's names
+(`fleet.py peer-names`). Without those, a legacy node still appears with its
+own stage times, and its source shows as outside the fleet.
+
+`propagation.py`, `propagation.html`, `peer_location.py`, and the shared
+`peer_addresses.py` are installed beside `zakura-cluster-status.py`; the
+dashboard loads them only when a node in its list has a `profiler_url`.
 
 ### Tip Agreement and Orphan Pairs
 
@@ -227,9 +354,11 @@ python3 /opt/zakura-fleet-watchdog/zakura-cluster-watchdog.py \
   --dry-run
 ```
 
-During restart deploys, the workflows write a Unix timestamp 20 minutes in the
-future to `/run/zakura-fleet-watchdog/deploy-suppressed-until`. While that marker
-is active, new failure alerts are logged locally but not posted to Slack.
+During mainnet restart deploys, the workflow writes a Unix timestamp 20 minutes
+in the future to `/run/zakura-fleet-watchdog/deploy-suppressed-until`. The
+workflow preserves this file through the watchdog restart and removes its own
+marker during cleanup. While the marker is active, new failure alerts are logged
+locally but not posted to Slack. The timestamp limits the mute if cleanup fails.
 
 ## Release-State Availability
 
@@ -305,9 +434,11 @@ Activation and real-channel acceptance are separate from merging the code.
 
 ## NU7 Dashboard Availability
 
-The existing fleet watchdog also checks
-`https://api.nu7.valargroup.dev/v1/dashboard` through its public HTTPS route.
-The `[[nu7_dashboard]]` target shares the service's 60-second polling,
+The fleet watchdog can check a public NU7 dashboard endpoint through its HTTPS
+route. No target is configured now: the NU7 fork host behind
+`https://api.nu7.valargroup.dev/v1/dashboard` was torn down. To watch a new
+fork, add a `[[nu7_dashboard]]` entry with `name`, `url` and `dashboard_url` to
+`fleet-watchdog.toml`. The target shares the service's 60-second polling,
 request timeout, 10-minute dashboard threshold, deployment suppression,
 persisted state and durable Slack delivery to `#zakura-alerts`.
 
@@ -394,9 +525,13 @@ The lane passes `height_max_drift = 10` from that target explicitly, so a host
 env file cannot loosen monitoring unnoticed. Validation runs parity with the
 same explicit limit.
 
-- The first completed failure alerts immediately, including after a restart
-  with no open incident. A persistent failure, whatever its predicate, is one
-  incident. A complete, valid pass after a reported incident sends one recovery.
+- The compatibility watchdog alerts on the first failure except during zcashd
+  startup. When zcashd returns HTTP 500 with RPC code `-28`, the watchdog
+  waits up to 15 minutes from the first warmup observation. Mainnet restarts
+  took 11–12 minutes on December 14. The fleet watchdog applies the same
+  minimum threshold to the `zcashd-compat` downtime while it reports warmup.
+  Both timers include time under the deployment mute. Other errors use the
+  usual alert rules. Only a complete, valid pass resolves a compatibility incident.
 - An SSH timeout or failure, a missing checker, or malformed, stale, oversized
   or mismatched output is a monitoring failure. It can open or continue an
   incident but never recovers one.
@@ -433,8 +568,9 @@ Regular mainnet deploys install the fleet watchdog as a versioned release under
 `zakura-cluster-watchdog.py` and `fleets.toml` symlinks. They keep the live unit
 and its drop-ins (including the Mac comparison settings), state and every
 non-Slack env setting, and replace the webhook (env mode 600) only when the
-secret is provided. Once the lane is enabled they also refresh the checker on
-`zakura-compat` before activating the fleet release. A checker refresh failure
+secret is provided. They refresh the checker on `zakura-compat` before activating
+the fleet release when the lane is enabled or `zakura-compat` is being deployed.
+A checker refresh failure
 fails deployment and leaves the existing fleet release and service unchanged.
 Neither path retires the Rust watchdog.
 

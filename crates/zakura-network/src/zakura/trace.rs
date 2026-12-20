@@ -4,10 +4,9 @@
 //! path and matching metric. `closed.neutral` carries a bounded `reason` label
 //! describing the teardown cause (for example `idle_timeout`, `accept_failed`,
 //! `outbound_closed`, `bad_response`, or `cancelled`). A frame-read error
-//! records `ordered_read_rejected` or `request_read_rejected` for a peer fault,
-//! and the neutral `ordered_read_timeout`, `request_read_timeout`,
-//! `ordered_read_transport`, or `request_read_transport` otherwise. Readers
-//! can match the `ordered_read_` and `request_read_` prefixes. Connection
+//! can record a versioned fault row or the neutral `ordered_read_transport`
+//! or `request_read_transport` label. A frame-read timeout ends the stream or
+//! session without a connection close decision. Connection
 //! admission rejects use `rejected.admission` with a bounded `reason` label
 //! rather than one event name per rejection metric, so readers should pivot by
 //! `event` plus `reason` for those rows.
@@ -125,10 +124,6 @@ pub(crate) mod header_sync_trace {
     pub(crate) const HEADER_CACHED_OFFER_PASS: &str = "header_cached_offer_pass";
 }
 
-/// Legacy compatibility request/response events.
-pub const LEGACY_REQUEST_TABLE: ZakuraTraceTable =
-    ZakuraTraceTable::new("legacy_request", "legacy_request.jsonl");
-
 /// Block-sync (stream-6) scheduling, download, submit, and commit events.
 pub const BLOCK_SYNC_TABLE: ZakuraTraceTable =
     ZakuraTraceTable::new("block_sync", "block_sync.jsonl");
@@ -144,6 +139,9 @@ pub const QUIC_CONN_TABLE: ZakuraTraceTable = ZakuraTraceTable::new("quic_conn",
 /// Failed non-blocking outbound queue sends for Zakura wire messages.
 pub const QUEUE_SEND_TABLE: ZakuraTraceTable =
     ZakuraTraceTable::new("queue_send", "queue_send.jsonl");
+
+/// Startup memory sizing plan (`02 §8`, `03 §5`).
+pub const MEMORY_TABLE: ZakuraTraceTable = ZakuraTraceTable::new("memory", "memory.jsonl");
 
 /// Shared queue-send trace event names and field keys.
 #[allow(dead_code)] // Preserved as schema constants for compatible trace consumers.
@@ -496,6 +494,106 @@ impl ZakuraTrace {
         });
     }
 
+    /// Emit one `handshake` row tying a peer's trace label to where it connected from
+    /// and the software it runs, once its legacy connection has been upgraded to Zakura.
+    ///
+    /// `addr` is the address of the upgraded connection as the node's
+    /// `expose_peer_addresses` setting allows it to be written, and `user_agent` the
+    /// peer's sanitized handshake user agent.
+    pub(crate) fn emit_peer_upgraded(
+        &self,
+        peer_id: &ZakuraPeerId,
+        addr: &str,
+        user_agent: &str,
+        inbound: bool,
+    ) {
+        self.emit_with(HANDSHAKE_TABLE, |row| {
+            row.insert(
+                "event".to_string(),
+                Value::String("peer_upgraded".to_string()),
+            );
+            let direction = if inbound { "inbound" } else { "outbound" };
+            insert_optional_str(row, "direction", Some(direction));
+            insert_optional_str(row, "peer", Some(&peer_label(peer_id)));
+            insert_optional_str(row, "addr", Some(addr));
+            insert_optional_str(row, "user_agent", Some(user_agent));
+        });
+    }
+
+    /// Record the startup `plan` row with every input, fixed term, reserve,
+    /// bulk floor/share/cap, `t`, each `b_r`, and resulting connection counts
+    /// (`02 §8`, `03 §5`).
+    pub(crate) fn emit_memory_plan(&self, plan: &super::memory::MemoryPlan) {
+        use super::memory::Consumer;
+        let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        let derivation = &plan.derivation;
+        let mut terms: Vec<(String, u64)> = [
+            ("host_budget_bytes", derivation.host_budget_bytes),
+            ("base_bytes", derivation.base_bytes),
+            ("sidecar_bytes", derivation.sidecar_bytes),
+            ("rho_numerator", derivation.rho_numerator),
+            ("rho_denominator", derivation.rho_denominator),
+            ("budget_b", plan.pool_config.budget_b),
+            (
+                "shortfall_bytes",
+                plan.shortfall.as_ref().map_or(0, |shortfall| {
+                    shortfall.required_bytes.saturating_sub(shortfall.budget_b)
+                }),
+            ),
+            ("fixed_total", plan.fixed.total()),
+        ]
+        .map(|(key, value)| (key.to_owned(), value))
+        .into();
+        terms.extend(
+            plan.fixed
+                .entries()
+                .map(|(name, bytes)| (format!("fixed_{name}"), bytes)),
+        );
+        terms.push(("transport_base".to_owned(), plan.bases.transport_base));
+        terms.extend(
+            plan.bases
+                .entries()
+                .map(|(name, _, base)| (format!("session_{name}"), base.total())),
+        );
+        terms.extend(
+            [
+                ("full_connection_base", plan.bases.full_connection_bytes()),
+                ("shared_s", plan.shared_capacity()),
+                ("min_connections", count(plan.min_connections)),
+                ("connection_cap", count(plan.connection_cap)),
+                (
+                    "planned_full_connections",
+                    count(plan.planned_full_connections),
+                ),
+                (
+                    "planned_required_connections",
+                    count(plan.planned_required_connections),
+                ),
+            ]
+            .map(|(key, value)| (key.to_owned(), value)),
+        );
+        for consumer in Consumer::ALL {
+            let label = consumer.label();
+            let spec = plan.consumer_spec(consumer);
+            for (field, value) in [
+                ("floor", spec.floor),
+                ("cap", spec.cap),
+                ("weight", spec.weight),
+                ("protected_share", plan.consumer_protected_share(consumer)),
+            ] {
+                terms.push((format!("{label}_{field}"), value));
+            }
+        }
+        self.emit_with(MEMORY_TABLE, |row| {
+            row.insert("event".to_string(), Value::String("plan".to_string()));
+            insert_optional_str(row, "source", Some(plan.source));
+            insert_optional_str(row, "network", Some(plan.network_name));
+            for (key, value) in terms {
+                row.insert(key, Value::Number(Number::from(value)));
+            }
+        });
+    }
+
     /// Create a no-op trace emitter.
     pub fn noop() -> Self {
         Self::new(JsonlTracer::noop(), zakura_jsonl_trace::node_id())
@@ -802,6 +900,24 @@ mod tests {
             !called.load(Ordering::SeqCst),
             "build closure must not run when the queue is full"
         );
+    }
+
+    #[test]
+    fn an_upgraded_peer_is_recorded_with_the_software_it_runs() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let trace = ZakuraTrace::new(JsonlTracer::new(tx), "node");
+        let peer_id = ZakuraPeerId::new(vec![7; 32]).expect("32 bytes is a valid peer id");
+
+        trace.emit_peer_upgraded(&peer_id, "192.0.2.7:8233", "/Zakura:1.8.7/", true);
+
+        let written = rx.try_recv().expect("one row is written");
+        assert_eq!(written.file_name, "handshake.jsonl");
+        let row: Value = serde_json::from_slice(&written.line).expect("a row is one JSON object");
+        assert_eq!(row["event"], "peer_upgraded");
+        assert_eq!(row["direction"], "inbound");
+        assert_eq!(row["peer"], peer_label(&peer_id));
+        assert_eq!(row["addr"], "192.0.2.7:8233");
+        assert_eq!(row["user_agent"], "/Zakura:1.8.7/");
     }
 
     #[test]

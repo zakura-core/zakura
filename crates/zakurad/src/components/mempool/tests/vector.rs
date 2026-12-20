@@ -28,6 +28,7 @@ use zakura_chain::{
     transparent::{self, OutPoint},
 };
 use zakura_consensus::transaction as tx;
+use zakura_jsonl_trace::{JsonlEventEmitter, JsonlTracer};
 use zakura_node_services::mempool::QueueSource;
 use zakura_state::{Config as StateConfig, CHAIN_TIP_UPDATE_WAIT_LIMIT};
 use zakura_test::mock_service::{MockService, PanicAssertion};
@@ -35,6 +36,7 @@ use zakura_test::mock_service::{MockService, PanicAssertion};
 use crate::components::{
     mempool::{self, *},
     sync::{RecentSyncLengths, SyncStatus},
+    test_misbehavior::{self, reported_score},
 };
 
 /// A [`MockService`] representing the network service.
@@ -269,6 +271,8 @@ fn transaction_data_failures_ban_every_version() {
         TransactionError::IronwoodProofSize,
         TransactionError::CoinbaseInMempool,
         TransactionError::NonCoinbaseHasCoinbaseInput,
+        TransactionError::NonCoinbaseHasNullPrevout,
+        TransactionError::V7RuleViolated("a v7 rule".into()),
         TransactionError::DuplicateTransparentSpend(OutPoint::from_usize(
             zakura_chain::transaction::Hash([0; 32]),
             0,
@@ -280,7 +284,7 @@ fn transaction_data_failures_ban_every_version() {
             transaction_hash: zakura_chain::transaction::Hash([0; 32]),
         },
     ] {
-        for transaction_version in [4, 5, 6] {
+        for transaction_version in [4, 5, 6, 7] {
             let failure = relayed_transaction_failure(error.clone(), transaction_version);
 
             assert_eq!(
@@ -317,6 +321,7 @@ fn upgrade_dependent_failures_ban_only_v5_and_later() {
         TransactionError::RedJubjub(redjubjub::Error::InvalidSignature),
         TransactionError::RedPallas(reddsa::Error::InvalidSignature),
         TransactionError::DisabledAddToOrchardPool,
+        TransactionError::DisabledAddToSaplingPool,
         // ZIP 218 limits apply from NU7, and v4 transactions declare no upgrade.
         TransactionError::OrchardActionsExceedBlockLimit {
             actions: 301,
@@ -352,7 +357,7 @@ fn upgrade_dependent_failures_ban_only_v5_and_later() {
             "{error:?}"
         );
 
-        for transaction_version in [5, 6] {
+        for transaction_version in [5, 6, 7] {
             let failure = relayed_transaction_failure(error.clone(), transaction_version);
             assert_eq!(
                 transaction_ban_peer(&failure),
@@ -377,7 +382,7 @@ fn tip_dependent_failures_never_ban() {
         // The verifier failed to run the script, so the script is not at fault.
         TransactionError::Script(zakura_script::Error::TxIndex),
     ] {
-        for transaction_version in [4, 5, 6] {
+        for transaction_version in [4, 5, 6, 7] {
             let failure = relayed_transaction_failure(error.clone(), transaction_version);
             assert_eq!(transaction_ban_peer(&failure), None, "{error:?}");
         }
@@ -387,7 +392,7 @@ fn tip_dependent_failures_never_ban() {
 #[test]
 fn sprout_deposits_start_cooldowns() {
     let error = TransactionError::DisabledAddToSproutPool;
-    for transaction_version in [4, 5, 6] {
+    for transaction_version in [4, 5, 6, 7] {
         let failure = relayed_transaction_failure(error.clone(), transaction_version);
         assert_eq!(transaction_ban_peer(&failure), None, "{error:?}");
         assert_eq!(
@@ -630,8 +635,8 @@ async fn transaction_data_failure_bans_peer_without_a_current_tip() {
     let network = Network::Mainnet;
     let (mut mempool, mut peer_set, _state, _tip, mut tx_verifier, mut recent_syncs, _receiver) =
         setup(&network, u64::MAX, true).await;
-    let (misbehavior_sender, mut misbehavior_receiver) = tokio::sync::mpsc::channel(1);
-    mempool.misbehavior_sender = misbehavior_sender;
+    let misbehavior = test_misbehavior::reporter();
+    mempool.misbehavior = misbehavior.clone();
     mempool.enable(&mut recent_syncs).await;
     assert!(!mempool.is_current_enough_for_mempool());
 
@@ -644,8 +649,8 @@ async fn transaction_data_failure_bans_peer_without_a_current_tip() {
     .await;
 
     assert_eq!(
-        misbehavior_receiver.try_recv(),
-        Ok((test_peer(), zn::constants::MAX_PEER_MISBEHAVIOR_SCORE))
+        reported_score(&misbehavior, test_peer()),
+        zn::constants::MAX_PEER_MISBEHAVIOR_SCORE
     );
     assert!(!mempool
         .peer_cooldowns
@@ -658,8 +663,8 @@ async fn repeated_cooldown_disconnects_peer_without_banning() {
     let network = Network::Mainnet;
     let (mut mempool, mut peer_set, _state, _tip, mut tx_verifier, mut recent_syncs, _receiver) =
         setup(&network, u64::MAX, true).await;
-    let (misbehavior_sender, mut misbehavior_receiver) = tokio::sync::mpsc::channel(1);
-    mempool.misbehavior_sender = misbehavior_sender;
+    let misbehavior = test_misbehavior::reporter();
+    mempool.misbehavior = misbehavior.clone();
     // Cooldowns only start when the mempool's validation context is current.
     let _chain_tip_sender = mempool.use_current_chain_tip(&network);
     mempool.enable(&mut recent_syncs).await;
@@ -687,10 +692,7 @@ async fn repeated_cooldown_disconnects_peer_without_banning() {
     assert!(mempool
         .peer_cooldowns
         .is_cooling_down(test_peer().ip(), Instant::now()));
-    assert_eq!(
-        misbehavior_receiver.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    );
+    assert_eq!(reported_score(&misbehavior, test_peer()), 0);
 }
 
 /// Pushes an early Mainnet transaction from [`test_peer`], fails its
@@ -830,8 +832,9 @@ async fn assert_peer_error_starts_no_cooldown(
     assert!(matches!(response, Response::Queued(results) if results.is_empty()));
 
     peer_set
-        .expect_request_that(|request| {
-            matches!(request, zn::Request::TransactionsById(ids) if ids.contains(&transaction_id))
+        .expect_request(zn::Request::TransactionsByIdFrom {
+            ids: [transaction_id].into(),
+            source: zn::PeerSource::LegacySocket(peer_addr),
         })
         .await
         .respond(zn::Response::Transactions(vec![
@@ -1017,8 +1020,8 @@ async fn peer_penalties_with_unconditional(
         mut recent_syncs,
         _mempool_transaction_receiver,
     ) = setup_with_mempool_config(network, mempool::Config::default(), true).await;
-    let (misbehavior_sender, mut misbehavior_receiver) = tokio::sync::mpsc::channel(1);
-    mempool.misbehavior_sender = misbehavior_sender;
+    let misbehavior = test_misbehavior::reporter();
+    mempool.misbehavior = misbehavior.clone();
     // An expired prior cooldown would make the next penalty disconnect the peer.
     // Trusted peers must bypass that escalation as well as the first cooldown.
     if unconditional_peers.contains(peer.ip()) {
@@ -1047,8 +1050,9 @@ async fn peer_penalties_with_unconditional(
     assert!(matches!(response, Response::Queued(results) if results.is_empty()));
 
     peer_set
-        .expect_request_that(|request| {
-            matches!(request, zn::Request::TransactionsById(ids) if ids.contains(&transaction_id))
+        .expect_request(zn::Request::TransactionsByIdFrom {
+            ids: [transaction_id].into(),
+            source: zn::PeerSource::LegacySocket(peer),
         })
         .await
         .respond(zn::Response::Transactions(vec![
@@ -1076,13 +1080,12 @@ async fn peer_penalties_with_unconditional(
     let cooling_down = mempool
         .peer_cooldowns
         .is_cooling_down(peer.ip(), std::time::Instant::now());
-    let banned = match misbehavior_receiver.try_recv() {
-        Ok((banned_peer, score)) => {
-            assert_eq!(banned_peer, peer);
+    let banned = match reported_score(&misbehavior, peer) {
+        0 => false,
+        score => {
             assert_eq!(score, zn::constants::MAX_PEER_MISBEHAVIOR_SCORE);
             true
         }
-        Err(_) => false,
     };
 
     peer_set.expect_no_requests().await;
@@ -1137,8 +1140,8 @@ async fn invalid_peer_transaction_starts_a_cooldown_instead_of_a_ban() -> Result
         mut recent_syncs,
         _mempool_transaction_receiver,
     ) = setup_with_mempool_config(&network, mempool_config, true).await;
-    let (misbehavior_sender, mut misbehavior_receiver) = tokio::sync::mpsc::channel(1);
-    mempool.misbehavior_sender = misbehavior_sender;
+    let misbehavior = test_misbehavior::reporter();
+    mempool.misbehavior = misbehavior.clone();
     // Cooldowns only start when the mempool's validation context is current.
     let _chain_tip_sender = mempool.use_current_chain_tip(&network);
     mempool.enable(&mut recent_syncs).await;
@@ -1157,8 +1160,9 @@ async fn invalid_peer_transaction_starts_a_cooldown_instead_of_a_ban() -> Result
     assert!(matches!(response, Response::Queued(results) if results.is_empty()));
 
     peer_set
-        .expect_request_that(|request| {
-            matches!(request, zn::Request::TransactionsById(ids) if ids.contains(&oversized_id))
+        .expect_request(zn::Request::TransactionsByIdFrom {
+            ids: [oversized_id].into(),
+            source: zn::PeerSource::LegacySocket(peer_addr),
         })
         .await
         .respond(zn::Response::Transactions(vec![
@@ -1208,8 +1212,9 @@ async fn invalid_peer_transaction_starts_a_cooldown_instead_of_a_ban() -> Result
     assert!(matches!(response, Response::Queued(results) if results.is_empty()));
 
     peer_set
-        .expect_request_that(|request| {
-            matches!(request, zn::Request::TransactionsById(ids) if ids.contains(&at_limit_id))
+        .expect_request(zn::Request::TransactionsByIdFrom {
+            ids: [at_limit_id].into(),
+            source: zn::PeerSource::LegacySocket(peer_addr),
         })
         .await
         .respond(zn::Response::Transactions(vec![
@@ -1263,10 +1268,7 @@ async fn invalid_peer_transaction_starts_a_cooldown_instead_of_a_ban() -> Result
         .any(|(request, _)| request.id() == later_transaction.id()));
     peer_set.expect_no_requests().await;
 
-    assert!(matches!(
-        misbehavior_receiver.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    assert_eq!(reported_score(&misbehavior, peer_addr), 0);
     Ok(())
 }
 
@@ -2388,7 +2390,8 @@ async fn mempool_reset_keeps_active_state_when_legacy_sync_falls_behind() -> Res
     assert!(mempool.is_enabled());
 
     // Queue the uncommitted transaction for download.
-    let source = QueueSource::LegacySocket("203.0.113.7:8233".parse().unwrap());
+    let addr = std::net::SocketAddr::from(([203, 0, 113, 7], 8233));
+    let source = QueueSource::LegacySocket(addr);
     let response = mempool
         .ready()
         .await
@@ -2440,7 +2443,10 @@ async fn mempool_reset_keeps_active_state_when_legacy_sync_falls_behind() -> Res
 
     assert_eq!(
         request.request(),
-        &zakura_network::Request::TransactionsById(iter::once(uncommitted_tx_id).collect()),
+        &zn::Request::TransactionsByIdFrom {
+            ids: [uncommitted_tx_id].into(),
+            source: zn::PeerSource::LegacySocket(addr.into()),
+        },
     );
     assert_eq!(mempool.tx_downloads().in_flight(), 1);
 
@@ -2667,7 +2673,7 @@ async fn mempool_reverifies_after_tip_change() -> Result<(), Report> {
 
     // Don't commit the mainnet genesis block; we commit the generated chain instead.
     let (
-        mut mempool,
+        mempool,
         mut peer_set,
         mut state_service,
         mut chain_tip_change,
@@ -2675,6 +2681,9 @@ async fn mempool_reverifies_after_tip_change() -> Result<(), Report> {
         mut recent_syncs,
         _mempool_transaction_receiver,
     ) = setup(&network, u64::MAX, false).await;
+    let (trace_tx, mut trace_rx) = tokio::sync::mpsc::channel(16);
+    let mut mempool =
+        mempool.with_trace(JsonlEventEmitter::new(JsonlTracer::new(trace_tx), "test"));
 
     // Commit the chain up to (but not including) the NU5 reset boundary. These commits are the
     // genesis reset followed by plain `Grow`s, leaving the tip at `NU5_ACTIVATION_TEST_HEIGHT - 2`.
@@ -2795,8 +2804,12 @@ async fn mempool_reverifies_after_tip_change() -> Result<(), Report> {
 
     // Commit the next block (a plain `Grow`). This increases the tip height past the expected
     // tip height that the tx was verified at, so the mempool must re-verify it.
-    commit_block_and_wait_for_tip_change(&mut state_service, &mut chain_tip_change, grow_block)
-        .await;
+    commit_block_and_wait_for_tip_change(
+        &mut state_service,
+        &mut chain_tip_change,
+        grow_block.clone(),
+    )
+    .await;
 
     // Query the mempool to make it poll tx_downloads.pending and try reverifying transactions
     // because the tip height has changed.
@@ -2806,6 +2819,29 @@ async fn mempool_reverifies_after_tip_change() -> Result<(), Report> {
     // no transactions were inserted in the mempool.
     assert_eq!(mempool.tx_downloads().in_flight(), 1);
     assert_eq!(mempool.storage().transaction_count(), 0);
+
+    // The trace records the reset that re-queued the transaction, then the grow.
+    let mut rows = Vec::new();
+    while let Ok(written) = trace_rx.try_recv() {
+        let row: serde_json::Value =
+            serde_json::from_slice(&written.line).expect("each trace row is JSON");
+        rows.push(row);
+    }
+    for (block, action, requeued) in [(&reset_block, "reset", 1), (&grow_block, "grow", 0)] {
+        let row = rows
+            .iter()
+            .find(|row| row["tip_hash"] == block.hash().to_string())
+            .unwrap_or_else(|| panic!("no row for {}: {rows:?}", block.hash()));
+        assert_eq!(row["event"], "mempool_tip_processed");
+        assert_eq!(row["action"], action);
+        assert_eq!(
+            row["tip_height"],
+            block.coinbase_height().expect("the block has a height").0
+        );
+        assert_eq!(row["tx_count_after"], 0);
+        assert_eq!(row["requeued"], requeued);
+        assert!(row["process_us"].is_u64(), "{row}");
+    }
 
     Ok(())
 }
@@ -2837,12 +2873,14 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
     let unmined_tx_id = unmined_tx.id();
     let output_index = 0;
     let outpoint = OutPoint::from_usize(unmined_tx.id().mined_id(), output_index);
-    let expected_output = unmined_tx
-        .transaction()
-        .outputs()
-        .get(output_index)
-        .expect("already checked that tx has outputs")
-        .clone();
+    let expected_output = transparent::CreatedOutput::Legacy(
+        unmined_tx
+            .transaction()
+            .outputs()
+            .get(output_index)
+            .expect("already checked that tx has outputs")
+            .clone(),
+    );
 
     // Call mempool with an AwaitOutput request
 
@@ -3853,14 +3891,14 @@ fn pick_transaction_with_prevout(network: &Network) -> VerifiedUnminedTx {
     network
         .unmined_transactions_in_blocks(..)
         .find(|transaction| {
-            transaction
-                .transaction
-                .transaction()
-                .inputs()
-                .iter()
-                .any(|input| matches!(input, transparent::Input::PrevOut { .. }))
+            let transaction = transaction.transaction.transaction();
+            !transaction.has_sprout_joinsplit_data()
+                && transaction
+                    .inputs()
+                    .iter()
+                    .any(|input| matches!(input, transparent::Input::PrevOut { .. }))
         })
-        .expect("missing non-coinbase transaction")
+        .expect("test vectors contain a non-Sprout transaction with a transparent input")
 }
 
 /// The height at which the network returned by [`nu_activation_test_network`] activates NU5.
@@ -3869,7 +3907,7 @@ fn pick_transaction_with_prevout(network: &Network) -> VerifiedUnminedTx {
 /// reset boundary is at NU5. Because [`ChainTipChange::action`] resets when the *next* height
 /// (`tip + 1`) is an activation height, committing the block at height
 /// `NU5_ACTIVATION_TEST_HEIGHT - 1` produces a [`TipAction::Reset`].
-const NU5_ACTIVATION_TEST_HEIGHT: u32 = 4;
+pub(super) const NU5_ACTIVATION_TEST_HEIGHT: u32 = 4;
 
 /// Build a configured Testnet that activates NU5 at [`NU5_ACTIVATION_TEST_HEIGHT`].
 ///
@@ -3878,7 +3916,7 @@ const NU5_ACTIVATION_TEST_HEIGHT: u32 = 4;
 /// `NU5_ACTIVATION_TEST_HEIGHT - 1` yields a [`TipAction::Reset`], because the next height is the
 /// NU5 activation height. The temporary Orchard-disabling soft fork is disabled so the only
 /// non-genesis reset boundary is the NU5 activation.
-fn nu_activation_test_network() -> Network {
+pub(super) fn nu_activation_test_network() -> Network {
     use zakura_chain::parameters::testnet::{
         ConfiguredActivationHeights, Parameters as TestnetParameters,
     };
@@ -3905,7 +3943,7 @@ fn nu_activation_test_network() -> Network {
 ///
 /// The blocks have valid commitments, so they can be committed to a state service via
 /// [`zakura_state::Request::CommitCheckpointVerifiedBlock`].
-fn generate_test_chain(network: &Network, count: usize) -> Vec<Arc<Block>> {
+pub(super) fn generate_test_chain(network: &Network, count: usize) -> Vec<Arc<Block>> {
     use proptest::{
         strategy::{Strategy, ValueTree},
         test_runner::TestRunner,
@@ -4016,7 +4054,7 @@ async fn setup_with_mempool_config(
         sync_status,
         latest_chain_tip,
         chain_tip_change.clone(),
-        tokio::sync::mpsc::channel(1).0,
+        test_misbehavior::reporter(),
         Vec::new(),
         zn::UnconditionalPeers::default(),
     );
@@ -4146,4 +4184,116 @@ async fn cancel_handles_drained_after_verification_timeout() {
         leaked, 0,
         "regression GHSA-65jj-fmw8-468q: cancel_handles must be drained after timeout"
     );
+}
+
+/// tx-relay serves a body its pool hides for revalidation, because the
+/// receiver checks it against its own tip and charges nothing for a failure
+/// that depends on the tip. A body that passed once can fail on a new tip
+/// only through its declared upgrade: a v5 or later body as a wrong branch
+/// id, which the verifier checks before every upgrade-dependent rule, and a
+/// v4 body, which declares no upgrade, through an upgrade-dependent rule
+/// within the grace window after an activation. Neither draws a Ban, and
+/// neither starts a cooldown.
+#[test]
+fn a_body_that_passed_once_draws_no_charge_on_a_new_tip() {
+    use zakura_chain::parameters::NetworkUpgrade;
+    use zakura_consensus::error::TransactionError;
+
+    use crate::components::mempool::{failure_bans, failure_cools_down};
+
+    // A v5 body built for the upgrade before the receiver's tip.
+    let wrong_branch = TransactionError::WrongConsensusBranchId;
+    assert!(!failure_bans(&wrong_branch, 5));
+    assert!(!failure_cools_down(
+        &wrong_branch,
+        5,
+        Some(NetworkUpgrade::Nu6),
+        NetworkUpgrade::Nu6_1,
+        None,
+    ));
+
+    // A v4 body whose signature or proof fails under the receiver's new
+    // upgrade, inside the grace window after it activated.
+    let upgrade_dependent = TransactionError::SaplingVerificationFailed;
+    assert!(!failure_bans(&upgrade_dependent, 4));
+    assert!(!failure_cools_down(
+        &upgrade_dependent,
+        4,
+        None,
+        NetworkUpgrade::Nu6_1,
+        Some(NetworkUpgrade::Nu6),
+    ));
+}
+
+/// An honest peer can relay a PQ spend that this node refuses by relay policy, or one that is
+/// valid in the next block on the peer's chain while this node is a block behind. None of
+/// these failures bans the peer. Decision N-D7 on consensus-invalid PQ input scripts is open,
+/// so this pins the penalty that each such failure draws today. zakura-consensus's PQ tests
+/// pin which error each case returns.
+#[test]
+fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
+    use zakura_chain::parameters::NetworkUpgrade::{Nu7, Nu8};
+    use zakura_consensus::error::TransactionError::*;
+
+    use crate::components::mempool::{failure_bans, failure_cools_down};
+
+    // Relay policy refuses a consensus-valid PQ spend: an input over the standard size or
+    // a transaction over the standard sigop total. A PQ input whose coin is in neither the
+    // best chain nor the mempool is not found.
+    for error in [
+        NonStandardInputs,
+        NonStandardSigops { sigops: 4_001 },
+        TransparentInputNotFound,
+    ] {
+        assert!(!failure_bans(&error, 7), "{error:?}");
+        assert!(
+            !failure_cools_down(&error, 7, Some(Nu8), Nu8, None),
+            "{error:?}"
+        );
+    }
+
+    // NU8 follows NU7, as on a public network. A node one block behind verifies the spend
+    // under NU7, and the spend declares NU8.
+    assert!(!failure_bans(&WrongConsensusBranchId, 7));
+    assert!(!failure_cools_down(
+        &WrongConsensusBranchId,
+        7,
+        Some(Nu8),
+        Nu7,
+        None
+    ));
+}
+
+/// Where NU8 follows an upgrade before NU5, which only Regtest and a configured Testnet can
+/// schedule, the verifier checks no branch ID one block before NU8. A valid v7 spend from a
+/// peer one block ahead then fails as `V7BundleNotActive`, which bans the peer. This pins
+/// today's ban of an honest peer, so the fix that removes it shows the change.
+/// zakura-consensus's PQ tests pin the error.
+#[test]
+fn a_valid_v7_spend_one_block_before_nu8_after_a_pre_nu5_upgrade_bans_its_relayer() {
+    use zakura_chain::transaction::v7::BundleKind;
+    use zakura_consensus::error::TransactionError;
+
+    use crate::components::mempool::failure_bans;
+
+    assert!(failure_bans(
+        &TransactionError::V7BundleNotActive(BundleKind::Transparent),
+        7
+    ));
+}
+
+/// A consensus-invalid PQ input script bans the peer that relayed its v7 transaction,
+/// whether the script fails authentication, such as a body that does not match the coin's
+/// commitment, or fails verification after it (decision N-D7). Both return the PQ script
+/// error. zakura-consensus's PQ tests pin the error for each case.
+#[test]
+fn pq_script_failures_ban_the_relayer() {
+    use zakura_consensus::error::TransactionError;
+
+    use crate::components::mempool::failure_bans;
+
+    let script_failure = TransactionError::Script(zakura_script::Error::Pq(
+        "PQ input failed: spending script failed".to_string(),
+    ));
+    assert!(failure_bans(&script_failure, 7));
 }

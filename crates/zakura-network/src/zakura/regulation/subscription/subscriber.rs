@@ -162,7 +162,7 @@ impl<K: Eq + Hash + Clone, C: Clone + Eq> Subscriptions<K, C> {
     /// terminal outcome ends it.
     ///
     /// The session owns this table, so the session's end drops every live
-    /// exchange. One whose `Open` was written then closes the connection.
+    /// exchange. One whose `Open` was written then resets the session.
     pub(crate) fn open_fenced(
         &mut self,
         key: K,
@@ -274,6 +274,7 @@ impl<K: Eq + Hash + Clone, C: Clone + Eq> Subscriptions<K, C> {
 
     /// The most a `Grant` may add now: the window left after the accepted
     /// progress.
+    #[cfg(test)]
     pub(crate) fn grantable(&self, key: &K) -> Option<Credit> {
         let subscribed = self.live.get(key)?;
         let granted = subscribed.credit.granted();
@@ -484,6 +485,30 @@ impl<K: Eq + Hash + Clone, C: Clone + Eq> Subscriptions<K, C> {
         }
     }
 
+    /// Check that `key`'s unspent credit covers a page of `objects` and
+    /// `payload_len` bytes, without spending it. Run it before any per-object
+    /// work on the page, so a page above its credit costs none.
+    pub(crate) fn check_page(
+        &self,
+        key: &K,
+        objects: u32,
+        payload_len: usize,
+    ) -> Result<(), SubscriptionFault> {
+        let message_type = self.limits.message_type;
+        let subscribed = self
+            .live
+            .get(key)
+            .ok_or_else(|| SubscriptionFault::Unknown.counted(message_type))?;
+        if objects == 0 {
+            return Err(SubscriptionFault::OverCredit.counted(message_type));
+        }
+        // Widening usize to u64 is lossless on supported targets.
+        subscribed
+            .credit
+            .check(u64::from(objects), payload_len as u64)
+            .map_err(|_| SubscriptionFault::OverCredit.counted(message_type))
+    }
+
     /// Admit a decoded page whose linkage the reactor checked. Spend its exact
     /// credit and advance the receive cursor, before the handler starts.
     ///
@@ -542,6 +567,27 @@ impl<K: Eq + Hash + Clone, C: Clone + Eq> Subscriptions<K, C> {
             close_sent: subscribed.close_sent,
             received: subscribed.received,
         })
+    }
+
+    /// The cursors of `key`'s received pages the handler hasn't accepted,
+    /// oldest first, or `None` once `key` isn't live, and how many ended
+    /// keys the table remembers.
+    #[cfg(any(test, zakura_sim))]
+    pub(crate) fn unaccepted(&self, key: &K) -> (Option<Vec<C>>, usize) {
+        let unaccepted = self.live.get(key).map(|subscribed| {
+            subscribed
+                .unaccepted
+                .iter()
+                .map(|(cursor, _)| cursor.clone())
+                .collect()
+        });
+        (unaccepted, self.ended.len())
+    }
+
+    /// The cursor `key` last accepted.
+    #[cfg(any(test, zakura_sim))]
+    pub(crate) fn accepted(&self, key: &K) -> Option<&C> {
+        self.live.get(key).map(|subscribed| &subscribed.accepted.0)
     }
 
     /// The cursor of the last page received from `key`, or its start. The

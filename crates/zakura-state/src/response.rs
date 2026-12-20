@@ -4,7 +4,9 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
-use zakura_node_services::block_memory::{BlockHandle, HeaderHandle, TransactionHandle};
+use zakura_node_services::block_memory::{
+    BlockHandle, HeaderHandle, OwnedRawBlock, OwnedRawTransaction, TransactionHandle,
+};
 
 use chrono::{DateTime, Utc};
 
@@ -28,7 +30,7 @@ use zakura_chain::work::difficulty::{CompactDifficulty, U256};
 use crate::{ReadRequest, Request};
 
 use crate::{
-    service::read::{AddressUtxos, ChainTipInfo},
+    service::read::{AddressUtxos, ChainTipInfo, PqKeyUtxos},
     ContextuallyVerifiedBlock, NonFinalizedState, TransactionLocation, WatchReceiver,
     MAX_BLOCK_REORG_HEIGHT,
 };
@@ -592,6 +594,10 @@ pub enum ReadResponse {
     /// serialized size.
     BlockAndSize(Option<(BlockHandle, usize)>),
 
+    /// Response to [`ReadRequest::RawBlock`] with the specified block's
+    /// Zcash consensus serialization.
+    RawBlock(Option<OwnedRawBlock>),
+
     /// The response to a `BlockHeader` request.
     BlockHeader {
         /// The header of the requested block
@@ -607,8 +613,13 @@ pub enum ReadResponse {
     /// Response to [`ReadRequest::Transaction`] with the specified transaction.
     Transaction(Option<MinedTx>),
 
-    /// Response to [`ReadRequest::AnyChainTransaction`] with the specified transaction.
-    AnyChainTransaction(Option<AnyTx>),
+    /// Response to [`ReadRequest::AnyChainTransaction`] with the specified
+    /// transaction and its Zcash consensus serialization.
+    AnyChainTransaction(Option<(AnyTx, OwnedRawTransaction)>),
+
+    /// Response to [`ReadRequest::AnyChainRawTransaction`] with the specified
+    /// transaction's Zcash consensus serialization.
+    RawTransaction(Option<OwnedRawTransaction>),
 
     /// Response to [`ReadRequest::TransactionIdsForBlock`],
     /// with an list of transaction hashes in block order,
@@ -619,6 +630,10 @@ pub enum ReadResponse {
     /// transaction hashes in block order and a flag indicating if the block is
     /// in the best chain, or `None` if the block was not found.
     AnyChainTransactionIdsForBlock(Option<(Arc<[transaction::Hash]>, bool)>),
+
+    /// Response to [`ReadRequest::MinedTransactionIds`], with the requested
+    /// transaction IDs that are mined in the best chain.
+    MinedTransactionIds(HashSet<transaction::Hash>),
 
     /// Response to [`ReadRequest::SpendingTransactionId`],
     /// with an list of transaction hashes in block order,
@@ -644,6 +659,14 @@ pub enum ReadResponse {
     /// Response to [`ReadRequest::HeaderValidationLease`].
     /// State returns `None` before attachment or after it stops retaining the requested parent.
     HeaderValidationLease(Option<zakura_header_chain::ValidationLease>),
+
+    /// State returns the retained frontier and authenticated preparation rules for a known header.
+    RetainedHeaderFrontier(
+        Option<(
+            zakura_header_chain::Frontier,
+            zakura_header_chain::HeaderRules,
+        )>,
+    ),
 
     /// Response to [`ReadRequest::VctRepairContext`].
     /// State returns `None` when the owner is stale.
@@ -736,6 +759,23 @@ pub enum ReadResponse {
 
     /// Response to [`ReadRequest::UtxosByAddresses`] with found utxos and transaction data.
     AddressUtxos(AddressUtxos),
+
+    /// Response to [`ReadRequest::UtxosByPqKeys`] with the unspent PQ coins and the IDs of
+    /// their transactions.
+    PqKeyUtxos(PqKeyUtxos),
+
+    /// Response to [`ReadRequest::PqKeyBalance`] with the total balance of the PQ keys, and
+    /// the total received funds, including change.
+    PqKeyBalance {
+        /// The total balance of the PQ keys.
+        balance: Amount<NonNegative>,
+        /// The total received funds in zatoshis, including change.
+        received: u64,
+    },
+
+    /// Response to [`ReadRequest::TransactionIdsByPqKeys`] with the transaction IDs, in the
+    /// order they appear in blocks.
+    PqKeysTransactionIds(BTreeMap<TransactionLocation, transaction::Hash>),
 
     /// Response to [`ReadRequest::CheckBestChainTipNullifiersAndAnchors`].
     ///
@@ -878,6 +918,8 @@ impl TryFrom<ReadResponse> for Response {
 
             ReadResponse::Depth(_)
             | ReadResponse::Transaction(_)
+            | ReadResponse::RawBlock(_)
+            | ReadResponse::RawTransaction(_)
             | ReadResponse::UsageInfo(_)
             | ReadResponse::PruningInfo { .. }
             | ReadResponse::BlockRoots(_)
@@ -885,6 +927,7 @@ impl TryFrom<ReadResponse> for Response {
             | ReadResponse::TipPoolValues { .. }
             | ReadResponse::TransactionIdsForBlock(_)
             | ReadResponse::AnyChainTransactionIdsForBlock(_)
+            | ReadResponse::MinedTransactionIds(_)
             | ReadResponse::SaplingTree(_)
             | ReadResponse::OrchardTree(_)
             | ReadResponse::IronwoodTree(_)
@@ -894,10 +937,14 @@ impl TryFrom<ReadResponse> for Response {
             | ReadResponse::AddressBalance { .. }
             | ReadResponse::AddressesTransactionIds(_)
             | ReadResponse::AddressUtxos(_)
+            | ReadResponse::PqKeyUtxos(_)
+            | ReadResponse::PqKeyBalance { .. }
+            | ReadResponse::PqKeysTransactionIds(_)
             | ReadResponse::ChainInfo(_)
             | ReadResponse::HeaderChainSnapshot(_)
             | ReadResponse::HeaderLocator(_)
             | ReadResponse::HeaderValidationLease(_)
+            | ReadResponse::RetainedHeaderFrontier(_)
             | ReadResponse::VctRepairContext(_)
             | ReadResponse::RetainedHeaderPathLease(_)
             | ReadResponse::RetainedHeaderPathPage(_)

@@ -106,6 +106,82 @@ class ChangelogTests(unittest.TestCase):
                     self.root, "base", "head", "123", False, False
                 )
 
+    def test_revert_may_delete_the_fragment_its_reverted_commit_added(self):
+        """A revert of an unreleased PR takes that PR's fragment with it."""
+        path = self.root / "docs" / "changelog" / "unreleased" / "123.md"
+        path.write_text("<!-- changelog: none -->\n\nThis PR reverts PR 122.\n")
+        reverted = "a" * 40
+
+        with mock.patch.object(
+            changelog,
+            "run_git",
+            side_effect=[
+                "A\tdocs/changelog/unreleased/123.md\n"
+                "D\tdocs/changelog/unreleased/122.md\n"
+                "M\tzakura-chain/src/lib.rs\n",
+                f'Revert "feat: add a thing"\n\nThis reverts commit {reverted}.\n',
+                "docs/changelog/unreleased/122.md\n",
+            ],
+        ) as run_git:
+            changelog.check_pull_request(self.root, "base", "head", "123", False, False)
+
+        run_git.assert_has_calls(
+            [
+                mock.call(self.root, ["log", "--format=%B", "base..head"]),
+                mock.call(
+                    self.root,
+                    [
+                        "diff-tree",
+                        "--no-commit-id",
+                        "--name-only",
+                        "-r",
+                        "--diff-filter=A",
+                        reverted,
+                        "--",
+                        "docs/changelog/unreleased",
+                    ],
+                ),
+            ]
+        )
+
+    def test_revert_cannot_delete_a_fragment_its_reverted_commit_did_not_add(self):
+        """Only the reverted commit's own fragments may go."""
+        path = self.root / "docs" / "changelog" / "unreleased" / "123.md"
+        path.write_text("<!-- changelog: none -->\n\nThis PR reverts PR 122.\n")
+
+        with mock.patch.object(
+            changelog,
+            "run_git",
+            side_effect=[
+                "A\tdocs/changelog/unreleased/123.md\n"
+                "D\tdocs/changelog/unreleased/121.md\n",
+                f"This reverts commit {'a' * 40}.\n",
+                "docs/changelog/unreleased/122.md\n",
+            ],
+        ):
+            with self.assertRaisesRegex(changelog.ChangelogError, "unexpected.*121.md"):
+                changelog.check_pull_request(
+                    self.root, "base", "head", "123", False, False
+                )
+
+    def test_revert_cannot_edit_the_fragment_its_reverted_commit_added(self):
+        """The exemption covers deletion only, so no revert lookup runs."""
+        path = self.root / "docs" / "changelog" / "unreleased" / "123.md"
+        path.write_text("<!-- changelog: none -->\n\nThis PR reverts PR 122.\n")
+
+        with mock.patch.object(
+            changelog,
+            "run_git",
+            return_value=(
+                "A\tdocs/changelog/unreleased/123.md\nM\tdocs/changelog/unreleased/122.md\n"
+            ),
+        ) as run_git:
+            with self.assertRaisesRegex(changelog.ChangelogError, "unexpected.*122.md"):
+                changelog.check_pull_request(
+                    self.root, "base", "head", "123", False, False
+                )
+        run_git.assert_called_once()
+
     def test_pull_request_may_move_fragments_without_content_changes(self):
         with mock.patch.object(
             changelog,
@@ -189,6 +265,24 @@ class ChangelogTests(unittest.TestCase):
     def test_release_rejects_new_version_without_changelog_entries(self):
         with self.assertRaisesRegex(changelog.ChangelogError, "Unreleased is empty"):
             changelog.release_plan(self.root, "v1.1.0", "2026-07-21")
+
+    def test_empty_release_candidate_keeps_the_previous_release(self):
+        path = self.root / "CHANGELOG.md"
+        previous = path.read_text()
+
+        writes, removals = changelog.release_plan(self.root, "v1.1.0-rc0", "2026-07-21")
+        self.assertEqual(
+            writes[path],
+            previous.replace(
+                "## [1.0.0]", "## [1.1.0-rc0] - 2026-07-21\n\n## [1.0.0]"
+            ),
+        )
+        self.assertEqual(removals, [])
+
+        path.write_text(writes[path])
+        self.assertEqual(
+            changelog.release_plan(self.root, "v1.1.0-rc0", "2026-07-22"), ({}, [])
+        )
 
     def test_release_retargets_unpublished_version_without_new_entries(self):
         with mock.patch.object(changelog, "ensure_retargetable") as safety_check:

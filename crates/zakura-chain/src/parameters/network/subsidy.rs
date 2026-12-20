@@ -14,22 +14,25 @@
 
 pub(crate) mod constants;
 mod fees;
+mod v7_coinbase;
 
 pub use fees::miner_fee_share;
+pub use v7_coinbase::V7CoinbaseIssuance;
 
 use std::{collections::HashMap, sync::OnceLock};
 
 use crate::{
-    amount::{self, Amount, NegativeAllowed, NonNegative, MAX_MONEY},
+    amount::{self, Amount, DeferredPoolBalanceChange, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Height, HeightDiff},
     parameters::{Network, NetworkUpgrade, NU7_POW_TARGET_SPACING_RATIO},
+    transaction::v7::LockboxId,
     transparent,
 };
 
 use constants::{
-    mainnet, testnet, BLOSSOM_POW_TARGET_SPACING_RATIO, FUNDING_STREAM_RECEIVER_DENOMINATOR,
-    FUNDING_STREAM_SPECIFICATION, LOCKBOX_SPECIFICATION, MAX_BLOCK_SUBSIDY,
-    POST_BLOSSOM_HALVING_INTERVAL, PRE_BLOSSOM_HALVING_INTERVAL,
+    mainnet, testnet, BLOSSOM_POW_TARGET_SPACING_RATIO, FDLDF_SPECIFICATION,
+    FUNDING_STREAM_RECEIVER_DENOMINATOR, FUNDING_STREAM_SPECIFICATION, LOCKBOX_SPECIFICATION,
+    MAX_BLOCK_SUBSIDY, POST_BLOSSOM_HALVING_INTERVAL, PRE_BLOSSOM_HALVING_INTERVAL,
 };
 
 /// The funding stream receiver categories.
@@ -47,42 +50,62 @@ pub enum FundingStreamReceiver {
 
     /// The deferred pool contribution, see [ZIP-1015](https://zips.z.cash/zip-1015) for more details.
     Deferred,
+
+    /// The Future Dev and Legal Defense Fund Lockbox, which takes over the Major Grants share
+    /// from NU8 activation, see [ZIP-1018](https://zips.z.cash/zip-1018). Like
+    /// [`Self::Deferred`], it pays no coinbase output.
+    #[serde(rename = "FDLDF")]
+    Fdldf,
 }
 
 impl FundingStreamReceiver {
     /// Returns a human-readable name and a specification URL for the receiver, as described in
-    /// [ZIP-1014] and [`zcashd`] before NU6. After NU6, the specification is in the [ZIP-1015].
+    /// [ZIP-1014] and [`zcashd`] before NU6. After NU6, the specification is in the [ZIP-1015],
+    /// except for the FDLDF lockbox, which is in [ZIP-1018].
     ///
     /// [ZIP-1014]: https://zips.z.cash/zip-1014#abstract
     /// [`zcashd`]: https://github.com/zcash/zcash/blob/3f09cfa00a3c90336580a127e0096d99e25a38d6/src/consensus/funding.cpp#L13-L32
     /// [ZIP-1015]: https://zips.z.cash/zip-1015
+    /// [ZIP-1018]: https://zips.z.cash/zip-1018
     pub fn info(&self, is_post_nu6: bool) -> (&'static str, &'static str) {
-        if is_post_nu6 {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Zcash Community Grants NU6",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                LOCKBOX_SPECIFICATION,
-            )
-        } else {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Major Grants",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                FUNDING_STREAM_SPECIFICATION,
-            )
-        }
+        let name = match self {
+            FundingStreamReceiver::Ecc => "Electric Coin Company",
+            FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
+            FundingStreamReceiver::MajorGrants if is_post_nu6 => "Zcash Community Grants NU6",
+            FundingStreamReceiver::MajorGrants => "Major Grants",
+            FundingStreamReceiver::Deferred => "Lockbox NU6",
+            FundingStreamReceiver::Fdldf => "Future Dev and Legal Defense Fund Lockbox",
+        };
+        let specification = match self {
+            FundingStreamReceiver::Fdldf => FDLDF_SPECIFICATION,
+            _ if is_post_nu6 => LOCKBOX_SPECIFICATION,
+            _ => FUNDING_STREAM_SPECIFICATION,
+        };
+
+        (name, specification)
     }
 
     /// Returns true if this [`FundingStreamReceiver`] is [`FundingStreamReceiver::Deferred`].
     pub fn is_deferred(&self) -> bool {
         matches!(self, Self::Deferred)
+    }
+
+    /// Returns the [ZIP 248] lockbox that this receiver's funding stream deposits into, or
+    /// `None` if the stream pays coinbase outputs.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn lockbox_id(&self) -> Option<LockboxId> {
+        match self {
+            Self::Deferred => Some(LockboxId::DEFERRED_POOL),
+            Self::Fdldf => Some(LockboxId::FDLDF_POOL),
+            Self::Ecc | Self::ZcashFoundation | Self::MajorGrants => None,
+        }
+    }
+
+    /// Returns true if this receiver is paid into a lockbox's chain value pool, so it has no
+    /// addresses and pays no coinbase output.
+    pub fn is_lockbox(&self) -> bool {
+        self.lockbox_id().is_some()
     }
 }
 
@@ -136,6 +159,44 @@ impl FundingStreams {
         self
     }
 
+    /// Applies [ZIP 1018] at NU8 activation `A`: the Major Grants share ends at `A`, and
+    /// from `A` to the end of this range the same share goes to [`FundingStreamReceiver::Fdldf`].
+    /// The other recipients don't change. Apply it after [`Self::with_nu7_adjusted_end_height`].
+    ///
+    /// Returns these streams, ending at `A` if they span it, and the FDLDF streams from `A` if
+    /// they're separate. Without NU8 or a Major Grants recipient, or with `A` at or after the
+    /// end, nothing changes. With `A` at or before the start, the whole range pays FDLDF.
+    ///
+    /// [ZIP 1018]: https://zips.z.cash/zip-1018
+    pub(crate) fn with_fdldf_split(self, nu8_activation: Option<Height>) -> (Self, Option<Self>) {
+        let (Some(nu8_activation), Some(numerator)) = (
+            nu8_activation.filter(|activation| *activation < self.height_range.end),
+            self.recipient(FundingStreamReceiver::MajorGrants)
+                .map(FundingStreamRecipient::numerator),
+        ) else {
+            return (self, None);
+        };
+
+        let mut fdldf_recipients = self.recipients.clone();
+        fdldf_recipients.remove(&FundingStreamReceiver::MajorGrants);
+        fdldf_recipients.insert(
+            FundingStreamReceiver::Fdldf,
+            FundingStreamRecipient::new::<[&str; 0], &str>(numerator, []),
+        );
+
+        if nu8_activation <= self.height_range.start {
+            return (Self::new(self.height_range, fdldf_recipients), None);
+        }
+
+        // ZIP 1018 ends this stream at E, the third halving (6,132,390 on Mainnet), which is the
+        // end `with_nu7_adjusted_end_height` already set.
+        let fdldf = Self::new(nu8_activation..self.height_range.end, fdldf_recipients);
+        let mut grants = self;
+        grants.height_range.end = nu8_activation;
+
+        (grants, Some(fdldf))
+    }
+
     /// Returns recipients of these [`FundingStreams`].
     pub fn recipients(&self) -> &HashMap<FundingStreamReceiver, FundingStreamRecipient> {
         &self.recipients
@@ -147,13 +208,13 @@ impl FundingStreams {
     }
 
     /// Accepts a target number of addresses that all recipients of this funding stream
-    /// except the [`FundingStreamReceiver::Deferred`] receiver should have.
+    /// except the lockbox receivers should have.
     ///
     /// Extends the addresses for all funding stream recipients by repeating their
     /// existing addresses until reaching the provided target number of addresses.
     pub fn extend_recipient_addresses(&mut self, target_len: usize) {
         for (receiver, recipient) in &mut self.recipients {
-            if receiver.is_deferred() {
+            if receiver.is_lockbox() {
                 continue;
             }
 
@@ -466,6 +527,48 @@ pub fn funding_stream_values(
     Ok(results)
 }
 
+/// Removes the deferred development fund stream from `funding_streams`, the
+/// [`funding_stream_values`] of a block, and returns its value, the block's deposit into
+/// that lockbox, `totalDeferredOutput(height)` ([ZIP 1015]).
+///
+/// [ZIP 1015]: https://zips.z.cash/zip-1015
+pub fn take_lockbox_deposit(
+    funding_streams: &mut HashMap<FundingStreamReceiver, Amount<NonNegative>>,
+) -> Amount<NonNegative> {
+    funding_streams
+        .remove(&FundingStreamReceiver::Deferred)
+        .unwrap_or_default()
+}
+
+/// Returns the block's changes to the lockbox chain value pools: its
+/// [`FundingStreamReceiver::Deferred`] funding stream minus any NU6.1 one-time
+/// lockbox disbursement, and its [`FundingStreamReceiver::Fdldf`] funding stream.
+///
+/// `nsm_value_balance` is the parent block's NSM value balance, which [`block_subsidy`]
+/// needs at ZIP 234 heights.
+pub fn deferred_pool_balance_change(
+    height: Height,
+    network: &Network,
+    nsm_value_balance: Option<Amount<NonNegative>>,
+) -> Result<DeferredPoolBalanceChange, SubsidyError> {
+    let mut funding_streams = funding_stream_values(
+        height,
+        network,
+        block_subsidy(height, network, nsm_value_balance)?,
+    )?;
+    let fdldf = funding_streams
+        .remove(&FundingStreamReceiver::Fdldf)
+        .unwrap_or_default()
+        .constrain()?;
+
+    funding_streams
+        .remove(&FundingStreamReceiver::Deferred)
+        .unwrap_or_default()
+        .checked_sub(network.lockbox_disbursement_total_amount(height))
+        .map(|deferred| DeferredPoolBalanceChange::new(deferred).with_fdldf(fdldf))
+        .ok_or(SubsidyError::Underflow)
+}
+
 /// Block subsidy errors.
 #[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -485,6 +588,26 @@ pub enum SubsidyError {
     #[error("miner fees are invalid")]
     InvalidMinerFees,
 
+    #[error("v7 coinbase blockHeight does not match the block height")]
+    V7CoinbaseHeightMismatch,
+
+    #[error("v7 coinbase blockSubsidy does not match the block subsidy")]
+    V7CoinbaseSubsidyMismatch,
+
+    #[error("v7 coinbase lockbox deposits do not match the lockbox deposits of the block")]
+    V7CoinbaseLockboxMismatch,
+
+    #[error(
+        "v7 coinbase value pool delta does not match the block subsidy less the lockbox deposit \
+         and the ZIP 235 fee contribution"
+    )]
+    V7CoinbaseDeltaMismatch,
+
+    #[error(
+        "v7 coinbase fee bundle does not collect exactly the fees of the block's transactions"
+    )]
+    V7CoinbaseFeesMismatch,
+
     #[error("ZIP 234 block subsidy needs the NSM value balance after the parent block")]
     MissingNsmValueBalance,
 
@@ -492,6 +615,9 @@ pub enum SubsidyError {
         "issued supply exceeds the scheduled supply, so the ZIP 234 NSM value balance is negative"
     )]
     NegativeNsmValueBalance,
+
+    #[error("NU7 halving interval must produce a positive reissuance fraction")]
+    InvalidReissuanceFraction,
 
     #[error("addition of amounts overflowed")]
     Overflow,
@@ -574,17 +700,21 @@ pub fn halving(height: Height, network: &Network) -> u32 {
 /// [halving-preserving NSM draft]: https://github.com/zcash/zips/blob/60720df9e971e19d8b6f67f1869426d78c96d250/zips/draft-judah-nsm-halving-preserving-issuance.md
 pub const LN2_SCALED: u128 = 6_931_680_000;
 
-/// The numerator of the [halving-preserving NSM draft]'s `BLOCK_SUBSIDY_FRACTION` from NU7.
-///
-/// ZIP 218 reduces the target spacing from 75 to 25 seconds, tripling the number
-/// of blocks in the same four-year payout half-life. This is
-/// `floor(LN2_SCALED / 5_040_000)`. The fraction is fixed on every network,
-/// including custom networks with shorter or longer scheduled halving intervals.
-/// Reissuance always uses the NU7 payout rate; future spacing changes must
-/// explicitly revisit this constant.
-///
-/// [halving-preserving NSM draft]: https://github.com/zcash/zips/blob/60720df9e971e19d8b6f67f1869426d78c96d250/zips/draft-judah-nsm-halving-preserving-issuance.md
+/// The NU7 subsidy fraction numerator on Mainnet and default Testnet.
 pub const BLOCK_SUBSIDY_FRACTION_NUMERATOR: u128 = 1_375;
+
+/// Returns `floor(LN2_SCALED / H)`, where `H` is the network's NU7 halving interval.
+///
+/// Returns an error if the interval would round the numerator to zero.
+pub fn block_subsidy_fraction_numerator(network: &Network) -> Result<u128, SubsidyError> {
+    let interval = u128::try_from(network.post_blossom_halving_interval())
+        .map_err(|_| SubsidyError::InvalidReissuanceFraction)?
+        * u128::from(NU7_POW_TARGET_SPACING_RATIO);
+    LN2_SCALED
+        .checked_div(interval)
+        .filter(|numerator| *numerator > 0)
+        .ok_or(SubsidyError::InvalidReissuanceFraction)
+}
 
 /// The denominator of the [halving-preserving NSM draft]'s `BLOCK_SUBSIDY_FRACTION`.
 ///
@@ -646,6 +776,7 @@ pub(crate) fn nsm_reissuance_crossing_height(
         supply_before_first,
         subsidy,
         max_money,
+        block_subsidy_fraction_numerator(network)?,
     )?
     .map(Height))
 }
@@ -659,6 +790,7 @@ pub(super) fn first_nsm_crossing_in_subsidy_run(
     supply_before_first: u128,
     subsidy: u128,
     max_money: u128,
+    numerator: u128,
 ) -> Result<Option<u32>, SubsidyError> {
     if first > run_end || subsidy == 0 {
         return Ok(None);
@@ -670,7 +802,8 @@ pub(super) fn first_nsm_crossing_in_subsidy_run(
         .checked_sub(1)
         .and_then(|subsidy| subsidy.checked_mul(BLOCK_SUBSIDY_FRACTION_DENOMINATOR))
         .ok_or(SubsidyError::Overflow)?
-        / BLOCK_SUBSIDY_FRACTION_NUMERATOR;
+        .checked_div(numerator)
+        .ok_or(SubsidyError::InvalidReissuanceFraction)?;
     let reserve = max_money.saturating_sub(supply_before_first);
     let blocks_until_crossing = reserve.saturating_sub(max_reserve).div_ceil(subsidy);
     let crossing = u128::from(first)
@@ -745,9 +878,12 @@ pub fn parent_nsm_value_balance(
 /// Applies the [halving-preserving NSM draft] reissuance fraction to `amount`, rounding up.
 ///
 /// [halving-preserving NSM draft]: https://github.com/zcash/zips/blob/60720df9e971e19d8b6f67f1869426d78c96d250/zips/draft-judah-nsm-halving-preserving-issuance.md
-fn reissuance_amount(amount: Amount<NonNegative>) -> Result<Amount<NonNegative>, SubsidyError> {
+fn reissuance_amount(
+    amount: Amount<NonNegative>,
+    network: &Network,
+) -> Result<Amount<NonNegative>, SubsidyError> {
     let subsidy = amount_to_u128(amount)
-        .checked_mul(BLOCK_SUBSIDY_FRACTION_NUMERATOR)
+        .checked_mul(block_subsidy_fraction_numerator(network)?)
         .ok_or(SubsidyError::Overflow)?
         .div_ceil(BLOCK_SUBSIDY_FRACTION_DENOMINATOR);
 
@@ -763,7 +899,7 @@ fn reissuance_amount(amount: Amount<NonNegative>) -> Result<Amount<NonNegative>,
 /// The halving schedule keeps issuing new ZEC. The bonus reissues value removed from
 /// circulation. This helper does not check the reissuance activation height;
 /// callers must gate its use and supply the balance from the actual parent.
-/// It always uses the fixed NU7 fraction, even for a pre-activation balance.
+/// It uses the network's NU7 halving interval, even for a pre-activation balance.
 /// A zero balance pays zero; a positive balance pays at least one zatoshi and
 /// never more than that balance.
 ///
@@ -773,8 +909,9 @@ fn reissuance_amount(amount: Amount<NonNegative>) -> Result<Amount<NonNegative>,
 /// [halving-preserving NSM draft]: https://github.com/zcash/zips/blob/60720df9e971e19d8b6f67f1869426d78c96d250/zips/draft-judah-nsm-halving-preserving-issuance.md
 pub fn reissuance_bonus(
     nsm_value_balance: Amount<NonNegative>,
+    network: &Network,
 ) -> Result<Amount<NonNegative>, SubsidyError> {
-    reissuance_amount(nsm_value_balance)
+    reissuance_amount(nsm_value_balance, network)
 }
 
 /// Returns `ExpectedIssuedSupply(height)` from zips#1354: the total block subsidy the
@@ -935,7 +1072,7 @@ pub fn block_subsidy(
         let nsm_value_balance = nsm_value_balance.ok_or(SubsidyError::MissingNsmValueBalance)?;
 
         let halving_subsidy = halving_block_subsidy(height, net)?;
-        let bonus = reissuance_bonus(nsm_value_balance)?;
+        let bonus = reissuance_bonus(nsm_value_balance, net)?;
 
         return Ok((halving_subsidy + bonus)?);
     }

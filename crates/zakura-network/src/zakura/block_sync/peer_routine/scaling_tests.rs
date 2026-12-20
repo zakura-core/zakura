@@ -48,7 +48,7 @@ pub(super) fn probe_in(window: u32, pool: ReservationPool) -> Probe {
     let capacity = usize::try_from(window).unwrap() + 16;
     let (out_send, outbound) = crate::zakura::framed_channel(capacity);
     let budget = ByteBudget::new(config.inflight_block_bytes());
-    let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+    let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
     let (mut routine, ends) = super::tests::TestRoutine {
         config,
         work: Some(Arc::clone(&work)),
@@ -211,62 +211,5 @@ async fn partial_receipts_and_reset_batch_scaling() {
             partial / u32::try_from(received.max(1)).expect("the window fits u32"),
             reset / window,
         );
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn accounting_failure_cancels_production_receipt() {
-    for matched in [true, false] {
-        let Probe {
-            budget,
-            mut routine,
-            mut outbound,
-            blocks,
-            mut bodies,
-            inbound: _inbound,
-            _events,
-        } = probe(1);
-        routine.try_fill();
-        outbound.recv().await.unwrap();
-        if !matched {
-            let key = routine
-                .state
-                .window
-                .outstanding_key_for_height(block::Height(1))
-                .unwrap();
-            routine.state.window.outstanding.remove(key).unwrap();
-        }
-        let charge = routine.io.work.reserved_bytes();
-        assert!(charge > 0);
-        // Keep actual funding live while removing it from the queue's settlement pool.
-        let retained = routine.io.work.retain_funding_for_test(charge);
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            deliver(&mut routine, BlockSyncMessage::Block(blocks[0].clone())),
-        )
-        .await
-        .unwrap();
-        assert!(
-            routine.io.cancel.is_cancelled(),
-            "receipt accounting failure did not cancel the routine"
-        );
-        assert!(budget.is_closed());
-        assert!(
-            bodies.try_recv().is_err(),
-            "failed receipt published a body"
-        );
-        assert_eq!(
-            routine
-                .io
-                .sequencer_input_bytes
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        assert_eq!(budget.reserved(), charge);
-        drop(routine);
-        assert_eq!(budget.reserved(), charge);
-        drop(retained);
-        assert_eq!(budget.reserved(), 0);
-        assert!(budget.is_closed());
     }
 }

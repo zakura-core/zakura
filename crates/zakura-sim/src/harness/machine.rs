@@ -1,7 +1,8 @@
 //! Transport-free execution of a pure machine's history.
 //!
-//! A [`Machine`] names a decoder that runs the real owner against its
-//! independent model and returns one [`MachineStep`] per operation. This module
+//! A [`Machine`] names a decoder that drives the production owner, checks its
+//! invariants and the facts its inputs fix after every operation, and returns
+//! one [`MachineStep`] per operation. This module
 //! runs that history under the shared registry, recorder, replay verifier and
 //! explorer. [`machine_entry!`](crate::machine_entry) makes a [`Machine`] a
 //! [`HarnessEntry`](super::HarnessEntry).
@@ -27,7 +28,7 @@ use crate::{
     },
     record::{
         machine::{MachineScenario, MachineStep},
-        InitRecord, StepRecord, CONTRACT_VERSION, FORMAT_VERSION,
+        FullReport, InitRecord, StepRecord, CONTRACT_VERSION, FORMAT_VERSION,
     },
     sim::Pick,
     trace::{
@@ -49,6 +50,9 @@ pub struct Machine {
     pub identity: &'static str,
     /// The property's claim, in one sentence.
     pub claim: &'static str,
+    /// Named rules for a machine with several independent invariants.
+    /// An empty slice keeps the single rule named by `name` and `claim`.
+    pub rules: &'static [(&'static str, &'static str, Status)],
     /// The decoder's version.
     pub generator: u32,
     /// The most operations the decoder returns.
@@ -80,11 +84,31 @@ macro_rules! machine_entry {
             config: |value| $crate::harness::machine::config(&$machine, value),
             draw: $crate::harness::machine::draw,
             properties: || $crate::harness::machine::registered(&$machine),
-            witness: |value, input, property, expect, sink| {
-                $crate::harness::machine::witness(&$machine, value, input, property, expect, sink)
+            witness: |value, input, property, expect, also_violates, sink| {
+                $crate::harness::machine::witness(
+                    &$machine,
+                    value,
+                    input,
+                    property,
+                    expect,
+                    also_violates,
+                    sink,
+                )
             },
+            untriggered: Vec::new,
             run_bytes: |bytes, sink, extra| {
                 $crate::harness::machine::run_bytes(&$machine, bytes, sink, extra)
+            },
+            run_steered_bytes: None,
+            accepts: |_| true,
+            families: Vec::new,
+            corpus: Vec::new,
+            untagged_free: true,
+            migrate: |_, generator| {
+                Err(format!(
+                    "{} migrates no generator-{generator} input",
+                    $machine.name
+                ))
             },
         }
     };
@@ -119,16 +143,26 @@ impl HasView for Handle {
 }
 
 fn properties(machine: &Machine) -> Vec<Property<Handle>> {
-    vec![Property {
-        id: PropertyId::new(machine.name),
-        claim: machine.claim,
-        kind: Kind::Safety,
-        assumes: &[],
-        needs: &[Source::View],
-        status: Status::Active,
-        check,
-        witness: None,
-    }]
+    let fallback = [(machine.name, machine.claim, Status::Active)];
+    let rules = if machine.rules.is_empty() {
+        &fallback[..]
+    } else {
+        machine.rules
+    };
+    let known = super::treated_as_known();
+    rules
+        .iter()
+        .map(|&(id, claim, status)| Property {
+            id: PropertyId::new(id),
+            claim,
+            kind: Kind::Safety,
+            assumes: &[],
+            needs: &[Source::View],
+            status: super::known_status(&known, id, status),
+            check,
+            witness: None,
+        })
+        .collect()
 }
 
 /// A step that fails is a violation, even before the run reaches the
@@ -140,7 +174,7 @@ fn check(cx: &mut CheckCtx<'_, Handle>) -> Verdict {
         cx.missing_evidence("machine transition has no captured view");
         return Verdict::NotApplicable;
     };
-    let Some(failure) = step.failure() else {
+    let Some(failure) = step.failure_for(cx.id().as_str()) else {
         return if reached {
             Verdict::Holds
         } else {
@@ -155,7 +189,7 @@ fn check(cx: &mut CheckCtx<'_, Handle>) -> Verdict {
         property: cx.id().to_string(),
         step: cx.step,
         witness: (1..=cx.step).collect(),
-        expected: "independent model agrees with the transition and retained state".into(),
+        expected: "the owner keeps its invariants and the facts its inputs fix".into(),
         actual: format!("{:?}: {}", failure.phase, failure.message),
     })
 }
@@ -202,6 +236,7 @@ pub fn meta(machine: &Machine, value: &Value) -> Result<MetaRecord, HarnessError
         fixtures: Vec::new(),
         properties: registered(machine),
         input: None,
+        plan: None,
         derived_from: None,
     })
 }
@@ -260,6 +295,7 @@ fn run_checked(
         violation: None,
         drain: None,
         harness: checker.harness_failure(),
+        rest: None,
     };
     sink.record(Record::Init(InitRecord::default()));
     for (number, work) in history {
@@ -315,8 +351,10 @@ fn run_checked(
             pick: &identity,
             enabled: &enabled,
             phase: Phase::Live,
+            budget: u64::MAX,
             now: SimInstant::ZERO,
             status: SchedulerStatus::Quiescent,
+            quiescent: true,
             log: &log,
         };
         end.violation = checker.after_step(&cx);
@@ -349,20 +387,39 @@ fn run_checked(
             status: IdleStatus::Quiescent,
         }
     };
+    // A machine's history runs no tasks, so an idle end is quiescent. A
+    // harness end keeps no violation, as `Sim::run`'s doesn't.
+    end.rest = matches!(end.outcome, Outcome::Idle { .. }).then_some(SchedulerStatus::Quiescent);
+    if end.outcome == Outcome::Harness {
+        end.violation = None;
+    }
     let mut properties = checker.at_end(&end, &log);
+    // A failure either checker found at the end fails a run that didn't
+    // already fail, the registry's first, as in `Sim::run`.
+    let mut late = checker.harness_failure();
     if let Some(extra) = extra {
         properties.extend(extra.at_end(&end, &log));
+        late = late.or_else(|| extra.harness_failure());
+    }
+    // A fresh harness end, as `Sim::run`'s, so nothing of the outcome it
+    // replaces, such as its rest or its violation, stays on it.
+    if let (None, Some(failure)) = (&end.harness, late) {
+        end = RunEnd {
+            outcome: Outcome::Harness,
+            steps: end.steps,
+            violation: None,
+            drain: None,
+            harness: Some(failure),
+            rest: None,
+        };
     }
     // As in `Sim::run`: a harness failure leaves no property held, since the
-    // run's evidence may be incomplete. The report and the end record both
-    // take these.
+    // run's evidence may be incomplete, and trims each report's end findings.
+    // The report, the full report and the end record all take these.
     if end.outcome == Outcome::Harness {
         properties = properties
             .into_iter()
-            .map(|report| PropertyReport {
-                outcome: report.outcome.after_harness_failure(),
-                ..report
-            })
+            .map(PropertyReport::after_harness_failure)
             .collect();
     }
     let report = RunReport {
@@ -373,7 +430,10 @@ fn run_checked(
         picks,
         resolved: decider.resolved(),
     };
-    sink.record(Record::End(report.end_record()));
+    let record = report.end_record();
+    crate::trace::end_records::write_end(&record);
+    sink.record(Record::End(record));
+    sink.report(&FullReport::new(&report.properties, None));
     match report.end.harness.clone() {
         Some(failure) => Err(HarnessError::Run {
             failure,
@@ -411,18 +471,21 @@ pub fn witness(
     input: PlanInput,
     property: &str,
     expect: Expect,
+    also_violates: &[String],
     sink: &mut dyn RecordSink,
 ) -> Result<(), WitnessError> {
-    if property != machine.name {
-        return Err(WitnessError::Unregistered);
-    }
+    let status = registered(machine)
+        .into_iter()
+        .find(|rule| rule.id == property)
+        .ok_or(WitnessError::Unregistered)?
+        .status;
     let mut evidence = WitnessSink {
         sink,
         steps: Vec::new(),
     };
     let report = run(machine, value, input, &mut evidence)
         .map_err(|error| WitnessError::HarnessEnd(error.to_string()))?;
-    crate::witness::judge(&report, property, Status::Active, expect)?;
+    crate::witness::judge(&report, property, status, expect, also_violates)?;
     if expect != Expect::Applicable && !(machine.reached)(&evidence.steps, expect) {
         return Err(WitnessError::LostTriggerHistory);
     }
@@ -444,5 +507,10 @@ impl RecordSink for WitnessSink<'_> {
             }
         }
         self.sink.record(record);
+    }
+
+    /// Forwards to the sink.
+    fn report(&mut self, report: &FullReport) {
+        self.sink.report(report);
     }
 }

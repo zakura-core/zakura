@@ -31,6 +31,12 @@
 //!   the non-finalized reorg.
 //! - `header-faults`: uses a bounded multi-range chain, restarts node2 with
 //!   outstanding header-sync work, and requires v7 request-id trace coverage.
+//! - `mixed-version`: runs a separate five-node stack that mixes the latest
+//!   release (`p2p-v2/3`, downloaded and SHA256-verified unless
+//!   `ZAKURAD_OLD_BIN` is set) with this build (`p2p-v2/5`), and asserts that
+//!   blocks cross the version boundary over legacy TCP, that the rejected
+//!   upgrade keeps each cross-version legacy connection open, that same-version
+//!   v2 still works, and that no node bans the other cohort.
 //!
 //! It shells out to `docker/zakura-regtest-e2e/run.sh`, which builds `zakurad`
 //! (debug) if needed, brings up four Regtest nodes sharing the host network — a
@@ -38,11 +44,9 @@
 //! only via the seed's `zakura.bootstrap_peers`, a legacy-only node, and a
 //! dual-stack node that upgrades — and asserts legacy TCP backwards
 //! compatibility, the legacy->Zakura upgrade handshake, and block propagation
-//! to the pure-Zakura and legacy-only peers. The pure-Zakura node also disables
-//! the Regtest genesis self-seed (`sync.debug_skip_regtest_genesis_self_seed`),
-//! so the run additionally proves it bootstraps the genesis block over Zakura
-//! from an empty state — the production Mainnet/Testnet bootstrap path that was
-//! previously stuck at height 0. After propagation, the pure-Zakura node is reset
+//! to the pure-Zakura and legacy-only peers. The pure-Zakura node commits the
+//! bundled Regtest genesis block from an empty state, as a Mainnet or Testnet
+//! node does. After propagation, the pure-Zakura node is reset
 //! to an empty state while the seed sits idle at the tip, proving it re-downloads
 //! the whole chain over kind-6 block sync (gossip cannot help, since the seed
 //! re-advertises nothing) — the production from-0 / restart-catch-up path. The

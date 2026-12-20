@@ -26,6 +26,7 @@ pub fn build_discovery_handle(
     advertised_services: Vec<ZakuraServiceId>,
     handshake: &ZakuraHandshakeConfig,
     max_zakura_connections: usize,
+    admitted_connections: usize,
     bootstrap_peer_count: usize,
     connected: watch::Receiver<Vec<ZakuraPeerId>>,
 ) -> Result<ZakuraDiscoveryHandle, DiscoveryWireError> {
@@ -36,6 +37,7 @@ pub fn build_discovery_handle(
         advertised_services,
         handshake,
         max_zakura_connections,
+        admitted_connections,
         bootstrap_peer_count,
         connected,
     )
@@ -50,14 +52,15 @@ pub async fn insert_static_bootstrap_candidates(
     discovery::insert_static_bootstrap_candidates(discovery, bootstrap_peers).await;
 }
 
-/// Spawns one maintained `bootstrap_dial` task per bootstrap peer on
-/// `endpoint`.
+/// Spawns the bootstrap dialer for `bootstrap_peers` on `endpoint`; see
+/// [`discovery::spawn_native_bootstrap_dialer`].
 pub fn spawn_native_bootstrap_dialer(
     endpoint: ZakuraEndpoint,
+    discovery: ZakuraDiscoveryHandle,
     bootstrap_peers: Vec<String>,
     limits: ZakuraLocalLimits,
 ) -> Vec<JoinHandle<()>> {
-    discovery::spawn_native_bootstrap_dialer(endpoint, bootstrap_peers, limits)
+    discovery::spawn_native_bootstrap_dialer(endpoint, discovery, bootstrap_peers, limits)
 }
 
 /// Spawns the `discovery_dialer` task, which dials `discovery`'s
@@ -68,5 +71,5 @@ pub fn spawn_native_discovery_dialer(
     limits: ZakuraLocalLimits,
     sought_services: Vec<ZakuraServiceId>,
 ) -> JoinHandle<()> {
-    discovery::spawn_native_discovery_dialer(endpoint, discovery, limits, sought_services)
+    discovery::spawn_native_discovery_dialer(endpoint, discovery, limits, sought_services, None)
 }

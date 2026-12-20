@@ -89,17 +89,24 @@ See `install-zakura.sh --help` for the full list, including `--dry-run`.
 
 ## The sidecar zcashd build
 
-Use the sidecar `zcashd` build from
-[valargroup/zcashd](https://github.com/valargroup/zcashd). Zakura's embedded
-download pins the [v1.3.1 release](https://github.com/valargroup/zcashd/releases/tag/v1.3.1)'s
-standalone `zcashd` executable by SHA256. The
-split-container mode uses the
-[zakuracore/zcashd v1.3.1 image](https://hub.docker.com/r/zakuracore/zcashd/tags).
-This release schedules Mainnet NU7 at height 3,543,405, matching
-Zakura. The v1.2.0 sidecar supports NU7 on Testnet but leaves Mainnet NU7
-unscheduled; sidecars before v1.2.0 do not support NU7 on either network.
-Upgrade before activation to keep following Mainnet. The build differs from
-stock `zcash/zcash` in three ways:
+Zakura's embedded manifest pins the standalone Linux x86_64 executable from
+[zcashd v1.4.1](https://github.com/valargroup/zcashd/releases/tag/v1.4.1)
+by SHA-256. Split-container deployments use the matching
+[zakuracore/zcashd:v1.4.1 image](https://hub.docker.com/r/zakuracore/zcashd/tags).
+
+Upgrade both Zakura and the sidecar before NU8 activates at Mainnet block
+3,685,000 or Testnet block 4,726,000. Sidecars older than v1.4.0 lose their
+connection to Zakura at activation. If you supply your own `zcashd` binary,
+update it separately.
+
+With v1.4.1, settling a PQ transparent payment no longer requires an unlock
+to derive another key. The wallet keeps watching all stored receivers and
+returns PQ transparent change to index 0. Ordinary upgrades need no rescan.
+If you restore a backup that may be missing previously issued higher indices,
+follow the [recovery instructions](https://github.com/valargroup/zcashd/releases/tag/v1.4.1)
+for `-recoverlegacypq`.
+
+The build differs from stock `zcash/zcash` in three ways:
 
 1. **P2P sidecar mode is hard-locked.** The binary refuses to start unless
    exactly one `-connect=<zakura-address>` peer is configured. It never opens a
@@ -233,9 +240,29 @@ refuses to start zcashd-compat mode with the `"zakura"`-only setting. The
 `"dual"` setting also enables the experimental Zakura P2P v2 stack, but the
 zcashd sidecar still connects over Zakura's legacy listener.
 
-Pruned storage is supported for the fronting Zakura. When zcashd-compat is
-enabled, Zakura advertises `NODE_NETWORK` even in pruned mode so that the
-sidecar can sync. Pruning still limits which block bodies Zakura can serve:
+Pruned storage is supported for the fronting Zakura. All Zakura nodes advertise
+`NODE_NETWORK`, including pruned nodes with or without zcashd-compat enabled,
+so peers can discover, reconnect to, and download recent blocks from them.
+Pruned nodes also advertise the experimental `NODE_PRUNED` flag (bit 25).
+While an updated Zakura node is still syncing, it prefers peers that do not
+advertise that flag, whatever their other service bits. When those peers are
+all busy, its requests wait for one of them instead of going to a pruned peer.
+A zcashd sidecar that has no block the node lacks does not count as such a
+peer. Peers that have left a
+block request unanswered are skipped when another candidate is available, so
+responsive pruned peers can serve retries during catch-up. A successful block
+response restores the peer's eligibility; if every candidate has left a block
+unanswered, all remain eligible. A peer that advertised the block,
+or a block's known source, keeps priority. Near the network tip, pruned peers
+are treated like any other peer, because they keep the recent blocks.
+While syncing, `getblocks` requests prefer the same peers, because a pruned
+node only advertises blocks it can serve and leaves a `getblocks` from below
+its retained range unanswered. `getheaders` requests go to any peer, since
+pruned nodes keep every header.
+Older clients continue to use `NODE_NETWORK`.
+The pruned flag describes storage mode; it guarantees neither a particular
+retention window nor that the peer is synced.
+Pruning still limits which block bodies Zakura can serve:
 zcashd's current chainstate must be recent enough that every block it still
 needs is inside Zakura's configured retention window. The default and minimum
 retention on Mainnet and Testnet is 10,000 blocks, and operators can configure

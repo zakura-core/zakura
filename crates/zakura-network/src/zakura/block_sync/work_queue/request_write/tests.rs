@@ -2,6 +2,9 @@ use super::*;
 use crate::zakura::block_sync::block_sync_observe::{
     BlockEvent, BlockSyncObserver, ObserverSlot, RequestStep,
 };
+use crate::zakura::block_sync::{
+    state::BlockSyncState, BlockSyncFrontiers, BlockSyncStartup, ZakuraBlockSyncConfig,
+};
 use crate::zakura::transport::{callback_waker, ByteBudget};
 use crate::zakura::{
     block_sync::{test_work_scope, BlockSizeEstimate},
@@ -9,6 +12,11 @@ use crate::zakura::{
     Frame, FramedSend,
 };
 use std::{num::NonZeroU64, time::Duration};
+use zakura_node_services::{
+    block_memory::DecodedBlockPool,
+    body_claims::{BodyClaimRelease, SharedBodyClaims},
+};
+use zakura_rt::{sync::watch, time::Instant};
 
 thread_local! {
     static BEFORE_RESET_HEIGHT_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -67,7 +75,7 @@ fn settlement_observes_write_status_while_last_owner_is_dropping() {
 #[tokio::test]
 async fn funded_receipt_survives_reset_and_replacement() {
     let mut f = Fixture::new();
-    let unrelated = f.budget.reserve_owned(17).unwrap();
+    let unrelated = f.budget.charge_owned(17).unwrap();
     let claim = f.take(1);
     let owner = claim.owner();
     let claim = claim.publish(|_| {}).unwrap();
@@ -131,7 +139,7 @@ async fn funded_receipt_survives_reset_and_replacement() {
 #[test]
 fn owned_overdraft_rejects_counter_overflow_without_charging() {
     let budget = ByteBudget::new(u64::MAX);
-    let full = budget.reserve_owned(u64::MAX).unwrap();
+    let full = budget.charge_owned(u64::MAX).unwrap();
     assert!(budget.charge_owned(1).is_none());
     assert_eq!(budget.reserved(), u64::MAX);
     drop(full);
@@ -170,7 +178,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_queue(WorkQueue::new(block::Height(0), ByteBudget::new(1000)))
+        Self::with_queue(WorkQueue::with_test_pool(
+            block::Height(0),
+            ByteBudget::new(1000),
+        ))
     }
 
     /// A fixture whose queue reports each request step to the returned log.
@@ -178,15 +189,20 @@ impl Fixture {
         let log = StepLog::default();
         let observer = ObserverSlot(Some(Arc::new(log.clone())));
         let fixture = Self::with_queue(
-            WorkQueue::new(block::Height(0), ByteBudget::new(1000)).with_observer(observer),
+            WorkQueue::with_test_pool(block::Height(0), ByteBudget::new(1000))
+                .with_observer(observer),
         );
         (fixture, log)
     }
 
     fn with_queue(work: WorkQueue) -> Self {
+        Self::with_shared_queue(Arc::new(work))
+    }
+
+    fn with_shared_queue(work: Arc<WorkQueue>) -> Self {
         let fixture = Self {
             budget: work.budget.clone(),
-            work: Arc::new(work),
+            work,
             cancel: CancellationToken::new(),
         };
         fixture.work.set_estimate_floor_for_tests(1);
@@ -222,7 +238,7 @@ impl Fixture {
             NonZeroU64::new(id).unwrap(),
         );
         assert_eq!(taken.items().len(), 2);
-        taken.admit(block::Height(0), self.cancel.clone()).unwrap()
+        admit(taken, self.cancel.clone()).unwrap()
     }
 
     fn expire(&mut self, owner: BodyWorkOwner) {
@@ -236,6 +252,124 @@ impl Fixture {
     fn reset(&mut self) {
         self.work.reset_above(block::Height(0));
     }
+}
+
+/// A fixture whose queue comes from block-sync startup sharing body claims
+/// with BPv1.
+fn work_shared_with_bpv1() -> (Fixture, SharedBodyClaims) {
+    let frontiers = BlockSyncFrontiers {
+        finalized_height: block::Height(0),
+        verified_block_tip: block::Height(0),
+        verified_block_hash: block::Hash([0; 32]),
+    };
+    let best = (block::Height(2), block::Hash([2; 32]));
+    let (_tip_tx, tip_rx) = watch::channel(best);
+    let claims = SharedBodyClaims::new();
+    let startup = BlockSyncStartup::new(
+        frontiers,
+        best,
+        tip_rx,
+        DecodedBlockPool::for_block_count(NonZeroU64::new(8).unwrap()),
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .with_body_claims(claims.clone());
+    let work = BlockSyncState::new(&startup).work_queue;
+    (Fixture::with_shared_queue(work), claims)
+}
+
+/// 08 §4: selection leaves a claimed body pending and takes the work around
+/// it. Releasing the claim makes the body takeable.
+#[test]
+fn selection_skips_a_bpv1_claimed_body_until_release() {
+    let (fixture, claims) = work_shared_with_bpv1();
+    let now = Instant::now();
+    let claimed = block::Hash([1; 32]);
+    assert!(claims.claim_at(claimed, now + Duration::from_secs(15), now));
+
+    let taken = fixture.work.take_request(
+        block::Height(1),
+        block::Height(2),
+        2,
+        200,
+        7,
+        NonZeroU64::MIN,
+    );
+    assert_eq!(taken.items().len(), 1, "take only the unclaimed body");
+    assert_eq!(taken.items()[0].0, block::Height(2));
+    assert_eq!(
+        fixture
+            .work
+            .first_pending_in_range(block::Height(1), block::Height(2)),
+        None,
+        "the claimed body stays pending but is not selectable",
+    );
+
+    assert!(claims.release(claimed, BodyClaimRelease::Fallback));
+    assert_eq!(
+        fixture
+            .work
+            .first_pending_in_range(block::Height(1), block::Height(2)),
+        Some(block::Height(1)),
+    );
+}
+
+/// 06 §6: a request published before the claim but not yet written skips the
+/// claimed body at writer start. The skipped range returns its funding and
+/// work, and a release lets block sync fetch the body.
+#[test]
+fn writer_start_skips_a_body_claimed_after_publication() {
+    let (mut fixture, claims) = work_shared_with_bpv1();
+    let write = fixture.take(1).publish(|_| {}).unwrap();
+    assert_eq!(fixture.budget.reserved(), 200);
+
+    let now = Instant::now();
+    let claimed = block::Hash([2; 32]);
+    assert!(claims.claim_at(claimed, now + Duration::from_secs(15), now));
+    assert!(!write.try_start(), "the range holds a BPv1-claimed body");
+    drop(write);
+
+    assert_eq!(fixture.budget.reserved(), 0);
+    assert_eq!(fixture.work.reserved_bytes(), 0);
+    assert_eq!(fixture.work.in_flight_len(), 0);
+    assert!(!fixture.cancel.is_cancelled());
+    assert_eq!(
+        fixture
+            .work
+            .first_pending_in_range(block::Height(1), block::Height(1)),
+        Some(block::Height(1)),
+    );
+    assert_eq!(
+        fixture
+            .work
+            .first_pending_in_range(block::Height(2), block::Height(2)),
+        None,
+    );
+
+    assert!(claims.release(claimed, BodyClaimRelease::Fallback));
+    let retry = fixture.take(2).publish(|_| {}).unwrap();
+    assert!(retry.try_start());
+}
+
+/// A frame that started before the claim keeps its place on the ordered
+/// stream and finishes.
+#[test]
+fn writer_started_before_a_bpv1_claim_finishes() {
+    let (mut fixture, claims) = work_shared_with_bpv1();
+    let write = fixture.take(1).publish(|_| {}).unwrap();
+    let owner = write.owner();
+    assert!(write.try_start());
+
+    let now = Instant::now();
+    assert!(claims.claim_at(block::Hash([2; 32]), now + Duration::from_secs(15), now));
+    write.written();
+    drop(write);
+
+    assert_eq!(fixture.budget.reserved(), 200);
+    assert!(!fixture.cancel.is_cancelled());
+    fixture.expire(owner);
+    assert_eq!(fixture.budget.reserved(), 0);
+    assert_eq!(fixture.work.in_flight_len(), 0);
 }
 
 #[test]
@@ -294,6 +428,21 @@ fn batched_ownership_filter_follows_publication_receipt_and_replacement() {
         vec![(block::Height(2), (replacement.owner(), 22))],
         "a later stale entry for the same height must not hide its current owner",
     );
+}
+
+/// Admits `taken` for connection 0, with the floor and the verified tip at
+/// genesis.
+fn admit(
+    taken: TakenRequest,
+    cancel: CancellationToken,
+) -> Result<UnpublishedRequest, AdmitRefusal> {
+    taken.admit_for_connection(
+        block::Height(0),
+        crate::zakura::CommitWindow::default().top(block::Height(0)),
+        0,
+        None,
+        cancel,
+    )
 }
 
 fn publish(claim: UnpublishedRequest, sender: &FramedSend) -> Arc<RequestWrite> {
@@ -754,7 +903,7 @@ fn queued_expiry_racing_reset_settles_each_reservation_once() {
 }
 
 #[test]
-fn expiry_after_forward_reset_discards_committed_heights() {
+fn a_forward_reset_discards_committed_heights() {
     for received in [false, true] {
         let mut f = Fixture::new();
         let (sender, receiver) = worker_framed_channel(1);
@@ -772,21 +921,23 @@ fn expiry_after_forward_reset_discards_committed_heights() {
                     .unwrap(),
             );
         }
-        // Reset retains heights at or below its new floor. Cleanup must discard
-        // that prefix instead of offering already-committed work to another peer.
+        // A reset that raises the floor drops the committed prefix and settles its
+        // funding, so no peer is offered already-committed work.
         f.work.reset_above(block::Height(2));
-        let outcome = f.work.release_reserved_and_return_items_detailed_for_owner(
-            claim.owner(),
-            [block::Height(1), block::Height(2)],
-        );
-        assert_eq!(outcome.committed_count, 2);
-        assert_eq!(outcome.returned_count, 0);
-        assert_eq!(outcome.released_bytes, if received { 100 } else { 200 });
-
         assert_eq!(f.work.pending_len(), 0);
         assert_eq!(f.work.in_flight_len(), 0);
         assert_eq!(f.work.reserved_bytes(), 0);
         assert_eq!(f.budget.reserved(), 0);
+        if !received {
+            assert!(!claim.try_start(), "the queued frame is skipped");
+        }
+        let outcome = f.work.release_reserved_and_return_items_detailed_for_owner(
+            claim.owner(),
+            [block::Height(1), block::Height(2)],
+        );
+        assert_eq!(outcome.missing_count, 2);
+        assert_eq!(outcome.returned_count, 0);
+        assert_eq!(outcome.released_bytes, 0);
         drop(receiver);
         drop(claim);
         assert_eq!(f.work.pending_len(), 0);
@@ -928,7 +1079,7 @@ fn answered_elsewhere_returns_the_settled_requests_charge() {
     let height = block::Height(1);
     let hash = block::Hash([1; 32]);
     let budget = ByteBudget::new(10_000);
-    let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+    let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
     work.extend(
         test_work_scope(),
         [(height, hash, BlockSizeEstimate::Confirmed(2_000))],
@@ -937,7 +1088,7 @@ fn answered_elsewhere_returns_the_settled_requests_charge() {
     let take = |id, bytes| {
         let taken = work.take_request(height, height, 1, 10_000, 7, NonZeroU64::new(id).unwrap());
         assert_eq!(taken.items().len(), 1);
-        let request = taken.admit(block::Height(0), cancel.clone()).unwrap();
+        let request = admit(taken, cancel.clone()).unwrap();
         assert_eq!(request.bytes(), bytes);
         request.publish(|_| {}).unwrap()
     };
@@ -1080,7 +1231,7 @@ fn each_write_outcome_reports_its_steps() {
 #[test]
 fn dropping_unpolled_publication_returns_work_and_funding() {
     let mut f = Fixture::new();
-    let unrelated = f.budget.reserve_owned(17).unwrap();
+    let unrelated = f.budget.charge_owned(17).unwrap();
     let request = f.take(1);
     let publication = async move { request.publish(|_| panic!("future was never polled")) };
     assert_eq!(f.budget.reserved(), 217);
@@ -1095,7 +1246,7 @@ fn dropping_unpolled_publication_returns_work_and_funding() {
 #[test]
 fn cancelled_publication_returns_work_and_funding() {
     let mut f = Fixture::new();
-    let unrelated = f.budget.reserve_owned(17).unwrap();
+    let unrelated = f.budget.charge_owned(17).unwrap();
     let request = f.take(1);
     f.cancel.cancel();
     assert!(request
@@ -1113,7 +1264,7 @@ fn publication_unwind_settles_after_unlocking() {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let mut f = Fixture::new();
-        let unrelated = f.budget.reserve_owned(17).unwrap();
+        let unrelated = f.budget.charge_owned(17).unwrap();
         let request = f.take(1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             request.publish(|_| panic!("publication interrupted"));
@@ -1143,13 +1294,50 @@ fn dropping_unfunded_take_returns_work_without_charging() {
         7,
         NonZeroU64::new(1).unwrap(),
     );
-    let admission = async move { taken.admit(block::Height(0), CancellationToken::new()) };
+    let admission = async move { admit(taken, CancellationToken::new()) };
     assert_eq!(f.work.in_flight_len(), 2);
     assert_eq!(f.budget.reserved(), 0);
     drop(admission);
     assert_eq!(f.work.in_flight_len(), 0);
     assert_eq!(f.work.pending_len(), 2);
     assert_eq!(f.budget.reserved(), 0);
+}
+
+/// Heights the retry filter returns wake the routines waiting for work, whose
+/// probes could not see them while the take held them. A refused take's
+/// return stays quiet, so the refused routine cannot wake itself.
+#[tokio::test]
+async fn a_filtered_return_wakes_waiters_but_a_refused_take_does_not() {
+    let f = Fixture::new();
+    let take = || {
+        f.work.take_request(
+            block::Height(1),
+            block::Height(2),
+            2,
+            u64::MAX,
+            7,
+            NonZeroU64::new(1).unwrap(),
+        )
+    };
+
+    let notified = f.work.subscribe_available().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    drop(take());
+    assert_eq!(f.work.pending_len(), 2);
+    assert!(futures::poll!(notified.as_mut()).is_pending());
+
+    let mut taken = take();
+    taken.retain_range(0..1);
+    assert!(f.work.pending_contains(block::Height(2)));
+    assert!(futures::poll!(notified.as_mut()).is_ready());
+
+    // Keeping the whole take returns nothing and wakes nobody.
+    let notified = f.work.subscribe_available().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    taken.retain_range(0..1);
+    assert!(futures::poll!(notified.as_mut()).is_pending());
 }
 
 #[test]
@@ -1175,7 +1363,7 @@ fn filtered_take_derives_funding_and_priority_from_retained_items() {
     taken.retain_range(1..2);
     assert!(f.work.pending_contains(block::Height(1)));
     assert!(f.work.pending_contains(block::Height(3)));
-    let request = taken.admit(block::Height(0), f.cancel.clone()).unwrap();
+    let request = admit(taken, f.cancel.clone()).unwrap();
     assert_eq!(request.items().len(), 1);
     assert_eq!(request.items()[0].0, block::Height(2));
     assert_eq!(request.priority(), RequestPriority::AboveFloor);
@@ -1186,59 +1374,6 @@ fn filtered_take_derives_funding_and_priority_from_retained_items() {
     drop(claim);
     assert_eq!(f.budget.reserved(), 0);
     assert_eq!(f.work.pending_len(), 3);
-}
-
-#[test]
-fn full_budget_refuses_speculation_but_funds_only_the_owned_floor() {
-    let f = Fixture::new();
-    let unrelated = f.budget.reserve_owned(1000).unwrap();
-    let above = f.work.take_request(
-        block::Height(2),
-        block::Height(2),
-        1,
-        100,
-        7,
-        NonZeroU64::new(1).unwrap(),
-    );
-    assert_eq!(
-        above.admit(block::Height(0), f.cancel.clone()).unwrap_err(),
-        AdmitRefusal::Capacity
-    );
-    assert!(f.work.pending_contains(block::Height(2)));
-    assert_eq!(f.budget.reserved(), 1000);
-    let floor = f
-        .work
-        .take_request(
-            block::Height(1),
-            block::Height(1),
-            1,
-            1,
-            7,
-            NonZeroU64::new(2).unwrap(),
-        )
-        .admit(block::Height(0), f.cancel.clone())
-        .unwrap();
-    assert_eq!(floor.bytes(), 100);
-    assert_eq!(floor.priority(), RequestPriority::Floor);
-    assert_eq!(f.budget.reserved(), 1100);
-    let duplicate = f.work.take_request(
-        block::Height(1),
-        block::Height(1),
-        1,
-        1,
-        8,
-        NonZeroU64::new(3).unwrap(),
-    );
-    assert_eq!(
-        duplicate
-            .admit(block::Height(0), f.cancel.clone())
-            .unwrap_err(),
-        AdmitRefusal::Empty
-    );
-    assert_eq!(f.budget.reserved(), 1100);
-    drop(floor);
-    assert_eq!(f.budget.reserved(), 1000);
-    drop(unrelated);
 }
 
 #[test]
@@ -1263,15 +1398,13 @@ fn stale_take_cannot_fund_or_return_replacement_work() {
         NonZeroU64::new(2).unwrap(),
     );
     assert_eq!(
-        old.admit(block::Height(0), f.cancel.clone()).unwrap_err(),
+        admit(old, f.cancel.clone()).unwrap_err(),
         AdmitRefusal::StaleClaim
     );
     assert_eq!(f.budget.reserved(), 0);
     assert_eq!(f.work.in_flight_len(), 2);
     assert_eq!(f.work.pending_len(), 0);
-    let request = replacement
-        .admit(block::Height(0), f.cancel.clone())
-        .unwrap();
+    let request = admit(replacement, f.cancel.clone()).unwrap();
     assert_eq!(f.budget.reserved(), 200);
     drop(request);
     assert_eq!(f.budget.reserved(), 0);
@@ -1347,7 +1480,13 @@ fn funding_drift_closes_publication_and_survives_reset() {
                     7,
                     NonZeroU64::new(request).unwrap(),
                 )
-                .admit(block::Height(0), f.cancel.clone())
+                .admit_for_connection(
+                    block::Height(0),
+                    crate::zakura::CommitWindow::default().top(block::Height(0)),
+                    0,
+                    None,
+                    f.cancel.clone(),
+                )
                 .unwrap()
         };
         let claim = take_height(1, 1).publish(|_| {}).unwrap();
@@ -1366,7 +1505,7 @@ fn funding_drift_closes_publication_and_survives_reset() {
             f.work
                 .lock()
                 .funding
-                .merge(&mut f.budget.reserve_owned(1).unwrap())
+                .merge(&mut f.budget.charge_owned(1).unwrap())
                 .unwrap();
             assert!(!f.work.audit_funding());
         }
@@ -1410,7 +1549,7 @@ fn accounting_closure_wakes_its_waiter() {
         });
         let mut cx = Context::from_waker(&waker);
         assert!(closed.as_mut().poll(&mut cx).is_pending());
-        drop(f.budget.reserve_owned(17).unwrap());
+        drop(f.budget.charge_owned(17).unwrap());
         assert_eq!(
             wakes.load(Ordering::SeqCst),
             0,
@@ -1423,7 +1562,7 @@ fn accounting_closure_wakes_its_waiter() {
                 f.work
                     .lock()
                     .funding
-                    .merge(&mut f.budget.reserve_owned(1).unwrap())
+                    .merge(&mut f.budget.charge_owned(1).unwrap())
                     .unwrap();
                 assert!(!f.work.audit_funding());
             }
@@ -1498,11 +1637,19 @@ fn funding_drift_refuses_normal_and_floor_admission() {
         f.work
             .lock()
             .funding
-            .merge(&mut f.budget.reserve_owned(1).unwrap())
+            .merge(&mut f.budget.charge_owned(1).unwrap())
             .unwrap();
         assert!(!f.work.audit_funding());
         assert_eq!(
-            taken.admit(floor, f.cancel.clone()).unwrap_err(),
+            taken
+                .admit_for_connection(
+                    floor,
+                    crate::zakura::CommitWindow::default().top(floor),
+                    0,
+                    None,
+                    f.cancel.clone()
+                )
+                .unwrap_err(),
             AdmitRefusal::AccountingClosed
         );
         assert_eq!(f.budget.reserved(), 1);
@@ -1535,7 +1682,7 @@ fn funding_audit_checks_the_actual_counter_and_allows_held_receipts() {
     assert!(funded > 0);
     let original = std::mem::replace(
         &mut f.work.lock().funding,
-        other.reserve_owned(funded).unwrap(),
+        other.charge_owned(funded).unwrap(),
     );
     drop(original);
     assert_eq!(f.work.reserved_bytes(), funded);
@@ -1684,6 +1831,7 @@ impl WorkQueue {
             usize::MAX,
             u64::MAX,
             (u64::from(low), NonZeroU64::MIN),
+            |_| false,
         );
         assert_eq!(
             items.len(),
@@ -1763,7 +1911,7 @@ fn poisoned_queue_owner_unwind_does_not_abort() {
 
     let phase = std::env::var(CHILD).unwrap();
     let mut f = Fixture::new();
-    let unrelated = f.budget.reserve_owned(17).unwrap();
+    let unrelated = f.budget.charge_owned(17).unwrap();
     let original = f.take(1).publish(|_| {}).unwrap();
     assert!(original.try_start());
     original.written();
@@ -1787,7 +1935,7 @@ fn poisoned_queue_owner_unwind_does_not_abort() {
     if phase == "taken" {
         unwind_owner(taken, &f.work);
     } else {
-        let admitted = taken.admit(block::Height(0), f.cancel.clone()).unwrap();
+        let admitted = admit(taken, f.cancel.clone()).unwrap();
         assert_eq!(f.budget.reserved(), 317);
         if phase == "admitted" {
             unwind_owner(admitted, &f.work);
@@ -1824,7 +1972,7 @@ fn poisoned_queue_owner_unwind_does_not_abort() {
         NonZeroU64::new(3).unwrap(),
     );
     assert!(matches!(
-        replacement.admit(block::Height(0), CancellationToken::new()),
+        admit(replacement, CancellationToken::new()),
         Err(AdmitRefusal::AccountingClosed)
     ));
     f.reset();

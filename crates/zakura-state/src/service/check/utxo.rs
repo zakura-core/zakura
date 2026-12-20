@@ -9,14 +9,11 @@ use zakura_chain::{
 
 use crate::{
     constants::MIN_TRANSPARENT_COINBASE_MATURITY,
-    service::{
-        finalized_state::ZakuraDb,
-        non_finalized_state::{SharedMap, SpendingTransactionId},
-    },
+    service::{finalized_state::ZakuraDb, non_finalized_state::Chain},
     ParentUtxos, SemanticallyVerifiedBlock,
     ValidateContextError::{
         self, DuplicateTransparentSpend, EarlyTransparentSpend, ImmatureTransparentCoinbaseSpend,
-        MissingTransparentOutput, UnshieldedTransparentCoinbaseSpend,
+        MissingTransparentOutput, TransparentSpendKindMismatch, UnshieldedTransparentCoinbaseSpend,
     },
 };
 
@@ -36,22 +33,15 @@ use crate::{
 /// - spends of UTXOs that were never created in this chain,
 ///
 /// Invalid spends:
+/// - a legacy input spending a post-quantum (PQ) coin, or a PQ input a legacy coin,
 /// - spends of an immature transparent coinbase output,
 /// - unshielded spends of a transparent coinbase output.
 ///
-/// `non_finalized_chain_created_utxos` includes outputs that were later spent
-/// by the non-finalized chain. `non_finalized_chain_spent_utxos` takes
-/// precedence over it.
-///
-/// The chain lookups must describe the chain ending at the block's parent. Spends found in
-/// [`SemanticallyVerifiedBlock::parent_utxos`] for that parent skip them, because the state
-/// already found those outputs unspent in that chain.
-pub fn transparent_spend<'chain>(
+/// `non_finalized_chain` is the parent chain the block extends, if the parent isn't the
+/// finalized tip.
+pub(crate) fn transparent_spend(
     semantically_verified: &SemanticallyVerifiedBlock,
-    non_finalized_chain_created_utxos: impl Fn(
-        &transparent::OutPoint,
-    ) -> Option<&'chain transparent::OrderedUtxo>,
-    non_finalized_chain_spent_utxos: &SharedMap<transparent::OutPoint, SpendingTransactionId>,
+    non_finalized_chain: Option<&Chain>,
     finalized_state: &ZakuraDb,
 ) -> Result<HashMap<transparent::OutPoint, transparent::OrderedUtxo>, ValidateContextError> {
     let mut block_spends = HashMap::new();
@@ -67,21 +57,38 @@ pub fn transparent_spend<'chain>(
     {
         // Coinbase inputs represent new coins,
         // so there are no UTXOs to mark as spent.
+        //
+        // Legacy and post-quantum (PQ) inputs spend from one UTXO set, each flagged with
+        // whether it is a PQ input.
         let spends = transaction
             .inputs()
             .iter()
-            .filter_map(transparent::Input::outpoint);
+            .filter_map(transparent::Input::outpoint)
+            .map(|outpoint| (outpoint, false))
+            .chain(
+                transaction
+                    .pq_inputs()
+                    .iter()
+                    .map(|input| (input.outpoint, true)),
+            );
 
-        for spend in spends {
+        for (spend, pq_input) in spends {
             let utxo = transparent_spend_chain_order(
                 spend,
                 spend_tx_index_in_block,
                 &semantically_verified.new_outputs,
                 parent_utxos,
-                &non_finalized_chain_created_utxos,
-                non_finalized_chain_spent_utxos,
+                non_finalized_chain,
                 finalized_state,
             )?;
+
+            // A legacy input may spend only a legacy coin, and a PQ input only a PQ coin.
+            if utxo.utxo.is_pq() != pq_input {
+                return Err(TransparentSpendKindMismatch {
+                    outpoint: spend,
+                    pq_input,
+                });
+            }
 
             // The state service returns UTXOs from pending blocks,
             // which can be rejected by later contextual checks.
@@ -143,15 +150,12 @@ pub fn transparent_spend<'chain>(
 /// > or a previous transaction in the same block.
 ///
 /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
-fn transparent_spend_chain_order<'chain>(
+fn transparent_spend_chain_order(
     spend: transparent::OutPoint,
     spend_tx_index_in_block: usize,
     block_new_outputs: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
     parent_utxos: Option<&ParentUtxos>,
-    non_finalized_chain_created_utxos: &impl Fn(
-        &transparent::OutPoint,
-    ) -> Option<&'chain transparent::OrderedUtxo>,
-    non_finalized_chain_spent_utxos: &SharedMap<transparent::OutPoint, SpendingTransactionId>,
+    non_finalized_chain: Option<&Chain>,
     finalized_state: &ZakuraDb,
 ) -> Result<transparent::OrderedUtxo, ValidateContextError> {
     if let Some(output) = block_new_outputs.get(&spend) {
@@ -177,7 +181,7 @@ fn transparent_spend_chain_order<'chain>(
         return Ok(output.clone());
     }
 
-    if non_finalized_chain_spent_utxos.contains_key(&spend) {
+    if non_finalized_chain.is_some_and(|chain| chain.spent_utxo(&spend).is_some()) {
         // reject the spend if its UTXO is already spent in the
         // non-finalized parent chain
         return Err(DuplicateTransparentSpend {
@@ -187,7 +191,8 @@ fn transparent_spend_chain_order<'chain>(
     }
 
     // This lookup is unspent because the spent index was checked first.
-    non_finalized_chain_created_utxos(&spend)
+    non_finalized_chain
+        .and_then(|chain| chain.created_ordered_utxo(&spend))
         .cloned()
         // TODO: if finalized UTXO disk reads show up in profiles, fetch missing
         // UTXOs in parallel.

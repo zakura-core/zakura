@@ -1,7 +1,10 @@
 use zakura_node_services::block_memory::DecodedBlockPool;
 use zakura_rt::sync::{atomic::AtomicU64, Mutex};
 
+use crate::zakura::memory::{Consumer, MemoryPool, OperatorCap};
+
 use super::{
+    admission::min_rate_transfer_time,
     bbr::{rounded_usize, BbrState},
     config::*,
     request::*,
@@ -44,6 +47,74 @@ pub(super) struct NeededBlocksQueryFailure {
     pub(super) scope: zakura_header_chain::BodyWorkAuthority,
 }
 
+/// Block sync's leases from the node-wide memory pool (`02 §3–5`).
+///
+/// Requests above the commit window, and the bodies that answer them, lease
+/// from `Consumer::BlockSync`. Commit-window requests lease from the reserved
+/// `Consumer::Consensus`. GetBlocks output leases from serving's per-peer pool.
+#[derive(Clone, Debug)]
+pub struct BlockSyncMemory {
+    pub(super) pool: MemoryPool,
+    /// An optional ceiling that lowers the derived look-ahead cap.
+    pub(super) look_ahead_cap: Option<u64>,
+    /// Whether an operator set `Consumer::BlockSync`'s cap. The plan sizes
+    /// the pool with that cap, and the sequencer keeps it rather than
+    /// sizing the cap from throughput (`02 §8`).
+    pub(super) operator_capped: bool,
+}
+
+impl BlockSyncMemory {
+    /// Block sync's memory from the node's `pool`.
+    pub fn new(pool: MemoryPool, look_ahead_cap: Option<u64>) -> Self {
+        Self {
+            pool,
+            look_ahead_cap,
+            operator_capped: false,
+        }
+    }
+
+    /// This memory under the operator caps of the plan that built its pool.
+    /// An operator cap on `Consumer::BlockSync` holds for the node's life.
+    pub fn with_operator_caps(mut self, caps: &[OperatorCap]) -> Self {
+        self.operator_capped = caps.iter().any(|cap| cap.consumer == Consumer::BlockSync);
+        self
+    }
+
+    /// Block sync's memory on the plan a default Mainnet node sizes at
+    /// `budget_b`, built by the plan and pool constructors the node uses.
+    #[cfg(any(test, zakura_sim, feature = "zakura-testkit"))]
+    pub fn for_default_node(budget_b: u64) -> Self {
+        let config = crate::Config::default();
+        let plan = crate::zakura::memory::MemoryPlan::size(budget_b, &config, &config.network)
+            .expect("a default node's plan fits the test budget");
+        Self::new(plan.build_pool(), None).with_operator_caps(&plan.operator_caps)
+    }
+
+    /// Block sync's memory on a pool that reserves `consensus` bytes and caps
+    /// block sync at `block_sync` bytes, for tests and fuzzers that bound
+    /// block sync's leases. `observer` sees the pool's lease events.
+    #[cfg(any(test, zakura_sim))]
+    pub fn with_block_bytes(
+        consensus: u64,
+        block_sync: u64,
+        observer: Option<std::sync::Arc<dyn crate::zakura::memory::PoolObserver>>,
+    ) -> Self {
+        use crate::zakura::memory::{Consumer, ConsumerSpec, PoolConfig};
+        let config = PoolConfig::new(consensus.saturating_add(block_sync.saturating_mul(2)), 0)
+            .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(consensus))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, block_sync, 1))
+            .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, block_sync, 1))
+            .with_serving_per_peer_cap(block_sync);
+        Self::new(MemoryPool::new(config).with_observer(observer), None)
+    }
+
+    /// Block sync's memory on a 16 GiB default node's plan, for tests.
+    #[cfg(any(test, zakura_sim, feature = "zakura-testkit"))]
+    pub fn for_tests() -> Self {
+        Self::for_default_node(16 << 30)
+    }
+}
+
 /// Startup inputs for the dependency-neutral block-sync reactor.
 #[derive(Clone, Debug)]
 pub struct BlockSyncStartup {
@@ -72,6 +143,16 @@ pub struct BlockSyncStartup {
     /// above it is capped at `BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES` of
     /// decoded blocks. `None` keeps the count-only window.
     pub max_checkpoint_height: Option<block::Height>,
+    /// Where the commit window ends above the verified tip.
+    /// [`Self::with_checkpoints`] sets it from the same checkpoint list as
+    /// `max_checkpoint_height`.
+    pub commit_window: super::admission::CommitWindow,
+    /// Optional shared body-claim set owned with BPv1.
+    /// Native block sync skips any hash with an unexpired claim and re-queries
+    /// when a claim releases with `Fallback` or expires.
+    pub body_claims: Option<zakura_node_services::body_claims::SharedBodyClaims>,
+    /// Block sync's leases from the node-wide memory pool.
+    pub memory: BlockSyncMemory,
     /// Receives block sync's events in test and simulator builds.
     #[cfg(any(test, zakura_sim))]
     pub observer: super::block_sync_observe::ObserverSlot,
@@ -87,6 +168,7 @@ impl BlockSyncStartup {
         header_tip: watch::Receiver<(block::Height, block::Hash)>,
         decoded_pool: DecodedBlockPool,
         config: ZakuraBlockSyncConfig,
+        memory: BlockSyncMemory,
     ) -> Self {
         Self {
             body_retention: None,
@@ -101,6 +183,9 @@ impl BlockSyncStartup {
             state_queries_enabled: true,
             trace: ZakuraTrace::noop(),
             max_checkpoint_height: None,
+            commit_window: Default::default(),
+            body_claims: None,
+            memory,
             #[cfg(any(test, zakura_sim))]
             observer: Default::default(),
         }
@@ -115,6 +200,7 @@ impl BlockSyncStartup {
         committed_views: watch::Receiver<Option<zakura_header_chain::CommittedHeaderChainView>>,
         decoded_pool: DecodedBlockPool,
         config: ZakuraBlockSyncConfig,
+        memory: BlockSyncMemory,
     ) -> Self {
         Self {
             body_retention: None,
@@ -129,9 +215,22 @@ impl BlockSyncStartup {
             state_queries_enabled: true,
             trace: ZakuraTrace::noop(),
             max_checkpoint_height: None,
+            commit_window: Default::default(),
+            body_claims: None,
+            memory,
             #[cfg(any(test, zakura_sim))]
             observer: Default::default(),
         }
+    }
+
+    /// Attach a shared [`zakura_node_services::body_claims::SharedBodyClaims`] set
+    /// so native block sync skips BPv1-claimed bodies until fallback release or expiry.
+    pub fn with_body_claims(
+        mut self,
+        body_claims: zakura_node_services::body_claims::SharedBodyClaims,
+    ) -> Self {
+        self.body_claims = Some(body_claims);
+        self
     }
 
     /// Attach the storage-owned retained-body floor and the network's genesis hash.
@@ -151,6 +250,19 @@ impl BlockSyncStartup {
         self
     }
 
+    /// Verify with `checkpoints`. The submission window's decoded cap applies
+    /// above the last listed checkpoint. The commit window ends at the next
+    /// listed checkpoint above the verified tip, or
+    /// `SEMANTIC_COMMIT_WINDOW_BLOCKS` above the tip past the last one.
+    pub fn with_checkpoints(
+        mut self,
+        checkpoints: Arc<zakura_chain::parameters::checkpoint::list::CheckpointList>,
+    ) -> Self {
+        self.max_checkpoint_height = Some(checkpoints.max_height());
+        self.commit_window = super::admission::CommitWindow::new(checkpoints);
+        self
+    }
+
     /// Serve GetBlocks from `source`. Without one, every request ends with
     /// `RangeUnavailable`.
     pub fn with_range_source(mut self, source: Arc<dyn BlockRangeSource>) -> Self {
@@ -158,7 +270,10 @@ impl BlockSyncStartup {
         self
     }
 
-    pub(super) fn inert(config: ZakuraBlockSyncConfig) -> Result<Self, BlockSyncStartError> {
+    pub(super) fn inert(
+        config: ZakuraBlockSyncConfig,
+        memory: BlockSyncMemory,
+    ) -> Result<Self, BlockSyncStartError> {
         let decoded_pool = config
             .decoded_block_pool(0)
             .map_err(BlockSyncStartError::InvalidConfig)?;
@@ -179,6 +294,9 @@ impl BlockSyncStartup {
             state_queries_enabled: false,
             trace: ZakuraTrace::noop(),
             max_checkpoint_height: None,
+            commit_window: Default::default(),
+            body_claims: None,
+            memory,
             #[cfg(any(test, zakura_sim))]
             observer: Default::default(),
         })
@@ -487,11 +605,18 @@ pub(super) struct BlockSyncState {
 
 impl BlockSyncState {
     pub(super) fn new(startup: &BlockSyncStartup) -> Self {
-        let budget = ByteBudget::new(startup.config.inflight_block_bytes());
+        // The budget is the request owners' settlement ledger (03 §4). The
+        // pool bounds the bytes, so the ledger has no limit of its own.
+        let budget = ByteBudget::new(u64::MAX);
         #[cfg(any(test, zakura_sim))]
         let budget = budget.with_observer(startup.observer.budget_observer());
-        let work_queue = WorkQueue::new(startup.frontiers.verified_block_tip, budget)
-            .with_owner_cap(startup.config.owner_reservation_cap());
+        let work_queue = WorkQueue::new(
+            startup.frontiers.verified_block_tip,
+            budget,
+            startup.memory.pool.clone(),
+        )
+        .with_owner_cap(startup.config.owner_reservation_cap())
+        .with_body_claims(startup.body_claims.clone());
         #[cfg(any(test, zakura_sim))]
         let work_queue = work_queue.with_observer(startup.observer.clone());
         let work_queue = Arc::new(work_queue);
@@ -533,11 +658,13 @@ pub(super) struct DownloadWindow {
     cwnd_unit: CwndUnit,
     /// Request-count cap used while byte-cwnd has no fresh BDP sample.
     pub(super) startup_request_cap: usize,
-    /// Deadline by which an active peer must send another accepted full block.
-    pub(super) block_liveness_deadline: Option<Instant>,
-    /// Whether the current no-progress episode already spent its one congestion
-    /// grace. Block progress and disarm start a new episode.
-    liveness_grace_used: bool,
+    /// The episode's start plus its fixed allowance. The liveness deadline adds
+    /// the transfer time of the next owed body, so returned and completed
+    /// ranges stop counting at once. See [`Self::block_liveness_deadline`].
+    pub(super) liveness_base_deadline: Option<Instant>,
+    /// The congestion grace the current no-progress episode spent, if any.
+    /// Block progress and disarm start a new episode.
+    liveness_grace: Option<Duration>,
     /// Last time this peer was sent a block-body request.
     pub(super) last_request_at: Option<Instant>,
     /// Last time this peer sent an accepted full block body.
@@ -567,8 +694,8 @@ impl DownloadWindow {
             startup_request_cap: usize::try_from(config.initial_inflight_requests)
                 .unwrap_or(usize::MAX)
                 .max(1),
-            block_liveness_deadline: None,
-            liveness_grace_used: false,
+            liveness_base_deadline: None,
+            liveness_grace: None,
             last_request_at: None,
             last_block_at: None,
             requests_without_block_progress: 0,
@@ -875,26 +1002,57 @@ impl DownloadWindow {
         }
     }
 
-    pub(super) fn arm_liveness(&mut self, now: Instant, timeout: Duration) {
+    /// Count the request just issued. Only the first request starts the episode.
+    pub(super) fn arm_liveness(&mut self, now: Instant, allowance: Duration) {
         self.outstanding.charge_last_for_liveness();
         self.last_request_at = Some(now);
         self.requests_without_block_progress =
             self.requests_without_block_progress.saturating_add(1);
-        if self.block_liveness_deadline.is_none() {
-            self.block_liveness_deadline = Some(now + timeout);
-        }
+        self.liveness_base_deadline.get_or_insert(now + allowance);
     }
 
-    pub(super) fn note_block_progress(&mut self, now: Instant, timeout: Duration) {
+    /// The deadline by which the peer must send another accepted body: the
+    /// episode's base, plus the next owed body at
+    /// [`DEADLINE_MIN_BYTES_PER_SEC`](super::admission::DEADLINE_MIN_BYTES_PER_SEC),
+    /// plus any spent congestion grace.
+    ///
+    /// Responses share one ordered stream, so the next accepted body is at
+    /// most one protocol-maximum body away. Later owed bodies add no time, so
+    /// a silent peer cannot hold its episode open by taking new requests.
+    ///
+    /// Without the requester's figure, only `outstanding` counts. See
+    /// [`Self::block_liveness_deadline_owing`].
+    pub(super) fn block_liveness_deadline(&self) -> Option<Instant> {
+        self.block_liveness_deadline_owing(0)
+    }
+
+    /// [`Self::block_liveness_deadline`] where the peer still owes
+    /// `authorized` body bytes under its live response authorizations.
+    ///
+    /// A request that timed out leaves `outstanding`, but the requester still
+    /// accepts its body, and that body counts as progress. So the next body's
+    /// transfer time comes from the authorizations. Each outstanding request
+    /// is also authorized, so `outstanding` only covers a caller with no
+    /// requester.
+    pub(super) fn block_liveness_deadline_owing(&self, authorized: u64) -> Option<Instant> {
+        let next_body = self
+            .outstanding
+            .transfer_bytes()
+            .max(authorized)
+            .min(block::MAX_BLOCK_BYTES);
+        self.liveness_base_deadline.map(|base| {
+            base + min_rate_transfer_time(next_body) + self.liveness_grace.unwrap_or_default()
+        })
+    }
+
+    /// Start a new episode after an accepted body. Its deadline is
+    /// `allowance` plus the next owed body's transfer time.
+    pub(super) fn note_block_progress(&mut self, now: Instant, allowance: Duration) {
         self.last_block_at = Some(now);
         self.requests_without_block_progress = 0;
         self.outstanding.clear_liveness_charges();
-        self.liveness_grace_used = false;
-        self.block_liveness_deadline = if self.outstanding.is_empty() {
-            None
-        } else {
-            Some(now + timeout)
-        };
+        self.liveness_grace = None;
+        self.liveness_base_deadline = (!self.outstanding.is_empty()).then(|| now + allowance);
     }
 
     pub(super) fn disarm_liveness_after_progress_if_idle(&mut self) {
@@ -916,8 +1074,8 @@ impl DownloadWindow {
 
     /// End the no-progress episode, so the next one may spend a fresh grace.
     fn disarm_liveness(&mut self) {
-        self.block_liveness_deadline = None;
-        self.liveness_grace_used = false;
+        self.liveness_base_deadline = None;
+        self.liveness_grace = None;
     }
 
     /// Clear the probe streak after we return requests on our own initiative,
@@ -950,18 +1108,24 @@ impl DownloadWindow {
     /// Give a briefly congested writer time to deliver our queued request before
     /// parking the peer for not answering it. This spends the episode's one grace;
     /// the caller bounds its length.
-    pub(super) fn extend_liveness_deadline(&mut self, now: Instant, timeout: Duration) {
-        self.block_liveness_deadline = Some(now + timeout);
-        self.liveness_grace_used = true;
+    pub(super) fn extend_liveness_deadline(&mut self, timeout: Duration) {
+        self.liveness_grace = Some(timeout);
     }
 
     /// Whether the current no-progress episode has not yet spent its grace.
     pub(super) fn liveness_grace_available(&self) -> bool {
-        !self.liveness_grace_used
+        self.liveness_grace.is_none()
     }
 
+    #[cfg(test)]
     pub(super) fn check_liveness(&self, now: Instant) -> LivenessOutcome {
-        match self.block_liveness_deadline {
+        self.check_liveness_owing(now, 0)
+    }
+
+    /// Judge the liveness deadline at `now`, where the peer still owes
+    /// `authorized` body bytes; see [`Self::block_liveness_deadline_owing`].
+    pub(super) fn check_liveness_owing(&self, now: Instant, authorized: u64) -> LivenessOutcome {
+        match self.block_liveness_deadline_owing(authorized) {
             None => LivenessOutcome::Ok,
             // Defensive: a deadline that exists with no recorded request was never armed by
             // `arm_liveness` (which always sets `last_request_at`), so it was not actually
@@ -1028,6 +1192,8 @@ pub(super) enum WriteOutcome {
 #[derive(Clone, Debug)]
 pub(super) struct OutstandingBlockRange {
     pub(super) request: BlockRangeRequest,
+    /// The response-byte cap authorized when the request was issued.
+    pub(super) max_response_bytes: u32,
     pub(super) queued_at: Instant,
     pub(super) deadline: Instant,
     pub(super) delivery_snapshot: DeliverySnapshot,
@@ -1042,6 +1208,22 @@ pub(super) struct DeliverySnapshot {
 }
 
 impl OutstandingBlockRange {
+    /// Maximum serialized body bytes this request can still deliver: its
+    /// remaining response-byte authorization, capped by its remaining bodies at
+    /// the protocol's maximum body size.
+    pub(super) fn transfer_bytes(&self) -> u64 {
+        let remaining = self
+            .request
+            .expected_blocks
+            .len()
+            .saturating_sub(self.received.len());
+        // A request has at most MAX_BS_BLOCKS_PER_REQUEST heights, so the count fits.
+        let remaining = remaining as u64;
+        u64::from(self.max_response_bytes)
+            .saturating_sub(self.delivered_bytes)
+            .min(remaining * block::MAX_BLOCK_BYTES)
+    }
+
     /// Size estimates still reserved for unreceived heights.
     pub(super) fn reserved_bytes(&self) -> u64 {
         self.request
@@ -1230,7 +1412,6 @@ impl ThroughputMeter {
     }
 
     /// Keep frequent queue updates from draining an incomplete rate window.
-    #[cfg(feature = "sync-metrics")]
     pub(super) fn sample_at_interval(&mut self, now: Instant, interval: Duration) {
         if now.saturating_duration_since(self.window_start) >= interval {
             self.sample(now);
@@ -1262,6 +1443,99 @@ impl ThroughputMeter {
 
     pub(super) fn blocks_per_sec(&self) -> u64 {
         self.last_blocks_per_sec
+    }
+}
+
+/// Number of recent completed range-fetch durations retained for the node-wide
+/// p99 range-fetch-time measurement (`02 §4`).
+const RANGE_FETCH_LATENCY_WINDOW: usize = 256;
+
+/// How often the sequencer refreshes `Consumer::BlockSync`'s benefit cap.
+pub(super) const LOOK_AHEAD_CAP_TICK: Duration = Duration::from_secs(1);
+
+/// Per-tick decay of the smoothed commit rate: the peak loses `1/43` of
+/// itself each [`LOOK_AHEAD_CAP_TICK`], a half-life of about 30 seconds.
+const COMMIT_RATE_DECAY_DIVISOR: u64 = 43;
+
+/// `Consumer::BlockSync`'s benefit cap (`02 §4`):
+/// `sum(peer BBR cwnds) + 2 × commit_rate × p99_range_fetch_time`, floored at
+/// `DEFAULT_BS_BBR_MIN_CWND_BYTES`. The sequencer owns it and refreshes it on
+/// its own tick.
+///
+/// The commit rate is a decaying peak, so a floor stall that stops commits for
+/// a few seconds doesn't collapse the look-ahead that would end the stall.
+#[derive(Clone, Debug)]
+pub(super) struct LookAheadCap {
+    /// A ring of the last [`RANGE_FETCH_LATENCY_WINDOW`] completed range-fetch
+    /// durations, in microseconds.
+    fetch_samples_us: [u64; RANGE_FETCH_LATENCY_WINDOW],
+    fetch_samples: usize,
+    fetch_cursor: usize,
+    commit_rate_peak: u64,
+    /// An optional ceiling that lowers the derived look-ahead.
+    cap_override: Option<u64>,
+}
+
+impl LookAheadCap {
+    pub(super) fn new(cap_override: Option<u64>) -> Self {
+        Self {
+            fetch_samples_us: [0; RANGE_FETCH_LATENCY_WINDOW],
+            fetch_samples: 0,
+            fetch_cursor: 0,
+            commit_rate_peak: 0,
+            cap_override,
+        }
+    }
+
+    /// Record one completed block-range fetch (`O(1)`, zero allocation).
+    pub(super) fn record_fetch(&mut self, elapsed: Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.fetch_samples_us[self.fetch_cursor] = us;
+        self.fetch_cursor = (self.fetch_cursor + 1) % RANGE_FETCH_LATENCY_WINDOW;
+        if self.fetch_samples < RANGE_FETCH_LATENCY_WINDOW {
+            self.fetch_samples += 1;
+        }
+    }
+
+    /// Fold one tick's commit rate into the decaying peak, and return the
+    /// benefit cap for peers whose congestion windows sum to `sum_cwnd`.
+    pub(super) fn tick(&mut self, commit_bytes_per_sec: u64, sum_cwnd: u64) -> u64 {
+        let decayed = self.commit_rate_peak - self.commit_rate_peak / COMMIT_RATE_DECAY_DIVISOR;
+        self.commit_rate_peak = commit_bytes_per_sec.max(decayed);
+        sum_cwnd
+            .saturating_add(self.look_ahead_bytes())
+            .max(DEFAULT_BS_BBR_MIN_CWND_BYTES)
+    }
+
+    /// 99th percentile of the retained range-fetch durations, or `None` before
+    /// any range fetch has completed.
+    pub(super) fn p99_fetch_time(&self) -> Option<Duration> {
+        if self.fetch_samples == 0 {
+            return None;
+        }
+        let mut samples = self.fetch_samples_us;
+        let samples = &mut samples[..self.fetch_samples];
+        let rank = (self.fetch_samples.saturating_mul(99)).div_ceil(100);
+        let idx = rank.saturating_sub(1).min(self.fetch_samples - 1);
+        Some(Duration::from_micros(*samples.select_nth_unstable(idx).1))
+    }
+
+    /// The look-ahead from the commit-rate peak and the p99 range-fetch time
+    /// (`02 §4`): `2 × commit_rate × p99_range_fetch_time`, lowered by the
+    /// optional ceiling. Zero before any range fetch completed.
+    pub(super) fn look_ahead_bytes(&self) -> u64 {
+        let Some(p99) = self.p99_fetch_time() else {
+            return 0;
+        };
+        let raw = 2u128
+            .saturating_mul(u128::from(self.commit_rate_peak))
+            .saturating_mul(p99.as_micros())
+            / 1_000_000;
+        let derived = u64::try_from(raw).unwrap_or(u64::MAX);
+        match self.cap_override {
+            Some(cap) => derived.min(cap),
+            None => derived,
+        }
     }
 }
 

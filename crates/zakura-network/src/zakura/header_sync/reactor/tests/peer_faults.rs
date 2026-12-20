@@ -1,5 +1,11 @@
+use std::sync::Mutex as StdMutex;
+
 use super::*;
-use crate::zakura::{CloseCause, FramedRecv, SinkReject};
+use crate::zakura::{
+    header_sync::observe::{HeaderSyncObserver, ReactorEvent},
+    CloseCause, CloseOutcome, CloseRow, FramedRecv, SinkReject, ZAKURA_HEADER_SYNC_STREAM_VERSION,
+    ZAKURA_STREAM_HEADER_SYNC,
+};
 
 #[test]
 fn wrong_locator_ancestor_target_and_prepared_header_are_peer_attributable() {
@@ -261,7 +267,14 @@ fn header_peer_faults_disconnect_only_the_sending_session() {
                 continue;
             }
             assert_peer_violation(&mut actions, HeaderSyncMisbehavior::InvalidHeader);
-            assert_eq!(close_cause.get_or("missing"), "header_peer_fault");
+            assert_eq!(
+                close_cause.get(),
+                Some(CloseOutcome::fault(
+                    ZAKURA_STREAM_HEADER_SYNC,
+                    ZAKURA_HEADER_SYNC_STREAM_VERSION,
+                    CloseRow::HSYNC_CLOSE_33,
+                ))
+            );
             let start = v9::Cursor {
                 height: anchor.height,
                 hash: anchor.hash,
@@ -466,9 +479,25 @@ fn response_exceeding_its_owned_reservation_is_malformed_and_releases_capacity()
     );
 }
 
+/// Records every event its handle reports.
+#[derive(Debug, Default)]
+struct Reported(StdMutex<Vec<ReactorEvent>>);
+
+impl HeaderSyncObserver for Reported {
+    /// Keeps `event`.
+    fn observe(&self, event: ReactorEvent) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event);
+    }
+}
+
 /// Run the session reader on one page from `parent`, then on the inbound
-/// stream's end, for a session subscribed to `target` from `locators`.
+/// stream's end, for a session subscribed to `target` from `locators`,
+/// whose handle reports to `reported`.
 async fn read_page(
+    reported: &Arc<Reported>,
     tree: &v9::test_support::HeaderTree,
     target: zakura_header_chain::Frontier,
     locators: &[zakura_header_chain::Frontier],
@@ -482,8 +511,10 @@ async fn read_page(
         v9::{LeaseOwner, Publisher},
     };
 
-    let (handle, _actions, _reactor) = build_header_sync_reactor(startup(CancellationToken::new()))
-        .expect("the session reader fixture starts");
+    let (mut handle, _actions, _reactor) =
+        build_header_sync_reactor(startup(CancellationToken::new()))
+            .expect("the session reader fixture starts");
+    handle.credit_observer = Some(reported.clone());
     let peer = peer();
     let cancel = CancellationToken::new();
     let (send, _outbound) = framed_channel(8);
@@ -507,7 +538,7 @@ async fn read_page(
         },
         handle.page_limits,
         cancel.clone(),
-        None,
+        (None, None),
     );
     let page = encode_frame(&v9::RegtestMessage::Headers(Headers {
         subscription_id: open.subscription_id,
@@ -539,7 +570,9 @@ async fn read_page(
 
 /// The session reader ends the session as a protocol violation when a page
 /// claims a sent locator but its headers do not link, before the reactor or
-/// preparation sees the page. The same subscription admits the linked page.
+/// preparation sees the page, and reports the refusal to its handle's
+/// observer. The same subscription admits the linked page, reporting no
+/// refusal.
 #[tokio::test]
 async fn unlinked_page_ends_the_session_in_the_reader() {
     let mut tree = v9::test_support::HeaderTree::new();
@@ -547,11 +580,37 @@ async fn unlinked_page_ends_the_session_in_the_reader() {
     chain.extend(tree.extend(tree.genesis, 7));
     let (target, locators) = (chain[7], [chain[5], chain[0]]);
 
-    read_page(&tree, target, &locators, chain[5], &chain[6..8], true)
-        .await
-        .expect("the reader admits a linked page and ends with the stream");
+    let reported = Arc::new(Reported::default());
+    read_page(
+        &reported,
+        &tree,
+        target,
+        &locators,
+        chain[5],
+        &chain[6..8],
+        true,
+    )
+    .await
+    .expect("the reader admits a linked page and ends with the stream");
+    let refused = |reported: &Reported| {
+        reported
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| matches!(event, ReactorEvent::FrameRefused { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        refused(&reported),
+        Vec::new(),
+        "a linked page is no refusal"
+    );
 
+    let reported = Arc::new(Reported::default());
     let rejected = read_page(
+        &reported,
         &tree,
         target,
         &locators,
@@ -561,13 +620,22 @@ async fn unlinked_page_ends_the_session_in_the_reader() {
     )
     .await
     .expect_err("an unlinked page ends the session");
-    let SinkReject::Protocol(error) = rejected else {
+    let SinkReject::Protocol(row, error) = rejected else {
         panic!("an unlinked page is a protocol violation, got {rejected:?}");
     };
+    assert_eq!(row, CloseRow::HSYNC_CLOSE_15);
     assert_eq!(
         error.to_string(),
         "the headers do not link from the page parent",
         "the reader rejects the page for its linkage, not another rule"
+    );
+    let refused = refused(&reported);
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [ReactorEvent::FrameRefused { peer: refused_peer, .. }] if *refused_peer == peer()
+        ),
+        "the refusal is reported once, naming the peer: {refused:?}"
     );
 }
 
@@ -596,4 +664,93 @@ fn a_cooldown_without_a_current_session_is_published() {
         reactor.candidates.borrow().backed_off_node_ids,
         vec![node_id]
     );
+}
+
+/// hsync-19: the session reader sends a `Status` flood to the reactor at the
+/// meter's rate, each held `Status` at its exact token boundary, and the last
+/// one the peer sent always arrives.
+#[tokio::test(start_paused = true)]
+async fn the_session_reader_meters_a_status_flood() {
+    use crate::zakura::header_sync::{
+        config::REGTEST_HEADER_BYTES,
+        peer::run_peer,
+        v9::{LeaseOwner, Publisher, STATUS_CADENCE},
+    };
+
+    const FLOOD: u32 = 50;
+    let (handle, _actions, mut reactor) =
+        build_header_sync_reactor(startup(CancellationToken::new()))
+            .expect("the session reader fixture starts");
+    let peer = peer();
+    let cancel = CancellationToken::new();
+    let (send, _outbound) = framed_channel(8);
+    let session = PeerSession::from_parts(peer.clone(), send.clone(), cancel.clone());
+    let (publisher, publishing) = Publisher::spawn::<REGTEST_HEADER_BYTES>(
+        handle.port.clone(),
+        handle.serving.push(&peer),
+        send,
+        LeaseOwner {
+            peer: zakura_header_chain::SourceId::from_digest(peer.digest()),
+            session_id: session.session_id(),
+        },
+        handle.page_limits,
+        cancel.clone(),
+        (None, None),
+    );
+    let (inbound, recv) = framed_channel(usize::try_from(FLOOD).unwrap());
+    let start = Instant::now();
+    for height in 1..=FLOOD {
+        let target = zakura_header_chain::Frontier::new(
+            block::Height(height),
+            block::Hash([u8::try_from(height).unwrap(); 32]),
+        );
+        let status = v9::test_support::status::<REGTEST_HEADER_BYTES>(target);
+        inbound
+            .try_send(encode_frame(&v9::RegtestMessage::Status(status)).unwrap())
+            .expect("the inbound queue has room");
+    }
+    let reader = tokio::spawn(run_peer::<REGTEST_HEADER_BYTES>(
+        handle,
+        session,
+        publisher,
+        publishing,
+        recv,
+        cancel.clone(),
+    ));
+    let settle = || async {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let mut heights = Vec::new();
+    let mut drain = |reactor: &mut HeaderSyncReactor| {
+        while let Ok(event) = reactor.events.try_recv() {
+            if let Event::Status { status, .. } = event {
+                heights.push(status.selected_tip_height.0);
+            }
+        }
+        heights.clone()
+    };
+    settle().await;
+    // Two go back to back; the rest wait, and only the latest is kept.
+    assert_eq!(drain(&mut reactor), [1, 2]);
+    let due = start + STATUS_CADENCE.refill_interval;
+    tokio::time::advance(due - std::time::Duration::from_nanos(1) - Instant::now()).await;
+    settle().await;
+    assert_eq!(
+        drain(&mut reactor),
+        [1, 2],
+        "no Status goes before its token"
+    );
+    tokio::time::advance(std::time::Duration::from_nanos(1)).await;
+    settle().await;
+    assert_eq!(drain(&mut reactor), [1, 2, FLOOD], "the latest Status goes");
+    tokio::time::advance(STATUS_CADENCE.refill_interval * 4).await;
+    settle().await;
+    assert_eq!(drain(&mut reactor), [1, 2, FLOOD], "nothing else is held");
+    cancel.cancel();
+    reader
+        .await
+        .expect("the reader doesn't panic")
+        .expect("cancellation ends the reader cleanly");
 }

@@ -7,6 +7,7 @@ use std::{
     process::{Command, ExitStatus},
 };
 
+mod bounded_decode;
 mod header_conformance;
 mod header_fuzz;
 mod planted;
@@ -89,6 +90,15 @@ fn try_main() -> Result<(), BoxError> {
 
             rpc_artifacts::check(&repo_root()?)
         }
+        Some("check-bounded-decode") => {
+            if args.next().is_some() {
+                return Err(Box::new(UsageError(
+                    "`cargo xtask check-bounded-decode` does not accept arguments",
+                )));
+            }
+
+            bounded_decode::check(&repo_root()?)
+        }
         Some("check-rt-imports") => {
             if args.next().is_some() {
                 return Err(Box::new(UsageError(
@@ -104,7 +114,16 @@ fn try_main() -> Result<(), BoxError> {
                 args.next();
                 return planted::pilot(&repo_root()?, args);
             }
+            if args.peek().map(String::as_str) == Some("loop") {
+                args.next();
+                return planted::mutation_loop(&repo_root()?, args);
+            }
+            if args.peek().map(String::as_str) == Some("triage") {
+                args.next();
+                return planted::triage(args);
+            }
             let mut changed_since = None;
+            let mut store_changed = None;
             let mut property = None;
             let mut shard = None;
             let mut targets = false;
@@ -132,6 +151,16 @@ fn try_main() -> Result<(), BoxError> {
                         args.next()
                             .ok_or(UsageError("expected a revision after `--changed-since`"))?,
                     );
+                } else if arg == "--store-changed" {
+                    if store_changed.is_some() {
+                        return Err(Box::new(UsageError(
+                            "expected at most one `--store-changed`",
+                        )));
+                    }
+                    store_changed = Some(PathBuf::from(
+                        args.next()
+                            .ok_or(UsageError("expected a file after `--store-changed`"))?,
+                    ));
                 } else if property.is_none() {
                     property = Some(arg);
                 } else {
@@ -140,11 +169,22 @@ fn try_main() -> Result<(), BoxError> {
                     )));
                 }
             }
+            if store_changed.is_some() && changed_since.is_none() {
+                return Err(Box::new(UsageError(
+                    "`--store-changed` adds to `--changed-since`, which is missing",
+                )));
+            }
+            let changed = changed_since.as_deref().map(|rev| planted::Changed {
+                rev,
+                store: store_changed.as_deref(),
+            });
+            let store = planted::require_store()?;
             planted::run(
                 &repo_root()?,
+                &store,
                 property.as_deref(),
                 shard,
-                changed_since.as_deref(),
+                changed,
                 targets,
             )
         }
@@ -371,15 +411,36 @@ fn print_usage(output: &mut impl fmt::Write) -> fmt::Result {
     writeln!(output, "  cargo xtask generate-rpc-artifacts")?;
     writeln!(output, "  cargo xtask check-rpc-artifacts")?;
     writeln!(output, "  cargo xtask check-rt-imports")?;
+    writeln!(output, "  cargo xtask check-bounded-decode")?;
     writeln!(
         output,
         "  cargo xtask planted [--shard <index>/<count>] [--changed-since <rev>] [--targets] [<property-id>]"
     )?;
     writeln!(
         output,
-        "  cargo xtask planted pilot (sensitivity|discovery) --out <dir> [--work <dir>]"
+        "  cargo xtask planted pilot (sensitivity|discovery|feedback) --out <dir> [--work <dir>]"
+    )?;
+    writeln!(
+        output,
+        "      [--only <case-id>]... [--seed <n>]... [--arm on|off]..."
+    )?;
+    writeln!(
+        output,
+        "  cargo xtask planted pilot rescore --from <run's --out> --out <dir>"
     )?;
     writeln!(output, "      [--only <case-id>]... [--seed <n>]...")?;
+    writeln!(
+        output,
+        "  cargo xtask planted loop (--out <dir> | --list) [--work <dir>] [--cases <dir>] [--planted <prefix>]..."
+    )?;
+    writeln!(
+        output,
+        "      [--only <property-id>]... [--changed-since <rev>] [--jobs <n>] [--memory-max <bytes>|off]"
+    )?;
+    writeln!(
+        output,
+        "  cargo xtask planted triage --report <file> [--out <file>]"
+    )?;
     writeln!(
         output,
         "  cargo xtask record --sim <name> (--input <file> | --scenario <json> --plan <file>) --out <dir>"
@@ -395,7 +456,7 @@ fn print_usage(output: &mut impl fmt::Write) -> fmt::Result {
     writeln!(output, "  cargo xtask sim-versions --sim <name>")?;
     writeln!(
         output,
-        "  cargo xtask sim-seeds [--sim <name>] [--fixtures <dir>]... [--out <dir>] [--quarantine <dir>] [--report <file>]"
+        "  cargo xtask sim-seeds [--sim <name>] [--set <set>] [--out <dir>] [--report <file>]"
     )?;
     writeln!(output, "  cargo xtask sim-suite [--out <file>] [--frozen]")?;
     writeln!(output, "  cargo xtask sim-feedback")?;
@@ -422,7 +483,7 @@ fn print_usage(output: &mut impl fmt::Write) -> fmt::Result {
     )?;
     writeln!(
         output,
-        "  cargo xtask sim-targets --out <dir> [--target <name>]... [--sanitizer address|none]"
+        "  cargo xtask sim-targets --out <dir> [--target <name>]... [--sanitizer address|none] [--child-secs <s>]"
     )?;
     writeln!(output)?;
     writeln!(
@@ -462,11 +523,12 @@ fn print_usage(output: &mut impl fmt::Write) -> fmt::Result {
     writeln!(output)?;
     writeln!(
         output,
-        "Applies each bypass patch under qa/planted/ in a scratch worktree, and checks that"
+        "Applies each bypass patch under the QA store's qa/planted/ ($ZAKURA_QA_STORE) in a"
     )?;
+    writeln!(output, "scratch worktree, and checks that")?;
     writeln!(
         output,
-        "its committed input holds the property unpatched and violates exactly it patched."
+        "its seed or typed scenario holds the property unpatched and violates exactly it patched."
     )?;
     writeln!(
         output,
@@ -479,12 +541,21 @@ fn print_usage(output: &mut impl fmt::Write) -> fmt::Result {
     )?;
     writeln!(
         output,
-        "With --targets, it runs only the cases whose harness a simulator fuzz target runs, and"
+        "--store-changed <file> adds the store's changed paths, one per line, to those changes."
     )?;
     writeln!(
         output,
-        "also confirms each patched input through that target in fresh processes."
+        "With --targets, it runs only the fuzz-input cases whose harness a simulator fuzz target"
     )?;
+    writeln!(
+        output,
+        "runs, and also confirms each patched input through that target in fresh processes."
+    )?;
+    writeln!(
+        output,
+        "A typed case has no fuzz input, so --targets skips it, and every run replays its"
+    )?;
+    writeln!(output, "patched trace Exact in a fresh process instead.")?;
     writeln!(
         output,
         "`planted pilot` runs the mutation pilot's paired experiments on the cases of"
@@ -495,9 +566,44 @@ fn print_usage(output: &mut impl fmt::Write) -> fmt::Result {
     )?;
     writeln!(
         output,
-        "writes sensitivity.json or discovery.json to --out. Discovery runs only on a"
+        "writes sensitivity.json or discovery.json to --out. `feedback` runs discovery's"
     )?;
-    writeln!(output, "remote campaign host.")?;
+    writeln!(
+        output,
+        "campaigns over qa/mutation-pilot/feedback.toml's planted cases on HEAD, each seed with"
+    )?;
+    writeln!(
+        output,
+        "semantic feedback on and off, and writes feedback.json. Discovery and feedback run"
+    )?;
+    writeln!(
+        output,
+        "only on a remote campaign host. `rescore` re-derives a finished"
+    )?;
+    writeln!(
+        output,
+        "discovery or feedback run's report from the records under its --out, running nothing."
+    )?;
+    writeln!(
+        output,
+        "`planted loop` runs the mutation loop's cases (the store's qa/native-mutations) on a"
+    )?;
+    writeln!(
+        output,
+        "remote host: each mutant's named witness, classified from zakura-sim's end records,"
+    )?;
+    writeln!(
+        output,
+        "into --out/report.json. With --list, it prints the cases it selects and runs nothing."
+    )?;
+    writeln!(
+        output,
+        "`planted triage` applies the store's qa/native-mutations/triage.toml afresh to a report,"
+    )?;
+    writeln!(
+        output,
+        "or to a merge of several, and writes it to --out or back in place."
+    )?;
     writeln!(output)?;
     writeln!(
         output,

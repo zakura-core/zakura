@@ -129,7 +129,7 @@ impl From<&Transaction> for UnminedTxId {
         match transaction {
             V1 { .. } | V2 { .. } | V3 { .. } | V4 { .. } => Legacy(transaction.into()),
             V5 { .. } => Witnessed(transaction.into()),
-            V6 { .. } => Witnessed(transaction.into()),
+            V6 { .. } | V7 { .. } => Witnessed(transaction.into()),
         }
     }
 }
@@ -231,10 +231,10 @@ pub struct UnminedTx {
     /// The size in bytes of the serialized transaction data
     size: usize,
 
-    /// The conventional fee for this transaction, as defined by [ZIP-317].
+    /// The billable action count used for mempool admission and block production.
     ///
     /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
-    conventional_fee: Amount<NonNegative>,
+    conventional_actions: u32,
 }
 
 impl fmt::Debug for UnminedTx {
@@ -277,7 +277,7 @@ impl UnminedTx {
     ///
     /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
     pub fn conventional_fee(&self) -> Amount<NonNegative> {
-        self.conventional_fee
+        zip317::fee_for_actions(self.conventional_actions)
     }
 }
 
@@ -287,14 +287,14 @@ impl UnminedTx {
 impl From<Transaction> for UnminedTx {
     fn from(transaction: Transaction) -> Self {
         let size = transaction.zcash_serialized_size();
-        let conventional_fee = zip317::conventional_fee(&transaction);
+        let conventional_actions = zip317::conventional_actions(&transaction);
 
         // The borrow is actually needed to avoid taking ownership
         #[allow(clippy::needless_borrow)]
         Self {
             id: (&transaction).into(),
             size,
-            conventional_fee,
+            conventional_actions,
             transaction: Arc::new(transaction),
         }
     }
@@ -303,12 +303,12 @@ impl From<Transaction> for UnminedTx {
 impl From<&Transaction> for UnminedTx {
     fn from(transaction: &Transaction) -> Self {
         let size = transaction.zcash_serialized_size();
-        let conventional_fee = zip317::conventional_fee(transaction);
+        let conventional_actions = zip317::conventional_actions(transaction);
 
         Self {
             id: transaction.into(),
             size,
-            conventional_fee,
+            conventional_actions,
             transaction: Arc::new(transaction.clone()),
         }
     }
@@ -317,12 +317,12 @@ impl From<&Transaction> for UnminedTx {
 impl From<Arc<Transaction>> for UnminedTx {
     fn from(transaction: Arc<Transaction>) -> Self {
         let size = transaction.zcash_serialized_size();
-        let conventional_fee = zip317::conventional_fee(&transaction);
+        let conventional_actions = zip317::conventional_actions(&transaction);
 
         Self {
             id: transaction.as_ref().into(),
             size,
-            conventional_fee,
+            conventional_actions,
             transaction,
         }
     }
@@ -331,12 +331,12 @@ impl From<Arc<Transaction>> for UnminedTx {
 impl From<&Arc<Transaction>> for UnminedTx {
     fn from(transaction: &Arc<Transaction>) -> Self {
         let size = transaction.zcash_serialized_size();
-        let conventional_fee = zip317::conventional_fee(transaction);
+        let conventional_actions = zip317::conventional_actions(transaction);
 
         Self {
             id: transaction.as_ref().into(),
             size,
-            conventional_fee,
+            conventional_actions,
             transaction: transaction.clone(),
         }
     }
@@ -359,15 +359,16 @@ pub struct VerifiedUnminedTx {
     /// The number of legacy transparent signature operations in this transaction.
     ///
     /// This is the legacy sigop count only (`GetLegacySigOpCount()`).
-    /// The mempool adds P2SH sigops (`GetP2SHSigOpCount()`) when checking
-    /// `MAX_STANDARD_TX_SIGOPS`.
+    /// The mempool adds `p2sh_sigop_count` when checking `MAX_STANDARD_TX_SIGOPS`.
     pub legacy_sigop_count: u32,
 
-    /// The number of P2SH redeem-script signature operations in this transaction.
+    /// The number of signature operations in this transaction's inputs: the sigops of the P2SH
+    /// redeem scripts its legacy inputs reveal, plus the signature checks of its post-quantum
+    /// (PQ) inputs.
     ///
-    /// This mirrors zcashd's `GetP2SHSigOpCount()`. It must be added to `legacy_sigop_count` for
-    /// the block-level `MAX_BLOCK_SIGOPS` check and for `getblocktemplate` sigop budgeting,
-    /// matching zcashd's consensus behavior.
+    /// The P2SH part mirrors zcashd's `GetP2SHSigOpCount()`. The count must be added to
+    /// `legacy_sigop_count` for the block-level `MAX_BLOCK_SIGOPS` check and for
+    /// `getblocktemplate` sigop budgeting, matching zcashd's consensus behavior.
     pub p2sh_sigop_count: u32,
 
     /// The number of conventional actions for `transaction`, as defined by [ZIP-317].
@@ -428,7 +429,7 @@ impl fmt::Display for VerifiedUnminedTx {
 
 impl VerifiedUnminedTx {
     /// Create a new verified unmined transaction from an unmined transaction, its miner fee, its
-    /// legacy and P2SH sigop counts, and the spent outputs for its transparent inputs.
+    /// legacy and input sigop counts, and the spent outputs for its transparent inputs.
     pub fn new(
         transaction: UnminedTx,
         miner_fee: Amount<NonNegative>,
@@ -437,7 +438,7 @@ impl VerifiedUnminedTx {
         spent_outputs: Arc<Vec<transparent::Output>>,
     ) -> Result<Self, zip317::Error> {
         let fee_weight_ratio = zip317::conventional_fee_weight_ratio(&transaction, miner_fee);
-        let conventional_actions = zip317::conventional_actions(&transaction.transaction);
+        let conventional_actions = transaction.conventional_actions;
         let unpaid_actions = zip317::unpaid_actions(&transaction, miner_fee);
 
         zip317::mempool_checks(unpaid_actions, miner_fee, transaction.size)?;
@@ -456,8 +457,8 @@ impl VerifiedUnminedTx {
         })
     }
 
-    /// The total number of transparent signature operations for block-level accounting: legacy +
-    /// P2SH.
+    /// The total number of transparent signature operations for block-level accounting: legacy,
+    /// P2SH redeem scripts, and post-quantum (PQ) input checks.
     ///
     /// This is the value that must be used for the consensus `MAX_BLOCK_SIGOPS` limit and for
     /// `getblocktemplate` sigop budgeting.
@@ -470,7 +471,7 @@ impl VerifiedUnminedTx {
     ///
     /// [ZIP-317]: https://zips.z.cash/zip-0317#mempool-size-limiting
     pub fn pays_conventional_fee(&self) -> bool {
-        self.miner_fee >= self.transaction.conventional_fee
+        self.miner_fee >= self.transaction.conventional_fee()
     }
 
     /// The cost in bytes of the transaction, as defined in [ZIP-401].

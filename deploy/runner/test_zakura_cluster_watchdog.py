@@ -1034,6 +1034,55 @@ class FleetBurstTests(WatchdogFixture, unittest.TestCase):
         self.run_snapshot(self.arriving(180), now=self.NOW + 120)
         self.assertEqual(len(self.posted), 1)
 
+    def test_sidecar_warmup_delays_only_the_warmup_alert(self):
+        down = self.row("zcashd-compat", None, None, "rpc_error", "")
+        warming = dict(down, rpc_warmup=True)
+        self.run_snapshot([warming])
+        self.run_snapshot([warming], now=self.NOW + 899)
+        self.assertEqual(self.posted, [])
+        self.run_snapshot([warming], now=self.NOW + 900)
+        self.assertEqual(len(self.posted), 1)
+        self.run_snapshot([self.row("zcashd-compat", self.HEIGHT, 0, "healthy")],
+                          now=self.NOW + 901)
+        self.assertEqual(len(self.posted), 2)
+        self.run_snapshot([warming], now=self.NOW + 1000)
+        self.run_snapshot([down], now=self.NOW + 1600)
+        self.assertEqual(len(self.posted), 3)
+
+    def test_compat_sidecar_alert_resumes_after_deploy_cleanup_or_expiry(self):
+        down = self.row("zcashd-compat", None, None, "rpc_error", "")
+        recovered = self.row("zcashd-compat", self.HEIGHT, 0, "healthy")
+        expires_at = self.NOW + 1200
+        for outcome in ("recovered", "still down", "runner lost"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                self.state = {}
+                self.posted.clear()
+                marker = Path(directory) / "deploy-suppressed-until"
+                marker.write_text(f"{int(expires_at)}\n")
+                self.args.suppression_file = marker
+                self.run_snapshot([down])
+
+                # The deployment restarts the watchdog while the sidecar is down.
+                self.instance = watchdog.Watchdog([self.fleet], self.args)
+                self.run_snapshot([down], now=self.NOW + 600)
+                self.assertEqual(self.posted, [])
+
+                if outcome == "runner lost":
+                    self.run_snapshot([down], now=expires_at)
+                elif outcome == "still down":
+                    marker.unlink()
+                    self.run_snapshot([down], now=self.NOW + 660)
+                else:
+                    self.run_snapshot([recovered], now=self.NOW + 660)
+                    marker.unlink()
+                    self.run_snapshot([recovered], now=self.NOW + 720)
+
+                if outcome == "recovered":
+                    self.assertEqual(self.posted, [])
+                else:
+                    self.assertEqual(len(self.posted), 1)
+                    self.assertIn("`zcashd-compat` down", self.posted[0])
+
     def test_loopback_webhook_receives_one_payload_for_each_eleven_node_transition(self):
         payloads = []
 
@@ -2426,6 +2475,30 @@ class MacComparisonLaneTests(unittest.TestCase):
         with patch.object(watchdog, "run_comparison", return_value={"condition": condition, "sample_time": now}), \
                 patch.object(watchdog.time, "time", return_value=now):
             self.lane.handle_mac_comparison(self.state, now, suppressed)
+
+    def test_sustained_unavailability_reports_only_known_failure_details(self):
+        for now, stage in ((1000, "private endpoint"), (1179, "mac_probe"),
+                           (1180, "mac_probe"), (1240, "linux_tip")):
+            sample = {"condition": "unavailable", "sample_time": now, "failure_stage": stage}
+            with patch.object(watchdog, "run_comparison", return_value=sample), \
+                    patch.object(watchdog.time, "time", return_value=now):
+                self.lane.handle_mac_comparison(self.state, now, False)
+            if now < 1180:
+                self.assertEqual(self.messages, [])
+        self.assertEqual(self.messages, [
+            "Zakura compiler comparison: unavailable (could not get a status sample from the Mac probe)"
+        ])
+        self.observe("matching", 1300)
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("recovered", self.messages[-1])
+
+    def test_unknown_failure_detail_is_omitted_from_alert(self):
+        for now in (1000, 1180):
+            sample = {"condition": "unavailable", "sample_time": now, "failure_stage": "private endpoint"}
+            with patch.object(watchdog, "run_comparison", return_value=sample), \
+                    patch.object(watchdog.time, "time", return_value=now):
+                self.lane.handle_mac_comparison(self.state, now, False)
+        self.assertEqual(self.messages, ["Zakura compiler comparison: unavailable"])
 
     def test_existing_alert_lifecycle_deduplicates_and_recovers(self):
         self.observe("tree_mismatch", 1000)

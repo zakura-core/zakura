@@ -89,7 +89,8 @@ impl Service<Request> for Client {
             // well as the reply so that such a request cannot wait on an abandoned queue: the
             // error watch fires at once for a failure that happened before this first poll. A
             // reply that was already dispatched wins over a later failure, because its response
-            // future runs on the connection, not on the owner.
+            // future runs on the connection, not on the owner. A held transaction request's
+            // future fails instead if the owner stops before routing it.
             let future = tokio::select! {
                 biased;
                 response = response => response.map_err(|_| closed(&error))?,
@@ -116,6 +117,8 @@ where
     C: ChainTip + Clone + Send + Sync + 'static,
 {
     let (requests, mut incoming) = mpsc::channel::<Dispatch>(PEERSET_BUFFER_SIZE);
+    let (retry_sender, mut retries) = mpsc::channel(PEERSET_BUFFER_SIZE);
+    peers.tx_retry_sender = Some(retry_sender);
     let (refresh, mut refreshes) = mpsc::channel::<oneshot::Sender<()>>(PEERSET_BUFFER_SIZE);
     let mut advertiser = peers.block_advertiser();
     advertiser.refresh = Some(refresh);
@@ -142,6 +145,7 @@ where
                     }
                     running = poll_fn(|cx| {
                         peers.maintain(cx)?;
+                        peers.poll_transaction_retries(cx, &mut retries)?;
                         // Bounded channel polling participates in Tokio's cooperative budget.
                         while let Poll::Ready(Some(reply)) = refreshes.poll_recv(cx) {
                             // Discovery may have arrived between the first maintenance pass and
@@ -154,7 +158,10 @@ where
                             match incoming.poll_recv(cx) {
                                 Poll::Ready(Some(request)) => pending = Some(request),
                                 Poll::Ready(None) => return Poll::Ready(Ok::<_, BoxError>(false)),
-                                Poll::Pending => return Poll::Pending,
+                                Poll::Pending => {
+                                    peers.route_held_tx_requests(cx)?;
+                                    return Poll::Pending;
+                                }
                             }
                         }
                         let request = pending.as_mut().expect("a pending request was just installed");
@@ -163,10 +170,17 @@ where
                             return Poll::Ready(Ok(true));
                         }
                         // Maintenance already ran in this poll, so only check routing readiness.
-                        futures::ready!(peers.poll_routing_readiness(cx))?;
+                        if peers.poll_routing_readiness(cx)?.is_pending() {
+                            // A block can be waiting for an archive peer while a pruned peer
+                            // is ready to serve a held transaction.
+                            peers.route_held_tx_requests(cx)?;
+                            return Poll::Pending;
+                        }
                         let request = pending.take().expect("readiness does not remove the request");
                         let response = request.span.in_scope(|| peers.call(request.request));
                         let _ = request.reply.send(response);
+                        // After the new request, so that a held request can't take its peer.
+                        peers.route_held_tx_requests(cx)?;
                         Poll::Ready(Ok(true))
                     }) => { if !running? { break; } }
                 }

@@ -1,7 +1,7 @@
 //! The reference shared by the fill proptests and the `block_fill` driver.
 //!
-//! [`expected_retry_run`] is an independent model of the retry filter: it calls
-//! no planner and no admission helper. [`fund_through_queue`] is the environment
+//! [`expected_retry_run`] recomputes the retry filter's run the slow, obvious
+//! way: it calls no planner and no admission helper. [`fund_through_queue`] is the environment
 //! that charges a retained run through the production queue.
 
 use std::{num::NonZeroU64, ops::Range, sync::Arc};
@@ -83,7 +83,15 @@ pub(super) fn fund_through_queue(
     let mut take = work.take_request(low, high, wanted.len(), u64::MAX, 2, id(2));
     take.retain_range(keep);
     let items = take.items().to_vec();
-    let funded = take.admit(download_floor, CancellationToken::new()).ok()?;
+    let funded = take
+        .admit_for_connection(
+            download_floor,
+            crate::zakura::CommitWindow::default().top(download_floor),
+            0,
+            None,
+            CancellationToken::new(),
+        )
+        .ok()?;
     let funding = Funding {
         priority: funded.priority(),
         reserved_bytes: funded.bytes(),

@@ -17,6 +17,8 @@ use zakura_header_chain::{
 };
 use zakura_rt::collections::HashMap;
 
+#[cfg(any(test, zakura_sim))]
+use super::super::super::observe::WorkSlot;
 use super::super::super::{
     events::HeaderPortOperation, v9::Cursor, AuxSchema, HeaderEntry, HeaderSyncRequestId, Headers,
     Status, ZakuraPeerId, MAX_HS_RANGE,
@@ -129,14 +131,7 @@ impl AdvertisedHeaderTarget {
 
     /// Compare claimed suffix work only when both snapshots use the same anchor.
     pub fn claimed_work_order(&self, local: &EngineSnapshot) -> Option<Ordering> {
-        let local_anchor = local.frontiers.finalized;
-        (self.status.work_anchor_height == local_anchor.height
-            && self.status.work_anchor_hash == local_anchor.hash)
-            .then(|| {
-                self.status
-                    .suffix_cumulative_work
-                    .cmp(&local.header_best_score.suffix_work.as_u256())
-            })
+        claimed_work_order(&self.status, local)
     }
 
     /// Whether this status names a different target that can actually serve a request.
@@ -171,6 +166,8 @@ pub struct ActiveHeaderRequest {
     pub common_ancestor: Option<Frontier>,
     /// Complete response pages staged without intermediate state mutation.
     pub entries: Vec<HeaderEntry>,
+    /// How many of `entries` already counted as the round's progress.
+    pub credited_entries: usize,
     /// Exact phase of complete-target processing.
     pub phase: HeaderTargetPhase,
     /// The round the queue assigned at start, or [`WorkIncarnation::UNSTARTED`] before it.
@@ -235,6 +232,7 @@ impl ActiveHeaderRequest {
             owner,
             common_ancestor: None,
             entries: Vec::new(),
+            credited_entries: 0,
             phase: HeaderTargetPhase::Receiving,
             incarnation: WorkIncarnation::UNSTARTED,
             cursor: None,
@@ -276,6 +274,7 @@ impl ActiveHeaderRequest {
     }
 
     /// Whether one explicit outcome exactly matches the active request.
+    #[cfg(any(test, feature = "header-fuzz"))]
     pub fn accepts_outcome(
         &self,
         request_id: HeaderSyncRequestId,
@@ -323,20 +322,45 @@ enum PeerWorkState {
 }
 
 /// Advisory discovery priority.
-/// The scheduler maps incomparable claims to normal priority.
+///
+/// A status's claimed work is unauthenticated, so a claim above the node's
+/// own work earns nothing: it ranks with equal and incomparable claims, and
+/// the rotation orders them. Otherwise an adversary could inflate its claim
+/// to stage ahead of every waiting offer, or to evict honest unstarted work,
+/// each time it reopens. A claim below the node's own work only hurts its
+/// claimant, so it ranks last.
 #[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::zakura::header_sync) enum PeerWorkPriority {
     LowerComparableWork,
     Normal,
-    HigherComparableWork,
+}
+
+/// Compare `status`'s claimed suffix work with `local`'s only when both use
+/// the same anchor.
+fn claimed_work_order(status: &Status, local: &EngineSnapshot) -> Option<Ordering> {
+    let local_anchor = local.frontiers.finalized;
+    (status.work_anchor_height == local_anchor.height
+        && status.work_anchor_hash == local_anchor.hash)
+        .then(|| {
+            status
+                .suffix_cumulative_work
+                .cmp(&local.header_best_score.suffix_work.as_u256())
+        })
 }
 
 impl PeerWorkPriority {
+    /// The priority of an offer of `status` at `local`.
+    pub(in crate::zakura::header_sync) fn of_status(
+        status: &Status,
+        local: &EngineSnapshot,
+    ) -> Self {
+        Self::from_work_order(claimed_work_order(status, local))
+    }
+
     pub(in crate::zakura::header_sync) fn from_work_order(order: Option<Ordering>) -> Self {
         match order {
-            Some(Ordering::Greater) => Self::HigherComparableWork,
             Some(Ordering::Less) => Self::LowerComparableWork,
-            Some(Ordering::Equal) | None => Self::Normal,
+            Some(Ordering::Greater | Ordering::Equal) | None => Self::Normal,
         }
     }
 }
@@ -746,6 +770,26 @@ pub(in crate::zakura::header_sync) struct WorkPolicy {
 }
 
 impl WorkPolicy {
+    /// Each started round's peer with the headers staged in its entries,
+    /// sorted by peer, and the owners of the repair episodes held.
+    #[cfg(any(test, zakura_sim))]
+    pub(in crate::zakura::header_sync) fn staged_sizes(
+        &self,
+    ) -> (Vec<(ZakuraPeerId, usize)>, Vec<HeaderSyncWorkOwner>) {
+        let mut staged: Vec<(ZakuraPeerId, usize)> = self
+            .work_by_peer
+            .iter()
+            .filter_map(|(peer, work)| match work {
+                PeerWorkState::Active { request, .. } => {
+                    Some((peer.clone(), request.entries.len()))
+                }
+                PeerWorkState::AwaitingLocator { .. } => None,
+            })
+            .collect();
+        staged.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        (staged, self.repair_episodes.keys().copied().collect())
+    }
+
     /// Changes whenever target ownership or a peer's awaiting/active state changes.
     /// These changes invalidate cached offers. The reactor separately tracks effective
     /// virtual claims using negotiated limits.
@@ -1096,6 +1140,24 @@ impl WorkPolicy {
         self.request_mut(peer)
     }
 
+    /// Count `peer`'s staged headers as progress when the round staged at
+    /// least `share` of them since the last count. Returns whether it counted.
+    pub(super) fn credit_staged(&mut self, peer: &ZakuraPeerId, share: usize) -> bool {
+        let Some(request) = self.request_mut(peer) else {
+            return false;
+        };
+        if request
+            .entries
+            .len()
+            .saturating_sub(request.credited_entries)
+            < share
+        {
+            return false;
+        }
+        request.credited_entries = request.entries.len();
+        true
+    }
+
     fn request_mut(&mut self, peer: &ZakuraPeerId) -> Option<&mut ActiveHeaderRequest> {
         match self.work_by_peer.get_mut(peer) {
             Some(PeerWorkState::Active { request, .. }) => Some(request),
@@ -1172,6 +1234,7 @@ impl WorkPolicy {
             },
         };
         request.phase = HeaderTargetPhase::Preparing;
+        request.credited_entries = 0;
         Some(HeaderPortOperation::PrepareHeaderTarget {
             purpose: request.purpose.clone(),
             peer: peer.clone(),
@@ -1218,6 +1281,94 @@ impl WorkPolicy {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Every slot, ordered by peer, as [`ReactorEvent::Slots`] lists them.
+    ///
+    /// [`ReactorEvent::Slots`]: super::super::super::observe::ReactorEvent::Slots
+    #[cfg(any(test, zakura_sim))]
+    pub(super) fn slots(&self) -> Vec<WorkSlot> {
+        let mut slots: Vec<WorkSlot> = self
+            .work_by_peer
+            .iter()
+            .map(|(peer, work)| match work {
+                PeerWorkState::AwaitingLocator { target, .. } => WorkSlot {
+                    peer: peer.clone(),
+                    session_id: target.session_id,
+                    target_tip_hash: target.status.selected_tip_hash,
+                    phase: None,
+                    incarnation: WorkIncarnation::UNSTARTED.get(),
+                    repair: false,
+                    authority: target.scope,
+                },
+                PeerWorkState::Active { request, .. } => WorkSlot {
+                    peer: peer.clone(),
+                    session_id: request.owner.session_id(),
+                    target_tip_hash: request.target.status.selected_tip_hash,
+                    phase: Some(request.phase),
+                    incarnation: request.incarnation.get(),
+                    repair: matches!(request.owner, HeaderSyncWorkOwner::BodyRepair(_)),
+                    authority: request.owner.header_authority(),
+                },
+            })
+            .collect();
+        slots.sort_by(|left, right| left.peer.as_bytes().cmp(right.peer.as_bytes()));
+        slots
+    }
+
+    /// Check the policy's invariants:
+    ///
+    /// - it holds at most [`MAX_STAGED_TARGETS_V1`] peers' work;
+    /// - each started round has its own incarnation, at most the last one
+    ///   assigned;
+    /// - only a receiving round holds staged headers, and only after its first
+    ///   page fixed the common ancestor;
+    /// - every repair episode belongs to a started round.
+    #[cfg(any(test, feature = "header-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        assert!(
+            self.work_by_peer.len() <= MAX_STAGED_TARGETS_V1,
+            "{} peers hold work",
+            self.work_by_peer.len()
+        );
+        let mut incarnations = Vec::new();
+        for (peer, work) in &self.work_by_peer {
+            let PeerWorkState::Active { request, .. } = work else {
+                continue;
+            };
+            let incarnation = request.incarnation.get();
+            assert!(
+                incarnation != WorkIncarnation::UNSTARTED.get()
+                    && incarnation <= self.last_incarnation,
+                "{peer:?}'s round has incarnation {incarnation}"
+            );
+            incarnations.push(incarnation);
+            if !request.entries.is_empty() {
+                assert_eq!(
+                    request.phase,
+                    HeaderTargetPhase::Receiving,
+                    "{peer:?} holds staged headers outside receiving"
+                );
+                assert!(
+                    request.common_ancestor.is_some(),
+                    "{peer:?} staged headers without an ancestor"
+                );
+            }
+        }
+        incarnations.sort_unstable();
+        let rounds = incarnations.len();
+        incarnations.dedup();
+        assert_eq!(
+            incarnations.len(),
+            rounds,
+            "two rounds share an incarnation"
+        );
+        for owner in self.repair_episodes.keys() {
+            assert!(
+                self.active_owner(*owner).is_some(),
+                "a repair episode outlives its round"
+            );
         }
     }
 

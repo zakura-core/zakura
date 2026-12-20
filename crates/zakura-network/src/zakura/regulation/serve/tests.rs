@@ -977,6 +977,7 @@ fn sink_and_core(
     let commitments = Arc::new(Commitments {
         open: AtomicU32::new(1),
         limit: AtomicU32::new(1),
+        tap: std::sync::OnceLock::new(),
     });
     let (frames, queued) = mpsc::unbounded_channel();
     let core = SinkCore::new(
@@ -984,14 +985,13 @@ fn sink_and_core(
         crate::zakura::regulation::test_family::RULES,
         cap,
         frames,
-        Arc::new(ResponseGrants {
-            _node: grant(),
-            _node_response: SlotBudget::new(1).unwrap().try_reserve().unwrap(),
-            _peer: grant(),
-            _peer_response: SlotBudget::new(1).unwrap().try_reserve().unwrap(),
-            _peer_budgets: capacity(LIMITS).peer(&peer(1)),
-            _unwritten: None,
-        }),
+        Arc::new(ResponseGrants::new(
+            super::NodeOutputGrant::Static(grant()),
+            Some(SlotBudget::new(1).unwrap().try_reserve().unwrap()),
+            grant(),
+            SlotBudget::new(1).unwrap().try_reserve().unwrap(),
+            capacity(LIMITS).peer(&peer(1)),
+        )),
         Commitment(Some(commitments.clone()), None),
     );
     let core = Arc::new(Mutex::new(core));
@@ -1008,6 +1008,7 @@ fn ending_publication_frees_the_count_before_a_peer_can_replace_its_request() {
         let counts = Arc::new(Commitments {
             open: AtomicU32::new(1),
             limit: AtomicU32::new(1),
+            tap: std::sync::OnceLock::new(),
         });
         let completed = Completions::default();
         let mut old = Commitment(Some(counts.clone()), tracked.then(|| completed.track(1)));
@@ -1280,7 +1281,7 @@ async fn serving_panics_close_the_connection_even_with_a_blocked_writer() {
             .await
             .unwrap();
         assert!(cancel.is_cancelled());
-        assert_eq!(close_cause.get_or("cancelled"), "service_panic");
+        assert_eq!(close_cause.get(), Some(CloseOutcome::SERVICE_PANIC));
         settle().await;
         assert_eq!(serve.open(), 0);
         let mut records = Vec::new();
@@ -1339,7 +1340,7 @@ async fn a_writer_panic_records_the_cause_and_cancels_the_connection() {
     tokio::time::timeout(Duration::from_secs(5), connection.cancelled())
         .await
         .unwrap();
-    assert_eq!(close_cause.get_or("cancelled"), "service_panic");
+    assert_eq!(close_cause.get(), Some(CloseOutcome::SERVICE_PANIC));
     assert_eq!(serve.open(), 0);
 }
 
@@ -1594,4 +1595,395 @@ fn every_serving_peer_can_hold_its_output_budget_at_once() {
     assert_eq!(capacity.node_output_held(), limits.node_output_bytes);
     drop(grants);
     assert_eq!(capacity.node_output_held(), 0);
+}
+
+/// A lookup's pruning reports each peer it removes and, read at that
+/// removal's own decision, whether any of its budgets was still alive: peer
+/// 1's session dropped its budgets but a bare output grant still holds its
+/// byte pool, so the pruning removes it with a live budget, and peer 2,
+/// whose budgets all dropped, is removed dead.
+#[test]
+fn pruning_reports_each_removal_with_its_liveness() {
+    type Pruned = Vec<(Vec<ZakuraPeerId>, Vec<ZakuraPeerId>, Vec<ZakuraPeerId>)>;
+    let pruned: Arc<std::sync::Mutex<Pruned>> = Arc::default();
+    let record = pruned.clone();
+    let capacity = capacity(LIMITS).with_reports(Some(ServeReports::new(
+        move |expired, removed, removed_live| {
+            record
+                .lock()
+                .expect("no test panics while holding it")
+                .push((expired, removed, removed_live));
+        },
+        |_, _| {},
+    )));
+    let (live, dead) = (capacity.peer(&peer(1)), capacity.peer(&peer(2)));
+    let grant = live.output.try_grant(1).expect("the peer budget is free");
+    drop((live, dead));
+    pruned
+        .lock()
+        .expect("no test panics while holding it")
+        .clear();
+    let _ = capacity.peer(&peer(3));
+    let mut last = pruned
+        .lock()
+        .expect("no test panics while holding it")
+        .pop()
+        .expect("the lookup reported its pruning");
+    last.0
+        .sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    last.1
+        .sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    assert_eq!(
+        last,
+        (
+            vec![peer(1), peer(2)],
+            vec![peer(1), peer(2)],
+            vec![peer(1)]
+        )
+    );
+    drop(grant);
+}
+
+/// Records each commitment transition a stream tap reports.
+#[derive(Debug, Default)]
+struct Transitions(std::sync::Mutex<Vec<crate::zakura::Transition>>);
+
+impl crate::zakura::TransportObserver for Transitions {
+    fn observe(&self, event: crate::zakura::TransportEvent) {
+        if let crate::zakura::TransportEvent::Regulated { transition, .. } = event {
+            self.0
+                .lock()
+                .expect("no test panics while holding it")
+                .push(transition);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_observed_session_reports_each_count_and_release_with_its_frame() {
+    use crate::zakura::{ConnTap, StreamTap, Transition};
+
+    let observer = Arc::new(Transitions::default());
+    let conn = Arc::new(ConnTap::new(
+        observer.clone(),
+        "127.0.0.1:9".parse().expect("a valid socket address"),
+    ));
+    conn.registered(7);
+    let tap = Arc::new(StreamTap::new(conn, 0));
+    let capacity = capacity(LIMITS);
+    let session = session(&capacity, 1, 4);
+    tap.tag_frames();
+    session.serve.observe_with(tap.clone(), GET.message_type);
+
+    let first = Arc::new(Semaphore::new(0));
+    let second = Arc::new(Semaphore::new(0));
+    for gate in [&first, &second] {
+        tap.header_read(GET.message_type, 0, 4);
+        tap.queue_tag();
+        tap.take_tag();
+        session.serve.admit(gated(gate)).unwrap();
+    }
+    settle().await;
+    first.add_permits(1);
+    settle().await;
+
+    let message_type = GET.message_type;
+    assert_eq!(
+        *observer.0.lock().expect("no test panics while holding it"),
+        [
+            Transition::CommitmentCounted {
+                seq: Some(0),
+                message_type,
+            },
+            Transition::CommitmentCounted {
+                seq: Some(1),
+                message_type,
+            },
+            Transition::CommitmentReleased { message_type },
+        ],
+    );
+    assert_eq!(session.serve.open(), 1);
+    second.add_permits(1);
+}
+
+/// Property mem-6 (`serve-shrinks-at-ending`) and mem-2 outbound coverage:
+/// queuing an ending shrinks both node and peer output grants to the encoded
+/// response bytes, and those encoded bytes remain covered until the last frame
+/// finishes its transport write.
+#[tokio::test]
+async fn queuing_an_ending_shrinks_both_output_grants_to_encoded_bytes() {
+    let request = Job {
+        parts: 16,
+        part_len: 64,
+        fail_after: Some(1),
+        ..job()
+    };
+    let cap_bytes = Scripted.response_cap(&request).output_bytes();
+    let limits = ServeLimits {
+        node_output_responses: 4,
+        peer_output_responses: 4,
+        node_execution: 2,
+        peer_execution: 2,
+        peer_output_bytes: cap_bytes * 2,
+        node_output_bytes: cap_bytes * 2,
+    };
+    let capacity = capacity(limits);
+    let peer_id = peer(1);
+    let mut session = session(&capacity, 1, 4);
+    let gate = Arc::new(Semaphore::new(0));
+    session
+        .serve
+        .admit(Job {
+            per_part: Some(gate.clone()),
+            ..request
+        })
+        .unwrap();
+    settle().await;
+    // Before the ending is queued, both budgets hold the full response cap.
+    assert_eq!(capacity.node_output_held(), cap_bytes);
+    assert_eq!(capacity.peer_held(&peer_id).1, cap_bytes);
+
+    // Let part 0 send and part 1 fail locally, queuing the `Failed(1)` ending.
+    gate.add_permits(2);
+    settle().await;
+    let part_encoded = crate::zakura::wire_codec::encode_frame(&Probe::Part(vec![7; 64]))
+        .unwrap()
+        .payload
+        .len() as u64
+        + crate::zakura::FRAME_HEADER_BYTES as u64;
+    let ending_encoded = crate::zakura::wire_codec::encode_frame(&Probe::Failed(1))
+        .unwrap()
+        .payload
+        .len() as u64
+        + crate::zakura::FRAME_HEADER_BYTES as u64;
+    let expected = part_encoded + ending_encoded;
+    assert!(expected < cap_bytes / 4);
+    assert_eq!(capacity.node_output_held(), expected);
+    assert_eq!(capacity.peer_held(&peer_id).1, expected);
+
+    // Outbound bytes stay covered until the last frame finishes writing.
+    assert_eq!(next(&mut session.output).await, Probe::Part(vec![7; 64]));
+    assert_eq!(capacity.node_output_held(), expected);
+    assert_eq!(capacity.peer_held(&peer_id).1, expected);
+
+    assert_eq!(next(&mut session.output).await, Probe::Failed(1));
+    assert_eq!(capacity.node_output_held(), 0);
+    assert_eq!(capacity.peer_held(&peer_id), (0, 0));
+    session.cancel.cancel();
+}
+
+#[tokio::test]
+async fn serve_output_leases_from_serving_pool_before_execution_and_shrinks_at_ending() {
+    use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
+
+    // A cap of several response slots leaves the ending's shrink visible
+    // above the slot each lease keeps.
+    let request = Job {
+        parts: 256,
+        part_len: 64,
+        fail_after: Some(1),
+        ..job()
+    };
+    let cap_bytes = Scripted.response_cap(&request).output_bytes();
+    // Pool holds just enough for one response cap at a time (floor == cap_bytes, S == 0),
+    // proving a second request waits on the serving pool BEFORE taking an execution slot.
+    let pool_cfg = PoolConfig::new(cap_bytes, 0)
+        .with_consumer(
+            Consumer::Serving,
+            ConsumerSpec::bulk(cap_bytes, cap_bytes, 1),
+        )
+        .with_serving_per_peer_cap(cap_bytes * 2);
+    let mem_pool = MemoryPool::new(pool_cfg);
+
+    let capacity = capacity(ServeLimits {
+        node_output_responses: 4,
+        peer_output_responses: 4,
+        node_execution: 2,
+        peer_execution: 2,
+        peer_output_bytes: cap_bytes * 4,
+        node_output_bytes: cap_bytes * 4,
+    })
+    .with_pool_backing(ServePoolBacking::Serving {
+        pool: mem_pool.clone(),
+        peer_floor: cap_bytes,
+    });
+
+    let peer1 = peer(1);
+    let peer2 = peer(2);
+    let mut s1 = session(&capacity, 1, 4);
+    let mut s2 = session(&capacity, 2, 4);
+    let gate = Arc::new(Semaphore::new(0));
+
+    // Peer 1 admits a request that pauses before its parts, holding the entire pool cap.
+    s1.serve
+        .admit(Job {
+            per_part: Some(gate.clone()),
+            ..request.clone()
+        })
+        .unwrap();
+    settle().await;
+    assert_eq!(mem_pool.consumer_leased(Consumer::Serving), cap_bytes);
+    assert_eq!(capacity.node_execution_held(), 1);
+
+    // Peer 2 admits a request while the pool is full: it must wait on the
+    // serving pool BEFORE taking the second execution slot (02 §5).
+    s2.serve
+        .admit(Job {
+            parts: 0,
+            part_len: 0,
+            ..job()
+        })
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        capacity.node_execution_held(),
+        1,
+        "waiting on serving pool must not hold an execution slot"
+    );
+
+    // Let peer 1 send 1 part and fail locally; at the ending, its pool lease
+    // shrinks immediately to the small encoded bytes (mem-6 / decision-11),
+    // unblocking peer 2 without waiting for peer 1's transport write!
+    gate.add_permits(2);
+    assert_eq!(next(&mut s2.output).await, Probe::Done(0));
+    settle().await;
+    assert!(
+        mem_pool.consumer_leased(Consumer::Serving) < cap_bytes / 2,
+        "peer 1's serving-pool lease shrank at ending"
+    );
+    assert_eq!(mem_pool.serving_peer_leased(&peer2), 0);
+
+    // Draining peer 1's frames returns all pool leases to 0.
+    assert_eq!(next(&mut s1.output).await, Probe::Part(vec![7; 64]));
+    assert_eq!(next(&mut s1.output).await, Probe::Failed(1));
+    settle().await;
+    assert_eq!(mem_pool.consumer_leased(Consumer::Serving), 0);
+    assert_eq!(mem_pool.serving_peer_leased(&peer1), 0);
+
+    s1.cancel.cancel();
+    s2.cancel.cancel();
+}
+
+/// The pool's byte cap bounds the count of unsent pool-backed responses, as
+/// the node-wide response slots bound the static path: each response leases
+/// at least one response slot's bytes until its last frame is written.
+#[tokio::test]
+async fn pool_backed_responses_each_hold_a_response_slot_until_written() {
+    use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
+
+    let slot = crate::zakura::regulation::sizing::RESPONSE_SLOT_BYTES;
+    let cap_bytes = 2 * slot;
+    let mem_pool = MemoryPool::new(
+        PoolConfig::new(cap_bytes, 0)
+            .with_consumer(
+                Consumer::Serving,
+                ConsumerSpec::bulk(cap_bytes, cap_bytes, 1),
+            )
+            .with_serving_per_peer_cap(cap_bytes),
+    );
+    let capacity = capacity(LIMITS).with_pool_backing(ServePoolBacking::Serving {
+        pool: mem_pool.clone(),
+        peer_floor: cap_bytes,
+    });
+    let mut session = session(&capacity, 1, 4);
+    let tiny = Job {
+        parts: 0,
+        part_len: 0,
+        ..job()
+    };
+    assert!(Scripted.response_cap(&tiny).output_bytes() < slot);
+
+    for _ in 0..3 {
+        session.serve.admit(tiny.clone()).unwrap();
+    }
+    settle().await;
+    assert_eq!(mem_pool.consumer_leased(Consumer::Serving), cap_bytes);
+    assert_eq!(
+        capacity.node_execution_held(),
+        0,
+        "the third response waits on the pool before execution"
+    );
+
+    // Writing the first response's frame frees its slot for the third.
+    assert_eq!(next(&mut session.output).await, Probe::Done(0));
+    settle().await;
+    assert_eq!(mem_pool.consumer_leased(Consumer::Serving), cap_bytes);
+    assert_eq!(next(&mut session.output).await, Probe::Done(0));
+    assert_eq!(next(&mut session.output).await, Probe::Done(0));
+    settle().await;
+    assert_eq!(mem_pool.consumer_leased(Consumer::Serving), 0);
+    session.cancel.cancel();
+}
+
+/// With serving capped at its floor, a peer that stops reading holds its
+/// unwritten responses, and another peer's response of the same size is
+/// still served (F-102).
+#[tokio::test]
+async fn a_peer_that_stops_reading_leaves_room_for_another_peers_largest_response() {
+    use zakura_chain::parameters::Network;
+
+    use crate::{
+        config::{Config, P2pStack},
+        zakura::{
+            block_sync::LARGEST_SERVED_BLOCK_RESPONSE_BYTES,
+            header_sync::v9::largest_header_page_bytes, memory::MemoryPlan,
+        },
+    };
+
+    // A set value of one byte rises to serving's floor.
+    let mut config = Config {
+        network: Network::Mainnet,
+        p2p_stack: P2pStack::Zakura,
+        ..Config::default()
+    };
+    config.zakura.block_sync.node_serve_output_bytes = Some(1);
+    let plan = MemoryPlan::size(16 << 30, &config, &Network::Mainnet).expect("16 GiB fits");
+    let mem_pool = plan.build_pool();
+
+    // The test family's largest response within one largest block response:
+    // as many 64-byte parts as fit.
+    let parts = |parts| Job {
+        parts,
+        part_len: 64,
+        ..job()
+    };
+    let empty = Scripted.response_cap(&parts(0)).output_bytes();
+    let per_part = Scripted.response_cap(&parts(1)).output_bytes() - empty;
+    let count = u32::try_from((LARGEST_SERVED_BLOCK_RESPONSE_BYTES - empty) / per_part)
+        .expect("a block response holds fewer than 2^32 parts");
+    let large = parts(count);
+    let bytes = Scripted.response_cap(&large).output_bytes();
+    assert!(bytes <= LARGEST_SERVED_BLOCK_RESPONSE_BYTES);
+    assert!(
+        2 * bytes > largest_header_page_bytes(&Network::Mainnet),
+        "two such responses exceed one largest response"
+    );
+
+    let capacity = capacity(ServeLimits {
+        peer_output_bytes: 4 * bytes,
+        node_output_bytes: 8 * bytes,
+        ..LIMITS
+    })
+    .with_pool_backing(ServePoolBacking::Serving {
+        pool: mem_pool.clone(),
+        peer_floor: LARGEST_SERVED_BLOCK_RESPONSE_BYTES,
+    });
+    let stalled = session(&capacity, 1, 4);
+    let mut reader = session(&capacity, 2, 4);
+
+    // Peer 1 never reads, so its first response fills the frame queue and
+    // keeps its output lease, and its second response waits for that lease.
+    stalled.serve.admit(large.clone()).unwrap();
+    stalled.serve.admit(large.clone()).unwrap();
+    settle().await;
+    assert_eq!(mem_pool.serving_peer_leased(&peer(1)), bytes);
+
+    // Peer 2's response of the same size is still served whole.
+    reader.serve.admit(large).unwrap();
+    for _ in 0..count {
+        assert_eq!(next(&mut reader.output).await, Probe::Part(vec![7; 64]));
+    }
+    assert_eq!(next(&mut reader.output).await, Probe::Done(count));
+    stalled.cancel.cancel();
+    reader.cancel.cancel();
 }

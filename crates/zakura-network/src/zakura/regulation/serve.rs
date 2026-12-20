@@ -72,6 +72,7 @@
 //! | Cancellation never aborts work or frees its slot early | `cancellation_lets_produce_finish_before_its_slot_returns`, `cancellation_keeps_the_node_slot_until_the_work_ends` |
 //! | The node slot returns before the peer slot | `the_node_slot_returns_before_the_peer_slot` |
 //! | A non-reading peer holds output but no execution | `a_non_reading_peer_holds_output_bytes_but_no_execution_slot` |
+//! | At the serving pool's floor, a non-reading peer leaves room for another peer's largest response | `a_peer_that_stops_reading_leaves_room_for_another_peers_largest_response` |
 //! | Output returns when the last frame is written | `output_bytes_return_only_when_the_last_frame_is_written` |
 //! | `responses_written` waits for every admitted response's last write | `responses_written_waits_for_the_last_frame_or_cancellation` |
 //! | Tiny responses stop at the response count limit | `tiny_responses_with_a_blocked_writer_hold_response_slots` |
@@ -99,16 +100,22 @@ use std::{future::Future, sync::Arc};
 
 use futures::future::Either;
 use thiserror::Error;
+
+use crate::zakura::{CloseOutcome, CloseRow};
 use zakura_rt::sync::{
     atomic::{AtomicU32, Ordering},
     mpsc, watch, CancellationToken, Mutex, PoisonError,
 };
 
-pub(crate) use capacity::{ServeCapacity, ServeConfigError, ServeLimits};
+#[cfg(any(test, zakura_sim))]
+pub(crate) use capacity::ServeReports;
+pub(crate) use capacity::{ServeCapacity, ServeConfigError, ServeLimits, ServePoolBacking};
 pub(crate) use completion::{Completion, CompletionId, Completions};
 #[cfg(any(test, zakura_sim))]
 pub(crate) use lease::ReleaseReport;
 pub(crate) use lease::{ExecutionSlots, WorkLease};
+#[cfg(any(test, zakura_sim))]
+pub use push::ServeInUse;
 pub(crate) use push::{Push, PushPermit, PushSend};
 pub(crate) use sink::{Responded, ResponseCap, ResponseSink, SinkError, SinkProgress};
 
@@ -117,7 +124,7 @@ pub(super) use sink::ending_reserve;
 use sink::{ResponseFrame, SinkCore};
 
 use super::{OutputGrant, SlotPermit};
-use crate::zakura::{wire_codec::WireMessage, FramedSend, ZakuraPeerId};
+use crate::zakura::{memory::PoolLease, wire_codec::WireMessage, FramedSend, ZakuraPeerId};
 
 /// A reactor's serving logic for one request row.
 pub(crate) trait Produce: Send + Sync + 'static {
@@ -191,6 +198,15 @@ pub(crate) enum ServeViolation {
     },
 }
 
+impl ServeViolation {
+    /// The regulation close-spec row this violation breaks.
+    pub(crate) fn close_row(&self) -> CloseRow {
+        match self {
+            Self::OverCommitted { .. } => CloseRow::REG_CLOSE_5,
+        }
+    }
+}
+
 /// How a session's writer orders the frames of different responses.
 ///
 /// Each response always sends its own frames in order, then its ending.
@@ -221,6 +237,32 @@ pub(crate) enum OutputOrder {
 struct Commitments {
     open: AtomicU32,
     limit: AtomicU32,
+    /// The stream's tap and the row's message type, once the service attaches
+    /// them, which report each change of `open`.
+    #[cfg(any(test, zakura_sim))]
+    tap: std::sync::OnceLock<(Arc<crate::zakura::StreamTap>, u16)>,
+}
+
+#[cfg(any(test, zakura_sim))]
+impl Commitments {
+    /// Reports that the request the service handles now was counted.
+    fn counted(&self) {
+        if let Some((tap, message_type)) = self.tap.get() {
+            tap.regulated(crate::zakura::Transition::CommitmentCounted {
+                seq: tap.serving(),
+                message_type: *message_type,
+            });
+        }
+    }
+
+    /// Reports that one commitment was released.
+    fn released(&self) {
+        if let Some((tap, message_type)) = self.tap.get() {
+            tap.regulated(crate::zakura::Transition::CommitmentReleased {
+                message_type: *message_type,
+            });
+        }
+    }
 }
 
 /// Whether `open` commitments, this request's included, exceed `limit` within
@@ -254,6 +296,8 @@ impl Commitment {
     fn release(&mut self) {
         if let Some(counts) = self.0.take() {
             counts.open.fetch_sub(1, Ordering::AcqRel);
+            #[cfg(any(test, zakura_sim))]
+            counts.released();
         }
     }
 }
@@ -264,19 +308,175 @@ impl Drop for Commitment {
     }
 }
 
+/// Mutable output byte grants held together under one lock so `ResponseGrants`
+/// stays compact and preserves drop order (`node`, then `peer`).
+#[derive(Debug)]
+pub(super) struct OutputGrants {
+    node: NodeOutputGrant,
+    peer: OutputGrant,
+}
+
+/// A response's node-wide output bytes.
+#[derive(Debug)]
+enum NodeOutputGrant {
+    /// The memory pool's lease, which replaces the node-wide output and
+    /// response gates. It never shrinks below `min_bytes`.
+    Pool { lease: PoolLease, min_bytes: u64 },
+    /// The node-wide static grant, taken only without a memory pool.
+    Static(OutputGrant),
+}
+
+impl NodeOutputGrant {
+    fn shrink_to(&mut self, bytes: u64) {
+        match self {
+            Self::Pool { lease, min_bytes } => lease.shrink_to(bytes.max(*min_bytes)),
+            Self::Static(grant) => grant.shrink_to(bytes),
+        }
+    }
+}
+
+/// How [`ResponseGrants::acquire`] waits at each gate.
+trait GateWait {
+    /// Await `acquire` at the gate `bound`, counting a delay if it is not
+    /// ready at once. `None` ends the acquisition, which releases every grant
+    /// taken before it.
+    async fn wait<T>(&self, bound: &'static str, acquire: impl Future<Output = T>) -> Option<T>;
+
+    /// Told right after a gate granted a budget that [`Push::in_use`] reads.
+    #[cfg(any(test, zakura_sim))]
+    fn took_budget(&self) {}
+}
+
 /// The peer and node output bytes of one response.
 #[derive(Debug)]
 pub(super) struct ResponseGrants {
-    // Field order is drop order: the node grant returns first, as with
-    // execution slots.
-    _node: OutputGrant,
-    _node_response: SlotPermit,
-    _peer: OutputGrant,
+    // Field order is drop order: byte grants (pool, node, peer) return before
+    // response slots and peer budgets.
+    output: Mutex<OutputGrants>,
+    /// The node-wide response slot, taken only without a memory pool.
+    _node_response: Option<SlotPermit>,
     _peer_response: SlotPermit,
     // Keep every peer budget discoverable while queued output survives a session.
     _peer_budgets: PeerBudgets,
     // Returns last, once every grant above has returned.
     _unwritten: Option<Unwritten>,
+}
+
+impl ResponseGrants {
+    fn new(
+        node: NodeOutputGrant,
+        node_response: Option<SlotPermit>,
+        peer: OutputGrant,
+        peer_response: SlotPermit,
+        peer_budgets: PeerBudgets,
+    ) -> Self {
+        Self {
+            output: Mutex::new(OutputGrants { node, peer }),
+            _node_response: node_response,
+            _peer_response: peer_response,
+            _peer_budgets: peer_budgets,
+            _unwritten: None,
+        }
+    }
+
+    /// Take the response slots and output bytes of a response of `bytes` to
+    /// `peer_id`, in the order every served and pushed response takes them:
+    /// the peer's response slot, the node's, the peer's output bytes, then
+    /// the node's. A gate whose wait ends without a grant releases every
+    /// grant taken and returns `None`.
+    ///
+    /// With a memory pool, the pool's lease replaces the node-wide response
+    /// and output gates, so a stalled reader holds only its own peer's gates
+    /// and its pool part while it waits (`#1888`). The per-peer gates stay.
+    /// A `Serving` lease holds at least one response slot's bytes, so the
+    /// pool's byte cap also bounds the count of unsent responses node-wide.
+    async fn acquire(
+        capacity: &ServeCapacity,
+        peer: &PeerBudgets,
+        peer_id: &ZakuraPeerId,
+        bytes: u64,
+        gates: &impl GateWait,
+    ) -> Option<Self> {
+        let backing = capacity.pool_backing.as_deref();
+        let peer_response = gates
+            .wait("peer_output_responses", peer.output_responses.reserve())
+            .await?;
+        #[cfg(any(test, zakura_sim))]
+        gates.took_budget();
+        let node_response = match backing {
+            Some(_) => None,
+            None => {
+                let node_response = gates
+                    .wait(
+                        "node_output_responses",
+                        capacity.node_output_responses.reserve(),
+                    )
+                    .await?;
+                #[cfg(any(test, zakura_sim))]
+                gates.took_budget();
+                Some(node_response)
+            }
+        };
+        let peer_output = gates
+            .wait("peer_output", peer.output.grant(peer.output.clamp(bytes)))
+            .await?;
+        #[cfg(any(test, zakura_sim))]
+        gates.took_budget();
+        let node = match backing {
+            // The pool's lease changes no budget that `Push::in_use` reads.
+            Some(backing) => {
+                let min_bytes = backing.min_response_bytes();
+                let lease = gates
+                    .wait(
+                        "memory_pool_output",
+                        ServeCapacity::acquire_pool_lease(backing, peer_id, bytes.max(min_bytes)),
+                    )
+                    .await?;
+                NodeOutputGrant::Pool { lease, min_bytes }
+            }
+            None => {
+                let node_output = &capacity.node_output;
+                let grant = gates
+                    .wait("node_output", node_output.grant(node_output.clamp(bytes)))
+                    .await?;
+                #[cfg(any(test, zakura_sim))]
+                gates.took_budget();
+                NodeOutputGrant::Static(grant)
+            }
+        };
+        Some(Self::new(
+            node,
+            node_response,
+            peer_output,
+            peer_response,
+            peer.clone(),
+        ))
+    }
+
+    /// Shrink all output grants (and any backing memory-pool lease) to `bytes`,
+    /// returning any surplus immediately (`decision-11`).
+    pub(super) fn shrink_to(&self, bytes: u64) {
+        self.output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shrink_to(bytes);
+    }
+
+    /// [`Self::shrink_to`] for grants nothing shares yet, without the lock.
+    pub(super) fn shrink_unshared_to(&mut self, bytes: u64) {
+        self.output
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shrink_to(bytes);
+    }
+}
+
+impl OutputGrants {
+    fn shrink_to(&mut self, bytes: u64) {
+        // Release node surplus first, then peer, matching drop order.
+        self.node.shrink_to(bytes);
+        self.peer.shrink_to(bytes);
+    }
 }
 
 /// One admitted request in its session's count of unwritten responses.
@@ -416,6 +616,8 @@ impl ServeCapacity {
             commitments: Arc::new(Commitments {
                 open: AtomicU32::new(0),
                 limit: AtomicU32::new(0),
+                #[cfg(any(test, zakura_sim))]
+                tap: std::sync::OnceLock::new(),
             }),
             unwritten: Arc::new(watch::Sender::new(0)),
             max_in_flight: self.max_in_flight,
@@ -469,6 +671,8 @@ impl<P: Produce> Serve<P> {
         completed: Option<Completion>,
     ) -> Result<(), ServeViolation> {
         let open = self.commitments.open.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(any(test, zakura_sim))]
+        self.commitments.counted();
         let commitment = Commitment(Some(self.commitments.clone()), completed);
         let limit = self.commitments.limit.load(Ordering::Acquire);
         if commitment_over_limit(open, limit)? {
@@ -505,6 +709,14 @@ impl<P: Produce> Serve<P> {
     #[cfg(any(test, zakura_sim))]
     pub(crate) fn open(&self) -> u32 {
         self.commitments.open.load(Ordering::Acquire)
+    }
+
+    /// Reports each commitment this session counts and releases on `tap`,
+    /// as the request row `message_type`'s. Only the first call attaches
+    /// one.
+    #[cfg(any(test, zakura_sim))]
+    pub(crate) fn observe_with(&self, tap: Arc<crate::zakura::StreamTap>, message_type: u16) {
+        let _ = self.commitments.tap.set((tap, message_type));
     }
 }
 
@@ -546,7 +758,7 @@ impl ServingTasks {
         let connection = self.connection.clone();
         let close_cause = self.close_cause.clone();
         move || {
-            close_cause.record("service_panic");
+            close_cause.record(CloseOutcome::SERVICE_PANIC);
             cancel.cancel();
             connection.cancel();
         }
@@ -636,38 +848,18 @@ impl<P: Produce> Dispatch<P> {
         }
     }
 
-    /// Take peer and node response slots, output bytes, then execution slots.
-    /// Returns `None` if cancellation wins, releasing every acquired grant.
+    /// Take response slots, output bytes, then execution slots (see
+    /// [`ResponseGrants::acquire`]). Returns `None` if cancellation wins,
+    /// releasing every acquired grant.
     async fn acquire(&self, cap: ResponseCap) -> Option<(ResponseGrants, ExecutionSlots)> {
-        let peer_response = self
-            .wait(
-                "peer_output_responses",
-                self.peer.output_responses.reserve(),
-            )
-            .await?;
-        let node_response = self
-            .wait(
-                "node_output_responses",
-                self.capacity.node_output_responses.reserve(),
-            )
-            .await?;
-        let bytes = cap.output_bytes();
-        let peer_output = &self.peer.output;
-        let node_output = &self.capacity.node_output;
-        let peer = self
-            .wait("peer_output", peer_output.grant(peer_output.clamp(bytes)))
-            .await?;
-        let node = self
-            .wait("node_output", node_output.grant(node_output.clamp(bytes)))
-            .await?;
-        let grants = ResponseGrants {
-            _node: node,
-            _node_response: node_response,
-            _peer: peer,
-            _peer_response: peer_response,
-            _peer_budgets: self.peer.clone(),
-            _unwritten: None,
-        };
+        let grants = ResponseGrants::acquire(
+            &self.capacity,
+            &self.peer,
+            &self.tasks.peer,
+            cap.output_bytes(),
+            self,
+        )
+        .await?;
         let peer = self
             .wait("peer_execution", self.peer.execution.reserve())
             .await?;
@@ -676,7 +868,10 @@ impl<P: Produce> Dispatch<P> {
             .await?;
         Some((grants, ExecutionSlots::new(peer, node, self.peer.clone())))
     }
+}
 
+/// Dispatch's waits end when the session is cancelled.
+impl<P: Produce> GateWait for Dispatch<P> {
     async fn wait<T>(&self, bound: &'static str, acquire: impl Future<Output = T>) -> Option<T> {
         zakura_rt::pin!(acquire);
         if let Some(ready) = futures::FutureExt::now_or_never(&mut acquire) {

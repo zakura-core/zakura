@@ -8,9 +8,18 @@ pub(super) enum RetainedAncestry {
     /// Target-first path ending at the nearest retained locator or the finalized root.
     Path(Vec<Frontier>),
     /// Required retained history is missing.
-    Pruned,
+    Pruned {
+        /// Parents the walk read before it found the gap.
+        walked: u32,
+    },
     /// The walk passed the reserved range before it reached a locator or the finalized root.
     BeyondReserve,
+}
+
+/// The parents a target-first `path` holds: how many retained headers its walk
+/// read below the target.
+pub(super) fn walked(path: &[Frontier]) -> u32 {
+    u32::try_from(path.len().saturating_sub(1)).unwrap_or(u32::MAX)
 }
 
 impl audit_snapshot::HeaderChainAuditSnapshot<'_> {
@@ -34,7 +43,9 @@ impl audit_snapshot::HeaderChainAuditSnapshot<'_> {
                 return Ok(RetainedAncestry::BeyondReserve);
             }
             let Some(parent) = self.retained_path_node(current.parent_hash)? else {
-                return Ok(RetainedAncestry::Pruned);
+                return Ok(RetainedAncestry::Pruned {
+                    walked: walked(&path),
+                });
             };
             if parent.height.next().ok() != Some(current.height) {
                 return Err(StoreError::Incoherent(
@@ -46,7 +57,9 @@ impl audit_snapshot::HeaderChainAuditSnapshot<'_> {
             current = parent;
         }
         if !locators.contains(&current.hash) && path.last().copied() != Some(finalized) {
-            return Ok(RetainedAncestry::Pruned);
+            return Ok(RetainedAncestry::Pruned {
+                walked: walked(&path),
+            });
         }
         Ok(RetainedAncestry::Path(path))
     }

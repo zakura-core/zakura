@@ -32,11 +32,12 @@ use crate::{
         check,
         finalized_state::{
             disk_format::upgrade::DbFormatChange,
-            zakura_db::transparent::{BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
+            zakura_db::transparent::{
+                BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC,
+            },
             CheckpointVerifiedBlock, FinalizedState, ZakuraDb, PRUNING_METADATA,
             STATE_COLUMN_FAMILIES_IN_CODE,
         },
-        non_finalized_state::SharedMap,
     },
     ContextuallyVerifiedBlock, ReadRequest, ReadResponse, RollbackFinalizedStateError,
     RollbackFinalizedStateOptions, SemanticallyVerifiedBlock, StateInitError,
@@ -45,12 +46,14 @@ use crate::{
 
 use super::rollback::{child_block, coinbase_tx, ironwood_v6_tx, spend_tx};
 
-/// Column families that only hold transparent address or spender indexes.
-const TRANSPARENT_INDEX_COLUMN_FAMILIES: [&str; 4] = [
+/// Column families that only hold transparent address, spender or PQ key indexes. The PQ key
+/// locations share the address location column families.
+const TRANSPARENT_INDEX_COLUMN_FAMILIES: [&str; 5] = [
     BALANCE_BY_TRANSPARENT_ADDR,
     "tx_loc_by_transparent_addr_loc",
     "utxo_loc_by_transparent_addr_loc",
     TX_LOC_BY_SPENT_OUT_LOC,
+    BALANCE_BY_PQ_KEY,
 ];
 
 /// How a test node is configured.
@@ -187,13 +190,8 @@ fn commit_checkpoint(state: &mut FinalizedState, blocks: &[Arc<Block>]) {
 fn commit_contextual(state: &mut FinalizedState, block: Arc<Block>) {
     let network = state.network();
     let semantically_verified = SemanticallyVerifiedBlock::from(block);
-    let spent_utxos = check::utxo::transparent_spend(
-        &semantically_verified,
-        |_| None,
-        &SharedMap::default(),
-        &state.db,
-    )
-    .expect("the test block only spends valid finalized outputs");
+    let spent_utxos = check::utxo::transparent_spend(&semantically_verified, None, &state.db)
+        .expect("the test block only spends valid finalized outputs");
     let contextually_verified = ContextuallyVerifiedBlock::with_block_and_spent_utxos(
         &network,
         semantically_verified,
@@ -240,8 +238,7 @@ fn check_spends(
     all_transactions.extend(transactions);
     let block = SemanticallyVerifiedBlock::from(child_block(parent, all_transactions));
 
-    check::utxo::transparent_spend(&block, |_| None, &SharedMap::default(), db)
-        .map(|spent| spent.into_keys().collect())
+    check::utxo::transparent_spend(&block, None, db).map(|spent| spent.into_keys().collect())
 }
 
 /// Runs every spend check this file cares about, returning a comparable summary.
@@ -1042,7 +1039,7 @@ fn cache_reuse_requires_every_intermediate_major_upgrade() {
         .expect("fixture moves to the older version directory");
     assert_eq!(
         DiskDb::try_reusing_previous_db_after_major_upgrade(
-            &[30],
+            &[30, 31, 32, 33, 34, 35],
             &current,
             &config,
             STATE_DATABASE_KIND,
@@ -1055,7 +1052,7 @@ fn cache_reuse_requires_every_intermediate_major_upgrade() {
     assert!(!current_path.exists());
     assert_eq!(
         DiskDb::try_reusing_previous_db_after_major_upgrade(
-            &[29, 30],
+            &[29, 30, 31, 32, 33, 34, 35],
             &current,
             &config,
             STATE_DATABASE_KIND,
@@ -1066,6 +1063,67 @@ fn cache_reuse_requires_every_intermediate_major_upgrade() {
     );
     assert!(!previous_path.exists());
     assert!(current_path.exists());
+}
+
+/// Cache reuse moves the database a relative symlink points to, not the symlink itself: the
+/// moved symlink would resolve against its new parent directory and miss the checked database.
+#[cfg(unix)]
+#[test]
+fn cache_reuse_moves_the_target_of_a_relative_symlink() {
+    use crate::service::finalized_state::disk_db::DiskDb;
+
+    let _init_guard = zakura_test::init();
+    let chain = test_chain();
+    let dir = TempDir::new().expect("temp dir");
+    let config = config_at(dir.path(), NodeConfig::PrunedFullVerification);
+    let current = state_database_format_version_in_code();
+    let previous = semver::Version::new(current.major - 1, 0, 0);
+    let current_path = config.db_path(STATE_DATABASE_KIND, current.major, &chain.network);
+    let previous_path = config.db_path(STATE_DATABASE_KIND, previous.major, &chain.network);
+    let previous_parent = previous_path
+        .parent()
+        .expect("version directory has a parent");
+    let previous_target = previous_parent.join("mainnet-data");
+    {
+        let mut state = open(&config, &chain.network);
+        commit_checkpoint(&mut state, &chain.blocks[..3]);
+        crate::write_database_format_version_to_disk(
+            &config,
+            STATE_DATABASE_KIND,
+            current.major,
+            &previous,
+            &chain.network,
+        )
+        .expect("fixture version is written");
+    }
+    std::fs::create_dir_all(previous_parent).expect("older version parent exists");
+    std::fs::rename(&current_path, &previous_target)
+        .expect("fixture moves to the older version directory");
+    // `mainnet-data` resolves against the symlink's parent, so a moved symlink would point at a
+    // missing `state/v<current>/mainnet-data`.
+    std::os::unix::fs::symlink("mainnet-data", &previous_path)
+        .expect("relative symlink to the older database is created");
+
+    assert_eq!(
+        DiskDb::try_reusing_previous_db_after_major_upgrade(
+            &[current.major],
+            &current,
+            &config,
+            STATE_DATABASE_KIND,
+            &chain.network
+        ),
+        Some(previous),
+    );
+    assert!(!previous_target.exists(), "the checked database moved");
+    assert!(
+        !std::fs::symlink_metadata(&current_path)
+            .expect("the current database exists")
+            .file_type()
+            .is_symlink(),
+        "the database itself moved, not the symlink to it"
+    );
+    let state = open(&config, &chain.network);
+    assert_eq!(state.db.finalized_tip_height(), Some(Height(2)));
 }
 
 /// Offline rollback reverses the canonical UTXO set of a database without transparent indexes,

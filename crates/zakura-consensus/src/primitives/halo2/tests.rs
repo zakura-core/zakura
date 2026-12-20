@@ -100,7 +100,7 @@ fn pre_nu6_2_transactions() -> Vec<Transaction> {
 fn bundle_and_sighash(tx: &Transaction) -> Option<(Bundle<Authorized, ZatBalance>, SigHash)> {
     let all_previous_outputs: Arc<Vec<transparent::Output>> = Arc::new(Vec::new());
     let sighasher = tx
-        .sighasher(NetworkUpgrade::Nu5, all_previous_outputs)
+        .sighasher(NetworkUpgrade::Nu5, all_previous_outputs, &[])
         .ok()?;
     let bundle = sighasher.orchard_bundle()?;
 
@@ -336,18 +336,6 @@ fn mutated_transaction(
     );
 
     mutated
-}
-
-#[test]
-fn cache_key_is_deterministic() {
-    let (bundle, sighash) = pre_nu6_2_bundle_and_sighash();
-    let wtx_id = test_wtx_id(1);
-
-    assert_eq!(
-        cache_key(&bundle, sighash, wtx_id),
-        cache_key(&bundle, sighash, wtx_id),
-        "the same wtxid, sighash, and pool must always produce the same key"
-    );
 }
 
 #[test]

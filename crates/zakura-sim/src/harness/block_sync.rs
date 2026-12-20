@@ -27,7 +27,11 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use zakura_network::zakura::{block_sync_serving_limit, block_sync_streams, ZakuraBlockSyncConfig};
+use zakura_network::zakura::{
+    block_sync_serving_limit, block_sync_streams,
+    memory::{Consumer, MemoryPlan, MemoryPool},
+    BlockSyncMemory, ZakuraBlockSyncConfig,
+};
 use zakura_scheduler::{At, SchedulerConfig, TaskId};
 use zakura_storage::{
     block::{
@@ -41,20 +45,22 @@ use super::{
     block_node::{
         control::{Control, ControlAction, ControlStep, Fork},
         default_limits, policy, preload,
-        probe::ProbeLog,
+        probe::{ProbeFrame, ProbeLog},
         relay::Wire,
         tap::{BlockTap, TapHandoffs},
         view::BlockSyncView,
         BlockNode, Effects, LateHandle, LiveChain, MirrorReadSource, MirrorReads, MirrorStorage,
-        NodeStorage, Policy, PolicySource, Topology,
+        NodeStorage, Policy, PolicySource, Topology, PROBE,
     },
     header_sync::{check_service_operation_ids, Dialer},
-    Subsystem,
+    pool_tap::PoolTap,
+    ScenarioFamily, Subsystem,
 };
 use crate::{
     domain::{
         block_sync::{resource_properties, Limits, OwnerModel, OwnerView},
         block_sync_semantic::{semantic_properties, SemanticModel, SemanticView},
+        memory_pool::{self, PoolGaugeModel, PoolView},
     },
     property::{
         Capture, CheckCtx, HasView, Kind, Property, PropertyId, Source, Sources, Status, Verdict,
@@ -125,8 +131,11 @@ pub struct BlockScenario {
     /// keeps production's.
     #[serde(default)]
     pub serving_limit: Option<u32>,
-    /// The node's byte budget for outstanding requests, `M`
-    /// (`max_inflight_block_bytes`). `None` keeps production's.
+    /// The node's `max_inflight_block_bytes`, `M`. A set value caps
+    /// `Consumer::BlockSync`, which funds requests and bodies above the
+    /// commit window, raised to the consumer's floor. It also paces the
+    /// harness's handoff pauses (`Limits::pause_bound`). `None` keeps the
+    /// memory plan's derived cap.
     #[serde(default)]
     pub max_inflight_block_bytes: Option<u64>,
     /// The node's look-ahead limit, `L` (`max_reorder_lookahead_bytes`).
@@ -164,6 +173,23 @@ pub struct BlockScenario {
     /// If set, the run pauses the node's sequencer task.
     #[serde(default)]
     pub sequencer_pause: Option<SequencerPause>,
+    /// Whether each of the node's links reserves a session slot on its
+    /// service, as the transport does ([`Topology::reserving_sessions`]).
+    /// Left out of the scenario's JSON when false, so earlier scenarios
+    /// keep their digests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sessions: bool,
+    /// The drain's step bound. `None` keeps [`storage_config`]'s. A bound
+    /// below what the peers' work needs ends the drain with tasks still
+    /// ready, as a harness failure. Left out of the scenario's JSON when
+    /// unset, so earlier scenarios keep their digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_steps: Option<u64>,
+    /// Optional logical P2P memory budget `B` in bytes for the node's memory
+    /// pool (`None` uses the simulator default of 16 GiB). Left out of JSON
+    /// when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_budget_bytes: Option<u64>,
 }
 
 /// Pauses each routine that hands a body to the sequencer, after the send
@@ -219,18 +245,22 @@ impl Default for BlockScenario {
             control: Vec::new(),
             handoff_pause: None,
             sequencer_pause: None,
+            sessions: false,
+            drain_steps: None,
+            memory_budget_bytes: None,
         }
     }
 }
 
 impl BlockScenario {
     /// Sixteen bodies whose headers advertise no size, from four mirrors.
-    /// Each request reserves the most a body can be, `B`, against a byte
-    /// budget of `1.5·B`, so one request leaves the budget short of the
-    /// next. Only a floor request may then charge past it, but no run has
-    /// been seen to: the floor request's own reservation fits first. The
-    /// node advertises a response target of `B`, so zakurad's validation
-    /// accepts that budget.
+    /// Each request reserves the most a body can be, `B`. Every height lies
+    /// inside the 53-height commit window, so the `Consensus` reserve funds
+    /// each request, and `M = 1.5·B`, which caps `BlockSync`, never binds.
+    /// The byte budget still records every reservation without refusing,
+    /// and `M` sets when the paused variants end their pauses. The node
+    /// advertises a response
+    /// target of `B`, so zakurad's validation accepts that `M`.
     pub fn short_budget() -> Self {
         BlockScenario {
             blocks: 16,
@@ -250,12 +280,12 @@ impl BlockScenario {
     /// 840 bodies from one mirror that withholds height 3, so nothing
     /// commits past height 2 and the sequencer keeps every body it admits.
     /// The mirror serves heights 1 and 2 first, so the node's probe request
-    /// finds it live and keeps asking. The look-ahead limit `L` is 4,000
-    /// bytes, so the node fetches only the 400 heights the commit window
-    /// exempts above the floor. 840 bodies are more than `L + 401·b + Q·b`
-    /// allows. The window fills in about 340,000 steps. A node whose window
-    /// let it keep 805 bodies would pass the bound near step 1,060,000, so
-    /// the run stops at 1,500,000.
+    /// finds it live and keeps asking. The commit window holds heights 3
+    /// to 55, which the `Consensus` reserve funds. Above it, the look-ahead
+    /// limit `L` is 4,000 bytes, so `BlockSync`'s cap is the larger of its
+    /// floor and the mirror's congestion window plus at most `L`. The node
+    /// keeps every body above the window within that cap's leases. The run
+    /// stops at 1,500,000 steps.
     pub fn stuck_floor() -> Self {
         BlockScenario {
             blocks: 840,
@@ -289,12 +319,13 @@ impl BlockScenario {
 
     /// 420 bodies of unknown size from four mirrors that each withhold
     /// height 3 and every height above 403, so nothing commits past height
-    /// 2 and every above-window request stays outstanding. The byte budget
-    /// `M` is `10·B` and the look-ahead limit `L` is `2.5·B`, more than the
-    /// 400 bodies the commit window retains. Once the window's heights
-    /// arrive, the node requests heights above it until its estimates spend
-    /// `L`. The first request above the window comes at about step 323,000, so
-    /// the run stops at 350,000 steps.
+    /// 2 and every request for a height above 403 stays outstanding. The
+    /// commit window holds heights 3 to 55. `M = 10·B` caps `BlockSync`,
+    /// which funds every height above the window, so at most ten of their
+    /// `B` estimates are outstanding at once. A served body's lease shrinks
+    /// to the body, which frees room for the next request. The look-ahead
+    /// limit `L` lowers only the derived cap, which `M` replaces. The run
+    /// stops at 350,000 steps.
     pub fn above_window() -> Self {
         BlockScenario {
             blocks: 420,
@@ -318,16 +349,14 @@ impl BlockScenario {
     /// floor's other churn (properties.md, P5.3): every mirror withholds
     /// height 7, so each request for it times out; `mirror-3`'s link closes
     /// once the node has asked storage to admit four bodies, which retires
-    /// its routine; and the chain resets to a fork from height 12 at 12 s of
-    /// virtual time, after the 8 s request timeout.
+    /// its routine; and the chain resets to a fork from height 12 at 20 s of
+    /// virtual time, after the first request for height 7 expires.
     ///
-    /// The pause starts at height 6, not 5. From height 6, the routine that
-    /// delivered height 5 stays free and measured, so its request for
-    /// height 7 has a floor rescue deadline of about 2 s and times out
-    /// before the reset. From height 5, some plans leave free only a
-    /// routine that never completed a request. That routine asks for height
-    /// 7 (#1812), but its request has no delivery measurement, so its
-    /// deadline of about 15.6 s passes the reset.
+    /// Which routine asks for height 7 first depends on how the routines
+    /// split the earlier heights, so the reset waits out either deadline.
+    /// A routine that has completed a request gets the 2 s floor rescue
+    /// deadline. One that has not gets the 8 s request timeout plus the
+    /// estimate's transfer time, about 15.6 s in all.
     pub fn floor_churn() -> Self {
         let after = |submissions| {
             Some(policy::Trigger::Count(
@@ -357,7 +386,7 @@ impl BlockScenario {
                         node_first: false,
                         apply_when: None,
                     },
-                    when: Some(policy::Trigger::VirtualTime(12_000)),
+                    when: Some(policy::Trigger::VirtualTime(20_000)),
                 },
             ],
             handoff_pause: Some(HandoffPause {
@@ -406,31 +435,54 @@ impl BlockScenario {
         }
     }
 
-    /// [`above_window`](Self::above_window), but every header advertises
-    /// 1,024 bytes, the smallest estimate, for its 2,000-byte body, and the
-    /// mirrors withhold only height 3, so above-window bodies arrive larger
-    /// than their requests' estimates while the sequencer can't commit
-    /// (properties.md, P5.4). Admission counts every retained body against
-    /// the look-ahead limit `L`, the commit window's too, so with `L` at
-    /// 1,000,000 bytes the 400 window bodies leave room for about 100
-    /// above-window heights. Each peer serves at most `outstanding` requests
-    /// at once, and the input queue holds `queue` bodies, at least 401. With
-    /// one request at a time, the above-window bodies arrive within 600,000
-    /// steps.
-    pub fn understated_hints(outstanding: u32, queue: usize) -> Self {
-        let mut scenario = BlockScenario {
-            blocks: 520,
-            size_hint: Some(1_024),
-            serving_limit: Some(outstanding),
-            max_reorder_lookahead_bytes: Some(1_000_000),
-            max_submitted_block_applies: Some(queue),
-            steps: Some(600_000),
-            ..BlockScenario::above_window()
+    /// [`peers_leave`](Self::peers_leave), with links that reserve the
+    /// node's session slots and a probe that asks the node for the two
+    /// bodies it holds. The node holds heights 1 and 2, so it serves both
+    /// requests, each under one serving lease, while it fetches heights 3
+    /// to 10 from the mirrors, which withhold every height from 11. The
+    /// probe sends at once. Every link closes once the node has asked
+    /// storage to admit eight bodies, so each routine but the probe's ends
+    /// owing requests.
+    pub fn peers_leave_served() -> Self {
+        let after_eight = Some(policy::Trigger::Count(
+            8,
+            Box::new(policy::Trigger::Submitted(policy::Select {
+                kind: Some(policy::BlockKind::Admit),
+                ..policy::Select::default()
+            })),
+        ));
+        let send = ControlStep {
+            action: ControlAction::ProbeSend {
+                frames: (1..=2)
+                    .map(|start_height| ProbeFrame::GetBlocks {
+                        start_height,
+                        count: 1,
+                    })
+                    .collect(),
+            },
+            when: None,
         };
-        for mirror in &mut scenario.mirrors {
-            mirror.withheld = vec![3];
+        let closes = ["mirror-0", "mirror-1", PROBE].map(|peer| ControlStep {
+            action: ControlAction::Close {
+                peer: peer.to_owned(),
+            },
+            when: after_eight.clone(),
+        });
+        BlockScenario {
+            blocks: 18,
+            node_bodies: 2,
+            mirrors: [Dialer::Mirror, Dialer::Node]
+                .into_iter()
+                .map(|dialer| MirrorSpec {
+                    dialer,
+                    withheld: (11..=18).collect(),
+                })
+                .collect(),
+            probe: true,
+            control: [send].into_iter().chain(closes).collect(),
+            sessions: true,
+            ..BlockScenario::default()
         }
-        scenario
     }
 
     /// The node's block-sync config: production's, with the scenario's
@@ -506,9 +558,13 @@ pub struct Ports {
 pub struct Storage {
     /// The node's owner state, as its tap folds it.
     view: Rc<RefCell<BlockSyncView>>,
+    /// The node's block storage's replies, cleared once the run ends.
+    replies: Arc<LateHandle>,
     /// The nodes and links. They live until the run ends, so no reactor sees
     /// its inputs close unless a `Teardown` step drops the node's.
     _topology: Rc<Topology>,
+    /// Keeps the node's memory pool (and its observer) alive across teardown.
+    _memory_pool: MemoryPool,
 }
 
 impl HasView for Storage {
@@ -519,6 +575,13 @@ impl HasView for Storage {
     /// only when it observes, which no check outlives.
     fn view(&self) -> Rc<RefCell<BlockSyncView>> {
         self.view.clone()
+    }
+
+    /// Drops the node's block-sync handle from its block storage's
+    /// replies. The handle reaches the storage again through the reactor's
+    /// range source, so the cycle would outlive the run.
+    fn ended(&self, _: &crate::RunEnd) {
+        let _ = self.replies.clear();
     }
 
     /// The step of the tap's last observation, or `Missing` before its
@@ -533,7 +596,7 @@ impl HasView for Storage {
 
 impl Subsystem for Storage {
     const NAME: &'static str = "block-sync/storage";
-    const GENERATOR: u32 = 2;
+    const GENERATOR: u32 = 3;
     const SCENARIO_BYTES: usize = 2;
     type Scenario = BlockScenario;
     type Prepared = Ports;
@@ -618,9 +681,9 @@ impl Subsystem for Storage {
     }
 
     /// Spawns the node on its controlled service under the scenario's
-    /// policy, with its block sync tapped, then each mirror, links each
-    /// mirror to the node once, then the probe if the scenario has one, and
-    /// offers the scenario's control steps.
+    /// policy, with its block sync and its session slots tapped, then each
+    /// mirror, links each mirror to the node once, then the probe if the
+    /// scenario has one, and offers the scenario's control steps.
     fn build(sim: &mut Sim, scenario: &BlockScenario, ports: Ports) -> Self {
         let storage = PolicySource::new(
             sim,
@@ -638,7 +701,6 @@ impl Subsystem for Storage {
             .chain([scenario.body_bytes])
             .max()
             .map_or(0, u64::from);
-        let workers = storage_config(scenario).scheduler.workers;
         // The node holds its first `node_bodies` bodies committed, so its
         // verified tip starts at the last of them.
         let verified_tip = scenario
@@ -646,7 +708,7 @@ impl Subsystem for Storage {
             .checked_sub(1)
             .and_then(|last| ports.chain.get(usize::try_from(last).ok()?))
             .map_or(0, |block| block.height.0);
-        let limits = Limits::of(&config, workers, largest_body);
+        let limits = Limits::of(&config, largest_body);
         // With one body per request, a revocation takes a request's only
         // height, so the routine retires the whole request. With more, a
         // request can lose some heights and keep the rest
@@ -660,10 +722,31 @@ impl Subsystem for Storage {
         ports.view.borrow_mut().owners = OwnerModel::new(limits, verified_tip);
         let view = ports.view.clone();
         view.borrow().semantic.borrow_mut().set_limit(&config);
+        let mut net_config = zakura_network::Config {
+            network: ports.fixture.headers().network().clone(),
+            ..zakura_network::Config::default()
+        };
+        net_config.zakura.block_sync = config.clone();
+        let budget_b = scenario
+            .memory_budget_bytes
+            .unwrap_or(super::sync::DEFAULT_SIM_MEMORY_BUDGET_B);
+        let memory_plan =
+            MemoryPlan::size_for_node(budget_b, &net_config, &net_config.network, None, &[])
+                .expect("block-sync/storage memory plan fits");
+        *view.borrow().pool.borrow_mut() = PoolGaugeModel::new(
+            memory_plan.pool_config.consumers[Consumer::Sessions.index()].floor,
+            memory_plan.shortfall.is_none(),
+        );
+        let (pool_observer, pool_tap) =
+            PoolTap::new(sim, "node", view.borrow().pool.clone(), Some(view.clone()));
+        let memory_pool = memory_plan.build_pool().with_observer(Some(pool_observer));
+        let pool_tap = pool_tap
+            .with_draining_block_receive_bytes(memory_pool.draining_block_receive_bytes_atomic());
         let (observer, mut tap) = BlockTap::new(sim, &ports.service, "node", view.clone());
         let wire = Wire::new(block_sync_serving_limit(&config));
         tap.label_with(wire.clone());
         let teardown = tap.teardown();
+        let sessions = tap.sessions();
         if let Some(pause) = scenario.handoff_pause {
             sim.hold_tasks(Box::new(PausedHandoffs {
                 handoffs: tap.handoffs(),
@@ -683,14 +766,19 @@ impl Subsystem for Storage {
                 over: Cell::new(false),
             }));
         }
+        let replies = ports.replies.clone();
         let storage = storage.with_tap(tap);
         let predicates = storage.predicates();
         sim.add_source(Box::new(storage));
+        sim.add_source(Box::new(pool_tap));
         sim.add_source(Box::new(MirrorReadSource::new(
             ports.reads.clone(),
             predicates.clone(),
         )));
-        let mut nodes = vec![BlockNode::spawn(
+        let block_memory =
+            BlockSyncMemory::new(memory_pool.clone(), scenario.max_reorder_lookahead_bytes)
+                .with_operator_caps(&memory_plan.operator_caps);
+        let mut nodes = vec![BlockNode::spawn_with_memory(
             sim,
             "node",
             1,
@@ -701,7 +789,13 @@ impl Subsystem for Storage {
             },
             config,
             Some(observer),
+            Some(block_memory),
         )];
+        sessions.watch(
+            nodes[0]
+                .session_slots()
+                .expect("a node just spawned holds its service"),
+        );
         for ((index, engine), seed) in ports.mirrors.iter().enumerate().zip(2..) {
             let name = format!("mirror-{index}");
             nodes.push(BlockNode::spawn(
@@ -717,11 +811,13 @@ impl Subsystem for Storage {
                 None,
             ));
         }
-        let topology = Rc::new(
-            Topology::new(nodes, ports.effects, ports.live)
-                .with_wire(wire)
-                .with_tap(teardown),
-        );
+        let mut topology = Topology::new(nodes, ports.effects, ports.live)
+            .with_wire(wire)
+            .with_tap(teardown);
+        if scenario.sessions {
+            topology = topology.reserving_sessions();
+        }
+        let topology = Rc::new(topology);
         for (index, spec) in (1..).zip(&scenario.mirrors) {
             match spec.dialer {
                 Dialer::Mirror => topology.link(index, 0),
@@ -735,16 +831,23 @@ impl Subsystem for Storage {
         sim.add_source(Box::new(control));
         Storage {
             view,
+            replies,
             _topology: topology,
+            _memory_pool: memory_pool,
         }
     }
 
     /// [`storage_properties`], [`table_wiring_properties`], the resource
-    /// properties, then the [semantic properties](semantic_properties).
+    /// properties, the pool gauge properties, then the
+    /// [semantic properties](semantic_properties).
     fn properties() -> Vec<Property<Self>> {
         let mut properties = storage_properties();
         properties.extend(table_wiring_properties());
         properties.extend(resource_properties());
+        properties.push(memory_pool::pool_bounded());
+        properties.push(memory_pool::tip_never_waits());
+        properties.push(memory_pool::consensus_once_per_height());
+        properties.push(memory_pool::teardown_returns_zero());
         properties.extend(semantic_properties());
         properties
     }
@@ -754,15 +857,33 @@ impl Subsystem for Storage {
         storage_sources()
     }
 
+    /// The tagged scenarios [`Storage::draw`] picks, then the semantic
+    /// ones, then the hostile ones.
+    fn families() -> Vec<ScenarioFamily> {
+        let mut families = vec![
+            ScenarioFamily::new("stuck-floor", STUCK_FLOOR_TAG),
+            ScenarioFamily::new("paused-handoffs", PAUSED_HANDOFFS_TAG),
+            ScenarioFamily::new("above-window", ABOVE_WINDOW_TAG),
+            ScenarioFamily::new("peers-leave", PEERS_LEAVE_TAG),
+            ScenarioFamily::new("peers-leave-served", PEERS_LEAVE_SERVED_TAG),
+        ];
+        families.extend(BlockScenario::semantic_families());
+        families.extend(BlockScenario::hostile_families());
+        families
+    }
+
     /// The scenario the prefix's two bytes pick: [`STUCK_FLOOR_TAG`],
-    /// [`PAUSED_HANDOFFS_TAG`], [`ABOVE_WINDOW_TAG`] and [`PEERS_LEAVE_TAG`]
-    /// pick theirs, as do the semantic scenarios' tags
-    /// ([`BlockScenario::semantic_drawn`]). All of them start with `ff`, so
+    /// [`PAUSED_HANDOFFS_TAG`], [`ABOVE_WINDOW_TAG`], [`PEERS_LEAVE_TAG`]
+    /// and [`PEERS_LEAVE_SERVED_TAG`] pick theirs, as do the semantic scenarios' tags
+    /// ([`BlockScenario::semantic_drawn`]) and the hostile scenarios' tags
+    /// ([`BlockScenario::hostile_drawn`]). All of them start with `ff`, so
     /// they come before the odd-first-byte arm. Otherwise an odd first byte
     /// picks the short budget, and an even one the default. Each tagged run is long or narrow, so
     /// fuzzing draws each on one prefix in 65,536.
     fn draw(prefix: &[u8]) -> BlockScenario {
-        if let Some(scenario) = BlockScenario::semantic_drawn(prefix) {
+        if let Some(scenario) =
+            BlockScenario::semantic_drawn(prefix).or_else(|| BlockScenario::hostile_drawn(prefix))
+        {
             return scenario;
         }
         match prefix {
@@ -777,6 +898,9 @@ impl Subsystem for Storage {
             }
             [first, second, ..] if [*first, *second] == PEERS_LEAVE_TAG => {
                 BlockScenario::peers_leave()
+            }
+            [first, second, ..] if [*first, *second] == PEERS_LEAVE_SERVED_TAG => {
+                BlockScenario::peers_leave_served()
             }
             [first, ..] if first % 2 == 1 => BlockScenario::short_budget(),
             _ => BlockScenario::default(),
@@ -795,6 +919,11 @@ pub const ABOVE_WINDOW_TAG: [u8; 2] = [0xFF, 0x04];
 
 /// The scenario prefix that picks [`BlockScenario::peers_leave`].
 pub const PEERS_LEAVE_TAG: [u8; 2] = [0xFF, 0x05];
+
+/// The scenario prefix that picks [`BlockScenario::peers_leave_served`], the
+/// only drawn scenario whose links reserve session slots. It drew the short
+/// budget before, and no committed input starts with it.
+pub const PEERS_LEAVE_SERVED_TAG: [u8; 2] = [0xFF, 0x07];
 
 /// [`HandoffPause`]'s hold: a routine task that recorded a handoff's start
 /// and not its end, stopped in the budget's code, which only its release
@@ -817,7 +946,7 @@ impl TaskHold for PausedHandoffs {
         }
         let view = self.view.borrow();
         let step = view.step.unwrap_or(0);
-        let past = view.owners.reserved() > view.owners.limits.reserved_bound(0);
+        let past = view.owners.reserved() > view.owners.limits.pause_bound();
         let expired = self
             .first
             .get()
@@ -887,6 +1016,13 @@ impl OwnerView for Rc<RefCell<BlockSyncView>> {
     }
 }
 
+/// The pool gauge properties read the pool model in the node's view.
+impl PoolView for Rc<RefCell<BlockSyncView>> {
+    fn read_pool<T>(&self, read: impl FnOnce(&PoolGaugeModel) -> T) -> T {
+        read(&self.borrow().pool.borrow())
+    }
+}
+
 /// Live steps a run allows per fixture block. Each body crosses a link's
 /// pipe tasks, whose atomics are each a step, so one takes a few hundred,
 /// and twice that leaves room.
@@ -914,7 +1050,9 @@ pub fn storage_config(scenario: &BlockScenario) -> RunConfig {
         budget: scenario
             .steps
             .unwrap_or(8_000 + STEPS_PER_BLOCK * (u64::from(scenario.blocks) + changed)),
-        drain_bound: 2_000,
+        // The longest drain measured on the committed inputs, which runs the
+        // peers' timers to the harness timer cap, is about 12,800 steps.
+        drain_bound: scenario.drain_steps.unwrap_or(60_000),
         ..RunConfig::default()
     }
 }

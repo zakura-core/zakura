@@ -11,13 +11,16 @@ use tonic::{
 use tower::BoxError;
 use zakura_chain::{
     block::{self, Block, Height},
-    parameters::Network,
+    parameters::{
+        subsidy::{deferred_pool_balance_change, is_zip234_active, parent_nsm_value_balance},
+        Network,
+    },
     serialization::BytesInDisplayOrder,
 };
 use zakura_state::{
     spawn_init_read_only, ChainTipBlock, ChainTipChange, ChainTipSender, CheckpointVerifiedBlock,
     HashOrHeight, LatestChainTip, NonFinalizedState, ReadStateService, SemanticallyVerifiedBlock,
-    ValidateContextError, ZakuraDb,
+    ZakuraDb,
 };
 
 use zakura_chain::diagnostic::task::WaitForPanics;
@@ -52,7 +55,7 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long to wait before re-subscribing after a block fails to commit to the non-finalized state.
 ///
-/// A block can persistently fail to commit (e.g. [`ValidateContextError::NotReadyToBeCommitted`])
+/// A block can persistently fail to commit (e.g. [`zakura_state::ValidateContextError::NotReadyToBeCommitted`])
 /// when the secondary finalized state hasn't yet caught up with the primary. Without this delay,
 /// re-subscribing immediately turns that into a full-speed busy loop that saturates the logs.
 const COMMIT_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -548,7 +551,7 @@ impl TrustedChainSync {
     async fn try_commit(
         &mut self,
         block: SemanticallyVerifiedBlock,
-    ) -> Result<CommitOutcome, ValidateContextError> {
+    ) -> Result<CommitOutcome, BoxError> {
         self.try_catch_up_with_primary().await;
 
         if block_height_is_finalized(self.db.finalized_tip_height(), block.height) {
@@ -594,7 +597,9 @@ impl TrustedChainSync {
     ///
     /// Updating the channels here means bridge blocks committed by
     /// [`Self::fill_finalized_gap`] also advance the published chain tip.
-    fn commit(&mut self, block: SemanticallyVerifiedBlock) -> Result<(), ValidateContextError> {
+    fn commit(&mut self, block: SemanticallyVerifiedBlock) -> Result<(), BoxError> {
+        let block = self.with_deferred_pool_balance_change(block)?;
+
         if self.db.finalized_tip_hash() == block.block.header().previous_block_hash {
             let _ = self.prune_finalized();
             self.non_finalized_state.commit_new_chain(block, &self.db)?;
@@ -606,6 +611,37 @@ impl TrustedChainSync {
         self.update_channels();
 
         Ok(())
+    }
+
+    /// Returns `block` with its lockbox change, which the primary's block verifier
+    /// computes but the indexer stream doesn't carry. Without it, the non-finalized
+    /// chain value pools leave the deferred funding stream out of the lockbox.
+    ///
+    /// At ZIP 234 heights the block subsidy depends on the parent's NSM value balance,
+    /// so this reads the parent's `BlockInfo` from the non-finalized chains or the database.
+    fn with_deferred_pool_balance_change(
+        &self,
+        block: SemanticallyVerifiedBlock,
+    ) -> Result<SemanticallyVerifiedBlock, BoxError> {
+        let network = &self.non_finalized_state.network;
+        let nsm_value_balance = if is_zip234_active(network, block.height) {
+            let parent_hash = block.block.header().previous_block_hash.into();
+            let parent_info = self
+                .non_finalized_state
+                .chain_iter()
+                .find_map(|chain| chain.block_info(parent_hash))
+                .or_else(|| self.db.block_info(parent_hash))
+                .ok_or("missing the parent block's value pools")?;
+            Some(parent_nsm_value_balance(
+                parent_info.value_pools().nsm_value_balance_amount(),
+            )?)
+        } else {
+            None
+        };
+
+        let change = deferred_pool_balance_change(block.height, network, nsm_value_balance)?;
+
+        Ok(block.with_deferred_pool_balance_change(Some(change)))
     }
 
     /// Fetches blocks between the secondary's finalized tip and `target_height`

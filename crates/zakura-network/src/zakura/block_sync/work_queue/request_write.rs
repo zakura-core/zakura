@@ -3,16 +3,25 @@
 use std::{ops::Range, sync::Arc};
 
 use zakura_header_chain::BodyWorkOwner;
-use zakura_rt::sync::{
-    atomic::{AtomicU8, Ordering},
-    downgrade, CancellationToken, Weak,
+use zakura_rt::{
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        downgrade, CancellationToken, Weak,
+    },
+    time::Instant,
 };
 
-use super::super::admission::{request_priority, RequestPriority};
-use super::{block, WorkItem, WorkQueue};
+use super::super::admission::{
+    request_priority, PoolShortfall, RequestPriority, FLOOR_CONSENSUS_HEADROOM_BYTES,
+};
+use super::{block, OwnerLease, WorkItem, WorkQueue};
 #[cfg(any(test, zakura_sim))]
 use crate::zakura::block_sync::block_sync_observe::{BlockEvent, RequestStep};
-use crate::zakura::transport::{BudgetClosure, ByteReservation, FrameWriteClaim};
+use crate::zakura::{
+    memory::{ConnectionCredit, Consumer},
+    transport::{BudgetClosure, ByteReservation, FrameWriteClaim},
+    ZakuraConnId,
+};
 
 const UNPUBLISHED: u8 = 0;
 const QUEUED: u8 = 1;
@@ -28,7 +37,7 @@ macro_rules! report {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests;
 
 /// Observes whether transport skipped an attempt without retaining its work or
@@ -189,7 +198,8 @@ pub(in crate::zakura::block_sync) enum AdmitRefusal {
     StaleClaim,
     /// The session's published reservations would pass its owner cap.
     OwnerCap,
-    Capacity,
+    /// The pool refused the consumer the request leases from.
+    Capacity(PoolShortfall),
 }
 
 impl TakenRequest {
@@ -205,28 +215,52 @@ impl TakenRequest {
         &self.items
     }
 
-    /// Keep one contiguous retry-eligible run and quietly return the rest.
+    /// Keep one contiguous retry-eligible run, return the rest, and wake the
+    /// routines waiting for work if any height returned.
+    ///
+    /// While this take held the returned heights, another routine's probe saw
+    /// them as taken, so only this wake hands them to it. The caller tests its
+    /// retry filter before it takes, so its next pass does not take these
+    /// heights again, and the wake cannot start a take/return spin.
     pub(in crate::zakura::block_sync) fn retain_range(&mut self, keep: Range<usize>) {
         assert!(keep.start <= keep.end && keep.end <= self.items.len());
-        {
+        let returned = {
             let mut inner = self.work.lock();
-            inner.state.return_unpublished(&self.items[..keep.start]);
-            inner.state.return_unpublished(&self.items[keep.end..]);
-        }
+            let below = inner.state.return_unpublished(&self.items[..keep.start]);
+            let above = inner.state.return_unpublished(&self.items[keep.end..]);
+            below || above
+        };
         self.items.truncate(keep.end);
         self.items.drain(..keep.start);
+        if returned {
+            self.work.available.notify_waiters();
+        }
     }
 
-    /// Admit the retained take against its queue's budget. Derive the charge and
-    /// floor exception from its actual items and the supplied download-floor view.
-    pub(in crate::zakura::block_sync) fn admit(
+    /// Admit the retained take for `conn_id`. A take that starts in the
+    /// commit window (`height <= commit_window_top`, see
+    /// [`CommitWindow`](super::super::admission::CommitWindow)) leases from the
+    /// reserved `Consumer::Consensus`; one above it leases from bulk
+    /// `Consumer::BlockSync` (`02 §4`). An above-floor commit-window request
+    /// leaves [`FLOOR_CONSENSUS_HEADROOM_BYTES`] of Consensus free, so the
+    /// lowest missing height can always lease. The pool call runs after the
+    /// queue lock is released; publication rechecks the claim under the lock.
+    pub(in crate::zakura::block_sync) fn admit_for_connection(
         mut self,
         download_floor: block::Height,
+        commit_window_top: block::Height,
+        conn_id: ZakuraConnId,
+        conn_credit: Option<ConnectionCredit>,
         cancel: CancellationToken,
     ) -> Result<UnpublishedRequest, AdmitRefusal> {
         let (first_height, first_item) = self.items.first().ok_or(AdmitRefusal::Empty)?;
         let owner = first_item.owner.ok_or(AdmitRefusal::MissingOwner)?;
         let priority = request_priority(download_floor, *first_height);
+        let consumer = if *first_height <= commit_window_top {
+            Consumer::Consensus
+        } else {
+            Consumer::BlockSync
+        };
         let bytes = self
             .items
             .iter()
@@ -234,7 +268,7 @@ impl TakenRequest {
                 total.checked_add(item.estimated_bytes)
             })
             .ok_or(AdmitRefusal::AmountOverflow)?;
-        let funding = {
+        {
             let inner = self.work.lock();
             if self.work.budget.is_closed() {
                 return Err(AdmitRefusal::AccountingClosed);
@@ -249,20 +283,36 @@ impl TakenRequest {
             if !self.work.owner_cap.admits(held, bytes, priority) {
                 return Err(AdmitRefusal::OwnerCap);
             }
-            match self.work.budget.reserve_owned(bytes) {
-                Some(funding) => funding,
-                None if priority == RequestPriority::Floor => {
-                    let funding = self
-                        .work
-                        .budget
-                        .charge_owned(bytes)
-                        .ok_or_else(|| self.funding_refusal())?;
-                    metrics::counter!("sync.block.budget.floor_overdraft").increment(1);
-                    funding
-                }
-                None => return Err(self.funding_refusal()),
-            }
+        }
+        // An above-floor commit-window request leases only while the floor's
+        // headroom stays free after it. One pool call checks both, so
+        // concurrent requests can't spend that headroom between them.
+        let headroom = if consumer == Consumer::Consensus && priority == RequestPriority::AboveFloor
+        {
+            FLOOR_CONSENSUS_HEADROOM_BYTES
+        } else {
+            0
         };
+        let leased = bytes
+            .checked_add(headroom)
+            .ok_or(AdmitRefusal::AmountOverflow)?;
+        let mut lease = self
+            .work
+            .memory_pool
+            .try_acquire(consumer, Some(conn_id), leased)
+            .map_err(|_| {
+                AdmitRefusal::Capacity(PoolShortfall {
+                    consumer,
+                    bytes: leased,
+                })
+            })?;
+        lease.shrink_to(bytes);
+        lease.label_height(first_height.0);
+        let funding = self
+            .work
+            .budget
+            .charge_owned(bytes)
+            .ok_or_else(|| self.funding_refusal())?;
         self.reporter = RequestReporter::new(&self.work, owner, &self.items, bytes);
         report!(self.reporter, RequestStep::Funded);
         Ok(UnpublishedRequest {
@@ -270,15 +320,17 @@ impl TakenRequest {
             owner,
             priority,
             funding,
+            lease: OwnerLease { lease, conn_credit },
             cancel,
         })
     }
 
+    /// The ledger refuses a charge only when it closed or would overflow.
     fn funding_refusal(&self) -> AdmitRefusal {
         if self.work.budget.is_closed() {
             AdmitRefusal::AccountingClosed
         } else {
-            AdmitRefusal::Capacity
+            AdmitRefusal::AmountOverflow
         }
     }
 }
@@ -302,6 +354,7 @@ pub(in crate::zakura::block_sync) struct UnpublishedRequest {
     owner: BodyWorkOwner,
     priority: RequestPriority,
     funding: ByteReservation,
+    lease: OwnerLease,
     cancel: CancellationToken,
 }
 
@@ -332,6 +385,7 @@ impl UnpublishedRequest {
             mut taken,
             owner,
             mut funding,
+            lease,
             cancel,
             ..
         } = self;
@@ -343,26 +397,34 @@ impl UnpublishedRequest {
             cancel,
             state: Arc::new(AtomicU8::new(UNPUBLISHED)),
         });
-        {
+        // Raise the receive window before the request can reach the peer, and
+        // outside the queue lock. A rejected publication returns the credit
+        // with its whole lease unspent.
+        if let Some(credit) = &lease.conn_credit {
+            credit.add_receive_credit(lease.lease.bytes());
+        }
+        // A rejection returns the lease from the block, so it settles after
+        // the queue lock drops at the block's end.
+        let published = 'publish: {
             let mut inner = claim.work.lock();
             if claim.work.budget.is_closed()
                 || claim.cancel.is_cancelled()
                 || !inner.state.is_unpublished_claim(claim.owner, &claim.items)
             {
-                return None;
+                break 'publish Err(lease);
             }
             let funded_bytes = funding.bytes();
             if inner.funding.merge(&mut funding).is_err() {
-                return None;
+                break 'publish Err(lease);
             }
-            let transferred = inner.state.publish_claim(&claim.items);
-            if transferred != Some(funded_bytes) {
+            if inner.state.publish_claim(&claim.items) != Some(funded_bytes) {
                 claim.work.budget.close(BudgetClosure::Funding {
                     logical: inner.state.reserved_bytes(),
                     funded: inner.funding.bytes(),
                 });
-                return None;
+                break 'publish Err(lease);
             }
+            inner.owner_leases.insert(claim.owner, lease);
             inner.request_writes.insert(
                 claim.owner,
                 RequestWriteRegistration {
@@ -379,6 +441,14 @@ impl UnpublishedRequest {
             if let Err(panic) = result {
                 std::panic::resume_unwind(panic);
             }
+            Ok(())
+        };
+        if let Err(OwnerLease { lease, conn_credit }) = published {
+            match conn_credit {
+                Some(credit) => super::finish_receive_credit(&credit, lease.bytes(), Some(lease)),
+                None => drop(lease),
+            }
+            return None;
         }
         Some(claim)
     }
@@ -411,7 +481,7 @@ impl RequestWrite {
     }
 
     pub(super) fn has_height_above(&self, floor: block::Height) -> bool {
-        #[cfg(test)]
+        #[cfg(all(test, not(zakura_sim)))]
         tests::before_reset_height_check();
         self.items.last().is_some_and(|(height, _)| *height > floor)
     }
@@ -445,10 +515,25 @@ impl FrameWriteClaim for RequestWrite {
             self.expire_unwritten();
             return false;
         }
-        let started = self
-            .state
-            .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
+        let start = || {
+            self.state
+                .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        let started = match &self.work.body_claims {
+            // The claims lock orders the start against a BPv1 claim. A request
+            // published before the claim skips the claimed body if its frame
+            // has not started. A started frame keeps its place on the stream.
+            Some(claims) => {
+                let hashes = self.items.iter().map(|(_, item)| &item.hash);
+                let Some(started) = claims.if_all_unclaimed(hashes, Instant::now(), start) else {
+                    self.expire_unwritten();
+                    return false;
+                };
+                started
+            }
+            None => start(),
+        };
         if started {
             report!(self.reporter, RequestStep::Started);
         }
@@ -471,7 +556,7 @@ impl Drop for RequestWrite {
             }
             WRITTEN => {}
             state => {
-                #[cfg(test)]
+                #[cfg(all(test, not(zakura_sim)))]
                 tests::before_drop_cleanup();
                 self.expire_unwritten();
                 if state == STARTED {

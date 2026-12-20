@@ -252,14 +252,14 @@ pub struct ZakuraBlockSyncConfig {
     pub initial_inflight_requests: u32,
     /// Maximum total response bytes this node advertises per `GetBlocks` response.
     pub max_response_bytes: u32,
-    /// Maximum estimated bytes reserved for outstanding block-body requests: a
-    /// DoS/pacing bound on in-flight wire data, released at receipt. Received
-    /// bodies are bounded by `max_reorder_lookahead_bytes` instead.
+    /// The most memory block sync leases above the commit window: the
+    /// requests in flight there and the bodies they deliver
+    /// (`Consumer::BlockSync`).
     ///
-    /// Unset, the node derives it from the per-peer cwnd cap: `x × C`, with `x`
-    /// the connections that can carry block sync
-    /// ([`Self::derived_max_inflight_block_bytes`]). That is 92 × 32 MiB at the
-    /// defaults. A configured value replaces the derivation.
+    /// Unset, the memory plan derives this cap: each admitted connection's
+    /// `bbr_max_cwnd_bytes`, plus `max_reorder_lookahead_bytes`. A set value
+    /// replaces that cap. A value below the consumer's floor rises to the
+    /// floor, and startup warns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inflight_block_bytes: Option<u64>,
     /// Maximum estimated *resident* memory of look-ahead block bodies retained
@@ -291,9 +291,10 @@ pub struct ZakuraBlockSyncConfig {
     /// past it the peer gets no more work until it makes progress or the liveness
     /// deadline parks its block-sync session.
     pub max_requests_without_block_progress: u32,
-    /// The minimum interval between `Status` messages this node sends on one connection.
-    /// The protocol's 30 s `Status` cadence applies first, so only a longer value slows
-    /// sends. The same interval also limits how often an inbound `Status` triggers a reply.
+    /// The minimum interval between `Status` range corrections this node sends on one
+    /// connection. Corrections wait at least 30 s anyway, so only a longer value slows them,
+    /// and a new tip always follows the protocol's one-second `Status` cadence. The same
+    /// interval also limits how often an inbound `Status` triggers a reply.
     #[serde(with = "zakura_chain::serialization::serde_adapters::duration")]
     pub status_refresh_interval: Duration,
     /// Percentage deviation from advertised body-size hints tolerated before soft scoring.
@@ -349,21 +350,18 @@ pub struct ZakuraBlockSyncConfig {
     pub floor_bypass_slots: u32,
     /// Block-sync peer caps and queue limits owned by this service.
     pub peer_limits: ServicePeerLimits,
-    /// The most unsent `GetBlocks` response bytes this node holds across every
-    /// serving session.
+    /// The most memory this node's v2 serving holds for unsent responses
+    /// (`Consumer::Serving`). Block-sync responses and header-sync pages
+    /// share it.
     ///
-    /// Unset uses the derived budget: the inbound plus outbound `peer_limits`
-    /// sessions, clamped to the admitted connections, times one session's output
-    /// budget. One session's budget is twice the default QUIC send window or the
-    /// largest response, whichever is larger: 64 MiB at defaults, so the node budget
-    /// is 92 × 64 MiB = 5.75 GiB. Every session can then hold its whole budget at
-    /// once, so a fast reader never pauses another peer's serving. These
-    /// bytes are reserved before each response is produced and held until its last frame
-    /// is written; idle sessions hold nothing.
+    /// Unset, the memory plan derives this cap: each admitted connection's
+    /// default send window plus one session's queued output. A set value
+    /// replaces that cap. When `[network.zakura.header_sync] node_serve_output_bytes` is set too, the smaller value
+    /// applies. A value below the consumer's floor, two largest responses
+    /// or pages, rises to the floor, and startup warns.
     ///
-    /// A smaller value bounds this memory more tightly, but lets peers that read
-    /// at full speed pause each other's serving. A value below one session's budget
-    /// rises to that budget.
+    /// A smaller value bounds this memory more tightly, but lets peers that
+    /// read at full speed pause each other's serving.
     pub node_serve_output_bytes: Option<u64>,
 }
 
@@ -482,8 +480,8 @@ impl ZakuraBlockSyncConfig {
             .and_then(|count| count.checked_mul(4));
         let peers = self
             .peer_limits
-            .max_inbound_peers
-            .checked_add(self.peer_limits.max_outbound_peers)
+            .max_inbound()
+            .checked_add(self.peer_limits.max_outbound())
             .and_then(|count| u64::try_from(count).ok());
         windows
             .zip(peers)
@@ -572,6 +570,7 @@ impl ZakuraBlockSyncConfig {
 
     /// The most request bytes one session may have reserved:
     /// `C + (floor_bypass_slots + 1)·k·B`. The default is 32 MiB + 3 × 2 MB.
+    #[cfg(test)]
     pub fn owner_reservation_ceiling(&self) -> u64 {
         self.owner_reservation_cap().floor
     }
@@ -580,8 +579,11 @@ impl ZakuraBlockSyncConfig {
     /// outbound peer limit, clamped to `max_connections`.
     pub fn block_sync_connections(&self, max_connections: usize) -> usize {
         self.peer_limits
-            .max_inbound_peers
-            .saturating_add(self.peer_limits.max_outbound_peers)
+            .effective_max_inbound_peers(max_connections)
+            .saturating_add(
+                self.peer_limits
+                    .effective_max_outbound_peers(max_connections),
+            )
             .min(max_connections)
     }
 
@@ -593,24 +595,24 @@ impl ZakuraBlockSyncConfig {
             .saturating_mul(self.bbr_max_cwnd_bytes)
     }
 
-    /// The node in-flight byte budget: the configured `max_inflight_block_bytes`,
-    /// or [`Self::derived_max_inflight_block_bytes`] at the default connection
-    /// count until [`Self::for_node_connections`] sets it.
+    /// The in-flight byte budget that [`Self::validate`] checks: the configured
+    /// `max_inflight_block_bytes`, or [`Self::derived_max_inflight_block_bytes`]
+    /// at `DEFAULT_ZAKURA_MAX_CONNECTIONS`. The memory plan, not this budget,
+    /// bounds requests: a set value replaces `Consumer::BlockSync`'s derived
+    /// cap (`02 §8`).
     pub fn inflight_block_bytes(&self) -> u64 {
         self.max_inflight_block_bytes.unwrap_or_else(|| {
             self.derived_inflight_block_bytes(crate::zakura::DEFAULT_ZAKURA_MAX_CONNECTIONS)
         })
     }
 
-    /// This config for a node that admits `max_connections`: an unset
-    /// in-flight byte budget becomes `x × C` for those connections, and an
-    /// unset serving output budget becomes one session's budget on each of
-    /// those `x` connections. A configured value stays.
+    /// This config for a node that admits `max_connections`: the peer limits
+    /// resolve for those connections, and an unset serving output budget
+    /// becomes one session's budget on each of those `x` connections. A
+    /// configured value stays, and `max_inflight_block_bytes` stays as the
+    /// operator set it.
     pub fn for_node_connections(mut self, max_connections: usize) -> Self {
-        if self.max_inflight_block_bytes.is_none() {
-            self.max_inflight_block_bytes =
-                Some(self.derived_inflight_block_bytes(max_connections));
-        }
+        self.peer_limits = self.peer_limits.resolved_for_connections(max_connections);
         if self.node_serve_output_bytes.is_none() {
             self.node_serve_output_bytes = Some(
                 super::regulated::session::derived_serving_limits(&self, max_connections)
@@ -653,7 +655,8 @@ impl ZakuraBlockSyncConfig {
         // The block-sync share sets the QUIC stream receive window, which
         // can't exceed QUIC's ceiling.
         match block_sync_reactor_budget(self.bbr_max_cwnd_bytes, self.floor_bypass_slots) {
-            Ok(budget) if budget.receive <= zakura_quic::MAX_STREAM_RECEIVE_WINDOW_BYTES => {}
+            Ok(budget)
+                if budget.receive_total() <= zakura_quic::MAX_STREAM_RECEIVE_WINDOW_BYTES => {}
             _ => {
                 return Err(
                     "bbr_max_cwnd_bytes and floor_bypass_slots must keep the block-sync \
@@ -688,8 +691,8 @@ impl ZakuraBlockSyncConfig {
     pub fn validate_serving(&self) -> Result<(), &'static str> {
         if !super::regulated::session::serving_sessions_fit_budget(self) {
             return Err(
-                "max_inbound_peers plus max_outbound_peers must be at most 3,633 \
-                 so GetBlocks serving fits its bookkeeping budget",
+                "a block-sync session's bookkeeping must fund at least one GetBlocks \
+                 request",
             );
         }
         Ok(())
@@ -808,16 +811,17 @@ mod owner_cap_tests {
             config.derived_max_inflight_block_bytes(DEFAULT_ZAKURA_MAX_CONNECTIONS),
             92 * DEFAULT_BS_BBR_MAX_CWND_BYTES
         );
-        // Unset, the node budget derives from the connections the node admits,
-        // 2,944 MiB at the defaults instead of the old fixed 6 GiB.
+        // Unset, validation reads the budget at the default connection count.
         assert_eq!(config.max_inflight_block_bytes, None);
         assert_eq!(config.inflight_block_bytes(), 3_087_007_744);
+        // Resolving the connections leaves the setting unset, so the memory
+        // plan keeps its derived `Consumer::BlockSync` cap.
         assert_eq!(
             config
                 .clone()
                 .for_node_connections(16)
                 .max_inflight_block_bytes,
-            Some(16 * DEFAULT_BS_BBR_MAX_CWND_BYTES)
+            None
         );
         // A configured budget stays.
         let configured = ZakuraBlockSyncConfig {
@@ -831,21 +835,27 @@ mod owner_cap_tests {
         // A node without block-sync peers still covers one floor request.
         let no_peers = ZakuraBlockSyncConfig {
             peer_limits: crate::zakura::ServicePeerLimits {
-                max_inbound_peers: 0,
-                max_outbound_peers: 0,
+                max_inbound_peers: Some(0),
+                max_outbound_peers: Some(0),
                 ..config.peer_limits
             },
             ..config.clone()
         };
         assert_eq!(
-            no_peers
-                .clone()
-                .for_node_connections(92)
-                .inflight_block_bytes(),
+            no_peers.inflight_block_bytes(),
             no_peers.floor_request_byte_reservation() + 1
         );
-        // The peer limits bind when the node admits more connections.
-        assert_eq!(config.block_sync_connections(10_000), 512);
+        // Unset peer limits follow the node connection cap; explicit limits bind when smaller.
+        assert_eq!(config.block_sync_connections(10_000), 10_000);
+        let explicit = ZakuraBlockSyncConfig {
+            peer_limits: crate::zakura::ServicePeerLimits {
+                max_inbound_peers: Some(256),
+                max_outbound_peers: Some(256),
+                ..config.peer_limits
+            },
+            ..config.clone()
+        };
+        assert_eq!(explicit.block_sync_connections(10_000), 512);
         assert_eq!(config.block_sync_connections(0), 0);
     }
 
@@ -865,7 +875,7 @@ mod owner_cap_tests {
 
     #[test]
     fn validation_keeps_the_block_sync_share_within_the_quic_stream_window() {
-        let fixed = BLOCK_SYNC_REACTOR_BUDGET.receive - DEFAULT_BS_BBR_MAX_CWND_BYTES;
+        let fixed = BLOCK_SYNC_REACTOR_BUDGET.receive_total() - DEFAULT_BS_BBR_MAX_CWND_BYTES;
         let largest_cwnd = zakura_quic::MAX_STREAM_RECEIVE_WINDOW_BYTES - fixed;
         let mut config = ZakuraBlockSyncConfig {
             bbr_max_cwnd_bytes: largest_cwnd,

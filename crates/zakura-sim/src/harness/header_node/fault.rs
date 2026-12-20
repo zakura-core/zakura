@@ -17,10 +17,19 @@
 //! [`FaultEvidence::penalized`] judges a finished run.
 //!
 //! A failure whose reply never reached the reactor owes nothing: no caller
-//! was waiting for it, or the reactor's teardown dropped the call that
-//! submitted it (`CallEnded` `dropped`). A prepare or apply can't time out.
-//! So a failure whose reply reached the reactor and is still untaken when a
-//! settled run ends means the reactor lost it, and breaks the rule.
+//! was waiting for it, or its call was dropped before it completed. A
+//! prepare or apply can't time out. So a failure whose reply reached the
+//! reactor and is still untaken when a settled run ends means the reactor
+//! lost it, and breaks the rule.
+//!
+//! The reactor's teardown drops each call still pending (`CallEnded`
+//! `dropped`), with any reply it holds. That clears the reply's fault only
+//! if the harness had begun stopping the node when the call dropped:
+//! [`EndEvidence`] stamps its `Shutdown` before the tap's `CallDropped` for
+//! the call, and shows no exit of the reactor's own. A reactor that
+//! dropped a failed reply while it ran on, or that returned by itself,
+//! lost it, which breaks the rule as an untaken reply does, whatever the
+//! harness did later.
 
 use std::{
     cell::RefCell,
@@ -30,7 +39,10 @@ use std::{
     time::Duration,
 };
 
-use super::adoption::{settled, Acceptance};
+use super::{
+    adoption::settled,
+    ends::{EndEvidence, EndFact, EnvironmentAction},
+};
 use crate::{
     observe::{Entry, ReactorFact, StorageFact, StorageRequest, StorageResult},
     storage::{Blame, FaultAttributions, HEADER_SERVICE},
@@ -88,8 +100,9 @@ pub fn owed(
 
 /// The operations in `entries` that failed with a fault that would owe a
 /// penalty, and whose reply reached the reactor, which hasn't taken it by
-/// the log's end. A failure whose reply never reached it isn't listed (see
-/// the module docs).
+/// the log's end. A failure whose reply never reached it isn't listed, and
+/// nor is one whose call the reactor's teardown dropped (see the module
+/// docs).
 pub fn untaken(entries: &[Entry], attributions: &FaultAttributions) -> Result<Vec<u64>, String> {
     let judge = Judge::over(Mode::Scan, &[], entries, attributions);
     match judge.error {
@@ -171,6 +184,10 @@ struct Judge {
     /// before dropping the future, so the operation can still complete
     /// after it.
     dropped: BTreeSet<u64>,
+    /// Each failure that was in [`Judge::failed`] when the reactor's
+    /// teardown dropped its call, by operation, with the call. Only the
+    /// harness's stop clears it (see the module docs).
+    dropped_failed: BTreeMap<u64, u64>,
     /// Every penalty owed so far, in the order the replies were taken.
     owed: Vec<OwedPenalty>,
     /// The penalties in [`Judge::owed`] whose call's handling hasn't ended,
@@ -181,11 +198,19 @@ struct Judge {
     /// The call whose handling is running: its `CallEnded` came, and its
     /// `Handled` hasn't.
     handling: Option<u64>,
-    /// Why the evidence can't be read, such as a failure with no
-    /// attribution.
+    /// Why the log's evidence can't be read, such as a failure with no
+    /// attribution. The judge reads no more of the log after one, since
+    /// what it would judge there can't be trusted. The cooldown facts are a
+    /// separate store the error says nothing about, so it still judges
+    /// those.
     error: Option<String>,
-    /// The first break of the rule.
-    broken: Option<String>,
+    /// Every break of the rule, in the order it read them. A break doesn't
+    /// stop it, so a later one in the same step is kept too.
+    broken: Vec<String>,
+    /// How many of [`Judge::broken`] the property's check has reported.
+    reported: usize,
+    /// Whether the property's check has reported [`Judge::error`].
+    error_reported: bool,
 }
 
 impl Judge {
@@ -245,13 +270,11 @@ impl Judge {
                     if let Some((from, until)) =
                         self.cooled.get(peer).filter(|(_, until)| at < until)
                     {
-                        self.broken.get_or_insert_with(|| {
-                            format!(
-                                "ReadmittedInCooldown: the reactor admitted session {session_id} \
-                                 from {peer} at {at:?}, inside the readmission cooldown it started \
-                                 at {from:?} until {until:?}"
-                            )
-                        });
+                        self.broken.push(format!(
+                            "ReadmittedInCooldown: the reactor admitted session {session_id} \
+                             from {peer} at {at:?}, inside the readmission cooldown it started \
+                             at {from:?} until {until:?}"
+                        ));
                     }
                 }
                 CooldownFact::Refused { .. } => {}
@@ -260,18 +283,18 @@ impl Judge {
     }
 
     /// Reads the entries after the ones it already read, judging each owed
-    /// penalty once its call's handling ends. Stops at the first break.
+    /// penalty once its call's handling ends. A break doesn't stop it. An
+    /// evidence error stops it for good (see [`Judge::error`]).
     fn read(&mut self, entries: &[Entry], attributions: &FaultAttributions) {
+        if self.error.is_some() {
+            return;
+        }
         let Some(new) = entries.get(self.read..) else {
-            self.error
-                .get_or_insert_with(|| "the log the penalty rule reads got shorter".to_owned());
+            self.error = Some("the log the penalty rule reads got shorter".to_owned());
             return;
         };
         self.read = entries.len();
         for entry in new {
-            if self.failure().is_some() {
-                return;
-            }
             if let Err(why) = self.entry(entry, attributions) {
                 self.error = Some(why);
                 return;
@@ -280,9 +303,22 @@ impl Judge {
         }
     }
 
-    /// The evidence error or rule break that stopped it, if one did.
-    fn failure(&self) -> Option<String> {
-        self.error.clone().or_else(|| self.broken.clone())
+    /// Every break, in the order read, then the evidence error that stopped
+    /// the log, if one did.
+    fn failures(&self) -> Vec<String> {
+        self.broken.iter().chain(&self.error).cloned().collect()
+    }
+
+    /// The breaks, then the evidence error, the property's check hasn't
+    /// reported yet, now marked reported.
+    fn unreported(&mut self) -> Vec<String> {
+        let mut new = self.broken[self.reported..].to_vec();
+        self.reported = self.broken.len();
+        if let Some(why) = self.error.as_ref().filter(|_| !self.error_reported) {
+            new.push(why.clone());
+            self.error_reported = true;
+        }
+        new
     }
 
     /// Reads one log entry.
@@ -375,8 +411,14 @@ impl Judge {
             // A dropped call is never handled, and never takes its reply.
             ReactorFact::CallEnded { call, end, .. } if end == "dropped" => {
                 self.dropped.insert(*call);
-                self.failed
-                    .retain(|_, (request, _)| request.call != Some(*call));
+                let dropped_failed = &mut self.dropped_failed;
+                self.failed.retain(|op, (request, _)| {
+                    let held = request.call == Some(*call);
+                    if held {
+                        dropped_failed.insert(*op, *call);
+                    }
+                    !held
+                });
             }
             ReactorFact::CallEnded { call, .. } => {
                 self.windows.entry(*call).or_default();
@@ -424,21 +466,18 @@ impl Judge {
         pending.retain(|index| {
             let penalty = &self.owed[*index];
             let Some(call) = penalty.call else {
-                self.broken.get_or_insert_with(|| {
-                    format!(
-                        "UnpenalizedFault: {} operation {} failed with a header-peer fault of {} \
-                         in session {}, and no reactor call submitted it, so no handling can \
-                         penalize it",
-                        penalty.stage, penalty.op, penalty.source, penalty.session_id
-                    )
-                });
+                self.broken.push(format!(
+                    "UnpenalizedFault: {} operation {} failed with a header-peer fault of {} in \
+                     session {}, and no reactor call submitted it, so no handling can penalize it",
+                    penalty.stage, penalty.op, penalty.source, penalty.session_id
+                ));
                 return false;
             };
             let Some(window) = self.windows.get(&call).filter(|window| window.handled) else {
                 return true;
             };
             if let Err(why) = matched(penalty, window, cooldown, &self.started) {
-                self.broken.get_or_insert(why);
+                self.broken.push(why);
             }
             false
         });
@@ -451,25 +490,79 @@ impl Judge {
         self.failed.keys().copied().collect()
     }
 
-    /// Why the rule can't judge everything it read yet, if it can't: a
-    /// penalty whose call's handling hasn't ended, or a failure whose reply
-    /// reached the reactor, which hasn't taken it.
-    fn open(&self) -> Option<String> {
-        if let Some(index) = self.pending.first() {
-            let penalty = &self.owed[*index];
-            return Some(format!(
-                "{} operation {} failed with a header-peer fault of {} in session {}, and the \
-                 reactor hasn't finished handling call {:?}",
-                penalty.stage, penalty.op, penalty.source, penalty.session_id, penalty.call
-            ));
-        }
-        self.failed.keys().next().map(|op| {
-            format!(
-                "UntakenFault: operation {op} failed with a header-peer fault whose reply \
-                 reached the reactor, which never took it"
-            )
-        })
+    /// The failed operations that owe a penalty and whose reply reached the
+    /// reactor, in order: each it took, each still untaken, and each the
+    /// reactor dropped with its call, unless that call's drop is `cleared`.
+    fn delivered(&self, cleared: &dyn Fn(u64) -> bool) -> Vec<u64> {
+        let mut delivered: BTreeSet<u64> = self.owed.iter().map(|penalty| penalty.op).collect();
+        delivered.extend(self.failed.keys());
+        delivered.extend(
+            self.dropped_failed
+                .iter()
+                .filter(|(_, call)| !cleared(**call))
+                .map(|(op, _)| *op),
+        );
+        delivered.into_iter().collect()
     }
+
+    /// Why the rule can't judge everything it read yet, if it can't. The
+    /// first of [`Judge::open_at_end`]'s findings.
+    fn open(&self, cleared: &dyn Fn(u64) -> bool) -> Option<String> {
+        self.open_at_end(cleared).into_iter().next()
+    }
+
+    /// Every finding still open when the run ends, each once: each penalty
+    /// whose call's handling never ended, in the order its reply was taken,
+    /// then each failure whose reply reached the reactor and was never
+    /// taken, by operation, then each failure whose reply the reactor
+    /// dropped with its call, by operation, unless that call's drop is
+    /// `cleared`.
+    fn open_at_end(&self, cleared: &dyn Fn(u64) -> bool) -> Vec<String> {
+        let mut findings: Vec<String> = self
+            .pending
+            .iter()
+            .map(|&index| unhandled(&self.owed[index]))
+            .collect();
+        findings.extend(self.untaken_findings());
+        findings.extend(
+            self.dropped_failed
+                .iter()
+                .filter(|(_, call)| !cleared(**call))
+                .map(|(op, call)| {
+                    format!(
+                        "DroppedFault: operation {op} failed with a header-peer fault whose reply \
+                         reached the reactor, and the reactor's teardown dropped call {call}, \
+                         which held it, without the harness stopping the node"
+                    )
+                }),
+        );
+        findings
+    }
+
+    /// An `UntakenFault` finding for each failure in [`Judge::untaken`].
+    fn untaken_findings(&self) -> Vec<String> {
+        self.untaken()
+            .into_iter()
+            .map(|op| {
+                format!(
+                    "UntakenFault: operation {op} failed with a header-peer fault whose reply \
+                     reached the reactor, which never took it"
+                )
+            })
+            .collect()
+    }
+}
+
+/// The finding for `penalty`, whose call took its failed reply and hasn't
+/// finished handling it, so whether it penalized the fault can't be judged
+/// yet. The call may already have reported the `Misbehavior`, which counts
+/// only once its handling ends.
+fn unhandled(penalty: &OwedPenalty) -> String {
+    format!(
+        "UnhandledFault: {} operation {} failed with a header-peer fault of {} in session {}, \
+         and the reactor never finished handling call {:?}, which took its reply",
+        penalty.stage, penalty.op, penalty.source, penalty.session_id, penalty.call
+    )
 }
 
 /// Checks that `window`, the handling of `penalty`'s call, reported a
@@ -632,6 +725,8 @@ impl CooldownEvidence {
 pub struct FaultEvidence {
     attributions: FaultAttributions,
     cooldowns: CooldownEvidence,
+    /// The node's end facts, which say whether the harness stopped it.
+    ends: EndEvidence,
     /// The node's configured readmission cooldown.
     cooldown: Duration,
     settled: Rc<std::cell::Cell<Option<bool>>>,
@@ -649,23 +744,75 @@ pub enum FaultCheck {
     Holds,
     /// Everything judged so far holds, but this is still open.
     Open(String),
-    /// The rule broke.
-    Broken(String),
+    /// The rule broke since the last check: each break it found, in the
+    /// order read, then the evidence error that stopped its reading of the
+    /// log, if one just did. Each is reported at one check only.
+    Broken {
+        /// The new breaks, never empty.
+        breaks: Vec<String>,
+        /// What's still open beside them, as [`FaultCheck::Open`] says.
+        open: Option<String>,
+    },
 }
 
 impl FaultEvidence {
-    /// Evidence that reads `attributions` and `cooldowns`, for a node whose
-    /// config sets a readmission cooldown of `cooldown`.
+    /// Evidence that reads `attributions`, `cooldowns` and `ends`, the
+    /// node's end facts, for a node whose config sets a readmission
+    /// cooldown of `cooldown`.
     pub fn new(
         attributions: FaultAttributions,
         cooldowns: CooldownEvidence,
+        ends: EndEvidence,
         cooldown: Duration,
     ) -> Self {
         FaultEvidence {
             attributions,
             cooldowns,
+            ends,
             cooldown,
             ..FaultEvidence::default()
+        }
+    }
+
+    /// Whether the harness had begun stopping the node when the reactor
+    /// dropped `call`: a `Shutdown` stamped before the call's
+    /// `CallDropped`, and no return of the reactor's own. Only then does
+    /// the drop clear the failed reply the call held (see the module docs).
+    fn dropped_in_stop(&self, call: u64) -> bool {
+        let facts = self.ends.facts();
+        let stamp = |wanted: &dyn Fn(&EndFact) -> bool| {
+            facts
+                .iter()
+                .find(|(_, fact)| wanted(fact))
+                .map(|(stamp, _)| *stamp)
+        };
+        let shutdown = stamp(&|fact| {
+            matches!(
+                fact,
+                EndFact::Environment {
+                    action: EnvironmentAction::Shutdown,
+                    ..
+                }
+            )
+        });
+        let dropped = stamp(&|fact| *fact == EndFact::CallDropped { call });
+        self.ends.reactor_exited().is_none()
+            && shutdown
+                .zip(dropped)
+                .is_some_and(|(shutdown, dropped)| shutdown < dropped)
+    }
+
+    /// The failed operations in `entries` whose header-peer fault the rule
+    /// judges, in order: each that owes a penalty and whose reply reached
+    /// the reactor, whether it took the reply ([`owed`]), left it untaken
+    /// ([`untaken`]), or dropped it in a teardown the harness's stop doesn't
+    /// explain (see the module docs). An error if the log's evidence can't
+    /// be read, as [`owed`] says.
+    pub fn delivered(&self, entries: &[Entry]) -> Result<Vec<u64>, String> {
+        let judge = Judge::over(Mode::Scan, &[], entries, &self.attributions);
+        match judge.error {
+            Some(why) => Err(why),
+            None => Ok(judge.delivered(&|call| self.dropped_in_stop(call))),
         }
     }
 
@@ -678,6 +825,11 @@ impl FaultEvidence {
     /// refused.
     pub fn cooldowns(&self) -> &CooldownEvidence {
         &self.cooldowns
+    }
+
+    /// The node's end facts.
+    pub fn ends(&self) -> &EndEvidence {
+        &self.ends
     }
 
     /// Records how the run ended, and whether it [`settled`].
@@ -695,6 +847,13 @@ impl FaultEvidence {
     /// `Misbehavior` is followed by a `CooldownStarted` for the same peer and
     /// session that installs the configured cooldown. No session from a
     /// peer is admitted while a cooldown started for it lasts.
+    ///
+    /// A break doesn't stop the check from reading on, so every break in
+    /// the new entries and cooldown facts is reported, each at the first
+    /// check that finds it. An evidence error, such as a failure with no
+    /// attribution, is reported once after them, and the check reads no
+    /// more of the log. It still judges new cooldown facts, which the error
+    /// doesn't touch.
     pub fn check(&self, entries: &[Entry]) -> FaultCheck {
         let mut judge = self.judge.borrow_mut();
         let judge = judge.get_or_insert_with(|| Judge {
@@ -705,10 +864,12 @@ impl FaultEvidence {
         });
         judge.cooldowns(&self.cooldowns.facts_after(judge.facts_read));
         judge.read(entries, &self.attributions);
-        if let Some(why) = judge.failure() {
-            return FaultCheck::Broken(why);
+        let open = judge.open(&|call| self.dropped_in_stop(call));
+        let breaks = judge.unreported();
+        if !breaks.is_empty() {
+            return FaultCheck::Broken { breaks, open };
         }
-        if let Some(why) = judge.open() {
+        if let Some(why) = open {
             return FaultCheck::Open(why);
         }
         if judge.owed.is_empty() && judge.started.is_empty() {
@@ -718,53 +879,112 @@ impl FaultEvidence {
         }
     }
 
+    /// Each break, then the evidence error, the property's check has
+    /// already reported at a step, in the words it reported them. Each names
+    /// its operation, so a break [`FaultEvidence::penalized`] finds again in
+    /// the same words is the same one.
+    pub fn reported(&self) -> Vec<String> {
+        self.judge.borrow().as_ref().map_or_else(Vec::new, |judge| {
+            judge.broken[..judge.reported]
+                .iter()
+                .chain(judge.error.iter().filter(|_| judge.error_reported))
+                .cloned()
+                .collect()
+        })
+    }
+
     /// The same rule as [`FaultEvidence::check`] over a finished run's
-    /// `entries`. What's still open when a settled run ends is a break: a
-    /// penalty whose call's handling never ended, or a failure whose reply
-    /// reached the reactor and was never taken ([`untaken`]). Open at any
-    /// other end, or before the run has ended, it's inconclusive.
-    pub fn penalized(&self, entries: &[Entry]) -> Acceptance {
+    /// `entries`, with every distinct finding. A break of the rule is
+    /// violated at any end. What's still open is a break once a settled run
+    /// ends, one finding each: every penalty whose call's handling never
+    /// ended, every failure whose reply reached the reactor and was
+    /// never taken ([`untaken`]), and, unless the harness stopped the node,
+    /// every failure whose reply the reactor's teardown dropped with its
+    /// call. Open at any other end, or before the run
+    /// has ended, each stays open. Every break comes first, in the
+    /// order the judge read them (every cooldown fact, then the log), then
+    /// the evidence error that stopped its reading of the log, if one did.
+    /// After an error it reads no more of the log, so what the log left
+    /// open isn't reported.
+    pub fn penalized(&self, entries: &[Entry]) -> FaultEnd {
         let mode = Mode::Judge {
             cooldown: self.cooldown,
         };
         let judge = Judge::over(mode, &self.cooldowns.facts(), entries, &self.attributions);
-        if let Some(why) = judge.failure() {
-            return Acceptance::Violated(why);
+        let mut violated = judge.failures();
+        if judge.error.is_some() {
+            return FaultEnd {
+                violated,
+                open_findings: Vec::new(),
+            };
         }
-        let what = match judge.pending.first() {
-            Some(&index) => {
-                let penalty = &judge.owed[index];
-                format!(
-                    "UnpenalizedFault: {} operation {} failed with a header-peer fault of {} in \
-                     session {}, and the reactor reported no {} Misbehavior from that session \
-                     while it handled call {:?}",
-                    penalty.stage,
-                    penalty.op,
-                    penalty.source,
-                    penalty.session_id,
-                    penalty.reason,
-                    penalty.call
-                )
-            }
-            None => match judge.open() {
-                Some(why) => why,
-                None => return Acceptance::Holds,
-            },
-        };
+        let open = judge.open_at_end(&|call| self.dropped_in_stop(call));
         match self.settled.get() {
-            Some(true) => Acceptance::Violated(what),
-            Some(false) => Acceptance::Inconclusive(format!(
-                "the run stopped while a task could be partway through handling it: {what}"
-            )),
-            None => Acceptance::Inconclusive(format!("the run hasn't ended: {what}")),
+            Some(true) => {
+                violated.extend(open);
+                FaultEnd {
+                    violated,
+                    open_findings: Vec::new(),
+                }
+            }
+            settled => FaultEnd {
+                violated,
+                open_findings: open
+                    .into_iter()
+                    .map(|what| match settled {
+                        Some(_) => format!(
+                            "the run stopped while a task could be partway through handling \
+                             it: {what}"
+                        ),
+                        None => format!("the run hasn't ended: {what}"),
+                    })
+                    .collect(),
+            },
         }
     }
 }
 
+/// What [`FaultEvidence::penalized`] found over a finished run, each
+/// finding once, in the order the judge found it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FaultEnd {
+    /// Each break of the rule.
+    pub violated: Vec<String>,
+    /// Each finding that only a settled end makes a break, when the run
+    /// didn't settle or hasn't ended.
+    pub open_findings: Vec<String>,
+}
+
+impl FaultEnd {
+    /// Whether the rule held over the whole run: nothing violated or
+    /// open.
+    pub fn holds(&self) -> bool {
+        self.violated.is_empty() && self.open_findings.is_empty()
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::observe::{StorageBranch, StoragePoint, WorkOwner, WorkScope};
+
+    /// The one violation in `end`, if it holds exactly one and nothing
+    /// open.
+    fn violated(end: FaultEnd) -> Option<String> {
+        match (end.violated.as_slice(), end.open_findings.as_slice()) {
+            ([why], []) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    /// The one open finding in `end`, if it holds exactly one and
+    /// nothing violated.
+    fn open_finding(end: FaultEnd) -> Option<String> {
+        match (end.violated.as_slice(), end.open_findings.as_slice()) {
+            ([], [why]) => Some(why.clone()),
+            _ => None,
+        }
+    }
 
     /// A header-peer fault of `source`.
     fn blame(source: &str) -> Blame {
@@ -824,6 +1044,7 @@ mod tests {
                         headers: 1,
                         work: None,
                         first: None,
+                        hashes: Vec::new(),
                     },
                     digest: String::new(),
                     call: Some(id),
@@ -886,15 +1107,37 @@ mod tests {
         entries
     }
 
-    /// Fault evidence for a settled run, where each operation in `blamed`
-    /// blamed its source.
+    /// Fault evidence for a settled run the harness stopped, where each
+    /// operation in `blamed` blamed its source.
     fn evidence(blamed: &[(u64, Blame)]) -> FaultEvidence {
+        evidence_ending(blamed, &[shutdown()])
+    }
+
+    /// The harness's `Shutdown` of the node.
+    pub(crate) fn shutdown() -> EndFact {
+        EndFact::Environment {
+            peer: "node".to_owned(),
+            connection: None,
+            action: EnvironmentAction::Shutdown,
+        }
+    }
+
+    /// [`evidence`], with `ends` as the node's end facts.
+    pub(crate) fn evidence_ending(blamed: &[(u64, Blame)], ends: &[EndFact]) -> FaultEvidence {
         let attributions = FaultAttributions::default();
         for (id, blame) in blamed {
             attributions.insert(NODE, *id, blame.clone());
         }
-        let evidence =
-            FaultEvidence::new(attributions, CooldownEvidence::default(), Duration::ZERO);
+        let store = EndEvidence::default();
+        for fact in ends {
+            store.record(fact.clone());
+        }
+        let evidence = FaultEvidence::new(
+            attributions,
+            CooldownEvidence::default(),
+            store,
+            Duration::ZERO,
+        );
         evidence.settled.set(Some(true));
         evidence
     }
@@ -950,7 +1193,7 @@ mod tests {
         let log = failed_prepare(1, "aa", 3, "invalid_header");
         assert_eq!(
             evidence(&[(1, blame("bb"))]).penalized(&log),
-            Acceptance::Holds
+            FaultEnd::default()
         );
         let owed = owed(&log, evidence(&[(1, blame("aa"))]).attributions()).unwrap();
         assert_eq!(
@@ -971,10 +1214,7 @@ mod tests {
     #[test]
     fn the_penalty_comes_while_the_failing_call_is_handled() {
         let attributed = evidence(&[(1, blame("aa"))]);
-        let broken = |log: &[Entry]| {
-            matches!(attributed.penalized(log),
-                Acceptance::Violated(why) if why.starts_with("UnpenalizedFault"))
-        };
+        let broken = |log: &[Entry]| matches!(violated(attributed.penalized(log)), Some(why) if why.starts_with("UnpenalizedFault"));
         let mut log = failed_prepare(1, "aa", 3, "invalid_header");
         // Another session's or peer's penalty during the handling.
         log.extend(handled(1, vec![misbehavior("aa", 4), misbehavior("bb", 3)]));
@@ -990,7 +1230,7 @@ mod tests {
         assert!(broken(&early));
         let mut log = failed_prepare(1, "aa", 3, "invalid_header");
         log.extend(handled(1, vec![misbehavior("aa", 3)]));
-        assert_eq!(attributed.penalized(&log), Acceptance::Holds);
+        assert_eq!(attributed.penalized(&log), FaultEnd::default());
     }
 
     /// Each failure needs its own call's penalty.
@@ -1001,31 +1241,25 @@ mod tests {
         log.extend(failed_prepare(2, "aa", 3, "invalid_header"));
         log.extend(handled(1, vec![misbehavior("aa", 3)]));
         log.extend(handled(2, Vec::new()));
-        assert!(matches!(
-            attributed.penalized(&log),
-            Acceptance::Violated(why) if why.contains("operation 2")
-        ));
+        assert!(
+            matches!(violated(attributed.penalized(&log)), Some(why) if why.contains("operation 2")
+            )
+        );
     }
 
     #[test]
-    fn an_unpenalized_fault_is_inconclusive_until_a_settled_end() {
+    fn an_unpenalized_fault_stays_open_until_a_settled_end() {
         let attributed = evidence(&[(1, blame("aa"))]);
         let log = failed_prepare(1, "aa", 3, "invalid_header");
         attributed.settled.set(None);
-        assert!(matches!(
-            attributed.penalized(&log),
-            Acceptance::Inconclusive(_)
-        ));
+        assert!(open_finding(attributed.penalized(&log)).is_some());
         attributed.settled.set(Some(false));
-        assert!(matches!(
-            attributed.penalized(&log),
-            Acceptance::Inconclusive(_)
-        ));
+        assert!(open_finding(attributed.penalized(&log)).is_some());
     }
 
     /// A fault whose reply reached the reactor but was never taken owes no
     /// penalty. It breaks the rule once a settled run ends, since the
-    /// reactor lost it, and leaves it inconclusive at any other end.
+    /// reactor lost it, and leaves it open at any other end.
     #[test]
     fn an_untaken_fault_breaks_only_a_settled_run() {
         let attributed = evidence(&[(1, blame("aa"))]);
@@ -1033,16 +1267,16 @@ mod tests {
         log.pop();
         assert_eq!(owed(&log, attributed.attributions()).unwrap(), Vec::new());
         assert_eq!(untaken(&log, attributed.attributions()).unwrap(), vec![1]);
-        assert!(matches!(
-            attributed.penalized(&log),
-            Acceptance::Violated(why) if why.starts_with("UntakenFault")
-        ));
+        assert!(
+            matches!(violated(attributed.penalized(&log)), Some(why) if why.starts_with("UntakenFault")
+            )
+        );
         for settled in [Some(false), None] {
             attributed.settled.set(settled);
-            assert!(matches!(
-                attributed.penalized(&log),
-                Acceptance::Inconclusive(why) if why.contains("UntakenFault")
-            ));
+            assert!(
+                matches!(open_finding(attributed.penalized(&log)), Some(why) if why.contains("UntakenFault")
+                )
+            );
         }
         // A failure that owes nothing isn't listed.
         let unblamed = evidence(&[(1, blame("bb"))]);
@@ -1050,15 +1284,20 @@ mod tests {
             untaken(&log, unblamed.attributions()).unwrap(),
             Vec::<u64>::new()
         );
-        assert_eq!(unblamed.penalized(&log), Acceptance::Holds);
+        assert_eq!(unblamed.penalized(&log), FaultEnd::default());
     }
 
     /// A fault whose reply never reached the reactor owes nothing, even in a
     /// settled run: no caller waited for it, or the reactor's teardown
-    /// dropped its call, before or after the operation completed.
+    /// dropped its call, before the operation completed or, in a run the
+    /// harness stopped, after.
     #[test]
     fn a_fault_that_never_reached_the_reactor_owes_nothing() {
-        let attributed = evidence(&[(1, blame("aa"))]);
+        // The harness stopped the node, and its stop dropped call 1.
+        let attributed = evidence_ending(
+            &[(1, blame("aa"))],
+            &[shutdown(), EndFact::CallDropped { call: 1 }],
+        );
         let dropped = reactor(ReactorFact::CallEnded {
             call: 1,
             end: "dropped".to_owned(),
@@ -1086,18 +1325,325 @@ mod tests {
                 untaken(&log, attributed.attributions()).unwrap(),
                 Vec::<u64>::new()
             );
-            assert_eq!(attributed.penalized(&log), Acceptance::Holds, "{log:?}");
-            assert_eq!(cooled(Vec::new()).check(&log), FaultCheck::Nothing);
+            assert_eq!(attributed.penalized(&log), FaultEnd::default(), "{log:?}");
+            assert_eq!(attributed.check(&log), FaultCheck::Nothing);
         }
+    }
+
+    /// The log of operation 1's failure with `aa` blamed, whose reply call
+    /// 1 held when the reactor dropped it.
+    fn dropped_with_its_call() -> Vec<Entry> {
+        let mut log = failed_prepare(1, "aa", 3, "invalid_header");
+        log.pop();
+        log.push(reactor(ReactorFact::CallEnded {
+            call: 1,
+            end: "dropped".to_owned(),
+            op: Some(1),
+        }));
+        log.push(storage(13, StorageFact::ReplyDropped { id: 1 }));
+        log
+    }
+
+    /// What a lost dropped reply's finding says.
+    const DROPPED_FINDING: &str = "DroppedFault: operation 1 failed with a header-peer fault \
+                                   whose reply reached the reactor, and the reactor's teardown \
+                                   dropped call 1, which held it, without the harness stopping \
+                                   the node";
+
+    /// The reply of a failure the reactor's teardown dropped with its call
+    /// is cleared only when the harness stopped the node. At the same
+    /// point, a reactor that returned by itself lost it, and so did one
+    /// whose run shows no stop at all, even if the harness's `Shutdown`
+    /// came after the reactor's own exit. Until the end it's open.
+    #[test]
+    fn only_the_harness_stop_clears_a_dropped_fault() {
+        let log = dropped_with_its_call();
+        let blamed = [(1, blame("aa"))];
+        let drop = EndFact::CallDropped { call: 1 };
+        let stopped = evidence_ending(&blamed, &[shutdown(), drop.clone()]);
+        assert_eq!(stopped.penalized(&log), FaultEnd::default());
+        assert_eq!(stopped.check(&log), FaultCheck::Nothing);
+
+        let exited = EndFact::ReactorExited { step: 9 };
+        for ends in [
+            vec![drop.clone(), exited.clone()],
+            vec![drop, exited, shutdown()],
+            Vec::new(),
+        ] {
+            let lost = evidence_ending(&blamed, &ends);
+            assert_eq!(
+                violated(lost.penalized(&log)).as_deref(),
+                Some(DROPPED_FINDING),
+                "{ends:?}"
+            );
+            assert_eq!(
+                lost.check(&log),
+                FaultCheck::Open(DROPPED_FINDING.to_owned()),
+                "{ends:?}"
+            );
+            lost.settled.set(Some(false));
+            assert!(
+                matches!(
+                    open_finding(lost.penalized(&log)),
+                    Some(why) if why.ends_with(DROPPED_FINDING)
+                ),
+                "{ends:?}"
+            );
+        }
+        assert_eq!(
+            untaken(&log, stopped.attributions()).unwrap(),
+            Vec::<u64>::new(),
+            "a dropped reply isn't an untaken one"
+        );
+    }
+
+    /// A reactor that stays alive after dropping call 1 lost its failed
+    /// reply, even if the harness's `Shutdown` comes later: only a drop the
+    /// tap saw after the stop began clears it. A reactor that exited by
+    /// itself lost it in either order. A stop clears only the drop of the
+    /// call that held the reply.
+    #[test]
+    fn a_drop_clears_its_fault_only_after_the_stop_began() {
+        let log = dropped_with_its_call();
+        let blamed = [(1, blame("aa"))];
+        let drop = EndFact::CallDropped { call: 1 };
+        let exited = EndFact::ReactorExited { step: 9 };
+        for ends in [
+            vec![drop.clone(), shutdown()],
+            vec![shutdown(), drop, exited],
+            vec![shutdown(), EndFact::CallDropped { call: 2 }],
+        ] {
+            let lost = evidence_ending(&blamed, &ends);
+            assert_eq!(
+                violated(lost.penalized(&log)).as_deref(),
+                Some(DROPPED_FINDING),
+                "{ends:?}"
+            );
+            assert_eq!(
+                lost.check(&log),
+                FaultCheck::Open(DROPPED_FINDING.to_owned()),
+                "{ends:?}"
+            );
+        }
+    }
+
+    /// A settled run's end reports every open finding, not just the
+    /// first: two replies that reached the reactor and were never taken,
+    /// and two penalties whose calls' handling never ended, one finding
+    /// each, which stay open at an unsettled end.
+    #[test]
+    fn the_end_reports_every_open_fault() {
+        let attributed = evidence(&[(1, blame("aa")), (2, blame("aa")), (3, blame("aa"))]);
+        let mut untaken = failed_prepare(1, "aa", 3, "invalid_header");
+        untaken.pop();
+        let mut second = failed_prepare(2, "aa", 4, "invalid_header");
+        second.pop();
+        untaken.extend(second);
+        assert_eq!(
+            attributed.penalized(&untaken).violated,
+            [1, 2].map(|op| format!(
+                "UntakenFault: operation {op} failed with a header-peer fault whose reply \
+                 reached the reactor, which never took it"
+            ))
+        );
+
+        // Operations 1 and 2 taken by calls whose handling never ended,
+        // and operation 3 never taken.
+        let mut mixed = failed_prepare(1, "aa", 3, "invalid_header");
+        mixed.extend(failed_prepare(2, "aa", 4, "invalid_header"));
+        let mut third = failed_prepare(3, "aa", 5, "invalid_header");
+        third.pop();
+        mixed.extend(third);
+        let end = attributed.penalized(&mixed);
+        assert!(end.open_findings.is_empty(), "{end:?}");
+        assert_eq!(
+            end.violated,
+            [
+                "UnhandledFault: prepare operation 1 failed with a header-peer fault of aa in \
+                 session 3, and the reactor never finished handling call Some(1), which took \
+                 its reply",
+                "UnhandledFault: prepare operation 2 failed with a header-peer fault of aa in \
+                 session 4, and the reactor never finished handling call Some(2), which took \
+                 its reply",
+                "UntakenFault: operation 3 failed with a header-peer fault whose reply reached \
+                 the reactor, which never took it",
+            ]
+        );
+        // Call 2 already reported its matching penalty, but its handling
+        // never ended, so the finding stays unhandled, not unpenalized.
+        let mut partial = mixed.clone();
+        partial.push(reactor(ReactorFact::CallEnded {
+            call: 2,
+            end: "replied".to_owned(),
+            op: Some(2),
+        }));
+        partial.push(misbehavior("aa", 4));
+        let end = attributed.penalized(&partial);
+        assert_eq!(end.violated.len(), 3, "{end:?}");
+        assert!(
+            end.violated[1].starts_with("UnhandledFault: prepare operation 2 "),
+            "{end:?}"
+        );
+        for settled in [Some(false), None] {
+            attributed.settled.set(settled);
+            let end = attributed.penalized(&mixed);
+            assert!(end.violated.is_empty(), "{end:?}");
+            assert_eq!(end.open_findings.len(), 3, "{end:?}");
+        }
+    }
+
+    /// The judge reads on past a break: two penalties broken while the
+    /// same step's calls were handled, and a readmission inside a cooldown,
+    /// are each reported, in the order read, at the first check and at a
+    /// settled end. A later check reports none of them again.
+    #[test]
+    fn every_break_is_reported_once() {
+        let attributions = FaultAttributions::default();
+        for id in 1..=2 {
+            attributions.insert(NODE, id, blame("aa"));
+        }
+        let cooldowns = CooldownEvidence::default();
+        cooldowns.record(started("aa", 9, 60, 2, 99));
+        cooldowns.record(admitted("aa", 4, 30));
+        let evidence = FaultEvidence::new(
+            attributions,
+            cooldowns,
+            EndEvidence::default(),
+            Duration::from_secs(60),
+        );
+        evidence.settled.set(Some(true));
+        let mut log = failed_prepare(1, "aa", 3, "invalid_header");
+        log.extend(failed_prepare(2, "aa", 3, "invalid_header"));
+        log.extend(handled(1, Vec::new()));
+        log.extend(handled(2, vec![misbehavior_at(7, "aa", 3)]));
+        let kinds = |breaks: &[String]| -> Vec<String> {
+            breaks
+                .iter()
+                .map(|why| {
+                    let kind = why.split(':').next().unwrap_or_default();
+                    match why.split("operation ").nth(1) {
+                        Some(rest) => format!("{kind} {}", rest.split(' ').next().unwrap_or("")),
+                        None => kind.to_owned(),
+                    }
+                })
+                .collect()
+        };
+        let expected = [
+            "ReadmittedInCooldown",
+            "UnpenalizedFault 1",
+            "UncooledFault 2",
+        ];
+        let readmitted = "ReadmittedInCooldown: the reactor admitted session 4 from aa at 30s, \
+                          inside the readmission cooldown it started at 2s until 62s";
+        let FaultCheck::Broken { breaks, open: None } = evidence.check(&log) else {
+            panic!("{:?}", evidence.check(&log));
+        };
+        assert_eq!(kinds(&breaks), expected);
+        assert_eq!(breaks[0], readmitted);
+        assert!(breaks[1].starts_with("UnpenalizedFault: prepare operation 1 failed with a header-peer fault of aa in session 3,"));
+        assert!(breaks[2].starts_with("UncooledFault: prepare operation 2 failed with a header-peer fault of aa in session 3,"));
+        assert_eq!(evidence.check(&log), FaultCheck::Holds);
+        let end = evidence.penalized(&log);
+        assert!(end.open_findings.is_empty(), "{end:?}");
+        assert_eq!(kinds(&end.violated), expected);
+    }
+
+    /// A break beside an open fault: the check reports the break and what's
+    /// still open, and a settled end reports both.
+    #[test]
+    fn a_break_beside_an_open_fault_reports_both() {
+        let attributed = evidence(&[(1, blame("aa")), (2, blame("aa"))]);
+        let mut log = failed_prepare(1, "aa", 3, "invalid_header");
+        log.extend(handled(1, Vec::new()));
+        let mut untaken = failed_prepare(2, "aa", 3, "invalid_header");
+        untaken.pop();
+        log.extend(untaken);
+        assert!(matches!(
+            attributed.check(&log),
+            FaultCheck::Broken { breaks, open: Some(open) }
+                if matches!(breaks.as_slice(), [why] if why.contains("operation 1"))
+                    && open.starts_with("UntakenFault: operation 2 ")
+        ));
+        let end = attributed.penalized(&log);
+        assert!(end.open_findings.is_empty(), "{end:?}");
+        assert!(
+            matches!(end.violated.as_slice(), [first, second]
+                if first.starts_with("UnpenalizedFault: prepare operation 1 ")
+                    && second.starts_with("UntakenFault: operation 2 ")),
+            "{end:?}"
+        );
+    }
+
+    /// An evidence error stops the judge's reading of the log for good, and
+    /// is kept apart from the breaks: reported once after the breaks read
+    /// before it, with nothing in the log after it read. Cooldown facts,
+    /// which the error doesn't touch, are still judged, and a readmission
+    /// recorded after the error is reported once.
+    #[test]
+    fn an_evidence_error_stops_the_judge_after_the_breaks_before_it() {
+        // Operation 2 has no attribution. Operation 3's unpenalized fault
+        // comes after it, so it's never read.
+        let attributions = FaultAttributions::default();
+        for id in [1, 3, 4] {
+            attributions.insert(NODE, id, blame("aa"));
+        }
+        let cooldowns = CooldownEvidence::default();
+        let attributed = FaultEvidence::new(
+            attributions,
+            cooldowns.clone(),
+            EndEvidence::default(),
+            Duration::from_secs(60),
+        );
+        attributed.settled.set(Some(true));
+        let mut log = failed_prepare(1, "aa", 3, "invalid_header");
+        log.extend(handled(1, Vec::new()));
+        log.extend(failed_prepare(2, "aa", 3, "invalid_header"));
+        log.extend(failed_prepare(3, "aa", 3, "invalid_header"));
+        log.extend(handled(3, Vec::new()));
+        let missing = "MissingAttribution: failed operation 2 has no attribution";
+        let FaultCheck::Broken { breaks, .. } = attributed.check(&log) else {
+            panic!("{:?}", attributed.check(&log));
+        };
+        assert!(
+            matches!(breaks.as_slice(), [first, second]
+                if first.starts_with("UnpenalizedFault: prepare operation 1 ") && second == missing),
+            "{breaks:?}"
+        );
+        assert!(!matches!(attributed.check(&log), FaultCheck::Broken { .. }));
+
+        // Later, the log grows with another unpenalized fault, which isn't
+        // read, and the reactor readmits a cooled peer, which is.
+        log.extend(failed_prepare(4, "aa", 5, "invalid_header"));
+        log.extend(handled(4, Vec::new()));
+        cooldowns.record(started("bb", 6, 60, 2, 99));
+        cooldowns.record(admitted("bb", 7, 30));
+        let readmitted = "ReadmittedInCooldown: the reactor admitted session 7 from bb at 30s, \
+                          inside the readmission cooldown it started at 2s until 62s";
+        assert_eq!(
+            attributed.check(&log),
+            FaultCheck::Broken {
+                breaks: vec![readmitted.to_owned()],
+                open: None,
+            }
+        );
+        assert!(!matches!(attributed.check(&log), FaultCheck::Broken { .. }));
+
+        // The end replay reads every cooldown fact before the log.
+        let end = attributed.penalized(&log);
+        assert_eq!(
+            end.violated,
+            [readmitted, breaks[0].as_str(), missing].map(str::to_owned)
+        );
+        assert!(end.open_findings.is_empty(), "{end:?}");
     }
 
     #[test]
     fn a_failure_with_no_attribution_is_a_break() {
         let log = failed_prepare(1, "aa", 3, "invalid_header");
-        assert!(matches!(
-            evidence(&[]).penalized(&log),
-            Acceptance::Violated(why) if why.starts_with("MissingAttribution")
-        ));
+        assert!(
+            matches!(violated(evidence(&[]).penalized(&log)), Some(why) if why.starts_with("MissingAttribution")
+            )
+        );
     }
 
     /// The reactor's `Misbehavior` against `peer` from session `origin`, as
@@ -1140,7 +1686,12 @@ mod tests {
         for fact in facts {
             cooldowns.record(fact);
         }
-        let evidence = FaultEvidence::new(attributions, cooldowns, Duration::from_secs(60));
+        let evidence = FaultEvidence::new(
+            attributions,
+            cooldowns,
+            EndEvidence::default(),
+            Duration::from_secs(60),
+        );
         evidence.settled.set(Some(true));
         evidence
     }
@@ -1153,7 +1704,10 @@ mod tests {
         let mut log = failed_prepare(1, "aa", 3, "invalid_header");
         log.extend(handled(1, vec![misbehavior_at(7, "aa", 3)]));
         let judged = |facts| cooled(facts).penalized(&log);
-        assert_eq!(judged(vec![started("aa", 3, 60, 2, 7)]), Acceptance::Holds);
+        assert_eq!(
+            judged(vec![started("aa", 3, 60, 2, 7)]),
+            FaultEnd::default()
+        );
         for facts in [
             Vec::new(),
             vec![started("bb", 3, 60, 2, 7)],
@@ -1162,8 +1716,8 @@ mod tests {
             vec![started("aa", 3, 60, 2, 6)],
         ] {
             assert!(
-                matches!(judged(facts.clone()),
-                    Acceptance::Violated(why) if why.starts_with("UncooledFault")),
+                matches!(violated(judged(facts.clone())),
+                    Some(why) if why.starts_with("UncooledFault")),
                 "{facts:?}"
             );
         }
@@ -1173,7 +1727,7 @@ mod tests {
             cooldown: Duration::ZERO,
             ..unconfigured
         };
-        assert_eq!(unconfigured.penalized(&log), Acceptance::Holds);
+        assert_eq!(unconfigured.penalized(&log), FaultEnd::default());
     }
 
     /// No session from a cooled peer is admitted until its cooldown ends.
@@ -1191,13 +1745,12 @@ mod tests {
         ] {
             let evidence = cooled(facts.clone());
             assert_eq!(
-                matches!(evidence.penalized(&[]),
-                    Acceptance::Violated(why) if why.starts_with("ReadmittedInCooldown")),
+                matches!(violated(evidence.penalized(&[])), Some(why) if why.starts_with("ReadmittedInCooldown")),
                 broken,
                 "{facts:?}"
             );
             assert_eq!(
-                matches!(evidence.check(&[]), FaultCheck::Broken(_)),
+                matches!(evidence.check(&[]), FaultCheck::Broken { .. }),
                 broken,
                 "{facts:?}"
             );
@@ -1226,7 +1779,8 @@ mod tests {
         ));
         assert!(matches!(
             evidence.check(&log),
-            FaultCheck::Broken(why) if why.starts_with("UncooledFault")
+            FaultCheck::Broken { breaks, open: None }
+                if matches!(breaks.as_slice(), [why] if why.starts_with("UncooledFault"))
         ));
 
         // A fault whose reply the reactor hasn't taken stays open.
@@ -1253,12 +1807,18 @@ mod tests {
         let mut third = failed_prepare(3, "aa", 3, "invalid_header");
         third.pop();
         log.extend(third);
-        let evidence =
-            FaultEvidence::new(attributions, CooldownEvidence::default(), Duration::ZERO);
-        assert!(matches!(
-            evidence.penalized(&log),
-            Acceptance::Violated(why) if why.contains("operation 1")
-        ));
+        let evidence = FaultEvidence::new(
+            attributions,
+            CooldownEvidence::default(),
+            EndEvidence::default(),
+            Duration::ZERO,
+        );
+        let end = evidence.penalized(&log);
+        assert!(
+            matches!(end.violated.as_slice(), [why] if why.contains("operation 1")),
+            "{end:?}"
+        );
+        assert_eq!(end.open_findings.len(), 2, "{end:?}");
         let owed: Vec<u64> = owed(&log, evidence.attributions())
             .unwrap()
             .iter()
@@ -1286,7 +1846,8 @@ mod tests {
         evidence.cooldowns().record(admitted("aa", 4, 30));
         assert!(matches!(
             evidence.check(&log),
-            FaultCheck::Broken(why) if why.starts_with("ReadmittedInCooldown")
+            FaultCheck::Broken { breaks, open: None }
+                if matches!(breaks.as_slice(), [why] if why.starts_with("ReadmittedInCooldown"))
         ));
     }
 }

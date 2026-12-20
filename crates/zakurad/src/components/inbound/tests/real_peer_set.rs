@@ -165,8 +165,7 @@ async fn inbound_peers_empty_address_book() -> Result<(), crate::BoxError> {
 ///
 /// This guards the backwards-compatibility property that enabling the new gossip
 /// stack (`v2_p2p`) does not break the old one: the legacy peer must still reach
-/// the node's inbound service over TCP (B -> A), and the dual-stack peer set (the
-/// `ZakuraDualStackService` composite that wraps the legacy peer set) must still
+/// the node's inbound service over TCP (B -> A), and the node's peer set must still
 /// route requests to that legacy peer (A -> B).
 #[tokio::test]
 async fn dual_stack_node_coexists_with_legacy_tcp_peer() -> Result<(), crate::BoxError> {
@@ -213,16 +212,16 @@ async fn dual_stack_node_coexists_with_legacy_tcp_peer() -> Result<(), crate::Bo
         ),
     };
 
-    // A -> B through the dual-stack peer set (the ZakuraDualStackService composite):
-    // a passthrough request must still route to the legacy TCP peer and return.
+    // A -> B through the node's peer set: a request must still route to the
+    // legacy TCP peer and return.
     let response = peer_set.clone().oneshot(Request::Peers).await;
     assert!(
         matches!(response, Ok(Response::Peers(_))),
-        "the dual-stack peer set must route `Peers` to the legacy TCP peer, \
+        "the peer set must route `Peers` to the legacy TCP peer, \
          actual result: {response:?}"
     );
 
-    // The gossip tasks broadcast through the dual-stack peer set; they must still
+    // The gossip tasks broadcast through the legacy peer set; they must still
     // be running (no error/panic) with the Zakura endpoint enabled.
     assert!(
         block_gossip_task_handle.now_or_never().is_none(),
@@ -1055,7 +1054,7 @@ async fn setup(
 
     // Mempool
     let mempool_config = MempoolConfig::default();
-    let (misbehavior_sender, _misbehavior_rx) = tokio::sync::mpsc::channel(1);
+    let misbehavior = crate::components::test_misbehavior::reporter();
     let (mut mempool_service, transaction_subscriber) = Mempool::new(
         &mempool_config,
         false,
@@ -1066,7 +1065,7 @@ async fn setup(
         sync_status.clone(),
         latest_chain_tip.clone(),
         chain_tip_change.clone(),
-        misbehavior_sender.clone(),
+        misbehavior.clone(),
         Vec::new(),
         zakura_network::UnconditionalPeers::default(),
     );
@@ -1085,7 +1084,7 @@ async fn setup(
         state: state_service.clone(),
         latest_chain_tip: latest_chain_tip.clone(),
         network: network.clone(),
-        misbehavior_sender,
+        misbehavior,
     };
     let r = setup_tx.send(setup_data);
     // We can't expect or unwrap because the returned Result does not implement Debug
@@ -1227,7 +1226,7 @@ mod submitblock_test {
             .buffer(10)
             .service(BoxService::new(inbound_service));
 
-        let (peer_set, _address_book, _misbehavior_tx) = zakura_network::init(
+        let (peer_set, _address_book, _misbehavior) = zakura_network::init(
             network_config,
             inbound_service.clone(),
             latest_chain_tip.clone(),
@@ -1242,7 +1241,9 @@ mod submitblock_test {
         submitblock_channel
             .sender()
             .send(EarlyMinedBlock {
-                admission: zakura_state::BlockAdmission::pending(),
+                relay: zakura_rpc::EarlyBlockRelay::StateAdmission(
+                    zakura_state::BlockAdmission::pending(),
+                ),
                 hash: block::Hash([1; 32]),
                 height: block::Height(1),
                 size: 1_000,

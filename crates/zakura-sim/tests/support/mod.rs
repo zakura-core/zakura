@@ -2,8 +2,14 @@
 
 #![allow(dead_code)]
 
+pub mod discovery_inputs;
 pub mod feed;
+pub mod header_inputs;
+pub mod machine_tapes;
+pub mod plan_search;
 pub mod prepare_fault;
+pub mod qa_store;
+pub mod race_schedule;
 pub mod script;
 pub mod steer;
 
@@ -59,26 +65,7 @@ pub fn inputs(count: usize, max_len: usize) -> Vec<PlanInput> {
         .collect()
 }
 
-/// The bytes of [`inputs`].
-pub fn byte_inputs(count: usize, max_len: usize) -> Vec<Vec<u8>> {
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    let mut next = move || {
-        // SplitMix64.
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
-    (0..count)
-        .map(|_| {
-            // The remainder is at most max_len, which is a usize.
-            let len = (next() % (max_len as u64 + 1)) as usize;
-            // Keeping the low byte is the point.
-            (0..len).map(|_| next() as u8).collect()
-        })
-        .collect()
-}
+pub use zakura_sim::seed::draws::byte_inputs;
 
 /// The picks of `report`, as identity strings.
 pub fn picks(report: &RunReport) -> Vec<&str> {
@@ -92,4 +79,48 @@ pub fn advances(report: &RunReport) -> Vec<u128> {
         .filter_map(|p| p.strip_prefix("advance-time:"))
         .map(|ns| ns.parse().expect("advance-time picks name an instant"))
         .collect()
+}
+
+/// The search seed [`reaches`] draws from. A test needs a state reached,
+/// not a particular input, so every test shares one seed.
+pub const REACH_SEED: u64 = 0;
+
+/// The first run, of at most `runs` from `generate`'s search on `harness`
+/// with cycled draws and a PCT schedule, for which `overlap` returns
+/// `Some`. Fails the test if none does within `runs` runs.
+///
+/// A test uses this in place of a pinned input: the search finds the
+/// overlap again on every build, so a production change that moves a fixed
+/// input off the overlap fails here instead of passing without the overlap.
+pub fn reaches<T, F>(
+    harness: &str,
+    overlap: F,
+    runs: u64,
+) -> zakura_sim::explore::generate::Reached<T>
+where
+    T: Send + 'static,
+    F: Fn(&RunReport) -> Option<T> + Clone + Send + 'static,
+{
+    reaches_with(
+        harness,
+        &zakura_sim::explore::generate::ReachSearch::new(REACH_SEED, runs),
+        overlap,
+    )
+}
+
+/// [`reaches`] under `search`, for a test that builds its scenario in code
+/// or steers the schedule toward its overlap.
+pub fn reaches_with<T, F>(
+    harness: &str,
+    search: &zakura_sim::explore::generate::ReachSearch,
+    overlap: F,
+) -> zakura_sim::explore::generate::Reached<T>
+where
+    T: Send + 'static,
+    F: Fn(&RunReport) -> Option<T> + Clone + Send + 'static,
+{
+    let entry = zakura_sim::harness::find(harness)
+        .unwrap_or_else(|error| panic!("{harness} isn't a registered harness: {error}"));
+    zakura_sim::explore::generate::reach(entry, search, overlap)
+        .unwrap_or_else(|| panic!("no run of {} on {harness} reached the overlap", search.runs))
 }

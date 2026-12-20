@@ -34,8 +34,7 @@ use support::{
 use zakura_sim::{
     harness::{
         header_node::{
-            adoption::Acceptance,
-            fault::CooldownFact,
+            fault::{CooldownFact, FaultEnd},
             session::{EndCheck, SessionEvidence, SessionFact},
         },
         header_sync::{StorageView, WireScenario, HEADER_FAULT_PENALIZED},
@@ -82,6 +81,11 @@ impl Checker for StepTimes {
     /// Nothing.
     fn at_end(&mut self, _: &RunEnd, _: &ObservationLog) -> Vec<PropertyReport> {
         Vec::new()
+    }
+
+    /// Nothing: it keeps no obligations.
+    fn unfinished(&self) -> zakura_sim::Unfinished {
+        zakura_sim::Unfinished::default()
     }
 }
 
@@ -220,7 +224,7 @@ fn a_late_fault_cools_down_the_peer_and_refuses_its_redial() {
         );
         assert_eq!(
             view.faults.penalized(report.log.entries()),
-            Acceptance::Holds,
+            FaultEnd::default(),
             "plan {index}"
         );
 
@@ -283,12 +287,7 @@ fn a_late_fault_cools_down_the_peer_and_refuses_its_redial() {
             ),
             "plan {index}: {session_facts:?}"
         );
-        assert!(
-            ZakuraHeaderSyncConfig::default()
-                .peer_limits
-                .max_inbound_peers
-                > 0
-        );
+        assert!(ZakuraHeaderSyncConfig::default().peer_limits.max_inbound() > 0);
         assert!(
             !session_facts.iter().any(|fact| matches!(
                 fact,

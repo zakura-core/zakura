@@ -451,6 +451,9 @@ pub struct SemanticallyVerifiedBlock {
     pub auth_data_root: Option<AuthDataRoot>,
     /// Original verifier receipt order, also forwarded by trusted mirrors.
     ///
+    /// The verifier draws it when the complete block arrives, or reuses the order reserved when
+    /// the block's header was admitted if the body followed within its deadline.
+    ///
     /// This is process-local metadata, not serialized block data. Restored
     /// blocks have no order. Orders from different primary sessions cannot be compared.
     pub receipt_order: Option<u64>,
@@ -1219,9 +1222,10 @@ impl From<ContextuallyVerifiedBlock> for SemanticallyVerifiedBlock {
             height: valid.height,
             new_outputs: valid.new_outputs,
             transaction_hashes: valid.transaction_hashes,
-            deferred_pool_balance_change: Some(DeferredPoolBalanceChange::new(
-                valid.chain_value_pool_change.deferred_amount(),
-            )),
+            deferred_pool_balance_change: Some(
+                DeferredPoolBalanceChange::new(valid.chain_value_pool_change.deferred_amount())
+                    .with_fdldf(valid.chain_value_pool_change.fdldf_amount()),
+            ),
             origin: crate::BlockOrigin::Network,
             auth_data_root: None,
             receipt_order: valid.receipt_order,
@@ -1909,8 +1913,8 @@ pub enum ReadRequest {
     /// Returns [`ReadResponse::UsageInfo(num_bytes: u64)`](ReadResponse::UsageInfo)
     /// with a recent estimate of the disk space usage in bytes.
     ///
-    /// The state service refreshes this estimate with its RocksDB metrics, normally every 30
-    /// seconds.
+    /// The state service refreshes this estimate with its RocksDB metrics, normally every 5
+    /// minutes.
     UsageInfo,
 
     /// Returns [`ReadResponse::PruningInfo`] with
@@ -1977,6 +1981,18 @@ pub enum ReadRequest {
     /// * [`ReadResponse::BlockAndSize(None)`](ReadResponse::BlockAndSize) otherwise.
     BlockAndSize(HashOrHeight),
 
+    /// Looks up the Zcash consensus serialization of a block by hash or height
+    /// in the current best chain.
+    ///
+    /// Returns
+    ///
+    /// * [`ReadResponse::RawBlock(Some(OwnedRawBlock))`](ReadResponse::RawBlock) if the block is in the best chain;
+    /// * [`ReadResponse::RawBlock(None)`](ReadResponse::RawBlock) otherwise.
+    ///
+    /// Finalized blocks are read from their stored bytes without decoding them.
+    /// Like [`ReadRequest::Block`], a block whose body was pruned is not found.
+    RawBlock(HashOrHeight),
+
     /// Looks up a block header by hash or height in the current best chain.
     ///
     /// Returns
@@ -1999,11 +2015,26 @@ pub enum ReadRequest {
     ///
     /// Returns
     ///
-    /// * [`ReadResponse::AnyChainTransaction(Some(AnyTx))`](ReadResponse::AnyChainTransaction)
+    /// * [`ReadResponse::AnyChainTransaction(Some((AnyTx, OwnedRawTransaction)))`](ReadResponse::AnyChainTransaction)
     ///   if the transaction is in any chain;
     /// * [`ReadResponse::AnyChainTransaction(None)`](ReadResponse::AnyChainTransaction)
     ///   otherwise.
+    ///
+    /// The response carries the transaction's Zcash consensus serialization, so
+    /// callers that need it do not serialize the transaction again. Finalized
+    /// transactions return their stored bytes.
     AnyChainTransaction(transaction::Hash),
+
+    /// Looks up the Zcash consensus serialization of a transaction by hash in any chain.
+    ///
+    /// Returns
+    ///
+    /// * [`ReadResponse::RawTransaction(Some(OwnedRawTransaction))`](ReadResponse::RawTransaction)
+    ///   if the transaction is in any chain;
+    /// * [`ReadResponse::RawTransaction(None)`](ReadResponse::RawTransaction) otherwise.
+    ///
+    /// Finalized transactions are read from their stored bytes without decoding them.
+    AnyChainRawTransaction(transaction::Hash),
 
     /// Looks up the transaction IDs for a block, using a block hash or height.
     ///
@@ -2030,6 +2061,15 @@ pub enum ReadRequest {
     ///
     /// Returned txids are in the order they appear in the block.
     AnyChainTransactionIdsForBlock(HashOrHeight),
+
+    /// Looks up which of the given transaction IDs are mined in the current best chain.
+    ///
+    /// Returns [`ReadResponse::MinedTransactionIds`] with the subset of the
+    /// requested IDs that are in the best chain.
+    ///
+    /// Only the transaction indexes are read, so the transactions are not read
+    /// or decoded. The cost is one index lookup per requested ID.
+    MinedTransactionIds(HashSet<transaction::Hash>),
 
     /// Looks up a UTXO identified by the given [`OutPoint`](transparent::OutPoint),
     /// returning `None` immediately if it is unknown.
@@ -2128,6 +2168,12 @@ pub enum ReadRequest {
     HeaderValidationLease {
         /// Retained parent that the requester's initial locator intersection fixes.
         parent_hash: block::Hash,
+    },
+
+    /// Get the retained frontier and preparation rules without reading predecessors.
+    RetainedHeaderFrontier {
+        /// Hash on the selected chain or a retained fork.
+        hash: block::Hash,
     },
 
     /// Resolve one current branch-owned VCT repair to its exact selected request context.
@@ -2359,6 +2405,31 @@ pub enum ReadRequest {
     /// Returns a type with found utxos and transaction information.
     UtxosByAddresses(HashSet<transparent::Address>),
 
+    /// Looks up the unspent post-quantum (PQ) coins locked to the provided PQ keys, in the
+    /// best chain.
+    ///
+    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, and the IDs of the
+    /// transactions that create them.
+    UtxosByPqKeys(HashSet<transparent::PqLock>),
+
+    /// Looks up the total balance of the post-quantum (PQ) coins locked to the provided PQ
+    /// keys, in the best chain.
+    ///
+    /// Returns [`ReadResponse::PqKeyBalance`] with the balance and the total received funds.
+    PqKeyBalance(HashSet<transparent::PqLock>),
+
+    /// Looks up the IDs of the best chain transactions that send to or spend from the
+    /// provided PQ keys, in an inclusive height range.
+    ///
+    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order.
+    TransactionIdsByPqKeys {
+        /// The requested PQ keys.
+        keys: HashSet<transparent::PqLock>,
+
+        /// The blocks to be queried for transactions.
+        height_range: RangeInclusive<block::Height>,
+    },
+
     /// Contextually validates anchors and nullifiers of a transaction on the best chain
     ///
     /// Returns [`ReadResponse::ValidBestChainTipNullifiersAndAnchors`].
@@ -2460,11 +2531,14 @@ impl ReadRequest {
             ReadRequest::Block(_) => "block",
             ReadRequest::AnyChainBlock(_) => "any_chain_block",
             ReadRequest::BlockAndSize(_) => "block_and_size",
+            ReadRequest::RawBlock(_) => "raw_block",
             ReadRequest::BlockHeader(_) => "block_header",
             ReadRequest::Transaction(_) => "transaction",
             ReadRequest::AnyChainTransaction(_) => "any_chain_transaction",
+            ReadRequest::AnyChainRawTransaction(_) => "any_chain_raw_transaction",
             ReadRequest::TransactionIdsForBlock(_) => "transaction_ids_for_block",
             ReadRequest::AnyChainTransactionIdsForBlock(_) => "any_chain_transaction_ids_for_block",
+            ReadRequest::MinedTransactionIds(_) => "mined_transaction_ids",
             ReadRequest::UnspentBestChainUtxo { .. } => "unspent_best_chain_utxo",
             ReadRequest::CheckParentInputs { .. } => "check_parent_inputs",
             ReadRequest::AnyChainUtxo { .. } => "any_chain_utxo",
@@ -2474,6 +2548,7 @@ impl ReadRequest {
             ReadRequest::HeaderChainSnapshot => "header_chain_snapshot",
             ReadRequest::HeaderLocator { .. } => "header_locator",
             ReadRequest::HeaderValidationLease { .. } => "header_validation_lease",
+            ReadRequest::RetainedHeaderFrontier { .. } => "retained_header_frontier",
             ReadRequest::VctRepairContext { .. } => "vct_repair_context",
             ReadRequest::AcquireRetainedHeaderPath { .. } => "acquire_retained_header_path",
             ReadRequest::ReadRetainedHeaderPath { .. } => "read_retained_header_path",
@@ -2495,6 +2570,9 @@ impl ReadRequest {
             ReadRequest::AddressBalance { .. } => "address_balance",
             ReadRequest::TransactionIdsByAddresses { .. } => "transaction_ids_by_addresses",
             ReadRequest::UtxosByAddresses(_) => "utxos_by_addresses",
+            ReadRequest::UtxosByPqKeys(_) => "utxos_by_pq_keys",
+            ReadRequest::PqKeyBalance(_) => "pq_key_balance",
+            ReadRequest::TransactionIdsByPqKeys { .. } => "transaction_ids_by_pq_keys",
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
                 "best_chain_tip_nullifiers_anchors"
             }
@@ -2870,6 +2948,9 @@ mod locator_capacity_tests {
         });
     }
 
+    // `LocatorReadPermit` takes `zakura_rt`'s permit, which isn't tokio's in
+    // the simulator build.
+    #[cfg(not(zakura_sim))]
     #[tokio::test]
     async fn accepted_locator_keeps_permit_after_caller_drop_until_exit_or_panic() {
         for panic in [false, true] {

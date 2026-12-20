@@ -148,15 +148,16 @@ impl Fixture {
                 .verified
                 .insert(tx, spent, &mut self.storage.pending_outputs, None)
                 .unwrap();
-            let affected = self.storage.verified.dependency_group([id]);
-            self.storage.verified.remove_eviction_candidates(&affected);
+            self.storage
+                .verified
+                .remove_ordering_candidate(id, self.storage.verified.transactions[&id].time);
             self.storage
                 .verified
                 .transactions
                 .get_mut(&id)
                 .unwrap()
                 .time = time;
-            self.storage.verified.insert_eviction_candidates(&affected);
+            self.storage.verified.insert_ordering_candidate(id);
         }
         assert_eq!(self.storage.total_cost(), before_cost);
         elapsed
@@ -193,7 +194,7 @@ pub fn mempool_eviction_benchmarks(mut run: impl FnMut(&str, &mut dyn FnMut() ->
             for (name, tx, accepted) in [
                 ("reject", &rejected, false),
                 ("one", &small, true),
-                ("250kb", &large, true),
+                ("default-limit", &large, true),
             ] {
                 assert_eq!(
                     fixture
@@ -229,7 +230,7 @@ pub fn mempool_eviction_benchmarks(mut run: impl FnMut(&str, &mut dyn FnMut() ->
                 run(&id("admission"), &mut || fixture.admit(tx, &[], accepted));
             }
             fixture.storage.tx_cost_limit += large.cost();
-            for (name, tx) in [("one", &small), ("250kb", &large)] {
+            for (name, tx) in [("one", &small), ("default-limit", &large)] {
                 let id = format!(
                     "mempool_eviction/{}/admission_with_room/{name}/{count}",
                     shape.name()

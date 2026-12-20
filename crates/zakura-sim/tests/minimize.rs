@@ -230,8 +230,13 @@ const ORIGINAL: [u8; 6] = [0, 7, 1, 9, 9, 9];
 
 /// Confirms `input` against `property` in a new directory.
 fn run(input: &[u8], property: &str) -> (Confirmation, TempDir) {
+    run_allowing(input, property, &[])
+}
+
+/// [`run`], expecting `also_violates` beside `property`.
+fn run_allowing(input: &[u8], property: &str, also_violates: &[String]) -> (Confirmation, TempDir) {
     let dir = TempDir::new().unwrap();
-    let confirmation = confirm(&PLANTED, input, property, dir.path()).unwrap();
+    let confirmation = confirm(&PLANTED, input, property, also_violates, dir.path()).unwrap();
     (confirmation, dir)
 }
 
@@ -296,12 +301,14 @@ fn changed_assumption_parameters_are_rejected() {
 }
 
 /// A reduction that drops the trigger task still violates the property,
-/// but without its trigger history.
+/// but without its trigger history. Its trace still records the violation.
 #[test]
 fn a_missing_witness_is_rejected() {
     let (original, _dir) = original();
     let lost = candidate(&original, &[0, 7, 0], A);
     assert_eq!(lost.status, ConfirmStatus::WitnessLost, "{lost:?}");
+    assert!(lost.status.missing_witness());
+    assert!(lost.trace.is_some(), "{lost:?}");
 }
 
 /// A run that ends at a harness failure has incomplete evidence, whatever
@@ -326,6 +333,26 @@ fn several_failures_keep_every_report() {
     assert_eq!(both.status, ConfirmStatus::SelectionUnsupported, "{both:?}");
     let violated: Vec<_> = both.violated.iter().map(|v| v.property.as_str()).collect();
     assert_eq!(violated, [A, B]);
+}
+
+/// The same input confirms against [`A`] when [`B`] is an expected
+/// co-violation, as a planted case's `also_violates` lists it.
+#[test]
+fn a_listed_co_violation_is_expected() {
+    let (both, _dir) = run_allowing(&[4, 7, 1], A, &[B.to_owned()]);
+    assert_eq!(both.status, ConfirmStatus::Confirmed, "{both:?}");
+    let violated: Vec<_> = both.violated.iter().map(|v| v.property.as_str()).collect();
+    assert_eq!(violated, [A, B]);
+}
+
+/// The input confirms against [`B`] too when [`A`], which the classifier
+/// selects first, is the expected co-violation: the fuzz target's filter
+/// finds [`B`] later in the run's report.
+#[test]
+fn a_listed_co_violation_may_come_first() {
+    let (both, _dir) = run_allowing(&[4, 7, 1], B, &[A.to_owned()]);
+    assert_eq!(both.selected.as_deref(), Some(A), "{both:?}");
+    assert_eq!(both.status, ConfirmStatus::Confirmed, "{both:?}");
 }
 
 /// `sim/no-task-panic` has no trigger-history check, so no input can show
@@ -469,6 +496,48 @@ fn the_binary_lists_a_harness_properties() {
             Path::new("properties"),
             Path::new("--sim"),
             Path::new("fixtures/none")
+        ]),
+        2
+    );
+}
+
+/// `zakura-sim properties --untriggered` prints only the properties that
+/// register no trigger-history check, which `cargo xtask planted` judges
+/// by their outcome alone. The step loop's own properties are among them.
+#[test]
+fn the_binary_lists_a_harness_untriggered_properties() {
+    let output = Command::new(env!("CARGO_BIN_EXE_zakura-sim"))
+        .args([
+            "properties",
+            "--sim",
+            "header-sync/storage",
+            "--untriggered",
+        ])
+        .output()
+        .expect("the binary runs");
+    assert!(output.status.success(), "{output:?}");
+    let listed: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let entry = zakura_sim::harness::find("header-sync/storage").unwrap();
+    assert_eq!(listed, (entry.untriggered)());
+    for id in ["sim/no-task-panic", "sim/no-livelock"] {
+        assert!(listed.iter().any(|listed| listed == id), "{id}: {listed:?}");
+    }
+    // Header sync's own properties register their trigger histories.
+    let registered = (entry.properties)();
+    assert!(registered.len() > listed.len(), "{listed:?}");
+    assert!(listed
+        .iter()
+        .all(|id| registered.iter().any(|property| &property.id == id)));
+    assert_eq!(
+        zakura_sim(&[
+            Path::new("properties"),
+            Path::new("--sim"),
+            Path::new("header-sync/storage"),
+            Path::new("--all")
         ]),
         2
     );

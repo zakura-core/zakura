@@ -48,10 +48,12 @@ pub(in crate::zakura::block_sync) const RULES: &[MessageRule] = &[
         message_type: 1,
         payload: PayloadLen::exact(53),
         role: MessageRole::Announcement {
+            // Header sync's `Status` cadence, so a new tip goes out within a
+            // second. `StatusSender` holds range corrections to 30 s.
             cadence: Cadence {
-                capacity: 22,
-                refill_interval: Duration::from_secs(15),
-                send_interval: Duration::from_secs(30),
+                capacity: 602,
+                refill_interval: Duration::from_millis(500),
+                send_interval: Duration::from_secs(1),
             },
         },
     },

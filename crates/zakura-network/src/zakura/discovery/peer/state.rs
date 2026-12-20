@@ -18,14 +18,11 @@ use super::super::{
 const _: () = assert!(SEND_INTERVAL.as_secs() <= DEFAULT_LIVE_SERVICE_SUMMARY_TTL.as_secs() / 2);
 
 /// Maximum time discovery waits for first-party exchange responses before releasing the session.
-pub(in crate::zakura::discovery) const DISCOVERY_INITIAL_EXCHANGE_TIMEOUT: Duration =
-    Duration::from_secs(2);
-/// How long closing a discovery-only connection waits for this node's admitted
-/// answers and the peer's delivered answers and `Hello`. Each is small and needs
-/// only free output or a verification slot, so a peer that reads its stream gets
-/// them well within this.
-pub(in crate::zakura::discovery) const DISCOVERY_ANSWER_WRITE_DEADLINE: Duration =
-    Duration::from_secs(2);
+pub const DISCOVERY_INITIAL_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total time for a discovery-only exchange, including writing the initial queries,
+/// transferring the reply, and importing it before the connection closes.
+pub(in crate::zakura::discovery) const DISCOVERY_ONLY_EXCHANGE_BUDGET: Duration =
+    Duration::from_secs(8);
 
 /// The parts of the initial exchange that this session has processed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -115,9 +112,8 @@ pub(super) enum PeerOutput {
     /// Exchange again once `interval` passes, unless the session is cancelled
     /// first.
     Refresh { interval: Duration },
-    /// Wait until this session writes every answer it admitted and processes
-    /// every answer and `Hello` it read, the session is cancelled, or `deadline`
-    /// passes.
+    /// Give the dialer until `deadline` to finish the exchange. It can close
+    /// early after draining its admitted work. The listener waits for teardown.
     WaitForAnswers { deadline: Duration },
     /// Mark the peer's exchange as short-lived.
     MarkShortLived,
@@ -130,6 +126,8 @@ pub(super) enum PeerOutput {
 pub(super) enum PeerInput {
     /// [`PeerOutput::Exchange`] ran. `sent` is false once the session is gone.
     Exchanged { sent: bool },
+    /// The initial writes consumed the exchange budget.
+    ExchangeDeadline,
     /// [`PeerOutput::WaitInitial`] ended.
     InitialWaitEnded(InitialWait),
     /// [`PeerOutput::CheckCurrentSession`] found the session `current` or not.
@@ -237,6 +235,10 @@ impl PeerState {
                     timeout: DISCOVERY_INITIAL_EXCHANGE_TIMEOUT,
                 })
             }
+            (Phase::Exchanging, PeerInput::ExchangeDeadline) => {
+                self.phase = Phase::CheckingInitial { completed: false };
+                PeerStep::then(PeerOutput::CheckCurrentSession)
+            }
             (Phase::Exchanging, PeerInput::Exchanged { sent: false })
             | (Phase::WaitingInitial, PeerInput::InitialWaitEnded(InitialWait::Cancelled))
             | (Phase::CheckingInitial { .. }, PeerInput::CurrentSession { current: false }) => {
@@ -277,7 +279,7 @@ impl PeerState {
                 // exchange would end without it.
                 self.phase = Phase::AwaitingAnswers;
                 PeerStep::then(PeerOutput::WaitForAnswers {
-                    deadline: DISCOVERY_ANSWER_WRITE_DEADLINE,
+                    deadline: DISCOVERY_ONLY_EXCHANGE_BUDGET,
                 })
             }
             (Phase::Refreshing, PeerInput::Refreshed { sent: true }) => {
@@ -315,6 +317,24 @@ impl PeerState {
                 )
             }
         }
+    }
+
+    /// Checks the state's invariant: only a session past its initial check
+    /// records that its initial wait timed out.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        let past_initial = !matches!(
+            self.phase,
+            Phase::Start
+                | Phase::Exchanging
+                | Phase::WaitingInitial
+                | Phase::CheckingInitial { .. }
+        );
+        assert!(
+            past_initial || !self.timed_out,
+            "discovery/session-policy: {:?} records a timed-out initial wait",
+            self.phase
+        );
     }
 
     /// Ends a session whose initial exchange broke. Charging the session

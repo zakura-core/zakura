@@ -1,6 +1,9 @@
+mod checkpoint_reserve;
 pub(super) mod gauge_recorder;
+mod progress;
 mod query_lifecycle;
 mod retention;
+mod rival_commit;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -10,6 +13,7 @@ use zakura_node_services::block_memory::BlockHandle;
 
 use proptest::{prop_assert, prop_assert_eq};
 
+use super::wire::DecodedBlockPayload;
 use super::*;
 use super::{
     config::{
@@ -22,7 +26,7 @@ use super::{
     },
     peer_registry::{OutstandingMeta, PeerRegistry},
     reactor::{
-        node_id_from_block_peer_id, BS_ACTION_CONTROL_RESERVE, EMPTY_STATE_HEADER_QUIET_MIN_LAG,
+        BS_ACTION_CONTROL_RESERVE, EMPTY_STATE_HEADER_QUIET_MIN_LAG,
         EMPTY_STATE_HEADER_QUIET_PERIOD, NEEDED_BLOCK_QUERY_RETRY_DELAY,
     },
     reorder::*,
@@ -67,12 +71,8 @@ fn mainnet_blocks_1_to_3() -> Vec<Arc<block::Block>> {
     ]
 }
 
-fn raw_block_payload(block: &Arc<block::Block>) -> Arc<[u8]> {
-    let frame = BlockSyncMessage::Block(block.clone())
-        .encode_frame()
-        .expect("test block frame encodes");
-
-    Arc::from(frame.payload.into_boxed_slice())
+fn raw_block_payload(block: &Arc<block::Block>) -> DecodedBlockPayload {
+    DecodedBlockPayload::of_block(block)
 }
 
 fn forked_block(block: &Arc<block::Block>, nonce_tag: u8) -> Arc<block::Block> {
@@ -119,6 +119,7 @@ pub(super) fn fake_block_at_height(
         | Transaction::V4 { inputs, .. }
         | Transaction::V5 { inputs, .. } => &mut inputs[0],
         Transaction::V6 { inputs, .. } => &mut inputs[0],
+        Transaction::V7 { .. } => unreachable!("template blocks are pre-v7"),
     };
     match input {
         transparent::Input::Coinbase {
@@ -208,6 +209,7 @@ fn header_tip_startup(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         config,
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
     startup.committed_views = Some(startup_committed_view(frontiers, best_header_tip));
     startup
@@ -354,6 +356,7 @@ fn committed_block_sync_startup(
             .decoded_block_pool(10_000)
             .expect("fixture decoded allowance fits"),
         config,
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
 
     (snapshots, startup)
@@ -364,6 +367,7 @@ fn committed_view(
     epoch: u64,
 ) -> zakura_header_chain::CommittedHeaderChainView {
     zakura_header_chain::CommittedHeaderChainView::new(
+        snapshot.frontiers.verified_best,
         snapshot,
         zakura_header_chain::BodyWorkEpoch::new(epoch),
     )
@@ -554,6 +558,7 @@ async fn committed_views_are_the_sole_production_frontier_source() {
         snapshot_rx,
         test_decoded_pool(),
         ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
     assert!(startup.header_tip.is_none());
 
@@ -643,6 +648,7 @@ async fn empty_state_body_queries_bound_the_header_bootstrap_wait() {
         snapshot_rx,
         test_decoded_pool(),
         ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
     let (_handle, mut actions, reactor_task) =
         spawn_block_sync_reactor(startup).expect("valid block-sync config");
@@ -732,6 +738,7 @@ async fn past_genesis_body_queries_ignore_far_ahead_header_quiet_period() {
         snapshot_rx,
         test_decoded_pool(),
         ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
     );
     let (_handle, mut actions, reactor_task) =
         spawn_block_sync_reactor(startup).expect("valid block-sync config");
@@ -787,8 +794,8 @@ fn state_is_only_frontier_publisher() {
 
     assert!(
         STATE_PUBLISHER.contains("pub struct Publisher")
-            && STATE_PUBLISHER
-                .contains("fn publish(&self, snapshot: EngineSnapshot, effect: TransitionEffect)"),
+            && STATE_PUBLISHER.contains("views: watch::Sender<CommittedHeaderChainView>")
+            && STATE_PUBLISHER.contains("self.views.send_replace("),
         "state must retain the sole committed-snapshot publisher"
     );
 }
@@ -802,7 +809,11 @@ async fn startup_body_cooldown_survives_the_first_work_refresh() {
     let view = committed_view(snapshot, 0);
     let scope = zakura_header_chain::BodyWorkAuthority::for_view(&view);
     let (_snapshots, receiver) = watch::channel(Some(view));
-    let mut startup = BlockSyncStartup::inert(ZakuraBlockSyncConfig::default()).unwrap();
+    let mut startup = BlockSyncStartup::inert(
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .unwrap();
     startup.committed_views = Some(receiver);
     let (handle, _actions, reactor_task) =
         spawn_block_sync_reactor(startup).expect("valid block-sync config");
@@ -834,7 +845,11 @@ async fn operator_body_retry_is_exact_deduplicated_and_requires_a_supplier() {
     let view = committed_view(snapshot, 0);
     let scope = zakura_header_chain::BodyWorkAuthority::for_view(&view);
     let (snapshot_tx, snapshot_rx) = watch::channel(Some(view));
-    let mut startup = BlockSyncStartup::inert(ZakuraBlockSyncConfig::default()).unwrap();
+    let mut startup = BlockSyncStartup::inert(
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .unwrap();
     startup.frontiers = BlockSyncFrontiers {
         finalized_height: block::Height(9),
         verified_block_tip: block::Height(9),
@@ -964,7 +979,9 @@ async fn newly_eligible_supplier_preserves_persistent_body_alarm_once() {
         .expect("the fixture contains a persistent body alarm");
     let (_snapshot_tx, snapshot_rx) = watch::channel(Some(committed_view(snapshot, 0)));
     let config = ZakuraBlockSyncConfig::default();
-    let mut startup = BlockSyncStartup::inert(config.clone()).unwrap();
+    let mut startup =
+        BlockSyncStartup::inert(config.clone(), crate::zakura::BlockSyncMemory::for_tests())
+            .unwrap();
     startup.frontiers = BlockSyncFrontiers {
         finalized_height: block::Height(9),
         verified_block_tip: block::Height(9),
@@ -1053,7 +1070,11 @@ async fn dropped_status_received_still_restarts_body_alarm_on_requery() {
     let header = zakura_header_chain::Frontier::new(block::Height(10), block::Hash([0x55; 32]));
     let (_snapshot_tx, snapshot_rx) =
         watch::channel(Some(committed_view(alarmed_committed_snapshot(header), 0)));
-    let mut startup = BlockSyncStartup::inert(ZakuraBlockSyncConfig::default()).unwrap();
+    let mut startup = BlockSyncStartup::inert(
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .unwrap();
     startup.frontiers = BlockSyncFrontiers {
         finalized_height: block::Height(9),
         verified_block_tip: block::Height(9),
@@ -1115,7 +1136,7 @@ fn persistent_body_alarm_metrics_expose_every_required_dimension() {
         .split_once("fn publish_body_unavailable_metrics")
         .expect("the body-unavailable metric publisher exists")
         .1
-        .split_once("fn node_id_from_block_peer_id")
+        .split_once("fn local_status")
         .expect("the metric publisher remains a focused function")
         .0;
     for required in [
@@ -1299,6 +1320,7 @@ fn window_request(height: u32) -> OutstandingBlockRange {
         queued_at: now,
         deadline: now,
         delivery_snapshot: test_delivery_snapshot(now),
+        max_response_bytes: 1,
         delivered_bytes: 0,
         received: ReceivedBlockTracker::default(),
     }
@@ -1325,6 +1347,7 @@ fn window_request_range(start: u32, count: u32) -> OutstandingBlockRange {
         queued_at: now,
         deadline: now,
         delivery_snapshot: test_delivery_snapshot(now),
+        max_response_bytes: 1,
         delivered_bytes: 0,
         received: ReceivedBlockTracker::default(),
     }
@@ -1434,12 +1457,13 @@ fn block_liveness_disconnects_silent_active_peer_after_default_timeout() {
     let mut window = download_window();
     window.outstanding.push(window_request(1));
     window.arm_liveness(now, timeout);
+    let deadline = window.block_liveness_deadline().unwrap();
 
     assert_eq!(
-        window.check_liveness(now + timeout - Duration::from_millis(1)),
+        window.check_liveness(deadline - Duration::from_millis(1)),
         LivenessOutcome::Ok
     );
-    assert_eq!(window.check_liveness(now + timeout), LivenessOutcome::Park);
+    assert_eq!(window.check_liveness(deadline), LivenessOutcome::Park);
 }
 
 /// The defensive `Disarm` arm in `check_liveness`: a block-liveness deadline that exists
@@ -1454,10 +1478,10 @@ fn block_liveness_disarms_a_deadline_set_without_a_request() {
 
     assert_eq!(window.check_liveness(now), LivenessOutcome::Ok);
 
-    window.block_liveness_deadline = Some(now);
+    window.liveness_base_deadline = Some(now);
     assert_eq!(window.check_liveness(now), LivenessOutcome::Disarm);
     window.clear_liveness_if_idle();
-    assert_eq!(window.block_liveness_deadline, None);
+    assert_eq!(window.block_liveness_deadline(), None);
     assert_eq!(window.check_liveness(now), LivenessOutcome::Ok);
 }
 
@@ -1492,6 +1516,152 @@ fn short_response_charges_one_reliability_failure_per_request_not_per_height() {
     );
 }
 
+/// The liveness deadline is the 32 s allowance plus the outstanding bytes'
+/// transfer time at 256 KiB/s. A 2 MB body adds 7.629 s, so a peer that
+/// delivers one every 39.6 s keeps its session.
+#[test]
+fn block_liveness_deadline_adds_transfer_time_at_the_minimum_rate() {
+    let allowance = ZakuraBlockSyncConfig::default().effective_liveness_timeout();
+    assert_eq!(allowance, Duration::from_secs(32));
+    let body = |height| {
+        let mut request = window_request(height);
+        request.max_response_bytes = 2_000_000;
+        assert_eq!(request.request.estimated_bytes, 1);
+        request
+    };
+    let transfer = admission::min_rate_transfer_time(2_000_000);
+    let mut now = Instant::now();
+    let mut window = download_window();
+    window.outstanding.push(body(1));
+    window.arm_liveness(now, allowance);
+    assert_eq!(
+        window.block_liveness_deadline(),
+        Some(now + allowance + transfer)
+    );
+
+    // A second request in the same episode adds no time: the next accepted
+    // body is at most one maximum body away on the ordered stream.
+    window.outstanding.push(body(2));
+    window.arm_liveness(now, allowance);
+    assert_eq!(
+        window.block_liveness_deadline(),
+        Some(now + allowance + transfer)
+    );
+
+    // Slow, continuous progress: one body just inside each deadline.
+    for height in 3..8 {
+        let deadline = window.block_liveness_deadline().unwrap();
+        now = deadline - Duration::from_millis(1);
+        assert_eq!(window.check_liveness(now), LivenessOutcome::Ok);
+        let key = window.outstanding.first_key().unwrap();
+        window.outstanding.remove(key);
+        window.outstanding.push(body(height));
+        window.note_block_progress(now, allowance);
+        assert_eq!(
+            window.block_liveness_deadline(),
+            Some(now + allowance + transfer)
+        );
+    }
+}
+
+/// Re-issuing one returned body without delivering it keeps the episode's
+/// deadline. The scheduler estimate equals the authorization here, so only
+/// the episode anchor separates this rule from charging each issue again.
+#[test]
+fn recycling_one_authorization_cannot_move_the_liveness_deadline() {
+    let start = Instant::now();
+    let base = Duration::from_secs(32);
+    let deadline = start + base + admission::min_rate_transfer_time(2_000_000);
+    let body = || {
+        let mut request = window_request(1);
+        request.request.estimated_bytes = 2_000_000;
+        request.request.expected_blocks[0].estimated_bytes = 2_000_000;
+        request.max_response_bytes = 2_000_000;
+        request
+    };
+    let mut window = download_window();
+    let mut key = window.outstanding.push(body());
+    window.arm_liveness(start, base);
+    assert_eq!(window.block_liveness_deadline(), Some(deadline));
+    for second in 1..=8 {
+        window.outstanding.remove(key).unwrap();
+        key = window.outstanding.push(body());
+        window.arm_liveness(start + Duration::from_secs(second), base);
+        assert_eq!(window.block_liveness_deadline(), Some(deadline));
+    }
+    assert_eq!(window.check_liveness(deadline), LivenessOutcome::Park);
+}
+
+/// A silent peer that keeps taking new requests still parks one maximum body
+/// after its episode's base: each new authorization adds no time.
+#[test]
+fn a_silent_peer_cannot_extend_liveness_with_new_requests() {
+    let start = Instant::now();
+    let base = Duration::from_secs(32);
+    let deadline = start + base + admission::min_rate_transfer_time(block::MAX_BLOCK_BYTES);
+    let range = |height| {
+        let mut range = window_request_range(height, 16);
+        range.max_response_bytes = MAX_BS_RESPONSE_BYTES;
+        range
+    };
+    let mut window = download_window();
+    let mut key = window.outstanding.push(range(1));
+    window.arm_liveness(start, base);
+    assert_eq!(window.block_liveness_deadline(), Some(deadline));
+    // The peer takes a replacement before each earlier request expires, so
+    // two 32 MiB authorizations are always live.
+    for issue in 1..5 {
+        let next = window.outstanding.push(range(1 + 16 * issue));
+        window.arm_liveness(start + Duration::from_secs(8 * u64::from(issue)), base);
+        window.outstanding.remove(key).unwrap();
+        key = next;
+        assert_eq!(window.block_liveness_deadline(), Some(deadline));
+    }
+    assert_eq!(window.check_liveness(deadline), LivenessOutcome::Park);
+}
+
+#[test]
+fn replacing_a_returned_range_cannot_carry_forward_its_transfer_time() {
+    let start = Instant::now();
+    let base = Duration::from_secs(32);
+    let transfer = admission::min_rate_transfer_time(2_000_000);
+    let mut window = download_window();
+    let range = |height| {
+        let mut range = window_request_range(height, 2);
+        range.max_response_bytes = 2_000_000;
+        range
+    };
+    let mut key = window.outstanding.push(range(1));
+    window.arm_liveness(start, base);
+    for second in 1..=4 {
+        // Remove the range the peer returned unavailable, then replace its
+        // still-wanted work. The old authorization adds no time to the new one.
+        window.outstanding.remove(key).unwrap();
+        assert_eq!(window.block_liveness_deadline(), Some(start + base));
+        key = window.outstanding.push(range(1));
+        window.arm_liveness(start + Duration::from_secs(second), base);
+        assert_eq!(
+            window.block_liveness_deadline(),
+            Some(start + base + transfer)
+        );
+    }
+
+    // A second range can be live concurrently. A received body consumes the
+    // first range's byte allowance even when its scheduler estimate was tiny.
+    let mut second = window_request_range(3, 2);
+    second.max_response_bytes = 1_000_000;
+    window.outstanding.push(second);
+    window.arm_liveness(start + Duration::from_secs(5), base);
+    let accepted_at = start + transfer;
+    window.outstanding.record_body_bytes(key, 1_500_000);
+    assert!(window.outstanding.mark_received(key, block::Height(1)));
+    window.note_block_progress(accepted_at, base);
+    assert_eq!(
+        window.block_liveness_deadline(),
+        Some(accepted_at + base + admission::min_rate_transfer_time(1_500_000))
+    );
+}
+
 #[test]
 fn block_liveness_progress_before_deadline_keeps_peer_alive() {
     let timeout = ZakuraBlockSyncConfig::default().effective_liveness_timeout();
@@ -1504,7 +1674,10 @@ fn block_liveness_progress_before_deadline_keeps_peer_alive() {
         now += timeout - Duration::from_millis(1);
         assert_eq!(window.check_liveness(now), LivenessOutcome::Ok);
         window.note_block_progress(now, timeout);
-        assert_eq!(window.block_liveness_deadline, Some(now + timeout));
+        assert_eq!(
+            window.block_liveness_deadline(),
+            Some(now + timeout + admission::min_rate_transfer_time(1))
+        );
     }
 }
 
@@ -1519,7 +1692,7 @@ fn block_liveness_disconnects_silent_peer_after_outstanding_drains() {
     window.outstanding.drain();
     window.disarm_liveness_after_progress_if_idle();
 
-    assert_eq!(window.block_liveness_deadline, Some(now + timeout));
+    assert_eq!(window.block_liveness_deadline(), Some(now + timeout));
     assert_eq!(window.check_liveness(now + timeout), LivenessOutcome::Park);
 }
 
@@ -1534,7 +1707,7 @@ fn block_liveness_disarms_when_satisfied_request_drains() {
     window.outstanding.drain();
     window.disarm_liveness_after_progress_if_idle();
 
-    assert_eq!(window.block_liveness_deadline, None);
+    assert_eq!(window.block_liveness_deadline(), None);
     assert_eq!(window.check_liveness(now + timeout), LivenessOutcome::Ok);
 }
 
@@ -1580,30 +1753,10 @@ fn block_liveness_resuming_after_idle_gets_fresh_deadline() {
     window.outstanding.push(window_request(2));
     window.arm_liveness(resumed, timeout);
 
-    assert_eq!(window.block_liveness_deadline, Some(resumed + timeout));
-}
-
-#[test]
-fn block_liveness_multi_block_range_progress_resets_each_body() {
-    let timeout = ZakuraBlockSyncConfig::default().effective_liveness_timeout();
-    let start = Instant::now();
-    let mut window = download_window();
-    window.outstanding.push(window_request_range(1, 3));
-    window.arm_liveness(start, timeout);
-
-    let first = start + Duration::from_secs(4);
-    window.note_block_progress(first, timeout);
-    assert_eq!(window.block_liveness_deadline, Some(first + timeout));
-
-    let second = first + Duration::from_secs(4);
-    assert_eq!(window.check_liveness(second), LivenessOutcome::Ok);
-    window.note_block_progress(second, timeout);
-    assert_eq!(window.block_liveness_deadline, Some(second + timeout));
-
-    let third = second + Duration::from_secs(4);
-    assert_eq!(window.check_liveness(third), LivenessOutcome::Ok);
-    window.note_block_progress(third, timeout);
-    assert_eq!(window.block_liveness_deadline, Some(third + timeout));
+    assert_eq!(
+        window.block_liveness_deadline(),
+        Some(resumed + timeout + admission::min_rate_transfer_time(1))
+    );
 }
 
 #[test]
@@ -1694,15 +1847,16 @@ fn backpressure_extends_liveness_instead_of_disconnecting() {
 
     window.outstanding.push(window_request(1));
     window.arm_liveness(now, timeout);
+    let deadline = window.block_liveness_deadline().unwrap();
     assert_eq!(
-        window.check_liveness(now + timeout),
+        window.check_liveness(deadline),
         LivenessOutcome::Park,
         "the deadline has expired: without backpressure this disconnects",
     );
 
     // Under local backpressure the routine extends instead of disconnecting.
-    let extended_at = now + timeout;
-    window.extend_liveness_deadline(extended_at, timeout);
+    let extended_at = deadline;
+    window.extend_liveness_deadline(timeout);
     assert_eq!(window.check_liveness(extended_at), LivenessOutcome::Ok);
 
     // The extension is bounded: once it too expires (congestion did not clear and no
@@ -1812,7 +1966,10 @@ fn work_queue_with(
     floor: u32,
     items: impl IntoIterator<Item = (block::Height, block::Hash, BlockSizeEstimate)>,
 ) -> super::work_queue::WorkQueue {
-    let queue = super::work_queue::WorkQueue::new(block::Height(floor), ByteBudget::new(u64::MAX));
+    let queue = super::work_queue::WorkQueue::with_test_pool(
+        block::Height(floor),
+        ByteBudget::new(u64::MAX),
+    );
     queue.set_estimate_floor_for_tests(1);
     queue.extend(test_work_scope(), items);
     queue
@@ -2052,14 +2209,12 @@ fn config_validate_rejects_degenerate_values() {
     };
     assert!(config.validate().is_err());
 
-    // Above 3,633 session slots, even one request per session exceeds the
-    // GetBlocks bookkeeping budget.
+    // Each session funds its own GetBlocks bookkeeping inside block sync's
+    // share (`02 §8`), so session slots past the former 3,633 limit validate.
     config = ZakuraBlockSyncConfig::default();
-    config.peer_limits.max_inbound_peers = 3_000;
-    config.peer_limits.max_outbound_peers = 633;
+    config.peer_limits.max_inbound_peers = Some(3_000);
+    config.peer_limits.max_outbound_peers = Some(634);
     assert!(config.validate().is_ok());
-    config.peer_limits.max_outbound_peers = 634;
-    assert!(config.validate().is_err());
 }
 
 #[test]
@@ -2235,6 +2390,20 @@ fn codec_rejects_oversized_frame_and_oversized_block() {
         BlockSyncMessage::Block(oversized_block).encode(),
         Err(BlockSyncWireError::OversizedBlock { .. })
             | Err(BlockSyncWireError::OversizedPayload { .. })
+    ));
+}
+
+#[test]
+fn codec_rejects_oversized_block_before_parsing() {
+    let max = usize::try_from(block::MAX_BLOCK_BYTES).expect("max block bytes fits in usize");
+    let mut payload = vec![0; 1 + max + 1];
+    payload[0] = MSG_BS_BLOCK;
+
+    assert!(payload.len() <= MAX_BS_MESSAGE_BYTES);
+    assert!(matches!(
+        BlockSyncMessage::decode(&payload),
+        Err(BlockSyncWireError::OversizedBlock { actual, max: limit })
+            if actual == max + 1 && limit == max
     ));
 }
 
@@ -2423,41 +2592,6 @@ fn aggregate_response_cap_is_not_the_per_frame_cap() {
 // owns dedup / servable-range eligibility, asserted here.
 
 #[test]
-fn work_queue_take_dedups_a_height_across_peers() {
-    // fanout = 1: a height taken by one peer leaves `pending`, so a second peer
-    // querying the same range cannot also take it.
-    let queue = work_queue_with(
-        0,
-        [
-            needed(1, BlockSizeEstimate::Advertised(10_000)),
-            needed(2, BlockSizeEstimate::Advertised(10_000)),
-            needed(3, BlockSizeEstimate::Advertised(10_000)),
-        ],
-    );
-
-    let first = queue.take_in_range(
-        block::Height(1),
-        block::Height(3),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert_eq!(
-        first.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![1, 2, 3]
-    );
-    assert_eq!(queue.in_flight_len(), 3);
-
-    let second = queue.take_in_range(
-        block::Height(1),
-        block::Height(3),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert!(
-        second.is_empty(),
-        "a height taken by one peer must not be re-takable by another (dedup)"
-    );
-}
-
-#[test]
 fn work_queue_extend_dedups_against_pending_in_flight_and_floor() {
     let queue = work_queue_with(
         5,
@@ -2496,7 +2630,7 @@ fn work_queue_refreshes_queued_authority_and_preserves_registered_requests() {
         verified_generation: zakura_header_chain::VerifiedGeneration::new(9),
         ..obsolete
     };
-    let queue = WorkQueue::new(block::Height(0), ByteBudget::new(u64::MAX));
+    let queue = WorkQueue::with_test_pool(block::Height(0), ByteBudget::new(u64::MAX));
     queue.set_estimate_floor_for_tests(1);
     assert_eq!(
         queue.extend(obsolete, [needed(1, BlockSizeEstimate::Advertised(100))]),
@@ -2550,7 +2684,7 @@ fn producer_filter_keeps_live_requests_after_same_epoch_refresh() {
 
     let height = block::Height(1);
     let hash = block::Hash([1; 32]);
-    let queue = WorkQueue::new(block::Height(0), ByteBudget::new(u64::MAX));
+    let queue = WorkQueue::with_test_pool(block::Height(0), ByteBudget::new(u64::MAX));
     queue.set_estimate_floor_for_tests(1);
     assert_eq!(
         queue.extend(scope, [needed(1, BlockSizeEstimate::Advertised(100))]),
@@ -2685,48 +2819,24 @@ fn work_queue_first_unclaimed_above_is_floor_anchored_not_frontier_anchored() {
 }
 
 #[test]
-fn work_queue_first_unclaimed_above_ignores_entries_retained_at_or_below_a_forward_reset() {
-    // A *forward* destructive reset pins the floor and pops only the `> floor`
-    // suffix, so the whole `(old_floor, new_floor]` prefix stays claimed at or
-    // below the new floor. Those entries must not count toward the contiguity
-    // check, or they inflate it until a sparse range above the floor reads as
-    // gap-free and the cursor skips the very holes it exists to find.
+fn work_queue_first_unclaimed_above_ignores_entries_at_or_below_a_leading_caller_floor() {
+    // A caller floor ahead of the queue's own floor sits above some entries.
+    // Those entries must not count toward the contiguity check, or they
+    // inflate it until a sparse range above the caller floor reads as gap-free
+    // and the cursor skips the very holes it exists to find.
     let queue = work_queue_with(
         5,
-        (6..=20).map(|height| needed(height, BlockSizeEstimate::Advertised(100))),
+        [11, 12, 15, 16].map(|height| needed(height, BlockSizeEstimate::Advertised(100))),
     );
-    queue.reset_above(block::Height(12));
-    queue.extend(
-        test_work_scope(),
-        [
-            needed(15, BlockSizeEstimate::Advertised(100)),
-            needed(16, BlockSizeEstimate::Advertised(100)),
-        ],
-    );
+    // Keep one entry at or below the caller floor in each map.
+    queue.take_in_range(block::Height(12), block::Height(12), 1);
     assert_eq!(
         queue.first_unclaimed_above(block::Height(12)),
         Some(block::Height(13)),
-        "13 is unclaimed; the retained 6..=12 prefix must not hide it",
+        "13 is unclaimed; the entries at 11 and 12 must not hide it",
     );
 
-    // The same holds once the retained prefix is in flight rather than pending.
-    let queue = work_queue_with(
-        5,
-        (6..=20).map(|height| needed(height, BlockSizeEstimate::Advertised(100))),
-    );
-    queue.take_in_range(block::Height(6), block::Height(12), 7);
-    queue.reset_above(block::Height(12));
-    queue.extend(
-        test_work_scope(),
-        [needed(15, BlockSizeEstimate::Advertised(100))],
-    );
-    assert_eq!(
-        queue.first_unclaimed_above(block::Height(12)),
-        Some(block::Height(13)),
-    );
-
-    // With the hole filled, the fast path still reports the forward cursor even
-    // though the retained prefix is present.
+    // With the holes filled, the walk still reports the forward cursor.
     queue.extend(
         test_work_scope(),
         [
@@ -2736,53 +2846,7 @@ fn work_queue_first_unclaimed_above_ignores_entries_retained_at_or_below_a_forwa
     );
     assert_eq!(
         queue.first_unclaimed_above(block::Height(12)),
-        Some(block::Height(16)),
-    );
-}
-
-#[test]
-fn work_queue_take_respects_servable_range_contiguity_and_max() {
-    // Heights 10,11,12 then a gap then 20,21.
-    let queue = work_queue_with(
-        0,
-        [
-            needed(10, BlockSizeEstimate::Advertised(100)),
-            needed(11, BlockSizeEstimate::Advertised(100)),
-            needed(12, BlockSizeEstimate::Advertised(100)),
-            needed(20, BlockSizeEstimate::Advertised(100)),
-            needed(21, BlockSizeEstimate::Advertised(100)),
-        ],
-    );
-
-    // `max` bounds the chunk.
-    let chunk = queue.take_in_range(block::Height(10), block::Height(30), 2);
-    assert_eq!(
-        chunk.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![10, 11]
-    );
-
-    // The chunk stops at the gap (12 then nothing until 20): a take over the full
-    // range returns only the contiguous run 12, not 12,20,21.
-    let run = queue.take_in_range(
-        block::Height(12),
-        block::Height(30),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert_eq!(
-        run.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![12],
-        "take must stop at the first gap so the chunk is one contiguous request"
-    );
-
-    // `low` excludes lower heights; the next contiguous run is 20,21.
-    let high = queue.take_in_range(
-        block::Height(20),
-        block::Height(30),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert_eq!(
-        high.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![20, 21]
+        Some(block::Height(17)),
     );
 }
 
@@ -2914,388 +2978,40 @@ fn work_queue_budgeted_take_preserves_estimates_through_take_and_return() {
 
 /// Test shorthand: the grant for an admitted take, or `None` on any refusal.
 fn admit_grant(
-    config: &ZakuraBlockSyncConfig,
     snapshot: super::admission::AdmissionSnapshot,
     start: block::Height,
     servable_high: block::Height,
     response_byte_cap: u64,
 ) -> Option<super::admission::AdmissionGrant> {
-    match super::admission::admit(config, snapshot, start, servable_high, response_byte_cap) {
+    match super::admission::admit(snapshot, start, servable_high, response_byte_cap) {
         super::admission::AdmissionOutcome::Admit(grant) => Some(grant),
         super::admission::AdmissionOutcome::LookaheadAtCap
-        | super::admission::AdmissionOutcome::InflightBudgetEmpty => None,
+        | super::admission::AdmissionOutcome::InflightBudgetEmpty(_) => None,
     }
 }
 
 #[test]
-fn admission_blocks_above_floor_at_cap_but_keeps_floor_fundable() {
-    let config = ZakuraBlockSyncConfig {
-        max_inflight_block_bytes: Some(40_000_000),
-        max_reorder_lookahead_bytes: 500,
-        ..ZakuraBlockSyncConfig::default()
-    };
-    let snapshot = super::admission::AdmissionSnapshot {
-        download_floor: block::Height(10),
-        verified_block_tip: block::Height(10),
-        reorder_buffered_bytes: 500,
-        reorder_buffered_blocks: 1,
-        applying_buffered_bytes: 0,
-        applying_buffered_blocks: 0,
-        sequencer_input_queued_bytes: 0,
-        in_flight_submission_bytes: 0,
-        decoded_resident_bytes: 0,
-        reserved_above_floor_bytes: 0,
-        reserved_above_floor_blocks: 0,
-        budget_available: 40_000_000,
-    };
-
-    let floor = admit_grant(
-        &config,
-        snapshot,
-        block::Height(11),
-        block::Height(11),
-        1_000,
-    )
-    .expect("floor rescue remains admitted at the look-ahead cap");
-    assert_eq!(floor.priority, super::admission::RequestPriority::Floor);
-    assert_eq!(floor.max_request_bytes, 1_000);
-
-    // Height 412 is the first height above the commit window (verified_tip 10 + 401).
-    assert_eq!(
-        admit_grant(
-            &config,
-            snapshot,
-            block::Height(412),
-            block::Height(412),
-            1_000
-        ),
-        None,
-        "above-floor work stops at the look-ahead cap"
-    );
-
-    let under_cap = super::admission::AdmissionSnapshot {
-        reorder_buffered_bytes: 100,
-        budget_available: 40_000_000,
-        ..snapshot
-    };
-    let above = admit_grant(
-        &config,
-        under_cap,
-        block::Height(412),
-        block::Height(412),
-        u64::MAX,
-    )
-    .expect("above-floor work is admitted below the cap");
-    assert_eq!(
-        above.priority,
-        super::admission::RequestPriority::AboveFloor
-    );
-    // Remaining headroom is wire-denominated: 500 - 100 = 400 wire bytes.
-    assert_eq!(above.max_request_bytes, 400);
-}
-
-#[test]
-fn admission_counts_inflight_to_sequencer_bytes() {
-    let config = ZakuraBlockSyncConfig {
-        max_inflight_block_bytes: Some(64_000_000),
-        max_reorder_lookahead_bytes: 1_000,
-        ..ZakuraBlockSyncConfig::default()
-    };
-    let snapshot = super::admission::AdmissionSnapshot {
-        download_floor: block::Height(10),
-        verified_block_tip: block::Height(10),
-        reorder_buffered_bytes: 200,
-        reorder_buffered_blocks: 1,
-        applying_buffered_bytes: 200,
-        applying_buffered_blocks: 1,
-        sequencer_input_queued_bytes: 600,
-        in_flight_submission_bytes: 0,
-        decoded_resident_bytes: 0,
-        reserved_above_floor_bytes: 0,
-        reserved_above_floor_blocks: 0,
-        budget_available: 64_000_000,
-    };
-
-    // Probe above the commit window (verified_tip 10 + 401) so the gate applies.
-    assert_eq!(
-        admit_grant(
-            &config,
-            snapshot,
-            block::Height(412),
-            block::Height(412),
-            1_000
-        ),
-        None,
-        "above-floor admission includes bytes already queued to the sequencer"
-    );
-}
-
-#[test]
-fn total_resident_plateaus_under_commit_stall() {
-    let config = ZakuraBlockSyncConfig {
-        max_inflight_block_bytes: Some(64_000_000),
-        max_reorder_lookahead_bytes: 1_000,
-        ..ZakuraBlockSyncConfig::default()
-    };
-    let snapshot = super::admission::AdmissionSnapshot {
-        download_floor: block::Height(10),
-        verified_block_tip: block::Height(10),
-        reorder_buffered_bytes: 300,
-        reorder_buffered_blocks: 1,
-        applying_buffered_bytes: 700,
-        applying_buffered_blocks: 1,
-        sequencer_input_queued_bytes: 0,
-        in_flight_submission_bytes: 0,
-        decoded_resident_bytes: 0,
-        reserved_above_floor_bytes: 0,
-        reserved_above_floor_blocks: 0,
-        budget_available: 64_000_000,
-    };
-
-    // Probe above the commit window (verified_tip 10 + 401) so the gate applies.
-    assert_eq!(
-        admit_grant(
-            &config,
-            snapshot,
-            block::Height(412),
-            block::Height(412),
-            1_000
-        ),
-        None,
-        "above-floor admission includes applying bytes held during a commit stall"
-    );
-}
-
-#[test]
-fn floor_priority_request_does_not_buffer_above_floor_past_cap() {
-    let config = ZakuraBlockSyncConfig {
-        max_inflight_block_bytes: Some(64_000_000),
-        max_reorder_lookahead_bytes: 1_000,
-        ..ZakuraBlockSyncConfig::default()
-    };
-    let capped = super::admission::AdmissionSnapshot {
-        download_floor: block::Height(10),
-        verified_block_tip: block::Height(10),
-        reorder_buffered_bytes: 1_000,
-        reorder_buffered_blocks: 1,
-        applying_buffered_bytes: 0,
-        applying_buffered_blocks: 0,
-        sequencer_input_queued_bytes: 0,
-        in_flight_submission_bytes: 0,
-        decoded_resident_bytes: 0,
-        reserved_above_floor_bytes: 0,
-        reserved_above_floor_blocks: 0,
-        budget_available: 64_000_000,
-    };
-
-    // Probe above the commit window (verified_tip 10 + 401): the speculative tail of a
-    // floor-starting request is refused at the cap once it leaves the window.
-    assert_eq!(
-        admit_grant(
-            &config,
-            capped,
-            block::Height(412),
-            block::Height(412),
-            1_000
-        ),
-        None,
-        "the above-floor tail of a floor-starting request is refused at the cap"
-    );
-    let floor = admit_grant(
-        &config,
-        capped,
-        block::Height(11),
-        block::Height(10_000),
-        1_000,
-    )
-    .expect("floor height remains fundable");
-    assert_eq!(floor.priority, super::admission::RequestPriority::Floor);
-    // The exempt grant is clamped at the commit-window top: the take cannot carry
-    // above-window heights past the full gate.
-    assert_eq!(floor.take_high, block::Height(411));
-}
-
-#[test]
-fn outstanding_reservations_are_charged_at_wire_size() {
-    // Regression for the reserved-0× hole: outstanding above-floor reservations land as
-    // retained wire bytes like every other serialized pool, so they must be pre-charged
-    // at their wire size. Charging them nothing makes in-flight volume invisible to the
-    // byte gate until it is already resident.
-    let config = ZakuraBlockSyncConfig {
-        max_inflight_block_bytes: Some(64_000_000),
-        max_reorder_lookahead_bytes: 1_000,
-        ..ZakuraBlockSyncConfig::default()
-    };
-    let snapshot = super::admission::AdmissionSnapshot {
-        download_floor: block::Height(600),
-        verified_block_tip: block::Height(10),
-        reorder_buffered_bytes: 0,
-        reorder_buffered_blocks: 0,
-        applying_buffered_bytes: 0,
-        applying_buffered_blocks: 0,
-        sequencer_input_queued_bytes: 0,
-        in_flight_submission_bytes: 0,
-        decoded_resident_bytes: 0,
-        reserved_above_floor_bytes: 1_100,
-        reserved_above_floor_blocks: 1,
-        budget_available: 64_000_000,
-    };
-    // Reservations alone fill the budget: 1_100 >= 1_000, so both the speculative
-    // lane and an escalated floor block above the commit window are refused.
-    assert_eq!(
-        admit_grant(
-            &config,
-            snapshot,
-            block::Height(602),
-            block::Height(602),
-            u64::MAX
-        ),
-        None,
-        "outstanding reservations must count against the resident budget",
-    );
-    assert!(
-        matches!(
-            super::admission::admit(
-                &config,
-                snapshot,
-                block::Height(601),
-                block::Height(601),
-                u64::MAX
-            ),
-            super::admission::AdmissionOutcome::LookaheadAtCap
-        ),
-        "an escalated floor take above the commit window is refused on reserved bytes alone",
-    );
-    // The commit window stays exempt so the committer can always drain.
-    let window = admit_grant(
-        &config,
-        snapshot,
-        block::Height(411),
-        block::Height(411),
-        1_000,
-    )
-    .expect("the commit window is exempt from the reservation charge");
-    assert_eq!(window.max_request_bytes, 1_000);
-}
-
-#[test]
-fn floor_backpressures_when_download_floor_escalates_past_commit() {
-    // Regression for the OOM. The download floor advances on every download, so a
-    // floor exemption tied to it lets the applying queue escalate unboundedly ahead of
-    // commit. With the exemption anchored to the *commit window* (one checkpoint range above
-    // the verified tip), a floor-priority request far above the commit tip is backpressured
-    // once the resident-memory look-ahead budget is full, while the commit window stays
-    // fundable so a pinned checkpoint range can assemble and commit can drain.
-    let config = ZakuraBlockSyncConfig {
-        max_inflight_block_bytes: Some(64_000_000),
-        max_reorder_lookahead_bytes: 1_000,
-        // Large enough that the byte (memory) cap, not the block cap, is what bites here.
-        ..ZakuraBlockSyncConfig::default()
-    };
-    // Commit stalled far below the download floor; applying holds a full budget of
-    // serialized backlog bodies: 1_200 wire bytes >= 1_000 budget.
-    let snapshot = super::admission::AdmissionSnapshot {
-        download_floor: block::Height(1_000),
-        verified_block_tip: block::Height(10),
-        reorder_buffered_bytes: 0,
-        reorder_buffered_blocks: 0,
-        applying_buffered_bytes: 1_200,
-        applying_buffered_blocks: 990,
-        sequencer_input_queued_bytes: 0,
-        in_flight_submission_bytes: 0,
-        decoded_resident_bytes: 0,
-        reserved_above_floor_bytes: 0,
-        reserved_above_floor_blocks: 0,
-        budget_available: 64_000_000,
-    };
-
-    // The download-frontier request (floor+1) is still classified floor-priority, but is now
-    // refused: it is above the commit window, so it no longer bypasses the memory cap.
-    assert_eq!(
-        super::admission::request_priority(snapshot.download_floor, block::Height(1_001)),
-        super::admission::RequestPriority::Floor,
-    );
-    assert_eq!(
-        admit_grant(
-            &config,
-            snapshot,
-            block::Height(1_001),
-            block::Height(1_001),
-            1_000
-        ),
-        None,
-        "a floor request far ahead of commit is backpressured when the memory budget is full",
-    );
-
-    // The commit window (verified_tip + 1 ..= verified_tip + 401) stays fundable, so the
-    // committer can advance and drain the pipeline — no deadlock. The boundary is exact:
-    // 411 is the last exempt height, 412 the first gated one.
-    let frontier = admit_grant(
-        &config,
-        snapshot,
-        block::Height(11),
-        block::Height(11),
-        1_000,
-    )
-    .expect("the commit-frontier block is always fundable");
-    assert_eq!(frontier.max_request_bytes, 1_000);
-    let window_top = admit_grant(
-        &config,
-        snapshot,
-        block::Height(411),
-        block::Height(411),
-        1_000,
-    )
-    .expect("the top of the commit window is still fundable");
-    assert_eq!(window_top.max_request_bytes, 1_000);
-    assert_eq!(
-        admit_grant(
-            &config,
-            snapshot,
-            block::Height(412),
-            block::Height(412),
-            1_000
-        ),
-        None,
-        "the first height above the commit window is memory-gated",
-    );
-}
-
-#[test]
 fn exempt_take_never_spans_the_commit_window_boundary() {
-    // Pin for the above-window take bypass: with multi-block responses, a take whose
-    // admission-checked start sits inside the commit window must not extend above the
-    // window top — otherwise above-window heights ride the exempt request past the
-    // resident gate, sized only by the in-flight budget. The clamp is structural
-    // (gate-independent), so it holds whether or not the gate is full.
-    let config = ZakuraBlockSyncConfig {
-        max_inflight_block_bytes: Some(64_000_000),
-        max_reorder_lookahead_bytes: 1_000,
-        ..ZakuraBlockSyncConfig::default()
-    };
-    // Gate full: 1,000 serialized applying bytes fill the 1,000-byte budget.
-    let full = super::admission::AdmissionSnapshot {
+    // A take whose start sits inside the commit window must not extend above
+    // the window top; otherwise above-window heights would lease from
+    // Consensus.
+    let snapshot = super::admission::AdmissionSnapshot {
         download_floor: block::Height(10),
-        verified_block_tip: block::Height(10),
+        commit_window_top: crate::zakura::CommitWindow::default().top(block::Height(10)),
         reorder_buffered_bytes: 0,
         reorder_buffered_blocks: 0,
-        applying_buffered_bytes: 1_000,
-        applying_buffered_blocks: 10,
+        applying_buffered_bytes: 0,
+        applying_buffered_blocks: 0,
         sequencer_input_queued_bytes: 0,
         in_flight_submission_bytes: 0,
         decoded_resident_bytes: 0,
         reserved_above_floor_bytes: 0,
         reserved_above_floor_blocks: 0,
         budget_available: 64_000_000,
+        consensus_available: 2_000,
     };
-    let grant = admit_grant(
-        &config,
-        full,
-        block::Height(11),
-        block::Height(10_000),
-        1_000,
-    )
-    .expect("an in-window start stays fundable at a full gate");
+    let grant = admit_grant(snapshot, block::Height(11), block::Height(10_000), 1_000)
+        .expect("an in-window start is fundable");
     assert_eq!(
         grant.take_high,
         block::Height(411),
@@ -3303,108 +3019,18 @@ fn exempt_take_never_spans_the_commit_window_boundary() {
     );
     assert_eq!(grant.max_request_bytes, 1_000);
 
-    // Same clamp with the gate open: no exempt take ever spans the boundary.
-    let open = super::admission::AdmissionSnapshot {
-        applying_buffered_bytes: 0,
-        applying_buffered_blocks: 0,
-        ..full
-    };
+    // An above-window start extends to the servable ceiling, sized by block
+    // sync's room.
     let grant = admit_grant(
-        &config,
-        open,
-        block::Height(11),
-        block::Height(10_000),
-        1_000,
-    )
-    .expect("an in-window start is fundable with the gate open");
-    assert_eq!(grant.take_high, block::Height(411));
-
-    // An above-window start with headroom extends to the servable ceiling, sized by the
-    // remaining wire-denominated headroom: 1_000 - 0 = 1_000.
-    let grant = admit_grant(
-        &config,
-        open,
+        snapshot,
         block::Height(412),
         block::Height(10_000),
         u64::MAX,
     )
     .expect("an above-window start is admitted below the cap");
     assert_eq!(grant.take_high, block::Height(10_000));
-    assert_eq!(grant.max_request_bytes, 1_000);
+    assert_eq!(grant.max_request_bytes, 64_000_000);
 }
-
-#[test]
-fn commit_window_stays_fundable_at_exact_floor() {
-    // Regression for the exact-fit clamp deadlock: a config clamped to the checkpoint-range
-    // floors used to leave zero margin, so one next-range reorder body or reservation pushed
-    // the gate over budget and the range-completing block was refused — checkpoint sync
-    // wedged. With the whole commit window exempt, the active range assembles regardless of
-    // how full the gate is.
-    use super::config::{
-        BS_CHECKPOINT_RANGE_BYTE_FLOOR, MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES,
-    };
-
-    let mut config = ZakuraBlockSyncConfig {
-        max_inflight_block_bytes: Some(BS_CHECKPOINT_RANGE_BYTE_FLOOR),
-        max_reorder_lookahead_bytes: 1,
-        ..ZakuraBlockSyncConfig::default()
-    };
-    config.clamp_reorder_lookahead_to_floor();
-    let range_blocks = u32::try_from(MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES)
-        .expect("checkpoint range block count fits in u32");
-
-    // verified_tip pinned at 0; applying holds all but the last worst-case range block —
-    // all submitted during checkpoint sync, so charged at the decoded multiple — plus
-    // next-range contamination in reorder and outstanding reservations. The byte gate is
-    // full: 8 MiB + 800 MB + 4 MB serialized + 800 MB * 4 decoded >= 3_208_000_000.
-    let snapshot = super::admission::AdmissionSnapshot {
-        download_floor: block::Height(range_blocks - 1),
-        verified_block_tip: block::Height(0),
-        reorder_buffered_bytes: 8_388_608,
-        reorder_buffered_blocks: 4,
-        applying_buffered_bytes: 800_000_000,
-        applying_buffered_blocks: u64::from(range_blocks) - 1,
-        sequencer_input_queued_bytes: 0,
-        in_flight_submission_bytes: 800_000_000,
-        decoded_resident_bytes: 0,
-        reserved_above_floor_bytes: 4_000_000,
-        reserved_above_floor_blocks: 2,
-        budget_available: 2_000_000,
-    };
-
-    // The range-completing block (inside the commit window) stays fundable on both lanes.
-    assert_eq!(
-        super::admission::request_priority(snapshot.download_floor, block::Height(range_blocks)),
-        super::admission::RequestPriority::Floor,
-    );
-    let completing = admit_grant(
-        &config,
-        snapshot,
-        block::Height(range_blocks),
-        block::Height(range_blocks),
-        u64::MAX,
-    )
-    .expect("the range-completing floor take must pass a full gate");
-    assert_eq!(
-        completing.priority,
-        super::admission::RequestPriority::Floor
-    );
-    assert_eq!(completing.max_request_bytes, 2_000_000);
-
-    // The first height above the window is refused while the gate is full — on both
-    // lanes, since `admit` gates every above-window start regardless of priority.
-    assert!(matches!(
-        super::admission::admit(
-            &config,
-            snapshot,
-            block::Height(range_blocks + 1),
-            block::Height(range_blocks + 1),
-            u64::MAX
-        ),
-        super::admission::AdmissionOutcome::LookaheadAtCap
-    ));
-}
-
 #[test]
 fn work_queue_force_cancel_and_owner_timeout_release_once() {
     let queue = work_queue_with(0, [needed(1, BlockSizeEstimate::Advertised(100))]);
@@ -3640,7 +3266,13 @@ async fn floor_watchdog_only_avoids_requests_that_started_writing() {
         assert_eq!(taken.items().len(), 1);
         let owner = taken.items()[0].1.owner.unwrap();
         let write = taken
-            .admit(block::Height(0), CancellationToken::new())
+            .admit_for_connection(
+                block::Height(0),
+                crate::zakura::CommitWindow::default().top(block::Height(0)),
+                0,
+                None,
+                CancellationToken::new(),
+            )
             .unwrap();
         let write = write
             .publish(|_| {
@@ -3866,29 +3498,6 @@ fn release_reserved_heights_skips_received_body_owned_by_sequencer() {
 }
 
 #[test]
-fn work_queue_take_does_not_clamp_high_to_floor() {
-    // The download floor is NOT an upper bound on a take: a peer fetches as far
-    // above the floor as its servable range allows.
-    let queue = work_queue_with(
-        0,
-        (100..=104)
-            .map(|height| needed(height, BlockSizeEstimate::Advertised(100)))
-            .collect::<Vec<_>>(),
-    );
-    // Floor stays at 0; heights are far above it.
-    let taken = queue.take_in_range(
-        block::Height(100),
-        block::Height(104),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert_eq!(
-        taken.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![100, 101, 102, 103, 104],
-        "heights far above the floor are takable; the floor never clamps the take"
-    );
-}
-
-#[test]
 fn work_queue_preserves_work_item_estimate_through_take_and_return() {
     // The size estimate (feeds the size-hint tolerance check) is preserved as
     // a height moves pending → in_flight → pending. Estimator overridden so the
@@ -3929,9 +3538,10 @@ fn work_queue_advance_floor_and_reset_above_gc_both_maps() {
     assert!(queue.pending_contains(block::Height(4)));
 
     // reset_above drops > floor from both maps (reset dropped their buffers).
+    // Raising the floor also drops the committed h4, as advance_floor would.
     queue.take_in_range(block::Height(4), block::Height(4), 1); // h4 → in flight
     queue.reset_above(block::Height(4));
-    assert!(queue.in_flight_contains(block::Height(4)));
+    assert!(!queue.in_flight_contains(block::Height(4)));
     assert!(!queue.pending_contains(block::Height(5)));
     assert!(!queue.pending_contains(block::Height(6)));
     assert_eq!(queue.pending_len(), 0);
@@ -4520,7 +4130,8 @@ async fn reactor_timeout_recovery_is_local_and_healthy_peer_keeps_filling() {
 #[tokio::test]
 async fn block_liveness_parks_silent_peer_and_traces_reason() {
     // The first no-progress deadline parks the peer for its cooldown. Its
-    // unended request then closes the connection (see `WriterFence`).
+    // unended request resets the session and keeps the connection (see
+    // `regulation::stall`).
     let mut capture = TraceCapture::for_test("block_liveness_parks_silent_peer_and_traces_reason")
         .expect("trace capture initializes");
     let mut config = immediate_body_download_config();
@@ -4598,8 +4209,8 @@ async fn block_liveness_parks_silent_peer_and_traces_reason() {
     .await
     .expect("silent active peer is parked by block-progress liveness");
     assert!(
-        connection_cancel.is_cancelled(),
-        "parking a session with an unended request closes the connection",
+        !connection_cancel.is_cancelled(),
+        "a first stall resets the session and keeps the connection",
     );
 
     capture.flush().await;
@@ -4741,8 +4352,8 @@ async fn check_cold_probe_deadline(expired: bool) {
     .await
     .expect("an unproven peer is still parked at its liveness deadline");
     assert!(
-        connection_cancel.is_cancelled(),
-        "parking a session with an unended request closes the connection",
+        !connection_cancel.is_cancelled(),
+        "a first stall resets the session and keeps the connection",
     );
 
     reactor_task.abort();
@@ -4828,7 +4439,8 @@ fn work_queue_estimate_clamps_hint_between_floor_and_max_block_bytes() {
 
     // Default estimator: Unknown -> worst case; tiny hints clamp up to the floor;
     // huge hints clamp down to MAX_BLOCK_BYTES; ordinary hints pass through.
-    let queue = super::work_queue::WorkQueue::new(block::Height(0), ByteBudget::new(u64::MAX));
+    let queue =
+        super::work_queue::WorkQueue::with_test_pool(block::Height(0), ByteBudget::new(u64::MAX));
     queue.extend(
         test_work_scope(),
         [
@@ -4852,7 +4464,8 @@ fn work_queue_estimate_clamps_hint_between_floor_and_max_block_bytes() {
     assert_eq!(item(4), block::MAX_BLOCK_BYTES);
 
     // The test estimator override changes the floor clamp.
-    let tuned = super::work_queue::WorkQueue::new(block::Height(0), ByteBudget::new(u64::MAX));
+    let tuned =
+        super::work_queue::WorkQueue::with_test_pool(block::Height(0), ByteBudget::new(u64::MAX));
     tuned.set_estimate_floor_for_tests(100);
     tuned.extend(
         test_work_scope(),
@@ -4914,28 +4527,6 @@ fn work_queue_diagnostics_report_runs_min_and_max() {
         Some(block::Hash([12; 32]))
     );
     assert_eq!(queue.hash_for_height(block::Height(99)), None);
-}
-
-#[test]
-fn work_queue_keeps_pending_ordered_by_height() {
-    // A BTreeMap keeps the lowest needed height first regardless of extend order,
-    // so a newly-needed lower height never sits behind later queued work.
-    let queue = super::work_queue::WorkQueue::new(block::Height(0), ByteBudget::new(u64::MAX));
-    queue.extend(
-        test_work_scope(),
-        [needed(20, BlockSizeEstimate::Advertised(100))],
-    );
-    queue.extend(
-        test_work_scope(),
-        [needed(10, BlockSizeEstimate::Advertised(100))],
-    );
-    assert_eq!(queue.min_pending(), Some(block::Height(10)));
-    let taken = queue.take_in_range(block::Height(1), block::Height(30), 1);
-    assert_eq!(
-        taken[0].0,
-        block::Height(10),
-        "lower work must be taken before higher work"
-    );
 }
 
 #[test]
@@ -5045,7 +4636,10 @@ impl std::ops::Deref for TestSequencer {
 
 impl TestSequencer {
     fn settle_payloads(&mut self) {
-        self.payloads.apply(self.policy.take_payload_changes());
+        let deferred = self
+            .payloads
+            .apply_entries(self.policy.take_payload_changes());
+        self.payloads.settle_leases(deferred);
         assert_eq!(
             self.payloads.retained_ids().collect::<BTreeSet<_>>(),
             self.policy.retained_ids().collect::<BTreeSet<_>>(),
@@ -5100,12 +4694,23 @@ impl TestSequencer {
         estimate: Option<u64>,
         peer: ZakuraPeerId,
     ) -> AcceptOutcome {
-        let facts = self.payloads.insert(body);
+        let facts = self.payloads.insert(body, 0, None);
         let result = self.policy.accept_buffered_body(
-            owner, source, height, hash, previous, facts, bytes, estimate, peer,
+            owner,
+            source,
+            height,
+            hash,
+            previous,
+            facts,
+            bytes,
+            estimate,
+            super::events::BlockSupplier { peer, conn_id: 0 },
         );
         if matches!(result, AcceptOutcome::Redundant { .. }) {
-            self.payloads.release(facts.id);
+            let deferred = self
+                .payloads
+                .apply_entries(vec![super::reorder::PayloadChange::Release(facts.id)]);
+            self.payloads.settle_leases(deferred);
         }
         self.settle_payloads();
         result
@@ -5119,7 +4724,8 @@ impl TestSequencer {
             .materialize(
                 facts.id,
                 &test_decoded_pool(),
-                admission::submission_decode_admission(self.policy.verified_tip(), height),
+                admission::submission_decode_admission(self.policy.commit_window_top(), height),
+                &super::work_queue::test_memory_pool(1 << 40),
             )
             .unwrap();
         let intent = self
@@ -5586,12 +5192,12 @@ async fn sequencer_stale_checkpoint_completions_refill_full_submission_window() 
     let (body_tx, body_rx) = mpsc::channel(body_channel_capacity);
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (actions_tx, mut actions_rx) = mpsc::channel(submission_limit + 128);
-    let (view_tx, mut view_rx) = watch::channel(initial_view(frontiers));
+    let (view_tx, mut view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
     let budget = ByteBudget::new(1);
     let task = SequencerIO::new(
         Sequencer::new(block::Height(0), submission_limit)
             .with_decoded_window_cap(block::Height(BLOCK_COUNT), 1),
-        Arc::new(WorkQueue::new(block::Height(0), budget.clone())),
+        Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone())),
         Arc::new(PeerRegistry::new()),
         actions_tx,
         ThroughputMeter::new(Instant::now()),
@@ -5837,12 +5443,12 @@ impl CappedSequencerTask {
         let (body_tx, body_rx) = mpsc::channel(8);
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (actions_tx, actions_rx) = mpsc::channel(8);
-        let (view_tx, _view_rx) = watch::channel(initial_view(frontiers));
+        let (view_tx, _view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
         let budget = ByteBudget::new(1);
         let task = SequencerIO::new(
             Sequencer::new(block::Height(0), MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES)
                 .with_decoded_window_cap(block::Height(0), max_decoded_bytes),
-            Arc::new(WorkQueue::new(block::Height(0), budget.clone())),
+            Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone())),
             Arc::new(PeerRegistry::new()),
             actions_tx,
             ThroughputMeter::new(Instant::now()),
@@ -6300,11 +5906,11 @@ async fn detached_checkpoint_duplicates_refill_current_submission_window() {
     let (body_tx, body_rx) = mpsc::channel(body_channel_capacity);
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (actions_tx, mut actions_rx) = mpsc::channel(submission_limit + DETACHED_PREFIX);
-    let (view_tx, mut view_rx) = watch::channel(initial_view(frontiers));
+    let (view_tx, mut view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
     let budget = ByteBudget::new(1);
     let task = SequencerIO::new(
         Sequencer::new(block::Height(0), submission_limit),
-        Arc::new(WorkQueue::new(block::Height(0), budget.clone())),
+        Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone())),
         Arc::new(PeerRegistry::new()),
         actions_tx,
         ThroughputMeter::new(Instant::now()),
@@ -6521,14 +6127,14 @@ impl DetachedWindow {
         let (body_tx, body_rx) = mpsc::channel(submission_limit);
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (actions_tx, actions_rx) = mpsc::channel(2 * submission_limit);
-        let (view_tx, view_rx) = watch::channel(initial_view(frontiers));
+        let (view_tx, view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
         let body_input_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let body_input_decoded_attributed_memory_bytes =
             Arc::new(std::sync::atomic::AtomicU64::new(0));
         let budget = ByteBudget::new(1);
         let task = SequencerIO::new(
             Sequencer::new(block::Height(0), submission_limit),
-            Arc::new(WorkQueue::new(block::Height(0), budget)),
+            Arc::new(WorkQueue::with_test_pool(block::Height(0), budget)),
             Arc::new(PeerRegistry::new()),
             actions_tx,
             ThroughputMeter::new(Instant::now()),
@@ -7470,6 +7076,7 @@ fn outstanding_three_block_range() -> OutstandingBlockRange {
         queued_at: now,
         deadline: now,
         delivery_snapshot: test_delivery_snapshot(now),
+        max_response_bytes: 1,
         delivered_bytes: 0,
         received: ReceivedBlockTracker::default(),
     }
@@ -7530,7 +7137,13 @@ async fn reactor_handle_observes_its_actual_request_budget_closing() {
             7,
             std::num::NonZeroU64::new(1).unwrap(),
         )
-        .admit(block::Height(0), CancellationToken::new())
+        .admit_for_connection(
+            block::Height(0),
+            crate::zakura::CommitWindow::default().top(block::Height(0)),
+            0,
+            None,
+            CancellationToken::new(),
+        )
         .unwrap()
         .publish(|_| {})
         .unwrap();
@@ -7557,104 +7170,73 @@ proptest::proptest! {
 
     #[test]
     fn admit_respects_lookahead_bounds(
-        reorder_bytes in 0u64..2_000,
-        applying_bytes in 0u64..2_000,
-        input_bytes in 0u64..2_000,
-        reserved_bytes in 0u64..2_000,
-        // Occasionally saturate the hard block cap so the count-gate arm below
-        // stays non-vacuous (ordinary counts never approach 262,144).
+        budget_available in 0u64..2_000,
+        consensus_available in 0u64..2_000,
+        response_cap in 1u64..2_000,
+        // Occasionally saturate the hard block cap.
         reorder_blocks in proptest::prop_oneof![
             0u64..20,
             proptest::strategy::Just(super::admission::LOOKAHEAD_BLOCK_HARD_CAP),
         ],
-        applying_blocks in 0u64..20,
-        reserved_blocks in 0u64..20,
+        start in 11u32..1_000,
     ) {
-        let config = ZakuraBlockSyncConfig {
-            max_inflight_block_bytes: Some(64_000_000),
-            max_reorder_lookahead_bytes: 1_000,
-            ..ZakuraBlockSyncConfig::default()
-        };
-        // The download floor sits far above the commit window (verified_tip 10 + 401 = 411),
-        // so the gated probe below is genuinely memory-gated, not window-exempt.
+        // The download floor sits above the commit window (verified_tip 10 + 401 = 411).
         let snapshot = super::admission::AdmissionSnapshot {
             download_floor: block::Height(600),
-            verified_block_tip: block::Height(10),
-            reorder_buffered_bytes: reorder_bytes,
+            commit_window_top: crate::zakura::CommitWindow::default().top(block::Height(10)),
+            reorder_buffered_bytes: 0,
             reorder_buffered_blocks: reorder_blocks,
-            applying_buffered_bytes: applying_bytes,
-            applying_buffered_blocks: applying_blocks,
-            sequencer_input_queued_bytes: input_bytes,
+            applying_buffered_bytes: 0,
+            applying_buffered_blocks: 0,
+            sequencer_input_queued_bytes: 0,
             in_flight_submission_bytes: 0,
             decoded_resident_bytes: 0,
-            reserved_above_floor_bytes: reserved_bytes,
-            reserved_above_floor_blocks: reserved_blocks,
-            budget_available: 64_000_000,
+            reserved_above_floor_bytes: 0,
+            reserved_above_floor_blocks: 0,
+            budget_available,
+            consensus_available,
         };
-        // Serialized pools are charged at wire size. The sequencer input also
-        // carries a decoded copy, so it pays the decoded multiple in addition.
-        let factor = super::admission::DESERIALIZED_MEM_FACTOR;
-        let estimated_resident = reorder_bytes
-            .saturating_add(applying_bytes)
-            .saturating_add(input_bytes)
-            .saturating_add(reserved_bytes)
-            .saturating_add(input_bytes.saturating_mul(factor));
-        let held_blocks = reorder_blocks
-            .saturating_add(applying_blocks)
-            .saturating_add(reserved_blocks);
-        let effective = config.effective_max_reorder_lookahead_bytes();
-        let above = super::admission::admit(
-            &config,
+        let top = block::Height(411);
+        let outcome = super::admission::admit(
             snapshot,
-            block::Height(602),
+            block::Height(start),
             block::Height(100_000),
-            1_000,
+            response_cap,
         );
-        if estimated_resident >= effective
-            || held_blocks >= super::admission::LOOKAHEAD_BLOCK_HARD_CAP
-            || effective - estimated_resident == 0
-        {
-            prop_assert_eq!(above, super::admission::AdmissionOutcome::LookaheadAtCap);
-        } else {
-            // A gated request funds min(budget, remaining wire headroom,
-            // response cap); admitted backlog bodies remain serialized.
-            let remaining_wire = effective - estimated_resident;
-            let expected = snapshot.budget_available.min(remaining_wire).min(1_000);
-            match above {
-                super::admission::AdmissionOutcome::Admit(grant) => {
-                    prop_assert_eq!(grant.max_request_bytes, expected);
-                    // Gated grants pass the servable ceiling through unchanged.
-                    prop_assert_eq!(grant.take_high, block::Height(100_000));
-                    // The new reservation is charged at wire size, so one grant
-                    // cannot push the resident estimate past the budget.
-                    prop_assert!(
-                        estimated_resident
-                            .saturating_add(grant.max_request_bytes)
-                            <= effective
-                    );
-                }
-                other => prop_assert!(false, "expected a gated grant, got {:?}", other),
-            }
-        }
-
-        // The commit window (heights <= 411) stays fundable regardless of pool fill,
-        // and the exempt grant never spans the window boundary.
-        match super::admission::admit(
-            &config,
-            snapshot,
-            block::Height(11),
-            block::Height(100_000),
-            1_000,
-        ) {
+        let in_window = block::Height(start) <= top;
+        match outcome {
             super::admission::AdmissionOutcome::Admit(grant) => {
-                prop_assert_eq!(grant.max_request_bytes, 1_000);
-                prop_assert_eq!(grant.take_high, block::Height(411));
+                // A floor take keeps at least one byte, so it reaches the pool.
+                let floor_min = u64::from(grant.priority == super::admission::RequestPriority::Floor);
+                prop_assert!(grant.max_request_bytes <= response_cap);
+                if in_window {
+                    // A commit-window take sizes by Consensus and stops at the window top.
+                    prop_assert!(grant.max_request_bytes <= consensus_available.max(floor_min));
+                    prop_assert_eq!(grant.take_high, top);
+                } else {
+                    prop_assert!(grant.max_request_bytes <= budget_available.max(floor_min));
+                    prop_assert!(reorder_blocks < super::admission::LOOKAHEAD_BLOCK_HARD_CAP);
+                }
             }
-            other => prop_assert!(
-                false,
-                "the commit window remains admitted while budget is available, got {:?}",
-                other
-            ),
+            super::admission::AdmissionOutcome::LookaheadAtCap => {
+                // The block cap never stops commit-window work.
+                prop_assert!(!in_window);
+            }
+            super::admission::AdmissionOutcome::InflightBudgetEmpty(shortfall) => {
+                prop_assert_eq!(
+                    if in_window { consensus_available } else { budget_available },
+                    0
+                );
+                prop_assert_eq!(
+                    shortfall.consumer,
+                    if in_window {
+                        crate::zakura::memory::Consumer::Consensus
+                    } else {
+                        crate::zakura::memory::Consumer::BlockSync
+                    }
+                );
+                prop_assert_eq!(shortfall.bytes, 1);
+            }
         }
     }
 }
@@ -7671,7 +7253,7 @@ proptest::proptest! {
         // release) drains the mirrored budget to zero; any later path is a no-op.
         let mut ledger = BlockBudgetLedger::reserved(estimate);
         let budget = ByteBudget::new(u64::MAX);
-        let mut funding = budget.reserve_owned(estimate).unwrap();
+        let mut funding = budget.charge_owned(estimate).unwrap();
 
         if release_before_receipt {
             drop(funding.split(ledger.release_reserved()).unwrap());
@@ -7700,7 +7282,7 @@ fn budget_reservation_tracks_only_unreceived_estimates() {
         let budget = ByteBudget::new(max);
         let mut reorder = ReorderBuffer::new();
         let mut outstanding = outstanding_three_block_range();
-        let mut funding = budget.reserve_owned(outstanding.reserved_bytes()).unwrap();
+        let mut funding = budget.charge_owned(outstanding.reserved_bytes()).unwrap();
         assert_eq!(budget.reserved(), max);
         assert!(budget.reserved() <= budget.max_bytes_for_test());
 
@@ -7746,7 +7328,7 @@ fn budget_reservation_tracks_only_unreceived_estimates() {
     {
         let budget = ByteBudget::new(max);
         let mut outstanding = outstanding_three_block_range();
-        let mut funding = budget.reserve_owned(outstanding.reserved_bytes()).unwrap();
+        let mut funding = budget.charge_owned(outstanding.reserved_bytes()).unwrap();
         assert_eq!(budget.reserved(), estimate * 3);
         // A short response delivers only height 1; its estimate is released.
         drop(funding.split(estimate).unwrap());
@@ -7840,13 +7422,14 @@ fn underestimated_body_is_buffered_and_releases_only_its_estimate() {
             estimated_bytes: hint,
         }],
     };
-    let funding = budget.reserve_owned(request.estimated_bytes).unwrap();
+    let funding = budget.charge_owned(request.estimated_bytes).unwrap();
     let now = Instant::now();
     let mut outstanding = OutstandingBlockRange {
         request,
         queued_at: now,
         deadline: now,
         delivery_snapshot: test_delivery_snapshot(now),
+        max_response_bytes: 1,
         delivered_bytes: 0,
         received: ReceivedBlockTracker::default(),
     };
@@ -7873,7 +7456,7 @@ fn underestimated_body_is_buffered_and_releases_only_its_estimate() {
     assert_eq!(budget.reserved(), 0);
     assert_eq!(outstanding.reserved_bytes(), 0);
     assert!(
-        budget.reserve_owned(hint).is_some(),
+        budget.charge_owned(hint).is_some(),
         "the freed reservation funds the next request immediately"
     );
     let dropped = reorder.drop_through(block::Height(1));
@@ -7898,7 +7481,11 @@ fn block_sync_stream_declares_kind_capability_version_and_frame_cap() {
 #[tokio::test]
 async fn service_registry_routes_block_sync_by_exact_capability_and_version() {
     let service = Arc::new(
-        BlockSyncService::new(ZakuraBlockSyncConfig::default()).expect("valid block-sync config"),
+        BlockSyncService::new(
+            ZakuraBlockSyncConfig::default(),
+            crate::zakura::BlockSyncMemory::for_tests(),
+        )
+        .expect("valid block-sync config"),
     );
     let registry =
         ServiceRegistry::new(vec![service]).expect("block-sync service declares unique kind");
@@ -7936,8 +7523,11 @@ async fn service_registry_routes_block_sync_by_exact_capability_and_version() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn inert_reactor_parks_after_header_tip_watch_closes() {
-    let _service =
-        BlockSyncService::new(ZakuraBlockSyncConfig::default()).expect("valid block-sync config");
+    let _service = BlockSyncService::new(
+        ZakuraBlockSyncConfig::default(),
+        crate::zakura::BlockSyncMemory::for_tests(),
+    )
+    .expect("valid block-sync config");
 
     let elapsed = tokio::time::timeout(Duration::from_secs(1), future::pending::<()>()).await;
 
@@ -7952,7 +7542,11 @@ async fn inert_reactor_parks_after_header_tip_watch_closes() {
 #[tokio::test]
 async fn reactor_drops_a_session_cancelled_before_it_connects() {
     let (handle, _actions, reactor_task) = spawn_block_sync_reactor(
-        BlockSyncStartup::inert(ZakuraBlockSyncConfig::default()).unwrap(),
+        BlockSyncStartup::inert(
+            ZakuraBlockSyncConfig::default(),
+            crate::zakura::BlockSyncMemory::for_tests(),
+        )
+        .unwrap(),
     )
     .expect("valid block-sync config");
     let (send, mut outbound) = framed_channel(1);
@@ -8335,7 +7929,7 @@ async fn disconnect_of_a_skipped_replacement_removes_the_older_handle() {
 #[tokio::test]
 async fn a_rejected_session_leaves_its_registry_entry_to_its_teardown() {
     let mut config = ZakuraBlockSyncConfig::default();
-    config.peer_limits.max_outbound_peers = 1;
+    config.peer_limits.max_outbound_peers = Some(1);
     let mut relayed = RelayedBlockSync::spawn(config);
     let (holder, rejected) = (peer(0x54), peer(0x55));
 
@@ -8572,8 +8166,8 @@ async fn registry_add_peer_requires_negotiated_block_sync_capability() {
 async fn wants_peer_rejects_when_configured_slot_cap_is_reached() {
     let config = ZakuraBlockSyncConfig {
         peer_limits: ServicePeerLimits {
-            max_inbound_peers: 0,
-            max_outbound_peers: 2,
+            max_inbound_peers: Some(0),
+            max_outbound_peers: Some(2),
             ..ServicePeerLimits::default()
         },
         ..ZakuraBlockSyncConfig::default()
@@ -9238,8 +8832,8 @@ fn add_outbound_block_sync_peer(
 #[tokio::test]
 async fn block_sync_add_peer_replaces_same_peer_even_at_full_cap() {
     let mut config = immediate_body_download_config();
-    config.peer_limits.max_outbound_peers = 1;
-    config.peer_limits.max_inbound_peers = 0;
+    config.peer_limits.max_outbound_peers = Some(1);
+    config.peer_limits.max_inbound_peers = Some(0);
     let (service, mut events) = BlockSyncService::new_for_test(config);
 
     // Keep every stream handle alive so the per-peer pipes are not torn down.
@@ -10077,7 +9671,7 @@ async fn routine_disconnect_returns_outstanding_and_releases_budget() {
     // be offered it.
     let mut config = immediate_body_download_config();
     config.request_timeout = Duration::from_secs(300);
-    config.peer_limits.max_outbound_peers = 4;
+    config.peer_limits.max_outbound_peers = Some(4);
     let blocks = mainnet_blocks_1_to_3();
     let (tip_tx, handle, mut actions, reactor_task, service) = spawn_genesis_service(config);
     let (peer_a, _a_in, mut a_out) = connect_peer_with_status(
@@ -10309,7 +9903,7 @@ async fn reactor_keeps_block_sync_peer_after_catch_up_and_reuses_later() {
     // bodies, so closing the stream after every local catch-up would starve fresh
     // Zakura-only nodes between checkpoint windows.
     let mut config = fill_loop_mechanics_config();
-    config.peer_limits.max_outbound_peers = 1;
+    config.peer_limits.max_outbound_peers = Some(1);
     let (_tip_tx, tip_rx) = watch::channel((block::Height(4), block::Hash([4; 32])));
     let startup = header_tip_startup(
         genesis_frontiers(),
@@ -10841,6 +10435,7 @@ async fn reactor_accepts_blocks_done_after_completed_range() {
         if let BlockSyncAction::Misbehavior {
             peer: action_peer,
             reason,
+            ..
         } = action
         {
             assert_ne!(
@@ -10859,7 +10454,7 @@ async fn reactor_accepts_blocks_done_after_completed_range() {
 // Fanout > 1 is removed in WorkQueue (a height is taken by exactly one peer), so the
 // "in flight on another peer" scenario no longer exists. The structural property
 // — a taken (in_flight) height is not re-takable — is now covered by the
-// WorkQueue unit test `work_queue_take_dedups_a_height_across_peers`.
+// work-queue state test `adjacent_takes_by_two_peers_stay_disjoint`.
 
 #[tokio::test]
 async fn checkpoint_hole_disconnect_retries_first_missing_height_with_fresh_peer() {
@@ -10893,7 +10488,7 @@ async fn checkpoint_hole_disconnect_retries_first_missing_height_with_fresh_peer
     let mut config = immediate_body_download_config();
     config.max_inflight_block_bytes = Some(u64::MAX);
     config.request_timeout = Duration::from_secs(300);
-    config.peer_limits.max_outbound_peers = 1;
+    config.peer_limits.max_outbound_peers = Some(1);
     config.peer_limits.inbound_queue_depth = 128;
     // Keep the outbound queue wide enough that a fill pass never overflows it
     // and cancels the peer.
@@ -12137,15 +11732,11 @@ async fn reactor_fast_forward_reset_releases_abandoned_budget_and_keeps_peer() {
 #[tokio::test]
 async fn reactor_competing_fork_download_switches_to_current_header_hashes() {
     let blocks = mainnet_blocks_1_to_3();
-    let (tip_tx, tip_rx) = watch::channel((block::Height(1), blocks[0].hash()));
-    let startup = header_tip_startup(
-        BlockSyncFrontiers {
-            finalized_height: block::Height(0),
-            verified_block_tip: block::Height(1),
-            verified_block_hash: blocks[0].hash(),
-        },
-        (block::Height(1), blocks[0].hash()),
-        tip_rx,
+    let finalized =
+        zakura_header_chain::Frontier::new(block::Height(0), blocks[0].header.previous_block_hash);
+    let parent = zakura_header_chain::Frontier::new(block::Height(1), blocks[0].hash());
+    let (snapshots, startup) = committed_block_sync_startup(
+        committed_snapshot(1, 1, 1, finalized, parent, parent),
         immediate_body_download_config(),
     );
     let (handle, mut actions, reactor_task) =
@@ -12165,9 +11756,11 @@ async fn reactor_competing_fork_download_switches_to_current_header_hashes() {
     )
     .await;
 
-    tip_tx
-        .send((block::Height(3), blocks[2].hash()))
-        .expect("tip watch is live");
+    let old_tip = zakura_header_chain::Frontier::new(block::Height(3), blocks[2].hash());
+    snapshots.send_replace(Some(committed_view(
+        committed_snapshot(2, 2, 1, finalized, parent, old_tip),
+        0,
+    )));
     while !matches!(
         next_action(&mut actions).await,
         BlockSyncAction::QueryNeededBlocks { .. }
@@ -12184,14 +11777,21 @@ async fn reactor_competing_fork_download_switches_to_current_header_hashes() {
         (block::Height(2), 1)
     );
 
-    handle
-        .send(BlockSyncEvent::ChainTipReset(BlockSyncFrontiers {
-            finalized_height: block::Height(0),
-            verified_block_tip: block::Height(1),
-            verified_block_hash: blocks[0].hash(),
-        }))
-        .await
-        .expect("reset event queues");
+    // Both publications happen before this current-thread reactor can poll the watch.
+    // The switch invalidated the request even though the latest transition only extended headers.
+    let replacement = forked_block(&blocks[1], 42);
+    let replacement_tip = zakura_header_chain::Frontier::new(block::Height(2), replacement.hash());
+    let mut child = (*blocks[2]).clone();
+    Arc::make_mut(&mut child.header).previous_block_hash = replacement.hash();
+    let extended_tip = zakura_header_chain::Frontier::new(block::Height(3), child.hash());
+    snapshots.send_replace(Some(committed_view(
+        committed_snapshot(3, 3, 1, finalized, parent, replacement_tip),
+        1,
+    )));
+    snapshots.send_replace(Some(committed_view(
+        committed_snapshot(4, 4, 1, finalized, parent, extended_tip),
+        1,
+    )));
     // The old range stays live until its ending, so the peer ends it before the
     // new fork's height 2 can be requested without overlap.
     send_inbound(
@@ -12204,11 +11804,7 @@ async fn reactor_competing_fork_download_switches_to_current_header_hashes() {
     .await;
     // reset (`reset_above`) and the producer are decoupled, so re-supply the
     // new-fork metadata on every query until the height-2 re-fetch appears.
-    let new_fork_meta = vec![BlockSyncBlockMeta {
-        height: block::Height(2),
-        hash: block::Hash([222; 32]),
-        size: BlockSizeEstimate::Advertised(block_size(&blocks[1])),
-    }];
+    let new_fork_meta = vec![block_meta(&replacement)];
     loop {
         tokio::select! {
             biased;
@@ -12341,115 +11937,7 @@ async fn reactor_legacy_commit_dedups_inflight_request_and_reuses_budget() {
 }
 
 #[tokio::test]
-async fn reactor_accepts_rapid_status_growth_without_spam_score() {
-    let config = ZakuraBlockSyncConfig::default();
-    let (tip_tx, tip_rx) = genesis_tip_channel();
-    drop(tip_tx);
-    let startup = genesis_startup(tip_rx, config.clone());
-    let (handle, mut actions, reactor_task) =
-        spawn_block_sync_reactor(startup).expect("valid block-sync config");
-    let service = BlockSyncService::new_with_handle_for_test(config, handle);
-    let peer_id = peer(46);
-    let (inbound_tx, inbound_rx) = framed_channel(8);
-    let (outbound_tx, mut outbound_rx) = framed_channel(8);
-    let streams = HashMap::from([(ZAKURA_STREAM_BLOCK_SYNC, (inbound_rx, outbound_tx))]);
-    service.add_peer(Peer::new_with_direction(
-        peer_id.clone(),
-        None,
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ServicePeerDirection::Outbound,
-        streams,
-        CancellationToken::new(),
-    ));
-    wait_for_outbound_status(&mut outbound_rx).await;
-
-    for servable_high in [block::Height(1), block::Height(2)] {
-        let hash_byte = u8::try_from(servable_high.0).expect("test height fits in u8");
-        inbound_tx
-            .send(
-                BlockSyncMessage::Status(BlockSyncStatus {
-                    servable_low: block::Height(1),
-                    servable_high,
-                    tip_hash: block::Hash([hash_byte; 32]),
-                    max_blocks_per_response: 4,
-                    max_inflight_requests: 1,
-                    max_response_bytes: MAX_BS_RESPONSE_BYTES,
-                })
-                .encode_frame()
-                .expect("status encodes"),
-            )
-            .await
-            .expect("status frame queues");
-    }
-
-    let quiet = tokio::time::timeout(Duration::from_millis(100), async {
-        while let Some(action) = actions.recv().await {
-            if let BlockSyncAction::Misbehavior { reason, .. } = action {
-                panic!("rapid status growth was misclassified: {reason:?}");
-            }
-        }
-    })
-    .await;
-    assert!(quiet.is_err());
-
-    reactor_task.abort();
-}
-
-#[tokio::test]
-async fn reactor_ignores_redundant_status_burst_without_spam_score() {
-    let config = ZakuraBlockSyncConfig::default();
-    let (tip_tx, tip_rx) = genesis_tip_channel();
-    drop(tip_tx);
-    let startup = genesis_startup(tip_rx, config.clone());
-    let (handle, mut actions, reactor_task) =
-        spawn_block_sync_reactor(startup).expect("valid block-sync config");
-    let service = BlockSyncService::new_with_handle_for_test(config, handle);
-    let peer_id = peer(47);
-    let (inbound_tx, inbound_rx) = framed_channel(8);
-    let (outbound_tx, mut outbound_rx) = framed_channel(8);
-    let streams = HashMap::from([(ZAKURA_STREAM_BLOCK_SYNC, (inbound_rx, outbound_tx))]);
-    service.add_peer(Peer::new_with_direction(
-        peer_id.clone(),
-        None,
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ServicePeerDirection::Outbound,
-        streams,
-        CancellationToken::new(),
-    ));
-    wait_for_outbound_status(&mut outbound_rx).await;
-
-    let status = BlockSyncMessage::Status(BlockSyncStatus {
-        servable_low: block::Height(1),
-        servable_high: block::Height(1),
-        tip_hash: block::Hash([1; 32]),
-        max_blocks_per_response: 4,
-        max_inflight_requests: 1,
-        max_response_bytes: MAX_BS_RESPONSE_BYTES,
-    })
-    .encode_frame()
-    .expect("status encodes");
-    for _ in 0..3 {
-        inbound_tx
-            .send(status.clone())
-            .await
-            .expect("redundant status queues");
-    }
-
-    let quiet = tokio::time::timeout(Duration::from_millis(100), async {
-        while let Some(action) = actions.recv().await {
-            if let BlockSyncAction::Misbehavior { reason, .. } = action {
-                panic!("redundant status burst was misclassified: {reason:?}");
-            }
-        }
-    })
-    .await;
-    assert!(quiet.is_err());
-
-    reactor_task.abort();
-}
-
-#[tokio::test]
-async fn mismatched_header_retires_the_connection_without_a_fault_report() {
+async fn mismatched_header_retires_the_session_without_a_fault_report() {
     let (tip_tx, handle, mut actions, reactor_task) =
         spawn_genesis_reactor(immediate_body_download_config());
     let service = BlockSyncService::new_with_handle_for_test(
@@ -12523,9 +12011,17 @@ async fn mismatched_header_retires_the_connection_without_a_fault_report() {
 
     // Height-only requests do not commit the supplier to our chain, so this is
     // a local incompatibility rather than a peer fault.
-    tokio::time::timeout(Duration::from_secs(1), connection_cancel.cancelled())
-        .await
-        .expect("a header that does not match the next expected hash retires the connection");
+    await_until(
+        "a mismatched header retires the session",
+        Duration::from_secs(1),
+        || handle.peer_snapshot().outbound_peers == 0,
+    )
+    .await
+    .expect("a header that does not match the next expected hash retires the session");
+    assert!(
+        !connection_cancel.is_cancelled(),
+        "retiring the session keeps the connection"
+    );
     while let Ok(action) = actions.try_recv() {
         assert!(
             !matches!(action, BlockSyncAction::Misbehavior { .. }),
@@ -12723,8 +12219,16 @@ async fn reactor_scores_exact_supplier_for_commitment_matching_consensus_invalid
     // and wait for the misbehavior; if it never arrives the `next_action` timeout
     // fails the test (the peer was not scored).
     let scored = loop {
-        if let BlockSyncAction::Misbehavior { peer, reason } = next_action(&mut actions).await {
+        if let BlockSyncAction::Misbehavior {
+            peer,
+            conn_id,
+            reason,
+        } = next_action(&mut actions).await
+        {
             assert_eq!(peer, bad_peer);
+            // The verdict names the supplying registration, which the helper
+            // gives connection ID 0.
+            assert_eq!(conn_id, Some(0));
             assert_eq!(
                 reason,
                 BlockSyncMisbehavior::ConsensusBodyInvalid(invalid.clone())
@@ -13226,88 +12730,6 @@ async fn committed_reanchor_requeries_while_downloads_in_flight() {
         )))
         .expect("the committed snapshot receiver is live");
     wait_for_query_needed_blocks(&mut actions, block::Height(0), block::Height(3)).await;
-
-    reactor_task.abort();
-}
-
-/// A late commit can move the verified tip off the selected chain to the
-/// selected tip's height, as when a fork with more work replaces the
-/// committed block's height. The body-work epoch changes, and block sync
-/// resets its floor to the replaced block. Only storage's needed-blocks
-/// answer names the common ancestor, so block sync must still ask once its
-/// floor reaches the selected tip, and then reset to the ancestor.
-#[tokio::test]
-async fn off_selected_commit_at_the_selected_height_requeries_the_anchor() {
-    let ancestor = (2, block::Hash([0x02; 32]));
-    let replaced = (3, block::Hash([0x33; 32]));
-    let fork_tip = (3, block::Hash([0x43; 32]));
-    let initial = test_committed_snapshot(1, 1, 1, (0, block::Hash([0; 32])), ancestor, fork_tip);
-    let (snapshots, startup) =
-        committed_block_sync_startup(initial, immediate_body_download_config());
-    let (handle, mut actions, reactor_task) =
-        spawn_block_sync_reactor(startup).expect("valid block-sync config");
-    let sequencer_view = handle
-        .routine_wiring
-        .as_ref()
-        .expect("the test reactor exposes routine wiring")
-        .view
-        .clone();
-    let answer = |query_id, scope| BlockSyncEvent::ScopedNeededBlocks {
-        query_id,
-        scope,
-        body_anchor: zakura_header_chain::Frontier::new(block::Height(ancestor.0), ancestor.1),
-        blocks: vec![BlockSyncBlockMeta {
-            height: block::Height(fork_tip.0),
-            hash: fork_tip.1,
-            size: BlockSizeEstimate::Unknown,
-        }],
-    };
-    let BlockSyncAction::QueryNeededBlocks {
-        query_id, scope, ..
-    } = next_action(&mut actions).await
-    else {
-        panic!("startup queries the needed blocks");
-    };
-    handle
-        .send(answer(query_id, scope))
-        .await
-        .expect("the startup answer queues");
-
-    // The replaced block commits after the fork took its height.
-    snapshots
-        .send(Some(committed_view(
-            test_committed_snapshot(2, 1, 2, (0, block::Hash([0; 32])), replaced, fork_tip),
-            1,
-        )))
-        .expect("the committed snapshot receiver is live");
-    await_until(
-        "the epoch change resets the floor to the replaced block",
-        Duration::from_secs(1),
-        || sequencer_view.borrow().verified_tip == block::Height(replaced.0),
-    )
-    .await
-    .expect("the epoch change resets block sync");
-
-    // Storage answers every query with the common ancestor.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while sequencer_view.borrow().verified_tip != block::Height(ancestor.0)
-        && Instant::now() < deadline
-    {
-        if let Ok(Some(BlockSyncAction::QueryNeededBlocks {
-            query_id, scope, ..
-        })) = tokio::time::timeout(Duration::from_millis(50), actions.recv()).await
-        {
-            handle
-                .send(answer(query_id, scope))
-                .await
-                .expect("the answer queues");
-        }
-    }
-    assert_eq!(
-        sequencer_view.borrow().verified_tip,
-        block::Height(ancestor.0),
-        "block sync resets to the common ancestor"
-    );
 
     reactor_task.abort();
 }
@@ -14034,16 +13456,15 @@ async fn stale_needed_block_completion_cannot_clear_a_newer_query() {
     let BlockSyncAction::QueryNeededBlocks {
         query_id: first_query_id,
         scope: first_scope,
+        best_header_tip: block::Height(10),
         ..
     } = next_action(&mut actions).await
     else {
         panic!("startup must query needed blocks");
     };
 
-    handle
-        .send(BlockSyncEvent::NeededBlocks(Vec::new()))
-        .await
-        .expect("test fixture clears the first pending query");
+    // Keep the first query pending until the new tip supersedes it. Clearing it
+    // early lets the refill timer issue another query for the old tip.
     handle
         .send(BlockSyncEvent::HeaderTipChanged {
             height: block::Height(11),
@@ -14055,6 +13476,7 @@ async fn stale_needed_block_completion_cannot_clear_a_newer_query() {
     let BlockSyncAction::QueryNeededBlocks {
         query_id: second_query_id,
         scope: second_scope,
+        best_header_tip: block::Height(11),
         ..
     } = next_action(&mut actions).await
     else {
@@ -14195,6 +13617,7 @@ async fn failed_needed_block_query_keeps_retrying_when_action_queue_is_full() {
     while action_sender.capacity() > 0 {
         action_sender
             .try_send(BlockSyncAction::Misbehavior {
+                conn_id: None,
                 peer: peer(0xfe),
                 reason: BlockSyncMisbehavior::InvalidBlock,
             })
@@ -14647,6 +14070,7 @@ async fn serving_flood_cannot_consume_needed_query_retry() {
         wiring
             .actions
             .try_send(BlockSyncAction::Misbehavior {
+                conn_id: None,
                 peer: peer(0xfe),
                 reason: BlockSyncMisbehavior::InvalidBlock,
             })
@@ -14776,6 +14200,7 @@ async fn misbehavior_flood_cannot_consume_needed_query_capacity() {
         wiring
             .actions
             .try_send(BlockSyncAction::Misbehavior {
+                conn_id: None,
                 peer: peer(0xfe),
                 reason: BlockSyncMisbehavior::InvalidBlock,
             })
@@ -14914,8 +14339,7 @@ async fn reactor_publishes_block_sync_candidate_gap() {
         .await
         .expect("status queues");
 
-    let peer_node_id =
-        node_id_from_block_peer_id(&peer_id).expect("test peer id is a valid node id");
+    let peer_node_id = peer_id.node_id().expect("test peer id is a valid node id");
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             candidates
@@ -15042,92 +14466,6 @@ async fn testnet_fork_body_keeps_selected_body_despite_wrong_branch_hint() {
     }
 }
 
-#[tokio::test]
-async fn oversize_body_hint_keeps_the_body_without_scoring_the_supplier() {
-    let mut config = ZakuraBlockSyncConfig {
-        size_deviation_tolerance: 100,
-        ..immediate_body_download_config()
-    };
-    config.peer_limits.outbound_queue_depth = 8;
-    let (tip_tx, handle, mut actions, reactor_task, service) = spawn_genesis_service(config);
-    let peer = peer(42);
-    let (inbound_tx, inbound_rx) = framed_channel(8);
-    let (outbound_tx, mut outbound_rx) = framed_channel(8);
-    let streams = HashMap::from([(ZAKURA_STREAM_BLOCK_SYNC, (inbound_rx, outbound_tx))]);
-    service.add_peer(Peer::new_with_direction(
-        peer,
-        None,
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ServicePeerDirection::Outbound,
-        streams,
-        CancellationToken::new(),
-    ));
-
-    inbound_tx
-        .send(
-            BlockSyncMessage::Status(BlockSyncStatus {
-                servable_low: block::Height(1),
-                servable_high: block::Height(1),
-                tip_hash: block::Hash([1; 32]),
-                max_blocks_per_response: 4,
-                max_inflight_requests: 1,
-                max_response_bytes: MAX_BS_RESPONSE_BYTES,
-            })
-            .encode_frame()
-            .expect("status encodes"),
-        )
-        .await
-        .expect("status queues");
-    let block = mainnet_block(&BLOCK_MAINNET_1_BYTES);
-    tip_tx
-        .send((block::Height(1), block.hash()))
-        .expect("tip watch is live");
-    while !matches!(
-        next_action(&mut actions).await,
-        BlockSyncAction::QueryNeededBlocks { .. }
-    ) {}
-    handle
-        .send(BlockSyncEvent::NeededBlocks(vec![BlockSyncBlockMeta {
-            height: block::Height(1),
-            hash: block.hash(),
-            size: BlockSizeEstimate::Advertised(1),
-        }]))
-        .await
-        .expect("needed metadata queues");
-    // The node's GetBlocks lands on this peer's real outbound.
-    while !matches!(
-        BlockSyncMessage::decode_frame(
-            tokio::time::timeout(Duration::from_secs(1), outbound_rx.recv())
-                .await
-                .expect("outbound frame arrives")
-                .expect("outbound channel is live")
-        )
-        .expect("frame decodes"),
-        BlockSyncMessage::GetBlocks { .. }
-    ) {}
-
-    inbound_tx
-        .send(
-            BlockSyncMessage::Block(block.clone())
-                .encode_frame()
-                .expect("block encodes"),
-        )
-        .await
-        .expect("block queues");
-
-    // The reservation bounds the body's bytes, so a wrong size hint does not
-    // implicate the supplier.
-    loop {
-        match next_action(&mut actions).await {
-            BlockSyncAction::SubmitBlock { .. } => break,
-            BlockSyncAction::QueryNeededBlocks { .. } => {}
-            action => panic!("unexpected action during size mismatch test: {action:?}"),
-        }
-    }
-
-    reactor_task.abort();
-}
-
 /// An ending without a live request is a protocol violation that closes the connection.
 #[tokio::test]
 async fn unsolicited_terminator_closes_the_connection() {
@@ -15226,7 +14564,9 @@ async fn repeated_misbehavior_is_recorded_without_disconnecting_the_peer() {
     // The violation is still recorded as a best-effort `Misbehavior` action.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let BlockSyncAction::Misbehavior { peer, reason } = next_action(&mut actions).await {
+            if let BlockSyncAction::Misbehavior { peer, reason, .. } =
+                next_action(&mut actions).await
+            {
                 if peer == probe && reason == BlockSyncMisbehavior::InvalidBlock {
                     break;
                 }

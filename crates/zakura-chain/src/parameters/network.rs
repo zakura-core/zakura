@@ -254,7 +254,8 @@ impl Network {
     pub fn default_port(&self) -> u16 {
         match self {
             Network::Mainnet => 8233,
-            // TODO: Add a `default_port` field to `testnet::Parameters` to return here. (zcashd uses 18344 for Regtest)
+            // zcashd uses 18344 for Regtest.
+            Network::Testnet(params) if params.is_regtest() => 18344,
             Network::Testnet(_params) => 18233,
         }
     }
@@ -295,6 +296,7 @@ impl Network {
 
     /// Returns the Sapling activation height for this network.
     // TODO: Return an `Option` here now that network upgrade activation heights are configurable on Regtest and custom Testnets
+    #[cfg(test)]
     pub fn sapling_activation_height(&self) -> Height {
         super::NetworkUpgrade::Sapling
             .activation_height(self)

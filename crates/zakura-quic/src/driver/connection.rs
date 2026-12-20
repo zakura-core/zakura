@@ -15,12 +15,15 @@ use quinn_proto::{
 };
 use zakura_rt::{
     collections::{HashMap, HashSet},
-    sync::{atomic::Ordering, mpsc, oneshot, watch},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, oneshot, watch,
+    },
 };
 
 use super::{ConnCmd, ConnShared, Handshake, ReadReply, READ_BATCH_BYTES};
 use crate::{
-    congestion::CongestionProbe,
+    congestion::{CongestionProbe, RateMax},
     conn::{
         CongestionStats, ConnLimits, ConnLoad, ConnSample, ConnStats, DriverStats, Hooks,
         LOAD_INTERVAL, SAMPLE_INTERVAL,
@@ -28,7 +31,8 @@ use crate::{
     endpoint::ConnectionSlot,
     error::{ReadError, WriteError},
     key::NodeId,
-    socket::{SocketCell, UdpIo},
+    socket::{PartialSend, SocketCell, SocketHandle, UdpIo},
+    stream::READ_AHEAD_BYTES,
     sys::canonical_ip,
     tls,
 };
@@ -40,6 +44,14 @@ const MAX_TRANSMITS_PER_WAKEUP: usize = 20;
 const MAX_INPUTS_PER_WAKEUP: usize = 64;
 /// The shortest gap between two warnings about failed sends.
 const SEND_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest a small receive-window grow waits for others to join it
+/// (API-10).
+const CREDIT_FLUSH_DELAY: Duration = Duration::from_millis(10);
+/// The largest receive-window floor ([`ConnTask::receive_window_floor`]):
+/// the stream read-ahead (DRV-6), which API-10 already lets one stream
+/// over-grant.
+// usize fits in u64 on supported targets.
+const MAX_RECEIVE_WINDOW_FLOOR_BYTES: u64 = READ_AHEAD_BYTES as u64;
 
 /// The driver's clock: `zakura-rt`'s monotonic clock, which is tokio's in
 /// production, so paused-time tests drive quinn-proto, and virtual inside a
@@ -56,7 +68,8 @@ pub(crate) struct ConnTaskParams<S> {
     pub(crate) cmds: mpsc::UnboundedReceiver<ConnCmd>,
     /// Routed datagrams with their sizes, which count against the endpoint's
     /// per-connection byte budget until handled.
-    pub(crate) datagrams: mpsc::UnboundedReceiver<(ConnectionEvent, usize)>,
+    pub(crate) datagrams: mpsc::UnboundedReceiver<(ConnectionEvent, usize, SocketAddr)>,
+    pub(super) send_allowance: Option<HandshakeAllowance>,
     pub(crate) control: mpsc::UnboundedReceiver<ConnectionEvent>,
     pub(crate) to_endpoint: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) socket: Arc<SocketCell<S>>,
@@ -69,6 +82,28 @@ pub(crate) struct ConnTaskParams<S> {
     /// The limits the transport config starts the connection with.
     pub(crate) limits: CurrentLimits,
     pub(crate) slot: Arc<ConnectionSlot>,
+    /// The most datagrams any connection of the endpoint handed the socket
+    /// in one transmit pass.
+    pub(crate) max_burst_datagrams: Arc<AtomicU64>,
+}
+
+/// Bytes the listener may send to the original peer before validating its address.
+pub(super) struct HandshakeAllowance {
+    remaining: usize,
+    validated: Arc<AtomicBool>,
+}
+
+impl HandshakeAllowance {
+    pub(super) fn new(initial_bytes: usize, validated: Arc<AtomicBool>) -> Self {
+        Self {
+            remaining: initial_bytes.saturating_mul(3),
+            validated,
+        }
+    }
+
+    fn received(&mut self, bytes: usize) {
+        self.remaining = self.remaining.saturating_add(bytes.saturating_mul(3));
+    }
 }
 
 /// The connection's limits as last set (API-9).
@@ -76,7 +111,11 @@ pub(crate) struct ConnTaskParams<S> {
 pub(crate) struct CurrentLimits {
     /// The receive window before held credit (API-10).
     pub(crate) receive_window: u64,
+    /// The most stream data quinn-proto may hold, sent or not (CTRL-7).
     pub(crate) send_window: u64,
+    /// With a value, quinn-proto holds at most this much stream data beyond
+    /// the congestion window, within `send_window` (CTRL-42).
+    pub(crate) unsent_low_watermark: Option<u64>,
     pub(crate) max_bidi_streams: u64,
 }
 
@@ -100,6 +139,47 @@ struct SendState {
     blocked_since: Option<Instant>,
 }
 
+/// The windowed-max inbound stream rate from one peer (06 §8), sampled at
+/// each load publish.
+///
+/// A sample is the smaller of two byte counts since the previous publish:
+/// stream bytes handed to readers, and UDP bytes the task handled. Reads alone
+/// overstate the link when a reader drains a backlog in a burst. Datagrams
+/// alone count padding and retransmissions. Neither raises the smaller count
+/// above what the link delivered as stream data.
+struct RateIn {
+    /// When the previous sample was taken, with both counters then.
+    last: Option<(Instant, u64, u64)>,
+    max: RateMax,
+}
+
+impl RateIn {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: None,
+            max: RateMax::new(now),
+        }
+    }
+
+    /// Takes a sample from the read and UDP byte totals at `now`, and returns
+    /// the windowed max.
+    fn sample(&mut self, now: Instant, read: u64, udp: u64) -> Option<u64> {
+        if let Some((at, last_read, last_udp)) = self.last {
+            let bytes = read
+                .saturating_sub(last_read)
+                .min(udp.saturating_sub(last_udp));
+            let nanos = now.saturating_duration_since(at).as_nanos();
+            if bytes > 0 && nanos > 0 {
+                let bps = u128::from(bytes).saturating_mul(1_000_000_000) / nanos;
+                self.max
+                    .observe(now, u64::try_from(bps).unwrap_or(u64::MAX));
+            }
+        }
+        self.last = Some((now, read, udp));
+        self.max.get(now)
+    }
+}
+
 /// Counters the driver keeps beside quinn-proto's (OBS-12).
 #[derive(Clone, Copy, Debug, Default)]
 struct Counters {
@@ -108,6 +188,7 @@ struct Counters {
     datagrams_received: u64,
     send_blocked: Duration,
     delivered_bytes: u64,
+    accepted_send_bytes: u64,
     send_errors: u64,
 }
 
@@ -128,6 +209,8 @@ struct ConnTask<S: UdpIo> {
     shared: Arc<ConnShared>,
     to_endpoint: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     socket: Arc<SocketCell<S>>,
+    socket_generation: watch::Receiver<u64>,
+    cached_socket: Option<Arc<SocketHandle<S>>>,
     probe: Arc<CongestionProbe>,
     hooks: Arc<Hooks>,
     admitted: SocketAddr,
@@ -141,11 +224,41 @@ struct ConnTask<S: UdpIo> {
     /// The peer's IP as of the last path check (PATH-3).
     path_ip: IpAddr,
     limits: CurrentLimits,
+    /// The receive window last applied to `quinn_proto::Connection`, and the
+    /// unpaid shrink debt `quinn-proto` accumulated from shrinks below it.
+    /// The window trails the target while a small grow waits for
+    /// `credit_flush_at` (API-10).
+    ///
+    /// `quinn-proto 0.11`'s `set_receive_window` adds `new - old` directly to
+    /// `local_max_data` without first offsetting `receive_window_shrink_debt`,
+    /// so tracking both lets `apply_receive_window` avoid double-granting
+    /// `MAX_DATA` when a window grows while prior shrink debt is still unpaid.
+    ///
+    /// quinn-proto keeps its debt private, so the task counts the payments
+    /// it sees: its reads, and the in-order bytes it discards when it stops
+    /// a stream. quinn-proto also pays with bytes it discards on its own (a
+    /// stop's out-of-order bytes, data for a stopped stream, a peer's
+    /// RESET_STREAM), so the mirror is an upper bound. A mirror above the
+    /// real debt withholds credit until later reads correct it, and
+    /// `apply_receive_window` keeps a floor under the window so those reads
+    /// come.
+    quinn_receive_window: u64,
+    quinn_shrink_debt: u64,
+    /// The sequence number of the last `SetLimits` command applied
+    /// ([`ConnLoad::limits_applied`]).
+    limits_applied: u64,
     /// Every credit hold this task applied, and every release it took
     /// (API-10). The window leaves out their difference. Separate totals keep
     /// a release that arrives before its hold from being lost.
     credit_held: u64,
     credit_released: u64,
+    /// When a waiting grow goes to quinn-proto even if it stays small.
+    credit_flush_at: Option<Instant>,
+    /// The send window quinn-proto last got (CTRL-7, CTRL-42).
+    applied_send_window: u64,
+    /// Streams quinn-proto reported writable and that wait to be served in
+    /// priority order. Kept between calls to reuse its allocation.
+    writable: Vec<StreamId>,
     /// When the load snapshot was last published, and whether it is stale.
     load_published: Option<Instant>,
     load_stale: bool,
@@ -183,9 +296,14 @@ struct ConnTask<S: UdpIo> {
 
     send_buf: Vec<u8>,
     blocked: Option<(Transmit, Vec<u8>)>,
+    send_allowance: Option<HandshakeAllowance>,
     more_to_send: bool,
+    /// A dialer's hello whose padding (DIAL-8) is still undecided.
+    hello_pad_pending: bool,
     counters: Counters,
     exported: Exported,
+    rate_in: RateIn,
+    max_burst_datagrams: Arc<AtomicU64>,
 }
 
 /// Runs one connection until quinn-proto drains it.
@@ -196,6 +314,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         shared,
         mut cmds,
         mut datagrams,
+        send_allowance,
         mut control,
         to_endpoint,
         socket,
@@ -207,8 +326,10 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         handshake,
         limits,
         slot,
+        max_burst_datagrams,
     } = params;
-    let mut socket_generation = socket.subscribe();
+    let socket_generation = socket.subscribe();
+    let cached_socket = socket.get();
     let credit = shared.clone();
     let mut task = ConnTask {
         handle,
@@ -216,6 +337,8 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         shared,
         to_endpoint,
         socket,
+        socket_generation,
+        cached_socket,
         probe,
         hooks,
         admitted,
@@ -225,9 +348,15 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         local_close: None,
         drained_sent: false,
         path_ip: canonical_ip(admitted.ip()),
+        quinn_receive_window: limits.receive_window,
+        quinn_shrink_debt: 0,
+        limits_applied: 0,
         limits,
         credit_held: 0,
         credit_released: 0,
+        credit_flush_at: None,
+        applied_send_window: limits.send_window,
+        writable: Vec::new(),
         load_published: None,
         load_stale: false,
         last_send_warning: None,
@@ -246,9 +375,13 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         slot,
         send_buf: Vec::new(),
         blocked: None,
+        send_allowance,
         more_to_send: false,
+        hello_pad_pending: false,
         counters: Counters::default(),
         exported: Exported::default(),
+        rate_in: RateIn::new(now()),
+        max_burst_datagrams,
     };
 
     let mut cmds_open = true;
@@ -260,20 +393,31 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
     let mut publish = Box::pin(zakura_rt::time::sleep(Duration::ZERO));
     let mut publish_deadline: Option<Instant> = None;
     let mut closing_seen = false;
+    let mut closing_deadline = None;
     if *closing.borrow() {
         task.close(
             VarInt::from_u32(0),
             Bytes::from_static(b"endpoint shutdown"),
         );
+    } else {
+        task.hello_pad_pending = task.conn.side().is_client();
     }
 
     loop {
+        if closing_deadline.is_some_and(|deadline| now() >= deadline) {
+            break;
+        }
         task.drive();
         if task.conn.is_drained() {
             break;
         }
         if !closing_seen && task.conn.is_closed() {
             closing_seen = true;
+            // quinn-proto drains for three probe timeouts, which the peer's
+            // RTT sets. Cap the drain at SHUTDOWN_DRAIN so a slow or delaying
+            // peer can't hold a closing slot longer (ADM-13). A late packet
+            // after the cap at worst draws a stateless reset.
+            closing_deadline = Some(now() + super::endpoint::SHUTDOWN_DRAIN);
             if !task.enter_closing(&mut datagrams) {
                 // ADM-13: the closing allowance is full, so drop the state
                 // now. Dropping the task reports the connection drained.
@@ -291,7 +435,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
             Some(_) => {}
             None => publish_deadline = None,
         }
-        match task.conn.poll_timeout() {
+        match task.wakeup_deadline(closing_deadline) {
             Some(deadline) if timer_deadline != Some(deadline) => {
                 timer
                     .as_mut()
@@ -301,11 +445,20 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
             Some(_) => {}
             None => timer_deadline = None,
         }
-        let blocked_io = task.blocked.as_ref().and_then(|_| task.socket.get());
+        let blocked_io = task
+            .blocked
+            .as_ref()
+            .filter(|(tx, _)| task.may_send(tx.size))
+            .is_some()
+            .then(|| {
+                task.refresh_socket();
+                task.cached_socket.clone()
+            })
+            .flatten();
         let more_to_send = task.more_to_send;
 
         // Local inputs come before the datagram queue: they are bounded (one
-        // read in flight and 64 KiB of write-ahead per stream) and wait on
+        // read in flight and a bounded write-ahead per stream) and wait on
         // network progress themselves, while a peer can keep the queue full.
         // Datagrams first would let a flood starve close, limits, shutdown
         // and the PATH-3 check.
@@ -350,8 +503,11 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
                 // SOCK-12: forget the local address so the kernel picks one.
                 task.conn.local_address_changed();
             }
-            Ok(()) = socket_generation.changed() => {}
-            // The next drive adds the released credit back (API-10).
+            Ok(()) = task.socket_generation.changed() => {
+                task.cached_socket = task.socket.get();
+            }
+            // The next drive adds the released credit back, at once or by
+            // `credit_flush_at` (API-10).
             () = credit.credit_released() => {}
             _ = sampler.tick() => task.sample(),
             () = &mut publish, if publish_deadline.is_some() => publish_deadline = None,
@@ -380,11 +536,11 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
 impl<S: UdpIo> ConnTask<S> {
     async fn drain_datagrams(
         &self,
-        datagrams: &mut mpsc::UnboundedReceiver<(ConnectionEvent, usize)>,
+        datagrams: &mut mpsc::UnboundedReceiver<(ConnectionEvent, usize, SocketAddr)>,
     ) {
         // Close first so concurrent endpoint sends fail and refund their own charge.
         datagrams.close();
-        while let Some((_, bytes)) = datagrams.recv().await {
+        while let Some((_, bytes, _)) = datagrams.recv().await {
             self.refund_datagram(bytes);
         }
     }
@@ -398,9 +554,23 @@ impl<S: UdpIo> ConnTask<S> {
             .fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    fn on_datagram(&mut self, (event, bytes): (ConnectionEvent, usize)) {
+    fn on_datagram(&mut self, (event, bytes, remote): (ConnectionEvent, usize, SocketAddr)) {
         self.refund_datagram(bytes);
+        if let Some(allowance) = &mut self.send_allowance {
+            // Neither credit nor proof of return reachability transfers between addresses.
+            if remote != self.conn.remote_address() {
+                return;
+            }
+            allowance.received(bytes);
+        }
         self.conn.handle_event(event);
+        if self
+            .send_allowance
+            .as_ref()
+            .is_some_and(|allowance| allowance.validated.load(Ordering::Relaxed))
+        {
+            self.send_allowance = None;
+        }
         self.counters.datagrams_received += 1;
     }
 
@@ -446,6 +616,18 @@ impl<S: UdpIo> ConnTask<S> {
         load.udp_rx = stats.udp_rx;
         load.frame_rx = stats.frame_rx;
         load.send_errors = self.counters.send_errors;
+        load.path_sent_packets = stats.path.sent_packets;
+        load.path_lost_packets = stats.path.lost_packets;
+        load.min_rtt = self.probe.min_rtt();
+        load.rate_in = self
+            .rate_in
+            .sample(now(), load.delivered_bytes, load.udp_rx.bytes);
+        load.rate_out = self.probe.rate_out();
+        load.cwnd = stats.path.cwnd;
+        load.accepted_send_bytes = self.counters.accepted_send_bytes;
+        load.limits_applied = self.limits_applied;
+        load.receive_credit_excess = self.receive_credit_excess();
+        load.rtt = stats.path.rtt;
         load
     }
 
@@ -473,11 +655,50 @@ impl<S: UdpIo> ConnTask<S> {
         }
         if changed {
             tracing::debug!(target: "zakura_quic", %ip, admitted = %self.admitted, "peer migrated");
+            self.rate_in = RateIn::new(now());
         }
         if self.hooks.is_banned(ip) {
             metrics::counter!("zakura.quic.paths.closed_banned").increment(1);
             tracing::debug!(target: "zakura_quic", %ip, "closing a connection that migrated to a banned IP");
             self.close(VarInt::from_u32(0), Bytes::from_static(b"banned path"));
+        }
+    }
+
+    /// Follows the dialer's hello with one more Initial datagram (DIAL-8),
+    /// once quinn-proto has built the whole hello.
+    ///
+    /// Before it validates the dialer's address, a listener may send only
+    /// three times what it received (RFC 9000 §8.1). The hello is two
+    /// 1,200-byte datagrams, which allows 7,200 bytes, and the listener's
+    /// first flight, with its ML-KEM-1024 ciphertext, ML-DSA-65 key and
+    /// composite signature (TLS-4, TLS-9), is about 7.9 KB. A third datagram
+    /// raises the allowance to 10,800 bytes, so the listener sends its whole
+    /// flight at once and the dial completes in one round trip instead of
+    /// two. quinn-proto puts the PING in the Initial space and pads every
+    /// datagram that carries a dialer's Initial packet to 1,200 bytes.
+    ///
+    /// The PING waits until a send pass ends with quinn-proto out of data.
+    /// A pass that parks a transmit on `WouldBlock` stops polling, and
+    /// without GSO the rest of the hello is then still unbuilt, so a PING
+    /// queued then would ride in the hello's last datagram. The hello's size
+    /// is what quinn-proto built, not what the socket took, so a datagram
+    /// still parked or lost to a send error counts too.
+    ///
+    /// A hello that fits one datagram, which only a dialer without the
+    /// hybrid group sends, gets no padding. A listener refuses such a hello
+    /// at its first packet and keeps no state for it, so a padding datagram
+    /// would arrive as an attempt of its own, with no hello, and hold a
+    /// pending handshake until the deadline. Nor does a hello that drew a
+    /// reply first: a retried hello is validated and needs none.
+    fn pad_hello(&mut self) {
+        if !self.hello_pad_pending || self.blocked.is_some() || self.more_to_send {
+            return;
+        }
+        self.hello_pad_pending = false;
+        let stats = self.conn.stats();
+        if stats.udp_tx.datagrams >= 2 && stats.udp_rx.datagrams == 0 {
+            self.conn.ping();
+            self.transmit();
         }
     }
 
@@ -495,8 +716,11 @@ impl<S: UdpIo> ConnTask<S> {
         // quinn-proto emits no event when the peer migrates: compare. This
         // runs before transmit, so a close it causes goes out now.
         self.check_path(false);
+        // Before the events, so writers the ACKs unblocked see the new room.
+        self.apply_send_window();
         self.process_events();
         self.transmit();
+        self.pad_hello();
         self.process_events();
         while let Some(event) = self.conn.poll_endpoint_events() {
             self.drained_sent |= event.is_drained();
@@ -505,9 +729,17 @@ impl<S: UdpIo> ConnTask<S> {
         self.load_stale = true;
     }
 
+    fn refresh_socket(&mut self) {
+        if self.socket_generation.has_changed().unwrap_or(true) {
+            let _ = self.socket_generation.borrow_and_update();
+            self.cached_socket = self.socket.get();
+        }
+    }
+
     fn transmit(&mut self) {
         self.more_to_send = false;
-        let Some(io) = self.socket.get() else {
+        self.refresh_socket();
+        let Some(io) = self.cached_socket.take() else {
             // A rebind is in progress (SOCK-9): drop what quinn-proto
             // produces; it counts as loss and gets retransmitted.
             self.blocked = None;
@@ -520,17 +752,48 @@ impl<S: UdpIo> ConnTask<S> {
             }
             return;
         };
+        self.transmit_with(&io);
+        // Drop immediately if a SOCK-9 rebind started while we were sending.
+        if !self.socket_generation.has_changed().unwrap_or(true) {
+            self.cached_socket = Some(io);
+        }
+    }
+
+    /// Sends what quinn-proto has, and records the pass's datagrams in the
+    /// endpoint's `max_burst_datagrams`.
+    fn transmit_with(&mut self, io: &S) {
+        let before = self.counters.datagrams_sent;
+        self.transmit_pass(io);
+        let burst = self.counters.datagrams_sent - before;
+        if burst > 0 {
+            self.max_burst_datagrams.fetch_max(burst, Ordering::Relaxed);
+        }
+    }
+
+    fn transmit_pass(&mut self, io: &S) {
+        if self
+            .blocked
+            .as_ref()
+            .is_some_and(|(tx, _)| !self.may_send(tx.size))
+        {
+            return;
+        }
         if let Some((transmit, contents)) = self.blocked.take() {
             match io.try_send(&transmit, &contents[..transmit.size]) {
                 Ok(()) => self.count_sent(&transmit),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.blocked = Some((transmit, contents));
+                    self.park_unsent(transmit, contents, &error);
                     return;
                 }
                 Err(error) => self.send_failed(&error),
             }
         }
-        let max_segments = io.max_transmit_segments();
+        // A batch can exceed the remaining allowance even when its first datagram fits.
+        let max_segments = if self.send_allowance.is_some() {
+            1
+        } else {
+            io.max_transmit_segments()
+        };
         for _ in 0..MAX_TRANSMITS_PER_WAKEUP {
             self.send_buf.clear();
             let Some(transmit) = self
@@ -539,10 +802,17 @@ impl<S: UdpIo> ConnTask<S> {
             else {
                 return;
             };
+            // Quinn accounts a datagram as sent when polled and may round its
+            // three-times limit up. Keep that complete datagram until it fits.
+            if !self.may_send(transmit.size) {
+                self.blocked = Some((transmit, mem::take(&mut self.send_buf)));
+                return;
+            }
             match io.try_send(&transmit, &self.send_buf[..transmit.size]) {
                 Ok(()) => self.count_sent(&transmit),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.blocked = Some((transmit, mem::take(&mut self.send_buf)));
+                    let contents = mem::take(&mut self.send_buf);
+                    self.park_unsent(transmit, contents, &error);
                     return;
                 }
                 Err(error) => self.send_failed(&error),
@@ -551,7 +821,45 @@ impl<S: UdpIo> ConnTask<S> {
         self.more_to_send = true;
     }
 
+    /// Keeps the part of `transmit` a `WouldBlock` left unsent in `blocked`
+    /// and counts the part that left (SOCK-6).
+    fn park_unsent(&mut self, transmit: Transmit, mut contents: Vec<u8>, error: &std::io::Error) {
+        metrics::counter!("zakura.quic.socket.send_wouldblock").increment(1);
+        let sent = PartialSend::sent_bytes(error).min(transmit.size);
+        if sent == 0 {
+            self.blocked = Some((transmit, contents));
+            return;
+        }
+        let rest = transmit.size - sent;
+        self.count_sent(&Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            size: sent,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        });
+        contents.truncate(transmit.size);
+        contents.drain(..sent);
+        let rest = Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            size: rest,
+            segment_size: transmit.segment_size.filter(|segment| *segment < rest),
+            src_ip: transmit.src_ip,
+        };
+        self.blocked = Some((rest, contents));
+    }
+
+    fn may_send(&self, bytes: usize) -> bool {
+        self.send_allowance
+            .as_ref()
+            .is_none_or(|allowance| bytes <= allowance.remaining)
+    }
+
     fn count_sent(&mut self, transmit: &Transmit) {
+        if let Some(allowance) = &mut self.send_allowance {
+            allowance.remaining -= transmit.size;
+        }
         self.counters.transmits += 1;
         let datagrams = match transmit.segment_size {
             Some(segment) if segment > 0 => transmit.size.div_ceil(segment),
@@ -585,6 +893,20 @@ impl<S: UdpIo> ConnTask<S> {
     }
 
     fn process_events(&mut self) {
+        let mut writable = mem::take(&mut self.writable);
+        loop {
+            self.poll_events(&mut writable);
+            if writable.is_empty() {
+                break;
+            }
+            self.serve_writable(&mut writable);
+        }
+        self.writable = writable;
+    }
+
+    /// Handles quinn-proto's events until none is left, collecting writable
+    /// streams into `writable`.
+    fn poll_events(&mut self, writable: &mut Vec<StreamId>) {
         while let Some(event) = self.conn.poll() {
             match event {
                 Event::HandshakeDataReady | Event::DatagramReceived | Event::DatagramsUnblocked => {
@@ -596,7 +918,7 @@ impl<S: UdpIo> ConnTask<S> {
                 Event::Stream(StreamEvent::Available { dir: Dir::Bi }) => self.serve_openers(),
                 Event::Stream(StreamEvent::Available { dir: Dir::Uni }) => {}
                 Event::Stream(StreamEvent::Readable { id }) => self.serve_reader(id),
-                Event::Stream(StreamEvent::Writable { id }) => self.serve_writer(id),
+                Event::Stream(StreamEvent::Writable { id }) => writable.push(id),
                 // All sent data is acknowledged, so quinn-proto holds none.
                 Event::Stream(StreamEvent::Finished { id }) => {
                     self.send_payload.remove(&id);
@@ -608,13 +930,57 @@ impl<S: UdpIo> ConnTask<S> {
         }
     }
 
+    /// Serves the streams in `writable`, highest stream priority first, and
+    /// empties it.
+    ///
+    /// quinn-proto reports streams blocked on the connection's send window
+    /// last-blocked first. When the window is small (CTRL-42), the first
+    /// writer served takes all of it, so that order would let a low-priority
+    /// stream go ahead of a block in flight. Equal priorities keep
+    /// quinn-proto's order.
+    fn serve_writable(&mut self, writable: &mut Vec<StreamId>) {
+        writable.sort_by_cached_key(|&id| {
+            std::cmp::Reverse(self.conn.send_stream(id).priority().unwrap_or_default())
+        });
+        for id in writable.drain(..) {
+            self.serve_writer(id);
+        }
+    }
+
+    /// Gives quinn-proto its send window: `send_window`, or with an unsent
+    /// low watermark, the congestion window plus the watermark (CTRL-42).
+    ///
+    /// quinn-proto's send window caps the stream data it holds, sent or not.
+    /// The congestion window caps what is in flight. Their difference is what
+    /// can wait unsent, which writers can no longer cancel. The bytes in
+    /// flight stand in for the congestion window when they exceed it, after
+    /// the window shrinks on a loss.
+    fn apply_send_window(&mut self) {
+        let window = match self.limits.unsent_low_watermark {
+            Some(lowat) => self
+                .conn
+                .congestion_state()
+                .window()
+                .max(self.probe.in_flight())
+                .saturating_add(lowat)
+                .min(self.limits.send_window),
+            None => self.limits.send_window,
+        };
+        if window != self.applied_send_window {
+            self.conn.set_send_window(window);
+            self.applied_send_window = window;
+        }
+    }
+
     fn on_connected(&mut self) {
         let session = self.conn.crypto_session();
         let handshake = Handshake {
-            remote_id: tls::remote_node_id(session),
+            remote: tls::remote_credential(session).map(Arc::new),
             alpn: tls::negotiated_alpn(session),
         };
-        self.remote_id = handshake.remote_id;
+        self.remote_id = handshake.remote.as_ref().map(|remote| remote.node_id());
+        #[cfg(any(test, zakura_sim, feature = "test-support"))]
+        let _ = self.shared.shared_id.set(tls::shared_id(session));
         metrics::gauge!("zakura.quic.connections").increment(1.0);
         if let Some(reply) = self.handshake.take() {
             let _ = reply.send(Ok(handshake));
@@ -662,7 +1028,7 @@ impl<S: UdpIo> ConnTask<S> {
     /// and the caller then drops the connection's state at once.
     fn enter_closing(
         &mut self,
-        datagrams: &mut mpsc::UnboundedReceiver<(ConnectionEvent, usize)>,
+        datagrams: &mut mpsc::UnboundedReceiver<(ConnectionEvent, usize, SocketAddr)>,
     ) -> bool {
         self.release_streams();
         let slot = self.slot.clone();
@@ -674,7 +1040,7 @@ impl<S: UdpIo> ConnTask<S> {
         // handles them as usual.
         slot.begin_closing(|| {
             for _ in 0..datagrams.len() {
-                let Ok((_, bytes)) = datagrams.try_recv() else {
+                let Ok((_, bytes, _)) = datagrams.try_recv() else {
                     break;
                 };
                 self.refund_datagram(bytes);
@@ -806,7 +1172,10 @@ impl<S: UdpIo> ConnTask<S> {
             ConnCmd::Stats { reply } => {
                 let _ = reply.send(self.stats());
             }
-            ConnCmd::SetLimits { limits } => self.set_limits(limits),
+            ConnCmd::SetLimits { limits, seq } => {
+                self.set_limits(limits);
+                self.limits_applied = seq;
+            }
             ConnCmd::SetPriority { id, priority } => {
                 let _ = self.conn.send_stream(id).set_priority(priority);
             }
@@ -816,11 +1185,11 @@ impl<S: UdpIo> ConnTask<S> {
     fn set_limits(&mut self, limits: ConnLimits) {
         if let Some(bytes) = limits.receive_window {
             self.limits.receive_window = bytes;
-            self.apply_receive_window();
+            self.apply_receive_window(true);
         }
         if let Some(bytes) = limits.send_window {
-            self.conn.set_send_window(bytes);
             self.limits.send_window = bytes;
+            self.apply_send_window();
         }
         if let Some(streams) = limits.max_bidi_streams {
             self.conn
@@ -834,16 +1203,17 @@ impl<S: UdpIo> ConnTask<S> {
     ///
     /// quinn-proto counts a shrink as debt that later reads pay before they
     /// grant the peer more credit, so the bytes the reader takes next return
-    /// no credit until the hold drops. A grow grants the released credit at
-    /// once.
+    /// no credit until the hold drops. A grow grants the released credit, at
+    /// once or when `credit_flush_at` passes.
     fn update_credit(&mut self, hold: u64) {
         let released = self.shared.take_released_credit();
-        if hold == 0 && released == 0 {
+        let flush_due = self.credit_flush_at.is_some_and(|at| now() >= at);
+        if hold == 0 && released == 0 && !flush_due {
             return;
         }
         self.credit_held = self.credit_held.saturating_add(hold);
         self.credit_released = self.credit_released.saturating_add(released);
-        self.apply_receive_window();
+        self.apply_receive_window(flush_due);
     }
 
     /// The credit that live holds keep from the peer.
@@ -851,13 +1221,107 @@ impl<S: UdpIo> ConnTask<S> {
         self.credit_held.saturating_sub(self.credit_released)
     }
 
-    fn apply_receive_window(&mut self) {
-        let window = self
-            .limits
+    /// The window the peer should hold: the receive window less live holds.
+    fn target_receive_window(&self) -> u64 {
+        self.limits
             .receive_window
-            .saturating_sub(self.outstanding_credit());
+            .saturating_sub(self.outstanding_credit())
+    }
+
+    /// Credit granted beyond [`Self::target_receive_window`] that reads have
+    /// not repaid yet ([`ConnLoad::receive_credit_excess`]).
+    fn receive_credit_excess(&self) -> u64 {
+        self.quinn_receive_window
+            .saturating_add(self.quinn_shrink_debt)
+            .saturating_sub(self.target_receive_window())
+    }
+
+    /// Counts `bytes` that quinn-proto just took off its shrink debt, then
+    /// grants whatever the window still owes the peer.
+    fn repay_shrink_debt(&mut self, bytes: u64) {
+        if bytes > 0 {
+            self.quinn_shrink_debt = self.quinn_shrink_debt.saturating_sub(bytes);
+            self.apply_receive_window(false);
+        }
+    }
+
+    /// Gives quinn-proto the receive window less the outstanding credit.
+    ///
+    /// A shrink applies at once, which keeps the hold bound. A grow first
+    /// counts unpaid shrink debt as credit the peer already has. quinn-proto
+    /// queues a MAX_DATA frame for every grow, and a hold is released once
+    /// per frame read, so granting each release at once costs the peer a
+    /// packet per frame. A grow applies at once when `force` is set, when it
+    /// reaches an eighth of the window (quinn-proto's own rule for read
+    /// credit), or when the window quinn-proto has is down to half.
+    /// Otherwise it waits up to [`CREDIT_FLUSH_DELAY`] for more releases.
+    ///
+    /// The window quinn-proto has never falls below
+    /// [`Self::receive_window_floor`]. The debt mirror can count debt that
+    /// quinn-proto already took back on its own. Without the floor, a peer
+    /// with no credit left and no unread bytes would wait for a read that
+    /// never comes.
+    fn apply_receive_window(&mut self, force: bool) {
+        let window = self.limits.receive_window;
+        let desired = self.target_receive_window();
+        let current_credit = self
+            .quinn_receive_window
+            .saturating_add(self.quinn_shrink_debt);
+        let owed_window = if desired > current_credit {
+            let grow = desired - current_credit;
+            let grow_due = grow >= (window / 8).max(1) || self.quinn_receive_window <= window / 2;
+            if !force && !grow_due {
+                self.credit_flush_at
+                    .get_or_insert_with(|| now() + CREDIT_FLUSH_DELAY);
+                return;
+            }
+            self.quinn_receive_window.saturating_add(grow)
+        } else if desired < self.quinn_receive_window {
+            self.quinn_shrink_debt = self
+                .quinn_shrink_debt
+                .saturating_add(self.quinn_receive_window - desired);
+            desired
+        } else {
+            // The mirror says the peer holds every byte of credit it is owed.
+            self.quinn_receive_window
+        };
+        let next_window = owed_window.max(self.receive_window_floor());
+        self.credit_flush_at = None;
+        if next_window == self.quinn_receive_window {
+            return;
+        }
+        self.quinn_receive_window = next_window;
         self.conn
-            .set_receive_window(VarInt::from_u64(window).unwrap_or(VarInt::MAX));
+            .set_receive_window(VarInt::from_u64(next_window).unwrap_or(VarInt::MAX));
+    }
+
+    /// The least window quinn-proto gets: the target, an eighth of the
+    /// receive window or [`MAX_RECEIVE_WINDOW_FLOOR_BYTES`], whichever is
+    /// smallest.
+    ///
+    /// Any floor above 0 keeps the peer sending, so the task keeps reading,
+    /// and each read corrects the mirror by its bytes. A larger floor
+    /// corrects the mirror in fewer round trips and over-grants more. The
+    /// floor never exceeds the target. A grow waits only while the window
+    /// is above half, so a waiting grow never leaves the window under the
+    /// floor. The floor grants the peer at most its own size beyond what
+    /// the mirror owes, and [`ConnLoad::receive_credit_excess`] counts those
+    /// bytes.
+    fn receive_window_floor(&self) -> u64 {
+        self.target_receive_window()
+            .min((self.limits.receive_window / 8).max(1))
+            .min(MAX_RECEIVE_WINDOW_FLOOR_BYTES)
+    }
+
+    /// The task's next timer: quinn-proto's, the drain cap, or a waiting
+    /// receive-window grow.
+    fn wakeup_deadline(&mut self, closing_deadline: Option<Instant>) -> Option<Instant> {
+        self.conn
+            .poll_timeout()
+            .into_iter()
+            .chain(closing_deadline)
+            .chain(self.credit_flush_at)
+            .min()
     }
 
     fn stop(&mut self, id: StreamId, code: VarInt) {
@@ -865,8 +1329,31 @@ impl<S: UdpIo> ConnTask<S> {
         // Stopping drops whatever quinn-proto buffered for the stream.
         self.recv_payload.remove(&id);
         if self.recv_ends.remove(&id).is_none() {
+            // quinn-proto repays shrink debt with the bytes a stop discards
+            // and doesn't say how many. Reading the in-order bytes first
+            // counts them, so the debt mirror doesn't keep withholding
+            // credit for them.
+            let discarded = self.discard_readable(id);
             let _ = self.conn.recv_stream(id).stop(code);
+            self.repay_shrink_debt(discarded);
         }
+    }
+
+    /// Reads and drops the bytes `id` can deliver in order now. Returns how
+    /// many it dropped. The bytes are bounded by the stream's receive
+    /// window, and no reader sees them, so they don't count as delivered.
+    fn discard_readable(&mut self, id: StreamId) -> u64 {
+        let mut stream = self.conn.recv_stream(id);
+        let Ok(mut chunks) = stream.read(true) else {
+            return 0;
+        };
+        let mut discarded = 0_u64;
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            // usize always fits in u64 on supported targets.
+            discarded = discarded.saturating_add(chunk.bytes.len() as u64);
+        }
+        let _ = chunks.finalize();
+        discarded
     }
 
     fn serve_openers(&mut self) {
@@ -933,7 +1420,13 @@ impl<S: UdpIo> ConnTask<S> {
                 let [rest] = chunks;
                 front.data = rest;
                 match result {
-                    Ok(_) => {}
+                    Ok(written) => {
+                        // usize always fits in u64 on supported targets.
+                        self.counters.accepted_send_bytes = self
+                            .counters
+                            .accepted_send_bytes
+                            .saturating_add(written.bytes as u64);
+                    }
                     Err(quinn_proto::WriteError::Blocked) => {
                         // Flow control or the send window: wait for Writable.
                         state.blocked_since.get_or_insert_with(now);
@@ -1035,13 +1528,16 @@ impl<S: UdpIo> ConnTask<S> {
         };
         let mut data = Vec::new();
         let mut budget = max.clamp(1, READ_BATCH_BYTES);
+        let mut read_bytes = 0_u64;
         let mut end = None;
         while budget > 0 {
             match chunks.next(budget) {
                 Ok(Some(chunk)) => {
                     budget = budget.saturating_sub(chunk.bytes.len());
                     // usize always fits in u64 on supported targets.
-                    self.counters.delivered_bytes += chunk.bytes.len() as u64;
+                    let len = chunk.bytes.len() as u64;
+                    self.counters.delivered_bytes += len;
+                    read_bytes = read_bytes.saturating_add(len);
                     data.push(chunk.bytes);
                 }
                 Ok(None) => {
@@ -1058,6 +1554,7 @@ impl<S: UdpIo> ConnTask<S> {
         // Reading pays any held credit first, then frees receive window; the
         // next drive() sends the credit.
         let _ = chunks.finalize();
+        self.repay_shrink_debt(read_bytes);
         if end.is_some() {
             // Read to the end or reset: quinn-proto buffers nothing more.
             self.recv_payload.remove(&id);
@@ -1262,12 +1759,15 @@ mod tests {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_nonblocking(true).unwrap();
         let socket = Arc::new(SocketCell::new(TokioUdpIo::new(udp, false).unwrap()));
+        let socket_generation = socket.subscribe();
+        let cached_socket = socket.get();
         let probe = Arc::default();
         let hooks = Arc::default();
         let handshake = oneshot::channel().0;
         let limits = CurrentLimits {
             receive_window: 1024,
             send_window: 1024,
+            unsent_low_watermark: None,
             max_bidi_streams: 16,
         };
         let task = ConnTask {
@@ -1276,6 +1776,8 @@ mod tests {
             shared,
             to_endpoint,
             socket,
+            socket_generation,
+            cached_socket,
             probe,
             hooks,
             admitted,
@@ -1285,9 +1787,15 @@ mod tests {
             local_close: None,
             drained_sent: false,
             path_ip: canonical_ip(admitted.ip()),
+            quinn_receive_window: limits.receive_window,
+            quinn_shrink_debt: 0,
+            limits_applied: 0,
             limits,
             credit_held: 0,
             credit_released: 0,
+            credit_flush_at: None,
+            applied_send_window: limits.send_window,
+            writable: Vec::new(),
             load_published: None,
             load_stale: false,
             last_send_warning: None,
@@ -1303,14 +1811,18 @@ mod tests {
             recv_ends: HashMap::new(),
             recv_payload: HashSet::new(),
             send_payload: HashSet::new(),
-            slot: crate::endpoint::ConnectionSlots::new(1, 0, 1)
+            slot: crate::endpoint::ConnectionSlots::new(1, 0, None, 1)
                 .claim_dial()
                 .unwrap(),
             send_buf: Vec::new(),
             blocked: None,
+            send_allowance: None,
             more_to_send: false,
+            hello_pad_pending: false,
             counters: Counters::default(),
             exported: Exported::default(),
+            rate_in: RateIn::new(now()),
+            max_burst_datagrams: Arc::default(),
         };
         (endpoint, task)
     }
@@ -1419,6 +1931,7 @@ mod tests {
             server_transport.congestion_controller_factory(Arc::new(cubic));
             let (client, mut task) = client_task_with(client_transport);
             task.limits.receive_window = WINDOW;
+            task.quinn_receive_window = WINDOW;
             let mut pair = Self {
                 client,
                 task,
@@ -1461,6 +1974,16 @@ mod tests {
             took
         }
 
+        /// Fills the window like [`Self::fill`], then has the task accept the
+        /// stream.
+        async fn fill_and_accept(&mut self) -> u64 {
+            let took = self.fill();
+            let (reply, accepted) = oneshot::channel();
+            self.task.handle_cmd(ConnCmd::AcceptBi { reply });
+            assert_eq!(accepted.await.unwrap().unwrap(), self.stream);
+            took
+        }
+
         /// Reads up to `max` bytes straight from quinn-proto, bypassing the
         /// task, and delivers the credit the read frees.
         fn read_direct(&mut self, max: u64) -> u64 {
@@ -1475,9 +1998,141 @@ mod tests {
                 }
             }
             let _ = chunks.finalize();
+            // The read pays quinn-proto's shrink debt first, so the task's
+            // mirror counts it as the task's own read path does.
+            self.task.repay_shrink_debt(read);
             self.pump();
             read
         }
+    }
+
+    /// SOCK-6: when the socket took part of a segmented transmit before it
+    /// would block, the task counts that part as sent and keeps the rest for
+    /// the next writable socket instead of dropping it.
+    #[tokio::test]
+    async fn a_partial_send_keeps_the_unsent_datagrams() {
+        let mut task = task();
+        let segment = 1200;
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // Each byte holds its segment's index, below 4, so the cast is exact.
+        let contents: Vec<u8> = (0..4 * segment).map(|i| (i / segment) as u8).collect();
+        let transmit = Transmit {
+            destination: peer.local_addr().unwrap(),
+            ecn: None,
+            size: contents.len(),
+            segment_size: Some(segment),
+            src_ip: None,
+        };
+        let error = std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            PartialSend {
+                sent_bytes: 3 * segment,
+            },
+        );
+        task.park_unsent(transmit, contents, &error);
+        assert_eq!(task.counters.datagrams_sent, 3);
+        assert_eq!(task.counters.transmits, 1);
+        let (rest, rest_contents) = task.blocked.as_ref().expect("the rest waits");
+        assert_eq!(rest.size, segment);
+        assert_eq!(rest.segment_size, None);
+        assert_eq!(rest_contents[..rest.size], vec![3u8; segment]);
+        let destination = rest.destination;
+
+        // The next transmit on a writable socket sends the kept datagram
+        // first.
+        let socket = task.socket.get().expect("no rebind runs");
+        socket.writable().await.unwrap();
+        drop(socket);
+        task.transmit();
+        assert!(task.blocked.is_none(), "the writable socket took the rest");
+        assert!(task.counters.datagrams_sent >= 4);
+        let mut received = vec![0; 2 * segment];
+        let (len, _) = peer.recv_from(&mut received).unwrap();
+        assert_eq!(received[..len], vec![3u8; segment]);
+
+        // A refusal before anything left keeps the whole transmit.
+        let sent = task.counters.datagrams_sent;
+        let whole = Transmit {
+            destination,
+            ecn: None,
+            size: 2 * segment,
+            segment_size: Some(segment),
+            src_ip: None,
+        };
+        task.park_unsent(
+            whole,
+            vec![0; 2 * segment],
+            &std::io::ErrorKind::WouldBlock.into(),
+        );
+        let (kept, _) = task.blocked.take().unwrap();
+        assert_eq!((kept.size, kept.segment_size), (2 * segment, Some(segment)));
+        assert_eq!(task.counters.datagrams_sent, sent);
+    }
+
+    /// `rate_in` measures what the link delivered. A reader
+    /// that falls behind and then drains its backlog in a burst must not
+    /// raise it above the link rate.
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_reader_does_not_raise_rate_in_above_the_link_rate() {
+        const CHUNK: usize = 16 * 1024;
+        const STEP: Duration = Duration::from_millis(40);
+        // usize fits in u64, and STEP is 40 ms, on supported targets.
+        let link_bps = CHUNK as u64 * 1_000 / STEP.as_millis() as u64;
+        let mut pair = CreditPair::connected();
+        let stream = pair.stream;
+        let send_chunk = |pair: &mut CreditPair| {
+            let written = pair.peer().send_stream(stream).write(&[7; CHUNK]).unwrap();
+            assert_eq!(written, CHUNK);
+            pair.pump();
+            pair.task.process_events();
+        };
+        // The client learns of the stream from its first bytes.
+        send_chunk(&mut pair);
+        let (reply, accepted) = oneshot::channel();
+        pair.task.handle_cmd(ConnCmd::AcceptBi { reply });
+        assert_eq!(accepted.await.unwrap().unwrap(), stream);
+        let read = |task: &mut ConnTask<TokioUdpIo>, max: usize| {
+            let (reply, _result) = oneshot::channel();
+            task.handle_cmd(ConnCmd::Read {
+                id: stream,
+                max,
+                hold: 0,
+                reply,
+            });
+        };
+        let publish = |task: &mut ConnTask<TokioUdpIo>| {
+            task.load_stale = true;
+            let _ = task.publish_load();
+            task.shared.load.borrow().rate_in
+        };
+
+        // A reader that keeps up measures the link.
+        for _ in 0..16 {
+            read(&mut pair.task, CHUNK);
+            zakura_rt::time::sleep(STEP).await;
+            publish(&mut pair.task);
+            send_chunk(&mut pair);
+        }
+        zakura_rt::time::sleep(STEP * 4).await;
+        let measured = publish(&mut pair.task).expect("a busy link yields a rate");
+        assert!(measured <= link_bps, "{measured} > {link_bps}");
+
+        // The reader stops while the link fills the receive window, then
+        // drains the backlog in four reads 5 ms apart.
+        for _ in 1..4 {
+            send_chunk(&mut pair);
+            zakura_rt::time::sleep(STEP).await;
+            publish(&mut pair.task);
+        }
+        for _ in 0..4 {
+            read(&mut pair.task, CHUNK);
+            zakura_rt::time::sleep(Duration::from_millis(5)).await;
+            publish(&mut pair.task);
+        }
+        zakura_rt::time::sleep(STEP * 4).await;
+        let after = publish(&mut pair.task).expect("the estimate persists");
+        assert!(after <= link_bps, "{after} > {link_bps}");
     }
 
     /// API-10 relies on quinn-proto 0.11 counting a shrink below granted
@@ -1516,10 +2171,7 @@ mod tests {
     async fn held_credit_bounds_a_greedy_peer() {
         for seed in 1..=8u64 {
             let mut pair = CreditPair::connected();
-            pair.fill();
-            let (reply, accepted) = oneshot::channel();
-            pair.task.handle_cmd(ConnCmd::AcceptBi { reply });
-            assert_eq!(accepted.await.unwrap().unwrap(), pair.stream);
+            pair.fill_and_accept().await;
 
             let mut rng = seed;
             let mut next = |bound: u64| {
@@ -1595,10 +2247,203 @@ mod tests {
             assert_eq!(pair.task.outstanding_credit(), 0);
             let before = pair.sent;
             pair.task.reads.clear();
-            pair.read_direct(WINDOW);
+            loop {
+                let (reply, mut result) = oneshot::channel();
+                pair.task.handle_cmd(ConnCmd::Read {
+                    id: pair.stream,
+                    max: usize::MAX,
+                    hold: 0,
+                    reply,
+                });
+                if !matches!(result.try_recv(), Ok(Ok(Some(_)))) {
+                    break;
+                }
+            }
+            pair.task.reads.clear();
+            pair.pump();
             pair.fill();
             assert!(pair.sent > before, "seed {seed}");
         }
+    }
+
+    /// ConnLoad reports `cwnd` (`PathStats::cwnd`) and `accepted_send_bytes`.
+    /// Shrinking `send_window` below buffered bytes pauses `accepted_send_bytes`
+    /// until the peer drains and ACKs unacknowledged data, after which accepting
+    /// new bytes advances `accepted_send_bytes` again (`02 §6`).
+    #[tokio::test]
+    async fn conn_load_reports_cwnd_and_accepted_send_bytes() {
+        let mut pair = CreditPair::connected();
+        let initial = pair.task.load();
+        assert_eq!(initial.cwnd, pair.task.conn.stats().path.cwnd);
+        assert!(initial.cwnd > 0, "connected path reports a non-zero cwnd");
+        assert_eq!(initial.accepted_send_bytes, 0);
+
+        let (reply, opened) = oneshot::channel();
+        pair.task.handle_cmd(ConnCmd::OpenBi { reply });
+        let stream = opened.await.unwrap().unwrap();
+
+        // Set a small send window (16 KiB) and write 32 KiB.
+        pair.task
+            .set_limits(ConnLimits::default().with_send_window(16 * 1024));
+        let (wreply, _wres) = oneshot::channel();
+        pair.task.handle_cmd(ConnCmd::Write {
+            id: stream,
+            data: Bytes::from(vec![0xAB; 32 * 1024]),
+            reply: wreply,
+        });
+        let mid = pair.task.load();
+        assert!(mid.accepted_send_bytes > 0);
+        assert!(mid.accepted_send_bytes <= 16 * 1024);
+
+        // Shrink send window to 4 KiB while 16 KiB are buffered: no new bytes
+        // are accepted until peer reads & ACKs below 4 KiB.
+        pair.task
+            .set_limits(ConnLimits::default().with_send_window(4 * 1024));
+        let shrunk_accepted = pair.task.load().accepted_send_bytes;
+        pair.task.serve_writer(stream);
+        assert_eq!(pair.task.load().accepted_send_bytes, shrunk_accepted);
+
+        // Pump packets and let peer accept & read the stream so ACKs free send buffer.
+        pair.pump();
+        let peer_stream = pair.peer().streams().accept(Dir::Bi).unwrap();
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            pair.peer().handle_timeout(now());
+            pair.task.conn.handle_timeout(now());
+            pair.pump();
+            if let Ok(mut chunks) = pair.peer().recv_stream(peer_stream).read(true) {
+                while let Ok(Some(_)) = chunks.next(64 * 1024) {}
+                let _ = chunks.finalize();
+            }
+            pair.peer().handle_timeout(now());
+            pair.pump();
+            pair.task.process_events();
+            if pair.task.load().accepted_send_bytes > shrunk_accepted {
+                break;
+            }
+        }
+        let after_drain = pair.task.load();
+        assert!(
+            after_drain.accepted_send_bytes > shrunk_accepted,
+            "accepted_send_bytes must advance once unacked bytes fall below the shrunk window"
+        );
+        // Raising the send window back lets quinn-proto accept the rest immediately.
+        pair.task
+            .set_limits(ConnLimits::default().with_send_window(32 * 1024));
+        pair.task.process_events();
+        let after = pair.task.load();
+        assert_eq!(after.accepted_send_bytes, 32 * 1024);
+        assert_eq!(after.cwnd, pair.task.conn.stats().path.cwnd);
+    }
+
+    /// A stop discards the stream's unread bytes, and quinn-proto counts them
+    /// as reads that repay shrink debt. The task counts them too, so a later
+    /// grow gives the peer the whole window again.
+    #[tokio::test]
+    async fn a_stop_repays_the_shrink_debt_of_its_discarded_bytes() {
+        let mut pair = CreditPair::connected();
+        assert_eq!(pair.fill_and_accept().await, WINDOW);
+
+        // Halving the window under unread bytes leaves half the credit with
+        // the peer until reads repay it.
+        pair.task.handle_cmd(ConnCmd::SetLimits {
+            limits: ConnLimits::default().with_receive_window(WINDOW / 2),
+            seq: 1,
+        });
+        let load = pair.task.load();
+        assert_eq!(load.limits_applied, 1);
+        assert_eq!(load.receive_credit_excess, WINDOW / 2);
+
+        pair.task.handle_cmd(ConnCmd::Stop {
+            id: pair.stream,
+            code: VarInt::from_u32(0),
+            hold: 0,
+        });
+        assert_eq!(pair.task.load().receive_credit_excess, 0);
+
+        pair.task.handle_cmd(ConnCmd::SetLimits {
+            limits: ConnLimits::default().with_receive_window(WINDOW),
+            seq: 2,
+        });
+        pair.pump();
+        pair.stream = pair.peer().streams().open(Dir::Bi).unwrap();
+        assert_eq!(pair.fill(), WINDOW);
+    }
+
+    /// quinn-proto repays shrink debt with bytes that arrive for a stopped
+    /// stream and doesn't report them, so the debt mirror stays high. The
+    /// window floor still gives the peer credit once the hold ends, and
+    /// reads of its bytes correct the mirror until the window is whole.
+    #[tokio::test]
+    async fn debt_quinn_repays_on_its_own_does_not_stall_the_peer() {
+        let mut pair = CreditPair::connected();
+        assert_eq!(pair.fill_and_accept().await, WINDOW);
+        // Reading the window grants the peer a second one.
+        assert_eq!(pair.read_direct(WINDOW), WINDOW);
+
+        // A hold on the whole window leaves that grant with the peer as
+        // shrink debt.
+        pair.task.update_credit(WINDOW);
+        assert_eq!(pair.task.quinn_receive_window, 0);
+        assert_eq!(pair.task.load().receive_credit_excess, WINDOW);
+
+        // The peer spends the grant on a stream the task stops before the
+        // bytes arrive. quinn-proto repays the debt with them, and the
+        // mirror doesn't see it.
+        let stopped = pair.stream;
+        let mut written = 0;
+        while let Ok(n) = pair.peer().send_stream(stopped).write(&[7; 4096]) {
+            // usize fits in u64 on supported targets.
+            written += n as u64;
+        }
+        assert_eq!(written, WINDOW);
+        pair.task.handle_cmd(ConnCmd::Stop {
+            id: stopped,
+            code: VarInt::from_u32(0),
+            hold: 0,
+        });
+        pair.pump();
+        assert_eq!(pair.task.load().receive_credit_excess, WINDOW);
+
+        pair.task.shared.release_credit(WINDOW);
+        pair.task.update_credit(0);
+        pair.pump();
+        pair.stream = pair.peer().streams().open(Dir::Bi).unwrap();
+        let mut took = pair.fill();
+        assert!(took > 0, "the peer has no credit after the hold ends");
+        for _ in 0..64 {
+            if took == WINDOW {
+                break;
+            }
+            assert_eq!(pair.read_direct(took), took);
+            took = pair.fill();
+        }
+        assert_eq!(took, WINDOW);
+        assert_eq!(pair.task.load().receive_credit_excess, 0);
+    }
+
+    /// Repeated shrink-then-grow cycles on `receive_window` before reads repay
+    /// debt must never inflate peer credit beyond the target window.
+    #[tokio::test]
+    async fn shrink_then_grow_receive_window_does_not_leak_credit() {
+        let mut pair = CreditPair::connected();
+        assert_eq!(pair.fill_and_accept().await, WINDOW);
+
+        // Shrink by half and grow back 10 times with zero reads in between.
+        for _ in 0..10 {
+            pair.task
+                .set_limits(ConnLimits::default().with_receive_window(WINDOW / 2));
+            pair.pump();
+            pair.task
+                .set_limits(ConnLimits::default().with_receive_window(WINDOW));
+            pair.pump();
+        }
+        assert_eq!(
+            pair.fill(),
+            0,
+            "shrink+grow without reads must grant zero extra MAX_DATA credit"
+        );
+        assert_eq!(pair.sent, WINDOW);
     }
 
     /// API-10: read-ahead can deliver a frame before its hold reaches the
@@ -1617,6 +2462,223 @@ mod tests {
         assert_eq!(task.outstanding_credit(), 0);
         task.update_credit(25);
         assert_eq!(task.outstanding_credit(), 0);
+    }
+
+    /// API-10: a hold released once per frame read must not cost the peer
+    /// a MAX_DATA frame per release. Small grows wait for the flush timer,
+    /// which the task's wakeup deadline includes, and then go out together.
+    #[tokio::test(start_paused = true)]
+    async fn small_credit_releases_coalesce_max_data_until_the_flush_timer() {
+        const FRAME: u64 = 256;
+        let mut pair = CreditPair::connected();
+        assert_eq!(pair.fill(), WINDOW);
+        let _ = pair.task.conn.streams().accept(Dir::Bi).unwrap();
+        let max_data = |pair: &CreditPair| pair.task.conn.stats().frame_tx.max_data;
+        let before = max_data(&pair);
+
+        // A reader that holds each frame until the next one arrives.
+        let cycles = 64;
+        for _ in 0..cycles {
+            pair.task.update_credit(FRAME);
+            assert_eq!(pair.read_direct(FRAME), FRAME);
+            pair.task.shared.release_credit(FRAME);
+            pair.task.update_credit(0);
+            pair.pump();
+            pair.fill();
+        }
+        // quinn-proto's own rule grants the read bytes once they reach an
+        // eighth of the window: 64 × 256 B is two such grants.
+        let during = max_data(&pair) - before;
+        assert!(
+            during <= 2,
+            "{during} MAX_DATA frames for {cycles} releases"
+        );
+        assert_eq!(pair.task.outstanding_credit(), 0);
+        assert!(pair.task.quinn_receive_window < WINDOW);
+        let flush_at = pair.task.credit_flush_at.expect("a small grow waits");
+        assert!(pair
+            .task
+            .wakeup_deadline(None)
+            .is_some_and(|at| at <= flush_at));
+
+        // The timer grants the rest in one frame.
+        zakura_rt::time::sleep(CREDIT_FLUSH_DELAY).await;
+        pair.task.update_credit(0);
+        assert_eq!(pair.task.quinn_receive_window, WINDOW);
+        assert_eq!(pair.task.credit_flush_at, None);
+        pair.pump();
+        assert!(max_data(&pair) - before > during);
+    }
+
+    /// API-10: a grow waits only while it is small and the peer keeps at
+    /// least half the window. A shrink and an explicit limit apply at once.
+    #[tokio::test]
+    async fn large_grows_and_shrinks_reach_quinn_at_once() {
+        let mut task = task();
+        task.limits.receive_window = 1024;
+        task.quinn_receive_window = 1024;
+        // A hold applies at once.
+        task.update_credit(600);
+        assert_eq!(task.quinn_receive_window, 424);
+        // Reads pay the shrink debt before any grow.
+        task.repay_shrink_debt(600);
+        assert_eq!(task.quinn_receive_window, 424);
+        // At or below half the window, any grow applies at once.
+        task.shared.release_credit(10);
+        task.update_credit(0);
+        assert_eq!(task.quinn_receive_window, 434);
+        // An eighth of the window applies at once.
+        task.shared.release_credit(128);
+        task.update_credit(0);
+        assert_eq!(task.quinn_receive_window, 562);
+        // Less waits.
+        task.shared.release_credit(127);
+        task.update_credit(0);
+        assert_eq!(task.quinn_receive_window, 562);
+        assert!(task.credit_flush_at.is_some());
+        // A new limit applies at once, the waiting grow included.
+        task.set_limits(ConnLimits::default().with_receive_window(2048));
+        assert_eq!(task.quinn_receive_window, 2048 - 335);
+        assert_eq!(task.credit_flush_at, None);
+    }
+
+    /// A write far larger than a gated window, and within the peer's stream
+    /// flow control.
+    const GATED_WRITE: usize = 1024 * 1024;
+
+    /// A connected client task with an unsent low watermark (CTRL-42), its
+    /// server peer, and client streams.
+    struct GatedPair {
+        client: quinn_proto::Endpoint,
+        task: ConnTask<TokioUdpIo>,
+        server: quinn_proto::Endpoint,
+        accepted: Option<(ConnectionHandle, quinn_proto::Connection)>,
+        streams: Vec<StreamId>,
+    }
+
+    impl GatedPair {
+        fn connected(lowat: u64, streams: usize) -> Self {
+            let (client, task) = client_task();
+            let mut pair = Self {
+                client,
+                task,
+                server: server_endpoint(),
+                accepted: None,
+                streams: Vec::new(),
+            };
+            pair.pump();
+            assert!(!pair.task.conn.is_handshaking());
+            pair.task.limits.unsent_low_watermark = Some(lowat);
+            pair.task.set_limits(ConnLimits {
+                send_window: Some(32 * 1024 * 1024),
+                ..ConnLimits::default()
+            });
+            pair.streams = (0..streams)
+                .map(|_| pair.task.conn.streams().open(Dir::Bi).unwrap())
+                .collect();
+            pair
+        }
+
+        /// Delivers what quinn-proto holds and its ACKs, then runs the
+        /// task's next drive up to its events.
+        fn ack_and_resume(&mut self) {
+            self.pump();
+            self.task.apply_send_window();
+            self.task.process_events();
+        }
+
+        fn pump(&mut self) {
+            pump(
+                &mut self.client,
+                &mut self.task,
+                &mut self.server,
+                &mut self.accepted,
+            );
+        }
+
+        fn write(&mut self, id: StreamId) {
+            self.task.handle_cmd(ConnCmd::Write {
+                id,
+                data: Bytes::from(vec![5; GATED_WRITE]),
+                reply: oneshot::channel().0,
+            });
+        }
+
+        /// Bytes of the [`GATED_WRITE`] on `id` that quinn-proto took.
+        fn taken(&self, id: StreamId) -> u64 {
+            let left = self
+                .task
+                .sends
+                .get(&id)
+                .and_then(|state| state.writes.front())
+                .map_or(0, |write| write.data.len());
+            // Both fit in u64 on supported targets.
+            (GATED_WRITE - left) as u64
+        }
+    }
+
+    /// CTRL-42: quinn-proto takes the congestion window plus the unsent low
+    /// watermark of a large write, and takes more once ACKs free room.
+    #[tokio::test]
+    async fn the_unsent_gate_holds_a_write_to_the_window_plus_the_watermark() {
+        const LOWAT: u64 = 64 * 1024;
+        let mut pair = GatedPair::connected(LOWAT, 1);
+        let id = pair.streams[0];
+        pair.write(id);
+        let window = pair.task.conn.congestion_state().window();
+        assert_eq!(pair.taken(id), window + LOWAT);
+
+        pair.ack_and_resume();
+        assert!(pair.taken(id) > window + LOWAT);
+    }
+
+    /// CTRL-42 with CTRL-40's priorities: writers blocked on the gated send
+    /// window resume highest priority first, whatever order they blocked in.
+    /// CTRL-26, CTRL-42: the gate never lifts quinn-proto's send window
+    /// above the window the pool leased the connection, and a larger lease
+    /// leaves the gate in charge.
+    #[tokio::test]
+    async fn the_unsent_gate_stays_within_the_leased_send_window() {
+        const LOWAT: u64 = 16 * 1024;
+        let mut pair = GatedPair::connected(LOWAT, 1);
+        let gated = pair.task.applied_send_window;
+        assert!(gated < 32 * 1024 * 1024);
+
+        let leased = gated / 2;
+        pair.task.set_limits(ConnLimits {
+            send_window: Some(leased),
+            ..ConnLimits::default()
+        });
+        assert_eq!(pair.task.applied_send_window, leased);
+
+        pair.task.set_limits(ConnLimits {
+            send_window: Some(32 * 1024 * 1024),
+            ..ConnLimits::default()
+        });
+        assert_eq!(pair.task.applied_send_window, gated);
+    }
+
+    #[tokio::test]
+    async fn writers_blocked_on_the_send_window_resume_by_priority() {
+        let mut pair = GatedPair::connected(16 * 1024, 2);
+        let (high, low) = (pair.streams[0], pair.streams[1]);
+        pair.task.handle_cmd(ConnCmd::SetPriority {
+            id: high,
+            priority: 20,
+        });
+        pair.task.handle_cmd(ConnCmd::SetPriority {
+            id: low,
+            priority: -20,
+        });
+        // quinn-proto reports the last-blocked stream first.
+        pair.write(high);
+        pair.write(low);
+        let before = pair.taken(high);
+        assert_eq!(pair.taken(low), 0);
+
+        pair.ack_and_resume();
+        assert!(pair.taken(high) > before);
+        assert_eq!(pair.taken(low), 0);
     }
 
     /// ADM-13: closing stops every receive half that may buffer data, the
@@ -1695,7 +2757,7 @@ mod tests {
             task.shared
                 .socket_queued_bytes
                 .fetch_add(data.len(), Ordering::Relaxed);
-            tx.send((event, data.len())).unwrap();
+            tx.send((event, data.len(), remote)).unwrap();
         }
         task.drain_datagrams(&mut rx).await;
         assert!(tx.is_closed());
@@ -1743,7 +2805,7 @@ mod tests {
             task.shared
                 .socket_queued_bytes
                 .fetch_add(charged, Ordering::Relaxed);
-            tx.send((event, charged)).unwrap();
+            tx.send((event, charged, remote)).unwrap();
         }
 
         task.close(VarInt::from_u32(0), Bytes::from_static(b"test"));

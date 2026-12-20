@@ -431,8 +431,8 @@ impl HarnessConfig {
             request_timeout: Duration::from_secs(60),
             status_refresh_interval: Duration::from_millis(200),
             peer_limits: ServicePeerLimits {
-                max_inbound_peers: self.seeds.saturating_add(1),
-                max_outbound_peers: self.seeds.saturating_add(1),
+                max_inbound_peers: Some(self.seeds.saturating_add(1)),
+                max_outbound_peers: Some(self.seeds.saturating_add(1)),
                 inbound_queue_depth: usize::from(self.max_inflight).saturating_mul(2).max(128),
                 outbound_queue_depth: usize::from(self.max_inflight).saturating_mul(2).max(128),
                 ..ServicePeerLimits::default()
@@ -668,6 +668,9 @@ async fn drive_mock_block_sync_actions(
                         .expect("synthetic submitted block has height");
                     let outcome = apply.apply(&block);
                     if outcome.result == BlockApplyResult::Committed {
+                        // The driver takes a committed block out of the
+                        // pipeline before it reports the commit.
+                        block.leave_pipeline();
                         if let Some(size) = corpus.size_at(height) {
                             stats.record_commit(height, size);
                         }
@@ -776,6 +779,7 @@ fn synthetic_block_at_height(
         | Transaction::V4 { inputs, .. }
         | Transaction::V5 { inputs, .. } => &mut inputs[0],
         Transaction::V6 { inputs, .. } => &mut inputs[0],
+        Transaction::V7 { .. } => unreachable!("template blocks are pre-v7"),
     };
     match input {
         transparent::Input::Coinbase {
@@ -796,7 +800,8 @@ fn synthetic_block_at_height(
             | Transaction::V3 { lock_time, .. }
             | Transaction::V4 { lock_time, .. }
             | Transaction::V5 { lock_time, .. }
-            | Transaction::V6 { lock_time, .. } => lock_time,
+            | Transaction::V6 { lock_time, .. }
+            | Transaction::V7 { lock_time, .. } => lock_time,
         };
         *lock_time = LockTime::Height(block::Height(
             u32::try_from(index)

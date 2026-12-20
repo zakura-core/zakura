@@ -21,10 +21,10 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::broadcast,
     task::JoinError,
-    time::{error, timeout, Instant},
+    time::{error, timeout, timeout_at, Instant},
 };
 use tokio_stream::wrappers::IntervalStream;
-use tokio_util::codec::Framed;
+use tokio_util::{codec::Framed, task::AbortOnDropHandle};
 use tower::Service;
 use tracing::Instrument;
 use tracing::{span, Level, Span};
@@ -42,13 +42,17 @@ use crate::{
     inbound_resources::{InboundBudget, TCP_INBOUND_RETAINED_BYTES},
     meta_addr::MetaAddrChange,
     peer::{
-        CancelHeartbeatTask, Client, ClientRequest, Connection, ConnectionRequests, ErrorSlot,
-        HandshakeError, MinimumPeerVersion, PeerError,
+        gossip_trace::{LegacyGossipTrace, PeerGossipTrace},
+        AnnouncedBlocks, BlockAnnouncementHook, CancelHeartbeatTask, Client, ClientRequest,
+        Connection, ConnectionAnnouncements, ConnectionRequests, ErrorSlot, HandshakeError,
+        MinimumPeerVersion, PeerError, TcpWarmup,
     },
-    peer_registry::PeerRegistry,
+    peer_registry::{trace_user_agent, PeerRegistry},
     peer_set::{ConnectionTracker, InventoryChange},
     protocol::{
-        external::{canonical_ip, types::*, AddrInVersion, Codec, InventoryHash, Message},
+        external::{
+            canonical_ip, types::*, AddrInVersion, BlockChecksums, Codec, InventoryHash, Message,
+        },
         internal::{Request, Response},
     },
     types::MetaAddr,
@@ -58,7 +62,8 @@ use crate::{
         P2P_V2_UPGRADE_COMMAND, PRELUDE_MAGIC,
     },
     zakura::{ZakuraHandshakeConnector, ZakuraRejectReason, ZakuraUpgradeOutcome},
-    BannedIps, BoxError, Config, PeerSocketAddr, VersionMessage,
+    BannedIps, BoxError, Config, MisbehaviorReporter, PeerSocketAddr, UnconditionalPeers,
+    VersionMessage,
 };
 
 #[cfg(test)]
@@ -99,8 +104,24 @@ where
     /// Funds decoded TCP payloads across this node's connections.
     inbound_budget: InboundBudget,
 
+    /// Lets this node's connections reuse checksums of blocks they send.
+    block_checksums: BlockChecksums,
+
     /// The live ban list, rechecked by each connection before it writes a block advert.
     bans: BannedIps,
+
+    /// Records misbehavior that a connection detects before its messages reach a service.
+    misbehavior: MisbehaviorReporter,
+
+    /// Warms each new connection's send direction, if warm-up is enabled.
+    tcp_warmup: Option<TcpWarmup>,
+
+    /// Records block announcements and block serving on each connection, when the node
+    /// writes trace files.
+    gossip_trace: LegacyGossipTrace,
+
+    /// Tells the node about blocks peers newly announce.
+    block_announcement_hook: BlockAnnouncementHook,
 
     parent_span: Span,
 }
@@ -149,7 +170,12 @@ where
             peer_registry: self.peer_registry.clone(),
             protected_peer_ips: self.protected_peer_ips.clone(),
             inbound_budget: self.inbound_budget.clone(),
+            block_checksums: self.block_checksums.clone(),
             bans: self.bans.clone(),
+            misbehavior: self.misbehavior.clone(),
+            tcp_warmup: self.tcp_warmup.clone(),
+            gossip_trace: self.gossip_trace.clone(),
+            block_announcement_hook: self.block_announcement_hook.clone(),
             parent_span: self.parent_span.clone(),
         }
     }
@@ -277,7 +303,7 @@ impl ConnectedAddr {
     /// Returns a new outbound connected addr via `proxy`.
     ///
     /// `local_addr` is the ephemeral local address of the connection.
-    #[allow(unused)]
+    #[cfg(test)]
     pub fn new_outbound_proxy(proxy: SocketAddr, local_addr: SocketAddr) -> ConnectedAddr {
         OutboundProxy {
             proxy_addr: proxy,
@@ -289,7 +315,7 @@ impl ConnectedAddr {
     //
     // TODO: distinguish between direct listeners and proxy listeners in the
     //       rest of zakura-network
-    #[allow(unused)]
+    #[cfg(test)]
     pub fn new_inbound_proxy(proxy: SocketAddr) -> ConnectedAddr {
         InboundProxy {
             transient_addr: proxy,
@@ -507,7 +533,10 @@ where
     peer_registry: Option<PeerRegistry>,
     protected_peer_ips: Option<Arc<HashSet<IpAddr>>>,
     latest_chain_tip: C,
-    bans: Option<BannedIps>,
+    misbehavior: Option<MisbehaviorReporter>,
+    tcp_warmup: Option<TcpWarmup>,
+    block_checksums: Option<BlockChecksums>,
+    block_announcement_hook: Option<BlockAnnouncementHook>,
 }
 
 impl<S, C> Builder<S, C>
@@ -592,7 +621,10 @@ where
             zakura_handshake_connector: self.zakura_handshake_connector,
             peer_registry: self.peer_registry,
             protected_peer_ips: self.protected_peer_ips,
-            bans: self.bans,
+            misbehavior: self.misbehavior,
+            tcp_warmup: self.tcp_warmup,
+            block_checksums: self.block_checksums,
+            block_announcement_hook: self.block_announcement_hook,
         }
     }
 
@@ -622,11 +654,43 @@ where
         self
     }
 
-    /// Share the live ban list with connection advert delivery. Optional.
+    /// Report peer misbehavior that connections detect to `misbehavior`, and check block
+    /// adverts against its live ban list when they are written. Optional.
     ///
-    /// If this is unset, block adverts are not checked against bans when they are written.
-    pub fn with_bans(mut self, bans: BannedIps) -> Self {
-        self.bans = Some(bans);
+    /// If this is unset, connections score misbehavior in a ban list of their own, which
+    /// nothing else reads.
+    pub fn with_misbehavior(mut self, misbehavior: MisbehaviorReporter) -> Self {
+        self.misbehavior = Some(misbehavior);
+        self
+    }
+
+    /// Warm each new connection's send direction with padded pings. Optional.
+    ///
+    /// If this is unset or `None`, connections are not warmed.
+    pub fn with_tcp_warmup(mut self, tcp_warmup: Option<TcpWarmup>) -> Self {
+        self.tcp_warmup = tcp_warmup;
+        self
+    }
+
+    /// Share `block_checksums` with the connections this handshake creates, so they reuse
+    /// checksums that block advertisement precomputed. Optional.
+    ///
+    /// If this is unset, the connections share checksums only with each other.
+    pub(crate) fn with_block_checksums(mut self, block_checksums: BlockChecksums) -> Self {
+        self.block_checksums = Some(block_checksums);
+        self
+    }
+
+    /// Call `block_announcement_hook` for each block a peer announces in a single-block `inv`,
+    /// and for the block header that starts each `block` message, at most a few times per
+    /// connection per window. Optional.
+    ///
+    /// If this is unset, neither is passed on.
+    pub fn with_block_announcement_hook(
+        mut self,
+        block_announcement_hook: BlockAnnouncementHook,
+    ) -> Self {
+        self.block_announcement_hook = Some(block_announcement_hook);
         self
     }
 
@@ -650,6 +714,9 @@ where
             let (tx, _) = broadcast::channel(100);
             tx
         });
+        let misbehavior = self.misbehavior.unwrap_or_else(|| {
+            MisbehaviorReporter::new(BannedIps::default(), UnconditionalPeers::default())
+        });
         let address_book_updater = self.address_book_updater.unwrap_or_else(|| {
             // No `AddressBookUpdater` for timestamp collection was passed, so create a stub
             // channel. Dropping the receiver means sends will fail, but we don't care.
@@ -658,13 +725,12 @@ where
         });
         let nonces = Arc::new(futures::lock::Mutex::new(IndexSet::new()));
         let user_agent = self.user_agent.unwrap_or_default();
-        let our_services = configured_advertised_services(
-            &config,
-            self.our_services.unwrap_or_else(PeerServices::empty),
-        );
+        let our_services =
+            config.handshake_services(self.our_services.unwrap_or_else(PeerServices::empty));
         let relay = self.relay.unwrap_or(false);
         let network = config.network.clone();
         let minimum_peer_version = MinimumPeerVersion::new(self.latest_chain_tip, &network);
+        let gossip_trace = LegacyGossipTrace::new(&config);
 
         Ok(Handshake {
             config,
@@ -680,7 +746,12 @@ where
             peer_registry: self.peer_registry,
             protected_peer_ips: self.protected_peer_ips.unwrap_or_default(),
             inbound_budget: InboundBudget::new(TCP_INBOUND_RETAINED_BYTES),
-            bans: self.bans.unwrap_or_default(),
+            block_checksums: self.block_checksums.unwrap_or_default(),
+            bans: misbehavior.bans(),
+            misbehavior,
+            tcp_warmup: self.tcp_warmup,
+            gossip_trace,
+            block_announcement_hook: self.block_announcement_hook.unwrap_or_default(),
             parent_span: Span::current(),
         })
     }
@@ -708,33 +779,22 @@ where
             peer_registry: None,
             protected_peer_ips: None,
             latest_chain_tip: NoChainTip,
-            bans: None,
+            misbehavior: None,
+            tcp_warmup: None,
+            block_checksums: None,
+            block_announcement_hook: None,
         }
     }
 }
 
-/// Return the services Zakura should advertise for this handshake.
-fn configured_advertised_services(config: &Config, mut services: PeerServices) -> PeerServices {
-    services.remove(PeerServices::NODE_P2P_V2);
-
-    if config.v2_p2p() {
-        services |= PeerServices::NODE_P2P_V2;
-    }
-
-    services
-}
-
-fn inbound_error_address_change(
-    addr: PeerSocketAddr,
-    remote_services: PeerServices,
-    error: &SerializationError,
-) -> MetaAddrChange {
+/// Returns the misbehavior score of an inbound message that failed to deserialize.
+fn inbound_error_misbehavior_score(error: &SerializationError) -> u32 {
     // Strict parsing rejects this fault before semantic verification can assign
     // its existing ban score, so preserve the same peer penalty here.
     if matches!(error, SerializationError::NonCanonicalShieldedProofSize) {
-        MetaAddr::new_misbehavior(addr, constants::MAX_PEER_MISBEHAVIOR_SCORE)
+        constants::MAX_PEER_MISBEHAVIOR_SCORE
     } else {
-        MetaAddr::new_errored(addr, remote_services)
+        0
     }
 }
 
@@ -1046,7 +1106,10 @@ where
 /// peers continue over Zakura. Any neutral problem (no local endpoint, malformed
 /// or rejected prelude) returns [`ZakuraUpgradeOutcome::Rejected`] with
 /// [`ZakuraRejectReason::TemporaryUnavailable`], so the caller keeps the legacy
-/// connection instead.
+/// connection instead. So does a native connection that hasn't registered by
+/// `handoff_deadline`, which comes before the handshake times out; see
+/// [`constants::ZAKURA_UPGRADE_FALLBACK_MARGIN`].
+#[allow(clippy::too_many_arguments)]
 async fn upgrade_to_zakura_handshake<PeerTransport>(
     peer_conn: &mut Framed<PeerTransport, Codec>,
     connection_info: &ConnectionInfo,
@@ -1055,6 +1118,7 @@ async fn upgrade_to_zakura_handshake<PeerTransport>(
     zakura_handshake_connector: Option<ZakuraHandshakeConnector>,
     peer_registry: Option<&PeerRegistry>,
     address_book_updater: &tokio::sync::mpsc::Sender<MetaAddrChange>,
+    handoff_deadline: Instant,
 ) -> Result<ZakuraUpgradeOutcome, HandshakeError>
 where
     PeerTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1077,6 +1141,7 @@ where
             &connector,
             peer_registry,
             address_book_updater,
+            node_config.expose_peer_addresses,
         );
         return Ok(outcome);
     }
@@ -1107,7 +1172,7 @@ where
             nonces,
             local_node_id,
             local_direct_addresses,
-            ResponderRegistrationWait::Production,
+            handoff_deadline,
         )
         .await?
     } else {
@@ -1118,6 +1183,7 @@ where
             nonces,
             local_node_id,
             local_direct_addresses,
+            handoff_deadline,
         )
         .await?
     };
@@ -1167,6 +1233,7 @@ where
         &connector,
         peer_registry,
         address_book_updater,
+        node_config.expose_peer_addresses,
     );
 
     Ok(outcome)
@@ -1180,10 +1247,20 @@ fn record_zakura_upgrade(
     connector: &ZakuraHandshakeConnector,
     peer_registry: Option<&PeerRegistry>,
     address_book_updater: &tokio::sync::mpsc::Sender<MetaAddrChange>,
+    expose_peer_addresses: bool,
 ) {
     let ZakuraUpgradeOutcome::Upgraded { peer_id, conn_id } = outcome else {
         return;
     };
+
+    // Zakura trace rows name a peer only by its label, so this is where its address and
+    // software version are tied to that label.
+    connector.trace_upgraded_peer(
+        peer_id,
+        &connected_addr.addr_label(expose_peer_addresses),
+        &trace_user_agent(&connection_info.remote.user_agent),
+        connected_addr.is_inbound(),
+    );
 
     if let (Some(peer_registry), Some(peer)) = (
         peer_registry,
@@ -1229,7 +1306,8 @@ fn neutral_upgrade_fallback() -> ZakuraUpgradeOutcome {
 /// The TCP initiator side of the legacy Zakura upgrade prelude exchange.
 ///
 /// Sends our [`P2pV2UpgradeInit`], reads the responder's [`P2pV2UpgradeAccept`],
-/// and dials the responder's advertised Zakura node address over QUIC.
+/// and dials the responder's advertised Zakura node address over QUIC. A dial
+/// that hasn't registered by `handoff_deadline` keeps the legacy connection.
 async fn run_initiator_upgrade<PeerTransport>(
     peer_conn: &mut Framed<PeerTransport, Codec>,
     connector: &ZakuraHandshakeConnector,
@@ -1237,6 +1315,7 @@ async fn run_initiator_upgrade<PeerTransport>(
     nonces: ZakuraLegacyNonces,
     local_node_id: Vec<u8>,
     local_direct_addresses: Vec<Vec<u8>>,
+    handoff_deadline: Instant,
 ) -> Result<ZakuraUpgradeOutcome, HandshakeError>
 where
     PeerTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1286,13 +1365,19 @@ where
     // Dial the responder's Zakura endpoint over QUIC and wait for the local
     // supervisor to register a usable outbound handle before dropping the
     // legacy connection.
-    let handoff = connector
-        .spawn_zakura_dial_to_hints_and_wait(
+    // The deadline also covers the registration setup, which can wait for the
+    // supervisor's lock.
+    let handoff = timeout_at(
+        handoff_deadline,
+        connector.spawn_zakura_dial_to_hints_and_wait(
             &peer_id,
             &accept.iroh_node_id,
             &accept.iroh_direct_addresses,
-        )
-        .await;
+            handoff_deadline.saturating_duration_since(Instant::now()),
+        ),
+    )
+    .await
+    .unwrap_or(crate::zakura::ZakuraNativeHandoff::Failed);
     match handoff {
         crate::zakura::ZakuraNativeHandoff::Registered(conn_id) => {
             Ok(ZakuraUpgradeOutcome::Upgraded { peer_id, conn_id })
@@ -1304,36 +1389,12 @@ where
     }
 }
 
-/// Selects the registration wait used by the responder upgrade path.
-enum ResponderRegistrationWait {
-    Production,
-    #[cfg(test)]
-    TestTimeout(Duration),
-}
-
-impl ResponderRegistrationWait {
-    async fn wait(
-        self,
-        connector: &ZakuraHandshakeConnector,
-        peer_id: &ZakuraPeerId,
-    ) -> crate::zakura::ZakuraNativeHandoff {
-        match self {
-            Self::Production => connector.wait_for_zakura_registration(peer_id).await,
-            #[cfg(test)]
-            Self::TestTimeout(timeout) => {
-                tokio::time::timeout(timeout, connector.wait_for_zakura_registration(peer_id))
-                    .await
-                    .unwrap_or(crate::zakura::ZakuraNativeHandoff::Failed)
-            }
-        }
-    }
-}
-
 /// The TCP responder side of the legacy Zakura upgrade prelude exchange.
 ///
 /// Reads the initiator's [`P2pV2UpgradeInit`] and replies with our
 /// [`P2pV2UpgradeAccept`], advertising our Zakura node address so the initiator
-/// can dial us. Our iroh router accepts that inbound dial separately.
+/// can dial us. Our iroh router accepts that inbound dial separately. A dial
+/// that hasn't registered by `handoff_deadline` keeps the legacy connection.
 async fn run_responder_upgrade<PeerTransport>(
     peer_conn: &mut Framed<PeerTransport, Codec>,
     connector: &ZakuraHandshakeConnector,
@@ -1341,7 +1402,7 @@ async fn run_responder_upgrade<PeerTransport>(
     nonces: ZakuraLegacyNonces,
     local_node_id: Vec<u8>,
     local_direct_addresses: Vec<Vec<u8>>,
-    registration_wait: ResponderRegistrationWait,
+    handoff_deadline: Instant,
 ) -> Result<ZakuraUpgradeOutcome, HandshakeError>
 where
     PeerTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1401,7 +1462,18 @@ where
     // and then never completes the native dial would make us discard a working
     // legacy connection with no Zakura replacement. This mirrors the initiator's
     // `spawn_zakura_dial_to_hints_and_wait` hand-off wait.
-    match registration_wait.wait(connector, &peer_id).await {
+    // The deadline also covers the registration setup, which can wait for the
+    // supervisor's lock.
+    let handoff = timeout_at(
+        handoff_deadline,
+        connector.wait_for_zakura_registration(
+            &peer_id,
+            handoff_deadline.saturating_duration_since(Instant::now()),
+        ),
+    )
+    .await
+    .unwrap_or(crate::zakura::ZakuraNativeHandoff::Failed);
+    match handoff {
         crate::zakura::ZakuraNativeHandoff::Registered(conn_id) => {
             Ok(ZakuraUpgradeOutcome::Upgraded { peer_id, conn_id })
         }
@@ -1522,6 +1594,11 @@ where
     ///
     /// Used to limit the number of open connections in Zebra.
     pub connection_tracker: ConnectionTracker,
+
+    /// When the handshake must have finished, usually [`constants::HANDSHAKE_TIMEOUT`]
+    /// after the caller started. The outbound connector sets it before its TCP
+    /// connect, so the connect and the handshake share one budget.
+    pub deadline: Instant,
 }
 
 impl<S, PeerTransport, C> Service<HandshakeRequest<PeerTransport>> for Handshake<S, C>
@@ -1545,8 +1622,10 @@ where
             data_stream,
             connected_addr,
             connection_tracker,
+            deadline: handshake_deadline,
         } = req;
         let inbound_budget = self.inbound_budget.clone();
+        let block_checksums = self.block_checksums.clone();
 
         let addr_label = connected_addr.addr_label(self.config.expose_peer_addresses);
         let negotiator_span = debug_span!(
@@ -1570,12 +1649,16 @@ where
         let inbound_service = self.inbound_service.clone();
         let address_book_updater = self.address_book_updater.clone();
         let inv_collector = self.inv_collector.clone();
+        let gossip_trace = self.gossip_trace.clone();
+        let block_announcement_hook = self.block_announcement_hook.clone();
         let config = self.config.clone();
         let user_agent = self.user_agent.clone();
         let our_services = self.our_services;
         let relay = self.relay;
         let minimum_peer_version = self.minimum_peer_version.clone();
         let bans = self.bans.clone();
+        let misbehavior = self.misbehavior.clone();
+        let tcp_warmup = self.tcp_warmup.clone();
         let zakura_handshake_connector = self.zakura_handshake_connector.clone();
         let peer_registry = self.peer_registry.clone();
 
@@ -1583,6 +1666,10 @@ where
         // Computed here (not in the future) so only the resulting `bool` is moved
         // into the handshake task.
         let is_protected_peer = connected_addr.is_protected_peer(&self.protected_peer_ips);
+
+        let handoff_deadline = handshake_deadline
+            .checked_sub(constants::ZAKURA_UPGRADE_FALLBACK_MARGIN)
+            .unwrap_or(handshake_deadline);
 
         // # Security
         //
@@ -1600,7 +1687,10 @@ where
 
             let mut peer_conn = Framed::new(
                 data_stream,
-                Codec::builder().for_network(&config.network).finish(),
+                Codec::builder()
+                    .for_network(&config.network)
+                    .with_block_checksums(block_checksums)
+                    .finish(),
             );
             let mut connection_tracker = connection_tracker;
 
@@ -1671,6 +1761,7 @@ where
                     zakura_handshake_connector,
                     peer_registry.as_ref(),
                     &address_book_updater,
+                    handoff_deadline,
                 )
                 .boxed()
                 .await
@@ -1732,6 +1823,10 @@ where
             let bare_codec = peer_conn.codec_mut();
             bare_codec.reconfigure_version(connection_info.negotiated_version);
             bare_codec.reconfigure_full_body_len();
+            // One allowance for this connection, shared by its decoder and its message filter.
+            // The decoder reports block headers only now that the handshake is done.
+            let block_announcements = block_announcement_hook.for_connection();
+            bare_codec.report_block_headers_to(block_announcements.block_header_hook());
 
             debug!("constructing client, spawning server");
 
@@ -1742,6 +1837,8 @@ where
             // Bound pending adverts; slow peers can catch up through later tip gossip.
             let (block_advert_tx, block_advert_rx) =
                 tokio::sync::mpsc::channel(super::block_gossip::BLOCK_ADVERT_QUEUE);
+            let (warmup_tx, warmup_rx) =
+                tokio::sync::mpsc::channel(super::tcp_warmup::WARMUP_QUEUE);
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let error_slot = ErrorSlot::default();
 
@@ -1776,12 +1873,28 @@ where
             // (This significantly improves performance, by reducing time system calls.)
             let inbound_ts_collector = address_book_updater.clone();
             let inbound_inv_collector = inv_collector.clone();
+            // Block gossip skips this peer for the blocks it announces to us.
+            let announced_blocks = AnnouncedBlocks::default();
+            let inbound_announced_blocks = announced_blocks.clone();
+            let gossip_trace = gossip_trace.for_peer(&connected_addr);
+            let connection_id = gossip_trace.connection_id();
+            let peer_registry_updater = peer_registry_updater
+                .map(|updater| updater.with_delivery_trace(gossip_trace.delivery_trace()));
+            let inbound_gossip_trace = gossip_trace.clone();
             let ts_inner_conn_span = connection_span.clone();
             let inv_inner_conn_span = connection_span.clone();
             let peer_rx = peer_rx
                 .then(move |msg| {
                     // Add a metric for inbound messages and errors.
                     // Fire a timestamp or failure event.
+                    // Reporting misbehavior doesn't wait, so it happens before the
+                    // timestamp collector send.
+                    if let (Err(err), Some(book_addr)) =
+                        (&msg, connected_addr.get_address_book_addr())
+                    {
+                        misbehavior.report(book_addr, inbound_error_misbehavior_score(err));
+                    }
+
                     let inbound_ts_collector = inbound_ts_collector.clone();
                     let span =
                         debug_span!(parent: ts_inner_conn_span.clone(), "inbound_ts_collector");
@@ -1803,7 +1916,7 @@ where
                             Err(err) => {
                                 metrics::counter!(
                                     "zakura.net.in.errors",
-                                    "error" => err.to_string(),
+                                    "error" => serialization_error_metric_label(err),
                                 )
                                 .increment(1);
 
@@ -1814,11 +1927,7 @@ where
                                 // - the number of connections is limited
                                 // - after the first error, the peer is disconnected
                                 if let Some(book_addr) = connected_addr.get_address_book_addr() {
-                                    let change = inbound_error_address_change(
-                                        book_addr,
-                                        remote_services,
-                                        err,
-                                    );
+                                    let change = MetaAddr::new_errored(book_addr, remote_services);
                                     let _ = inbound_ts_collector.send(change).await;
                                 }
                             }
@@ -1827,11 +1936,18 @@ where
                     }
                     .instrument(span)
                 })
-                .then(move |msg| {
-                    let inbound_inv_collector = inbound_inv_collector.clone();
+                .map(move |msg| {
                     let span = debug_span!(parent: inv_inner_conn_span.clone(), "inventory_filter");
-                    register_inventory_status(msg, connected_addr, inbound_inv_collector)
-                        .instrument(span)
+                    span.in_scope(|| {
+                        register_inventory_status(
+                            msg,
+                            connected_addr,
+                            &inbound_inv_collector,
+                            &inbound_announced_blocks,
+                            &block_announcements,
+                            &inbound_gossip_trace,
+                        )
+                    })
                 })
                 .boxed();
 
@@ -1867,6 +1983,7 @@ where
                 ConnectionRequests {
                     client_rx: server_rx,
                     block_advert_rx,
+                    warmup_rx,
                     minimum_peer_version,
                     bans,
                 },
@@ -1877,7 +1994,9 @@ where
                 addr_label,
                 alternate_addrs.collect(),
                 inbound_budget,
-            );
+            )
+            .with_gossip_trace(gossip_trace)
+            .with_delivery_samples(peer_registry_updater.clone());
 
             let block_uploads = server.block_uploads.clone();
             let request_slot = server.request_slot.clone();
@@ -1892,6 +2011,19 @@ where
                 .boxed(),
             );
 
+            // The warm-up task ends by itself when the connection closes its warm-up channel.
+            if let (Some(tcp_warmup), Some(peer_addr)) =
+                (tcp_warmup, connected_addr.get_transient_addr())
+            {
+                tokio::spawn(
+                    tcp_warmup
+                        .run(canonical_ip(peer_addr.ip()), warmup_tx)
+                        .instrument(
+                            tracing::debug_span!(parent: connection_span.clone(), "tcp_warmup"),
+                        ),
+                );
+            }
+
             let heartbeat_task = tokio::spawn(
                 send_periodic_heartbeats_with_shutdown_handle(
                     connected_addr,
@@ -1905,10 +2037,12 @@ where
             );
 
             let client = Client {
+                announced_blocks,
                 block_uploads,
                 request_slot,
                 peer_registry_updater: client_peer_registry_updater,
                 connection_info,
+                connection_id,
                 shutdown_tx: Some(shutdown_tx),
                 server_tx,
                 block_advert_tx,
@@ -1922,10 +2056,11 @@ where
         };
 
         // Correctness: As a defence-in-depth against hangs, wrap the entire handshake in a timeout.
-        let fut = timeout(constants::HANDSHAKE_TIMEOUT, fut);
+        let fut = timeout_at(handshake_deadline, fut);
 
-        // Spawn a new task to drive this handshake, forwarding panics to the calling task.
-        tokio::spawn(erased(fut.instrument(negotiator_span)))
+        // Keep the spawned handshake owned by its caller. Dropping a timed-out
+        // connector must also release the inner handshake's stream and tracker.
+        AbortOnDropHandle::new(tokio::spawn(erased(fut.instrument(negotiator_span))))
             .map(
                 |join_result: Result<
                     Result<Result<Client, HandshakeError>, error::Elapsed>,
@@ -1947,12 +2082,57 @@ where
     }
 }
 
+/// Returns a bounded serialization error label without error details.
+fn serialization_error_metric_label(error: &SerializationError) -> &'static str {
+    match error {
+        SerializationError::Io(_) => "io",
+        SerializationError::Parse(_) => "parse",
+        SerializationError::NonCanonicalShieldedProofSize => "non_canonical_shielded_proof_size",
+        SerializationError::Utf8Error(_) => "utf8_error",
+        SerializationError::TryFromSliceError(_) => "try_from_slice_error",
+        SerializationError::TryFromIntError(_) => "try_from_int_error",
+        SerializationError::FromHexError(_) => "from_hex_error",
+        SerializationError::Amount { .. } => "amount",
+        SerializationError::BadTransactionBalance => "bad_transaction_balance",
+        SerializationError::Script(_) => "script",
+        SerializationError::Opcode(_) => "opcode",
+        SerializationError::Num(_) => "num",
+    }
+}
+
 /// Register any advertised or missing inventory in `msg` for `connected_addr`.
-pub(crate) async fn register_inventory_status(
+///
+/// Also records the blocks this peer announces in `announced_blocks`, so block gossip can skip
+/// a peer that already has the block. Unlike the inventory registry, this covers every block
+/// `inv`, solicited or not, and connections without a transient address. Requests for block
+/// bodies withdraw the peer's earlier claim to have those blocks.
+///
+/// An `inv` that names exactly one block is a new block announcement, and is passed to
+/// `block_announcements` and written to `gossip_trace`. One that names several is the answer to
+/// a query.
+pub(crate) fn register_inventory_status(
     msg: Result<Message, SerializationError>,
     connected_addr: ConnectedAddr,
-    inv_collector: broadcast::Sender<InventoryChange>,
+    inv_collector: &broadcast::Sender<InventoryChange>,
+    announced_blocks: &AnnouncedBlocks,
+    block_announcements: &ConnectionAnnouncements,
+    gossip_trace: &PeerGossipTrace,
 ) -> Result<Message, SerializationError> {
+    match &msg {
+        Ok(Message::Inv(items)) => {
+            announced_blocks.record(items.iter().filter_map(InventoryHash::block_hash));
+            if let [InventoryHash::Block(hash)] = items[..] {
+                block_announcements.announce(hash);
+                gossip_trace.block_inv_received(hash);
+            }
+        }
+        // A request for the body or a missing response contradicts an earlier announcement.
+        Ok(Message::GetData(items) | Message::NotFound(items)) => {
+            announced_blocks.forget(items.iter().filter_map(InventoryHash::block_hash));
+        }
+        _ => {}
+    }
+
     match (&msg, connected_addr.get_transient_addr()) {
         (Ok(Message::Inv(advertised)), Some(transient_addr)) => {
             // We ignore inventory messages with more than one
@@ -2164,6 +2344,7 @@ async fn send_one_heartbeat(
     let request = Request::Ping(Nonce::default());
     tracing::trace!(?request, "queueing heartbeat request");
     match server_tx.try_send(ClientRequest {
+        advertised_block: None,
         request,
         tx,
         // we're not requesting inventory, so we don't need to update the registry

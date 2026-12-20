@@ -6,11 +6,20 @@
 //! setup history. [`AdversarySpec`] can keep it from announcing, so the node
 //! never subscribes, or from serving, so the node's subscription stays live
 //! with its credit unspent. An act is offered only once its setup history
-//! is done ([`Adversary::wake`]). When it runs, it asserts its precondition
+//! is done ([`Adversary::wake`]). When it runs, it checks its precondition
 //! from the models again, computes its boundary from the models' state at
 //! that moment, and checks that the models give the frame exactly the label
 //! set the act is for before sending it. A frame with a fault is labelled
 //! on a copy of the models, so it changes no model state.
+//!
+//! A frame can arrive between the offer and the run and end the
+//! precondition. Then the act is skipped: it sends nothing and the peer
+//! logs [`crate::Observation::ActSkipped`]. An act that ran logs
+//! [`crate::Observation::ActRan`] once its frames are written. A witness
+//! test fails unless its acts ran (see `witness::acts_ran`). A fuzz
+//! campaign sees a skipped act as not covered: no frame, so the properties
+//! it targets stay not applicable. A frame the act can't build or label
+//! still fails the run.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -18,10 +27,10 @@ use serde::{Deserialize, Serialize};
 use zakura_chain::block;
 use zakura_network::zakura::{
     v9::{
-        Cursor, HeadersOutcome, HeadersOutcomeCode, Message, Operation, RegtestMessage, Status,
-        SubscribeHeaders,
+        Cursor, Headers, HeadersOutcome, HeadersOutcomeCode, Message, Operation, RegtestMessage,
+        Status, SubscribeHeaders,
     },
-    AuxSchema, Credit,
+    AuxSchema, Credit, HeaderEntry, MessageRole,
 };
 use zakura_rt::time::Instant;
 
@@ -88,6 +97,14 @@ impl Row {
             .expect("header sync has every row")
     }
 
+    /// The credit window of the row's subscription role.
+    fn window(self) -> Credit {
+        let MessageRole::Subscription { credit, .. } = self.rule().role else {
+            panic!("{} isn't a subscription row", self.name());
+        };
+        credit
+    }
+
     /// Whether the row answers a subscription the node opened.
     fn answers(self) -> bool {
         matches!(self, Row::Headers | Row::HeadersOutcome)
@@ -141,13 +158,18 @@ pub enum ContentRule {
     /// A page whose first header doesn't link to its parent: a fixture
     /// header with a byte of its parent hash flipped.
     Linkage,
+    /// A one-header first page from the header below the `Open`'s first
+    /// locator, carrying that locator's own header: a page that ends at a
+    /// locator before the target. Only before the subscription's first page,
+    /// and only when this peer holds that first locator.
+    LowerLocator,
     /// `SubscriptionClosed` before the node sent `Close`.
     OutcomeWindow,
 }
 
 impl ContentRule {
     /// Every rule, by row.
-    pub const ALL: [ContentRule; 10] = [
+    pub const ALL: [ContentRule; 11] = [
         ContentRule::StatusAnchor,
         ContentRule::StatusRetention,
         ContentRule::StatusHeaderCap,
@@ -157,6 +179,7 @@ impl ContentRule {
         ContentRule::OpenLocators,
         ContentRule::OpenCursor,
         ContentRule::Linkage,
+        ContentRule::LowerLocator,
         ContentRule::OutcomeWindow,
     ];
 
@@ -170,7 +193,7 @@ impl ContentRule {
             | ContentRule::StatusSchema
             | ContentRule::StatusCap => Row::Status,
             ContentRule::OpenLocators | ContentRule::OpenCursor => Row::SubscribeHeaders,
-            ContentRule::Linkage => Row::Headers,
+            ContentRule::Linkage | ContentRule::LowerLocator => Row::Headers,
             ContentRule::OutcomeWindow => Row::HeadersOutcome,
         }
     }
@@ -244,6 +267,22 @@ pub enum Act {
     /// after it, once the node has ended the subscription and before the
     /// ending arrives: conformant.
     OutcomeCrossing,
+    /// A `Close` for the [`Act::UnretainedOpen`], sent at the crossing point
+    /// as [`Act::OutcomeCrossing`]'s `Grant` is: conformant, since a `Close`
+    /// may cross the node's ending.
+    CrossingClose,
+    /// A `Grant` adding `objects` and `bytes` of credit to the
+    /// [`Act::UnretainedOpen`], sent at the crossing point as
+    /// [`Act::OutcomeCrossing`]'s is. It's conformant while the `Open`'s
+    /// credit plus the added credit fits the row's window, and `BadCursor`
+    /// above it. The credit must be one the encoder takes: at least a
+    /// grant's minimum, and within the update credit cap.
+    CrossingGrant {
+        /// The objects added.
+        objects: u32,
+        /// The bytes added.
+        bytes: u32,
+    },
     /// A `Grant` acknowledging the last page's cursor with one `field`
     /// changed, so it names no cursor of the subscription's history.
     BadCursor {
@@ -281,6 +320,8 @@ impl Act {
             Act::AfterClose => "after-close",
             Act::UnretainedOpen => "unretained-open",
             Act::OutcomeCrossing => "outcome-crossing",
+            Act::CrossingClose => "crossing-close",
+            Act::CrossingGrant { .. } => "crossing-grant",
             Act::BadCursor { .. } => "bad-cursor",
             Act::StatusBurst => "status-burst",
             Act::BadContent { .. } => "bad-content",
@@ -308,7 +349,23 @@ impl Act {
             | Act::SecondOpen
             | Act::UnretainedOpen
             | Act::OutcomeCrossing
+            | Act::CrossingClose
             | Act::StatusBurst => Labels::NONE,
+            Act::CrossingGrant { objects, bytes } => {
+                let window = Row::SubscribeHeaders.window();
+                // Nothing of the `Open`'s credit was spent or acknowledged,
+                // so the window holds all of it and the added credit.
+                let above = |open: u32, added: u32, limit: u32| {
+                    u64::from(open) + u64::from(added) > u64::from(limit)
+                };
+                if above(ONE_PAGE.objects, objects, window.objects)
+                    || above(ONE_PAGE.bytes, bytes, window.bytes)
+                {
+                    of(Label::BadCursor)
+                } else {
+                    Labels::NONE
+                }
+            }
             Act::Unsolicited { .. } | Act::ExtraEnding | Act::ExtraEndingAhead => {
                 of(Label::Unsolicited)
             }
@@ -336,6 +393,8 @@ impl Act {
             | Act::AfterClose
             | Act::UnretainedOpen
             | Act::OutcomeCrossing
+            | Act::CrossingClose
+            | Act::CrossingGrant { .. }
             | Act::BadCursor { .. } => Row::SubscribeHeaders,
             Act::ExtraEnding | Act::ExtraEndingAhead => Row::HeadersOutcome,
             Act::BadContent { rule } => rule.row(),
@@ -460,6 +519,18 @@ impl Adversary {
             .as_ref()
             .filter(|sub| !sub.ended && !sub.close_sent);
         let ready = match act {
+            // Only the documented first page: none sent yet, from a first
+            // locator this peer holds above genesis.
+            Act::BadContent {
+                rule: ContentRule::LowerLocator,
+            } => node_subscription
+                .filter(|id| {
+                    models
+                        .unspent(SESSION, *id)
+                        .is_some_and(|unspent| unspent.objects >= 1)
+                })
+                .and_then(|id| honest.unserved_first_locator(id))
+                .is_some_and(|first| first > 0),
             _ if act.needs_node_subscription() => node_subscription
                 .and_then(|id| models.unspent(SESSION, id))
                 .is_some_and(|unspent| unspent.objects >= 1),
@@ -484,7 +555,7 @@ impl Adversary {
             | Act::MinPayload {
                 row: Row::SubscribeHeaders,
             } => own.is_some_and(|sub| sub.paged_at.is_some()),
-            Act::OutcomeCrossing => {
+            Act::OutcomeCrossing | Act::CrossingClose | Act::CrossingGrant { .. } => {
                 return self
                     .crossing
                     .filter(|crossing| !crossing.ended)
@@ -499,12 +570,17 @@ impl Adversary {
         ready.then_some(past)
     }
 
-    /// Carries out `act`: asserts its precondition, builds its frames from
+    /// Carries out `act`: checks its precondition, builds its frames from
     /// the models' state now, and labels each, failing unless the models
-    /// give the act's frame exactly its label set.
-    pub(crate) fn act(&mut self, act: Act, honest: &mut Honest) -> Result<Vec<Outgoing>, String> {
+    /// give the act's frame exactly its label set. Returns `None`, sending
+    /// nothing, if the precondition no longer holds (see the module doc).
+    pub(crate) fn act(
+        &mut self,
+        act: Act,
+        honest: &mut Honest,
+    ) -> Result<Option<Vec<Outgoing>>, String> {
         if self.wake(act, honest).is_none() {
-            return Err(format!("{}'s precondition doesn't hold", act.name()));
+            return Ok(None);
         }
         let mut out = Vec::new();
         let frame = match act {
@@ -589,18 +665,16 @@ impl Adversary {
                 }
                 Crafted::of(message)
             }
-            Act::OutcomeCrossing => {
-                let crossing = self.crossing.ok_or("no Open to cross")?;
-                Crafted::of(RegtestMessage::SubscribeHeaders(SubscribeHeaders {
-                    operation: Operation::Grant,
-                    subscription_id: crossing.key,
-                    update_sequence: 1,
-                    initial_target_tip_hash: UNRETAINED,
-                    acknowledged: crossing.start,
-                    locator_hashes: Vec::new(),
-                    added_credit: ONE_PAGE,
-                    tree_aux_schema: AuxSchema::None,
-                }))
+            Act::OutcomeCrossing => Crafted::of(self.crossing_update(Operation::Grant, ONE_PAGE)?),
+            Act::CrossingClose => {
+                let none = Credit {
+                    objects: 0,
+                    bytes: 0,
+                };
+                Crafted::of(self.crossing_update(Operation::Close, none)?)
+            }
+            Act::CrossingGrant { objects, bytes } => {
+                Crafted::of(self.crossing_update(Operation::Grant, Credit { objects, bytes })?)
             }
             Act::BadCursor { field } => {
                 let mut message = honest.update(Some(ONE_PAGE));
@@ -628,7 +702,7 @@ impl Adversary {
                         break;
                     }
                 }
-                return Ok(vec![Outgoing::burst(burst)]);
+                return Ok(Some(vec![Outgoing::burst(burst)]));
             }
             Act::BadContent { rule } => self.bad_content(rule, honest)?,
         };
@@ -641,7 +715,7 @@ impl Adversary {
             sent.withhold();
         }
         out.push(sent);
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// Follows a node frame before the honest script does: a page for one
@@ -663,6 +737,26 @@ impl Adversary {
             }
             _ => {}
         }
+    }
+
+    /// The first update after the [`Act::UnretainedOpen`]: `operation`,
+    /// adding `added`, acknowledging the `Open`'s start cursor.
+    fn crossing_update(
+        &self,
+        operation: Operation,
+        added: Credit,
+    ) -> Result<RegtestMessage, String> {
+        let crossing = self.crossing.ok_or("no Open to cross")?;
+        Ok(RegtestMessage::SubscribeHeaders(SubscribeHeaders {
+            operation,
+            subscription_id: crossing.key,
+            update_sequence: 1,
+            initial_target_tip_hash: UNRETAINED,
+            acknowledged: crossing.start,
+            locator_hashes: Vec::new(),
+            added_credit: added,
+            tree_aux_schema: AuxSchema::None,
+        }))
     }
 
     /// A fresh key for an `Open`.
@@ -901,6 +995,41 @@ impl Adversary {
                 }
                 Ok(Crafted::of(message))
             }
+            ContentRule::LowerLocator => {
+                let (id, _) = live(honest)?;
+                let first = honest.unserved_first_locator(id).ok_or(
+                    "lower-locator: the subscription already has a page, or this peer doesn't \
+                     hold its first locator",
+                )?;
+                let parent = first
+                    .checked_sub(1)
+                    .ok_or("lower-locator: the first locator is genesis")?;
+                let target = honest
+                    .serving
+                    .get(&id)
+                    .ok_or("lower-locator: nothing served")?
+                    .target;
+                let below = honest.chain.at(parent);
+                // The first locator's header is the chain's at that height.
+                let header = usize::try_from(parent)
+                    .ok()
+                    .and_then(|index| honest.chain.headers.get(index))
+                    .ok_or(SHORT_CHAIN)?
+                    .clone();
+                Ok(Crafted::of(RegtestMessage::Headers(Headers {
+                    subscription_id: id,
+                    initial_target_tip_hash: target,
+                    common_ancestor_height: below.height,
+                    common_ancestor_hash: below.hash,
+                    reaches_initial_target: false,
+                    tree_aux_schema: AuxSchema::None,
+                    entries: vec![HeaderEntry {
+                        header,
+                        body_size: 0,
+                        tree_aux: None,
+                    }],
+                })))
+            }
             ContentRule::OutcomeWindow => {
                 let (id, _) = live(honest)?;
                 let closed = ending(honest, id, HeadersOutcomeCode::SubscriptionClosed);
@@ -1070,5 +1199,110 @@ mod tests {
         assert!(long_page.labels().contains(Label::OverCredit));
         assert_eq!(Act::SecondOpen.label(), Label::Conformant);
         assert_eq!(Act::ExtraEnding.label(), Label::Unsolicited);
+    }
+
+    /// A peer holding five headers, with no subscription of its own, and
+    /// an adversary that announces and serves.
+    fn peer() -> (Honest, Adversary) {
+        let fixture = zakura_storage::header::fixture::HeaderFixture::regtest();
+        let spec = crate::peer::HonestSpec {
+            chain: 5,
+            subscribe: None,
+        };
+        let chain = std::sync::Arc::new(crate::peer::HonestChain::new(&fixture, 5));
+        let honest = Honest::with(spec, chain, true, true);
+        let adversary = Adversary::new(AdversarySpec {
+            announce: true,
+            serve: true,
+            withhold: false,
+        });
+        (honest, adversary)
+    }
+
+    /// An act whose precondition no longer holds is skipped: it sends
+    /// nothing and doesn't fail the run.
+    #[test]
+    fn an_expired_act_is_skipped() {
+        let (mut honest, mut adversary) = peer();
+        for act in [Act::AfterClose, Act::SecondOpen, Act::OverLive] {
+            assert!(adversary.wake(act, &honest).is_none(), "{act:?}");
+            assert!(
+                matches!(adversary.act(act, &mut honest), Ok(None)),
+                "{act:?}"
+            );
+        }
+    }
+
+    /// Each crossing act waits for an unretained `Open`, then sends the
+    /// update it names for that `Open`'s subscription: the first after the
+    /// `Open`, acknowledging its start cursor, with the act's operation and
+    /// credit, and labelled as the act says. A `Close` and a `Grant` within
+    /// the window are conformant, and a `Grant` that fills the window on
+    /// top of the `Open`'s page is `BadCursor`.
+    #[test]
+    fn each_crossing_act_sends_its_update() {
+        let window = Row::SubscribeHeaders.window();
+        let none = Credit {
+            objects: 0,
+            bytes: 0,
+        };
+        let cases = [
+            (
+                Act::CrossingClose,
+                Operation::Close,
+                none,
+                Label::Conformant,
+            ),
+            (
+                Act::CrossingGrant {
+                    objects: 2,
+                    bytes: 600,
+                },
+                Operation::Grant,
+                Credit {
+                    objects: 2,
+                    bytes: 600,
+                },
+                Label::Conformant,
+            ),
+            (
+                Act::CrossingGrant {
+                    objects: window.objects,
+                    bytes: window.bytes,
+                },
+                Operation::Grant,
+                window,
+                Label::BadCursor,
+            ),
+        ];
+        for (act, operation, added, label) in cases {
+            let (mut honest, mut adversary) = peer();
+            honest.node_status = Some(honest.chain.status.clone());
+            assert!(adversary.wake(act, &honest).is_none(), "{act:?}");
+            adversary
+                .act(Act::UnretainedOpen, &mut honest)
+                .expect("the unretained Open is labelled conformant")
+                .expect("the node announced and nothing subscribed");
+            let crossing = adversary.crossing.expect("the Open is the crossing's");
+            assert!(adversary.wake(act, &honest).is_some(), "{act:?}");
+            let sent = adversary
+                .act(act, &mut honest)
+                .unwrap_or_else(|error| panic!("{act:?}: {error}"))
+                .unwrap_or_else(|| panic!("{act:?} has an Open to cross"));
+            let intended = RegtestMessage::SubscribeHeaders(SubscribeHeaders {
+                operation,
+                subscription_id: crossing.key,
+                update_sequence: 1,
+                initial_target_tip_hash: UNRETAINED,
+                acknowledged: crossing.start,
+                locator_hashes: Vec::new(),
+                added_credit: added,
+                tree_aux_schema: AuxSchema::None,
+            });
+            assert_eq!(act.label(), label, "{act:?}");
+            assert_eq!(sent.len(), 1, "{act:?}");
+            assert_eq!(sent[0].bytes, Crafted::of(intended).bytes(), "{act:?}");
+            assert_eq!(sent[0].conformant(), label == Label::Conformant, "{act:?}");
+        }
     }
 }

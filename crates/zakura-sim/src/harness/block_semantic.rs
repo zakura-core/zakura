@@ -24,6 +24,7 @@ use super::{
     },
     block_sync::{BlockScenario, MirrorSpec, SequencerPause},
     header_sync::Dialer,
+    ScenarioFamily,
 };
 
 /// The fuzz prefix that draws [`BlockScenario::reset_mid_flight`].
@@ -62,13 +63,16 @@ fn every(kind: BlockKind) -> Select {
     }
 }
 
-/// Relinks `peer` once its connection closes, as a reset closes it.
+/// Relinks `peer` once its session ends, as a reset ends it. A fork's
+/// answer resets only the block-sync session, and production's transport
+/// then reopens it. The in-memory link can't reopen a session, so the
+/// harness links the peer again.
 fn relink(peer: &str) -> ControlStep {
     ControlStep {
         action: ControlAction::Relink {
             peer: peer.to_owned(),
         },
-        when: Some(Trigger::Closed(peer.to_owned())),
+        when: Some(Trigger::SessionEnded(peer.to_owned())),
     }
 }
 
@@ -196,9 +200,11 @@ impl BlockScenario {
     /// 410 blocks, so the node fills its 401-submission window, which
     /// storage holds for 200 s. The 401st submission resets every actor to
     /// a fork from height 1, which detaches the whole window, so the fork's
-    /// bodies wait for room. Mirror reads wait out the first 50 ms. The mirror's
-    /// link closes after its 455th read, relinks, and closes again after its
-    /// 470th. Once it has closed twice and 100 s have
+    /// bodies wait for room. Mirror reads wait out the first 50 ms. The
+    /// fork's answer can end the mirror's block-sync session within a few
+    /// reads of the reset, so the harness relinks the mirror once that
+    /// session ends. Its link then closes after its 455th read, relinks, and
+    /// closes again after its 470th. Once it has closed twice and 100 s have
     /// passed, storage commits the first submission, height 1, which the
     /// fork shares. That frees room beside the waiting fork body at height
     /// 2. Storage fails the 21st admission as retryable, and its verdict
@@ -209,11 +215,15 @@ impl BlockScenario {
     /// reply that follows frees room that must wake the waiting body
     /// (#1523).
     ///
-    /// The teardown ends by step 540,000 on the frontier-first input, after
-    /// which only the mirror's metrics timer runs, so the run stops at
-    /// 580,000 steps instead of the default budget's 837,000. Preemption
-    /// points added to the block path move the mirror's second close, so a
-    /// change there can pass this budget.
+    /// The teardown ends by step 520,000 on the frontier-first input, after
+    /// which only timers run. The run keeps the default budget of 837,000
+    /// steps: a PCT schedule can keep the node syncing past step 600,000, and
+    /// the 60,000-step drain can't finish that work (#2641). The closes count
+    /// mirror reads, and the fork's bodies wait for room, so a schedule can
+    /// also stop the reads short of the second close. A schedule whose
+    /// fork answer leaves the session open stops at the first relink. The
+    /// node then idles until the budget, and the run checks nothing about
+    /// the release.
     pub fn capacity_release() -> Self {
         let mirror = "mirror-0";
         let reads = |count: u32| {
@@ -265,6 +275,7 @@ impl BlockScenario {
                     },
                     when: Some(Trigger::Submitted(Select::nth(BlockKind::Admit, 401))),
                 },
+                relink(mirror),
                 ControlStep {
                     action: ControlAction::Close {
                         peer: mirror.to_owned(),
@@ -283,7 +294,6 @@ impl BlockScenario {
                     when: Some(Trigger::Completed(Select::nth(BlockKind::Apply, 21))),
                 },
             ],
-            steps: Some(580_000),
             ..BlockScenario::default()
         }
     }
@@ -329,16 +339,17 @@ impl BlockScenario {
     /// the sequencer's input queue, which has room for every one. These
     /// padded bodies decode to about their wire size, so the queue's
     /// decoded bodies fill the 512 MiB decoded-byte cap after about 265
-    /// bodies, and the mirror keeps delivering the rest. The node's
-    /// look-ahead limit is 4 GiB: production's 1.5 GiB would stop downloads
-    /// before the cap. The pause lasts 150,000 steps, which outlasts the
-    /// downloads.
+    /// bodies, and the mirror keeps delivering the rest. Only the first 53
+    /// lie inside the commit window. `M = 2 GiB` caps `BlockSync`, which
+    /// funds the bodies above it: nothing commits, so the derived cap would
+    /// stay near its floor and stop downloads before the decoded-byte cap.
+    /// The pause lasts 150,000 steps, which outlasts the downloads.
     pub fn decoded_input_stall() -> Self {
         BlockScenario {
             blocks: 320,
             body_bytes: 2_000_000,
             node_bodies: 2,
-            max_reorder_lookahead_bytes: Some(4 << 30),
+            max_inflight_block_bytes: Some(2 << 30),
             policy: Policy {
                 holds: vec![hold(
                     every(BlockKind::Apply),
@@ -350,6 +361,19 @@ impl BlockScenario {
             sequencer_pause: Some(SequencerPause { steps: 150_000 }),
             ..BlockScenario::default()
         }
+    }
+
+    /// The semantic scenarios' tags, which [`BlockScenario::semantic_drawn`]
+    /// matches.
+    pub fn semantic_families() -> Vec<ScenarioFamily> {
+        vec![
+            ScenarioFamily::new("reset-mid-flight", RESET_MID_FLIGHT_TAG),
+            ScenarioFamily::new("reset-past-tip", RESET_PAST_TIP_TAG),
+            ScenarioFamily::new("stale-beside-current", STALE_BESIDE_CURRENT_TAG),
+            ScenarioFamily::new("capacity-release", CAPACITY_RELEASE_TAG),
+            ScenarioFamily::new("stalled-reset", STALLED_RESET_TAG),
+            ScenarioFamily::new("decoded-input-stall", DECODED_INPUT_STALL_TAG),
+        ]
     }
 
     /// The semantic scenario a fuzz input's 2-byte prefix names, if it

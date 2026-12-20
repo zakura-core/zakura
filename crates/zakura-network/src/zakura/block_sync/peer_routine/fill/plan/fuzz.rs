@@ -1,10 +1,13 @@
 //! Decoder v1 for fill filtering, funding and commit-window geometry.
 //!
-//! Each bounded case varies the probed floor, the items another peer took, and
-//! retry facts. Funding runs through the production queue's take, retained-range
-//! and admission path. The reference derives the charge from the retained run.
-//! Takes hold up to 30 items, so this driver exercises multi-item behavior that
-//! the one-block production cap does not reach.
+//! [`replay_block_fill_bytes`] is a machine target (see
+//! [`machine_test`](crate::zakura::machine_test)). Each bounded case varies the
+//! probed floor, the items another peer took, and retry facts.
+//! [`expected_retry_run`] recomputes the retry filter's run the slow, obvious
+//! way. Funding runs through the production queue's take, retained-range and
+//! admission path, and the checks compare its charge with the run the test
+//! retained. Takes hold up to 30 items, so this driver exercises multi-item
+//! behavior that the one-block production cap does not reach.
 
 use std::sync::Arc;
 
@@ -16,12 +19,12 @@ use super::{
 };
 use crate::zakura::{
     block_sync::{
-        admission::{AdmissionSnapshot, RequestPriority},
+        admission::{floor_rescue_high, AdmissionSnapshot, RequestPriority},
         config::MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES,
         request::BlockSizeEstimate,
         work_queue::{WorkItem, WorkQueue},
-        ZakuraBlockSyncConfig,
     },
+    machine_test::MAX_HISTORY_BYTES,
     transport::ByteBudget,
 };
 
@@ -48,17 +51,15 @@ fn estimate(byte: u8) -> BlockSizeEstimate {
 }
 
 /// Fund `keep` of the items above `floor + raced` through the production queue.
-/// A separate exhausted-budget queue reports whether the run may overdraft.
 fn fund_retained(
     floor: u32,
     raced: u32,
     bytes: &[u8],
     keep: std::ops::Range<usize>,
-    budget_bytes: u64,
 ) -> Option<(Vec<(block::Height, WorkItem)>, Funding)> {
-    let work = Arc::new(WorkQueue::new(
+    let work = Arc::new(WorkQueue::with_test_pool(
         block::Height(floor),
-        ByteBudget::new(budget_bytes),
+        ByteBudget::new(u64::MAX / 2),
     ));
     let first = floor + 1;
     let rival: Vec<_> = (first..first + raced)
@@ -72,7 +73,7 @@ fn fund_retained(
     fund_through_queue(&work, block::Height(floor), &rival, &wanted, keep)
 }
 
-/// Replay at most 512 bytes in cases of at most 32 bytes.
+/// Replay at most [`MAX_HISTORY_BYTES`] bytes in cases of at most 32 bytes.
 ///
 /// A case's first byte selects the floor. The second selects how many heights
 /// another peer already took. Remaining bytes select retry facts and estimates.
@@ -88,7 +89,7 @@ fn replay(
     mut after_plan: impl FnMut(&mut TakePlan),
 ) -> BlockFillReplaySummary {
     let mut summary = BlockFillReplaySummary::default();
-    for case in data[..data.len().min(512)].chunks(32) {
+    for case in data[..data.len().min(MAX_HISTORY_BYTES)].chunks(32) {
         let floor = u32::from(case[0]);
         let raced = u32::from(case.get(1).copied().unwrap_or(0) & 3);
         let facts: Vec<_> = case
@@ -123,16 +124,12 @@ fn replay(
         if let Some(run) = actual.keep {
             let start =
                 floor + 1 + raced + u32::try_from(run.start).expect("a case has at most 30 items");
-            let (items, mut funding) =
-                fund_retained(floor, raced, &case[2..], run.clone(), u64::MAX / 2)
-                    .expect("an ample budget funds any retained run");
+            let (items, mut funding) = fund_retained(floor, raced, &case[2..], run.clone())
+                .expect("an ample budget funds any retained run");
             after_funding(&mut funding);
-            let floor_priority = start <= floor + 1;
-            assert_eq!(
-                fund_retained(floor, raced, &case[2..], run.clone(), 0).is_some(),
-                floor_priority,
-                "{FUNDING}: actual retained start"
-            );
+            // Only a run that starts in the floor-rescue window is floor work,
+            // wherever the probe or the rival take left the floor.
+            let floor_priority = block::Height(start) <= floor_rescue_high(block::Height(floor));
             assert_eq!(
                 funding.priority,
                 if floor_priority {
@@ -173,7 +170,7 @@ fn replay(
         };
         let snapshot = AdmissionSnapshot {
             download_floor: block::Height(floor),
-            verified_block_tip: block::Height(floor),
+            commit_window_top: crate::zakura::CommitWindow::default().top(block::Height(floor)),
             reorder_buffered_bytes: 0,
             reorder_buffered_blocks: 0,
             applying_buffered_bytes: 0,
@@ -184,15 +181,11 @@ fn replay(
             reserved_above_floor_bytes: 0,
             reserved_above_floor_blocks: 0,
             budget_available: 4096,
+            consensus_available: 4096,
         };
-        let mut grant = plan_floor(
-            &ZakuraBlockSyncConfig::default(),
-            &limits,
-            snapshot,
-            Some(block::Height(floor + 1)),
-        )
-        .expect("an empty pipeline admits floor work")
-        .expect("the floor exists");
+        let mut grant = plan_floor(&limits, snapshot, Some(block::Height(floor + 1)))
+            .expect("an empty pipeline admits floor work")
+            .expect("the floor exists");
         after_plan(&mut grant);
         assert_eq!(
             grant.high,
@@ -208,34 +201,34 @@ fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use crate::zakura::machine_test::machine_target_tests;
 
     // A peer took the floor; retry avoidance then removes another item.
     const WITNESS: &[u8] = &[10, 1, 2, 3, 6, 1, 0];
 
+    machine_target_tests! {
+        replay: replay_block_fill_bytes,
+        target: "block_fill",
+        decoder: 1,
+        witness: WITNESS => BlockFillReplaySummary {
+            takes: 1,
+            retained: 1,
+            above_floor: 1,
+            window_grants: 1,
+        },
+    }
+
+    /// A floor run that no peer raced funds as floor work.
     #[test]
-    #[allow(
-        clippy::print_stdout,
-        reason = "witnesses print applicability counters"
-    )]
-    fn fill_witness_uses_the_retained_run() {
-        println!(
-            "tier=Machine target=block_fill decoder=1 {:?}",
-            replay_block_fill_bytes(WITNESS)
-        );
+    fn an_unraced_floor_run_funds_as_floor_work() {
         assert_eq!(
-            replay_block_fill_bytes(WITNESS),
+            replay_block_fill_bytes(&[10, 0, 255, 255]),
             BlockFillReplaySummary {
                 takes: 1,
                 retained: 1,
-                above_floor: 1,
+                above_floor: 0,
                 window_grants: 1,
             }
-        );
-        replay_block_fill_bytes(&[10, 0, 255, 255]);
-        assert_eq!(
-            replay_block_fill_bytes(&[]),
-            BlockFillReplaySummary::default()
         );
     }
 
@@ -269,12 +262,5 @@ mod tests {
     #[should_panic(expected = "block/fill-commit-window")]
     fn fill_witness_rejects_taking_past_the_commit_window() {
         replay(WITNESS, |_, _| {}, |_| {}, |grant| grant.high.0 += 1);
-    }
-
-    proptest! {
-        #[test]
-        fn fill_cases_match_the_retained_run_model(bytes in prop::collection::vec(any::<u8>(), 0..=512)) {
-            replay_block_fill_bytes(&bytes);
-        }
     }
 }

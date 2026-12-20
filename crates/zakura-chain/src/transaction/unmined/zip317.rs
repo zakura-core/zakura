@@ -28,13 +28,15 @@ pub const MARGINAL_FEE: u64 = 400;
 const GRACE_ACTIONS: u32 = 2;
 
 /// The standard size of p2pkh inputs for the ZIP-317 fee calculation, in bytes.
-const P2PKH_STANDARD_INPUT_SIZE: usize = 150;
+const P2PKH_STANDARD_INPUT_SIZE: usize = 160;
+
+/// ZIP 273 counts one action per 800 aggregate bytes of the PQ inputs that carry a script.
+const PQ_STANDARD_INPUT_SIZE: usize = 800;
+const PQ_INPUT_DISCOUNT: usize = PQ_STANDARD_INPUT_SIZE / P2PKH_STANDARD_INPUT_SIZE;
+const _: () = assert!(PQ_STANDARD_INPUT_SIZE.is_multiple_of(P2PKH_STANDARD_INPUT_SIZE));
 
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
-
-/// Maximum fee weight ratio for Zakura's block template selection.
-const BLOCK_PRODUCTION_WEIGHT_RATIO_CAP: f32 = 13.0;
 
 /// The minimum fee for the block production weight ratio calculation, in zatoshis.
 /// If a transaction has a lower fee, this value is used instead.
@@ -65,12 +67,14 @@ pub const MEMPOOL_TX_FEE_REQUIREMENT_CAP: usize = 800;
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_fee(transaction: &Transaction) -> Amount<NonNegative> {
-    // The action count follows ZIP-317; Zakura's marginal fee is lower.
+    fee_for_actions(conventional_actions(transaction))
+}
 
+pub(super) fn fee_for_actions(actions: u32) -> Amount<NonNegative> {
     let marginal_fee: Amount<NonNegative> = MARGINAL_FEE.try_into().expect("fits in amount");
 
     // marginal_fee * max(logical_actions, GRACE_ACTIONS)
-    let conventional_fee = marginal_fee * conventional_actions(transaction).into();
+    let conventional_fee = marginal_fee * actions.into();
 
     conventional_fee.expect("conventional fee is positive and limited by serialized size limit")
 }
@@ -80,7 +84,7 @@ pub fn conventional_fee(transaction: &Transaction) -> Amount<NonNegative> {
 /// [ZIP-317]: https://zips.z.cash/zip-0317#block-production
 pub fn unpaid_actions(transaction: &UnminedTx, miner_fee: Amount<NonNegative>) -> u32 {
     // max(logical_actions, GRACE_ACTIONS)
-    let conventional_actions = conventional_actions(&transaction.transaction);
+    let conventional_actions = transaction.conventional_actions;
 
     // floor(tx.fee / marginal_fee)
     let marginal_fee_weight_ratio = miner_fee / MARGINAL_FEE;
@@ -98,7 +102,9 @@ pub fn unpaid_actions(transaction: &UnminedTx, miner_fee: Amount<NonNegative>) -
 
 /// Returns Zakura's block production fee weight ratio for `transaction`.
 ///
-/// This calculation will always return a positive, non-zero value.
+/// This calculation will always return a positive, non-zero value. Unlike
+/// ZIP-317, Zakura doesn't cap the ratio, so a transaction's weight grows with
+/// its whole fee.
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#block-production
 pub fn conventional_fee_weight_ratio(
@@ -117,28 +123,62 @@ pub fn conventional_fee_weight_ratio(
 
     let miner_fee = max(miner_fee.into(), MIN_BLOCK_PRODUCTION_SUBSTITUTE_FEE) as f32;
 
-    let conventional_fee = i64::from(transaction.conventional_fee) as f32;
+    let conventional_fee = i64::from(transaction.conventional_fee()) as f32;
 
-    let uncapped_weight = miner_fee / conventional_fee;
-
-    uncapped_weight.min(BLOCK_PRODUCTION_WEIGHT_RATIO_CAP)
+    miner_fee / conventional_fee
 }
+
+/// The size of a post-quantum input apart from its script: a 36-byte previous output, a
+/// 4-byte sequence number, and its authorizing record's `sighashInfo`, as the common
+/// library counts it.
+const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO_V0.len();
 
 /// Returns the conventional actions for `transaction`, `max(logical_actions, GRACE_ACTIONS)`,
 /// as defined by [ZIP-317].
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
-    let tx_in_total_size: usize = transaction
+    // V7 encodes a sighash record alongside each legacy input's script.
+    let legacy_sighash_size = if transaction.version() == 7 {
+        crate::transaction::v7::SIGHASH_INFO_V0.len()
+    } else {
+        0
+    };
+    let legacy_input_bytes: usize = transaction
         .inputs()
         .iter()
-        .map(|input| input.zcash_serialized_size())
+        .map(|input| input.zcash_serialized_size() + legacy_sighash_size)
         .sum();
+    // PQ inputs that carry a script count at the PQ weight. The later inputs of a shared
+    // spend rely on the first input's script and count at the legacy weight, as the shared
+    // authorization ZIP's ZIP 317 input term says. A sighash variant this node does not
+    // know has no scripted inputs here, so every PQ input counts at the legacy weight: the
+    // highest fee that either known variant would ask.
+    let pq_input_size = |input: &crate::transparent::PqInput| {
+        PQ_INPUT_FIXED_SIZE + input.unlock_script.zcash_serialized_size()
+    };
+    let (scripted_pq_inputs, later_shared_pq_inputs) = transaction
+        .pq_inputs()
+        .split_at(transaction.scripted_pq_inputs().unwrap_or(0));
+    let scripted_pq_input_bytes: usize = scripted_pq_inputs.iter().map(pq_input_size).sum();
+    let later_shared_pq_input_bytes: usize = later_shared_pq_inputs.iter().map(pq_input_size).sum();
+
+    // Scale the scripted PQ size so all inputs can share a partial action:
+    // ceiling((5 T + P + 5 S) / 800) is ceiling((T + S + ceiling(P / 5)) / 160).
+    let tx_in_total_size = legacy_input_bytes
+        + later_shared_pq_input_bytes
+        + scripted_pq_input_bytes.div_ceil(PQ_INPUT_DISCOUNT);
 
     let tx_out_total_size: usize = transaction
         .outputs()
         .iter()
         .map(|output| output.zcash_serialized_size())
+        .chain(
+            transaction
+                .pq_outputs()
+                .iter()
+                .map(|_| crate::transparent::PQ_OUTPUT_BYTES),
+        )
         .sum();
 
     let n_join_split = transaction.joinsplit_count();

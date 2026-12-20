@@ -3,6 +3,8 @@
 mod address;
 mod keys;
 mod opcodes;
+mod pq;
+mod pq_address;
 mod script;
 mod serialize;
 mod utxo;
@@ -21,11 +23,17 @@ use crate::{
 };
 
 pub use address::Address;
+pub use pq::{
+    PqInput, PqLock, PqOutput, PqParameters, PqSighashVariant, PQ_COMMITMENT_BYTES,
+    PQ_LOOKUP_KEY_BYTES, PQ_OUTPUT_BYTES,
+};
+pub use pq_address::{PqAddress, PqAddressError};
 pub use script::Script;
 pub use serialize::GENESIS_COINBASE_SCRIPT_SIG;
 pub use utxo::{
-    new_ordered_outputs, new_outputs, outputs_from_utxos, utxos_from_ordered_utxos,
-    CoinbaseSpendRestriction, OrderedUtxo, Utxo,
+    created_output, created_outputs, created_utxo, new_ordered_outputs, new_outputs,
+    outputs_from_utxos, utxos_from_ordered_utxos, CoinbaseSpendRestriction, CreatedOutput,
+    OrderedUtxo, Utxo, PQ_COIN_LEGACY_SCRIPT,
 };
 
 #[cfg(any(test, feature = "proptest-impl"))]
@@ -81,6 +89,16 @@ pub struct OutPoint {
 }
 
 impl OutPoint {
+    /// The null previous output: an all-zero hash and the maximum index.
+    ///
+    /// Before v7, a transparent input with this previous output is a coinbase input. A
+    /// v7 transaction has no coinbase input, so its inputs can name it as a spend, which
+    /// consensus rejects.
+    pub const NULL: OutPoint = OutPoint {
+        hash: transaction::Hash([0; 32]),
+        index: u32::MAX,
+    };
+
     /// Returns a new [`OutPoint`] from an in-memory output `index`.
     ///
     /// # Panics
@@ -401,7 +419,6 @@ impl OutputIndex {
     }
 
     /// Create a transparent output index from `usize`.
-    #[allow(dead_code)]
     pub fn from_usize(output_index: usize) -> OutputIndex {
         OutputIndex(
             output_index
@@ -410,28 +427,13 @@ impl OutputIndex {
         )
     }
 
-    /// Return this index as `usize`.
-    #[allow(dead_code)]
-    pub fn as_usize(&self) -> usize {
-        self.0
-            .try_into()
-            .expect("the maximum valid index fits in usize")
-    }
-
     /// Create a transparent output index from `u64`.
-    #[allow(dead_code)]
     pub fn from_u64(output_index: u64) -> OutputIndex {
         OutputIndex(
             output_index
                 .try_into()
                 .expect("the maximum u64 index fits in the inner type"),
         )
-    }
-
-    /// Return this index as `u64`.
-    #[allow(dead_code)]
-    pub fn as_u64(&self) -> u64 {
-        self.0.into()
     }
 }
 

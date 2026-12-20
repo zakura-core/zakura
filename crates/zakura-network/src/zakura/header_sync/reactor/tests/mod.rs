@@ -6,6 +6,7 @@ mod eviction;
 mod observer;
 mod peer_faults;
 mod port_panics;
+mod progress;
 mod status_offers;
 mod terminal_trace;
 mod timeouts;
@@ -207,6 +208,7 @@ fn startup(shutdown: CancellationToken) -> HeaderSyncStartup {
         Some(anchor),
         ZakuraHeaderSyncConfig::default(),
         LOCAL_MAX_MESSAGE_BYTES,
+        crate::zakura::DEFAULT_ZAKURA_MAX_CONNECTIONS,
     );
     startup.shutdown = shutdown;
     startup

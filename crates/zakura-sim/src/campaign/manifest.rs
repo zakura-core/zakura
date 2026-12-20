@@ -22,10 +22,10 @@ use super::{
 use crate::{
     explore::{
         feedback::{FEEDBACK_LINE, FEEDBACK_VAR},
-        ProcessFailure,
+        has_saved_input, violated_property, Bucket, ProcessFailure,
     },
     harness::HarnessEntry,
-    seed,
+    seed::{self, SeedSet},
     trace::{
         meta::{BudgetRecord, PropertyRef, SchedulerRecord, UNKNOWN},
         BuildInfo,
@@ -60,6 +60,7 @@ const RESERVED_FLAGS: &[&str] = &[
     "-workers",
     "-max_len",
     "-timeout",
+    "-report_slow_units",
     "-rss_limit_mb",
     "-minimize_crash",
     "-cleanse_crash",
@@ -309,12 +310,10 @@ pub struct WorkerPlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedsRecord {
-    /// The fixture directories they came from.
-    pub fixtures: Vec<PathBuf>,
-    /// Each admitted seed's full fuzz input, by digest, in order.
+    /// Each admitted seed's name, in order.
+    pub names: Vec<String>,
+    /// Each admitted seed's full fuzz input, by digest, in the same order.
     pub admitted: Vec<Digest>,
-    /// How many optional seeds failed validation and stayed out.
-    pub quarantined: usize,
 }
 
 /// What `start` needs.
@@ -330,8 +329,10 @@ pub struct StartOptions {
     pub workers: Vec<WorkerPlan>,
     /// Each worker's budget.
     pub budget: Budget,
-    /// The fixture directories to take curated seeds from.
-    pub fixtures: Vec<PathBuf>,
+    /// Whether the initial snapshot holds the harness's corpus seeds and
+    /// its [`HarnessEntry::corpus`]. `false` starts from no input, as cold-start discovery measurements
+    /// do.
+    pub seeds: bool,
     /// The full-suite manifest the run belongs to, if any.
     pub suite: Option<PathBuf>,
     /// Where the operator copies the store.
@@ -469,9 +470,10 @@ impl Store {
 /// Writes the manifest of a campaign segment's first run, and returns the
 /// run locked for [`Prepared::run`].
 ///
-/// The run's initial snapshot holds `options.harness`'s curated seeds from
-/// `options.fixtures`, which must all validate, and with
-/// [`Migration::Carry`] the previous segment's last snapshot too, which
+/// The run's initial snapshot holds `options.harness`'s corpus seeds, which
+/// must all validate, and its [`HarnessEntry::corpus`], or no input if
+/// `options.seeds` is `false`. With
+/// [`Migration::Carry`] it holds the previous segment's last snapshot too, which
 /// needs clean fuzzer builds in both segments. A store with a run must name
 /// it as `options.parent`, since a store holds one campaign.
 pub fn prepare_start(store: &Store, options: StartOptions) -> Result<Prepared, CampaignError> {
@@ -522,23 +524,32 @@ pub fn prepare_start(store: &Store, options: StartOptions) -> Result<Prepared, C
             )
         }
     };
-    let report = seed::load(&options.fixtures, Some(options.harness.name))
-        .map_err(CampaignError::io("listing the fixtures"))?;
+    let report = if options.seeds {
+        seed::load(SeedSet::Corpus, Some(options.harness.name))
+    } else {
+        seed::SeedReport::default()
+    };
     if !report.rejected.is_empty() {
         let reasons: Vec<String> = report
             .rejected
             .iter()
-            .map(|failed| format!("{}: {}", failed.path.display(), failed.error))
+            .map(|failed| format!("{}: {}", failed.seed.name, failed.error))
             .collect();
         return Err(CampaignError::Refused(format!(
-            "required seeds failed validation: {}",
+            "seeds failed validation: {}",
             reasons.join("; ")
         )));
     }
+    let corpus = if options.seeds {
+        (options.harness.corpus)()
+    } else {
+        Vec::new()
+    };
     let mut sources: Vec<Source<'_>> = report
         .admitted
         .iter()
-        .map(|seed| Source::Input(&seed.input))
+        .map(|seed| Source::Input(seed.input()))
+        .chain(corpus.iter().map(|input| Source::Input(input)))
         .collect();
     let carried = previous
         .as_ref()
@@ -573,13 +584,16 @@ pub fn prepare_start(store: &Store, options: StartOptions) -> Result<Prepared, C
         workers: options.workers,
         initial_snapshot: snapshot.digest,
         seeds: SeedsRecord {
-            fixtures: options.fixtures,
+            names: report
+                .admitted
+                .iter()
+                .map(|seed| seed.name.clone())
+                .collect(),
             admitted: report
                 .admitted
                 .iter()
-                .map(|seed| Digest::of(&seed.input))
+                .map(|seed| Digest::of(seed.input()))
                 .collect(),
-            quarantined: report.quarantined.len(),
         },
         artifacts: options.artifacts,
     };
@@ -747,7 +761,9 @@ fn check_harness(build: &FuzzBuild, harness: &str) -> Result<(), CampaignError> 
 
 /// Runs `build`'s fuzzer once with `-runs=0` and no corpus, and returns the
 /// feedback it logs. Fails if the fuzzer fails, so a manifest never names
-/// a fuzzer that can't start.
+/// a fuzzer that can't start. A fuzzer whose empty input violates an
+/// `Active` property did start: the probe accepts it, and the run's first
+/// input records the violation as a finding.
 fn probe_feedback(
     store: &Store,
     build: &FuzzBuild,
@@ -776,7 +792,12 @@ fn probe_in(
         budget,
         &dir.join("sim"),
     );
-    command.arg("-runs=0").arg(&corpus);
+    // Without a prefix, libFuzzer writes a failed input to its working
+    // directory, which may be a checkout.
+    command
+        .arg("-runs=0")
+        .arg(format!("-artifact_prefix={}/", dir.display()))
+        .arg(&corpus);
     let (exit, log) = run_logged(
         command,
         &dir.join("log.txt"),
@@ -785,7 +806,8 @@ fn probe_in(
         |_| {},
     )?;
     let log = String::from_utf8_lossy(&log);
-    if let Some(failure) = ProcessFailure::of(exit, log.as_bytes()) {
+    let failure = ProcessFailure::of(exit, log.as_bytes());
+    if let Some(failure) = failure.filter(|_| !violated_active(&log, &dir.join("sim"))) {
         let tail: Vec<&str> = log.lines().rev().take(20).collect();
         return Err(CampaignError::Refused(format!(
             "fuzzer {} failed its startup probe with {failure:?}:\n{}",
@@ -796,9 +818,20 @@ fn probe_in(
     FeedbackRecord::parse(&log).map_err(CampaignError::Refused)
 }
 
+/// True if `log` holds a fuzz target's panic for a run that violates an
+/// `Active` property, whose input the target saved under `artifacts`. A
+/// harness failure also saves the inputs of the `Active` violations beside
+/// it, but its panic names no property.
+fn violated_active(log: &str, artifacts: &Path) -> bool {
+    log.lines()
+        .filter_map(violated_property)
+        .any(|property| has_saved_input(artifacts, Bucket::Active, property))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::explore::violation_panic;
 
     /// The feedback line parses to its fields, and a log without one has
     /// none.
@@ -813,6 +846,28 @@ mod tests {
         assert_eq!(record.logged["features"], "65536");
         assert_eq!(FeedbackRecord::parse("INFO: Seed: 1\n"), Ok(None));
         assert!(FeedbackRecord::parse("zakura-sim feedback: backend=x mode=on\n").is_err());
+    }
+
+    /// Only a violation panic whose property has a saved `Active` input
+    /// counts: a harness failure's panic doesn't, nor does an input saved
+    /// in another bucket.
+    #[test]
+    fn violations_need_their_panic_and_saved_input() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let property = "block-sync/payload-inventory-agrees";
+        let panic = violation_panic(property, Path::new("t"), Path::new("i"));
+        let log = format!("thread 'x' panicked at src/fuzz.rs:1:1:\n{panic}\n");
+        assert!(!violated_active(&log, artifacts.path()));
+        let crash = artifacts.path().join("inputs/crash").join(property);
+        fs::create_dir_all(&crash).unwrap();
+        fs::write(crash.join("a.bin"), b"").unwrap();
+        assert!(!violated_active(&log, artifacts.path()));
+        let active = artifacts.path().join("inputs/active").join(property);
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("a.bin"), b"").unwrap();
+        assert!(violated_active(&log, artifacts.path()));
+        let harness = "thread 'x' panicked at src/fuzz.rs:1:1:\nharness: boom\n";
+        assert!(!violated_active(harness, artifacts.path()));
     }
 
     /// Extra flags can't set what the supervisor sets.
@@ -833,6 +888,24 @@ mod tests {
         assert!(budget(&["-use_value_profile=1"]).check().is_ok());
         assert!(budget(&["-seed=3"]).check().is_err());
         assert!(budget(&["-runs=10"]).check().is_err());
+        assert!(budget(&["-report_slow_units=5"]).check().is_err());
         assert!(budget(&["corpus"]).check().is_err());
+
+        // A slow input under the timeout leaves no `slow-unit-*` artifact,
+        // which the run would count as a failure.
+        let command = super::super::run::fuzzer_command(
+            Path::new("fuzzer"),
+            None,
+            &budget(&[]),
+            Path::new("sim"),
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg == "-report_slow_units=30"),
+            "{args:?}"
+        );
     }
 }

@@ -8,11 +8,11 @@ mod auth_digest;
 mod hash;
 mod joinsplit;
 mod lock_time;
-mod memo;
 mod serialize;
 mod sighash;
 mod txid;
 mod unmined;
+pub mod v7;
 pub(crate) mod zip244;
 
 #[cfg(any(test, feature = "proptest-impl"))]
@@ -25,7 +25,6 @@ pub use auth_digest::AuthDigest;
 pub use hash::{Hash, WtxId};
 pub use joinsplit::{JoinSplitData, JoinSplitPubKey, JoinSplitSig};
 pub use lock_time::LockTime;
-pub use memo::Memo;
 use redjubjub::{Binding, Signature};
 pub use sapling::FieldNotPresent;
 pub use serialize::{
@@ -173,6 +172,46 @@ pub enum Transaction {
         /// The Ironwood data for this transaction, if any.
         ironwood_shielded_data: Option<ironwood::ShieldedData>,
     },
+    /// A `version = 7` transaction ([ZIP 248]), whose bundles are typed by the v7 bundle
+    /// registry: transparent, coinbase, Sapling, Orchard, Ironwood, fee, and ZIP 233 NSM.
+    ///
+    /// Its shielded bundles' value balances are their entries in `mValuePoolDeltas`. A v7
+    /// transaction has no coinbase input: a coinbase transaction has a coinbase bundle in
+    /// its [`v7::V7Fields`] instead.
+    ///
+    /// # Invariants
+    ///
+    /// The decoder produces only values that satisfy these, and encoding and hashing
+    /// rely on them:
+    ///
+    /// - every input is a [`transparent::Input::PrevOut`], and
+    /// - `network_upgrade` is NU8 or later.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    V7 {
+        /// The Network Upgrade for this transaction.
+        ///
+        /// Derived from the ConsensusBranchId field.
+        network_upgrade: NetworkUpgrade,
+        /// The earliest time or block height that this transaction can be added to the
+        /// chain.
+        lock_time: LockTime,
+        /// The latest block height that this transaction can be added to the chain.
+        expiry_height: block::Height,
+        /// The transparent inputs to the transaction, which are all
+        /// [`transparent::Input::PrevOut`]s.
+        inputs: Vec<transparent::Input>,
+        /// The transparent outputs from the transaction.
+        outputs: Vec<transparent::Output>,
+        /// The sapling shielded data for this transaction, if any.
+        sapling_shielded_data: Option<Box<sapling::ShieldedData<sapling::SharedAnchor>>>,
+        /// The orchard data for this transaction, if any.
+        orchard_shielded_data: Option<Box<orchard::ShieldedData>>,
+        /// The Ironwood data for this transaction, if any.
+        ironwood_shielded_data: Option<Box<ironwood::ShieldedData>>,
+        /// The value pool deltas that no shielded bundle carries, and the coinbase bundle.
+        v7_fields: Box<v7::V7Fields>,
+    },
 }
 
 impl AsRef<Transaction> for Transaction {
@@ -276,6 +315,32 @@ impl AttributedMemorySize for Transaction {
                             .as_ref()
                             .map_or(0, AttributedMemorySize::attributed_memory_size_bytes),
                     ),
+            ),
+            V7 {
+                inputs,
+                outputs,
+                sapling_shielded_data,
+                orchard_shielded_data,
+                ironwood_shielded_data,
+                v7_fields,
+                ..
+            } => (
+                inputs,
+                outputs,
+                sapling_shielded_data
+                    .as_ref()
+                    .map_or(0, AttributedMemorySize::attributed_memory_size_bytes)
+                    .saturating_add(
+                        orchard_shielded_data
+                            .as_ref()
+                            .map_or(0, AttributedMemorySize::attributed_memory_size_bytes),
+                    )
+                    .saturating_add(
+                        ironwood_shielded_data
+                            .as_ref()
+                            .map_or(0, AttributedMemorySize::attributed_memory_size_bytes),
+                    )
+                    .saturating_add(v7_fields.attributed_memory_size_bytes()),
             ),
         };
 
@@ -430,6 +495,8 @@ impl Transaction {
     /// - if the tx is not convertible to its `librustzcash` equivalent
     /// - if `nu` doesn't contain a consensus branch id convertible to its `librustzcash`
     ///   equivalent
+    /// - if called on a v7 transaction, whose signatures each sign their own digest (see
+    ///   [`SigHasher::v7_transparent_sighash`])
     pub fn sighash(
         &self,
         nu: NetworkUpgrade,
@@ -437,17 +504,23 @@ impl Transaction {
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<SigHash, Error> {
-        Ok(sighash::SigHasher::new(self, nu, all_previous_outputs)?
-            .sighash(hash_type, input_index_script_code))
+        // Only v7 transactions have PQ inputs, and `SigHasher::sighash` panics for them.
+        let sighasher = sighash::SigHasher::new(self, nu, all_previous_outputs, &[])?;
+        Ok(sighasher.sighash(hash_type, input_index_script_code))
     }
 
     /// Return a [`SigHasher`] for this transaction.
+    ///
+    /// `all_previous_outputs` are the outputs the legacy transparent inputs spend, and
+    /// `previous_pq_outputs` the coins the post-quantum (PQ) inputs spend, which every v7
+    /// signature digest commits to: see [`sighash::SigHasher::new`].
     pub fn sighasher(
         &self,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        previous_pq_outputs: &[transparent::PqOutput],
     ) -> Result<sighash::SigHasher, Error> {
-        sighash::SigHasher::new(self, nu, all_previous_outputs)
+        sighash::SigHasher::new(self, nu, all_previous_outputs, previous_pq_outputs)
     }
 
     /// Compute the authorizing data commitment of this transaction as specified
@@ -463,7 +536,7 @@ impl Transaction {
             | Transaction::V3 { .. }
             | Transaction::V4 { .. } => None,
             Transaction::V5 { .. } => Some(AuthDigest::from(self)),
-            Transaction::V6 { .. } => Some(AuthDigest::from(self)),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Some(AuthDigest::from(self)),
         }
     }
 
@@ -483,7 +556,7 @@ impl Transaction {
                     crate::primitives::zcash_primitives::txid_and_auth_digest(self);
                 (txid, Some(auth_digest))
             }
-            Transaction::V6 { .. } => {
+            Transaction::V6 { .. } | Transaction::V7 { .. } => {
                 let (txid, auth_digest) =
                     crate::primitives::zcash_primitives::txid_and_auth_digest(self);
                 (txid, Some(auth_digest))
@@ -493,19 +566,14 @@ impl Transaction {
 
     // other properties
 
-    /// Does this transaction have transparent inputs?
+    /// Does this transaction have transparent inputs, legacy or post-quantum?
     pub fn has_transparent_inputs(&self) -> bool {
-        !self.inputs().is_empty()
+        !self.inputs().is_empty() || !self.pq_inputs().is_empty()
     }
 
-    /// Does this transaction have transparent outputs?
+    /// Does this transaction have transparent outputs, legacy or post-quantum?
     pub fn has_transparent_outputs(&self) -> bool {
-        !self.outputs().is_empty()
-    }
-
-    /// Does this transaction have transparent inputs or outputs?
-    pub fn has_transparent_inputs_or_outputs(&self) -> bool {
-        self.has_transparent_inputs() || self.has_transparent_outputs()
+        !self.outputs().is_empty() || !self.pq_outputs().is_empty()
     }
 
     /// Does this transaction have transparent or shielded inputs?
@@ -582,7 +650,8 @@ impl Transaction {
         network: &Network,
         spend_height: block::Height,
     ) -> CoinbaseSpendRestriction {
-        if self.outputs().is_empty() || network.should_allow_unshielded_coinbase_spends() {
+        // Post-quantum outputs are transparent, so they count as transparent outputs here.
+        if !self.has_transparent_outputs() || network.should_allow_unshielded_coinbase_spends() {
             // we know this transaction must have shielded outputs if it has no
             // transparent outputs, because of other consensus rules.
             CheckCoinbaseMaturity { spend_height }
@@ -598,7 +667,7 @@ impl Transaction {
         match self {
             Transaction::V1 { .. } | Transaction::V2 { .. } => false,
             Transaction::V3 { .. } | Transaction::V4 { .. } | Transaction::V5 { .. } => true,
-            Transaction::V6 { .. } => true,
+            Transaction::V6 { .. } | Transaction::V7 { .. } => true,
         }
     }
 
@@ -621,6 +690,7 @@ impl Transaction {
             Transaction::V4 { .. } => 4,
             Transaction::V5 { .. } => 5,
             Transaction::V6 { .. } => 6,
+            Transaction::V7 { .. } => 7,
         }
     }
 
@@ -632,7 +702,7 @@ impl Transaction {
             | Transaction::V3 { lock_time, .. }
             | Transaction::V4 { lock_time, .. }
             | Transaction::V5 { lock_time, .. } => *lock_time,
-            Transaction::V6 { lock_time, .. } => *lock_time,
+            Transaction::V6 { lock_time, .. } | Transaction::V7 { lock_time, .. } => *lock_time,
         };
 
         // `zcashd` checks that the block height is greater than the lock height.
@@ -659,10 +729,15 @@ impl Transaction {
         // transparent input sequence number that is not `u32::MAX`.
         //
         // https://developer.bitcoin.org/devguide/transactions.html#non-standard-transactions
+        //
+        // The inputs of a v7 post-quantum (PQ) transparent bundle carry sequence numbers too,
+        // and any one of them that is not `u32::MAX` turns the lock time on, as a legacy
+        // input's does.
         let has_sequence_number_enabling_lock_time = self
             .inputs()
             .iter()
             .map(transparent::Input::sequence)
+            .chain(self.pq_inputs().iter().map(|input| input.sequence))
             .any(|sequence_number| sequence_number != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
@@ -673,6 +748,11 @@ impl Transaction {
     }
 
     /// Get the raw lock time value.
+    ///
+    /// A v7 transaction without transparent inputs has no encoded lock time, which
+    /// [ZIP 248] takes to be 0, whatever its `lock_time` field holds.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn raw_lock_time(&self) -> u32 {
         let lock_time = match self {
             Transaction::V1 { lock_time, .. }
@@ -680,7 +760,10 @@ impl Transaction {
             | Transaction::V3 { lock_time, .. }
             | Transaction::V4 { lock_time, .. }
             | Transaction::V5 { lock_time, .. } => *lock_time,
-            Transaction::V6 { lock_time, .. } => *lock_time,
+            Transaction::V7 {
+                inputs, v7_fields, ..
+            } if inputs.is_empty() && v7_fields.pq_inputs.is_empty() => LockTime::unlocked(),
+            Transaction::V6 { lock_time, .. } | Transaction::V7 { lock_time, .. } => *lock_time,
         };
         let mut lock_time_bytes = Vec::new();
         lock_time
@@ -695,7 +778,7 @@ impl Transaction {
 
     /// Returns `true` if this transaction's `lock_time` is a [`LockTime::Time`].
     /// Returns `false` if it is a [`LockTime::Height`] (locked or unlocked), is unlocked,
-    /// or if the transparent input sequence numbers have disabled lock times.
+    /// or if the input sequence numbers (legacy and PQ) have disabled lock times.
     pub fn lock_time_is_time(&self) -> bool {
         if let Some(lock_time) = self.lock_time() {
             return lock_time.is_time();
@@ -717,14 +800,16 @@ impl Transaction {
                 block::Height(0) => None,
                 block::Height(expiry_height) => Some(block::Height(*expiry_height)),
             },
-            Transaction::V6 { expiry_height, .. } => match expiry_height {
-                // # Consensus
-                //
-                // > No limit: To set no limit on transactions (so that they do not expire), nExpiryHeight should be set to 0.
-                // https://zips.z.cash/zip-0203#specification
-                block::Height(0) => None,
-                block::Height(expiry_height) => Some(block::Height(*expiry_height)),
-            },
+            Transaction::V6 { expiry_height, .. } | Transaction::V7 { expiry_height, .. } => {
+                match expiry_height {
+                    // # Consensus
+                    //
+                    // > No limit: To set no limit on transactions (so that they do not expire), nExpiryHeight should be set to 0.
+                    // https://zips.z.cash/zip-0203#specification
+                    block::Height(0) => None,
+                    block::Height(expiry_height) => Some(block::Height(*expiry_height)),
+                }
+            }
         }
     }
 
@@ -743,6 +828,9 @@ impl Transaction {
             } => Some(*network_upgrade),
             Transaction::V6 {
                 network_upgrade, ..
+            }
+            | Transaction::V7 {
+                network_upgrade, ..
             } => Some(*network_upgrade),
         }
     }
@@ -757,15 +845,87 @@ impl Transaction {
             Transaction::V3 { ref inputs, .. } => inputs,
             Transaction::V4 { ref inputs, .. } => inputs,
             Transaction::V5 { ref inputs, .. } => inputs,
-            Transaction::V6 { ref inputs, .. } => inputs,
+            Transaction::V6 { ref inputs, .. } | Transaction::V7 { ref inputs, .. } => inputs,
         }
     }
 
-    /// Access the [`transparent::OutPoint`]s spent by this transaction's [`transparent::Input`]s.
+    /// Access the [`transparent::OutPoint`]s spent by this transaction: those of its
+    /// legacy [`transparent::Input`]s, then those of its post-quantum (PQ) inputs. Both
+    /// kinds of coin share one UTXO set.
     pub fn spent_outpoints(&self) -> impl Iterator<Item = transparent::OutPoint> + '_ {
         self.inputs()
             .iter()
             .filter_map(transparent::Input::outpoint)
+            .chain(self.pq_inputs().iter().map(|input| input.outpoint))
+    }
+
+    /// Access the post-quantum (PQ) inputs of a v7 transaction's transparent bundle, or
+    /// nothing for other transactions.
+    pub fn pq_inputs(&self) -> &[transparent::PqInput] {
+        self.v7_fields()
+            .map_or(&[], |fields| fields.pq_inputs.as_slice())
+    }
+
+    /// How the post-quantum (PQ) inputs of a v7 transaction are authorized: individually
+    /// for a transaction without PQ inputs and for other transaction versions.
+    pub fn pq_sighash_variant(&self) -> transparent::PqSighashVariant {
+        self.v7_fields()
+            .map_or_else(Default::default, |fields| fields.pq_sighash_variant)
+    }
+
+    /// Returns how many of the post-quantum (PQ) inputs, from the first, carry a script
+    /// that runs: every input when each is authorized on its own, and only the first when
+    /// they share one authorization.
+    ///
+    /// Returns `None` for a sighash variant this node does not know. The decoder never
+    /// produces one, and every caller rejects it rather than treat it as either known
+    /// variant.
+    pub fn scripted_pq_inputs(&self) -> Option<usize> {
+        let inputs = self.pq_inputs().len();
+        match self.pq_sighash_variant() {
+            transparent::PqSighashVariant::Individual => Some(inputs),
+            transparent::PqSighashVariant::Shared => Some(inputs.min(1)),
+            _ => None,
+        }
+    }
+
+    /// Access the post-quantum (PQ) outputs of a v7 transaction's transparent bundle, or
+    /// nothing for other transactions.
+    ///
+    /// PQ output `j` has the output index `self.outputs().len() + j`.
+    pub fn pq_outputs(&self) -> &[transparent::PqOutput] {
+        self.v7_fields()
+            .map_or(&[], |fields| fields.pq_outputs.as_slice())
+    }
+
+    /// Returns the digest that the signature on the PQ input at `input_index` of a v7
+    /// transaction signs, or `None` if the transaction is not v7, has no such input,
+    /// `hash_type` is not `SIGHASH_ALL`, the spent outputs do not match the inputs, or its
+    /// PQ inputs share one authorization and it also has legacy transparent inputs.
+    ///
+    /// `previous_outputs` are the outputs the legacy inputs spend, in input order, and
+    /// `previous_pq_outputs` the PQ coins the PQ inputs spend, in PQ input order.
+    pub fn v7_pq_input_sighash(
+        &self,
+        previous_outputs: &[transparent::Output],
+        previous_pq_outputs: &[transparent::PqOutput],
+        hash_type: HashType,
+        input_index: usize,
+    ) -> Option<SigHash> {
+        if hash_type != HashType::ALL
+            || input_index >= self.pq_inputs().len()
+            || previous_outputs.len() != self.inputs().len()
+            || previous_pq_outputs.len() != self.pq_inputs().len()
+        {
+            return None;
+        }
+        crate::primitives::zcash_primitives::PrecomputedTxData::new(
+            self,
+            self.network_upgrade()?,
+            previous_outputs.to_vec().into(),
+        )
+        .ok()?
+        .pq_signature_hash(input_index, previous_pq_outputs)
     }
 
     /// Access the transparent outputs of this transaction, regardless of version.
@@ -776,31 +936,105 @@ impl Transaction {
             Transaction::V3 { ref outputs, .. } => outputs,
             Transaction::V4 { ref outputs, .. } => outputs,
             Transaction::V5 { ref outputs, .. } => outputs,
-            Transaction::V6 { ref outputs, .. } => outputs,
+            Transaction::V6 { ref outputs, .. } | Transaction::V7 { ref outputs, .. } => outputs,
         }
     }
 
-    /// Returns `true` if this transaction has valid inputs for a coinbase
-    /// transaction, that is, has a single input and it is a coinbase input
-    /// (null prevout).
+    /// Returns `true` if this is a coinbase transaction: before v7, it has a single input
+    /// and that input is a coinbase input (null prevout), and from v7 on, it has a coinbase
+    /// bundle.
     pub fn is_coinbase(&self) -> bool {
-        self.inputs().len() == 1
-            && matches!(
-                self.inputs().first(),
-                Some(transparent::Input::Coinbase { .. })
-            )
+        match self.v7_fields() {
+            Some(v7_fields) => v7_fields.coinbase.is_some(),
+            None => {
+                self.inputs().len() == 1
+                    && matches!(
+                        self.inputs().first(),
+                        Some(transparent::Input::Coinbase { .. })
+                    )
+            }
+        }
+    }
+
+    /// Returns the block height that a coinbase transaction commits to.
+    ///
+    /// Before v7, the height is encoded in the script of the first input (BIP 34), and
+    /// this returns `None` if that input is not a coinbase input. From v7 on, it is the
+    /// coinbase bundle's `blockHeight` field, and this returns `None` if there is no
+    /// coinbase bundle.
+    pub fn coinbase_height(&self) -> Option<block::Height> {
+        match self.v7_fields() {
+            Some(v7_fields) => v7_fields.coinbase.as_ref().map(v7::CoinbaseBundle::height),
+            None => match self.inputs().first() {
+                Some(transparent::Input::Coinbase { height, .. }) => Some(*height),
+                _ => None,
+            },
+        }
+    }
+
+    /// Returns the v7 coinbase bundle, or `None` if this is not a v7 coinbase transaction.
+    pub fn v7_coinbase(&self) -> Option<&v7::CoinbaseBundle> {
+        self.v7_fields()?.coinbase.as_ref()
+    }
+
+    /// Returns the [ZIP 248] bundles of a v7 transaction that have an entry in any of its
+    /// maps, in bundle type order, or nothing before v7.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn v7_bundles(&self) -> Vec<v7::BundleKind> {
+        v7::V7Ref::of(self).map_or_else(Vec::new, |v7| v7.bundles())
+    }
+
+    /// Checks the [ZIP 248] rules that a v7 transaction decides by itself, with the
+    /// `zcash_primitives` check that implements them: the fee sign, the value pool deltas
+    /// summing to zero, an input and an output, a nonnegative Orchard pool balance, the
+    /// transparent delta of a transaction without transparent inputs, and a coinbase
+    /// transaction's delta and expiry height against its coinbase bundle. Earlier versions
+    /// pass without a conversion.
+    ///
+    /// `zcash_primitives` checks, when decoding, some rules that this crate's decoder leaves
+    /// to consensus: bundle availability, the bundle-local rules, the ZIP 203 expiry height
+    /// range, and that each Orchard and Ironwood action's `rk` is a valid point. A
+    /// transaction that breaks one of them is [`v7::RuleCheckError::Unrepresentable`].
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn check_v7_transaction_rules(&self, nu: NetworkUpgrade) -> Result<(), v7::RuleCheckError> {
+        if self.v7_fields().is_none() {
+            return Ok(());
+        }
+        self.to_librustzcash_data(nu)
+            .map_err(v7::RuleCheckError::Unrepresentable)?
+            .check_v7_transaction_rules()
+            .map_err(v7::RuleCheckError::Rule)
+    }
+
+    /// Returns the `mValuePoolDeltas` of a v7 transaction in encoding order, including
+    /// the Sapling, Orchard, and Ironwood balancing values, or `None` before v7.
+    pub fn value_pool_deltas(&self) -> Option<Vec<(v7::BundleKind, Amount<NegativeAllowed>)>> {
+        v7::V7Ref::of(self).map(|v7| v7.value_pool_deltas())
+    }
+
+    /// Returns the v7-only value pool deltas and coinbase bundle, or `None` before v7.
+    pub fn v7_fields(&self) -> Option<&v7::V7Fields> {
+        match self {
+            Transaction::V7 { v7_fields, .. } => Some(v7_fields),
+            _ => None,
+        }
     }
 
     /// Returns `true` if this transaction has valid inputs for a non-coinbase
-    /// transaction, that is, does not have any coinbase input (non-null prevouts).
+    /// transaction, that is, does not have any coinbase input (non-null prevouts) and,
+    /// from v7 on, has no coinbase bundle.
     ///
     /// Note that it's possible for a transaction return false in both
     /// [`Transaction::is_coinbase`] and [`Transaction::is_valid_non_coinbase`],
     /// though those transactions will be rejected.
     pub fn is_valid_non_coinbase(&self) -> bool {
-        self.inputs()
-            .iter()
-            .all(|input| matches!(input, transparent::Input::PrevOut { .. }))
+        self.v7_coinbase().is_none()
+            && self
+                .inputs()
+                .iter()
+                .all(|input| matches!(input, transparent::Input::PrevOut { .. }))
     }
 
     // sprout
@@ -825,7 +1059,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. } => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(std::iter::empty()),
         }
     }
 
@@ -861,7 +1095,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. } => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(std::iter::empty()),
         }
     }
 
@@ -897,7 +1131,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => 0,
-            Transaction::V6 { .. } => 0,
+            Transaction::V6 { .. } | Transaction::V7 { .. } => 0,
         }
     }
 
@@ -937,12 +1171,13 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. } => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(std::iter::empty()),
         }
     }
 
     /// Access the JoinSplit public validating key in this transaction,
     /// regardless of version, if any.
+    #[cfg(any(test, feature = "proptest-impl"))]
     pub fn sprout_joinsplit_pub_key(&self) -> Option<JoinSplitPubKey> {
         match self {
             // JoinSplits with Bctv14 Proofs
@@ -974,7 +1209,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => None,
-            Transaction::V6 { .. } => None,
+            Transaction::V6 { .. } | Transaction::V7 { .. } => None,
         }
     }
 
@@ -983,7 +1218,7 @@ impl Transaction {
         match self {
             // No JoinSplits
             Transaction::V1 { .. } | Transaction::V5 { .. } => false,
-            Transaction::V6 { .. } => false,
+            Transaction::V6 { .. } | Transaction::V7 { .. } => false,
 
             // JoinSplits-on-BCTV14
             Transaction::V2 { joinsplit_data, .. } | Transaction::V3 { joinsplit_data, .. } => {
@@ -1031,7 +1266,7 @@ impl Transaction {
             }
             | Transaction::V1 { .. }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. } => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(std::iter::empty()),
         }
     }
 
@@ -1046,6 +1281,10 @@ impl Transaction {
                 ..
             } => sapling_shielded_data.as_deref(),
             Transaction::V6 {
+                sapling_shielded_data,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data,
                 ..
             } => sapling_shielded_data.as_deref(),
@@ -1072,6 +1311,10 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
             } => Box::new(sapling_shielded_data.anchors()),
 
             // No Spends
@@ -1087,6 +1330,10 @@ impl Transaction {
                 ..
             } => Box::new(std::iter::empty()),
             Transaction::V6 {
+                sapling_shielded_data: None,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1118,6 +1365,10 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
             } => Box::new(sapling_shielded_data.spends_per_anchor()),
 
             // No Spends
@@ -1133,6 +1384,10 @@ impl Transaction {
                 ..
             } => Box::new(std::iter::empty()),
             Transaction::V6 {
+                sapling_shielded_data: None,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1154,6 +1409,10 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
             } => Box::new(sapling_shielded_data.outputs()),
 
             // No Outputs
@@ -1169,6 +1428,10 @@ impl Transaction {
                 ..
             } => Box::new(std::iter::empty()),
             Transaction::V6 {
+                sapling_shielded_data: None,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1192,6 +1455,10 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
             } => Box::new(sapling_shielded_data.nullifiers()),
 
             // No Spends
@@ -1207,6 +1474,10 @@ impl Transaction {
                 ..
             } => Box::new(std::iter::empty()),
             Transaction::V6 {
+                sapling_shielded_data: None,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1232,6 +1503,10 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
             } => Box::new(sapling_shielded_data.note_commitments()),
 
             // No Spends
@@ -1247,6 +1522,10 @@ impl Transaction {
                 ..
             } => Box::new(std::iter::empty()),
             Transaction::V6 {
+                sapling_shielded_data: None,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1266,6 +1545,10 @@ impl Transaction {
                 ..
             } => sapling_shielded_data.is_some(),
             Transaction::V6 {
+                sapling_shielded_data,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data,
                 ..
             } => sapling_shielded_data.is_some(),
@@ -1293,6 +1576,10 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
             } => sapling_shielded_data.point_encodings_are_valid(),
             _ => true,
         }
@@ -1310,6 +1597,10 @@ impl Transaction {
                 ..
             } => orchard_shielded_data.as_deref(),
             Transaction::V6 {
+                orchard_shielded_data,
+                ..
+            }
+            | Transaction::V7 {
                 orchard_shielded_data,
                 ..
             } => orchard_shielded_data.as_deref(),
@@ -1383,6 +1674,10 @@ impl Transaction {
                 ironwood_shielded_data,
                 ..
             } => ironwood_shielded_data.as_ref(),
+            Transaction::V7 {
+                ironwood_shielded_data,
+                ..
+            } => ironwood_shielded_data.as_deref(),
 
             Transaction::V1 { .. }
             | Transaction::V2 { .. }
@@ -1445,6 +1740,12 @@ impl Transaction {
             .inputs()
             .iter()
             .map(|i| i.value_from_outputs(outputs))
+            .chain(self.pq_inputs().iter().map(|input| {
+                outputs
+                    .get(&input.outpoint)
+                    .expect("the caller must supply every spent output")
+                    .value
+            }))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1454,6 +1755,7 @@ impl Transaction {
             .outputs()
             .iter()
             .map(|o| o.value())
+            .chain(self.pq_outputs().iter().map(transparent::PqOutput::value))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1473,10 +1775,20 @@ impl Transaction {
     where
         U: AsRef<transparent::Utxo>,
     {
+        // PQ coins have no chain value pool of their own: their inputs and outputs count
+        // toward the transparent pool, alongside the legacy ones.
         let input_value = self
             .inputs()
             .iter()
             .map(|input| input.value_from_utxos(utxos))
+            .chain(self.pq_inputs().iter().map(|input| {
+                utxos
+                    .get(&input.outpoint)
+                    .expect("the caller must supply every spent UTXO")
+                    .as_ref()
+                    .output
+                    .value
+            }))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1486,6 +1798,7 @@ impl Transaction {
             .outputs()
             .iter()
             .map(|output| output.value())
+            .chain(self.pq_outputs().iter().map(transparent::PqOutput::value))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1540,7 +1853,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. } => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(std::iter::empty()),
         }
     }
 
@@ -1588,7 +1901,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. } => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(std::iter::empty()),
         }
     }
 
@@ -1630,7 +1943,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(iter::empty()),
-            Transaction::V6 { .. } => Box::new(iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(iter::empty()),
         };
 
         joinsplit_value_balances.map(ValueBalance::from_sprout_amount)
@@ -1675,6 +1988,10 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
             } => sapling_shielded_data.value_balance,
 
             Transaction::V1 { .. }
@@ -1689,6 +2006,10 @@ impl Transaction {
                 ..
             } => Amount::zero(),
             Transaction::V6 {
+                sapling_shielded_data: None,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Amount::zero(),
@@ -1712,6 +2033,10 @@ impl Transaction {
                 ..
             } => Some(sapling_shielded_data.binding_sig),
             Transaction::V6 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => Some(sapling_shielded_data.binding_sig),
@@ -1893,7 +2218,7 @@ impl Transaction {
     /// [`zcash_primitives::transaction::Transaction`], without computing its transaction ID.
     ///
     /// Checks `nu` as [`Self::to_librustzcash`] does.
-    pub(crate) fn to_librustzcash_data(
+    pub fn to_librustzcash_data(
         &self,
         nu: NetworkUpgrade,
     ) -> Result<
@@ -1930,6 +2255,35 @@ impl Transaction {
         self.has_shielded_inputs() || self.has_shielded_outputs()
     }
 
+    /// Returns `true` if this transaction has a component in `pool`, which a frozen pool forbids.
+    ///
+    /// # Consensus
+    ///
+    /// This is the rule of the draft ZIP "Emergency Freeze of Shielded Pools"
+    /// (<https://github.com/zcash/zips/pull/1540>), for a pool that is frozen:
+    ///
+    /// > * If P is the Sapling pool: nSpendsSapling MUST be 0 and nOutputsSapling MUST be 0.
+    /// > * If P is the Orchard pool: nActionsOrchard MUST be 0.
+    /// > * If P is the Ironwood pool: nActionsIronwood MUST be 0.
+    /// > * If ZIP 248 is deployed: in a version 7 transaction, `mValuePoolDeltas`,
+    /// >   `mEffectBundles` and `mAuthBundles` MUST NOT contain an entry whose `bundleType` is that
+    /// >   of P (`SaplingBundleId`, `OrchardBundleId` or `IronwoodBundleId` respectively), for any
+    /// >   `bundleVariant`.
+    ///
+    /// A pool's shielded data is present exactly when it has a spend, an output or an action. In
+    /// a version 7 transaction it is the pool's entry in `mEffectBundles`, which an entry in
+    /// `mAuthBundles` needs, and its value balance is the pool's `mValuePoolDeltas` entry, so the
+    /// transaction has no entry for the pool without it.
+    pub fn uses_shielded_pool(&self, pool: crate::shielded_pool::ShieldedPool) -> bool {
+        use crate::shielded_pool::ShieldedPool::*;
+
+        match pool {
+            Sapling => self.has_sapling_shielded_data(),
+            Orchard => self.has_orchard_shielded_data(),
+            Ironwood => self.has_ironwood_shielded_data(),
+        }
+    }
+
     /// Get the version group ID for this transaction, if any.
     pub fn version_group_id(&self) -> Option<u32> {
         // We could store the parsed version group ID and return that,
@@ -1941,6 +2295,7 @@ impl Transaction {
             Transaction::V4 { .. } => Some(SAPLING_VERSION_GROUP_ID),
             Transaction::V5 { .. } => Some(TX_V5_VERSION_GROUP_ID),
             Transaction::V6 { .. } => Some(TX_V6_VERSION_GROUP_ID),
+            Transaction::V7 { .. } => Some(v7::V7_VERSION_GROUP_ID),
         }
     }
 }
@@ -1952,6 +2307,7 @@ impl Transaction {
     /// ## Notes
     ///
     /// - Updating the network upgrade for V1, V2, V3 and V4 transactions is not possible.
+    /// - A V7 transaction cannot be moved to a network upgrade before NU8.
     pub fn update_network_upgrade(&mut self, nu: NetworkUpgrade) -> Result<(), &str> {
         match self {
             Transaction::V1 { .. }
@@ -1968,6 +2324,16 @@ impl Transaction {
                 Ok(())
             }
             Transaction::V6 {
+                ref mut network_upgrade,
+                ..
+            } => {
+                *network_upgrade = nu;
+                Ok(())
+            }
+            Transaction::V7 { .. } if nu < NetworkUpgrade::Nu8 => {
+                Err("A V7 transaction requires NU8 or later.")
+            }
+            Transaction::V7 {
                 ref mut network_upgrade,
                 ..
             } => {
@@ -2002,6 +2368,10 @@ impl Transaction {
             Transaction::V6 {
                 ref mut expiry_height,
                 ..
+            }
+            | Transaction::V7 {
+                ref mut expiry_height,
+                ..
             } => expiry_height,
         }
     }
@@ -2014,7 +2384,9 @@ impl Transaction {
             Transaction::V3 { ref mut inputs, .. } => inputs,
             Transaction::V4 { ref mut inputs, .. } => inputs,
             Transaction::V5 { ref mut inputs, .. } => inputs,
-            Transaction::V6 { ref mut inputs, .. } => inputs,
+            Transaction::V6 { ref mut inputs, .. } | Transaction::V7 { ref mut inputs, .. } => {
+                inputs
+            }
         }
     }
 
@@ -2044,6 +2416,10 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                sapling_shielded_data: Some(sapling_shielded_data),
+                ..
             } => Some(&mut sapling_shielded_data.value_balance),
             Transaction::V1 { .. }
             | Transaction::V2 { .. }
@@ -2057,6 +2433,10 @@ impl Transaction {
                 ..
             } => None,
             Transaction::V6 {
+                sapling_shielded_data: None,
+                ..
+            }
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => None,
@@ -2108,7 +2488,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. } => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(std::iter::empty()),
         }
     }
 
@@ -2157,7 +2537,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. } => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } => Box::new(std::iter::empty()),
         }
     }
 
@@ -2179,6 +2559,10 @@ impl Transaction {
             Transaction::V6 {
                 orchard_shielded_data: Some(orchard_shielded_data),
                 ..
+            }
+            | Transaction::V7 {
+                orchard_shielded_data: Some(orchard_shielded_data),
+                ..
             } => Some(orchard_shielded_data),
 
             Transaction::V1 { .. }
@@ -2190,6 +2574,10 @@ impl Transaction {
                 ..
             } => None,
             Transaction::V6 {
+                orchard_shielded_data: None,
+                ..
+            }
+            | Transaction::V7 {
                 orchard_shielded_data: None,
                 ..
             } => None,
@@ -2215,6 +2603,9 @@ impl Transaction {
                 ref mut outputs, ..
             } => outputs,
             Transaction::V6 {
+                ref mut outputs, ..
+            }
+            | Transaction::V7 {
                 ref mut outputs, ..
             } => outputs,
         }

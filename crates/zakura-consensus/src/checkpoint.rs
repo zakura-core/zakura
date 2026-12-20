@@ -29,13 +29,12 @@ use tower::{Service, ServiceExt};
 use tracing::instrument;
 
 use zakura_chain::{
-    amount::{self, Amount, DeferredPoolBalanceChange, NonNegative},
+    amount,
     block::{self},
     parameters::{
         checkpoint::list::CheckpointList,
         subsidy::{
-            block_subsidy, funding_stream_values, is_zip234_active, parent_nsm_value_balance,
-            FundingStreamReceiver, SubsidyError,
+            deferred_pool_balance_change, is_zip234_active, parent_nsm_value_balance, SubsidyError,
         },
         Network, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
@@ -116,25 +115,6 @@ struct CheckpointReset {
 /// downloads. When the verifier services process blocks, they reduce memory
 /// usage by committing blocks to the disk state. (Or dropping invalid blocks.)
 pub const MAX_QUEUED_BLOCKS_PER_HEIGHT: usize = 4;
-
-/// Returns the deferred pool balance change for a checkpoint block.
-pub(crate) fn deferred_pool_balance_change(
-    height: block::Height,
-    network: &Network,
-    nsm_value_balance: Option<Amount<NonNegative>>,
-) -> Result<Option<DeferredPoolBalanceChange>, VerifyCheckpointError> {
-    let expected_deferred_amount = funding_stream_values(
-        height,
-        network,
-        block_subsidy(height, network, nsm_value_balance)?,
-    )?
-    .remove(&FundingStreamReceiver::Deferred);
-
-    Ok(expected_deferred_amount
-        .unwrap_or_default()
-        .checked_sub(network.lockbox_disbursement_total_amount(height))
-        .map(DeferredPoolBalanceChange::new))
-}
 
 /// Convert a tip into its hash and matching progress.
 fn progress_from_tip(
@@ -277,10 +257,7 @@ where
     /// details.
     ///
     /// This function is designed for use in tests.
-    ///
-    /// Only reachable from test/`proptest-impl` builds: the `checkpoint` module is
-    /// private and [`CheckpointVerifier`] is re-exported only under those cfgs.
-    #[allow(dead_code)]
+    #[cfg(any(test, feature = "proptest-impl"))]
     pub fn from_list(
         list: impl IntoIterator<Item = (block::Height, block::Hash)>,
         network: &Network,
@@ -679,7 +656,7 @@ where
         let deferred_pool_balance_change = if is_zip234_active(&self.network, height) {
             None
         } else {
-            deferred_pool_balance_change(height, &self.network, None)?
+            Some(deferred_pool_balance_change(height, &self.network, None)?)
         };
 
         // don't do precalculation until the block passes basic difficulty checks
@@ -1356,7 +1333,6 @@ where
                     let deferred_pool_balance_change = parent_nsm_value_balance(
                         parent_info.value_pools().nsm_value_balance_amount(),
                     )
-                    .map_err(VerifyCheckpointError::from)
                     .and_then(|nsm_value_balance| {
                         deferred_pool_balance_change(
                             req_block.block.height,
@@ -1365,11 +1341,13 @@ where
                         )
                     })
                     .map_err(|error| {
-                        VerifyCheckpointError::CommitCheckpointVerified(error.into())
+                        VerifyCheckpointError::CommitCheckpointVerified(
+                            VerifyCheckpointError::from(error).into(),
+                        )
                     })?;
                     req_block.block = req_block
                         .block
-                        .with_deferred_pool_balance_change(deferred_pool_balance_change);
+                        .with_deferred_pool_balance_change(Some(deferred_pool_balance_change));
                 }
 
                 if req_block.block.auth_data_root.is_none()

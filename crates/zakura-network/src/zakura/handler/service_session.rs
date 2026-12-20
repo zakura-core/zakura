@@ -92,6 +92,17 @@ impl PreparedStream {
             context,
         }
     }
+
+    /// Give the QUIC stream its declared send priority and write-ahead. A
+    /// stream that already closed has no queued data to order, so a refusal
+    /// is ignored.
+    fn apply_send_settings(&mut self) {
+        let (send, _) = self.io.streams();
+        if send.priority() != self.stream.priority {
+            let _ = send.set_priority(self.stream.priority);
+        }
+        send.set_write_ahead(self.stream.write_ahead_bytes);
+    }
 }
 
 #[cfg(any(test, zakura_sim))]
@@ -120,6 +131,7 @@ impl PreparedStream {
             negotiated_limits: self.context.limits,
             inbound_depth,
             outbound_depth,
+            priority: send.priority(),
         });
     }
 }
@@ -292,6 +304,7 @@ pub(super) fn spawn_service_session(
         if prepared.context.messages.is_some() {
             prepared.context.precheck.pause();
         }
+        prepared.apply_send_settings();
         #[cfg(any(test, zakura_sim))]
         prepared.observe_admission(admitted.session_id, inbound_depth, outbound_depth);
         admitted.streams.push(ServiceStreamRole {
@@ -465,6 +478,7 @@ impl ZakuraProtocolHandler {
             connection_token,
             close_cause,
             freshness_tx,
+            kind_version: (stream.kind, stream.version),
         };
         metrics::counter!("zakura.p2p.stream.accepted", "stream_kind" => stream_kind_label(stream.kind)).increment(1);
         conn.trace_stream("accepted", stream_id, Some(stream_kind_label(stream.kind)));
@@ -477,5 +491,5 @@ impl ZakuraProtocolHandler {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests;

@@ -50,7 +50,7 @@ impl port::Port for PanickingPort {
         &self,
         _request: port::AcquirePath,
     ) -> port::HeaderChainFuture<'_, Result<port::AcquirePathReply, port::PortError>> {
-        Box::pin(async { Ok(port::AcquirePathReply::TargetNotRetained) })
+        Box::pin(async { Ok(port::AcquirePathReply::TargetNotRetained { walked: 0 }) })
     }
 
     fn read_header_path(
@@ -174,7 +174,12 @@ async fn port_future_panic_disconnects_exact_session_and_reactor_survives() {
     reactor.handle_port_completion(completion);
 
     assert!(connection_cancel.is_cancelled());
-    assert_eq!(close_cause.get_or("missing"), "header_port_panic");
+    let cause = close_cause.get().expect("the port panic records a cause");
+    assert_eq!(cause.label(), "header_port_panic");
+    assert!(
+        !cause.is_fault(),
+        "a local port failure is neutral: {cause}"
+    );
     assert!(!reactor.state.request_deadlines.contains_key(&peer));
 
     let second_peer =
@@ -420,7 +425,7 @@ impl port::Port for StalledLocatorPort {
         &self,
         _request: port::AcquirePath,
     ) -> port::HeaderChainFuture<'_, Result<port::AcquirePathReply, port::PortError>> {
-        Box::pin(async { Ok(port::AcquirePathReply::TargetNotRetained) })
+        Box::pin(async { Ok(port::AcquirePathReply::TargetNotRetained { walked: 0 }) })
     }
 
     fn read_header_path(

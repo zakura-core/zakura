@@ -9,10 +9,15 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::super::{baseline_failure, classify as planted_verdict, Run, Verdict};
+use super::super::{
+    baseline_failure, classify as planted_verdict,
+    lane::{campaign_failure, left_failures, CampaignFacts},
+    outcome::{EndOutcome, NaReason},
+    Run, Verdict,
+};
 
 /// A process that ran past its deadline or died from a signal is a harness
 /// failure, never a baseline failure or a mutant's result.
@@ -21,7 +26,7 @@ fn killed(why: impl Into<String>) -> Classified {
 }
 
 /// One result, as the plan's table defines it. There is no other class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Class {
     /// The target reports the declared property ID with a valid witness and
@@ -58,7 +63,7 @@ impl Class {
 }
 
 /// A result and why.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Classified {
     /// The class.
     pub(super) class: Class,
@@ -225,7 +230,7 @@ pub(super) fn sensitivity(property: &str, run: &SensitivityRun) -> Classified {
             return harness(format!("the mutant run leaked state: {}", leaks.join(", ")));
         }
     }
-    match planted_verdict(property, &mutant.run) {
+    match planted_verdict(property, &[], &mutant.run) {
         Verdict::Caught(_) => match &run.confirmation {
             None => harness("no fresh process confirmed the violation".to_owned()),
             Some(Err(why)) => harness(why.clone()),
@@ -238,19 +243,27 @@ pub(super) fn sensitivity(property: &str, run: &SensitivityRun) -> Classified {
             Class::OtherViolation,
             format!("the mutant violates {other}, not {property}"),
         ),
-        Verdict::NotCaught(outcome) => match outcome.as_str() {
-            "held" => result(
-                Class::SurvivedBudget,
-                format!("{property} held on the mutant's witness run"),
-            ),
-            "not-applicable" => result(
+        // Only a run that never applied is `NotApplicable`. Any other
+        // reason means the mutant's observations were incomplete.
+        Verdict::NotCaught(outcome) if outcome == "held" => result(
+            Class::SurvivedBudget,
+            format!("{property} held on the mutant's witness run"),
+        ),
+        Verdict::NotCaught(outcome)
+            if outcome
+                == EndOutcome::NotApplicable {
+                    reason: NaReason::NeverApplied,
+                }
+                .to_string() =>
+        {
+            result(
                 Class::NotApplicable,
                 format!("{property} never applied on the mutant's witness run"),
-            ),
-            outcome => harness(format!(
-                "incomplete observations: {property} is {outcome} on the mutant"
-            )),
-        },
+            )
+        }
+        Verdict::NotCaught(outcome) => harness(format!(
+            "incomplete observations: {property} is {outcome} on the mutant"
+        )),
         Verdict::Unreported => harness(format!(
             "incomplete observations: the mutant run doesn't report {property}"
         )),
@@ -259,46 +272,9 @@ pub(super) fn sensitivity(property: &str, run: &SensitivityRun) -> Classified {
     }
 }
 
-/// What one discovery campaign showed, from its store's records.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub(super) struct CampaignFacts {
-    /// How the run ended: `complete`, `worker-stopped` or `interrupted`, or
-    /// `none` without an end record.
-    pub(super) status: String,
-    /// Inputs in the run's initial snapshot.
-    pub(super) initial_inputs: usize,
-    /// The properties a saved input violates, in order, each once.
-    pub(super) violated: Vec<String>,
-    /// Saved failures that aren't a property violation and that no worker
-    /// death explains: a harness failure, crash, abandoned run,
-    /// nondeterministic rerun or run without an end that the target saved,
-    /// and a libFuzzer OOM or leak.
-    pub(super) failures: Vec<String>,
-    /// libFuzzer's timeout inputs, and its crash inputs no saved violation
-    /// explains: a worker that ran past its input timeout or died from a
-    /// signal.
-    pub(super) killed: Vec<String>,
-    /// Every way the run's counts fall short, as the evidence lists it.
-    pub(super) incomplete: Vec<String>,
-    /// True if the intended property applied in some complete process.
-    pub(super) applied: bool,
-    /// Inputs the run's processes counted.
-    pub(super) runs: u64,
-    /// Inputs where the intended property applied, in complete processes.
-    pub(super) applicable_runs: u64,
-    /// How long the workers ran, in milliseconds.
-    pub(super) millis: u64,
-    /// The first saved input that violates the intended property, relative
-    /// to the store.
-    pub(super) intended_input: Option<String>,
-    /// Why the run's fuzzer build doesn't pair with the catalogue's, if it
-    /// doesn't.
-    pub(super) unpaired: Option<String>,
-}
-
 /// What one seed's paired discovery campaigns observed. A step that didn't
 /// run is `None`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct DiscoveryRun {
     /// The review's argument that the mutation can't change behavior.
     pub(super) equivalent: Option<String>,
@@ -339,10 +315,20 @@ impl std::fmt::Display for NoCampaign {
 
 /// What a seed's paired campaigns show about `property`: the original's
 /// campaign must complete from an empty corpus with no failure, and the
-/// mutant's equal-budget campaign must find exactly `property`, with no
-/// other failure, and a fresh process must confirm it. A completed campaign that never applies the
-/// property is [`Class::NotApplicable`], never a survivor.
-pub(super) fn discovery(property: &str, run: &DiscoveryRun) -> Classified {
+/// mutant's equal-budget campaign must find `property`, with no other
+/// failure, and a fresh process must confirm it. A completed campaign that
+/// never applies the property is [`Class::NotApplicable`], never a
+/// survivor.
+///
+/// `also_violates` lists properties the patch's bug breaks too. As in the
+/// planted runner's judge ([`planted_verdict`]), a mutant campaign may
+/// violate them beside `property`, but one of them alone misses the patch,
+/// so it stays [`Class::OtherViolation`].
+pub(super) fn discovery(
+    property: &str,
+    also_violates: &[String],
+    run: &DiscoveryRun,
+) -> Classified {
     let harness = |why: String| result(Class::HarnessFailure, why);
     if let Some(argument) = &run.equivalent {
         return result(Class::Equivalent, argument.clone());
@@ -377,14 +363,24 @@ pub(super) fn discovery(property: &str, run: &DiscoveryRun) -> Classified {
     if let Some(why) = left_failures(mutant) {
         return harness(format!("the mutant campaign {why}"));
     }
-    let others: Vec<&String> = mutant.violated.iter().filter(|p| *p != property).collect();
+    let found = mutant.violated.iter().any(|p| p == property);
+    let others: Vec<&String> = mutant
+        .violated
+        .iter()
+        .filter(|p| *p != property && !(found && also_violates.contains(p)))
+        .collect();
     if let Some(other) = others.first() {
+        let alone = if also_violates.contains(other) {
+            format!(", which the case allows only beside {property}")
+        } else {
+            String::new()
+        };
         return result(
             Class::OtherViolation,
-            format!("the mutant campaign violates {other}"),
+            format!("the mutant campaign violates {other}{alone}"),
         );
     }
-    if mutant.violated.iter().any(|p| p == property) {
+    if found {
         return match &run.confirmation {
             None => harness("no fresh process confirmed the campaign's finding".to_owned()),
             Some(Err(why)) => harness(why.clone()),
@@ -459,49 +455,12 @@ pub(super) fn discovery_baseline(
     })
 }
 
-/// Why `campaign` isn't a complete, clean, paired run from the empty
-/// corpus, other than a property violation, or `None` if it is.
-fn campaign_failure(campaign: &CampaignFacts) -> Option<String> {
-    if let Some(why) = &campaign.unpaired {
-        return Some(why.clone());
-    }
-    if campaign.initial_inputs > 0 {
-        return Some(format!(
-            "started from {} inputs, not the frozen empty corpus",
-            campaign.initial_inputs
-        ));
-    }
-    if let Some(why) = left_failures(campaign) {
-        return Some(why);
-    }
-    if campaign.status != "complete" || !campaign.incomplete.is_empty() {
-        return Some(format!(
-            "ended {} with incomplete evidence: {}",
-            campaign.status,
-            campaign.incomplete.join(", ")
-        ));
-    }
-    None
-}
-
-/// The saved failures and worker deaths `campaign` left, said in words, or
-/// `None` if it left none.
-fn left_failures(campaign: &CampaignFacts) -> Option<String> {
-    let left: Vec<&str> = campaign
-        .failures
-        .iter()
-        .chain(&campaign.killed)
-        .map(String::as_str)
-        .collect();
-    (!left.is_empty()).then(|| format!("left failures: {}", left.join(", ")))
-}
-
 /// The classes of a set of results, and the intended-detection rate's
 /// numerator and denominator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Summary {
-    /// Results counted: cases for sensitivity, case-seed pairs for
-    /// discovery.
+    /// Results counted: cases for sensitivity, and for discovery one per
+    /// case, seed and arm.
     pub(super) results: usize,
     /// Results by class. Every class appears, with zero if none.
     pub(super) classes: BTreeMap<Class, usize>,

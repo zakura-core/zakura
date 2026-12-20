@@ -5,10 +5,59 @@ use std::{
     time::{Duration, Instant},
 };
 
+use zakura_chain::chain_tip::NoChainTip;
+
 use super::{
-    block_by_hash_or_pending, block_misbehavior, canonical_ip, PrunedBlockNotFoundLogger,
-    ZCASHD_COMPAT_PRUNED_BLOCK_LOG_INTERVAL,
+    block_by_hash_or_pending, block_misbehavior, canonical_ip, with_reads,
+    PrunedBlockNotFoundLogger, ZCASHD_COMPAT_PRUNED_BLOCK_LOG_INTERVAL,
 };
+
+/// F-1166: legacy peers' reads go to the read handle that holds legacy serving's
+/// share of the read limit, and every other request goes to the state service.
+#[tokio::test]
+async fn with_reads_sends_only_read_requests_to_the_read_handle() {
+    use tower::{buffer::Buffer, util::BoxService, ServiceExt};
+
+    let hash = zakura_chain::block::Hash([0x11; 32]);
+    let state = tower::service_fn(|request: zakura_state::Request| async move {
+        assert!(
+            matches!(request, zakura_state::Request::KnownBlock(_)),
+            "{request:?} is a read"
+        );
+        Ok::<_, zakura_state::BoxError>(zakura_state::Response::KnownBlock(None))
+    });
+    let reads = tower::service_fn(|request: zakura_state::ReadRequest| async move {
+        let response = match request {
+            zakura_state::ReadRequest::AnyChainBlock(_) => zakura_state::ReadResponse::Block(None),
+            zakura_state::ReadRequest::FindBlockHeaders { .. } => {
+                zakura_state::ReadResponse::BlockHeaders(Vec::new())
+            }
+            request => panic!("inbound does not send {request:?}"),
+        };
+        Ok::<_, zakura_state::BoxError>(response)
+    });
+    let state = with_reads(Buffer::new(BoxService::new(state), 1), reads, 1);
+
+    for (request, response) in [
+        (
+            zakura_state::Request::AnyChainBlock(hash.into()),
+            zakura_state::Response::Block(None),
+        ),
+        (
+            zakura_state::Request::FindBlockHeaders {
+                known_blocks: vec![hash],
+                stop: None,
+            },
+            zakura_state::Response::BlockHeaders(Vec::new()),
+        ),
+        (
+            zakura_state::Request::KnownBlock(hash),
+            zakura_state::Response::KnownBlock(None),
+        ),
+    ] {
+        assert_eq!(state.clone().oneshot(request).await.unwrap(), response);
+    }
+}
 
 #[tokio::test]
 async fn peer_block_lookup_queries_all_active_chains() {
@@ -34,7 +83,7 @@ async fn peer_block_lookup_queries_all_active_chains() {
     let state = Buffer::new(BoxService::new(state), 1);
 
     assert_eq!(
-        block_by_hash_or_pending(state, PendingBlockRegistry::default(), hash)
+        block_by_hash_or_pending(state, PendingBlockRegistry::default(), NoChainTip, hash)
             .await
             .expect("the state lookup succeeds"),
         Some(block.into()),
@@ -42,11 +91,8 @@ async fn peer_block_lookup_queries_all_active_chains() {
 }
 
 #[tokio::test]
-async fn peer_block_lookup_serves_admitted_block_before_state() {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
+async fn peer_block_lookup_serves_pending_block_only_when_state_lacks_it() {
+    use std::sync::Arc;
 
     use tower::{buffer::Buffer, util::BoxService};
     use zakura_chain::{block::Block, serialization::ZcashDeserializeInto};
@@ -56,25 +102,69 @@ async fn peer_block_lookup_serves_admitted_block_before_state() {
         .zcash_deserialize_into()
         .expect("the genesis block is valid");
     let hash = block.hash();
-    let state_called = Arc::new(AtomicBool::new(false));
-    let state_called_for_service = state_called.clone();
-    let state = tower::service_fn(move |_request: zakura_state::Request| {
-        state_called_for_service.store(true, Ordering::SeqCst);
-        async { Ok::<_, zakura_state::BoxError>(zakura_state::Response::Block(None)) }
+    let state = tower::service_fn(move |request: zakura_state::Request| async move {
+        assert_eq!(request, zakura_state::Request::AnyChainBlock(hash.into()));
+        Ok::<_, zakura_state::BoxError>(zakura_state::Response::Block(None))
+    });
+    let state = Buffer::new(BoxService::new(state), 1);
+    let pending_blocks = PendingBlockRegistry::default();
+    let registration = pending_blocks
+        .insert(block.clone())
+        .expect("the registry accepts the admitted block");
+
+    let retained = block_by_hash_or_pending(state, pending_blocks, NoChainTip, hash)
+        .await
+        .expect("the pending lookup succeeds")
+        .unwrap();
+    assert_eq!(retained.block, block.into());
+    let permit = retained.pending_send.unwrap();
+    assert!(permit.try_start_write(|| ()).is_some());
+    registration.resolve(Err(()));
+    assert!(permit
+        .try_start_write(|| panic!("withdrawal survives the peer lookup"))
+        .is_none());
+}
+
+/// A pending body is unvalidated and can carry different transactions under a committed header
+/// hash, so peers always receive the committed block when state has one.
+#[tokio::test]
+async fn peer_block_lookup_prefers_a_committed_block_over_a_pending_body() {
+    use std::sync::Arc;
+
+    use tower::{buffer::Buffer, util::BoxService};
+    use zakura_chain::{block::Block, serialization::ZcashDeserializeInto};
+    use zakura_rpc::PendingBlockRegistry;
+
+    let committed: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .expect("the genesis block is valid");
+    let hash = committed.hash();
+    let mut pending_body = (*committed).clone();
+    pending_body.transactions.clear();
+    assert_eq!(pending_body.hash(), hash);
+    let state_block = committed.clone();
+    let state = tower::service_fn(move |request: zakura_state::Request| {
+        let state_block = state_block.clone();
+        async move {
+            assert_eq!(request, zakura_state::Request::AnyChainBlock(hash.into()));
+            Ok::<_, zakura_state::BoxError>(zakura_state::Response::Block(Some(state_block.into())))
+        }
     });
     let state = Buffer::new(BoxService::new(state), 1);
     let pending_blocks = PendingBlockRegistry::default();
     let _registration = pending_blocks
-        .insert(block.clone())
-        .expect("the registry accepts the admitted block");
+        .insert(Arc::new(pending_body))
+        .expect("the registry accepts the pending body");
 
-    assert_eq!(
-        block_by_hash_or_pending(state, pending_blocks, hash)
-            .await
-            .expect("the pending lookup succeeds"),
-        Some(block.into()),
+    let served = block_by_hash_or_pending(state, pending_blocks, NoChainTip, hash)
+        .await
+        .expect("the state lookup succeeds")
+        .unwrap();
+    assert_eq!(served, committed.into());
+    assert!(
+        served.pending_send.is_none(),
+        "a committed block is served from state"
     );
-    assert!(!state_called.load(Ordering::SeqCst));
 }
 
 /// Checks that a zcashd-compat sidecar gets every block it requests, while other peers'
@@ -159,7 +249,7 @@ async fn zcashd_compat_block_requests_skip_the_byte_limit() -> Result<(), crate:
     );
     let (_chain_tip_sender, latest_chain_tip, _chain_tip_change) =
         zakura_state::ChainTipSender::new(None, &network);
-    let (misbehavior_sender, _misbehavior_rx) = tokio::sync::mpsc::channel(1);
+    let misbehavior = crate::components::test_misbehavior::reporter();
     let setup = InboundSetupData {
         address_book: Arc::new(std::sync::Mutex::new(AddressBook::new(
             "0.0.0.0:0".parse()?,
@@ -180,7 +270,7 @@ async fn zcashd_compat_block_requests_skip_the_byte_limit() -> Result<(), crate:
         state: Buffer::new(BoxService::new(state), 1),
         latest_chain_tip,
         network,
-        misbehavior_sender,
+        misbehavior,
     };
     assert!(
         setup_tx.send(setup).is_ok(),

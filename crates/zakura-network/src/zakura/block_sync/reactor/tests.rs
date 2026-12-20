@@ -2,8 +2,9 @@
 //!
 //! The proptest runs [`cancel_expired_floor_claims`] on a real registry, work
 //! queue, and queue-owned funding while sessions take work, get replaced, and tear
-//! down. An independent model tracks each height's holder, each peer's
-//! published claim, and the reserved bytes. It never calls the code it checks.
+//! down. A ledger tracks each height's holder, each peer's published claim,
+//! and the reserved bytes, and it picks the expired floor claims by scanning
+//! every claim. It never calls the code it checks.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -105,7 +106,7 @@ proptest! {
         let config = ZakuraBlockSyncConfig::default();
         let start = Instant::now();
         let registry = PeerRegistry::new();
-        let work = Arc::new(WorkQueue::new(block::Height(0), ByteBudget::new(10 * BYTES)));
+        let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), ByteBudget::new(10 * BYTES)));
         work.set_estimate_floor_for_tests(1);
         let _ = work.extend(
             test_work_scope(),
@@ -147,7 +148,7 @@ proptest! {
                     );
                     prop_assert_eq!(taken.items().len(), 1);
                     let request = taken
-                        .admit(block::Height(0), CancellationToken::new())
+                        .admit_for_connection(block::Height(0), crate::zakura::CommitWindow::default().top(block::Height(0)), 0, None, CancellationToken::new())
                         .expect("the test budget covers every height");
                     let owner = request.owner();
                     let deadline = start + Duration::from_millis(deadline_ms);

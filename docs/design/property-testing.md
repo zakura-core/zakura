@@ -48,7 +48,7 @@ Four suites read the declarations, so each property is written once:
 | Item | one codec item | Tight length bounds against real encodings, round trips, exact reads, truncation, canonical decoding of arbitrary and mutated input, and the allocation bound |
 | Message | one message family | Closed coverage of its rows, tight row bounds, round trips, header and payload mutations, domain violations, and the allocation bound for every decode |
 | Frame | one layout | Each reader accepts its rows at both bounds and rejects short, flagged, other-role, sibling-stream, and undeclared frames from the header |
-| Stream conformance | one layout and an adapter | Over real QUIC: unsolicited responses and pages beyond their credit, the request and subscription margins, sustained and mutually saturated exchanges and subscriptions, member retirement and the writer fence, paused siblings and connection credit, unnegotiated versions, partial frames, and `Close` progress while pages and execution are blocked |
+| Stream conformance | one layout and an adapter | Over real QUIC: unsolicited responses and pages beyond their credit, the request and subscription margins, sustained and mutually saturated exchanges and subscriptions, member retirement and the writer fence, paused siblings and connection credit, unnegotiated versions, partial frames, `Close` progress while pages and execution are blocked, and the repeated-stall close |
 
 The stream conformance adapter only encodes a valid message for a row and names the exchange a
 message belongs to. For a subscription row it also encodes and reads updates and encodes and reads
@@ -77,8 +77,22 @@ Use short sequences that deliver messages, advance time, complete storage work, 
 capacity, reassign work, and close connections. Exercise production transitions. A test starting
 from a decoded message makes no framing or allocation claim.
 
-A small independent reference model is optional when it clarifies a race. It must not call the
-production transition under test. Compare relevant observations after each action:
+The pure machine is the one encoding of its rules, so tests drive it directly. A test never
+re-derives a decision the machine makes; a second encoding shares the first one's blind spots and
+doubles the cost of every rule change. Instead:
+
+- check the machine's invariants after every action, and check that a drain returns every
+  resource;
+- pin each rule, especially who gets charged or banned, with a named scenario;
+- compare outputs only with facts that follow from the inputs the test chose: what it sent, how
+  many, and in what order.
+
+A test may keep a small model when it only tracks simple state (inputs, outputs, counts, totals)
+to compare against, or when it recomputes an optimized result the slow, obvious way. The model
+never calls the production code under test. Keep it to a few hundred lines; a larger model is
+re-deriving the machine. `example_reactor/exchange/state/tests.rs` shows the pattern.
+
+Compare relevant observations after each action:
 
 - validation result and reservation consumption;
 - subscription identity and credit;

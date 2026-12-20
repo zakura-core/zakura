@@ -32,6 +32,7 @@ VERSION_HEADING = re.compile(
     re.MULTILINE,
 )
 RELEASE_TAG = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$")
+REVERT_LINE = re.compile(r"^This reverts commit ([0-9a-f]{40})\b", re.MULTILINE)
 
 
 class ChangelogError(Exception):
@@ -271,7 +272,9 @@ def render_unreleased(prefix: str, body: str, suffix: str) -> str:
 def render_release(
     prefix: str, body: str, suffix: str, version: str, release_date: str
 ) -> str:
-    parts = [prefix, "", f"## [{version}] - {release_date}", "", body]
+    parts = [prefix, "", f"## [{version}] - {release_date}"]
+    if body:
+        parts.extend(["", body])
     if suffix:
         parts.extend(["", suffix.rstrip("\n")])
     return "\n".join(parts) + "\n"
@@ -321,6 +324,7 @@ def release_plan(
     merged = merge_entries(promoted, additions)
     body = render_categories(merged)
     latest = latest_changelog_version(suffix, path)
+    release_candidate = re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+", root_version)
 
     if latest == root_version:
         if body:
@@ -329,26 +333,25 @@ def release_plan(
                 "entries remain; bump the release version first"
             )
         rendered = render_unreleased(prefix, body, suffix)
+    elif body or (release_candidate and not retarget_latest):
+        rendered = render_release(prefix, body, suffix, root_version, release_date)
+    elif retarget_latest:
+        ensure_retargetable(repo_root, latest, tag_remote)
+        latest_heading = VERSION_HEADING.search(suffix)
+        if latest_heading is None or latest_heading.group(1) != latest:
+            raise ChangelogError(f"{path}: could not retarget latest release {latest}")
+        replacement = f"## [{root_version}] - {release_date}"
+        suffix = (
+            suffix[: latest_heading.start()]
+            + replacement
+            + suffix[latest_heading.end() :]
+        )
+        rendered = render_unreleased(prefix, body, suffix)
     else:
-        if not body:
-            if not retarget_latest:
-                raise ChangelogError(
-                    f"{path}: release version is {root_version}, latest changelog "
-                    f"version is {latest}, but Unreleased is empty"
-                )
-            ensure_retargetable(repo_root, latest, tag_remote)
-            latest_heading = VERSION_HEADING.search(suffix)
-            if latest_heading is None or latest_heading.group(1) != latest:
-                raise ChangelogError(f"{path}: could not retarget latest release {latest}")
-            replacement = f"## [{root_version}] - {release_date}"
-            suffix = (
-                suffix[: latest_heading.start()]
-                + replacement
-                + suffix[latest_heading.end() :]
-            )
-            rendered = render_unreleased(prefix, body, suffix)
-        else:
-            rendered = render_release(prefix, body, suffix, root_version, release_date)
+        raise ChangelogError(
+            f"{path}: release version is {root_version}, latest changelog "
+            f"version is {latest}, but Unreleased is empty"
+        )
 
     writes = {path: rendered} if rendered != original else {}
 
@@ -407,6 +410,31 @@ def ensure_retargetable(repo_root: Path, version: str, remote: str) -> None:
         raise ChangelogError(f"cannot retarget {version}: git tag v{version} exists")
 
 
+def reverted_fragments(repo_root: Path, base: str, head: str) -> set[str]:
+    """Return the fragments added by the commits that `base..head` reverts.
+
+    `git revert` names each reverted commit in a `This reverts commit <sha>.` line.
+    """
+    messages = run_git(repo_root, ["log", "--format=%B", f"{base}..{head}"])
+    fragments: set[str] = set()
+    for commit in REVERT_LINE.findall(messages):
+        added = run_git(
+            repo_root,
+            [
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "--diff-filter=A",
+                commit,
+                "--",
+                FRAGMENT_DIRECTORY,
+            ],
+        )
+        fragments.update(added.splitlines())
+    return fragments
+
+
 def check_pull_request(
     repo_root: Path,
     base: str,
@@ -437,19 +465,28 @@ def check_pull_request(
     changed_paths = [path for _, path in diff_entries]
     # An exact rename keeps a fragment's content intact, so repository moves
     # are not fragment changes owned by this pull request.
-    changed = [
-        path
+    fragment_changes = [
+        (status, path)
         for status, path in diff_entries
         if not status.startswith("R")
         and path.startswith(f"{FRAGMENT_DIRECTORY}/")
         and path != f"{FRAGMENT_DIRECTORY}/README.md"
     ]
+    changed = [path for _, path in fragment_changes]
     expected = f"{FRAGMENT_DIRECTORY}/{pull_request}.md"
-    unexpected = [path for path in changed if path != expected]
+    unexpected = [change for change in fragment_changes if change[1] != expected]
+    if any(status == "D" for status, _ in unexpected):
+        # A revert of an unreleased PR deletes that PR's fragment with its change.
+        reverted = reverted_fragments(repo_root, base, head)
+        unexpected = [
+            (status, path)
+            for status, path in unexpected
+            if not (status == "D" and path in reverted)
+        ]
     if unexpected:
         raise ChangelogError(
             "each PR owns one fragment; unexpected fragment changes: "
-            + ", ".join(unexpected)
+            + ", ".join(path for _, path in unexpected)
         )
     changes_rust = any(
         Path(path).suffix == ".rs" or Path(path).name == "Cargo.toml"

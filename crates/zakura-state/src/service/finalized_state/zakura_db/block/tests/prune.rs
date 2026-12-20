@@ -1350,9 +1350,7 @@ fn pruned_block_bodies_stop_tree_derived_root_serving() {
         "pruning removes the body needed for auxiliary root metadata"
     );
     assert!(
-        serve_block_roots(&state.db, Height(1)..=Height(3))
-            .unwrap()
-            .is_empty(),
+        serve_block_roots(&state.db, Height(1)..=Height(3)).is_empty(),
         "root serving stops instead of fabricating counts and an auth-data root"
     );
 }

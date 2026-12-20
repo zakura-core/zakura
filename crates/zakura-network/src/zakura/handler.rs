@@ -481,6 +481,27 @@ impl ZakuraConfig {
         })
     }
 
+    /// Refuses an unsent low watermark above `send_window_bytes`, the send
+    /// window an admitted connection gets (CTRL-42).
+    ///
+    /// The endpoint binds with the smaller handshake send window
+    /// ([`HANDSHAKE_SEND_WINDOW_BYTES`]), and admission raises it. The gate
+    /// stays within the current window, so the watermark's bound is the
+    /// admitted window, not the handshake one.
+    pub fn validate_unsent_low_watermark(&self) -> Result<(), zakura_quic::ConfigError> {
+        let admitted = self.quic.send_window_bytes;
+        match self.quic.unsent_low_watermark_bytes {
+            Some(lowat) if lowat > admitted => Err(zakura_quic::ConfigError {
+                key: "unsent_low_watermark_bytes",
+                reason: format!(
+                    "{lowat} is above send_window_bytes ({admitted}), the send window an \
+                     admitted connection gets"
+                ),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// Effective connection policy ceiling `N_cap` (`DEFAULT_SERVICE_MAX_PEERS` = 256
     /// when unset, `02 §8`).
     pub fn effective_max_connections(&self) -> usize {
@@ -1951,6 +1972,39 @@ impl ZakuraSupervisorState {
         self.ip_charges.get(&conn_id).copied()
     }
 
+    /// Whether `peer_id` is registered from `host`, so another connection of
+    /// `peer_id` from `host` is a same-IP redial.
+    fn is_same_ip_redial(&self, peer_id: &ZakuraPeerId, host: Option<IpAddr>) -> bool {
+        self.active_by_peer
+            .get(peer_id)
+            .is_some_and(|entry| self.host(entry.conn_id) == host)
+    }
+
+    /// Cancels `peer_id`'s registered connection once it is old enough to be
+    /// a stale connection that a restarted peer left behind. Its normal
+    /// cleanup then frees its slot and its memory in milliseconds, instead
+    /// of at the dead connection's QUIC idle timeout (~150 s). A young
+    /// incumbent stays, so simultaneous-open races don't flap.
+    ///
+    /// A same-IP redial is almost always a restarted peer reclaiming its own
+    /// slot, so it evicts after [`ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE`].
+    /// Any other redial waits [`ZAKURA_DUPLICATE_EVICT_MIN_AGE`].
+    fn evict_stale_incumbent(&self, peer_id: &ZakuraPeerId, same_ip_redial: bool) {
+        let evict_min_age = if same_ip_redial {
+            ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE
+        } else {
+            ZAKURA_DUPLICATE_EVICT_MIN_AGE
+        };
+        if let Some(entry) = self.active_by_peer.get(peer_id) {
+            if entry.registered_at.elapsed() >= evict_min_age
+                && !entry.disconnect_token.is_cancelled()
+            {
+                entry.disconnect_token.cancel();
+                metrics::counter!("zakura.p2p.conn.duplicate.evicted_stale").increment(1);
+            }
+        }
+    }
+
     /// Charges registration `conn_id` to `host` until [`Self::release_ip`].
     fn charge_ip(&mut self, conn_id: ZakuraConnId, host: Option<IpAddr>) {
         if let Some(host) = host {
@@ -2263,10 +2317,7 @@ impl ZakuraSupervisorHandle {
         // be evicted in milliseconds rather than blocking the peer until the
         // QUIC idle timeout (~150s), while still enforcing the target IP bucket
         // for a winning replacement that moved to a different full IP.
-        let same_ip_duplicate_redial = state
-            .active_by_peer
-            .get(&peer_id)
-            .is_some_and(|entry| state.host(entry.conn_id) == host);
+        let same_ip_duplicate_redial = state.is_same_ip_redial(&peer_id, host);
         if let Some(host) = host {
             if !state.ip_slots.counts().can_register(
                 host,
@@ -2342,38 +2393,26 @@ impl ZakuraSupervisorHandle {
             }
             AuthenticatedPeerRegistration::Duplicate => {
                 // A duplicate for an identity that already has a connection is
-                // almost always a restart or redial. If the incumbent has been
-                // registered long enough to be a stale connection left behind by
-                // a restarted peer, cancel it now so it tears down through its
-                // normal cleanup path and frees the slot in milliseconds; the
-                // peer's redial then takes the freed slot instead of waiting for
-                // the dead connection's QUIC idle timeout (~150s). A young
-                // incumbent is kept to avoid flapping on simultaneous-open races.
+                // almost always a restart or redial, so a stale incumbent goes.
                 // The newcomer is still closed (its redial reconnects cleanly
                 // once the slot is free), which avoids racing the incumbent's
-                // service-registration teardown.
-                //
-                // A same-IP redial is almost always a restarted peer reclaiming
-                // its own slot, so use a much smaller eviction gate for it: this
-                // is the fast path the per-IP admission exemption above is meant
-                // to enable, so a restarted peer recovers in seconds instead of
-                // being locked out until the incumbent's QUIC idle timeout.
-                let evict_min_age = if same_ip_duplicate_redial {
-                    ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE
-                } else {
-                    ZAKURA_DUPLICATE_EVICT_MIN_AGE
-                };
-                if let Some(entry) = state.active_by_peer.get(&peer_id) {
-                    if entry.registered_at.elapsed() >= evict_min_age
-                        && !entry.disconnect_token.is_cancelled()
-                    {
-                        entry.disconnect_token.cancel();
-                        metrics::counter!("zakura.p2p.conn.duplicate.evicted_stale").increment(1);
-                    }
-                }
+                // service-registration teardown. The per-IP admission
+                // exemption above lets a same-IP redial reach this fast path.
+                state.evict_stale_incumbent(&peer_id, same_ip_duplicate_redial);
                 ZakuraRegistration::Duplicate { peer_id }
             }
         }
+    }
+
+    /// Applies registration's stale-duplicate rule to a connection of
+    /// `peer_id` from `remote_ip` that admission refused before it reached
+    /// registration. A restarted peer's refused redial still evicts the dead
+    /// connection it left, whose cleanup returns that connection's memory for
+    /// the peer's next redial.
+    async fn evict_stale_incumbent(&self, peer_id: &ZakuraPeerId, remote_ip: Option<IpAddr>) {
+        let host = remote_ip.map(canonical_ip).map(admission_host);
+        let state = self.inner.lock().await;
+        state.evict_stale_incumbent(peer_id, state.is_same_ip_redial(peer_id, host));
     }
 
     /// Releases registration `conn_id`'s per-IP charge, and removes it from
@@ -3989,11 +4028,7 @@ impl ZakuraProtocolHandler {
         let hold = counts.preferred_gateways().hold();
         let split = counts.slot_split();
         if let Some(plan) = &self.memory_plan {
-            // A connection that joined or left the preferred set moves its
-            // charge with it, as its slot does, and keeps its connection.
-            let mut ledger = lock_session_ledger(&self.session_ledger);
-            ledger.rerank(|node| counts.preferred_gateways().contains(node));
-            ledger.set_gateway_reserve(plan.gateway_reserve(hold));
+            drop(self.synced_session_ledger(&counts, plan));
         }
         drop(counts);
         // These counts are bounded by the funded connection budget and fit exactly in f64.
@@ -4098,8 +4133,9 @@ impl ZakuraProtocolHandler {
     /// held for it, as it claims a held connection slot.
     ///
     /// It reads the preferred set under the slot counts' lock and charges
-    /// under it too, so a ranking publish can't change the side in between.
-    /// First it moves every live charge to the side the set gives it now.
+    /// under it too, so a ranking publish or a slot claim can't change the
+    /// side in between. First it syncs the ledger with the set
+    /// ([`Self::synced_session_ledger`]).
     fn charge_session(
         &self,
         pool: &super::memory::MemoryPool,
@@ -4110,8 +4146,8 @@ impl ZakuraProtocolHandler {
         cost: u64,
     ) -> Result<SessionFunding, SessionFundingRefusal> {
         let counts = self.supervisor.ip_slots.counts();
+        drop(self.synced_session_ledger(&counts, plan));
         let preferred = counts.preferred_gateways();
-        lock_session_ledger(&self.session_ledger).rerank(|node| preferred.contains(node));
         let gateway = node.is_some_and(|node| preferred.contains(&node));
         SessionFunding::charge(
             pool,
@@ -4123,6 +4159,27 @@ impl ZakuraProtocolHandler {
             gateway,
             cost,
         )
+    }
+
+    /// Locks the session ledger after syncing it with the preferred set in
+    /// `counts`: each live charge moves to the side the set gives it now,
+    /// and the gateway reserve follows the set's hold. A charge moves with
+    /// its connection's slot and never closes the connection.
+    ///
+    /// A ranking publish changes the set, and so do slot claims and
+    /// releases: a gateway that calls in or answers a dial can join the set
+    /// and raise the hold. Every reader of the ledger syncs it first, so
+    /// none reads a side or a reserve that a slot change left stale.
+    fn synced_session_ledger(
+        &self,
+        counts: &HandshakeCounts,
+        plan: &super::memory::MemoryPlan,
+    ) -> zakura_rt::sync::MutexGuard<'_, super::memory::SessionLedger> {
+        let preferred = counts.preferred_gateways();
+        let mut ledger = lock_session_ledger(&self.session_ledger);
+        ledger.rerank(|node| preferred.contains(node));
+        ledger.set_gateway_reserve(plan.gateway_reserve(preferred.hold()));
+        ledger
     }
 
     /// How many dials discovery can start now: the free ordinary connection
@@ -4148,9 +4205,10 @@ impl ZakuraProtocolHandler {
     /// place, and no more than the sessions share funds gateway
     /// connections at the full cost.
     fn preferred_dial_permits(&self) -> usize {
+        let connections = self.supervisor.ip_slots.counts().connections();
         self.limits
             .total_connections()
-            .saturating_sub(self.supervisor.ip_slots.counts().connections())
+            .saturating_sub(connections)
             .min(self.fundable_connections(super::memory::SessionSide::Gateway))
     }
 
@@ -4161,7 +4219,8 @@ impl ZakuraProtocolHandler {
     /// on all of them. Admission charges what the peer negotiated.
     fn fundable_connections(&self, side: super::memory::SessionSide) -> usize {
         self.memory_plan.as_ref().map_or(usize::MAX, |plan| {
-            lock_session_ledger(&self.session_ledger)
+            let counts = self.supervisor.ip_slots.counts();
+            self.synced_session_ledger(&counts, plan)
                 .directions()
                 .fundable(
                     side,
@@ -5512,6 +5571,13 @@ impl ZakuraProtocolHandler {
                         "rejecting Zakura peer because Consumer::Sessions cannot fund transport and reactor session bases together"
                     );
                     metrics::counter!("zakura.p2p.conn.rejected.session_memory").increment(1);
+                    // A full sessions share refuses a restarted peer's redial
+                    // before registration, so the duplicate rule runs here.
+                    // Otherwise the dead connection would keep its memory,
+                    // and lock the peer out, until its QUIC idle timeout.
+                    self.supervisor
+                        .evict_stale_incumbent(&peer_id, remote_ip)
+                        .await;
                     #[cfg(any(test, zakura_sim))]
                     self.handshake_refused(&connection, "session_memory");
                     connection.close(VarInt::from_u32(ZAKURA_CLOSE_RESOURCE), b"session memory");
@@ -6292,6 +6358,7 @@ async fn spawn_zakura_endpoint_inner(
         provided_services_with_custom(&custom_services),
         &handshake_config,
         limits.max_connections,
+        limits.total_connections(),
         remote_bootstrap_peer_count(&config.zakura.bootstrap_peers, local_node_id),
         supervisor.subscribe(),
     )?;
@@ -9125,6 +9192,7 @@ mod tests {
                 Vec::new(),
                 &ZakuraHandshakeConfig::for_network_with_dev_cohort(&config.network, None),
                 config.zakura.effective_max_connections(),
+                ZakuraLocalLimits::from_config(config).total_connections(),
                 0,
                 connected,
             )
@@ -10263,6 +10331,31 @@ mod tests {
         drop(endpoint);
     }
 
+    /// Review 4986063932 (F-1143): an unsent low watermark above the 64 KiB
+    /// handshake send window passes config load, so the endpoint must bind
+    /// with it too.
+    #[tokio::test]
+    async fn a_watermark_above_the_handshake_send_window_binds() {
+        let _guard = zakura_test::init();
+        let mut config = Config::for_test(P2pStack::Dual);
+        config.zakura.quic.unsent_low_watermark_bytes = Some(192 * 1024);
+        config
+            .zakura
+            .validate_unsent_low_watermark()
+            .expect("192 KiB is within the default admitted send window");
+        assert!(
+            ZakuraLocalLimits::from_config(&config)
+                .quic
+                .send_window_bytes
+                < 192 * 1024,
+            "the endpoint binds with the smaller handshake send window"
+        );
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await
+            .expect("the watermark binds above the handshake send window");
+        drop(endpoint);
+    }
+
     /// Startup refuses a bootstrap identity whose dial would need more slots
     /// than the dial reserve (8 at the defaults), counting only the
     /// addresses the bound endpoint would dial.
@@ -10502,6 +10595,7 @@ mod tests {
             crate::zakura::discovery::default_advertised_services(),
             &handshake,
             limits.max_connections,
+            limits.total_connections(),
             0,
             endpoint.supervisor().subscribe(),
         )?;

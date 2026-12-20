@@ -123,13 +123,20 @@ pub(crate) fn with_node_output_bytes(limits: ServeLimits, configured: Option<u64
     }
 }
 
-/// One queued response per 4 KiB of output budget, rounded up.
+/// Output budget bytes per response slot: 4 KiB.
 ///
-/// This count limits bookkeeping independently of encoded bytes. The 4 KiB
-/// ratio is a sizing policy, not an estimate of an allocator's exact overhead.
-/// Frames within a response remain bounded by its frame and byte caps.
+/// The ratio is a sizing policy, not an estimate of an allocator's exact
+/// overhead. A response on the `Serving` pool leases at least this much, so the pool's
+/// byte cap bounds the count of unsent responses as the slots do.
+pub(crate) const RESPONSE_SLOT_BYTES: u64 = 4096;
+
+/// One queued response per [`RESPONSE_SLOT_BYTES`] of output budget, rounded
+/// up.
+///
+/// This count limits bookkeeping independently of encoded bytes. Frames
+/// within a response remain bounded by its frame and byte caps.
 const fn output_responses(bytes: u64) -> usize {
-    let slots = bytes.div_ceil(4096);
+    let slots = bytes.div_ceil(RESPONSE_SLOT_BYTES);
     // Clamp before narrowing on targets where usize is smaller than u64.
     if slots > usize::MAX as u64 {
         usize::MAX

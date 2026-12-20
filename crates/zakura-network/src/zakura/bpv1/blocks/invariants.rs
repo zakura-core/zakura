@@ -22,10 +22,13 @@ impl BlockTable {
             self.pending_bytes,
             MAX_PENDING_META_BYTES
         );
+        // Envelopes that running checks hold stay charged after their
+        // entries leave.
         let recomputed_pending: usize = self
             .pending
             .values()
             .map(PendingMetaEntry::charged_bytes)
+            .chain(self.pending_checks.values().copied())
             .sum();
         assert_eq!(
             self.pending_bytes, recomputed_pending,
@@ -60,6 +63,13 @@ impl BlockTable {
                     *charged.entry(at).or_default() += 1;
                 }
             }
+            // A stripe job's input charge is its stripe's share of the
+            // block's stored charge.
+            assert_eq!(
+                block.stored_charge,
+                block.stripes.iter().map(|st| st.stored_charge).sum::<u64>(),
+                "{BLOCK_REPLAY}: stored charge of {block_id:?} differs from its stripes' sum"
+            );
             for (s_idx, st) in block.stripes.iter().enumerate() {
                 for (&slot, &count) in &st.verifying {
                     assert_eq!(

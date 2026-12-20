@@ -2922,7 +2922,7 @@ fn vct_untrusted_fixture_drives_byte_identical_state() -> Result<()> {
             let produced_roots = commitment_aux::produce_block_roots(
                 &legacy.db,
                 Height((seed + 1) as u32)..=Height(last as u32),
-            ).unwrap();
+            );
 
             // Consume the untrusted roots in a fresh fast-sync state.
             // The test buffers each fast block's successor before commit, as the write loop does.

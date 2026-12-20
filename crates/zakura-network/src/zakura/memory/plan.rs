@@ -6,7 +6,7 @@
 //! `Propagation`, `Consensus`), bulk consumer floors, and the remaining shared
 //! space `S`, shared equally by the bulk consumers.
 
-use std::fmt;
+use std::{fmt, num::NonZeroU64};
 
 use thiserror::Error;
 use zakura_chain::{
@@ -72,25 +72,52 @@ pub const DEFAULT_STATE_READ_PARSER_BYTES: u64 =
 /// read concurrency rather than peer count (`02 §4`, decision-10):
 ///
 /// - v2 serving: every `NODE_EXECUTION` slot holding one largest response;
-/// - legacy serving in `Dual` mode: one largest `getdata` response. Only the
-///   legacy connection count bounds legacy reads, so further legacy reads
-///   wait on the limit, and a refused read answers `notfound`;
+/// - legacy serving in `Dual` mode: one largest `getdata` response, which
+///   legacy reads may not pass ([`legacy_read_result_share`]);
 /// - RPC: one largest decoded block.
 pub fn derived_read_result_byte_limit(config: &Config, network: &Network) -> u64 {
+    let legacy_serving = if config.p2p_stack.resolve(network) == P2pStack::Dual {
+        READ_RESULT_BLOCKS_PER_PEER.saturating_mul(MAX_DECODED_BLOCK_BYTES)
+    } else {
+        0
+    };
+    non_legacy_read_result_bytes(network).saturating_add(legacy_serving)
+}
+
+/// The part of the read limit `limit` that legacy peers' reads may hold in
+/// `Dual` mode: `limit` less the other readers' terms in
+/// [`derived_read_result_byte_limit`]. Only the legacy connection count bounds
+/// legacy reads, so without this share they could take every other reader's
+/// term. A legacy read past the share is refused, and legacy `getdata` answers
+/// it with `notfound`. The share is at least one byte, which still admits a
+/// lone legacy read.
+///
+/// `None` on the other stacks: `Zakura` has no legacy reads, and `Legacy`
+/// keeps one limit for every reader.
+pub fn legacy_read_result_share(
+    config: &Config,
+    network: &Network,
+    limit: NonZeroU64,
+) -> Option<NonZeroU64> {
+    (config.p2p_stack.resolve(network) == P2pStack::Dual).then(|| {
+        NonZeroU64::new(
+            limit
+                .get()
+                .saturating_sub(non_legacy_read_result_bytes(network)),
+        )
+        .unwrap_or(NonZeroU64::MIN)
+    })
+}
+
+/// The read limit's terms for every reader but legacy serving: v2 serving and RPC.
+fn non_legacy_read_result_bytes(network: &Network) -> u64 {
     let v2_serving = (BLOCK_SYNC_SERVE_NODE_EXECUTION as u64)
         .saturating_mul(MAX_BS_FRAME_BYTES as u64)
         .saturating_add(
             (HEADER_SYNC_SERVE_NODE_EXECUTION as u64)
                 .saturating_mul(header_sync_v9::largest_header_page_bytes(network)),
         );
-    let legacy_serving = if config.p2p_stack.resolve(network) == P2pStack::Dual {
-        READ_RESULT_BLOCKS_PER_PEER.saturating_mul(MAX_DECODED_BLOCK_BYTES)
-    } else {
-        0
-    };
-    v2_serving
-        .saturating_add(legacy_serving)
-        .saturating_add(MAX_DECODED_BLOCK_BYTES)
+    v2_serving.saturating_add(MAX_DECODED_BLOCK_BYTES)
 }
 
 /// Fixed non-leased memory for discovery's peer book and dial-backoff tables:

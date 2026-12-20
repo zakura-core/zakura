@@ -1894,6 +1894,15 @@ impl ReadStateService {
     pub fn log_db_metrics(&self) {
         self.db.print_db_metrics();
     }
+
+    /// Returns a clone whose read results hold at most `cap` bytes of the shared
+    /// read limit and refuse past it, so its readers cannot take the rest of the
+    /// limit from other clones' readers.
+    pub fn with_capped_read_memory(&self, cap: std::num::NonZeroU64) -> Self {
+        let mut service = self.clone();
+        service.db = self.db.with_capped_read_memory(cap);
+        service
+    }
 }
 
 impl Service<Request> for StateService {
@@ -2827,7 +2836,7 @@ where
             .finalized_tip_height()
             .is_some_and(|finalized_tip| height <= finalized_tip)
         {
-            finalized_state::serve_block_roots(db, height..=height)?
+            finalized_state::serve_block_roots(db, height..=height)
                 .into_iter()
                 .next()
         } else if let Some(chain) = chain

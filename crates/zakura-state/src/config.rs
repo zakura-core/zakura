@@ -42,10 +42,11 @@ pub struct Config {
     /// transient parser memory that [`Self::read_concurrency_limit`] bounds, and all
     /// disk usage.
     ///
-    /// When unset, `zakurad` derives the limit from its inbound peer limit and its peer
-    /// memory budget with [`Self::read_result_byte_limit_for_peers`]. Other database
-    /// users assume [`DEFAULT_READ_RESULT_PEERS`] peers and
-    /// [`DEFAULT_READ_RESULT_CEILING_BYTES`].
+    /// When unset, `zakurad` derives the limit. The legacy stack uses its inbound peer
+    /// limit with [`Self::read_result_byte_limit_for_peers`]. The v2 stack derives it
+    /// from read concurrency, and in `dual` mode legacy peers' reads hold at most
+    /// the limit less the other readers' terms. Other database users assume
+    /// [`DEFAULT_READ_RESULT_PEERS`] peers and [`DEFAULT_READ_RESULT_CEILING_BYTES`].
     pub read_result_byte_limit: Option<NonZeroU64>,
 
     /// Maximum blocking data-read jobs admitted by one database instance.

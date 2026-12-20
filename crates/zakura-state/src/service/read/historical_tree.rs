@@ -714,7 +714,7 @@ pub(crate) fn verify_against_available_roots(
     height: Height,
     frontiers: &DerivedFrontiers,
 ) -> Result<(), HistoricalTreeDerivationError> {
-    let roots = serve_block_roots(db, height..=height)?
+    let roots = serve_block_roots(db, height..=height)
         .into_iter()
         .next()
         .filter(|roots| roots.height == height)

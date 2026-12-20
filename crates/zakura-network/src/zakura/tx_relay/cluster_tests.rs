@@ -1974,7 +1974,8 @@ async fn a_body_short_of_memory_block_sync_holds_is_asked_again_once_it_frees(
 
     // Block sync returns bytes for the body. It stays above its share, so
     // rule 3 keeps it from borrowing them back while Tx waits.
-    block_sync.shrink_by(2 * tx.transaction.transaction().retained_memory_size_bytes());
+    let size = u32::try_from(tx.transaction.size()).expect("a body fits u32");
+    block_sync.shrink_by(crate::zakura::tx_relay::machine::body_lease(size));
     assert_eq!(
         memory.try_acquire(Consumer::BlockSync, None, 1).err(),
         Some(LeaseDenied::BelowShareWaiting)

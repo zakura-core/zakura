@@ -23,8 +23,8 @@ use zakura_chain::transaction::UnminedTxId;
 use zakura_rt::collections::HashMap;
 
 use super::{
-    EntryGen, PeerKey, SessionId, Time, NO_ROOM_FIRST, NO_ROOM_MAX, RETRY_FIRST, RETRY_MAX,
-    TRIED_PER_ENTRY,
+    body_lease, EntryGen, PeerKey, SessionId, Time, NO_ROOM_FIRST, NO_ROOM_MAX, RETRY_FIRST,
+    RETRY_MAX, TRIED_PER_ENTRY,
 };
 
 /// Changed ids the ring keeps. A routine further behind files every id it
@@ -99,11 +99,12 @@ pub(crate) enum Memory {
 
 impl Memory {
     /// The bytes the next body of a holder whose peer announced `size`
-    /// needs at its arrival: its wire bytes, or all the decoded bytes of a
-    /// body that decoded while the entry was short of memory, since every
-    /// body of the id needs them.
+    /// needs at its arrival: its wire bytes and the most they can decode to
+    /// ([`body_lease`]), or all the decoded bytes of a body that decoded
+    /// while the entry was short of memory, since every body of the id needs
+    /// them.
     pub(crate) fn lease(self, size: u32) -> u64 {
-        u64::from(size).max(self.decoded())
+        body_lease(size).max(self.decoded())
     }
 
     /// The decoded bytes of a body that decoded while the entry was short of
@@ -461,7 +462,7 @@ impl WantedIds {
     /// `size` needs at its arrival. See [`Memory::lease`].
     pub(crate) fn lease(&self, id: UnminedTxId, generation: EntryGen, size: u32) -> u64 {
         self.current(id, generation)
-            .map_or(u64::from(size), |entry| entry.memory.lease(size))
+            .map_or(body_lease(size), |entry| entry.memory.lease(size))
     }
 
     /// Whether `Consumer::Tx` waits for memory: an entry waits for memory

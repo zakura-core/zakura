@@ -10,6 +10,7 @@ use zakura_node_services::mempool::port::{
 
 use super::{body, hello, ids, script_len, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
+    body_lease,
     peer::Hello,
     reactor::Recorded,
     session::{Timer, Timers},
@@ -224,7 +225,7 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
 #[test]
 fn an_id_short_of_contended_memory_waits_for_memory_not_time() {
     for (decoded, unfunded) in [
-        (false, Unfunded::Contended(u64::from(SIZE))),
+        (false, Unfunded::Contended(body_lease(SIZE))),
         (true, Unfunded::Contended(7)),
         (false, Unfunded::OwnLimit),
         (true, Unfunded::OwnLimit),
@@ -1882,14 +1883,14 @@ fn memory_wait_tracks_the_smallest_remaining_body() {
         let id = bench.id(n);
         bench.have_sized(session, &[(id, size)]);
         bench.fetch(session, id);
-        let refusal = Unfunded::Contended(u64::from(size));
+        let refusal = Unfunded::Contended(body_lease(size));
         assert!(!bench.arrived_funded(session, id, size, Err(refusal)));
     }
-    assert_eq!(bench.machine.wanted().memory_wait(), Some(u64::from(SIZE)));
+    assert_eq!(bench.machine.wanted().memory_wait(), Some(body_lease(SIZE)));
     bench.end(small);
     assert_eq!(
         bench.machine.wanted().memory_wait(),
-        Some(u64::from(2 * SIZE))
+        Some(body_lease(2 * SIZE))
     );
 }
 
@@ -1905,20 +1906,20 @@ fn freed_memory_wakes_only_the_ids_whose_bodies_fit() {
     for (session, id, size) in [(small, small_id, SIZE), (large, large_id, 2 * SIZE)] {
         bench.have_sized(session, &[(id, size)]);
         bench.fetch(session, id);
-        let refusal = Unfunded::Contended(u64::from(size));
+        let refusal = Unfunded::Contended(body_lease(size));
         assert!(!bench.arrived_funded(session, id, size, Err(refusal)));
     }
-    bench.memory_freed_up_to(u64::from(2 * SIZE) - 1);
+    bench.memory_freed_up_to(body_lease(2 * SIZE) - 1);
     let wanted = bench.machine.wanted();
-    assert_eq!(wanted.memory_wait(), Some(u64::from(2 * SIZE)));
+    assert_eq!(wanted.memory_wait(), Some(body_lease(2 * SIZE)));
     let memory = |id| wanted.entry(id).expect("still wanted").memory;
     assert_eq!(memory(small_id), Memory::Refetching { decoded: 0 });
-    let need = u64::from(2 * SIZE);
+    let need = body_lease(2 * SIZE);
     assert_eq!(memory(large_id), Memory::Waiting { need, decoded: 0 });
     assert_eq!(called(&bench), vec![small_id], "only the small id is asked");
     bench.fetch(small, small_id);
 
-    bench.memory_freed_up_to(u64::from(2 * SIZE));
+    bench.memory_freed_up_to(body_lease(2 * SIZE));
     assert_eq!(bench.machine.wanted().memory_wait(), None);
     assert_eq!(called(&bench), vec![large_id]);
 }
@@ -1934,7 +1935,7 @@ fn an_unclaimable_woken_id_holds_no_other_waiting_id_back() {
     let stuck = bench.connect(1, false);
     bench.hello(stuck, hello_of(1, MAX_TX_BYTES));
     let free = bench.join(2);
-    let refusal = Unfunded::Contended(u64::from(SIZE));
+    let refusal = Unfunded::Contended(body_lease(SIZE));
     bench.have(stuck, &[stuck_id]);
     bench.fetch(stuck, stuck_id);
     assert!(!bench.arrived_funded(stuck, stuck_id, SIZE, Err(refusal)));
@@ -1944,7 +1945,7 @@ fn an_unclaimable_woken_id_holds_no_other_waiting_id_back() {
     bench.fetch(free, other_id);
     assert!(!bench.arrived_funded(free, other_id, SIZE, Err(refusal)));
 
-    bench.memory_freed_up_to(u64::from(SIZE));
+    bench.memory_freed_up_to(body_lease(SIZE));
     assert_eq!(
         called(&bench),
         vec![other_id],
@@ -1966,7 +1967,7 @@ fn an_unclaimable_woken_id_ends_the_memory_wait() {
     bench.hello(stuck, hello_of(1, MAX_TX_BYTES));
     bench.have(stuck, &[stuck_id]);
     bench.fetch(stuck, stuck_id);
-    let refusal = Unfunded::Contended(u64::from(SIZE));
+    let refusal = Unfunded::Contended(body_lease(SIZE));
     assert!(!bench.arrived_funded(stuck, stuck_id, SIZE, Err(refusal)));
     bench.have(stuck, &[unanswered]);
     bench.fetch(stuck, unanswered);
@@ -2000,7 +2001,7 @@ fn a_woken_id_whose_only_holder_cools_ends_the_memory_wait() {
     let holder = bench.join(1);
     bench.have(holder, &[id]);
     bench.fetch(holder, id);
-    let refusal = Unfunded::Contended(u64::from(SIZE));
+    let refusal = Unfunded::Contended(body_lease(SIZE));
     assert!(!bench.arrived_funded(holder, id, SIZE, Err(refusal)));
     let waiter = bench.supply(holder, 5);
     let cooldown = bench.rejection(RejectionScope::ExactTip, Charge::Cooldown);
@@ -2044,24 +2045,25 @@ fn an_inflated_size_refused_at_arrival_holds_no_smaller_holder_back() {
     bench.have_sized(liar, &[(id, inflated)]);
     bench.have(honest, &[id]);
     bench.fetch(liar, id);
-    let refusal = Unfunded::Contended(u64::from(inflated));
+    let refusal = Unfunded::Contended(body_lease(inflated));
     assert!(!bench.arrived_funded(liar, id, inflated, Err(refusal)));
 
     assert_eq!(called(&bench), vec![id], "the honest holder claims at once");
     bench.fetch(honest, id);
-    let refusal = Unfunded::Contended(u64::from(SIZE));
+    let refusal = Unfunded::Contended(body_lease(SIZE));
     assert!(!bench.arrived_funded(honest, id, SIZE, Err(refusal)));
     assert!(called(&bench).is_empty(), "no holder claims again");
     let wanted = bench.machine.wanted();
-    assert_eq!(wanted.memory_wait(), Some(u64::from(SIZE)));
+    assert_eq!(wanted.memory_wait(), Some(body_lease(SIZE)));
 
-    bench.memory_freed_up_to(u64::from(SIZE));
+    bench.memory_freed_up_to(body_lease(SIZE));
     assert_eq!(called(&bench), vec![id]);
 }
 
-/// A refetch whose body finds no memory at its arrival knows only its wire
-/// bytes. Its id keeps waiting for all the decoded bytes its body needed
-/// before, so room for the wire bytes alone wakes nothing.
+/// A refetch whose body finds no memory at its arrival knows only the bound
+/// its wire bytes give. Its id keeps waiting for all the decoded bytes an
+/// earlier body needed past that bound, so room for the bound alone wakes
+/// nothing.
 #[test]
 fn a_refetch_short_at_its_arrival_keeps_its_decoded_need() {
     let mut bench = Bench::new();
@@ -2069,14 +2071,14 @@ fn a_refetch_short_at_its_arrival_keeps_its_decoded_need() {
     let session = bench.join(1);
     bench.have(session, &[id]);
     bench.fetch(session, id);
-    let decoded = 3 * u64::from(SIZE);
+    let decoded = 2 * body_lease(SIZE);
     let refusal = Unfunded::Contended(decoded);
     assert!(bench.deliver_funded(session, id, bench.tx(0), Err(refusal)));
     assert_eq!(bench.machine.wanted().memory_wait(), Some(decoded));
     bench.memory_freed_up_to(decoded);
     bench.fetch(session, id);
 
-    let refusal = Unfunded::Contended(u64::from(SIZE));
+    let refusal = Unfunded::Contended(body_lease(SIZE));
     assert!(!bench.arrived_funded(session, id, SIZE, Err(refusal)));
     assert_eq!(bench.machine.wanted().memory_wait(), Some(decoded));
     bench.memory_freed_up_to(decoded - 1);

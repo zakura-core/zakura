@@ -69,14 +69,16 @@
 //!   back to the core. An `Inactive` answer while the snapshot shows an
 //!   active pool waits a retry delay, so a missed restart costs one delay.
 //! - **A body short of memory waits for memory.** The IO leases a body's
-//!   bytes from `Consumer::Tx` when it arrives, and grows the lease once
-//!   the body decodes. It drops a body it can't fund unread, with no try
-//!   and no charge. When other consumers hold the memory, the id keeps its
-//!   place in line, and no holder whose body needs as much claims it until
-//!   the IO finds that `Consumer::Tx` can lease that much. A body needs its
-//!   wire bytes, or all of its decoded bytes once a body of it decoded. A
-//!   body refused before it decoded proves no size, so a holder that
-//!   announced less may still claim the id. Memory that frees wakes only
+//!   bytes from `Consumer::Tx` when it arrives, before it decodes the body,
+//!   and settles the lease at the decoded size once the body decodes. It
+//!   drops a body it can't fund unread, with no try and no charge. When
+//!   other consumers hold the memory, the id keeps its place in line, and no
+//!   holder whose body needs as much claims it until the IO finds that
+//!   `Consumer::Tx` can lease that much. A body needs its wire bytes and the
+//!   most they can decode to ([`body_lease`]), or all of its decoded bytes
+//!   once a body of it decoded past that. A body refused before it decoded
+//!   proves no size, so a holder that announced less may still claim the
+//!   id. Memory that frees wakes only
 //!   the ids whose need fits. While an id waits so, or a session claims it
 //!   to fetch it again after it did, the IO marks `Consumer::Tx` waiting,
 //!   so the pool's rule 3 holds other consumers to their shares (`02 §5`). A
@@ -559,13 +561,23 @@ pub(crate) enum Verdict {
     LocalFault(LocalFault),
 }
 
+/// The bytes a body of `size` wire bytes leases at its arrival: its wire
+/// bytes and the most its decode can retain, since both exist until the
+/// decode ends. The decode then allocates nothing the lease does not fund.
+/// The IO gives back the rest once the body decodes.
+pub(crate) fn body_lease(size: u32) -> u64 {
+    u64::from(size).saturating_add(transaction::Transaction::max_retained_memory_size_bytes(
+        size.into(),
+    ))
+}
+
 /// Why the IO could not lease a body's bytes from `Consumer::Tx`, which
 /// holds every fetched body from its arrival (`02 §5`, `02 §7` item 7).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Unfunded {
     /// Other consumers hold the memory, and the body's lease needs this
     /// many bytes: what `WantedIds::lease` gives at its arrival, or all of
-    /// its decoded bytes once it decodes. The id waits until
+    /// its decoded bytes if it decodes past that. The id waits until
     /// `Consumer::Tx` can lease them, for every holder whose body needs as
     /// much.
     Contended(u64),

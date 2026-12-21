@@ -1156,13 +1156,23 @@ sender keeps whatever its credit doesn't cover queued, and sends it as grants ar
 receiver counts each grant before it sends it and the streams are reliable, a conformant sender
 never sends more entries than its credit, and a `Have` past it closes the connection on row 17.
 
-The receiver gives each announced id one credit slot while it is pending, waiting for the go or
-the peer's `Hello`, or announced again beside an old request, and frees it when none of those
-holds the id. Slots plus unused credit stay within `HAVE_CREDIT`. Ids it doesn't take, such as
-ones its pool holds, free their slot in the same step. A cooling peer's announcements wait in
-their slots and join the table when the cooldown ends, so a first cooldown loses none of them. It grants every free slot at once, only
-when at least `GRANT_MIN` are free and at most once per 250 ms, and never takes credit back. A
-grant applies to its session alone, so it takes no node-wide lock.
+The sender keeps queued adverts in insertion order and sends parents before children.
+When the peer announces a queued ID, the sender withdraws that advert without scanning
+the backlog. An advert that the sender already sent stays eligible for requests.
+
+The receiver counts one slot per distinct ID across pending offers, offers waiting for
+session admission or `Hello`, and new offers beside outstanding requests. Slots plus
+unused credit stay within `HAVE_CREDIT`. The receiver frees a slot when it drops the
+last reference to that ID. An ID already in the pool needs no slot.
+
+During cooldown the receiver keeps new offers and pauses requests. A new `Have` can
+overtake the previous request's `NotFound` on the other stream. The receiver ends the
+old request and keeps the newer offer in either arrival order. Both share one slot.
+The receiver resumes requests when the cooldown ends.
+
+When at least `GRANT_MIN` slots are free, the receiver grants all free slots in one
+message. It sends at most one grant per 250 ms per session. It never revokes credit.
+Each grant applies only to the session that carries it.
 
 #### Closes
 

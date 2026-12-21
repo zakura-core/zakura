@@ -637,16 +637,14 @@ impl SharedSpend {
     }
 }
 
-/// Later shared inputs count at the legacy ZIP 317 weight, so ten single-key shared
-/// inputs take 13 conventional actions. A spend that pays for 13 is admitted to the
-/// mempool, and one that pays the 11 actions of pricing every PQ input byte at the PQ
-/// weight is rejected for unpaid actions, as any transaction paying below its
-/// conventional fee is. Blocks accept either fee.
+/// Ten shared inputs and one output cost seven actions after consolidation. Pricing
+/// every byte at the scripted PQ weight would only charge six. The mempool requires
+/// all seven actions to be paid, while blocks accept either fee.
 #[tokio::test]
 async fn shared_spends_pay_for_later_inputs_at_the_legacy_weight() {
     let _init_guard = zakura_test::init();
     let marginal_fee = zakura_chain::transaction::zip317::MARGINAL_FEE;
-    for actions in [13, 11] {
+    for actions in [7, 6] {
         let mut spend = SharedSpend::unsigned(NetworkUpgrade::Nu9, 10);
         spend.set_fee(actions * marginal_fee);
         spend.sign();
@@ -661,11 +659,11 @@ async fn shared_spends_pay_for_later_inputs_at_the_legacy_weight() {
             NU9_ACTIVATION,
         )
         .await;
-        if actions == 13 {
+        if actions == 7 {
             let Ok(Response::Mempool { transaction, .. }) = result else {
                 panic!("the mempool admits a spend paying its conventional fee: {result:?}");
             };
-            assert_eq!(transaction.conventional_actions, 13);
+            assert_eq!(transaction.conventional_actions, 7);
             assert_eq!(transaction.unpaid_actions, 0);
         } else {
             assert_eq!(

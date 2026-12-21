@@ -450,14 +450,16 @@ impl ProposerState {
     /// issued that commitment to a recent template. The caller then encodes
     /// the body again and passes it to [`Self::restore_encoding`].
     pub fn needs_encoding(&self, body_identity: [u8; 32], commitment_hash: [u8; 32]) -> bool {
-        !self
-            .prepared
+        !self.prepared.iter().any(|entry| {
+            entry.body_identity == body_identity
+                && entry
+                    .commitments
+                    .iter()
+                    .any(|c| c.commitment_hash == commitment_hash)
+        }) && self
+            .recent
             .iter()
-            .any(|entry| entry.body_identity == body_identity)
-            && self
-                .recent
-                .iter()
-                .any(|commitment| commitment.commitment_hash == commitment_hash)
+            .any(|commitment| commitment.commitment_hash == commitment_hash)
     }
 
     /// Prepares `encoded` again for `body_identity` after its encoding was
@@ -472,7 +474,9 @@ impl ProposerState {
         encoded: EncodedBody,
         paths: TemplatePaths,
     ) -> bool {
-        if self.commitment_hash(encoded.coding, encoded.part_root) != commitment_hash {
+        if self.hash_with_compact(encoded.coding, encoded.part_root, paths.compact.clone())
+            != commitment_hash
+        {
             return false;
         }
         let mut commitments: Vec<PreparedCommitment> = self

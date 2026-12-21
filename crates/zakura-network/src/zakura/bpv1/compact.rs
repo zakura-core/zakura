@@ -67,7 +67,6 @@ impl Compact {
         (count > 0 && leaves > 0 && len <= MAX_BYTES).then_some(len)
     }
 
-    #[cfg(any(test, feature = "p2p-fuzz"))]
     pub(super) fn prepare(
         encoded: &EncodedBody,
         ids: &[UnminedTxId],

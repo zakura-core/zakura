@@ -1297,7 +1297,7 @@ fn compact_proposal_respects_the_transaction_limit() {
 /// C03, C04, C16. A format switch only affects new templates. A receiver
 /// without a pool verifies the compact proposal from the ordinary seed.
 #[tokio::test]
-async fn compact_proposal_survives_a_switch_to_ordinary_templates() {
+async fn compact_proposal_survives_eviction_and_a_switch_to_ordinary_templates() {
     use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
 
     let shutdown = CancellationToken::new();
@@ -1338,6 +1338,18 @@ async fn compact_proposal_survives_a_switch_to_ordinary_templates() {
     assert_eq!(&payload[..3], b"BP\x02");
     assert_eq!(payload, prepare([2; 32]));
     proposer.set_compact_proposals(false);
+    // Evict the compact encoding, then cache the same body in ordinary mode.
+    for tag in 0..super::proposer::MAX_PREPARED_ENCODINGS {
+        let other = build_v6_tx(height, u8::try_from(tag + 3).unwrap());
+        proposer
+            .prepare_template_commitment(
+                [1; 32],
+                height,
+                &[other.unmined_id()],
+                &other.zcash_serialize_to_vec().unwrap(),
+            )
+            .unwrap();
+    }
     assert_eq!(&prepare([1; 32])[..3], b"BP\x01");
     let script = [&[0x6a, 0x23][..], &payload].concat();
     let cb = Arc::new(committed_coinbase(height, &script));

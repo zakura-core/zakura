@@ -44,7 +44,7 @@ pub const ASSEMBLED_BLOCK_BYTES: u64 = MAX_BLOCK_BYTES + MAX_DECODED_BLOCK_BYTES
 /// The most bytes the Merkle paths of one prepared encoding hold: a txid
 /// path and an auth-data path of the deepest W2 depth, 32 bytes a sibling.
 // Widening usize to u64 is lossless on supported targets.
-const MAX_ENCODING_PATH_BYTES: u64 = (2 * W2_MAX_COMMITMENT_PATH_DEPTH * 32) as u64;
+pub(super) const MAX_ENCODING_PATH_BYTES: u64 = (2 * W2_MAX_COMMITMENT_PATH_DEPTH * 32) as u64;
 
 /// Two body buffers cover source serialization and verified output.
 /// Allow 32 times the metadata cap for lookup tables, proof paths and the tree.

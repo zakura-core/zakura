@@ -1164,6 +1164,13 @@ impl StartCmd {
             && pool_implementation == mempool::config::Implementation::Core
             && (config.network.zakura.tx_relay.enabled || config.network.zakura.bpv1.enabled))
             .then(mempool::core::TxRelayPort::new);
+        if v2_p2p
+            && config.network.zakura.bpv1.enabled
+            && config.network.zakura.bpv1.compact_reuse
+            && pool_port.is_none()
+        {
+            warn!("BPv1 compact reuse needs the core mempool. BPv1 will fetch parts from peers.");
+        }
         let tx_relay_port = pool_port
             .as_ref()
             .filter(|_| config.network.zakura.tx_relay.enabled);

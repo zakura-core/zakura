@@ -610,7 +610,7 @@ impl ChainTipChange {
         skip(self),
         fields(
             last_change_hash = ?self.last_change_hash,
-            network = ?self.network,
+            network = %self.network,
         ))]
     pub fn last_tip_change(&mut self) -> Option<TipAction> {
         let block = self.latest_chain_tip.with_chain_tip_block(|block| {

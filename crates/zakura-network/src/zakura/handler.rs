@@ -1950,6 +1950,7 @@ impl ZakuraSupervisorState {
 #[derive(Clone, Debug)]
 pub struct ZakuraPeerHandle {
     peer_id: ZakuraPeerId,
+    accepted_capabilities: u64,
     sender: mpsc::Sender<ZakuraOutboundFrame>,
 }
 
@@ -1959,7 +1960,15 @@ impl ZakuraPeerHandle {
         peer_id: ZakuraPeerId,
         sender: mpsc::Sender<ZakuraOutboundFrame>,
     ) -> Self {
-        Self { peer_id, sender }
+        Self {
+            peer_id,
+            sender,
+            accepted_capabilities: super::ZAKURA_CAP_LEGACY_GOSSIP,
+        }
+    }
+
+    pub(super) fn supports_legacy_requests(&self) -> bool {
+        self.accepted_capabilities & super::ZAKURA_CAP_LEGACY_GOSSIP != 0
     }
 
     /// Authenticated peer id for this handle.
@@ -4305,10 +4314,9 @@ impl ZakuraProtocolHandler {
                 demand => deferred_ordered_streams.push((stream, demand)),
             }
         }
-        let request_response_stream_count = self
+        let request_streams = self
             .registry
-            .request_response_streams_for_negotiated(accepted_capabilities)
-            .len();
+            .request_response_streams_for_negotiated(accepted_capabilities);
         // Count every required stream in the sessions that local demand will open.
         let opening_stream_count: usize = ordered_streams
             .iter()
@@ -4353,7 +4361,7 @@ impl ZakuraProtocolHandler {
         );
         let mut service_streams = HashMap::new();
         let run_freshness_reaper =
-            should_run_freshness_reaper(queue_split_stream_count, request_response_stream_count);
+            should_run_freshness_reaper(queue_split_stream_count, request_streams.len());
         let open_context = SessionOpenContext {
             connection: &connection,
             stream_sem: &stream_sem,
@@ -4754,9 +4762,9 @@ impl ZakuraProtocolHandler {
                             started,
                             mut completion,
                         } => {
-                            let Some(stream) = self.registry.stream_for_kind(stream_kind) else {
+                            let Some(&stream) = request_streams.iter().find(|s| s.kind == stream_kind) else {
                                 let _ = completion.send(Err(format!(
-                                    "Zakura outbound request stream kind {stream_kind} is not registered"
+                                    "Zakura outbound request stream kind {stream_kind} was not negotiated"
                                 )
                                 .into()));
                                 continue;
@@ -5357,6 +5365,7 @@ impl ZakuraProtocolHandler {
         let outbound_handle = ZakuraPeerHandle {
             peer_id: peer_id.clone(),
             sender: outbound_tx,
+            accepted_capabilities: context.accepted_capabilities,
         };
         let connection_token = self.shutdown.child_token();
         // Every way the connection's token is cancelled reaches this hook, so

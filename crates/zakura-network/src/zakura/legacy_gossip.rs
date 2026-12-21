@@ -2687,7 +2687,9 @@ impl ZakuraRequestClient {
 
         timeout(LEGACY_REQUEST_READY_TIMEOUT, async {
             loop {
-                let handles = self.supervisor.outbound_peer_handles().await;
+                let mut handles = self.supervisor.outbound_peer_handles().await;
+                // A sync-only peer must not end the wait for a legacy request peer.
+                handles.retain(ZakuraPeerHandle::supports_legacy_requests);
                 if !handles.is_empty() {
                     return Ok(handles);
                 }
@@ -5457,6 +5459,67 @@ mod tests {
 
         node_a.shutdown().await;
         node_b.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_skip_peers_without_negotiated_legacy_streams() -> Result<(), BoxError> {
+        let _guard = zakura_test::init();
+        let (node, _rx) = legacy_node(61).await?;
+        let peer = HostilePeer::connect_native_with_capabilities(&node, 62, 0).await?;
+        wait_registered_count(&node, 1).await?;
+        let supervisor = node.supervisor();
+        let handle = supervisor
+            .outbound_peer_handles()
+            .await
+            .pop()
+            .expect("connected peer");
+        let adapter = LegacyRequestAdapter::new(supervisor.clone());
+        let ready = adapter.client.ready_handles();
+        tokio::pin!(ready);
+        assert!(futures::poll!(&mut ready).is_pending());
+
+        // A direct handle call bypasses candidate selection.
+        let (started, start_rx) = oneshot::channel();
+        let frame = LegacyRequestFrame::BlocksByHash(vec![block_hash(90)]).encode_frame()?;
+        let error = handle
+            .request(
+                ZAKURA_STREAM_LEGACY_REQUESTS,
+                1,
+                frame.message_type,
+                frame.flags,
+                frame.payload,
+                Some(started),
+            )
+            .await
+            .expect_err("the connection must reject the request locally");
+        assert!(error.to_string().contains("was not negotiated"));
+        assert!(start_rx.await.is_err(), "the exchange never started");
+        assert_eq!(
+            supervisor.registered_ids().await,
+            vec![handle.peer_id().clone()]
+        );
+
+        let compatible = inventory_node(63, UnminedTx::from(empty_v5_transaction(1))).await?;
+        node.connect_native(&compatible, TEST_NET_TIMEOUT).await?;
+        let handles = ready.await?;
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].peer_id(), &node_peer_id(&compatible).await?);
+
+        let hash = block_hash(90);
+        let response = adapter
+            .request_from_source(
+                Request::BlocksByHash(IndexSet::from([hash])),
+                Some(PeerSource::Zakura(handle.peer_id().clone())),
+            )
+            .await?;
+        assert_eq!(
+            response,
+            Response::Blocks(vec![InventoryResponse::Missing(hash)])
+        );
+        compatible.shutdown().await;
+        peer.shutdown().await;
+        node.shutdown().await;
         Ok(())
     }
 

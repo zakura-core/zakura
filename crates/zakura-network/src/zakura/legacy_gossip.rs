@@ -2467,7 +2467,15 @@ where
                         outcome
                     };
                     match legacy_attempt {
-                        Ok(Ok(response)) if !all_inventory_missing(&response) => {
+                        // Keep a valid TCP answer when no connected peer can improve it.
+                        Ok(Ok(response))
+                            if !all_inventory_missing(&response)
+                                || !request_adapter
+                                    .client
+                                    .supervisor
+                                    .has_legacy_request_peer()
+                                    .await =>
+                        {
                             Ok(record_source(response, BlockBodySource::Legacy))
                         }
                         Ok(Ok(response)) => match request_adapter.call(request).await {
@@ -5476,6 +5484,7 @@ mod tests {
             .register_handle_for_tests(ZakuraPeerHandle::new_for_tests(peer.clone(), sender))
             .await;
         let client = ZakuraRequestClient::new(supervisor.clone());
+        assert!(supervisor.has_legacy_request_peer().await);
         let ready = client.ready_handles();
         tokio::pin!(ready);
         assert!(futures::poll!(&mut ready).is_pending());
@@ -5501,6 +5510,22 @@ mod tests {
             .await
             .pop()
             .expect("connected peer");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut dual = ZakuraDualStackService::new(
+            DualStackLegacyStub {
+                tx,
+                inventory: StubInventory::Missing,
+            },
+            supervisor.clone(),
+            true,
+        );
+        let answer = timeout(
+            Duration::from_secs(1),
+            dual.call(Request::MempoolTransactionIds),
+        )
+        .await??;
+        assert!(matches!(answer, Response::TransactionIds(ids) if ids.is_empty()));
+
         let adapter = LegacyRequestAdapter::new(supervisor.clone());
         let ready = adapter.client.ready_handles();
         tokio::pin!(ready);
@@ -8842,6 +8867,7 @@ mod tests {
                         Response::Blocks(vec![InventoryResponse::Missing(hash)])
                     }
                 },
+                Request::MempoolTransactionIds => Response::TransactionIds(Vec::new()),
                 _ => Response::Nil,
             };
             std::future::ready(Ok(response))

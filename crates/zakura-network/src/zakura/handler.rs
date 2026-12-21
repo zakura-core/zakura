@@ -2222,6 +2222,19 @@ impl ZakuraSupervisorHandle {
             .collect()
     }
 
+    /// A full queue can drain, so only check whether a connected peer negotiated requests.
+    pub(super) async fn has_legacy_request_peer(&self) -> bool {
+        self.inner
+            .lock()
+            .await
+            .active_by_peer
+            .values()
+            .any(|entry| {
+                !entry.disconnect_token.is_cancelled()
+                    && entry.outbound_handle.supports_legacy_requests()
+            })
+    }
+
     /// The caller races this snapshot against peer registration changes.
     pub(super) async fn ready_legacy_handles(&self) -> Vec<ZakuraPeerHandle> {
         let ready = self

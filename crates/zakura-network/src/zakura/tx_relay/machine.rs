@@ -80,7 +80,7 @@
 //!   the decoded size. The core holds the lease until it decides the body
 //!   and the last verification work that holds its bytes ends (`02 §7`
 //!   item 7). A body the IO could not lease is dropped unread, with no try
-//!   and no charge ([`Unfunded`]). When `Consumer::Tx` refused it, the id
+//!   and no charge ([`Unfunded`]). When `Consumer::Tx` refused it, only that offer
 //!   waits a retry delay, and while a refusal by other consumers' use of
 //!   the pool stands, the IO marks `Consumer::Tx` waiting, so the pool's
 //!   rule 3 holds those consumers to their shares (`02 §5`). When the
@@ -578,7 +578,7 @@ pub(crate) enum Unfunded {
     /// retry delay (`02 §5` rule 3).
     Contended,
     /// `Consumer::Tx` is at its own cap. Only the core deciding bodies helps,
-    /// so the id waits its retry delay and nothing is marked.
+    /// so this offer waits its retry delay and nothing is marked.
     OwnLimit,
     /// The peer's quarter of `Consumer::Tx` is full. Its own bodies hold it,
     /// so the session claims nothing until one of its peer's leases ends.
@@ -1951,7 +1951,10 @@ impl RelayMachine {
                 let tried = entry.tried.contains(&state.peer);
                 assert!(!tried, "relay/one-try-per-peer");
                 if entry.claim.is_none() {
-                    claimable.insert(pending.id, ready_key(entry));
+                    claimable.insert(
+                        pending.id,
+                        state.pending.offer_key(pending.id, ready_key(entry)),
+                    );
                 }
             }
             let filed = state.pending.filed();
@@ -2138,7 +2141,9 @@ fn file(state: &mut PeerState, wanted: &WantedIds, id: UnminedTxId) {
         .entry(id)
         .filter(|entry| entry.claim.is_none() && state.pending.holds(id, entry.generation));
     match claimable {
-        Some(entry) => state.pending.file(id, ready_key(entry)),
+        Some(entry) => state
+            .pending
+            .file(id, state.pending.offer_key(id, ready_key(entry))),
         None => state.pending.unfile(id),
     }
 }

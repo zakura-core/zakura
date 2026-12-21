@@ -339,6 +339,7 @@ impl PeerMachine {
         let (generation, session, now) = (request.generation, self.session, self.now);
         match unfunded {
             Unfunded::Contended | Unfunded::OwnLimit => {
+                self.state.pending.defer_offer(id, generation, now);
                 let contended = unfunded == Unfunded::Contended;
                 shared
                     .wanted

@@ -535,6 +535,9 @@ impl PartialOrd for OrdId {
 struct PendingSlot {
     generation: EntryGen,
     size: u32,
+    // A local refusal delays only this session's offer.
+    retry_at: Time,
+    refusals: u8,
     /// Where it is filed, if it is.
     filed: Option<ReadyKey>,
 }
@@ -570,6 +573,8 @@ impl PendingSet {
             PendingSlot {
                 generation: pending.generation,
                 size: pending.size,
+                retry_at: Time::ZERO,
+                refusals: 0,
                 filed: None,
             },
         );
@@ -624,6 +629,25 @@ impl PendingSet {
         *records = records.saturating_sub(self.held.len());
         self.held.clear();
         self.ready.clear();
+    }
+
+    /// Delay this offer until its next retry, leaving other holders eligible.
+    pub(crate) fn defer_offer(&mut self, id: UnminedTxId, generation: EntryGen, now: Time) {
+        if let Some(slot) = self
+            .held
+            .get_mut(&OrdId(id))
+            .filter(|slot| slot.generation == generation)
+        {
+            let delay = super::RETRY_FIRST.saturating_mul(1u32 << slot.refusals);
+            slot.retry_at = now.saturating_add(delay.min(super::RETRY_MAX));
+            if delay < super::RETRY_MAX {
+                slot.refusals += 1;
+            }
+        }
+    }
+
+    pub(crate) fn offer_key(&self, id: UnminedTxId, key: ReadyKey) -> ReadyKey {
+        (key.0.max(self.held[&OrdId(id)].retry_at), key.1)
     }
 
     /// Files `id` at `key`, in place of any earlier filing of it. The set

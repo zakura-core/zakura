@@ -52,7 +52,7 @@ fn threshold_script(keys: &[bonsai::SigningKey]) -> Result<Code> {
 }
 
 /// Both signatures and the revealed spending script use OP_PUSHDATA2.
-fn push_large(script: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+pub(super) fn push_large(script: &mut Vec<u8>, data: &[u8]) -> Result<()> {
     script.push(0x4d);
     script.extend(u16::try_from(data.len())?.to_le_bytes());
     script.extend(data);

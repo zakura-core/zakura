@@ -203,7 +203,7 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
             assert!(bench.next(), "{end:?}: the id is asked about again");
         }
         bench.grant(bench.calls()[0].0);
-        let next = if matches!(end, NoRoom | NoMemory | Fault) {
+        let next = if matches!(end, NoRoom | Fault) {
             first
         } else {
             second
@@ -252,7 +252,26 @@ fn a_full_peer_part_hands_the_id_to_another_holder_at_once() {
     );
 }
 
-/// A body that `Consumer::Tx` refused waits its id's retry delay. A refusal
+#[test]
+fn memory_refusals_delay_each_offer_independently() {
+    for reason in [Unfunded::OwnLimit, Unfunded::Contended] {
+        let mut bench = Bench::new();
+        let id = bench.id(0);
+        let (first, second) = (bench.join(1), bench.join(2));
+        bench.have_sized(first, &[(id, MAX_TX_BYTES)]);
+        bench.have(second, &[id]);
+        bench.fetch(first, id);
+        assert!(!bench.arrived_funded(first, id, MAX_TX_BYTES, Err(reason)));
+        bench.fetch(second, id);
+        assert!(!bench.arrived_funded(second, id, SIZE, Err(reason)));
+        bench.tick(RETRY_FIRST - MS);
+        assert!(bench.calls().is_empty());
+        bench.tick(MS);
+        assert!(bench.reserved(id));
+    }
+}
+
+/// A body that `Consumer::Tx` refused waits its offer's retry delay. A refusal
 /// by other consumers' use of the pool marks the id contended, so the IO
 /// marks `Consumer::Tx` waiting (`02 §5` rule 3), until a body of the id is
 /// leased or its entry leaves. A refusal by `Consumer::Tx`'s own cap marks

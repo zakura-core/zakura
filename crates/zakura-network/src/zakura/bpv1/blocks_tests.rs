@@ -784,6 +784,10 @@ fn four_maximum_envelopes_fit_the_pending_budget_while_their_checks_run() {
         envelope.binding.coinbase = vec![0x01; coinbase];
         envelope.binding.txid_siblings = vec![[0; 32]; W2_MAX_COMMITMENT_PATH_DEPTH];
         envelope.binding.auth_siblings = vec![[0; 32]; W2_MAX_COMMITMENT_PATH_DEPTH];
+        // Charge the largest extension while the parent check holds the envelope.
+        envelope.compact = Some(super::compact::Compact(
+            vec![0; super::compact::MAX_BYTES].into(),
+        ));
         assert!(envelope.estimated_bytes() > MetaEnvelope::MAX_ESTIMATED_BYTES - 8 * 1024);
         let parked = park_checking(&mut table, now, envelope, node_id(peer));
         assert!(parked
@@ -3226,6 +3230,7 @@ fn template_paths_live_and_die_with_their_encoding() {
     let mut proposer = ProposerState::new(ProposerConfig::new([0x22; 32], node_id(1)));
     let body = |tag: u8| vec![tag; 64];
     let paths = |tag: u8| TemplatePaths {
+        compact: None,
         tx_count: 2,
         txid_siblings: vec![[tag; 32]],
         auth_siblings: vec![[tag; 32]],

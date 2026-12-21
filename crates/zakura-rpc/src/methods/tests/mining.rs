@@ -710,6 +710,7 @@ type PreparedTemplate = ([u8; 32], Height, usize, usize);
 /// each preparation.
 #[derive(Debug, Default)]
 struct RecordingBpv1Proposer {
+    expected_lengths: Vec<u32>,
     prepared: std::sync::Mutex<Vec<PreparedTemplate>>,
 }
 
@@ -720,6 +721,20 @@ impl RecordingBpv1Proposer {
 }
 
 impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Proposer {
+    fn prepare_template_with_lengths(
+        &self,
+        root: [u8; 32],
+        height: Height,
+        ids: &[zakura_chain::transaction::UnminedTxId],
+        lengths: &[u32],
+        body: &[u8],
+    ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
+        assert_eq!(lengths, self.expected_lengths);
+        assert_eq!(lengths.len(), ids.len());
+        assert_eq!(lengths.iter().sum::<u32>() as usize, body.len());
+        self.prepare_template_commitment(root, height, ids, body)
+    }
+
     fn prepare_template_commitment(
         &self,
         light_client_root: [u8; 32],
@@ -2093,4 +2108,40 @@ fn bpv1_commitment_follows_the_selection_decision() {
         );
         assert_eq!(proposer.prepared.load(Ordering::SeqCst), 1);
     });
+}
+
+#[test]
+fn bpv1_records_each_transaction_length_in_template_order() {
+    use zakura_chain::{
+        parameters::NetworkUpgrade,
+        transaction::{arbitrary::fake_v6_with_orchard_and_ironwood_actions, VerifiedUnminedTx},
+    };
+
+    let txs = [2, 1].map(|actions| {
+        let tx = fake_v6_with_orchard_and_ironwood_actions(NetworkUpgrade::Nu7, 0, actions);
+        VerifiedUnminedTx::new(
+            tx.into(),
+            100_000i64.try_into().unwrap(),
+            0,
+            0,
+            Arc::default(),
+        )
+        .unwrap()
+    });
+    let proposer = RecordingBpv1Proposer {
+        expected_lengths: txs
+            .iter()
+            .map(|tx| u32::try_from(tx.transaction.size()).unwrap())
+            .collect(),
+        ..Default::default()
+    };
+    assert_ne!(proposer.expected_lengths[0], proposer.expected_lengths[1]);
+    let result = types::get_block_template::bpv1_template_commitment(
+        &proposer,
+        Some([3; 32].into()),
+        Height(1),
+        &txs,
+    );
+    assert_eq!(result, Some(BPV1_PAYLOAD));
+    assert_eq!(proposer.prepared().len(), 1);
 }

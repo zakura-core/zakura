@@ -46,6 +46,7 @@ fn honest_meta(height: u32) -> (Header, MetaEnvelope) {
     let paths = coinbase_paths(&block).expect("the block has a coinbase");
     let header = *block.header;
     let envelope = MetaEnvelope {
+        compact: None,
         block_id: header.hash(),
         header_bytes: header
             .zcash_serialize_to_vec()

@@ -133,8 +133,21 @@ pub fn conventional_fee_weight_ratio(
 /// library counts it.
 const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO_V0.len();
 
-/// Returns the conventional actions for `transaction`, `max(logical_actions, GRACE_ACTIONS)`,
-/// as defined by [ZIP-317].
+/// Discount up to half the weighted PQ input bytes for both individual and shared authorizations.
+/// Every transparent output offsets one removal. Legacy inputs earn no credit.
+fn shared_pq_bytes_after_discount(bytes: usize, inputs: usize, outputs: usize) -> usize {
+    if inputs < 2 || inputs <= outputs {
+        return bytes;
+    }
+
+    // Widen before multiplying so the product also fits on 32-bit targets.
+    // All usize values on supported targets fit in u128. Round the credit down.
+    let credit = (bytes as u128 * (inputs - outputs) as u128) / (2 * inputs as u128);
+    bytes - usize::try_from(credit).expect("the credit is at most half the PQ input bytes")
+}
+
+/// Returns Zakura's [ZIP-317] action count with a PQ transparent consolidation discount
+/// and the two-action minimum.
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
@@ -163,11 +176,16 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     let scripted_pq_input_bytes: usize = scripted_pq_inputs.iter().map(pq_input_size).sum();
     let later_shared_pq_input_bytes: usize = later_shared_pq_inputs.iter().map(pq_input_size).sum();
 
-    // Scale the scripted PQ size so all inputs can share a partial action:
-    // ceiling((5 T + P + 5 S) / 800) is ceiling((T + S + ceiling(P / 5)) / 160).
-    let tx_in_total_size = legacy_input_bytes
-        + later_shared_pq_input_bytes
-        + scripted_pq_input_bytes.div_ceil(PQ_INPUT_DISCOUNT);
+    // Express both kinds of PQ input in the same units before crediting removals.
+    // Later shared inputs have the legacy weight but still remove PQ outputs.
+    let pq_input_bytes = shared_pq_bytes_after_discount(
+        scripted_pq_input_bytes + later_shared_pq_input_bytes * PQ_INPUT_DISCOUNT,
+        transaction.pq_inputs().len(),
+        transaction.outputs().len() + transaction.pq_outputs().len(),
+    );
+
+    // Scale the aggregate PQ size so both input types can share a partial action.
+    let tx_in_total_size = legacy_input_bytes + pq_input_bytes.div_ceil(PQ_INPUT_DISCOUNT);
 
     let tx_out_total_size: usize = transaction
         .outputs()

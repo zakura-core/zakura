@@ -55,6 +55,15 @@ impl BlockTable {
             self.admitting_bytes(),
             MAX_ADMITTING_META_BYTES
         );
+        assert!(self.compact_jobs.len() <= self.config.max_concurrent_blocks);
+        assert!(
+            self.compact_jobs
+                .values()
+                .map(|(_, charge)| charge)
+                .sum::<u64>()
+                <= self.config.part_buffer_bytes
+        );
+
         // Each stripe's verifying counts are its part charges by slot.
         for (block_id, block) in &self.blocks {
             let mut charged: HashMap<(u32, u32), u32> = HashMap::new();
@@ -147,6 +156,7 @@ impl BlockTable {
 
         for block in self.blocks.values() {
             if block.phase == BlockPhase::Retired {
+                assert!(block.meta.compact.is_none() && block.compact_work.is_none());
                 assert_eq!(
                     block.retained_part_count(),
                     0,

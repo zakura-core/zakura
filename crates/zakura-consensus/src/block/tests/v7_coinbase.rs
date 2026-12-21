@@ -3,6 +3,7 @@
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
+use std::collections::HashMap;
 use zakura_chain::{
     amount::NonNegative,
     parameters::{
@@ -606,12 +607,22 @@ async fn check_proposal_with(
                             .map(|outpoint| {
                                 parent_coins
                                     .get(outpoint)
-                                    .map(|coin| (*outpoint, coin.clone()))
+                                    .map(|coin| {
+                                        (
+                                            *outpoint,
+                                            zakura_chain::transparent::OrderedUtxo::from_utxo(
+                                                coin.clone(),
+                                                1,
+                                            ),
+                                        )
+                                    })
                                     .ok_or(*outpoint)
                             })
                             .collect();
                         zs::Response::ParentInputs(match unspent {
-                            Ok(unspent) => zs::ParentInputs::Unspent(Arc::new(unspent)),
+                            Ok(unspent) => zs::ParentInputs::Unspent(Arc::new(
+                                zs::ParentUtxos::new_for_test(block::Hash([0; 32]), unspent),
+                            )),
                             Err(outpoint) => zs::ParentInputs::Missing(outpoint),
                         })
                     }

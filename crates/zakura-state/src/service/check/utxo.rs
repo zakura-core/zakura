@@ -10,7 +10,7 @@ use zakura_chain::{
 use crate::{
     constants::MIN_TRANSPARENT_COINBASE_MATURITY,
     service::{finalized_state::ZakuraDb, non_finalized_state::Chain},
-    SemanticallyVerifiedBlock,
+    ParentUtxos, SemanticallyVerifiedBlock,
     ValidateContextError::{
         self, DuplicateTransparentSpend, EarlyTransparentSpend, ImmatureTransparentCoinbaseSpend,
         MissingTransparentOutput, TransparentSpendKindMismatch, UnshieldedTransparentCoinbaseSpend,
@@ -45,6 +45,9 @@ pub(crate) fn transparent_spend(
     finalized_state: &ZakuraDb,
 ) -> Result<HashMap<transparent::OutPoint, transparent::OrderedUtxo>, ValidateContextError> {
     let mut block_spends = HashMap::new();
+    let parent = semantically_verified.block.header().previous_block_hash;
+    let parent_utxos = Some(semantically_verified.parent_utxos.as_ref())
+        .filter(|parent_utxos| parent_utxos.parent() == parent);
 
     for (spend_tx_index_in_block, transaction) in semantically_verified
         .block
@@ -74,6 +77,7 @@ pub(crate) fn transparent_spend(
                 spend,
                 spend_tx_index_in_block,
                 &semantically_verified.new_outputs,
+                parent_utxos,
                 non_finalized_chain,
                 finalized_state,
             )?;
@@ -150,6 +154,7 @@ fn transparent_spend_chain_order(
     spend: transparent::OutPoint,
     spend_tx_index_in_block: usize,
     block_new_outputs: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    parent_utxos: Option<&ParentUtxos>,
     non_finalized_chain: Option<&Chain>,
     finalized_state: &ZakuraDb,
 ) -> Result<transparent::OrderedUtxo, ValidateContextError> {
@@ -168,6 +173,12 @@ fn transparent_spend_chain_order(
             // a unique spend of a previous transaction's output is ok
             return Ok(output.clone());
         }
+    }
+
+    if let Some(output) = parent_utxos.and_then(|parent_utxos| parent_utxos.get_ordered(&spend)) {
+        // The state found this output unspent in the chain ending at the parent, which is the
+        // chain the lookups below would read.
+        return Ok(output.clone());
     }
 
     if non_finalized_chain.is_some_and(|chain| chain.spent_utxo(&spend).is_some()) {

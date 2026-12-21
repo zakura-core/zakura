@@ -265,7 +265,7 @@ async fn verify_transaction(
             transaction: Arc::new(transaction.clone()).into(),
             known_utxos: Arc::new(HashMap::new()),
             known_outpoint_hashes: Arc::default(),
-            parent_utxos: Arc::new(HashMap::new()),
+            parent_utxos: Arc::default(),
             height,
             time,
         })
@@ -2745,7 +2745,7 @@ async fn duplicate_outpoints_across_and_within_legacy_and_pq_fail_before_state_l
                     transaction: Arc::new(tx).into(),
                     known_utxos: Arc::new(HashMap::new()),
                     known_outpoint_hashes: Arc::default(),
-                    parent_utxos: Arc::new(HashMap::new()),
+                    parent_utxos: Arc::default(),
                     height: ACTIVATION,
                     time: DateTime::<Utc>::MAX_UTC,
                 })
@@ -2872,7 +2872,7 @@ async fn wrong_kind_coin_isolation_across_every_coin_source() {
                             },
                         )])),
                         known_outpoint_hashes: Arc::default(),
-                        parent_utxos: Arc::new(HashMap::new()),
+                        parent_utxos: Arc::default(),
                         height: ACTIVATION,
                         time: DateTime::<Utc>::MAX_UTC,
                     })
@@ -2890,7 +2890,7 @@ async fn wrong_kind_coin_isolation_across_every_coin_source() {
                         transaction: Arc::new(pq_only_tx.clone()).into(),
                         known_utxos: Arc::new(HashMap::new()),
                         known_outpoint_hashes: Arc::default(),
-                        parent_utxos: Arc::new(HashMap::from([(PQ_OUTPOINT, legacy_utxo.clone())])),
+                        parent_utxos: Arc::new(zakura_state::ParentUtxos::new_for_test(zakura_chain::block::Hash([0;32]),HashMap::from([(PQ_OUTPOINT, zakura_chain::transparent::OrderedUtxo::from_utxo(legacy_utxo.clone(),1))]))),
                         height: ACTIVATION,
                         time: DateTime::<Utc>::MAX_UTC,
                     })
@@ -2942,7 +2942,7 @@ async fn wrong_kind_coin_isolation_across_every_coin_source() {
                             },
                         )])),
                         known_outpoint_hashes: Arc::default(),
-                        parent_utxos: Arc::new(HashMap::new()),
+                        parent_utxos: Arc::default(),
                         height: ACTIVATION,
                         time: DateTime::<Utc>::MAX_UTC,
                     })
@@ -2960,7 +2960,7 @@ async fn wrong_kind_coin_isolation_across_every_coin_source() {
                         transaction: Arc::new(legacy_only_tx.clone()).into(),
                         known_utxos: Arc::new(HashMap::new()),
                         known_outpoint_hashes: Arc::default(),
-                        parent_utxos: Arc::new(HashMap::from([(LEGACY_OUTPOINT, pq_utxo.clone())])),
+                        parent_utxos: Arc::new(zakura_state::ParentUtxos::new_for_test(zakura_chain::block::Hash([0;32]),HashMap::from([(LEGACY_OUTPOINT, zakura_chain::transparent::OrderedUtxo::from_utxo(pq_utxo.clone(),1))]))),
                         height: ACTIVATION,
                         time: DateTime::<Utc>::MAX_UTC,
                     })

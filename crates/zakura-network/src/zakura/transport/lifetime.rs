@@ -20,8 +20,9 @@
 //!   a reader of [`OwnerLedger`] sees setup, installed, and retiring owners
 //!   together across reconnects.
 //!
-//! One connection's QUIC receive window is the handshake share plus the
-//! receive share of every kind it negotiated. Unread QUIC bytes and held raw
+//! The static QUIC receive window adds the control share to the larger of
+//! one stream window and the total negotiated receive credit. Pool-backed
+//! connections add leased credit to the unsolicited base as needed. Unread QUIC bytes and held raw
 //! frames together stay within that window, and the raw gates keep at least the
 //! handshake share free for unread bytes, so a conformant peer keeps the
 //! credit it had before this node held any frame.
@@ -122,14 +123,19 @@ impl ReactorShares {
             .map_or(self.other, |(_, share)| *share)
     }
 
-    /// The QUIC receive window of a connection that negotiated `kinds`: the
-    /// control share plus each kind's total receive share.
+    /// The QUIC receive window for the negotiated `kinds`.
+    /// Reserve control credit alongside at least one full stream window
+    /// when the connection negotiates any streams.
     pub fn receive_window(&self, kinds: impl IntoIterator<Item = u16>) -> u64 {
-        kinds
-            .into_iter()
-            .fold(self.control_receive_bytes, |window, kind| {
-                window.saturating_add(self.share(kind).receive_total())
-            })
+        let mut kinds = kinds.into_iter();
+        let Some(first) = kinds.next() else {
+            return self.control_receive_bytes;
+        };
+        let receive = kinds.fold(self.share(first).receive_total(), |total, kind| {
+            total.saturating_add(self.share(kind).receive_total())
+        });
+        self.control_receive_bytes
+            .saturating_add(receive.max(self.stream_receive_window()))
     }
 
     /// The static base receive window of a connection that negotiated `kinds`:
@@ -159,6 +165,8 @@ pub(crate) struct TransportLimits {
     pub(crate) max_open_streams: u16,
     /// The QUIC receive window of a connection that hasn't negotiated.
     pub(crate) control_receive_bytes: u64,
+    /// The maximum QUIC receive window of an admitted connection.
+    pub(crate) admitted_receive_bytes: u64,
     /// The shares of one connection that negotiated every registered kind.
     pub(crate) connection_shares: ReactorBudget,
     /// The QUIC send window of one admitted connection.
@@ -196,9 +204,9 @@ pub(crate) struct ResourceEnvelope {
 impl ResourceEnvelope {
     /// Bounds for a node with these transport limits.
     ///
-    /// A connection's budgets are the sums of its kinds' shares, and the node's
-    /// are the connections' sums. Admitted connections hold the full
-    /// window, and pending handshakes hold the handshake window.
+    /// The limits give raw and output shares per connection. Admitted
+    /// connections hold their full QUIC windows. Pending handshakes hold the
+    /// handshake window.
     pub(crate) fn new(limits: TransportLimits) -> Self {
         let connections = limits.max_connections.max(1);
         // Widening usize to u64 or u128 is lossless on supported targets.
@@ -207,8 +215,7 @@ impl ResourceEnvelope {
         let shares = limits.connection_shares;
         let receive_total = shares.receive_total();
         let admitted_window =
-            u128::from(limits.control_receive_bytes.saturating_add(receive_total))
-                + u128::from(limits.send_window);
+            u128::from(limits.admitted_receive_bytes) + u128::from(limits.send_window);
         let handshake_window =
             u128::from(limits.control_receive_bytes) + u128::from(limits.handshake_send_window);
         Self {
@@ -489,8 +496,8 @@ pub(crate) struct ConnectionResources {
 }
 
 impl ConnectionResources {
-    /// The QUIC receive window this connection's kinds need: the handshake
-    /// window plus each kind's receive share.
+    /// The static window for the negotiated kinds, including control credit.
+    /// See [`ReactorShares::receive_window`].
     pub(crate) fn receive_window(&self) -> u64 {
         self.receive_window
     }

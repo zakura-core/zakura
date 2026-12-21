@@ -357,19 +357,30 @@ fn configs(
     (node, mirror)
 }
 
+/// Drain steps a wire run allows for each mirror, when they add up to more
+/// than [`sync_config`]'s bound: each mirror's connections wind down their
+/// own tasks and redial timers. Thirty-two mirrors at the smallest accepted
+/// budget drained in about 312,000 steps.
+const WIRE_DRAIN_STEPS_PER_MIRROR: u64 = 12_000;
+
 /// [`sync_config`], with room for QUIC's own steps for each fixture block
 /// and each block a `Control` step grows or forks, and the harness timer
 /// cap: a peer asleep in its redial settle at the budget is a bounded tail
-/// the drain must let finish ([`crate::sim::HARNESS_TIMER_CAP`]).
+/// the drain must let finish ([`crate::sim::HARNESS_TIMER_CAP`]). The drain
+/// bound grows with the mirrors ([`WIRE_DRAIN_STEPS_PER_MIRROR`]).
 pub fn wire_config(scenario: &SyncWireScenario) -> RunConfig {
     let config = sync_config(&scenario.sync);
     let blocks = u64::from(scenario.sync.blocks) + scenario.sync.changed();
+    let mirrors = u64::try_from(scenario.sync.mirrors.len()).unwrap_or(u64::MAX);
     RunConfig {
         budget: scenario
             .sync
             .steps
             .unwrap_or(40_000 + WIRE_STEPS_PER_BLOCK * blocks),
         harness_timer_cap: crate::sim::HARNESS_TIMER_CAP,
+        drain_bound: config
+            .drain_bound
+            .max(WIRE_DRAIN_STEPS_PER_MIRROR.saturating_mul(mirrors)),
         ..config
     }
 }

@@ -67,8 +67,7 @@ pub const ZAKURA_CLOSING_CONNECTIONS_PER_LIVE: usize = 2;
 /// What one connection's QUIC windows can make the node hold.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ConnectionMemory {
-    /// An admitted connection: the handshake window, every reactor's receive
-    /// share, and the send window.
+    /// The receive and send windows of an admitted connection.
     pub admitted_bytes: u64,
     /// A connection in its handshake: the handshake and send windows.
     pub handshake_bytes: u64,

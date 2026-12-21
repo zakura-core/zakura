@@ -59,6 +59,7 @@ impl StreamConformance for Bpv1Conformance {
     fn message(row: &MessageRule, exchange: u32) -> Bpv1Message {
         match row.message_type {
             message_type::HEADER_META => Bpv1Message::HeaderMeta {
+                compact: None,
                 header: vec![0xAA; 140],
                 binding: CoinbaseBinding {
                     coinbase: vec![0xBB; 64],
@@ -159,6 +160,7 @@ async fn bpv1_54_55_control_progresses_and_ends_follow_parts_while_data_is_pause
     let limits = ZakuraLocalLimits::from_config(&Config::default());
     let shutdown = CancellationToken::new();
     let ports = || Bpv1Ports {
+        pool: None,
         header_admission: Arc::new(AcceptingHeaderAdmission(20)),
         body_store: Arc::new(MemoryBodyStore::new(DecodedBlockPool::for_block_count(
             NonZeroU64::new(4).unwrap(),
@@ -387,6 +389,7 @@ async fn raw_session(shutdown: &CancellationToken, seed: u64) -> Result<RawSessi
         .await?;
     let id = endpoint.local_id();
     let ports = Bpv1Ports {
+        pool: None,
         header_admission: Arc::new(AcceptingHeaderAdmission(20)),
         body_store: Arc::new(MemoryBodyStore::new(DecodedBlockPool::for_block_count(
             NonZeroU64::new(4).unwrap(),

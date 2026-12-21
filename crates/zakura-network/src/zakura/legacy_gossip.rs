@@ -2470,6 +2470,16 @@ where
                         Ok(Ok(response)) if !all_inventory_missing(&response) => {
                             Ok(record_source(response, BlockBodySource::Legacy))
                         }
+                        // Preserve both empty answers and errors when no peer can improve them.
+                        Ok(result)
+                            if !request_adapter
+                                .client
+                                .supervisor
+                                .has_legacy_request_peer()
+                                .await =>
+                        {
+                            result
+                        }
                         Ok(Ok(response)) => match request_adapter.call(request).await {
                             Ok(zakura) if !all_inventory_missing(&zakura) => {
                                 Ok(record_source(zakura, BlockBodySource::Zakura))
@@ -2687,13 +2697,13 @@ impl ZakuraRequestClient {
 
         timeout(LEGACY_REQUEST_READY_TIMEOUT, async {
             loop {
-                let handles = self.supervisor.outbound_peer_handles().await;
-                if !handles.is_empty() {
-                    return Ok(handles);
-                }
-
-                if registered.changed().await.is_err() {
-                    return Err("Zakura peer set closed before a peer was ready".into());
+                tokio::select! {
+                    handles = self.supervisor.ready_legacy_handles() => return Ok(handles),
+                    changed = registered.changed() => {
+                        if changed.is_err() {
+                            return Err("Zakura peer set closed before a peer was ready".into());
+                        }
+                    }
                 }
             }
         })
@@ -5457,6 +5467,122 @@ mod tests {
 
         node_a.shutdown().await;
         node_b.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_requests_wake_when_queue_capacity_returns() -> Result<(), BoxError> {
+        let supervisor = ZakuraSupervisorHandle::new(2);
+        let stale = ZakuraPeerId::new(vec![2; 32])?;
+        let (old, _old_receiver) = mpsc::channel(1);
+        let old_slot = old.clone().reserve_owned().await?;
+        supervisor
+            .register_handle_for_tests(ZakuraPeerHandle::new_for_tests(stale.clone(), old))
+            .await;
+        let peer = ZakuraPeerId::new(vec![1; 32])?;
+        let (sender, _receiver) = mpsc::channel(1);
+        let occupied = sender.clone().reserve_owned().await?;
+        supervisor
+            .register_handle_for_tests(ZakuraPeerHandle::new_for_tests(peer.clone(), sender))
+            .await;
+        let client = ZakuraRequestClient::new(supervisor.clone());
+        assert!(supervisor.has_legacy_request_peer().await);
+        let ready = client.ready_handles();
+        tokio::pin!(ready);
+        assert!(futures::poll!(&mut ready).is_pending());
+        assert!(supervisor.disconnect_peer(&stale).await);
+        drop(old_slot);
+        assert!(futures::poll!(&mut ready).is_pending());
+        drop(occupied);
+        let handles = timeout(Duration::from_secs(1), ready).await??;
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].peer_id(), &peer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_skip_peers_without_negotiated_legacy_streams() -> Result<(), BoxError> {
+        let _guard = zakura_test::init();
+        let (node, _rx) = legacy_node(61).await?;
+        let peer = HostilePeer::connect_native_with_capabilities(&node, 62, 0).await?;
+        wait_registered_count(&node, 1).await?;
+        let supervisor = node.supervisor();
+        let handle = supervisor
+            .outbound_peer_handles()
+            .await
+            .pop()
+            .expect("connected peer");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut dual = ZakuraDualStackService::new(
+            DualStackLegacyStub {
+                tx,
+                inventory: StubInventory::Missing,
+            },
+            supervisor.clone(),
+            true,
+        );
+        let answer = timeout(
+            Duration::from_secs(1),
+            dual.call(Request::MempoolTransactionIds),
+        )
+        .await??;
+        assert!(matches!(answer, Response::TransactionIds(ids) if ids.is_empty()));
+
+        dual.legacy.inventory = StubInventory::Error;
+        let error = timeout(
+            Duration::from_secs(1),
+            dual.call(Request::BlocksByHash(IndexSet::from([block_hash(90)]))),
+        )
+        .await?
+        .expect_err("the TCP error must reach the caller");
+        assert_eq!(error.to_string(), "legacy inventory unavailable");
+
+        let adapter = LegacyRequestAdapter::new(supervisor.clone());
+        let ready = adapter.client.ready_handles();
+        tokio::pin!(ready);
+        assert!(futures::poll!(&mut ready).is_pending());
+
+        // A direct handle call bypasses candidate selection.
+        let (started, start_rx) = oneshot::channel();
+        let frame = LegacyRequestFrame::BlocksByHash(vec![block_hash(90)]).encode_frame()?;
+        let error = handle
+            .request(
+                ZAKURA_STREAM_LEGACY_REQUESTS,
+                1,
+                frame.message_type,
+                frame.flags,
+                frame.payload,
+                Some(started),
+            )
+            .await
+            .expect_err("the connection must reject the request locally");
+        assert!(error.to_string().contains("was not negotiated"));
+        assert!(start_rx.await.is_err(), "the exchange never started");
+        assert_eq!(
+            supervisor.registered_ids().await,
+            vec![handle.peer_id().clone()]
+        );
+
+        let compatible = inventory_node(63, UnminedTx::from(empty_v5_transaction(1))).await?;
+        node.connect_native(&compatible, TEST_NET_TIMEOUT).await?;
+        let handles = ready.await?;
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].peer_id(), &node_peer_id(&compatible).await?);
+
+        let hash = block_hash(90);
+        let response = adapter
+            .request_from_source(
+                Request::BlocksByHash(IndexSet::from([hash])),
+                Some(PeerSource::Zakura(handle.peer_id().clone())),
+            )
+            .await?;
+        assert_eq!(
+            response,
+            Response::Blocks(vec![InventoryResponse::Missing(hash)])
+        );
+        compatible.shutdown().await;
+        peer.shutdown().await;
+        node.shutdown().await;
         Ok(())
     }
 
@@ -8752,6 +8878,7 @@ mod tests {
                         Response::Blocks(vec![InventoryResponse::Missing(hash)])
                     }
                 },
+                Request::MempoolTransactionIds => Response::TransactionIds(Vec::new()),
                 _ => Response::Nil,
             };
             std::future::ready(Ok(response))

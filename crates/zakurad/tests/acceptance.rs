@@ -981,43 +981,68 @@ fn sync_one_checkpoint_mainnet() -> Result<()> {
     .map(|_tempdir| ())
 }
 
-/// Test if `zakurad` can sync the first checkpoint, restart, and stop on load.
-#[test]
-fn restart_stop_at_height() -> Result<()> {
+/// Download Mainnet genesis from a loopback peer and stop at the same height on restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_stop_at_height() -> Result<()> {
+    use zakura_chain::{chain_tip::NoChainTip, serialization::ZcashDeserializeInto};
+    use zakura_network::{types::PeerServices, InventoryResponse, Request, Response};
+
     let _init_guard = zakura_test::init();
+    let network = Network::Mainnet;
+    let mut config = persistent_test_config(&network)?;
+    config.network.cache_dir = false.into();
+    config.network.initial_mainnet_peers.clear();
+    config.consensus.checkpoint_sync = true;
 
-    restart_stop_at_height_for_network(Network::Mainnet, TINY_CHECKPOINT_TEST_HEIGHT)?;
-    // TODO: disabled because testnet is not currently reliable
-    // restart_stop_at_height_for_network(Network::Testnet, TINY_CHECKPOINT_TEST_HEIGHT)?;
-
-    Ok(())
-}
-
-fn restart_stop_at_height_for_network(network: Network, height: block::Height) -> Result<()> {
-    let reuse_tempdir = sync_until(
-        height,
+    // Public peers can drop this release's handshake after a network upgrade.
+    // Serve the real checkpoint over P2P so the child still downloads and verifies it.
+    let genesis: Arc<block::Block> =
+        zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES.zcash_deserialize_into()?;
+    let inbound = tower::service_fn(move |request| {
+        let response = match request {
+            Request::BlocksByHash(hashes) if hashes.contains(&genesis.hash()) => Response::Blocks(
+                vec![InventoryResponse::Available((genesis.clone().into(), None))],
+            ),
+            Request::Peers => Response::Peers(vec![]),
+            _ => Response::Nil,
+        };
+        std::future::ready(Ok(response))
+    });
+    let (_peer_set, book, _reporter) = zakura_network::init(
+        config.network.clone(),
+        inbound,
+        NoChainTip,
+        "/Zakura:restart-test/".to_owned(),
+        PeerServices::NODE_NETWORK,
+    )
+    .await;
+    let peer = book
+        .lock()
+        .expect("address book lock")
+        .local_listener_socket_addr();
+    config.network.initial_mainnet_peers = [peer.to_string()].into();
+    let reuse_tempdir = sync_until_with_config(
+        TINY_CHECKPOINT_TEST_HEIGHT,
         &network,
         STOP_AT_HEIGHT_REGEX,
         TINY_CHECKPOINT_TIMEOUT,
         None,
         MempoolBehavior::ShouldNotActivate,
-        // checkpoint sync is irrelevant here - all tested checkpoints are mandatory
         true,
-        true,
+        config.clone(),
     )?;
-    // if stopping corrupts the rocksdb database, zakurad might hang or crash here
-    // if stopping does not write the rocksdb database to disk, Zebra will
-    // sync, rather than stopping immediately at the configured height
-    sync_until(
-        height,
+
+    // The second process must find the persisted checkpoint without a peer.
+    config.network.initial_mainnet_peers.clear();
+    sync_until_with_config(
+        TINY_CHECKPOINT_TEST_HEIGHT,
         &network,
         "state is already at the configured height",
         STOP_ON_LOAD_TIMEOUT,
         reuse_tempdir,
         MempoolBehavior::ShouldNotActivate,
-        // checkpoint sync is irrelevant here - all tested checkpoints are mandatory
-        true,
         false,
+        config,
     )?;
 
     Ok(())

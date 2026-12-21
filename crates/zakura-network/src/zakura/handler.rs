@@ -1950,6 +1950,7 @@ impl ZakuraSupervisorState {
 #[derive(Clone, Debug)]
 pub struct ZakuraPeerHandle {
     peer_id: ZakuraPeerId,
+    accepted_capabilities: u64,
     sender: mpsc::Sender<ZakuraOutboundFrame>,
 }
 
@@ -1959,7 +1960,16 @@ impl ZakuraPeerHandle {
         peer_id: ZakuraPeerId,
         sender: mpsc::Sender<ZakuraOutboundFrame>,
     ) -> Self {
-        Self { peer_id, sender }
+        Self {
+            peer_id,
+            sender,
+            accepted_capabilities: super::ZAKURA_CAP_LEGACY_GOSSIP,
+        }
+    }
+
+    fn supports_legacy_requests(&self) -> bool {
+        self.accepted_capabilities & super::ZAKURA_CAP_LEGACY_GOSSIP != 0
+            && !self.sender.is_closed()
     }
 
     /// Authenticated peer id for this handle.
@@ -2193,15 +2203,78 @@ impl ZakuraSupervisorHandle {
     /// A peer whose disconnect has been requested stays in `active_by_peer`
     /// until its connection task deregisters it, so it is skipped here.
     pub async fn outbound_peer_handles(&self) -> Vec<ZakuraPeerHandle> {
+        self.outbound_handles_matching(ZakuraPeerHandle::has_outbound_capacity)
+            .await
+    }
+
+    async fn outbound_handles_matching(
+        &self,
+        eligible: impl Fn(&ZakuraPeerHandle) -> bool,
+    ) -> Vec<ZakuraPeerHandle> {
         let state = self.inner.lock().await;
         state
             .active_by_peer
             .values()
             .filter(|entry| !entry.disconnect_token.is_cancelled())
             .map(|entry| &entry.outbound_handle)
-            .filter(|handle| handle.has_outbound_capacity())
+            .filter(|handle| eligible(handle))
             .cloned()
             .collect()
+    }
+
+    /// A full queue can drain, so only check whether a connected peer negotiated requests.
+    pub(super) async fn has_legacy_request_peer(&self) -> bool {
+        self.inner
+            .lock()
+            .await
+            .active_by_peer
+            .values()
+            .any(|entry| {
+                !entry.disconnect_token.is_cancelled()
+                    && entry.outbound_handle.supports_legacy_requests()
+            })
+    }
+
+    /// The caller races this snapshot against peer registration changes.
+    pub(super) async fn ready_legacy_handles(&self) -> Vec<ZakuraPeerHandle> {
+        let ready = self
+            .outbound_handles_matching(|handle| {
+                handle.supports_legacy_requests() && handle.has_outbound_capacity()
+            })
+            .await;
+        if !ready.is_empty() {
+            return ready;
+        }
+
+        // Draining a full queue does not change the registered peer set.
+        let handles = self
+            .outbound_handles_matching(ZakuraPeerHandle::supports_legacy_requests)
+            .await;
+        let mut capacity = handles
+            .iter()
+            .map(|handle| async move {
+                let permit = handle.sender.reserve().await.ok()?;
+                Some((handle, permit))
+            })
+            .collect::<FuturesUnordered<_>>();
+        while let Some(result) = capacity.next().await {
+            let Some((handle, _permit)) = result else {
+                continue;
+            };
+            // A disconnect or replacement can race the permit. Recheck the
+            // exact connection and release the permit before request pacing.
+            let ready = self
+                .outbound_handles_matching(|current| {
+                    current.supports_legacy_requests()
+                        && (current.sender.same_channel(&handle.sender)
+                            || current.has_outbound_capacity())
+                })
+                .await;
+            if !ready.is_empty() {
+                return ready;
+            }
+        }
+        future::pending().await
     }
 
     /// Subscribe to peer-set changes for event-driven tests and diagnostics.
@@ -4305,10 +4378,9 @@ impl ZakuraProtocolHandler {
                 demand => deferred_ordered_streams.push((stream, demand)),
             }
         }
-        let request_response_stream_count = self
+        let request_streams = self
             .registry
-            .request_response_streams_for_negotiated(accepted_capabilities)
-            .len();
+            .request_response_streams_for_negotiated(accepted_capabilities);
         // Count every required stream in the sessions that local demand will open.
         let opening_stream_count: usize = ordered_streams
             .iter()
@@ -4353,7 +4425,7 @@ impl ZakuraProtocolHandler {
         );
         let mut service_streams = HashMap::new();
         let run_freshness_reaper =
-            should_run_freshness_reaper(queue_split_stream_count, request_response_stream_count);
+            should_run_freshness_reaper(queue_split_stream_count, request_streams.len());
         let open_context = SessionOpenContext {
             connection: &connection,
             stream_sem: &stream_sem,
@@ -4754,9 +4826,9 @@ impl ZakuraProtocolHandler {
                             started,
                             mut completion,
                         } => {
-                            let Some(stream) = self.registry.stream_for_kind(stream_kind) else {
+                            let Some(&stream) = request_streams.iter().find(|s| s.kind == stream_kind) else {
                                 let _ = completion.send(Err(format!(
-                                    "Zakura outbound request stream kind {stream_kind} is not registered"
+                                    "Zakura outbound request stream kind {stream_kind} was not negotiated"
                                 )
                                 .into()));
                                 continue;
@@ -5357,6 +5429,7 @@ impl ZakuraProtocolHandler {
         let outbound_handle = ZakuraPeerHandle {
             peer_id: peer_id.clone(),
             sender: outbound_tx,
+            accepted_capabilities: context.accepted_capabilities,
         };
         let connection_token = self.shutdown.child_token();
         // Every way the connection's token is cancelled reaches this hook, so

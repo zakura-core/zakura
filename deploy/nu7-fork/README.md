@@ -1,8 +1,7 @@
 # NU7 fork testnet
 
 A separate network that forks the public Testnet and activates NU7 at a chosen
-height, so NU7 consensus can be exercised end to end. The current fork is
-open for public participation.
+height, so NU7 consensus can be exercised end to end.
 
 The fork is an ordinary configured testnet. `testnet::Parameters::build()`
 already _is_ the public Testnet — genesis hash, magic, every activation height
@@ -14,12 +13,15 @@ Earlier consensus parameters are inherited.
 Its chain state is seeded from a real Testnet cache, so it carries genuine
 pre-NU7 history and the measured NSM value balance rather than starting empty.
 
-**Current public fork:** use the [network manifest](https://api.nu7.valargroup.dev/v1/network)
-for the exact node revision, activation height, network identity, participant
-configuration, and matching snapshot/checksum. The manifest is generated from the
-running node's configuration and checked against its RPC upgrade list; these
-values are not maintained separately in the website. V2 balances and
-transactions do not carry over; use a fresh cache.
+## Get the network manifest
+
+For a running fork, request `GET /v1/network` from the deployment's
+[Caddy host](dashboard.Caddyfile) (`api.nu7.valargroup.dev` for Nu7StagingV3).
+Operators can also read `/var/lib/zakura-nu7-public/network.json` on the host.
+The [publisher](publish_network.py) checks the running node's configuration
+against its RPC upgrade list. Use the manifest for the node revision, activation
+height, network identity, participant configuration and snapshot checksum.
+Start with a fresh cache because V2 balances and transactions do not carry over.
 
 ## `Nu7StagingV3` facts
 
@@ -35,7 +37,7 @@ magic and snapshot URL.
 | NU7 activation | 4,420,652, `000b1414a4fa968bd8e21853d1b9b07aba73ff2d8ad83b929c68850091b8a9e0` |
 | Bootstrap snapshot | immutable; see [One-time bootstrap snapshot](#one-time-bootstrap-snapshot) |
 
-Read the [network manifest](https://api.nu7.valargroup.dev/v1/network) for the
+Read the [network manifest](#get-the-network-manifest) for the
 node revision, participant configuration digest, and bootstrap snapshot metadata.
 
 **Compatibility.** Main's PR #1209 requires a gap of more than 450 seconds, from

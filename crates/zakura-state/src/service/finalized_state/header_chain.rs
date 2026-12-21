@@ -2434,6 +2434,9 @@ impl HeaderChainReader {
                     .then_some(crate::constants::MAX_HEADER_SYNC_HEIGHT_RANGE),
             )? {
                 serving_snapshot::RetainedAncestry::Path(path) => path,
+                serving_snapshot::RetainedAncestry::NoLocator { walked } => {
+                    return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection { walked })
+                }
                 serving_snapshot::RetainedAncestry::Pruned { walked } => {
                     return Ok(RetainedPathLeaseOutcome::HistoryPruned { walked })
                 }
@@ -2454,7 +2457,7 @@ impl HeaderChainReader {
         path.reverse();
         let finalized_end = target.height.min(snapshot.frontiers.finalized.height);
         // The downward walk stops at the nearest retained locator. Finalized locators
-        // cannot improve that intersection, so they need no database reads.
+        // cannot improve that intersection, so only a walk that reaches the root needs them.
         let mut common_ancestor = path
             .first()
             .copied()

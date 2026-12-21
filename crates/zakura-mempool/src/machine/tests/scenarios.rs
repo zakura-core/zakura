@@ -1618,3 +1618,29 @@ fn the_pool_verified_again_leaves_room_for_new_transactions() {
     let step = bench.pass(jobs[0], &pooled[0]);
     assert_eq!(started(&step).len(), 1, "the next one waiting starts");
 }
+
+#[test]
+fn parked_relay_bodies_share_one_byte_limit() {
+    let mut runner = TestRunner::deterministic();
+    let txs = unrelated(&mut runner, 2);
+    let limit = 1_000_000;
+    let mut bench = Bench::with(
+        Config {
+            tx_cost_limit: 2 * limit,
+            ..Config::default()
+        },
+        Limits::default(),
+    );
+    let first = bench.reserve_relayed(&txs[0]).0.unwrap();
+    let (_, step) = bench.submit_leased(first, &txs[0], None, Some(limit));
+    let _ = bench.missing(started(&step)[0], vec![coin(1)]);
+    assert_eq!(bench.machine.parked_relay_bytes(), limit);
+
+    let second = bench.reserve_relayed(&txs[1]).0.unwrap();
+    let (waiter, step) = bench.submit(second, &txs[1]);
+    let refused = bench.missing(started(&step)[0], vec![coin(2)]);
+    assert!(matches!(refused.verdict(waiter), Some(Verdict::NoRoom)));
+    assert!(super::ends_tx_lease(&refused, second));
+    assert_eq!(bench.machine.parked_relay_bytes(), limit);
+    assert!(bench.reserve_relayed(&txs[1]).0.is_ok());
+}

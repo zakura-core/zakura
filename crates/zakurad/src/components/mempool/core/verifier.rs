@@ -35,7 +35,7 @@ use zakura_mempool::{
     storage::{ExactTipRejectionError, NonStandardTransactionError, RejectionError},
 };
 use zakura_node_services::mempool::{
-    port::{ChainTip, Charge, LocalFault, PoolReader},
+    port::{ChainTip, Charge, LocalFault, PoolReader, TxLeaseHold},
     OutputNotInPool, Request, Response,
 };
 use zakura_state as zs;
@@ -206,8 +206,15 @@ impl Verifier<TransactionError> for ConsensusVerifier {
         tx: UnminedTx,
         tip: ChainTip,
         after_reset: bool,
+        tx_lease: Option<Arc<TxLeaseHold>>,
     ) -> Pin<Box<dyn Future<Output = Outcome<TransactionError>> + Send>> {
-        Box::pin(self.clone().check(tx, tip, after_reset))
+        let check = self.clone().check(tx, tip, after_reset);
+        match tx_lease {
+            // The transaction verifier's Rayon work holds the transaction's
+            // bytes, and runs on after the core drops this future.
+            Some(tx_lease) => Box::pin(zakura_consensus::retaining(tx_lease, check)),
+            None => Box::pin(check),
+        }
     }
 }
 

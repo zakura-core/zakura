@@ -585,7 +585,7 @@ impl ChainTipChange {
         skip(self),
         fields(
             last_change_hash = ?self.last_change_hash,
-            network = ?self.network,
+            network = %self.network,
         ))]
     pub async fn wait_for_tip_change(&mut self) -> Result<TipAction, watch::error::RecvError> {
         let block = self.tip_block_change().await?;

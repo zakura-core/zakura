@@ -252,6 +252,56 @@ resume eligible processing. Local capacity exhaustion is not a peer violation.
 - Empty responses and control updates still consume CPU or storage work. Their processing MUST
   obey bounded execution and yield to other runnable work even when output backpressure is weak.
 
+### Outbound write lifetime and neutral output-stall closure
+
+Bounded output capacity prevents a peer that stops reading from consuming unbounded memory, but
+relying solely on per-frame write timeouts allows a trickle reader to hold an `N`-frame response's
+output budget for `N × base_timeout` (V12 F-501) and allows a silent non-reader to churn streams
+indefinitely while pinning send buffers and send-window drain leases (#1888).
+
+The transport enforces three orthogonal protections:
+
+1. **Byte-bounded write lifetime (`WriteBudget`).** A stream configured with
+   `StreamWritePolicy::Timeout(base_timeout)` shares a leaky-bucket time credit initialized to
+   `base_timeout`, refilling 1:1 while idle (capped at `base_timeout`, never banking above
+   `base_timeout`), and earning `transfer_time(wire_bytes, 100_000)` per frame at the `100 KB/s`
+   floor read rate (`RESPONSE_MIN_READ_RATE_BYTES_PER_SEC`, matching BPv1's
+   `REQUEST_MIN_RATE_BPS` and `tx-relay`'s `MIN_RATE`).
+   - On one-shot `RequestResponse` streams, the entire response (all frames plus the final
+     `SendStream::flush()`) is bounded by `base_timeout + transfer_time(total_wire_bytes, 100_000)`
+     and `WriteBudget::for_response(base_timeout)`. A trickle reader cannot stretch a multi-frame
+     response past its aggregate byte budget; on timeout the stream resets neutrally and drops
+     its output grant and stream permit immediately.
+   - On `Persistent` streams, each individual frame write stays capped at `base_timeout`, while
+     consecutive slow writes deplete the shared `WriteBudget::for_persistent(base_timeout)`.
+2. **Repeat output-stall connection closure (`CloseOutcome::OUTPUT_STALL`).**
+   - A single write timeout stays neutral and keeps the connection open, tolerating an ordinary
+     regulation read pause.
+   - Concurrent timeouts whose budget-depleting episode started at or before the previous recorded
+     episode's timeout coalesce into that episode without advancing its timestamp (preventing
+     staggered timeouts from chaining indefinitely).
+   - Timeouts caused by local priority starvation — where both connection-wide `accepted_send_bytes`
+     and `acked_bytes` advanced at or above `100 KB/s` over the episode with neither `DATA_BLOCKED`
+     nor `STREAM_DATA_BLOCKED` emitted — are ignored and do not record an episode. Requiring both
+     accepted and acknowledged progress ensures a silent or trickle peer whose pre-stall initial
+     receive-window burst is still being ACKed cannot masquerade as priority starvation.
+   - A second distinct stall episode (`REPEAT_STALL_EPISODES = 2`) within the connection's
+     `idle_timeout` window closes the QUIC connection neutrally (`ZAKURA_CLOSE_NEUTRAL`,
+     `CloseOutcome::OUTPUT_STALL`, `NeutralCause::StallPolicy` — no protocol fault or ban).
+   - Services that isolate a stalled peer by retiring and parking only their own session — notably
+     `tx-relay` (#2887, 180-second session park) — opt out via
+     `Service::close_connection_on_output_stall() == false`, so a stalled `tx-relay` peer never
+     tears down shared BPv1, block-sync, or header-sync traffic on the same connection.
+   - Legitimate peer cancellation (`STOP_SENDING`) and local encode failures never count as output
+     stalls.
+3. **Connection-wide zero-progress send-stall watchdog.** When outbound bytes are stalled waiting
+   for QUIC acceptance (`send_blocked_streams > 0`, or `DATA_BLOCKED` active with queued send
+   bytes), `accepted_send_bytes` does not advance, and the stall is connection-wide (`DATA_BLOCKED`
+   active, or `bytes_in_flight > 0` with `acked_bytes` progress below `100 KB/s`) for
+   `min(3 × OUTBOUND_STREAM_WRITE_TIMEOUT, idle_timeout)` (`30 s` at default), the connection
+   closes neutrally with `CloseOutcome::OUTPUT_STALL` and releases all held output and send-window
+   drain leases. Idle connections and single-stream `MAX_STREAM_DATA` blocks never arm the timer.
+
 ## Message rules
 
 ### Discovery — stream 4, version 2

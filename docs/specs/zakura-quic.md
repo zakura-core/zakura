@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-03. Version 0.48.
+Status: draft for review, 2026-12-20. Version 0.49.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -141,6 +141,11 @@ Version 0.48 lets each stream raise its write-ahead from 64 KiB up to
 the datagrams a partial GSO fallback send leaves, and adds path packet counts
 to `ConnLoad`; it changes DRV-4, SOCK-9, SOCK-13, OBS-1, API-5, API-9 and
 §16, and §17at lists each change.
+Version 0.49 exposes outbound frame counters (`frame_tx`), acknowledged bytes
+(`acked_bytes`), and bytes in flight (`bytes_in_flight`) on `ConnLoad` so the
+application can distinguish peer flow-control stalls from local priority
+starvation without polling `Conn::stats()`; it changes API-9 and §16, and
+§17au lists each change.
 
 ## 0. Conventions
 
@@ -1540,9 +1545,12 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     queued datagram bytes and queue drops (DRV-3), the peer's open streams,
     the current limits, received UDP and frame counters (ACK, PING, STREAM,
     `DATA_BLOCKED`, `STREAM_DATA_BLOCKED`, `RESET_STREAM` and the rest),
+    outbound frame counters (`frame_tx`, including `DATA_BLOCKED` and
+    `STREAM_DATA_BLOCKED`), acknowledged bytes (`acked_bytes`), bytes in
+    flight after the last ACK batch (`bytes_in_flight`),
     send errors, and the packets sent and declared lost since the connection
     opened, across path migrations.
-    **Changed in 0.48.**
+    **Changed in 0.49.**
   - `quinn-proto` 0.11 exposes neither the unread bytes in its receive
     buffers nor a runtime per-stream receive window. The receive windows bound
     both: a peer holds at most `receive_window` of unread data per connection,
@@ -1871,6 +1879,7 @@ this release tolerates, and keep each hard change explicit.
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
 | `SendStream::stopped` resolves with the peer's code when the peer stops the stream, and with the close reason when the connection closes | API-5, DRV-9 |
 | Raising the stream limit admits a blocked opener; the load snapshot reports delivered bytes, open streams and the path; the final sample names the local close cause | API-9, OBS-3 |
+| The load snapshot reports outbound `DATA_BLOCKED` and `STREAM_DATA_BLOCKED` counts, acknowledged bytes, and non-zero bytes in flight during an active shaped transfer | API-9, OBS-12 |
 | A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window or the 10 ms timer, and a shrink or a new limit applies at once | API-10 |
 | Admission ordering, refuse, ignore, retry, timeout | ADM-1–ADM-7, SEC-3, SEC-4 |
 | Inbound connections and handshakes stop at their share while dials still get the reserved quarter | ADM-3 |
@@ -3121,3 +3130,22 @@ Changed:
 - **§16.** The GSO fallback row covers a retry the socket blocks part-way.
   New rows: a per-stream write-ahead, and a rebind that waits for the old
   socket to close.
+
+## 17au. Changes in version 0.49
+
+The application's output-stall policy needs to tell apart a peer that stopped
+reading (`DATA_BLOCKED` / `STREAM_DATA_BLOCKED` or unacknowledged bytes in
+flight with zero ACK progress) from local priority starvation (where higher
+priority streams saturate the send window while the peer actively acknowledges
+bytes) without making round-trip `Conn::stats()` calls from the connection
+loop or stream workers. `ConnLoad` already snapshots connection state every
+`LOAD_INTERVAL` (50 ms) and on idle, so it now carries those three lock-free
+fields directly.
+
+Changed:
+
+- **API-9.** `ConnLoad` adds `frame_tx: quinn_proto::FrameStats`,
+  `acked_bytes: u64`, and `bytes_in_flight: u64`.
+- **§16.** New row covering `ConnLoad`'s outbound `DATA_BLOCKED` and
+  `STREAM_DATA_BLOCKED` counters, `acked_bytes`, and mid-transfer
+  `bytes_in_flight`.

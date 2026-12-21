@@ -320,6 +320,15 @@ impl Service for TxRelayService {
             .is_some_and(|ownership| ownership.claims(Instant::now()))
     }
 
+    /// A stalled `tx-relay` peer retires and parks only its `tx-relay` session
+    /// for the 180 s cooldown rather than closing the shared QUIC connection
+    /// (#2887), so transaction-relay stalls never tear down sibling BPv1,
+    /// block-sync, or header-sync streams. Connection-wide `MAX_DATA` stalls
+    /// are still handled independently by the transport send-stall watchdog.
+    fn close_connection_on_output_stall(&self) -> bool {
+        false
+    }
+
     fn add_peer(&self, mut peer: Peer) {
         let (Some((data_recv, data_send)), Some((state_recv, state_send))) = (
             peer.take_stream(TX_RELAY_DATA_KIND),

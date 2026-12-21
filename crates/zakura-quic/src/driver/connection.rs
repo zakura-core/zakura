@@ -615,6 +615,9 @@ impl<S: UdpIo> ConnTask<S> {
         load.max_bidi_streams = self.limits.max_bidi_streams;
         load.udp_rx = stats.udp_rx;
         load.frame_rx = stats.frame_rx;
+        load.frame_tx = stats.frame_tx;
+        load.acked_bytes = self.probe.acked_bytes();
+        load.bytes_in_flight = self.probe.in_flight();
         load.send_errors = self.counters.send_errors;
         load.path_sent_packets = stats.path.sent_packets;
         load.path_lost_packets = stats.path.lost_packets;

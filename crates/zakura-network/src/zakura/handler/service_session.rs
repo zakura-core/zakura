@@ -434,6 +434,7 @@ impl ZakuraProtocolHandler {
         connection_token: CancellationToken,
         close_cause: CloseCause,
         freshness_tx: watch::Sender<Instant>,
+        output_stall: OutputStallReporter,
         conn: ZakuraConnTrace,
         peer_id: ZakuraPeerId,
     ) -> PreparedStream {
@@ -478,6 +479,8 @@ impl ZakuraProtocolHandler {
             connection_token,
             close_cause,
             freshness_tx,
+            output_stall: output_stall
+                .for_stream(self.registry.close_connection_on_output_stall(stream.kind)),
             kind_version: (stream.kind, stream.version),
         };
         metrics::counter!("zakura.p2p.stream.accepted", "stream_kind" => stream_kind_label(stream.kind)).increment(1);

@@ -201,6 +201,13 @@ pub struct ConnLoad {
     /// Frames received, by type (for example ACK, PING, STREAM,
     /// `DATA_BLOCKED`, `STREAM_DATA_BLOCKED`, `RESET_STREAM`).
     pub frame_rx: quinn_proto::FrameStats,
+    /// Frames sent, by type (including `DATA_BLOCKED` and
+    /// `STREAM_DATA_BLOCKED`).
+    pub frame_tx: quinn_proto::FrameStats,
+    /// Bytes acknowledged since the connection started (OBS-12).
+    pub acked_bytes: u64,
+    /// Bytes in flight after the last ACK batch (OBS-12).
+    pub bytes_in_flight: u64,
     /// Sends that failed with an error other than `WouldBlock`.
     pub send_errors: u64,
     /// Packets sent since the connection opened. `quinn-proto` keeps
@@ -253,6 +260,9 @@ impl ConnLoad {
             max_bidi_streams: 0,
             udp_rx: quinn_proto::UdpStats::default(),
             frame_rx: quinn_proto::FrameStats::default(),
+            frame_tx: quinn_proto::FrameStats::default(),
+            acked_bytes: 0,
+            bytes_in_flight: 0,
             send_errors: 0,
             path_sent_packets: 0,
             path_lost_packets: 0,

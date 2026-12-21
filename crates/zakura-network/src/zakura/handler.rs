@@ -1,7 +1,12 @@
 //! Zakura P2P v2 endpoint, protocol handler, and bounded connection serving.
 
+mod output_stall;
 mod service_session;
 mod trace;
+use output_stall::{
+    response_write_budget, OutputLoadSnapshot, OutputStallAction, OutputStallMachine,
+    OutputStallReporter, WriteBudget, WriteTimeoutReport, WriteTimeoutVerdict,
+};
 use service_session::{
     may_open_ordered_stream, spawn_service_session, trace_session_step, ConnectionRoles,
     DemandChange, DemandWait, OpenedStream, PendingSessions, PreparedStream, RemoteCompletion,
@@ -2710,6 +2715,7 @@ struct StreamAdmission<'a> {
     connection_token: CancellationToken,
     close_cause: CloseCause,
     freshness_tx: watch::Sender<Instant>,
+    output_stall: Option<OutputStallReporter>,
 }
 
 struct ConnectionServeContext {
@@ -2782,11 +2788,33 @@ struct StreamWorkerContext {
     stream_token: CancellationToken,
     close_cause: CloseCause,
     freshness_tx: watch::Sender<Instant>,
+    output_stall: Option<OutputStallReporter>,
     /// The stream kind and version a fault on this stream names.
     kind_version: (u16, u16),
 }
 
 impl StreamWorkerContext {
+    /// Read the connection's latest load snapshot, or default when running
+    /// outside a connection loop.
+    fn output_load_snapshot(&self) -> OutputLoadSnapshot {
+        self.output_stall
+            .as_ref()
+            .map_or_else(OutputLoadSnapshot::default, OutputStallReporter::snapshot)
+    }
+
+    /// Report an outbound write or flush timeout to the connection loop.
+    fn report_output_write_timeout(
+        &self,
+        stream_kind: u16,
+        stalled_since: Instant,
+        timed_out_at: Instant,
+        load_at_start: OutputLoadSnapshot,
+    ) {
+        if let Some(reporter) = &self.output_stall {
+            reporter.report_write_timeout(stream_kind, stalled_since, timed_out_at, load_at_start);
+        }
+    }
+
     /// The stream kind and version a fault on this stream names.
     fn stream(&self) -> (u16, u16) {
         self.kind_version
@@ -3173,6 +3201,7 @@ struct SessionOpenContext<'a> {
     connection_token: CancellationToken,
     close_cause: CloseCause,
     freshness_tx: watch::Sender<Instant>,
+    output_stall: OutputStallReporter,
     conn: ZakuraConnTrace,
     peer_id: ZakuraPeerId,
     direction: ServicePeerDirection,
@@ -4489,6 +4518,12 @@ impl ZakuraProtocolHandler {
             context.metered_epoch,
         );
         let (freshness_tx, freshness_rx) = watch::channel(Instant::now());
+        let (output_stall_tx, mut output_stall_rx) =
+            mpsc::unbounded_channel::<WriteTimeoutReport>();
+        let mut output_stall_load = load.clone();
+        let mut output_stall_load_open = true;
+        let mut output_stall_machine = OutputStallMachine::new(limits.idle_timeout);
+        let output_stall = OutputStallReporter::new(output_stall_tx, load.clone());
         let negotiated_ordered_streams = self
             .registry
             .persistent_streams_for_negotiated(accepted_capabilities);
@@ -4593,6 +4628,7 @@ impl ZakuraProtocolHandler {
             connection_token: connection_token.clone(),
             close_cause: close_cause.clone(),
             freshness_tx: freshness_tx.clone(),
+            output_stall: output_stall.clone(),
             conn: conn.clone(),
             peer_id: peer_id.clone(),
             direction: context.direction,
@@ -4704,11 +4740,98 @@ impl ZakuraProtocolHandler {
         let mut credit_waiter = conn_credit
             .as_ref()
             .map(super::memory::ConnectionCredit::waiter);
+        // Seed the output-stall watchdog with the initial snapshot so its wake
+        // predicate starts aligned with the current `ConnLoad`.
+        let _ = output_stall_machine.observe_load(
+            Instant::now(),
+            OutputLoadSnapshot::from(*output_stall_load.borrow_and_update()),
+        );
         loop {
             let session_deadline = pending_sessions.deadline();
+            let send_stall_deadline = output_stall_machine.send_stall_deadline();
+            let output_stall_wake = output_stall_machine.load_wake();
             zakura_rt::select! {
                 biased;
                 _ = connection_token.cancelled() => break,
+                Some(report) = output_stall_rx.recv() => {
+                    let current_load =
+                        OutputLoadSnapshot::from(*output_stall_load.borrow_and_update());
+                    if output_stall_machine.observe_load(report.timed_out_at, current_load)
+                        == OutputStallAction::CloseConnection
+                    {
+                        close_connection_for_output_stall(
+                            &connection,
+                            &close_cause,
+                            &connection_token,
+                            "send_stall_watchdog",
+                        );
+                        break;
+                    }
+                    let verdict = output_stall_machine.on_write_timeout(report);
+                    metrics::counter!(
+                        "zakura.p2p.output_stall.write_timeout",
+                        "stream_kind" => stream_kind_label(report.stream_kind),
+                        "classified" => verdict.metric_label(),
+                    )
+                    .increment(1);
+                    if verdict == WriteTimeoutVerdict::CloseConnection {
+                        close_connection_for_output_stall(
+                            &connection,
+                            &close_cause,
+                            &connection_token,
+                            "repeat_write_timeout",
+                        );
+                        break;
+                    }
+                }
+                waited = async {
+                    output_stall_load
+                        .wait_for(|load| {
+                            output_stall_wake.wakes_on(OutputLoadSnapshot::from(*load))
+                        })
+                        .await
+                        .map(|load| OutputLoadSnapshot::from(*load))
+                }, if output_stall_load_open => {
+                    match waited {
+                        Ok(current_load) => {
+                            if output_stall_machine.observe_load(Instant::now(), current_load)
+                                == OutputStallAction::CloseConnection
+                            {
+                                close_connection_for_output_stall(
+                                    &connection,
+                                    &close_cause,
+                                    &connection_token,
+                                    "send_stall_watchdog",
+                                );
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            output_stall_load_open = false;
+                        }
+                    }
+                }
+                _ = async {
+                    match send_stall_deadline {
+                        Some(deadline) => zakura_rt::time::sleep_until(deadline).await,
+                        None => future::pending().await,
+                    }
+                }, if send_stall_deadline.is_some() => {
+                    let current_load =
+                        OutputLoadSnapshot::from(*output_stall_load.borrow_and_update());
+                    if output_stall_machine
+                        .on_send_stall_deadline(Instant::now(), current_load)
+                        == OutputStallAction::CloseConnection
+                    {
+                        close_connection_for_output_stall(
+                            &connection,
+                            &close_cause,
+                            &connection_token,
+                            "send_stall_watchdog",
+                        );
+                        break;
+                    }
+                }
                 _ = async {
                     match credit_waiter.as_mut() {
                         Some(waiter) => waiter.wait().await,
@@ -4866,6 +4989,7 @@ impl ZakuraProtocolHandler {
                         connection_token: connection_token.clone(),
                         close_cause: close_cause.clone(),
                         freshness_tx: freshness_tx.clone(),
+                        output_stall: Some(output_stall.clone()),
                     };
                     if let Some(admitted) = self.finish_bi_stream_setup(
                         setup, &mut admission, per_stream_queue_depth,
@@ -4973,6 +5097,7 @@ impl ZakuraProtocolHandler {
                                 connection_token: connection_token.clone(),
                                 close_cause: close_cause.clone(),
                                 freshness_tx: freshness_tx.clone(),
+                                output_stall: Some(output_stall.clone()),
                             };
                             incoming_setup = self.begin_bi_stream_setup(send, recv, &mut admission);
                         }
@@ -5095,6 +5220,7 @@ impl ZakuraProtocolHandler {
                 open.connection_token.clone(),
                 open.close_cause.clone(),
                 open.freshness_tx.clone(),
+                open.output_stall.clone(),
                 open.conn.clone(),
                 open.peer_id.clone(),
             );
@@ -5440,6 +5566,9 @@ impl ZakuraProtocolHandler {
             stream_token,
             close_cause: admission.close_cause.clone(),
             freshness_tx: admission.freshness_tx.clone(),
+            output_stall: admission.output_stall.as_ref().and_then(|reporter| {
+                reporter.for_stream(self.registry.close_connection_on_output_stall(stream.kind))
+            }),
             kind_version: (stream.kind, stream.version),
         };
 
@@ -7493,6 +7622,11 @@ async fn persistent_stream_worker_with_policy(
     }));
 
     let mut outbound_rx = Some(outbound_rx);
+    let mut write_budget = match context.write_policy {
+        StreamWritePolicy::Timeout(base) => Some(WriteBudget::for_persistent(base)),
+        StreamWritePolicy::UntilCancelled => None,
+    };
+    let mut write_episode_load: Option<OutputLoadSnapshot> = None;
     // Whether the stream ends between frames, so a FIN keeps the frames
     // already written.
     let mut at_frame_boundary = false;
@@ -7531,6 +7665,7 @@ async fn persistent_stream_worker_with_policy(
                 match outbound {
                     Some(queued_frame) => {
                         // Cancellation resets the stream before a replacement can write.
+                        let mut write_timeout_report: Option<(Instant, Instant, OutputLoadSnapshot)> = None;
                         let result = zakura_rt::select! {
                             biased;
                             _ = context.connection_token.cancelled() => break,
@@ -7543,9 +7678,51 @@ async fn persistent_stream_worker_with_policy(
                                     frame, context.limits, context.outbound_frame_cap,
                                 ),
                                 |encoded| async {
+                                let (effective_policy, write_timing) = match write_budget.as_mut() {
+                                    Some(budget) => {
+                                        let wire_bytes = u64::try_from(encoded.bytes.len())
+                                            .unwrap_or(u64::MAX);
+                                        let started_at = Instant::now();
+                                        let allowance = budget.start_write(started_at, wire_bytes);
+                                        if allowance.started_new_episode
+                                            || write_episode_load.is_none()
+                                        {
+                                            write_episode_load =
+                                                Some(context.output_load_snapshot());
+                                        }
+                                        (
+                                            StreamWritePolicy::Timeout(allowance.allowance),
+                                            Some((started_at, allowance)),
+                                        )
+                                    }
+                                    None => (StreamWritePolicy::UntilCancelled, None),
+                                };
                                 let result = sim_arg!(write_encoded_ordered_frame(
-                                    &mut send, encoded, context.write_policy,
+                                    &mut send, encoded, effective_policy,
                                 ); context.precheck.tap()).await;
+                                if let Some((started_at, allowance)) = write_timing {
+                                    match &result {
+                                        Ok(()) => {
+                                            if let Some(budget) = write_budget.as_mut() {
+                                                budget.finish_write(
+                                                    started_at,
+                                                    Instant::now(),
+                                                    allowance.earned,
+                                                );
+                                            }
+                                        }
+                                        Err(error) if error.is::<OrderedFrameWriteTimeout>() => {
+                                            write_timeout_report = Some((
+                                                allowance.episode_started,
+                                                Instant::now(),
+                                                write_episode_load.unwrap_or_else(|| {
+                                                    context.output_load_snapshot()
+                                                }),
+                                            ));
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
                                 // A failed request claim can cancel the session on
                                 // drop. Record the cause while it is still alive.
                                 if !context.stream_token.is_cancelled() {
@@ -7564,6 +7741,20 @@ async fn persistent_stream_worker_with_policy(
                             if error.is::<OrderedFrameWriteTimeout>() {
                                 debug!(stream_kind, stream_id = context.stream_id,
                                     "retiring Zakura service session after stream write timeout");
+                                if !context.stream_token.is_cancelled()
+                                    && !context.connection_token.is_cancelled()
+                                {
+                                    if let Some((episode_started, timed_out_at, load_at_start)) =
+                                        write_timeout_report
+                                    {
+                                        context.report_output_write_timeout(
+                                            stream_kind,
+                                            episode_started,
+                                            timed_out_at,
+                                            load_at_start,
+                                        );
+                                    }
+                                }
                                 break;
                             }
                             if ordered_stream_write_was_stopped(&error) {
@@ -7916,37 +8107,181 @@ async fn request_stream_worker(
         return;
     }
     output.shrink_to(result_bytes);
-    for frame in response_frames {
-        // Each write can wait on the peer's send credit, so it ends with the
-        // connection instead of holding teardown's drain.
-        let written = zakura_rt::select! {
-            biased;
-            _ = context.connection_token.cancelled() => return,
-            written = write_response_frame(
-                &mut send,
-                frame,
-                context.limits,
-                response_frame_cap,
-            ) => written,
-        };
-        if let Err(error) = written {
-            debug!(?error, "failed to write Zakura request response frame");
-            let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_BAD_PRELUDE));
-            return;
-        }
-    }
+    match context.write_policy {
+        StreamWritePolicy::UntilCancelled => {
+            for frame in response_frames {
+                let encoded = match encode_response_frame(frame, context.limits, response_frame_cap)
+                {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        debug!(?error, "failed to encode Zakura request response frame");
+                        let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_OVERSIZE));
+                        return;
+                    }
+                };
+                // Each write can wait on the peer's send credit, so it ends with the
+                // connection instead of holding teardown's drain.
+                let written = zakura_rt::select! {
+                    biased;
+                    _ = context.connection_token.cancelled() => return,
+                    written = send.write_chunk(Bytes::from(encoded)) => written,
+                };
+                if let Err(error) = written {
+                    if !matches!(error, zakura_quic::WriteError::Stopped(_)) {
+                        debug!(?error, "failed to write Zakura request response frame");
+                        let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
+                    }
+                    return;
+                }
+            }
 
-    // The last writes can return while their bytes still wait for the peer's
-    // credit, so `output` keeps funding them until QUIC takes them.
-    let flushed = zakura_rt::select! {
-        biased;
-        _ = context.connection_token.cancelled() => return,
-        flushed = timeout(OUTBOUND_STREAM_WRITE_TIMEOUT, send.flush()) => flushed,
-    };
-    if !matches!(flushed, Ok(Ok(()))) {
-        debug!(?flushed, "failed to flush Zakura request response");
-        let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_BAD_PRELUDE));
-        return;
+            // The last writes can return while their bytes still wait for the peer's
+            // credit, so `output` keeps funding them until QUIC takes them.
+            let flushed = zakura_rt::select! {
+                biased;
+                _ = context.connection_token.cancelled() => return,
+                flushed = send.flush() => flushed,
+            };
+            if let Err(error) = flushed {
+                if !matches!(error, zakura_quic::WriteError::Stopped(_)) {
+                    debug!(?error, "failed to flush Zakura request response");
+                    let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
+                }
+                return;
+            }
+        }
+        StreamWritePolicy::Timeout(base_timeout) => {
+            // Bound the entire multi-frame response + final flush by one
+            // byte-bounded lifetime (`base + total_wire_bytes / 100 KB/s`) and
+            // a shared leaky-bucket `WriteBudget`, so a trickle reader cannot
+            // hold output memory for `N × base_timeout` (V12 F-501).
+            let total_wire_bytes = response_frames.iter().fold(0_u64, |bytes, frame| {
+                bytes.saturating_add(frame_wire_bytes(frame.payload.len()))
+            });
+            let response_started = Instant::now();
+            let response_deadline =
+                response_started + response_write_budget(base_timeout, total_wire_bytes);
+            let mut budget = WriteBudget::for_response(base_timeout);
+            let mut episode_load: Option<OutputLoadSnapshot> = None;
+            let mut last_write_start_load: Option<OutputLoadSnapshot> = None;
+            let mut cursor = response_started;
+
+            for frame in response_frames {
+                let encoded = match encode_response_frame(frame, context.limits, response_frame_cap)
+                {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        debug!(?error, "failed to encode Zakura request response frame");
+                        let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_OVERSIZE));
+                        return;
+                    }
+                };
+                let wire_bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+                let allowance = budget.start_write(cursor, wire_bytes);
+                let snap = context.output_load_snapshot();
+                last_write_start_load = Some(snap);
+                if allowance.started_new_episode || episode_load.is_none() {
+                    episode_load = Some(snap);
+                }
+                let step_timeout = allowance
+                    .allowance
+                    .min(response_deadline.saturating_duration_since(cursor));
+                if step_timeout.is_zero() {
+                    let timed_out_at = Instant::now();
+                    debug!(
+                        stream_kind = prelude.stream_kind,
+                        stream_id = context.stream_id,
+                        "Zakura request response exhausted its write budget"
+                    );
+                    let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
+                    context.report_output_write_timeout(
+                        prelude.stream_kind,
+                        allowance.episode_started,
+                        timed_out_at,
+                        episode_load.unwrap_or(snap),
+                    );
+                    return;
+                }
+                // Each write can wait on the peer's send credit, so it ends with the
+                // connection instead of holding teardown's drain.
+                let written = zakura_rt::select! {
+                    biased;
+                    _ = context.connection_token.cancelled() => return,
+                    written = timeout(step_timeout, send.write_chunk(Bytes::from(encoded))) => written,
+                };
+                match written {
+                    Ok(Ok(())) => {
+                        let completed = Instant::now();
+                        budget.finish_write(cursor, completed, allowance.earned);
+                        cursor = completed;
+                    }
+                    Err(_) => {
+                        let timed_out_at = Instant::now();
+                        debug!(
+                            stream_kind = prelude.stream_kind,
+                            stream_id = context.stream_id,
+                            "Zakura request response frame write timed out"
+                        );
+                        let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
+                        context.report_output_write_timeout(
+                            prelude.stream_kind,
+                            allowance.episode_started,
+                            timed_out_at,
+                            episode_load.unwrap_or(snap),
+                        );
+                        return;
+                    }
+                    Ok(Err(zakura_quic::WriteError::Stopped(_))) => return,
+                    Ok(Err(error)) => {
+                        debug!(?error, "failed to write Zakura request response frame");
+                        let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
+                        return;
+                    }
+                }
+            }
+
+            // The last writes can return while their bytes still wait in
+            // write-ahead for the peer's credit, so `output` keeps funding them
+            // until QUIC takes them. Reuse the pre-write snapshot when `flush()`
+            // opens a fresh episode so a `STREAM_DATA_BLOCKED` sent while the
+            // last frame entered write-ahead is never missed.
+            let flush_allowance = budget.flush_allowance(cursor, response_deadline);
+            let flush_start_load = if flush_allowance.started_new_episode {
+                last_write_start_load.unwrap_or_else(|| context.output_load_snapshot())
+            } else {
+                episode_load.unwrap_or_else(|| context.output_load_snapshot())
+            };
+            let flushed = zakura_rt::select! {
+                biased;
+                _ = context.connection_token.cancelled() => return,
+                flushed = timeout(flush_allowance.allowance, send.flush()) => flushed,
+            };
+            match flushed {
+                Ok(Ok(())) => {}
+                Err(_) => {
+                    let timed_out_at = Instant::now();
+                    debug!(
+                        stream_kind = prelude.stream_kind,
+                        stream_id = context.stream_id,
+                        "Zakura request response flush timed out"
+                    );
+                    let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
+                    context.report_output_write_timeout(
+                        prelude.stream_kind,
+                        flush_allowance.episode_started,
+                        timed_out_at,
+                        flush_start_load,
+                    );
+                    return;
+                }
+                Ok(Err(zakura_quic::WriteError::Stopped(_))) => return,
+                Ok(Err(error)) => {
+                    debug!(?error, "failed to flush Zakura request response");
+                    let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
+                    return;
+                }
+            }
+        }
     }
     let _ = send.finish();
 }
@@ -8473,26 +8808,36 @@ fn response_bound(gate_bytes: u64) -> ResponseBound {
     }
 }
 
-async fn write_response_frame(
-    send: &mut SendStream,
+/// Close a connection neutrally after repeated stream write timeouts or a
+/// connection-wide zero-progress send stall.
+fn close_connection_for_output_stall(
+    connection: &Connection,
+    close_cause: &CloseCause,
+    connection_token: &CancellationToken,
+    reason: &'static str,
+) {
+    debug!(
+        reason,
+        "closing Zakura peer after repeated or connection-wide output stall"
+    );
+    metrics::counter!("zakura.p2p.output_stall.connection_closed").increment(1);
+    connection.close(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL), b"output stall");
+    close_cause.record(CloseOutcome::OUTPUT_STALL);
+    connection_token.cancel();
+}
+
+/// Encodes one request/response reply frame under both the peer's negotiated
+/// message cap and the stream's outbound frame cap, dropping `frame` before any
+/// write waits on QUIC credit.
+fn encode_response_frame(
     frame: Frame,
     limits: ZakuraConnectionLimits,
     max_frame_bytes: u32,
-) -> Result<(), ZakuraHandlerError> {
+) -> Result<Vec<u8>, ZakuraHandlerError> {
     if frame.payload.len() > limits.max_message_bytes as usize {
         return Err(ZakuraHandlerError::Oversize);
     }
-    let encoded = frame.encode(max_frame_bytes)?;
-    // Free the payload before a write that can wait on QUIC credit.
-    drop(frame);
-    let frame = encoded;
-    timeout(
-        OUTBOUND_STREAM_WRITE_TIMEOUT,
-        send.write_chunk(Bytes::from(frame)),
-    )
-    .await
-    .map_err(|_| ZakuraHandlerError::Timeout("frame write"))??;
-    Ok(())
+    frame.encode(max_frame_bytes).map_err(Into::into)
 }
 
 fn validate_idle_invariant(limits: &ZakuraLocalLimits) -> Result<(), ZakuraHandlerError> {
@@ -8897,6 +9242,7 @@ mod tests {
     #[cfg(not(zakura_sim))]
     mod handshake_cost;
     mod moved_identity;
+    mod output_stall;
     mod preferred_hold;
     mod quic_progress;
     mod read_close_cause;
@@ -11874,6 +12220,7 @@ mod tests {
             stream_token: stream_cancel.clone(),
             close_cause: CloseCause::new(),
             freshness_tx,
+            output_stall: None,
             kind_version: (stream.kind, stream.version),
         };
         let prelude = StreamPrelude {
@@ -12082,6 +12429,7 @@ mod tests {
             stream_token: stream_token.clone(),
             close_cause: CloseCause::new(),
             freshness_tx,
+            output_stall: None,
             kind_version: (stream.kind, stream.version),
         };
         let prelude = StreamPrelude {
@@ -12292,6 +12640,7 @@ mod tests {
                 stream_token: connection_token.child_token(),
                 close_cause: CloseCause::new(),
                 freshness_tx: freshness_tx.clone(),
+                output_stall: None,
                 kind_version: (stream.kind, stream.version),
             };
             let prelude = StreamPrelude {
@@ -12758,6 +13107,7 @@ mod tests {
             stream_token: cancel.child_token(),
             close_cause: CloseCause::new(),
             freshness_tx,
+            output_stall: None,
             kind_version: (stream.kind, stream.version),
         }
     }
@@ -13718,6 +14068,7 @@ mod tests {
             connection_token: connection_token.clone(),
             close_cause: CloseCause::new(),
             freshness_tx,
+            output_stall: None,
         };
         let (session_exit_tx, _session_exit_rx) = mpsc::unbounded_channel();
         let admitted = handler

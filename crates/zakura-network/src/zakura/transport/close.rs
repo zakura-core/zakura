@@ -264,6 +264,11 @@ impl CloseOutcome {
     /// The close after a service task panicked: a local bug, so neutral.
     pub const SERVICE_PANIC: Self = Self::neutral(NeutralCause::LocalCancellation, "service_panic");
 
+    /// The close after a peer repeatedly failed to read responses or stalled
+    /// connection-wide outbound progress: a neutral stall-policy close, not a
+    /// protocol fault or ban.
+    pub const OUTPUT_STALL: Self = Self::stall_policy("output_stall");
+
     /// A fault: the peer broke `row` on a stream of `kind` at `version`.
     pub const fn fault(kind: u16, version: u16, row: CloseRow) -> Self {
         Self::Fault { kind, version, row }

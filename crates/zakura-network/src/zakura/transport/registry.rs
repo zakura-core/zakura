@@ -410,6 +410,13 @@ impl ServiceRegistry {
             .unwrap_or_default()
     }
 
+    /// Return whether repeated outbound write timeouts on `kind` escalate to
+    /// closing the shared connection.
+    pub fn close_connection_on_output_stall(&self, kind: u16) -> bool {
+        self.service_for_kind(kind)
+            .is_none_or(|service| service.close_connection_on_output_stall())
+    }
+
     /// Return the owning service's current demand for an absent ordered session.
     pub fn session_demand(
         &self,

@@ -1980,6 +1980,95 @@ async fn load_reports_delivered_bytes_and_open_streams() {
     .unwrap();
 }
 
+/// API-9: the load snapshot exposes outbound frame counts (`DATA_BLOCKED` and
+/// `STREAM_DATA_BLOCKED`), acknowledged bytes, and bytes in flight.
+#[tokio::test]
+async fn load_reports_frame_tx_acked_bytes_and_in_flight() {
+    const WINDOW: usize = 64 * 1024;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // 1. Stream-level flow control: stream window smaller than connection
+        // window causes the sender to emit `STREAM_DATA_BLOCKED`, while
+        // delivered bytes advance `acked_bytes` and settle `bytes_in_flight`.
+        let stream_limited = QuicConfig {
+            // `WINDOW` is 64 KiB, well within `u32`.
+            stream_receive_window_bytes: WINDOW as u32,
+            receive_window_bytes: Some((4 * WINDOW) as u32),
+            ..test_config()
+        };
+        let (_server, _client, conn, inbound) = held_pair_with(&stream_limited, 2).await;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let writer = tokio::spawn(async move {
+            send.write_all(&[7; 3 * WINDOW]).await.unwrap();
+            send.finish().unwrap();
+        });
+        let (_send, mut recv) = inbound.accept_bi().await.unwrap();
+        // Wait for the sender to fill the peer's stream window and emit
+        // STREAM_DATA_BLOCKED without reading on the receiver.
+        loop {
+            let load = conn.load();
+            if load.frame_tx.stream_data_blocked > 0 && load.acked_bytes > 0 {
+                assert_eq!(load.frame_tx.data_blocked, 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let acked_before = conn.load().acked_bytes;
+        // Drain the stream; `acked_bytes` advances past what the sender pushed
+        // and `bytes_in_flight` returns to zero once everything is ACKed.
+        let received = recv.read_to_end(4 * WINDOW).await.unwrap();
+        assert_eq!(received.len(), 3 * WINDOW);
+        writer.await.unwrap();
+        loop {
+            let load = conn.load();
+            if load.acked_bytes > acked_before && load.bytes_in_flight == 0 {
+                assert!(load.frame_tx.stream > 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. Connection-level flow control: connection window smaller than
+        // stream window causes the sender to emit `DATA_BLOCKED`.
+        let conn_limited = QuicConfig {
+            // `WINDOW` is 64 KiB, well within `u32`.
+            receive_window_bytes: Some(WINDOW as u32),
+            stream_receive_window_bytes: (4 * WINDOW) as u32,
+            ..test_config()
+        };
+        let (_server2, _client2, conn2, inbound2) = held_pair_with(&conn_limited, 2).await;
+        let (mut send2, _recv2) = conn2.open_bi().await.unwrap();
+        let writer2 = tokio::spawn(async move {
+            send2.write_all(&[9; 3 * WINDOW]).await.unwrap();
+            send2.finish().unwrap();
+        });
+        let (_send2, mut recv2) = inbound2.accept_bi().await.unwrap();
+        loop {
+            let load = conn2.load();
+            if load.frame_tx.data_blocked > 0 && load.send_blocked_streams > 0 {
+                assert!(load.acked_bytes > 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let received2 = recv2.read_to_end(4 * WINDOW).await.unwrap();
+        assert_eq!(received2.len(), 3 * WINDOW);
+        writer2.await.unwrap();
+        // Verify `ConnLoad::bytes_in_flight` matches `ConnStats::congestion.bytes_in_flight`.
+        let stats = conn2.stats().await.unwrap();
+        loop {
+            let load = conn2.load();
+            if load.bytes_in_flight == stats.congestion.bytes_in_flight
+                && load.acked_bytes >= stats.congestion.acked_bytes
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn set_priority_needs_an_open_stream() {
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -4633,4 +4722,73 @@ async fn path_estimates_track_shaped_link_rtt_and_rates() {
     })
     .await
     .expect("shaped-link path estimate test finished within timeout");
+}
+
+/// API-9: `ConnLoad::bytes_in_flight` reflects non-zero in-flight bytes during
+/// an active shaped transfer and returns to zero once all packets are ACKed.
+#[tokio::test(start_paused = true)]
+async fn load_reports_nonzero_bytes_in_flight_mid_transfer() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = SimNet::new(LinkModel {
+            min_delay: Duration::from_millis(25),
+            max_delay: Duration::from_secs(10),
+            reorder: false,
+            loss_budget: 0,
+        });
+        let pumper = tokio::spawn(pump_shaped(net.clone(), 400_000));
+
+        let server_addr = sim_addr(23);
+        let client_addr = sim_addr(24);
+        let server_ep = sim_endpoint(&net, server_addr);
+        let client_ep = sim_endpoint(&net, client_addr);
+        let mut server = serve_test_acceptor(server_ep, &[ALPN], |_| Admit::Accept);
+
+        let server_node = NodeAddr::with_addrs(server.endpoint.local_id(), vec![server_addr]);
+        let client_conn = client_ep.connect(server_node, &[ALPN]).await.unwrap();
+        let server_conn = server.handled.recv().await.unwrap();
+
+        let payload = vec![0xCDu8; 1024 * 1024];
+        let transfer = tokio::spawn({
+            let client_conn = client_conn.clone();
+            let payload = payload.clone();
+            async move { echo(&client_conn, &payload).await }
+        });
+
+        let mut saw_in_flight = false;
+        let mut loads = client_conn.subscribe_load();
+        while !transfer.is_finished() {
+            if loads.borrow_and_update().bytes_in_flight > 0 {
+                saw_in_flight = true;
+                break;
+            }
+            if tokio::time::timeout(Duration::from_millis(100), loads.changed())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let received = transfer.await.unwrap();
+        assert_eq!(received.len(), payload.len());
+        assert!(
+            saw_in_flight,
+            "ConnLoad::bytes_in_flight must become non-zero during an active shaped transfer"
+        );
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let final_load = client_conn.load();
+        assert_eq!(final_load.bytes_in_flight, 0);
+        assert!(
+            final_load.acked_bytes
+                >= u64::try_from(payload.len()).expect("1 MiB payload fits in u64")
+        );
+
+        drop(client_conn);
+        drop(server_conn);
+        pumper.abort();
+        client_ep.shutdown().await;
+        server.endpoint.shutdown().await;
+    })
+    .await
+    .expect("in-flight load test finished within timeout");
 }

@@ -297,9 +297,8 @@ impl DriverLane {
     /// announcements never delay it. Peer bookkeeping and periodic inputs
     /// keep arrival order.
     ///
-    /// The match names every input, so a new input must choose its lane. An
-    /// urgent input stays bounded by work this node started, so peers cannot
-    /// fill the urgent lane.
+    /// The match names every input, so a new input must choose its lane. Every
+    /// urgent input must stay bounded, so peers cannot fill the urgent lane.
     fn of(input: &BlockInput) -> Self {
         match input {
             // The result of a job the table started, at most one per job.
@@ -319,7 +318,8 @@ impl DriverLane {
             // node's holder push. The part buffer budget bounds the charged
             // parts in flight. Relay flags share this lane so an insert
             // cannot advertise a seed before the driver knows it must relay
-            // it.
+            // it. Only an admitted block's proposer may flag relay, once per
+            // part and on at most `n − k` parts of a stripe (bpv1-69).
             BlockInput::InsertPart { .. } | BlockInput::PushFlagged { relay: true, .. } => {
                 Self::Urgent
             }
@@ -449,7 +449,7 @@ struct SharedNode {
     /// Part bytes this node wrote to peers, per block
     /// (`upload.bytes_over_body`).
     uploads: UploadCounts,
-    /// The metrics that show the table's sizes and the path tick.
+    /// The metrics that the path tick sets.
     table_metrics: TableMetrics,
 }
 
@@ -462,9 +462,11 @@ impl fmt::Debug for SharedNode {
     }
 }
 
-/// The metrics that show the table's sizes and the path tick, resolved once
-/// so that no table step looks up a metric key. The shell reads the sizes
-/// under the table lock and sets these metrics after it releases the lock.
+/// The metrics of the driver's path tick, which shows the table's sizes.
+///
+/// Only the tick sets them, so steps on other tasks cannot show their sizes
+/// out of order, and no step reads the sizes or touches a metric. The gauges
+/// lag the table by at most one [`PATH_POLL_INTERVAL`] plus one driver batch.
 struct TableMetrics {
     pending_meta: metrics::Gauge,
     part_buffer: metrics::Gauge,
@@ -486,29 +488,22 @@ impl TableMetrics {
         }
     }
 
-    /// Shows `sizes`. Two steps that end close together can show their sizes
-    /// out of order. The next step shows the current sizes.
+    /// Shows `sizes`.
     fn show(&self, sizes: TableSizes) {
         // Counts and byte totals stay far below 2^53, so f64 holds them exactly.
         self.pending_meta.set(sizes.pending_meta as f64);
         self.part_buffer.set(sizes.part_buffer as f64);
-        self.show_paths(sizes.paths);
-    }
-
-    /// Shows the path table's `sizes`.
-    fn show_paths(&self, sizes: PathSizes) {
-        // Peer counts stay far below 2^53, so f64 holds them exactly.
-        self.path_entries.set(sizes.entries as f64);
-        self.unmeasured_peers.set(sizes.unmeasured as f64);
+        self.path_entries.set(sizes.path_entries as f64);
+        self.unmeasured_peers.set(sizes.unmeasured_peers as f64);
     }
 }
 
-/// The table sizes that [`TableMetrics`] shows after a step.
-#[derive(Copy, Clone)]
+/// The table sizes that [`TableMetrics`] shows, read under one table lock.
 struct TableSizes {
     pending_meta: usize,
     part_buffer: u64,
-    paths: PathSizes,
+    path_entries: usize,
+    unmeasured_peers: usize,
 }
 
 impl TableSizes {
@@ -516,23 +511,8 @@ impl TableSizes {
         Self {
             pending_meta: table.pending_meta_len(),
             part_buffer: table.part_buffer_bytes(),
-            paths: PathSizes::of(table.paths()),
-        }
-    }
-}
-
-/// The path table sizes that [`TableMetrics`] shows after a path tick.
-#[derive(Copy, Clone)]
-struct PathSizes {
-    entries: usize,
-    unmeasured: usize,
-}
-
-impl PathSizes {
-    fn of(paths: &paths::PeerPaths) -> Self {
-        Self {
-            entries: paths.len(),
-            unmeasured: paths.unmeasured_pull_peers(),
+            path_entries: table.paths().len(),
+            unmeasured_peers: table.paths().unmeasured_pull_peers(),
         }
     }
 }
@@ -865,11 +845,8 @@ impl SharedNode {
     }
 
     fn apply_leased_input(self: &Arc<Self>, input: BlockInput, lease: Option<PoolLease>) {
-        let (step, sizes) = self.change_table(|table| {
-            let step = step_block_table(table, &*self.fallback, Instant::now(), input);
-            (step, TableSizes::of(table))
-        });
-        self.table_metrics.show(sizes);
+        let step = self
+            .change_table(|table| step_block_table(table, &*self.fallback, Instant::now(), input));
         // The table now funds installed parts. Free the worker slot before
         // dispatch can start replacement work.
         drop(lease);
@@ -2472,7 +2449,7 @@ fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant
 }
 
 /// Feeds every live peer's path estimate to the table in one batch, which
-/// recomputes the path medians once.
+/// recomputes the path medians once. Then shows the table's sizes.
 ///
 /// The tick reads the estimates under `sessions` alone and steps the table
 /// after releasing it. A session leaves `sessions` before it queues its
@@ -2498,9 +2475,9 @@ fn run_path_tick(node: &Arc<SharedNode>) {
             Instant::now(),
             BlockInput::PathsObservedBatch { estimates },
         );
-        (step, PathSizes::of(table.paths()))
+        (step, TableSizes::of(table))
     });
-    node.table_metrics.show_paths(sizes);
+    node.table_metrics.show(sizes);
     node.dispatch_block_step(step);
     node.table_metrics
         .path_tick_seconds
@@ -4405,6 +4382,109 @@ mod tests {
             0,
             "the entry ages out before the second batch"
         );
+        shutdown.cancel();
+    }
+
+    /// Keeps the value of `pending_meta.count` and drops every other metric.
+    #[derive(Default)]
+    struct PendingMetaRecorder(Arc<std::sync::atomic::AtomicU64>);
+
+    impl metrics::Recorder for PendingMetaRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+
+        fn register_counter(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::noop()
+        }
+
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            if key.name() == "zakura.p2p.bpv1.pending_meta.count" {
+                metrics::Gauge::from_arc(Arc::clone(&self.0))
+            } else {
+                metrics::Gauge::noop()
+            }
+        }
+
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    /// The path tick shows the sizes that every earlier step left, whichever
+    /// task ran it. A step itself sets no gauge.
+    #[tokio::test(start_paused = true)]
+    async fn the_path_tick_shows_the_sizes_other_tasks_left() {
+        use super::super::{
+            blocks_tests::missing_parent,
+            test_support::{make_envelope, node_id, propagation_pool, startup},
+        };
+        let recorder = PendingMetaRecorder::default();
+        let shown = || f64::from_bits(recorder.0.load(Ordering::Relaxed));
+        let shutdown = CancellationToken::new();
+        let (_service, handle) = metrics::with_local_recorder(&recorder, || {
+            Bpv1Service::start(
+                startup(
+                    Profile::TINY,
+                    zakura_chain::parameters::Network::new_regtest(Default::default()),
+                    node_id(1),
+                    Bpv1Ports::default(),
+                    &shutdown,
+                ),
+                propagation_pool(&ZakuraBpv1Config::default(), Profile::TINY),
+            )
+        });
+        let node = &handle.node;
+        node.change_table(|table| {
+            let now = Instant::now();
+            let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+            let received = table.step(
+                now,
+                BlockInput::MetaReceived {
+                    envelope: make_envelope(
+                        block::Hash([0x62; 32]),
+                        coding,
+                        [0xAA; 32],
+                        node_id(2),
+                    ),
+                    from_peer: node_id(2),
+                    session_gen: 1,
+                },
+            );
+            missing_parent(table, now, &received, block::Hash([0x61; 32]));
+            assert_eq!(table.pending_meta_len(), 1);
+        });
+        assert_eq!(shown(), 0.0);
+        run_path_tick(node);
+        assert_eq!(shown(), 1.0);
         shutdown.cancel();
     }
 

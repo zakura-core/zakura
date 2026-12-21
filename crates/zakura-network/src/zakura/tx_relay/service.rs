@@ -30,7 +30,7 @@ use zakura_node_services::mempool::port::{
 };
 use zakura_rt::{
     collections::HashMap,
-    sync::{mpsc, CancellationToken, Mutex, Notify},
+    sync::{downgrade, mpsc, CancellationToken, Mutex, Notify, Weak},
     task,
     time::{self, Instant},
 };
@@ -82,7 +82,7 @@ struct Parts {
     held: HashMap<PeerKey, u64>,
     /// The peers whose part refused a body since their last release. A peer
     /// is refused only while it holds bytes, so a release always follows.
-    full: HashMap<PeerKey, Vec<std::sync::Weak<Notify>>>,
+    full: HashMap<PeerKey, Vec<Weak<Notify>>>,
 }
 
 impl PeerTxBytes {
@@ -136,7 +136,7 @@ impl PeerTxBytes {
             return false;
         };
         waiters.retain(|w| w.strong_count() > 0);
-        let wake = Arc::downgrade(wake);
+        let wake = downgrade(wake);
         if !waiters.iter().any(|w| w.ptr_eq(&wake)) {
             waiters.push(wake);
         }

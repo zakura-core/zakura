@@ -20,8 +20,9 @@
 //!   a reader of [`OwnerLedger`] sees setup, installed, and retiring owners
 //!   together across reconnects.
 //!
-//! One connection's QUIC receive window is the handshake share plus the
-//! receive share of every kind it negotiated. Unread QUIC bytes and held raw
+//! The static QUIC receive window adds the control share to the larger of
+//! one stream window and the total negotiated receive credit. Pool-backed
+//! connections add leased credit to the unsolicited base as needed. Unread QUIC bytes and held raw
 //! frames together stay within that window, and the raw gates keep at least the
 //! handshake share free for unread bytes, so a conformant peer keeps the
 //! credit it had before this node held any frame.
@@ -123,8 +124,8 @@ impl ReactorShares {
     }
 
     /// The QUIC receive window for the negotiated `kinds`.
-    /// QUIC gives every stream the same limit, so reserve the handshake
-    /// window even when one stream uses that entire limit.
+    /// Reserve control credit alongside at least one full stream window
+    /// when the connection negotiates any streams.
     pub fn receive_window(&self, kinds: impl IntoIterator<Item = u16>) -> u64 {
         let mut kinds = kinds.into_iter();
         let Some(first) = kinds.next() else {
@@ -495,8 +496,8 @@ pub(crate) struct ConnectionResources {
 }
 
 impl ConnectionResources {
-    /// The QUIC receive window this connection's kinds need: the handshake
-    /// window plus each kind's receive share.
+    /// The static window for the negotiated kinds, including control credit.
+    /// See [`ReactorShares::receive_window`].
     pub(crate) fn receive_window(&self) -> u64 {
         self.receive_window
     }

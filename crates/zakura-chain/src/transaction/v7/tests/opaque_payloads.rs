@@ -39,8 +39,7 @@ use super::{
 const IRONWOOD: u64 = 4;
 
 /// The payload lengths that the round trip covers: the ends of the range, both sides of
-/// the one-byte `compactSize` limit and of the first fee chunk, and ML-KEM ciphertext
-/// sizes with and without a 32-byte tag.
+/// the one-byte `compactSize` limit and of the first fee chunk, and several larger lengths.
 const LENGTHS: [usize; 12] = [
     0,
     1,

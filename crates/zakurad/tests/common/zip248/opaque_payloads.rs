@@ -1,8 +1,8 @@
 //! End-to-end Regtest tests of the opaque payload variant `(4, 2)` of the v7 Ironwood bundle
 //! ([ZIP 248]), with real proofs, on each side of NU9.
 //!
-//! The transactions come from the `zcash_primitives` builder with a payload scheme that
-//! gives each payment a chosen payload, so every test that mines one shows that Zakura
+//! The transactions come from the `zcash_primitives` builder with a payload
+//! supplied for each payment, so every test that mines one shows that Zakura
 //! accepts, stores and serves the opaque payloads Common built, byte for byte. Every
 //! payload of a bundle has the same length.
 //!
@@ -32,7 +32,7 @@ const PAYMENT: u64 = 100_000;
 
 /// The payload lengths that the opaque payload variant must carry unchanged: the shortest, the
 /// lengths on each side of the one-byte `compactSize` boundary and of the first fee
-/// chunk, an ML-KEM ciphertext with and without padding, and the longest.
+/// chunk, standard and nonstandard relay lengths, and the longest.
 const PAYLOAD_LENGTHS: [usize; 10] = [0, 1, 252, 253, 499, 500, 501, 1088, 1120, 2048];
 
 /// A Regtest network with NU8 from height 1 and NU9 at `nu9`.

@@ -205,9 +205,12 @@ pub(super) fn load_with_diagnostics(
         file_entries = Some(entries);
     }
 
-    let mut env_entries: BTreeMap<String, String> = BTreeMap::new();
+    let mut env_entries: BTreeMap<String, Vec<migrations::EnvEntry>> = BTreeMap::new();
     let mut diagnostics = Vec::new();
-    for prefix in env_prefixes {
+    for (prefix_index, prefix) in env_prefixes.iter().enumerate() {
+        // File entries carry rank 0; env prefixes carry 1-based precedence ranks
+        // matching their application order.
+        let prefix_rank = prefix_index + 1;
         let prefix_pattern = format!("{prefix}_");
         let mut matched_vars = Vec::new();
         for (key, value) in std::env::vars_os() {
@@ -248,8 +251,18 @@ pub(super) fn load_with_diagnostics(
 
         let mut overrides = BTreeMap::new();
         for (raw_name, normalized_key, raw_value) in matched_vars {
-            env_entries.insert(normalized_key.clone(), raw_name);
-            overrides.insert(normalized_key, parse_environment(raw_value));
+            let parsed = parse_environment(raw_value);
+            if let Some(toml_value) = value_to_toml(&parsed) {
+                env_entries
+                    .entry(normalized_key.clone())
+                    .or_default()
+                    .push(migrations::EnvEntry {
+                        prefix_rank,
+                        raw_name,
+                        value: toml_value,
+                    });
+            }
+            overrides.insert(normalized_key, parsed);
         }
         if prefix.starts_with("ZEBRA") && !overrides.is_empty() {
             diagnostics.push(ConfigDiagnostic {

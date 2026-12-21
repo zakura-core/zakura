@@ -918,22 +918,30 @@ cargo update --workspace
 cargo metadata --format-version 1 --locked >/dev/null
 
 # Generate the stored config fixture for the new version after the bump so the
-# binary self-reports the new version. Historical v*.toml fixtures are preserved
-# because they form the compatibility corpus and unstamped default catalog; only
-# an unpublished release preparation being retargeted has its superseded fixture
-# removed. The default cache and identity paths are read back from the generated
-# config (they are platform-dependent: XDG on Linux, ~/Library/Caches on macOS)
-# and replaced globally, matching the acceptance test's normalization — the
-# cache path also appears in other fields such as cookie_dir.
+# binary self-reports the new version. Released historical v*.toml fixtures are
+# preserved forever because they form the compatibility corpus and default
+# catalog; an unpublished pre-tag version's fixture is removed when moving to a
+# new version. The default cache and identity paths are read back from the
+# generated config (scoped to [state] and [network], since paths are platform
+# dependent: XDG on Linux, ~/Library/Caches on macOS) and replaced globally,
+# matching the acceptance test's normalization — the cache path also appears in
+# other fields such as cookie_dir.
 echo
 echo "==> Generating the stored config fixture"
-if [ "$retarget_unpublished" = 1 ]; then
+if [ "$zakura_old" != "$version" ] \
+  && ! git rev-parse --verify --quiet "refs/tags/v${zakura_old}" >/dev/null; then
   rm -f "crates/zakurad/tests/common/configs/v${zakura_old}.toml"
 fi
 cargo build --bin zakurad
 generated="$(./target/debug/zakurad generate)"
-default_cache_dir="$(printf '%s\n' "$generated" | awk -F'"' '/^(# )?cache_dir = "/ { print $2; exit }')"
-default_identity_dir="$(printf '%s\n' "$generated" | awk -F'"' '/^(# )?identity_dir = "/ { print $2; exit }')"
+default_cache_dir="$(printf '%s\n' "$generated" | awk -F'"' '
+  /^\[/ { section = $0; next }
+  section == "[state]" && /^(# )?cache_dir = "/ { print $2; exit }
+')"
+default_identity_dir="$(printf '%s\n' "$generated" | awk -F'"' '
+  /^\[/ { section = $0; next }
+  section == "[network]" && /^(# )?identity_dir = "/ { print $2; exit }
+')"
 if [ -z "$default_cache_dir" ] || [ -z "$default_identity_dir" ]; then
   echo "ERROR: could not read default cache/identity paths from 'zakurad generate' output." >&2
   exit 1

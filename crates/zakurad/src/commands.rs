@@ -25,7 +25,7 @@ pub mod start;
 #[cfg(feature = "debug-commands")]
 mod audit_historical_treestates;
 mod entry_point;
-pub(crate) mod generate;
+mod generate;
 pub mod prune_state;
 pub mod rollback_state;
 mod tip_height;
@@ -113,9 +113,11 @@ impl ZakuradCmd {
         // List all the commands, so new commands have to make a choice here
         match self {
             Generate(_) => false,
+            #[cfg(feature = "debug-commands")]
+            VerifyHistoricalTreestates(_) => false,
             PruneState(_) | RollbackState(_) | Start(_) | TipHeight(_) => true,
             #[cfg(feature = "debug-commands")]
-            AuditHistoricalTreestates(_) | VerifyHistoricalTreestates(_) => true,
+            AuditHistoricalTreestates(_) => true,
         }
     }
 

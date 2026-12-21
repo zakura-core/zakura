@@ -20,7 +20,7 @@ use zakura_state::{state_database_format_version_in_code, state_database_format_
 use crate::{
     commands::EntryPoint,
     components::{metrics, tracing::Tracing},
-    config::{replace_retired_seed_ids, ZakuradConfig},
+    config::{replace_retired_seed_ids, ConfigDiagnostic, ZakuradConfig},
 };
 
 /// The last log event that occurred in the application.
@@ -227,6 +227,14 @@ fn report_fatal_error(error: &Report) {
     eprintln!("error: {} fatal error: {error}", env!("CARGO_PKG_NAME"));
 }
 
+/// Prints non-fatal configuration diagnostics to standard error.
+#[allow(clippy::print_stderr)]
+fn emit_diagnostics_to_stderr(diagnostics: &[ConfigDiagnostic]) {
+    for diagnostic in diagnostics {
+        eprintln!("warning: {}", diagnostic.message);
+    }
+}
+
 /// Installs a panic hook that prints the default panic report, followed by the
 /// diagnostic metadata that bug reports need.
 fn install_panic_hook(metadata_section: String) {
@@ -278,11 +286,13 @@ fn start(command: &EntryPoint) -> Result<(Arc<ZakuradConfig>, Tracing), Report> 
         (None, ZakuradConfig::default(), Vec::new())
     };
 
-    for diagnostic in &diagnostics {
-        eprintln!("warning: {}", diagnostic.message);
-    }
-
-    let mut config = command.process_config(config)?;
+    let mut config = match command.process_config(config) {
+        Ok(config) => config,
+        Err(error) => {
+            emit_diagnostics_to_stderr(&diagnostics);
+            return Err(error);
+        }
+    };
 
     // collect the common metadata for the panic report,
     // skipping any env vars that aren't present
@@ -387,13 +397,22 @@ fn start(command: &EntryPoint) -> Result<(Arc<ZakuradConfig>, Tracing), Report> 
         tracing_config.filter = Some(default_filter.to_owned());
     }
 
-    let tracing = Tracing::new(
+    let tracing = match Tracing::new(
         &config.network.network,
         tracing_config,
         command.cmd().uses_intro(),
-    )?;
+    ) {
+        Ok(tracing) => tracing,
+        Err(error) => {
+            emit_diagnostics_to_stderr(&diagnostics);
+            return Err(error);
+        }
+    };
 
-    // Log git metadata and platform info when zakurad starts up
+    // Log git metadata and platform info when zakurad starts up.
+    // Diagnostics are emitted after `Tracing::new` so an interactive terminal's
+    // screen-clear (`\x1B[2J`) and welcome banner never wipe them, and so
+    // default server runs do not print every warning twice.
     if is_server {
         info!("{metadata_section}");
 
@@ -402,6 +421,8 @@ fn start(command: &EntryPoint) -> Result<(Arc<ZakuradConfig>, Tracing), Report> 
         } else {
             info!("No config file provided, using default configuration");
         }
+        let mirror_to_stderr =
+            config.tracing.log_file.is_some() || !tracing::enabled!(tracing::Level::WARN);
         for diagnostic in &diagnostics {
             warn!(
                 kind = ?diagnostic.kind,
@@ -409,6 +430,9 @@ fn start(command: &EntryPoint) -> Result<(Arc<ZakuradConfig>, Tracing), Report> 
                 "{}",
                 diagnostic.message
             );
+        }
+        if mirror_to_stderr {
+            emit_diagnostics_to_stderr(&diagnostics);
         }
         replace_retired_seed_ids(config_path.as_deref(), &mut config.network.zakura);
 
@@ -425,6 +449,10 @@ fn start(command: &EntryPoint) -> Result<(Arc<ZakuradConfig>, Tracing), Report> 
         if let Some(miner_address) = &config.mining.miner_address {
             info!(%miner_address, "configured miner address");
         }
+    } else {
+        // Keep utility command stdout clean for machine-readable output while
+        // still surfacing every configuration warning on stderr.
+        emit_diagnostics_to_stderr(&diagnostics);
     }
 
     // Activate the global span, so it's visible when we load the other

@@ -15,6 +15,7 @@ use crate::{components::With, BoxError};
 mod loader;
 mod migrations;
 mod retired_seed_ids;
+pub(crate) mod template;
 
 pub(crate) use retired_seed_ids::replace_retired_seed_ids;
 

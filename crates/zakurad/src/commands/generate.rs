@@ -1,6 +1,9 @@
 //! `generate` subcommand - generates a default `zakura.toml` config.
 
-use crate::config::ZakuradConfig;
+use crate::config::{
+    template::{toml_basic_string, DEFAULT_CONFIG_TEMPLATE},
+    ZakuradConfig,
+};
 use clap::Parser;
 use eyre::Report;
 
@@ -48,12 +51,6 @@ impl GenerateCmd {
     }
 }
 
-/// The authoritative default config template, written by hand so `zakurad` does
-/// not carry a TOML serializer for this one command. A unit test checks it
-/// against `ZakuradConfig::default()`, and config migration diagnostics derive
-/// current defaults directly from it.
-pub(crate) const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("default_config.toml");
-
 /// Fill the template's platform-dependent default paths, leaving every setting
 /// uncommented.
 fn uncommented_default_config_toml(config: &ZakuradConfig) -> String {
@@ -76,23 +73,36 @@ fn uncommented_default_config_toml(config: &ZakuradConfig) -> String {
 /// every default setting line (including multi-line array continuations)
 /// commented out with `# `.
 fn default_config_toml(config: &ZakuradConfig) -> String {
-    let uncommented = uncommented_default_config_toml(config);
+    render_sparse_config(
+        &uncommented_default_config_toml(config),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// Render `uncommented` as a sparse config stamped with `config_version`.
+///
+/// Tracks open TOML array brackets across lines so multi-line array values are
+/// never mistaken for `[section]` headers, and preserves `[section]` headers
+/// even when they carry a trailing `# comment`.
+fn render_sparse_config(uncommented: &str, config_version: &str) -> String {
     let mut output = String::with_capacity(uncommented.len() + 512);
     let mut emitted_version = false;
+    let mut open_brackets: usize = 0;
 
     for line in uncommented.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if open_brackets == 0 && (trimmed.is_empty() || trimmed.starts_with('#')) {
             output.push_str(line);
-        } else if line.starts_with('[') && trimmed.ends_with(']') {
+        } else if open_brackets == 0 && is_table_header(line) {
             if !emitted_version {
                 output.push_str("config_version = ");
-                output.push_str(&toml_basic_string(env!("CARGO_PKG_VERSION")));
+                output.push_str(&toml_basic_string(config_version));
                 output.push_str("\n\n");
                 emitted_version = true;
             }
             output.push_str(line);
         } else {
+            update_bracket_depth(line, &mut open_brackets);
             output.push_str("# ");
             output.push_str(line);
         }
@@ -101,29 +111,116 @@ fn default_config_toml(config: &ZakuradConfig) -> String {
 
     if !emitted_version {
         output.push_str("config_version = ");
-        output.push_str(&toml_basic_string(env!("CARGO_PKG_VERSION")));
+        output.push_str(&toml_basic_string(config_version));
         output.push('\n');
     }
 
     output
 }
 
-/// Quote `value` as a TOML basic string.
-pub(crate) fn toml_basic_string(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            '\u{0}'..='\u{1f}' | '\u{7f}' => {
-                quoted.push_str(&format!("\\u{:04X}", u32::from(character)))
+/// Returns whether `line` is a TOML `[section]` or `[[array.of.tables]]` header
+/// (optionally followed by a trailing `# comment`).
+fn is_table_header(line: &str) -> bool {
+    if !line.starts_with('[') {
+        return false;
+    }
+    let code = strip_toml_line_comment(line).trim_end();
+    code.ends_with(']') && !has_unquoted_char(code, '=')
+}
+
+/// Strip a trailing `# ...` TOML comment outside quoted strings.
+fn strip_toml_line_comment(line: &str) -> &str {
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+
+    for (idx, ch) in line.char_indices() {
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_basic = false;
             }
-            character => quoted.push(character),
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+        } else {
+            match ch {
+                '"' => in_basic = true,
+                '\'' => in_literal = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
         }
     }
-    quoted.push('"');
-    quoted
+    line
+}
+
+/// Returns whether `code` contains `needle` outside quoted strings.
+fn has_unquoted_char(code: &str, needle: char) -> bool {
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+
+    for ch in code.chars() {
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_basic = false;
+            }
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+        } else {
+            match ch {
+                '"' => in_basic = true,
+                '\'' => in_literal = true,
+                c if c == needle => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Update `open_brackets` with unquoted `[` and `]` tokens in `line`, ignoring
+/// any trailing `#` comment.
+fn update_bracket_depth(line: &str, open_brackets: &mut usize) {
+    let code = strip_toml_line_comment(line);
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+
+    for ch in code.chars() {
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_basic = false;
+            }
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+        } else {
+            match ch {
+                '"' => in_basic = true,
+                '\'' => in_literal = true,
+                '[' => *open_brackets = open_brackets.saturating_add(1),
+                ']' => *open_brackets = open_brackets.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -186,7 +283,7 @@ mod tests {
 
         assert!(
             uncommented_value == expected,
-            "crates/zakurad/src/commands/default_config.toml is out of date with \
+            "crates/zakurad/src/config/default_config.toml is out of date with \
              ZakuradConfig::default(). Update the changed values to match:\n{}",
             toml::to_string_pretty(&expected).expect("the expected config serializes"),
         );
@@ -383,5 +480,33 @@ mod tests {
         assert_eq!(parsed_sparse.network.identity_dir, path);
         assert_eq!(parsed_sparse.rpc.cookie_dir, path);
         assert_eq!(parsed_sparse.state.cache_dir, path);
+    }
+
+    #[test]
+    fn sparse_renderer_handles_commented_headers_and_nested_brackets() {
+        let input = "\
+# Header
+
+[network] # trailing comment
+nested = [
+[1, 2],
+]
+value = \"[not-a-header]\"
+";
+        let rendered = render_sparse_config(input, "1.10.3");
+        assert_eq!(
+            rendered,
+            "\
+# Header
+
+config_version = \"1.10.3\"
+
+[network] # trailing comment
+# nested = [
+# [1, 2],
+# ]
+# value = \"[not-a-header]\"
+"
+        );
     }
 }

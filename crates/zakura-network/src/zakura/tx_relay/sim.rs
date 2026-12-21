@@ -39,6 +39,9 @@ pub const HAVE_CREDIT: usize = machine::HAVE_CREDIT;
 /// The fewest entries one grant of `Have` credit carries.
 pub const GRANT_MIN: usize = machine::GRANT_MIN;
 
+/// Minimum spacing between grants in one session.
+pub const GRANT_INTERVAL: std::time::Duration = machine::GRANT_INTERVAL;
+
 /// Ids one session remembers its peer announcing or supplying.
 pub const KNOWN_CAP: usize = machine::KNOWN_CAP;
 

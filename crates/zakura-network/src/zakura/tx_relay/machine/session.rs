@@ -222,14 +222,18 @@ impl PeerMachine {
             self.state.mark_all_known(ids, pool.last_seq());
             let state = &mut self.state;
             for (id, size) in entries.iter().copied() {
-                if pool.holds(&id)
-                    || size > MAX_TX_BYTES
-                    || state.pending.contains(id)
-                    || state.reannounced.contains_key(&id)
-                {
+                if pool.holds(&id) || size > MAX_TX_BYTES {
                     continue;
                 }
-                state.waiting.entry(id).or_insert(size);
+                if state.reannounced.contains_key(&id)
+                    || (state.pending.contains(id) && state.requests.contains_key(&id))
+                {
+                    // A later Have can overtake NotFound on the other stream.
+                    // The request and the new offer share a credit slot.
+                    state.reannounced.insert(id, size);
+                } else if !state.pending.contains(id) {
+                    state.waiting.entry(id).or_insert(size);
+                }
             }
         }
         self.settle(shared, pool);
@@ -470,6 +474,11 @@ impl PeerMachine {
             // The announcement that overtook this answer is taken now, as
             // it would have been had it come after. One try per entry still
             // holds: if the entry lives on, this peer has tried it.
+            Some(size) if !self.may_take(shared) => {
+                if !pool.holds(&id) && !self.state.pending.contains(id) {
+                    self.state.waiting.insert(id, size);
+                }
+            }
             Some(size) => self.take_ids(shared, pool, &[(id, size)]),
             // If the pool already holds the id, an admission this session
             // skipped while the request was out is announced now.

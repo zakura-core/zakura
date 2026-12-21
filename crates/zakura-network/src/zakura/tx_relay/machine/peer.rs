@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use zakura_chain::transaction::UnminedTxId;
 use zakura_node_services::mempool::port::ReservationId;
 use zakura_rt::collections::{HashMap, HashSet};
@@ -219,25 +219,16 @@ impl PeerState {
         self.mark_all_known([(id, short)], seq);
     }
 
-    /// Records each of `ids`, given with its short id, as
-    /// [`Self::mark_known`] does one. An advert of one still queued for an
-    /// `Have` would go back to a peer that has it, so those are withdrawn, in
-    /// one pass over the queue however many a `Have` names. One already
-    /// sent stays, so the peer may still request the id.
+    /// Withdraw queued adverts directly. Sent adverts remain available
+    /// for requests already in flight.
     pub(crate) fn mark_all_known(
         &mut self,
         ids: impl IntoIterator<Item = (UnminedTxId, u64)>,
         seq: u64,
     ) {
-        let mut queued: HashSet<UnminedTxId> = HashSet::default();
         for (id, short) in ids {
             self.known.mark(short, seq);
-            if self.announced.contains_key(&id) && !self.announced.is_sent(&id) {
-                queued.insert(id);
-            }
-        }
-        if !queued.is_empty() {
-            self.announced.retain(|id, _| !queued.contains(id));
+            self.announced.withdraw_queued(&id);
         }
     }
 
@@ -404,59 +395,93 @@ pub(crate) fn max_span() -> Duration {
 /// exactly when it stops being announced.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Announced {
-    at: HashMap<UnminedTxId, u64>,
-    queued: IndexSet<UnminedTxId>,
+    at: HashMap<UnminedTxId, Advert>,
+    // Keep insertion order across small credit grants. Withdrawal touches
+    // only the named advert, even when the peer leaves a long backlog.
+    queued: BTreeMap<u64, UnminedTxId>,
+    next: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Advert {
+    seq: u64,
+    position: Option<u64>,
 }
 
 impl Announced {
-    /// Whether `id` is announced, queued or sent.
     pub(crate) fn contains_key(&self, id: &UnminedTxId) -> bool {
         self.at.contains_key(id)
     }
 
-    /// The change-log position `id` was announced at.
     pub(crate) fn get(&self, id: &UnminedTxId) -> Option<&u64> {
-        self.at.get(id)
+        self.at.get(id).map(|advert| &advert.seq)
     }
 
-    /// Announces `id` at change-log position `seq`, queued for a `Have`.
     pub(crate) fn insert(&mut self, id: UnminedTxId, seq: u64) {
-        self.at.insert(id, seq);
-        self.queued.insert(id);
-    }
-
-    /// Records `id` as announced at change-log position `seq` and already
-    /// sent, as a parked advert is once its id is back.
-    pub(crate) fn insert_sent(&mut self, id: UnminedTxId, seq: u64) {
-        self.at.insert(id, seq);
-    }
-
-    /// Withdraws `id`'s announcement, sent or not.
-    pub(crate) fn remove(&mut self, id: &UnminedTxId) {
-        if self.at.remove(id).is_some() {
-            self.queued.shift_remove(id);
+        let advert = self.at.entry(id).or_insert(Advert {
+            seq,
+            position: None,
+        });
+        advert.seq = seq;
+        if advert.position.is_none() {
+            advert.position = Some(self.next);
+            self.queued.insert(self.next, id);
+            self.next = self.next.wrapping_add(1);
         }
     }
 
-    /// Keeps only the announcements `keep` accepts.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&UnminedTxId, &mut u64) -> bool) {
-        self.at.retain(|id, seq| keep(id, seq));
-        let at = &self.at;
-        self.queued.retain(|id| at.contains_key(id));
+    pub(crate) fn insert_sent(&mut self, id: UnminedTxId, seq: u64) {
+        self.withdraw_queued(&id);
+        self.at.insert(
+            id,
+            Advert {
+                seq,
+                position: None,
+            },
+        );
     }
 
-    /// Every announcement and its change-log position.
+    fn withdraw_queued(&mut self, id: &UnminedTxId) {
+        if self.is_queued(id) {
+            self.remove(id);
+        }
+    }
+
+    fn is_queued(&self, id: &UnminedTxId) -> bool {
+        self.at
+            .get(id)
+            .is_some_and(|advert| advert.position.is_some())
+    }
+
+    pub(crate) fn remove(&mut self, id: &UnminedTxId) {
+        if let Some(position) = self.at.remove(id).and_then(|advert| advert.position) {
+            self.queued.remove(&position);
+        }
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&UnminedTxId, &mut u64) -> bool) {
+        self.at.retain(|id, advert| {
+            if keep(id, &mut advert.seq) {
+                return true;
+            }
+            if let Some(position) = advert.position {
+                self.queued.remove(&position);
+            }
+            false
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&UnminedTxId, &u64)> {
-        self.at.iter()
+        self.at.iter().map(|(id, advert)| (id, &advert.seq))
     }
 
-    /// Whether `id` went out in a `Have`.
     pub(crate) fn is_sent(&self, id: &UnminedTxId) -> bool {
-        self.at.contains_key(id) && !self.queued.contains(id)
+        self.at
+            .get(id)
+            .is_some_and(|advert| advert.position.is_none())
     }
 
-    /// How many announcements wait for a `Have`.
     pub(crate) fn queued(&self) -> usize {
         self.queued.len()
     }
@@ -475,7 +500,7 @@ impl Announced {
     ) -> Vec<(UnminedTxId, u32)> {
         let mut taken = Vec::new();
         let mut taken_ids: HashSet<UnminedTxId> = HashSet::default();
-        for id in &self.queued {
+        for id in self.queued.values() {
             if taken.len() == max {
                 break;
             }
@@ -484,7 +509,7 @@ impl Announced {
             };
             let waits = |parent: &UnminedTxId| {
                 held(parent)
-                    || (self.queued.contains(parent)
+                    || (self.is_queued(parent)
                         && !taken_ids.contains(parent)
                         && size(parent).is_some())
             };
@@ -494,7 +519,11 @@ impl Announced {
             taken.push((*id, id_size));
             taken_ids.insert(*id);
         }
-        self.queued.retain(|id| !taken_ids.contains(id));
+        for (id, _) in &taken {
+            let advert = self.at.get_mut(id).expect("queued advert");
+            self.queued
+                .remove(&advert.position.take().expect("queued position"));
+        }
         taken
     }
 }

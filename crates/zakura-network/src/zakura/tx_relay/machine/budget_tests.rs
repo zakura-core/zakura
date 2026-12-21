@@ -353,10 +353,10 @@ struct Scripted {
 /// honest peer's ids first. The honest peer then offers a whole pool through
 /// its credit. After every pass each session stays within its credit, the
 /// sessions hold at most their credit in all, and the honest peer is never
-/// closed. Every id it announced is decided, none dropped, within one
-/// request's longest span.
+/// closed. The scripted pool rejects each honest reserve immediately.
+/// This checks grant pacing through admission, before any body transfer.
 #[test]
-fn an_honest_pool_gets_through_its_credit_under_a_flood() {
+fn honest_announcements_reach_reservation_under_a_flood() {
     let config = RelayConfig {
         fan_out: super::FanOut::default(),
         short_id_key: 7,
@@ -515,7 +515,7 @@ fn an_honest_pool_gets_through_its_credit_under_a_flood() {
     assert_eq!(decided, all, "every honest announcement was decided");
     assert!(
         now <= max_span(),
-        "within one request's longest span: {now:?}"
+        "credit pacing exceeded the reservation time bound: {now:?}"
     );
 }
 
@@ -745,4 +745,29 @@ fn a_grant_outside_the_rule_is_refused() {
         !machine.have_credit(min),
         "spent grants are not taken twice"
     );
+}
+
+#[test]
+fn withdrawing_and_requeuing_preserves_dependency_order() {
+    let mut peer = PeerState::new(PeerKey(1));
+    let [parent, child, other] = [plain_id(1), plain_id(2), plain_id(3)];
+    for id in [parent, child, other] {
+        peer.announced.insert(id, 1);
+    }
+    peer.mark_known(parent, 1, 2);
+    peer.announced.insert(parent, 3);
+    let mut take = || {
+        peer.announced.take(
+            1,
+            |_| Some(SIZE),
+            |id| if *id == child { vec![parent] } else { vec![] },
+            |_| false,
+        )
+    };
+    assert_eq!(take(), [(other, SIZE)]);
+    assert_eq!(take(), [(parent, SIZE)]);
+    assert_eq!(take(), [(child, SIZE)]);
+    peer.mark_known(parent, 1, 4);
+    assert!(peer.announced.is_sent(&parent));
+    assert_eq!(peer.announced.queued(), 0);
 }

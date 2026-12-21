@@ -28,7 +28,7 @@ use zakura_node_services::mempool::port::{
 use zakura_quic::{QuicConfig, RecvStream, SendStream};
 
 use super::{
-    machine::{ADVERT_DELAY, HAVE_CREDIT, MAX_SERVES, SMALL_TX_BYTES, WINDOW_SMALL},
+    machine::{ADVERT_DELAY, GRANT_MIN, HAVE_CREDIT, MAX_SERVES, SMALL_TX_BYTES, WINDOW_SMALL},
     service::MayCool,
     test_node::{Held, RelayNode, TestPool},
     tx_relay_service,
@@ -2009,6 +2009,44 @@ async fn two_large_bodies_at_once_while_the_pool_is_slow_are_both_handed_over(
     .await?;
     assert!(!peer.is_closed());
 
+    peer.shutdown().await;
+    victim.node.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn valid_credit_resumes_a_paused_advert_queue() -> Result<(), BoxError> {
+    let _guard = zakura_test::init();
+    let transactions: Vec<_> = (1..=HAVE_CREDIT + GRANT_MIN).map(|n| large(1, n)).collect();
+    let mut remaining: std::collections::HashSet<_> = transactions.iter().map(id).collect();
+    let pool = TestPool::new(Held {
+        transactions,
+        ..Held::default()
+    });
+    let victim = RelayNode::spawn(173, Some(pool)).await?;
+    let mut peer = RawRelay::connect(&victim, 1173).await?;
+    peer.start().await?;
+    for allowance in [HAVE_CREDIT, GRANT_MIN] {
+        if allowance == GRANT_MIN {
+            assert!(tokio::time::timeout(NO_ASK, peer.next_data())
+                .await
+                .is_err());
+            peer.send(&TxRelayMessage::HaveCredit(u32::try_from(GRANT_MIN)?))
+                .await?;
+        }
+        let mut left = allowance;
+        while left > 0 {
+            let TxRelayMessage::Have(entries) = peer.next_data().await? else {
+                panic!("expected Have")
+            };
+            assert!(!entries.is_empty() && entries.len() <= left);
+            left -= entries.len();
+            for (id, ..) in entries {
+                assert!(remaining.remove(&id));
+            }
+        }
+    }
+    assert!(remaining.is_empty());
     peer.shutdown().await;
     victim.node.shutdown().await;
     Ok(())

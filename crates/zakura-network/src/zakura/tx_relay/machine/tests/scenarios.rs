@@ -997,6 +997,22 @@ fn a_cached_rejection_settles_the_id_and_others_retry_the_rest() {
     }
 }
 
+#[test]
+fn an_honest_fetch_finishes_after_a_temporary_pool_refusal() {
+    let mut bench = Bench::new();
+    let other = bench.join(1);
+    let honest = bench.join(2);
+    let waiting = bench.id(1);
+    bench.have(other, &[waiting]);
+    bench.fetch(other, waiting);
+    let id = bench.id(0);
+    bench.have(honest, &[id]);
+    bench.answer(bench.call(id), Err(Unreserved::NoRoom));
+    bench.tick(NO_ROOM_FIRST);
+    admit_all(&mut bench, honest, &[id]);
+    assert!(!holds(&bench, honest, id));
+}
+
 /// A full pool costs one probe per backoff: after a `NoRoom` nobody claims
 /// until the backoff ends, and then one session probes. A slot given back
 /// is room, and ends the backoff for everyone at once.
@@ -1207,6 +1223,31 @@ fn a_cooldown_stops_its_supplier_only_and_a_second_one_closes_it() {
     bench.verdict(waiter, cooldown);
     let repeated = CloseReason::RepeatedCooldown;
     assert_eq!(bench.closes(), vec![(supplier, repeated)]);
+}
+
+#[test]
+fn a_cooling_peer_keeps_a_new_offer_in_either_stream_order() {
+    for have_first in [false, true] {
+        let mut bench = Bench::new();
+        let session = bench.join(1);
+        let waiter = bench.supply(session, 0);
+        let id = bench.id(1);
+        bench.have(session, &[id]);
+        bench.fetch(session, id);
+        let cooldown = bench.rejection(RejectionScope::ExactTip, Charge::Cooldown);
+        bench.verdict(waiter, cooldown);
+        if have_first {
+            bench.have(session, &[id]);
+        }
+        bench.not_found(session, id);
+        if !have_first {
+            bench.have(session, &[id]);
+        }
+        assert_eq!(bench.machine.session(session).unwrap().slots(), 1);
+        assert!(called(&bench).is_empty());
+        bench.tick(BASE_COOLDOWN);
+        assert_eq!(called(&bench), [id]);
+    }
 }
 
 /// A cooling peer's announcements wait, holding their credit slots, and

@@ -40,9 +40,9 @@ use zakura_chain::{
 };
 use zakura_network::zakura::{
     tx_relay_sim::{
-        TxRelayMessage, HAVE_CREDIT, HAVE_RATE, KNOWN_CAP, MAX_HAVE_ENTRIES, MAX_SERVES,
-        MAX_TX_BYTES, TX_RELAY_DATA_KIND, TX_RELAY_STATE_KIND, TX_RELAY_STREAMS,
-        ZAKURA_CAP_TX_RELAY,
+        TxRelayMessage, GRANT_INTERVAL, GRANT_MIN, HAVE_CREDIT, HAVE_RATE, KNOWN_CAP,
+        MAX_HAVE_ENTRIES, MAX_SERVES, MAX_TX_BYTES, TX_RELAY_DATA_KIND, TX_RELAY_STATE_KIND,
+        TX_RELAY_STREAMS, ZAKURA_CAP_TX_RELAY,
     },
     wire_codec::{decode_frame, encode_frame},
     CloseRow, Frame, MessageRule, Stream, P2P_V2_ALPN,
@@ -546,6 +546,9 @@ struct Session {
     told: BTreeSet<TxKey>,
     /// `Have` entries the node granted it that it has not sent.
     credit: usize,
+    /// Entries consumed from the node since our last grant.
+    consumed: usize,
+    next_grant: Duration,
     /// Until when, in milliseconds since the run's start, its data reader
     /// reads nothing.
     data_paused: Arc<AtomicU64>,
@@ -741,6 +744,8 @@ impl RelayPeer {
             announced: VecDeque::new(),
             told: BTreeSet::new(),
             credit: HAVE_CREDIT,
+            consumed: 0,
+            next_grant: Duration::ZERO,
             data_paused,
         })
     }
@@ -860,6 +865,23 @@ impl RelayPeer {
             // never admit.
             let admitted = reopen_at.is_none() && session.node_hellos > 0;
             if admitted {
+                if session.hellos > 0 && session.consumed >= GRANT_MIN && at >= session.next_grant {
+                    let grant = TxRelayMessage::HaveCredit(
+                        u32::try_from(session.consumed).expect("one credit window"),
+                    );
+                    if !self
+                        .write_all(
+                            &mut connection,
+                            &mut session.state,
+                            vec![Out::conformant(&grant)],
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    session.consumed = 0;
+                    session.next_grant = now() + GRANT_INTERVAL;
+                }
                 if !self.answer(&mut session, &mut connection, at).await
                     || !self.pace_have(&mut session, &mut connection, at).await
                 {
@@ -936,6 +958,9 @@ impl RelayPeer {
         let far = now() + Duration::from_secs(3_600);
         let mut wake = reopen_at.unwrap_or(far);
         if admitted {
+            if session.hellos > 0 && session.consumed >= GRANT_MIN {
+                wake = wake.min(session.next_grant);
+            }
             if !connection.asked.is_empty() && self.spec.answer != Answer::Never {
                 wake = wake.min(connection.next_answer);
             }
@@ -1019,6 +1044,11 @@ impl RelayPeer {
                 connection.asked.push_back(id);
             }
             TxRelayMessage::Have(entries) => {
+                session.consumed += entries.len();
+                assert!(
+                    session.consumed <= HAVE_CREDIT,
+                    "relay/node-exceeded-advert-credit"
+                );
                 for (id, ..) in entries {
                     if session.told.insert(TxKey(id)) {
                         session.announced.push_back(id);

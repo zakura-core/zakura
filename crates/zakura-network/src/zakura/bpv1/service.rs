@@ -449,6 +449,8 @@ struct SharedNode {
     /// Part bytes this node wrote to peers, per block
     /// (`upload.bytes_over_body`).
     uploads: UploadCounts,
+    /// The metrics that show the table's sizes and the path tick.
+    table_metrics: TableMetrics,
 }
 
 impl fmt::Debug for SharedNode {
@@ -457,6 +459,81 @@ impl fmt::Debug for SharedNode {
             .field("local_node", &self.local_node)
             .field("profile", &self.profile)
             .finish_non_exhaustive()
+    }
+}
+
+/// The metrics that show the table's sizes and the path tick, resolved once
+/// so that no table step looks up a metric key. The shell reads the sizes
+/// under the table lock and sets these metrics after it releases the lock.
+struct TableMetrics {
+    pending_meta: metrics::Gauge,
+    part_buffer: metrics::Gauge,
+    path_entries: metrics::Gauge,
+    unmeasured_peers: metrics::Gauge,
+    path_tick_seconds: metrics::Histogram,
+}
+
+impl TableMetrics {
+    /// Resolves the metrics from the global recorder, which the node
+    /// installs before it starts BPv1.
+    fn new() -> Self {
+        Self {
+            pending_meta: metrics::gauge!("zakura.p2p.bpv1.pending_meta.count"),
+            part_buffer: metrics::gauge!("zakura.p2p.bpv1.part_buffer.bytes"),
+            path_entries: metrics::gauge!("zakura.p2p.bpv1.path.entries"),
+            unmeasured_peers: metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers"),
+            path_tick_seconds: metrics::histogram!("zakura.p2p.bpv1.driver.path_tick_seconds"),
+        }
+    }
+
+    /// Shows `sizes`. Two steps that end close together can show their sizes
+    /// out of order. The next step shows the current sizes.
+    fn show(&self, sizes: TableSizes) {
+        // Counts and byte totals stay far below 2^53, so f64 holds them exactly.
+        self.pending_meta.set(sizes.pending_meta as f64);
+        self.part_buffer.set(sizes.part_buffer as f64);
+        self.show_paths(sizes.paths);
+    }
+
+    /// Shows the path table's `sizes`.
+    fn show_paths(&self, sizes: PathSizes) {
+        // Peer counts stay far below 2^53, so f64 holds them exactly.
+        self.path_entries.set(sizes.entries as f64);
+        self.unmeasured_peers.set(sizes.unmeasured as f64);
+    }
+}
+
+/// The table sizes that [`TableMetrics`] shows after a step.
+#[derive(Copy, Clone)]
+struct TableSizes {
+    pending_meta: usize,
+    part_buffer: u64,
+    paths: PathSizes,
+}
+
+impl TableSizes {
+    fn of(table: &BlockTable) -> Self {
+        Self {
+            pending_meta: table.pending_meta_len(),
+            part_buffer: table.part_buffer_bytes(),
+            paths: PathSizes::of(table.paths()),
+        }
+    }
+}
+
+/// The path table sizes that [`TableMetrics`] shows after a path tick.
+#[derive(Copy, Clone)]
+struct PathSizes {
+    entries: usize,
+    unmeasured: usize,
+}
+
+impl PathSizes {
+    fn of(paths: &paths::PeerPaths) -> Self {
+        Self {
+            entries: paths.len(),
+            unmeasured: paths.unmeasured_pull_peers(),
+        }
     }
 }
 
@@ -788,17 +865,11 @@ impl SharedNode {
     }
 
     fn apply_leased_input(self: &Arc<Self>, input: BlockInput, lease: Option<PoolLease>) {
-        let step = self.change_table(|table| {
+        let (step, sizes) = self.change_table(|table| {
             let step = step_block_table(table, &*self.fallback, Instant::now(), input);
-            metrics::gauge!("zakura.p2p.bpv1.pending_meta.count")
-                .set(table.pending_meta_len() as f64);
-            metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
-            metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
-                .set(table.paths().unmeasured_pull_peers() as f64);
-            metrics::gauge!("zakura.p2p.bpv1.part_buffer.bytes")
-                .set(table.part_buffer_bytes() as f64);
-            step
+            (step, TableSizes::of(table))
         });
+        self.table_metrics.show(sizes);
         // The table now funds installed parts. Free the worker slot before
         // dispatch can start replacement work.
         drop(lease);
@@ -1959,6 +2030,7 @@ impl Bpv1Service {
             restore: Mutex::new(()),
             memory,
             uploads: UploadCounts::default(),
+            table_metrics: TableMetrics::new(),
         });
 
         let driver_node = Arc::clone(&node);
@@ -2419,20 +2491,19 @@ fn run_path_tick(node: &Arc<SharedNode>) {
         })
         .collect();
     // New round trips change the grace.
-    let step = node.change_table(|table| {
+    let (step, sizes) = node.change_table(|table| {
         let step = step_block_table(
             table,
             &*node.fallback,
             Instant::now(),
             BlockInput::PathsObservedBatch { estimates },
         );
-        metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
-        metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
-            .set(table.paths().unmeasured_pull_peers() as f64);
-        step
+        (step, PathSizes::of(table.paths()))
     });
+    node.table_metrics.show_paths(sizes);
     node.dispatch_block_step(step);
-    metrics::histogram!("zakura.p2p.bpv1.driver.path_tick_seconds")
+    node.table_metrics
+        .path_tick_seconds
         .record(started.elapsed().as_secs_f64());
 }
 
@@ -2760,10 +2831,14 @@ impl Session {
                 // `(coding, part_root)` from the block table's admitted descriptor.
                 // usize -> u64 widens on every supported target.
                 let bytes = payload.len() as u64;
-                let charge = node
-                    .change_table(|table| charge_part(table, Instant::now(), peer, token, bytes));
-                let key = match charge {
-                    Ok(key) => key,
+                // One lock per part: the charge also reads the peer's
+                // bandwidth-delay product for the pipelined pull.
+                let charge = node.change_table(|table| {
+                    charge_part(table, Instant::now(), peer, token, bytes)
+                        .map(|key| (key, table.paths().pull_bdp(&peer)))
+                });
+                let (key, bdp) = match charge {
+                    Ok(charged) => charged,
                     // A refusal only clears the attempt and records the drop.
                     Err(refused) => {
                         let now = Instant::now();
@@ -2777,7 +2852,7 @@ impl Session {
                     &self.state,
                     token,
                     &key.coding,
-                    || node.lock_table().paths().pull_bdp(&peer),
+                    || bdp,
                     Vec::new,
                 ) {
                     node.drive(plan);

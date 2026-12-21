@@ -544,7 +544,12 @@ fn read_parent_inputs(
         outpoints.iter().enumerate().map(read).collect()
     };
 
-    let mut utxos = HashMap::with_capacity(outpoints.len());
+    // The map outlives these reads. Reserve buckets only for retained outputs.
+    let retained = reads
+        .iter()
+        .filter(|read| matches!(read, ParentInputRead::Kept(_)))
+        .count();
+    let mut utxos = HashMap::with_capacity(retained);
     for (outpoint, read) in outpoints.iter().zip(reads) {
         match read {
             ParentInputRead::Kept(utxo) => {
@@ -565,9 +570,23 @@ fn read_parent_inputs(
 /// [`read_parent_inputs`] describes. Returns
 /// either one only if `parent` is the finalized tip, or if `parent` is in a non-finalized chain
 /// that continues the finalized tip. Finalization can remove an output that a block after
-/// `parent` spends, so callers must discard the result if the finalized tip changes during this
-/// read.
+/// `parent` spends. Discard the result if finalization advanced during the read.
 pub fn parent_inputs(
+    non_finalized_state: &NonFinalizedState,
+    db: &ZakuraDb,
+    finalized_tip: (Height, block::Hash),
+    parent: block::Hash,
+    outpoints: &[transparent::OutPoint],
+) -> ParentInputs {
+    let inputs = parent_inputs_at_tip(non_finalized_state, db, finalized_tip, parent, outpoints);
+    if db.finalized_tip_height() == Some(finalized_tip.0) {
+        inputs
+    } else {
+        ParentInputs::Inconclusive
+    }
+}
+
+fn parent_inputs_at_tip(
     non_finalized_state: &NonFinalizedState,
     db: &ZakuraDb,
     (finalized_height, finalized_hash): (Height, block::Hash),

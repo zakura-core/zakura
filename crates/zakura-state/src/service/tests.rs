@@ -3676,6 +3676,21 @@ async fn parent_input_check_requires_a_chain_that_continues_the_finalized_tip() 
     let db_b = state_b.read_service.db.clone();
     let tip_b = db_b.tip().expect("tip");
     assert_eq!(tip_b, (Height(2), blocks[2].hash()));
+
+    // Capture the tip before finalization, then read the advanced database.
+    // Neither a cache hit nor a missing input can cross this boundary.
+    for input in [coinbase(2), coinbase(5)] {
+        assert_eq!(
+            read::parent_inputs(&nfs_a, &db_b, tip_a, blocks[3].hash(), &[input]),
+            ParentInputs::Inconclusive
+        );
+    }
+    // Retrying at the new tip produces the same ordered outputs at this parent.
+    let inputs = [coinbase(1), coinbase(2), coinbase(3)];
+    assert_eq!(
+        read::parent_inputs(&nfs_a, &db_a, tip_a, blocks[3].hash(), &inputs),
+        read::parent_inputs(&nfs_a, &db_b, tip_b, blocks[3].hash(), &inputs)
+    );
     for (parent, outpoints, expected) in [
         (
             blocks[5].hash(),

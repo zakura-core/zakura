@@ -465,7 +465,8 @@ pub struct SemanticallyVerifiedBlock {
     /// then looked up as usual. The default is empty.
     ///
     /// Unlike the fields derived from `block`, this map's locking scripts are not proportional to
-    /// the block's size. The state caps them per block when it creates the map.
+    /// the block's size. The state limits retained locking scripts to 4 MiB per block.
+    /// The map also holds one key, ordered output and hash table overhead per retained input.
     pub parent_utxos: Arc<ParentUtxos>,
 }
 

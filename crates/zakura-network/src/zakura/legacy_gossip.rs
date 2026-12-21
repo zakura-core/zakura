@@ -2467,16 +2467,18 @@ where
                         outcome
                     };
                     match legacy_attempt {
-                        // Keep a valid TCP answer when no connected peer can improve it.
-                        Ok(Ok(response))
-                            if !all_inventory_missing(&response)
-                                || !request_adapter
-                                    .client
-                                    .supervisor
-                                    .has_legacy_request_peer()
-                                    .await =>
-                        {
+                        Ok(Ok(response)) if !all_inventory_missing(&response) => {
                             Ok(record_source(response, BlockBodySource::Legacy))
+                        }
+                        // Preserve both empty answers and errors when no peer can improve them.
+                        Ok(result)
+                            if !request_adapter
+                                .client
+                                .supervisor
+                                .has_legacy_request_peer()
+                                .await =>
+                        {
+                            result
                         }
                         Ok(Ok(response)) => match request_adapter.call(request).await {
                             Ok(zakura) if !all_inventory_missing(&zakura) => {
@@ -5525,6 +5527,15 @@ mod tests {
         )
         .await??;
         assert!(matches!(answer, Response::TransactionIds(ids) if ids.is_empty()));
+
+        dual.legacy.inventory = StubInventory::Error;
+        let error = timeout(
+            Duration::from_secs(1),
+            dual.call(Request::BlocksByHash(IndexSet::from([block_hash(90)]))),
+        )
+        .await?
+        .expect_err("the TCP error must reach the caller");
+        assert_eq!(error.to_string(), "legacy inventory unavailable");
 
         let adapter = LegacyRequestAdapter::new(supervisor.clone());
         let ready = adapter.client.ready_handles();

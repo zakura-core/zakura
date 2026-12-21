@@ -573,36 +573,13 @@ fn zip317_counts_shared_pq_inputs_by_their_bytes() {
 /// A v7 transaction whose only part is an Ironwood bundle of `actions` actions, each with
 /// an opaque payload of `payload_len` bytes.
 fn opaque_payload_transaction(actions: usize, payload_len: usize) -> Transaction {
-    use proptest::{
-        prelude::any,
-        strategy::{Strategy, ValueTree},
-        test_runner::TestRunner,
-    };
+    use crate::ironwood::OpaquePayloads;
 
-    use crate::{
-        amount::NegativeAllowed,
-        ironwood::{self, OpaquePayloads},
-        primitives::Halo2Proof,
-    };
-
-    let action = any::<ironwood::AuthorizedAction>()
-        .new_tree(&mut TestRunner::default())
-        .expect("test action strategy creates a value")
-        .current();
     let opaque_payloads = OpaquePayloads::from_payloads(vec![vec![0xd1; payload_len]; actions])
         .expect("the test payloads are valid");
-    let bundle = ironwood::ShieldedData::new(
-        ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
-        Amount::<NegativeAllowed>::zero(),
-        ironwood::tree::Root::default(),
-        Halo2Proof(vec![]),
-        vec![action; actions]
-            .try_into()
-            .expect("the tests use at least one action"),
-        [0u8; 64].into(),
-    )
-    .with_opaque_payloads(opaque_payloads)
-    .expect("there is one payload per action");
+    let bundle = ironwood_bundle(actions)
+        .with_opaque_payloads(opaque_payloads)
+        .expect("there is one payload per action");
     let mut transaction = pq_only_transaction(0, 0, 0);
     let Transaction::V7 {
         network_upgrade,

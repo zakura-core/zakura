@@ -30,11 +30,10 @@ independently.
   `zakura.p2p.bpv1.driver.queue_wait_seconds` and
   `zakura.p2p.bpv1.driver.step_duration_seconds` histograms
   ([#2892](https://github.com/zakura-core/zakura/pull/2892)).
-- Experimental `[network.zakura.bpv1]` settings, all off by default:
-  `nearby_backup_pull_rtt_ms` pulls a stripe's last source parts from nearby
-  peers, `pipeline_pulls` overlaps a peer's next `Want` with the proof of its
-  last part, and `holder_policy = "spread"` gives a solved block one holder
-  per pushed part
+- Under `[network.zakura.bpv1]`, `nearby_backup_pull_rtt_ms` controls which
+  nearby peers can supply a stripe's last source parts. `pipeline_pulls`
+  lets the node request more parts while it verifies the last one, and
+  `holder_policy = "spread"` assigns one holder to each pushed part
   ([#2893](https://github.com/zakura-core/zakura/pull/2893)).
 - `[network.zakura.bpv1] holder_max_loss_ppm` (default 25,000) and
   `max_degraded_holder_ppm` (default 200,000 ppm (20%)) set when a peer counts as
@@ -156,7 +155,8 @@ independently.
   11 is retired, so a node on version 1 and a node on version 2 open no
   `tx-relay` session and relay no transactions to each other over P2P v2
   ([#3038](https://github.com/zakura-core/zakura/pull/3038)).
-- The node can detect host and cgroup limits for memory sizing. ([#3044](https://github.com/zakura-core/zakura/pull/3044)).
+- The node detects host and cgroup limits when sizing its memory budget
+  ([#3044](https://github.com/zakura-core/zakura/pull/3044)).
 - The `zcashd-compat` preflight memory check now counts `memory.max` on every
   parent cgroup, not just the process's own cgroup and the root. It still
   ignores `memory.high`. It warns when no cgroup mount shows the process's
@@ -186,9 +186,17 @@ independently.
   that floor one peer holds at most one, so a peer that stops reading
   can't stall serving to the others
   ([#3045](https://github.com/zakura-core/zakura/pull/3045)).
-- BPv1 reserves memory for parts, encodings and assembled blocks through verification. ([#3046](https://github.com/zakura-core/zakura/pull/3046)).
-- Block sync reserves memory for the next checkpoint range and limits requests beyond it. ([#3047](https://github.com/zakura-core/zakura/pull/3047)).
-- A configured checkpoint list reserves memory for a maximum-size block at every height of its widest range, so block sync no longer stalls on a range whose blocks outgrow the default reserve. When that reserve doesn't fit the memory budget, the startup warning names the list. ([#3047](https://github.com/zakura-core/zakura/pull/3047)).
+- BPv1 reserves memory for parts, encodings and assembled blocks until
+  verification finishes
+  ([#3046](https://github.com/zakura-core/zakura/pull/3046)).
+- Block sync reserves memory for the next checkpoint range and limits
+  requests beyond it
+  ([#3047](https://github.com/zakura-core/zakura/pull/3047)).
+- For a custom checkpoint list, the node reserves space for a maximum-size
+  block at every height in the widest range. This prevents sync from
+  stalling when the range outgrows the default reserve. If the reserve
+  exceeds the memory budget, the startup warning names the list
+  ([#3047](https://github.com/zakura-core/zakura/pull/3047)).
 - Library users constructing `ConfiguredActivationHeights` must account for
   the new `nu9` field. Exhaustive matches on `NetworkUpgrade` must handle
   `Nu9`
@@ -196,9 +204,10 @@ independently.
 - Callers constructing `V7Fields` must set `pq_sighash_variant`. Use
   `Individual` for ordinary transactions and those without post-quantum inputs
   ([#3058](https://github.com/zakura-core/zakura/pull/3058)).
-- ZIP 317 fees count the first shared input at 800 bytes per action and the
-  remaining inputs at 160 bytes per action. Ten single-key shared inputs
-  take 13 input actions and 7,250 take 1,959. Other fees are unchanged
+- ZIP 317 counts the first shared input at 800 bytes per action and the
+  remaining inputs at 160 bytes per action. The consolidation discount
+  then applies to both. Ten single-key shared inputs with one transparent
+  output count as seven input actions after the discount
   ([#3059](https://github.com/zakura-core/zakura/pull/3059)).
 - Exhaustive matches on `TransactionError` must handle
   `V7SharedPqAuthorizationNotActive` and `V7SharedPqAuthorization`.
@@ -206,10 +215,11 @@ independently.
   shared script. For an unknown variant they return the maximum count
   and an error respectively, and verification rejects the transaction
   ([#3059](https://github.com/zakura-core/zakura/pull/3059)).
-- Lowered the minimum relay and mining fee for transactions that spend at least
-  two PQ transparent inputs and create fewer transparent outputs. Shielding a
-  batch of rewards discounts the PQ input bytes by 50%. Each new transparent
-  output reduces the discount proportionally
+- Lowered relay and mining fees when at least two post-quantum (PQ)
+  inputs are spent and the transaction creates fewer transparent outputs
+  than PQ inputs. Shielding a batch of rewards halves the chargeable PQ
+  input bytes. Each new transparent output offsets one removal. Legacy
+  inputs and shielded actions keep their usual rates
   ([#3068](https://github.com/zakura-core/zakura/pull/3068)).
 
 ### Deprecated

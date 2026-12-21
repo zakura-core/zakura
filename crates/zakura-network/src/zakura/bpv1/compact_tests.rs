@@ -309,26 +309,19 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
             .events
             .iter()
             .any(|event| matches!(event, BlockEvent::FirstPartStored { .. })));
-        let mut announced = Vec::new();
-        let mut seen = [false; 2];
+        // Each new part keeps its installation order and its own relay flag.
+        let mut expected = parts[i..].iter();
         for output in &step.outputs {
             if let BlockOutput::PartReady { indices, push, .. } = output {
-                assert!(!std::mem::replace(&mut seen[usize::from(*push)], true));
-                if *push {
-                    assert_eq!(indices, &[1]);
-                }
-                announced.extend_from_slice(indices);
+                let index = expected
+                    .next()
+                    .expect("unexpected part notification")
+                    .index();
+                assert_eq!(indices, &[index]);
+                assert_eq!(*push, index == 1);
             }
         }
-        assert_eq!(seen, [true, true]);
-        announced.sort_unstable();
-        assert_eq!(
-            announced,
-            parts[i..]
-                .iter()
-                .map(|part| part.index())
-                .collect::<Vec<_>>()
-        );
+        assert!(expected.next().is_none());
         for output in &step.outputs {
             if let BlockOutput::StartStripeJob {
                 work_id,

@@ -1,7 +1,4 @@
-//! End-to-end real-QUIC integration tests for byte-bounded response write
-//! lifetimes (V12 F-501), repeat output-stall escalation (#1888), priority
-//! starvation immunity, `tx-relay` isolation (#2887), and the connection-wide
-//! zero-progress send-stall watchdog.
+//! Real QUIC tests for stream write budgets and connection-wide ACK progress.
 
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -133,7 +130,6 @@ struct ServingPersistentService {
     streams: [Stream; 1],
     frames: usize,
     payload_len: usize,
-    escalate: bool,
     /// Whether `send` loops continuously until cancelled instead of stopping
     /// after `frames`.
     continuous: bool,
@@ -142,7 +138,6 @@ struct ServingPersistentService {
 }
 
 impl ServingPersistentService {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         name: &'static str,
         kind: u16,
@@ -151,7 +146,6 @@ impl ServingPersistentService {
         priority: i32,
         frames: usize,
         payload_len: usize,
-        escalate: bool,
     ) -> Self {
         Self::with_options(
             name,
@@ -162,7 +156,6 @@ impl ServingPersistentService {
             zakura_quic::WRITE_AHEAD_BYTES,
             frames,
             payload_len,
-            escalate,
             false,
         )
     }
@@ -177,7 +170,6 @@ impl ServingPersistentService {
         write_ahead_bytes: usize,
         frames: usize,
         payload_len: usize,
-        escalate: bool,
         continuous: bool,
     ) -> Self {
         Self {
@@ -198,7 +190,6 @@ impl ServingPersistentService {
             }],
             frames,
             payload_len,
-            escalate,
             continuous,
             write_timeouts: Arc::new(AtomicUsize::new(0)),
             sessions_started: Arc::new(AtomicUsize::new(0)),
@@ -220,10 +211,6 @@ impl Service for ServingPersistentService {
             opening: SessionOpening::InitiatorOnly,
             reopen: true,
         }
-    }
-
-    fn close_connection_on_output_stall(&self) -> bool {
-        self.escalate
     }
 
     fn add_peer(&self, mut peer: Peer) {
@@ -501,26 +488,7 @@ impl ServerHarness {
     async fn start(
         seed: u64,
         services: Vec<Arc<dyn Service>>,
-        server_limits: ZakuraLocalLimits,
-        client_quic_cfg: QuicConfig,
-        with_pool: bool,
-    ) -> Result<Self, BoxError> {
-        Self::start_with_client_limits(
-            seed,
-            services,
-            server_limits,
-            None,
-            client_quic_cfg,
-            with_pool,
-        )
-        .await
-    }
-
-    async fn start_with_client_limits(
-        seed: u64,
-        services: Vec<Arc<dyn Service>>,
         mut server_limits: ZakuraLocalLimits,
-        client_limits: Option<ZakuraLocalLimits>,
         client_quic_cfg: QuicConfig,
         with_pool: bool,
     ) -> Result<Self, BoxError> {
@@ -578,12 +546,11 @@ impl ServerHarness {
         .await??;
 
         let local_peer = ZakuraPeerId::new(client_quic.local_id().as_bytes().to_vec())?;
-        let initiator_limits = client_limits.as_ref().unwrap_or(&server_limits);
         let _negotiated = timeout(
             TEST_TIMEOUT,
             run_native_initiator_handshake_without_trace(
                 &connection,
-                initiator_limits,
+                &server_limits,
                 &hs,
                 &local_peer,
             ),
@@ -686,13 +653,9 @@ fn assert_output_stall_close(
     }
 }
 
-/// V12 F-501: a multi-frame `RequestResponse` trickle reader cannot stretch a
-/// 200-frame response to `200 × 250 ms = 50 s`. `WriteBudget` bounds the first
-/// response and frees its `FrameGate` grant; a second trickle closes the
-/// connection neutrally with `CloseOutcome::OUTPUT_STALL`.
+/// The stream resets and releases its output even if each frame meets its deadline.
 #[tokio::test]
-async fn request_response_trickle_reader_bounded_and_repeat_closes_with_output_stall(
-) -> Result<(), BoxError> {
+async fn request_response_trickle_reader_releases_output() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
     let limits = ZakuraLocalLimits::from_config(&Config::default());
     let service = Arc::new(BulkRequestService::new(
@@ -739,48 +702,24 @@ async fn request_response_trickle_reader_bounded_and_repeat_closes_with_output_s
         started.elapsed()
     );
 
-    // Episode 1 releases output memory and keeps the connection open.
     await_until(
-        "output gate returns to 0 after Episode 1",
+        "output gate returns to 0 after the timeout",
         TEST_TIMEOUT,
         || harness.handler.resources.usage().output_bytes() == 0,
     )
     .await?;
     assert!(
         harness.observer.outcomes().is_empty(),
-        "single stall episode must not close the connection"
+        "one timeout must not close the connection"
     );
-
-    // Request 2: repeat trickle -> Episode 2 closes the connection.
-    let (_send2, mut recv2) = harness.open_request(2).await?;
-    let closed = timeout(Duration::from_secs(5), async {
-        loop {
-            match recv2.read_chunk(8 * 1024).await {
-                Ok(Some(_)) => tokio::time::sleep(Duration::from_millis(180)).await,
-                Ok(None) | Err(_) => break harness.connection.closed().await,
-            }
-        }
-    })
-    .await?;
-
-    await_until("server tears down after Episode 2", TEST_TIMEOUT, || {
-        harness.handler.resources.usage().output_bytes() == 0
-            && harness.handler.resources.usage().owners.total() == 0
-            && !harness.observer.outcomes().is_empty()
-    })
-    .await?;
-    assert_output_stall_close(&harness.observer, &closed);
 
     harness.shutdown().await;
     Ok(())
 }
 
-/// Silent non-reader `RequestResponse` churn closes with
-/// `CloseOutcome::OUTPUT_STALL` on the second distinct stall episode and frees
-/// both `FrameGate` output grants and stream permits.
+/// Repeated timeouts release the output grant and permit for each response.
 #[tokio::test]
-async fn request_response_silent_non_reader_churn_closes_and_frees_resources(
-) -> Result<(), BoxError> {
+async fn repeated_response_timeouts_reset_only_the_stream() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
     let limits = ZakuraLocalLimits::from_config(&Config::default());
     let service = Arc::new(BulkRequestService::new(
@@ -797,50 +736,32 @@ async fn request_response_silent_non_reader_churn_closes_and_frees_resources(
     )
     .await?;
 
-    // Request 1: silent non-reader -> times out (Episode 1), releases output + permit.
-    let (_s1, mut r1) = harness.open_request(1).await?;
-    await_until("server charges output for Request 1", TEST_TIMEOUT, || {
-        harness.handler.resources.usage().output_bytes() > 0
-    })
-    .await?;
-    await_until(
-        "Request 1 times out and frees output + permit",
-        TEST_TIMEOUT,
-        || {
+    for id in 1..=3 {
+        let (_send, mut recv) = harness.open_request(id).await?;
+        await_until("server charges response output", TEST_TIMEOUT, || {
+            harness.handler.resources.usage().output_bytes() > 0
+        })
+        .await?;
+        await_until("timeout frees output and permit", TEST_TIMEOUT, || {
             harness.handler.resources.usage().output_bytes() == 0
                 && harness.handler.resources.usage().owners.total() == 0
-        },
-    )
-    .await?;
-    assert!(harness.observer.outcomes().is_empty());
-    // Stream 1 was reset neutrally.
-    assert!(matches!(
-        r1.read_to_end(usize::MAX).await,
-        Err(zakura_quic::ReadToEndError::Read(
-            zakura_quic::ReadError::Reset(code)
-        )) if code == VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL)
-    ));
-
-    // Request 2: second silent non-reader -> Episode 2 closes the connection.
-    let (_s2, _r2) = harness.open_request(2).await?;
-    let closed = timeout(Duration::from_secs(5), harness.connection.closed()).await?;
-    await_until("server releases all resources", TEST_TIMEOUT, || {
-        harness.handler.resources.usage().output_bytes() == 0
-            && harness.handler.resources.usage().owners.total() == 0
-            && !harness.observer.outcomes().is_empty()
-    })
-    .await?;
-    assert_output_stall_close(&harness.observer, &closed);
+        })
+        .await?;
+        assert!(matches!(
+            recv.read_to_end(usize::MAX).await,
+            Err(zakura_quic::ReadToEndError::Read(
+                zakura_quic::ReadError::Reset(code)
+            )) if code == VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL)
+        ));
+        assert!(harness.connection.close_reason().is_none());
+    }
 
     harness.shutdown().await;
     Ok(())
 }
 
-/// Pure-serving persistent streams close on the second distinct stall episode
-/// for both silent non-readers and trickle readers, releasing output grants.
 #[tokio::test]
-async fn persistent_stream_silent_and_trickle_non_readers_close_and_release_output(
-) -> Result<(), BoxError> {
+async fn persistent_timeouts_release_output_and_keep_connection_open() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
 
     for (idx, trickle) in [false, true].into_iter().enumerate() {
@@ -853,7 +774,6 @@ async fn persistent_stream_silent_and_trickle_non_readers_close_and_release_outp
             0,
             300,
             1_000,
-            true,
         ));
         let seed =
             96_120_u64 + u64::try_from(idx).expect("two-element bool slice index fits in u64") * 10;
@@ -866,63 +786,30 @@ async fn persistent_stream_silent_and_trickle_non_readers_close_and_release_outp
         )
         .await?;
 
-        // Session 1: silent or trickle -> times out (Episode 1), connection stays open.
-        let (_s1, mut r1) = harness.open_persistent(PERSIST_KIND).await?;
-        if trickle {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                match timeout(Duration::from_secs(2), r1.read_chunk(8 * 1024)).await? {
-                    Ok(Some(_)) => tokio::time::sleep(Duration::from_millis(180)).await,
-                    Ok(None) | Err(_) => break,
+        for round in 1..=2 {
+            let (_send, mut recv) = harness.open_persistent(PERSIST_KIND).await?;
+            if trickle {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    match timeout(Duration::from_secs(2), recv.read_chunk(8 * 1024)).await? {
+                        Ok(Some(_)) => tokio::time::sleep(Duration::from_millis(180)).await,
+                        Ok(None) | Err(_) => break,
+                    }
                 }
             }
-        }
-        await_until(
-            "Session 1 hits WriteTimeout and frees output",
-            TEST_TIMEOUT,
-            || {
-                service.write_timeouts.load(Ordering::SeqCst) >= 1
+            await_until("session times out and frees output", TEST_TIMEOUT, || {
+                service.write_timeouts.load(Ordering::SeqCst) >= round
                     && harness.handler.resources.usage().output_bytes() == 0
-            },
-        )
-        .await?;
-        assert!(
-            harness.observer.outcomes().is_empty(),
-            "trickle={trickle}: Episode 1 must keep the connection open"
-        );
-
-        // Session 2: repeat stall -> Episode 2 closes connection with OUTPUT_STALL.
-        let (_s2, mut r2) = harness.open_persistent(PERSIST_KIND).await?;
-        if trickle {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                match timeout(Duration::from_secs(2), r2.read_chunk(8 * 1024)).await? {
-                    Ok(Some(_)) => tokio::time::sleep(Duration::from_millis(180)).await,
-                    Ok(None) | Err(_) => break,
-                }
-            }
+            })
+            .await?;
+            assert!(harness.connection.close_reason().is_none());
         }
-        let closed = timeout(Duration::from_secs(5), harness.connection.closed()).await?;
-        await_until(
-            "server releases all output after Episode 2",
-            TEST_TIMEOUT,
-            || {
-                harness.handler.resources.usage().output_bytes() == 0
-                    && harness.handler.resources.usage().owners.total() == 0
-                    && !harness.observer.outcomes().is_empty()
-            },
-        )
-        .await?;
-        assert_output_stall_close(&harness.observer, &closed);
 
         harness.shutdown().await;
     }
     Ok(())
 }
 
-/// A conformant single regulation pause — even affecting two concurrent streams
-/// simultaneously — coalesces into one stall episode and keeps the connection
-/// open so subsequent responses succeed normally.
 #[tokio::test]
 async fn conformant_single_regulation_pause_stays_open() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
@@ -941,9 +828,6 @@ async fn conformant_single_regulation_pause_stays_open() -> Result<(), BoxError>
     )
     .await?;
 
-    // Two concurrent requests stall during the same single pause -> coalesced
-    // into Episode 1. Wait until both are admitted and holding output before
-    // waiting for them to time out.
     let (_s1a, mut r1a) = harness.open_request(1).await?;
     let (_s1b, mut r1b) = harness.open_request(2).await?;
     await_until(
@@ -968,7 +852,7 @@ async fn conformant_single_regulation_pause_stays_open() -> Result<(), BoxError>
     assert!(r1b.read_to_end(usize::MAX).await.is_err());
     assert!(
         harness.observer.outcomes().is_empty(),
-        "concurrent timeouts from one pause must coalesce into a single episode"
+        "concurrent timeouts must leave the connection open"
     );
 
     // Peer resumes normal reading: Request 3 succeeds in full.
@@ -1002,7 +886,6 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
         0,
         60 * 1024,
         true,
-        true,
     ));
     let low = Arc::new(ServingPersistentService::with_options(
         "low-prio-test",
@@ -1014,7 +897,6 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
         0,
         60 * 1024,
         true,
-        true,
     ));
     // Keep an unrelated stream blocked on peer flow control throughout the test.
     let isolated = Arc::new(ServingPersistentService::new(
@@ -1025,7 +907,6 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
         -10,
         500,
         16 * 1024,
-        false,
     ));
     // Give the drained streams room for several 256 KiB write-ahead batches.
     // A 128 KiB stream window can stall the high-priority writer on peer
@@ -1068,11 +949,7 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
     })
     .await?;
 
-    // Open LOW_PRIO sessions sequentially while HIGH_PRIO continuously
-    // saturates the 64 KiB send window (and ISOLATED holds MAX_STREAM_DATA),
-    // confirming that LOW_PRIO genuinely hits repeated write timeouts (>= 3)
-    // yet `OutputStallMachine` classifies them as `LocalPriorityStarvation`
-    // via `SendStream::is_send_window_starved()` and keeps the connection open.
+    // Keep the high-priority stream moving through three low-priority timeouts.
     let mut low_streams = Vec::new();
     for round in 1..=3 {
         let (ls, mut lr) = harness.open_persistent(LOW_PRIO_KIND).await?;
@@ -1118,103 +995,9 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
     Ok(())
 }
 
-/// C1 regression: a hostile peer advertising a tiny `idle_timeout_millis`
-/// shorter than the stream write timeout cannot force Episode 1 to decay before
-/// Episode 2 triggers, because `OutputStallMachine` uses our local
-/// `quic_idle_timeout`.
+/// Record the failure before dropping the frame claim cancels the session.
 #[tokio::test]
-async fn peer_advertising_short_idle_timeout_cannot_evade_repeat_stall_close(
-) -> Result<(), BoxError> {
-    let _guard = zakura_test::init();
-    let server_limits = ZakuraLocalLimits::from_config(&Config::default());
-    let mut client_limits = ZakuraLocalLimits::from_config(&Config::default());
-    // Negotiated `idle_timeout` (~399 ms) is shorter than the write timeout
-    // (450 ms) — mirroring a hostile peer advertising 9 s against a 10 s write
-    // timeout — while keepalives on a sibling stream keep `freshness_reaper`
-    // satisfied.
-    client_limits.keep_alive_interval = Duration::from_millis(80);
-    client_limits.quic_idle_timeout = Duration::from_millis(400);
-
-    let write_timeout = Duration::from_millis(450);
-    let stalled = Arc::new(ServingPersistentService::new(
-        "short-idle-stall-test",
-        PERSIST_KIND,
-        PERSIST_CAP,
-        StreamWritePolicy::Timeout(write_timeout),
-        0,
-        300,
-        1_000,
-        true,
-    ));
-    let sibling = Arc::new(EchoSiblingService::new());
-    let harness = ServerHarness::start_with_client_limits(
-        96_165,
-        vec![stalled.clone(), sibling],
-        server_limits,
-        Some(client_limits),
-        small_peer_quic_config(64 * 1024, 128 * 1024),
-        false,
-    )
-    .await?;
-
-    // Send keepalive frames on the sibling stream every 100 ms so
-    // `freshness_reaper` (399 ms) never fires.
-    let (mut sib_send, mut sib_recv) = harness.open_persistent(SIBLING_KIND).await?;
-    let keepalive_bytes = Frame {
-        message_type: 1,
-        flags: 0,
-        payload: b"ka".to_vec(),
-    }
-    .encode(16 * 1024)?;
-    let keepalive = tokio::spawn(async move {
-        let drain = tokio::spawn(async move {
-            let mut buf = [0u8; 256];
-            while let Ok(Some(_)) = sib_recv.read(&mut buf).await {}
-        });
-        loop {
-            if sib_send.write_all(&keepalive_bytes).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        drain.abort();
-    });
-
-    // Session 1: times out after ~450 ms (Episode 1).
-    let _s1 = harness.open_persistent(PERSIST_KIND).await?;
-    await_until("Session 1 hits WriteTimeout", TEST_TIMEOUT, || {
-        stalled.write_timeouts.load(Ordering::SeqCst) >= 1
-    })
-    .await?;
-    assert!(
-        harness.observer.outcomes().is_empty(),
-        "Episode 1 must keep the connection open"
-    );
-
-    // Session 2: even though negotiated `idle_timeout` (399 ms) < write_timeout
-    // (450 ms), our local `quic_idle_timeout` (150 s) keeps Episode 1 active so
-    // Episode 2 closes the connection with `CloseOutcome::OUTPUT_STALL`!
-    let _s2 = harness.open_persistent(PERSIST_KIND).await?;
-    let closed = timeout(Duration::from_secs(5), harness.connection.closed()).await?;
-    keepalive.abort();
-
-    await_until("server records OUTPUT_STALL close", TEST_TIMEOUT, || {
-        !harness.observer.outcomes().is_empty()
-    })
-    .await?;
-    assert_output_stall_close(&harness.observer, &closed);
-
-    harness.shutdown().await;
-    Ok(())
-}
-
-/// C2 regression: persistent services using `FrameWriteClaim` whose `Drop`
-/// cancels `stream_token` on write failure (`block_sync`, `header_sync`,
-/// `discovery`) MUST still report `WriteTimeout` to Pillar 2 before the claim
-/// drops, closing the connection on Episode 2 with `CloseOutcome::OUTPUT_STALL`.
-#[tokio::test]
-async fn cancelling_write_claim_reports_write_timeout_and_closes_on_repeat() -> Result<(), BoxError>
-{
+async fn cancelling_write_claim_preserves_session_timeout() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
     let limits = ZakuraLocalLimits::from_config(&Config::default());
     let service = Arc::new(ClaimedPersistentService::new(
@@ -1231,47 +1014,23 @@ async fn cancelling_write_claim_reports_write_timeout_and_closes_on_repeat() -> 
     )
     .await?;
 
-    // Episode 1: claimed frame write times out, `CancellingWriteClaim::Drop`
-    // cancels `stream_token`, yet Episode 1 is recorded before drop.
-    let _s1 = harness.open_persistent(CLAIM_KIND).await?;
-    await_until("claimed Session 1 hits WriteTimeout", TEST_TIMEOUT, || {
-        service.write_timeouts.load(Ordering::SeqCst) >= 1
-    })
-    .await?;
-    assert!(
-        harness.observer.outcomes().is_empty(),
-        "Episode 1 must keep the connection open"
-    );
-
-    // Episode 2: repeat claimed frame timeout closes with `CloseOutcome::OUTPUT_STALL`.
-    let _s2 = harness.open_persistent(CLAIM_KIND).await?;
-    let closed = timeout(Duration::from_secs(5), harness.connection.closed()).await?;
-    await_until(
-        "claimed Episode 2 releases output and records OUTPUT_STALL",
-        TEST_TIMEOUT,
-        || {
-            harness.handler.resources.usage().output_bytes() == 0
-                && !harness.observer.outcomes().is_empty()
-        },
-    )
-    .await?;
-    assert_output_stall_close(&harness.observer, &closed);
+    for round in 1..=2 {
+        let _stream = harness.open_persistent(CLAIM_KIND).await?;
+        await_until("claimed session records timeout", TEST_TIMEOUT, || {
+            service.write_timeouts.load(Ordering::SeqCst) >= round
+                && harness.handler.resources.usage().output_bytes() == 0
+        })
+        .await?;
+        assert!(harness.connection.close_reason().is_none());
+    }
 
     harness.shutdown().await;
     Ok(())
 }
 
-/// An opted-out service (`Service::close_connection_on_output_stall() == false`,
-/// matching `tx-relay` #2887) isolates its stalled sessions: repeated stream
-/// write timeouts keep the shared QUIC connection and sibling streams alive.
 #[tokio::test]
-async fn non_escalating_service_keeps_connection_and_sibling_alive_across_repeated_stalls(
-) -> Result<(), BoxError> {
+async fn repeated_session_timeouts_keep_sibling_alive() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
-
-    // End-to-end QUIC test with an isolated service (`escalate = false`) beside
-    // a healthy sibling stream. (The production `TxRelayService` opt-out itself
-    // is asserted directly inside `tx_relay::service_tests`.)
     let limits = ZakuraLocalLimits::from_config(&Config::default());
     let isolated = Arc::new(ServingPersistentService::new(
         "isolated-relay-test",
@@ -1281,7 +1040,6 @@ async fn non_escalating_service_keeps_connection_and_sibling_alive_across_repeat
         0,
         300,
         1_000,
-        false,
     ));
     let sibling = Arc::new(EchoSiblingService::new());
     // Stream window (64 KiB) << connection window (4 MiB) so stalling the
@@ -1298,8 +1056,6 @@ async fn non_escalating_service_keeps_connection_and_sibling_alive_across_repeat
     let (mut sib_send, mut sib_recv) = harness.open_persistent(SIBLING_KIND).await?;
     let mut stalled_streams = Vec::new();
 
-    // Trigger 3 distinct write-timeout episodes (past REPEAT_STALL_EPISODES = 2)
-    // on the isolated service.
     for round in 1..=3 {
         let stream = harness.open_persistent(ISOLATED_KIND).await?;
         stalled_streams.push(stream);
@@ -1340,21 +1096,14 @@ async fn non_escalating_service_keeps_connection_and_sibling_alive_across_repeat
     Ok(())
 }
 
-/// Connection-wide zero-progress send-stall watchdog closes a peer stuck on
-/// `MAX_DATA` even when the stalled stream uses `StreamWritePolicy::UntilCancelled`
-/// and the peer keeps sending inbound keepalive frames to defeat `freshness_reaper`,
-/// releasing both `FrameGate` grants and `MemoryPool` leases.
+/// Simulate 61 s without ACKs after the peer exhausts its connection window.
+/// The handler must release the output grant and memory leases even though
+/// the stream itself has no write deadline.
 #[tokio::test]
-async fn zero_window_max_data_watchdog_closes_and_releases_memory_pool_leases(
-) -> Result<(), BoxError> {
+async fn queued_output_without_acks_closes_and_releases_memory_pool_leases() -> Result<(), BoxError>
+{
     let _guard = zakura_test::init();
-    let mut limits = ZakuraLocalLimits::from_config(&Config::default());
-    // Short negotiated Zakura `idle_timeout` (~1.5 s) caps
-    // `connection_send_stall_timeout` at ~1.5 s so this real-QUIC test
-    // completes quickly while QUIC's transport idle timeout stays 150 s and
-    // inbound keepalive frames prevent `freshness_reaper` from firing.
-    limits.keep_alive_interval = Duration::from_millis(200);
-    limits.quic_idle_timeout = Duration::from_millis(1_500);
+    let limits = ZakuraLocalLimits::from_config(&Config::default());
 
     let service = Arc::new(ServingPersistentService::new(
         "until-cancelled-serving",
@@ -1364,7 +1113,6 @@ async fn zero_window_max_data_watchdog_closes_and_releases_memory_pool_leases(
         0,
         500,
         1_000,
-        true,
     ));
     // Connection window (64 KiB) < stream window (256 KiB) so the server
     // exhausts connection-level `MAX_DATA` and emits `DATA_BLOCKED`.
@@ -1386,29 +1134,18 @@ async fn zero_window_max_data_watchdog_closes_and_releases_memory_pool_leases(
         "admitted connection holds a Sessions lease in MemoryPool"
     );
 
-    // Open the `UntilCancelled` persistent stream and keep sending tiny inbound
-    // frames every 200 ms so `freshness_reaper` NEVER fires while we never read
-    // the server's outbound frames (triggering `DATA_BLOCKED`).
-    let (mut peer_send, _peer_recv) = harness.open_persistent(PERSIST_KIND).await?;
-    let keepalive_frame = Frame {
-        message_type: 1,
-        flags: 0,
-        payload: vec![0x55; 16],
-    }
-    .encode(64 * 1024)?;
-    let keepalive = tokio::spawn(async move {
-        loop {
-            if peer_send.write_all(&keepalive_frame).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    });
-
-    // Pillar 3 watchdog closes the connection with `CloseOutcome::OUTPUT_STALL`
-    // (not `idle_timeout`!).
+    let _stream = harness.open_persistent(PERSIST_KIND).await?;
+    await_until("server fills the connection window", TEST_TIMEOUT, || {
+        harness.connection.load().frame_rx.data_blocked > 0
+    })
+    .await?;
+    // Allow the final ACK to reach the load snapshot. Advance in one step
+    // so the peer cannot acknowledge any intervening keepalives.
+    tokio::time::sleep(3 * zakura_quic::LOAD_INTERVAL).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
     let closed = timeout(Duration::from_secs(6), harness.connection.closed()).await?;
-    keepalive.abort();
 
     await_until(
         "watchdog teardown releases FrameGate and MemoryPool leases",
@@ -1429,8 +1166,6 @@ async fn zero_window_max_data_watchdog_closes_and_releases_memory_pool_leases(
     Ok(())
 }
 
-/// Legitimate peer cancellation via `STOP_SENDING` must NOT count as an output
-/// stall even when repeated more than `REPEAT_STALL_EPISODES` times.
 #[tokio::test]
 async fn legitimate_stop_sending_never_counts_as_output_stall() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
@@ -1449,8 +1184,6 @@ async fn legitimate_stop_sending_never_counts_as_output_stall() -> Result<(), Bo
     )
     .await?;
 
-    // Cancel 4 consecutive in-flight responses via `STOP_SENDING` (well above
-    // `REPEAT_STALL_EPISODES = 2`).
     for req_id in 1..=4_u64 {
         let (_send, mut recv) = harness.open_request(req_id).await?;
         await_until("server starts writing response", TEST_TIMEOUT, || {

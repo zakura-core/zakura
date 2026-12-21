@@ -798,18 +798,6 @@ pub trait Service: fmt::Debug + Send + Sync + 'static {
         false
     }
 
-    /// Return whether repeated outbound write timeouts on this service's
-    /// streams escalate to closing the shared QUIC connection with
-    /// [`super::CloseOutcome::OUTPUT_STALL`].
-    ///
-    /// Defaults to `true`. Services that isolate a stalled peer by retiring
-    /// and parking only their own session — so one stalled service does not
-    /// tear down sibling services on the same connection — override this to
-    /// `false`.
-    fn close_connection_on_output_stall(&self) -> bool {
-        true
-    }
-
     /// Add a connected peer and spawn any per-stream work owned by this service.
     fn add_peer(&self, peer: Peer);
 

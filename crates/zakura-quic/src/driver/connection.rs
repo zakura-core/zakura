@@ -132,46 +132,11 @@ struct PendingWrite {
     reply: Option<oneshot::Sender<Result<(), WriteError>>>,
 }
 
-/// Consecutive `Writable` wakes where an earlier sibling exhausted the send
-/// window and re-blocked this stream before reporting `is_send_window_starved`.
-///
-/// Requiring two consecutive wakes prevents a single coincidental batch where
-/// this stream actually hit its own `MAX_STREAM_DATA` (after which `quinn-proto`
-/// will not re-queue it in `connection_blocked`) from latching `true`.
-const SEND_WINDOW_STARVED_WAKES: u8 = 2;
-
+#[derive(Default)]
 struct SendState {
     writes: VecDeque<PendingWrite>,
     finish_after: bool,
     blocked_since: Option<Instant>,
-    /// Shared per-stream flag exposed by [`SendStream::is_send_window_starved`].
-    starved_on_send_window: Arc<AtomicBool>,
-    /// Consecutive `Writable` wakes where an earlier sibling both wrote and
-    /// blocked (`wrote && blocked`), leaving this stream blocked without writing.
-    /// Shadowed locally so healthy traffic performs zero redundant atomic stores.
-    starved_wakes: u8,
-}
-
-impl SendState {
-    fn new(starved_on_send_window: Arc<AtomicBool>) -> Self {
-        Self {
-            writes: VecDeque::new(),
-            finish_after: false,
-            blocked_since: None,
-            starved_on_send_window,
-            starved_wakes: 0,
-        }
-    }
-
-    fn set_starved_wakes(&mut self, wakes: u8) {
-        let was_starved = self.starved_wakes >= SEND_WINDOW_STARVED_WAKES;
-        let is_starved = wakes >= SEND_WINDOW_STARVED_WAKES;
-        self.starved_wakes = wakes;
-        if was_starved != is_starved {
-            self.starved_on_send_window
-                .store(is_starved, Ordering::Relaxed);
-        }
-    }
 }
 
 /// The windowed-max inbound stream rate from one peer (06 §8), sampled at
@@ -650,9 +615,7 @@ impl<S: UdpIo> ConnTask<S> {
         load.max_bidi_streams = self.limits.max_bidi_streams;
         load.udp_rx = stats.udp_rx;
         load.frame_rx = stats.frame_rx;
-        load.frame_tx = stats.frame_tx;
         load.acked_bytes = self.probe.acked_bytes();
-        load.bytes_in_flight = self.probe.live_in_flight();
         load.send_errors = self.counters.send_errors;
         load.path_sent_packets = stats.path.sent_packets;
         load.path_lost_packets = stats.path.lost_packets;
@@ -781,7 +744,11 @@ impl<S: UdpIo> ConnTask<S> {
             // A rebind is in progress (SOCK-9): drop what quinn-proto
             // produces; it counts as loss and gets retransmitted.
             self.blocked = None;
-            while self.poll_transmit_tracked(1).is_some() {
+            while self
+                .conn
+                .poll_transmit(now(), 1, &mut self.send_buf)
+                .is_some()
+            {
                 self.send_buf.clear();
             }
             return;
@@ -830,7 +797,10 @@ impl<S: UdpIo> ConnTask<S> {
         };
         for _ in 0..MAX_TRANSMITS_PER_WAKEUP {
             self.send_buf.clear();
-            let Some(transmit) = self.poll_transmit_tracked(max_segments) else {
+            let Some(transmit) = self
+                .conn
+                .poll_transmit(now(), max_segments, &mut self.send_buf)
+            else {
                 return;
             };
             // Quinn accounts a datagram as sent when polled and may round its
@@ -885,23 +855,6 @@ impl<S: UdpIo> ConnTask<S> {
         self.send_allowance
             .as_ref()
             .is_none_or(|allowance| bytes <= allowance.remaining)
-    }
-
-    /// Polls `quinn-proto` for the next transmit and adds its bytes to
-    /// `probe.live_in_flight` when it carries at least one ACK-eliciting frame
-    /// (excluding ACK-only and `CONNECTION_CLOSE` packets, which RFC 9002 never
-    /// counts in `bytes_in_flight` and never elicit an ACK to clear them).
-    fn poll_transmit_tracked(&mut self, max_segments: usize) -> Option<Transmit> {
-        let before = ack_eliciting_frames(&self.conn.stats().frame_tx);
-        let transmit = self
-            .conn
-            .poll_transmit(now(), max_segments, &mut self.send_buf)?;
-        let after = ack_eliciting_frames(&self.conn.stats().frame_tx);
-        if after > before {
-            // usize always fits in u64 on supported targets.
-            self.probe.add_live_in_flight(transmit.size as u64);
-        }
-        Some(transmit)
     }
 
     fn count_sent(&mut self, transmit: &Transmit) {
@@ -990,24 +943,8 @@ impl<S: UdpIo> ConnTask<S> {
         writable.sort_by_cached_key(|&id| {
             std::cmp::Reverse(self.conn.send_stream(id).priority().unwrap_or_default())
         });
-        // Only treat the connection's send window as exhausted when an earlier
-        // sibling both wrote bytes AND blocked (`wrote && blocked`), not when
-        // it simply finished a finite unblocked write.
-        let mut sibling_exhausted_window = false;
         for id in writable.drain(..) {
-            let (wrote, blocked) = self.serve_writer(id);
-            if wrote && blocked {
-                sibling_exhausted_window = true;
-            } else if !wrote && blocked {
-                if let Some(state) = self.sends.get_mut(&id) {
-                    if sibling_exhausted_window {
-                        let next = state.starved_wakes.saturating_add(1);
-                        state.set_starved_wakes(next);
-                    } else {
-                        state.set_starved_wakes(0);
-                    }
-                }
-            }
+            self.serve_writer(id);
         }
     }
 
@@ -1167,25 +1104,20 @@ impl<S: UdpIo> ConnTask<S> {
                 self.acceptors.push_back(reply);
                 self.serve_acceptors();
             }
-            ConnCmd::Write {
-                id,
-                data,
-                reply,
-                starved_on_send_window,
-            } => {
+            ConnCmd::Write { id, data, reply } => {
                 if let Some(&code) = self.stopped.get(&id) {
                     let _ = reply.send(Err(WriteError::Stopped(code)));
                     return;
                 }
                 self.sends
                     .entry(id)
-                    .or_insert_with(|| SendState::new(starved_on_send_window))
+                    .or_default()
                     .writes
                     .push_back(PendingWrite {
                         data,
                         reply: Some(reply),
                     });
-                let _ = self.serve_writer(id);
+                self.serve_writer(id);
             }
             ConnCmd::Finish { id } | ConnCmd::DropSend { id } => {
                 self.writable_handles.remove(&id);
@@ -1478,19 +1410,10 @@ impl<S: UdpIo> ConnTask<S> {
         }
     }
 
-    /// Attempts to push queued writes for `id` into `quinn-proto`.
-    ///
-    /// Returns `(wrote, blocked)`: `wrote` is `true` if at least one byte was
-    /// accepted by `quinn-proto` in this call (which also clears
-    /// `starved_on_send_window`), and `blocked` is `true` if the stream hit
-    /// `WriteError::Blocked`.
-    fn serve_writer(&mut self, id: StreamId) -> (bool, bool) {
+    fn serve_writer(&mut self, id: StreamId) {
         let Some(state) = self.sends.get_mut(&id) else {
-            return (false, false);
+            return;
         };
-        let mut wrote = false;
-        let mut blocked = false;
-        let mut failed: Option<WriteError> = None;
         while let Some(front) = state.writes.front_mut() {
             while !front.data.is_empty() {
                 let mut chunks = [mem::take(&mut front.data)];
@@ -1499,9 +1422,6 @@ impl<S: UdpIo> ConnTask<S> {
                 front.data = rest;
                 match result {
                     Ok(written) => {
-                        if written.bytes > 0 {
-                            wrote = true;
-                        }
                         // usize always fits in u64 on supported targets.
                         self.counters.accepted_send_bytes = self
                             .counters
@@ -1510,21 +1430,18 @@ impl<S: UdpIo> ConnTask<S> {
                     }
                     Err(quinn_proto::WriteError::Blocked) => {
                         // Flow control or the send window: wait for Writable.
-                        blocked = true;
-                        break;
+                        state.blocked_since.get_or_insert_with(now);
+                        return;
                     }
                     Err(quinn_proto::WriteError::Stopped(code)) => {
-                        failed = Some(WriteError::Stopped(code));
-                        break;
+                        self.fail_writes(id, WriteError::Stopped(code));
+                        return;
                     }
                     Err(quinn_proto::WriteError::ClosedStream) => {
-                        failed = Some(WriteError::ClosedStream);
-                        break;
+                        self.fail_writes(id, WriteError::ClosedStream);
+                        return;
                     }
                 }
-            }
-            if blocked || failed.is_some() {
-                break;
             }
             if let Some(since) = state.blocked_since.take() {
                 self.counters.send_blocked += now().saturating_duration_since(since);
@@ -1537,22 +1454,10 @@ impl<S: UdpIo> ConnTask<S> {
                 let _ = reply.send(Ok(()));
             }
         }
-        if wrote {
-            state.set_starved_wakes(0);
-        }
-        if blocked {
-            state.blocked_since.get_or_insert_with(now);
-            return (wrote, true);
-        }
-        if let Some(error) = failed {
-            self.fail_writes(id, error);
-            return (wrote, false);
-        }
         if state.finish_after {
             let _ = self.conn.send_stream(id).finish();
         }
         self.sends.remove(&id);
-        (wrote, false)
     }
 
     /// Handles the peer's STOP_SENDING: fails pending writes, keeps the code
@@ -1777,33 +1682,6 @@ fn end_reply(end: RecvEnd) -> ReadReply {
 }
 
 /// Answers a command after the connection closed.
-/// Total ACK-eliciting frames recorded in `FrameStats` (every QUIC frame type
-/// except `ACK` and `CONNECTION_CLOSE`, per RFC 9000 §12.4).
-fn ack_eliciting_frames(f: &quinn_proto::FrameStats) -> u64 {
-    f.ack_frequency
-        .saturating_add(f.crypto)
-        .saturating_add(f.data_blocked)
-        .saturating_add(f.datagram)
-        .saturating_add(u64::from(f.handshake_done))
-        .saturating_add(f.immediate_ack)
-        .saturating_add(f.max_data)
-        .saturating_add(f.max_stream_data)
-        .saturating_add(f.max_streams_bidi)
-        .saturating_add(f.max_streams_uni)
-        .saturating_add(f.new_connection_id)
-        .saturating_add(f.new_token)
-        .saturating_add(f.path_challenge)
-        .saturating_add(f.path_response)
-        .saturating_add(f.ping)
-        .saturating_add(f.reset_stream)
-        .saturating_add(f.retire_connection_id)
-        .saturating_add(f.stream_data_blocked)
-        .saturating_add(f.streams_blocked_bidi)
-        .saturating_add(f.streams_blocked_uni)
-        .saturating_add(f.stop_sending)
-        .saturating_add(f.stream)
-}
-
 fn reply_closed(cmd: ConnCmd, error: &ConnectionError) {
     match cmd {
         ConnCmd::OpenBi { reply } | ConnCmd::AcceptBi { reply } => {
@@ -2413,7 +2291,6 @@ mod tests {
             id: stream,
             data: Bytes::from(vec![0xAB; 32 * 1024]),
             reply: wreply,
-            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         });
         let mid = pair.task.load();
         assert!(mid.accepted_send_bytes > 0);
@@ -2725,7 +2602,6 @@ mod tests {
                 id,
                 data: Bytes::from(vec![5; GATED_WRITE]),
                 reply: oneshot::channel().0,
-                starved_on_send_window: Arc::new(AtomicBool::new(false)),
             });
         }
 
@@ -2832,7 +2708,6 @@ mod tests {
             id: unacked,
             data: Bytes::from_static(&[2; 4096]),
             reply,
-            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         });
 
         task.close(VarInt::from_u32(0), Bytes::from_static(b"test"));
@@ -2958,7 +2833,6 @@ mod tests {
                 id,
                 data: Bytes::from_static(b"x"),
                 reply,
-                starved_on_send_window: Arc::new(AtomicBool::new(false)),
             });
             assert_eq!(result.await.unwrap(), Err(WriteError::Stopped(code)));
             let close = match close_kind {
@@ -3017,14 +2891,12 @@ mod tests {
             id: stopped_id,
             data: Bytes::from_static(b"x"),
             reply,
-            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         });
         let (reply, live_write) = oneshot::channel();
         task.handle_cmd(ConnCmd::Write {
             id: live_id,
             data: Bytes::from_static(b"x"),
             reply,
-            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         });
         let _ = done_tx.send(());
         assert!(
@@ -3068,158 +2940,6 @@ mod tests {
         assert!(
             other.changed().await.is_err(),
             "the slot dropped with its handle"
-        );
-    }
-
-    /// High #2 regression: `is_send_window_starved` must NEVER latch `true`
-    /// when a stream hits its own `MAX_STREAM_DATA` in the same `Writable`
-    /// batch as a sibling that either finishes unblocked or hits its own
-    /// `MAX_STREAM_DATA`, while genuine multi-wake `send_window` starvation
-    /// behind a saturating sibling sets it `true` on wake #2.
-    #[tokio::test]
-    async fn serve_writable_does_not_latch_starved_on_max_stream_data_and_requires_two_wakes() {
-        let (mut client, mut task) = client_task();
-        let mut transport = quinn_proto::TransportConfig::default();
-        transport.stream_receive_window(VarInt::from_u32(16 * 1024));
-        transport.receive_window(VarInt::from_u32(256 * 1024));
-        let mut server = server_endpoint_with(transport);
-        let mut accepted = None;
-        pump(&mut client, &mut task, &mut server, &mut accepted);
-
-        let (reply, opened_h) = oneshot::channel();
-        task.handle_cmd(ConnCmd::OpenBi { reply });
-        let h_id = opened_h.await.unwrap().unwrap();
-        let (reply, opened_l) = oneshot::channel();
-        task.handle_cmd(ConnCmd::OpenBi { reply });
-        let l_id = opened_l.await.unwrap().unwrap();
-        task.handle_cmd(ConnCmd::SetPriority {
-            id: h_id,
-            priority: 10,
-        });
-        task.handle_cmd(ConnCmd::SetPriority {
-            id: l_id,
-            priority: -10,
-        });
-
-        let h_starved = Arc::new(AtomicBool::new(false));
-        let l_starved = Arc::new(AtomicBool::new(false));
-
-        // Fill `L`'s 16 KiB `MAX_STREAM_DATA` window and leave 16 KiB queued
-        // behind it while `send_window` remains large (uncongested).
-        task.handle_cmd(ConnCmd::Write {
-            id: l_id,
-            data: Bytes::from(vec![0x11; 32 * 1024]),
-            reply: oneshot::channel().0,
-            starved_on_send_window: Arc::clone(&l_starved),
-        });
-        pump(&mut client, &mut task, &mut server, &mut accepted);
-        assert!(
-            !l_starved.load(Ordering::Relaxed),
-            "initial MAX_STREAM_DATA block must not mark L starved"
-        );
-
-        // Sub-case A: `H` writes a small finite burst (finishing unblocked) in
-        // the same `serve_writable` batch as `L` hitting `L`'s `MAX_STREAM_DATA`.
-        task.sends
-            .entry(h_id)
-            .or_insert_with(|| SendState::new(Arc::clone(&h_starved)))
-            .writes
-            .push_back(PendingWrite {
-                data: Bytes::from(vec![0x22; 4 * 1024]),
-                reply: None,
-            });
-        task.serve_writable(&mut vec![l_id, h_id]);
-        assert!(
-            !l_starved.load(Ordering::Relaxed),
-            "finite unblocked sibling must not mark MAX_STREAM_DATA-blocked L as starved"
-        );
-
-        // Sub-case B: `H` hits `H`'s OWN `MAX_STREAM_DATA` (`wrote && blocked`)
-        // in the same `serve_writable` batch as `L` hitting `L`'s `MAX_STREAM_DATA`.
-        // Wake #1 leaves `starved_wakes == 1 < 2`, so `L` stays `false`, and
-        // because `quinn-proto` does not put `L` into `connection_blocked`,
-        // subsequent fast transfers on `H` NEVER trigger wake #2 on `L`.
-        task.sends
-            .entry(h_id)
-            .or_insert_with(|| SendState::new(Arc::clone(&h_starved)))
-            .writes
-            .push_back(PendingWrite {
-                data: Bytes::from(vec![0x33; 32 * 1024]),
-                reply: None,
-            });
-        task.serve_writable(&mut vec![l_id, h_id]);
-        assert!(
-            !l_starved.load(Ordering::Relaxed),
-            "single coincidental batch must not latch L starved on MAX_STREAM_DATA"
-        );
-
-        // Drain `H` on the server across multiple rounds while leaving `L` unread.
-        for _ in 0..4 {
-            pump(&mut client, &mut task, &mut server, &mut accepted);
-            task.process_events();
-            if let Some((_, peer)) = accepted.as_mut() {
-                if let Ok(mut chunks) = peer.recv_stream(h_id).read(true) {
-                    while let Ok(Some(_)) = chunks.next(usize::MAX) {}
-                    let _ = chunks.finalize();
-                }
-            }
-            pump(&mut client, &mut task, &mut server, &mut accepted);
-            task.process_events();
-            task.handle_cmd(ConnCmd::Write {
-                id: h_id,
-                data: Bytes::from(vec![0x44; 12 * 1024]),
-                reply: oneshot::channel().0,
-                starved_on_send_window: Arc::clone(&h_starved),
-            });
-        }
-        pump(&mut client, &mut task, &mut server, &mut accepted);
-        task.process_events();
-        assert!(
-            !l_starved.load(Ordering::Relaxed),
-            "L blocked on its own MAX_STREAM_DATA must stay is_send_window_starved() == false"
-        );
-
-        // Sub-case C: genuine `send_window` starvation on a fresh stream `L2`
-        // (with full 16 KiB `MAX_STREAM_DATA` available!) behind a saturating
-        // `H` sets `L2`'s flag `true` once it loses >= 2 `Writable` wakes.
-        let (reply, opened_l2) = oneshot::channel();
-        task.handle_cmd(ConnCmd::OpenBi { reply });
-        let l2_id = opened_l2.await.unwrap().unwrap();
-        task.handle_cmd(ConnCmd::SetPriority {
-            id: l2_id,
-            priority: -10,
-        });
-        let l2_starved = Arc::new(AtomicBool::new(false));
-        task.set_limits(ConnLimits::default().with_send_window(4 * 1024));
-        task.handle_cmd(ConnCmd::Write {
-            id: h_id,
-            data: Bytes::from(vec![0x55; 64 * 1024]),
-            reply: oneshot::channel().0,
-            starved_on_send_window: Arc::clone(&h_starved),
-        });
-        task.handle_cmd(ConnCmd::Write {
-            id: l2_id,
-            data: Bytes::from(vec![0x66; 8 * 1024]),
-            reply: oneshot::channel().0,
-            starved_on_send_window: Arc::clone(&l2_starved),
-        });
-        for _ in 0..8 {
-            pump(&mut client, &mut task, &mut server, &mut accepted);
-            if let Some((_, peer)) = accepted.as_mut() {
-                if let Ok(mut chunks) = peer.recv_stream(h_id).read(true) {
-                    while let Ok(Some(_)) = chunks.next(usize::MAX) {}
-                    let _ = chunks.finalize();
-                }
-            }
-            pump(&mut client, &mut task, &mut server, &mut accepted);
-            task.process_events();
-            if l2_starved.load(Ordering::Relaxed) {
-                break;
-            }
-        }
-        assert!(
-            l2_starved.load(Ordering::Relaxed),
-            "genuine send_window starvation over >= 2 Writable wakes must report true"
         );
     }
 }

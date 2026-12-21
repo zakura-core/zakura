@@ -233,29 +233,3 @@ async fn moves_between_two_nodes(b_starts_on: bool) -> Result<(), BoxError> {
     node_b.shutdown().await;
     Ok(())
 }
-
-/// `tx-relay` isolates stalled peers by retiring and parking only its own
-/// session (#2887), so it must opt out of connection-level output-stall
-/// escalation for both of its streams.
-#[tokio::test]
-async fn tx_relay_opts_out_of_connection_output_stall_escalation() -> Result<(), BoxError> {
-    use super::wire::{TX_RELAY_DATA_KIND, TX_RELAY_STATE_KIND};
-    use crate::zakura::ServiceRegistry;
-
-    let (pool_handle, _inbox) = pool_port();
-    let custom = tx_relay_service(
-        pool_handle,
-        memory_pool(),
-        Arc::new(|_| true),
-        &Default::default(),
-        Default::default(),
-    );
-    assert!(
-        !custom.service.close_connection_on_output_stall(),
-        "TxRelayService must opt out of connection-level output-stall closure"
-    );
-    let registry = ServiceRegistry::new(vec![custom.service])?;
-    assert!(!registry.close_connection_on_output_stall(TX_RELAY_DATA_KIND));
-    assert!(!registry.close_connection_on_output_stall(TX_RELAY_STATE_KIND));
-    Ok(())
-}

@@ -124,16 +124,23 @@ impl PayloadChain {
         Ok(block)
     }
 
-    /// Mines `tx`, which pays `fee` zatoshis, in a block from an empty template without
-    /// sending it to the mempool, so only consensus rules check its fee, and checks that
-    /// the node accepts the block as a proposal and as a submission.
-    async fn mine_directly(&mut self, tx: &Transaction, fee: u64) -> Result<Block> {
+    /// Mines the transactions directly in an empty template, without submitting
+    /// them through the mempool or the RPC retry queue.
+    async fn mine_directly(&mut self, txs: &[&Transaction]) -> Result<Block> {
         let template = self.node.template().await?;
         assert!(
             template.transactions().is_empty(),
             "the template has no transactions"
         );
-        let block = with_paid_transaction(&template, &self.net, &self.key, tx, fee)?;
+        let mut fees = 0;
+        for tx in txs {
+            let deltas = &tx.v7_fields().expect("v7").value_deltas;
+            fees += u64::try_from(-i64::from(deltas.fee))?;
+        }
+        let block = template_block_with_coinbase(&template, &self.net, |coinbase| {
+            collect_fee(coinbase, &self.key, fees)
+        })?;
+        let block = with_appended(&template, block, txs);
         assert_eq!(
             self.node.rpc.propose(&block).await?,
             BlockProposalResponse::Valid
@@ -381,22 +388,7 @@ fn with_transaction(
     tx: &Transaction,
 ) -> Result<Block> {
     let block = proposal_block_from_template(template, BlockTemplateTimeSource::default(), net)?;
-    Ok(with_appended(template, block, tx))
-}
-
-/// Returns the block of `template`, which has no transactions, with `tx` appended and a
-/// coinbase that collects `tx`'s fee of `fee` zatoshis: it pays the ZIP 235 contribution
-/// and gives the rest to `key`, the miner.
-fn with_paid_transaction(
-    template: &BlockTemplateResponse,
-    net: &Network,
-    key: &TestKey,
-    tx: &Transaction,
-    fee: u64,
-) -> Result<Block> {
-    let block =
-        template_block_with_coinbase(template, net, |coinbase| collect_fee(coinbase, key, fee))?;
-    Ok(with_appended(template, block, tx))
+    Ok(with_appended(template, block, &[tx]))
 }
 
 /// Has the v7 `coinbase` of a block without other transactions collect `fee` zatoshis of
@@ -427,10 +419,16 @@ fn collect_fee(coinbase: &mut Transaction, key: &TestKey, fee: u64) -> Result<()
     Ok(())
 }
 
-/// Returns `block`, made from `template`, with `tx` appended and its header roots
+/// Returns `block`, made from `template`, with `txs` appended and its header roots
 /// recomputed for the changed transactions.
-fn with_appended(template: &BlockTemplateResponse, mut block: Block, tx: &Transaction) -> Block {
-    block.transactions.push(Arc::new(tx.clone()));
+fn with_appended(
+    template: &BlockTemplateResponse,
+    mut block: Block,
+    txs: &[&Transaction],
+) -> Block {
+    block
+        .transactions
+        .extend(txs.iter().map(|&tx| Arc::new(tx.clone())));
     let merkle_root: merkle::Root = block.transactions.iter().collect();
     let commitment = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
         &template.default_roots().chain_history_root(),
@@ -626,10 +624,7 @@ pub(crate) async fn opaque_payload_variant_is_mined_and_read_back_after_nu9_test
                     "{message}"
                 );
                 // A block may include the same transaction the mempool refused.
-                let deltas = &built.tx.v7_fields().expect("v7").value_deltas;
-                chain
-                    .mine_directly(&built.tx, u64::try_from(-i64::from(deltas.fee))?)
-                    .await?;
+                chain.mine_directly(&[&built.tx]).await?;
             }
             chain.assert_reads_back(built).await?;
             let fields = built
@@ -699,7 +694,7 @@ pub(crate) async fn opaque_payload_transaction_pays_for_its_payload_chunks_test(
         assert!(mempool(&chain.node).await?.is_empty());
 
         // A block holding the underpaying transaction is valid.
-        chain.mine_directly(&underpaying.tx, per_action).await?;
+        chain.mine_directly(&[&underpaying.tx]).await?;
         chain.assert_reads_back(&underpaying).await?;
 
         let coin = chain.coin().await?;
@@ -1034,8 +1029,11 @@ pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() 
             &Variant::Base,
             2,
         )?;
+        // An RPC submission can be retried after the rollback when NU9 becomes
+        // active again. Keep these spends out of that queue so the final spend
+        // tests whether the rollback released the coin.
         let first_nu9_block = chain
-            .mine(&[&mined_opaque_payloads.tx, &mined_base.tx])
+            .mine_directly(&[&mined_opaque_payloads.tx, &mined_base.tx])
             .await?;
 
         // A (4, 2) and a (4, 0) transaction wait in the mempool for the next block.
@@ -1106,9 +1104,8 @@ pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() 
         );
         assert!(mempool(&chain.node).await?.is_empty());
 
-        // The opaque payloads activation rule applies below NU9 again: a transaction for the next
-        // block, which commits to the NU8 branch ID, is rejected for carrying opaque payloads
-        // payloads.
+        // A transaction with the correct NU8 branch ID must still be rejected
+        // for carrying opaque payloads below NU9.
         let base_below_nu9 = chain.transfer(
             &[Source::Coin(&coins[4])],
             &[pay(&owner, Vec::new())],

@@ -1285,7 +1285,7 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
 fn compact_proposal_respects_the_transaction_limit() {
     use super::compact::Compact;
 
-    for (after_coinbase, eligible) in [(512, true), (513, false)] {
+    for (after_coinbase, eligible) in [(1_024, true), (1_025, false)] {
         let coding = Profile::W2
             .derive_coding(100_000, after_coinbase + 1)
             .unwrap();

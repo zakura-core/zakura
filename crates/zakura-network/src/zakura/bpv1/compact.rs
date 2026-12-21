@@ -52,8 +52,8 @@ impl Compact {
     /// Dense templates carry more hints and require more pool matches per part.
     /// Only proposers apply this cutoff. Receivers accept any valid layout.
     pub(super) fn should_propose(coding: &Coding) -> bool {
-        // Allow eight transactions per source part on average in a 64-part stripe.
-        const MAX_AFTER_COINBASE: u32 = 512;
+        // Allow 16 transactions per source part on average in a 64-part stripe.
+        const MAX_AFTER_COINBASE: u32 = 1_024;
         coding.tx_count <= MAX_AFTER_COINBASE + 1
             && Self::size(coding).is_some_and(|size| (size as u64) < coding.body_bytes)
     }

@@ -448,9 +448,9 @@ refuses the lease, the node skips reconstruction and continues network delivery.
 Both `[network.zakura.bpv1]` settings `compact_proposals` and
 `compact_reuse` default to false. Every version 3 node checks and forwards
 both formats. The proposer selects ordinary mode for empty bodies, templates
-with more than 512 transactions after the coinbase, oversized lists and
+with more than 1,024 transactions after the coinbase, oversized lists and
 extensions at least as large as the body. Receivers do not apply the
-512-transaction cutoff. The proposer also falls back to
+1,024-transaction cutoff. The proposer also falls back to
 ordinary mode if compact preparation fails. The implementation allows 5 ms
 for this optional pass, 1% of the 500 ms propagation target. It checks the
 clock every 64 transactions and after it validates the completed list.

@@ -120,63 +120,77 @@ fn opaque_payload_variant_activates_at_nu9() {
 fn verifier_checks_the_opaque_payload_variant_against_nu9() {
     let _init_guard = zakura_test::init();
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
-        let network = network_with_nu9();
-        block_requests_check_the_opaque_payload_variant(&network).await;
-        mempool_requests_check_the_opaque_payload_variant(&network).await;
+        // The same candidate height can be active, one block early, or on a
+        // network that never activates NU9.
+        let later = (NU9_HEIGHT + 1).unwrap();
+        let delayed = network_activating_nu9_at(Some(later));
+        let scheduled = network_with_nu9();
+        assert_inactive(&scheduled, NU8_HEIGHT).await;
+        assert_inactive(&delayed, NU9_HEIGHT).await;
+        assert_inactive(&network(), NU9_HEIGHT).await;
+
+        for (net, height) in [(&scheduled, NU9_HEIGHT), (&delayed, later)] {
+            block_requests_check_the_opaque_payload_variant(net, height).await;
+            mempool_requests_check_the_opaque_payload_variant(net, height).await;
+        }
     });
 }
 
-async fn block_requests_check_the_opaque_payload_variant(network: &Network) {
+async fn assert_inactive(network: &Network, height: Height) {
+    let base = &*SHIELDING_TO_IRONWOOD;
+    // An empty payload still selects variant 2. Use the correct branch ID
+    // so a branch mismatch cannot hide an early activation.
+    for len in [0, 1120] {
+        let tx = carrying_payloads(&base.tx, NetworkUpgrade::Nu8, len);
+        assert_eq!(
+            verify_in_block_on(network, tx.clone(), known_utxos(base), height).await,
+            Err(TransactionError::V7BundleNotActive(OPAQUE_PAYLOAD))
+        );
+        let verifier = Verifier::new_for_tests(
+            network,
+            service_fn(|_| async { unreachable!("an inactive bundle fails before any lookup") }),
+        );
+        let result = verifier
+            .oneshot(Request::Mempool {
+                transaction: tx.into(),
+                height,
+            })
+            .await;
+        assert_eq!(
+            result.map(|_| ()),
+            Err(TransactionError::V7BundleNotActive(OPAQUE_PAYLOAD))
+        );
+    }
+}
+
+async fn block_requests_check_the_opaque_payload_variant(network: &Network, height: Height) {
     let base = &*SHIELDING_AT_NU9;
     assert_eq!(
-        verify_in_block_on(network, base.tx.clone(), known_utxos(base), NU9_HEIGHT).await,
+        verify_in_block_on(network, base.tx.clone(), known_utxos(base), height).await,
         Ok(Some(15_000.try_into().expect("valid")))
-    );
-
-    let before = carrying_opaque_payloads(&SHIELDING_TO_IRONWOOD.tx, NetworkUpgrade::Nu8);
-    assert_eq!(
-        verify_in_block_on(
-            network,
-            before,
-            known_utxos(&SHIELDING_TO_IRONWOOD),
-            NU8_HEIGHT
-        )
-        .await,
-        Err(TransactionError::V7BundleNotActive(OPAQUE_PAYLOAD))
     );
 
     // A transaction for NU9 in the last NU8 block commits to the wrong branch ID.
     let after = carrying_opaque_payloads(&base.tx, NetworkUpgrade::Nu9);
     assert_eq!(
-        verify_in_block_on(network, after.clone(), known_utxos(base), NU8_HEIGHT).await,
+        verify_in_block_on(
+            network,
+            after.clone(),
+            known_utxos(base),
+            (height - 1).unwrap()
+        )
+        .await,
         Err(TransactionError::WrongConsensusBranchId)
     );
 
-    let error = verify_in_block_on(network, after, known_utxos(base), NU9_HEIGHT)
+    let error = verify_in_block_on(network, after, known_utxos(base), height)
         .await
         .expect_err("the fields were added after signing");
     assert!(is_signature_failure(&error), "{error:?}");
 }
 
-/// The mempool rejects the opaque payload variant before NU9 without a state lookup.
-async fn mempool_requests_check_the_opaque_payload_variant(network: &Network) {
+async fn mempool_requests_check_the_opaque_payload_variant(network: &Network, height: Height) {
     use zakura_test::mock_service::MockService;
-
-    let before = carrying_opaque_payloads(&SHIELDING_TO_IRONWOOD.tx, NetworkUpgrade::Nu8);
-    let verifier = Verifier::new_for_tests(
-        network,
-        service_fn(|_| async { unreachable!("an inactive bundle fails before any lookup") }),
-    );
-    let result = verifier
-        .oneshot(Request::Mempool {
-            transaction: before.into(),
-            height: NU8_HEIGHT,
-        })
-        .await;
-    assert_eq!(
-        result.map(|_| ()),
-        Err(TransactionError::V7BundleNotActive(OPAQUE_PAYLOAD))
-    );
 
     let base = &*SHIELDING_AT_NU9;
     let after = carrying_opaque_payloads(&base.tx, NetworkUpgrade::Nu9);
@@ -206,7 +220,7 @@ async fn mempool_requests_check_the_opaque_payload_variant(network: &Network) {
     let error = verifier
         .oneshot(Request::Mempool {
             transaction: after.into(),
-            height: NU9_HEIGHT,
+            height,
         })
         .await
         .map(|_| ())

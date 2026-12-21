@@ -19,8 +19,8 @@ use zakura_rt::collections::HashSet;
 
 use crate::zakura::tx_relay::machine::{
     CallId, CloseReason, Granted, PeerKey, RelayEffect, RelayMachine, SessionId, Unreserved,
-    Verdict, Violation, WaiterId, BASE_COOLDOWN, MAX_COOLDOWN, MAX_SERVES, PARK_COOLDOWN,
-    TRIED_PER_ENTRY,
+    Verdict, Violation, WaiterId, BASE_COOLDOWN, GRANT_MIN, HAVE_CREDIT, MAX_COOLDOWN, MAX_SERVES,
+    PARK_COOLDOWN, TRIED_PER_ENTRY,
 };
 
 /// The input a step answers, with what the record needs of it.
@@ -79,6 +79,8 @@ pub(crate) struct Open {
     pub(crate) serving: IndexSet<UnminedTxId>,
     /// Its peer's park ran when it opened, so it is refused at once.
     refused: bool,
+    /// `Have` entries the node granted its peer and the peer has not sent.
+    credit: usize,
 }
 
 /// What a granted reservation is used for.
@@ -172,6 +174,7 @@ impl Tracker {
                 sent,
                 serving,
                 refused,
+                credit: HAVE_CREDIT,
             },
         );
         let peers: IndexSet<PeerKey> = self.open.values().map(|open| open.peer).collect();
@@ -260,6 +263,18 @@ impl Tracker {
             Cause::Opened(session) => self.open.get(session).is_some_and(|open| open.refused),
             _ => false,
         };
+        // Whether a `Have` passes the credit the node granted, which closes
+        // it and spends nothing.
+        let overrun = match cause {
+            Cause::Have(session, ids) => self.open.get_mut(session).is_some_and(|open| {
+                let past = ids.len() > open.credit;
+                if !past {
+                    open.credit -= ids.len();
+                }
+                past
+            }),
+            _ => false,
+        };
         let mut parked = false;
         self.before(cause);
         if let Cause::Verdict(
@@ -338,6 +353,17 @@ impl Tracker {
                     let failed = matches!(effect, RelayEffect::FetchFailed { .. });
                     self.saw(if failed { "fetch failed" } else { "release" });
                 }
+                RelayEffect::Credit { session, add } => {
+                    let open = self
+                        .open
+                        .get_mut(session)
+                        .expect("a grant to a live session");
+                    let add = usize::try_from(*add).expect("small");
+                    assert!(add >= GRANT_MIN, "a grant carries at least GRANT_MIN");
+                    open.credit += add;
+                    assert!(open.credit <= HAVE_CREDIT, "a grant keeps the credit bound");
+                    self.saw("grant");
+                }
                 RelayEffect::Advert { session, id } => {
                     let told = self.open.get(session).map(|open| open.told.contains(id));
                     assert_eq!(told, Some(false), "an advert, never back to its source");
@@ -395,6 +421,19 @@ impl Tracker {
             assert_eq!(
                 parked, refused,
                 "a parked peer's session is refused at once"
+            );
+        }
+        if let Cause::Have(session, _) = cause {
+            let closed = effects.iter().any(|effect| {
+                *effect
+                    == RelayEffect::Close {
+                        session: *session,
+                        reason: CloseReason::Violation(Violation::CreditOverrun),
+                    }
+            });
+            assert_eq!(
+                closed, overrun,
+                "a Have closes exactly when it passes its credit"
             );
         }
         if let Cause::GetTxs(session, _) = cause {
@@ -559,6 +598,7 @@ impl Tracker {
                 Some(sender)
             }
             Cause::NotFound(sender, _) | Cause::GetTxs(sender, _) => Some(sender),
+            Cause::Have(sender, _) => Some(sender),
             Cause::Undecodable(sender) => Some(sender),
             _ => None,
         };

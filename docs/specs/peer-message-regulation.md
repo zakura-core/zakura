@@ -1100,21 +1100,21 @@ The ending closes the entire original range. The handler MUST requeue every unre
 that original range, not just the reported count. A retry policy MAY avoid this peer for the
 immediate retry.
 
-### Transaction relay — streams 9 and 10, version 2 (experimental)
+### Transaction relay — streams 9 and 10, version 3 (experimental)
 
-`tx-relay` uses capability bit 14 and two stream kinds negotiated together as one session. A node
+`tx-relay` uses capability bit 18 and two stream kinds negotiated together as one session. A node
 runs it only with the v2 stack and the pool core. The source is
 `crates/zakura-network/src/zakura/tx_relay/`, and its contract is the module docs of
-`tx_relay/machine.rs`.
+`tx_relay/machine.rs`. Discovery advertises it as `txrelay3`.
 
-Version 1 used capability bit 11, and its `Have` carried no fee. It is retired, and bit 11 is not
-reused. A version 1 node and a version 2 node open no `tx-relay` session, so they relay no
-transactions to each other over P2P v2.
+Version 1 used bit 11. Version 2 added fees on bit 14. Neither supports credit.
+A version 3 node opens no transaction relay session with either version.
+Other services negotiate independently.
 
 | Stream | Kind | Carries | Frame cap |
 |--------|------|---------|-----------|
 | Data | 9 | `Have` (2) and `Tx` (4) | 2,000,000 bytes plus 4 KiB |
-| State | 10 | `Hello` (1), `GetTxs` (3) and `NotFound` (5) | 4 KiB |
+| State | 10 | `Hello` (1), `GetTxs` (3), `NotFound` (5) and `HaveCredit` (6) | 4 KiB |
 
 Haves sit behind data in one flow control, so a peer learns of new transactions only as fast as it
 drains bodies. Wants never wait behind uploads. A `GetTxs` is answered on either stream: `Tx` on
@@ -1126,18 +1126,22 @@ before v5 carries 32 bytes of `0xFF` as its digest, as ZIP 239 defines for inven
 
 ```text
 MAX_TX_BYTES      = 2,000,000 bytes
-MAX_HAVE_ENTRIES   = 1,024
+MAX_HAVE_ENTRIES  = 1,024
 MAX_SERVES        = 16        requests this node serves at once, sent in its Hello, and the
                               most it asks of one peer at once
+HAVE_CREDIT       = 1,024     Have entries each side may send when a session opens, and the
+                              most ids a session holds for its peer
+GRANT_MIN         = 128       the fewest entries one HaveCredit adds
 ```
 
 | Message | Stream | Payload | Rule | Breach |
 |---------|--------|---------|------|--------|
 | `Hello` | State | requests served at once (`u16`), largest transaction accepted (`u32`) | First on the state stream, once. Served requests 1 to the table's maximum. Size at most `MAX_TX_BYTES`. | Close rows 4 and 5 |
-| `Have` | Data | 1 to 1,024 entries, each an exact id, the serialized size (`u32`) and the fee in zatoshis (`u64`) | Well formed. Each fee at most `MAX_MONEY`. Within the connection's `Have` byte rate. | Close rows 2 and 3 |
+| `Have` | Data | 1 to 1,024 entries, each an exact id, the serialized size (`u32`) and the fee in zatoshis (`u64`) | Well formed. Each fee at most `MAX_MONEY`. Within the connection's `Have` byte rate. Within the credit the receiver granted. | Close rows 2, 3 and 17 |
 | `GetTxs` | State | one exact id | Sent only after the receiver's `Hello`. Within the requests that `Hello` serves. No id outstanding twice. The receiver counts a request it serves until it starts writing the `Tx`. One it answers `NotFound` takes no place, since that answer is queued at once. | Close rows 6 to 8 |
 | `Tx` | Data | the requested id, then the body | Answers a request outstanding to that peer, once. Exactly the announced size, at most the requester's limit, hashes to the id, and decodes as one transaction. | Close rows 9 to 12 |
 | `NotFound` | State | the requested id | Answers a request outstanding to that peer | Close row 9 |
+| `HaveCredit` | State | entries added (`u32`), at least 1 | At least `GRANT_MIN`, and the sender's credit stays within `HAVE_CREDIT`, so a grant never adds more than the entries the sender spent. | Close rows 3 and 18 |
 
 A `Have` fee is the transaction's full fee as the sender's pool verified it, before the block's
 aggregate fee split. With the size, it lets a node rank a peer's transactions by advertised fee rate
@@ -1153,6 +1157,32 @@ wait.
 The receiver judges a `Tx` by its id and length before it decodes the body. It drops a late answer,
 one from a peer that started cooling, or one this node has no memory for, unread and without
 penalty. It fetches a transaction it dropped for memory again later.
+
+#### Have credit
+
+Each side starts a session holding `HAVE_CREDIT` entries of credit from its peer, without a
+message, so the first `Have` can go at once and be a full frame. Each `Have` entry spends one. The
+sender keeps whatever its credit doesn't cover queued, and sends it as grants arrive. Because the
+receiver counts each grant before it sends it and the streams are reliable, a conformant sender
+never sends more entries than its credit, and a `Have` past it closes the connection on row 17.
+
+The sender keeps queued adverts in insertion order and sends parents before children.
+When the peer announces a queued ID, the sender withdraws that advert without scanning
+the backlog. An advert that the sender already sent stays eligible for requests.
+
+The receiver counts one slot per distinct ID across pending offers, offers waiting for
+session admission or `Hello`, and new offers beside outstanding requests. Slots plus
+unused credit stay within `HAVE_CREDIT`. The receiver frees a slot when it drops the
+last reference to that ID. An ID already in the pool needs no slot.
+
+During cooldown the receiver keeps new offers and pauses requests. A new `Have` can
+overtake the previous request's `NotFound` on the other stream. The receiver ends the
+old request and keeps the newer offer in either arrival order. Both share one slot.
+The receiver resumes requests when the cooldown ends.
+
+When at least `GRANT_MIN` slots are free, the receiver grants all free slots in one
+message. It sends at most one grant per 250 ms per session. It never revokes credit.
+Each grant applies only to the session that carries it.
 
 #### Closes
 
@@ -1179,9 +1209,12 @@ one breach that ends the session before the connection.
 | 14 | A body that earned a second cooldown | Machine, `RepeatedCooldown` | Every session of the supplier | `tx-relay: repeated cooldown` |
 | 15 | A body that earned a cooldown while the cooldown table is full | Machine, `CooldownsFull` | Every session of the supplier | `tx-relay: cooldown table full` |
 | 16 | A stall: a request left unanswered for a deadline past the one it missed, or a peer that stopped reading until one of this node's writer queues filled or a write passed the transport's write deadline | Machine | The session only. The peer's next sessions are refused for 180 seconds, block sync's no-progress cooldown. A stall less than 180 seconds after the peer's previous park ended doubles that park, up to 1,440 seconds, whichever session stalls. A full park table parks nothing. | None. |
+| 17 | A `Have` with more entries than the credit this node granted, judged on the frames the routine merges as one | Machine, `CreditOverrun` | Connection | `tx-relay: protocol violation` |
+| 18 | A `HaveCredit` below `GRANT_MIN`, or one that takes the credit past `HAVE_CREDIT` | Session routine | Connection | `tx-relay: protocol violation` |
 
-Three rules are also stated where they bound without closing. The `Hello` row's cadence records an
-overrun and forwards the frame, so row 4 alone closes a second `Hello`. The `GetTxs` row's
+Four rules are also stated where they bound without closing. The `Hello` row's cadence records an
+overrun and forwards the frame, so row 4 alone closes a second `Hello`. The `HaveCredit` row's
+cadence does the same, so row 18 alone closes a grant outside the rule. The `GetTxs` row's
 `max_in_flight` of 16 sizes the stream's budget, and no transport check counts the requests, so
 row 8 alone closes one past it. No response precheck runs on these streams, so the transport admits
 every `Tx` and `NotFound` header, and row 9 alone closes an answer to nothing. A stall is not a
@@ -1189,6 +1222,9 @@ charge.
 
 - **Cadence**
   - `Hello`: capacity = 3, refill = 1 message / 300 seconds
+  - `HaveCredit`: capacity = 2,402, refill = 1 message / 125 ms, send interval 250 ms,
+    provisional. The grant rule, not the cadence, bounds a peer's grants: at most one per
+    `GRANT_MIN` entries this node sent it.
   - on_empty = record and forward (exhaustion is not a violation)
 - **Byte rate**
   - `Have`: 256,000 payload bytes a second, an opening allowance of 608,000 bytes (8,000
@@ -1206,11 +1242,11 @@ charge.
     peer holds above 5 costs an admitted body. Its requests also stay within 10,000,000 announced
     bytes, five of the largest, so a deadline never stretches past what 5 requests allow. Then
     the node-wide 500 undecided transactions the pool core holds
-  - requester's pending ids: at most 8,000 per session. Past 256 in a session, an id is taken
-    while sessions hold fewer than 64,000 pending records, or, if no session holds it yet, fewer
-    than 128,000, all provisional. A record counts until its session drops it. Ids a session
-    keeps before its `Hello` or the go count only against its own 8,000. The rest is dropped,
-    never a violation
+  - requester's pending ids: at most `HAVE_CREDIT` (1,024) credit slots per session, pending
+    or kept before its `Hello`, the go or the end of a cooldown, whatever other sessions hold. A
+    session's ids never take another's room, so an honest announcement is never dropped for
+    lack of it. A replacement session gets its own credit at once, so until the old session's
+    routine ends, one connection holds at most two sessions' credit, 2,048 ids
   - receiver: at most the requests its `Hello` serves, and one more closes, as row 8 says. Each
     request waits on its data writer as an id, and the writer builds the body from the pool as it
     is when it reaches it, so the data stream's output share bounds the bytes queued to the peer,

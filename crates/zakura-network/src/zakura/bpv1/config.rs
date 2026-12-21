@@ -116,9 +116,6 @@ impl HavePacing {
     }
 }
 
-/// Default limit of 8 transactions for each of the 64 source parts in a stripe.
-pub const DEFAULT_COMPACT_MAX_TRANSACTIONS: u32 = 512;
-
 /// How the proposer chooses and ranks holders for a solved block. The node's
 /// default is [`ZakuraBpv1Config`]'s, `Spread`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -149,13 +146,6 @@ pub struct ZakuraBpv1Config {
     pub compact_proposals: bool,
     /// Rebuild source parts from one core pool snapshot. Defaults to false.
     pub compact_reuse: bool,
-    /// Largest number of transactions after the coinbase in a compact proposal.
-    /// A larger template uses an ordinary proposal. Default: `512`.
-    ///
-    /// A receiver rebuilds a part only if it holds every transaction in it.
-    /// Dense blocks rarely meet that condition and carry the largest hints.
-    /// Temporary: experiments will replace this setting with a fixed rule.
-    pub compact_max_transactions: u32,
     /// Enable experimental proposer direct copies. Default: `false`.
     ///
     /// The session writer can enqueue a full stripe per peer before feedback
@@ -263,7 +253,6 @@ impl Default for ZakuraBpv1Config {
             enabled: true,
             compact_proposals: false,
             compact_reuse: false,
-            compact_max_transactions: DEFAULT_COMPACT_MAX_TRANSACTIONS,
             proposer_direct_copies: false,
             proposer_source_first_push: false,
             holder_policy: HolderPolicy::Spread,

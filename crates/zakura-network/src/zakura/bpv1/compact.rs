@@ -49,6 +49,15 @@ impl std::fmt::Debug for Compact {
 }
 
 impl Compact {
+    /// Dense templates carry more hints and require more pool matches per part.
+    /// Only proposers apply this cutoff. Receivers accept any valid layout.
+    pub(super) fn should_propose(coding: &Coding) -> bool {
+        // Allow eight transactions per source part on average in a 64-part stripe.
+        const MAX_AFTER_COINBASE: u32 = 512;
+        coding.tx_count <= MAX_AFTER_COINBASE + 1
+            && Self::size(coding).is_some_and(|size| (size as u64) < coding.body_bytes)
+    }
+
     pub(super) fn size(coding: &Coding) -> Option<usize> {
         let count = usize::try_from(coding.tx_count.checked_sub(1)?).ok()?;
         let leaves = usize::try_from(coding.total_parts()?).ok()?;

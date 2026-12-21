@@ -1527,14 +1527,11 @@ impl Bpv1Handle {
         let mut body_identity = compute_body_identity(tx_count, body_after_coinbase);
         let compact = self.node.compact_proposals.load(Ordering::Acquire)
             && lengths.len() == after_coinbase.len()
-            && tx_count - 1 <= self.node.config.compact_max_transactions
             && self
                 .node
                 .profile
                 .derive_coding(u64::try_from(body_after_coinbase.len()).ok()?, tx_count)
-                .ok()
-                .and_then(|coding| super::compact::Compact::size(&coding))
-                .is_some_and(|size| size < body_after_coinbase.len());
+                .is_ok_and(|coding| super::compact::Compact::should_propose(&coding));
         if compact {
             // Separate the cache and in-flight waiters across proposal mode changes.
             body_identity = blake3::derive_key("Zakura BPv1 compact template", &body_identity);

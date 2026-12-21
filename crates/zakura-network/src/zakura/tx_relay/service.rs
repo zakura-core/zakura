@@ -59,7 +59,8 @@ use crate::{
         transport::OrderedStreamFailure,
         wire_codec::{decode_frame, encode_frame},
         CloseOutcome, CloseRow, Frame, FrameGuard, FramedRecv, FramedSend, NeutralCause, Peer,
-        Service, SessionOpening, SessionPolicy, Stream, ZakuraConnId, ZakuraPeerId,
+        Service, ServicePeerDirection, SessionDemand, SessionOpening, SessionPolicy, Stream,
+        ZakuraConnId, ZakuraPeerId,
     },
 };
 
@@ -556,6 +557,23 @@ impl Service for TxRelayService {
         SessionPolicy {
             opening: SessionOpening::InitiatorOnly,
             reopen: true,
+        }
+    }
+
+    /// Defer retries so a parked session cannot renew the connection claim.
+    fn session_demand(
+        &self,
+        _conn_id: ZakuraConnId,
+        peer: &ZakuraPeerId,
+        _negotiated: u64,
+        _direction: ServicePeerDirection,
+    ) -> SessionDemand {
+        let peer = self.peer_key(peer);
+        let node = self.wiring.node.lock().expect("the node is never poisoned");
+        let now = Instant::now().saturating_duration_since(self.wiring.base);
+        match node.shared.reactor.parked_until(peer, now) {
+            Some(until) => SessionDemand::RetryAt(self.wiring.base + until),
+            None => SessionDemand::OpenNow,
         }
     }
 

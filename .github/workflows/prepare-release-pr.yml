@@ -368,8 +368,8 @@ jobs:
               "",
               "## Also updated",
               "",
-              f"- Config fixture regenerated: `{summary['fixture']}` "
-              "(stale generated fixtures removed).",
+              f"- Config fixture generated: `{summary['fixture']}` "
+              "(historical fixtures preserved).",
           ]
           if eos["floored"]:
               lines.append(

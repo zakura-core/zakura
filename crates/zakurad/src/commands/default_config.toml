@@ -2,13 +2,16 @@
 #
 # This file can be used as a skeleton for custom configs.
 #
-# Unspecified fields use default values. Optional fields are Some(field) if the
-# field is present and None if it is absent.
+# Default settings below are commented out so your node automatically picks up
+# updated defaults when you upgrade zakurad. Uncomment only the settings you
+# want to override. Unspecified fields use default values; optional fields are
+# Some(field) if the field is present and None if it is absent.
 #
-# This file is generated as an example using zakurad's current defaults.
-# You should set only the config options you want to keep, and delete the rest.
-# Only a subset of fields are present in the skeleton, since optional values
-# whose default is None are omitted.
+# `config_version` records which zakurad release generated this file. Keep it
+# at the top of the file; Zakura uses it to distinguish newly generated sparse
+# configs from older configs that wrote every default verbatim. Only a subset
+# of fields are shown in the skeleton, since optional values whose default is
+# None are omitted.
 #
 # The config format (including a complete list of sections and fields) is
 # documented here:

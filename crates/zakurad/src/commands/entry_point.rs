@@ -4,7 +4,7 @@ use clap::Parser;
 use eyre::Report;
 use std::{ffi::OsString, path::PathBuf};
 
-use crate::config::ZakuradConfig;
+use crate::config::{ConfigDiagnostic, ZakuradConfig};
 
 use super::ZakuradCmd;
 
@@ -86,15 +86,21 @@ impl EntryPoint {
 }
 
 impl EntryPoint {
-    /// Path to the command's configuration file
-    pub fn config_path(&self) -> Option<PathBuf> {
+    /// Path to the command's configuration file, together with any deprecation
+    /// diagnostic emitted while locating it.
+    pub(crate) fn resolve_config_path(&self) -> (Option<PathBuf>, Option<ConfigDiagnostic>) {
         match &self.config {
             // Use explicit `-c`/`--config` argument if passed
-            Some(cfg) => Some(cfg.clone()),
+            Some(cfg) => (Some(cfg.clone()), None),
 
             // Otherwise defer to the toplevel command's config path logic
-            None => self.cmd().config_path(),
+            None => self.cmd().resolve_config_path(),
         }
+    }
+
+    /// Path to the command's configuration file
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.resolve_config_path().0
     }
 
     /// Process the configuration after it has been loaded, potentially

@@ -6,15 +6,69 @@
 
 use std::{num::NonZeroU64, path::PathBuf};
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use zakura_rpc::config::mining::{default_miner_address, MinerAddressType};
 
 use crate::{components::With, BoxError};
 
 mod loader;
+mod migrations;
 mod retired_seed_ids;
 
 pub(crate) use retired_seed_ids::replace_retired_seed_ids;
+
+/// A loaded [`ZakuradConfig`] together with file provenance metadata and
+/// non-fatal startup diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedConfig {
+    /// The effective node configuration after applying file and environment overrides.
+    pub config: ZakuradConfig,
+
+    /// The SemVer `config_version` declared in the configuration file, if present.
+    pub config_version: Option<Version>,
+
+    /// Non-fatal configuration diagnostics to report at startup.
+    pub diagnostics: Vec<ConfigDiagnostic>,
+}
+
+/// A non-fatal configuration diagnostic emitted while loading configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigDiagnostic {
+    /// Category of this diagnostic.
+    pub kind: ConfigDiagnosticKind,
+
+    /// Flattened configuration key path (for example `"mempool.max_transaction_bytes"`),
+    /// if the diagnostic applies to a specific setting.
+    pub setting: Option<String>,
+
+    /// Human-readable warning naming the effective value and recommended operator action.
+    pub message: String,
+}
+
+/// Category of a [`ConfigDiagnostic`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
+pub enum ConfigDiagnosticKind {
+    /// A deprecated configuration source (such as `zebrad.toml` or `ZEBRA_*` env vars).
+    DeprecatedSource,
+
+    /// The configuration file declares a `config_version` newer than this binary.
+    NewerConfigVersion,
+
+    /// A configured setting has been removed and is ignored.
+    IgnoredSetting,
+
+    /// A configured setting uses a deprecated/renamed key name.
+    RenamedSetting,
+
+    /// A configured setting's runtime behavior changed in a newer release.
+    BehaviorChange,
+
+    /// An unstamped configuration file carries a value matching a historical default
+    /// that differs from the current release's default.
+    StaleDefault,
+}
 
 /// Centralized, case-insensitive suffix-based deny-list to ban setting config fields with
 /// environment variables if those config field names end with any of these suffixes.
@@ -55,7 +109,7 @@ fn is_sensitive_leaf_key(leaf_key: &str) -> bool {
 /// | macOS    | `$HOME/Library/Preferences`           | `/Users/Alice/Library/Preferences/zakura.toml` |
 /// | Windows  | `{FOLDERID_LocalAppData}`           | `C:\Users\Alice\AppData\Local\zakura.toml`     |
 #[derive(Clone, Default, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(try_from = "ZakuradConfigInput")]
 pub struct ZakuradConfig {
     /// Consensus configuration
     //
@@ -97,6 +151,53 @@ pub struct ZakuradConfig {
 
     /// zcashd-compat mode configuration.
     pub zcashd_compat: crate::components::zcashd_compat::Config,
+}
+
+/// Deserialization schema for [`ZakuradConfig`], accepting top-level
+/// `config_version` provenance metadata alongside the twelve config sections.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct ZakuradConfigInput {
+    /// Optional SemVer string recording which `zakurad` release generated the file.
+    config_version: Option<String>,
+    consensus: zakura_consensus::config::Config,
+    memory: zakura_network::zakura::memory::MemoryConfig,
+    metrics: crate::components::metrics::Config,
+    network: zakura_network::config::Config,
+    state: zakura_state::config::Config,
+    tracing: crate::components::tracing::Config,
+    sync: crate::components::sync::Config,
+    mempool: crate::components::mempool::Config,
+    rpc: zakura_rpc::config::rpc::Config,
+    mining: zakura_rpc::config::mining::Config,
+    health: crate::components::health::Config,
+    zcashd_compat: crate::components::zcashd_compat::Config,
+}
+
+impl TryFrom<ZakuradConfigInput> for ZakuradConfig {
+    type Error = String;
+
+    fn try_from(input: ZakuradConfigInput) -> Result<Self, Self::Error> {
+        if let Some(version) = input.config_version.as_deref() {
+            Version::parse(version)
+                .map_err(|error| format!("invalid config_version {version:?}: {error}"))?;
+        }
+
+        Ok(Self {
+            consensus: input.consensus,
+            memory: input.memory,
+            metrics: input.metrics,
+            network: input.network,
+            state: input.state,
+            tracing: input.tracing,
+            sync: input.sync,
+            mempool: input.mempool,
+            rpc: input.rpc,
+            mining: input.mining,
+            health: input.health,
+            zcashd_compat: input.zcashd_compat,
+        })
+    }
 }
 
 impl ZakuradConfig {
@@ -179,17 +280,35 @@ impl ZakuradConfig {
     /// - `ZAKURA_NETWORK__NETWORK=Testnet` sets `network.network = "Testnet"`
     /// - `ZAKURA_RPC__LISTEN_ADDR=127.0.0.1:8232` sets `rpc.listen_addr = "127.0.0.1:8232"`
     pub fn load(config_path: Option<PathBuf>) -> Result<Self, BoxError> {
-        Self::load_with_env_prefixes(config_path, &["ZEBRA", "ZAKURA"])
+        Ok(Self::load_with_diagnostics(config_path)?.config)
+    }
+
+    /// Loads the configuration from the conventional sources and returns any
+    /// non-fatal migration, deprecation, or stale-default diagnostics.
+    pub fn load_with_diagnostics(config_path: Option<PathBuf>) -> Result<LoadedConfig, BoxError> {
+        Self::load_with_diagnostics_and_env_prefixes(config_path, &["ZEBRA", "ZAKURA"])
     }
 
     /// Loads configuration using caller-provided environment variable prefixes.
     ///
     /// Prefixes are applied in order, so later prefixes override earlier prefixes.
+    #[allow(dead_code)]
     pub(crate) fn load_with_env_prefixes(
         config_path: Option<PathBuf>,
         env_prefixes: &[&str],
     ) -> Result<Self, BoxError> {
-        loader::load(config_path, env_prefixes)
+        Ok(Self::load_with_diagnostics_and_env_prefixes(config_path, env_prefixes)?.config)
+    }
+
+    /// Loads configuration and diagnostics using caller-provided environment
+    /// variable prefixes.
+    ///
+    /// Prefixes are applied in order, so later prefixes override earlier prefixes.
+    pub(crate) fn load_with_diagnostics_and_env_prefixes(
+        config_path: Option<PathBuf>,
+        env_prefixes: &[&str],
+    ) -> Result<LoadedConfig, BoxError> {
+        loader::load_with_diagnostics(config_path, env_prefixes)
     }
 }
 

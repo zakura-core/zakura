@@ -248,23 +248,39 @@ fn install_panic_hook(metadata_section: String) {
 /// nothing.
 #[allow(clippy::print_stderr, clippy::unwrap_in_result)]
 fn start(command: &EntryPoint) -> Result<(Arc<ZakuradConfig>, Tracing), Report> {
-    let config = match ZakuradConfig::load(command.config_path()) {
-        Ok(config) => config,
-        // Ignore errors loading the config for some commands.
-        Err(_e) if command.cmd().should_ignore_load_config_error() => Default::default(),
-        Err(e) => {
-            // The line break and the indentation after it are part of the message that
-            // `zakurad` has always printed.
-            eprintln!(
-                "error: Zakura could not load the provided configuration file and/or environment variables.\
-                 This might mean you are using a deprecated format of the file, or are attempting to
-                     configure deprecated or unknown fields via environment variables.\
-                 You can generate a valid config by running \"zakurad generate\", \
-                 and diff it against yours to examine any format inconsistencies."
-            );
-            return Err(eyre!("I/O operation failed: Configuration error: {e}"));
+    let (config_path, config, diagnostics) = if command.cmd().uses_config() {
+        let (config_path, path_diagnostic) = command.resolve_config_path();
+        match ZakuradConfig::load_with_diagnostics(config_path.clone()) {
+            Ok(loaded) => {
+                let mut diagnostics = Vec::with_capacity(
+                    loaded.diagnostics.len() + usize::from(path_diagnostic.is_some()),
+                );
+                if let Some(diagnostic) = path_diagnostic {
+                    diagnostics.push(diagnostic);
+                }
+                diagnostics.extend(loaded.diagnostics);
+                (config_path, loaded.config, diagnostics)
+            }
+            Err(e) => {
+                // The line break and the indentation after it are part of the message that
+                // `zakurad` has always printed.
+                eprintln!(
+                    "error: Zakura could not load the provided configuration file and/or environment variables.\
+                     This might mean you are using a deprecated format of the file, or are attempting to
+                         configure deprecated or unknown fields via environment variables.\
+                     You can generate a valid config by running \"zakurad generate\", \
+                     and diff it against yours to examine any format inconsistencies."
+                );
+                return Err(eyre!("I/O operation failed: Configuration error: {e}"));
+            }
         }
+    } else {
+        (None, ZakuradConfig::default(), Vec::new())
     };
+
+    for diagnostic in &diagnostics {
+        eprintln!("warning: {}", diagnostic.message);
+    }
 
     let mut config = command.process_config(config)?;
 
@@ -381,11 +397,18 @@ fn start(command: &EntryPoint) -> Result<(Arc<ZakuradConfig>, Tracing), Report> 
     if is_server {
         info!("{metadata_section}");
 
-        let config_path = command.config_path();
         if let Some(config_path) = &config_path {
             info!("Using config file at: {:?}", config_path);
         } else {
             info!("No config file provided, using default configuration");
+        }
+        for diagnostic in &diagnostics {
+            warn!(
+                kind = ?diagnostic.kind,
+                setting = diagnostic.setting.as_deref(),
+                "{}",
+                diagnostic.message
+            );
         }
         replace_retired_seed_ids(config_path.as_deref(), &mut config.network.zakura);
 

@@ -251,6 +251,20 @@ impl WantedIds {
         self.end_claim(id, generation, session, now, retry, true);
     }
 
+    /// `session`'s claim on `id` ends because its peer's quarter of
+    /// `Consumer::Tx` was full when the body arrived. Nothing about the id
+    /// changed, so it keeps its place in line and waits no delay: another
+    /// holder may claim it at once.
+    pub(crate) fn release_busy(
+        &mut self,
+        id: UnminedTxId,
+        generation: EntryGen,
+        session: SessionId,
+        now: Time,
+    ) {
+        self.end_claim(id, generation, session, now, false, false);
+    }
+
     /// `session`'s claim on `id` ends because the pool had no room. The id
     /// keeps its place in line: the backoff, not the id, waits.
     pub(crate) fn release_no_room(

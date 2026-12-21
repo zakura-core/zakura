@@ -1163,7 +1163,7 @@ impl StartCmd {
         let pool_port = (v2_p2p
             && pool_implementation == mempool::config::Implementation::Core
             && (config.network.zakura.tx_relay.enabled || config.network.zakura.bpv1.enabled))
-            .then(mempool::core::TxRelayPort::new);
+            .then(|| mempool::core::TxRelayPort::new(config.mempool.max_transaction_bytes));
         if v2_p2p
             && config.network.zakura.bpv1.enabled
             && config.network.zakura.bpv1.compact_reuse

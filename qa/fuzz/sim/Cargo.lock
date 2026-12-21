@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-quic"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "blake2b_simd",
  "bytes",
@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-rt"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "pin-project-lite",
  "rand 0.10.3",

@@ -769,7 +769,7 @@ async fn a_later_shared_coin_may_come_from_earlier_in_the_block() {
                 transparent::OrderedUtxo::from_utxo(block_coin, 0),
             )])),
             known_outpoint_hashes: Arc::default(),
-            parent_utxos: Arc::new(HashMap::new()),
+            parent_utxos: Arc::default(),
             height: NU9_ACTIVATION,
             time: DateTime::<Utc>::MAX_UTC,
         })

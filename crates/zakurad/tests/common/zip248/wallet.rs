@@ -11,7 +11,7 @@ use std::{convert::Infallible, sync::Arc};
 use eyre::{eyre, Result};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
-    builder::opaque_payloads::{FixedPayloads, NonPaymentPayload},
+    builder::opaque_payloads::{FillerPayload, OutputPayloads},
     bundle::opaque_payloads::{OpaquePayload, OpaquePayloadLen},
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     tree::MerkleHashOrchard,
@@ -805,9 +805,8 @@ pub(crate) fn ironwood_transfer(
                 .map_err(|error| eyre!("{error:?}"))?;
             let payload_len =
                 OpaquePayloadLen::new(*payload_len).map_err(|error| eyre!("{error:?}"))?;
-            let output_payloads =
-                FixedPayloads::new(payload_len, payloads, NonPaymentPayload::Random)
-                    .map_err(|error| eyre!("{error:?}"))?;
+            let output_payloads = OutputPayloads::new(payload_len, payloads, FillerPayload::Random)
+                .map_err(|error| eyre!("{error:?}"))?;
             builder
                 .enable_ironwood_opaque_payloads::<Infallible>(output_payloads)
                 .map_err(|error| eyre!("{error:?}"))?;
@@ -929,11 +928,8 @@ pub(crate) fn coinbase_with_payload(net: &Network, template: &Transaction) -> Re
         .ok_or_else(|| eyre!("expected an Ironwood reward"))?;
     let value = zatoshis(u64::try_from(-i64::from(*reward.value_balance()))?)?;
     let payload = OpaquePayload::from_bytes(vec![0xd1])?;
-    let output_payloads = FixedPayloads::new(
-        payload.payload_len(),
-        vec![payload],
-        NonPaymentPayload::Random,
-    )?;
+    let output_payloads =
+        OutputPayloads::new(payload.payload_len(), vec![payload], FillerPayload::Random)?;
     builder.enable_ironwood_opaque_payloads::<Infallible>(output_payloads)?;
     builder.add_ironwood_output::<Infallible>(
         Some(orchard::keys::OutgoingViewingKey::from([0; 32])),

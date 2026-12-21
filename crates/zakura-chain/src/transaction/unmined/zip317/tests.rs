@@ -1,5 +1,7 @@
 //! ZIP-317 tests.
 
+use zcash_primitives::transaction::fees::{zip317::ironwood_logical_actions, IronwoodFeeInputs};
+
 use super::{
     conventional_actions, conventional_fee, conventional_fee_weight_ratio, mempool_checks,
     unpaid_actions, Amount, Error,
@@ -504,7 +506,7 @@ proptest::proptest! {
                 0,
                 0,
                 0,
-                zcash_primitives::transaction::fees::IronwoodFeeInputs::default(),
+                IronwoodFeeInputs::default(),
             )
             .expect("common ZIP 317 fee calculation succeeds");
         let common_actions =
@@ -623,11 +625,11 @@ fn zip317_counts_payload_chunks() {
             ::orchard::bundle::opaque_payloads::OpaquePayloadLen::new(payload_len)
                 .expect("a valid length");
         assert_eq!(
-            zcash_primitives::transaction::fees::zip317::ironwood_logical_actions(
-                3,
-                Some(payload_len_of_library),
-            ),
-            3 + chunks,
+            ironwood_logical_actions(IronwoodFeeInputs {
+                action_count: 3,
+                opaque_payload_len: Some(payload_len_of_library),
+            }),
+            Some(3 + chunks),
             "zcash_primitives counts the same logical actions for {payload_len} bytes",
         );
         let actions = 3 + u32::try_from(chunks).expect("few chunks");
@@ -668,8 +670,8 @@ fn zip317_counts_payload_chunks() {
     assert_eq!(payload_chunks(&base), 0);
     assert_eq!(conventional_actions(&base), 3);
     assert_eq!(
-        zcash_primitives::transaction::fees::zip317::ironwood_logical_actions(3, None),
-        3
+        ironwood_logical_actions(IronwoodFeeInputs::without_payloads(3)),
+        Some(3)
     );
 }
 

@@ -545,7 +545,7 @@ impl BlockTemplateResponse {
     /// the chain tip's value pools make the ZIP 234 NSM value balance negative. Its `expect`s
     /// check invariants that the caller already guarantees.
     ///
-    /// `bpv1_proposer` embeds the BPv1 `OP_RETURN BP 01 C` commitment output in
+    /// `bpv1_proposer` embeds the BPv1 `OP_RETURN BP version C` commitment output in
     /// post-NU7 v6 coinbases. Pass it only when the selection of
     /// `mempool_txs` reserved that output; see [`GetBlockTemplateHandler::template_bpv1_proposer`].
     ///
@@ -742,17 +742,21 @@ pub(crate) fn bpv1_template_commitment(
     let light_client_root: [u8; 32] = light_client_root?.into();
     let mut after_coinbase = Vec::with_capacity(body.len());
     let mut body_after_coinbase = Vec::new();
+    let mut lengths = Vec::with_capacity(body.len());
     for tx in body {
+        let start = body_after_coinbase.len();
         after_coinbase.push(tx.transaction.id());
         tx.transaction
             .transaction()
             .zcash_serialize(&mut body_after_coinbase)
             .ok()?;
+        lengths.push(u32::try_from(body_after_coinbase.len() - start).ok()?);
     }
-    proposer.prepare_template_commitment(
+    proposer.prepare_template_with_lengths(
         light_client_root,
         height,
         &after_coinbase,
+        &lengths,
         &body_after_coinbase,
     )
 }

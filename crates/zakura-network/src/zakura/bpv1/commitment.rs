@@ -3,16 +3,18 @@
 //! The proposer adds one zero-value transparent `OP_RETURN` output to its
 //! coinbase:
 //! ```text
-//! script = 6a 23 || ASCII("BP") || 01 || C
+//! script = 6a 23 || ASCII("BP") || version || C
 //! C      = T("commit", chain_id || u16(profile) || coding || part_root
 //!                      || proposer_node)
+//! C2     = T("commit-v2", chain_id || u16(profile) || coding || part_root
+//!                         || proposer_node || compact)
 //! ```
 //!
 //! Verification checks (in order, after headerchain admits the header):
 //! - **check-2**: v6 coinbase txid + index-0 Merkle path against `header.merkle_root`
 //! - **check-3**: v6 coinbase auth digest + index-0 auth-data path against
 //!   `hashAuthDataRoot`, then `hashBlockCommitments` against `header.commitment_bytes`
-//! - **check-4**: exactly one version-01 commitment output (bpv1-70)
+//! - **check-4**: exactly one recognized commitment output (bpv1-70)
 //! - **check-5**: recomputed `C` matches the output's 32-byte commitment
 
 use thiserror::Error;
@@ -30,7 +32,7 @@ use zakura_quic::NodeId;
 
 use super::{
     profile::{Coding, W2_MAX_COINBASE_BYTES},
-    tree::COMMIT,
+    tree::{Bpv1Hash, COMMIT},
 };
 
 /// Exact 5-byte prefix of a version-01 commitment script:
@@ -58,6 +60,8 @@ const _: () = assert!(COMMITMENT_SCRIPT_LEN == COMMITMENT_SCRIPT_PREFIX.len() + 
 pub struct CommitmentFields {
     /// Consensus genesis block hash (raw 32 bytes).
     pub chain_id: [u8; 32],
+    /// Exact extension committed by format 02.
+    pub compact: Option<super::compact::Compact>,
     /// Negotiated profile identifier (W2: `2`).
     pub profile_id: u16,
     /// Block body coding tuple.
@@ -82,7 +86,7 @@ pub struct CoinbaseBinding {
     pub light_client_root: [u8; 32],
 }
 
-/// Computes `C = T("commit", chain_id || u16(profile) || coding || part_root || proposer_node)`.
+/// Computes the ordinary or compact commitment for the selected format.
 ///
 /// `C` names no peer: the proposer picks its seed recipients at solve time
 /// (decision-19).
@@ -90,12 +94,18 @@ pub fn commit_hash(fields: &CommitmentFields) -> [u8; 32] {
     let profile_bytes = fields.profile_id.to_le_bytes();
     let coding_bytes = fields.coding.to_bytes();
 
-    COMMIT.hash(&[
+    static COMMIT_V2: Bpv1Hash = Bpv1Hash::new("commit-v2");
+    let (domain, extension): (_, &[u8]) = match &fields.compact {
+        Some(data) => (&COMMIT_V2, &data.0),
+        None => (&COMMIT, &[]),
+    };
+    domain.hash(&[
         &fields.chain_id,
         &profile_bytes,
         &coding_bytes,
         &fields.part_root,
         fields.proposer_node.as_bytes(),
+        extension,
     ])
 }
 
@@ -149,13 +159,25 @@ pub fn verify_commitment(
         binding.light_client_root,
     )?;
 
-    // check-4: exactly one version-01 commitment output (bpv1-70).
-    let found_c = extract_single_commitment(&coinbase)?;
+    // check-4: exactly one recognized commitment output (bpv1-70).
+    let (version, found_c) = versioned_commitment(&coinbase)?;
+    if version != 1 + u8::from(fields.compact.is_some()) {
+        return Err(CommitmentError::CommitmentHashMismatch);
+    }
 
     // check-5: recompute `C` and compare.
     let expected_c = commit_hash(fields);
     if found_c != expected_c {
         return Err(CommitmentError::CommitmentHashMismatch);
+    }
+
+    if let Some(data) = &fields.compact {
+        if data
+            .tree(&fields.coding)
+            .is_none_or(|tree| tree.root() != fields.part_root)
+        {
+            return Err(CommitmentError::InvalidCompact);
+        }
     }
 
     Ok(coinbase)
@@ -260,12 +282,18 @@ pub fn check_block_commitments(
     Ok(())
 }
 
-/// Returns `C` from the coinbase's only version-01 commitment output (check-4,
+/// Returns `C` from the coinbase's only recognized commitment output (check-4,
 /// bpv1-70).
 ///
-/// Outputs that are not version-01 commitments are ignored. With no
+/// Readers ignore outputs outside formats 01 and 02. With no
 /// commitment, or with two or more, the coinbase has no binding.
 pub fn extract_single_commitment(coinbase: &Transaction) -> Result<[u8; 32], CommitmentError> {
+    versioned_commitment(coinbase).map(|(_, hash)| hash)
+}
+
+pub(super) fn versioned_commitment(
+    coinbase: &Transaction,
+) -> Result<(u8, [u8; 32]), CommitmentError> {
     let mut commitments = coinbase.outputs().iter().filter_map(commitment_from_output);
     let c = commitments
         .next()
@@ -276,21 +304,23 @@ pub fn extract_single_commitment(coinbase: &Transaction) -> Result<[u8; 32], Com
     Ok(c)
 }
 
-/// Returns `C` if `output` is a version-01 commitment: value zero and a script
-/// of exactly `6a 23 || "BP" || 01 || C` (decision-25).
+/// Returns `C` if `output` is a recognized commitment: value zero and a script
+/// of exactly `6a 23 || "BP" || version || C` (decision-25).
 ///
 /// Every other output is not a commitment, including another version, length,
 /// push encoding, or value.
-fn commitment_from_output(output: &Output) -> Option<[u8; 32]> {
+fn commitment_from_output(output: &Output) -> Option<(u8, [u8; 32])> {
     if !output.value.is_zero() {
         return None;
     }
-    output
+    let [version @ (1 | 2), hash @ ..] = output
         .lock_script
         .as_raw_bytes()
-        .strip_prefix(&COMMITMENT_SCRIPT_PREFIX)?
-        .try_into()
-        .ok()
+        .strip_prefix(&COMMITMENT_SCRIPT_PREFIX[..4])?
+    else {
+        return None;
+    };
+    Some((*version, hash.try_into().ok()?))
 }
 
 /// A block's serialized coinbase and its index-0 txid and auth-data Merkle paths.
@@ -418,13 +448,16 @@ pub enum CommitmentError {
     /// Recomputed `hashBlockCommitments` did not match `header.commitment_bytes`.
     #[error("header block commitment mismatch")]
     BlockCommitmentMismatch,
-    /// The coinbase holds no version-01 commitment output.
-    #[error("coinbase has no BPv1 version-01 commitment output")]
+    /// The coinbase holds no recognized commitment output.
+    #[error("coinbase has no BPv1 commitment output")]
     MissingCommitmentOutput,
-    /// The coinbase holds two or more version-01 commitment outputs.
-    #[error("coinbase has multiple BPv1 version-01 commitment outputs")]
+    /// The coinbase holds two or more recognized commitment outputs.
+    #[error("coinbase has multiple BPv1 commitment outputs")]
     MultipleCommitmentOutputs,
     /// Recomputed commitment hash `C` did not equal the coinbase output's `C`.
     #[error("recomputed commitment hash C mismatch")]
     CommitmentHashMismatch,
+    /// The entry lengths or the part tree disagree with the layout.
+    #[error("invalid compact BPv1 metadata")]
+    InvalidCompact,
 }

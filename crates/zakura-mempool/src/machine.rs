@@ -1028,6 +1028,7 @@ impl<E: VerifyError> MempoolState<E> {
             self.readmitting <= self.limits.readmitting,
             "pool/readmission-within-limit: the re-admission share"
         );
+        assert!(self.parked_relay_bytes() <= self.storage.cost_limit() / 2);
         let relaying = self
             .admissions
             .values()
@@ -1394,6 +1395,18 @@ impl<E: VerifyError> MempoolState<E> {
                     );
                     return;
                 }
+                // Leave at least half the relay budget for new work, including
+                // the missing parents. Count the leases, not the wire sizes.
+                if let Some(bytes) = admission.relayed.and_then(|fetch| fetch.leased_bytes) {
+                    if self.parked_relay_bytes().saturating_add(bytes)
+                        > self.storage.cost_limit() / 2
+                    {
+                        let tx_id = self.admission_at(key).tx_id;
+                        self.step.changes.push(Change::Refused(tx_id));
+                        self.decide(key, Verdict::NoRoom);
+                        return;
+                    }
+                }
                 // A set keeps this linear: a peer's transaction can list
                 // thousands of inputs.
                 let mut seen: HashSet<transaction::Hash> = HashSet::default();
@@ -1406,6 +1419,15 @@ impl<E: VerifyError> MempoolState<E> {
             }
             Outcome::LocalFault(fault) => self.fail_locally(key, fault),
         }
+    }
+
+    /// Count only current waits so a retry or cancellation frees room immediately.
+    fn parked_relay_bytes(&self) -> u64 {
+        self.admissions
+            .values()
+            .filter(|entry| matches!(entry.stage, Stage::Parked { .. }))
+            .filter_map(|entry| entry.relayed?.leased_bytes)
+            .fold(0, u64::saturating_add)
     }
 
     /// Rejects an admission: caches the rejection, logs it, and answers every

@@ -1185,10 +1185,8 @@ impl PlanTerms {
         // to u64 is lossless on supported targets.
         let cap_sessions = (admitted_cap as u64).saturating_mul(bases.full_connection_bytes());
 
-        // One largest body's arrival lease: its wire bytes and the most
-        // they can decode to.
-        let floor_tx = body_lease(MAX_TX_BYTES);
-        let tx_cap = memory.mempool_tx_cost_limit.max(floor_tx);
+        // A fixed Tx budget keeps block sync independent of relay retries.
+        let tx_cap = memory.mempool_tx_cost_limit.max(body_lease(MAX_TX_BYTES));
 
         // Reserved consumers (`Priority::Reserved`, `floor == cap`, `02 §4`).
         let reserve_propagation = if config.zakura.bpv1.enabled {
@@ -1210,7 +1208,7 @@ impl PlanTerms {
             (Consumer::BlockSync, floor_block_sync, cap_block_sync),
             (Consumer::Serving, floor_serving, cap_serving),
             (Consumer::Sessions, floor_sessions, cap_sessions),
-            (Consumer::Tx, floor_tx, tx_cap),
+            (Consumer::Tx, tx_cap, tx_cap),
         ] {
             consumers[consumer.index()] = match consumer.priority() {
                 Priority::Reserved => ConsumerSpec::reserved(floor),
@@ -2246,6 +2244,9 @@ mod tests {
             let b = host_b(host_gib * GIB);
             let plan = MemoryPlan::size(b, &config, &Network::Mainnet).expect("sizes");
             assert!(plan.shortfall.is_none(), "{host_gib} GiB must fit");
+            let tx = plan.consumer_spec(Consumer::Tx);
+            assert_eq!(tx.floor, tx.cap);
+            assert_eq!(plan.consumer_share_of_s(Consumer::Tx), 0);
             assert!(plan.shared_capacity() >= prev_s);
             assert!(plan.planned_full_connections >= prev_n);
             prev_s = plan.shared_capacity();

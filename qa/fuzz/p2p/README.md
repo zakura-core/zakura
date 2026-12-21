@@ -344,6 +344,16 @@ target installs
 stripe from a chosen `k`-subset, refuses `k - 1` parts, catches a lying
 proposer and checks canonical assembly.
 
+The compact seeds exercise the version 3 `HeaderMeta` binding. In
+`bpv1_block`, bit 7 of the metadata operation's `b` byte selects compact
+metadata. Bit 7 of the commitment reply's `a` byte delivers a compact
+result. The replay can delay that result past retirement or cross it
+with another block. In `bpv1_codec`, mode bits 4, 5 and 6 select the
+snapshot check, an ambiguous match and a bad leaf respectively. The
+check compares every recovered source part with the ordinary encoder.
+The `bpv1_mesh` replay also prepares compact proposals and drives
+local parts through the peer machines.
+
 To start a local campaign from the in-code seeds, write them first. To see
 which inputs, outputs and close rows the seeds and a short generated run
 reach, print the quality report; it runs no campaign:

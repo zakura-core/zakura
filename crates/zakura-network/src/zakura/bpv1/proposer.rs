@@ -23,7 +23,7 @@ use super::{
     codec::EncodedBody,
     commitment::{
         check_block_commitments, commit_hash, commitment_script, decode_coinbase,
-        extract_single_commitment, CoinbaseBinding, CommitmentFields, COMMITMENT_SCRIPT_LEN,
+        versioned_commitment, CoinbaseBinding, CommitmentFields, COMMITMENT_SCRIPT_LEN,
     },
     config::HolderPolicy,
     paths::{PeerPaths, DEFAULT_MAX_DEGRADED_HOLDER_PPM, HOLDER_EGRESS_BYTES_PER_SEC},
@@ -96,6 +96,8 @@ impl ProposerConfig {
 pub struct TemplatePaths {
     /// The body's transaction count, including the coinbase.
     pub tx_count: u32,
+    /// Lookup hints from this exact encoding.
+    pub compact: Option<super::compact::Compact>,
     /// Index-0 txid Merkle siblings.
     pub txid_siblings: Vec<[u8; 32]>,
     /// Index-0 ZIP 244 auth-data Merkle siblings.
@@ -107,7 +109,7 @@ pub struct TemplatePaths {
 pub struct PreparedCommitment {
     /// 32-byte commitment hash `C`.
     pub commitment_hash: [u8; 32],
-    /// Exact 37-byte `OP_RETURN` script (`6a 23 BP 01 C`).
+    /// Exact 37-byte `OP_RETURN` script (`6a 23 BP version C`).
     pub script: [u8; COMMITMENT_SCRIPT_LEN],
     /// Coding tuple committed by `C`.
     pub coding: Coding,
@@ -432,6 +434,13 @@ impl ProposerState {
                     .coding
                     .encoded_bytes()
                     .saturating_add(32 * siblings as u64)
+                    .saturating_add(
+                        entry
+                            .paths
+                            .compact
+                            .as_ref()
+                            .map_or(0, |data| data.0.len() as u64),
+                    )
             })
             .fold(0, u64::saturating_add)
     }
@@ -441,14 +450,16 @@ impl ProposerState {
     /// issued that commitment to a recent template. The caller then encodes
     /// the body again and passes it to [`Self::restore_encoding`].
     pub fn needs_encoding(&self, body_identity: [u8; 32], commitment_hash: [u8; 32]) -> bool {
-        !self
-            .prepared
+        !self.prepared.iter().any(|entry| {
+            entry.body_identity == body_identity
+                && entry
+                    .commitments
+                    .iter()
+                    .any(|c| c.commitment_hash == commitment_hash)
+        }) && self
+            .recent
             .iter()
-            .any(|entry| entry.body_identity == body_identity)
-            && self
-                .recent
-                .iter()
-                .any(|commitment| commitment.commitment_hash == commitment_hash)
+            .any(|commitment| commitment.commitment_hash == commitment_hash)
     }
 
     /// Prepares `encoded` again for `body_identity` after its encoding was
@@ -463,7 +474,9 @@ impl ProposerState {
         encoded: EncodedBody,
         paths: TemplatePaths,
     ) -> bool {
-        if self.commitment_hash(encoded.coding, encoded.part_root) != commitment_hash {
+        if self.hash_with_compact(encoded.coding, encoded.part_root, paths.compact.clone())
+            != commitment_hash
+        {
             return false;
         }
         let mut commitments: Vec<PreparedCommitment> = self
@@ -596,7 +609,7 @@ impl ProposerState {
                 let Ok(coinbase_tx) = decode_coinbase(&coinbase_bytes) else {
                     return skip(step, Bpv1PublishSkip::CoinbaseDecode);
                 };
-                let Ok(found_commit) = extract_single_commitment(&coinbase_tx) else {
+                let Ok((version, found_commit)) = versioned_commitment(&coinbase_tx) else {
                     return skip(step, Bpv1PublishSkip::NoCommitment);
                 };
                 let mut hdr_slice = header_bytes.as_slice();
@@ -607,7 +620,8 @@ impl ProposerState {
                 // header's `hashBlockCommitments` picks the light-client root
                 // the block was built on, which receivers check (check-3).
                 let Some(commitment) = entry.commitments.iter().rev().find(|c| {
-                    c.commitment_hash == found_commit
+                    c.script[4] == version
+                        && c.commitment_hash == found_commit
                         && check_block_commitments(
                             &header,
                             &coinbase_tx,
@@ -636,6 +650,7 @@ impl ProposerState {
                     coding,
                     part_root,
                     proposer_node: self.config.local_node,
+                    compact: entry.paths.compact.clone(),
                 });
 
                 let plan = seed_plan_with_options(
@@ -696,7 +711,12 @@ impl ProposerState {
     fn commit(&mut self, at: usize, waiter: &Waiter, step: &mut ProposerStep) {
         let coding = self.prepared[at].encoded.coding;
         let part_root = self.prepared[at].encoded.part_root;
-        let commitment = self.build_commitment(coding, part_root, waiter);
+        let commitment = self.build_commitment(
+            coding,
+            part_root,
+            waiter,
+            self.prepared[at].paths.compact.clone(),
+        );
         self.prepared[at].remember(&commitment);
         if !self.recent.contains(&commitment) {
             if self.recent.len() == MAX_RECENT_COMMITMENTS {
@@ -724,8 +744,10 @@ impl ProposerState {
             .iter()
             .find(|entry| {
                 entry.paths.tx_count == tx_count
-                    && self.commitment_hash(entry.encoded.coding, entry.encoded.part_root)
-                        == commitment_hash
+                    && entry
+                        .commitments
+                        .iter()
+                        .any(|c| c.commitment_hash == commitment_hash)
             })
             .map(|entry| (entry.body_identity, &entry.paths))
     }
@@ -735,7 +757,17 @@ impl ProposerState {
     /// It retains nothing, so a solve cannot match it unless a template
     /// registers the body.
     pub fn commitment_hash(&self, coding: Coding, part_root: [u8; 32]) -> [u8; 32] {
+        self.hash_with_compact(coding, part_root, None)
+    }
+
+    fn hash_with_compact(
+        &self,
+        coding: Coding,
+        part_root: [u8; 32],
+        compact: Option<super::compact::Compact>,
+    ) -> [u8; 32] {
         commit_hash(&CommitmentFields {
+            compact,
             chain_id: self.config.chain_id,
             profile_id: W2_PROFILE_ID,
             coding,
@@ -749,14 +781,18 @@ impl ProposerState {
         coding: Coding,
         part_root: [u8; 32],
         waiter: &Waiter,
+        compact: Option<super::compact::Compact>,
     ) -> PreparedCommitment {
         let Waiter {
             light_client_root, ..
         } = *waiter;
-        let commitment_hash = self.commitment_hash(coding, part_root);
+        let version = 1 + u8::from(compact.is_some());
+        let commitment_hash = self.hash_with_compact(coding, part_root, compact);
+        let mut script = commitment_script(commitment_hash);
+        script[4] = version;
         PreparedCommitment {
             commitment_hash,
-            script: commitment_script(commitment_hash),
+            script,
             coding,
             part_root,
             light_client_root,

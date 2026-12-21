@@ -53,7 +53,7 @@ use super::{
 use crate::{
     config::UnconditionalPeers,
     zakura::{
-        memory::{Consumer, MemoryPool, PoolLease, PoolWaitToken, Refusal},
+        memory::{Consumer, MemoryPool, PoolLease},
         regulation::{ByteBucket, MeteredReady, MeteredSender},
         resume_task_panic,
         transport::OrderedStreamFailure,
@@ -226,7 +226,7 @@ impl TxLease {
             wiring
                 .memory_pool
                 .try_acquire(Consumer::Tx, Some(conn), bytes)
-                .map_err(|_| shortfall(&wiring.memory_pool, bytes))
+                .map_err(|_| Unfunded::OwnLimit)
         })?;
         Ok(Self { lease, charge })
     }
@@ -261,21 +261,6 @@ impl TxLease {
             self.charge.absorb(more);
         }
         Some(self.lease.bytes())
-    }
-}
-
-/// Why `memory_pool`'s `Consumer::Tx` refused a body's lease of `bytes`,
-/// read again under the pool's lock (`02 §5`).
-///
-/// Its own cap, or its share for a consumer that can't borrow, refuses as
-/// [`Unfunded::OwnLimit`]: waiting for other consumers can't help. Other
-/// consumers' use of the pool refuses as [`Unfunded::Contended`]. When the
-/// read finds the bytes, another lease released them after the refusal,
-/// which the retry delay covers as a contended refusal.
-fn shortfall(memory_pool: &MemoryPool, bytes: u64) -> Unfunded {
-    match memory_pool.poll_available(Consumer::Tx, bytes) {
-        Err(Refusal::OwnLimit(_) | Refusal::Final(_)) => Unfunded::OwnLimit,
-        Ok(()) | Err(Refusal::Contended(_)) => Unfunded::Contended,
     }
 }
 
@@ -345,27 +330,17 @@ struct Node {
     shared: Shared,
     /// Each live session's handle.
     sessions: HashMap<SessionId, Handle>,
-    /// The pool whose `Consumer::Tx` leases relayed bodies.
-    memory_pool: MemoryPool,
-    /// Marks `Consumer::Tx` waiting while the wanted table holds an id whose
-    /// body other consumers' use of the pool refused. See
-    /// [`Self::mark_tx_waiting`].
-    tx_wait: Option<PoolWaitToken>,
 }
 
 impl Node {
-    /// Marks `Consumer::Tx` waiting while an id waits its retry delay after
-    /// other consumers' use of the pool refused its body
-    /// (`WantedIds::short_of_memory`), and stops once none does. A caller
-    /// that retries a refused `try_acquire` holds a wait token meanwhile, so
-    /// the pool's rule 3 holds consumers at or above their shares back for
-    /// `Consumer::Tx` (`02 §5`). A refusal by `Consumer::Tx`'s own cap, or by
-    /// a peer's part, marks nothing.
-    fn mark_tx_waiting(&mut self) {
-        if !self.shared.wanted.short_of_memory() {
-            self.tx_wait = None;
-        } else if self.tx_wait.is_none() {
-            self.tx_wait = Some(self.memory_pool.wait_token(Consumer::Tx));
+    fn new(pool: &PoolHandle, config: RelayConfig) -> Self {
+        let mut shared = Shared::new(config);
+        shared.max_tx_bytes = u32::try_from(pool.max_transaction_bytes())
+            .unwrap_or(u32::MAX)
+            .min(MAX_TX_BYTES);
+        Self {
+            shared,
+            sessions: HashMap::default(),
         }
     }
 }
@@ -479,15 +454,13 @@ impl TxRelayService {
         } = startup;
         let mut key = [0; 8];
         zakura_rt::rand::rng().fill_bytes(&mut key);
-        let node = Node {
-            shared: Shared::new(RelayConfig {
+        let node = Node::new(
+            &pool,
+            RelayConfig {
                 fan_out: config.fan_out(),
                 short_id_key: u64::from_le_bytes(key),
-            }),
-            sessions: HashMap::default(),
-            memory_pool: memory_pool.clone(),
-            tx_wait: None,
-        };
+            },
+        );
         let (handoff, handed) = mpsc::unbounded_channel();
         let wiring = Wiring {
             node: Arc::new(Mutex::new(node)),
@@ -965,7 +938,7 @@ impl Routine {
         let wake = Arc::new(Notify::new());
         let view = SnapshotView::empty();
         let now = Instant::now().saturating_duration_since(wiring.base);
-        let (machine, effects, wakes) = {
+        let (machine, effects, wakes, max_tx_bytes) = {
             let mut node = wiring.node.lock().expect("the node is never poisoned");
             let node = &mut *node;
             let marks = Marks::of(&node.shared);
@@ -991,7 +964,7 @@ impl Routine {
             count_sessions(node);
             let effects = std::mem::take(&mut node.shared.effects);
             let wakes = route(node, marks, Some(machine.session()));
-            (machine, effects, wakes)
+            (machine, effects, wakes, node.shared.max_tx_bytes)
         };
         for wake in wakes {
             wake.notify_one();
@@ -999,7 +972,7 @@ impl Routine {
         let hello = TxRelayMessage::Hello {
             // `MAX_SERVES` is a small constant that fits a `u16`.
             serves: u16::try_from(MAX_SERVES).unwrap_or(u16::MAX),
-            max_tx_bytes: MAX_TX_BYTES,
+            max_tx_bytes,
         };
         if let Ok(frame) = encode_frame(&hello) {
             let _ = io.state.try_send(Outgoing::Frame(frame, None));
@@ -1426,6 +1399,18 @@ impl Routine {
     /// token already fired. Returns the machine's view of the grant.
     fn hold(&mut self, reservation: Reservation) -> Granted {
         let id = reservation.id();
+        // Capacity can change in flight. Only lease bytes once the body arrives.
+        let has_room = self
+            .machine
+            .state
+            .reserving
+            .get(&reservation.tx_id())
+            .is_some_and(|offer| {
+                self.wiring
+                    .memory_pool
+                    .poll_available(Consumer::Tx, body_lease(offer.pending.size))
+                    .is_ok()
+            });
         let token = reservation.cancellation();
         let cancelled = token.is_cancelled();
         self.reservations.insert(id, reservation);
@@ -1440,6 +1425,7 @@ impl Routine {
             }));
         }
         Granted {
+            has_room,
             reservation: id,
             cancelled,
         }
@@ -1865,10 +1851,7 @@ fn closers(
 /// reaches, and returns the wakes the step owes, by the machine's rules:
 /// each session an effect reaches, and every session but `stepped` once
 /// [`Marks::wake_all`] says so. `stepped` read the ring in its own step.
-/// Every step that changes the shared state routes, so the wait mark on
-/// `Consumer::Tx` follows the wanted table here.
 fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Vec<Arc<Notify>> {
-    node.mark_tx_waiting();
     let mut wakes = Vec::new();
     for effect in std::mem::take(&mut node.shared.node) {
         let live = node.sessions.iter();
@@ -1949,6 +1932,7 @@ fn ended_result(
                 let answer = match answer {
                     Ok(reservation) => {
                         let granted = Granted {
+                            has_room: false,
                             reservation: reservation.id(),
                             cancelled: reservation.cancellation().is_cancelled(),
                         };

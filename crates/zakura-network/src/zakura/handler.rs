@@ -8329,17 +8329,17 @@ async fn write_bounded_response(
                 "Zakura request response flush timed out"
             );
             let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
-            let stalled_since =
+            let (stalled_since, load_at_start) =
                 if flush_allowance.started_new_episode && flush_allowance.allowance.is_zero() {
-                    response_started
+                    (response_started, response_start_load)
                 } else {
-                    flush_allowance.episode_started
+                    (flush_allowance.episode_started, flush_start_load)
                 };
             context.report_output_write_timeout(
                 stream_kind,
                 stalled_since,
                 timed_out_at,
-                flush_start_load,
+                load_at_start,
                 send_window_starved,
             );
             false

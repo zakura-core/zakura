@@ -316,10 +316,10 @@ The transport enforces three orthogonal protections:
    - `DATA_BLOCKED` active and `delta_accepted < min_rate_bytes(elapsed)` (silent `MAX_DATA = 0`
      or sub-floor `MAX_DATA` trickle);
    - blackhole with live `bytes_in_flight > 0` and `delta_acked == 0`;
-   - connection-wide `send_window`/`cwnd` ACK trickle with live `bytes_in_flight > 0`,
-     `delta_acked < min_rate_bytes(elapsed)`, and `stream_data_blocked_tx` unchanged across the
-     window (confirming blocking is connection-wide rather than a single opted-out `tx-relay`
-     stream trickling on `MAX_STREAM_DATA`).
+   - congested connection-wide `cwnd`/`send_window` ACK trickle with
+     `bytes_in_flight >= min(cwnd, send_window) / 2` and `delta_acked < min_rate_bytes(elapsed)`
+     (immune to decoy `STREAM_DATA_BLOCKED` frames while leaving uncongested app-limited siblings
+     beside an opted-out `tx-relay` stream blocked on `MAX_STREAM_DATA` undisturbed).
    Idle connections and single-stream `MAX_STREAM_DATA` blocks without live in-flight bytes never
    arm the timer, and predicate-gated `watch::Receiver::wait_for` keeps idle/healthy connections
    completely quiet.

@@ -855,7 +855,8 @@ async fn persistent_stream_silent_and_trickle_non_readers_close_and_release_outp
             1_000,
             true,
         ));
-        let seed = 96_120_u64 + u64::try_from(idx).expect("small loop index") * 10;
+        let seed =
+            96_120_u64 + u64::try_from(idx).expect("two-element bool slice index fits in u64") * 10;
         let harness = ServerHarness::start(
             seed,
             vec![service.clone()],
@@ -1009,7 +1010,7 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
         "low-prio-test",
         LOW_PRIO_KIND,
         LOW_PRIO_CAP,
-        StreamWritePolicy::Timeout(Duration::from_millis(120)),
+        StreamWritePolicy::Timeout(SHORT_WRITE_TIMEOUT),
         0,
         zakura_quic::WRITE_AHEAD_BYTES,
         0,

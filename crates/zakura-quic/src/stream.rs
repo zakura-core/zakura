@@ -98,12 +98,14 @@ impl SendStream {
         u64::from(self.id)
     }
 
-    /// Whether the most recent `Writable` wake for this stream failed to write
-    /// because an earlier/higher-priority sibling stream consumed the
-    /// connection's freed send window first.
+    /// Whether this stream lost at least two consecutive `Writable` wakes to an
+    /// earlier/higher-priority sibling stream that both wrote and re-blocked on
+    /// the connection's send window.
     ///
-    /// Returns `false` when the stream makes forward progress or blocks on its
-    /// own peer `MAX_STREAM_DATA` window without a sibling consuming `send_window`.
+    /// Returns `false` as soon as the stream makes forward progress, blocks
+    /// without a sibling exhausting `send_window`, or blocks on its own peer
+    /// `MAX_STREAM_DATA` window (which does not re-queue the stream in
+    /// `connection_blocked` for repeated `Writable` wakes).
     pub fn is_send_window_starved(&self) -> bool {
         self.starved_on_send_window.load(Ordering::Relaxed)
     }

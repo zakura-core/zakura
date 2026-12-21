@@ -29,11 +29,11 @@
 //!    blocked connection-wide, without resetting on 1-byte `MAX_DATA` or
 //!    1-packet ACK trickles. Closes neutrally on (a) `DATA_BLOCKED` stall or
 //!    sub-floor `MAX_DATA` trickle, (b) blackhole with zero ACKs and live
-//!    `bytes_in_flight > 0`, or (c) connection-wide `send_window`/`cwnd` ACK
-//!    trickle below `100 KB/s` without `STREAM_DATA_BLOCKED` increments
-//!    (preserving opted-out `tx-relay` stream-level isolation). Idle
-//!    connections and single-stream `MAX_STREAM_DATA` blocks without
-//!    connection-wide blockage never arm the timer.
+//!    `bytes_in_flight > 0`, or (c) congested connection-wide `cwnd`/`send_window`
+//!    ACK trickle (`bytes_in_flight >= min(cwnd, send_window) / 2` and
+//!    `delta_acked < min_rate_bytes(elapsed)`). Uncongested app-limited
+//!    siblings beside an opted-out `tx-relay` stream blocked on `MAX_STREAM_DATA`
+//!    stay open, and idle connections never arm the timer.
 //!
 //! [`CloseOutcome::OUTPUT_STALL`]: crate::zakura::CloseOutcome::OUTPUT_STALL
 //! [`SendStream::is_send_window_starved`]: zakura_quic::SendStream::is_send_window_starved
@@ -308,12 +308,14 @@ pub(crate) struct OutputLoadSnapshot {
     pub(crate) send_blocked_streams: u64,
     /// Outbound `DATA_BLOCKED` frames sent by `quinn-proto`.
     pub(crate) data_blocked_tx: u64,
-    /// Outbound `STREAM_DATA_BLOCKED` frames sent by `quinn-proto`.
-    pub(crate) stream_data_blocked_tx: u64,
     /// Total bytes acknowledged on the connection.
     pub(crate) acked_bytes: u64,
     /// Live unacknowledged bytes in flight (updated on sends, ACKs, and losses).
     pub(crate) bytes_in_flight: u64,
+    /// Current congestion window in bytes (`ConnLoad::cwnd`).
+    pub(crate) cwnd: u64,
+    /// Current connection-level send window in bytes (`ConnLoad::send_window`).
+    pub(crate) send_window: u64,
 }
 
 impl From<ConnLoad> for OutputLoadSnapshot {
@@ -323,11 +325,21 @@ impl From<ConnLoad> for OutputLoadSnapshot {
             queued_send_bytes: load.queued_send_bytes,
             send_blocked_streams: load.send_blocked_streams,
             data_blocked_tx: load.frame_tx.data_blocked,
-            stream_data_blocked_tx: load.frame_tx.stream_data_blocked,
             acked_bytes: load.acked_bytes,
             bytes_in_flight: load.bytes_in_flight,
+            cwnd: load.cwnd,
+            send_window: load.send_window,
         }
     }
+}
+
+/// Whether the connection's live in-flight bytes are saturating the effective
+/// transport window (`min(cwnd, send_window)`), distinguishing connection-wide
+/// `cwnd`/`send_window` ACK trickles from an uncongested app-limited sibling
+/// beside a single-stream `MAX_STREAM_DATA` block.
+fn is_congested(load: OutputLoadSnapshot) -> bool {
+    let floor = load.cwnd.min(load.send_window) / 2;
+    floor > 0 && load.bytes_in_flight >= floor
 }
 
 /// Evidence reported by a stream worker when a write or flush exceeds its
@@ -444,7 +456,6 @@ struct SendStallState {
     started_at: Instant,
     accepted_at_start: u64,
     acked_at_start: u64,
-    stream_data_blocked_at_start: u64,
 }
 
 /// Pure connection-level state machine combining repeat write-timeout
@@ -669,7 +680,6 @@ impl OutputStallMachine {
             started_at: now,
             accepted_at_start: load.accepted_send_bytes,
             acked_at_start: load.acked_bytes,
-            stream_data_blocked_at_start: load.stream_data_blocked_tx,
         };
 
         // Arm on first stall observation, or re-anchor when transitioning from
@@ -725,19 +735,18 @@ impl OutputStallMachine {
             return OutputStallAction::CloseConnection;
         }
 
-        // Condition 3: Connection-wide `send_window`/`cwnd` ACK trickle below
-        // floor rate where `stream_data_blocked_tx` did not increment (proving
-        // blocking is connection-wide rather than per-stream `MAX_STREAM_DATA`,
-        // preserving opted-out `tx-relay` stream-level isolation).
-        if min_progress > 0
-            && delta_acked < min_progress
-            && load.stream_data_blocked_tx == stall.stream_data_blocked_at_start
-        {
+        // Condition 3: Congested connection-wide `cwnd`/`send_window` ACK
+        // trickle below floor rate (`bytes_in_flight >= min(cwnd, send_window) / 2`).
+        // Using transport saturation rather than `stream_data_blocked_tx` both
+        // prevents decoy `STREAM_DATA_BLOCKED` bypasses AND avoids closing a
+        // connection whose only blocked stream is an opted-out `tx-relay`
+        // stream beside healthy uncongested siblings.
+        if is_congested(load) && min_progress > 0 && delta_acked < min_progress {
             return OutputStallAction::CloseConnection;
         }
 
-        // Sustained healthy progress (or single-stream `MAX_STREAM_DATA`
-        // trickle handled by Pillar 2 / per-service parking): slide the window.
+        // Sustained healthy progress or uncongested app-limited sibling beside
+        // a single-stream block: slide the observation window cleanly.
         self.send_stall = Some(fresh);
         OutputStallAction::Continue
     }

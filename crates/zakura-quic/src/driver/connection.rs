@@ -132,15 +132,24 @@ struct PendingWrite {
     reply: Option<oneshot::Sender<Result<(), WriteError>>>,
 }
 
+/// Consecutive `Writable` wakes where an earlier sibling exhausted the send
+/// window and re-blocked this stream before reporting `is_send_window_starved`.
+///
+/// Requiring two consecutive wakes prevents a single coincidental batch where
+/// this stream actually hit its own `MAX_STREAM_DATA` (after which `quinn-proto`
+/// will not re-queue it in `connection_blocked`) from latching `true`.
+const SEND_WINDOW_STARVED_WAKES: u8 = 2;
+
 struct SendState {
     writes: VecDeque<PendingWrite>,
     finish_after: bool,
     blocked_since: Option<Instant>,
     /// Shared per-stream flag exposed by [`SendStream::is_send_window_starved`].
     starved_on_send_window: Arc<AtomicBool>,
-    /// Local shadow of `starved_on_send_window` so healthy traffic performs zero
-    /// redundant atomic stores (avoiding simulator preemption noise).
-    starved: bool,
+    /// Consecutive `Writable` wakes where an earlier sibling both wrote and
+    /// blocked (`wrote && blocked`), leaving this stream blocked without writing.
+    /// Shadowed locally so healthy traffic performs zero redundant atomic stores.
+    starved_wakes: u8,
 }
 
 impl SendState {
@@ -150,15 +159,17 @@ impl SendState {
             finish_after: false,
             blocked_since: None,
             starved_on_send_window,
-            starved: false,
+            starved_wakes: 0,
         }
     }
 
-    fn set_starved(&mut self, starved: bool) {
-        if self.starved != starved {
-            self.starved = starved;
+    fn set_starved_wakes(&mut self, wakes: u8) {
+        let was_starved = self.starved_wakes >= SEND_WINDOW_STARVED_WAKES;
+        let is_starved = wakes >= SEND_WINDOW_STARVED_WAKES;
+        self.starved_wakes = wakes;
+        if was_starved != is_starved {
             self.starved_on_send_window
-                .store(starved, Ordering::Relaxed);
+                .store(is_starved, Ordering::Relaxed);
         }
     }
 }
@@ -979,14 +990,22 @@ impl<S: UdpIo> ConnTask<S> {
         writable.sort_by_cached_key(|&id| {
             std::cmp::Reverse(self.conn.send_stream(id).priority().unwrap_or_default())
         });
-        let mut sibling_wrote_in_batch = false;
+        // Only treat the connection's send window as exhausted when an earlier
+        // sibling both wrote bytes AND blocked (`wrote && blocked`), not when
+        // it simply finished a finite unblocked write.
+        let mut sibling_exhausted_window = false;
         for id in writable.drain(..) {
             let (wrote, blocked) = self.serve_writer(id);
-            if wrote {
-                sibling_wrote_in_batch = true;
-            } else if blocked {
+            if wrote && blocked {
+                sibling_exhausted_window = true;
+            } else if !wrote && blocked {
                 if let Some(state) = self.sends.get_mut(&id) {
-                    state.set_starved(sibling_wrote_in_batch);
+                    if sibling_exhausted_window {
+                        let next = state.starved_wakes.saturating_add(1);
+                        state.set_starved_wakes(next);
+                    } else {
+                        state.set_starved_wakes(0);
+                    }
                 }
             }
         }
@@ -1519,7 +1538,7 @@ impl<S: UdpIo> ConnTask<S> {
             }
         }
         if wrote {
-            state.set_starved(false);
+            state.set_starved_wakes(0);
         }
         if blocked {
             state.blocked_since.get_or_insert_with(now);
@@ -3049,6 +3068,158 @@ mod tests {
         assert!(
             other.changed().await.is_err(),
             "the slot dropped with its handle"
+        );
+    }
+
+    /// High #2 regression: `is_send_window_starved` must NEVER latch `true`
+    /// when a stream hits its own `MAX_STREAM_DATA` in the same `Writable`
+    /// batch as a sibling that either finishes unblocked or hits its own
+    /// `MAX_STREAM_DATA`, while genuine multi-wake `send_window` starvation
+    /// behind a saturating sibling sets it `true` on wake #2.
+    #[tokio::test]
+    async fn serve_writable_does_not_latch_starved_on_max_stream_data_and_requires_two_wakes() {
+        let (mut client, mut task) = client_task();
+        let mut transport = quinn_proto::TransportConfig::default();
+        transport.stream_receive_window(VarInt::from_u32(16 * 1024));
+        transport.receive_window(VarInt::from_u32(256 * 1024));
+        let mut server = server_endpoint_with(transport);
+        let mut accepted = None;
+        pump(&mut client, &mut task, &mut server, &mut accepted);
+
+        let (reply, opened_h) = oneshot::channel();
+        task.handle_cmd(ConnCmd::OpenBi { reply });
+        let h_id = opened_h.await.unwrap().unwrap();
+        let (reply, opened_l) = oneshot::channel();
+        task.handle_cmd(ConnCmd::OpenBi { reply });
+        let l_id = opened_l.await.unwrap().unwrap();
+        task.handle_cmd(ConnCmd::SetPriority {
+            id: h_id,
+            priority: 10,
+        });
+        task.handle_cmd(ConnCmd::SetPriority {
+            id: l_id,
+            priority: -10,
+        });
+
+        let h_starved = Arc::new(AtomicBool::new(false));
+        let l_starved = Arc::new(AtomicBool::new(false));
+
+        // Fill `L`'s 16 KiB `MAX_STREAM_DATA` window and leave 16 KiB queued
+        // behind it while `send_window` remains large (uncongested).
+        task.handle_cmd(ConnCmd::Write {
+            id: l_id,
+            data: Bytes::from(vec![0x11; 32 * 1024]),
+            reply: oneshot::channel().0,
+            starved_on_send_window: Arc::clone(&l_starved),
+        });
+        pump(&mut client, &mut task, &mut server, &mut accepted);
+        assert!(
+            !l_starved.load(Ordering::Relaxed),
+            "initial MAX_STREAM_DATA block must not mark L starved"
+        );
+
+        // Sub-case A: `H` writes a small finite burst (finishing unblocked) in
+        // the same `serve_writable` batch as `L` hitting `L`'s `MAX_STREAM_DATA`.
+        task.sends
+            .entry(h_id)
+            .or_insert_with(|| SendState::new(Arc::clone(&h_starved)))
+            .writes
+            .push_back(PendingWrite {
+                data: Bytes::from(vec![0x22; 4 * 1024]),
+                reply: None,
+            });
+        task.serve_writable(&mut vec![l_id, h_id]);
+        assert!(
+            !l_starved.load(Ordering::Relaxed),
+            "finite unblocked sibling must not mark MAX_STREAM_DATA-blocked L as starved"
+        );
+
+        // Sub-case B: `H` hits `H`'s OWN `MAX_STREAM_DATA` (`wrote && blocked`)
+        // in the same `serve_writable` batch as `L` hitting `L`'s `MAX_STREAM_DATA`.
+        // Wake #1 leaves `starved_wakes == 1 < 2`, so `L` stays `false`, and
+        // because `quinn-proto` does not put `L` into `connection_blocked`,
+        // subsequent fast transfers on `H` NEVER trigger wake #2 on `L`.
+        task.sends
+            .entry(h_id)
+            .or_insert_with(|| SendState::new(Arc::clone(&h_starved)))
+            .writes
+            .push_back(PendingWrite {
+                data: Bytes::from(vec![0x33; 32 * 1024]),
+                reply: None,
+            });
+        task.serve_writable(&mut vec![l_id, h_id]);
+        assert!(
+            !l_starved.load(Ordering::Relaxed),
+            "single coincidental batch must not latch L starved on MAX_STREAM_DATA"
+        );
+
+        // Drain `H` on the server across multiple rounds while leaving `L` unread.
+        for _ in 0..4 {
+            pump(&mut client, &mut task, &mut server, &mut accepted);
+            task.process_events();
+            if let Some((_, peer)) = accepted.as_mut() {
+                if let Ok(mut chunks) = peer.recv_stream(h_id).read(true) {
+                    while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+                    let _ = chunks.finalize();
+                }
+            }
+            pump(&mut client, &mut task, &mut server, &mut accepted);
+            task.process_events();
+            task.handle_cmd(ConnCmd::Write {
+                id: h_id,
+                data: Bytes::from(vec![0x44; 12 * 1024]),
+                reply: oneshot::channel().0,
+                starved_on_send_window: Arc::clone(&h_starved),
+            });
+        }
+        pump(&mut client, &mut task, &mut server, &mut accepted);
+        task.process_events();
+        assert!(
+            !l_starved.load(Ordering::Relaxed),
+            "L blocked on its own MAX_STREAM_DATA must stay is_send_window_starved() == false"
+        );
+
+        // Sub-case C: genuine `send_window` starvation on a fresh stream `L2`
+        // (with full 16 KiB `MAX_STREAM_DATA` available!) behind a saturating
+        // `H` sets `L2`'s flag `true` once it loses >= 2 `Writable` wakes.
+        let (reply, opened_l2) = oneshot::channel();
+        task.handle_cmd(ConnCmd::OpenBi { reply });
+        let l2_id = opened_l2.await.unwrap().unwrap();
+        task.handle_cmd(ConnCmd::SetPriority {
+            id: l2_id,
+            priority: -10,
+        });
+        let l2_starved = Arc::new(AtomicBool::new(false));
+        task.set_limits(ConnLimits::default().with_send_window(4 * 1024));
+        task.handle_cmd(ConnCmd::Write {
+            id: h_id,
+            data: Bytes::from(vec![0x55; 64 * 1024]),
+            reply: oneshot::channel().0,
+            starved_on_send_window: Arc::clone(&h_starved),
+        });
+        task.handle_cmd(ConnCmd::Write {
+            id: l2_id,
+            data: Bytes::from(vec![0x66; 8 * 1024]),
+            reply: oneshot::channel().0,
+            starved_on_send_window: Arc::clone(&l2_starved),
+        });
+        for _ in 0..8 {
+            pump(&mut client, &mut task, &mut server, &mut accepted);
+            if let Some((_, peer)) = accepted.as_mut() {
+                if let Ok(mut chunks) = peer.recv_stream(h_id).read(true) {
+                    while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+                    let _ = chunks.finalize();
+                }
+            }
+            pump(&mut client, &mut task, &mut server, &mut accepted);
+            task.process_events();
+            if l2_starved.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        assert!(
+            l2_starved.load(Ordering::Relaxed),
+            "genuine send_window starvation over >= 2 Writable wakes must report true"
         );
     }
 }

@@ -510,29 +510,19 @@ fn output_stall_machine_priority_starvation_uses_per_stream_signal() {
     let start = OutputLoadSnapshot {
         accepted_send_bytes: 1_000_000,
         acked_bytes: 1_000_000,
-        stream_data_blocked_tx: 0,
         ..Default::default()
     };
-    let active_with_unrelated_tx_relay_block = OutputLoadSnapshot {
-        // 2 MB accepted and ACKed over 10 s (200 KB/s >= 100 KB/s), no DATA_BLOCKED,
-        // even though an unrelated `tx-relay` stream incremented `stream_data_blocked_tx`!
+    let active_peer = OutputLoadSnapshot {
+        // 2 MB accepted and ACKed over 10 s (200 KB/s >= 100 KB/s), no DATA_BLOCKED.
         accepted_send_bytes: 3_000_000,
         acked_bytes: 3_000_000,
-        stream_data_blocked_tx: 5,
         ..Default::default()
     };
 
     for i in 0..5_u64 {
         let s = t0 + secs(i * 15);
         assert_eq!(
-            m.on_write_timeout(report(
-                6,
-                s,
-                s + secs(10),
-                start,
-                active_with_unrelated_tx_relay_block,
-                true,
-            )),
+            m.on_write_timeout(report(6, s, s + secs(10), start, active_peer, true)),
             WriteTimeoutVerdict::LocalPriorityStarvation
         );
     }
@@ -576,13 +566,11 @@ fn output_stall_machine_defeats_stream_data_blocked_and_data_blocked_spoofing() 
     let start = OutputLoadSnapshot {
         accepted_send_bytes: 0,
         acked_bytes: 0,
-        stream_data_blocked_tx: 0,
         ..Default::default()
     };
     let spoofed = OutputLoadSnapshot {
         accepted_send_bytes: 5_000_000,
         acked_bytes: 5_000_000,
-        stream_data_blocked_tx: 1,
         ..Default::default()
     };
     assert_eq!(
@@ -593,7 +581,6 @@ fn output_stall_machine_defeats_stream_data_blocked_and_data_blocked_spoofing() 
     let spoofed2 = OutputLoadSnapshot {
         accepted_send_bytes: 10_000_000,
         acked_bytes: 10_000_000,
-        stream_data_blocked_tx: 2,
         ..Default::default()
     };
     assert_eq!(
@@ -727,22 +714,30 @@ fn watchdog_closes_one_byte_max_data_trickle_at_30s() {
     );
 }
 
-/// C3 regression: 1-packet (1,200 B) ACK trickle every 25 s with `send_window`
-/// full (`bytes_in_flight > 0`, `stream_data_blocked_tx` unchanged) closes at 30 s.
+/// C3 + High #1 regression: a congested connection-wide `cwnd`/`send_window`
+/// 1-packet (1,200 B) ACK trickle every 25 s (`bytes_in_flight >=
+/// min(cwnd, send_window) / 2`) closes at 30 s regardless of decoy streams,
+/// and an idle-to-blackhole with zero ACKs (`delta_acked == 0`) closes at 30 s
+/// even when `bytes_in_flight` is small.
 #[test]
-fn watchdog_closes_one_packet_ack_trickle_and_zero_ack_blackhole_at_30s() {
+fn watchdog_closes_congested_ack_trickle_and_zero_ack_blackhole_at_30s() {
     let t0 = Instant::now();
 
-    // 1. 1,200-byte ACK trickle every 25 s on `send_window` / `cwnd`.
+    // 1. Congested 1,200-byte ACK trickle every 25 s on `cwnd`/`send_window`
+    // (`bytes_in_flight = 500_000 >= min(512 KiB, 2 MiB) / 2 = 262_144`).
+    // Because Condition 3 keys on transport saturation rather than
+    // `stream_data_blocked_tx`, a decoy stream emitting `STREAM_DATA_BLOCKED`
+    // every 25 s cannot evade closure!
     let mut m_trickle = OutputStallMachine::new(IDLE);
     let start = OutputLoadSnapshot {
         accepted_send_bytes: 2_000_000,
         queued_send_bytes: 500_000,
         send_blocked_streams: 1,
         data_blocked_tx: 0,
-        stream_data_blocked_tx: 0,
         acked_bytes: 1_500_000,
         bytes_in_flight: 500_000,
+        cwnd: 512 * 1024,
+        send_window: 2 * 1024 * 1024,
     };
     assert_eq!(
         m_trickle.observe_load(t0, start),
@@ -766,28 +761,28 @@ fn watchdog_closes_one_packet_ack_trickle_and_zero_ack_blackhole_at_30s() {
     );
 
     // 2. Idle-to-blackhole with zero ACKs (`delta_acked == 0`) closes at 30 s
-    // even if `stream_data_blocked_tx` incremented.
+    // even when `bytes_in_flight < min(cwnd, send_window) / 2`.
     let mut m_blackhole = OutputStallMachine::new(IDLE);
-    assert_eq!(
-        m_blackhole.observe_load(t0, start),
-        OutputStallAction::Continue
-    );
-    let blackhole_30s = OutputLoadSnapshot {
-        stream_data_blocked_tx: 2,
+    let small_blackhole = OutputLoadSnapshot {
+        bytes_in_flight: 10_000,
         ..start
     };
     assert_eq!(
-        m_blackhole.on_send_stall_deadline(t0 + secs(30), blackhole_30s),
+        m_blackhole.observe_load(t0, small_blackhole),
+        OutputStallAction::Continue
+    );
+    assert_eq!(
+        m_blackhole.on_send_stall_deadline(t0 + secs(30), small_blackhole),
         OutputStallAction::CloseConnection
     );
 }
 
-/// M1 + PR #2887 isolation regression: a single opted-out `tx-relay` stream
-/// trickling at 95 KB/s on its own `MAX_STREAM_DATA` (incrementing
-/// `stream_data_blocked_tx`, `data_blocked_tx == 0`, `delta_acked > 0`) MUST
-/// NOT be closed by Pillar 3's connection-wide watchdog.
+/// High #1 + PR #2887 isolation regression: a blocked `tx-relay` stream beside
+/// a healthy uncongested app-limited sibling (e.g. `header_sync` keeping
+/// `bytes_in_flight = 10 KB << min(cwnd = 512 KiB, send_window = 2 MiB) / 2`
+/// with `delta_acked = 1.5 MB < 3 MB` over 30 s) MUST NOT be closed by Pillar 3.
 #[test]
-fn watchdog_preserves_tx_relay_single_stream_max_stream_data_trickle() {
+fn watchdog_preserves_blocked_tx_relay_beside_uncongested_healthy_sibling() {
     let t0 = Instant::now();
     let mut m = OutputStallMachine::new(IDLE);
 
@@ -797,9 +792,10 @@ fn watchdog_preserves_tx_relay_single_stream_max_stream_data_trickle() {
         queued_send_bytes: 128_000,
         send_blocked_streams: 1,
         data_blocked_tx: 0,
-        stream_data_blocked_tx: 3,
         acked_bytes: 100_000,
         bytes_in_flight: 0,
+        cwnd: 512 * 1024,
+        send_window: 2 * 1024 * 1024,
     };
     assert_eq!(
         m.observe_load(t0, stream_blocked_idle_wire),
@@ -807,35 +803,33 @@ fn watchdog_preserves_tx_relay_single_stream_max_stream_data_trickle() {
     );
     assert_eq!(m.send_stall_deadline(), None);
 
-    // Even while `bytes_in_flight > 0` during a 95 KB/s single-stream
-    // `MAX_STREAM_DATA` trickle (below 100 KB/s, `stream_data_blocked_tx`
-    // incrementing, `data_blocked_tx == 0`, `delta_acked > 0`), Pillar 3 slides
-    // the window instead of tearing down the shared QUIC connection!
-    let trickle_start = OutputLoadSnapshot {
+    // Blocked `tx-relay` stream (`send_blocked_streams == 1`, already emitted
+    // `STREAM_DATA_BLOCKED`) alongside an uncongested 50 KB/s `header_sync`
+    // sibling (`bytes_in_flight = 10 KB < 256 KiB` congestion floor,
+    // `delta_acked = 1.5 MB > 0` over 30 s): Pillar 3 slides without closing!
+    let uncongested_start = OutputLoadSnapshot {
         accepted_send_bytes: 100_000,
         queued_send_bytes: 128_000,
         send_blocked_streams: 1,
         data_blocked_tx: 0,
-        stream_data_blocked_tx: 3,
-        acked_bytes: 80_000,
-        bytes_in_flight: 20_000,
+        acked_bytes: 90_000,
+        bytes_in_flight: 10_000,
+        cwnd: 512 * 1024,
+        send_window: 2 * 1024 * 1024,
     };
     assert_eq!(
-        m.observe_load(t0, trickle_start),
+        m.observe_load(t0, uncongested_start),
         OutputStallAction::Continue
     );
     assert_eq!(m.send_stall_deadline(), Some(t0 + secs(30)));
 
-    let trickle_30s = OutputLoadSnapshot {
-        // 95 KB/s * 30 s = 2_850_000 B (< 3_000_000 B floor), with
-        // `stream_data_blocked_tx` rising on each small `MAX_STREAM_DATA` grant.
-        accepted_send_bytes: 2_950_000,
-        acked_bytes: 2_930_000,
-        stream_data_blocked_tx: 25,
-        ..trickle_start
+    let uncongested_30s = OutputLoadSnapshot {
+        accepted_send_bytes: 1_600_000,
+        acked_bytes: 1_590_000,
+        ..uncongested_start
     };
     assert_eq!(
-        m.on_send_stall_deadline(t0 + secs(30), trickle_30s),
+        m.on_send_stall_deadline(t0 + secs(30), uncongested_30s),
         OutputStallAction::Continue
     );
     assert_eq!(m.send_stall_deadline(), Some(t0 + secs(60)));
@@ -919,10 +913,11 @@ fn load_wake_stays_quiet_when_healthy_and_wakes_on_state_transitions() {
         accepted_send_bytes: 5_000_000,
         queued_send_bytes: 64_000,
         send_blocked_streams: 1,
-        stream_data_blocked_tx: 4,
         acked_bytes: 5_000_000,
         bytes_in_flight: 0,
         data_blocked_tx: 0,
+        cwnd: 512 * 1024,
+        send_window: 2 * 1024 * 1024,
     };
     assert!(!m.load_wake().wakes_on(single_stream));
 
@@ -934,7 +929,8 @@ fn load_wake_stays_quiet_when_healthy_and_wakes_on_state_transitions() {
         data_blocked_tx: 1,
         acked_bytes: 5_000_000,
         bytes_in_flight: 0,
-        stream_data_blocked_tx: 4,
+        cwnd: 512 * 1024,
+        send_window: 2 * 1024 * 1024,
     };
     assert!(m.load_wake().wakes_on(blocked));
     assert_eq!(m.observe_load(t0, blocked), OutputStallAction::Continue);
@@ -1002,9 +998,9 @@ proptest! {
                 0_u64..=512_000,
                 0_u64..=4,
                 0_u64..=3,
-                0_u64..=3,
                 0_u64..=5_000_000,
                 0_u64..=512_000,
+                0_u64..=1_024_000,
             ),
             1..80,
         ),
@@ -1014,22 +1010,21 @@ proptest! {
         let mut accepted = 0_u64;
         let mut acked = 0_u64;
         let mut data_blocked_tx = 0_u64;
-        let mut stream_data_blocked_tx = 0_u64;
 
-        for (dt_ms, d_accepted, queued, blocked_streams, d_db, d_sdb, d_acked, in_flight) in steps {
+        for (dt_ms, d_accepted, queued, blocked_streams, d_db, d_acked, in_flight, window) in steps {
             now += ms(dt_ms);
             accepted = accepted.saturating_add(d_accepted);
             acked = acked.saturating_add(d_acked);
             data_blocked_tx = data_blocked_tx.saturating_add(d_db);
-            stream_data_blocked_tx = stream_data_blocked_tx.saturating_add(d_sdb);
             let snap = OutputLoadSnapshot {
                 accepted_send_bytes: accepted,
                 queued_send_bytes: queued,
                 send_blocked_streams: blocked_streams,
                 data_blocked_tx,
-                stream_data_blocked_tx,
                 acked_bytes: acked,
                 bytes_in_flight: in_flight,
+                cwnd: window,
+                send_window: window,
             };
             if m.observe_load(now, snap) == OutputStallAction::Continue {
                 prop_assert!(
@@ -1065,7 +1060,6 @@ proptest! {
         let mut m = OutputStallMachine::new(IDLE);
         let mut accepted = 0_u64;
         let mut acked = 0_u64;
-        let mut stream_blocked_tx = 0_u64;
 
         for (kind, dt_ms, delta_bytes) in steps {
             now += ms(dt_ms);
@@ -1077,24 +1071,25 @@ proptest! {
                         queued_send_bytes: 0,
                         send_blocked_streams: 0,
                         data_blocked_tx: 0,
-                        stream_data_blocked_tx: stream_blocked_tx,
                         acked_bytes: acked,
                         bytes_in_flight: 0,
+                        cwnd: 512 * 1024,
+                        send_window: 2 * 1024 * 1024,
                     };
                     prop_assert_eq!(m.observe_load(now, snap), OutputStallAction::Continue);
                     prop_assert_eq!(m.send_stall_deadline(), None);
                 }
                 1 => {
                     // Single-stream MAX_STREAM_DATA only.
-                    stream_blocked_tx += 1;
                     let snap = OutputLoadSnapshot {
                         accepted_send_bytes: accepted,
                         queued_send_bytes: delta_bytes,
                         send_blocked_streams: 1,
                         data_blocked_tx: 0,
-                        stream_data_blocked_tx: stream_blocked_tx,
                         acked_bytes: acked,
                         bytes_in_flight: 0,
+                        cwnd: 512 * 1024,
+                        send_window: 2 * 1024 * 1024,
                     };
                     prop_assert_eq!(m.observe_load(now, snap), OutputStallAction::Continue);
                     prop_assert_eq!(m.send_stall_deadline(), None);
@@ -1115,7 +1110,6 @@ proptest! {
                         accepted_send_bytes: accepted,
                         acked_bytes: acked,
                         data_blocked_tx: 0,
-                        stream_data_blocked_tx: stream_blocked_tx,
                         ..Default::default()
                     };
                     let needed = min_rate_bytes(dur, RESPONSE_MIN_READ_RATE_BYTES_PER_SEC);
@@ -1125,7 +1119,6 @@ proptest! {
                         accepted_send_bytes: accepted,
                         acked_bytes: acked,
                         data_blocked_tx: 0,
-                        stream_data_blocked_tx: stream_blocked_tx,
                         ..Default::default()
                     };
                     let verdict = m.on_write_timeout(report(
@@ -1151,9 +1144,10 @@ proptest! {
                         queued_send_bytes: delta_bytes,
                         send_blocked_streams: 1,
                         data_blocked_tx: 0,
-                        stream_data_blocked_tx: stream_blocked_tx,
                         acked_bytes: acked,
                         bytes_in_flight: delta_bytes,
+                        cwnd: 512 * 1024,
+                        send_window: 2 * 1024 * 1024,
                     };
                     prop_assert_eq!(m.observe_load(now, snap), OutputStallAction::Continue);
                     prop_assert!(m.send_stall_deadline().is_some());

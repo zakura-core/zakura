@@ -1498,11 +1498,12 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     with the peer's STOP_SENDING code (DRV-9), or with the close reason once
     the connection closes. It costs no task, and a stop wakes only that
     stream's waiters, so an application can race it against per-request
-    work. `is_send_window_starved` reports whether this stream's most recent
-    `Writable` wake failed to write because a higher-priority or earlier
-    sibling stream consumed the freed connection send window ahead of it,
-    clearing to `false` as soon as the stream makes forward progress or blocks
-    on its own peer `MAX_STREAM_DATA` window; **Changed in 0.49.**
+    work. `is_send_window_starved` reports whether this stream lost at least two
+    consecutive `Writable` wakes to an earlier/higher-priority sibling stream
+    that both wrote and re-blocked on the connection's send window, clearing
+    to `false` as soon as the stream makes forward progress, blocks without a
+    sibling exhausting `send_window`, or blocks on its own peer
+    `MAX_STREAM_DATA` window; **Changed in 0.49.**
   - `RecvStream`: `read`, `read_chunk`, `read_exact`, `read_to_end`, `stop`
     and `hold_credit` (API-10).
   The crate defines `WriteError`, `ReadError`, `ReadExactError`,
@@ -3153,9 +3154,11 @@ exposes per-stream send-window starvation lock-free.
 Changed:
 
 - **API-5.** `SendStream` adds `is_send_window_starved(&self) -> bool`, set in
-  `ConnTask::serve_writable` when an earlier/higher-priority sibling consumes
-  the freed send window and re-blocks this stream, and cleared on forward
-  progress or non-starved blocks.
+  `ConnTask::serve_writable` once this stream loses at least two consecutive
+  `Writable` wakes to an earlier/higher-priority sibling that both wrote and
+  re-blocked (`wrote && blocked`), and cleared on forward progress or
+  non-starved blocks (preventing a single coincidental `MAX_STREAM_DATA` block
+  from latching `true`).
 - **API-9.** `ConnLoad` adds `frame_tx: quinn_proto::FrameStats`,
   `acked_bytes: u64`, and `bytes_in_flight: u64` (live unacknowledged bytes in
   flight updated on ACK-eliciting transmits, ACK batches, and loss events,

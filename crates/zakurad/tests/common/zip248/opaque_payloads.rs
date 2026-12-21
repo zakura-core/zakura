@@ -577,7 +577,11 @@ pub(crate) async fn opaque_payload_variant_is_mined_and_read_back_after_nu9_test
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         let coins = u32::try_from(PAYLOAD_LENGTHS.len())? + 1;
-        let mut chain = PayloadChain::start(2, coins).await?;
+        // The first signed transaction has empty payloads. It should enter the
+        // mempool and the mining template while the tip is still the last NU8 block.
+        let nu9 = COINBASE_MATURITY + coins;
+        let mut chain = PayloadChain::start(nu9, coins).await?;
+        assert_eq!(chain.next_height(), Height(nu9));
 
         let mut built = Vec::new();
         for (len, fill) in PAYLOAD_LENGTHS.into_iter().zip(1u8..) {
@@ -1086,6 +1090,11 @@ pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() 
         }
         let pool = mempool(&chain.node).await?;
         assert!(pool.is_empty(), "{pool:?}");
+        let template = chain.node.template().await?;
+        assert!(
+            template.transactions().is_empty(),
+            "the last NU8 template must drop pending NU9 transactions"
+        );
 
         // A new (4, 2) transaction from a wallet that expects NU9 in the next block is
         // rejected the same way.

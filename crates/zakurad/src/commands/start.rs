@@ -1167,7 +1167,7 @@ impl StartCmd {
         // stack never starts.
         let tx_relay_port = if config.network.zakura.tx_relay.enabled && v2_p2p {
             if pool_implementation == mempool::config::Implementation::Core {
-                let port = mempool::core::TxRelayPort::new();
+                let port = mempool::core::TxRelayPort::new(config.mempool.max_transaction_bytes);
                 tx_relay = Some(zakura_network::zakura::TxRelayStartup {
                     pool: port.handle(),
                     may_cool: port.may_cool(),

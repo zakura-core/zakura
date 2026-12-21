@@ -251,6 +251,7 @@ fn v7_opaque_payload_transaction_object() {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         },
     );

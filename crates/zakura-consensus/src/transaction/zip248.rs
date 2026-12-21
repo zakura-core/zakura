@@ -13,7 +13,10 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     parameters::{subsidy::SubsidyError, NetworkUpgrade},
     transaction::{
-        v7::{BundleKind, IronwoodVariant, RuleCheckError, TransactionRuleError, V7Fields, ValueDeltas},
+        v7::{
+            BundleKind, IronwoodVariant, RuleCheckError, TransactionRuleError, V7Fields,
+            ValueDeltas,
+        },
         Transaction,
     },
     transparent,

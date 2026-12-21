@@ -739,6 +739,7 @@ fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {
             value_deltas: ValueDeltas::default(),
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     })

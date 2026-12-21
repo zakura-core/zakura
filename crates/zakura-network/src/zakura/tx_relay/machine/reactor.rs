@@ -448,3 +448,20 @@ impl Reactor {
         self.cooldowns.len()
     }
 }
+
+#[test]
+fn a_full_park_table_keeps_active_parks_and_recovers_after_expiry() {
+    let mut reactor = Reactor::default();
+    let now = Time::ZERO;
+    for key in 0..MAX_COOLDOWN_PEERS {
+        reactor.stalled(PeerKey(u64::try_from(key).unwrap()), now);
+    }
+    let new = PeerKey(u64::MAX);
+    reactor.stalled(new, now);
+    assert_eq!(reactor.admit(new, now), SessionAdmission::Fresh);
+    assert_eq!(reactor.admit(PeerKey(0), now), SessionAdmission::Parked);
+    assert_eq!(reactor.parks.len(), MAX_COOLDOWN_PEERS);
+    reactor.stalled(new, PARK_COOLDOWN);
+    assert_eq!(reactor.admit(new, PARK_COOLDOWN), SessionAdmission::Parked);
+    assert_eq!(reactor.parks.len(), 1);
+}

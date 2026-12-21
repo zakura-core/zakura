@@ -29,7 +29,7 @@ use zakura_node_services::mempool::port::{
     Verdict as PortVerdict,
 };
 use zakura_rt::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{mpsc, CancellationToken, Mutex, Notify},
     task,
     time::{self, Instant},
@@ -82,7 +82,7 @@ struct Parts {
     held: HashMap<PeerKey, u64>,
     /// The peers whose part refused a body since their last release. A peer
     /// is refused only while it holds bytes, so a release always follows.
-    full: HashSet<PeerKey>,
+    full: HashMap<PeerKey, Vec<std::sync::Weak<Notify>>>,
 }
 
 impl PeerTxBytes {
@@ -97,31 +97,50 @@ impl PeerTxBytes {
         }
     }
 
-    /// Charges `bytes` to `peer`, or returns `None` if that would take the
-    /// peer past the limit and notes the peer's part full until its next
-    /// release.
-    fn try_charge(&self, peer: PeerKey, bytes: u64) -> Option<TxCharge> {
+    /// Hold the tally lock across the nonblocking pool operation. Only a
+    /// successful operation changes the tally. The pool never locks the tally.
+    fn try_charge<T>(
+        &self,
+        peer: PeerKey,
+        bytes: u64,
+        acquire: impl FnOnce() -> Result<T, Unfunded>,
+    ) -> Result<(T, TxCharge), Unfunded> {
         let mut parts = self.lock();
         let total = parts
             .held
             .get(&peer)
-            .map_or(bytes, |held| held.saturating_add(bytes));
+            .copied()
+            .unwrap_or_default()
+            .saturating_add(bytes);
         if total > self.limit {
-            parts.full.insert(peer);
-            return None;
+            parts.full.entry(peer).or_default();
+            return Err(Unfunded::PeerPart);
         }
+        let value = acquire()?;
         parts.held.insert(peer, total);
-        Some(TxCharge {
-            tally: self.clone(),
-            peer,
-            bytes,
-        })
+        Ok((
+            value,
+            TxCharge {
+                tally: self.clone(),
+                peer,
+                bytes,
+            },
+        ))
     }
 
-    /// Whether `peer`'s part refused a body and none of its bytes were
-    /// released since.
-    fn is_full(&self, peer: PeerKey) -> bool {
-        self.lock().full.contains(&peer)
+    /// Register under the same lock as release so even an ended session's
+    /// last decoder or pool call can wake its replacement.
+    fn wait_if_full(&self, peer: PeerKey, wake: &Arc<Notify>) -> bool {
+        let mut parts = self.lock();
+        let Some(waiters) = parts.full.get_mut(&peer) else {
+            return false;
+        };
+        waiters.retain(|w| w.strong_count() > 0);
+        let wake = Arc::downgrade(wake);
+        if !waiters.iter().any(|w| w.ptr_eq(&wake)) {
+            waiters.push(wake);
+        }
+        true
     }
 
     /// Locks the tally.
@@ -166,7 +185,11 @@ impl TxCharge {
                 parts.held.remove(&self.peer);
             }
         }
-        parts.full.remove(&self.peer);
+        let waiters = parts.full.remove(&self.peer).unwrap_or_default();
+        drop(parts);
+        for wake in waiters.into_iter().filter_map(|w| w.upgrade()) {
+            wake.notify_one();
+        }
     }
 }
 
@@ -199,14 +222,12 @@ impl TxLease {
         conn: ZakuraConnId,
         bytes: u64,
     ) -> Result<Self, Unfunded> {
-        let charge = wiring
-            .peer_tx
-            .try_charge(peer, bytes)
-            .ok_or(Unfunded::PeerPart)?;
-        let lease = wiring
-            .memory_pool
-            .try_acquire(Consumer::Tx, Some(conn), bytes)
-            .map_err(|_| shortfall(&wiring.memory_pool, bytes))?;
+        let (lease, charge) = wiring.peer_tx.try_charge(peer, bytes, || {
+            wiring
+                .memory_pool
+                .try_acquire(Consumer::Tx, Some(conn), bytes)
+                .map_err(|_| shortfall(&wiring.memory_pool, bytes))
+        })?;
         Ok(Self { lease, charge })
     }
 
@@ -228,8 +249,15 @@ impl TxLease {
             self.charge.shrink_to(settled);
         } else {
             let extra = settled - self.lease.bytes();
-            let more = self.charge.tally.try_charge(self.charge.peer, extra)?;
-            self.lease.try_grow_to(settled).ok()?;
+            let ((), more) = self
+                .charge
+                .tally
+                .try_charge(self.charge.peer, extra, || {
+                    self.lease
+                        .try_grow_to(settled)
+                        .map_err(|_| Unfunded::OwnLimit)
+                })
+                .ok()?;
             self.charge.absorb(more);
         }
         Some(self.lease.bytes())
@@ -1097,7 +1125,7 @@ impl Routine {
             }
             let result = input(&mut self.machine, &mut node.shared, &view, now);
             let peer = self.machine.state.peer;
-            if self.machine.part_full() && !self.wiring.peer_tx.is_full(peer) {
+            if self.machine.part_full() && !self.wiring.peer_tx.wait_if_full(peer, &self.wake) {
                 self.machine.part_freed(&mut node.shared, &view, now);
             }
             let effects = std::mem::take(&mut node.shared.effects);

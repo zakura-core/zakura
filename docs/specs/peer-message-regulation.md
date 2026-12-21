@@ -264,43 +264,65 @@ The transport enforces three orthogonal protections:
 1. **Byte-bounded write lifetime (`WriteBudget`).** A stream configured with
    `StreamWritePolicy::Timeout(base_timeout)` shares a leaky-bucket time credit initialized to
    `base_timeout`, refilling 1:1 while idle (capped at `base_timeout`, never banking above
-   `base_timeout`), and earning `transfer_time(wire_bytes, 100_000)` per frame at the `100 KB/s`
-   floor read rate (`RESPONSE_MIN_READ_RATE_BYTES_PER_SEC`, matching BPv1's
-   `REQUEST_MIN_RATE_BPS` and `tx-relay`'s `MIN_RATE`).
+   `base_timeout`), and earning `transfer_time(wire_bytes, 100_000)` per frame at nanosecond
+   precision using the `100 KB/s` floor read rate (`RESPONSE_MIN_READ_RATE_BYTES_PER_SEC`, matching
+   BPv1's `REQUEST_MIN_RATE_BPS` and `tx-relay`'s `MIN_RATE`).
    - On one-shot `RequestResponse` streams, the entire response (all frames plus the final
      `SendStream::flush()`) is bounded by `base_timeout + transfer_time(total_wire_bytes, 100_000)`
      and `WriteBudget::for_response(base_timeout)`. A trickle reader cannot stretch a multi-frame
      response past its aggregate byte budget; on timeout the stream resets neutrally and drops
      its output grant and stream permit immediately.
-   - On `Persistent` streams, each individual frame write stays capped at `base_timeout`, while
-     consecutive slow writes deplete the shared `WriteBudget::for_persistent(base_timeout)`.
+   - On `Persistent` streams, each frame receives `remaining + earned` (so conformant peers at
+     `>= 100 KB/s` can receive full 2 MiB `block_sync` frames cleanly), while consecutive slow
+     writes deplete the shared `WriteBudget::for_persistent(base_timeout)` without ever banking
+     above `base_timeout`.
+   - Busy-episode attribution (`busy_since`) is preserved across microsecond inter-frame gaps and
+     fast write-ahead completions while `remaining < base_timeout`, resetting only once the bucket
+     refills to `base_timeout` or completes a full `base_timeout` window without further depletion.
 2. **Repeat output-stall connection closure (`CloseOutcome::OUTPUT_STALL`).**
    - A single write timeout stays neutral and keeps the connection open, tolerating an ordinary
      regulation read pause.
    - Concurrent timeouts whose budget-depleting episode started at or before the previous recorded
      episode's timeout coalesce into that episode without advancing its timestamp (preventing
      staggered timeouts from chaining indefinitely).
-   - Timeouts caused by local priority starvation — where both connection-wide `accepted_send_bytes`
-     and `acked_bytes` advanced at or above `100 KB/s` over the episode with neither `DATA_BLOCKED`
-     nor `STREAM_DATA_BLOCKED` emitted — are ignored and do not record an episode. Requiring both
-     accepted and acknowledged progress ensures a silent or trickle peer whose pre-stall initial
-     receive-window burst is still being ACKed cannot masquerade as priority starvation.
-   - A second distinct stall episode (`REPEAT_STALL_EPISODES = 2`) within the connection's
-     `idle_timeout` window closes the QUIC connection neutrally (`ZAKURA_CLOSE_NEUTRAL`,
-     `CloseOutcome::OUTPUT_STALL`, `NeutralCause::StallPolicy` — no protocol fault or ban).
+   - Timeouts caused by local `send_window` priority starvation — where `zakura-quic` confirmed via
+     per-stream `SendStream::is_send_window_starved()` that a higher-priority sibling consumed the
+     freed send window ahead of the stream, connection-level `DATA_BLOCKED` did not fire, and both
+     connection-wide `accepted_send_bytes` and `acked_bytes` advanced at or above `100 KB/s` over
+     the episode — are ignored and do not record an episode. Using the per-stream starvation flag
+     keeps priority-starvation immunity intact even when an unrelated stream (such as `tx-relay`)
+     blocks on its own `MAX_STREAM_DATA`, while defeating both decoy-stream `MAX_STREAM_DATA`
+     spoofing and pre-stall receive-window burst ACKs.
+   - A second distinct stall episode (`REPEAT_STALL_EPISODES = 2`) whose `stalled_since` falls
+     within our local `quic_idle_timeout` window (not the peer-negotiated `idle_timeout`, so a
+     peer cannot advertise a short timeout to force premature decay) closes the QUIC connection
+     neutrally (`ZAKURA_CLOSE_NEUTRAL`, `CloseOutcome::OUTPUT_STALL`, `NeutralCause::StallPolicy`
+     — no protocol fault or ban).
+   - On persistent streams using `FrameWriteClaim` (`block_sync`, `header_sync`, `discovery`), the
+     write timeout is reported before the claim drops and cancels the session's `stream_token`.
    - Services that isolate a stalled peer by retiring and parking only their own session — notably
      `tx-relay` (#2887, 180-second session park) — opt out via
      `Service::close_connection_on_output_stall() == false`, so a stalled `tx-relay` peer never
      tears down shared BPv1, block-sync, or header-sync traffic on the same connection.
    - Legitimate peer cancellation (`STOP_SENDING`) and local encode failures never count as output
      stalls.
-3. **Connection-wide zero-progress send-stall watchdog.** When outbound bytes are stalled waiting
-   for QUIC acceptance (`send_blocked_streams > 0`, or `DATA_BLOCKED` active with queued send
-   bytes), `accepted_send_bytes` does not advance, and the stall is connection-wide (`DATA_BLOCKED`
-   active, or `bytes_in_flight > 0` with `acked_bytes` progress below `100 KB/s`) for
-   `min(3 × OUTBOUND_STREAM_WRITE_TIMEOUT, idle_timeout)` (`30 s` at default), the connection
-   closes neutrally with `CloseOutcome::OUTPUT_STALL` and releases all held output and send-window
-   drain leases. Idle connections and single-stream `MAX_STREAM_DATA` blocks never arm the timer.
+3. **Connection-wide zero-progress send-stall watchdog.** While outbound streams remain blocked
+   waiting for QUIC acceptance (`send_blocked_streams > 0`, or `DATA_BLOCKED` active with queued
+   send bytes) and the block is connection-wide (`DATA_BLOCKED` active, or live
+   `bytes_in_flight > 0`), the watchdog anchors a `min(3 × OUTBOUND_STREAM_WRITE_TIMEOUT,
+   local_quic_idle_timeout)` (`30 s` at default) observation window that does not reset on 1-byte
+   `MAX_DATA` or 1-packet ACK trickles. It closes neutrally with `CloseOutcome::OUTPUT_STALL` (and
+   releases all held output and send-window drain leases) on any of three conditions:
+   - `DATA_BLOCKED` active and `delta_accepted < min_rate_bytes(elapsed)` (silent `MAX_DATA = 0`
+     or sub-floor `MAX_DATA` trickle);
+   - blackhole with live `bytes_in_flight > 0` and `delta_acked == 0`;
+   - connection-wide `send_window`/`cwnd` ACK trickle with live `bytes_in_flight > 0`,
+     `delta_acked < min_rate_bytes(elapsed)`, and `stream_data_blocked_tx` unchanged across the
+     window (confirming blocking is connection-wide rather than a single opted-out `tx-relay`
+     stream trickling on `MAX_STREAM_DATA`).
+   Idle connections and single-stream `MAX_STREAM_DATA` blocks without live in-flight bytes never
+   arm the timer, and predicate-gated `watch::Receiver::wait_for` keeps idle/healthy connections
+   completely quiet.
 
 ## Message rules
 

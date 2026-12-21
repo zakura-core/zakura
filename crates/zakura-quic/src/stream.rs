@@ -17,7 +17,10 @@ use std::{collections::VecDeque, future::Future, mem, sync::Arc};
 
 use bytes::{Buf as _, Bytes};
 use quinn_proto::{ConnectionError, StreamId, VarInt};
-use zakura_rt::sync::oneshot::{self, error::TryRecvError};
+use zakura_rt::sync::{
+    atomic::{AtomicBool, Ordering},
+    oneshot::{self, error::TryRecvError},
+};
 
 use crate::{
     driver::{ConnCmd, ConnRef, ConnShared, ReadReply},
@@ -69,6 +72,11 @@ pub struct SendStream {
     write_ahead: usize,
     /// The priority this handle last set.
     priority: i32,
+    /// Set by `ConnTask::serve_writable` when a higher-priority or earlier
+    /// sibling stream consumed the freed send window ahead of this stream and
+    /// left this stream blocked; cleared as soon as this stream writes bytes or
+    /// blocks without a sibling taking the window.
+    starved_on_send_window: Arc<AtomicBool>,
 }
 
 impl SendStream {
@@ -81,12 +89,23 @@ impl SendStream {
             pending_bytes: 0,
             write_ahead: WRITE_AHEAD_BYTES,
             priority: 0,
+            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// The QUIC stream ID, which both endpoints of the stream share.
     pub fn id(&self) -> u64 {
         u64::from(self.id)
+    }
+
+    /// Whether the most recent `Writable` wake for this stream failed to write
+    /// because an earlier/higher-priority sibling stream consumed the
+    /// connection's freed send window first.
+    ///
+    /// Returns `false` when the stream makes forward progress or blocks on its
+    /// own peer `MAX_STREAM_DATA` window without a sibling consuming `send_window`.
+    pub fn is_send_window_starved(&self) -> bool {
+        self.starved_on_send_window.load(Ordering::Relaxed)
     }
 
     /// Writes all of `buf`. Returns once at most the stream's write-ahead of
@@ -114,6 +133,7 @@ impl SendStream {
                 id: self.id,
                 data,
                 reply,
+                starved_on_send_window: Arc::clone(&self.starved_on_send_window),
             })
             .map_err(WriteError::ConnectionLost)?;
         self.pending.push_back((len, result));

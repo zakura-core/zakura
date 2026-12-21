@@ -142,10 +142,11 @@ the datagrams a partial GSO fallback send leaves, and adds path packet counts
 to `ConnLoad`; it changes DRV-4, SOCK-9, SOCK-13, OBS-1, API-5, API-9 and
 §16, and §17at lists each change.
 Version 0.49 exposes outbound frame counters (`frame_tx`), acknowledged bytes
-(`acked_bytes`), and bytes in flight (`bytes_in_flight`) on `ConnLoad` so the
-application can distinguish peer flow-control stalls from local priority
-starvation without polling `Conn::stats()`; it changes API-9 and §16, and
-§17au lists each change.
+(`acked_bytes`), and live unacknowledged bytes in flight (`bytes_in_flight`) on
+`ConnLoad`, and adds `SendStream::is_send_window_starved()` so the application
+can distinguish peer flow-control stalls and zero-ACK blackholes from local
+`send_window` priority starvation without polling `Conn::stats()`; it changes
+API-5, API-9 and §16, and §17au lists each change.
 
 ## 0. Conventions
 
@@ -1497,7 +1498,11 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     with the peer's STOP_SENDING code (DRV-9), or with the close reason once
     the connection closes. It costs no task, and a stop wakes only that
     stream's waiters, so an application can race it against per-request
-    work;
+    work. `is_send_window_starved` reports whether this stream's most recent
+    `Writable` wake failed to write because a higher-priority or earlier
+    sibling stream consumed the freed connection send window ahead of it,
+    clearing to `false` as soon as the stream makes forward progress or blocks
+    on its own peer `MAX_STREAM_DATA` window; **Changed in 0.49.**
   - `RecvStream`: `read`, `read_chunk`, `read_exact`, `read_to_end`, `stop`
     and `hold_credit` (API-10).
   The crate defines `WriteError`, `ReadError`, `ReadExactError`,
@@ -1546,8 +1551,9 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     the current limits, received UDP and frame counters (ACK, PING, STREAM,
     `DATA_BLOCKED`, `STREAM_DATA_BLOCKED`, `RESET_STREAM` and the rest),
     outbound frame counters (`frame_tx`, including `DATA_BLOCKED` and
-    `STREAM_DATA_BLOCKED`), acknowledged bytes (`acked_bytes`), bytes in
-    flight after the last ACK batch (`bytes_in_flight`),
+    `STREAM_DATA_BLOCKED`), acknowledged bytes (`acked_bytes`), live
+    unacknowledged bytes in flight updated on ACK-eliciting transmits, ACK
+    batches, and congestion loss events (`bytes_in_flight`),
     send errors, and the packets sent and declared lost since the connection
     opened, across path migrations.
     **Changed in 0.49.**
@@ -1879,7 +1885,7 @@ this release tolerates, and keep each hard change explicit.
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
 | `SendStream::stopped` resolves with the peer's code when the peer stops the stream, and with the close reason when the connection closes | API-5, DRV-9 |
 | Raising the stream limit admits a blocked opener; the load snapshot reports delivered bytes, open streams and the path; the final sample names the local close cause | API-9, OBS-3 |
-| The load snapshot reports outbound `DATA_BLOCKED` and `STREAM_DATA_BLOCKED` counts, acknowledged bytes, and non-zero bytes in flight during an active shaped transfer | API-9, OBS-12 |
+| The load snapshot reports outbound `DATA_BLOCKED` and `STREAM_DATA_BLOCKED` counts, acknowledged bytes, and live bytes in flight (mid-transfer and on a zero-ACK blackhole, settling to zero after ACKs); `SendStream::is_send_window_starved` reports send-window starvation distinct from per-stream `MAX_STREAM_DATA` | API-5, API-9, OBS-12 |
 | A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window or the 10 ms timer, and a shrink or a new limit applies at once | API-10 |
 | Admission ordering, refuse, ignore, retry, timeout | ADM-1–ADM-7, SEC-3, SEC-4 |
 | Inbound connections and handshakes stop at their share while dials still get the reserved quarter | ADM-3 |
@@ -3134,18 +3140,27 @@ Changed:
 ## 17au. Changes in version 0.49
 
 The application's output-stall policy needs to tell apart a peer that stopped
-reading (`DATA_BLOCKED` / `STREAM_DATA_BLOCKED` or unacknowledged bytes in
-flight with zero ACK progress) from local priority starvation (where higher
-priority streams saturate the send window while the peer actively acknowledges
-bytes) without making round-trip `Conn::stats()` calls from the connection
-loop or stream workers. `ConnLoad` already snapshots connection state every
-`LOAD_INTERVAL` (50 ms) and on idle, so it now carries those three lock-free
-fields directly.
+reading (`DATA_BLOCKED` / `STREAM_DATA_BLOCKED`, or an idle-to-blackhole path
+with unacknowledged bytes in flight and zero ACKs) from local `send_window`
+priority starvation (where higher-priority sibling streams saturate the send
+window while the peer actively acknowledges bytes, even if an unrelated stream
+such as `tx-relay` hits its own `MAX_STREAM_DATA`), without making round-trip
+`Conn::stats()` calls from the connection loop or stream workers. `ConnLoad`
+already snapshots connection state every `LOAD_INTERVAL` (50 ms) and on idle,
+so it now carries those three lock-free fields directly, and `SendStream`
+exposes per-stream send-window starvation lock-free.
 
 Changed:
 
+- **API-5.** `SendStream` adds `is_send_window_starved(&self) -> bool`, set in
+  `ConnTask::serve_writable` when an earlier/higher-priority sibling consumes
+  the freed send window and re-blocks this stream, and cleared on forward
+  progress or non-starved blocks.
 - **API-9.** `ConnLoad` adds `frame_tx: quinn_proto::FrameStats`,
-  `acked_bytes: u64`, and `bytes_in_flight: u64`.
+  `acked_bytes: u64`, and `bytes_in_flight: u64` (live unacknowledged bytes in
+  flight updated on ACK-eliciting transmits, ACK batches, and loss events,
+  without affecting `ConnSample::bytes_in_flight` or `apply_send_window`'s
+  OBS-12 post-ACK snapshot).
 - **§16.** New row covering `ConnLoad`'s outbound `DATA_BLOCKED` and
-  `STREAM_DATA_BLOCKED` counters, `acked_bytes`, and mid-transfer
-  `bytes_in_flight`.
+  `STREAM_DATA_BLOCKED` counters, `acked_bytes`, live `bytes_in_flight`
+  (mid-transfer and zero-ACK blackhole), and `SendStream::is_send_window_starved`.

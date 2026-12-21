@@ -206,7 +206,8 @@ pub struct ConnLoad {
     pub frame_tx: quinn_proto::FrameStats,
     /// Bytes acknowledged since the connection started (OBS-12).
     pub acked_bytes: u64,
-    /// Bytes in flight after the last ACK batch (OBS-12).
+    /// Current unacknowledged bytes in flight, updated on every packet send,
+    /// ACK batch, and loss event (API-9).
     pub bytes_in_flight: u64,
     /// Sends that failed with an error other than `WouldBlock`.
     pub send_errors: u64,

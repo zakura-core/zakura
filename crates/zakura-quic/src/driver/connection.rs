@@ -132,11 +132,35 @@ struct PendingWrite {
     reply: Option<oneshot::Sender<Result<(), WriteError>>>,
 }
 
-#[derive(Default)]
 struct SendState {
     writes: VecDeque<PendingWrite>,
     finish_after: bool,
     blocked_since: Option<Instant>,
+    /// Shared per-stream flag exposed by [`SendStream::is_send_window_starved`].
+    starved_on_send_window: Arc<AtomicBool>,
+    /// Local shadow of `starved_on_send_window` so healthy traffic performs zero
+    /// redundant atomic stores (avoiding simulator preemption noise).
+    starved: bool,
+}
+
+impl SendState {
+    fn new(starved_on_send_window: Arc<AtomicBool>) -> Self {
+        Self {
+            writes: VecDeque::new(),
+            finish_after: false,
+            blocked_since: None,
+            starved_on_send_window,
+            starved: false,
+        }
+    }
+
+    fn set_starved(&mut self, starved: bool) {
+        if self.starved != starved {
+            self.starved = starved;
+            self.starved_on_send_window
+                .store(starved, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The windowed-max inbound stream rate from one peer (06 §8), sampled at
@@ -617,7 +641,7 @@ impl<S: UdpIo> ConnTask<S> {
         load.frame_rx = stats.frame_rx;
         load.frame_tx = stats.frame_tx;
         load.acked_bytes = self.probe.acked_bytes();
-        load.bytes_in_flight = self.probe.in_flight();
+        load.bytes_in_flight = self.probe.live_in_flight();
         load.send_errors = self.counters.send_errors;
         load.path_sent_packets = stats.path.sent_packets;
         load.path_lost_packets = stats.path.lost_packets;
@@ -746,11 +770,7 @@ impl<S: UdpIo> ConnTask<S> {
             // A rebind is in progress (SOCK-9): drop what quinn-proto
             // produces; it counts as loss and gets retransmitted.
             self.blocked = None;
-            while self
-                .conn
-                .poll_transmit(now(), 1, &mut self.send_buf)
-                .is_some()
-            {
+            while self.poll_transmit_tracked(1).is_some() {
                 self.send_buf.clear();
             }
             return;
@@ -799,10 +819,7 @@ impl<S: UdpIo> ConnTask<S> {
         };
         for _ in 0..MAX_TRANSMITS_PER_WAKEUP {
             self.send_buf.clear();
-            let Some(transmit) = self
-                .conn
-                .poll_transmit(now(), max_segments, &mut self.send_buf)
-            else {
+            let Some(transmit) = self.poll_transmit_tracked(max_segments) else {
                 return;
             };
             // Quinn accounts a datagram as sent when polled and may round its
@@ -857,6 +874,23 @@ impl<S: UdpIo> ConnTask<S> {
         self.send_allowance
             .as_ref()
             .is_none_or(|allowance| bytes <= allowance.remaining)
+    }
+
+    /// Polls `quinn-proto` for the next transmit and adds its bytes to
+    /// `probe.live_in_flight` when it carries at least one ACK-eliciting frame
+    /// (excluding ACK-only and `CONNECTION_CLOSE` packets, which RFC 9002 never
+    /// counts in `bytes_in_flight` and never elicit an ACK to clear them).
+    fn poll_transmit_tracked(&mut self, max_segments: usize) -> Option<Transmit> {
+        let before = ack_eliciting_frames(&self.conn.stats().frame_tx);
+        let transmit = self
+            .conn
+            .poll_transmit(now(), max_segments, &mut self.send_buf)?;
+        let after = ack_eliciting_frames(&self.conn.stats().frame_tx);
+        if after > before {
+            // usize always fits in u64 on supported targets.
+            self.probe.add_live_in_flight(transmit.size as u64);
+        }
+        Some(transmit)
     }
 
     fn count_sent(&mut self, transmit: &Transmit) {
@@ -945,8 +979,16 @@ impl<S: UdpIo> ConnTask<S> {
         writable.sort_by_cached_key(|&id| {
             std::cmp::Reverse(self.conn.send_stream(id).priority().unwrap_or_default())
         });
+        let mut sibling_wrote_in_batch = false;
         for id in writable.drain(..) {
-            self.serve_writer(id);
+            let (wrote, blocked) = self.serve_writer(id);
+            if wrote {
+                sibling_wrote_in_batch = true;
+            } else if blocked {
+                if let Some(state) = self.sends.get_mut(&id) {
+                    state.set_starved(sibling_wrote_in_batch);
+                }
+            }
         }
     }
 
@@ -1106,20 +1148,25 @@ impl<S: UdpIo> ConnTask<S> {
                 self.acceptors.push_back(reply);
                 self.serve_acceptors();
             }
-            ConnCmd::Write { id, data, reply } => {
+            ConnCmd::Write {
+                id,
+                data,
+                reply,
+                starved_on_send_window,
+            } => {
                 if let Some(&code) = self.stopped.get(&id) {
                     let _ = reply.send(Err(WriteError::Stopped(code)));
                     return;
                 }
                 self.sends
                     .entry(id)
-                    .or_default()
+                    .or_insert_with(|| SendState::new(starved_on_send_window))
                     .writes
                     .push_back(PendingWrite {
                         data,
                         reply: Some(reply),
                     });
-                self.serve_writer(id);
+                let _ = self.serve_writer(id);
             }
             ConnCmd::Finish { id } | ConnCmd::DropSend { id } => {
                 self.writable_handles.remove(&id);
@@ -1412,10 +1459,19 @@ impl<S: UdpIo> ConnTask<S> {
         }
     }
 
-    fn serve_writer(&mut self, id: StreamId) {
+    /// Attempts to push queued writes for `id` into `quinn-proto`.
+    ///
+    /// Returns `(wrote, blocked)`: `wrote` is `true` if at least one byte was
+    /// accepted by `quinn-proto` in this call (which also clears
+    /// `starved_on_send_window`), and `blocked` is `true` if the stream hit
+    /// `WriteError::Blocked`.
+    fn serve_writer(&mut self, id: StreamId) -> (bool, bool) {
         let Some(state) = self.sends.get_mut(&id) else {
-            return;
+            return (false, false);
         };
+        let mut wrote = false;
+        let mut blocked = false;
+        let mut failed: Option<WriteError> = None;
         while let Some(front) = state.writes.front_mut() {
             while !front.data.is_empty() {
                 let mut chunks = [mem::take(&mut front.data)];
@@ -1424,6 +1480,9 @@ impl<S: UdpIo> ConnTask<S> {
                 front.data = rest;
                 match result {
                     Ok(written) => {
+                        if written.bytes > 0 {
+                            wrote = true;
+                        }
                         // usize always fits in u64 on supported targets.
                         self.counters.accepted_send_bytes = self
                             .counters
@@ -1432,18 +1491,21 @@ impl<S: UdpIo> ConnTask<S> {
                     }
                     Err(quinn_proto::WriteError::Blocked) => {
                         // Flow control or the send window: wait for Writable.
-                        state.blocked_since.get_or_insert_with(now);
-                        return;
+                        blocked = true;
+                        break;
                     }
                     Err(quinn_proto::WriteError::Stopped(code)) => {
-                        self.fail_writes(id, WriteError::Stopped(code));
-                        return;
+                        failed = Some(WriteError::Stopped(code));
+                        break;
                     }
                     Err(quinn_proto::WriteError::ClosedStream) => {
-                        self.fail_writes(id, WriteError::ClosedStream);
-                        return;
+                        failed = Some(WriteError::ClosedStream);
+                        break;
                     }
                 }
+            }
+            if blocked || failed.is_some() {
+                break;
             }
             if let Some(since) = state.blocked_since.take() {
                 self.counters.send_blocked += now().saturating_duration_since(since);
@@ -1456,10 +1518,22 @@ impl<S: UdpIo> ConnTask<S> {
                 let _ = reply.send(Ok(()));
             }
         }
+        if wrote {
+            state.set_starved(false);
+        }
+        if blocked {
+            state.blocked_since.get_or_insert_with(now);
+            return (wrote, true);
+        }
+        if let Some(error) = failed {
+            self.fail_writes(id, error);
+            return (wrote, false);
+        }
         if state.finish_after {
             let _ = self.conn.send_stream(id).finish();
         }
         self.sends.remove(&id);
+        (wrote, false)
     }
 
     /// Handles the peer's STOP_SENDING: fails pending writes, keeps the code
@@ -1684,6 +1758,33 @@ fn end_reply(end: RecvEnd) -> ReadReply {
 }
 
 /// Answers a command after the connection closed.
+/// Total ACK-eliciting frames recorded in `FrameStats` (every QUIC frame type
+/// except `ACK` and `CONNECTION_CLOSE`, per RFC 9000 §12.4).
+fn ack_eliciting_frames(f: &quinn_proto::FrameStats) -> u64 {
+    f.ack_frequency
+        .saturating_add(f.crypto)
+        .saturating_add(f.data_blocked)
+        .saturating_add(f.datagram)
+        .saturating_add(u64::from(f.handshake_done))
+        .saturating_add(f.immediate_ack)
+        .saturating_add(f.max_data)
+        .saturating_add(f.max_stream_data)
+        .saturating_add(f.max_streams_bidi)
+        .saturating_add(f.max_streams_uni)
+        .saturating_add(f.new_connection_id)
+        .saturating_add(f.new_token)
+        .saturating_add(f.path_challenge)
+        .saturating_add(f.path_response)
+        .saturating_add(f.ping)
+        .saturating_add(f.reset_stream)
+        .saturating_add(f.retire_connection_id)
+        .saturating_add(f.stream_data_blocked)
+        .saturating_add(f.streams_blocked_bidi)
+        .saturating_add(f.streams_blocked_uni)
+        .saturating_add(f.stop_sending)
+        .saturating_add(f.stream)
+}
+
 fn reply_closed(cmd: ConnCmd, error: &ConnectionError) {
     match cmd {
         ConnCmd::OpenBi { reply } | ConnCmd::AcceptBi { reply } => {
@@ -2293,6 +2394,7 @@ mod tests {
             id: stream,
             data: Bytes::from(vec![0xAB; 32 * 1024]),
             reply: wreply,
+            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         });
         let mid = pair.task.load();
         assert!(mid.accepted_send_bytes > 0);
@@ -2604,6 +2706,7 @@ mod tests {
                 id,
                 data: Bytes::from(vec![5; GATED_WRITE]),
                 reply: oneshot::channel().0,
+                starved_on_send_window: Arc::new(AtomicBool::new(false)),
             });
         }
 
@@ -2710,6 +2813,7 @@ mod tests {
             id: unacked,
             data: Bytes::from_static(&[2; 4096]),
             reply,
+            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         });
 
         task.close(VarInt::from_u32(0), Bytes::from_static(b"test"));
@@ -2835,6 +2939,7 @@ mod tests {
                 id,
                 data: Bytes::from_static(b"x"),
                 reply,
+                starved_on_send_window: Arc::new(AtomicBool::new(false)),
             });
             assert_eq!(result.await.unwrap(), Err(WriteError::Stopped(code)));
             let close = match close_kind {
@@ -2893,12 +2998,14 @@ mod tests {
             id: stopped_id,
             data: Bytes::from_static(b"x"),
             reply,
+            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         });
         let (reply, live_write) = oneshot::channel();
         task.handle_cmd(ConnCmd::Write {
             id: live_id,
             data: Bytes::from_static(b"x"),
             reply,
+            starved_on_send_window: Arc::new(AtomicBool::new(false)),
         });
         let _ = done_tx.send(());
         assert!(

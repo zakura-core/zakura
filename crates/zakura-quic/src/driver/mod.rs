@@ -23,7 +23,7 @@ use quinn_proto::{ConnectionError, StreamId, VarInt};
 use zakura_rt::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         counter, mpsc, oneshot, watch, Mutex, MutexGuard, Notify, PoisonError,
     },
 };
@@ -72,6 +72,9 @@ pub(crate) enum ConnCmd {
         id: StreamId,
         data: Bytes,
         reply: oneshot::Sender<Result<(), WriteError>>,
+        /// Shared per-stream flag updated when `serve_writable` observes a
+        /// sibling stream consume the send window ahead of `id`.
+        starved_on_send_window: Arc<AtomicBool>,
     },
     Finish {
         id: StreamId,

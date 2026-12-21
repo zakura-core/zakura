@@ -398,17 +398,21 @@ async fn paired_data_timeout_preserves_sibling_and_reopens_pair() -> Result<(), 
     let (mut sibling_recv, _send) = client_sibling.take_stream(SIBLING.kind).unwrap();
     let (_recv, sibling_send) = server_sibling.take_stream(SIBLING.kind).unwrap();
 
-    // Keep the peer's data consumer paused past the actual production deadline.
+    // Keep the peer's data consumer paused past the byte-bounded write deadline
+    // (`TEST_DATA_WRITE_TIMEOUT + 1 MiB / 100 KB/s`).
     // More than both transport windows ensures a data write must wait.
     let started = Instant::now();
+    let frame_bytes = 1024 * 1024;
+    let expected_deadline =
+        response_write_budget(TEST_DATA_WRITE_TIMEOUT, frame_wire_bytes(frame_bytes));
     let sender = client.data_send.clone();
     let writes = AbortOnDropHandle::new(tokio::spawn(async move {
         for _ in 0..80 {
-            sender.send(frame(2, 43, 1024 * 1024)).await?;
+            sender.send(frame(2, 43, frame_bytes)).await?;
         }
         Ok::<_, BoxError>(())
     }));
-    timeout(TEST_DATA_WRITE_TIMEOUT + Duration::from_secs(10), async {
+    timeout(expected_deadline + Duration::from_secs(10), async {
         loop {
             let ping = frame(1, 17, 64);
             sibling_send.send(ping.clone()).await?;

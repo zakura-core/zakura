@@ -4792,3 +4792,221 @@ async fn load_reports_nonzero_bytes_in_flight_mid_transfer() {
     .await
     .expect("in-flight load test finished within timeout");
 }
+
+/// API-9: `ConnLoad::bytes_in_flight` reflects live unacknowledged bytes even
+/// when an idle connection transitions directly into a blackhole (zero ACKs
+/// received after the burst).
+#[tokio::test(start_paused = true)]
+async fn load_reports_live_bytes_in_flight_on_blackhole_with_zero_acks() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = SimNet::new(LinkModel {
+            min_delay: Duration::from_millis(5),
+            max_delay: Duration::from_secs(10),
+            reorder: false,
+            loss_budget: 0,
+        });
+        let pumper = tokio::spawn(pump_shaped(net.clone(), 4_000_000));
+
+        let server_addr = sim_addr(25);
+        let client_addr = sim_addr(26);
+        let server_ep = sim_endpoint(&net, server_addr);
+        let client_ep = sim_endpoint(&net, client_addr);
+        let mut server = serve_test_acceptor(server_ep, &[ALPN], |_| Admit::Accept);
+
+        let server_node = NodeAddr::with_addrs(server.endpoint.local_id(), vec![server_addr]);
+        let client_conn = client_ep.connect(server_node, &[ALPN]).await.unwrap();
+        let server_conn = server.handled.recv().await.unwrap();
+
+        // Wait until the handshake is completely settled and bytes_in_flight == 0.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let baseline = client_conn.load();
+        assert_eq!(baseline.bytes_in_flight, 0);
+
+        // Blackhole the network: stop delivering all datagrams so zero ACKs arrive.
+        pumper.abort();
+
+        let (mut send, _recv) = client_conn.open_bi().await.unwrap();
+        let payload = vec![0xEFu8; 64 * 1024];
+        send.write_all(&payload).await.unwrap();
+
+        // Wait for a `ConnLoad` publish (> LOAD_INTERVAL) without any ACKs arriving.
+        tokio::time::sleep(crate::LOAD_INTERVAL * 4).await;
+        let blackholed = client_conn.load();
+        assert_eq!(
+            blackholed.acked_bytes, baseline.acked_bytes,
+            "blackhole must deliver zero ACKs after stopping the link"
+        );
+        assert!(
+            blackholed.bytes_in_flight > 0,
+            "ConnLoad::bytes_in_flight must be non-zero for unACKed packets on a blackhole"
+        );
+
+        drop(send);
+        drop(client_conn);
+        drop(server_conn);
+        client_ep.shutdown().await;
+        server.endpoint.shutdown().await;
+    })
+    .await
+    .expect("blackhole live bytes_in_flight test finished within timeout");
+}
+
+/// API-9: `SendStream::is_send_window_starved()` becomes `true` when a
+/// higher-priority sibling consumes the connection's freed send window ahead
+/// of a lower-priority stream, and stays `false` when a stream is blocked on
+/// its own peer `MAX_STREAM_DATA` window while a sibling transfers fast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_stream_reports_send_window_starvation_distinct_from_max_stream_data() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // Part 1: low-priority stream starved on `send_window` by a high-priority sibling.
+        let big_peer = QuicConfig {
+            receive_window_bytes: Some(4 * 1024 * 1024),
+            stream_receive_window_bytes: 2 * 1024 * 1024,
+            send_window_bytes: 64 * 1024,
+            ..test_config()
+        };
+        let (tx1, mut handled1) = mpsc::unbounded_channel();
+        let server_ep = QuicEndpoint::bind(NodeSecretKey::generate(), &loopback(), &big_peer).unwrap();
+        server_ep.serve(HoldAcceptor { handled: tx1 }).unwrap();
+        let server_addr = NodeAddr::with_addrs(server_ep.local_id(), server_ep.local_addrs());
+        let client_ep =
+            QuicEndpoint::bind(NodeSecretKey::generate(), &loopback(), &big_peer).unwrap();
+        let client_conn = client_ep.connect(server_addr, &[ALPN]).await.unwrap();
+        let server_conn = handled1.recv().await.unwrap();
+
+        let (mut high_send, _high_recv) = client_conn.open_bi().await.unwrap();
+        high_send.set_priority(10).unwrap();
+        high_send.set_write_ahead(crate::MAX_WRITE_AHEAD_BYTES);
+        let (mut low_send, _low_recv) = client_conn.open_bi().await.unwrap();
+        low_send.set_priority(-10).unwrap();
+
+        // Prime both streams so the server accepts both and drains them.
+        high_send.write_all(b"H").await.unwrap();
+        low_send.write_all(b"L").await.unwrap();
+        let mut drains = Vec::new();
+        for _ in 0..2 {
+            let (_s, mut r) = server_conn.accept_bi().await.unwrap();
+            drains.push(tokio::spawn(async move {
+                while let Ok(Some(_)) = r.read_chunk(64 * 1024).await {}
+            }));
+        }
+
+        // High-priority stream saturates the 64 KiB `send_window` continuously.
+        let stop_high = Arc::new(AtomicBool::new(false));
+        let high_task = tokio::spawn({
+            let stop_high = Arc::clone(&stop_high);
+            async move {
+                let chunk = bytes::Bytes::from(vec![0xAAu8; 60 * 1024]);
+                while !stop_high.load(Ordering::Relaxed) {
+                    if high_send.write_chunk(chunk.clone()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Drive low-priority writes until the high-priority sibling starves it on `send_window`.
+        let mut saw_starved = false;
+        let low_chunk = bytes::Bytes::from(vec![0xBBu8; 64 * 1024]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            let step =
+                tokio::time::timeout(Duration::from_millis(50), low_send.write_chunk(low_chunk.clone()))
+                    .await;
+            if low_send.is_send_window_starved() {
+                saw_starved = true;
+                break;
+            }
+            if let Ok(Err(_)) = step {
+                break;
+            }
+        }
+        stop_high.store(true, Ordering::Relaxed);
+        let _ = high_task.await;
+        for drain in drains {
+            drain.abort();
+        }
+        assert!(
+            saw_starved,
+            "lower-priority stream blocked behind a saturating high-priority sibling must report is_send_window_starved() == true"
+        );
+        drop(low_send);
+        drop(client_conn);
+        drop(server_conn);
+        client_ep.shutdown().await;
+        server_ep.shutdown().await;
+
+        // Part 2: stream blocked on its own `MAX_STREAM_DATA` while a fast sibling
+        // transfers continuously must keep `is_send_window_starved() == false`.
+        let stream_limited = QuicConfig {
+            receive_window_bytes: Some(2 * 1024 * 1024),
+            stream_receive_window_bytes: 64 * 1024,
+            send_window_bytes: 1024 * 1024,
+            ..test_config()
+        };
+        let (tx2, mut handled2) = mpsc::unbounded_channel();
+        let server_ep2 =
+            QuicEndpoint::bind(NodeSecretKey::generate(), &loopback(), &stream_limited).unwrap();
+        server_ep2.serve(HoldAcceptor { handled: tx2 }).unwrap();
+        let server_addr2 = NodeAddr::with_addrs(server_ep2.local_id(), server_ep2.local_addrs());
+        let client_ep2 =
+            QuicEndpoint::bind(NodeSecretKey::generate(), &loopback(), &stream_limited).unwrap();
+        let client_conn2 = client_ep2.connect(server_addr2, &[ALPN]).await.unwrap();
+        let server_conn2 = handled2.recv().await.unwrap();
+
+        let (mut fast_send, _fast_recv) = client_conn2.open_bi().await.unwrap();
+        fast_send.set_priority(10).unwrap();
+        let (mut stalled_send, _stalled_recv) = client_conn2.open_bi().await.unwrap();
+        stalled_send.set_priority(-10).unwrap();
+
+        fast_send.write_all(b"F").await.unwrap();
+        stalled_send.write_all(b"S").await.unwrap();
+        let (_s1, mut r1) = server_conn2.accept_bi().await.unwrap();
+        let (_s2, mut r2) = server_conn2.accept_bi().await.unwrap();
+        let mut tag1 = [0u8; 1];
+        r1.read_exact(&mut tag1).await.unwrap();
+        let mut tag2 = [0u8; 1];
+        r2.read_exact(&mut tag2).await.unwrap();
+        // Drain only the fast stream; hold the stalled stream unread so it hits MAX_STREAM_DATA.
+        let (mut fast_peer_recv, _stalled_peer_recv) = if tag1 == *b"F" { (r1, r2) } else { (r2, r1) };
+        let fast_drain = tokio::spawn(async move {
+            while let Ok(Some(_)) = fast_peer_recv.read_chunk(64 * 1024).await {}
+        });
+
+        let stop_fast = Arc::new(AtomicBool::new(false));
+        let fast_task = tokio::spawn({
+            let stop_fast = Arc::clone(&stop_fast);
+            async move {
+                let chunk = bytes::Bytes::from(vec![0x11u8; 32 * 1024]);
+                while !stop_fast.load(Ordering::Relaxed) {
+                    if fast_send.write_chunk(chunk.clone()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Fill the stalled stream past its 64 KiB stream window + 64 KiB write-ahead so it blocks.
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(250),
+            stalled_send.write_all(&vec![0x22u8; 256 * 1024]),
+        )
+        .await;
+        assert!(blocked.is_err(), "stalled stream must block on peer MAX_STREAM_DATA");
+        assert!(
+            !stalled_send.is_send_window_starved(),
+            "stream blocked on its own MAX_STREAM_DATA must keep is_send_window_starved() == false"
+        );
+
+        stop_fast.store(true, Ordering::Relaxed);
+        let _ = fast_task.await;
+        fast_drain.abort();
+        drop(stalled_send);
+        drop(client_conn2);
+        drop(server_conn2);
+        client_ep2.shutdown().await;
+        server_ep2.shutdown().await;
+    })
+    .await
+    .expect("send-window starvation distinction test finished within timeout");
+}

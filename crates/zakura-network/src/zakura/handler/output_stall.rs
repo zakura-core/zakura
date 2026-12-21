@@ -7,27 +7,36 @@
 //!    A leaky-bucket time credit shared across consecutive writes on a stream
 //!    (and across all frames plus `flush()` of a one-shot response). Each frame
 //!    earns transfer time proportional to its wire bytes at
-//!    [`RESPONSE_MIN_READ_RATE_BYTES_PER_SEC`] (`100 KB/s`), never banking above
-//!    the stream's base timeout, so a trickle reader cannot stretch an `N`-frame
-//!    response to `N × base_timeout` while a conformant reader at or above
-//!    `100 KB/s` never runs out of budget.
+//!    [`RESPONSE_MIN_READ_RATE_BYTES_PER_SEC`] (`100 KB/s`) with nanosecond
+//!    precision, never banking above the stream's base timeout, so a trickle
+//!    reader cannot stretch an `N`-frame response to `N × base_timeout` while
+//!    a conformant reader at or above `100 KB/s` (including full 2 MiB
+//!    `block_sync` frames) never runs out of budget.
 //! 2. **Connection-level repeat output-stall escalation ([`OutputStallMachine::on_write_timeout`])**:
 //!    A single write timeout stays neutral and tolerates an ordinary regulation
 //!    pause; concurrent timeouts from the same pause coalesce into one episode
 //!    (without advancing the episode timestamp, preventing unbounded chaining);
-//!    local priority starvation (active connection-wide `acked_bytes` at or
-//!    above `100 KB/s` with neither `DATA_BLOCKED` nor `STREAM_DATA_BLOCKED`)
-//!    is filtered out; a second distinct stall episode within `idle_timeout`
-//!    closes the connection neutrally with [`CloseOutcome::OUTPUT_STALL`].
+//!    local `send_window` priority starvation (per-stream
+//!    [`SendStream::is_send_window_starved`], no `DATA_BLOCKED`, and both
+//!    connection-wide `accepted_send_bytes` and `acked_bytes` at or above
+//!    `100 KB/s`) is filtered out without being poisoned by an unrelated
+//!    stream's `MAX_STREAM_DATA`; a second distinct stall episode within the
+//!    local `quic_idle_timeout` window closes the connection neutrally with
+//!    [`CloseOutcome::OUTPUT_STALL`].
 //! 3. **Connection-wide zero-progress send-stall watchdog ([`OutputStallMachine::observe_load`])**:
-//!    When outbound data is stalled connection-wide (`DATA_BLOCKED` active, or
-//!    `bytes_in_flight > 0` with `acked_bytes` below `100 KB/s`) and
-//!    `accepted_send_bytes` makes no progress for `3 × OUTBOUND_STREAM_WRITE_TIMEOUT`
-//!    (capped at `idle_timeout`), the connection closes neutrally even for
-//!    `UntilCancelled` streams or zero-window `MAX_DATA = 0` traps. Idle
-//!    connections and single-stream `MAX_STREAM_DATA` blocks never arm the timer.
+//!    Anchors a `3 × OUTBOUND_STREAM_WRITE_TIMEOUT` (capped at the local
+//!    `quic_idle_timeout`) observation window while outbound streams remain
+//!    blocked connection-wide, without resetting on 1-byte `MAX_DATA` or
+//!    1-packet ACK trickles. Closes neutrally on (a) `DATA_BLOCKED` stall or
+//!    sub-floor `MAX_DATA` trickle, (b) blackhole with zero ACKs and live
+//!    `bytes_in_flight > 0`, or (c) connection-wide `send_window`/`cwnd` ACK
+//!    trickle below `100 KB/s` without `STREAM_DATA_BLOCKED` increments
+//!    (preserving opted-out `tx-relay` stream-level isolation). Idle
+//!    connections and single-stream `MAX_STREAM_DATA` blocks without
+//!    connection-wide blockage never arm the timer.
 //!
 //! [`CloseOutcome::OUTPUT_STALL`]: crate::zakura::CloseOutcome::OUTPUT_STALL
+//! [`SendStream::is_send_window_starved`]: zakura_quic::SendStream::is_send_window_starved
 
 use std::time::Duration;
 
@@ -52,35 +61,44 @@ const _: () = assert!(
 const _: () =
     assert!(RESPONSE_MIN_READ_RATE_BYTES_PER_SEC == crate::zakura::tx_relay::machine::MIN_RATE);
 
-/// Distinct output-stall episodes within one `idle_timeout` window that
-/// escalate to closing the connection neutrally.
+/// Distinct output-stall episodes within one local `quic_idle_timeout` window
+/// that escalate to closing the connection neutrally.
 pub(crate) const REPEAT_STALL_EPISODES: u32 = 2;
 
 /// Multiple of [`OUTBOUND_STREAM_WRITE_TIMEOUT`] (`3 × 10 s = 30 s` at default)
 /// for the connection-wide zero-progress send-stall watchdog, capped at the
-/// connection's `idle_timeout`.
+/// local `quic_idle_timeout`.
 pub(crate) const CONNECTION_SEND_STALL_MULTIPLIER: u32 = 3;
 
 /// Transfer time required to deliver `bytes` at `min_rate_bps`, rounded up to
-/// whole milliseconds and saturating to `Duration::from_millis(u64::MAX)` on
-/// overflow or a zero rate.
+/// whole nanoseconds and saturating to [`Duration::MAX`] on overflow or a zero
+/// rate.
+///
+/// Nanosecond precision prevents small frames (e.g. 10 bytes) from rounding up
+/// to whole milliseconds and inflating a small-frame trickle reader's lifetime.
 pub(crate) fn transfer_time(bytes: u64, min_rate_bps: u64) -> Duration {
     if bytes == 0 {
         return Duration::ZERO;
     }
     if min_rate_bps == 0 {
-        return Duration::from_millis(u64::MAX);
+        return Duration::MAX;
     }
-    let ms = u128::from(bytes)
-        .saturating_mul(1_000)
+    let nanos = u128::from(bytes)
+        .saturating_mul(1_000_000_000)
         .div_ceil(u128::from(min_rate_bps));
-    Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX))
+    let secs = nanos / 1_000_000_000;
+    // Remainder modulo 1_000_000_000 is strictly below 10^9, which fits in u32.
+    let subsec_nanos = (nanos % 1_000_000_000) as u32;
+    match u64::try_from(secs) {
+        Ok(secs) => Duration::new(secs, subsec_nanos),
+        Err(_) => Duration::MAX,
+    }
 }
 
-/// Minimum acknowledged bytes expected over `elapsed` at `min_rate_bps`,
-/// saturating to `u64::MAX` on overflow.
+/// Minimum bytes expected over `elapsed` at `min_rate_bps`, saturating to
+/// `u64::MAX` on overflow.
 pub(crate) fn min_rate_bytes(elapsed: Duration, min_rate_bps: u64) -> u64 {
-    let bytes = elapsed.as_millis().saturating_mul(u128::from(min_rate_bps)) / 1_000;
+    let bytes = elapsed.as_nanos().saturating_mul(u128::from(min_rate_bps)) / 1_000_000_000;
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
@@ -113,54 +131,56 @@ pub(crate) struct WriteAllowance {
 ///
 /// The bucket starts full at `base_timeout`, refills 1:1 while idle between
 /// writes (capped at `base_timeout`), earns `transfer_time(wire_bytes,
-/// min_rate_bps)` per frame, and spends actual write wall time without ever
-/// banking credit above `base_timeout`.
+/// min_rate_bps)` per frame (so large legal frames such as 2 MiB `block_sync`
+/// blocks receive `remaining + earned` rather than being clamped below the
+/// `100 KB/s` floor), and spends actual write wall time without ever banking
+/// credit above `base_timeout`.
 ///
-/// Tracking `busy_since` anchors stall-episode attribution: while consecutive
-/// writes keep depleting budget below its prior level, they share one
-/// `episode_started`. Whenever idle refill restores budget, the bucket returns
-/// to full, or a write completes fast enough that `remaining` does not drop,
-/// `busy_since` clears so the next stall opens a fresh episode with a fresh
-/// connection-load snapshot.
+/// Tracking `busy_since` and `last_depletion_at` anchors stall-episode
+/// attribution across consecutive writes:
+/// - Microsecond inter-frame gaps and zero-elapsed write-ahead completions
+///   while `remaining < base_timeout` preserve `busy_since` so one pause
+///   coalesces cleanly and cannot wipe its start snapshot.
+/// - `busy_since` clears only once the bucket refills fully to `base_timeout`
+///   OR the stream has gone a full `base_timeout` window without depleting
+///   below its prior level (preventing a peer from hovering at partial budget
+///   indefinitely to keep a stale `busy_since`).
 #[derive(Clone, Debug)]
 pub(crate) struct WriteBudget {
     base_timeout: Duration,
     min_rate_bps: u64,
-    cap_per_frame_to_base: bool,
     remaining: Duration,
     idle_since: Option<Instant>,
     busy_since: Option<Instant>,
+    last_depletion_at: Option<Instant>,
 }
 
 impl WriteBudget {
-    /// Budget for a one-shot request/response stream: a single large frame may
-    /// use `remaining + earned` (bounded by the aggregate response deadline),
-    /// while a stream of many small frames shares one `base_timeout` plus their
+    /// Budget for a one-shot request/response stream: each frame may use
+    /// `remaining + earned` (clamped by the aggregate response deadline), while
+    /// a stream of many small frames shares one `base_timeout` plus their
     /// aggregate transfer time.
     pub(crate) fn for_response(base_timeout: Duration) -> Self {
-        Self::new(base_timeout, RESPONSE_MIN_READ_RATE_BYTES_PER_SEC, false)
+        Self::new(base_timeout, RESPONSE_MIN_READ_RATE_BYTES_PER_SEC)
     }
 
-    /// Budget for a persistent ordered stream: each individual frame write is
-    /// capped at `base_timeout`, while back-to-back slow frames deplete the
-    /// shared bucket instead of getting a fresh `base_timeout` per frame.
+    /// Budget for a persistent ordered stream: each frame may use
+    /// `remaining + earned` (supporting full 2 MiB `block_sync` blocks at
+    /// `>= 100 KB/s`), while consecutive slow frames deplete the shared bucket
+    /// without ever banking above `base_timeout`.
     pub(crate) fn for_persistent(base_timeout: Duration) -> Self {
-        Self::new(base_timeout, RESPONSE_MIN_READ_RATE_BYTES_PER_SEC, true)
+        Self::new(base_timeout, RESPONSE_MIN_READ_RATE_BYTES_PER_SEC)
     }
 
-    /// Construct a budget with an explicit floor rate and per-frame cap mode.
-    pub(crate) fn new(
-        base_timeout: Duration,
-        min_rate_bps: u64,
-        cap_per_frame_to_base: bool,
-    ) -> Self {
+    /// Construct a budget with an explicit floor rate.
+    pub(crate) fn new(base_timeout: Duration, min_rate_bps: u64) -> Self {
         Self {
             base_timeout,
             min_rate_bps,
-            cap_per_frame_to_base,
             remaining: base_timeout,
             idle_since: None,
             busy_since: None,
+            last_depletion_at: None,
         }
     }
 
@@ -170,19 +190,30 @@ impl WriteBudget {
         self.remaining
     }
 
-    /// Refill idle time elapsed since the last completed write.
-    ///
-    /// Restoring any budget (or reaching full `base_timeout`) ends the prior
-    /// busy episode so subsequent stalls do not inherit stale timestamps or
-    /// stale `acked_bytes` baselines.
+    /// Current busy-episode anchor, if the bucket is inside an active episode.
+    #[cfg(test)]
+    pub(crate) fn busy_since(&self) -> Option<Instant> {
+        self.busy_since
+    }
+
+    /// Refill idle time elapsed since the last completed write and clear
+    /// `busy_since` only on full recovery or after a full `base_timeout`
+    /// without further depletion.
     fn apply_idle_refill(&mut self, now: Instant) {
         if let Some(idle_since) = self.idle_since.take() {
             let idle = now.saturating_duration_since(idle_since);
             let new_remaining = self.remaining.saturating_add(idle).min(self.base_timeout);
-            if new_remaining > self.remaining || new_remaining == self.base_timeout {
-                self.busy_since = None;
-            }
             self.remaining = new_remaining;
+            if new_remaining == self.base_timeout {
+                self.busy_since = None;
+                self.last_depletion_at = None;
+            }
+        }
+        if let Some(last_depletion) = self.last_depletion_at {
+            if now.saturating_duration_since(last_depletion) >= self.base_timeout {
+                self.busy_since = None;
+                self.last_depletion_at = None;
+            }
         }
     }
 
@@ -202,12 +233,7 @@ impl WriteBudget {
     pub(crate) fn start_write(&mut self, now: Instant, wire_bytes: u64) -> WriteAllowance {
         self.apply_idle_refill(now);
         let earned = transfer_time(wire_bytes, self.min_rate_bps);
-        let raw = self.remaining.saturating_add(earned);
-        let allowance = if self.cap_per_frame_to_base {
-            raw.min(self.base_timeout)
-        } else {
-            raw
-        };
+        let allowance = self.remaining.saturating_add(earned);
         let (episode_started, started_new_episode) = self.open_or_continue_episode(now);
         WriteAllowance {
             allowance,
@@ -234,22 +260,32 @@ impl WriteBudget {
             .min(self.base_timeout);
         self.remaining = new_remaining;
         self.idle_since = Some(completed_at);
-        if new_remaining >= old_remaining || new_remaining == self.base_timeout {
+        if new_remaining == self.base_timeout {
             self.busy_since = None;
+            self.last_depletion_at = None;
+        } else if new_remaining < old_remaining {
+            self.last_depletion_at = Some(completed_at);
+        } else if let Some(last_depletion) = self.last_depletion_at {
+            if completed_at.saturating_duration_since(last_depletion) >= self.base_timeout {
+                self.busy_since = None;
+                self.last_depletion_at = None;
+            }
         }
     }
 
     /// Compute the allowance for flushing a response's tail at `now` under
-    /// `response_deadline`. A flush carries no new wire bytes (`earned == 0`).
+    /// `response_deadline` (`None` when the deadline saturated past `Instant`
+    /// range). A flush carries no new wire bytes (`earned == 0`).
     pub(crate) fn flush_allowance(
         &mut self,
         now: Instant,
-        response_deadline: Instant,
+        response_deadline: Option<Instant>,
     ) -> WriteAllowance {
         self.apply_idle_refill(now);
-        let allowance = self
-            .remaining
-            .min(response_deadline.saturating_duration_since(now));
+        let deadline_remaining = response_deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(now)
+        });
+        let allowance = self.remaining.min(deadline_remaining);
         let (episode_started, started_new_episode) = self.open_or_continue_episode(now);
         WriteAllowance {
             allowance,
@@ -276,7 +312,7 @@ pub(crate) struct OutputLoadSnapshot {
     pub(crate) stream_data_blocked_tx: u64,
     /// Total bytes acknowledged on the connection.
     pub(crate) acked_bytes: u64,
-    /// Bytes in flight after the last ACK batch.
+    /// Live unacknowledged bytes in flight (updated on sends, ACKs, and losses).
     pub(crate) bytes_in_flight: u64,
 }
 
@@ -308,14 +344,20 @@ pub(crate) struct WriteTimeoutReport {
     pub(crate) load_at_start: OutputLoadSnapshot,
     /// Connection load captured when the timeout occurred.
     pub(crate) load_at_timeout: OutputLoadSnapshot,
+    /// Whether `zakura-quic` observed a higher-priority/earlier sibling stream
+    /// consume the freed `send_window` ahead of this stream on its most recent
+    /// `Writable` wake ([`SendStream::is_send_window_starved`]).
+    ///
+    /// [`SendStream::is_send_window_starved`]: zakura_quic::SendStream::is_send_window_starved
+    pub(crate) send_window_starved: bool,
 }
 
 /// Classification of one [`WriteTimeoutReport`] by [`OutputStallMachine`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WriteTimeoutVerdict {
-    /// Connection-wide ACKs stayed at or above the floor rate with no peer
-    /// flow-control block (`DATA_BLOCKED` / `STREAM_DATA_BLOCKED`), so the
-    /// stream was starved locally by higher-priority outbound traffic.
+    /// This stream was starved on local `send_window` by higher-priority
+    /// sibling streams while `DATA_BLOCKED` did not fire and both accepted and
+    /// acknowledged connection bytes stayed at or above the floor rate.
     LocalPriorityStarvation,
     /// The episode started at or before the previous recorded episode's
     /// timeout, so it belongs to the same pause and does not add a second strike.
@@ -377,9 +419,10 @@ impl OutputStallWake {
         if load.data_blocked_tx > self.last_data_blocked_tx {
             return true;
         }
-        if self
-            .data_blocked_active_at
-            .is_some_and(|at| load.accepted_send_bytes > at)
+        if load.send_blocked_streams == 0
+            && self
+                .data_blocked_active_at
+                .is_some_and(|at| load.accepted_send_bytes > at)
         {
             return true;
         }
@@ -395,12 +438,13 @@ impl OutputStallWake {
     }
 }
 
-/// Active connection-wide zero-progress send-stall observation window.
+/// Active connection-wide send-stall observation window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SendStallState {
     started_at: Instant,
     accepted_at_start: u64,
     acked_at_start: u64,
+    stream_data_blocked_at_start: u64,
 }
 
 /// Pure connection-level state machine combining repeat write-timeout
@@ -414,21 +458,24 @@ pub(crate) struct OutputStallMachine {
     episodes: u32,
     last_episode_at: Option<Instant>,
     last_data_blocked_tx: u64,
-    /// `Some(accepted_send_bytes)` once `DATA_BLOCKED` has fired and no later
-    /// outbound bytes have been accepted by `quinn-proto`.
+    /// `Some(accepted_send_bytes)` once `DATA_BLOCKED` has fired, remaining
+    /// latched while outbound streams stay blocked so 1-byte `MAX_DATA`
+    /// trickles cannot clear it prematurely.
     data_blocked_active_at: Option<u64>,
     send_stall: Option<SendStallState>,
 }
 
 impl OutputStallMachine {
-    /// Construct a machine whose parameters derive from the connection's
-    /// negotiated `idle_timeout` and [`OUTBOUND_STREAM_WRITE_TIMEOUT`].
-    pub(crate) fn new(idle_timeout: Duration) -> Self {
+    /// Construct a machine whose parameters derive from the node's local
+    /// `quic_idle_timeout` (never the peer-negotiated `idle_timeout`, which a
+    /// hostile peer could shrink to `9 s` to make episodes decay immediately)
+    /// and [`OUTBOUND_STREAM_WRITE_TIMEOUT`].
+    pub(crate) fn new(local_idle_timeout: Duration) -> Self {
         let connection_send_stall_timeout = OUTBOUND_STREAM_WRITE_TIMEOUT
             .saturating_mul(CONNECTION_SEND_STALL_MULTIPLIER)
-            .min(idle_timeout);
+            .min(local_idle_timeout);
         Self::with_params(
-            idle_timeout,
+            local_idle_timeout,
             connection_send_stall_timeout,
             RESPONSE_MIN_READ_RATE_BYTES_PER_SEC,
         )
@@ -457,34 +504,30 @@ impl OutputStallMachine {
     /// connection.
     pub(crate) fn on_write_timeout(&mut self, report: WriteTimeoutReport) -> WriteTimeoutVerdict {
         // 1. Decay expired episode memory once `stall_window` has elapsed
-        // without another distinct stall.
+        // before the next stall *began* (`stalled_since`), so Episode 2's own
+        // timeout duration cannot decay Episode 1.
         if let Some(last) = self.last_episode_at {
-            if report.timed_out_at.saturating_duration_since(last) >= self.stall_window {
+            if report.stalled_since.saturating_duration_since(last) >= self.stall_window {
                 self.episodes = 0;
                 self.last_episode_at = None;
             }
         }
 
-        // 2. Priority-starvation filter: if neither connection nor stream flow
-        // control blocked writes AND both accepted outbound bytes and peer ACKs
-        // progressed at or above `min_rate_bps`, the connection is actively
-        // cycling `send_window` for higher-priority streams and this stream was
-        // starved locally rather than by a stalled peer. Requiring
-        // `delta_accepted >= min_progress` alongside `delta_acked` ensures a
-        // silent or trickle peer whose pre-stall initial receive-window burst
-        // is still being ACKed over the link cannot look like priority
-        // starvation even if `STREAM_DATA_BLOCKED` was already published before
-        // `load_at_start`.
+        // 2. Priority-starvation filter: if `zakura-quic` confirmed this stream
+        // lost its `Writable` wake to a sibling consuming `send_window`,
+        // connection-level `DATA_BLOCKED` did not fire, AND both accepted
+        // outbound bytes and peer ACKs progressed at or above `min_rate_bps`,
+        // this stream was starved locally rather than by a stalled peer.
+        // Using the per-stream `send_window_starved` signal avoids being
+        // poisoned by an unrelated stream's `MAX_STREAM_DATA` while still
+        // defeating decoy-stream `MAX_STREAM_DATA` spoofing (where the victim
+        // stream never sets `send_window_starved`).
         let duration = report
             .timed_out_at
             .saturating_duration_since(report.stalled_since);
-        let peer_flow_blocked = report.load_at_timeout.data_blocked_tx
+        let data_blocked_during_episode = report.load_at_timeout.data_blocked_tx
             > report.load_at_start.data_blocked_tx
-            || report.load_at_timeout.stream_data_blocked_tx
-                > report.load_at_start.stream_data_blocked_tx
-            || self
-                .data_blocked_active_at
-                .is_some_and(|at| report.load_at_timeout.accepted_send_bytes <= at);
+            || self.data_blocked_active_at.is_some();
         let delta_acked = report
             .load_at_timeout
             .acked_bytes
@@ -494,7 +537,8 @@ impl OutputStallMachine {
             .accepted_send_bytes
             .saturating_sub(report.load_at_start.accepted_send_bytes);
         let min_progress = min_rate_bytes(duration, self.min_rate_bps);
-        if !peer_flow_blocked
+        if report.send_window_starved
+            && !data_blocked_during_episode
             && min_progress > 0
             && delta_acked >= min_progress
             && delta_accepted >= min_progress
@@ -545,10 +589,15 @@ impl OutputStallMachine {
     }
 
     /// Next deadline for the connection-wide send-stall watchdog, or `None`
-    /// while idle (ensuring zero idle timer wakeups).
+    /// while idle or when adding `connection_send_stall_timeout` saturates
+    /// past `Instant` range (ensuring zero idle timer wakeups and no panic on
+    /// `Duration::MAX`).
     pub(crate) fn send_stall_deadline(&self) -> Option<Instant> {
-        self.send_stall
-            .map(|stall| stall.started_at + self.connection_send_stall_timeout)
+        self.send_stall.and_then(|stall| {
+            stall
+                .started_at
+                .checked_add(self.connection_send_stall_timeout)
+        })
     }
 
     /// Snapshot predicate for `watch::Receiver::wait_for` that stays quiet on
@@ -568,29 +617,40 @@ impl OutputStallMachine {
         self.episodes
     }
 
-    fn update_data_blocked(&mut self, load: OutputLoadSnapshot) {
+    /// Update latched `DATA_BLOCKED` state. Returns `true` when `DATA_BLOCKED`
+    /// transitioned from inactive (`None`) to active (`Some`).
+    fn update_data_blocked(&mut self, load: OutputLoadSnapshot) -> bool {
+        let was_active = self.data_blocked_active_at.is_some();
         if load.data_blocked_tx > self.last_data_blocked_tx {
             self.last_data_blocked_tx = load.data_blocked_tx;
             self.data_blocked_active_at = Some(load.accepted_send_bytes);
         }
-        if self
-            .data_blocked_active_at
-            .is_some_and(|at| load.accepted_send_bytes > at)
+        // Only clear immediately when blocked streams have actually drained
+        // (`send_blocked_streams == 0`) AND QUIC accepted bytes beyond the
+        // latched level. While `send_blocked_streams > 0`, a 1-byte `MAX_DATA`
+        // trickle cannot clear `data_blocked_active_at`; it only clears at the
+        // watchdog deadline if sustained `delta_accepted >= min_rate_bytes`.
+        if load.send_blocked_streams == 0
+            && self
+                .data_blocked_active_at
+                .is_some_and(|at| load.accepted_send_bytes > at)
         {
             self.data_blocked_active_at = None;
         }
+        !was_active && self.data_blocked_active_at.is_some()
     }
 
     fn evaluate_send_stall(&mut self, now: Instant, load: OutputLoadSnapshot) -> OutputStallAction {
-        self.update_data_blocked(load);
+        let became_data_blocked = self.update_data_blocked(load);
 
         // `quinn-proto` refuses writes beyond `min(max_data - data_sent,
         // send_window - buffered_data)`, so any outbound bytes stalled on
         // `MAX_DATA` or `send_window` stay in `ConnTask::sends`
         // (`send_blocked_streams > 0` and `queued_send_bytes > 0`). An idle
         // connection has neither and disarms immediately.
-        let has_stalled_outbound = load.send_blocked_streams > 0
-            || (self.data_blocked_active_at.is_some() && load.queued_send_bytes > 0);
+        let data_blocked = self.data_blocked_active_at.is_some();
+        let has_stalled_outbound =
+            load.send_blocked_streams > 0 || (data_blocked && load.queued_send_bytes > 0);
         if !has_stalled_outbound {
             self.send_stall = None;
             return OutputStallAction::Continue;
@@ -599,47 +659,87 @@ impl OutputStallMachine {
         // Single-stream `MAX_STREAM_DATA` blocks set neither `DATA_BLOCKED` nor
         // leave unacknowledged bytes stuck in flight, so they do not arm the
         // connection-wide watchdog.
-        let data_blocked = self.data_blocked_active_at.is_some();
         let connection_wide = data_blocked || load.bytes_in_flight > 0;
         if !connection_wide {
             self.send_stall = None;
             return OutputStallAction::Continue;
         }
 
-        match self.send_stall {
-            Some(stall) if load.accepted_send_bytes <= stall.accepted_at_start => {
-                let elapsed = now.saturating_duration_since(stall.started_at);
-                if elapsed >= self.connection_send_stall_timeout {
-                    if !data_blocked {
-                        let delta_acked = load.acked_bytes.saturating_sub(stall.acked_at_start);
-                        let min_progress = min_rate_bytes(elapsed, self.min_rate_bps);
-                        if min_progress > 0 && delta_acked >= min_progress {
-                            // In-flight bytes are draining at or above the
-                            // floor rate; slide the observation window.
-                            self.send_stall = Some(SendStallState {
-                                started_at: now,
-                                accepted_at_start: load.accepted_send_bytes,
-                                acked_at_start: load.acked_bytes,
-                            });
-                            return OutputStallAction::Continue;
-                        }
-                    }
-                    return OutputStallAction::CloseConnection;
-                }
-                OutputStallAction::Continue
-            }
-            _ => {
-                // Newly stalled, or `accepted_send_bytes` advanced (proving
-                // connection-wide outbound progress, e.g. under local priority
-                // starvation) — start a fresh watchdog window from `now`.
-                self.send_stall = Some(SendStallState {
-                    started_at: now,
-                    accepted_at_start: load.accepted_send_bytes,
-                    acked_at_start: load.acked_bytes,
-                });
-                OutputStallAction::Continue
-            }
+        let fresh = SendStallState {
+            started_at: now,
+            accepted_at_start: load.accepted_send_bytes,
+            acked_at_start: load.acked_bytes,
+            stream_data_blocked_at_start: load.stream_data_blocked_tx,
+        };
+
+        // Arm on first stall observation, or re-anchor when transitioning from
+        // a non-`DATA_BLOCKED` window into a brand-new `DATA_BLOCKED` stall so
+        // pre-stall accepted bytes cannot forgive a fresh `MAX_DATA = 0` trap.
+        let Some(stall) = self.send_stall else {
+            self.send_stall = Some(fresh);
+            return OutputStallAction::Continue;
+        };
+        if became_data_blocked {
+            self.send_stall = Some(fresh);
+            return OutputStallAction::Continue;
         }
+
+        // Keep `stall` anchored at `started_at` across the entire observation
+        // window — a 1-byte `MAX_DATA` grant or 1-packet ACK trickle must
+        // NEVER reset the watchdog timer before `connection_send_stall_timeout`.
+        let elapsed = now.saturating_duration_since(stall.started_at);
+        if elapsed < self.connection_send_stall_timeout {
+            return OutputStallAction::Continue;
+        }
+
+        let min_progress = min_rate_bytes(elapsed, self.min_rate_bps);
+
+        // Condition 1: `DATA_BLOCKED` stall or sub-floor `MAX_DATA` trickle.
+        if data_blocked {
+            let delta_accepted = load
+                .accepted_send_bytes
+                .saturating_sub(stall.accepted_at_start);
+            if min_progress > 0 && delta_accepted >= min_progress {
+                if self
+                    .data_blocked_active_at
+                    .is_some_and(|at| load.accepted_send_bytes > at)
+                {
+                    self.data_blocked_active_at = None;
+                }
+                let still_stalled = self.data_blocked_active_at.is_some()
+                    || (load.send_blocked_streams > 0 && load.bytes_in_flight > 0);
+                self.send_stall = still_stalled.then_some(fresh);
+                return OutputStallAction::Continue;
+            }
+            return OutputStallAction::CloseConnection;
+        }
+
+        // Conditions 2 & 3 (`!data_blocked`, `send_blocked_streams > 0`,
+        // `bytes_in_flight > 0`):
+        let delta_acked = load.acked_bytes.saturating_sub(stall.acked_at_start);
+
+        // Condition 2: Blackhole — zero ACKs across the entire connection for
+        // `connection_send_stall_timeout` while unacknowledged bytes remain in
+        // flight and outbound streams stay blocked.
+        if delta_acked == 0 {
+            return OutputStallAction::CloseConnection;
+        }
+
+        // Condition 3: Connection-wide `send_window`/`cwnd` ACK trickle below
+        // floor rate where `stream_data_blocked_tx` did not increment (proving
+        // blocking is connection-wide rather than per-stream `MAX_STREAM_DATA`,
+        // preserving opted-out `tx-relay` stream-level isolation).
+        if min_progress > 0
+            && delta_acked < min_progress
+            && load.stream_data_blocked_tx == stall.stream_data_blocked_at_start
+        {
+            return OutputStallAction::CloseConnection;
+        }
+
+        // Sustained healthy progress (or single-stream `MAX_STREAM_DATA`
+        // trickle handled by Pillar 2 / per-service parking): slide the window.
+        self.send_stall = Some(fresh);
+        OutputStallAction::Continue
     }
 }
 
@@ -686,6 +786,7 @@ impl OutputStallReporter {
         stalled_since: Instant,
         timed_out_at: Instant,
         load_at_start: OutputLoadSnapshot,
+        send_window_starved: bool,
     ) {
         let load_at_timeout = self.snapshot();
         let _ = self.tx.send(WriteTimeoutReport {
@@ -694,6 +795,7 @@ impl OutputStallReporter {
             timed_out_at,
             load_at_start,
             load_at_timeout,
+            send_window_starved,
         });
     }
 }

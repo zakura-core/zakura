@@ -83,6 +83,10 @@ impl RateMax {
 #[derive(Debug, Default)]
 pub(crate) struct CongestionProbe {
     in_flight: AtomicU64,
+    /// Current unacknowledged bytes in flight, updated on every send, ACK
+    /// batch, and loss event (unlike `in_flight`, which snapshots after ACKs
+    /// for `apply_send_window` / OBS-12).
+    live_in_flight: AtomicU64,
     app_limited: AtomicBool,
     acked_bytes: AtomicU64,
     /// Minimum RTT in nanoseconds, or 0 when unknown.
@@ -95,6 +99,30 @@ impl CongestionProbe {
     /// Bytes in flight after the last batch of ACKs.
     pub(crate) fn in_flight(&self) -> u64 {
         self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Current unacknowledged bytes in flight, including newly transmitted
+    /// ACK-eliciting packets that have not yet been acknowledged.
+    pub(crate) fn live_in_flight(&self) -> u64 {
+        self.live_in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Record bytes from a transmitted datagram that carried at least one
+    /// ACK-eliciting frame (RFC 9000 §12.4).
+    ///
+    /// Called only from the connection task (`ConnTask`), which is the sole
+    /// writer alongside `quinn-proto`'s congestion callbacks.
+    pub(crate) fn add_live_in_flight(&self, bytes: u64) {
+        let current = self.live_in_flight.load(Ordering::Relaxed);
+        self.live_in_flight
+            .store(current.saturating_add(bytes), Ordering::Relaxed);
+    }
+
+    /// Subtract lost bytes declared in a congestion event from `live_in_flight`.
+    fn sub_live_in_flight(&self, bytes: u64) {
+        let current = self.live_in_flight.load(Ordering::Relaxed);
+        self.live_in_flight
+            .store(current.saturating_sub(bytes), Ordering::Relaxed);
     }
 
     /// Whether the connection was application-limited before the last ACKs.
@@ -173,6 +201,7 @@ impl Instrumented {
     /// Wraps `inner`. A new controller means a new path, so this clears the
     /// probe's path estimates.
     fn new(inner: Box<dyn Controller>, probe: Arc<CongestionProbe>, now: Instant) -> Self {
+        probe.live_in_flight.store(0, Ordering::Relaxed);
         probe.min_rtt_ns.store(0, Ordering::Relaxed);
         probe.rate_out_bps.store(0, Ordering::Relaxed);
         Self {
@@ -288,6 +317,9 @@ impl Controller for Instrumented {
     ) {
         self.rate.bytes_in_flight = in_flight;
         self.probe.in_flight.store(in_flight, Ordering::Relaxed);
+        self.probe
+            .live_in_flight
+            .store(in_flight, Ordering::Relaxed);
         self.probe.app_limited.store(app_limited, Ordering::Relaxed);
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
@@ -301,6 +333,7 @@ impl Controller for Instrumented {
         lost_bytes: u64,
     ) {
         self.rate.bytes_in_flight = self.rate.bytes_in_flight.saturating_sub(lost_bytes);
+        self.probe.sub_live_in_flight(lost_bytes);
         self.inner
             .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
     }

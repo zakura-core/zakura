@@ -3201,13 +3201,6 @@ impl Service<ReadRequest> for ReadStateService {
                     parent,
                     &outpoints,
                 );
-                // Finalization can remove an output spent after `parent`,
-                // or move `parent` from a non-finalized chain into the database.
-                let inputs = if state.db.finalized_tip_height() == Some(finalized_tip.0) {
-                    inputs
-                } else {
-                    ParentInputs::Inconclusive
-                };
                 Ok(ReadResponse::ParentInputs(inputs))
             }
 

@@ -53,8 +53,9 @@ pub const SKIP_SET_WITHIN_BOUND: &str = "tx-relay/skip-set-within-bound";
 pub const REQUESTED_BODIES_ONLY: &str = "tx-relay/requested-bodies-only";
 /// A cooling peer's bodies never reach the pool.
 pub const COOLING_BODIES_DROPPED: &str = "tx-relay/cooling-bodies-dropped";
-/// A first stall parks the session, and only a stall in the session the
-/// park readmits closes the connection.
+/// Each stall parks its session and keeps the connection. A repeat stall
+/// within a park cooldown of the last park's end doubles the park, up to
+/// eight cooldowns.
 pub const STALLED_PEERS_PARKED: &str = "tx-relay/stalled-peers-parked";
 /// The node's `Hello` goes first, once, and it asks nothing before the
 /// peer's `Hello`.
@@ -90,7 +91,7 @@ const CLAIMS: [&str; 11] = [
     "a session's skip set holds at most 24,000 ids",
     "a body reaches the pool only for a request outstanding on its session, under the requested id and at the size the peer announced",
     "a body from a cooling peer never reaches the pool",
-    "a peer's first stall parks its session and keeps its connection; only a stall in the session its park readmits closes the connection",
+    "each stall parks its session and keeps the connection; a quick repeat doubles the park, up to 8 cooldowns",
     "the node's first state frame on a session is its Hello, sent once, and it asks for nothing before the peer's Hello",
     "the node serves an id only on a session it announced that id on",
     "the node announces only ids its pool admitted, and never on a session that announced or supplied them",
@@ -153,6 +154,8 @@ struct Session {
     peer: Option<usize>,
     /// Its peer's park let it in.
     readmitted: bool,
+    /// The node reported that a park ended this session.
+    parked: bool,
     /// The peer's `Hello` reached the routine.
     hello: bool,
     /// The ids the node asked for on it.
@@ -433,14 +436,18 @@ impl RelayEvidence {
                 self.peak.parks += 1;
                 let state = self.session(session);
                 let (readmitted, peer) = (state.readmitted, state.peer);
+                let already_parked = std::mem::replace(&mut state.parked, true);
+                let parked_before = peer.is_some_and(|peer| self.parked.contains(&peer));
                 self.parked.extend(peer);
                 self.apply(STALLED_PEERS_PARKED);
-                if readmitted {
+                if already_parked || (readmitted && !parked_before) {
                     self.violate(
                         STALLED_PEERS_PARKED,
-                        "a stall in the session a park readmitted closes the connection",
-                        format!("session {session}, readmitted, was parked again"),
+                        "a park ends each session once and a readmitted peer has a prior park",
+                        format!("session {session}: parked twice={already_parked}, readmitted={readmitted}, prior peer park={parked_before}"),
                     );
+                } else if readmitted {
+                    self.trigger(STALLED_PEERS_PARKED);
                 }
             }
             SimEffect::Close { session, outcome } => self.machine_closed(session, outcome),
@@ -493,19 +500,11 @@ impl RelayEvidence {
         else {
             return;
         };
-        let state = self.session(session);
-        let (readmitted, peer) = (state.readmitted, state.peer);
-        let parked_before = peer.is_some_and(|peer| self.parked.contains(&peer));
-        self.apply(STALLED_PEERS_PARKED);
-        if readmitted && parked_before {
-            self.trigger(STALLED_PEERS_PARKED);
-        } else {
-            self.violate(
-                STALLED_PEERS_PARKED,
-                "only a stall in the session a park readmitted closes the connection",
-                format!("session {session} closed with {outcome} on its peer's first stall"),
-            );
-        }
+        self.violate(
+            STALLED_PEERS_PARKED,
+            "a relay stall ends its session and preserves the connection",
+            format!("session {session} closed its connection with {outcome}"),
+        );
     }
 
     /// `session` holds `state` after a step.

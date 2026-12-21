@@ -59,7 +59,8 @@ use crate::{
         transport::OrderedStreamFailure,
         wire_codec::{decode_frame, encode_frame},
         CloseOutcome, CloseRow, Frame, FrameGuard, FramedRecv, FramedSend, NeutralCause, Peer,
-        Service, SessionOpening, SessionPolicy, Stream, ZakuraConnId, ZakuraPeerId,
+        Service, ServicePeerDirection, SessionDemand, SessionOpening, SessionPolicy, Stream,
+        ZakuraConnId, ZakuraPeerId,
     },
 };
 
@@ -529,6 +530,23 @@ impl Service for TxRelayService {
         SessionPolicy {
             opening: SessionOpening::InitiatorOnly,
             reopen: true,
+        }
+    }
+
+    /// Defer retries so a parked session cannot renew the connection claim.
+    fn session_demand(
+        &self,
+        _conn_id: ZakuraConnId,
+        peer: &ZakuraPeerId,
+        _negotiated: u64,
+        _direction: ServicePeerDirection,
+    ) -> SessionDemand {
+        let peer = self.peer_key(peer);
+        let node = self.wiring.node.lock().expect("the node is never poisoned");
+        let now = Instant::now().saturating_duration_since(self.wiring.base);
+        match node.shared.reactor.parked_until(peer, now) {
+            Some(until) => SessionDemand::RetryAt(self.wiring.base + until),
+            None => SessionDemand::OpenNow,
         }
     }
 
@@ -2028,7 +2046,7 @@ fn fault(row: CloseRow) -> CloseOutcome {
 /// which no peer sees, so those closes stay neutral. So do the pool's
 /// verdicts on a body, which a conformant peer can relay.
 fn close_outcome(reason: CloseReason) -> CloseOutcome {
-    use NeutralCause::{LocalCancellation, ResourceRefusal, StallPolicy};
+    use NeutralCause::{LocalCancellation, ResourceRefusal};
     match reason {
         CloseReason::Violation(violation) => match violation {
             Violation::HelloTwice => fault(CloseRow::RELAY_CLOSE_4),
@@ -2053,10 +2071,6 @@ fn close_outcome(reason: CloseReason) -> CloseOutcome {
         }
         CloseReason::CooldownsFull => {
             CloseOutcome::neutral(ResourceRefusal, "tx-relay: cooldown table full")
-        }
-        CloseReason::Unresponsive => CloseOutcome::stall_policy("tx-relay: unanswered request"),
-        CloseReason::StoppedReading => {
-            CloseOutcome::neutral(StallPolicy, "tx-relay: peer stopped reading")
         }
     }
 }

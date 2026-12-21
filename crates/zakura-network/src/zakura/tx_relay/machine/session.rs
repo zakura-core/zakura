@@ -24,7 +24,7 @@ use super::{
     CallId, CloseReason, EntryGen, Granted, HaveRoom, Logged, Mail, NodeEffect, Paid, PeerKey,
     PoolView, RelayEffect, SessionId, Shared, Time, Unfunded, Unreserved, Verdict, Violation,
     WaiterId, HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES,
-    PARK_COOLDOWN, PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
+    PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
 };
 use crate::zakura::tx_relay::wire::{have_payload_bound, MAX_HAVE_ENTRIES};
 
@@ -77,7 +77,8 @@ pub(crate) struct PeerMachine {
     have_due: Option<Time>,
     /// Where it reads the wanted table's ring from.
     ring_cursor: u64,
-    /// Its peer's park let it in, so a stall closes its connection.
+    /// Its peer's park ended less than one park cooldown before it opened.
+    #[cfg(zakura_sim)]
     readmitted: bool,
     /// It ended, and handed what it held to the table and the reactor.
     ended: bool,
@@ -110,6 +111,7 @@ impl PeerMachine {
             timers: Timers::default(),
             have_due: None,
             ring_cursor: shared.wanted.ring_end(),
+            #[cfg(zakura_sim)]
             readmitted: admission == SessionAdmission::Readmitted,
             ended: false,
             part_full: false,
@@ -144,7 +146,7 @@ impl PeerMachine {
         self.now
     }
 
-    /// Whether its peer's park let it in, so a stall closes its connection.
+    /// Whether its peer's park let it in.
     #[cfg(zakura_sim)]
     pub(crate) fn readmitted(&self) -> bool {
         self.readmitted
@@ -1458,24 +1460,16 @@ impl PeerMachine {
         // peer that leaves one unanswered for a further deadline stalled,
         // and loses the session, which frees its slots.
         if unresponsive {
-            self.stalled(shared, CloseReason::Unresponsive);
+            self.stalled(shared);
         }
     }
 
-    /// Its peer stalled, row 16 of the close table. The first stall parks
-    /// the session: it ends, its connection stays, so the peer's other
-    /// services keep going, and the peer's next sessions are refused for
-    /// [`PARK_COOLDOWN`]. A stall in the session the park lets in afterwards
-    /// closes the connection for `reason`, as block sync does. Neither is a
-    /// charge.
-    fn stalled(&mut self, shared: &mut Shared, reason: CloseReason) {
-        let session = self.session;
-        let until = self.now.saturating_add(PARK_COOLDOWN);
-        if !self.readmitted && shared.reactor.park(self.state.peer, until, self.now) {
-            shared.effects.push(RelayEffect::Park { session });
-        } else {
-            shared.effects.push(RelayEffect::Close { session, reason });
-        }
+    /// End a stalled transaction relay session and give the peer time to recover.
+    fn stalled(&mut self, shared: &mut Shared) {
+        shared.reactor.stalled(self.state.peer, self.now);
+        shared.effects.push(RelayEffect::Park {
+            session: self.session,
+        });
         self.end_session(shared);
     }
 
@@ -1485,7 +1479,7 @@ impl PeerMachine {
     pub(crate) fn stopped_reading(&mut self, shared: &mut Shared, pool: &dyn PoolView, now: Time) {
         self.enter(shared, pool, now);
         if !self.ended {
-            self.stalled(shared, CloseReason::StoppedReading);
+            self.stalled(shared);
         }
         self.settle(shared, pool);
     }

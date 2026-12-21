@@ -467,6 +467,43 @@ fn a_body_keeps_the_exemption_its_supplier_had_when_it_arrived() {
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn session_demand_waits_for_the_peers_park_to_end() {
+    use crate::zakura::tx_relay::{machine::PARK_COOLDOWN, wire::ZAKURA_CAP_TX_RELAY};
+
+    let (handle, _inbox) = pool_port();
+    let (wiring, _handed) = wiring(handle);
+    let mut peer_key = blake2b_simd::Params::new();
+    peer_key.hash_length(8);
+    let service = TxRelayService { wiring, peer_key };
+    let (peer, conn_id) = connection();
+    let demand = |id| {
+        service.session_demand(
+            conn_id,
+            id,
+            ZAKURA_CAP_TX_RELAY,
+            ServicePeerDirection::Outbound,
+        )
+    };
+    service
+        .wiring
+        .node
+        .lock()
+        .expect("never poisoned")
+        .shared
+        .reactor
+        .stalled(service.peer_key(&peer), Time::ZERO);
+
+    let until = service.wiring.base + PARK_COOLDOWN;
+    tokio::time::advance(REOPEN_GAP).await;
+    assert!(matches!(demand(&peer), SessionDemand::RetryAt(at) if at == until));
+    let other = ZakuraPeerId::new(vec![2; 32]).expect("a valid id");
+    assert!(matches!(demand(&other), SessionDemand::OpenNow));
+
+    tokio::time::advance(PARK_COOLDOWN - REOPEN_GAP).await;
+    assert!(matches!(demand(&peer), SessionDemand::OpenNow));
+}
+
 /// A connection whose last session ended stays owned through the
 /// transport's reopen backoff, so discovery cannot retire it before the
 /// session reopens, and stops being owned after it.

@@ -2687,15 +2687,13 @@ impl ZakuraRequestClient {
 
         timeout(LEGACY_REQUEST_READY_TIMEOUT, async {
             loop {
-                let mut handles = self.supervisor.outbound_peer_handles().await;
-                // A sync-only peer must not end the wait for a legacy request peer.
-                handles.retain(ZakuraPeerHandle::supports_legacy_requests);
-                if !handles.is_empty() {
-                    return Ok(handles);
-                }
-
-                if registered.changed().await.is_err() {
-                    return Err("Zakura peer set closed before a peer was ready".into());
+                tokio::select! {
+                    handles = self.supervisor.ready_legacy_handles() => return Ok(handles),
+                    changed = registered.changed() => {
+                        if changed.is_err() {
+                            return Err("Zakura peer set closed before a peer was ready".into());
+                        }
+                    }
                 }
             }
         })
@@ -5459,6 +5457,35 @@ mod tests {
 
         node_a.shutdown().await;
         node_b.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_requests_wake_when_queue_capacity_returns() -> Result<(), BoxError> {
+        let supervisor = ZakuraSupervisorHandle::new(2);
+        let stale = ZakuraPeerId::new(vec![2; 32])?;
+        let (old, _old_receiver) = mpsc::channel(1);
+        let old_slot = old.clone().reserve_owned().await?;
+        supervisor
+            .register_handle_for_tests(ZakuraPeerHandle::new_for_tests(stale.clone(), old))
+            .await;
+        let peer = ZakuraPeerId::new(vec![1; 32])?;
+        let (sender, _receiver) = mpsc::channel(1);
+        let occupied = sender.clone().reserve_owned().await?;
+        supervisor
+            .register_handle_for_tests(ZakuraPeerHandle::new_for_tests(peer.clone(), sender))
+            .await;
+        let client = ZakuraRequestClient::new(supervisor.clone());
+        let ready = client.ready_handles();
+        tokio::pin!(ready);
+        assert!(futures::poll!(&mut ready).is_pending());
+        assert!(supervisor.disconnect_peer(&stale).await);
+        drop(old_slot);
+        assert!(futures::poll!(&mut ready).is_pending());
+        drop(occupied);
+        let handles = timeout(Duration::from_secs(1), ready).await??;
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].peer_id(), &peer);
         Ok(())
     }
 

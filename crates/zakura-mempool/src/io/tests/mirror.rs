@@ -31,7 +31,7 @@ use zakura_node_services::{
     block_memory::TransactionHandle,
     mempool::port::{
         pool_port, ChainEvent, ChainTip, Change, ChangeSeq, ChangesSince, Charge, ConnectedBlock,
-        PoolHandle, PoolSnapshot, Reservation, ReservationId, Verdict,
+        PoolHandle, PoolSnapshot, Reservation, ReservationId, TxLeaseHold, Verdict,
     },
 };
 use zakura_rt::{
@@ -77,6 +77,7 @@ impl Verifier<TestVerifyError> for HeldVerifier {
         tx: UnminedTx,
         tip: ChainTip,
         after_reset: bool,
+        tx_lease: Option<Arc<TxLeaseHold>>,
     ) -> Pin<Box<dyn Future<Output = Outcome<TestVerifyError>> + Send>> {
         let (answer, held) = oneshot::channel();
         self.calls
@@ -93,6 +94,8 @@ impl Verifier<TestVerifyError> for HeldVerifier {
                 answer,
             });
         Box::pin(async move {
+            // The job keeps the lease as long as it runs, as a real one does.
+            let _tx_lease = tx_lease;
             match held.await {
                 Ok(outcome) => outcome,
                 // The run ended with this job still held.
@@ -144,6 +147,11 @@ struct Mirror {
     running: Vec<(JobId, Call)>,
     cancelled: Vec<JobId>,
     cancelled_fetches: HashSet<ReservationId>,
+    /// The relayed fetches whose memory lease the machine ended.
+    ended_tx_leases: HashSet<ReservationId>,
+    /// Each relayed fetch's wait for the core to end its memory lease,
+    /// until the machine ends it.
+    tx_leases: HashMap<ReservationId, JoinHandle<()>>,
     held: Vec<(usize, Reservation)>,
     /// Which run and input this is, for a failed comparison to name.
     at: String,
@@ -226,6 +234,8 @@ impl Mirror {
             running: Vec::new(),
             cancelled: Vec::new(),
             cancelled_fetches: HashSet::default(),
+            ended_tx_leases: HashSet::default(),
+            tx_leases: HashMap::default(),
             held: Vec::new(),
             at: String::new(),
             verdicts: HashMap::default(),
@@ -248,10 +258,14 @@ impl Mirror {
                     tx,
                     tip,
                     after_reset,
+                    ..
                 } => self.started.push((job, tx.id(), tip, after_reset)),
                 Effect::Cancel(job) => self.cancelled.push(job),
                 Effect::CancelFetch(reservation) => {
                     self.cancelled_fetches.insert(reservation);
+                }
+                Effect::EndTxLease(reservation) => {
+                    self.ended_tx_leases.insert(reservation);
                 }
                 Effect::Verdict { waiter, verdict } => self.due_verdicts.push((waiter, verdict)),
             }
@@ -290,6 +304,11 @@ impl Mirror {
                 .get(waiter)
                 .is_some_and(JoinHandle::is_finished)
         });
+        let leases_ended = self.ended_tx_leases.iter().all(|reservation| {
+            self.tx_leases
+                .get(reservation)
+                .is_none_or(JoinHandle::is_finished)
+        });
         let logged: usize = self.log.iter().map(Vec::len).sum();
         let published = self.handle.snapshot().is_some_and(|snapshot| {
             (
@@ -302,7 +321,7 @@ impl Mirror {
                 Some(logged),
             )
         });
-        started && cancelled && verdicts && published
+        started && cancelled && verdicts && leases_ended && published
     }
 
     /// Ends one input: gives the machine any deadline already due, as the
@@ -371,6 +390,24 @@ impl Mirror {
                 "{what}: a fetch is cancelled when the machine cancels it"
             );
         }
+        // A relayed fetch's memory lease ends exactly when the machine ends
+        // it.
+        for reservation in std::mem::take(&mut self.ended_tx_leases) {
+            let task = self
+                .tx_leases
+                .remove(&reservation)
+                .expect("the machine ends the lease of a relayed fetch the test made");
+            assert!(
+                task.is_finished(),
+                "{what}: a memory lease's end reaches its caller"
+            );
+        }
+        for task in self.tx_leases.values() {
+            assert!(
+                !task.is_finished(),
+                "{what}: a counted memory lease stays held"
+            );
+        }
 
         // The snapshot is the machine's, but for the insertion times, which
         // each side reads from the wall clock.
@@ -430,24 +467,33 @@ impl Mirror {
         assert_eq!(read, self.log.iter().collect::<Vec<_>>(), "{what}: the log");
     }
 
-    /// Reserves `tx`, and holds the reservation if one is granted.
-    async fn reserve(&mut self, tx: usize) {
+    /// Reserves `tx`, for a relayed fetch if `relayed`, and holds the
+    /// reservation if one is granted.
+    async fn reserve(&mut self, tx: usize, relayed: bool) {
         let id = self.txs[tx].id();
-        let (expected, step) = self.reference.reserve(id, Instant::now());
+        let (expected, step) = if relayed {
+            self.reference.reserve_relayed(id, Instant::now())
+        } else {
+            self.reference.reserve(id, Instant::now())
+        };
         self.absorb(step);
-        match (
-            expected,
-            answered(self.handle.reserve(id, far()))
-                .await
-                .expect("the test's deadline is far off"),
-        ) {
-            (Ok(granted), Ok(reservation)) => {
+        let answer = if relayed {
+            answered(self.handle.reserve_relayed(id, far())).await
+        } else {
+            answered(self.handle.reserve(id, far())).await
+        };
+        match (expected, answer.expect("the test's deadline is far off")) {
+            (Ok(granted), Ok(mut reservation)) => {
                 assert_eq!(
                     (reservation.id(), reservation.tx_id()),
                     (granted, id),
                     "{}: a grant reaches its caller as the machine made it",
                     self.at
                 );
+                if relayed {
+                    let ended = reservation.take_tx_lease_end();
+                    self.tx_leases.insert(granted, tokio::spawn(ended.ended()));
+                }
                 self.held.push((tx, reservation));
             }
             (Err(expected), Err(got)) => {
@@ -465,13 +511,19 @@ impl Mirror {
         }
     }
 
-    /// Submits the body under a held reservation.
-    fn submit(&mut self, held: usize) {
+    /// Submits the body under a held reservation, saying a relayed fetch's
+    /// memory lease holds `leased` bytes.
+    fn submit(&mut self, held: usize, leased: u64) {
         let (tx, reservation) = self.held.remove(held);
+        let reservation = reservation.with_tx_lease_bytes(leased);
         let body = self.txs[tx].real.transaction.clone();
-        let (waiter, step) =
-            self.reference
-                .submit(reservation.id(), body.clone(), None, Instant::now());
+        let (waiter, step) = self.reference.submit(
+            reservation.id(),
+            body.clone(),
+            None,
+            reservation.tx_lease_bytes(),
+            Instant::now(),
+        );
         let handle = self.handle.clone();
         let task = tokio::spawn(async move {
             handle
@@ -622,11 +674,18 @@ impl Mirror {
         let any_tx = dice.below(self.txs.len());
         match dice.below(100) {
             0..=24 => {
-                self.reserve(any_tx).await;
+                // Half are relayed fetches.
+                self.reserve(any_tx, dice.below(2) == 0).await;
                 self.compare("a reservation").await;
             }
             25..=44 if !self.held.is_empty() => {
-                self.submit(dice.below(self.held.len()));
+                // A relayed fetch's caller leases the body as it arrives.
+                // Now and then the lease falls short of the body.
+                let held = dice.below(self.held.len());
+                let size = u64::try_from(self.txs[self.held[held].0].real.transaction.size())
+                    .expect("a test body's size fits in u64");
+                let leased = if dice.below(8) == 0 { size - 1 } else { size };
+                self.submit(held, leased);
                 self.compare("a submission").await;
             }
             45..=49 if !self.held.is_empty() => {

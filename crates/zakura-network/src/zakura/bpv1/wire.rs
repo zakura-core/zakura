@@ -2,7 +2,7 @@
 //! stream writer (decision-6, decision-7, decision-13, decision-14).
 //!
 //! BPv1 carries seven messages across two persistent ordered streams at stream
-//! version 2, under one capability bit (`ZAKURA_CAP_BPV1 = 1 << 13`):
+//! version 3, under one capability bit (`ZAKURA_CAP_BPV1 = 1 << 15`):
 //! - Control stream (`BPV1_CONTROL_KIND = 11`): `Want`, `StripeDone`, `BlockDone`
 //! - Data stream (`BPV1_DATA_KIND = 12`): `HeaderMeta`, `Part`, `Have`, `WantEnd`
 
@@ -13,6 +13,7 @@ use zakura_quic::NodeId;
 
 use super::{
     commitment::CoinbaseBinding,
+    compact::{Compact, MAX_BYTES},
     profile::{
         Coding, CODING_BYTES, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH,
         W2_MAX_HAVE_INDICES, W2_MAX_HEADER_BYTES, W2_MAX_N, W2_MAX_PROOF_DEPTH, W2_MAX_STRIPES,
@@ -29,11 +30,11 @@ use crate::zakura::{
     StreamQueueDepths, FRAME_HEADER_BYTES,
 };
 
-/// Capability bit for BPv1 block propagation (stream version 2).
+/// Capability bit for BPv1 block propagation (stream version 3).
 ///
 /// Bit `1 << 12` offered stream version 1, which carried `HeaderMeta` on the
 /// control stream. It is retired and MUST NOT be reused (COMPAT-9).
-pub const ZAKURA_CAP_BPV1: u64 = 1 << 13;
+pub const ZAKURA_CAP_BPV1: u64 = 1 << 15;
 
 /// Control stream kind: `Want`, `StripeDone`, `BlockDone`.
 pub const BPV1_CONTROL_KIND: u16 = 11;
@@ -43,8 +44,9 @@ pub const BPV1_DATA_KIND: u16 = 12;
 
 /// Current stream version for both BPv1 streams.
 ///
+/// Version 3 adds a mandatory mode byte after the proposer. It retires bit 13.
 /// Version 2 moved `HeaderMeta` from the control stream to the data stream.
-pub const BPV1_STREAM_VERSION: u16 = 2;
+pub const BPV1_STREAM_VERSION: u16 = 3;
 
 /// Protocol maximum live `Want`s per connection direction; server closes only above 2×.
 pub const MAX_WANTS_INFLIGHT: u32 = 64;
@@ -694,10 +696,62 @@ const _: () = assert!(HaveIndicesItem::MAX_LEN > HAVE_BITMAP_MAX_BYTES);
 type HeaderMetaPayload = (
     BytesU16<1, W2_MAX_HEADER_BYTES>,
     CoinbaseBindingItem,
-    CodingItem,
-    Hash32Item,
-    NodeIdItem,
+    MetaLayout,
 );
+
+/// Decode the coding before the extension so no untrusted count drives allocation.
+struct MetaLayout;
+
+impl Wire for MetaLayout {
+    type Value = (Coding, [u8; 32], NodeId, Option<Compact>);
+    const MIN_LEN: usize = CODING_BYTES + 64 + 1;
+    const MAX_LEN: usize = CODING_BYTES + 64 + MAX_BYTES;
+
+    fn max_heap_bytes(input_len: usize) -> usize {
+        // Arc aligns the trailing bytes after its two reference counters.
+        let word = std::mem::size_of::<usize>();
+        input_len.min(MAX_BYTES).next_multiple_of(word) + 2 * word
+    }
+
+    fn encode(
+        (coding, root, node, compact): &Self::Value,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        CodingItem::encode(coding, out)?;
+        Hash32Item::encode(root, out)?;
+        NodeIdItem::encode(node, out)?;
+        if let Some(data) = compact {
+            if Some(data.0.len()) != Compact::size(coding) {
+                return Err(WireError::OutOfRange("compact extent"));
+            }
+            out.extend_from_slice(&data.0);
+        } else {
+            out.push(0);
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut BoundedReader<'_>) -> Result<Self::Value, WireError> {
+        let coding = reader.read::<CodingItem>()?;
+        let root = reader.read::<Hash32Item>()?;
+        let node = reader.read::<NodeIdItem>()?;
+        let compact = match reader.take_remaining() {
+            [0] => None,
+            [0, ..] => return Err(WireError::TrailingBytes),
+            bytes @ [1, ..] => {
+                let size = Compact::size(&coding).ok_or(WireError::OutOfRange("compact extent"))?;
+                match bytes.len().cmp(&size) {
+                    std::cmp::Ordering::Less => return Err(WireError::Truncated("compact")),
+                    std::cmp::Ordering::Greater => return Err(WireError::TrailingBytes),
+                    std::cmp::Ordering::Equal => Some(Compact(bytes.into())),
+                }
+            }
+            [] => return Err(WireError::Truncated("mode")),
+            _ => return Err(WireError::OutOfRange("compact mode")),
+        };
+        Ok((coding, root, node, compact))
+    }
+}
 
 type WantPayload = (NonZeroLeU32, BlockHash, LeU32, WantBitmapItem);
 type StripeDonePayload = (BlockHash, LeU32);
@@ -840,21 +894,22 @@ pub const BPV1_CONTROL_BUDGET: ReactorBudget = ReactorBudget {
 }
 .assert_frame_cap(CONTROL_FRAME_CAP);
 
-/// Per-connection budget for the BPv1 data stream: one maximum `HeaderMeta`
-/// frame plus `PULL_WINDOW = 64` maximum `Part` frames.
+/// Bytes for one maximum `HeaderMeta` frame and `PULL_WINDOW = 64` maximum
+/// `Part` frames, with an 8 MiB minimum.
+// Widening usize to u64 is lossless on supported targets.
+const BPV1_DATA_BUDGET_BYTES: u64 = max_payload(
+    8 * 1024 * 1024,
+    HEADER_META_RULE.payload.max()
+        + FRAME_HEADER_BYTES
+        + 64 * (PART_RULE.payload.max() + FRAME_HEADER_BYTES),
+) as u64;
+
+/// Per-connection receive and output budget for the BPv1 data stream.
 pub const BPV1_DATA_BUDGET: ReactorBudget = ReactorBudget {
-    // Holders and proposers may push parts unasked.
-    receive: ReceiveBudget::unsolicited_only(8 * 1024 * 1024),
-    output: 8 * 1024 * 1024,
+    receive: ReceiveBudget::unsolicited_only(BPV1_DATA_BUDGET_BYTES),
+    output: BPV1_DATA_BUDGET_BYTES,
 }
 .assert_frame_cap(DATA_FRAME_CAP);
-
-const _: () = assert!(
-    HEADER_META_RULE.payload.max()
-        + 64 * (PART_RULE.payload.max() + FRAME_HEADER_BYTES)
-        + FRAME_HEADER_BYTES
-        <= BPV1_DATA_BUDGET.receive.unsolicited as usize
-);
 
 /// BPv1's two persistent ordered streams, admitted together as one session.
 pub const BPV1_STREAMS: [Stream; 2] = [
@@ -974,6 +1029,8 @@ pub enum Bpv1Message {
         part_root: [u8; 32],
         /// Transport identity of the proposer.
         proposer_node: NodeId,
+        /// Ordered transaction hints and coded leaf hashes for compact proposals.
+        compact: Option<Compact>,
     },
     /// Exact-index pull request for one stripe (decision-14).
     Want {
@@ -1066,12 +1123,11 @@ impl WireMessage for Bpv1Message {
                 coding,
                 part_root,
                 proposer_node,
+                compact,
             } => {
                 BytesU16::<1, W2_MAX_HEADER_BYTES>::encode(header, out)?;
                 CoinbaseBindingItem::encode(binding, out)?;
-                CodingItem::encode(coding, out)?;
-                Hash32Item::encode(part_root, out)?;
-                NodeIdItem::encode(proposer_node, out)
+                MetaLayout::encode(&(*coding, *part_root, *proposer_node, compact.clone()), out)
             }
             Self::Want {
                 want_id,
@@ -1118,7 +1174,7 @@ impl WireMessage for Bpv1Message {
     ) -> Result<Self, WireError> {
         Ok(match message_type {
             message_type::HEADER_META => {
-                let (header, binding, coding, part_root, proposer_node) =
+                let (header, binding, (coding, part_root, proposer_node, compact)) =
                     reader.read::<HeaderMetaPayload>()?;
                 Self::HeaderMeta {
                     header,
@@ -1126,6 +1182,7 @@ impl WireMessage for Bpv1Message {
                     coding,
                     part_root,
                     proposer_node,
+                    compact,
                 }
             }
             message_type::WANT => {
@@ -1556,7 +1613,7 @@ mod frame_cap_registry_tests {
     fn frame_caps_match_the_registry() {
         assert_eq!(
             (super::CONTROL_FRAME_CAP, super::DATA_FRAME_CAP),
-            (59, 2_006_286),
+            (59, 2_071_819),
             "update the section 8 registry row with the caps"
         );
     }

@@ -21,7 +21,7 @@ use zakura_quic::{ConnLoad, NodeId};
 use zakura_rt::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, watch, CancellationToken, Mutex, MutexGuard, PoisonError, Semaphore,
     },
     task,
@@ -38,8 +38,8 @@ use super::{
     close::{Bpv1CloseCause, Bpv1CloseRow},
     codec::{coding_threads, decode_and_check_stripe, encode_body, CoderPool},
     commitment::{
-        check_txid_path, coinbase_paths, commitment_payload, extract_single_commitment,
-        template_paths, verify_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
+        check_txid_path, coinbase_paths, commitment_payload, template_paths, verify_commitment,
+        versioned_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
     },
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
     memory::{block_push_bytes, Bpv1Memory, Leased, ASSEMBLED_BLOCK_BYTES},
@@ -106,6 +106,8 @@ fn conn_load_to_path_estimate(load: &ConnLoad) -> PathEstimate {
 
 /// Bundle of the node-service ports injected into [`Bpv1Service`].
 pub struct Bpv1Ports {
+    /// Read-only view of the core pool, independent of transaction relay.
+    pub pool: Option<zakura_node_services::mempool::port::PoolReader>,
     /// Exact-header headerchain admission port.
     pub header_admission: Arc<dyn HeaderAdmissionPort>,
     /// Retained part & decoded block memory store.
@@ -263,7 +265,7 @@ struct LiveSession {
 
 /// Async completion returned to the BPv1 driver task.
 enum DriverMsg {
-    BlockInput(Box<BlockInput>),
+    BlockInput(Box<BlockInput>, Option<PoolLease>),
     ReplayActiveToPeer {
         peer_node: NodeId,
         session_gen: u64,
@@ -351,6 +353,9 @@ struct ActivePullTelemetry {
 /// Shared node state accessed by peer routines, driver task, and proposer driver
 /// strictly under short, non-awaited locks (`opt-6`).
 struct SharedNode {
+    pool: Option<zakura_node_services::mempool::port::PoolReader>,
+    compact_reuse: AtomicBool,
+    compact_proposals: AtomicBool,
     config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
@@ -665,7 +670,7 @@ impl SharedNode {
             DriverLane::Urgent => &self.driver_urgent_tx,
             DriverLane::Normal => &self.driver_tx,
         };
-        tx.send(DriverMsg::BlockInput(Box::new(input)));
+        tx.send(DriverMsg::BlockInput(Box::new(input), None));
     }
 
     fn collect_peer_states(&self) -> Vec<PullPeerState> {
@@ -733,6 +738,10 @@ impl SharedNode {
     }
 
     fn apply_block_input(self: &Arc<Self>, input: BlockInput) {
+        self.apply_leased_input(input, None);
+    }
+
+    fn apply_leased_input(self: &Arc<Self>, input: BlockInput, lease: Option<PoolLease>) {
         let step = self.change_table(|table| {
             let step = step_block_table(table, &*self.fallback, Instant::now(), input);
             metrics::gauge!("zakura.p2p.bpv1.pending_meta.count")
@@ -744,6 +753,9 @@ impl SharedNode {
                 .set(table.part_buffer_bytes() as f64);
             step
         });
+        // The table now funds installed parts. Free the worker slot before
+        // dispatch can start replacement work.
+        drop(lease);
         self.dispatch_block_step(step);
     }
 
@@ -766,6 +778,84 @@ impl SharedNode {
                 metrics::histogram!("zakura.p2p.bpv1.upload.bytes_over_body").record(ratio);
             }
         }
+    }
+
+    fn start_compact(
+        self: &Arc<Self>,
+        work_id: super::blocks::WorkId,
+        coding: Coding,
+        part_root: [u8; 32],
+        compact: super::compact::Compact,
+        driver: DriverTx,
+    ) {
+        let started = Instant::now();
+        let snapshot = self
+            .pool
+            .as_ref()
+            .filter(|_| self.compact_reuse.load(Ordering::Acquire))
+            .and_then(|pool| pool.snapshot())
+            .filter(|snapshot| snapshot.active && snapshot.transactions().len() != 0);
+        let Some((snapshot, lease)) = snapshot.and_then(|snapshot| {
+            self.memory
+                .lease(super::memory::COMPACT_WORK_BYTES)
+                .map(|lease| (snapshot, lease))
+        }) else {
+            driver.send(DriverMsg::BlockInput(
+                Box::new(BlockInput::CompactDone {
+                    work_id,
+                    parts: Vec::new(),
+                    peer_states: Vec::new(),
+                }),
+                None,
+            ));
+            return;
+        };
+        metrics::histogram!("zakura.p2p.bpv1.compact.snapshot.seconds")
+            .record(started.elapsed().as_secs_f64());
+        let node = Arc::clone(self);
+        metrics::counter!("zakura.p2p.bpv1.compact.jobs").increment(1);
+        drop(task::spawn_named("bpv1-compact", async move {
+            let (parts, lease) = task::spawn_blocking_named("bpv1-compact-rebuild", move || {
+                let lookup = Instant::now();
+                let matches = compact.lookup(
+                    &coding,
+                    &part_root,
+                    snapshot.transactions().map(|tx| &tx.transaction),
+                );
+                drop(snapshot);
+                let matched = Instant::now();
+                metrics::histogram!("zakura.p2p.bpv1.compact.lookup.seconds")
+                    .record(matched.saturating_duration_since(lookup).as_secs_f64());
+                let parts = compact.rebuild(&coding, &part_root, matches);
+                metrics::histogram!("zakura.p2p.bpv1.compact.rebuild.seconds")
+                    .record(matched.elapsed().as_secs_f64());
+                metrics::histogram!("zakura.p2p.bpv1.compact.verified.parts")
+                    .record(parts.len() as f64);
+                let bytes: usize = parts.iter().map(|part| part.wire_payload().len()).sum();
+                metrics::histogram!("zakura.p2p.bpv1.compact.verified.bytes").record(bytes as f64);
+                (parts, Some(lease))
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(?error, "BPv1 compact worker failed");
+                (Vec::new(), None)
+            });
+            metrics::histogram!("zakura.p2p.bpv1.compact.job.seconds")
+                .record(started.elapsed().as_secs_f64());
+            let peer_states = if parts.is_empty() {
+                Vec::new()
+            } else {
+                node.collect_peer_states()
+            };
+            driver.send(DriverMsg::BlockInput(
+                Box::new(BlockInput::CompactDone {
+                    work_id,
+                    parts,
+                    peer_states,
+                }),
+                lease,
+            ));
+        }));
     }
 
     fn execute_block_output(self: &Arc<Self>, output: BlockOutput) {
@@ -903,6 +993,14 @@ impl SharedNode {
             | BlockOutput::ReleaseBodyClaim { .. } => {
                 unreachable!("step_block_table applies body-claim outputs under the table lock")
             }
+            BlockOutput::StartCompact {
+                work_id,
+                coding,
+                part_root,
+                compact,
+            } => {
+                self.start_compact(work_id, coding, part_root, compact, self.driver_tx.clone());
+            }
             BlockOutput::StartStripeJob {
                 work_id,
                 kind,
@@ -1025,6 +1123,7 @@ pub(super) fn verify_envelope_commitment(
         return false;
     };
     let fields = CommitmentFields {
+        compact: envelope.compact.clone(),
         chain_id,
         profile_id: W2_PROFILE_ID,
         coding: envelope.coding,
@@ -1078,6 +1177,27 @@ async fn check_unknown_parent(
 #[derive(Clone, Debug)]
 pub struct Bpv1Handle {
     node: Arc<SharedNode>,
+}
+
+fn template_key(identity: [u8; 32], compact: bool) -> [u8; 32] {
+    if compact {
+        blake3::derive_key("Zakura BPv1 compact template", &identity)
+    } else {
+        identity
+    }
+}
+
+/// Cover the paths and optional extension until the proposer owns them.
+fn encoding_charge(coding: Coding, compact: bool) -> u64 {
+    let metadata = if compact {
+        super::compact::Compact::size(&coding).unwrap_or_default()
+    } else {
+        0
+    };
+    coding
+        .encoded_bytes()
+        .saturating_add(super::memory::MAX_ENCODING_PATH_BYTES)
+        .saturating_add(u64::try_from(metadata).expect("metadata fits in a frame"))
 }
 
 /// The body after a solved block's coinbase, as BPv1 keys its encoding.
@@ -1195,8 +1315,8 @@ impl Bpv1Handle {
             .transactions
             .first()
             .ok_or(Bpv1PublishSkip::NoCoinbase)?;
-        let commitment_hash =
-            extract_single_commitment(coinbase).map_err(|_| Bpv1PublishSkip::NoCommitment)?;
+        let (version, commitment_hash) =
+            versioned_commitment(coinbase).map_err(|_| Bpv1PublishSkip::NoCommitment)?;
         let header_bytes = block
             .header
             .zcash_serialize_to_vec()
@@ -1217,8 +1337,13 @@ impl Bpv1Handle {
                     own_bytes: None,
                 },
             ),
-            None => hash_solved_body(block, block_id, tx_count, server_transactions)
-                .ok_or(Bpv1PublishSkip::Serialize)?,
+            None => {
+                let (paths, mut body) =
+                    hash_solved_body(block, block_id, tx_count, server_transactions)
+                        .ok_or(Bpv1PublishSkip::Serialize)?;
+                body.identity = template_key(body.identity, version == 2);
+                (paths, body)
+            }
         };
         let evicted = self
             .node
@@ -1228,7 +1353,7 @@ impl Bpv1Handle {
             self.restore_evicted_encoding(
                 block_id,
                 block,
-                commitment_hash,
+                (version, commitment_hash),
                 tx_count,
                 &cb_paths,
                 body,
@@ -1291,7 +1416,7 @@ impl Bpv1Handle {
         &self,
         block_id: block::Hash,
         block: &Block,
-        commitment_hash: [u8; 32],
+        (version, commitment_hash): (u8, [u8; 32]),
         tx_count: u32,
         cb_paths: &CoinbasePaths,
         body: SolvedBody,
@@ -1301,7 +1426,10 @@ impl Bpv1Handle {
             None => {
                 let own_bytes =
                     serialize_body_after_coinbase(block).ok_or(Bpv1PublishSkip::Serialize)?;
-                (compute_body_identity(tx_count, &own_bytes), own_bytes)
+                (
+                    template_key(compute_body_identity(tx_count, &own_bytes), version == 2),
+                    own_bytes,
+                )
             }
         };
         let _restoring = lock(&self.node.restore);
@@ -1323,7 +1451,7 @@ impl Bpv1Handle {
             .profile
             // Widening usize to u64 is lossless on supported targets.
             .derive_coding(body.len() as u64, tx_count)
-            .map_or(0, |coding| coding.encoded_bytes());
+            .map_or(0, |coding| encoding_charge(coding, version == 2));
         let encode_lease = self
             .node
             .memory
@@ -1331,7 +1459,27 @@ impl Bpv1Handle {
             .ok_or(Bpv1PublishSkip::EncodeFailed)?;
         let encoded = encode_body(&self.node.profile, &body, tx_count)
             .map_err(|_| Bpv1PublishSkip::EncodeFailed)?;
+        // The coinbase commits to the issued format. A later settings
+        // change or preparation timeout must never change a solved template.
+        let compact = if version == 2 {
+            let mut ids = Vec::new();
+            let mut lengths = Vec::new();
+            for transaction in block.transactions.iter().skip(1) {
+                ids.push(transaction.unmined_id());
+                lengths.push(
+                    u32::try_from(transaction.zcash_serialized_size())
+                        .map_err(|_| Bpv1PublishSkip::Serialize)?,
+                );
+            }
+            Some(
+                super::compact::Compact::prepare(&encoded, &ids, &lengths)
+                    .ok_or(Bpv1PublishSkip::CommitmentMismatch)?,
+            )
+        } else {
+            None
+        };
         let paths = TemplatePaths {
+            compact,
             tx_count,
             txid_siblings: cb_paths.txid_siblings.clone(),
             auth_siblings: cb_paths.auth_siblings.clone(),
@@ -1402,9 +1550,20 @@ impl Bpv1Handle {
         table.saturating_add(self.node.lock_proposer().unfunded_bytes())
     }
 
-    /// Prepares the commitment for a post-NU7 mining template (`decision-1`)
-    /// whose transactions after the coinbase have the IDs `after_coinbase` and
-    /// serialize to `body_after_coinbase`.
+    /// Select the proposal format for future templates. Issued templates keep their format.
+    pub fn set_compact_proposals(&self, enabled: bool) {
+        self.node
+            .compact_proposals
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Enable or disable new local work. Jobs already running finish normally.
+    pub fn set_compact_reuse(&self, enabled: bool) {
+        self.node.compact_reuse.store(enabled, Ordering::Release);
+    }
+
+    /// Prepare the commitment for the canonical body and cached transaction IDs.
+    /// An empty length list selects an ordinary template.
     ///
     /// A template whose body is already encoding waits for that encode
     /// instead of starting another. The encoding keeps the body's Merkle
@@ -1415,6 +1574,7 @@ impl Bpv1Handle {
         height: Height,
         after_coinbase: &[UnminedTxId],
         body_after_coinbase: &[u8],
+        lengths: &[u32],
     ) -> Option<PreparedCommitment> {
         use zakura_chain::parameters::NetworkUpgrade;
 
@@ -1428,7 +1588,15 @@ impl Bpv1Handle {
 
         // The coinbase is the one transaction outside the body.
         let tx_count = u32::try_from(after_coinbase.len().saturating_add(1)).ok()?;
-        let body_identity = compute_body_identity(tx_count, body_after_coinbase);
+        let mut body_identity = compute_body_identity(tx_count, body_after_coinbase);
+        let compact = self.node.compact_proposals.load(Ordering::Acquire)
+            && lengths.len() == after_coinbase.len()
+            && self
+                .node
+                .profile
+                .derive_coding(u64::try_from(body_after_coinbase.len()).ok()?, tx_count)
+                .is_ok_and(|coding| super::compact::Compact::should_propose(&coding));
+        body_identity = template_key(body_identity, compact);
         let template_id = TemplateId(self.node.next_template_id.fetch_add(1, Ordering::AcqRel));
 
         // Lock this call's results before the proposer step, so a template
@@ -1483,7 +1651,7 @@ impl Bpv1Handle {
                         .profile
                         // Widening usize to u64 is lossless on supported targets.
                         .derive_coding(body_after_coinbase.len() as u64, tx_count)
-                        .map_or(0, |coding| coding.encoded_bytes());
+                        .map_or(0, |coding| encoding_charge(coding, compact));
                     let encode_lease = self.node.memory.lease(encoding_bytes);
                     let encoded = encode_lease.as_ref().and_then(|_| {
                         encode_body(&self.node.profile, body_after_coinbase, tx_count).ok()
@@ -1493,10 +1661,27 @@ impl Bpv1Handle {
                             // A large body has thousands of leaves, so the
                             // paths build before the proposer lock.
                             let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
+                            let compact = compact
+                                .then(|| {
+                                    let start = Instant::now();
+                                    // Give optional work 1% of the 500 ms propagation target.
+                                    let result = super::compact::Compact::prepare_until(
+                                        &encoded,
+                                        after_coinbase,
+                                        lengths,
+                                        || start.elapsed() > Duration::from_millis(5),
+                                    );
+                                    let elapsed = start.elapsed();
+                                    metrics::histogram!("zakura.p2p.bpv1.compact.prepare.seconds")
+                                        .record(elapsed.as_secs_f64());
+                                    result
+                                })
+                                .flatten();
                             ProposerInput::EncodeDone {
                                 work_id,
                                 encoded,
                                 paths: TemplatePaths {
+                                    compact,
                                     tx_count,
                                     txid_siblings,
                                     auth_siblings,
@@ -1557,13 +1742,31 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         after_coinbase: &[UnminedTxId],
         body_after_coinbase: &[u8],
     ) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
-        self.prepare_commitment(
+        self.prepare_template_with_lengths(
+            light_client_root,
+            height,
+            after_coinbase,
+            &[],
+            body_after_coinbase,
+        )
+    }
+
+    fn prepare_template_with_lengths(
+        &self,
+        light_client_root: [u8; 32],
+        height: Height,
+        after_coinbase: &[UnminedTxId],
+        lengths: &[u32],
+        body_after_coinbase: &[u8],
+    ) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
+        let commitment = self.prepare_commitment(
             light_client_root,
             height,
             after_coinbase,
             body_after_coinbase,
-        )
-        .map(|commitment| commitment_payload(commitment.commitment_hash))
+            lengths,
+        )?;
+        commitment.script[2..].try_into().ok()
     }
 
     fn empty_template_commitment(&self, height: Height) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
@@ -1670,6 +1873,9 @@ impl Bpv1Service {
         let memory = Bpv1Memory::new(memory_pool);
         let (driver_urgent_tx, driver_urgent_rx) = mpsc::unbounded_channel();
         let node = Arc::new(SharedNode {
+            pool: ports.pool,
+            compact_reuse: AtomicBool::new(config.compact_reuse),
+            compact_proposals: AtomicBool::new(config.compact_proposals),
             table: Mutex::new(
                 memory.leased(BlockTable::new(config.block_config(profile, have_pacing))),
             ),
@@ -1999,7 +2205,7 @@ fn run_driver_msg(
     states: &mut Option<Vec<PullPeerState>>,
 ) {
     match msg {
-        DriverMsg::BlockInput(mut input) => {
+        DriverMsg::BlockInput(mut input, lease) => {
             // Headerchain publishes a header's snapshot before it
             // answers the header's admission, so a snapshot can
             // wait here behind the answer. Apply it first: the
@@ -2031,7 +2237,7 @@ fn run_driver_msg(
                     .get_or_insert_with(|| node.collect_peer_states())
                     .clone();
             }
-            node.apply_block_input(*input)
+            node.apply_leased_input(*input, lease)
         }
         DriverMsg::ReplayActiveToPeer {
             peer_node,
@@ -2854,15 +3060,16 @@ fn finish_part_proof(
 ) {
     let failed = verified.is_none();
     if session.send((token, verified)).is_err() || failed {
-        driver.send(DriverMsg::BlockInput(Box::new(
-            BlockInput::ReleasePartCharge {
+        driver.send(DriverMsg::BlockInput(
+            Box::new(BlockInput::ReleasePartCharge {
                 block_id: token.block_id,
                 index: token.index,
                 from_peer: peer,
                 session_gen: token.session_gen,
                 peer_states: Vec::new(),
-            },
-        )));
+            }),
+            None,
+        ));
     }
 }
 
@@ -3078,6 +3285,9 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                 // A `Have` flags byte other than none, push, or push and relay,
                 // each with or without the bitmap bit, is a reserved flag
                 // (decision-24, decision-33).
+                Err(WireError::OutOfRange("compact extent")) => {
+                    return Err(Bpv1CloseRow::Row4BadMetaOrCommitment)
+                }
                 Err(WireError::ReservedFlags(_)) => return Err(Bpv1CloseRow::Row1FrameHeader),
                 _ => return Err(Bpv1CloseRow::Row2Decode),
             }
@@ -3337,13 +3547,14 @@ pub(super) fn decode_meta_envelope(
         coding,
         part_root,
         proposer_node,
-        ..
+        compact,
     } = message
     else {
         return None;
     };
     parse_header(&header)?;
     Some(Box::new(MetaEnvelope {
+        compact,
         block_id,
         header_bytes: header,
         binding,
@@ -3628,6 +3839,9 @@ fn record_block_event(event: &BlockEvent) {
             metrics::histogram!("zakura.p2p.bpv1.assembly.seconds")
                 .record(since_meta.as_secs_f64());
         }
+        BlockEvent::CompactInstalled => {
+            metrics::counter!("zakura.p2p.bpv1.compact.installed").increment(1)
+        }
         BlockEvent::PartInserted {
             block_id,
             index,
@@ -3774,7 +3988,7 @@ mod tests {
     /// One driver message for the lane tests: its input's variant and the
     /// part index or stripe that tells it apart.
     fn lane_label(msg: &DriverMsg) -> String {
-        let DriverMsg::BlockInput(input) = msg else {
+        let DriverMsg::BlockInput(input, _) = msg else {
             return "other".to_string();
         };
         match &**input {
@@ -3854,7 +4068,7 @@ mod tests {
                 DriverLane::Urgent => &urgent_tx,
                 DriverLane::Normal => &normal_tx,
             };
-            tx.send(DriverMsg::BlockInput(Box::new(input)));
+            tx.send(DriverMsg::BlockInput(Box::new(input), None));
         }
         let mut queues = DriverQueues { normal, urgent };
         let first = queues.normal.try_recv().expect("a normal input is queued");
@@ -4307,7 +4521,7 @@ mod tests {
                         let after_coinbase = [UnminedTxId::Legacy(
                             zakura_chain::transaction::Hash([7; 32]),
                         )];
-                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body)
+                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body, &[])
                     })
                 })
                 .collect();
@@ -4352,7 +4566,7 @@ mod tests {
                         (handle.clone(), Arc::clone(&body), Arc::clone(&start));
                     std::thread::spawn(move || {
                         start.wait();
-                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body)
+                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body, &[])
                     })
                 })
                 .collect();
@@ -4440,6 +4654,7 @@ mod tests {
                     coding,
                     proposer_node: local,
                     header_meta: Box::new(Bpv1Message::HeaderMeta {
+                        compact: None,
                         header: vec![0u8; 140],
                         binding: super::super::commitment::CoinbaseBinding {
                             coinbase: vec![1u8; 16],
@@ -4523,5 +4738,159 @@ mod tests {
                 Ok(PeerInput::Ready { push: true, .. })
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+    use crate::zakura::bpv1::{
+        fuzz::chain::compact_meta,
+        test_support::{
+            build_v6_tx, node_id, ports, propagation_pool, regtest_nu7, startup, wait_until,
+            ScriptedVerifier,
+        },
+    };
+    use zakura_chain::transaction::VerifiedUnminedTx;
+    use zakura_node_services::{
+        body_claims::SharedBodyClaims,
+        mempool::port::{pool_port, ChainTip, PoolSnapshot},
+    };
+
+    // Hold the driver queue still across completion, then exercise stale
+    // delivery and shutdown before the real admission below.
+    async fn check_worker_handoff(
+        handle: &Bpv1Handle,
+        memory: &MemoryPool,
+        envelope: &MetaEnvelope,
+    ) {
+        use crate::zakura::{
+            bpv1::{blocks::WorkId, memory::COMPACT_WORK_BYTES},
+            memory::Consumer,
+        };
+        let used = || memory.consumer_leased(Consumer::Propagation);
+        let start = || {
+            let (send, receive) = mpsc::unbounded_channel();
+            handle.node.start_compact(
+                WorkId(u64::MAX),
+                envelope.coding,
+                envelope.part_root,
+                envelope.compact.clone().unwrap(),
+                DriverTx(send),
+            );
+            receive
+        };
+        let full = memory
+            .try_acquire(
+                Consumer::Propagation,
+                None,
+                memory.available_for(Consumer::Propagation),
+            )
+            .unwrap();
+        let mut refused = start();
+        let DriverMsg::BlockInput(input, None) = refused.try_recv().unwrap().msg else {
+            panic!("refusal must complete without a lease")
+        };
+        assert!(matches!(*input, BlockInput::CompactDone { parts, .. } if parts.is_empty()));
+        drop(full);
+
+        let before = used();
+        for deliver in [true, false] {
+            let mut queue = start();
+            handle.set_compact_reuse(false);
+            let msg = time::timeout(Duration::from_secs(5), queue.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .msg;
+            assert_eq!(used(), before + COMPACT_WORK_BYTES);
+            if deliver {
+                let DriverMsg::BlockInput(input, lease) = msg else {
+                    panic!("expected compact completion")
+                };
+                assert!(
+                    matches!(&*input, BlockInput::CompactDone { parts, .. } if !parts.is_empty())
+                );
+                handle.node.apply_leased_input(*input, lease);
+            } else {
+                drop(msg);
+            }
+            assert_eq!(used(), before);
+            handle.set_compact_reuse(true);
+        }
+    }
+
+    #[tokio::test]
+    async fn c10_c16_pool_alone_completes_an_admitted_block() {
+        let shutdown = CancellationToken::new();
+        let (pool, inbox) = pool_port();
+        let tx = VerifiedUnminedTx::new(
+            build_v6_tx(Height(1), 7).into(),
+            100_000i64.try_into().unwrap(),
+            0,
+            0,
+            Arc::default(),
+        )
+        .unwrap();
+        let tip = ChainTip {
+            height: Height(0),
+            hash: block::Hash([0; 32]),
+        };
+        inbox.publish([], |seq| {
+            PoolSnapshot::new(tip, seq, vec![tx], Default::default())
+        });
+        let verifier = ScriptedVerifier::new(VerifierVerdict::Valid);
+        let mut ports = ports(1, verifier.clone(), SharedBodyClaims::new());
+        ports.pool = Some(pool.reader());
+        let setup = startup(Profile::W2, regtest_nu7(), node_id(2), ports, &shutdown);
+        let memory = propagation_pool(&setup.config, Profile::W2);
+        let (service, handle) = Bpv1Service::start(setup, memory.clone());
+        handle.set_compact_reuse(true);
+        let frame = encode_frame(&compact_meta()).unwrap();
+        let PeerInput::RecvHeaderMeta { block_id, message } = data_input(frame).unwrap() else {
+            unreachable!()
+        };
+        let envelope = decode_meta_envelope(block_id, *message).unwrap();
+        check_worker_handoff(&handle, &memory, &envelope).await;
+        for peer in [1, 3] {
+            handle.node.drive(BlockInput::MetaReceived {
+                envelope: envelope.clone(),
+                from_peer: node_id(peer),
+                session_gen: 1,
+            });
+        }
+        wait_until("snapshot alone submits the block", || {
+            !verifier.seen().is_empty()
+        })
+        .await;
+        assert_eq!(verifier.seen(), [block_id]);
+        handle.set_compact_reuse(false);
+        let part = handle
+            .node
+            .lock_table()
+            .get_part(&block_id, 0)
+            .unwrap()
+            .clone();
+        let frame = super::super::encode_part_frame(block_id, &part);
+        assert_eq!(
+            parse_and_verify_part_frame(
+                &frame.payload,
+                &PartProofKey {
+                    coding: envelope.coding,
+                    part_root: envelope.part_root,
+                    enc_id: super::super::tree::encoding_id(&envelope.coding)
+                },
+                0
+            ),
+            Some(part)
+        );
+        assert_eq!(handle.unfunded_bytes(), 0);
+        shutdown.cancel();
+        drop(handle);
+        drop(service);
+        wait_until("all propagation leases return after shutdown", || {
+            memory.consumer_leased(crate::zakura::memory::Consumer::Propagation) == 0
+        })
+        .await;
     }
 }

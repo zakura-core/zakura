@@ -35,9 +35,13 @@ use zakura_node_services::mempool::port::PoolHandle;
 
 use super::{memory::MemoryPool, CustomService, ZakuraServiceId};
 
-/// The service id `tx-relay` advertises and seeks in discovery.
+/// The service id `tx-relay` advertises and seeks in discovery. It names
+/// the stream version, so a node never prefers peers it can't open a
+/// session with: version 1 advertised `tx-relay`. It keeps that id's
+/// length, so a default node's record keeps its size, and a full `Peers`
+/// answer its count.
 pub fn tx_relay_service_id() -> ZakuraServiceId {
-    ZakuraServiceId::try_from("tx-relay")
+    ZakuraServiceId::try_from("txrelay3")
         .expect("the tx-relay service id is non-empty bounded ASCII")
 }
 
@@ -57,16 +61,16 @@ pub struct TxRelayStartup {
 
 impl TxRelayStartup {
     /// Starts `tx-relay` with its config's fan-out and returns it as a
-    /// service to register.
-    pub(crate) fn start(self, _memory_pool: MemoryPool) -> CustomService {
+    /// service to register. Each fetched body leases its bytes from
+    /// `memory_pool`'s `Consumer::Tx` when it arrives. A session whose
+    /// address is in [`Self::unconditional`] is never charged for a body, as
+    /// `network.unconditional_peers` promises.
+    ///
+    /// The service carries its live-session record.
+    pub(crate) fn start(self, memory_pool: MemoryPool) -> CustomService {
         let sessions = TxRelaySessions::default();
-        let service: Arc<TxRelayService> = TxRelayService::spawn(
-            self.pool,
-            self.may_cool,
-            &self.config,
-            self.unconditional,
-            sessions.clone(),
-        );
+        let service: Arc<TxRelayService> =
+            TxRelayService::spawn(self, memory_pool, sessions.clone());
         CustomService {
             service,
             provides: vec![tx_relay_service_id()],
@@ -76,7 +80,7 @@ impl TxRelayStartup {
     }
 }
 
-/// Starts `tx-relay` on `pool` with `config`, funding its fetches from
+/// Starts `tx-relay` on `pool` with `config`, funding its fetched bodies from
 /// `memory_pool`, as [`TxRelayStartup::start`] does. `may_cool` says whether a
 /// verdict at a height may start a cooldown.
 pub fn tx_relay_service(
@@ -95,8 +99,7 @@ pub fn tx_relay_service(
     .start(memory_pool)
 }
 
-/// A memory pool whose `Consumer::Tx` funds every fetch a test makes, so no
-/// fetch waits on the empty-pool exception.
+/// A memory pool whose `Consumer::Tx` funds every body a test fetches.
 #[cfg(test)]
 pub(crate) fn test_memory_pool() -> MemoryPool {
     use super::memory::{Consumer, ConsumerSpec, PoolConfig};

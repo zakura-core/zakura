@@ -23,7 +23,7 @@ use zakura_node_services::{
     block_memory::TransactionHandle,
     mempool::port::{
         pool_port, ChainEvent, ChainReason, ChainTip, ConnectedBlock, LocalFault, PoolHandle,
-        PoolReader, RejectionScope, Unreserved, Verdict,
+        PoolReader, RejectionScope, TxLeaseHold, Unreserved, Verdict,
     },
 };
 use zakura_rt::{
@@ -84,6 +84,10 @@ struct SnapshotVerifier {
     panic_building: Arc<Mutex<HashSet<UnminedTxId>>>,
     /// How long every verification takes, if set.
     delay: Arc<Mutex<Option<Duration>>>,
+    /// A verification of one of these leaves work running, as a Rayon task
+    /// does, which keeps the verification's memory lease hold until its gate
+    /// opens.
+    detached: Arc<Mutex<HashMap<UnminedTxId, Arc<Notify>>>>,
     /// Verifications running now, and the most that ran at once.
     running: Arc<std::sync::atomic::AtomicUsize>,
     peak: Arc<std::sync::atomic::AtomicUsize>,
@@ -95,8 +99,20 @@ impl Verifier<TestVerifyError> for SnapshotVerifier {
         tx: UnminedTx,
         _tip: ChainTip,
         _after_reset: bool,
+        tx_lease: Option<Arc<TxLeaseHold>>,
     ) -> Pin<Box<dyn Future<Output = Outcome<TestVerifyError>> + Send>> {
         let id = tx.id();
+        let detached = self
+            .detached
+            .lock()
+            .expect("no test panics holding it")
+            .remove(&id);
+        if let Some(gate) = detached {
+            tokio::spawn(async move {
+                let _tx_lease = tx_lease;
+                gate.notified().await;
+            });
+        }
         let hook = self
             .hooks
             .lock()
@@ -243,6 +259,7 @@ impl Harness {
             hooks: Arc::default(),
             panic_building: Arc::default(),
             delay: Arc::default(),
+            detached: Arc::default(),
             running: Arc::default(),
             peak: Arc::default(),
         };
@@ -353,6 +370,18 @@ impl Harness {
         let gate = Arc::new(Notify::new());
         self.verifier
             .gates
+            .lock()
+            .expect("no test panics holding it")
+            .insert(tx.id(), gate.clone());
+        gate
+    }
+
+    /// Leaves work running after the next verification of `tx`, which keeps
+    /// its memory lease hold until the returned gate opens.
+    fn detach(&self, tx: &Tx) -> Arc<Notify> {
+        let gate = Arc::new(Notify::new());
+        self.verifier
+            .detached
             .lock()
             .expect("no test panics holding it")
             .insert(tx.id(), gate.clone());
@@ -539,6 +568,61 @@ async fn a_submitters_deadline_ends_a_parked_child_before_a_late_parent() {
         .handle
         .snapshot()
         .is_some_and(|snapshot| snapshot.transaction(&child.id().mined_id()).is_none()));
+}
+
+/// F-1159: a relayed transaction's memory lease ends when the last work that
+/// holds its bytes ends, not when the core stops waiting for its
+/// verification. The verification times out while work it started still
+/// runs. The core decides the transaction and drops its own hold, and the
+/// lease stays held until that work ends.
+#[tokio::test(start_paused = true)]
+async fn a_relayed_lease_outlives_a_timed_out_verification_until_its_work_ends() {
+    let (parent, _) = parent_and_child();
+    let harness = Harness::start(std::slice::from_ref(&parent));
+    harness
+        .verifier
+        .hold
+        .lock()
+        .expect("no test panics holding it")
+        .insert(parent.id());
+    let work = harness.detach(&parent);
+
+    let mut reservation = harness
+        .handle
+        .reserve_relayed(parent.id(), far())
+        .await
+        .expect("the test's deadline is far off")
+        .expect("the core grants a reservation")
+        .give_up_at(zakura_rt::time::Instant::now() + Duration::from_millis(100));
+    let ended = tokio::spawn(reservation.take_tx_lease_end().ended());
+    let size = u64::try_from(parent.real.transaction.size()).expect("fits u64");
+    let verdict = tokio::time::timeout(
+        ANSWER,
+        harness.handle.submit(
+            reservation.with_tx_lease_bytes(size),
+            parent.real.transaction.clone(),
+            far(),
+        ),
+    )
+    .await
+    .expect("the core decides at the submitter's deadline")
+    .expect("the test's deadline is far off");
+    assert!(
+        matches!(verdict, Verdict::LocalFault(LocalFault::VerifyTimeout)),
+        "{verdict:?}"
+    );
+    harness.round_trip().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        !ended.is_finished(),
+        "the work that holds the bytes keeps the lease"
+    );
+
+    work.notify_one();
+    tokio::time::timeout(ANSWER, ended)
+        .await
+        .expect("the lease ends once the work ends")
+        .expect("the wait does not panic");
 }
 
 /// A lookup applies the deadlines it finds due before it answers, so a

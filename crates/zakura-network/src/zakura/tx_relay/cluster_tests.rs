@@ -8,7 +8,7 @@
 //! the acceptor.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
@@ -28,7 +28,7 @@ use zakura_node_services::mempool::port::{
 use zakura_quic::{QuicConfig, RecvStream, SendStream};
 
 use super::{
-    machine::{ADVERT_DELAY, MAX_SERVES, SMALL_TX_BYTES, WINDOW_SMALL},
+    machine::{ADVERT_DELAY, GRANT_MIN, HAVE_CREDIT, MAX_SERVES, SMALL_TX_BYTES, WINDOW_SMALL},
     service::MayCool,
     test_node::{Held, RelayNode, TestPool},
     tx_relay_service,
@@ -310,6 +310,12 @@ struct RawRelay {
     /// The readers of the data and state streams, once started.
     data_reader: Option<JoinHandle<()>>,
     state_reader: Option<JoinHandle<()>>,
+    /// `Have` entries the node granted this session that it has not sent,
+    /// as far as the state messages read so far say.
+    credit: usize,
+    /// State messages read while waiting for credit, which
+    /// [`Self::next_state`] hands out first.
+    stashed: VecDeque<TxRelayMessage>,
 }
 
 impl RawRelay {
@@ -344,6 +350,8 @@ impl RawRelay {
             state_rx: None,
             data_reader: None,
             state_reader: None,
+            credit: HAVE_CREDIT,
+            stashed: VecDeque::new(),
         })
     }
 
@@ -377,6 +385,8 @@ impl RawRelay {
         self.stop_readers();
         self.data_rx = None;
         self.state_rx = None;
+        self.credit = HAVE_CREDIT;
+        self.stashed.clear();
         let wire_id = rand_10::random::<u64>().max(1);
         let mut opened = Vec::new();
         for member in TX_RELAY_STREAMS.iter().take(members) {
@@ -453,8 +463,12 @@ impl RawRelay {
         self.hello().await
     }
 
-    /// Sends `message` on the stream it travels on.
+    /// Sends `message` on the stream it travels on. A `Have` spends credit,
+    /// unchecked, so a test can pass it.
     async fn send(&mut self, message: &TxRelayMessage) -> Result<(), BoxError> {
+        if let TxRelayMessage::Have(entries) = message {
+            self.credit = self.credit.saturating_sub(entries.len());
+        }
         let bytes = encode_frame(message)?.encode(self.max_frame)?;
         let stream = if message.stream_kind() == TX_RELAY_DATA_KIND {
             &mut self.data
@@ -469,31 +483,79 @@ impl RawRelay {
     }
 
     /// Writes `messages` on the data stream at about `rate` bytes a second,
-    /// as a link of that speed would deliver them.
+    /// as a link of that speed would deliver them. A `Have` goes within the
+    /// credit the node granted, split where the credit runs out, and the
+    /// rest waits for the node's next grant once what is queued is written.
     async fn send_paced(
         &mut self,
         messages: &[TxRelayMessage],
         rate: usize,
     ) -> Result<(), BoxError> {
-        let mut bytes = Vec::new();
-        for message in messages {
-            bytes.extend(encode_frame(message)?.encode(self.max_frame)?);
-        }
-        let stream = self.data.as_mut().ok_or("the session is not open")?;
+        let chunk = rate / 10;
+        let mut queue: VecDeque<TxRelayMessage> = messages.iter().cloned().collect();
+        let mut bytes: VecDeque<u8> = VecDeque::new();
         // A tenth of a second's bytes every tenth of a second.
         let mut ticks = tokio::time::interval(Duration::from_millis(100));
-        for chunk in bytes.chunks(rate / 10) {
+        loop {
+            while bytes.len() < chunk {
+                let Some(message) = queue.pop_front() else {
+                    break;
+                };
+                let message = match message {
+                    TxRelayMessage::Have(mut entries) => {
+                        // The node grants only what it read, so what is
+                        // queued goes out before the wait.
+                        if self.credit == 0 && !bytes.is_empty() {
+                            queue.push_front(TxRelayMessage::Have(entries));
+                            break;
+                        }
+                        while self.credit == 0 {
+                            let message = self.read_credit().await?;
+                            if !matches!(message, TxRelayMessage::HaveCredit(_)) {
+                                self.stashed.push_back(message);
+                            }
+                        }
+                        let rest = entries.split_off(entries.len().min(self.credit));
+                        if !rest.is_empty() {
+                            queue.push_front(TxRelayMessage::Have(rest));
+                        }
+                        self.credit -= entries.len();
+                        TxRelayMessage::Have(entries)
+                    }
+                    other => other,
+                };
+                bytes.extend(encode_frame(&message)?.encode(self.max_frame)?);
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let take = bytes.len().min(chunk);
+            let out: Vec<u8> = bytes.drain(..take).collect();
+            let stream = self.data.as_mut().ok_or("the session is not open")?;
             ticks.tick().await;
-            tokio::time::timeout(NET, stream.write_all(chunk))
+            tokio::time::timeout(NET, stream.write_all(&out))
                 .await
                 .map_err(|_| "timed out writing a paced chunk")??;
         }
-        Ok(())
     }
 
-    /// The next message on the state stream.
+    /// The next message on the state stream, one read while waiting for
+    /// credit first.
     async fn next_state(&mut self) -> Result<TxRelayMessage, BoxError> {
-        next(self.state_rx.as_mut().ok_or("the state stream is unread")?).await
+        match self.stashed.pop_front() {
+            Some(message) => Ok(message),
+            None => self.read_credit().await,
+        }
+    }
+
+    /// Reads the next message off the state stream, adding a grant to the
+    /// session's credit.
+    async fn read_credit(&mut self) -> Result<TxRelayMessage, BoxError> {
+        let message = next(self.state_rx.as_mut().ok_or("the state stream is unread")?).await?;
+        if let TxRelayMessage::HaveCredit(add) = message {
+            self.credit += usize::try_from(add)?;
+        }
+        Ok(message)
     }
 
     /// The next message on the data stream.
@@ -680,7 +742,7 @@ async fn a_transaction_moves_between_two_relay_nodes() -> Result<(), BoxError> {
 }
 
 /// The cutover from version 1: a peer offering only bit 11, as a version 1
-/// node does, negotiates no `tx-relay` with a version 2 node, so no session
+/// node does, negotiates no `tx-relay` with a version 3 node, so no session
 /// opens even when it opens the streams.
 #[tokio::test]
 async fn a_version_1_peer_opens_no_session() -> Result<(), BoxError> {
@@ -712,6 +774,22 @@ async fn a_peer_without_tx_relay_opens_no_session() -> Result<(), BoxError> {
     assert!(!sessions.is_live(&peer_id(&b).await?));
     a.node.shutdown().await;
     b.node.shutdown().await;
+    Ok(())
+}
+
+/// Fee-only peers cannot negotiate credit-aware relay.
+#[tokio::test]
+async fn a_version_2_peer_opens_no_session() -> Result<(), BoxError> {
+    let _guard = zakura_test::init();
+    let victim = RelayNode::spawn(148, Some(TestPool::new(Held::default()))).await?;
+    let sessions = victim.sessions.clone().expect("the node runs tx-relay");
+    let mut peer = RawRelay::connect_with(&victim, 1_148, 1 << 14, None).await?;
+    // The node may refuse the streams it never negotiated.
+    let _ = peer.open().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!sessions.is_live(&peer.id()));
+    peer.shutdown().await;
+    victim.node.shutdown().await;
     Ok(())
 }
 
@@ -1931,6 +2009,44 @@ async fn two_large_bodies_at_once_while_the_pool_is_slow_are_both_handed_over(
     .await?;
     assert!(!peer.is_closed());
 
+    peer.shutdown().await;
+    victim.node.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn valid_credit_resumes_a_paused_advert_queue() -> Result<(), BoxError> {
+    let _guard = zakura_test::init();
+    let transactions: Vec<_> = (1..=HAVE_CREDIT + GRANT_MIN).map(|n| large(1, n)).collect();
+    let mut remaining: std::collections::HashSet<_> = transactions.iter().map(id).collect();
+    let pool = TestPool::new(Held {
+        transactions,
+        ..Held::default()
+    });
+    let victim = RelayNode::spawn(173, Some(pool)).await?;
+    let mut peer = RawRelay::connect(&victim, 1173).await?;
+    peer.start().await?;
+    for allowance in [HAVE_CREDIT, GRANT_MIN] {
+        if allowance == GRANT_MIN {
+            assert!(tokio::time::timeout(NO_ASK, peer.next_data())
+                .await
+                .is_err());
+            peer.send(&TxRelayMessage::HaveCredit(u32::try_from(GRANT_MIN)?))
+                .await?;
+        }
+        let mut left = allowance;
+        while left > 0 {
+            let TxRelayMessage::Have(entries) = peer.next_data().await? else {
+                panic!("expected Have")
+            };
+            assert!(!entries.is_empty() && entries.len() <= left);
+            left -= entries.len();
+            for (id, ..) in entries {
+                assert!(remaining.remove(&id));
+            }
+        }
+    }
+    assert!(remaining.is_empty());
     peer.shutdown().await;
     victim.node.shutdown().await;
     Ok(())

@@ -5,6 +5,7 @@
 //! - [`profile`]: `Profile` (`W2`, `TINY`), coding layout derivation and checked arithmetic
 //! - [`tree`]: BLAKE3 KDF part Merkle tree and proof-gated [`VerifiedPart`]
 //! - [`codec`]: systematic Reed–Solomon GF(2^16) stripe encoding, decoding, and re-encode check
+//! - [`compact`]: authenticated transaction hints and proof-checked pool reconstruction
 //! - [`commitment`]: post-NU7 v6 coinbase commitment construction and verification
 //! - [`unknown_parent`]: binding, height, target, and proof-of-work checks on metadata whose parent header is unknown
 //! - [`assemble`]: canonical block assembly with zero-padding and size checks
@@ -16,6 +17,7 @@ pub mod blocks;
 pub mod close;
 pub mod codec;
 pub mod commitment;
+pub mod compact;
 pub mod config;
 pub mod memory;
 pub mod paths;
@@ -35,6 +37,8 @@ pub mod wire;
 mod blocks_tests;
 #[cfg(test)]
 mod close_tests;
+#[cfg(test)]
+mod compact_tests;
 #[cfg(all(test, not(zakura_sim)))]
 mod conformance_tests;
 #[cfg(any(test, feature = "p2p-fuzz"))]

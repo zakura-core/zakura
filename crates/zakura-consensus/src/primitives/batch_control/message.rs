@@ -3,6 +3,7 @@
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 use super::error::ServiceError;
+use crate::primitives::Hold;
 
 /// Message sent to the batch worker.
 #[derive(Debug)]
@@ -12,6 +13,9 @@ pub(crate) enum Message<Request, Fut> {
         request: Request,
         tx: Tx<Fut>,
         span: tracing::Span,
+        /// The hold of the [`retaining`](crate::primitives::retaining) future that sent
+        /// `request`, which the batch that verifies `request` keeps until it ends.
+        retained: Option<Hold>,
         _permit: OwnedSemaphorePermit,
     },
 

@@ -10,7 +10,7 @@
 //! transport tap's log.
 //!
 //! Each property's bound or rule comes from production's constants
-//! ([`MAX_SERVES`], [`PENDING_PER_PEER`], [`KNOWN_CAP`]) or from the
+//! ([`MAX_SERVES`], [`HAVE_CREDIT`], [`KNOWN_CAP`]) or from the
 //! session's state, which the hook reports, and its wording from the
 //! `tx-relay` rows of the property catalogue.
 
@@ -23,7 +23,7 @@ use std::{
 use zakura_chain::transaction::UnminedTxId;
 use zakura_network::zakura::{
     tx_relay_sim::{
-        Received, SimEffect, SimState, TxRelayEvent, KNOWN_CAP, MAX_SERVES, PENDING_PER_PEER,
+        Received, SimEffect, SimState, TxRelayEvent, HAVE_CREDIT, KNOWN_CAP, MAX_SERVES,
     },
     CloseOutcome, CloseRow, NeutralCause, ZakuraPeerId,
 };
@@ -44,7 +44,8 @@ pub const REQUESTS_WITHIN_LIMIT: &str = "tx-relay/requests-within-limit";
 /// The peer's requests the node holds unanswered stay within
 /// [`MAX_SERVES`].
 pub const SERVING_WITHIN_LIMIT: &str = "tx-relay/serving-within-limit";
-/// A session holds at most [`PENDING_PER_PEER`] ids for its peer.
+/// A session's ids and the credit it granted its peer stay within
+/// [`HAVE_CREDIT`].
 pub const PENDING_WITHIN_BOUND: &str = "tx-relay/pending-within-bound";
 /// A session's skip set holds at most [`KNOWN_CAP`] ids.
 pub const SKIP_SET_WITHIN_BOUND: &str = "tx-relay/skip-set-within-bound";
@@ -53,8 +54,9 @@ pub const SKIP_SET_WITHIN_BOUND: &str = "tx-relay/skip-set-within-bound";
 pub const REQUESTED_BODIES_ONLY: &str = "tx-relay/requested-bodies-only";
 /// A cooling peer's bodies never reach the pool.
 pub const COOLING_BODIES_DROPPED: &str = "tx-relay/cooling-bodies-dropped";
-/// A first stall parks the session, and only a stall in the session the
-/// park readmits closes the connection.
+/// Each stall parks its session and keeps the connection. A repeat stall
+/// within a park cooldown of the last park's end doubles the park, up to
+/// eight cooldowns.
 pub const STALLED_PEERS_PARKED: &str = "tx-relay/stalled-peers-parked";
 /// The node's `Hello` goes first, once, and it asks nothing before the
 /// peer's `Hello`.
@@ -86,11 +88,11 @@ pub const IDS: [&str; 11] = [
 const CLAIMS: [&str; 11] = [
     "a peer's ids reserving, requested or awaiting a verdict stay within 16 across its sessions, and a session's requests within the peer's Hello",
     "the peer's requests the node holds unanswered on a session stay within 16, the Hello the node sends",
-    "a session holds at most 8,000 ids for its peer, pending or waiting for the peer's Hello",
+    "a session's ids, pending or waiting for the peer's Hello, and the Have credit it granted stay within 1,024",
     "a session's skip set holds at most 24,000 ids",
     "a body reaches the pool only for a request outstanding on its session, under the requested id and at the size the peer announced",
     "a body from a cooling peer never reaches the pool",
-    "a peer's first stall parks its session and keeps its connection; only a stall in the session its park readmits closes the connection",
+    "each stall parks its session and keeps the connection; a quick repeat doubles the park, up to 8 cooldowns",
     "the node's first state frame on a session is its Hello, sent once, and it asks for nothing before the peer's Hello",
     "the node serves an id only on a session it announced that id on",
     "the node announces only ids its pool admitted, and never on a session that announced or supplied them",
@@ -153,6 +155,8 @@ struct Session {
     peer: Option<usize>,
     /// Its peer's park let it in.
     readmitted: bool,
+    /// The node reported that a park ended this session.
+    parked: bool,
     /// The peer's `Hello` reached the routine.
     hello: bool,
     /// The ids the node asked for on it.
@@ -390,6 +394,7 @@ impl RelayEvidence {
                 // The peer says it lacks the id, so the node may tell it.
                 state.told.remove(&TxKey(id));
             }
+            Received::HaveCredit(_) => {}
         }
     }
 
@@ -433,14 +438,18 @@ impl RelayEvidence {
                 self.peak.parks += 1;
                 let state = self.session(session);
                 let (readmitted, peer) = (state.readmitted, state.peer);
+                let already_parked = std::mem::replace(&mut state.parked, true);
+                let parked_before = peer.is_some_and(|peer| self.parked.contains(&peer));
                 self.parked.extend(peer);
                 self.apply(STALLED_PEERS_PARKED);
-                if readmitted {
+                if already_parked || (readmitted && !parked_before) {
                     self.violate(
                         STALLED_PEERS_PARKED,
-                        "a stall in the session a park readmitted closes the connection",
-                        format!("session {session}, readmitted, was parked again"),
+                        "a park ends each session once and a readmitted peer has a prior park",
+                        format!("session {session}: parked twice={already_parked}, readmitted={readmitted}, prior peer park={parked_before}"),
                     );
+                } else if readmitted {
+                    self.trigger(STALLED_PEERS_PARKED);
                 }
             }
             SimEffect::Close { session, outcome } => self.machine_closed(session, outcome),
@@ -493,19 +502,11 @@ impl RelayEvidence {
         else {
             return;
         };
-        let state = self.session(session);
-        let (readmitted, peer) = (state.readmitted, state.peer);
-        let parked_before = peer.is_some_and(|peer| self.parked.contains(&peer));
-        self.apply(STALLED_PEERS_PARKED);
-        if readmitted && parked_before {
-            self.trigger(STALLED_PEERS_PARKED);
-        } else {
-            self.violate(
-                STALLED_PEERS_PARKED,
-                "only a stall in the session a park readmitted closes the connection",
-                format!("session {session} closed with {outcome} on its peer's first stall"),
-            );
-        }
+        self.violate(
+            STALLED_PEERS_PARKED,
+            "a relay stall ends its session and preserves the connection",
+            format!("session {session} closed its connection with {outcome}"),
+        );
     }
 
     /// `session` holds `state` after a step.
@@ -513,7 +514,7 @@ impl RelayEvidence {
         self.session(session).state = state;
         let mut checks = Vec::new();
         let requests = state.in_flight + state.unsettled;
-        let held = state.pending.max(state.waiting);
+        let held = state.slots;
         let peak = &mut self.peak;
         peak.requests = peak.requests.max(requests);
         peak.unsettled = peak.unsettled.max(state.unsettled);
@@ -540,9 +541,12 @@ impl RelayEvidence {
         ));
         checks.push((
             PENDING_WITHIN_BOUND,
-            held >= PENDING_PER_PEER,
-            held > PENDING_PER_PEER,
-            format!("{} pending and {} waiting", state.pending, state.waiting),
+            state.slots >= HAVE_CREDIT,
+            state.slots.saturating_add(state.granted) > HAVE_CREDIT,
+            format!(
+                "{} pending, {} waiting, {} slots and {} credit granted",
+                state.pending, state.waiting, state.slots, state.granted
+            ),
         ));
         checks.push((
             SKIP_SET_WITHIN_BOUND,

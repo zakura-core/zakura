@@ -18,9 +18,9 @@ use super::{
     machine,
     service::{MayCool, TxRelayService},
     sessions::TxRelaySessions,
-    tx_relay_service_id, ZakuraTxRelayConfig,
+    tx_relay_service_id, TxRelayStartup, ZakuraTxRelayConfig,
 };
-use crate::zakura::{CloseOutcome, CustomService, ZakuraPeerId};
+use crate::zakura::{memory::MemoryPool, CloseOutcome, CustomService, ZakuraPeerId};
 
 /// The protocol's largest transaction, which our `Hello` names.
 pub const MAX_TX_BYTES: u32 = super::wire::MAX_TX_BYTES;
@@ -32,8 +32,15 @@ pub const MAX_SERVES: usize = machine::MAX_SERVES;
 /// A new session's request window.
 pub const INITIAL_WINDOW: usize = machine::INITIAL_WINDOW;
 
-/// Ids one session may hold pending.
-pub const PENDING_PER_PEER: usize = machine::PENDING_PER_PEER;
+/// The `Have` entries a session lets its peer send before any grant, and
+/// the most ids it holds for the peer.
+pub const HAVE_CREDIT: usize = machine::HAVE_CREDIT;
+
+/// The fewest entries one grant of `Have` credit carries.
+pub const GRANT_MIN: usize = machine::GRANT_MIN;
+
+/// Minimum spacing between grants in one session.
+pub const GRANT_INTERVAL: std::time::Duration = machine::GRANT_INTERVAL;
 
 /// Ids one session remembers its peer announcing or supplying.
 pub const KNOWN_CAP: usize = machine::KNOWN_CAP;
@@ -50,7 +57,8 @@ pub enum TxRelayEvent {
         session: u64,
         /// Its peer.
         peer: ZakuraPeerId,
-        /// Its peer's park let it in, so a stall closes its connection.
+        /// Its peer's park ended less than one park cooldown before, so a
+        /// stall doubles that park.
         readmitted: bool,
         /// Its peer's park still ran, so it ended before it began.
         parked: bool,
@@ -99,6 +107,8 @@ pub enum Received {
     },
     /// `NotFound`.
     NotFound(UnminedTxId),
+    /// `HaveCredit`, with the entries added.
+    HaveCredit(u32),
 }
 
 /// One effect of a step on its session, or a close of another.
@@ -149,6 +159,11 @@ pub struct SimState {
     pub pending: usize,
     /// Ids held for the peer while it waits for the go or a `Hello`.
     pub waiting: usize,
+    /// The `Have` credit slots the peer's ids hold: one per distinct id
+    /// pending, waiting, or announced again beside an old request.
+    pub slots: usize,
+    /// `Have` entries this node granted the peer that it has not sent.
+    pub granted: usize,
     /// Ids the session remembers the peer announcing or supplying.
     pub known: usize,
     /// Whether the peer is cooling at the step's time.
@@ -159,19 +174,20 @@ pub struct SimState {
 /// `observer`.
 pub fn tx_relay_service_observed(
     pool: PoolHandle,
+    memory_pool: MemoryPool,
     may_cool: MayCool,
     config: &ZakuraTxRelayConfig,
     observer: TxRelayObserver,
 ) -> CustomService {
     let sessions = TxRelaySessions::default();
-    let service: Arc<TxRelayService> = TxRelayService::spawn_observed(
+    let startup = TxRelayStartup {
         pool,
         may_cool,
-        config,
-        Default::default(),
-        sessions.clone(),
-        observer,
-    );
+        config: config.clone(),
+        unconditional: Default::default(),
+    };
+    let service: Arc<TxRelayService> =
+        TxRelayService::spawn_observed(startup, memory_pool, sessions.clone(), observer);
     CustomService {
         service,
         provides: vec![tx_relay_service_id()],

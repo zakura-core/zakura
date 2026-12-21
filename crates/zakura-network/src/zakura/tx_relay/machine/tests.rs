@@ -29,8 +29,8 @@ use zakura_node_services::mempool::port::{
 use self::tracker::{Cause, Tracker};
 use super::{
     peer::Hello, CallId, CloseReason, FanOut, Granted, HaveRoom, Paid, PeerKey, RelayConfig,
-    RelayEffect, RelayMachine, SessionId, SnapshotInfo, Unreserved, Verdict, WaiterId, MAX_SERVES,
-    MAX_TX_BYTES,
+    RelayEffect, RelayMachine, SessionId, SnapshotInfo, Unfunded, Unreserved, Verdict, WaiterId,
+    MAX_SERVES, MAX_TX_BYTES,
 };
 
 mod random;
@@ -218,10 +218,22 @@ impl Bench {
         self.took(Cause::Have(session, ids));
     }
 
-    /// A body frame for `id` of `size` bytes arrives on `session`. Returns
-    /// whether the machine reads it.
+    /// A body frame for `id` of `size` bytes arrives on `session`, and the IO
+    /// leases its bytes. Returns whether the machine reads it.
     pub(super) fn arrived(&mut self, session: SessionId, id: UnminedTxId, size: u32) -> bool {
-        let read = self.machine.tx_arrived(session, id, size, self.now);
+        self.arrived_funded(session, id, size, Ok(()))
+    }
+
+    /// [`Self::arrived`], with the IO leasing the body's bytes, or saying
+    /// why it could not.
+    pub(super) fn arrived_funded(
+        &mut self,
+        session: SessionId,
+        id: UnminedTxId,
+        size: u32,
+        funded: Result<(), Unfunded>,
+    ) -> bool {
+        let read = self.machine.tx_arrived(session, id, size, funded, self.now);
         self.took(Cause::Arrived(session, id, read));
         read
     }
@@ -237,6 +249,13 @@ impl Bench {
         self.machine.tx(session, id, body, self.now);
         self.took(Cause::Body(session, id));
         true
+    }
+
+    /// One of `session`'s peer's `Consumer::Tx` leases ends, so its part
+    /// has room again.
+    pub(super) fn part_freed(&mut self, session: SessionId) {
+        self.machine.part_freed(session, self.now);
+        self.took(Cause::Other);
     }
 
     /// `session`'s peer answers `NotFound` for `id`.
@@ -276,6 +295,20 @@ impl Bench {
     pub(super) fn end(&mut self, session: SessionId) {
         self.machine.end(session, self.now);
         self.took(Cause::End(session));
+    }
+
+    /// `session`'s peer grants `add` more `Have` entries. A grant outside the
+    /// rule ends the session, as its IO closes the connection. Returns
+    /// whether the grant kept the rule.
+    pub(super) fn have_credit(&mut self, session: SessionId, add: usize) -> bool {
+        let add = u32::try_from(add).expect("a test grant is small");
+        let kept = self.machine.have_credit(session, add, self.now);
+        self.took(if kept {
+            Cause::Other
+        } else {
+            Cause::End(session)
+        });
+        kept
     }
 
     /// `session`'s IO takes up to `max` of its queued adverts into a `Have`,

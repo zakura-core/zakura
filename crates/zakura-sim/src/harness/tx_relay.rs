@@ -36,6 +36,7 @@ use zakura_chain::{
 };
 use zakura_network::{
     zakura::{
+        memory::MemoryPlan,
         tx_relay_sim::{tx_relay_service_observed, TxRelayObserver, HAVE_RATE, TX_RELAY_STREAMS},
         CloseRow, MayCool, Service, ZakuraLocalLimits,
     },
@@ -441,6 +442,17 @@ fn spawn(sim: &mut Sim, scenario: &RelayScenario, evidence: SharedRelay) -> TxRe
     let pool_handle = handle.clone();
     let may_cool: MayCool = Arc::new(|_| true);
     let relay_config = config.zakura.tx_relay.clone();
+    // The node's memory pool, sized as the endpoint sizes it, funds each
+    // fetched body.
+    let memory_pool = MemoryPlan::size_for_node(
+        config.zakura.memory_budget.p2p_budget_b(),
+        &config,
+        &config.network,
+        None,
+        &[],
+    )
+    .expect("the relay node's memory plan fits its budget")
+    .build_pool();
     WireEndpoint::spawn_configured(
         sim,
         config,
@@ -451,7 +463,8 @@ fn spawn(sim: &mut Sim, scenario: &RelayScenario, evidence: SharedRelay) -> TxRe
         observer,
         Some(dials),
         move |_, _| {
-            let custom = tx_relay_service_observed(pool_handle, may_cool, &relay_config, relay);
+            let custom =
+                tx_relay_service_observed(pool_handle, memory_pool, may_cool, &relay_config, relay);
             let service: Arc<dyn Service> = custom.service;
             (vec![service], ())
         },
@@ -494,7 +507,7 @@ pub const COMPOSED_SLOTS: usize = 20;
 
 /// The first byte of every composed prefix: [`TxRelayWire`]'s generator.
 /// Any other first byte draws the default scenario.
-pub const COMPOSED_VERSION: u8 = 1;
+pub const COMPOSED_VERSION: u8 = 2;
 
 /// The length of a composed prefix.
 pub const COMPOSED_BYTES: usize = 4 + COMPOSED_SLOTS;
@@ -713,7 +726,7 @@ fn row_prefix(answer: Answer, hello: HelloMode, steps: &[RelayStep]) -> [u8; COM
 const WAIT: RelayStep = RelayStep::Wait { secs: 1 };
 
 /// One witness and one twin per fault row of `tx-relay`'s close table.
-pub const ROW_WITNESSES: [RowWitness; 8] = [
+pub const ROW_WITNESSES: [RowWitness; 10] = [
     RowWitness {
         row: CloseRow::RELAY_CLOSE_3,
         witness: || row_prefix(Answer::Serve, HelloMode::First, &[RelayStep::MalformedHave]),
@@ -814,6 +827,28 @@ pub const ROW_WITNESSES: [RowWitness; 8] = [
             )
         },
     },
+    RowWitness {
+        row: CloseRow::RELAY_CLOSE_17,
+        witness: || row_prefix(Answer::Never, HelloMode::First, &[RelayStep::OverrunCredit]),
+        twin: || {
+            row_prefix(
+                Answer::Never,
+                HelloMode::First,
+                &[RelayStep::AnnounceFake { count: 1_024 }, WAIT],
+            )
+        },
+    },
+    RowWitness {
+        row: CloseRow::RELAY_CLOSE_18,
+        witness: || row_prefix(Answer::Serve, HelloMode::First, &[RelayStep::BadGrant]),
+        twin: || {
+            row_prefix(
+                Answer::Serve,
+                HelloMode::First,
+                &[RelayStep::Announce, WAIT],
+            )
+        },
+    },
 ];
 
 /// How many times `needle` occurs in `haystack`.
@@ -850,7 +885,7 @@ const _: () = assert!(
 /// reaches, each with its recorded detail and a composed prefix whose run
 /// closes so. Row 15, a cooldown table full, needs 20,000 cooling peers,
 /// past any scenario.
-pub const NEUTRAL_WITNESSES: [(&str, Prefix); 5] = [
+pub const NEUTRAL_WITNESSES: [(&str, Prefix); 4] = [
     ("tx-relay: id requested twice", || {
         // Sixteen bodies of this node's, announced to the peer first, the
         // last of eight asked for twice while the peer reads nothing.
@@ -910,11 +945,10 @@ pub const NEUTRAL_WITNESSES: [(&str, Prefix); 5] = [
         )
         .expect("the witness fits its grammar")
     }),
-    ("tx-relay: unanswered request", STALL_WITNESS),
 ];
 
-/// A peer that never answers: its first stall parks its session, and the
-/// session its park readmits stalls again, which closes its connection.
+/// A peer that never answers. Both stalls park their relay sessions and
+/// preserve the connection.
 pub const STALL_WITNESS: Prefix = || {
     composed_prefix(
         0,
@@ -1123,8 +1157,8 @@ impl Subsystem for TxRelayWire {
 
     /// The named witnesses whose runs take well under a second of the
     /// target's time: each fault row's witness and honest twin, the
-    /// neutral closes but the stall, and the domain witnesses but the
-    /// stall and the pending and skip-set fills.
+    /// neutral closes, and the domain witnesses except the stall and the
+    /// pending and skip-set fills.
     fn corpus() -> Vec<Vec<u8>> {
         let slow = [
             properties::STALLED_PEERS_PARKED,
@@ -1134,10 +1168,7 @@ impl Subsystem for TxRelayWire {
         let rows = ROW_WITNESSES
             .iter()
             .flat_map(|witness| [witness.witness, witness.twin]);
-        let neutral = NEUTRAL_WITNESSES
-            .iter()
-            .filter(|(detail, _)| !detail.contains("unanswered"))
-            .map(|(_, witness)| *witness);
+        let neutral = NEUTRAL_WITNESSES.iter().map(|(_, witness)| *witness);
         let domain = DOMAIN_WITNESSES
             .iter()
             .filter(|(id, _)| !slow.contains(id))

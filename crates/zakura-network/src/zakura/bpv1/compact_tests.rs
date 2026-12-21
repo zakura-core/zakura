@@ -1,0 +1,679 @@
+//! Compact BPv1 conformance, reconstruction and admission races.
+
+use std::sync::Arc;
+
+use zakura_chain::{
+    block::{self, Height},
+    serialization::ZcashSerialize,
+    transaction::UnminedTx,
+};
+use zakura_rt::time::Instant;
+
+use super::{
+    compact::Compact,
+    fuzz::chain::compact_meta,
+    service::{data_input, decode_meta_envelope, verify_envelope_commitment},
+    test_support::{
+        admit_meta, build_large_v6_tx, build_v6_tx, make_envelope, node_id, regtest_nu7,
+    },
+    *,
+};
+use crate::zakura::wire_codec::{decode_frame, encode_frame};
+
+fn prepare(profile: Profile, txs: &[UnminedTx]) -> (EncodedBody, Compact) {
+    let mut bytes = Vec::new();
+    let mut lengths = Vec::new();
+    let mut ids = Vec::new();
+    for tx in txs {
+        tx.transaction().zcash_serialize(&mut bytes).unwrap();
+        lengths.push(u32::try_from(tx.size()).unwrap());
+        ids.push(tx.id());
+    }
+    let encoded = encode_body(&profile, &bytes, u32::try_from(txs.len() + 1).unwrap()).unwrap();
+    let compact = Compact::prepare(&encoded, &ids, &lengths).unwrap();
+    (encoded, compact)
+}
+
+fn rebuild(encoded: &EncodedBody, compact: &Compact, pool: &[UnminedTx]) -> Vec<VerifiedPart> {
+    let matches = compact.lookup(&encoded.coding, &encoded.part_root, pool.iter());
+    compact.rebuild(&encoded.coding, &encoded.part_root, matches)
+}
+
+#[test]
+fn c01_c02_c05_c08_compact_wire_vector_and_binding() {
+    let meta = compact_meta();
+    let mut frame = encode_frame(&meta).unwrap();
+    let end = frame.payload.len();
+    let start = end - 77;
+    assert_eq!(
+        hex::encode(&frame.payload[start..]),
+        concat!(
+            "01500000003b182e168235ac05",
+            "69257cec7d8b63afe4a09f7fe4bf840d4d71136c1a2c8a6f9be364b0acbf28db",
+            "450e79496c3cf27c26652a594c0b8b41db3a3c2eaccd0b6e9733e981ac09c7b0"
+        )
+    );
+    let envelope =
+        decode_meta_envelope(block::Hash([0; 32]), decode_frame(&frame).unwrap()).unwrap();
+    let network = regtest_nu7();
+    let verify = |env: &MetaEnvelope| {
+        verify_envelope_commitment(&network, Height(1), network.genesis_hash().0, env)
+    };
+    assert!(verify(&envelope));
+    let coinbase = commitment::decode_coinbase(&envelope.binding.coinbase).unwrap();
+    assert_eq!(
+        hex::encode(extract_single_commitment(&coinbase).unwrap()),
+        "bff3c4d5f6950ee82f62a4cdd35288811fa31c27f5695bb854b74b206f60fcc1"
+    );
+    for i in 1..77 {
+        let mut changed = envelope.clone();
+        Arc::make_mut(&mut changed.compact.as_mut().unwrap().0)[i] ^= 1;
+        assert!(!verify(&changed));
+    }
+    let mut stripped = envelope.clone();
+    stripped.compact = None;
+    assert!(!verify(&stripped));
+    assert_eq!(
+        encode_frame(stripped.header_meta().as_ref())
+            .unwrap()
+            .payload
+            .last(),
+        Some(&0)
+    );
+    for i in start..end {
+        let mut short = frame.clone();
+        short.payload.truncate(i);
+        assert!(matches!(data_input(short), Err(Bpv1CloseRow::Row2Decode)));
+    }
+    frame.payload.push(0);
+    assert!(data_input(frame.clone()).is_err());
+    frame.payload.pop();
+    for mode in [0, 2, 255] {
+        frame.payload[start] = mode;
+        assert!(matches!(
+            data_input(frame.clone()),
+            Err(Bpv1CloseRow::Row2Decode)
+        ));
+    }
+}
+
+#[test]
+fn c04_c06_c07_bounded_layout_and_proof_tree() {
+    let coding = Profile::W2.derive_coding(2_000_000, 5232).unwrap();
+    assert_eq!(Compact::size(&coding), Some(65_525));
+    assert!(Compact::size(&Coding {
+        tx_count: 5233,
+        ..coding
+    })
+    .is_none());
+    for count in [0, 1, u32::MAX] {
+        assert!(Compact::size(&Coding {
+            tx_count: count,
+            ..coding
+        })
+        .is_none());
+    }
+    assert!(Compact::size(&Coding {
+        stripes: u32::MAX,
+        ..coding
+    })
+    .is_none());
+    let (encoded, compact) = prepare(Profile::W2, &[build_v6_tx(Height(1), 9).into()]);
+    let id = UnminedTx::from(build_v6_tx(Height(1), 9)).id();
+    assert!(Compact::prepare_until(&encoded, &[id], &[80], || true).is_none());
+    for len in [0u32, 1, 79, 81, u32::MAX] {
+        let mut changed = compact.clone();
+        Arc::make_mut(&mut changed.0)[1..5].copy_from_slice(&len.to_le_bytes());
+        assert!(!changed.valid_layout(&encoded.coding));
+    }
+    for length in [
+        zakura_chain::transaction::MIN_TRANSPARENT_TX_SIZE,
+        zakura_chain::block::MAX_BLOCK_BYTES,
+    ] {
+        let mut boundary = compact.clone();
+        let mut coding = encoded.coding;
+        for len in [length - 1, length, length + 1] {
+            Arc::make_mut(&mut boundary.0)[1..5]
+                .copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
+            coding.body_bytes = len;
+            assert_eq!(
+                boundary.valid_layout(&coding),
+                (zakura_chain::transaction::MIN_TRANSPARENT_TX_SIZE
+                    ..=zakura_chain::block::MAX_BLOCK_BYTES)
+                    .contains(&len)
+            );
+        }
+    }
+    let mut swapped = compact.clone();
+    Arc::make_mut(&mut swapped.0)[13..].rotate_left(32);
+    assert_ne!(
+        swapped.tree(&encoded.coding).unwrap().root(),
+        encoded.part_root
+    );
+}
+
+#[test]
+fn c11_c13_ambiguous_or_wrong_candidates_never_win() {
+    let tx = UnminedTx::from(build_v6_tx(Height(1), 1));
+    let other = UnminedTx::from(build_v6_tx(Height(1), 2));
+    let (encoded, compact) = prepare(Profile::W2, std::slice::from_ref(&tx));
+    assert!(rebuild(&encoded, &compact, &[tx.clone(), tx.clone()]).is_empty());
+    let wrong = Compact::prepare(&encoded, &[other.id()], &[80]).unwrap();
+    assert!(rebuild(&encoded, &wrong, &[other]).is_empty());
+    let mut id = tx.id();
+    id.auth_digest_mut().unwrap().0[0] ^= 1;
+    assert_eq!(id.mined_id(), tx.id().mined_id());
+    let changed = Compact::prepare(&encoded, &[id], &[80]).unwrap();
+    assert_ne!(changed, compact);
+    let (encoded, repeated) = prepare(Profile::TINY, &[tx.clone(), tx.clone()]);
+    assert!(repeated.valid_layout(&encoded.coding));
+    assert!(rebuild(&encoded, &repeated, &[tx]).is_empty());
+}
+
+#[test]
+fn c12_all_hit_masks_cover_exactly_the_complete_source_ranges() {
+    for profile in [Profile::TINY, Profile::W2] {
+        let pool: Vec<_> = [0, 1, 26, 70, 100, 143, 21]
+            .into_iter()
+            .zip(0..)
+            .map(|(len, tag)| UnminedTx::from(build_large_v6_tx(Height(1), tag, len)))
+            .collect();
+        let (encoded, compact) = prepare(profile, &pool);
+        let coding = encoded.coding;
+        for mask in 0..1usize << pool.len() {
+            let mut known = Vec::new();
+            let mut snapshot = Vec::new();
+            for (i, tx) in pool.iter().enumerate() {
+                let hit = mask & (1 << i) != 0;
+                known.resize(known.len() + tx.size(), hit);
+                if hit {
+                    snapshot.push(tx.clone());
+                }
+            }
+            snapshot.reverse();
+            let mut expected = Vec::new();
+            for (i, chunk) in known
+                .chunks(usize::try_from(coding.part_bytes).unwrap())
+                .enumerate()
+            {
+                if chunk.iter().all(|hit| *hit) {
+                    let g = u32::try_from(i).unwrap();
+                    let index = (g / coding.k) * coding.n + g % coding.k;
+                    expected.push(encoded.parts[usize::try_from(index).unwrap()].clone());
+                }
+            }
+            assert_eq!(
+                rebuild(&encoded, &compact, &snapshot),
+                expected,
+                "mask {mask}"
+            );
+        }
+    }
+}
+
+#[test]
+fn c12_missing_middle_leaves_two_provable_parts_and_a_trimmed_tail() {
+    let pool: Vec<_> = [3000, 2000, 8000]
+        .into_iter()
+        .zip(1..)
+        .map(|(len, tag)| {
+            let overhead = build_large_v6_tx(Height(1), tag, 1000).zcash_serialized_size() - 1000;
+            UnminedTx::from(build_large_v6_tx(Height(1), tag, len - overhead))
+        })
+        .collect();
+    let (encoded, compact) = prepare(Profile::W2, &pool);
+    let parts = rebuild(&encoded, &compact, &[pool[2].clone(), pool[0].clone()]);
+    assert_eq!(parts, encoded.parts[2..4]);
+    assert_eq!(parts[1].wire_payload().len(), 712);
+    assert_eq!(parts[1].payload()[712..], [0; 3384]);
+}
+
+#[test]
+fn c14_c17_concurrent_jobs_race_network_and_retirement() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    let mut jobs = Vec::new();
+    for tag in 1..=3 {
+        let id = block::Hash([tag; 32]);
+        let pool = [UnminedTx::from(build_large_v6_tx(Height(1), tag, 10_000))];
+        let (encoded, compact) = prepare(Profile::W2, &pool);
+        let parts = rebuild(&encoded, &compact, &pool);
+        let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
+        env.compact = Some(compact);
+        let step = admit_meta(&mut table, now, env.clone(), 1, &[]);
+        let mut published = false;
+        for output in step.outputs {
+            match output {
+                BlockOutput::PublishAdmitted { .. } => published = true,
+                BlockOutput::StartCompact { work_id, .. } => {
+                    assert!(published);
+                    jobs.push((work_id, id, parts.clone()));
+                }
+                _ => {}
+            }
+        }
+        let duplicate = table.step(
+            now,
+            BlockInput::MetaReceived {
+                envelope: env,
+                from_peer: node_id(2),
+                session_gen: 2,
+            },
+        );
+        assert!(duplicate.outputs.is_empty());
+    }
+    assert_eq!(jobs.len(), 3);
+    let finish = |table: &mut BlockTable, i: usize| {
+        table.step(
+            now,
+            BlockInput::CompactDone {
+                work_id: jobs[i].0,
+                parts: jobs[i].2.clone(),
+                peer_states: vec![],
+            },
+        )
+    };
+    let mut checks = Vec::new();
+    for i in [1, 0] {
+        let (_, id, parts) = &jobs[i];
+        let peer = node_id(3);
+        table.charge_part(now, id, 0, peer, 1, 4096).unwrap();
+        let network = BlockInput::InsertPart {
+            block_id: *id,
+            part: parts[0].clone(),
+            from_peer: peer,
+            session_gen: 1,
+            auth: PartAuth::Seed,
+            peer_states: vec![],
+        };
+        if i == 1 {
+            table.step(now, network.clone());
+        }
+        let step = finish(&mut table, i);
+        for output in &step.outputs {
+            if let BlockOutput::StartStripeJob {
+                work_id,
+                block_id,
+                stripe,
+                ..
+            } = output
+            {
+                checks.push((*work_id, *block_id, *stripe));
+            }
+        }
+        assert_eq!(
+            step.events
+                .iter()
+                .filter(|e| matches!(e, BlockEvent::CompactInstalled))
+                .count(),
+            parts.len() - i
+        );
+        assert!(step
+            .outputs
+            .iter()
+            .any(|o| matches!(o, BlockOutput::SubmitVerifier { .. })));
+        if i == 0 {
+            table.step(now, network);
+        }
+        assert!(finish(&mut table, i).events.is_empty());
+        for part in parts {
+            assert_eq!(table.get_part(id, part.index()), Some(part));
+        }
+        table.assert_invariants();
+    }
+    table.step(
+        now,
+        BlockInput::TipHeight {
+            height: 100,
+            hash: block::Hash([5; 32]),
+        },
+    );
+    let late = finish(&mut table, 2);
+    assert!(late.outputs.is_empty() && late.events.is_empty());
+    // Retired blocks still charge the parts that their stripe checks hold.
+    assert_eq!(checks.len(), 2);
+    assert!(table.part_buffer_bytes() > 0);
+    for (work_id, block_id, stripe) in checks {
+        table.step(
+            now,
+            BlockInput::StripeJobDone {
+                work_id,
+                block_id,
+                stripe,
+                result: Err(()),
+            },
+        );
+    }
+    assert_eq!(table.retained_bytes(), 0);
+    assert_eq!(table.part_buffer_bytes(), 0);
+    table.assert_invariants();
+}
+
+/// Run with the ci-tests profile and --ignored --nocapture. The mesh uses
+/// virtual link time and completes CPU work inline, so report CPU separately.
+#[test]
+#[ignore = "matched W2 timing experiment"]
+#[allow(
+    clippy::print_stdout,
+    reason = "Report measurements to the benchmark caller"
+)]
+fn compact_comparisons() {
+    use super::paths::PathEstimate;
+    use super::test_support::{LinkProfile, MachineMesh};
+    use std::time::Duration;
+
+    use zakura_chain::{
+        parameters::NetworkUpgrade,
+        transaction::{arbitrary::fake_v6_with_orchard_and_ironwood_actions, Transaction},
+    };
+    // The fixture has one synthetic Ironwood action. We measure serialization only.
+    let ironwood = fake_v6_with_orchard_and_ironwood_actions(NetworkUpgrade::Nu7, 0, 1);
+    let ironwood_size = ironwood.zcash_serialized_size();
+    for (kind, count, size) in [
+        ("large", 64usize, 31_250usize),
+        ("dense", 5000, 400),
+        ("ironwood", 2_000_000 / ironwood_size, ironwood_size),
+    ] {
+        let overhead = build_large_v6_tx(Height(1), 1, 1000).zcash_serialized_size() - 1000;
+        let txs: Vec<_> = (0..count)
+            .map(|i| {
+                let height = Height(u32::try_from(i + 1).unwrap());
+                if kind == "ironwood" {
+                    let mut tx = (*ironwood).clone();
+                    let Transaction::V6 { expiry_height, .. } = &mut tx else {
+                        unreachable!()
+                    };
+                    *expiry_height = height;
+                    return UnminedTx::from(tx);
+                }
+                UnminedTx::from(build_large_v6_tx(height, 1, size - overhead))
+            })
+            .collect();
+        let (encoded, compact) = prepare(Profile::W2, &txs);
+        let c = &encoded.coding;
+        assert_eq!(c.body_bytes as usize, size * count);
+        let ids: Vec<_> = txs.iter().map(UnminedTx::id).collect();
+        let lengths = vec![u32::try_from(size).unwrap(); count];
+        let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..21 {
+            let start = Instant::now();
+            let hints = Compact::prepare(&encoded, &ids, &lengths).unwrap();
+            let prepared = Instant::now();
+            let root = hints.tree(c).unwrap().root();
+            let checked = Instant::now();
+            assert_eq!(root, encoded.part_root);
+            let matches = hints.lookup(c, &encoded.part_root, txs.iter());
+            let matched = Instant::now();
+            let parts = hints.rebuild(c, &encoded.part_root, matches);
+            let end = Instant::now();
+            assert_eq!(parts.len(), 64);
+            for (sample, elapsed) in samples.iter_mut().zip([
+                prepared - start,
+                checked - prepared,
+                matched - checked,
+                end - matched,
+                end - checked,
+            ]) {
+                sample.push(elapsed);
+            }
+        }
+        for sample in &mut samples {
+            sample.sort();
+        }
+        println!(
+            "kind={kind} txs={count} body={} extension={} median(prepare,tree,lookup,rebuild,total)={:?} p90_total={:?}",
+            c.body_bytes, compact.0.len(), samples.each_ref().map(|sample| sample[10]), samples[4][18]
+        );
+        if count == 64 {
+            for missing in 1..=22 {
+                let held: Vec<_> = encoded
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (missing..64 + missing).contains(&i).then(|| p.clone()))
+                    .collect();
+                let mut times = Vec::new();
+                for _ in 0..9 {
+                    let start = Instant::now();
+                    let decoded = decode_and_check_stripe(
+                        c,
+                        &encoded.encoding_id,
+                        0,
+                        &held,
+                        &super::codec::CoderPool::new(1, 1),
+                    )
+                    .unwrap();
+                    times.push(start.elapsed());
+                    assert_eq!(decoded, encoded.parts);
+                }
+                times.sort();
+                println!("missing={missing} decode_check={:?}", times[4]);
+            }
+        }
+
+        // Leave space for a header and coinbase in the admitted block.
+        let txs = &txs[..count - 1];
+        let (encoded, compact) = prepare(Profile::W2, txs);
+        let parts = rebuild(&encoded, &compact, txs);
+        let mut times = Vec::new();
+        for _ in 0..21 {
+            let parts = parts.clone();
+            let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+            let id = block::Hash([7; 32]);
+            let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
+            env.compact = Some(compact.clone());
+            let step = admit_meta(&mut table, Instant::now(), env, 1, &[]);
+            let work_id = step
+                .outputs
+                .iter()
+                .find_map(|out| match out {
+                    BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
+                    _ => None,
+                })
+                .unwrap();
+            let insert = Instant::now();
+            let step = table.step(
+                insert,
+                BlockInput::CompactDone {
+                    work_id,
+                    parts,
+                    peer_states: vec![],
+                },
+            );
+            let installed = insert.elapsed();
+            assert!(step
+                .outputs
+                .iter()
+                .any(|out| matches!(out, BlockOutput::SubmitVerifier { .. })));
+            times.push(installed);
+        }
+        times.sort();
+        println!("install={:?} parts={}", times[10], parts.len());
+        for (arm, overlap) in [
+            ("ordinary", 0),
+            ("cold", 0),
+            ("reuse", 0),
+            ("reuse", 50),
+            ("reuse", 95),
+            ("reuse", 100),
+            ("parity", 95),
+            ("early", 95),
+            ("late", 95),
+            ("scattered", 95),
+        ] {
+            let mut config = BlockConfig::for_profile(Profile::W2);
+            if arm == "late" {
+                config.have_pacing.full_block_window = 0;
+                config.have_pacing.small_block_window = 0;
+            }
+            let mut mesh = MachineMesh::new(8, config);
+            mesh.parity_first = arm == "parity";
+            mesh.immediate_compact_have = arm == "early";
+            let link = LinkProfile::new(Duration::from_millis(20), 1_250_000);
+            let estimate = Some(PathEstimate {
+                loss_ppm: None,
+                min_rtt: Some(Duration::from_millis(40)),
+                rate_in: Some(1_250_000),
+                rate_out: Some(1_250_000),
+            });
+            for a in 0..8 {
+                for b in a + 1..8 {
+                    mesh.connect(
+                        a,
+                        b,
+                        link,
+                        link,
+                        PeerConfig::for_profile(Profile::W2),
+                        estimate,
+                        estimate,
+                    );
+                }
+                mesh.pools[a] = txs
+                    .iter()
+                    .cycle()
+                    .skip(a * txs.len() / 8)
+                    .take(txs.len())
+                    .enumerate()
+                    .filter_map(|(i, tx)| (arm != "scattered" || i % 20 != 0).then_some(tx))
+                    .take(txs.len() * overlap / 100)
+                    .cloned()
+                    .collect();
+            }
+            let id = block::Hash([7; 32]);
+            let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
+            env.compact = (arm != "ordinary").then(|| compact.clone());
+            let start = mesh.now;
+            let local: Vec<_> = mesh.pools[1..]
+                .iter()
+                .map(|pool| rebuild(&encoded, &compact, pool).len())
+                .collect();
+            mesh.propose(0, env, encoded.parts.clone());
+            mesh.run_until(start + Duration::from_secs(4));
+            mesh.assert_honest_links_open();
+            let mut times: Vec<_> = mesh.nodes[1..]
+                .iter()
+                .map(|node| node.verified[&id] - start)
+                .collect();
+            times.sort();
+            let uplink = (1..8)
+                .map(|peer| mesh.data_idle_at(0, peer) - start)
+                .max()
+                .unwrap();
+            let bytes = mesh.bytes_sent.iter().sum::<u64>();
+            println!("arm={arm} overlap={overlap} local={local:?} median={:?} t90={:?} bytes={bytes} origin_link={uplink:?}",times[3],times[6]);
+        }
+    }
+}
+
+#[test]
+fn c09_c18_only_the_failed_compact_copy_closes() {
+    use super::blocks_tests::{closed_sessions, commitment_ok, header_result};
+    use super::test_support::{commit_work, TEST_TIP_HASH};
+
+    let id = block::Hash([4; 32]);
+    let good = decode_meta_envelope(id, compact_meta()).unwrap();
+    let mut bad = good.clone();
+    Arc::make_mut(&mut bad.compact.as_mut().unwrap().0)[5] ^= 1;
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    let receive = |table: &mut BlockTable, from, envelope| {
+        table.step(
+            now,
+            BlockInput::MetaReceived {
+                envelope,
+                from_peer: node_id(from),
+                session_gen: 1,
+            },
+        )
+    };
+    let first = receive(&mut table, 1, bad.clone());
+    receive(&mut table, 2, good);
+    receive(&mut table, 3, bad);
+    let checked = header_result(
+        &mut table,
+        now,
+        &first,
+        HeaderAdmissionResult::Admitted {
+            height: 1,
+            parent_hash: TEST_TIP_HASH,
+        },
+    );
+    let failed = table.step(
+        now,
+        BlockInput::CommitmentChecked {
+            work_id: commit_work(&checked),
+            ok: false,
+            peers: vec![],
+            rng_seed: 0,
+        },
+    );
+    assert_eq!(
+        closed_sessions(&failed, Bpv1CloseRow::Row4BadMetaOrCommitment),
+        [(node_id(1), 1), (node_id(3), 1)]
+    );
+    assert!(failed.outputs.iter().all(|output| !matches!(
+        output,
+        BlockOutput::StartCompact { .. } | BlockOutput::PublishAdmitted { .. }
+    )));
+    let valid = commitment_ok(&mut table, now, &failed);
+    assert!(valid
+        .outputs
+        .iter()
+        .any(|output| matches!(output, BlockOutput::StartCompact { .. })));
+    table.assert_invariants();
+}
+
+#[test]
+fn c15_c16_c17_paused_and_refused_jobs_leave_network_capacity_available() {
+    let now = Instant::now();
+    let (encoded, compact) = prepare(Profile::W2, &[build_v6_tx(Height(1), 7).into()]);
+    let mut config = BlockConfig::for_profile(Profile::W2);
+    // Each job needs a 4096-byte slot and one 32-byte hash. Allow one job.
+    config.part_buffer_bytes = 8192;
+    let mut table = BlockTable::new(config);
+    let mut paused = None;
+    for tag in [1, 2] {
+        let id = block::Hash([tag; 32]);
+        let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
+        env.compact = Some(compact.clone());
+        let step = admit_meta(&mut table, now, env, 1, &[]);
+        let job = step.outputs.iter().find_map(|out| match out {
+            BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
+            _ => None,
+        });
+        if tag == 1 {
+            paused = Some(job.unwrap());
+        } else {
+            assert!(job.is_none());
+        }
+
+        let peer = node_id(1);
+        let part = encoded.parts[0].clone();
+        table.charge_part(now, &id, 0, peer, 1, 80).unwrap();
+        let step = table.step(
+            now,
+            BlockInput::InsertPart {
+                block_id: id,
+                part,
+                from_peer: peer,
+                session_gen: 1,
+                auth: PartAuth::Seed,
+                peer_states: vec![],
+            },
+        );
+        assert!(step.outputs.iter().any(|out| matches!(out,
+            BlockOutput::SubmitVerifier { block_id, .. } if *block_id == id)));
+        table.assert_invariants();
+    }
+    let step = table.step(
+        now,
+        BlockInput::CompactDone {
+            work_id: paused.unwrap(),
+            parts: vec![encoded.parts[0].clone()],
+            peer_states: vec![],
+        },
+    );
+    assert!(step.outputs.is_empty() && step.events.is_empty());
+    assert_eq!(table.part_buffer_bytes(), 8192);
+    table.assert_invariants();
+}

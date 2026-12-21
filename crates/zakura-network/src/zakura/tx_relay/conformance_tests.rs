@@ -49,7 +49,8 @@ impl StreamConformance for TxRelayConformance {
                 body: vec![1],
             },
             5 => TxRelayMessage::NotFound(id(exchange)),
-            _ => unreachable!("tx-relay declares five message kinds"),
+            6 => TxRelayMessage::HaveCredit(1),
+            _ => unreachable!("tx-relay declares six message kinds"),
         }
     }
 
@@ -59,7 +60,7 @@ impl StreamConformance for TxRelayConformance {
             | TxRelayMessage::NotFound(id)
             | TxRelayMessage::Tx { id, .. } => exchange_of(id),
             TxRelayMessage::Have(entries) => entries.first().map_or(0, |(id, ..)| exchange_of(id)),
-            TxRelayMessage::Hello { .. } => 0,
+            TxRelayMessage::Hello { .. } | TxRelayMessage::HaveCredit(_) => 0,
         }
     }
 

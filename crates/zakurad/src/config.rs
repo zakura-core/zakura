@@ -286,30 +286,10 @@ impl ZakuradConfig {
 
     /// Loads the configuration from the conventional sources and returns any
     /// non-fatal migration, deprecation, or stale-default diagnostics.
+    ///
+    /// `ZAKURA_*` variables override deprecated `ZEBRA_*` variables.
     pub fn load_with_diagnostics(config_path: Option<PathBuf>) -> Result<LoadedConfig, BoxError> {
-        Self::load_with_diagnostics_and_env_prefixes(config_path, &["ZEBRA", "ZAKURA"])
-    }
-
-    /// Loads configuration using caller-provided environment variable prefixes.
-    ///
-    /// Prefixes are applied in order, so later prefixes override earlier prefixes.
-    #[allow(dead_code)]
-    pub(crate) fn load_with_env_prefixes(
-        config_path: Option<PathBuf>,
-        env_prefixes: &[&str],
-    ) -> Result<Self, BoxError> {
-        Ok(Self::load_with_diagnostics_and_env_prefixes(config_path, env_prefixes)?.config)
-    }
-
-    /// Loads configuration and diagnostics using caller-provided environment
-    /// variable prefixes.
-    ///
-    /// Prefixes are applied in order, so later prefixes override earlier prefixes.
-    pub(crate) fn load_with_diagnostics_and_env_prefixes(
-        config_path: Option<PathBuf>,
-        env_prefixes: &[&str],
-    ) -> Result<LoadedConfig, BoxError> {
-        loader::load_with_diagnostics(config_path, env_prefixes)
+        loader::load_with_diagnostics(config_path, &["ZEBRA", "ZAKURA"])
     }
 }
 

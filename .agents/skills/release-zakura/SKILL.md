@@ -134,9 +134,10 @@ Update:
 - the README `cargo install --git ... --tag` example for stable releases only;
   while preparing a release candidate, keep the general install example on the
   latest stable tag
-- `crates/zakurad/tests/common/configs/<version>.toml`, then remove stale generated
-  release fixtures so the directory retains only the current release fixture
-  and custom test configurations
+- `crates/zakurad/tests/common/configs/<version>.toml`. Keep every fixture of a
+  released version: the fixtures form the historical config corpus, and
+  `zakurad` embeds the unstamped ones to detect stale defaults. Remove only the
+  fixture of a version that was never tagged
 - `ESTIMATED_RELEASE_HEIGHT` from the current chain tip and expected tag date
 - pending `docs/changelog/unreleased/<PR-number>.md` fragments according to project
   policy

@@ -794,7 +794,10 @@ fn last_config_is_stored() -> Result<()> {
          ./target/debug/zakurad generate | \n\
          sed \"s#${{XDG_CACHE_HOME:-$HOME/.cache}}/zakura#cache_dir#g\" | \n\
          sed \"s#$HOME/.zakura#identity_dir#g\" > \n\
-         {}",
+         {} \n\
+         \n\
+         Keep the fixtures of released versions. Delete the previous fixture only \n\
+         if its version was never tagged.",
         expected_config_path.display(),
         expected_config_path.display(),
     ))

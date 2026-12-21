@@ -142,10 +142,9 @@ fn one_attempt_at_a_time_then_the_next_announcer() {
 /// ended its session with the claim out, or supplied a body the pool
 /// rejected without settling the id has tried it: it drops the id, keeps it
 /// dropped across a reconnection, and the next ask goes to another holder.
-/// What this node caused is no try: after a full pool, a body this node had
-/// no memory for, or a local fault the same peer is asked again, and after a
-/// cancelled fetch it keeps the id, though its request on the wire holds it
-/// back.
+/// A local refusal costs no try. Pool backoff and local faults delay the
+/// shared id. Memory pressure delays only the refused offer. A cancelled
+/// fetch keeps the id but waits for the outstanding answer.
 #[test]
 fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
     /// How the first peer's attempt ends.

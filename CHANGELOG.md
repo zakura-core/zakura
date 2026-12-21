@@ -11,6 +11,232 @@ independently.
 
 ## [Unreleased]
 
+## [1.10.3] - 2026-12-21
+
+### Added
+
+- New QUIC metrics `zakura.quic.socket.send_wouldblock` and
+  `zakura.quic.socket.max_burst_datagrams{family}`. `zakura_quic::ConnLoad`
+  reports the packets sent and lost since the connection opened. `SendStream::set_write_ahead`
+  sets a stream's write-ahead, up to `zakura_quic::MAX_WRITE_AHEAD_BYTES`
+  ([#2888](https://github.com/zakura-core/zakura/pull/2888)).
+- `zakura.p2p.bpv1.origin_publish_skipped{reason}` counts each solved block
+  that the proposer did not publish over BPv1, and the `bpv1_stage` event
+  `origin_publish_skipped` carries the reason
+  ([#2891](https://github.com/zakura-core/zakura/pull/2891)).
+- BPv1 `DEBUG` traces on the `bpv1_stage` target for holder pushes, pull
+  grants, `WantEnd`s, late pushes and pulls, repair rounds and stripe jobs,
+  and the `zakura.p2p.bpv1.driver.path_tick_seconds`,
+  `zakura.p2p.bpv1.driver.queue_wait_seconds` and
+  `zakura.p2p.bpv1.driver.step_duration_seconds` histograms
+  ([#2892](https://github.com/zakura-core/zakura/pull/2892)).
+- Experimental `[network.zakura.bpv1]` settings, all off by default:
+  `nearby_backup_pull_rtt_ms` pulls a stripe's last source parts from nearby
+  peers, `pipeline_pulls` overlaps a peer's next `Want` with the proof of its
+  last part, and `holder_policy = "spread"` gives a solved block one holder
+  per pushed part
+  ([#2893](https://github.com/zakura-core/zakura/pull/2893)).
+- `[network.zakura.bpv1] holder_max_loss_ppm` (default 25,000) and
+  `max_degraded_holder_ppm` (default 200,000 ppm (20%)) set when a peer counts as
+  degraded and how many degraded holders `spread` leaves out. A
+  `seed_plan_audit` `DEBUG` trace line reports each solved block's holder
+  exclusions
+  ([#2893](https://github.com/zakura-core/zakura/pull/2893)).
+- Added the `[memory]` section, which sizes v2 P2P from one node-wide memory
+  budget. `budget = "auto"`, the default, reads the tightest of host RAM and
+  the cgroup limits, `memory.high` included. On the `zakura` and `dual`
+  stacks, startup logs the memory plan, and on a host below the minimum the
+  chain needs it warns once and lists every term
+  ([#3045](https://github.com/zakura-core/zakura/pull/3045)).
+- `budget = "auto"` reads physical RAM on Windows. It refuses to start, and
+  names `[memory] budget`, when a cgroup hierarchy is mounted but doesn't
+  show the node's cgroup. It warns at startup when the cgroup v2 mount hides
+  the parent cgroups above its root, since a parent can hold a tighter
+  limit. A fixed budget warns at startup when it is above the limit the node
+  detects
+  ([#3045](https://github.com/zakura-core/zakura/pull/3045)).
+- On Windows, `budget = "auto"` also reads the process and job memory
+  limits of the job object that holds the node
+  ([#3045](https://github.com/zakura-core/zakura/pull/3045)).
+- Configured Testnets and Regtest can schedule NU9. It retains the NU8
+  rules and peer protocol versions. Mainnet and public Testnet have no
+  NU9 activation height
+  ([#3057](https://github.com/zakura-core/zakura/pull/3057)).
+- The v7 transaction codec reads and writes shared post-quantum input
+  authorizations. The node still rejects them during verification until
+  the shared spending rules are enabled
+  ([#3058](https://github.com/zakura-core/zakura/pull/3058)).
+- From NU9, two or more post-quantum inputs with the same lock and sequence
+  can share one authorization if there are no legacy inputs. Only the first
+  input carries a script. The node verifies it once and accepts the empty
+  scripts of the remaining inputs for relay
+  ([#3059](https://github.com/zakura-core/zakura/pull/3059)).
+- Verbose transaction RPC output reports `sighashVariant` as `individual`
+  or `shared` on each post-quantum input. The Rust RPC client treats an
+  omitted field as `individual` and an unfamiliar name as `unknown`
+  ([#3060](https://github.com/zakura-core/zakura/pull/3060)).
+
+### Changed
+
+- Raise the BPv1 data stream's QUIC write-ahead from 64 KiB to 256 KiB, so a
+  writer of 8 MB BPv1 parts no longer waits on every part. Other streams keep
+  64 KiB. QUIC connection tasks keep
+  the current socket between sends instead of locking it for each transmit
+  ([#2888](https://github.com/zakura-core/zakura/pull/2888)).
+- The node deploy sysctls raise `net.core.optmem_max` and
+  `net.core.netdev_max_backlog`, and keep `fq_codel` as the default qdisc
+  ([#2888](https://github.com/zakura-core/zakura/pull/2888)).
+- BPv1 receivers check the block commitment and each part proof on the
+  blocking pool. Receivers look up known headers and their parents in the
+  in-memory header graph. State skips eligibility scans when it loads validation
+  leases
+  ([#2889](https://github.com/zakura-core/zakura/pull/2889)).
+- The first BPv1 repair round waits at least 250 ms, so it no longer releases
+  the body claim while the block's parts wait for their proofs
+  ([#2889](https://github.com/zakura-core/zakura/pull/2889)).
+- BPv1 receivers parse the block straight from the decoded parts, write
+  each padded payload directly into its `Arc`, and check stripes with parts
+  of at least 16 KiB in up to four parallel columns. At
+  8 MB, the time from a receiver's last needed part to its assembled body
+  fell from 53.0 ms to 24.8 ms on an 80-node fleet
+  ([#2890](https://github.com/zakura-core/zakura/pull/2890)).
+- A `submitsolution` solve of a server template publishes over BPv1 once
+  its parent is the best tip and its proof of work holds, before state admits
+  the block. The solve must keep the template's time, and the network
+  must check proof of work. A commit that fails after that publish retires
+  the block ([#2891](https://github.com/zakura-core/zakura/pull/2891)).
+- The BPv1 proposer keeps 16 prepared encodings instead of 4 and remembers
+  its last 1,024 issued commitments. A solve of an evicted template encodes
+  its body again and publishes
+  ([#2891](https://github.com/zakura-core/zakura/pull/2891)).
+- BPv1 queues a pushed part with its flagged `Have` as one item, so
+  cancelling the push also drops the flag. A holder push turns late no sooner
+  than twice the holder's RTT plus 150 ms, and a pull no sooner than one RTT
+  plus 50 ms. The data stream queues 16 frames instead of 2
+  ([#2892](https://github.com/zakura-core/zakura/pull/2892)).
+- The BPv1 driver handles proposer seeds, part inserts and stripe results
+  ahead of queued `Have`s, drains its inputs in batches, observes every
+  peer's path once per tick, and runs stripe decodes ahead of queued checks.
+  A `Want` reply overtakes a queued holder push. On an 80-node fleet at
+  8 MB, proof-to-insert p95 fell from 7.3 ms to 1.6 ms
+  ([#2892](https://github.com/zakura-core/zakura/pull/2892)).
+- Each BPv1 stripe now runs its own repair clock and backoff, so one slow
+  stripe no longer starts or delays repair for the block's other stripes
+  ([#2893](https://github.com/zakura-core/zakura/pull/2893)).
+- BPv1 pull planning ranks peers by their QUIC path loss and recent late
+  pulls or pushes. A peer whose loss exceeds the median peer loss by
+  `holder_max_loss_ppm`, or that turned three pull or push deadlines late,
+  ranks after healthy peers whose estimated arrival falls in the same 2 ms
+  step. Each late deadline counts once, however many parts it covers, and
+  misses halve every 90 s. Equal suppliers tie-break in
+  each node's own random order, and the planner asks no second peer for a
+  part whose copy waits for its proof
+  ([#2893](https://github.com/zakura-core/zakura/pull/2893)).
+- A solved block whose body fits one BPv1 part, at most 4 KiB, now goes from
+  the proposer to every neighbour in one hop. Before, only its holders got it
+  from the proposer, and other neighbours waited for a holder's push
+  ([#2893](https://github.com/zakura-core/zakura/pull/2893)).
+- BPv1 now spreads pushes across holders, requests missing source parts
+  from peers within 25 ms RTT, overlaps pull requests with proof checks and
+  runs up to four stripe decodes or checks at once. To keep the previous
+  behaviour, set `holder_policy = "legacy"`, `nearby_backup_pull_rtt_ms = 0`,
+  `pipeline_pulls = false` and `decode_concurrency = 2` under
+  `[network.zakura.bpv1]`
+  ([#2894](https://github.com/zakura-core/zakura/pull/2894)).
+- The BPv1 proposer spends less time planning seeds before it sends
+  `HeaderMeta`. In a workstation benchmark with 79 peers, the `spread`
+  planner took 0.62 ms for a 32 MB block, down from 20.09 ms
+  ([#3033](https://github.com/zakura-core/zakura/pull/3033)).
+- A BPv1 proposer now queues each holder's source parts before its parity
+  parts. The session still sends relay seeds before other seeds
+  ([#3033](https://github.com/zakura-core/zakura/pull/3033)).
+- `tx-relay` moves to stream version 2 on capability bit 14, and each `Have`
+  now carries the announced transaction's fee alongside its size, so peers
+  can rank transactions by fee rate before fetching them. Version 1 on bit
+  11 is retired, so a node on version 1 and a node on version 2 open no
+  `tx-relay` session and relay no transactions to each other over P2P v2
+  ([#3038](https://github.com/zakura-core/zakura/pull/3038)).
+- The node can detect host and cgroup limits for memory sizing. ([#3044](https://github.com/zakura-core/zakura/pull/3044)).
+- The `zcashd-compat` preflight memory check now counts `memory.max` on every
+  parent cgroup, not just the process's own cgroup and the root. It still
+  ignores `memory.high`. It warns when no cgroup mount shows the process's
+  memory cgroup, or when the cgroup v2 mount hides the parent cgroups above
+  its root
+  ([#3044](https://github.com/zakura-core/zakura/pull/3044)).
+- An idle or still-handshaking v2 peer no longer holds worst-case QUIC
+  windows. A new connection keeps its pending-handshake slot until the
+  memory budget funds its session or refuses it. Memory now decides the
+  connection count: `max_connections` is optional and is 256 when unset. On
+  the v2 stack, the default `[state] read_result_byte_limit` follows read
+  concurrency instead of the peer count. In `dual` mode, legacy peers' reads
+  hold at most the limit less the other readers' terms, 384 MB by default,
+  so legacy peers can't take the capacity that RPC reads need
+  ([#3045](https://github.com/zakura-core/zakura/pull/3045)).
+- `[network.zakura.bpv1] max_sessions` is unset by default, so every
+  admitted connection can run a BPv1 session, and the memory budget funds
+  each session's base. A set value caps the sessions and warns at startup
+  if its worst case can exceed the budget
+  ([#3045](https://github.com/zakura-core/zakura/pull/3045)).
+- On the v2 stack, a set `node_serve_output_bytes` in
+  `[network.zakura.block_sync]` or `[network.zakura.header_sync]` caps all
+  serving memory in the `[memory]` plan, and a set
+  `[network.zakura.block_sync] max_inflight_block_bytes` caps block sync's
+  memory above the commit window. A value below the floor rises to it, and
+  startup warns. Serving's floor holds two of its largest responses. At
+  that floor one peer holds at most one, so a peer that stops reading
+  can't stall serving to the others
+  ([#3045](https://github.com/zakura-core/zakura/pull/3045)).
+- BPv1 reserves memory for parts, encodings and assembled blocks through verification. ([#3046](https://github.com/zakura-core/zakura/pull/3046)).
+- Block sync reserves memory for the next checkpoint range and limits requests beyond it. ([#3047](https://github.com/zakura-core/zakura/pull/3047)).
+- A configured checkpoint list reserves memory for a maximum-size block at every height of its widest range, so block sync no longer stalls on a range whose blocks outgrow the default reserve. When that reserve doesn't fit the memory budget, the startup warning names the list. ([#3047](https://github.com/zakura-core/zakura/pull/3047)).
+- Library users constructing `ConfiguredActivationHeights` must account for
+  the new `nu9` field. Exhaustive matches on `NetworkUpgrade` must handle
+  `Nu9`
+  ([#3057](https://github.com/zakura-core/zakura/pull/3057)).
+- Callers constructing `V7Fields` must set `pq_sighash_variant`. Use
+  `Individual` for ordinary transactions and those without post-quantum inputs
+  ([#3058](https://github.com/zakura-core/zakura/pull/3058)).
+- ZIP 317 fees count the first shared input at 800 bytes per action and the
+  remaining inputs at 160 bytes per action. Ten single-key shared inputs
+  take 13 input actions and 7,250 take 1,959. Other fees are unchanged
+  ([#3059](https://github.com/zakura-core/zakura/pull/3059)).
+- Exhaustive matches on `TransactionError` must handle
+  `V7SharedPqAuthorizationNotActive` and `V7SharedPqAuthorization`.
+  `pq_sigop_count` and `are_pq_inputs_standard` inspect only the first
+  shared script. For an unknown variant they return the maximum count
+  and an error respectively, and verification rejects the transaction
+  ([#3059](https://github.com/zakura-core/zakura/pull/3059)).
+- Lowered the minimum relay and mining fee for transactions that spend at least
+  two PQ transparent inputs and create fewer transparent outputs. Shielding a
+  batch of rewards discounts the PQ input bytes by 50%. Each new transparent
+  output reduces the discount proportionally
+  ([#3068](https://github.com/zakura-core/zakura/pull/3068)).
+
+### Deprecated
+
+- `[network.zakura] peer_memory_budget_bytes` is ignored, and `[memory]
+  budget` replaces it. Configs that set it still load, and startup warns
+  ([#3045](https://github.com/zakura-core/zakura/pull/3045)).
+
+### Fixed
+
+- A segmented QUIC send that fell back to single datagrams after `EIO` and
+  then hit a full socket buffer dropped its unsent datagrams, which QUIC then
+  retransmitted as loss. The connection now keeps and resends them
+  ([#2888](https://github.com/zakura-core/zakura/pull/2888)).
+- QUIC no longer grants a peer receive credit twice when a connection's
+  receive window grows back before the peer spends the credit a shrink took
+  back ([#3043](https://github.com/zakura-core/zakura/pull/3043)).
+- Fixed a busy-spin in the native block-sync driver when the apply lifecycle
+  enters `ApplyPhase::Failed`, so the driver drains and shuts down cleanly
+  instead of spinning on `wait_for_zakura_ownership`
+  ([#3061](https://github.com/zakura-core/zakura/pull/3061)).
+- Prevented `InboundBudget::charge_committed` from wrapping `u64` usage on
+  overflow (avoiding unsolicited admission and accounting leaks after
+  `InboundCharge::merge`), and made `budgeted_quic_bytes` saturate cleanly in
+  `u128` on extreme inputs
+  ([#3061](https://github.com/zakura-core/zakura/pull/3061)).
+
 ## [1.10.2] - 2026-12-17
 
 ### Added

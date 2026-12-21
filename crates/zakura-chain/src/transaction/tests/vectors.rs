@@ -175,9 +175,22 @@ fn no_transaction_element_retains_more_per_encoded_byte_than_the_bound() {
         );
     }
 
-    // The v7 decoder pushes deposits. After growth a vector can hold
-    // twice as many slots as entries, each with a one-byte ID and 8-byte value.
-    retains_within_the_rate::<[crate::transaction::v7::LockboxDeposit; 2]>("a lockbox deposit", 9);
+    // The v7 reader pushes deposits. Include the 4-byte height and 8-byte
+    // subsidy that precede every list, even the first allocation of four slots.
+    use crate::transaction::v7::{LockboxDeposit, LockboxId};
+    let mut deposits = Vec::new();
+    for id in 0..=128 {
+        deposits.push(LockboxDeposit {
+            lockbox_id: LockboxId::new(id),
+            value: 1i64.try_into().unwrap(),
+        });
+        let retained = deposits.capacity() * std::mem::size_of::<LockboxDeposit>();
+        let encoded = 12 + 9 * deposits.len();
+        assert!(
+            u64::try_from(retained).unwrap()
+                <= MAX_RETAINED_BYTES_PER_ENCODED_BYTE * u64::try_from(encoded).unwrap()
+        );
+    }
     let proof = <Groth16Proof as TrustedPreallocate>::min_serialized_size();
     let spend_sig =
         <redjubjub::Signature<redjubjub::SpendAuth> as TrustedPreallocate>::min_serialized_size();

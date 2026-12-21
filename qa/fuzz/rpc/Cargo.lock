@@ -2358,9 +2358,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-assets"
-version = "0.3684187.0"
+version = "0.3694587.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45b1bace211da32f2221318751efd5415de7f4ea17975a6a804f4dfefd41e7f8"
+checksum = "bcb20477a6632115702e993557711b34c68dbeda9163dc13c3c24a48ddc5028e"
 
 [[package]]
 name = "zakura-bellman"
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-rt"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "pin-project-lite",
  "rand 0.10.2",

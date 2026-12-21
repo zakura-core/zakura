@@ -2198,7 +2198,34 @@ fn local_part_charge(coding: &Coding) -> u64 {
     u64::from(coding.part_bytes) + 32 * coding.tree_depth() as u64
 }
 
-enum Delivery {
+#[derive(Default)]
+struct ReadyParts {
+    ready: Vec<u32>,
+    pushed: Vec<u32>,
+}
+
+impl ReadyParts {
+    fn add(&mut self, index: u32, push: bool) {
+        if push {
+            self.pushed.push(index);
+        } else {
+            self.ready.push(index);
+        }
+    }
+
+    fn outputs(self, block_id: block::Hash) -> impl Iterator<Item = BlockOutput> {
+        [(self.ready, false), (self.pushed, true)]
+            .into_iter()
+            .filter(|(indices, _)| !indices.is_empty())
+            .map(move |(indices, push)| BlockOutput::PartReady {
+                block_id,
+                indices,
+                push,
+            })
+    }
+}
+
+enum Delivery<'a> {
     Peer {
         from_peer: NodeId,
         session_gen: u64,
@@ -2206,6 +2233,7 @@ enum Delivery {
     },
     Local {
         charge: u64,
+        batch: &'a mut ReadyParts,
     },
 }
 
@@ -4577,6 +4605,8 @@ impl BlockTable {
             .part_buffer_bytes
             .saturating_sub(self.part_buffer_bytes());
         let mut affected = Vec::new();
+        let mut batch = ReadyParts::default();
+        let start = step.outputs.len();
         for part in parts {
             if room < charge {
                 break;
@@ -4596,14 +4626,23 @@ impl BlockTable {
                 continue;
             }
             room -= charge;
-            if let Some(stripe) =
-                self.handle_insert_part(now, block_id, part, Delivery::Local { charge }, step)
-            {
+            if let Some(stripe) = self.handle_insert_part(
+                now,
+                block_id,
+                part,
+                Delivery::Local {
+                    charge,
+                    batch: &mut batch,
+                },
+                step,
+            ) {
                 if affected.last() != Some(&stripe) {
                     affected.push(stripe);
                 }
             }
         }
+        // Announce the parts before any StripeDone that their installation triggered.
+        step.outputs.splice(start..start, batch.outputs(block_id));
         if !affected.is_empty() {
             let mut room = self.pull_room(peer_states);
             for stripe in affected {
@@ -4619,7 +4658,7 @@ impl BlockTable {
         now: Instant,
         block_id: block::Hash,
         part: VerifiedPart,
-        delivery: Delivery,
+        delivery: Delivery<'_>,
         step: &mut BlockStep,
     ) -> Option<u32> {
         let index = part.index();
@@ -4635,7 +4674,7 @@ impl BlockTable {
                     session_gen,
                     ..
                 } => block.take_charge((index, from_peer, session_gen))?.0,
-                Delivery::Local { charge } => charge,
+                Delivery::Local { charge, .. } => charge,
             };
             if matches!(block.phase, BlockPhase::Retired | BlockPhase::Fallback) {
                 return None;
@@ -4692,7 +4731,9 @@ impl BlockTable {
             st.last_part_at = Some(now);
             st.stored_charge += charge;
             block.stored_charge += charge;
-            if !std::mem::replace(&mut block.first_part_stored, true) {
+            if matches!(delivery, Delivery::Peer { .. })
+                && !std::mem::replace(&mut block.first_part_stored, true)
+            {
                 let first_part_at = block.first_part_at.unwrap_or(now);
                 step.events.push(BlockEvent::FirstPartStored {
                     block_id,
@@ -4704,11 +4745,15 @@ impl BlockTable {
 
             // bpv1-71: a pushed seed goes on from whichever source delivered
             // it first; no other part ever does.
-            step.outputs.push(BlockOutput::PartReady {
-                block_id,
-                indices: vec![index],
-                push: st.pushed.contains(&slot),
-            });
+            let push = st.pushed.contains(&slot);
+            match delivery {
+                Delivery::Local { batch, .. } => batch.add(index, push),
+                Delivery::Peer { .. } => step.outputs.push(BlockOutput::PartReady {
+                    block_id,
+                    indices: vec![index],
+                    push,
+                }),
+            }
 
             if st.held_count == coding.k && st.job.is_none() {
                 st.claims.clear();
@@ -4795,8 +4840,7 @@ impl BlockTable {
 
                     // Regenerated parts become servable ONLY after check passes
                     // (bpv1-41). A regenerated pushed seed goes on (bpv1-71).
-                    let mut newly_ready = Vec::new();
-                    let mut newly_pushed = Vec::new();
+                    let mut batch = ReadyParts::default();
                     let mut regenerated = 0u64;
                     for part in all_parts {
                         let index = part.index();
@@ -4805,23 +4849,11 @@ impl BlockTable {
                         if let Some((s, slot)) = coding.split_index(index) {
                             if s == stripe && st.store(slot, coding.k, part) {
                                 regenerated = regenerated.saturating_add(bytes);
-                                if st.pushed.contains(&slot) {
-                                    newly_pushed.push(index);
-                                } else {
-                                    newly_ready.push(index);
-                                }
+                                batch.add(index, st.pushed.contains(&slot));
                             }
                         }
                     }
-                    for (indices, push) in [(newly_ready, false), (newly_pushed, true)] {
-                        if !indices.is_empty() {
-                            step.outputs.push(BlockOutput::PartReady {
-                                block_id,
-                                indices,
-                                push,
-                            });
-                        }
-                    }
+                    step.outputs.extend(batch.outputs(block_id));
                     // This node's own block counts its whole encoding as
                     // retained already.
                     if !block.as_proposer {

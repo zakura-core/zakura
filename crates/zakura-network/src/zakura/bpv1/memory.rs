@@ -87,22 +87,30 @@ impl PropagationReserve {
         let encodings = encodes + MAX_PREPARED_ENCODINGS as u64;
         // Widening usize to u64 is lossless on supported targets.
         let holders = coder_holders(config.decode_concurrency, coding_threads) as u64;
+        let proposal_metadata = if config.compact_proposals {
+            super::compact::MAX_BYTES as u64
+        } else {
+            0
+        };
+        let workers = if config.compact_reuse {
+            block_config.max_concurrent_blocks as u64
+        } else {
+            0
+        };
         Self {
             table: BlockTable::retained_bound(&block_config),
             proposer: encodings.saturating_mul(
                 coding
                     .encoded_bytes()
                     .saturating_add(MAX_ENCODING_PATH_BYTES)
-                    .saturating_add(super::compact::MAX_BYTES as u64),
+                    .saturating_add(proposal_metadata),
             ),
             // Widening usize to u64 is lossless on supported targets.
             assembled: (BlockTable::max_owed_verdicts(&block_config) as u64)
                 .saturating_mul(ASSEMBLED_BLOCK_BYTES),
             coder_scratch: holders
                 .saturating_mul(coder_work_bytes(&profile, coding_threads))
-                .saturating_add(
-                    COMPACT_WORK_BYTES.saturating_mul(block_config.max_concurrent_blocks as u64),
-                )
+                .saturating_add(COMPACT_WORK_BYTES.saturating_mul(workers))
                 .saturating_add(encodes.saturating_mul(encode_work_bytes(&profile))),
         }
     }
@@ -294,25 +302,35 @@ mod tests {
             assert_eq!(coder_work_bytes(&NODE_PROFILE, threads), 3_133_440);
             let metadata = 65_533;
             let table = (48 << 20) + 4 * (2_006_304 + metadata + 2_735_488);
-            let proposer = 33 * (2_735_488 + 2_048 + metadata);
+            let proposer = 33 * (2_735_488 + 2_048);
             let assembled = 8 * ASSEMBLED_BLOCK_BYTES;
-            let coder_scratch = holders as u64 * 3_133_440
-                + 17 * 2_002_944
-                + 4 * (2 * MAX_BLOCK_BYTES + 32 * metadata);
-            let reserve = PropagationReserve::new(&config, NODE_PROFILE, threads);
-            assert_eq!(
-                reserve,
-                PropagationReserve {
-                    table,
-                    proposer,
-                    assembled,
-                    coder_scratch
+            let coder_scratch = holders as u64 * 3_133_440 + 17 * 2_002_944;
+            for compact_proposals in [false, true] {
+                for compact_reuse in [false, true] {
+                    let config = ZakuraBpv1Config {
+                        compact_proposals,
+                        compact_reuse,
+                        ..config.clone()
+                    };
+                    let reserve = PropagationReserve::new(&config, NODE_PROFILE, threads);
+                    let proposer = proposer + u64::from(compact_proposals) * 33 * metadata;
+                    let coder_scratch = coder_scratch
+                        + u64::from(compact_reuse) * 4 * (2 * MAX_BLOCK_BYTES + 32 * metadata);
+                    assert_eq!(
+                        reserve,
+                        PropagationReserve {
+                            table,
+                            proposer,
+                            assembled,
+                            coder_scratch
+                        }
+                    );
+                    assert_eq!(
+                        reserve.total(),
+                        table + proposer + assembled + coder_scratch
+                    );
                 }
-            );
-            assert_eq!(
-                reserve.total(),
-                table + proposer + assembled + coder_scratch
-            );
+            }
         }
     }
 }

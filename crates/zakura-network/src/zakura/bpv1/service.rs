@@ -299,6 +299,7 @@ impl DriverLane {
     /// advertise a seed before the driver knows it must relay it.
     fn of(input: &BlockInput) -> Self {
         match input {
+            BlockInput::CompactDone { parts, .. } if !parts.is_empty() => Self::Urgent,
             BlockInput::InsertPart { .. }
             | BlockInput::StripeJobDone { .. }
             | BlockInput::PushFlagged { relay: true, .. } => Self::Urgent,
@@ -327,6 +328,14 @@ struct Queued {
 struct DriverTx(mpsc::UnboundedSender<Queued>);
 
 impl DriverTx {
+    fn send_input(&self, urgent: &Self, input: BlockInput, lease: Option<PoolLease>) {
+        let tx = match DriverLane::of(&input) {
+            DriverLane::Urgent => urgent,
+            DriverLane::Normal => self,
+        };
+        tx.send(DriverMsg::BlockInput(Box::new(input), lease));
+    }
+
     /// Queues `msg`. A driver that stopped drops it.
     fn send(&self, msg: DriverMsg) {
         let _ = self.0.send(Queued {
@@ -666,11 +675,8 @@ impl SharedNode {
     /// Queues `input` on its [`DriverLane`] for the driver, the sole
     /// ordered executor of `BlockTable` transitions.
     fn drive(&self, input: BlockInput) {
-        let tx = match DriverLane::of(&input) {
-            DriverLane::Urgent => &self.driver_urgent_tx,
-            DriverLane::Normal => &self.driver_tx,
-        };
-        tx.send(DriverMsg::BlockInput(Box::new(input), None));
+        self.driver_tx
+            .send_input(&self.driver_urgent_tx, input, None);
     }
 
     fn collect_peer_states(&self) -> Vec<PullPeerState> {
@@ -786,7 +792,7 @@ impl SharedNode {
         coding: Coding,
         part_root: [u8; 32],
         compact: super::compact::Compact,
-        driver: DriverTx,
+        (normal, urgent): (DriverTx, DriverTx),
     ) {
         let started = Instant::now();
         let snapshot = self
@@ -800,14 +806,15 @@ impl SharedNode {
                 .lease(super::memory::COMPACT_WORK_BYTES)
                 .map(|lease| (snapshot, lease))
         }) else {
-            driver.send(DriverMsg::BlockInput(
-                Box::new(BlockInput::CompactDone {
+            normal.send_input(
+                &urgent,
+                BlockInput::CompactDone {
                     work_id,
                     parts: Vec::new(),
                     peer_states: Vec::new(),
-                }),
+                },
                 None,
-            ));
+            );
             return;
         };
         metrics::histogram!("zakura.p2p.bpv1.compact.snapshot.seconds")
@@ -847,14 +854,15 @@ impl SharedNode {
             } else {
                 node.collect_peer_states()
             };
-            driver.send(DriverMsg::BlockInput(
-                Box::new(BlockInput::CompactDone {
+            normal.send_input(
+                &urgent,
+                BlockInput::CompactDone {
                     work_id,
                     parts,
                     peer_states,
-                }),
+                },
                 lease,
-            ));
+            );
         }));
     }
 
@@ -999,7 +1007,13 @@ impl SharedNode {
                 part_root,
                 compact,
             } => {
-                self.start_compact(work_id, coding, part_root, compact, self.driver_tx.clone());
+                self.start_compact(
+                    work_id,
+                    coding,
+                    part_root,
+                    compact,
+                    (self.driver_tx.clone(), self.driver_urgent_tx.clone()),
+                );
             }
             BlockOutput::StartStripeJob {
                 work_id,
@@ -4770,15 +4784,16 @@ mod compact_tests {
         };
         let used = || memory.consumer_leased(Consumer::Propagation);
         let start = || {
-            let (send, receive) = mpsc::unbounded_channel();
+            let (normal, normal_rx) = mpsc::unbounded_channel();
+            let (urgent, urgent_rx) = mpsc::unbounded_channel();
             handle.node.start_compact(
                 WorkId(u64::MAX),
                 envelope.coding,
                 envelope.part_root,
                 envelope.compact.clone().unwrap(),
-                DriverTx(send),
+                (DriverTx(normal), DriverTx(urgent)),
             );
-            receive
+            (normal_rx, urgent_rx)
         };
         let full = memory
             .try_acquire(
@@ -4787,7 +4802,7 @@ mod compact_tests {
                 memory.available_for(Consumer::Propagation),
             )
             .unwrap();
-        let mut refused = start();
+        let (mut refused, _) = start();
         let DriverMsg::BlockInput(input, None) = refused.try_recv().unwrap().msg else {
             panic!("refusal must complete without a lease")
         };
@@ -4796,7 +4811,7 @@ mod compact_tests {
 
         let before = used();
         for deliver in [true, false] {
-            let mut queue = start();
+            let (_, mut queue) = start();
             handle.set_compact_reuse(false);
             let msg = time::timeout(Duration::from_secs(5), queue.recv())
                 .await

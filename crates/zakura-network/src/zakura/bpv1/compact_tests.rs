@@ -235,7 +235,7 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
     let mut jobs = Vec::new();
     for tag in 1..=3 {
         let id = block::Hash([tag; 32]);
-        let pool = [UnminedTx::from(build_large_v6_tx(Height(1), tag, 10_000))];
+        let pool = [UnminedTx::from(build_large_v6_tx(Height(1), tag, 300_000))];
         let (encoded, compact) = prepare(Profile::W2, &pool);
         let parts = rebuild(&encoded, &compact, &pool);
         let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
@@ -287,9 +287,48 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
             peer_states: vec![],
         };
         if i == 1 {
-            table.step(now, network.clone());
+            let first = table.step(now, network.clone());
+            assert!(first
+                .events
+                .iter()
+                .any(|event| matches!(event, BlockEvent::FirstPartStored { .. })));
         }
+        table.step(
+            now,
+            BlockInput::PushFlagged {
+                peer: node_id(1),
+                session_gen: 1,
+                block_id: *id,
+                indices: vec![1],
+                relay: true,
+                live: true,
+            },
+        );
         let step = finish(&mut table, i);
+        assert!(!step
+            .events
+            .iter()
+            .any(|event| matches!(event, BlockEvent::FirstPartStored { .. })));
+        let mut announced = Vec::new();
+        let mut seen = [false; 2];
+        for output in &step.outputs {
+            if let BlockOutput::PartReady { indices, push, .. } = output {
+                assert!(!std::mem::replace(&mut seen[usize::from(*push)], true));
+                if *push {
+                    assert_eq!(indices, &[1]);
+                }
+                announced.extend_from_slice(indices);
+            }
+        }
+        assert_eq!(seen, [true, true]);
+        announced.sort_unstable();
+        assert_eq!(
+            announced,
+            parts[i..]
+                .iter()
+                .map(|part| part.index())
+                .collect::<Vec<_>>()
+        );
         for output in &step.outputs {
             if let BlockOutput::StartStripeJob {
                 work_id,

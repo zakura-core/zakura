@@ -155,6 +155,70 @@ fn block1_spending_unknown_output() -> (
     )
 }
 
+#[test]
+fn parent_inputs_match_the_finalized_lookup_after_the_parent_finalizes() {
+    let _guard = zakura_test::init();
+    let output = transparent::Output {
+        value: Amount::try_from(1_000).unwrap(),
+        lock_script: transparent::Script::new(&[0x51]),
+    };
+    let TestState {
+        mut finalized_state,
+        mut non_finalized_state,
+        genesis,
+        block1,
+    } = new_state_with_mainnet_transparent_data([], [], [output.clone()], false);
+    let outpoint = transparent::OutPoint {
+        hash: block1.transactions[1].hash(),
+        index: 0,
+    };
+    let crate::ParentInputs::Unspent(inputs) = read::parent_inputs(
+        &non_finalized_state,
+        &finalized_state.db,
+        (Height(0), genesis.hash),
+        block1.hash(),
+        &[outpoint],
+    ) else {
+        panic!("the parent has an unspent output")
+    };
+    assert_eq!(inputs.parent(), block1.hash());
+    assert!(inputs.get_ordered(&outpoint).is_some());
+    finalized_state
+        .commit_finalized_direct(non_finalized_state.finalize(), None, None, "test")
+        .unwrap();
+    assert!(finalized_state.utxo(&outpoint).is_some());
+
+    let input = transparent::Input::PrevOut {
+        outpoint,
+        unlock_script: transparent::Script::new(&[]),
+        sequence: u32::MAX,
+    };
+    let mut child = zakura_test::vectors::BLOCK_MAINNET_2_BYTES
+        .zcash_deserialize_into::<Block>()
+        .unwrap();
+    child.transactions[0] = transaction_v4_from_coinbase(&child.transactions[0]).into();
+    child
+        .transactions
+        .push(transaction_v4_with_transparent_data([input], [(outpoint, output)], []).into());
+    assert_eq!(child.header.previous_block_hash, inputs.parent());
+    let child = Arc::new(child).prepare();
+    let validate = |mut block: SemanticallyVerifiedBlock, parent_utxos| {
+        let mut state = non_finalized_state.clone();
+        block.parent_utxos = parent_utxos;
+        validate_and_commit_non_finalized(&finalized_state.db, &mut state, block).unwrap();
+        state
+            .best_chain()
+            .unwrap()
+            .tip_block()
+            .unwrap()
+            .spent_outputs
+            .clone()
+    };
+    let looked_up = validate(child.clone(), Arc::default());
+    assert!(looked_up.contains_key(&outpoint));
+    assert_eq!(validate(child, inputs), looked_up);
+}
+
 /// Contextual validation uses an output the state already found unspent at the block's parent,
 /// instead of looking it up in the chain again.
 #[test]

@@ -30,7 +30,7 @@ const GRACE_ACTIONS: u32 = 2;
 /// The standard size of p2pkh inputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_INPUT_SIZE: usize = 160;
 
-/// ZIP 273 counts one action per 800 aggregate PQ input bytes.
+/// ZIP 273 counts one action per 800 aggregate bytes of the PQ inputs that carry a script.
 const PQ_STANDARD_INPUT_SIZE: usize = 800;
 const PQ_INPUT_DISCOUNT: usize = PQ_STANDARD_INPUT_SIZE / P2PKH_STANDARD_INPUT_SIZE;
 const _: () = assert!(PQ_STANDARD_INPUT_SIZE.is_multiple_of(P2PKH_STANDARD_INPUT_SIZE));
@@ -133,8 +133,21 @@ pub fn conventional_fee_weight_ratio(
 /// library counts it.
 const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO_V0.len();
 
-/// Returns the conventional actions for `transaction`, `max(logical_actions, GRACE_ACTIONS)`,
-/// as defined by [ZIP-317].
+/// Discount up to half the weighted PQ input bytes for both individual and shared authorizations.
+/// Every transparent output offsets one removal. Legacy inputs earn no credit.
+fn shared_pq_bytes_after_discount(bytes: usize, inputs: usize, outputs: usize) -> usize {
+    if inputs < 2 || inputs <= outputs {
+        return bytes;
+    }
+
+    // Widen before multiplying so the product also fits on 32-bit targets.
+    // All usize values on supported targets fit in u128. Round the credit down.
+    let credit = (bytes as u128 * (inputs - outputs) as u128) / (2 * inputs as u128);
+    bytes - usize::try_from(credit).expect("the credit is at most half the PQ input bytes")
+}
+
+/// Returns Zakura's [ZIP-317] action count with a PQ transparent consolidation discount
+/// and the two-action minimum.
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
@@ -149,11 +162,27 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         .iter()
         .map(|input| input.zcash_serialized_size() + legacy_sighash_size)
         .sum();
-    let pq_input_bytes: usize = transaction
+    // PQ inputs that carry a script count at the PQ weight. The later inputs of a shared
+    // spend rely on the first input's script and count at the legacy weight, as the shared
+    // authorization ZIP's ZIP 317 input term says. A sighash variant this node does not
+    // know has no scripted inputs here, so every PQ input counts at the legacy weight: the
+    // highest fee that either known variant would ask.
+    let pq_input_size = |input: &crate::transparent::PqInput| {
+        PQ_INPUT_FIXED_SIZE + input.unlock_script.zcash_serialized_size()
+    };
+    let (scripted_pq_inputs, later_shared_pq_inputs) = transaction
         .pq_inputs()
-        .iter()
-        .map(|input| PQ_INPUT_FIXED_SIZE + input.unlock_script.zcash_serialized_size())
-        .sum();
+        .split_at(transaction.scripted_pq_inputs().unwrap_or(0));
+    let scripted_pq_input_bytes: usize = scripted_pq_inputs.iter().map(pq_input_size).sum();
+    let later_shared_pq_input_bytes: usize = later_shared_pq_inputs.iter().map(pq_input_size).sum();
+
+    // Express both kinds of PQ input in the same units before crediting removals.
+    // Later shared inputs have the legacy weight but still remove PQ outputs.
+    let pq_input_bytes = shared_pq_bytes_after_discount(
+        scripted_pq_input_bytes + later_shared_pq_input_bytes * PQ_INPUT_DISCOUNT,
+        transaction.pq_inputs().len(),
+        transaction.outputs().len() + transaction.pq_outputs().len(),
+    );
 
     // Scale the aggregate PQ size so both input types can share a partial action.
     let tx_in_total_size = legacy_input_bytes + pq_input_bytes.div_ceil(PQ_INPUT_DISCOUNT);

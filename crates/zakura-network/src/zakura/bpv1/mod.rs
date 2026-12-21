@@ -5,6 +5,7 @@
 //! - [`profile`]: `Profile` (`W2`, `TINY`), coding layout derivation and checked arithmetic
 //! - [`tree`]: BLAKE3 KDF part Merkle tree and proof-gated [`VerifiedPart`]
 //! - [`codec`]: systematic Reed–Solomon GF(2^16) stripe encoding, decoding, and re-encode check
+//! - [`compact`]: authenticated transaction hints and proof-checked pool reconstruction
 //! - [`commitment`]: post-NU7 v6 coinbase commitment construction and verification
 //! - [`unknown_parent`]: binding, height, target, and proof-of-work checks on metadata whose parent header is unknown
 //! - [`assemble`]: canonical block assembly with zero-padding and size checks
@@ -16,7 +17,9 @@ pub mod blocks;
 pub mod close;
 pub mod codec;
 pub mod commitment;
+pub mod compact;
 pub mod config;
+pub mod memory;
 pub mod paths;
 pub mod peer;
 pub mod ports;
@@ -34,6 +37,8 @@ pub mod wire;
 mod blocks_tests;
 #[cfg(test)]
 mod close_tests;
+#[cfg(test)]
+mod compact_tests;
 #[cfg(all(test, not(zakura_sim)))]
 mod conformance_tests;
 #[cfg(any(test, feature = "p2p-fuzz"))]
@@ -65,13 +70,16 @@ pub use blocks::{
     VerifierVerdict, WorkId, VERIFY_DEADLINE,
 };
 pub use close::{Bpv1CloseCause, Bpv1CloseRow};
-pub use codec::{decode_and_check_stripe, encode_body, CodecError, EncodedBody};
+pub use codec::{
+    coding_threads, decode_and_check_stripe, encode_body, CodecError, CoderPool, EncodedBody,
+};
 pub use commitment::{
     coinbase_paths, commit_hash, commitment_payload, commitment_script, expected_tx_path_depth,
     extract_single_commitment, verify_commitment, CoinbaseBinding, CommitmentError,
     CommitmentFields, COMMITMENT_PAYLOAD_LEN, COMMITMENT_SCRIPT_LEN, COMMITMENT_SCRIPT_PREFIX,
 };
 pub use config::{HavePacing, HolderPolicy, ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES};
+pub use memory::{block_push_bytes, PropagationReserve, SessionBase, ASSEMBLED_BLOCK_BYTES};
 pub use paths::{
     arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, DEFAULT_UNMEASURED_RATE_BPS,
 };
@@ -86,13 +94,13 @@ pub use ports::{
     classify_body_verification_class, BlockFallbackPort, BlockVerifierPort, BodyStorePort,
     HeaderAdmissionPort, HeaderChainAdmissionAdapter, MemoryBodyStore, PortFuture,
 };
-pub use profile::{Coding, LayoutError, Profile, W2_PROFILE_ID};
+pub use profile::{Coding, LayoutError, Profile, NODE_PROFILE, W2_PROFILE_ID};
 pub use proposer::{
     compute_body_identity, seed_plan, Bpv1PublishSkip, PreparedCommitment, ProposerConfig,
     ProposerEvent, ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedPlan,
     SeedPlanAudit, TemplateId,
 };
-pub use service::{bpv1_custom_service, bpv1_service_id, Bpv1Handle, Bpv1Ports, Bpv1Service};
+pub use service::{bpv1_service_id, Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup};
 pub use tree::{
     build_part_tree, encoding_id, pad_hash, verify_part_proof, Bpv1Hash, ProofError, VerifiedPart,
 };

@@ -125,6 +125,7 @@ fn close_2_decode_errors() {
     let mut short_want = frame(&want(1));
     short_want.payload.pop();
     let bad_header = frame(&super::wire::Bpv1Message::HeaderMeta {
+        compact: None,
         header: vec![0xAA; 140],
         binding: super::commitment::CoinbaseBinding {
             coinbase: vec![0x01],
@@ -790,6 +791,52 @@ fn pending_alternates_give_way_before_a_first_copy_is_evicted() {
         assert!(rejected_sessions(&parked, block::Hash([id; 32])).is_empty());
     }
     assert_eq!(table.pending_meta_len(), 4);
+    table.assert_invariants();
+}
+
+/// The retained bytes count every alternate in both metadata stages, and the
+/// bound that sizes the `Propagation` reserve covers both budgets full.
+#[test]
+fn retained_bytes_count_alternates_in_both_metadata_budgets() {
+    const COINBASE: usize = 1_900_000;
+    let now = Instant::now();
+    let coding = Profile::W2.derive_coding(64, 2).unwrap();
+    let big = |id: u8, root: u8| {
+        let mut envelope = make_envelope(block::Hash([id; 32]), coding, [root; 32], node_id(1));
+        envelope.binding.coinbase = vec![0x01; COINBASE];
+        envelope
+    };
+    let parent = block::Hash([0x5F; 32]);
+    let [a, b, ..] = sessions();
+    // No part budget and one block slot leave the bound only the room
+    // that the metadata and one block take.
+    let config = BlockConfig {
+        part_buffer_bytes: 0,
+        max_concurrent_blocks: 1,
+        ..BlockConfig::for_profile(Profile::W2)
+    };
+    let mut table = BlockTable::new(config);
+    let mut held = 0;
+    for id in [0x50, 0x51, 0x52] {
+        let received = copy_from(&mut table, now, big(id, 0xA1), a);
+        missing_parent(&mut table, now, &received, parent);
+        held += big(id, 0xA1).estimated_bytes();
+    }
+    copy_from(&mut table, now, big(0x50, 0xA2), b);
+    held += big(0x50, 0xA2).estimated_bytes();
+    for id in [0x40, 0x41, 0x42] {
+        copy_from(&mut table, now, big(id, 0xA1), a);
+        held += big(id, 0xA1).estimated_bytes();
+    }
+    copy_from(&mut table, now, big(0x40, 0xA2), b);
+    held += big(0x40, 0xA2).estimated_bytes();
+    assert_eq!(table.pending_meta_len(), 3);
+    assert_eq!(table.admitting_meta_len(), 3);
+
+    // Widening usize to u64 is lossless on supported targets.
+    assert!(table.retained_bytes() >= held as u64);
+    assert!(table.retained_bytes() <= table.lease_bytes());
+    assert!(table.lease_bytes() <= BlockTable::retained_bound(&config));
     table.assert_invariants();
 }
 

@@ -175,7 +175,7 @@ fn verifier_applies_shielded_pool_freezes() {
                 transaction_id: tx.unmined_id(),
                 transaction: tx.clone().into(),
                 known_utxos: Arc::new(HashMap::new()),
-                parent_utxos: Arc::new(HashMap::new()),
+                parent_utxos: Arc::default(),
                 known_outpoint_hashes: Arc::new(HashSet::new()),
                 height,
                 time: DateTime::<Utc>::MAX_UTC,

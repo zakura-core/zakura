@@ -757,10 +757,16 @@ async fn a_session_that_ends_and_comes_back_is_live_again() -> Result<(), BoxErr
     let _guard = zakura_test::init();
     let (handle, _inbox) = zakura_node_services::mempool::port::pool_port();
     assert!(
-        tx_relay_service(handle, cools(), &Default::default(), Default::default())
-            .service
-            .session_policy()
-            .reopen
+        tx_relay_service(
+            handle,
+            super::test_memory_pool(),
+            cools(),
+            &Default::default(),
+            Default::default()
+        )
+        .service
+        .session_policy()
+        .reopen
     );
 
     let tx = transaction();
@@ -1385,9 +1391,8 @@ async fn a_stall_costs_the_session_not_the_connection() -> Result<(), BoxError> 
             !sessions.is_live(&peer.id())
         })
         .await?;
-        // The session ran its stall step before it left the live record,
-        // so the park stands. Once the transport saw the session exit, it
-        // takes the next one, which `tx-relay` ends as it opens.
+        // Once the transport sees the exit, it checks relay demand for
+        // the next offer. The active park still blocks that offer.
         await_until("the transport sees the session exit", NET, || {
             observed.exited(&peer) >= 1
         })

@@ -263,6 +263,32 @@ async fn block_by_hash_or_pending(
     }
 }
 
+/// Returns a state service that sends every read request to `reads` and every
+/// other request to `state`. `zakurad` passes a `reads` handle whose results
+/// hold at most legacy serving's share of the read limit, so legacy peers'
+/// requests cannot take the other readers' terms.
+pub(crate) fn with_reads<R>(state: State, reads: R, bound: usize) -> State
+where
+    R: Service<zs::ReadRequest, Response = zs::ReadResponse, Error = zs::BoxError>
+        + Clone
+        + Send
+        + 'static,
+    R::Future: Send + 'static,
+{
+    zakura_node_services::task::spawn_buffer(
+        tower::service_fn(move |request: zs::Request| {
+            match zs::ReadRequest::try_from(request.clone()) {
+                Ok(read) => {
+                    let response = reads.clone().oneshot(read);
+                    async move { Ok(zs::Response::try_from(response.await?)?) }.boxed()
+                }
+                Err(_) => state.clone().oneshot(request).boxed(),
+            }
+        }),
+        bound,
+    )
+}
+
 fn mempool_queue_source(source: zn::PeerSource) -> mempool::QueueSource {
     match source {
         zn::PeerSource::LegacySocket(addr) => mempool::QueueSource::LegacySocket(*addr),

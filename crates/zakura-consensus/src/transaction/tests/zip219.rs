@@ -186,7 +186,7 @@ fn verifier_applies_zip219_from_nu8() {
                     transaction_id: tx.unmined_id(),
                     transaction: Arc::new(tx).into(),
                     known_utxos: Arc::new(HashMap::new()),
-                    parent_utxos: Arc::new(HashMap::new()),
+                    parent_utxos: Arc::default(),
                     known_outpoint_hashes: Arc::new(HashSet::new()),
                     height: NU8_HEIGHT,
                     time: DateTime::<Utc>::MAX_UTC,

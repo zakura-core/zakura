@@ -5434,6 +5434,8 @@ async fn zakura_only_peer_set_fails_requests_at_once() {
         Vec::new(),
         peer::BlockAnnouncementHook::default(),
         None,
+        None,
+        None,
     )
     .await
     .expect("the Zakura endpoint starts on a loopback address");

@@ -108,6 +108,8 @@ fn universe(rng: &mut TestRng, runner: &mut TestRunner, size: usize) -> Vec<Tx> 
 struct Held {
     id: ReservationId,
     tx: usize,
+    /// Whether a `tx-relay` fetch holds it.
+    relayed: bool,
 }
 
 /// One run: the machine, the callers' side of it, and the chain.
@@ -256,6 +258,7 @@ impl Run {
                 self.held.push(Held {
                     id: *reservation,
                     tx,
+                    relayed,
                 });
             }
             Err(refused) => {
@@ -326,7 +329,18 @@ impl Run {
             held.tx
         };
         let body = self.txs[tx].clone();
-        let (_, step) = self.bench.submit(held.id, &body);
+        // A relayed fetch's caller leases the body as it arrives. Rarely,
+        // the lease falls short of the body, or there is none.
+        let size = u64::try_from(body.real.transaction.size()).expect("a test body fits u64");
+        let lease = match pick(&mut self.rng, 16) {
+            0 => None,
+            1 => Some(size - 1),
+            _ => Some(size),
+        };
+        if held.relayed && lease != Some(size) {
+            self.bench.tracker.saw("submitted past its lease");
+        }
+        let (_, step) = self.bench.submit_leased(held.id, &body, None, lease);
         self.took("submit", &step);
     }
 
@@ -545,6 +559,7 @@ impl Run {
             "the drain verifies again everything a reset took out"
         );
         self.bench.tracker.every_submission_is_answered();
+        self.bench.tracker.every_tx_lease_ended();
     }
 }
 
@@ -629,6 +644,8 @@ fn random_runs_keep_the_invariants_and_drain() {
             "unreserved Inactive",
             "unreserved NoRoom",
             "unreserved NoRoom relayed",
+            "submitted past its lease",
+            "end tx lease",
         ] {
             assert!(
                 seen.get(kind).is_some_and(|count| *count > 0),

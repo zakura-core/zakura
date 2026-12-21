@@ -73,6 +73,7 @@ pub(super) const EXPECTED: &[&str] = &[
     "bpv1-close-1",
     "bpv1-close-2",
     "meta:envelope",
+    "meta:compact-bound",
     "part:verified",
     "part:refused",
     "queue:round-trip",
@@ -254,6 +255,9 @@ pub fn replay_bpv1_wire_bytes(
                     }
                 }
                 Ok(_) => Ok(()),
+                Err(WireError::OutOfRange("compact extent")) => {
+                    Err(Bpv1CloseRow::Row4BadMetaOrCommitment)
+                }
                 Err(WireError::ReservedFlags(_)) => Err(Bpv1CloseRow::Row1FrameHeader),
                 Err(_) => Err(Bpv1CloseRow::Row2Decode),
             };
@@ -303,6 +307,25 @@ fn check_meta(input: &PeerInput, frame: &Frame, reached: &mut Reached) {
         "{WIRE}: a non-HeaderMeta frame became metadata"
     );
     reached.hit("meta:envelope");
+    if envelope.compact.is_some()
+        && Profile::W2
+            .validate_coding(
+                &envelope.coding,
+                envelope.header_bytes.len(),
+                envelope.binding.coinbase.len(),
+            )
+            .is_ok()
+    {
+        let network = super::chain::regtest_nu7();
+        if crate::zakura::bpv1::service::verify_envelope_commitment(
+            &network,
+            zakura_chain::block::Height(1),
+            network.genesis_hash().0,
+            &envelope,
+        ) {
+            reached.hit("meta:compact-bound");
+        }
+    }
 }
 
 /// A `Part` frame proves under the honest layout only as the honest part of

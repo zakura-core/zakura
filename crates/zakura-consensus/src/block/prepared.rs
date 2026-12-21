@@ -159,9 +159,12 @@ impl PreparedCandidateCache {
     pub(super) fn insert(
         &self,
         source: PreparedCandidateSource,
-        prepared: SemanticallyVerifiedBlock,
+        mut prepared: SemanticallyVerifiedBlock,
         network: &Network,
     ) -> InsertOutcome {
+        // The cache excludes parent scripts from its byte budget. A cache
+        // hit can read the inputs again during contextual validation.
+        prepared.parent_utxos = Arc::default();
         let key = CandidateKey::of(prepared.block.header(), network);
         let size = retained_size(&prepared);
         let mut cache = self.lock();
@@ -334,6 +337,22 @@ mod tests {
             SemanticallyVerifiedBlock::from(Arc::new(block.clone())),
             network,
         )
+    }
+
+    #[test]
+    fn cached_candidates_release_parent_inputs() {
+        let cache = PreparedCandidateCache::default();
+        let prepared = SemanticallyVerifiedBlock::from(Arc::new(test_block()));
+        let inputs = Arc::downgrade(&prepared.parent_utxos);
+        assert_eq!(
+            cache.insert(
+                PreparedCandidateSource::ServerTemplate,
+                prepared,
+                &Network::Mainnet
+            ),
+            InsertOutcome::Inserted
+        );
+        assert!(inputs.upgrade().is_none());
     }
 
     /// An owned block matches the candidate its shared copy prepared, and the lookup borrows it

@@ -78,7 +78,7 @@ use crate::zakura::{
             BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult, MetaEnvelope,
             PartProofKey, PullPeerState, VerifierVerdict, WorkId,
         },
-        codec::{decode_and_check_stripe, encode_body, EncodedBody},
+        codec::{decode_and_check_stripe, encode_body, CoderPool, EncodedBody, COLUMNS},
         commitment::coinbase_paths,
         config::{HavePacing, ZakuraBpv1Config},
         paths::PathEstimate,
@@ -107,6 +107,9 @@ use crate::zakura::{
     wire_codec::encode_frame,
     Frame,
 };
+
+/// The coders the mesh's stripe jobs share.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 /// The block a `HeaderMeta` names.
 fn header_meta_block(message: &Bpv1Message) -> block::Hash {
@@ -178,6 +181,10 @@ struct Session {
 
 /// Shell work a node's machines started and the input completes.
 enum Job {
+    Compact {
+        work_id: WorkId,
+        parts: Vec<crate::zakura::bpv1::VerifiedPart>,
+    },
     Header {
         work_id: WorkId,
         block_id: block::Hash,
@@ -555,6 +562,16 @@ impl Mesh {
         }
         let job = jobs.remove(usize::from(b) % jobs.len());
         match job {
+            Job::Compact { work_id, parts } => {
+                self.step_table(
+                    node,
+                    BlockInput::CompactDone {
+                        work_id,
+                        parts: if local_failure { vec![] } else { parts },
+                        peer_states: self.peer_states(node),
+                    },
+                );
+            }
             Job::Header { work_id, block_id } => {
                 let result = match self.solved.iter().find(|s| s.id == block_id) {
                     _ if local_failure => HeaderAdmissionResult::LocalError,
@@ -618,7 +635,8 @@ impl Mesh {
                 let result = if local_failure {
                     Err(())
                 } else {
-                    decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
+                    decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
+                        .map_err(|_| ())
                 };
                 self.step_table(
                     node,
@@ -686,10 +704,28 @@ impl Mesh {
                 let planned = &self.planned[block];
                 let encoded = encode_body(&self.profile, &planned.body, planned.tx_count)
                     .expect("a planned body fits both profiles");
+                let ids = planned
+                    .txs
+                    .iter()
+                    .map(|tx| tx.unmined_id())
+                    .collect::<Vec<_>>();
+                let lengths = planned
+                    .txs
+                    .iter()
+                    .map(|tx| u32::try_from(tx.zcash_serialized_size()).unwrap())
+                    .collect::<Vec<_>>();
+                let compact = (ids.len() >= 2)
+                    .then(|| {
+                        crate::zakura::bpv1::compact::Compact::prepare(&encoded, &ids, &lengths)
+                    })
+                    .flatten();
                 self.step_proposer(ProposerInput::EncodeDone {
                     work_id,
                     encoded,
-                    paths: TemplatePaths::default(),
+                    paths: TemplatePaths {
+                        compact,
+                        ..TemplatePaths::default()
+                    },
                 });
             }
         }
@@ -1598,6 +1634,25 @@ impl Mesh {
                 height,
                 envelope,
             },
+            BlockOutput::StartCompact {
+                work_id,
+                coding,
+                part_root,
+                compact,
+            } => {
+                let pool = self
+                    .planned
+                    .iter()
+                    .flat_map(|block| block.txs.iter())
+                    .step_by(node.max(1))
+                    .map(zakura_chain::transaction::UnminedTx::from)
+                    .collect::<Vec<_>>();
+                let matches = compact.lookup(&coding, &part_root, pool.iter());
+                Job::Compact {
+                    work_id,
+                    parts: compact.rebuild(&coding, &part_root, matches),
+                }
+            }
             BlockOutput::StartStripeJob {
                 work_id,
                 block_id,

@@ -43,8 +43,20 @@ use super::{mock_transparent_transfer, TestVerifier};
 /// The height at which [`network`] activates NU8.
 pub(super) const NU8_HEIGHT: Height = Height(13);
 
+/// The height at which [`network_with_nu9`] activates NU9.
+const NU9_HEIGHT: Height = Height(14);
+
 /// A network that activates every upgrade by height 12, and NU8 at [`NU8_HEIGHT`].
 pub(super) fn network() -> Network {
+    network_activating_nu9_at(None)
+}
+
+/// Like [`network`], and activates NU9 at [`NU9_HEIGHT`].
+fn network_with_nu9() -> Network {
+    network_activating_nu9_at(Some(NU9_HEIGHT))
+}
+
+fn network_activating_nu9_at(nu9: Option<Height>) -> Network {
     Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             before_overwinter: Some(1),
@@ -60,6 +72,7 @@ pub(super) fn network() -> Network {
             nu6_3: Some(11),
             nu7: Some(12),
             nu8: Some(NU8_HEIGHT.0),
+            nu9: nu9.map(|height| height.0),
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })
@@ -92,6 +105,7 @@ fn v7(
             value_deltas,
             coinbase,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     }
@@ -669,14 +683,26 @@ fn v7_is_valid_only_from_nu8() {
     );
 }
 
-/// Verifies `tx` as a transaction of a block at `height`, spending `known_utxos`.
+/// Verifies `tx` as a transaction of a block at `height` on [`network`], spending
+/// `known_utxos`.
 async fn verify_in_block(
     tx: Transaction,
     known_utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
     height: Height,
 ) -> Result<Option<Amount<NonNegative>>, TransactionError> {
+    verify_in_block_on(&network(), tx, known_utxos, height).await
+}
+
+/// Verifies `tx` as a transaction of a block at `height` on `network`, spending
+/// `known_utxos`.
+async fn verify_in_block_on(
+    network: &Network,
+    tx: Transaction,
+    known_utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    height: Height,
+) -> Result<Option<Amount<NonNegative>>, TransactionError> {
     let verifier = Verifier::new_for_tests(
-        &network(),
+        network,
         service_fn(|_| async { unreachable!("block transactions do not query the state") }),
     );
     let response = verifier
@@ -684,7 +710,7 @@ async fn verify_in_block(
             transaction_id: tx.unmined_id(),
             transaction: Arc::new(tx).into(),
             known_utxos: Arc::new(known_utxos),
-            parent_utxos: Arc::new(HashMap::new()),
+            parent_utxos: Arc::default(),
             known_outpoint_hashes: Arc::new(HashSet::new()),
             height,
             time: DateTime::<Utc>::MAX_UTC,
@@ -741,6 +767,56 @@ async fn verifier_rejects_v7_before_nu8() {
     );
 }
 
+/// A v7 transaction that commits to the NU9 branch ID is valid only in blocks where NU9
+/// is active, and from then on a transaction that commits to the NU8 branch ID is not.
+#[tokio::test]
+async fn verifier_accepts_the_nu9_branch_only_once_nu9_is_active() {
+    let _init_guard = zakura_test::init();
+    let network = network_with_nu9();
+    let last_nu8_height = (NU9_HEIGHT - 1).expect("NU9 activates above genesis");
+    assert_eq!(
+        NetworkUpgrade::current(&network, last_nu8_height),
+        NetworkUpgrade::Nu8
+    );
+    assert_eq!(
+        NetworkUpgrade::current(&network, NU9_HEIGHT),
+        NetworkUpgrade::Nu9
+    );
+
+    let transfer_on = |network_upgrade| {
+        let (input, output, known_utxos) =
+            mock_transparent_transfer(Height(1), true, 0, 10_000.try_into().expect("valid"));
+        let mut tx = v7(vec![input], vec![output], balanced_transfer_deltas(), None);
+        let Transaction::V7 {
+            network_upgrade: committed,
+            ..
+        } = &mut tx
+        else {
+            unreachable!("`v7` builds a v7 transaction");
+        };
+        *committed = network_upgrade;
+        (tx, known_utxos)
+    };
+
+    let (tx, known_utxos) = transfer_on(NetworkUpgrade::Nu9);
+    assert_eq!(
+        verify_in_block_on(&network, tx, known_utxos, last_nu8_height).await,
+        Err(TransactionError::WrongConsensusBranchId)
+    );
+
+    let (tx, known_utxos) = transfer_on(NetworkUpgrade::Nu9);
+    assert_eq!(
+        verify_in_block_on(&network, tx, known_utxos, NU9_HEIGHT).await,
+        Ok(Some(9_999.try_into().expect("valid")))
+    );
+
+    let (tx, known_utxos) = transfer_on(NetworkUpgrade::Nu8);
+    assert_eq!(
+        verify_in_block_on(&network, tx, known_utxos, NU9_HEIGHT).await,
+        Err(TransactionError::WrongConsensusBranchId)
+    );
+}
+
 /// A v7 transaction built by the `zcash_primitives` builder, with the outputs its
 /// transparent inputs spend.
 struct Signed {
@@ -762,7 +838,7 @@ fn orchard_spending_key() -> ::orchard::keys::SpendingKey {
     ::orchard::keys::SpendingKey::from_bytes([0; 32]).expect("valid spending key")
 }
 
-fn orchard_address() -> ::orchard::Address {
+pub(super) fn orchard_address() -> ::orchard::Address {
     ::orchard::keys::FullViewingKey::from(&orchard_spending_key()).address(
         ::orchard::keys::Diversifier::from_bytes([0; 11]),
         ::orchard::keys::Scope::External,
@@ -1241,7 +1317,7 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected_after_nu8() {
                 transaction_id: tx.unmined_id(),
                 transaction: tx.clone().into(),
                 known_utxos: Arc::new(HashMap::new()),
-                parent_utxos: Arc::new(HashMap::new()),
+                parent_utxos: Arc::default(),
                 known_outpoint_hashes: Arc::new(HashSet::new()),
                 height: NU8_HEIGHT,
                 time: DateTime::<Utc>::MAX_UTC,

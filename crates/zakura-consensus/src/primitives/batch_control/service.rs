@@ -21,6 +21,7 @@ use zakura_node_services::task::spawn_erased;
 use zakura_rt::task::JoinHandle;
 
 use super::RequestWeight;
+use crate::primitives::retained;
 
 use super::{
     future::ResponseFuture,
@@ -375,6 +376,10 @@ where
         // towards that span since the worker would have no way of entering it.
         let span = tracing::Span::current();
 
+        // The batch holds `request` until it ends, after the caller may have stopped waiting,
+        // so it takes the caller's hold with it.
+        let retained = retained();
+
         // If we've made it here, then a semaphore permit has already been
         // acquired, so we can freely allocate a oneshot.
         let (tx, rx) = oneshot::channel();
@@ -383,6 +388,7 @@ where
             request,
             tx,
             span,
+            retained,
             _permit,
         }) {
             Err(_) => ResponseFuture::failed(self.get_worker_error()),

@@ -63,6 +63,8 @@ struct BatchResult {
 
 /// A batch whose items have all been admitted to its validator.
 struct PreparedBatch {
+    // The blocking thread can outlive both the worker and its flush future.
+    holds: Vec<super::Hold>,
     validator: BatchValidator<'static>,
     checks: Vec<Result<(), BatchError>>,
 }
@@ -70,7 +72,7 @@ struct PreparedBatch {
 /// A batch still admitting items on a blocking thread.
 struct PendingBatch {
     /// Sends items to the blocking thread, which admits them in order.
-    items: mpsc::UnboundedSender<Item>,
+    items: mpsc::UnboundedSender<(Item, Option<super::Hold>)>,
     /// Finishes once `items` is dropped and every sent item is admitted.
     prepared: JoinHandle<PreparedBatch>,
     /// The number of items sent so far, which is the next item's index in `checks`.
@@ -466,7 +468,7 @@ fn lazy_verifier_for(network_upgrade: NetworkUpgrade) -> &'static LazyLock<Verif
         // restriction applies regardless of transaction version, so it cannot
         // be bypassed with a V5 transaction. The NU6.2 fixed key would both
         // reject honest NU6.3 proofs and fail to enforce this constraint.
-        Nu6_3 | Nu7 | Nu8 => &VERIFIER_NU6_3_ONWARD,
+        Nu6_3 | Nu7 | Nu8 | Nu9 => &VERIFIER_NU6_3_ONWARD,
 
         // `ZFuture` is post-NU6.3 and inherits the NU6.3 circuit. Keep the
         // cfg-gated arm explicit so a future upgrade cannot silently fall back
@@ -570,9 +572,14 @@ impl Verifier {
         // Correctness: Do CPU-intensive work on a dedicated thread, to avoid blocking other futures.
         let start = std::time::Instant::now();
         let result = match prepared.await {
-            Ok(PreparedBatch { validator, checks }) => spawn_fifo(move || BatchResult {
+            Ok(PreparedBatch {
+                validator,
                 checks,
-                valid: validator.validate(thread_rng()),
+                holds,
+            }) => spawn_fifo(move || {
+                let valid = validator.validate(thread_rng());
+                drop(holds);
+                BatchResult { checks, valid }
             })
             .await
             .ok(),
@@ -634,12 +641,18 @@ impl Service<BatchControl<Item>> for Verifier {
                     let prepared = tokio::task::spawn_blocking(move || {
                         let mut validator = BatchValidator::new(vk);
                         let mut checks = Vec::new();
-                        while let Some(item) = rx.blocking_recv() {
+                        let mut holds = Vec::new();
+                        while let Some((item, hold)) = rx.blocking_recv() {
+                            holds.extend(hold);
                             // A bundle the key can't verify is rejected alone, without joining
                             // the batch.
                             checks.push(validator.queue(item));
                         }
-                        PreparedBatch { validator, checks }
+                        PreparedBatch {
+                            validator,
+                            checks,
+                            holds,
+                        }
                     });
                     PendingBatch {
                         items,
@@ -650,7 +663,7 @@ impl Service<BatchControl<Item>> for Verifier {
                 let index = batch.len;
                 batch.len += 1;
                 // If the preparation thread failed, the flush reports that to every item.
-                let _ = batch.items.send(item);
+                let _ = batch.items.send((item, super::retained()));
                 let mut rx = self.tx.subscribe();
                 Box::pin(async move {
                     match rx.changed().await {

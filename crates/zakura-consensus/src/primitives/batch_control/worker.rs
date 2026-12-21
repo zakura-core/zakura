@@ -1,6 +1,8 @@
 //! Batch worker item handling and run loop implementation.
 
 use std::{
+    future::Future,
+    mem,
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -20,6 +22,7 @@ use tower::{Service, ServiceExt};
 use tracing::Instrument;
 
 use super::RequestWeight;
+use crate::primitives::{retaining, Hold};
 
 use super::{
     error::{Closed, ServiceError},
@@ -48,10 +51,18 @@ where
     rx: mpsc::UnboundedReceiver<Message<Request, T::Future>>,
 
     /// The wrapped service that processes batches.
-    service: T,
+    /// The worker takes it on drop so the final flush can inherit pending holds.
+    service: Option<T>,
 
     /// The total weight of pending requests sent to `service`, since the last batch flush.
     pending_items_weight: usize,
+
+    /// The holds of the callers whose items are in the pending batch.
+    ///
+    /// The inner service holds each item, and memory derived from it, until the batch that
+    /// verifies it ends, whether or not its caller still waits. So that batch keeps these holds
+    /// until it ends. See [`retaining`].
+    pending_holds: Vec<Hold>,
 
     /// The timer for the pending batch, if it has any items.
     ///
@@ -118,8 +129,9 @@ where
 
         let worker = Worker {
             rx,
-            service,
+            service: Some(service),
             pending_items_weight: 0,
+            pending_holds: Vec::new(),
             pending_batch_timer: None,
             concurrent_batches: FuturesUnordered::new(),
             failed: None,
@@ -134,7 +146,15 @@ where
     }
 
     /// Process a single worker request.
-    async fn process_req(&mut self, req: Request, tx: message::Tx<T::Future>) {
+    ///
+    /// `retained` is the hold of the caller that sent `req`. The pending batch keeps it once it
+    /// takes `req`.
+    async fn process_req(
+        &mut self,
+        req: Request,
+        tx: message::Tx<T::Future>,
+        retained: Option<Hold>,
+    ) {
         if let Some(ref error) = self.failed {
             tracing::trace!(
                 ?error,
@@ -144,7 +164,13 @@ where
             return;
         }
 
-        match self.service.ready().await {
+        match self
+            .service
+            .as_mut()
+            .expect("only Drop takes the service")
+            .ready()
+            .await
+        {
             Ok(svc) => {
                 // Floor each item at weight 1 so `pending_items_weight == 0` always
                 // means "no queued items": a zero-weight item must still start the
@@ -159,7 +185,13 @@ where
                 self.pending_items_weight = self
                     .pending_items_weight
                     .saturating_add(req.request_weight().max(1));
-                let rsp = svc.call(req.into());
+                // Halo2 starts preparing items before the worker flushes the batch.
+                let call = || svc.call(req.into());
+                let rsp = match &retained {
+                    Some(hold) => super::super::RETAINED.sync_scope(hold.clone(), call),
+                    None => call(),
+                };
+                self.pending_holds.extend(retained);
                 let _ = tx.send(Ok(rsp));
             }
             Err(e) => {
@@ -189,10 +221,18 @@ where
             return;
         }
 
-        match self.service.ready().await {
+        match self
+            .service
+            .as_mut()
+            .expect("only Drop takes the service")
+            .ready()
+            .await
+        {
             Ok(ready_service) => {
                 let flush_future = ready_service.call(BatchControl::Flush);
-                self.concurrent_batches.push(flush_future.boxed());
+                let holds = mem::take(&mut self.pending_holds);
+                self.concurrent_batches
+                    .push(keeping_holds(holds, flush_future));
 
                 // Now we have an empty batch.
                 self.pending_items_weight = 0;
@@ -255,6 +295,7 @@ where
                         request,
                         tx,
                         span,
+                        retained,
                         ..
                     }) => {
                         tracing::trace!(
@@ -266,7 +307,7 @@ where
 
                         let is_new_batch = self.pending_items_weight == 0;
 
-                        self.process_req(request, tx)
+                        self.process_req(request, tx, retained)
                             // Apply the provided span to request processing.
                             .instrument(span)
                             .await;
@@ -367,6 +408,22 @@ where
     }
 }
 
+/// Returns `batch`, which keeps `holds` until it ends.
+///
+/// `batch` runs inside [`retaining`], so each Rayon task it starts keeps `holds` too, even if
+/// `batch` is dropped first.
+fn keeping_holds<F>(holds: Vec<Hold>, batch: F) -> BoxFuture<'static, F::Output>
+where
+    F: Future + Send + 'static,
+{
+    if holds.is_empty() {
+        // No caller in this batch funds its items through a hold.
+        return batch.boxed();
+    }
+
+    retaining(Arc::new(holds), batch).boxed()
+}
+
 impl ErrorHandle {
     pub(crate) fn get_error_on_closed(&self) -> super::BoxError {
         self.inner
@@ -410,6 +467,15 @@ where
             if let Message::Item { tx, .. } = msg {
                 let _ = tx.send(Err(self.failed.as_ref().expect("just set failed").clone()));
             }
+        }
+
+        // Verifiers flush pending items on drop. Pass their holds to the detached work.
+        let service = self.service.take();
+        if self.pending_holds.is_empty() {
+            drop(service);
+        } else {
+            let holds = mem::take(&mut self.pending_holds);
+            super::super::RETAINED.sync_scope(Arc::new(holds), || drop(service));
         }
 
         // Clear any finished batches, ignoring any errors.

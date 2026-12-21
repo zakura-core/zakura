@@ -40,7 +40,7 @@ pub enum Bpv1CloseRow {
     /// `bpv1-close-3`: `HeaderMeta` whose header headerchain classifies as peer-invalid,
     /// or whose proof of work fails while its parent is unknown.
     Row3InvalidHeader = 3,
-    /// `bpv1-close-4`: `HeaderMeta` layout mismatch or failed coinbase
+    /// `bpv1-close-4`: `HeaderMeta` layout or compact tree mismatch, or failed coinbase
     /// commitment. It closes every session whose copy equals the failing
     /// envelope, and no session whose copy differs.
     Row4BadMetaOrCommitment = 4,

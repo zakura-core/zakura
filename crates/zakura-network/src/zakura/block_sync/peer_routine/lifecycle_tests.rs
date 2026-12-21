@@ -68,7 +68,7 @@ async fn a_closed_sequencer_refuses_admission_without_settling() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_session_cleanup_leaves_the_replacement_request() {
     let budget = ByteBudget::new(1_000_000);
-    let work = Arc::new(WorkQueue::new(block::Height(0), budget.clone()));
+    let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget.clone()));
     work.extend(
         super::super::test_work_scope(),
         [(
@@ -78,7 +78,8 @@ async fn a_stale_session_cleanup_leaves_the_replacement_request() {
         )],
     );
     let registry = Arc::new(PeerRegistry::new());
-    let (_view_tx, view_rx) = watch::channel(initial_view(genesis_frontiers()));
+    let (_view_tx, view_rx) =
+        watch::channel(initial_view(genesis_frontiers(), &Default::default()));
     let (mut old, _old_outbound) = shared_floor_routine(7, &work, &registry, view_rx.clone());
     old.try_fill();
     let old_owner = work.owner_for_height(block::Height(1)).unwrap();
@@ -143,7 +144,7 @@ async fn a_reset_before_writer_start_skips_the_published_request() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_reset_that_clears_the_probe_cap_republishes_free_slots() {
     let budget = ByteBudget::new(1_000_000);
-    let work = Arc::new(WorkQueue::new(block::Height(0), budget));
+    let work = Arc::new(WorkQueue::with_test_pool(block::Height(0), budget));
     work.extend(
         super::super::test_work_scope(),
         [(
@@ -153,7 +154,7 @@ async fn a_reset_that_clears_the_probe_cap_republishes_free_slots() {
         )],
     );
     let registry = Arc::new(PeerRegistry::new());
-    let (view_tx, view_rx) = watch::channel(initial_view(genesis_frontiers()));
+    let (view_tx, view_rx) = watch::channel(initial_view(genesis_frontiers(), &Default::default()));
     let (mut routine, _outbound) = shared_floor_routine(7, &work, &registry, view_rx);
     assert_eq!(routine.try_fill().sent, 1);
     assert!(
@@ -213,6 +214,52 @@ async fn a_late_body_that_clears_the_probe_cap_republishes_free_slots() {
     );
 }
 
+/// A routine parked on its sequencer handoff can't fill, so the park ends its
+/// memory wait (rule 3, `02 §5`). A handoff that doesn't park keeps it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_parked_handoff_ends_the_memory_wait() {
+    use crate::zakura::memory::Consumer;
+    for parks in [false, true] {
+        let Probe {
+            mut routine,
+            mut outbound,
+            blocks,
+            ..
+        } = probe(1);
+        routine.try_fill();
+        outbound.recv().await.unwrap();
+        let pool = routine.io.memory_pool.clone();
+        let waiting = || pool.snapshot().consumers[Consumer::BlockSync.index()].waiting;
+        routine.io.pool_wait = Some((
+            Consumer::BlockSync,
+            Some(pool.wait_token(Consumer::BlockSync)),
+        ));
+        let (sender, _receiver) = mpsc::channel(1);
+        let slot = sender.clone().reserve_owned().await.unwrap();
+        routine.io.sequencer_input = sender;
+        if !parks {
+            drop(slot);
+            deliver(&mut routine, BlockSyncMessage::Block(blocks[0].clone())).await;
+            assert_eq!(routine.io.pool_wait_consumer(), Some(Consumer::BlockSync));
+            assert!(waiting(), "a handoff that didn't park keeps the wait");
+            continue;
+        }
+        let frame = BlockSyncMessage::Block(blocks[0].clone())
+            .encode_frame()
+            .unwrap();
+        let mut guard = block_sync_guard();
+        let mut handoff = Box::pin(routine.handle_frame(&mut guard, frame));
+        assert!(futures::poll!(&mut handoff).is_pending());
+        assert!(!waiting(), "a parked routine doesn't wait on the pool");
+        drop(slot);
+        tokio::time::timeout(Duration::from_secs(1), handoff)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(routine.io.pool_wait_consumer(), None);
+    }
+}
+
 /// How a body waiting for its sequencer slot stops waiting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaitEnd {
@@ -254,7 +301,7 @@ async fn receipt_waits_for_admission_before_settlement() {
         let work = routine.io.work.clone();
         let charge = work.reserved_bytes();
         assert!(charge > 0);
-        let unrelated = budget.reserve_owned(17).unwrap();
+        let unrelated = budget.charge_owned(17).unwrap();
         let (sender, mut receiver) = mpsc::channel(1);
         let slot = sender.clone().reserve_owned().await.unwrap();
         routine.io.sequencer_input = sender;
@@ -397,7 +444,7 @@ async fn receipt_keeps_funding_until_the_production_send_completes() {
         }
         let charge = routine.io.work.reserved_bytes();
         assert!(charge > 0);
-        let unrelated = budget.reserve_owned(17).unwrap();
+        let unrelated = budget.charge_owned(17).unwrap();
         let (sender, mut receiver) = mpsc::channel(1);
         routine.io.sequencer_input = sender;
         let resident = routine.io.sequencer_input_bytes.clone();

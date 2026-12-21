@@ -1894,6 +1894,15 @@ impl ReadStateService {
     pub fn log_db_metrics(&self) {
         self.db.print_db_metrics();
     }
+
+    /// Returns a clone whose read results hold at most `cap` bytes of the shared
+    /// read limit and refuse past it, so its readers cannot take the rest of the
+    /// limit from other clones' readers.
+    pub fn with_capped_read_memory(&self, cap: std::num::NonZeroU64) -> Self {
+        let mut service = self.clone();
+        service.db = self.db.with_capped_read_memory(cap);
+        service
+    }
 }
 
 impl Service<Request> for StateService {
@@ -2827,7 +2836,7 @@ where
             .finalized_tip_height()
             .is_some_and(|finalized_tip| height <= finalized_tip)
         {
-            finalized_state::serve_block_roots(db, height..=height)?
+            finalized_state::serve_block_roots(db, height..=height)
                 .into_iter()
                 .next()
         } else if let Some(chain) = chain
@@ -2951,6 +2960,7 @@ impl Service<ReadRequest> for ReadStateService {
     #[instrument(name = "read_state", level = "debug", skip(self, req))]
     fn call(&mut self, req: ReadRequest) -> Self::Future {
         req.count_metric();
+        self.db.publish_read_memory_metrics();
         let timer = CodeTimer::start_desc(req.variant_name());
         let span = Span::current();
         let timed_span = TimedSpan::new(timer, span);
@@ -3191,13 +3201,6 @@ impl Service<ReadRequest> for ReadStateService {
                     parent,
                     &outpoints,
                 );
-                // Finalization can remove an output spent after `parent`,
-                // or move `parent` from a non-finalized chain into the database.
-                let inputs = if state.db.finalized_tip_height() == Some(finalized_tip.0) {
-                    inputs
-                } else {
-                    ParentInputs::Inconclusive
-                };
                 Ok(ReadResponse::ParentInputs(inputs))
             }
 

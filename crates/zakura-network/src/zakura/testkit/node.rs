@@ -546,12 +546,15 @@ impl ZakuraTestNodeBuilder {
             advertised_services,
             &handshake_config,
             self.limits.max_connections,
+            self.limits.total_connections(),
             0,
             supervisor.subscribe(),
         )?;
 
         let mut header_sync_handle = None;
         let mut header_sync_actions = None;
+        // One memory for the node's block-sync reactor and service.
+        let block_sync_memory = crate::zakura::BlockSyncMemory::for_tests();
         let mut block_sync_handle = None;
         let mut block_sync_actions = None;
         let mut header_sync_tasks = Vec::new();
@@ -564,6 +567,7 @@ impl ZakuraTestNodeBuilder {
                 verified_block_tip_hash,
                 state_driver,
             } = header_sync;
+            let checkpoints = network.checkpoint_list();
             let mut startup = HeaderSyncStartup::new(
                 network,
                 anchor,
@@ -643,7 +647,9 @@ impl ZakuraTestNodeBuilder {
                     .decoded_block_pool(10_000)
                     .expect("fixture decoded allowance fits"),
                 self.block_sync_config.clone(),
-            );
+                block_sync_memory.clone(),
+            )
+            .with_checkpoints(checkpoints);
             // Block sync schedules body work only under committed authority.
             startup.committed_views =
                 Some(startup_committed_view(block_frontiers, block_header_tip));
@@ -687,6 +693,7 @@ impl ZakuraTestNodeBuilder {
             header_sync,
             block_sync_handle.clone(),
             self.block_sync_config.clone(),
+            block_sync_memory,
             Some(base_service),
             discovery_service,
             None,

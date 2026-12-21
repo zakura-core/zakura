@@ -32,12 +32,12 @@ fn shares() -> ReactorShares {
         kinds: vec![(
             HEADERS.kind,
             ReactorBudget {
-                receive: 20,
+                receive: ReceiveBudget::unsolicited_only(20),
                 output: 1024,
             },
         )],
         other: ReactorBudget {
-            receive: 30,
+            receive: ReceiveBudget::unsolicited_only(30),
             output: 2048,
         },
     }
@@ -140,13 +140,15 @@ fn a_full_kind_leaves_other_kinds_and_connections_free() {
     assert_eq!(node.owners().counts(), OwnerCounts::default());
 }
 
-/// A connection gates only the kinds it negotiated, and its receive window is
-/// the handshake share plus each of those kinds' receive shares.
+/// A connection gates only its negotiated kinds. Its receive window reserves
+/// the handshake share while one stream uses its full allowance.
 #[test]
-fn a_connection_window_sums_its_negotiated_kinds() {
+fn a_connection_window_reserves_credit_beside_one_full_stream() {
     let node = node();
     let headers_only = node.connection(HEADERS.capability);
-    assert_eq!(headers_only.receive_window(), 100 + 20);
+    assert_eq!(headers_only.receive_window(), 100 + 30);
+    // The pool grants only unsolicited bytes before a request leases more.
+    assert_eq!(headers_only.base_receive_window(), 100 + 20);
     assert!(headers_only
         .stream(BLOCKS.kind, headers_only.owner())
         .is_none());
@@ -167,7 +169,7 @@ fn quic_shares_keep_the_configured_windows() {
     let shares = ReactorShares::from_quic(&quic);
     assert_eq!(
         shares.control_receive_bytes,
-        u64::from(quic.receive_window_bytes)
+        u64::from(quic.receive_window())
     );
     assert_eq!(
         shares.stream_receive_window(),
@@ -176,7 +178,7 @@ fn quic_shares_keep_the_configured_windows() {
     assert_eq!(shares.share(7).output, DEFAULT_REACTOR_OUTPUT_BYTES);
     assert_eq!(
         shares.receive_window([5, 6]),
-        u64::from(quic.receive_window_bytes) + 2 * u64::from(quic.stream_receive_window_bytes)
+        u64::from(quic.receive_window()) + 2 * u64::from(quic.stream_receive_window_bytes)
     );
 }
 
@@ -185,7 +187,7 @@ fn quic_shares_keep_the_configured_windows() {
 fn an_output_share_below_its_largest_frame_is_refused() {
     let small = ReactorShares {
         other: ReactorBudget {
-            receive: 20,
+            receive: ReceiveBudget::unsolicited_only(20),
             output: 19,
         },
         ..shares()
@@ -200,7 +202,7 @@ fn an_output_share_below_its_largest_frame_is_refused() {
 fn a_receive_share_below_its_largest_frame_is_refused() {
     let small = ReactorShares {
         other: ReactorBudget {
-            receive: 19,
+            receive: ReceiveBudget::unsolicited_only(19),
             output: 20,
         },
         ..shares()
@@ -213,28 +215,31 @@ fn the_envelope_sums_the_shares_of_every_connection() {
     let envelope = ResourceEnvelope::new(TransportLimits {
         max_open_streams: 1024,
         control_receive_bytes: 32 * MIB,
+        admitted_receive_bytes: 32 * MIB + 64 * MIB,
         connection_shares: ReactorBudget {
-            receive: 48 * MIB,
+            receive: ReceiveBudget::unsolicited_only(48 * MIB),
             output: 96 * MIB,
         },
         send_window: 16 * MIB,
+        handshake_send_window: 64 * 1024,
         max_connections: 256,
         max_pending_handshakes: 32,
     });
     assert_eq!(envelope.connection_raw_bytes, 48 * MIB);
     assert_eq!(envelope.connection_output_bytes, 96 * MIB);
-    assert_eq!(envelope.node_raw_bytes, 256 * 48 * MIB);
     assert_eq!(envelope.node_output_bytes, 256 * 96 * MIB);
     assert_eq!(envelope.request_executions, 256 * 1024);
     assert_eq!(
         envelope.transport_credit_bytes,
-        u128::from(256 * (32 + 48 + 16) * MIB + 32 * (32 + 16) * MIB)
+        u128::from(256 * (32 + 64 + 16) * MIB + 32 * (32 * MIB + 64 * 1024))
+    );
+    assert_eq!(
+        envelope.retained_frame_bytes(),
+        u128::from(envelope.node_output_bytes),
     );
     assert_eq!(
         envelope.transport_memory_bytes(),
-        u128::from(envelope.node_raw_bytes)
-            + u128::from(envelope.node_output_bytes)
-            + envelope.transport_credit_bytes,
+        u128::from(envelope.node_output_bytes) + envelope.transport_credit_bytes,
     );
 }
 
@@ -260,11 +265,11 @@ async fn shrinking_a_reservation_frees_room_for_a_waiter() {
     assert_eq!(budget.granted(), 0);
 }
 
-/// The peer memory budget funds every admitted connection's whole window at the
+/// The node's QUIC term counts every admitted connection's whole window at the
 /// default shares, its send window, every handshake, and the socket queue. The
-/// transport envelope's QUIC term is the budget's charge without the socket.
+/// transport envelope's QUIC term is that charge without the socket.
 #[test]
-fn the_peer_memory_budget_funds_the_whole_windows() {
+fn the_quic_term_counts_the_whole_windows() {
     let config = crate::Config::default();
     let limits = crate::zakura::ZakuraLocalLimits::from_config(&config);
     let shares = limits.reactor_shares();
@@ -278,8 +283,6 @@ fn the_peer_memory_budget_funds_the_whole_windows() {
         envelope.transport_credit_bytes + u128::from(zakura_quic::SOCKET_DATAGRAM_QUEUE_BYTES),
         quic
     );
-    let budget = u128::from(crate::zakura::DEFAULT_ZAKURA_PEER_MEMORY_BUDGET_BYTES);
-    assert!(quic <= budget, "{quic} of {budget}");
 }
 
 #[derive(Debug, Clone)]

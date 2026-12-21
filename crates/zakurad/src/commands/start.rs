@@ -1156,33 +1156,30 @@ impl StartCmd {
 
         let advertised_services = Self::advertised_services(&config);
 
-        // The pool is chosen once, at startup. `tx-relay` needs the pool
-        // core's port before the network starts, so it is built here and
-        // handed to the core below. The endpoint starts `tx-relay` once it
-        // has built the memory pool its fetches lease from.
+        // Transaction relay and BPv1 share the core port. Register both
+        // services before network startup and attach the core below.
         let v2_p2p = config.network.v2_p2p();
         let pool_implementation = config.mempool.implementation.resolve(v2_p2p);
-        let mut tx_relay = None;
-        // The service is registered on the v2 endpoint, which a legacy-only
-        // stack never starts.
-        let tx_relay_port = if config.network.zakura.tx_relay.enabled && v2_p2p {
-            if pool_implementation == mempool::config::Implementation::Core {
-                let port = mempool::core::TxRelayPort::new(config.mempool.max_transaction_bytes);
-                tx_relay = Some(zakura_network::zakura::TxRelayStartup {
-                    pool: port.handle(),
-                    may_cool: port.may_cool(),
-                    config: config.network.zakura.tx_relay.clone(),
-                    unconditional: config.network.unconditional_peers.clone(),
-                });
-                Some(port)
-            } else {
-                // `tx-relay` is on by default, so this is the `classic` rollback.
-                info!("tx-relay runs only with the pool core, so it stays off");
-                None
-            }
-        } else {
-            None
-        };
+        let pool_port = (v2_p2p
+            && pool_implementation == mempool::config::Implementation::Core
+            && (config.network.zakura.tx_relay.enabled || config.network.zakura.bpv1.enabled))
+            .then(|| mempool::core::TxRelayPort::new(config.mempool.max_transaction_bytes));
+        if v2_p2p
+            && config.network.zakura.bpv1.enabled
+            && config.network.zakura.bpv1.compact_reuse
+            && pool_port.is_none()
+        {
+            warn!("BPv1 compact reuse needs the core mempool. BPv1 will fetch parts from peers.");
+        }
+        let tx_relay_port = pool_port
+            .as_ref()
+            .filter(|_| config.network.zakura.tx_relay.enabled);
+        let tx_relay = tx_relay_port.map(|port| zakura_network::zakura::TxRelayStartup {
+            pool: port.handle(),
+            may_cool: port.may_cool(),
+            config: config.network.zakura.tx_relay.clone(),
+            unconditional: config.network.unconditional_peers.clone(),
+        });
         if let Some(gap) = Self::transaction_relay_gap(&config, pool_implementation) {
             warn!("{gap}");
         }
@@ -1214,6 +1211,7 @@ impl StartCmd {
                         zakura_block_sync_handoff.clone(),
                     )),
                     driver_startup,
+                    pool_port.as_ref().map(|port| port.handle().reader()),
                     // Child token so disabling/shutting down BPv1 never shuts down the daemon.
                     shutdown.child_token(),
                 ))
@@ -1385,7 +1383,7 @@ impl StartCmd {
                         unconditional: config.network.unconditional_peers.clone(),
                     },
                     template_path_trace.clone(),
-                    tx_relay_port,
+                    pool_port,
                 );
                 (
                     parts.mempool,

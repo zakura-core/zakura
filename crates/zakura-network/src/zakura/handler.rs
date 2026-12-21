@@ -5198,7 +5198,13 @@ impl ZakuraProtocolHandler {
                     "stream_kind" => stream_kind,
                 )
                 .increment(1);
-                conn.trace_stream("rejected.unknown_kind", stream_id, Some(stream_kind));
+                conn.trace_unsupported_stream(
+                    stream_id,
+                    stream_kind,
+                    prelude.stream_kind,
+                    prelude.stream_version,
+                    accepted_capabilities,
+                );
                 #[cfg(any(test, zakura_sim))]
                 {
                     let rejection = super::handshake::PreludeRejection::UnknownKind;

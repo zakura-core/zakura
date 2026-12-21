@@ -120,6 +120,25 @@ impl ZakuraConnTrace {
         });
     }
 
+    pub(super) fn trace_unsupported_stream(
+        &self,
+        stream: u64,
+        label: &'static str,
+        kind: u16,
+        version: u16,
+        capabilities: u64,
+    ) {
+        self.trace.emit_event(|| {
+            let mut row = self
+                .stream_event("rejected.unknown_kind", stream)
+                .stream_kind(label);
+            row.wire_kind = Some(kind);
+            row.wire_version = Some(version);
+            row.accepted_capabilities = Some(capabilities);
+            row
+        });
+    }
+
     pub(super) fn trace_stream(
         &self,
         event: &'static str,
@@ -184,6 +203,12 @@ pub(super) struct HandlerTraceEvent<'a, const TABLE: u8> {
     direction: Option<&'static str>,
     stream_kind: Option<&'static str>,
     network: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wire_kind: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wire_version: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted_capabilities: Option<u64>,
 }
 
 impl<'a, const TABLE: u8> HandlerTraceEvent<'a, TABLE> {
@@ -203,6 +228,9 @@ impl<'a, const TABLE: u8> HandlerTraceEvent<'a, TABLE> {
             direction: None,
             stream_kind: None,
             network: None,
+            wire_kind: None,
+            wire_version: None,
+            accepted_capabilities: None,
         }
     }
 

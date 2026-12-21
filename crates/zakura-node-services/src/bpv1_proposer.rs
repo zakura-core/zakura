@@ -14,7 +14,7 @@ use zakura_chain::{
 };
 
 /// Exact null-data push payload length for a BPv1 coinbase commitment
-/// (`ASCII("BP") || 0x01 || C`, 35 bytes -> 37-byte `OP_RETURN` script ->
+/// (`ASCII("BP") || version || C`, 35 bytes -> 37-byte `OP_RETURN` script ->
 /// 46-byte serialized transparent output; decision-25).
 pub const BPV1_COMMITMENT_NULL_DATA_LEN: usize = 35;
 
@@ -33,7 +33,7 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
 
     /// Prepares (or reuses by body identity, `opt-8`) a BPv1 encoding for a
     /// post-NU7 mining template and returns the 35-byte `OP_RETURN` null-data
-    /// push payload (`ASCII("BP") || 0x01 || C`) to embed in a zero-value
+    /// push payload (`ASCII("BP") || version || C`) to embed in a zero-value
     /// transparent coinbase output.
     ///
     /// The commitment keeps `light_client_root`, which the block's
@@ -57,6 +57,24 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
         after_coinbase: &[UnminedTxId],
         body_after_coinbase: &[u8],
     ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]>;
+
+    /// The RPC serializer records one byte length for each ID in block order.
+    /// Proposers without compact support can ignore those lengths.
+    fn prepare_template_with_lengths(
+        &self,
+        light_client_root: [u8; 32],
+        height: Height,
+        after_coinbase: &[UnminedTxId],
+        _lengths: &[u32],
+        body_after_coinbase: &[u8],
+    ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]> {
+        self.prepare_template_commitment(
+            light_client_root,
+            height,
+            after_coinbase,
+            body_after_coinbase,
+        )
+    }
 
     /// Returns the payload [`Self::prepare_template_commitment`] would return
     /// for an empty template at `height`, without registering the body.

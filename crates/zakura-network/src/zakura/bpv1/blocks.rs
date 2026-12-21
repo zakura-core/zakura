@@ -343,6 +343,8 @@ pub struct MetaEnvelope {
     pub header_bytes: Vec<u8>,
     /// Coinbase transaction + commitment proofs.
     pub binding: CoinbaseBinding,
+    /// Shared compact extension for reconstruction and relay.
+    pub compact: Option<super::compact::Compact>,
     /// Validated body coding parameters.
     pub coding: Coding,
     /// Committed Merkle root of all coded parts.
@@ -353,13 +355,14 @@ pub struct MetaEnvelope {
 
 impl MetaEnvelope {
     /// Fixed charge for the envelope's small fields.
-    const FIXED_BYTES: usize = 128;
+    const FIXED_BYTES: usize = 160;
 
     /// The largest [`Self::estimated_bytes`] a decoded `HeaderMeta` yields.
     pub const MAX_ESTIMATED_BYTES: usize = W2_MAX_HEADER_BYTES
         + W2_MAX_COINBASE_BYTES
         + 2 * W2_MAX_COMMITMENT_PATH_DEPTH * 32
-        + Self::FIXED_BYTES;
+        + Self::FIXED_BYTES
+        + super::compact::MAX_BYTES;
 
     /// Approximate memory charge of this envelope against the pending-meta budget.
     pub fn estimated_bytes(&self) -> usize {
@@ -367,6 +370,7 @@ impl MetaEnvelope {
             + self.binding.coinbase.len()
             + (self.binding.txid_siblings.len() + self.binding.auth_siblings.len()) * 32
             + Self::FIXED_BYTES
+            + self.compact.as_ref().map_or(0, |data| data.0.len())
     }
 
     /// The `HeaderMeta` to forward. It is the same on every connection.
@@ -374,6 +378,7 @@ impl MetaEnvelope {
         Box::new(Bpv1Message::HeaderMeta {
             header: self.header_bytes.clone(),
             binding: self.binding.clone(),
+            compact: self.compact.clone(),
             coding: self.coding,
             part_root: self.part_root,
             proposer_node: self.proposer_node,
@@ -605,6 +610,15 @@ pub enum BlockInput {
         /// Snapshot of live peers' pull capacities for immediate re-plan.
         peer_states: Vec<PullPeerState>,
     },
+    /// A compact worker finished or skipped one snapshot.
+    CompactDone {
+        /// Admission that dispatched this job.
+        work_id: WorkId,
+        /// Source parts with ordinary inclusion proofs.
+        parts: Vec<VerifiedPart>,
+        /// Live pull capacity for replanning affected stripes.
+        peer_states: Vec<PullPeerState>,
+    },
     /// Verified part delivered by a peer (`bpv1-22`, `bpv1-23`, `decision-10`).
     ///
     /// The part's bytes must already be charged by [`BlockTable::charge_part`]
@@ -834,6 +848,17 @@ pub enum BlockOutput {
         /// Block hash.
         block_id: block::Hash,
     },
+    /// Try one pool snapshot after publishing admission.
+    StartCompact {
+        /// Admission that owns this work.
+        work_id: WorkId,
+        /// Admitted layout.
+        coding: Coding,
+        /// Admitted part root.
+        part_root: [u8; 32],
+        /// Authenticated hints.
+        compact: super::compact::Compact,
+    },
     /// Decode a stripe or re-check its encoding on a worker (`bpv1-41`, `decision-10`).
     ///
     /// Both kinds run the same decode and re-encode check; `Check` is the
@@ -947,6 +972,8 @@ pub enum BlockEvent {
         /// Block hash.
         block_id: block::Hash,
     },
+    /// A local proof won a slot without a network delivery.
+    CompactInstalled,
     /// Verified part arrived at `BlockTable`.
     PartInserted {
         /// Block hash.
@@ -1845,6 +1872,7 @@ struct Rescued {
 
 #[derive(Clone, Debug)]
 struct ActiveBlock {
+    compact_work: Option<WorkId>,
     /// The admitted `HeaderMeta`, stored once. Retirement drops its byte fields.
     meta: Box<MetaEnvelope>,
     height: u32,
@@ -1913,6 +1941,7 @@ impl ActiveBlock {
     ) -> Self {
         let coding = env.coding;
         Self {
+            compact_work: None,
             meta: env,
             height,
             as_proposer,
@@ -2031,6 +2060,8 @@ impl ActiveBlock {
         self.stored_charge = 0;
         self.regenerated_bytes = 0;
         self.meta.header_bytes = Vec::new();
+        self.meta.compact = None;
+        self.compact_work = None;
         self.meta.binding.coinbase = Vec::new();
         self.meta.binding.txid_siblings = Vec::new();
         self.meta.binding.auth_siblings = Vec::new();
@@ -2161,11 +2192,31 @@ fn alloc_work_id(counter: &mut u64) -> WorkId {
     id
 }
 
+// A retained source part owns its padded bytes and one hash per proof level.
+fn local_part_charge(coding: &Coding) -> u64 {
+    // A validated tree has at most W2_MAX_PROOF_DEPTH levels.
+    u64::from(coding.part_bytes) + 32 * coding.tree_depth() as u64
+}
+
+enum Delivery {
+    Peer {
+        from_peer: NodeId,
+        session_gen: u64,
+        auth: PartAuth,
+    },
+    Local {
+        charge: u64,
+    },
+}
+
 /// Pure node-wide BPv1 block coordinator.
 #[derive(Clone, Debug)]
 pub struct BlockTable {
     config: BlockConfig,
     next_work_id: u64,
+    // A separate scratch budget prevents a stalled job from starving network parts.
+    // Keep its charge until completion even if the block retires first.
+    compact_jobs: HashMap<WorkId, (block::Hash, u64)>,
     top: u32,
     /// Height of the verified tip. Metadata more than `PROPAGATION_DEPTH` above it belongs to
     /// block sync (`bpv1-76`).
@@ -2213,6 +2264,7 @@ impl BlockTable {
         Self {
             config,
             next_work_id: 1,
+            compact_jobs: HashMap::default(),
             top: 0,
             verified: 0,
             verified_hash: None,
@@ -2669,6 +2721,13 @@ impl BlockTable {
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
                 self.plan_freed(now, peer, own, &peer_states, step);
             }
+            BlockInput::CompactDone {
+                work_id,
+                parts,
+                peer_states,
+            } => {
+                self.install_compact(now, work_id, parts, &peer_states, step);
+            }
             BlockInput::InsertPart {
                 block_id,
                 part,
@@ -2679,7 +2738,17 @@ impl BlockTable {
             } => {
                 // A part frees its session's room whether or not it is stored.
                 let own = self
-                    .handle_insert_part(now, block_id, part, (from_peer, session_gen), auth, step)
+                    .handle_insert_part(
+                        now,
+                        block_id,
+                        part,
+                        Delivery::Peer {
+                            from_peer,
+                            session_gen,
+                            auth,
+                        },
+                        step,
+                    )
                     .map(|stripe| (block_id, stripe));
                 self.plan_freed(now, from_peer, own.as_slice(), &peer_states, step);
             }
@@ -3475,6 +3544,7 @@ impl BlockTable {
         step.outputs
             .push(BlockOutput::ExtendBodyClaim { block_id, deadline });
         step.outputs.push(BlockOutput::PublishAdmitted { admitted });
+        self.start_compact(block_id, step);
         // An empty body has no stripes, so the block assembles from
         // `HeaderMeta` alone and no part crosses the wire for it.
         self.maybe_assemble_and_verify(now, block_id, step);
@@ -4451,6 +4521,97 @@ impl BlockTable {
         }
     }
 
+    fn start_compact(&mut self, block_id: block::Hash, step: &mut BlockStep) {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        let Some(compact) = block.meta.compact.as_ref() else {
+            return;
+        };
+        let coding = block.meta.coding;
+        let charge = local_part_charge(&coding)
+            .saturating_mul(u64::from(coding.k))
+            .saturating_mul(u64::from(coding.stripes));
+        let used: u64 = self.compact_jobs.values().map(|(_, bytes)| bytes).sum();
+        if self.compact_jobs.len() >= self.config.max_concurrent_blocks
+            || charge > self.config.part_buffer_bytes.saturating_sub(used)
+        {
+            return;
+        }
+        let work_id = alloc_work_id(&mut self.next_work_id);
+        self.compact_jobs.insert(work_id, (block_id, charge));
+        block.compact_work = Some(work_id);
+        step.outputs.push(BlockOutput::StartCompact {
+            work_id,
+            coding,
+            part_root: block.meta.part_root,
+            compact: compact.clone(),
+        });
+    }
+
+    fn install_compact(
+        &mut self,
+        now: Instant,
+        work_id: WorkId,
+        parts: Vec<VerifiedPart>,
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let Some((block_id, _)) = self.compact_jobs.remove(&work_id) else {
+            return;
+        };
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        if block.compact_work != Some(work_id) {
+            return;
+        }
+        block.compact_work = None;
+        if block.phase != BlockPhase::Collecting || parts.is_empty() {
+            return;
+        }
+        let coding = block.meta.coding;
+        let charge = local_part_charge(&coding);
+        let mut room = self
+            .config
+            .part_buffer_bytes
+            .saturating_sub(self.part_buffer_bytes());
+        let mut affected = Vec::new();
+        for part in parts {
+            if room < charge {
+                break;
+            }
+            let Some((stripe, slot)) = coding.split_index(part.index()) else {
+                continue;
+            };
+            let block = &self.blocks[&block_id];
+            // A network winner or an in-flight decode already covers this slot.
+            let st = &block.stripes[stripe as usize];
+            if block.phase != BlockPhase::Collecting
+                || part.part_root() != block.meta.part_root
+                || slot >= coding.k
+                || st.held_count >= coding.k
+                || st.has(slot, coding.k)
+            {
+                continue;
+            }
+            room -= charge;
+            if let Some(stripe) =
+                self.handle_insert_part(now, block_id, part, Delivery::Local { charge }, step)
+            {
+                if affected.last() != Some(&stripe) {
+                    affected.push(stripe);
+                }
+            }
+        }
+        if !affected.is_empty() {
+            let mut room = self.pull_room(peer_states);
+            for stripe in affected {
+                self.plan_stripe(now, block_id, stripe, &mut room, step);
+            }
+        }
+    }
+
     /// Stores a delivered part. Returns the part's stripe when it still
     /// needs parts, to plan again.
     fn handle_insert_part(
@@ -4458,8 +4619,7 @@ impl BlockTable {
         now: Instant,
         block_id: block::Hash,
         part: VerifiedPart,
-        (from_peer, session_gen): (NodeId, u64),
-        auth: PartAuth,
+        delivery: Delivery,
         step: &mut BlockStep,
     ) -> Option<u32> {
         let index = part.index();
@@ -4469,7 +4629,14 @@ impl BlockTable {
             let block = self.blocks.get_mut(&block_id)?;
             // 03 §4: every peer part is charged before proof. Removing the charge
             // here releases it on every early return; storing the part keeps it.
-            let (charge, _) = block.take_charge((index, from_peer, session_gen))?;
+            let charge = match delivery {
+                Delivery::Peer {
+                    from_peer,
+                    session_gen,
+                    ..
+                } => block.take_charge((index, from_peer, session_gen))?.0,
+                Delivery::Local { charge } => charge,
+            };
             if matches!(block.phase, BlockPhase::Retired | BlockPhase::Fallback) {
                 return None;
             }
@@ -4481,23 +4648,31 @@ impl BlockTable {
             let coding = block.meta.coding;
             let (stripe, slot) = coding.split_index(index)?;
             let st = &mut block.stripes[stripe as usize];
-            let source = match auth {
-                PartAuth::Seed if st.pushed.contains(&slot) => PartSource::Seed,
-                PartAuth::Seed => PartSource::Direct,
-                PartAuth::Push => PartSource::Push,
-                PartAuth::Want(_) if st.repair_round > 0 => PartSource::Repair,
-                PartAuth::Want(_) => PartSource::Pull,
-            };
-            if !st.store(slot, coding.k, part) {
-                // bpv1-22: first valid copy wins; duplicate drops cleanly.
-                block.duplicates = block.duplicates.saturating_add(1);
+            let first = st.store(slot, coding.k, part);
+            if let Delivery::Peer {
+                from_peer, auth, ..
+            } = delivery
+            {
+                let source = match auth {
+                    PartAuth::Seed if st.pushed.contains(&slot) => PartSource::Seed,
+                    PartAuth::Seed => PartSource::Direct,
+                    PartAuth::Push => PartSource::Push,
+                    PartAuth::Want(_) if st.repair_round > 0 => PartSource::Repair,
+                    PartAuth::Want(_) => PartSource::Pull,
+                };
                 step.events.push(BlockEvent::PartInserted {
                     block_id,
                     index,
-                    first: false,
+                    first,
                     from_peer,
                     source,
                 });
+            } else if first {
+                step.events.push(BlockEvent::CompactInstalled);
+            }
+            if !first {
+                // bpv1-22: first valid copy wins; duplicate drops cleanly.
+                block.duplicates = block.duplicates.saturating_add(1);
                 return None;
             }
             st.claims.remove(&slot);
@@ -4517,7 +4692,9 @@ impl BlockTable {
             st.last_part_at = Some(now);
             st.stored_charge += charge;
             block.stored_charge += charge;
-            if !std::mem::replace(&mut block.first_part_stored, true) {
+            if matches!(delivery, Delivery::Peer { .. })
+                && !std::mem::replace(&mut block.first_part_stored, true)
+            {
                 let first_part_at = block.first_part_at.unwrap_or(now);
                 step.events.push(BlockEvent::FirstPartStored {
                     block_id,
@@ -4527,13 +4704,6 @@ impl BlockTable {
                 });
             }
 
-            step.events.push(BlockEvent::PartInserted {
-                block_id,
-                index,
-                first: true,
-                from_peer,
-                source,
-            });
             // bpv1-71: a pushed seed goes on from whichever source delivered
             // it first; no other part ever does.
             step.outputs.push(BlockOutput::PartReady {

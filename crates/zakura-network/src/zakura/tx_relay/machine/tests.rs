@@ -416,6 +416,7 @@ impl Bench {
     pub(super) fn granted(&mut self, cancelled: bool) -> Result<Granted, Unreserved> {
         let reservation = self.reservation();
         Ok(Granted {
+            has_room: true,
             reservation,
             cancelled,
         })

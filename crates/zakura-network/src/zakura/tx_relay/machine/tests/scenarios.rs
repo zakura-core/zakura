@@ -253,68 +253,20 @@ fn a_full_peer_part_hands_the_id_to_another_holder_at_once() {
 
 #[test]
 fn memory_refusals_delay_each_offer_independently() {
-    for reason in [Unfunded::OwnLimit, Unfunded::Contended] {
-        let mut bench = Bench::new();
-        let id = bench.id(0);
-        let (first, second) = (bench.join(1), bench.join(2));
-        bench.have_sized(first, &[(id, MAX_TX_BYTES)]);
-        bench.have(second, &[id]);
-        bench.fetch(first, id);
-        assert!(!bench.arrived_funded(first, id, MAX_TX_BYTES, Err(reason)));
-        bench.fetch(second, id);
-        assert!(!bench.arrived_funded(second, id, SIZE, Err(reason)));
-        bench.tick(RETRY_FIRST - MS);
-        assert!(bench.calls().is_empty());
-        bench.tick(MS);
-        assert!(bench.reserved(id));
-    }
-}
-
-/// A body that `Consumer::Tx` refused waits its offer's retry delay. A refusal
-/// by other consumers' use of the pool marks the id contended, so the IO
-/// marks `Consumer::Tx` waiting (`02 §5` rule 3), until a body of the id is
-/// leased or its entry leaves. A refusal by `Consumer::Tx`'s own cap marks
-/// nothing: waiting for other consumers can't help it.
-#[test]
-fn a_contended_refusal_marks_tx_waiting_until_a_body_is_leased() {
-    for (unfunded, marks) in [(Unfunded::Contended, true), (Unfunded::OwnLimit, false)] {
-        let mut bench = Bench::new();
-        let id = bench.id(0);
-        let first = bench.join(1);
-        bench.have(first, &[id]);
-        bench.fetch(first, id);
-        let at = bench.now;
-        assert!(!bench.arrived_funded(first, id, SIZE, Err(unfunded)));
-        let short = bench.machine.wanted().short_of_memory();
-        assert_eq!(short, marks, "{unfunded:?}");
-        assert!(bench.calls().is_empty(), "{unfunded:?}: the id waits");
-        while bench.calls().is_empty() {
-            assert!(bench.next(), "{unfunded:?}: the id is fetched again");
-        }
-        assert!(
-            bench.now >= at + RETRY_FIRST,
-            "{unfunded:?}: after its delay"
-        );
-        bench.fetch(first, id);
-        assert!(bench.arrived(first, id, SIZE));
-        let short = bench.machine.wanted().short_of_memory();
-        assert!(!short, "{unfunded:?}: a leased body clears the mark");
-    }
-
-    // An entry that leaves takes its mark with it.
+    let reason = Unfunded::OwnLimit;
     let mut bench = Bench::new();
     let id = bench.id(0);
-    let first = bench.join(1);
-    bench.have(first, &[id]);
+    let (first, second) = (bench.join(1), bench.join(2));
+    bench.have_sized(first, &[(id, MAX_TX_BYTES)]);
+    bench.have(second, &[id]);
     bench.fetch(first, id);
-    assert!(!bench.arrived_funded(first, id, SIZE, Err(Unfunded::Contended)));
-    assert!(bench.machine.wanted().short_of_memory());
-    bench.end(first);
-    assert!(
-        bench.machine.wanted().entry(id).is_none(),
-        "nobody holds it"
-    );
-    assert!(!bench.machine.wanted().short_of_memory());
+    assert!(!bench.arrived_funded(first, id, MAX_TX_BYTES, Err(reason)));
+    bench.fetch(second, id);
+    assert!(!bench.arrived_funded(second, id, SIZE, Err(reason)));
+    bench.tick(RETRY_FIRST - MS);
+    assert!(bench.calls().is_empty());
+    bench.tick(MS);
+    assert!(bench.reserved(id));
 }
 
 /// The request limit is counted once: a session's reserve calls, requests

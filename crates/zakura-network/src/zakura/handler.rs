@@ -93,9 +93,13 @@ use crate::{peer_registry::PeerRegistry, BoxError, Config};
 // `ZakuraLocalLimits::quic_bind_config`).
 const _: () = assert!(super::MAX_IROH_DIRECT_ADDRESSES <= discovery::MAX_DIRECT_ADDRS_PER_RECORD);
 
-/// Default total Zakura connections when P2P v2 is enabled: 92, the count
-/// the previous 8 GiB budget admitted at the default windows. The default peer
-/// memory budget funds this many at every reactor's share (see `peer_memory`).
+/// The connection count that sizing uses before it knows the node's limits:
+/// `DiscoveryService::new`'s serving pools, and block sync's serving and
+/// in-flight budgets until `ZakuraBlockSyncConfig::for_node_connections`
+/// resolves them. It isn't the default connection cap: an unset
+/// `max_connections` is [`DEFAULT_SERVICE_MAX_PEERS`](super::DEFAULT_SERVICE_MAX_PEERS)
+/// (256), which `MemoryPlan::local_limits` lowers to the connections the
+/// memory plan funds.
 pub const DEFAULT_ZAKURA_MAX_CONNECTIONS: usize = 92;
 /// Default per-IP Zakura connection cap.
 pub const DEFAULT_ZAKURA_MAX_CONNS_PER_IP: usize = 16;
@@ -900,17 +904,20 @@ impl ZakuraLocalLimits {
     /// `max_pending_handshakes` more live ones, and two closing connections
     /// per live slot (see `peer_memory`). Inbound attempts may hold
     /// [`Self::max_inbound_connections`] plus [`Self::max_inbound_handshakes`]
-    /// plus the funded gateway places
-    /// of the live slots (103 at the defaults), counted until each connection
-    /// closes, so a peer that this node closes right after its TLS handshake
-    /// still counts until the close finishes.
+    /// plus the gateway places of the live slots, counted until each
+    /// connection closes, so a peer that this node closes right after its TLS
+    /// handshake still counts until the close finishes. The memory plan sets
+    /// `max_connections`: on Mainnet with the default config, 115 on a 16 GiB
+    /// host gives 157 live and 121 inbound slots, and 256 from 27 GiB up
+    /// gives 298 and 226.
     ///
     /// The dial reserve fits one maintained dial of a full address record
-    /// ([`discovery::MAX_DIRECT_ADDRS_PER_RECORD`]), within the slots inbound can't
-    /// hold: 8 at the defaults. Discovery stops at the reserve, so with
-    /// inbound full it keeps the slots between the two. That's the whole
-    /// outbound share (23 at the defaults) whenever the handshake reserve is
-    /// at least the address cap, which holds from 32 pending handshakes up.
+    /// ([`discovery::MAX_DIRECT_ADDRS_PER_RECORD`]), within the slots inbound
+    /// can't hold: always 8 with the default 32 pending handshakes. Discovery
+    /// stops at the reserve, so with inbound full it keeps the slots between
+    /// the two. That's the whole outbound share, `max_connections` less
+    /// [`Self::max_inbound_connections`], whenever the handshake reserve is at
+    /// least the address cap, which holds from 32 pending handshakes up.
     pub fn quic_bind_config(&self, addrs: Vec<SocketAddr>) -> QuicBindConfig {
         let max_connections = self
             .total_connections()
@@ -932,8 +939,9 @@ impl ZakuraLocalLimits {
     }
 
     /// Connections inbound peers may hold at once: `max_connections` less the
-    /// outbound reserve (69 of the default 92). See
-    /// [`without_outbound_reserve`] for the reserve's size.
+    /// outbound reserve, `max(1, max_connections / 4)` from 2 up. On Mainnet
+    /// with the default config, that is 87 of 115 on a 16 GiB host and 192 of
+    /// 256 from 27 GiB up. See [`without_outbound_reserve`] for the reserve.
     ///
     /// Peers that dial this node can't take the slots its own dials need, so
     /// they can't crowd out the peers it chose. Dials may still use any free

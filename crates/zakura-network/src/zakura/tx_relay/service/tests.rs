@@ -165,15 +165,13 @@ fn wiring_with(
     memory_pool: MemoryPool,
 ) -> (Wiring, mpsc::UnboundedReceiver<Handoff>) {
     let (handoff, handed) = mpsc::unbounded_channel();
-    let node = Node {
-        shared: Shared::new(RelayConfig {
+    let node = Node::new(
+        &pool,
+        RelayConfig {
             fan_out: ZakuraTxRelayConfig::default().fan_out(),
             short_id_key: 7,
-        }),
-        sessions: HashMap::default(),
-        memory_pool: memory_pool.clone(),
-        tx_wait: None,
-    };
+        },
+    );
     let wiring = Wiring {
         node: Arc::new(Mutex::new(node)),
         pool,
@@ -205,8 +203,8 @@ struct Session {
     cause: CloseCause,
     cancel: CancellationToken,
     data: mpsc::Receiver<Outgoing>,
-    /// Held unread, so the state writer's queue stays open.
-    _state: mpsc::Receiver<Outgoing>,
+    /// The state writer queue, including the initial Hello.
+    state: mpsc::Receiver<Outgoing>,
     _reports: mpsc::UnboundedSender<WriterReport>,
 }
 
@@ -241,7 +239,7 @@ impl Session {
             cause,
             cancel,
             data: data_recv,
-            _state: state_recv,
+            state: state_recv,
             _reports: reports,
         }
     }
@@ -467,6 +465,43 @@ fn a_body_keeps_the_exemption_its_supplier_had_when_it_arrived() {
             }
         }
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_demand_waits_for_the_peers_park_to_end() {
+    use crate::zakura::tx_relay::{machine::PARK_COOLDOWN, wire::ZAKURA_CAP_TX_RELAY};
+
+    let (handle, _inbox) = pool_port();
+    let (wiring, _handed) = wiring(handle);
+    let mut peer_key = blake2b_simd::Params::new();
+    peer_key.hash_length(8);
+    let service = TxRelayService { wiring, peer_key };
+    let (peer, conn_id) = connection();
+    let demand = |id| {
+        service.session_demand(
+            conn_id,
+            id,
+            ZAKURA_CAP_TX_RELAY,
+            ServicePeerDirection::Outbound,
+        )
+    };
+    service
+        .wiring
+        .node
+        .lock()
+        .expect("never poisoned")
+        .shared
+        .reactor
+        .stalled(service.peer_key(&peer), Time::ZERO);
+
+    let until = service.wiring.base + PARK_COOLDOWN;
+    tokio::time::advance(REOPEN_GAP).await;
+    assert!(matches!(demand(&peer), SessionDemand::RetryAt(at) if at == until));
+    let other = ZakuraPeerId::new(vec![2; 32]).expect("a valid id");
+    assert!(matches!(demand(&other), SessionDemand::OpenNow));
+
+    tokio::time::advance(PARK_COOLDOWN - REOPEN_GAP).await;
+    assert!(matches!(demand(&peer), SessionDemand::OpenNow));
 }
 
 /// A connection whose last session ended stays owned through the
@@ -778,7 +813,7 @@ async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
     let bound = u64::from(size) + bound;
 
     for room in [true, false] {
-        let cap = if room { bound } else { decoded };
+        let cap = bound;
         let sizes = Arc::new(TxLeaseSizes::default());
         let memory_pool = MemoryPool::new(
             PoolConfig::new(cap, 0).with_consumer(Consumer::Tx, ConsumerSpec::bulk(cap, cap, 1)),
@@ -794,6 +829,8 @@ async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
             .await;
         let _hold = grant(&mut session, &mut inbox, id, 1).await;
 
+        // A competing lease can fill the pool after GetTxs.
+        let competing = (!room).then(|| memory_pool.try_acquire(Consumer::Tx, None, 1).unwrap());
         session
             .deliver(TxRelayMessage::Tx {
                 id,
@@ -822,6 +859,7 @@ async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
                 matches!(command, PoolCommand::Released(ReservationId(1))),
                 "the body is dropped with its reservation"
             );
+            drop(competing);
             assert_eq!(session.cause.get(), None, "a full pool charges no one");
             assert!(
                 !memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting,
@@ -836,28 +874,45 @@ async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
     }
 }
 
-/// F-1139: a body that `Consumer::Tx` refused because block sync borrowed
-/// the pool's shared space marks `Consumer::Tx` waiting while its id waits
-/// to be fetched again, so the pool's rule 3 holds block sync, above its
-/// share, back from the bytes it returns. The mark goes once no id waits so:
-/// here its entry leaves with the session that held it.
 #[tokio::test]
-async fn a_contended_refusal_marks_tx_waiting_while_its_id_waits() {
-    use crate::zakura::memory::{ConsumerSpec, LeaseDenied, PoolConfig};
-
+async fn relay_advertises_the_local_limit_and_skips_oversized_offers() {
     let tx = transactions(1).remove(0).transaction;
-    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
-    // `S` is all of the budget, and each consumer's share is half of it.
-    let budget = 1 << 20;
-    let memory_pool = MemoryPool::new(
-        PoolConfig::new(budget, 0)
-            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
-            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
-    );
-    let waiting = || memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting;
-    let mut block_sync = memory_pool
-        .try_acquire(Consumer::BlockSync, None, budget)
-        .expect("block sync may borrow `S`");
+    let id = tx.id();
+    let (handle, mut inbox) = zakura_node_services::mempool::port::pool_port_with_limit(320_000);
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, _handed) = wiring_with(handle, super::super::test_memory_pool());
+    let mut session = Session::open(&wiring);
+    assert!(matches!(
+        message(session.state.try_recv().unwrap()),
+        TxRelayMessage::Hello {
+            max_tx_bytes: 320_000,
+            ..
+        }
+    ));
+    session
+        .deliver(TxRelayMessage::Have(vec![(id, 320_001, Amount::zero())]))
+        .await;
+    session.deliver(hello()).await;
+    session
+        .deliver(TxRelayMessage::Have(vec![(id, 320_001, Amount::zero())]))
+        .await;
+    assert!(session.routine.machine.state.reserving.is_empty());
+    session
+        .deliver(TxRelayMessage::Have(vec![(id, 320_000, Amount::zero())]))
+        .await;
+    let _hold = grant(&mut session, &mut inbox, id, 1).await;
+    assert_eq!(session.routine.machine.state.requests[&id].size, 320_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_tx_budget_defers_the_offer_before_get_txs() {
+    let tx = transactions(1).remove(0).transaction;
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).unwrap());
+    let memory_pool = super::super::test_memory_pool();
+    let cap = memory_pool.snapshot().consumers[Consumer::Tx.index()].cap;
+    let busy = memory_pool
+        .try_acquire(Consumer::Tx, None, cap - body_lease(size) + 1)
+        .unwrap();
     let (handle, mut inbox) = pool_port();
     publish(&inbox, Vec::new(), Vec::new());
     let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
@@ -867,29 +922,19 @@ async fn a_contended_refusal_marks_tx_waiting_while_its_id_waits() {
         .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
         .await;
     let _hold = grant(&mut session, &mut inbox, id, 1).await;
-    session
-        .deliver(TxRelayMessage::Tx {
-            id,
-            body: wire(&tx),
-        })
-        .await;
     assert!(matches!(
         next_command(&mut inbox).await,
         PoolCommand::Released(ReservationId(1))
     ));
-    assert_eq!(session.cause.get(), None, "a full pool charges no one");
-    assert!(waiting(), "contention marks Tx waiting");
-
-    // Block sync returns the body's bytes and stays above its share, so rule
-    // 3 keeps it from borrowing them back.
-    block_sync.shrink_by(body_lease(size));
-    assert_eq!(
-        memory_pool.try_acquire(Consumer::BlockSync, None, 1).err(),
-        Some(LeaseDenied::BelowShareWaiting)
-    );
-
-    session.routine.finish();
-    assert!(!waiting(), "the mark goes with the id's entry");
+    assert!(session.routine.machine.state.requests.is_empty());
+    assert!(session.routine.machine.state.reserving.is_empty());
+    assert!(!memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting);
+    drop(busy);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    session.routine.tick();
+    let _retry = grant(&mut session, &mut inbox, id, 2).await;
+    assert_eq!(session.routine.reserved_for(id), Some(ReservationId(2)));
+    assert_eq!(tx_leased(&memory_pool), 0);
 }
 
 /// F-901: a peer that withholds the bodies it announced holds no memory.

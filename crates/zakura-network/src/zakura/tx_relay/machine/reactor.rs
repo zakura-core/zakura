@@ -99,6 +99,14 @@ pub(crate) struct Reactor {
 }
 
 impl Reactor {
+    /// When the active park for `peer` ends. Expired parks only affect repeat stalls.
+    pub(crate) fn parked_until(&self, peer: PeerKey, now: Time) -> Option<Time> {
+        self.parks
+            .get(&peer)
+            .map(|park| park.until)
+            .filter(|until| now < *until)
+    }
+
     /// How a new session of `peer` is let in at `now`.
     pub(crate) fn admit(&mut self, peer: PeerKey, now: Time) -> SessionAdmission {
         match self.parks.get(&peer).copied() {

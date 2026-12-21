@@ -1469,9 +1469,8 @@ async fn a_stall_costs_the_session_not_the_connection() -> Result<(), BoxError> 
             !sessions.is_live(&peer.id())
         })
         .await?;
-        // The session ran its stall step before it left the live record,
-        // so the park stands. Once the transport saw the session exit, it
-        // takes the next one, which `tx-relay` ends as it opens.
+        // Once the transport sees the exit, it checks relay demand for
+        // the next offer. The active park still blocks that offer.
         await_until("the transport sees the session exit", NET, || {
             observed.exited(&peer) >= 1
         })

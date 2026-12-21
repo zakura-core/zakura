@@ -186,6 +186,7 @@ fn balanced_transfer_passes() {
     let _init_guard = zakura_test::init();
     let (tx, spent) = transfer(balanced_transfer_deltas());
     assert_eq!(check_at_nu8(&tx, &spent), Ok(()));
+    assert_eq!(TestVerifier::legacy_script_input_count(&tx), Ok(1));
 }
 
 #[test]
@@ -197,6 +198,7 @@ fn coinbase_balancing_its_subsidy_passes() {
         ..ValueDeltas::default()
     });
     assert_eq!(check_at_nu8(&tx, &[]), Ok(()));
+    assert_eq!(TestVerifier::legacy_script_input_count(&tx), Ok(0));
 }
 
 /// NU8 activates every bundle, ZIP 233's NSM bundle included, and no bundle before
@@ -576,24 +578,32 @@ fn inputs_and_outputs_include_v7_bundles() {
 fn v7_coinbase_must_not_spend_transparent_outputs() {
     let _init_guard = zakura_test::init();
     let (input, _, _) = mock_transparent_transfer(Height(1), true, 0, Amount::zero());
-    let Transaction::V7 {
-        inputs, v7_fields, ..
-    } = &mut coinbase(ValueDeltas::default())
-    else {
+    let mut legacy = coinbase(ValueDeltas::default());
+    let mut pq = legacy.clone();
+    let Transaction::V7 { inputs, .. } = &mut legacy else {
         unreachable!("the fixture is a v7 transaction");
     };
     inputs.push(input);
-    let tx = v7(
-        inputs.clone(),
-        Vec::new(),
-        ValueDeltas::default(),
-        v7_fields.coinbase.clone(),
-    );
-    assert!(tx.is_coinbase());
-    assert_eq!(
-        check::coinbase_tx_no_prevout_joinsplit_spend(&tx),
-        Err(TransactionError::CoinbaseHasTransparentInput)
-    );
+    let Transaction::V7 { v7_fields, .. } = &mut pq else {
+        unreachable!("the fixture is a v7 transaction");
+    };
+    v7_fields.pq_inputs.push(transparent::PqInput {
+        outpoint: transparent::OutPoint::from_usize(zakura_chain::transaction::Hash([2; 32]), 0),
+        sequence: 0,
+        unlock_script: transparent::Script::new(&[]),
+    });
+
+    for tx in [legacy, pq] {
+        assert!(tx.is_coinbase());
+        assert_eq!(
+            check::coinbase_tx_no_prevout_joinsplit_spend(&tx),
+            Err(TransactionError::CoinbaseHasTransparentInput)
+        );
+        assert_eq!(
+            TestVerifier::legacy_script_input_count(&tx),
+            Err(TransactionError::CoinbaseHasTransparentInput)
+        );
+    }
 }
 
 /// A v7 transfer whose second input spends the null previous output, which a v7

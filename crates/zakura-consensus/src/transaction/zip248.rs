@@ -283,7 +283,7 @@ fn transparent_delta_matches_spent_outputs(
     spent_outputs: &[transparent::Output],
     spent_pq_outputs: &[transparent::PqOutput],
 ) -> Result<(), TransactionError> {
-    if spent_pq_outputs.len() != tx.pq_inputs().len() {
+    if spent_outputs.len() != tx.inputs().len() || spent_pq_outputs.len() != tx.pq_inputs().len() {
         return Err(TransactionError::V7TransparentDeltaMismatch);
     }
     let delta = deltas.transparent;
@@ -440,8 +440,20 @@ mod tests {
         };
         let pq_coins = [pq_output(700)];
 
-        // Mixed: 1_000 + 700 spent, 300 + 400 created, so the delta is 1_000.
         let legacy_coins = std::slice::from_ref(&legacy_coin);
+
+        // The supplied values balance in both cases, but the legacy coin is
+        // missing from the first and has no corresponding input in the second.
+        assert_eq!(
+            check_spent_outputs(&spend(true, 0), &[], &pq_coins),
+            Err(TransactionError::V7TransparentDeltaMismatch)
+        );
+        assert_eq!(
+            check_spent_outputs(&spend(false, 1_300), legacy_coins, &pq_coins),
+            Err(TransactionError::V7TransparentDeltaMismatch)
+        );
+
+        // Mixed: 1_000 + 700 spent, 300 + 400 created, so the delta is 1_000.
         assert_eq!(
             check_spent_outputs(&spend(true, 1_000), legacy_coins, &pq_coins),
             Ok(())

@@ -1040,24 +1040,67 @@ pub struct PqInput {
     /// The output index of the spent PQ output.
     #[getset(get_copy = "pub")]
     vout: u32,
-    /// The script that the input's authorizing data carries.
+    /// The script that the input's authorizing data carries. Under shared authorization,
+    /// every input after the first carries an empty script.
     #[serde(rename = "scriptSig")]
     #[getset(get = "pub")]
     script_sig: PqScriptSig,
+    /// How the input is authorized: `"individual"` (sighash variant 0) when it carries
+    /// its own script and signatures, or `"shared"` (sighash variant 1) when the first PQ
+    /// input's script and signatures authorize every PQ input of the transaction. Output
+    /// from a node that predates the field omits it, and could only have shown individual
+    /// authorization, so a missing field reads as `"individual"`.
+    #[serde(rename = "sighashVariant", default)]
+    #[getset(get_copy = "pub")]
+    sighash_variant: PqSighashVariant,
     /// The input's sequence number.
     #[getset(get_copy = "pub")]
     sequence: u32,
 }
 
 impl PqInput {
-    fn from_input(input: &zakura_chain::transparent::PqInput) -> Self {
+    fn from_input(
+        input: &zakura_chain::transparent::PqInput,
+        sighash_variant: zakura_chain::transparent::PqSighashVariant,
+    ) -> Self {
         Self {
             txid: input.outpoint.hash.encode_hex(),
             vout: input.outpoint.index,
             script_sig: PqScriptSig {
                 hex: input.unlock_script.clone(),
             },
+            sighash_variant: sighash_variant.into(),
             sequence: input.sequence,
+        }
+    }
+}
+
+/// How a post-quantum (PQ) input is authorized, as the RPC shows it.
+///
+/// Later node versions may show variants this one does not know, so the enum is
+/// non-exhaustive and reads every name it does not know as [`PqSighashVariant::Unknown`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum PqSighashVariant {
+    /// Sighash variant 0: the input carries its own script and signatures.
+    #[default]
+    Individual,
+    /// Sighash variant 1: the first PQ input's script and signatures authorize every PQ
+    /// input of the transaction.
+    Shared,
+    /// A variant this node does not know, or a name this client does not know. Validation
+    /// rejects such a transaction, and the RPC never calls it individual or shared.
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<zakura_chain::transparent::PqSighashVariant> for PqSighashVariant {
+    fn from(variant: zakura_chain::transparent::PqSighashVariant) -> Self {
+        match variant {
+            zakura_chain::transparent::PqSighashVariant::Individual => Self::Individual,
+            zakura_chain::transparent::PqSighashVariant::Shared => Self::Shared,
+            _ => Self::Unknown,
         }
     }
 }
@@ -1958,7 +2001,11 @@ impl TransactionObject {
                     }
                 })
                 .collect(),
-            pq_inputs: tx.pq_inputs().iter().map(PqInput::from_input).collect(),
+            pq_inputs: tx
+                .pq_inputs()
+                .iter()
+                .map(|input| PqInput::from_input(input, tx.pq_sighash_variant()))
+                .collect(),
             pq_outputs: tx
                 .pq_outputs()
                 .iter()

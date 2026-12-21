@@ -30,12 +30,15 @@ use super::{quality::Reached, FuzzBytes};
 use crate::zakura::{
     bpv1::{
         assemble::assemble_block,
-        codec::{decode_and_check_stripe, encode_body, EncodedBody},
+        codec::{decode_and_check_stripe, encode_body, CoderPool, EncodedBody, COLUMNS},
         profile::{Coding, Profile},
         tree::{build_part_tree, verify_part_proof, VerifiedPart},
     },
     wire_codec::write_compact_size,
 };
+
+/// The coders the replay's stripe checks share, as one node's do.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 /// Summary returned by [`replay_bpv1_codec_bytes`].
 #[derive(Clone, Debug, Default)]
@@ -56,6 +59,8 @@ pub(super) const EXPECTED: &[&str] = &[
     "layout:trimmed",
     "layout:exact",
     "layout:multi-stripe",
+    "compact:matched",
+    "compact:ambiguous",
     "proof:verified",
     "proof:tampered-refused",
     "decode:any-k",
@@ -90,6 +95,9 @@ pub fn replay_bpv1_codec_bytes(bytes: &[u8]) -> CodecReplaySummary {
         reached.hit("profile:TINY");
         Profile::TINY
     };
+    if mode & 16 != 0 {
+        check_compact(&profile, &choice, mode, tamper_at, reached);
+    }
     let Ok(encoded) = encode_body(&profile, body, tx_count) else {
         reached.hit("codec:refused");
         return summary;
@@ -179,7 +187,7 @@ fn check_decodes(encoded: &EncodedBody, choice: &[u8], reached: &mut Reached) ->
     for stripe in 0..coding.stripes {
         let parts = stripe_parts(&encoded.parts, coding, stripe);
         let held = subset(coding, stripe, parts, choice, coding.k);
-        let rebuilt = decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &held)
+        let rebuilt = decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &held, &CODERS)
             .unwrap_or_else(|e| panic!("{CODEC}: bpv1-41 stripe {stripe} fails any-k decode: {e}"));
         assert_eq!(
             rebuilt, parts,
@@ -192,7 +200,7 @@ fn check_decodes(encoded: &EncodedBody, choice: &[u8], reached: &mut Reached) ->
         // fewer stored parts. `k - 1` counted parts never decode.
         let short = subset(coding, stripe, parts, choice, coding.k.saturating_sub(1));
         assert!(
-            decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &short).is_err(),
+            decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &short, &CODERS).is_err(),
             "{CODEC}: stripe {stripe} decoded from k - 1 parts"
         );
         reached.hit("decode:short-refused");
@@ -245,7 +253,7 @@ fn check_lying_proposer(
     rotated.rotate_left(usize::from(tamper_at) % choice.len().max(1));
     let held = subset(coding, stripe, parts, &rotated, coding.k);
     assert!(
-        decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &held).is_err(),
+        decode_and_check_stripe(coding, &encoded.encoding_id, stripe, &held, &CODERS).is_err(),
         "{CODEC}: bpv1-41 a lying stripe passed the re-encode check"
     );
     reached.hit("decode:lying-caught");
@@ -334,4 +342,66 @@ fn subset(
 
 fn pick<T>(items: &[T], byte: u8) -> Option<&T> {
     items.get(usize::from(byte).checked_rem(items.len())?)
+}
+
+/// Bits 4–6 select reconstruction, duplicate candidates and corrupt leaves.
+/// Compare coverage byte by byte, independently of the receiver's offset arithmetic.
+fn check_compact(profile: &Profile, choices: &[u8], mode: u8, mask: u8, reached: &mut Reached) {
+    use crate::zakura::bpv1::compact::Compact;
+    use zakura_chain::{block::Height, transaction::UnminedTx};
+
+    if choices.is_empty() {
+        return;
+    }
+    let mut body = Vec::new();
+    let mut known = Vec::new();
+    let mut pool = Vec::new();
+    let mut ids = Vec::new();
+    let mut lengths = Vec::new();
+    for (i, &len) in choices.iter().enumerate() {
+        let tag = u8::try_from(i).unwrap();
+        let tx = UnminedTx::from(super::chain::v6_tx(
+            Height(1),
+            tag,
+            1000,
+            &vec![tag; usize::from(len)],
+        ));
+        tx.transaction().zcash_serialize(&mut body).unwrap();
+        ids.push(tx.id());
+        lengths.push(u32::try_from(tx.size()).unwrap());
+        let hit = mask & (1 << i) != 0;
+        let ambiguous = mode & 32 != 0 && i == 0;
+        known.resize(body.len(), hit && !ambiguous);
+        if hit {
+            if ambiguous {
+                pool.push(tx.clone());
+                reached.hit("compact:ambiguous");
+            }
+            pool.push(tx);
+        }
+    }
+    pool.reverse();
+    let encoded = encode_body(profile, &body, u32::try_from(ids.len() + 1).unwrap()).unwrap();
+    let mut compact = Compact::prepare(&encoded, &ids, &lengths).unwrap();
+    if mode & 64 != 0 {
+        *Arc::make_mut(&mut compact.0).last_mut().unwrap() ^= 1;
+        known.fill(false);
+    }
+    let coding = &encoded.coding;
+    let matches = compact.lookup(coding, &encoded.part_root, pool.iter());
+    let actual = compact.rebuild(coding, &encoded.part_root, matches);
+    let expected: Vec<_> = known
+        .chunks(usize::try_from(coding.part_bytes).unwrap())
+        .enumerate()
+        .filter(|(_, chunk)| chunk.iter().all(|v| *v))
+        .map(|(i, _)| {
+            let i = u32::try_from(i).unwrap();
+            let index = (i / coding.k) * coding.n + i % coding.k;
+            encoded.parts[usize::try_from(index).unwrap()].clone()
+        })
+        .collect();
+    assert_eq!(actual, expected, "{CODEC}: C11–C13 compact coverage");
+    if !actual.is_empty() {
+        reached.hit("compact:matched");
+    }
 }

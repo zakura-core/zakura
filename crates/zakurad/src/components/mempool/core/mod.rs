@@ -106,8 +106,8 @@ pub(crate) struct TxRelayPort {
 
 impl TxRelayPort {
     /// A new port, with no cooldown rule yet.
-    pub fn new() -> Self {
-        let (handle, inbox) = pool_port();
+    pub fn new(max_transaction_bytes: u64) -> Self {
+        let (handle, inbox) = port::pool_port_with_limit(max_transaction_bytes);
         Self {
             handle,
             inbox,

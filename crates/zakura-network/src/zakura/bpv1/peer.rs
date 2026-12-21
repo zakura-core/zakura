@@ -55,6 +55,11 @@ pub const DEFAULT_EARLY_PEER_BYTES_CAP: usize = 2 * PART_RULE.payload.max();
 /// `StripeDone` leaves first, and a `BlockDone` leaves only for a newer one.
 pub const EARLY_CONTROL_CAP: usize = 64;
 
+/// Bytes the control early records of one session hold at their cap.
+// Widening usize to u64 is lossless on supported targets.
+pub const EARLY_CONTROL_BYTES: u64 =
+    (EARLY_CONTROL_CAP * std::mem::size_of::<EarlyControlEntry>()) as u64;
+
 /// Largest blocks of `Part`s and `Have` indices that a peer may send behind
 /// all the `HeaderMeta`s this session dropped, shared across those blocks
 /// (bpv1-21). An honest peer sends traffic only for its unretired blocks, at
@@ -1864,6 +1869,13 @@ impl PeerState {
                 reason,
             });
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_compact_batch(&mut self, block_id: block::Hash) -> PeerStep {
+        let mut step = PeerStep::default();
+        self.flush_block_have(block_id, &mut step);
+        step
     }
 
     fn handle_ready(

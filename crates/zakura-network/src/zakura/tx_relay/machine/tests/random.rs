@@ -32,8 +32,8 @@ use zakura_node_services::mempool::port::{
 
 use super::{body, script_len, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
-    peer::Hello, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unreserved, Verdict, WaiterId,
-    ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
+    peer::Hello, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
+    WaiterId, ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
 };
 
 /// The ids a run's peers announce.
@@ -55,7 +55,7 @@ const REACHED: &str = "reserve; ask; submit; release; fetch failed; advert; have
     answer not found; close Violation(HelloTwice); close Violation(BadHello);
     close Violation(NoHelloFirst); close Violation(Unrequested); close Violation(WrongSize);
     close Violation(WrongId); close Violation(Undecodable); close Violation(RequestedTwice);
-    close Ban; close RepeatedCooldown; close Unresponsive; close StoppedReading; park;
+    close Ban; close RepeatedCooldown; park;
     park refused;
     answer grant; answer cancelled grant; answer Pooled; answer Pending; answer Rejected;
     answer NoRoom; answer Inactive; answer Stopped; verdict Admitted;
@@ -272,7 +272,7 @@ impl Run {
             RelayEffect::Advert { session, id } => ("Advert", session.0, *id),
             RelayEffect::Serve { session, id } => ("Serve", session.0, *id),
             RelayEffect::NotFound { session, id } => ("NotFound", session.0, *id),
-            RelayEffect::Reserve { call, id } => ("Reserve", call.0, *id),
+            RelayEffect::Reserve { call, id, .. } => ("Reserve", call.0, *id),
             RelayEffect::Submit { waiter, body, .. } => ("Submit", waiter.0, body.id()),
             other => return format!("{other:?}"),
         };
@@ -413,6 +413,16 @@ impl Run {
                 self.bench.arrived(session, id, SIZE + 7);
             }
             (Peer::Honest, 5) => self.bench.undecodable(session, id),
+            (Peer::Honest, 6) => {
+                // This node has no memory for the body, for one of its
+                // reasons. A full part frees again later, as the IO says
+                // when one of the peer's leases ends.
+                let unfunded = [Unfunded::OwnLimit, Unfunded::PeerPart][self.rng.below(2)];
+                self.bench.arrived_funded(session, id, SIZE, Err(unfunded));
+                if self.rng.below(2) == 0 {
+                    self.bench.part_freed(session);
+                }
+            }
             (Peer::Honest, other) => {
                 let other = if other == 4 { self.any_id() } else { id };
                 let body = self.body(other);

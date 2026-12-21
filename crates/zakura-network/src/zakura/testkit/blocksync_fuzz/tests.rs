@@ -896,38 +896,36 @@ async fn fuzz_commit_stall() {
         }),
     };
     scenario.deadline = Duration::from_secs(60);
+    // The pool caps retained above-window wire bytes at block sync's cap.
+    let (_, block_sync_cap) = scenario.block_sync_memory_bytes();
     let (_, report) = run_checked("fuzz_commit_stall", scenario, 64).await;
 
     // Budget plus the commit-window exemption and request-boundary margin.
     let window_slack = (MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES as u64)
-        .saturating_mul(body_bytes as u64)
-        .saturating_mul(DESERIALIZED_MEM_FACTOR);
+        .saturating_mul(body_bytes as u64);
     let margin = (body_bytes as u64)
-        .saturating_mul(16)
-        .saturating_mul(DESERIALIZED_MEM_FACTOR);
-    let peak_retained_resident = report
-        .peak_retained_pipeline_wire_bytes
-        .saturating_mul(DESERIALIZED_MEM_FACTOR);
-    let bound = resident_budget
+        .saturating_mul(16);
+    let peak_retained_resident = report.peak_retained_pipeline_wire_bytes;
+    let bound = block_sync_cap
         .saturating_add(window_slack)
         .saturating_add(margin);
     assert!(
         peak_retained_resident <= bound,
-        "peak retained resident cost {} must stay within the {} B budget \
+        "peak retained wire bytes {} must stay within the {} B block-sync cap \
          (+{} B commit-window slack, +{} B margin); the apply backlog is bounded by \
          the resident gate, not unbounded by the commit stall",
         peak_retained_resident,
-        resident_budget,
+        block_sync_cap,
         window_slack,
         margin,
     );
     // Ensure the bound is exercised.
     assert!(
-        peak_retained_resident >= resident_budget / 2,
+        peak_retained_resident >= block_sync_cap / 2,
         "the commit stall should have created real retained-memory pressure \
          (retained {} of the {} B budget)",
         peak_retained_resident,
-        resident_budget,
+        block_sync_cap,
     );
     tracing::info!(
         peak_retained_pipeline_wire_bytes = report.peak_retained_pipeline_wire_bytes,
@@ -977,6 +975,8 @@ async fn fuzz_commit_stall_resident_plateau() {
         }),
     };
     scenario.deadline = Duration::from_secs(120);
+    // The pool caps retained above-window wire bytes at block sync's cap.
+    let (_, block_sync_cap) = scenario.block_sync_memory_bytes();
     let (_, report) = run_checked("fuzz_commit_stall_resident_plateau", scenario, 64).await;
 
     // Peak retained resident cost stays within the budget, plus the commit-window
@@ -986,39 +986,35 @@ async fn fuzz_commit_stall_resident_plateau() {
     // the full ~150 MB resident chain instead.
     // `usize → u64` widenings are lossless on all supported (64-bit) targets.
     let window_slack = (MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES as u64)
-        .saturating_mul(body_bytes as u64)
-        .saturating_mul(DESERIALIZED_MEM_FACTOR);
+        .saturating_mul(body_bytes as u64);
     let margin = (body_bytes as u64)
-        .saturating_mul(16)
-        .saturating_mul(DESERIALIZED_MEM_FACTOR);
-    let peak_retained_resident = report
-        .peak_retained_pipeline_wire_bytes
-        .saturating_mul(DESERIALIZED_MEM_FACTOR);
-    let bound = resident_budget
+        .saturating_mul(16);
+    let peak_retained_resident = report.peak_retained_pipeline_wire_bytes;
+    let bound = block_sync_cap
         .saturating_add(window_slack)
         .saturating_add(margin);
     assert!(
         peak_retained_resident <= bound,
-        "peak retained resident cost {} must stay within the {} B budget \
+        "peak retained wire bytes {} must stay within the {} B block-sync cap \
          (+{} B commit-window slack, +{} B margin)",
         peak_retained_resident,
-        resident_budget,
+        block_sync_cap,
         window_slack,
         margin,
     );
     // Non-vacuous: the stall actually pushed retention past the gated budget alone, so
     // the bound above is doing real work.
     assert!(
-        peak_retained_resident >= resident_budget / 2,
+        peak_retained_resident >= block_sync_cap / 2,
         "the commit stall should have created real retained-memory pressure \
          (retained {} of the {} B budget)",
         peak_retained_resident,
-        resident_budget,
+        block_sync_cap,
     );
     tracing::info!(
         peak_retained_pipeline_wire_bytes = report.peak_retained_pipeline_wire_bytes,
         peak_retained_resident,
-        resident_budget,
+        block_sync_cap,
         window_slack,
         "commit_stall resident-plateau observation",
     );
@@ -1089,7 +1085,15 @@ async fn fuzz_lossy_peer() {
     run_checked("fuzz_lossy_peer", scenario, 32).await;
 }
 
-/// Many peers race against a tight shared request budget.
+/// Many peers race against block sync's tight pool cap. Above the commit
+/// window, requests and the bodies they bring lease `Consumer::BlockSync`,
+/// so its cap bounds that lease, not the request bytes in flight. Requests
+/// in the commit window lease `Consumer::Consensus`.
+///
+/// The cap is 3 MiB until the sequencer's benefit cap (`02 §4`) sets it from
+/// the peers' congestion windows. Its first tick runs at start, and when no
+/// peer has a window yet, it floors the cap at `DEFAULT_BS_BBR_MIN_CWND_BYTES`
+/// for a second. Either cap must be what stops block sync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fuzz_multi_peer_tight_budget() {
     let blocks = 400;
@@ -1111,13 +1115,31 @@ async fn fuzz_multi_peer_tight_budget() {
         burst: None,
     };
     scenario.deadline = Duration::from_secs(60);
-    let (_, report) = run_checked("fuzz_multi_peer_tight_budget", scenario, 128).await;
+    // Above the commit window, a request charges each height its advertised
+    // size, the serialized block, which is above the 1 KiB estimate floor.
+    // A fill funds the heights that fit, so once the cap binds, block sync's
+    // lease is less than one block's charge below it.
+    let corpus = super::SyntheticBlockCorpus::generate(
+        blocks,
+        scenario.seed,
+        super::SyntheticBlockShape {
+            target_block_bytes: Some(body_bytes),
+        },
+    );
+    let block_charge = (1..=blocks)
+        .filter_map(|height| corpus.size_at(block::Height(height)))
+        .max()
+        .expect("the corpus has blocks");
+    // usize always fits in u64 on supported targets.
+    let block_charge = block_charge as u64;
+    let (outcome, _) = run_checked("fuzz_multi_peer_tight_budget", scenario, 128).await;
 
-    // Ensure the bound is exercised.
+    // The cap, not another limit, stops block sync.
     assert!(
-        report.peak_budget_reserved >= byte_ceiling / 2,
-        "the tight budget should bind under 8-peer contention (reserved {} of {} B)",
-        report.peak_budget_reserved,
-        byte_ceiling,
+        outcome.block_sync_cap_gap < block_charge,
+        "the tight cap should bind under 8-peer contention (block sync came within {} B \
+         of its cap at best, and blocks charge up to {} B)",
+        outcome.block_sync_cap_gap,
+        block_charge,
     );
 }

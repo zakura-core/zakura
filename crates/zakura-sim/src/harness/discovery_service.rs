@@ -158,6 +158,7 @@ pub fn spawn_node(
                         vec![ZakuraServiceId::discovery()],
                         &handshake,
                         limits.max_connections,
+                        limits.total_connections(),
                         bootstrap_count,
                         supervisor.subscribe(),
                     ),

@@ -22,10 +22,13 @@ impl BlockTable {
             self.pending_bytes,
             MAX_PENDING_META_BYTES
         );
+        // Envelopes that running checks hold stay charged after their
+        // entries leave.
         let recomputed_pending: usize = self
             .pending
             .values()
             .map(PendingMetaEntry::charged_bytes)
+            .chain(self.pending_checks.values().copied())
             .sum();
         assert_eq!(
             self.pending_bytes, recomputed_pending,
@@ -52,6 +55,15 @@ impl BlockTable {
             self.admitting_bytes(),
             MAX_ADMITTING_META_BYTES
         );
+        assert!(self.compact_jobs.len() <= self.config.max_concurrent_blocks);
+        assert!(
+            self.compact_jobs
+                .values()
+                .map(|(_, charge)| charge)
+                .sum::<u64>()
+                <= self.config.part_buffer_bytes
+        );
+
         // Each stripe's verifying counts are its part charges by slot.
         for (block_id, block) in &self.blocks {
             let mut charged: HashMap<(u32, u32), u32> = HashMap::new();
@@ -60,6 +72,13 @@ impl BlockTable {
                     *charged.entry(at).or_default() += 1;
                 }
             }
+            // A stripe job's input charge is its stripe's share of the
+            // block's stored charge.
+            assert_eq!(
+                block.stored_charge,
+                block.stripes.iter().map(|st| st.stored_charge).sum::<u64>(),
+                "{BLOCK_REPLAY}: stored charge of {block_id:?} differs from its stripes' sum"
+            );
             for (s_idx, st) in block.stripes.iter().enumerate() {
                 for (&slot, &count) in &st.verifying {
                     assert_eq!(
@@ -80,6 +99,17 @@ impl BlockTable {
             "{BLOCK_REPLAY}: bpv1-52 part buffer {} > budget {}",
             self.part_buffer_bytes(),
             self.config.part_buffer_bytes
+        );
+
+        // The `Propagation` lease the IO shell holds covers every retained
+        // byte, and the reserve sized from `retained_bound` covers the lease.
+        assert!(
+            self.retained_bytes() <= self.lease_bytes()
+                && self.lease_bytes() <= Self::retained_bound(&self.config),
+            "{BLOCK_REPLAY}: retained bytes {} > lease {} or lease > bound {}",
+            self.retained_bytes(),
+            self.lease_bytes(),
+            Self::retained_bound(&self.config)
         );
 
         // bpv1-50: every indexed header, unknown-parent, or commitment job
@@ -110,8 +140,23 @@ impl BlockTable {
             self.config.max_concurrent_blocks
         );
 
+        // mem-5: the reserve funds every assembled block until its verdict.
+        let verdicts = self
+            .blocks
+            .values()
+            .filter(|b| b.verify_work_id.is_some())
+            .count()
+            .saturating_add(self.owed_verdicts.len());
+        assert!(
+            verdicts <= Self::max_owed_verdicts(&self.config),
+            "{BLOCK_REPLAY}: owed verdicts {} > bound {}",
+            verdicts,
+            Self::max_owed_verdicts(&self.config)
+        );
+
         for block in self.blocks.values() {
             if block.phase == BlockPhase::Retired {
+                assert!(block.meta.compact.is_none() && block.compact_work.is_none());
                 assert_eq!(
                     block.retained_part_count(),
                     0,

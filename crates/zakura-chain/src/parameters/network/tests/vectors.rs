@@ -488,11 +488,13 @@ fn activates_network_upgrades_correctly() {
     let expected_nu6_3_activation_height = 1;
     let expected_nu7_activation_height = 2;
     let expected_nu8_activation_height = 3;
+    let expected_nu9_activation_height = 4;
     let network = testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu6_3: Some(expected_nu6_3_activation_height),
             nu7: Some(expected_nu7_activation_height),
             nu8: Some(expected_nu8_activation_height),
+            nu9: Some(expected_nu9_activation_height),
             ..Default::default()
         })
         .expect("failed to set activation heights")
@@ -514,6 +516,7 @@ fn activates_network_upgrades_correctly() {
         let expected_activation_height = match nu {
             NetworkUpgrade::Nu7 => expected_nu7_activation_height,
             NetworkUpgrade::Nu8 => expected_nu8_activation_height,
+            NetworkUpgrade::Nu9 => expected_nu9_activation_height,
             _ => expected_nu6_3_activation_height,
         };
 
@@ -617,6 +620,41 @@ fn configured_nu6_3_activation_preserves_upgrade_order() {
         .expect_err("NU6.3 must not activate before NU6.2");
 
     assert_eq!(out_of_order, ParametersBuilderError::OutOfOrderUpgrades);
+}
+
+#[test]
+fn nu9_activation_collisions_follow_the_schedule_policy() {
+    let nu8 = ConfiguredActivationHeights {
+        nu8: Some(23),
+        ..Default::default()
+    };
+    let network = testnet::Parameters::build()
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu9: Some(23),
+            ..nu8
+        })
+        .expect("a full schedule allows simultaneous activation")
+        .clear_funding_streams()
+        .to_network()
+        .expect("valid configured network");
+    assert_eq!(
+        NetworkUpgrade::current(&network, Height(23)),
+        NetworkUpgrade::Nu9
+    );
+    assert_eq!(
+        NetworkUpgrade::Nu8.activation_height(&network),
+        Some(Height(23))
+    );
+
+    let error = testnet::Parameters::build()
+        .with_activation_heights(nu8)
+        .expect("valid NU8 schedule")
+        .with_activation_height_overlay(ConfiguredActivationHeights {
+            nu9: Some(23),
+            ..Default::default()
+        })
+        .expect_err("an overlay must not replace the inherited NU8 activation");
+    assert_eq!(error, ParametersBuilderError::InvalidActivationHeight);
 }
 
 #[test]

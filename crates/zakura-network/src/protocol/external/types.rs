@@ -117,8 +117,10 @@ impl Version {
             // Regtest and custom testnets use the Testnet version.
             (Testnet(_), Nu7) => 170_180,
             (Mainnet, Nu7) => 170_190,
-            (Testnet(_), Nu8) => 170_200,
-            (Mainnet, Nu8) => 170_210,
+            // NU9 is a test-network prototype without a ZIP 204 assignment, so it keeps NU8's
+            // versions and NU9 nodes still accept the NU8 version Zakura advertises.
+            (Testnet(_), Nu8 | Nu9) => 170_200,
+            (Mainnet, Nu8 | Nu9) => 170_210,
 
             #[cfg(zcash_unstable = "zfuture")]
             (Testnet(_), ZFuture) => constants::CURRENT_NETWORK_PROTOCOL_VERSION.0,
@@ -230,7 +232,7 @@ mod test {
         assert!(
             matches!(
                 highest_network_upgrade,
-                Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8
+                Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8 | Nu9
             ),
             "expected coverage of all network upgrades: \
             add the new network upgrade to the list in this test"
@@ -250,6 +252,7 @@ mod test {
             Nu6_3,
             Nu7,
             Nu8,
+            Nu9,
         ] {
             let height = network_upgrade.activation_height(network);
             if let Some(height) = height {
@@ -281,7 +284,18 @@ mod test {
         assert!(
             Version::min_specified_for_upgrade(&regtest, Nu8) <= CURRENT_NETWORK_PROTOCOL_VERSION
         );
-        for network in [&Mainnet, &testnet, &regtest] {
+        let nu9_regtest = Network::new_regtest(
+            zakura_chain::parameters::testnet::ConfiguredActivationHeights {
+                nu9: Some(1),
+                ..Default::default()
+            }
+            .into(),
+        );
+        assert!(
+            Version::min_specified_for_upgrade(&nu9_regtest, Nu9)
+                <= CURRENT_NETWORK_PROTOCOL_VERSION
+        );
+        for network in [&Mainnet, &testnet, &regtest, &nu9_regtest] {
             assert!(
                 Version::min_specified_for_height(network, block::Height::MAX)
                     <= CURRENT_NETWORK_PROTOCOL_VERSION

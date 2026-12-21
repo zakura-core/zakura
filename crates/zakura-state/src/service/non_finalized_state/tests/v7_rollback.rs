@@ -117,6 +117,7 @@ fn v7_coinbase(height: Height) -> Transaction {
             },
             coinbase: Some(coinbase),
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         },
     )

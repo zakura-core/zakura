@@ -365,7 +365,7 @@ fn sanitize_transaction_version(
             Sapling | Blossom | Heartwood | Canopy => (4, 4),
             Nu5 | Nu6 | Nu6_1 | Nu6_2 => (4, 5),
             Nu6_3 => (4, 6),
-            Nu7 | Nu8 => (5, 5),
+            Nu7 | Nu8 | Nu9 => (5, 5),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => (5, u8::MAX),
@@ -518,7 +518,7 @@ fn validate(
                 transaction_id,
                 transaction: Arc::new(transaction).into(),
                 known_utxos: Arc::new(known_utxos),
-                parent_utxos: Arc::new(HashMap::new()),
+                parent_utxos: Arc::default(),
                 known_outpoint_hashes: Arc::new(HashSet::new()),
                 height,
                 time: block_time,

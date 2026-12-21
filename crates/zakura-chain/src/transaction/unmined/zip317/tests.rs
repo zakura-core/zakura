@@ -96,8 +96,7 @@ fn zip317_weight_ratio_is_uncapped() {
     );
 }
 
-#[test]
-fn zip317_counts_ironwood_actions() {
+fn ironwood_bundle(count: usize) -> crate::ironwood::ShieldedData {
     use proptest::{
         prelude::any,
         strategy::{Strategy, ValueTree},
@@ -115,14 +114,19 @@ fn zip317_counts_ironwood_actions() {
         .new_tree(&mut runner)
         .expect("test action strategy creates a value")
         .current();
-    let ironwood_shielded_data = ironwood::ShieldedData {
+    ironwood::ShieldedData {
         flags: ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
         value_balance: Amount::<NegativeAllowed>::zero(),
         shared_anchor: ironwood::tree::Root::default(),
         proof: Halo2Proof(vec![]),
-        actions: at_least_one![action; 3],
+        actions: at_least_one![action; count],
         binding_sig: [0u8; 64].into(),
-    };
+    }
+}
+
+#[test]
+fn zip317_counts_ironwood_actions() {
+    let ironwood_shielded_data = ironwood_bundle(3);
     let transaction = Transaction::V6 {
         network_upgrade: NetworkUpgrade::Nu6_3,
         lock_time: LockTime::unlocked(),
@@ -230,9 +234,65 @@ fn legacy_inputs_use_160_bytes_per_action_across_versions() {
 fn zip317_counts_pq_inputs_and_outputs() {
     // Five 42-byte outputs are 210 bytes, which is seven 34-byte standard outputs.
     assert_eq!(conventional_actions(&pq_only_transaction(0, 0, 5)), 7);
-    // Three 755-byte scripts plus 45 bytes each exactly fill 2,400 bytes.
-    assert_eq!(conventional_actions(&pq_only_transaction(3, 755, 0)), 3);
-    assert_eq!(conventional_actions(&pq_only_transaction(3, 756, 0)), 4);
+    // Three 1,600-byte inputs with no transparent outputs are billed as 2,400 bytes.
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 1_555, 0)), 3);
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 1_556, 0)), 4);
+}
+
+#[test]
+fn shielding_pq_rewards_pays_full_price_for_ironwood() {
+    let mut tx = pq_only_transaction(20, 7_858, 0);
+    let Transaction::V7 {
+        ironwood_shielded_data,
+        ..
+    } = &mut tx
+    else {
+        unreachable!()
+    };
+    *ironwood_shielded_data = Some(Box::new(ironwood_bundle(2)));
+    let tx = UnminedTx::from(tx);
+    assert_eq!(tx.conventional_actions, 101);
+    assert!(tx.size > 158_000);
+    for (fee, expected) in [(40_400, Ok(())), (40_399, Err(Error::UnpaidActions))] {
+        let fee = Amount::try_from(fee).unwrap();
+        assert_eq!(
+            mempool_checks(unpaid_actions(&tx, fee), fee, tx.size),
+            expected
+        );
+    }
+}
+
+#[test]
+fn consolidation_counts_all_transparent_outputs_and_only_discounts_pq_inputs() {
+    use crate::transparent::{Input, OutPoint, Output, Script};
+
+    for (outputs, actions) in [(0, 10), (1, 15), (2, 20), (3, 20)] {
+        assert_eq!(
+            conventional_actions(&pq_only_transaction(2, 7_858, outputs)),
+            actions
+        );
+    }
+    let mut tx = pq_only_transaction(20, 7_858, 1);
+    let Transaction::V7 {
+        inputs, outputs, ..
+    } = &mut tx
+    else {
+        unreachable!()
+    };
+    inputs.push(Input::PrevOut {
+        outpoint: OutPoint {
+            hash: crate::transaction::Hash([2; 32]),
+            index: 0,
+        },
+        sequence: u32::MAX,
+        unlock_script: Script::new(&[0x51; 117]),
+    });
+    outputs.push(Output::new(
+        Amount::try_from(1_000).unwrap(),
+        Script::new(&[0x51; 25]),
+    ));
+    // One 160-byte legacy input plus 55% of 158,060 PQ bytes.
+    assert_eq!(conventional_actions(&tx), 110);
 }
 
 #[test]
@@ -256,13 +316,15 @@ fn zip317_rounds_once_across_transparent_inputs() {
         assert_eq!(conventional_actions(&tx), actions);
     }
 
-    // 801 + 1,599 bytes also fill three actions. Rounding each input would charge four.
-    let mut tx = pq_only_transaction(2, 756, 0);
-    let Transaction::V7 { v7_fields, .. } = &mut tx else {
-        unreachable!()
-    };
-    v7_fields.pq_inputs[1].unlock_script = Script::new(&[0x51; 1_554]);
-    assert_eq!(conventional_actions(&tx), 3);
+    // 801 + 3,999 bytes fill three discounted actions. Round only after summing.
+    for (script_len, actions) in [(3_954, 3), (3_955, 4)] {
+        let mut tx = pq_only_transaction(2, 756, 0);
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs[1].unlock_script = Script::new(&vec![0x51; script_len]);
+        assert_eq!(conventional_actions(&tx), actions);
+    }
 }
 
 #[test]
@@ -390,6 +452,14 @@ proptest::proptest! {
         let pq_bytes: usize = pq_in_lens.iter()
             .map(|&len| 42 + if len < 253 { 1 } else { 3 } + len)
             .sum();
+        // Independently round up the retained share instead of rounding down the credit.
+        let n = pq_inputs.len();
+        let m = outputs.len() + pq_outputs.len();
+        let pq_bytes = if n >= 2 && n > m {
+            (pq_bytes * (n + m)).div_ceil(2 * n)
+        } else {
+            pq_bytes
+        };
         let input_actions = (5 * legacy_bytes + pq_bytes).div_ceil(800);
         let output_bytes = legacy_out_lens.iter().map(|len| 9 + len).sum::<usize>() + 42 * n_pq_out;
         let expected = input_actions.max(output_bytes.div_ceil(34)).max(2);
@@ -444,4 +514,58 @@ proptest::proptest! {
         proptest::prop_assert_eq!(actions as usize, expected);
         proptest::prop_assert_eq!(actions, common_actions);
     }
+}
+
+/// [`pq_only_transaction`] with `inputs` PQ inputs that share one authorization: the first
+/// carries a `script_len`-byte script and every later one an empty script.
+fn shared_pq_transaction(inputs: usize, script_len: usize, outputs: usize) -> Transaction {
+    let mut tx = pq_only_transaction(inputs, 0, outputs);
+    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        unreachable!("`pq_only_transaction` builds a v7 transaction");
+    };
+    v7_fields.pq_sighash_variant = crate::transparent::PqSighashVariant::Shared;
+    v7_fields.pq_inputs[0].unlock_script = crate::transparent::Script::new(&vec![0x51; script_len]);
+    tx
+}
+
+/// The bytes that the PQ inputs of `tx` occupy: each input's outpoint, sequence number,
+/// `sighashInfo` and length-prefixed script.
+fn pq_input_bytes(tx: &Transaction) -> usize {
+    tx.pq_inputs()
+        .iter()
+        .map(|input| 36 + 4 + 2 + input.unlock_script.zcash_serialized_size())
+        .sum()
+}
+
+/// A later shared input is 43 bytes and counts at the legacy weight of 160 bytes per
+/// action, while the first input's bytes count at the PQ weight of 800. Apply the
+/// consolidation discount to both contributions before rounding to whole actions.
+#[test]
+fn zip317_counts_shared_pq_inputs_by_their_bytes() {
+    const SINGLE_KEY_SCRIPT_BYTES: usize = 7_858;
+
+    let individual = pq_only_transaction(10, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&individual), 79_030);
+    assert_eq!(conventional_actions(&individual), 55);
+
+    let shared = shared_pq_transaction(10, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&shared), 8_290);
+    // One output leaves nine removals, so 55% of (7,903 + 9 × 43 × 5) bytes count.
+    assert_eq!(conventional_actions(&shared), 7);
+
+    let three = shared_pq_transaction(3, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&three), 7_989);
+    assert_eq!(conventional_actions(&three), 7);
+
+    let all_removed = shared_pq_transaction(20, SINGLE_KEY_SCRIPT_BYTES, 0);
+    assert_eq!(conventional_actions(&all_removed), 8);
+
+    let large = shared_pq_transaction(7_250, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(
+        pq_input_bytes(&large)
+            - pq_input_bytes(&shared_pq_transaction(7_249, SINGLE_KEY_SCRIPT_BYTES, 1)),
+        43
+    );
+    assert_eq!(pq_input_bytes(&large), 319_610);
+    assert_eq!(conventional_actions(&large), 980);
 }

@@ -220,6 +220,16 @@ impl AsRef<Transaction> for Transaction {
     }
 }
 
+/// The most bytes a decoded transaction retains per encoded byte, beyond the
+/// fixed part [`Transaction::max_retained_memory_size_bytes`] adds. Each list
+/// element decodes from at least its minimum encoding, and a byte string keeps
+/// one byte per encoded byte. A transparent output with an empty script retains
+/// the most per encoded byte: its 32-byte inline value for 9 bytes.
+// A `usize` fits in a `u64` on every target Zakura builds for.
+const MAX_RETAINED_BYTES_PER_ENCODED_BYTE: u64 = (std::mem::size_of::<transparent::Output>()
+    as u64)
+    .div_ceil(serialize::MIN_TRANSPARENT_OUTPUT_SIZE);
+
 impl Transaction {
     /// Returns the bytes this transaction's inline value and heap allocations occupy.
     ///
@@ -227,6 +237,21 @@ impl Transaction {
     pub fn retained_memory_size_bytes(&self) -> u64 {
         crate::memory::inline_size_bytes::<Self>()
             .saturating_add(AttributedMemorySize::attributed_memory_size_bytes(self))
+    }
+
+    /// Returns the most bytes [`Self::retained_memory_size_bytes`] reports for a
+    /// transaction that `encoded_bytes` bytes encode, whatever its version and
+    /// contents.
+    ///
+    /// A caller that decodes untrusted bytes can fund this much first, so the
+    /// decoded transaction holds no memory the caller has not funded. The bound
+    /// is the inline transaction and a v7 transaction's boxed fields, which even
+    /// the smallest encodings hold, plus, for each encoded byte, the most any
+    /// part of a transaction retains per encoded byte.
+    pub fn max_retained_memory_size_bytes(encoded_bytes: u64) -> u64 {
+        inline_size_bytes::<Self>()
+            .saturating_add(inline_size_bytes::<v7::V7Fields>())
+            .saturating_add(encoded_bytes.saturating_mul(MAX_RETAINED_BYTES_PER_ENCODED_BYTE))
     }
 }
 
@@ -866,6 +891,29 @@ impl Transaction {
             .map_or(&[], |fields| fields.pq_inputs.as_slice())
     }
 
+    /// How the post-quantum (PQ) inputs of a v7 transaction are authorized: individually
+    /// for a transaction without PQ inputs and for other transaction versions.
+    pub fn pq_sighash_variant(&self) -> transparent::PqSighashVariant {
+        self.v7_fields()
+            .map_or_else(Default::default, |fields| fields.pq_sighash_variant)
+    }
+
+    /// Returns how many of the post-quantum (PQ) inputs, from the first, carry a script
+    /// that runs: every input when each is authorized on its own, and only the first when
+    /// they share one authorization.
+    ///
+    /// Returns `None` for a sighash variant this node does not know. The decoder never
+    /// produces one, and every caller rejects it rather than treat it as either known
+    /// variant.
+    pub fn scripted_pq_inputs(&self) -> Option<usize> {
+        let inputs = self.pq_inputs().len();
+        match self.pq_sighash_variant() {
+            transparent::PqSighashVariant::Individual => Some(inputs),
+            transparent::PqSighashVariant::Shared => Some(inputs.min(1)),
+            _ => None,
+        }
+    }
+
     /// Access the post-quantum (PQ) outputs of a v7 transaction's transparent bundle, or
     /// nothing for other transactions.
     ///
@@ -877,7 +925,8 @@ impl Transaction {
 
     /// Returns the digest that the signature on the PQ input at `input_index` of a v7
     /// transaction signs, or `None` if the transaction is not v7, has no such input,
-    /// `hash_type` is not `SIGHASH_ALL`, or the spent outputs do not match the inputs.
+    /// `hash_type` is not `SIGHASH_ALL`, the spent outputs do not match the inputs, or its
+    /// PQ inputs share one authorization and it also has legacy transparent inputs.
     ///
     /// `previous_outputs` are the outputs the legacy inputs spend, in input order, and
     /// `previous_pq_outputs` the PQ coins the PQ inputs spend, in PQ input order.

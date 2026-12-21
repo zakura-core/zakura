@@ -345,6 +345,7 @@ fn build_testnet(a: u32) -> Result<Network, String> {
             NetworkUpgrade::Nu6_3 => h.nu6_3 = v,
             NetworkUpgrade::Nu7 => h.nu7 = v,
             NetworkUpgrade::Nu8 => h.nu8 = v,
+            NetworkUpgrade::Nu9 => h.nu9 = v,
         }
     }
     h.nu7 = Some(a);
@@ -372,6 +373,7 @@ fn build_regtest() -> Result<Network, String> {
         nu6_3: one,
         nu7: Some(300),
         nu8: None,
+        nu9: None,
     };
     testnet::Parameters::new_regtest(RegtestParameters {
         activation_heights: heights,

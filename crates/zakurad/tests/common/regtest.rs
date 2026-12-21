@@ -750,6 +750,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
                 },
                 coinbase: None,
                 pq_inputs,
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs,
             }),
         })
@@ -764,6 +765,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         activation_heights: ConfiguredActivationHeights {
             nu5: Some(1),
             nu8: Some(nu8.0),
+            nu9: None,
             ..Default::default()
         },
         // NU8 is also this chain's NU6.1 activation block, whose coinbase pays a lockbox
@@ -802,7 +804,8 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         .spawn_child(args!["start"])?
         .with_timeout(EXTENDED_LAUNCH_DELAY);
     let rpc = read_listen_addr_from_logs(&mut node, OPENED_RPC_ENDPOINT_MSG)?;
-    node.expect_stdout_line_matches("activating mempool")?;
+    // The core publishes its active snapshot after it starts activation.
+    node.expect_stdout_line_matches("mempool activated")?;
     // Keep child pipes drained while RPC work runs; a full log pipe can stall a node.
     let mut log_readers = Vec::new();
     for output in [node.stdout.take(), node.stderr.take()]

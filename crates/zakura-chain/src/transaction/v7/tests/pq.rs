@@ -348,8 +348,8 @@ mod with_pq {
         }
         for (case, sighash_info) in [
             (
-                "a PQ input signing with sighash variant 1",
-                &[0x01, 0x01][..],
+                "a PQ input signing with an undefined sighash variant",
+                &[0x01, 0x02][..],
             ),
             (
                 "a PQ input with two sighashInfo bytes",
@@ -1183,6 +1183,7 @@ mod with_pq {
                     value_deltas: crate::transaction::v7::ValueDeltas::default(),
                     coinbase: None,
                     pq_inputs,
+                    pq_sighash_variant: transparent::PqSighashVariant::Individual,
                     pq_outputs,
                 }),
             };

@@ -34,6 +34,11 @@ use crate::zakura::{
     Frame,
 };
 
+/// A coder pool for one stripe check at a time on rayon's global pool.
+fn pool() -> CoderPool {
+    CoderPool::new(1, coding_threads())
+}
+
 /// A complete post-NU7 block with a committed v6 coinbase.
 struct Committed {
     network: Network,
@@ -100,6 +105,7 @@ fn build_committed_nu7_block_with_outputs(
 
     let chain_id = network.genesis_hash().0;
     let fields = CommitmentFields {
+        compact: None,
         chain_id,
         profile_id: W2_PROFILE_ID,
         coding: encoded.coding,
@@ -242,7 +248,7 @@ fn padding_part_decodes_as_zeros() {
     let mut held: Vec<Option<VerifiedPart>> = vec![None; n];
     held[1] = Some(encoded.parts[n + 1].clone());
     held[3] = Some(encoded.parts[n + 3].clone());
-    let checked = decode_and_check_stripe(&coding, &encoded.encoding_id, 1, &held)
+    let checked = decode_and_check_stripe(&coding, &encoded.encoding_id, 1, &held, &pool())
         .expect("two real parts and the padding reach k");
     assert_eq!(checked, encoded.parts[n..2 * n].to_vec());
 }
@@ -281,7 +287,7 @@ fn decode_and_check_stripe_reuses_verified_leaf_hashes_and_rejects_mismatches() 
     }
     held[k] = Some(encoded.parts[k].clone());
 
-    let checked = decode_and_check_stripe(&coding, &enc_id, 0, &held).unwrap();
+    let checked = decode_and_check_stripe(&coding, &enc_id, 0, &held, &pool()).unwrap();
     assert_eq!(checked, encoded.parts[..n].to_vec());
     assert!(Arc::ptr_eq(
         &checked[0].payload_arc(),
@@ -296,7 +302,7 @@ fn decode_and_check_stripe_reuses_verified_leaf_hashes_and_rejects_mismatches() 
     let mut wrong_enc_id = enc_id;
     wrong_enc_id[0] ^= 0xFF;
     assert_eq!(
-        decode_and_check_stripe(&coding, &wrong_enc_id, 0, &held),
+        decode_and_check_stripe(&coding, &wrong_enc_id, 0, &held, &pool()),
         Err(CodecError::CodewordCheckFailed)
     );
 }
@@ -417,6 +423,7 @@ fn large_coinbase_keeps_the_fast_path() {
         .expect("the layout admits a large coinbase");
 
     let meta = Bpv1Message::HeaderMeta {
+        compact: None,
         header,
         binding: binding.clone(),
         coding: encoded.coding,
@@ -529,9 +536,8 @@ fn commitment_rejects_auth_data_mutation_and_coinbase_edge_cases() {
     );
 }
 
-/// bpv1-70 (decision-25): only an exact zero-value `6a 23 "BP" 01 C`
-/// output is a commitment. Readers ignore every other output, and a coinbase
-/// with two commitments has no binding.
+/// bpv1-70 counts exact zero-value commitments across formats 01 and 02.
+/// Readers ignore other outputs and reject two commitments.
 #[test]
 fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
     let zero = |script: &[u8]| Output::new(Amount::zero(), Script::new(script));
@@ -543,8 +549,8 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
 
     // `BP 01` outputs of another version, length, push encoding, or value.
     let script = commitment_script(c);
-    let mut version_02 = script;
-    version_02[4] = 0x02;
+    let mut version_03 = script;
+    version_03[4] = 0x03;
     let mut long = script.to_vec();
     long.push(0x00);
     let short = &script[..script.len() - 1];
@@ -553,7 +559,7 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
     let mut junk = script[..4].to_vec();
     junk.extend_from_slice(&[0xee; 40]);
     let unusual = vec![
-        zero(&version_02),
+        zero(&version_03),
         zero(&long),
         zero(short),
         zero(&pushdata1),
@@ -571,8 +577,16 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
         Err(CommitmentError::MultipleCommitmentOutputs)
     );
 
+    // C08 counts both versions even when the two outputs carry the same hash.
+    let mut version_02 = script;
+    version_02[4] = 2;
+    assert_eq!(
+        verify(vec![zero(&version_02)]),
+        Err(CommitmentError::MultipleCommitmentOutputs)
+    );
+
     // Only unusual outputs: no binding.
-    let only_unusual = build_v6_coinbase(Height(10), &version_02, 0, vec![], &[]);
+    let only_unusual = build_v6_coinbase(Height(10), &version_03, 0, vec![], &[]);
     assert_eq!(
         extract_single_commitment(&only_unusual),
         Err(CommitmentError::MissingCommitmentOutput)
@@ -644,6 +658,7 @@ fn commitment_binds_a_v7_coinbase() {
         ConfiguredActivationHeights {
             nu7: Some(1),
             nu8: Some(2),
+            nu9: None,
             ..Default::default()
         }
         .into(),
@@ -674,6 +689,7 @@ fn commitment_binds_a_v7_coinbase() {
             },
             coinbase,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -746,7 +762,7 @@ fn corrupted_parity_under_valid_proofs_fails_reencode_check() {
     }
 
     // Decoding + re-encoding detects the invalid codeword (bpv1-41).
-    let result = decode_and_check_stripe(&coding, &bad_enc_id, 0, &held);
+    let result = decode_and_check_stripe(&coding, &bad_enc_id, 0, &held, &pool());
     assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
 }
 
@@ -796,8 +812,14 @@ fn restored_source_part_with_a_nonzero_tail_fails_reencode_check() {
 
     assert!(coding.wire_len(trimmed as u32).unwrap() > coding.part_bytes * 3 / 4);
     for columns in [1, 4] {
-        let result =
-            super::codec::decode_and_check_stripe_in_columns(&coding, &enc_id, 0, &held, columns);
+        let result = super::codec::decode_and_check_stripe_in_columns(
+            &coding,
+            &enc_id,
+            0,
+            &held,
+            columns,
+            &pool(),
+        );
         assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
     }
 }
@@ -1143,6 +1165,9 @@ fn bpv1_layout_passes_frame_suite_and_matches_family() {
 /// The control stream outranks the data stream (spec: "The control stream
 /// MUST have higher write priority than the data stream"), and a block in
 /// flight outranks header sync, block sync and tx relay on one connection.
+/// Tx relay stays at block sync's priority. Below it, a long block-sync
+/// batch would hold tx-relay writes past their deadlines, and tx relay
+/// would park the peer for this node's own scheduling.
 #[test]
 fn bpv1_streams_outrank_the_other_services() {
     use crate::zakura::{
@@ -1187,7 +1212,7 @@ proptest! {
             for &slot in slots.iter().take(k) {
                 held[slot] = Some(encoded.parts[base + slot].clone());
             }
-            let checked = decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+            let checked = decode_and_check_stripe(&coding, &enc_id, stripe, &held, &pool())
                 .expect("any k verified parts decode and pass re-encode check");
             for (part, source) in checked.iter().zip(&encoded.parts[base..base + k]) {
                 prop_assert_eq!(part.payload(), source.payload());
@@ -1224,6 +1249,7 @@ fn sample_want_bitmap() -> WantBitmap {
 impl MessageSample for Bpv1Message {
     fn samples() -> Vec<Self> {
         let min_header_meta = Bpv1Message::HeaderMeta {
+            compact: None,
             header: vec![0x11],
             binding: CoinbaseBinding {
                 coinbase: vec![0x22],
@@ -1236,6 +1262,9 @@ impl MessageSample for Bpv1Message {
             proposer_node: node_id(1),
         };
         let max_header_meta = Bpv1Message::HeaderMeta {
+            compact: Some(super::compact::Compact(
+                vec![1; super::compact::MAX_BYTES].into(),
+            )),
             header: vec![0xAA; profile::W2_MAX_HEADER_BYTES],
             binding: CoinbaseBinding {
                 coinbase: vec![0xBB; profile::W2_MAX_COINBASE_BYTES],
@@ -1243,7 +1272,12 @@ impl MessageSample for Bpv1Message {
                 auth_siblings: vec![[0xDD; 32]; profile::W2_MAX_COMMITMENT_PATH_DEPTH],
                 light_client_root: [0xEE; 32],
             },
-            coding: sample_coding(),
+            coding: Coding {
+                tx_count: 5454,
+                n: 3,
+                stripes: 1,
+                ..sample_coding()
+            },
             part_root: [0x55; 32],
             proposer_node: NodeSecretKey::from_bytes(&[0u8; 32]).public(),
         };
@@ -1357,6 +1391,7 @@ impl MessageSample for Bpv1Message {
     fn arbitrary_valid() -> BoxedStrategy<Self> {
         prop_oneof![
             Just(Bpv1Message::HeaderMeta {
+                compact: None,
                 header: vec![0x11; 80],
                 binding: CoinbaseBinding {
                     coinbase: vec![0x22; 64],
@@ -1634,6 +1669,7 @@ fn golden_external_hex_vectors_for_w2_discontinuities_and_wire() {
     // 3. Frozen 37-byte `OP_RETURN BP 01 C` script, 35-byte payload, 46-byte
     //    output, and 51-byte `Want` frame hex.
     let commit = commit_hash(&CommitmentFields {
+        compact: None,
         chain_id: [0x11; 32],
         profile_id: W2_PROFILE_ID,
         coding: Profile::W2.derive_coding(1_000, 2).unwrap(),

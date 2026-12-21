@@ -372,6 +372,7 @@ fn build_and_verify_zip244_p2pkh(
                 },
                 coinbase: None,
                 pq_inputs: Vec::new(),
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs: Vec::new(),
             }),
         },
@@ -2078,6 +2079,7 @@ fn verify_spend(
                 },
                 coinbase: None,
                 pq_inputs: Vec::new(),
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs: Vec::new(),
             }),
         }
@@ -2210,6 +2212,7 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
                     unlock_script: transparent::Script::new(&[]),
                 })
                 .to_vec(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };
@@ -2238,6 +2241,7 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
     let network = Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu8: Some(1),
+            nu9: None,
             ..Default::default()
         },
         ..Default::default()
@@ -2307,6 +2311,7 @@ mod pq_conformance {
         Network::new_regtest(RegtestParameters {
             activation_heights: ConfiguredActivationHeights {
                 nu8: Some(1),
+                nu9: None,
                 ..Default::default()
             },
             ..Default::default()
@@ -2386,6 +2391,7 @@ mod pq_conformance {
                     sequence,
                     unlock_script: Script::new(&[]),
                 }],
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs: Vec::new(),
             }),
         };

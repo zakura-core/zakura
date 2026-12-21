@@ -240,7 +240,7 @@ pub enum Request {
         ///
         /// Inputs found here skip the state lookup. Outputs created in the same block stay in
         /// `known_utxos`, which is checked first. See `zakura_state::ParentInputs::Unspent`.
-        parent_utxos: Arc<HashMap<transparent::OutPoint, transparent::Utxo>>,
+        parent_utxos: Arc<zs::ParentUtxos>,
         /// The height of the block containing this transaction.
         height: block::Height,
         /// The time that the block was mined.
@@ -382,15 +382,15 @@ impl Request {
     pub fn known_utxos(&self) -> Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>> {
         match self {
             Request::Block { known_utxos, .. } => known_utxos.clone(),
-            Request::Mempool { .. } => HashMap::new().into(),
+            Request::Mempool { .. } => Arc::default(),
         }
     }
 
     /// The outputs already read as unspent at the parent of this request's block, if any.
-    fn parent_utxos(&self) -> Arc<HashMap<transparent::OutPoint, transparent::Utxo>> {
+    fn parent_utxos(&self) -> Arc<zs::ParentUtxos> {
         match self {
             Request::Block { parent_utxos, .. } => parent_utxos.clone(),
-            Request::Mempool { .. } => HashMap::new().into(),
+            Request::Mempool { .. } => Arc::default(),
         }
     }
 
@@ -1127,7 +1127,7 @@ where
         state: Timeout<ZS>,
         mempool: Option<Timeout<Mempool>>,
         known_utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
-        parent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+        parent_utxos: &zs::ParentUtxos,
         spent_utxos: &mut HashMap<transparent::OutPoint, transparent::Utxo>,
         spent_mempool_outpoints: &mut Vec<transparent::OutPoint>,
     ) -> Result<Vec<transparent::PqOutput>, TransactionError> {
@@ -1318,7 +1318,8 @@ where
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
             | NetworkUpgrade::Nu7
-            | NetworkUpgrade::Nu8 => Ok(()),
+            | NetworkUpgrade::Nu8
+            | NetworkUpgrade::Nu9 => Ok(()),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Ok(()),
@@ -1422,7 +1423,8 @@ where
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
             | NetworkUpgrade::Nu7
-            | NetworkUpgrade::Nu8 => Ok(()),
+            | NetworkUpgrade::Nu8
+            | NetworkUpgrade::Nu9 => Ok(()),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Ok(()),
@@ -1555,9 +1557,15 @@ where
             script_verifier,
             cached_ffi_transaction.clone(),
         )?;
-        // Each post-quantum (PQ) input is checked on its own, as each legacy input is.
+        // Each post-quantum (PQ) input is checked on its own, as each legacy input is,
+        // unless the PQ inputs share one authorization. Then the first input's script runs
+        // once, and its verdict, which covers every input and every spent coin, is the
+        // verdict of the whole transparent bundle, so one request is the work to do.
+        let pq_requests = transaction
+            .scripted_pq_inputs()
+            .ok_or_else(zip248::unknown_pq_sighash_variant)?;
         checks = checks.and(
-            (0..transaction.pq_inputs().len())
+            (0..pq_requests)
                 .map(|pq_input_index| {
                     script_verifier.oneshot(script::PqRequest {
                         cached_ffi_transaction: cached_ffi_transaction.clone(),

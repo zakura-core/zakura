@@ -9,14 +9,16 @@
 //!   serving regenerated parts.
 //!
 //! A stripe check splits long parts into byte columns and codes them in
-//! parallel. Each thread reuses its Reed–Solomon work buffers across stripes.
+//! parallel. A node's stripe checks share one [`CoderPool`], which reuses the
+//! Reed–Solomon work buffers across stripes.
 
-use std::{cell::RefCell, iter, mem, ops::Range, sync::Arc};
+use std::{cmp::Ordering, fmt, iter, mem, ops::Range, sync::Arc};
 
 #[cfg(not(zakura_sim))]
 use rayon::prelude::*;
 use reed_solomon_simd::{ReedSolomonDecoder, ReedSolomonEncoder};
 use thiserror::Error;
+use zakura_rt::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{
     profile::{Coding, LayoutError, Profile},
@@ -52,19 +54,22 @@ pub fn encode_body(
     let k = coding.k as usize;
     let n = coding.n as usize;
 
+    // Each part is written once, into its final buffer, and the encoder
+    // reads the source parts from there. Besides the parts, an encode holds
+    // only its stripe's encoder ([`encode_work_bytes`]).
     let mut payloads: Vec<Arc<[u8]>> = Vec::with_capacity((coding.stripes as usize) * n);
     for stripe in 0..coding.stripes as usize {
-        let originals: Vec<Vec<u8>> = (0..k)
-            .map(|slot| {
-                let start = ((stripe * k + slot) * part_len).min(body_bytes.len());
-                let end = (start + part_len).min(body_bytes.len());
-                let mut shard = vec![0u8; part_len];
-                shard[..end - start].copy_from_slice(&body_bytes[start..end]);
-                shard
-            })
-            .collect();
-        let recovery = reed_solomon_simd::encode(k, n - k, &originals)?;
-        payloads.extend(originals.into_iter().chain(recovery).map(Arc::from));
+        let mut encoder = ReedSolomonEncoder::new(k, n - k, part_len)?;
+        for slot in 0..k {
+            let start = ((stripe * k + slot) * part_len).min(body_bytes.len());
+            let end = (start + part_len).min(body_bytes.len());
+            let mut shard = zeroed(part_len);
+            Arc::get_mut(&mut shard).expect("a new buffer has a single owner")[..end - start]
+                .copy_from_slice(&body_bytes[start..end]);
+            encoder.add_original_shard(&*shard)?;
+            payloads.push(shard);
+        }
+        payloads.extend(encoder.encode()?.recovery_iter().map(Arc::from));
     }
 
     let encoding_id = encoding_id(&coding);
@@ -85,37 +90,67 @@ pub fn encode_body(
 /// after an all-systematic assembly (decision-10). A padding source part
 /// (decision-18) needs no entry in `held`: the layout fixes it as zeros.
 ///
-/// Parts of at least [`PARALLEL_MIN_PART_BYTES`] split into up to [`COLUMNS`]
-/// columns, which decode and re-encode in parallel on rayon's global pool.
-/// Shorter parts code as one column on the calling thread.
+/// Parts of at least [`PARALLEL_MIN_PART_BYTES`] split into the `coders`
+/// pool's [`max_columns`], which decode and re-encode in parallel on rayon's
+/// global pool. Shorter parts code as one column on the calling thread.
 pub fn decode_and_check_stripe(
     coding: &Coding,
     enc_id: &[u8; 32],
     stripe: u32,
     held: &[Option<VerifiedPart>],
+    coders: &CoderPool,
 ) -> Result<Vec<VerifiedPart>, CodecError> {
-    #[cfg(zakura_sim)]
-    let columns = 1;
-    #[cfg(not(zakura_sim))]
-    let columns = if (coding.part_bytes as usize) < PARALLEL_MIN_PART_BYTES {
-        1
-    } else {
-        COLUMNS.min(rayon::current_num_threads())
-    };
-    decode_and_check_stripe_in_columns(coding, enc_id, stripe, held, columns)
+    // Widening u32 to usize is lossless on supported targets.
+    let columns = part_columns(coding.part_bytes as usize, coders.max_columns);
+    decode_and_check_stripe_in_columns(coding, enc_id, stripe, held, columns, coders)
 }
 
 /// Parts at least this long split into up to [`COLUMNS`] columns that code in
 /// parallel. Below it, the split costs more than the parallel work saves.
-#[cfg(not(zakura_sim))]
 const PARALLEL_MIN_PART_BYTES: usize = 16 * 1024;
 
 /// Columns a long part splits into. At the 65,536-byte part size, each column
 /// codes 16,384 bytes, which the codec codes about as fast per byte as the
 /// whole part. Eight columns checked an 8 MB stripe faster on 8 idle threads,
 /// but slower on 2. Fleet nodes share their cores with a miner.
+pub const COLUMNS: usize = 4;
+
+/// The most columns one stripe check codes at once on a rayon pool of
+/// `threads` threads: [`COLUMNS`], or one per thread on a smaller pool. The
+/// simulator build codes one column, since every task there shares one OS
+/// thread.
+pub const fn max_columns(threads: usize) -> usize {
+    if cfg!(zakura_sim) || threads <= 1 {
+        1
+    } else if threads < COLUMNS {
+        threads
+    } else {
+        COLUMNS
+    }
+}
+
+/// The columns a stripe check splits parts of `part_bytes` into, when it
+/// codes at most `max_columns` columns at once.
+fn part_columns(part_bytes: usize, max_columns: usize) -> usize {
+    if part_bytes < PARALLEL_MIN_PART_BYTES {
+        1
+    } else {
+        max_columns
+    }
+}
+
+/// Threads in rayon's global pool, which stripe checks code columns on.
 #[cfg(not(zakura_sim))]
-const COLUMNS: usize = 4;
+pub fn coding_threads() -> usize {
+    rayon::current_num_threads()
+}
+
+/// One thread: the simulator build codes on the run's thread and leaves
+/// rayon's global pool alone.
+#[cfg(zakura_sim)]
+pub fn coding_threads() -> usize {
+    1
+}
 
 /// Bytes in one block of the codec's shard layout. The codec codes every
 /// 2-byte symbol position independently and lays symbols out in 64-byte
@@ -131,6 +166,7 @@ pub(crate) fn decode_and_check_stripe_in_columns(
     stripe: u32,
     held: &[Option<VerifiedPart>],
     columns: usize,
+    coders: &CoderPool,
 ) -> Result<Vec<VerifiedPart>, CodecError> {
     // Widening u32 to usize is lossless on supported targets.
     let k = coding.k as usize;
@@ -259,6 +295,7 @@ pub(crate) fn decode_and_check_stripe_in_columns(
         sources: &sources,
         recoveries: &recoveries,
         missing: &missing,
+        coders,
     };
     code_columns(&inputs, jobs)?;
 
@@ -371,6 +408,8 @@ struct StripeInputs<'a> {
     recoveries: &'a [(usize, &'a [u8])],
     /// The missing source slots, each with its wire length.
     missing: &'a [(usize, usize)],
+    /// The coders the columns code with.
+    coders: &'a CoderPool,
 }
 
 impl StripeInputs<'_> {
@@ -386,7 +425,7 @@ impl StripeInputs<'_> {
         } = column;
         let original_count = self.sources.len();
         let width = range.len();
-        with_coders(|coders| {
+        self.coders.with_coders(|coders| {
             if !self.missing.is_empty() {
                 let decoder = coders.decoder(original_count, self.recovery_count, width)?;
                 for (slot, source) in self.sources.iter().enumerate() {
@@ -453,14 +492,199 @@ fn code_columns(inputs: &StripeInputs<'_>, columns: Vec<Column<'_>>) -> Result<(
         .try_for_each(|column| inputs.code_column(column))
 }
 
-/// Reed–Solomon coders that one thread reuses across stripe checks.
+/// The Reed–Solomon coders that one node's stripe checks share.
 ///
 /// Each coder keeps work buffers sized for the largest column it has coded.
-/// Reusing them saves allocating and faulting in several MiB per column.
+/// Reusing them saves allocating and faulting in several MiB per column. The
+/// pool keeps at most [`coder_holders`] idle coders, the most that its stripe
+/// checks code with at once, and drops any other coder after use. The
+/// `Propagation` reserve funds that many coders
+/// ([`PropagationReserve`](super::memory::PropagationReserve)).
+pub struct CoderPool {
+    /// Idle coders, at most `cap`.
+    idle: Mutex<Vec<Coders>>,
+    /// The most columns one stripe check codes at once ([`max_columns`]).
+    max_columns: usize,
+    /// The most idle coders the pool keeps ([`coder_holders`]).
+    cap: usize,
+}
+
+impl CoderPool {
+    /// A pool for at most `decode_concurrency` stripe checks at once, which
+    /// code their columns on a rayon pool of `threads` threads.
+    pub const fn new(decode_concurrency: usize, threads: usize) -> Self {
+        Self {
+            idle: Mutex::new(Vec::new()),
+            max_columns: max_columns(threads),
+            cap: coder_holders(decode_concurrency, threads),
+        }
+    }
+
+    /// Runs `f` with an idle coder, or a new one, and keeps the coder for
+    /// the next column while the pool holds fewer than `cap`.
+    fn with_coders<T>(&self, f: impl FnOnce(&mut Coders) -> T) -> T {
+        let mut coders = self.lock().pop().unwrap_or_default();
+        let result = f(&mut coders);
+        let mut idle = self.lock();
+        if idle.len() < self.cap {
+            idle.push(coders);
+        } else {
+            // The surplus coder frees its buffers after the lock is released.
+            drop(idle);
+        }
+        result
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Coders>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl fmt::Debug for CoderPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoderPool")
+            .field("max_columns", &self.max_columns)
+            .field("cap", &self.cap)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The most coders a [`CoderPool`]'s stripe checks hold at once: each of at
+/// most `decode_concurrency` stripe checks codes at most [`max_columns`]
+/// columns at once on a rayon pool of `threads` threads, each with one coder.
+/// The stripe-job gate admits at least one check, as this count does.
+pub const fn coder_holders(decode_concurrency: usize, threads: usize) -> usize {
+    let checks = if decode_concurrency == 0 {
+        1
+    } else {
+        decode_concurrency
+    };
+    checks.saturating_mul(max_columns(threads))
+}
+
+/// The most work-buffer bytes one pooled coder holds while a node checks
+/// stripes of `profile` on a rayon pool of `threads` threads: a decoder and
+/// an encoder, each sized for the widest column any coding of `profile`
+/// splits into, at the most shards of any stripe.
+pub fn coder_work_bytes(profile: &Profile, threads: usize) -> u64 {
+    let (decoder_shards, encoder_shards) = (1..=profile.stripe_k)
+        .map(|k| {
+            // Widening u32 to usize is lossless on supported targets.
+            let (k, r) = (k as usize, Profile::parity_parts(k) as usize);
+            (decoder_work_shards(k, r), encoder_work_shards(k, r))
+        })
+        .fold((0, 0), |(decoder, encoder), (d, e)| {
+            (decoder.max(d), encoder.max(e))
+        });
+    let widest = widest_column(profile, max_columns(threads));
+    decoder_shards
+        .saturating_add(encoder_shards)
+        .saturating_mul(work_shard_bytes(widest))
+}
+
+/// The most work-buffer bytes one [`encode_body`] holds for `profile`: one
+/// encoder, sized for a stripe of the largest coding's parts.
+pub fn encode_work_bytes(profile: &Profile) -> u64 {
+    let encoder_shards = (1..=profile.stripe_k)
+        // Widening u32 to usize is lossless on supported targets.
+        .map(|k| encoder_work_shards(k as usize, Profile::parity_parts(k) as usize))
+        .max()
+        .unwrap_or(0);
+    // Widening u32 to usize is lossless on supported targets.
+    let largest = profile.max_coding().part_bytes as usize;
+    encoder_shards.saturating_mul(work_shard_bytes(largest))
+}
+
+/// The widest column that a stripe check of any coding of `profile` codes
+/// when it codes at most `max_columns` columns at once. Every part size from
+/// `s_min` to the largest coding's, in steps of `part_align`, is a coding's.
+fn widest_column(profile: &Profile, max_columns: usize) -> usize {
+    // Widening u32 to usize is lossless on supported targets.
+    let (smallest, largest) = (
+        profile.s_min as usize,
+        profile.max_coding().part_bytes as usize,
+    );
+    (smallest..=largest)
+        // Widening u32 to usize is lossless on supported targets.
+        .step_by((profile.part_align as usize).max(1))
+        .flat_map(|part| column_ranges(part, part_columns(part, max_columns)))
+        .map(|range| range.len())
+        .max()
+        .unwrap_or(0)
+}
+
+// The work buffers `reed-solomon-simd` 3.1 allocates, as its source sizes them:
+// - The default rate (`src/rate/rate_default.rs`, `use_high_rate`) codes
+//   with the high-rate engine when the source count's next power of two
+//   exceeds the parity count's, or equals it and the source count is at most
+//   the parity count, and with the low-rate engine otherwise.
+// - Each engine's encoder and decoder size their work in shards
+//   (`src/rate/rate_high.rs` and `src/rate/rate_low.rs`, `work_count`).
+// - `EncoderWork::reset` and `DecoderWork::reset` (`src/rate/encoder_work.rs`,
+//   `src/rate/decoder_work.rs`) hold each shard in 64-byte blocks
+//   (`src/engine/shards.rs`, `Shards::resize`).
+// A decoder also holds a bit per shard, and each coder holds a boxed engine.
+// Those few bytes are left out. No coder holds the GF(2^16) tables, about
+// 8.5 MiB, which are process-wide statics.
+
+/// Whether `reed-solomon-simd` codes `original_count` source shards and
+/// `recovery_count` parity shards with its high-rate engine.
+fn high_rate(original_count: usize, recovery_count: usize) -> bool {
+    match original_count
+        .next_power_of_two()
+        .cmp(&recovery_count.next_power_of_two())
+    {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => original_count <= recovery_count,
+    }
+}
+
+/// Shards in an encoder's work buffer.
+fn encoder_work_shards(original_count: usize, recovery_count: usize) -> u64 {
+    let shards = if high_rate(original_count, recovery_count) {
+        original_count.next_multiple_of(recovery_count.next_power_of_two())
+    } else {
+        recovery_count.next_multiple_of(original_count.next_power_of_two())
+    };
+    // Widening usize to u64 is lossless on supported targets.
+    shards as u64
+}
+
+/// Shards in a decoder's work buffer.
+fn decoder_work_shards(original_count: usize, recovery_count: usize) -> u64 {
+    let shards = if high_rate(original_count, recovery_count) {
+        recovery_count
+            .next_power_of_two()
+            .saturating_add(original_count)
+            .next_power_of_two()
+    } else {
+        original_count
+            .next_power_of_two()
+            .saturating_add(recovery_count)
+            .next_power_of_two()
+    };
+    // Widening usize to u64 is lossless on supported targets.
+    shards as u64
+}
+
+/// Bytes one work shard of `shard_bytes` takes: whole 64-byte blocks.
+fn work_shard_bytes(shard_bytes: usize) -> u64 {
+    // Widening usize to u64 is lossless on supported targets.
+    shard_bytes.div_ceil(64).saturating_mul(64) as u64
+}
+
+/// Reed–Solomon coders that one column codes with, and the work-buffer bytes
+/// each holds.
+///
+/// A reset to a larger shape grows the work buffer as `Vec` does, to up to
+/// twice the size it needs. A coder that needs more bytes than it holds is
+/// built anew instead, at the size it needs. So each coder holds the bytes of
+/// the largest shape it has coded.
 #[derive(Default)]
 struct Coders {
-    decoder: Option<ReedSolomonDecoder>,
-    encoder: Option<ReedSolomonEncoder>,
+    decoder: Option<(ReedSolomonDecoder, u64)>,
+    encoder: Option<(ReedSolomonEncoder, u64)>,
 }
 
 impl Coders {
@@ -471,14 +695,21 @@ impl Coders {
         recovery_count: usize,
         shard_bytes: usize,
     ) -> Result<&mut ReedSolomonDecoder, CodecError> {
+        let needed = decoder_work_shards(original_count, recovery_count)
+            .saturating_mul(work_shard_bytes(shard_bytes));
         let decoder = match self.decoder.take() {
-            Some(mut decoder) => {
+            Some((mut decoder, held)) if needed <= held => {
                 decoder.reset(original_count, recovery_count, shard_bytes)?;
-                decoder
+                (decoder, held)
             }
-            None => ReedSolomonDecoder::new(original_count, recovery_count, shard_bytes)?,
+            previous => {
+                // The old buffers free before the new ones allocate.
+                drop(previous);
+                let decoder = ReedSolomonDecoder::new(original_count, recovery_count, shard_bytes)?;
+                (decoder, needed)
+            }
         };
-        Ok(self.decoder.insert(decoder))
+        Ok(&mut self.decoder.insert(decoder).0)
     }
 
     /// The encoder, reset to the given shape.
@@ -488,30 +719,22 @@ impl Coders {
         recovery_count: usize,
         shard_bytes: usize,
     ) -> Result<&mut ReedSolomonEncoder, CodecError> {
+        let needed = encoder_work_shards(original_count, recovery_count)
+            .saturating_mul(work_shard_bytes(shard_bytes));
         let encoder = match self.encoder.take() {
-            Some(mut encoder) => {
+            Some((mut encoder, held)) if needed <= held => {
                 encoder.reset(original_count, recovery_count, shard_bytes)?;
-                encoder
+                (encoder, held)
             }
-            None => ReedSolomonEncoder::new(original_count, recovery_count, shard_bytes)?,
+            previous => {
+                // The old buffers free before the new ones allocate.
+                drop(previous);
+                let encoder = ReedSolomonEncoder::new(original_count, recovery_count, shard_bytes)?;
+                (encoder, needed)
+            }
         };
-        Ok(self.encoder.insert(encoder))
+        Ok(&mut self.encoder.insert(encoder).0)
     }
-}
-
-thread_local! {
-    /// This thread's [`Coders`].
-    static CODERS: RefCell<Coders> = RefCell::new(Coders::default());
-}
-
-/// Runs `f` with this thread's [`Coders`]. It takes them out of the thread
-/// local for the call, so a nested call gets fresh coders instead of a
-/// borrow panic.
-fn with_coders<T>(f: impl FnOnce(&mut Coders) -> T) -> T {
-    let mut coders = CODERS.with(RefCell::take);
-    let result = f(&mut coders);
-    CODERS.with(|cell| cell.replace(coders));
-    result
 }
 
 /// Errors produced by BPv1 stripe encoding or decoding.

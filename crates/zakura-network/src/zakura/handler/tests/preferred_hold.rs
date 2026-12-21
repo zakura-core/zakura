@@ -25,14 +25,15 @@ fn handler_from_config(config: &Config) -> ZakuraProtocolHandler {
 
 fn handler(ordinary: usize, extra: usize) -> ZakuraProtocolHandler {
     let mut config = Config::default();
-    config.zakura.max_connections = ordinary;
-    config.zakura.peer_memory_budget_bytes = u64::try_from(config.zakura.quic_memory_bytes(
-        &config.network,
-        ordinary + extra,
-        &[],
-    ))
-    .expect("test capacities fit in u64");
-    handler_from_config(&config)
+    config.zakura.max_connections = Some(ordinary);
+    let mut limits = ZakuraLocalLimits::from_config(&config);
+    limits.max_preferred_connections = extra;
+    ZakuraProtocolHandler::new(
+        ZakuraSupervisorHandle::new(DEFAULT_ZAKURA_MAX_CONNS_PER_IP),
+        Network::Mainnet,
+        ZakuraHandshakeConfig::for_network(&Network::Mainnet),
+        limits,
+    )
 }
 
 /// A fresh node ID. Slots and rankings key on its 32 bytes alone, so no key
@@ -315,60 +316,48 @@ fn a_caller_in_backoff_is_granted() {
     assert_eq!(split(&handler).preferred, 1);
 }
 
-/// A full ordinary pool can immediately admit every funded gateway.
+/// A full ordinary pool admits every held gateway at once. The default
+/// limits hold ten places above the ordinary cap, and the transport binds
+/// them. `Consumer::Sessions` funds them (`SessionLedger`).
 #[test]
-fn default_and_explicit_memory_budgets_fund_gateways_after_ordinary_peers() {
-    for (budget, extra) in [(None, 10), (Some(15_u64 << 30), 8), (Some(14_u64 << 30), 0)] {
-        let mut config = Config::default();
-        if let Some(bytes) = budget {
-            config.zakura.peer_memory_budget_bytes = bytes;
-        }
-        let handler = handler_from_config(&config);
-        let limits = &handler.limits;
-        assert_eq!(limits.max_preferred_connections, extra);
-        let ordinary_cap = limits.max_connections;
-        if extra > 0 {
-            assert_eq!(ordinary_cap, 92);
-        }
-        let bind = limits.quic_bind_config(Vec::new());
-        assert_eq!(
-            bind.max_connections,
-            ordinary_cap + extra + limits.max_pending_handshakes
-        );
-        assert!(
-            config
-                .zakura
-                .quic_memory_bytes(&config.network, ordinary_cap + extra, &[])
-                <= u128::from(config.zakura.peer_memory_budget_bytes)
-        );
-        let inbound = limits.max_inbound_connections();
-        let _inbound = fill(&handler, inbound, true);
-        let _dials = fill(&handler, ordinary_cap - inbound, false);
-        let ranked = gateways(11, GatewayStanding::Dialable);
-        publish(&handler, &ranked);
-        assert_eq!(hold(&handler), extra);
-        assert_eq!(handler.free_connection_slots(), 0);
-        assert!(ordinary(&handler, false).is_err());
-        let mut guards = Vec::new();
-        for &(node, _) in &ranked[..extra] {
-            assert!(admits_a_caller(
-                &handler,
-                u8::try_from(guards.len() + 1).unwrap()
-            ));
-            guards.push(
-                handler
-                    .claim_connection(node, true)
-                    .expect("funded gateway place"),
-            );
-        }
-        assert_eq!(split(&handler).ordinary, ordinary_cap);
-        assert_eq!(split(&handler).preferred, extra);
-        assert!(!admits_a_caller(&handler, 2));
-        assert_eq!(
-            handler.claim_connection(ranked[extra].0, false).map(drop),
-            Err(SlotRefusal::Full)
+fn a_full_ordinary_pool_admits_every_held_gateway() {
+    let handler = handler_from_config(&Config::default());
+    let limits = &handler.limits;
+    let extra = crate::zakura::MAX_PREFERRED_GATEWAYS;
+    assert_eq!(limits.max_preferred_connections, extra);
+    let ordinary_cap = limits.max_connections;
+    let bind = limits.quic_bind_config(Vec::new());
+    assert_eq!(
+        bind.max_connections,
+        ordinary_cap + extra + limits.max_pending_handshakes
+    );
+    let inbound = limits.max_inbound_connections();
+    let _inbound = fill(&handler, inbound, true);
+    let _dials = fill(&handler, ordinary_cap - inbound, false);
+    let ranked = gateways(extra + 1, GatewayStanding::Dialable);
+    publish(&handler, &ranked);
+    assert_eq!(hold(&handler), extra);
+    assert_eq!(handler.free_connection_slots(), 0);
+    assert!(ordinary(&handler, false).is_err());
+    let mut guards = Vec::new();
+    for &(node, _) in &ranked[..extra] {
+        assert!(admits_a_caller(
+            &handler,
+            u8::try_from(guards.len() + 1).unwrap()
+        ));
+        guards.push(
+            handler
+                .claim_connection(node, true)
+                .expect("held gateway place"),
         );
     }
+    assert_eq!(split(&handler).ordinary, ordinary_cap);
+    assert_eq!(split(&handler).preferred, extra);
+    assert!(!admits_a_caller(&handler, 2));
+    assert_eq!(
+        handler.claim_connection(ranked[extra].0, false).map(drop),
+        Err(SlotRefusal::Full)
+    );
 }
 
 /// A set change recounts the slots already held, with no claim or release:
@@ -1449,6 +1438,393 @@ fn a_dialing_or_dialable_member_leaves_the_set_with_its_last_slot() {
         assert_eq!(preferred_set(&handler), [next], "{standing:?}");
         assert_eq!(hold(&handler), 1);
     }
+}
+
+/// A published ranking sets the bytes that ordinary connections leave in
+/// `Consumer::Sessions` for the held places, and an empty ranking frees them.
+#[test]
+fn the_hold_sets_the_gateway_reserve_in_the_session_ledger() {
+    let config = Config::default();
+    let plan = crate::zakura::memory::MemoryPlan::size(64 << 30, &config, &Network::Mainnet)
+        .expect("64 GiB fits the default plan");
+    let pool = plan.build_pool();
+    let handler = handler_from_config(&config).with_memory_pool(plan.clone(), pool);
+    let reserve = || {
+        lock_session_ledger(&handler.session_ledger)
+            .directions()
+            .gateway_reserve
+    };
+    assert_eq!(reserve(), 0);
+
+    publish(&handler, &gateways(3, GatewayStanding::Dialable));
+    assert_eq!(hold(&handler), 3);
+    assert_eq!(reserve(), plan.gateway_reserve(3));
+    assert!(reserve() > 0);
+
+    publish(&handler, &[]);
+    assert_eq!(hold(&handler), 0);
+    assert_eq!(reserve(), 0);
+}
+
+/// A handler on a 16 GiB Mainnet host's memory plan, with its pool. That
+/// plan funds fewer full connections than it has slots.
+fn funded_handler() -> (
+    ZakuraProtocolHandler,
+    crate::zakura::memory::MemoryPlan,
+    crate::zakura::memory::MemoryPool,
+) {
+    let config = Config::default();
+    let budget = crate::zakura::memory::derive_p2p_budget(16 << 30, false).p2p_budget_b;
+    let plan = crate::zakura::memory::MemoryPlan::size(budget, &config, &Network::Mainnet)
+        .expect("16 GiB fits the default plan");
+    let pool = plan.build_pool();
+    let handler = ZakuraProtocolHandler::new(
+        ZakuraSupervisorHandle::new(DEFAULT_ZAKURA_MAX_CONNS_PER_IP),
+        Network::Mainnet,
+        ZakuraHandshakeConfig::for_network(&Network::Mainnet),
+        plan.local_limits(&config),
+    )
+    .with_memory_pool(plan.clone(), pool.clone());
+    (handler, plan, pool)
+}
+
+/// Charges full connections from fresh nodes in `direction` until the
+/// session ledger refuses one, starting at connection ID `first_conn_id`.
+fn fund_until_refused(
+    handler: &ZakuraProtocolHandler,
+    plan: &crate::zakura::memory::MemoryPlan,
+    pool: &crate::zakura::memory::MemoryPool,
+    first_conn_id: ZakuraConnId,
+    direction: ServicePeerDirection,
+) -> Vec<SessionFunding> {
+    let full = plan.bases.full_connection_bytes();
+    let mut funded = Vec::new();
+    // A test charges fewer connections than fit in a connection ID.
+    let next = |funded: &Vec<SessionFunding>| first_conn_id + funded.len() as ZakuraConnId;
+    loop {
+        match handler.charge_session(pool, plan, next(&funded), Some(new_node()), direction, full) {
+            Ok(funding) => funded.push(funding),
+            Err(SessionFundingRefusal::DirectionFull) => return funded,
+            Err(other) => panic!("only the ledger refuses a charge: {other}"),
+        }
+    }
+}
+
+/// Review 4982016525: once the sessions share can't fund another full
+/// outbound connection, discovery starts no dial though connection slots
+/// are free, so no handshake finishes only to be refused for memory. A
+/// released connection funds one dial again.
+#[test]
+fn dial_permits_stop_where_the_sessions_share_stops_funding() {
+    let (handler, plan, pool) = funded_handler();
+    let _inbound = fund_until_refused(&handler, &plan, &pool, 0, ServicePeerDirection::Inbound);
+    let mut outbound = fund_until_refused(
+        &handler,
+        &plan,
+        &pool,
+        1_000,
+        ServicePeerDirection::Outbound,
+    );
+    assert!(!outbound.is_empty());
+
+    let ordinary_cap = handler.limits.max_connections;
+    let outbound_target = ordinary_cap / 4;
+    assert!(handler.free_connection_slots() > 0);
+    assert_eq!(
+        handler.discovery_dial_permits(ordinary_cap, outbound_target),
+        0
+    );
+    assert_eq!(handler.preferred_dial_permits(), 0);
+
+    drop(outbound.pop());
+    assert_eq!(
+        handler.discovery_dial_permits(ordinary_cap, outbound_target),
+        1
+    );
+}
+
+/// Review 4982016534: demoting a connected gateway moves its charge to its
+/// direction's side, so inbound connections, the demoted one counted, still
+/// stop at their three quarters of the sessions share. The connection stays.
+#[test]
+fn a_demoted_gateway_moves_its_charge_to_its_direction() {
+    let (handler, plan, pool) = funded_handler();
+    let full = plan.bases.full_connection_bytes();
+    let gateway = new_node();
+    publish(&handler, &[(gateway, GatewayStanding::Dialable)]);
+    assert_eq!(preferred_set(&handler), [gateway]);
+    let _gateway = handler
+        .charge_session(
+            &pool,
+            &plan,
+            0,
+            Some(gateway),
+            ServicePeerDirection::Inbound,
+            full,
+        )
+        .expect("the held place funds the gateway");
+    let side = || {
+        lock_session_ledger(&handler.session_ledger)
+            .connection(0)
+            .map(|funded| funded.side)
+    };
+    assert_eq!(side(), Some(crate::zakura::memory::SessionSide::Gateway));
+
+    publish(&handler, &[]);
+    assert_eq!(side(), Some(crate::zakura::memory::SessionSide::Inbound));
+    let _inbound = fund_until_refused(&handler, &plan, &pool, 1, ServicePeerDirection::Inbound);
+    let ledger = lock_session_ledger(&handler.session_ledger);
+    assert_eq!(ledger.directions().gateways, 0);
+    assert!(
+        ledger.directions().inbound
+            <= crate::zakura::memory::inbound_sessions_share(plan.sessions_share),
+        "inbound connections keep the dial reserve"
+    );
+}
+
+/// Review 4982016534: when the ranking swaps gateway G for G2, G's charge
+/// moves to its direction's side. Ordinary connections then can't take the
+/// place held for G2, so G2 is funded when it connects.
+#[test]
+fn a_swapped_gateway_leaves_its_held_place_to_the_new_one() {
+    let (handler, plan, pool) = funded_handler();
+    let full = plan.bases.full_connection_bytes();
+    let (old, new) = (new_node(), new_node());
+    publish(&handler, &[(old, GatewayStanding::Dialable)]);
+    let _old = handler
+        .charge_session(
+            &pool,
+            &plan,
+            0,
+            Some(old),
+            ServicePeerDirection::Outbound,
+            full,
+        )
+        .expect("the held place funds the gateway");
+
+    publish(&handler, &[(new, GatewayStanding::Dialable)]);
+    assert_eq!(preferred_set(&handler), [new]);
+    let _inbound = fund_until_refused(&handler, &plan, &pool, 1, ServicePeerDirection::Inbound);
+    let _outbound = fund_until_refused(
+        &handler,
+        &plan,
+        &pool,
+        1_000,
+        ServicePeerDirection::Outbound,
+    );
+
+    let funded = handler.charge_session(
+        &pool,
+        &plan,
+        2_000,
+        Some(new),
+        ServicePeerDirection::Outbound,
+        full,
+    );
+    assert!(funded.is_ok(), "the held place funds the new gateway");
+    let ledger = lock_session_ledger(&handler.session_ledger);
+    assert_eq!(
+        ledger.connection(2_000).map(|funded| funded.side),
+        Some(crate::zakura::memory::SessionSide::Gateway)
+    );
+}
+
+/// Review 4986063958 (F-1150): a ranked gateway that v2 never matched
+/// raises the hold when it calls in, with no ranking publish. Ordinary
+/// connections charged after that leave the gateway reserve for the new
+/// hold, so the gateway's own charge is funded, and dials count the same
+/// reserve.
+#[test]
+fn a_caller_that_raises_the_hold_moves_the_gateway_reserve() {
+    let (handler, plan, pool) = funded_handler();
+    let full = plan.bases.full_connection_bytes();
+    let caller = new_node();
+    publish(&handler, &[(caller, GatewayStanding::Unmatched)]);
+    assert_eq!(hold(&handler), 0);
+    let _slot = handler
+        .claim_connection(caller, true)
+        .expect("the caller takes the held place");
+    assert_eq!(hold(&handler), 1);
+
+    let _ordinary = fund_until_refused(&handler, &plan, &pool, 1, ServicePeerDirection::Outbound);
+    assert_eq!(
+        lock_session_ledger(&handler.session_ledger)
+            .directions()
+            .gateway_reserve,
+        plan.gateway_reserve(1)
+    );
+    assert_eq!(handler.preferred_dial_permits(), 1);
+    handler
+        .charge_session(
+            &pool,
+            &plan,
+            0,
+            Some(caller),
+            ServicePeerDirection::Inbound,
+            full,
+        )
+        .expect("ordinary connections left the gateway reserve");
+}
+
+/// Review 4986063928 (F-1142): a full sessions share refuses a restarted
+/// peer's redial before registration, and the redial still evicts the
+/// stale connection the peer left, as registration's duplicate rule does.
+/// The stale connection's cleanup returns its charge, so the peer's next
+/// redial registers, as on a node without a memory budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redial_refused_for_session_memory_evicts_the_stale_incumbent() -> Result<(), BoxError> {
+    const TIMEOUT: Duration = Duration::from_secs(15);
+    let _guard = zakura_test::init();
+    let (handler, plan, pool) = funded_handler();
+    let limits = handler.limits.clone();
+    let server = LocalEndpointFactory::with_limits(&limits)
+        .endpoint(93_201)
+        .await?;
+    let client = LocalEndpointFactory::with_limits(&limits)
+        .endpoint(93_202)
+        .await?;
+    server.serve(
+        ZakuraProtocolHandler::new(
+            ZakuraSupervisorHandle::new(DEFAULT_ZAKURA_MAX_CONNS_PER_IP),
+            Network::Mainnet,
+            ZakuraHandshakeConfig::for_network(&Network::Mainnet),
+            limits.clone(),
+        )
+        .with_local_node_id(server.local_id()),
+    )?;
+    let address = LocalEndpointFactory::node_addr(&server).await;
+    let handler = handler.with_local_node_id(client.local_id());
+    let peer = ZakuraPeerId::from_node_id(server.local_id());
+
+    // The connection the peer left when it restarted: registered from the
+    // loopback address its redial comes from, charged a full connection,
+    // and older than the same-IP eviction gate.
+    let incumbent_token = CancellationToken::new();
+    let incumbent = registered_conn_id(
+        handler
+            .supervisor
+            .register(
+                0,
+                peer.clone(),
+                &[],
+                Some(IpAddr::from(Ipv4Addr::LOCALHOST)),
+                [0; TRANSCRIPT_HASH_BYTES],
+                incumbent_token.clone(),
+                CloseCause::new(),
+                ServicePeerDirection::Outbound,
+                ZAKURA_CAP_HEADER_SYNC,
+            )
+            .await,
+    );
+    let full = plan.bases.full_connection_bytes();
+    let funding = handler
+        .charge_session(
+            &pool,
+            &plan,
+            incumbent,
+            peer.node_id(),
+            ServicePeerDirection::Outbound,
+            full,
+        )
+        .expect("an empty share funds the incumbent");
+    let cleanup = RegisteredPeerCleanupGuard::new(
+        handler.supervisor.clone(),
+        handler.registry.clone(),
+        peer.clone(),
+        incumbent,
+        incumbent_token.clone(),
+    )
+    .with_session_funding(Some(Arc::new(funding)));
+    let cleanup = tokio::spawn({
+        let token = incumbent_token.clone();
+        async move {
+            token.cancelled().await;
+            cleanup.cleanup_registered_peer().await;
+        }
+    });
+    handler
+        .supervisor
+        .inner
+        .lock()
+        .await
+        .active_by_peer
+        .get_mut(&peer)
+        .expect("the incumbent is registered")
+        .registered_at = Instant::now()
+        .checked_sub(ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE + Duration::from_secs(1))
+        .expect("the clock started more than six seconds ago");
+
+    // Ordinary dials take the rest of the outbound share, to the byte.
+    let mut ordinary = fund_until_refused(
+        &handler,
+        &plan,
+        &pool,
+        1_000,
+        ServicePeerDirection::Outbound,
+    );
+    let room = lock_session_ledger(&handler.session_ledger)
+        .directions()
+        .fundable(
+            crate::zakura::memory::SessionSide::Outbound,
+            1,
+            plan.sessions_share,
+        );
+    if room > 0 {
+        ordinary.push(
+            handler
+                .charge_session(
+                    &pool,
+                    &plan,
+                    2_000,
+                    Some(new_node()),
+                    ServicePeerDirection::Outbound,
+                    // The room is under one connection's cost, a u64.
+                    room as u64,
+                )
+                .expect("the last bytes of the share fund a connection"),
+        );
+    }
+
+    let (_refused, _, serving) = super::connection::connect_holding_credits_and_serve(
+        &client,
+        address.clone(),
+        handler.clone(),
+        limits.clone(),
+        P2P_V2_ALPN,
+        TIMEOUT,
+        0,
+    )
+    .await?;
+    timeout(TIMEOUT, serving).await???;
+    assert!(
+        incumbent_token.is_cancelled(),
+        "the refused redial evicts the stale incumbent"
+    );
+    timeout(TIMEOUT, cleanup).await??;
+    assert!(!handler.supervisor.is_registered(&peer));
+
+    let mut registrations = handler.supervisor.registration_tx.subscribe();
+    let (connection, _, serving) = super::connection::connect_holding_credits_and_serve(
+        &client,
+        address,
+        handler.clone(),
+        limits,
+        P2P_V2_ALPN,
+        TIMEOUT,
+        0,
+    )
+    .await?;
+    let registration = timeout(TIMEOUT, registrations.recv()).await??;
+    assert_eq!(
+        registration.peer_id, peer,
+        "the incumbent's charge funds the next redial"
+    );
+
+    connection.close(0u32.into(), b"test complete");
+    timeout(TIMEOUT, serving).await???;
+    timeout(TIMEOUT, client.shutdown()).await?;
+    timeout(TIMEOUT, server.shutdown()).await?;
+    Ok(())
 }
 
 /// A node ID whose first 20 bytes are `prefix` and the rest `last`, so two

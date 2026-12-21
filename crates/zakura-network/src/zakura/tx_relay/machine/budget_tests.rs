@@ -88,6 +88,7 @@ fn refused_reserves_per_backoff_stay_within_those_in_flight_plus_the_probe() {
     machine.reserve_answer(
         probe[0],
         Ok(Granted {
+            has_room: true,
             reservation: zakura_node_services::mempool::port::ReservationId(1),
             cancelled: false,
         }),
@@ -225,6 +226,7 @@ fn a_full_load_keeps_its_budgets_and_its_state_bounded() {
                 machine.reserve_answer(
                     call,
                     Ok(Granted {
+                        has_room: true,
                         reservation: zakura_node_services::mempool::port::ReservationId(
                             reservation,
                         ),

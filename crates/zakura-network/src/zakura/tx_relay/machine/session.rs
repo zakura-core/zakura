@@ -220,7 +220,8 @@ impl PeerMachine {
             self.state.mark_all_known(ids, pool.last_seq());
             let state = &mut self.state;
             for (id, size) in entries.iter().copied() {
-                if pool.holds(&id) || size > MAX_TX_BYTES || state.waiting.contains_key(&id) {
+                if pool.holds(&id) || size > shared.max_tx_bytes || state.waiting.contains_key(&id)
+                {
                     continue;
                 }
                 if state.waiting.len() < PENDING_PER_PEER {
@@ -280,8 +281,6 @@ impl PeerMachine {
             if let Err(unfunded) = funded {
                 self.drop_unfunded(shared, id, unfunded);
                 read = false;
-            } else if let Some(request) = self.state.requests.get(&id) {
-                shared.wanted.funded(id, request.generation);
             }
         }
         self.settle(shared, pool);
@@ -332,20 +331,16 @@ impl PeerMachine {
 
     /// Drops the body for `id`, which the IO could not lease, as
     /// [`Self::drop_unread`] does but with what `unfunded` asks of the id:
-    /// a retry delay when `Consumer::Tx` refused it, marking the entry
-    /// contended for [`Unfunded::Contended`]. A full peer quarter leaves the
+    /// a retry delay when `Consumer::Tx` refused it. A full peer quarter leaves the
     /// id to any holder at once and stops this session's claims instead,
     /// since only its peer's own bodies hold that quarter.
     fn drop_unfunded(&mut self, shared: &mut Shared, id: UnminedTxId, unfunded: Unfunded) {
         let request = self.end_request(shared, id);
         let (generation, session, now) = (request.generation, self.session, self.now);
         match unfunded {
-            Unfunded::Contended | Unfunded::OwnLimit => {
+            Unfunded::OwnLimit => {
                 self.state.pending.defer_offer(id, generation, now);
-                let contended = unfunded == Unfunded::Contended;
-                shared
-                    .wanted
-                    .release_unfunded(id, generation, session, now, contended);
+                shared.wanted.release(id, generation, session, now, false);
             }
             Unfunded::PeerPart => {
                 shared.wanted.release_busy(id, generation, session, now);
@@ -1245,10 +1240,13 @@ impl PeerMachine {
             // leaves what the peer told this node alone, and the
             // announcement is taken afresh once that request ends. So both
             // orders of the two end the same way.
+            if size > shared.max_tx_bytes {
+                continue;
+            }
             if state.requests.contains_key(&id) {
                 state.reannounced.insert(id, size);
             }
-            if pool.holds(&id) || size > MAX_TX_BYTES {
+            if pool.holds(&id) {
                 continue;
             }
             let entry = shared.wanted.entry(id);
@@ -1583,7 +1581,12 @@ impl PeerMachine {
             Ok(granted) => {
                 wanted.room();
                 let cooling = shared.reactor.is_cooling(peer, now);
-                if still_claimed && pool.live() && !cooling {
+                let ready = still_claimed && pool.live() && !cooling;
+                if ready && !granted.has_room {
+                    self.state.pending.defer_offer(id, pending.generation, now);
+                    wanted.release(id, pending.generation, session, now, false);
+                    shared.give_back(granted.reservation);
+                } else if ready {
                     self.state.send(pending, granted.reservation, now);
                     // Sending moves every unmissed deadline of the session.
                     for (id, request) in &self.state.requests {

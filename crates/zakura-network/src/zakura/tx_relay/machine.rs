@@ -81,9 +81,7 @@
 //!   and the last verification work that holds its bytes ends (`02 §7`
 //!   item 7). A body the IO could not lease is dropped unread, with no try
 //!   and no charge ([`Unfunded`]). When `Consumer::Tx` refused it, only that offer
-//!   waits a retry delay, and while a refusal by other consumers' use of
-//!   the pool stands, the IO marks `Consumer::Tx` waiting, so the pool's
-//!   rule 3 holds those consumers to their shares (`02 §5`). When the
+//!   waits a retry delay. When the
 //!   peer's quarter refused it, the id waits for nothing, so another holder
 //!   may fetch it at once, and the session claims nothing more until a lease
 //!   of its peer ends.
@@ -508,6 +506,8 @@ pub(crate) struct SnapshotInfo {
 /// A granted reservation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Granted {
+    /// The arrival lease would fit now. A request reserves no bytes.
+    pub(crate) has_room: bool,
     /// The reservation.
     pub(crate) reservation: ReservationId,
     /// Its fetch token had already fired when the IO received it.
@@ -573,10 +573,6 @@ pub(crate) fn body_lease(size: u32) -> u64 {
 /// no charge.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Unfunded {
-    /// Other consumers' use of the pool left `Consumer::Tx` no room. Waiting
-    /// helps: the IO marks `Consumer::Tx` waiting while the id waits its
-    /// retry delay (`02 §5` rule 3).
-    Contended,
     /// `Consumer::Tx` is at its own cap. Only the core deciding bodies helps,
     /// so this offer waits its retry delay and nothing is marked.
     OwnLimit,
@@ -827,6 +823,8 @@ impl Marks {
 /// node's view of the chain, and what ended sessions left behind.
 #[derive(Debug)]
 pub(crate) struct Shared {
+    /// Local mempool size limit, capped at the wire limit.
+    pub(crate) max_tx_bytes: u32,
     /// The ids this node wants.
     pub(crate) wanted: WantedIds,
     /// Node-wide state about peers and sessions.
@@ -878,6 +876,7 @@ impl Shared {
             current: true,
             stopped: false,
             pending: 0,
+            max_tx_bytes: MAX_TX_BYTES,
             fan_out: config.fan_out,
             short_id,
             log_read: 0,
@@ -1983,12 +1982,6 @@ impl RelayMachine {
             let alive = entry.holders > 0 || entry.claim.is_some();
             assert!(alive, "relay/entry-held-or-claimed");
         }
-        let contended = wanted
-            .entries()
-            .filter(|(_, entry)| entry.contended)
-            .count();
-        assert_eq!(wanted.contended_count(), contended, "relay/contended-count");
-
         // One attempt at a time: each attempt holds its entry's claim, and
         // each claim covers one attempt. A body awaiting its verdict has one
         // waiter, owned by its live session or by the reactor.

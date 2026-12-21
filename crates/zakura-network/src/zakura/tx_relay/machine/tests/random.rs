@@ -417,8 +417,7 @@ impl Run {
                 // This node has no memory for the body, for one of its
                 // reasons. A full part frees again later, as the IO says
                 // when one of the peer's leases ends.
-                let unfunded = [Unfunded::Contended, Unfunded::OwnLimit, Unfunded::PeerPart]
-                    [self.rng.below(3)];
+                let unfunded = [Unfunded::OwnLimit, Unfunded::PeerPart][self.rng.below(2)];
                 self.bench.arrived_funded(session, id, SIZE, Err(unfunded));
                 if self.rng.below(2) == 0 {
                     self.bench.part_freed(session);

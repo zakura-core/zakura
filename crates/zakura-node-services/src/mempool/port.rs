@@ -368,8 +368,7 @@ pub enum Verdict {
     Admitted,
     /// The core refused the transaction.
     Rejected(Rejection),
-    /// [`MAX_PENDING`] was reached. Only a submission without a slot can get
-    /// this.
+    /// The pool has no submission slot or no room to park a relayed body.
     NoRoom,
     /// A failure on this node.
     LocalFault(LocalFault),
@@ -792,6 +791,7 @@ struct Shared {
 /// caller's wait.
 #[derive(Clone, Debug)]
 pub struct PoolHandle {
+    max_transaction_bytes: u64,
     commands: mpsc::Sender<PoolCommand>,
     snapshot: watch::Receiver<Option<Arc<PoolSnapshot>>>,
     shared: Arc<Shared>,
@@ -853,12 +853,18 @@ pub struct PoolInbox {
 /// takes the inbox when it starts. Until the core publishes its first
 /// snapshot, [`PoolHandle::snapshot`] is `None` and commands wait.
 pub fn pool_port() -> (PoolHandle, PoolInbox) {
+    pool_port_with_limit(u64::MAX)
+}
+
+/// Create a port that tells relay the mempool's serialized transaction size limit in bytes.
+pub fn pool_port_with_limit(max_transaction_bytes: u64) -> (PoolHandle, PoolInbox) {
     let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
     let (release_tx, release_rx) = mpsc::unbounded_channel();
     let (snapshot_tx, snapshot_rx) = watch::channel(None);
     let shared = Arc::new(Shared::default());
     (
         PoolHandle {
+            max_transaction_bytes,
             commands: commands_tx,
             snapshot: snapshot_rx,
             shared: shared.clone(),
@@ -883,6 +889,11 @@ async fn by<T>(
 }
 
 impl PoolHandle {
+    /// Maximum serialized transaction size in bytes for relay announcements.
+    pub fn max_transaction_bytes(&self) -> u64 {
+        self.max_transaction_bytes
+    }
+
     /// Reserve one of the node's slots for `tx_id` before fetching or
     /// delivering its body, waiting until `deadline`. See [`PoolHandle`].
     pub async fn reserve(

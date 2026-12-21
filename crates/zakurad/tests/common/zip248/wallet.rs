@@ -11,6 +11,8 @@ use std::{convert::Infallible, sync::Arc};
 use eyre::{eyre, Result};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
+    builder::opaque_payloads::{FillerPayload, OutputPayloads},
+    bundle::opaque_payloads::{OpaquePayload, OpaquePayloadLen},
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     tree::MerkleHashOrchard,
     Note,
@@ -18,7 +20,7 @@ use orchard::{
 use secp256k1::{Message, PublicKey, SecretKey};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, BuildResult, Builder, BundlePadding},
-    fees::zip317::FeeRule,
+    fees::{fixed, zip317::FeeRule},
     TxVersion,
 };
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
@@ -180,9 +182,22 @@ impl TestKey {
 /// digests Common computed for it.
 pub(crate) struct CommonBuilt {
     pub tx: Transaction,
+    /// The transaction's encoding, as Common wrote it.
+    pub common_bytes: Vec<u8>,
     pub common_txid: [u8; 32],
     pub common_auth_digest: [u8; 32],
+    /// The opaque payloads the builder was asked for, or `None` for variant 0.
+    pub requested_opaque_payloads: Option<RequestedPayloads>,
     result: BuildResult,
+}
+
+/// The opaque payloads a transfer asked the builder for.
+pub(crate) struct RequestedPayloads {
+    /// Each payment's payload, in the order the payments were added.
+    pub payments: Vec<Vec<u8>>,
+    /// The length of every payload. Each action that pays no requested output gets random
+    /// bytes of this length.
+    pub payload_len: usize,
 }
 
 impl CommonBuilt {
@@ -190,13 +205,15 @@ impl CommonBuilt {
         let mut bytes = Vec::new();
         result.transaction().write(&mut bytes)?;
         Ok(Self {
-            tx: bytes.zcash_deserialize_into()?,
+            tx: bytes.as_slice().zcash_deserialize_into()?,
+            common_bytes: bytes,
             common_txid: *result.transaction().txid().as_ref(),
             common_auth_digest: result
                 .transaction()
                 .auth_commitment()
                 .as_bytes()
                 .try_into()?,
+            requested_opaque_payloads: None,
             result,
         })
     }
@@ -403,6 +420,20 @@ fn build(
     signing_set: &TransparentSigningSet,
     ironwood_keys: &[SpendAuthorizingKey],
 ) -> Result<CommonBuilt> {
+    build_with(builder, signing_set, ironwood_keys, &FeeRule::standard())
+}
+
+/// Builds `builder`'s transaction with the fee that `fee_rule` requires.
+fn build_with<FR>(
+    builder: Builder<Network, ()>,
+    signing_set: &TransparentSigningSet,
+    ironwood_keys: &[SpendAuthorizingKey],
+    fee_rule: &FR,
+) -> Result<CommonBuilt>
+where
+    FR: zcash_primitives::transaction::fees::FeeRule,
+    FR::Error: std::fmt::Debug,
+{
     let result = builder
         .build(
             signing_set,
@@ -411,7 +442,7 @@ fn build(
             rand_10::rng(),
             &NoSaplingProver,
             &NoSaplingProver,
-            &FeeRule::standard(),
+            fee_rule,
         )
         .map_err(|error| eyre!("the transaction builds: {error:?}"))?;
     CommonBuilt::new(result)
@@ -560,4 +591,357 @@ impl sapling_crypto::prover::OutputProver for NoSaplingProver {
     fn encode_proof(proof: Self::Proof) -> sapling_crypto::bundle::GrothProofBytes {
         match proof {}
     }
+}
+
+/// An Ironwood key that the opaque payload tests pay and spend from.
+#[derive(Clone)]
+pub(crate) struct IronwoodKey(SpendingKey);
+
+impl IronwoodKey {
+    pub fn new(seed: u8) -> Self {
+        Self(SpendingKey::from_bytes([seed; 32]).expect(
+            "a spending key is invalid only if its spend authorizing key is zero, which no \
+             small fixed seed derives",
+        ))
+    }
+
+    pub fn address(&self) -> orchard::Address {
+        FullViewingKey::from(&self.0).address(
+            orchard::keys::Diversifier::from_bytes([0; 11]),
+            Scope::External,
+        )
+    }
+
+    /// Returns the notes of `built` that this key can decrypt.
+    pub fn notes_in(&self, built: &CommonBuilt) -> Result<Vec<OwnedNote>> {
+        let bundle = built
+            .result
+            .transaction()
+            .ironwood_bundle()
+            .ok_or_else(|| eyre!("the transaction has an Ironwood bundle"))?;
+        let ivk = FullViewingKey::from(&self.0).to_ivk(Scope::External);
+        Ok(bundle
+            .decrypt_outputs_with_keys(&[ivk])
+            .into_iter()
+            .map(|(index, _, note, _, _)| OwnedNote {
+                key: self.clone(),
+                note,
+                cmx: MerkleHashOrchard::from_cmx(bundle.actions()[index].cmx()),
+            })
+            .collect())
+    }
+}
+
+/// An Ironwood note that an [`IronwoodKey`] owns, with its note commitment.
+#[derive(Clone)]
+pub(crate) struct OwnedNote {
+    key: IronwoodKey,
+    note: Note,
+    cmx: MerkleHashOrchard,
+}
+
+impl OwnedNote {
+    pub fn value(&self) -> u64 {
+        self.note.value().inner()
+    }
+}
+
+/// The Ironwood note commitment tree of a chain, as the commitments of its blocks in
+/// chain order.
+#[derive(Clone, Default)]
+pub(crate) struct IronwoodTree(Vec<MerkleHashOrchard>);
+
+impl IronwoodTree {
+    /// Appends the Ironwood note commitments of `block`, which extends the chain.
+    pub fn add_block(&mut self, block: &zakura_chain::block::Block) -> Result<()> {
+        for action in block
+            .transactions
+            .iter()
+            .flat_map(|tx| tx.ironwood_actions())
+        {
+            let bytes: [u8; 32] = action.cm_x.into();
+            let commitment = Option::from(MerkleHashOrchard::from_bytes(&bytes))
+                .ok_or_else(|| eyre!("a mined note commitment is a field element"))?;
+            self.0.push(commitment);
+        }
+        Ok(())
+    }
+
+    /// Returns the anchor of the whole tree and the path of `note` to it.
+    fn witness(&self, note: &OwnedNote) -> Result<(orchard::Anchor, orchard::tree::MerklePath)> {
+        let position = self
+            .0
+            .iter()
+            .position(|commitment| *commitment == note.cmx)
+            .ok_or_else(|| eyre!("the note is in a mined block"))?;
+        let mut tree = CommitmentTree::<MerkleHashOrchard, 32>::empty();
+        let mut witness = None;
+        for (index, commitment) in self.0.iter().enumerate() {
+            match &mut witness {
+                None => {
+                    tree.append(*commitment)
+                        .map_err(|_| eyre!("the tree has room"))?;
+                    if index == position {
+                        witness = IncrementalWitness::from_tree(tree.clone());
+                    }
+                }
+                Some(witness) => witness
+                    .append(*commitment)
+                    .map_err(|_| eyre!("the witness has room"))?,
+            }
+        }
+        let witness = witness.ok_or_else(|| eyre!("the tree has the note"))?;
+        let path = witness
+            .path()
+            .ok_or_else(|| eyre!("the witness has a path"))?;
+        Ok((witness.root().into(), path.into()))
+    }
+}
+
+/// What an Ironwood transfer spends.
+pub(crate) enum Source<'a> {
+    /// A P2PKH coin of the [`TestKey`].
+    Coin(&'a Coin),
+    /// An Ironwood note, which must be in a mined block.
+    Note(&'a OwnedNote),
+}
+
+impl Source<'_> {
+    fn value(&self) -> u64 {
+        match self {
+            Source::Coin(coin) => coin.value(),
+            Source::Note(note) => note.value(),
+        }
+    }
+}
+
+/// An Ironwood output of a transfer, with the opaque payload of its action.
+#[derive(Clone)]
+pub(crate) struct Payment {
+    pub to: orchard::Address,
+    pub value: u64,
+    pub payload: Vec<u8>,
+}
+
+/// The Ironwood bundle variant a transfer builds.
+#[derive(Clone)]
+pub(crate) enum Variant {
+    /// Variant 0, without opaque payloads. The payments' payloads are ignored.
+    Base,
+    /// The opaque payload variant with payloads of this many bytes: each payment's action
+    /// carries its payload, which must have that length, and every other action carries
+    /// random bytes of that length.
+    OpaquePayloads(usize),
+}
+
+/// The fee a transfer pays.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Fee {
+    /// The fee of Common's standard ZIP 317 rule, which pays more per action than this
+    /// node's.
+    Standard,
+    /// Exactly this many zatoshis.
+    Exact(u64),
+}
+
+/// Builds a v7 transaction for the block at `height`, with real proofs, that spends
+/// `sources`, makes `payments` in an Ironwood bundle of `variant` padded to at least
+/// `actions` actions, and pays the rest, less `fee`, to the test key.
+///
+/// Every note source must be in `tree`, the chain's tree at the tip the transaction
+/// is built on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ironwood_transfer(
+    net: &Network,
+    height: Height,
+    key: &TestKey,
+    sources: &[Source<'_>],
+    payments: &[Payment],
+    variant: &Variant,
+    actions: u8,
+    tree: &IronwoodTree,
+    fee: Fee,
+) -> Result<CommonBuilt> {
+    let has_notes = sources
+        .iter()
+        .any(|source| matches!(source, Source::Note(_)));
+    let anchor = if has_notes {
+        let note = sources
+            .iter()
+            .find_map(|source| match source {
+                Source::Note(note) => Some(*note),
+                Source::Coin(_) => None,
+            })
+            .ok_or_else(|| eyre!("a source is a note"))?;
+        tree.witness(note)?.0
+    } else {
+        orchard::Anchor::empty_tree()
+    };
+
+    // The fee does not depend on the change, so a first builder finds it.
+    let assemble = |change: u64| -> Result<(Builder<Network, ()>, TransparentSigningSet)> {
+        let mut builder = Builder::new(
+            net.clone(),
+            height.0.into(),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: None,
+                ironwood_anchor: Some(anchor),
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding {
+                    bundle_required: false,
+                    pad_to_minimum: Some(actions),
+                },
+            },
+        );
+        builder
+            .propose_version::<Infallible>(TxVersion::V7)
+            .map_err(|error| eyre!("{error:?}"))?;
+        if let Variant::OpaquePayloads(payload_len) = variant {
+            let payloads = payments
+                .iter()
+                .map(|payment| OpaquePayload::from_bytes(payment.payload.clone()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| eyre!("{error:?}"))?;
+            let payload_len =
+                OpaquePayloadLen::new(*payload_len).map_err(|error| eyre!("{error:?}"))?;
+            let output_payloads = OutputPayloads::new(payload_len, payloads, FillerPayload::Random)
+                .map_err(|error| eyre!("{error:?}"))?;
+            builder
+                .enable_ironwood_opaque_payloads::<Infallible>(output_payloads)
+                .map_err(|error| eyre!("{error:?}"))?;
+        }
+        let mut signing_set = TransparentSigningSet::new();
+        for source in sources {
+            match source {
+                Source::Coin(coin) => key.add_input(&mut builder, &mut signing_set, coin)?,
+                Source::Note(note) => {
+                    let (_, path) = tree.witness(note)?;
+                    builder
+                        .add_ironwood_spend::<Infallible>(
+                            FullViewingKey::from(&note.key.0),
+                            note.note,
+                            path,
+                        )
+                        .map_err(|error| eyre!("{error:?}"))?;
+                }
+            }
+        }
+        for payment in payments {
+            builder
+                .add_ironwood_output::<Infallible>(
+                    None,
+                    payment.to,
+                    zatoshis(payment.value)?,
+                    MemoBytes::empty(),
+                )
+                .map_err(|error| eyre!("{error:?}"))?;
+        }
+        key.add_output(&mut builder, change)?;
+        Ok((builder, signing_set))
+    };
+
+    let fee = match fee {
+        Fee::Standard => {
+            let (probe, _) = assemble(1)?;
+            u64::from(
+                probe
+                    .get_fee(&FeeRule::standard())
+                    .map_err(|error| eyre!("{error:?}"))?,
+            )
+        }
+        Fee::Exact(fee) => fee,
+    };
+    let spent: u64 = sources.iter().map(Source::value).sum();
+    let paid: u64 = payments.iter().map(|payment| payment.value).sum();
+    let change = spent
+        .checked_sub(paid + fee)
+        .filter(|change| *change > 0)
+        .ok_or_else(|| eyre!("the sources pay for the payments and the fee"))?;
+    let (builder, signing_set) = assemble(change)?;
+    let spend_keys: Vec<_> = sources
+        .iter()
+        .filter_map(|source| match source {
+            Source::Note(note) => Some(SpendAuthorizingKey::from(&note.key.0)),
+            Source::Coin(_) => None,
+        })
+        .collect();
+    let mut built = build_with(
+        builder,
+        &signing_set,
+        &spend_keys,
+        &fixed::FeeRule::non_standard(zatoshis(fee)?),
+    )?;
+    if let Variant::OpaquePayloads(payload_len) = variant {
+        built.requested_opaque_payloads = Some(RequestedPayloads {
+            payments: payments
+                .iter()
+                .map(|payment| payment.payload.clone())
+                .collect(),
+            payload_len: *payload_len,
+        });
+    }
+    Ok(built)
+}
+
+impl CommonBuilt {
+    /// The opaque payloads of the Ironwood bundle Common built, in action order, or
+    /// `None` for variant 0.
+    pub fn opaque_payloads(&self) -> Option<Vec<Vec<u8>>> {
+        self.result
+            .transaction()
+            .ironwood_bundle()?
+            .opaque_payloads()
+            .map(|opaque_payloads| opaque_payloads.payloads().map(<[u8]>::to_vec).collect())
+    }
+}
+
+/// Rebuild an empty block's reward with the same issuance and funding streams.
+/// Attaching a payload to the template after signing would invalidate both signatures.
+pub(crate) fn coinbase_with_payload(net: &Network, template: &Transaction) -> Result<Transaction> {
+    use zcash_primitives::transaction::builder::V7CoinbaseConfig;
+
+    let tx = template.to_librustzcash_data(NetworkUpgrade::Nu9)?;
+    let coinbase = tx
+        .coinbase_bundle()
+        .ok_or_else(|| eyre!("expected a v7 coinbase"))?;
+    let config = V7CoinbaseConfig::new(
+        coinbase.block_subsidy(),
+        coinbase.lockbox_deposits().to_vec(),
+        Zatoshis::ZERO,
+    );
+    let mut builder = Builder::new(
+        net.clone(),
+        coinbase.block_height(),
+        BuildConfig::V7Coinbase(config),
+    );
+    if let Some(bundle) = tx.transparent_bundle() {
+        for output in &bundle.vout {
+            let address = output
+                .recipient_address()
+                .ok_or_else(|| eyre!("expected a funding stream address"))?;
+            builder.add_transparent_output(&address, output.value())?;
+        }
+    }
+    let reward = tx
+        .ironwood_bundle()
+        .ok_or_else(|| eyre!("expected an Ironwood reward"))?;
+    let value = zatoshis(u64::try_from(-i64::from(*reward.value_balance()))?)?;
+    let payload = OpaquePayload::from_bytes(vec![0xd1])?;
+    let output_payloads =
+        OutputPayloads::new(payload.payload_len(), vec![payload], FillerPayload::Random)?;
+    builder.enable_ironwood_opaque_payloads::<Infallible>(output_payloads)?;
+    builder.add_ironwood_output::<Infallible>(
+        Some(orchard::keys::OutgoingViewingKey::from([0; 32])),
+        ironwood_address(),
+        value,
+        MemoBytes::empty(),
+    )?;
+    let built = CommonBuilt::new(builder.build_coinbase(
+        rand_10::rng(),
+        &NoSaplingProver,
+        &NoSaplingProver,
+    )?)?;
+    built.assert_digests_agree();
+    Ok(built.tx)
 }

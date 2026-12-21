@@ -981,10 +981,8 @@ async fn conformant_single_regulation_pause_stays_open() -> Result<(), BoxError>
     Ok(())
 }
 
-/// Local priority starvation (a high-priority stream saturating `send_window`
-/// while the peer actively ACKs well above 100 KB/s with no `DATA_BLOCKED` or
-/// `STREAM_DATA_BLOCKED`) must NOT close the connection even after repeated
-/// low-priority stream write timeouts.
+/// Repeated low-priority write timeouts must leave the connection open when
+/// a higher-priority stream consumes the local send window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_priority_starvation_does_not_close_connection() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
@@ -1018,12 +1016,7 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
         true,
         true,
     ));
-    // Also attach an opted-out stream (`escalate = false`) that the peer leaves
-    // unread so it blocks on `MAX_STREAM_DATA` and increments connection-wide
-    // `stream_data_blocked_tx` — verifying H3: per-stream
-    // `SendStream::is_send_window_starved()` keeps `LOW_PRIO`'s priority
-    // starvation immunity intact even while an unrelated stream hits
-    // `MAX_STREAM_DATA`!
+    // Keep an unrelated stream blocked on peer flow control throughout the test.
     let isolated = Arc::new(ServingPersistentService::new(
         "isolated-max-stream-data-test",
         ISOLATED_KIND,
@@ -1034,11 +1027,10 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
         16 * 1024,
         false,
     ));
-    // Moderate stream window (128 KiB) + large connection window (16 MiB) so
-    // `HIGH_PRIO` and `LOW_PRIO` (both actively drained) never hit flow control
-    // while unread `ISOLATED` hits `MAX_STREAM_DATA` without triggering
-    // connection-wide `DATA_BLOCKED`.
-    let peer_cfg = small_peer_quic_config(128 * 1024, 16 * 1024 * 1024);
+    // Give the drained streams room for several 256 KiB write-ahead batches.
+    // A 128 KiB stream window can stall the high-priority writer on peer
+    // credit and let the low-priority writer drain the local send window.
+    let peer_cfg = small_peer_quic_config(1024 * 1024, 16 * 1024 * 1024);
     let harness = ServerHarness::start(
         96_160,
         vec![high.clone(), low.clone(), isolated],
@@ -1048,9 +1040,16 @@ async fn local_priority_starvation_does_not_close_connection() -> Result<(), Box
     )
     .await?;
 
-    // Open the unread isolated stream so `stream_data_blocked_tx` becomes > 0
-    // before we even start starving `LOW_PRIO`.
+    // Wait for the unread stream to exhaust its credit before high-priority
+    // traffic can prevent it from filling its window.
+    let blocked = harness.connection.load().frame_rx.stream_data_blocked;
     let _unread_isolated = harness.open_persistent(ISOLATED_KIND).await?;
+    await_until(
+        "isolated stream reaches MAX_STREAM_DATA",
+        TEST_TIMEOUT,
+        || harness.connection.load().frame_rx.stream_data_blocked > blocked,
+    )
+    .await?;
     let (_hi_send, mut hi_recv) = harness.open_persistent(HIGH_PRIO_KIND).await?;
     // Continuously drain HIGH_PRIO at full speed so the peer actively ACKs
     // megabytes/sec while HIGH_PRIO keeps the 64 KiB send_window saturated.

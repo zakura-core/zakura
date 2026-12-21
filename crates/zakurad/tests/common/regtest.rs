@@ -804,7 +804,8 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         .spawn_child(args!["start"])?
         .with_timeout(EXTENDED_LAUNCH_DELAY);
     let rpc = read_listen_addr_from_logs(&mut node, OPENED_RPC_ENDPOINT_MSG)?;
-    node.expect_stdout_line_matches("activating mempool")?;
+    // The core publishes its active snapshot after it starts activation.
+    node.expect_stdout_line_matches("mempool activated")?;
     // Keep child pipes drained while RPC work runs; a full log pipe can stall a node.
     let mut log_readers = Vec::new();
     for output in [node.stdout.take(), node.stderr.take()]

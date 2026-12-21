@@ -292,18 +292,58 @@ enum DriverLane {
 }
 
 impl DriverLane {
-    /// The lane of `input` (Plan 15 Fix 4.3). Inputs that finish verified
-    /// work go first: a stripe job's result gates the block's assembly, and
-    /// a verified part's insert can complete a stripe or start this node's
-    /// holder push. Relay flags share this lane so an insert cannot
-    /// advertise a seed before the driver knows it must relay it.
+    /// The lane of `input` (Plan 15 Fix 4.3). An input that finishes work
+    /// this node started for a block's progress goes first, so queued peer
+    /// announcements never delay it. Peer bookkeeping and periodic inputs
+    /// keep arrival order.
+    ///
+    /// The match names every input, so a new input must choose its lane. An
+    /// urgent input stays bounded by work this node started, so peers cannot
+    /// fill the urgent lane.
     fn of(input: &BlockInput) -> Self {
         match input {
-            BlockInput::CompactDone { parts, .. } if !parts.is_empty() => Self::Urgent,
-            BlockInput::InsertPart { .. }
+            // The result of a job the table started, at most one per job.
+            // Admission gates every relay hop: parts verify only against an
+            // admitted `part_root` (bpv1-1). A compact result installs parts
+            // or frees its job's scratch. A stripe result gates assembly. An
+            // assembly and a verdict send `BlockDone` and free the block's
+            // slot.
+            BlockInput::HeaderAdmitted { .. }
+            | BlockInput::UnknownParentChecked { .. }
+            | BlockInput::CommitmentChecked { .. }
+            | BlockInput::CompactDone { .. }
             | BlockInput::StripeJobDone { .. }
-            | BlockInput::PushFlagged { relay: true, .. } => Self::Urgent,
-            _ => Self::Normal,
+            | BlockInput::BlockAssembled { .. }
+            | BlockInput::VerifierVerdict { .. } => Self::Urgent,
+            // A verified part's insert can complete a stripe or start this
+            // node's holder push. The part buffer budget bounds the charged
+            // parts in flight. Relay flags share this lane so an insert
+            // cannot advertise a seed before the driver knows it must relay
+            // it.
+            BlockInput::InsertPart { .. } | BlockInput::PushFlagged { relay: true, .. } => {
+                Self::Urgent
+            }
+            // Peer bookkeeping and session churn. A failed proof closes its
+            // sender, so a released part charge is churn too.
+            BlockInput::PushFlagged { relay: false, .. }
+            | BlockInput::PeerAnnounced { .. }
+            | BlockInput::PeerBlockDone { .. }
+            | BlockInput::PlanPulls { .. }
+            | BlockInput::ReleaseClaims { .. }
+            | BlockInput::ReleasePartCharge { .. }
+            | BlockInput::RateSample { .. }
+            | BlockInput::MetaSessionEnded { .. }
+            | BlockInput::SessionEnded { .. } => Self::Normal,
+            // Inputs applied without a queue: timers, frontier moves,
+            // metadata a session received, and this node's own blocks.
+            BlockInput::Tick { .. }
+            | BlockInput::PathsObservedBatch { .. }
+            | BlockInput::TipHeight { .. }
+            | BlockInput::ParentAdmitted { .. }
+            | BlockInput::FallbackDone { .. }
+            | BlockInput::MetaReceived { .. }
+            | BlockInput::BlockAdmittedLocal { .. }
+            | BlockInput::ProposedCommitFailed { .. } => Self::Normal,
         }
     }
 
@@ -4107,6 +4147,82 @@ mod tests {
         );
     }
 
+    /// The result of each job the table starts takes the urgent lane, so a
+    /// block's admission, compact result, assembly and verdict never wait
+    /// behind queued `Have`s. Peer bookkeeping keeps the normal lane, even
+    /// when it plans or releases a block's pulls.
+    #[test]
+    fn job_results_take_the_urgent_lane_and_peer_bookkeeping_the_normal() {
+        use super::super::blocks::{HeaderAdmissionResult, ReleaseReason, WorkId};
+        let work_id = WorkId(1);
+        let block_id = block::Hash([9; 32]);
+        let peer = super::super::test_support::node_id(1);
+        let urgent = [
+            BlockInput::HeaderAdmitted {
+                work_id,
+                result: HeaderAdmissionResult::Admitted {
+                    height: 5,
+                    parent_hash: block::Hash([8; 32]),
+                },
+            },
+            BlockInput::UnknownParentChecked {
+                work_id,
+                verdict: UnknownParentVerdict::Park,
+            },
+            BlockInput::CommitmentChecked {
+                work_id,
+                ok: true,
+                peers: vec![peer],
+                rng_seed: 0,
+            },
+            // An empty result still frees its job's scratch.
+            BlockInput::CompactDone {
+                work_id,
+                parts: Vec::new(),
+                peer_states: Vec::new(),
+            },
+            BlockInput::BlockAssembled { work_id, block_id },
+            BlockInput::VerifierVerdict {
+                work_id,
+                block_id,
+                verdict: VerifierVerdict::Valid,
+            },
+        ];
+        for input in &urgent {
+            assert_eq!(DriverLane::of(input), DriverLane::Urgent, "{input:?}");
+        }
+        let normal = [
+            BlockInput::ReleasePartCharge {
+                block_id,
+                index: 0,
+                from_peer: peer,
+                session_gen: 1,
+                peer_states: Vec::new(),
+            },
+            BlockInput::ReleaseClaims {
+                peer,
+                session_gen: 1,
+                block_id,
+                stripe: 0,
+                slots: vec![0],
+                reason: ReleaseReason::Refused,
+                peer_states: Vec::new(),
+            },
+            BlockInput::PeerBlockDone {
+                peer,
+                block_id,
+                peer_states: Vec::new(),
+            },
+            BlockInput::MetaSessionEnded {
+                peer,
+                session_gen: 1,
+            },
+        ];
+        for input in &normal {
+            assert_eq!(DriverLane::of(input), DriverLane::Normal, "{input:?}");
+        }
+    }
+
     #[test]
     fn mixed_batch_bounds_urgent_work_and_keeps_the_dequeued_message() {
         let (normal_tx, normal) = mpsc::unbounded_channel();
@@ -4802,7 +4918,8 @@ mod compact_tests {
                 memory.available_for(Consumer::Propagation),
             )
             .unwrap();
-        let (mut refused, _) = start();
+        // A refusal frees the job's scratch, so it takes the urgent lane too.
+        let (_, mut refused) = start();
         let DriverMsg::BlockInput(input, None) = refused.try_recv().unwrap().msg else {
             panic!("refusal must complete without a lease")
         };

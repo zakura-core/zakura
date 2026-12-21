@@ -44,7 +44,12 @@ pub const ASSEMBLED_BLOCK_BYTES: u64 = MAX_BLOCK_BYTES + MAX_DECODED_BLOCK_BYTES
 /// The most bytes the Merkle paths of one prepared encoding hold: a txid
 /// path and an auth-data path of the deepest W2 depth, 32 bytes a sibling.
 // Widening usize to u64 is lossless on supported targets.
-const MAX_ENCODING_PATH_BYTES: u64 = (2 * W2_MAX_COMMITMENT_PATH_DEPTH * 32) as u64;
+pub(super) const MAX_ENCODING_PATH_BYTES: u64 = (2 * W2_MAX_COMMITMENT_PATH_DEPTH * 32) as u64;
+
+/// Two body buffers cover source serialization and verified output.
+/// Allow 32 times the metadata cap for lookup tables, proof paths and the tree.
+pub(super) const COMPACT_WORK_BYTES: u64 =
+    2 * MAX_BLOCK_BYTES + 32 * super::compact::MAX_BYTES as u64;
 
 /// The `Propagation` reserve's terms with BPv1 on.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -54,7 +59,7 @@ pub struct PropagationReserve {
     /// per concurrent block ([`BlockTable::retained_bound`]).
     pub table: u64,
     /// The proposer's prepared encodings, as many encodes in flight, and one
-    /// restore of an evicted encoding, each with its Merkle paths.
+    /// restore of an evicted encoding, including Merkle paths and compact metadata.
     /// [`ProposerState`] bounds the first two at [`MAX_PREPARED_ENCODINGS`]
     /// each.
     pub proposer: u64,
@@ -64,7 +69,7 @@ pub struct PropagationReserve {
     /// block above the next height is displaced at most once
     /// ([`BlockTable::max_owed_verdicts`]).
     pub assembled: u64,
-    /// Reed–Solomon work buffers: the stripe jobs' shared coders
+    /// Compact workers and Reed–Solomon work buffers including the stripe jobs' shared coders
     /// ([`coder_holders`] of [`coder_work_bytes`] each), and an encoder for
     /// each encode in flight and the restore ([`encode_work_bytes`]).
     pub coder_scratch: u64,
@@ -82,18 +87,30 @@ impl PropagationReserve {
         let encodings = encodes + MAX_PREPARED_ENCODINGS as u64;
         // Widening usize to u64 is lossless on supported targets.
         let holders = coder_holders(config.decode_concurrency, coding_threads) as u64;
+        let proposal_metadata = if config.compact_proposals {
+            super::compact::MAX_BYTES as u64
+        } else {
+            0
+        };
+        let workers = if config.compact_reuse {
+            block_config.max_concurrent_blocks as u64
+        } else {
+            0
+        };
         Self {
             table: BlockTable::retained_bound(&block_config),
             proposer: encodings.saturating_mul(
                 coding
                     .encoded_bytes()
-                    .saturating_add(MAX_ENCODING_PATH_BYTES),
+                    .saturating_add(MAX_ENCODING_PATH_BYTES)
+                    .saturating_add(proposal_metadata),
             ),
             // Widening usize to u64 is lossless on supported targets.
             assembled: (BlockTable::max_owed_verdicts(&block_config) as u64)
                 .saturating_mul(ASSEMBLED_BLOCK_BYTES),
             coder_scratch: holders
                 .saturating_mul(coder_work_bytes(&profile, coding_threads))
+                .saturating_add(COMPACT_WORK_BYTES.saturating_mul(workers))
                 .saturating_add(encodes.saturating_mul(encode_work_bytes(&profile))),
         }
     }
@@ -283,26 +300,37 @@ mod tests {
             // 16,320-byte parts, the longest that code whole, make the widest
             // columns: (128 decoder + 64 encoder shards) × 16,320 B.
             assert_eq!(coder_work_bytes(&NODE_PROFILE, threads), 3_133_440);
-            // The stripe jobs' coders and 17 encoders: 59,117,568 B at 2
-            // decode workers, 84,185,088 B at 4.
-            // Widening usize to u64 is lossless on supported targets.
+            let metadata = 65_533;
+            let table = (48 << 20) + 4 * (2_006_304 + metadata + 2_735_488);
+            let proposer = 33 * (2_735_488 + 2_048);
+            let assembled = 8 * ASSEMBLED_BLOCK_BYTES;
             let coder_scratch = holders as u64 * 3_133_440 + 17 * 2_002_944;
-            let reserve = PropagationReserve::new(&config, NODE_PROFILE, threads);
-            assert_eq!(
-                reserve,
-                PropagationReserve {
-                    // 32 MiB of parts, 8 MiB of each metadata budget, and 4 ×
-                    // (2,006,272 B of `HeaderMeta` + 2,735,488 B of encoding).
-                    table: 69_298_688,
-                    // 33 × (2,735,488 B of encoding + 2,048 B of paths).
-                    proposer: 90_338_688,
-                    // 8 × 26,000,000 B.
-                    assembled: 8 * ASSEMBLED_BLOCK_BYTES,
-                    coder_scratch,
+            for compact_proposals in [false, true] {
+                for compact_reuse in [false, true] {
+                    let config = ZakuraBpv1Config {
+                        compact_proposals,
+                        compact_reuse,
+                        ..config.clone()
+                    };
+                    let reserve = PropagationReserve::new(&config, NODE_PROFILE, threads);
+                    let proposer = proposer + u64::from(compact_proposals) * 33 * metadata;
+                    let coder_scratch = coder_scratch
+                        + u64::from(compact_reuse) * 4 * (2 * MAX_BLOCK_BYTES + 32 * metadata);
+                    assert_eq!(
+                        reserve,
+                        PropagationReserve {
+                            table,
+                            proposer,
+                            assembled,
+                            coder_scratch
+                        }
+                    );
+                    assert_eq!(
+                        reserve.total(),
+                        table + proposer + assembled + coder_scratch
+                    );
                 }
-            );
-            // 426,754,944 B at 2 decode workers, 451,822,464 B at 4.
-            assert_eq!(reserve.total(), 367_637_376 + coder_scratch);
+            }
         }
     }
 }

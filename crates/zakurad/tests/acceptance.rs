@@ -2706,6 +2706,16 @@ async fn regtest_four_input_threshold_payment() -> Result<()> {
     common::zip248::threshold::four_input_payment().await
 }
 
+/// Single-key and 2-of-3 shared payments are rejected before NU9 and accepted
+/// from it, across a reorganisation that crosses the activation height, and two
+/// 513-input shared spends fit one block.
+///
+/// See [`common::zip248::shared::shared_pq_authorization_across_nu9`] for the steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_shared_pq_authorization_across_nu9() -> Result<()> {
+    common::zip248::shared::shared_pq_authorization_across_nu9().await
+}
+
 /// Mines a ZIP 248 v7 coinbase that pays a unified miner address through Ironwood.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_v7_coinbase_pays_ironwood() -> Result<()> {

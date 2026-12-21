@@ -534,3 +534,38 @@ pub enum ProofError {
     #[error("Merkle root mismatch")]
     RootMismatch,
 }
+
+/// A compact receiver knows the leaves before it knows any payload.
+pub(super) struct PartTree(Vec<Vec<[u8; 32]>>);
+
+impl PartTree {
+    pub(super) fn from_hashes(coding: &Coding, hashes: &[[u8; 32]]) -> Option<Self> {
+        if coding.n == 0 || hashes.len() != usize::try_from(coding.total_parts()?).ok()? {
+            return None;
+        }
+        let enc_id = encoding_id(coding);
+        let width = coding.stripe_width();
+        let count = width.checked_mul(coding.padded_stripes())?;
+        let leaves = (0..count)
+            .map(|pos| {
+                let stripe = pos / width;
+                let slot = pos % width;
+                match coding.wire_index(stripe, slot) {
+                    // The validated layout bounds the wire index by hashes.len().
+                    Some(index) => hashes[index as usize],
+                    None => pad_hash(&enc_id, pos),
+                }
+            })
+            .collect();
+        Some(Self(levels(leaves)))
+    }
+
+    pub(super) fn root(&self) -> [u8; 32] {
+        root(&self.0)
+    }
+
+    pub(super) fn proof(&self, position: u32) -> Vec<[u8; 32]> {
+        // All tree positions fit usize on supported targets.
+        path(&self.0, position as usize).collect()
+    }
+}

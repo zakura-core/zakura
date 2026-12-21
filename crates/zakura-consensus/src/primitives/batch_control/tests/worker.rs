@@ -7,8 +7,12 @@ use std::{
     time::Duration,
 };
 
-use crate::primitives::batch_control::{error, Batch, BatchControl, RequestWeight};
-use tokio::sync::oneshot;
+use crate::primitives::{
+    batch_control::{error, Batch, BatchControl, RequestWeight},
+    retaining, spawn_fifo,
+    tests::{wait_until_released, watched_hold},
+};
+use tokio::{sync::oneshot, time::timeout};
 use tower::{Service, ServiceExt};
 
 mod mock;
@@ -431,4 +435,133 @@ async fn overflowing_request_weight_still_flushes() {
         .await
         .expect("heavy item response should complete")
         .expect("heavy item should verify");
+}
+
+/// F-1159: a batch keeps the hold of each caller whose item it holds until the batch ends, after
+/// the caller stops waiting. The caller is cancelled while its item waits in the pending batch.
+/// The hold lasts while that batch waits and while it runs, and ends when the batch ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_keeps_a_cancelled_callers_hold_until_it_ends() {
+    let _init_guard = zakura_test::init();
+
+    let (hold, watch) = watched_hold();
+    let (service, mut handle) = mock::pair::<BatchControl<()>, ()>();
+    // A long latency, so only the explicit flush below ends the pending batch.
+    let (service, worker) = Batch::pair(service, 10, 1, Duration::from_secs(1000));
+    tokio::spawn(worker.run());
+    let mut flusher = service.clone();
+
+    let caller = tokio::spawn(retaining(hold, service.oneshot(())));
+    let (item, _item_response) = timeout(Duration::from_secs(5), handle.next_request())
+        .await
+        .expect("the item reaches the inner service")
+        .expect("the test keeps the inner service open");
+    assert!(matches!(item, BatchControl::Item(())));
+
+    caller.abort();
+    let _ = caller.await;
+    assert!(
+        watch.upgrade().is_some(),
+        "the pending batch keeps the hold"
+    );
+
+    assert!(
+        flusher.try_flush().expect("the worker runs"),
+        "the queue has room for the flush"
+    );
+    let (flush, send_flush) = timeout(Duration::from_secs(5), handle.next_request())
+        .await
+        .expect("the flush reaches the inner service")
+        .expect("the test keeps the inner service open");
+    assert!(matches!(flush, BatchControl::Flush));
+    assert!(
+        watch.upgrade().is_some(),
+        "the running batch keeps the hold"
+    );
+
+    send_flush.send_response(());
+    wait_until_released(&watch);
+}
+
+/// F-1159: a Rayon task that a batch starts keeps the batch's holds until the task ends, even
+/// when the batch is dropped first, as it is when its worker is dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_batch_leaves_its_holds_with_its_rayon_task() {
+    let _init_guard = zakura_test::init();
+
+    let (hold, watch) = watched_hold();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let mut flush_work = Some((started_tx, released));
+    // The flush verifies the batch on a Rayon task, which waits for the test.
+    let inner = tower::service_fn(move |request: BatchControl<()>| {
+        let work = match request {
+            BatchControl::Item(()) => None,
+            BatchControl::Flush => flush_work.take(),
+        };
+        async move {
+            if let Some((started_tx, released)) = work {
+                spawn_fifo(move || {
+                    let _ = started_tx.send(());
+                    let _ = released.recv();
+                })
+                .await?;
+            }
+            Ok::<(), BoxError>(())
+        }
+    });
+    let (mut service, worker) = Batch::pair(inner, 10, 1, Duration::from_secs(1000));
+    let worker = tokio::spawn(worker.run());
+
+    retaining(hold, service.clone().oneshot(()))
+        .await
+        .expect("the inner service accepts every item");
+    assert!(
+        service.try_flush().expect("the worker runs"),
+        "the queue has room for the flush"
+    );
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the batch's Rayon task starts");
+
+    worker.abort();
+    let _ = worker.await;
+    assert!(
+        watch.upgrade().is_some(),
+        "the running Rayon task keeps the hold"
+    );
+    release.send(()).expect("the task waits for the release");
+    wait_until_released(&watch);
+}
+
+/// The inner service flushes pending items on drop. Model its detached task
+/// by sending the closure to the test and running it after the worker exits.
+#[tokio::test]
+async fn a_workers_final_flush_keeps_pending_holds() {
+    type Work = Box<dyn FnOnce() + Send>;
+    struct FlushOnDrop(Option<oneshot::Sender<Work>>);
+    impl Drop for FlushOnDrop {
+        fn drop(&mut self) {
+            let work = crate::primitives::retaining_work(|| ());
+            let _ = self.0.take().unwrap().send(Box::new(work));
+        }
+    }
+
+    let (send, receive) = oneshot::channel();
+    let flush = FlushOnDrop(Some(send));
+    let inner = tower::service_fn(move |request: BatchControl<()>| {
+        let _keep = &flush;
+        assert!(matches!(request, BatchControl::Item(())));
+        futures::future::ready(Ok::<(), BoxError>(()))
+    });
+    let (service, worker) = Batch::pair(inner, 10, 1, Duration::from_secs(1000));
+    let worker = tokio::spawn(worker.run());
+    let (hold, watch) = watched_hold();
+    retaining(hold, service.clone().oneshot(())).await.unwrap();
+    worker.abort();
+    let _ = worker.await;
+    let work = receive.await.unwrap();
+    assert!(watch.upgrade().is_some(), "the final flush owns the hold");
+    work();
+    assert!(watch.upgrade().is_none());
 }

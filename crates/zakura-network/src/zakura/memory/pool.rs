@@ -1621,8 +1621,8 @@ impl MemoryPool {
     /// Try to lease `bytes` of `Consumer::Serving` for `peer` from both
     /// levels without waiting. `peer_floor` is one largest response of the
     /// requesting reactor. A refusal marks nothing waiting.
-    #[cfg(test)]
-    pub(crate) fn try_acquire_serving(
+    #[cfg(any(test, zakura_sim))]
+    pub fn try_acquire_serving(
         &self,
         peer: &ZakuraPeerId,
         conn: Option<ZakuraConnId>,

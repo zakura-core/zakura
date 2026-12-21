@@ -856,6 +856,7 @@ fn spawn_actor(
     // BPv1, as `build_bpv1_service` starts it.
     let bpv1_shutdown = CancellationToken::new();
     let ports = Bpv1Ports {
+        pool: None,
         header_admission: Arc::new(HeaderChainAdmissionAdapter::new(
             engine.clone() as Arc<dyn Port>
         )),

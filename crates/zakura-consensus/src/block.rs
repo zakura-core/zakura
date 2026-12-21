@@ -8,7 +8,7 @@
 //! verification, where it may be accepted or rejected.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     future::Future,
     pin::Pin,
     sync::{
@@ -801,7 +801,7 @@ where
                 let parent = block.header().previous_block_hash;
                 // Kept apart from `known_utxos`, which also becomes the block's `new_outputs`
                 // and carries the in-block ordering of each output.
-                let mut parent_utxos = Arc::new(HashMap::new());
+                let mut parent_utxos = Arc::new(zs::ParentUtxos::default());
                 if !external_inputs.is_empty() {
                     match check_parent_inputs(
                         state_service.clone(),
@@ -978,8 +978,6 @@ where
                         block_transaction_fees += miner_fee;
                     }
                 }
-                // Free the outputs as soon as the last transaction check finishes with them.
-                drop(parent_utxos);
 
                 if let Some(error) = first_error {
                     return Err(error);
@@ -1026,6 +1024,8 @@ where
                     deferred_pool_balance_change: Some(lockbox.balance_change()),
                     auth_data_root: Some(auth_data_digests.root),
                     receipt_order,
+                    // Contextual validation reuses these outputs instead of reading them again.
+                    parent_utxos,
                 };
 
                 // Return early for proposal requests.

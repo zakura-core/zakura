@@ -1680,9 +1680,10 @@ fn full_pool_rejects_low_fee_v7_before_verification() {
 
     // Same fee (10_000) cannot exceed the cheapest pooled tx by MARGINAL_FEE.
     let low_fee = make_v7(0x11, -10_000);
-    let (res, _) = bench.machine.reserve(low_fee.id(), now);
+    let (res, _) = bench.machine.reserve_relayed(low_fee.id(), now);
     let res = res.expect("slot is free");
-    let (waiter, step) = bench.machine.submit(res, low_fee.clone(), None, now);
+    let (waiter, step) = bench.machine.submit(res, low_fee, None, Some(10_000), now);
+    assert!(super::ends_tx_lease(&step, res));
     assert!(
         started(&step).is_empty(),
         "below-floor v7 transaction must not start verification"
@@ -1700,7 +1701,7 @@ fn full_pool_rejects_low_fee_v7_before_verification() {
     let high_fee = make_v7(0x12, -15_000);
     let (res, _) = bench.machine.reserve(high_fee.id(), now);
     let res = res.expect("slot is free");
-    let (_waiter, step) = bench.machine.submit(res, high_fee, None, now);
+    let (_waiter, step) = bench.machine.submit(res, high_fee, None, None, now);
     assert_eq!(
         started(&step).len(),
         1,
@@ -1712,10 +1713,36 @@ fn full_pool_rejects_low_fee_v7_before_verification() {
     let malformed = make_v7(0x13, 10_000);
     let (res, _) = bench.machine.reserve(malformed.id(), now);
     let res = res.expect("slot is free");
-    let (_waiter, step) = bench.machine.submit(res, malformed, None, now);
+    let (_waiter, step) = bench.machine.submit(res, malformed, None, None, now);
     assert_eq!(
         started(&step).len(),
         1,
         "malformed positive fee delta must not bypass verification"
     );
+}
+
+#[test]
+fn parked_relay_bodies_share_one_byte_limit() {
+    let mut runner = TestRunner::deterministic();
+    let txs = unrelated(&mut runner, 2);
+    let limit = 1_000_000;
+    let mut bench = Bench::with(
+        Config {
+            tx_cost_limit: 2 * limit,
+            ..Config::default()
+        },
+        Limits::default(),
+    );
+    let first = bench.reserve_relayed(&txs[0]).0.unwrap();
+    let (_, step) = bench.submit_leased(first, &txs[0], None, Some(limit));
+    let _ = bench.missing(started(&step)[0], vec![coin(1)]);
+    assert_eq!(bench.machine.parked_relay_bytes(), limit);
+
+    let second = bench.reserve_relayed(&txs[1]).0.unwrap();
+    let (waiter, step) = bench.submit(second, &txs[1]);
+    let refused = bench.missing(started(&step)[0], vec![coin(2)]);
+    assert!(matches!(refused.verdict(waiter), Some(Verdict::NoRoom)));
+    assert!(super::ends_tx_lease(&refused, second));
+    assert_eq!(bench.machine.parked_relay_bytes(), limit);
+    assert!(bench.reserve_relayed(&txs[1]).0.is_ok());
 }

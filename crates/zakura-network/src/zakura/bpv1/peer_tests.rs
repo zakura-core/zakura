@@ -35,6 +35,7 @@ fn queues_meta(step: &PeerStep) -> bool {
 
 pub(super) fn dummy_meta(block_id: block::Hash) -> Box<Bpv1Message> {
     Box::new(Bpv1Message::HeaderMeta {
+        compact: None,
         header: block_id.0.to_vec(),
         binding: CoinbaseBinding {
             coinbase: vec![0x01],

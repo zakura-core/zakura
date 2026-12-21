@@ -118,7 +118,7 @@ pub(super) fn solved_block_of(
     let after_coinbase: Vec<_> = non_coinbase.iter().map(|tx| tx.unmined_id()).collect();
     let lcr = [0x99; 32];
     let commitment = proposer
-        .prepare_commitment(lcr, height, &after_coinbase, &body)
+        .prepare_commitment(lcr, height, &after_coinbase, &body, &[])
         .expect("a post-NU7 template gets a commitment");
     let mut txs = vec![Arc::new(committed_coinbase(height, &commitment.script))];
     txs.extend(non_coinbase);
@@ -264,6 +264,7 @@ pub(super) fn ports(
     claims: SharedBodyClaims,
 ) -> Bpv1Ports {
     Bpv1Ports {
+        pool: None,
         header_admission: Arc::new(AcceptingHeaderAdmission(height)),
         body_store: Arc::new(MemoryBodyStore::new(DecodedBlockPool::for_block_count(
             NonZeroU64::new(4).expect("4 is non-zero"),
@@ -450,6 +451,7 @@ pub(super) fn make_envelope(
     proposer_node: NodeId,
 ) -> Box<MetaEnvelope> {
     Box::new(MetaEnvelope {
+        compact: None,
         block_id,
         header_bytes: block_id.0.to_vec(),
         binding: CoinbaseBinding {
@@ -735,6 +737,12 @@ struct WireLedger {
 /// routes every output through the production router and checks the wire
 /// rules after every frame and the machine invariants after every step.
 pub(super) struct MachineMesh {
+    /// A fixed pre-arrival snapshot per receiver for compact comparisons.
+    pub(super) pools: Vec<Vec<zakura_chain::transaction::UnminedTx>>,
+    /// Change only queue order, preserving the seed assignments.
+    pub(super) parity_first: bool,
+    pub(super) immediate_compact_have: bool,
+    pub(super) bytes_sent: Vec<u64>,
     pub(super) now: Instant,
     pub(super) direct_copies: bool,
     seq: u64,
@@ -765,6 +773,10 @@ impl MachineMesh {
             .collect();
         Self {
             now: Instant::now(),
+            pools: vec![vec![]; usize::from(node_count)],
+            parity_first: false,
+            immediate_compact_have: false,
+            bytes_sent: vec![0; usize::from(node_count)],
             direct_copies: false,
             seq: 0,
             nodes,
@@ -829,7 +841,7 @@ impl MachineMesh {
             .keys()
             .map(|&p| self.nodes[p].id)
             .collect();
-        let plan = seed_plan(
+        let mut plan = seed_plan(
             &coding,
             self.nodes[node].id,
             &peers,
@@ -837,6 +849,10 @@ impl MachineMesh {
             self.direct_copies,
             self.nodes[node].source_first_push,
         );
+        if self.parity_first {
+            plan.covering
+                .sort_by_key(|seed| seed.index % coding.n < coding.k);
+        }
         self.envelopes.insert(block_id, envelope.clone());
         self.nodes[node].verified.insert(block_id, self.now);
         self.step_table(
@@ -932,9 +948,29 @@ impl MachineMesh {
 
     /// Steps `node`'s table and runs its outputs.
     pub(super) fn step_table(&mut self, node: usize, input: BlockInput) {
+        let flush = self.immediate_compact_have && matches!(input, BlockInput::CompactDone { .. });
         let step = self.nodes[node].table.step(self.now, input);
+        let block = if flush {
+            step.outputs.iter().find_map(|out| match out {
+                BlockOutput::PartReady { block_id, .. } => Some(*block_id),
+                _ => None,
+            })
+        } else {
+            None
+        };
         self.nodes[node].table.assert_invariants();
         self.apply_block_step(node, step);
+        // In the comparison, this is the admission snapshot. No network part has arrived.
+        if let Some(id) = block {
+            for peer in 0..self.nodes.len() {
+                if let Some(state) = self.nodes[node].peers.get_mut(&peer) {
+                    let step = state.flush_compact_batch(id);
+                    state.assert_invariants();
+                    let generation = state.session_gen();
+                    self.apply_peer_step(node, (peer, generation), step);
+                }
+            }
+        }
     }
 
     /// Parts receivers accepted under push slots, over every link
@@ -1205,6 +1241,19 @@ impl MachineMesh {
                     ok: true,
                     peers,
                     rng_seed: self.seq,
+                }
+            }
+            BlockOutput::StartCompact {
+                work_id,
+                coding,
+                part_root,
+                compact,
+            } => {
+                let matches = compact.lookup(&coding, &part_root, self.pools[node].iter());
+                BlockInput::CompactDone {
+                    work_id,
+                    parts: compact.rebuild(&coding, &part_root, matches),
+                    peer_states: self.peer_states_for(node),
                 }
             }
             BlockOutput::StartStripeJob {
@@ -1551,12 +1600,17 @@ impl MachineMesh {
             return;
         }
         let bytes: u64 = match &frame {
+            MeshFrame::HeaderMeta(Bpv1Message::HeaderMeta {
+                compact: Some(data),
+                ..
+            }) => 64 + u64::try_from(data.0.len()).unwrap() - 1,
             MeshFrame::Control(_) | MeshFrame::HeaderMeta(_) => 64,
             MeshFrame::Part { part, .. } => part.payload().len() as u64,
             // Widening usize to u64 is lossless on supported targets.
             MeshFrame::Have { form, indices, .. } => 33 + form.indices_len(indices.len()) as u64,
             MeshFrame::WantEnd { .. } => 7,
         };
+        self.bytes_sent[from] += bytes;
         let tx_ns = u128::from(bytes)
             .saturating_mul(1_000_000_000)
             .div_ceil(u128::from(link.rate_bps.max(1)));

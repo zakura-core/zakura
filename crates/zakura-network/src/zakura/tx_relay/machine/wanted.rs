@@ -260,8 +260,8 @@ impl WantedIds {
     }
 
     /// `session`'s claim on `id` ends because the IO could not lease its
-    /// body's bytes from `Consumer::Tx`: as [`Self::release`] with a retry
-    /// delay. The entry is [`Entry::contended`] if `contended`, which says
+    /// body's bytes from `Consumer::Tx`. The session delays its own offer.
+    /// The entry is [`Entry::contended`] if `contended`, which says
     /// other consumers' use of the pool refused it, and not otherwise.
     pub(crate) fn release_unfunded(
         &mut self,
@@ -271,7 +271,7 @@ impl WantedIds {
         now: Time,
         contended: bool,
     ) {
-        self.end_claim(id, generation, session, now, true, true);
+        self.end_claim(id, generation, session, now, false, true);
         self.set_contended(id, generation, contended);
     }
 

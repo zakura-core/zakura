@@ -1049,9 +1049,9 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     // Bodies the core holds fill peer 1's part but for less than `tx_a`'s
     // arrival lease.
     let held = wiring.peer_tx.limit - body_lease(size_a) + 1;
-    let held = wiring
+    let ((), held) = wiring
         .peer_tx
-        .try_charge(PeerKey(1), held)
+        .try_charge(PeerKey(1), held, || Ok(()))
         .expect("the peer's part is empty");
     let mut full = Session::open(&wiring);
     full.deliver(hello()).await;
@@ -1077,8 +1077,19 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     full.deliver(have_c.clone()).await;
     let reserving = |session: &Session| session.routine.machine.state.reserving.contains_key(&id_c);
     assert!(!reserving(&full), "a full part claims nothing");
+    // A replacement session can be waiting on the same peer's old leases.
+    let wake = Arc::new(Notify::new());
+    assert!(wiring.peer_tx.wait_if_full(PeerKey(1), &wake));
+    assert!(wiring
+        .peer_tx
+        .try_charge(PeerKey(1), 1, || Err::<(), _>(Unfunded::Contended))
+        .is_err());
+    assert!(wiring.peer_tx.wait_if_full(PeerKey(1), &wake));
     drop(held);
-    full.deliver(have_c).await;
+    time::timeout(Duration::from_secs(1), wake.notified())
+        .await
+        .expect("lease release wakes a waiting session");
+    full.routine.tick();
     assert!(!full.routine.machine.part_full());
     assert!(reserving(&full), "it claims once its peer's part has room");
 

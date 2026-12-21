@@ -274,10 +274,10 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         let funding = with_unlock_script(funding, 0, push_script(&[&signature, &key.pubkey()]));
         chain.mine(&[&funding]).await?;
 
-        // The same ZIP 317 sweeps as the wallet tests: 11 actions for three inputs,
-        // 158 for 513 threshold inputs and 148 for 513 single-key inputs.
+        // Each spend creates one transparent output. After the consolidation discount,
+        // 2/3 of the weighted input bytes count for three inputs and 257/513 for 513.
         let [small_fee, threshold_fee, single_fee] =
-            [11, 158, 148].map(|actions| actions * MARGINAL_FEE.into_u64());
+            [7, 79, 74].map(|actions| actions * MARGINAL_FEE.into_u64());
         let split = 3 + LARGE_SPEND_INPUTS;
         let small = pq.shared_spend(&funding, 0..3, small_fee, &key)?;
         let waiting = threshold.shared_spend(&funding, 3..split, threshold_fee, &key)?;

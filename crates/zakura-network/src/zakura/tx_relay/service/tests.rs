@@ -1044,15 +1044,19 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     let memory_pool = crate::zakura::tx_relay::test_memory_pool();
     let (handle, mut inbox) = pool_port();
     publish(&inbox, Vec::new(), Vec::new());
-    let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
+    let (wiring, handed) = wiring_with(handle, memory_pool.clone());
 
-    // Bodies the core holds fill peer 1's part but for less than `tx_a`'s
-    // arrival lease.
+    // The old session hands its outstanding lease to the reactor. Leave
+    // less room than the replacement needs for the first arrival.
     let held = wiring.peer_tx.limit - body_lease(size_a) + 1;
-    let ((), held) = wiring
-        .peer_tx
-        .try_charge(PeerKey(1), held, || Ok(()))
-        .expect("the peer's part is empty");
+    let mut old = Session::open(&wiring);
+    let reservation = ReservationId(99);
+    let lease = TxLease::take(&wiring, PeerKey(1), 1, held).unwrap();
+    old.routine.tx_leases.insert(reservation, lease);
+    old.routine.calls.push(Box::pin(
+        async move { PoolResult::TxLeaseEnded { reservation } },
+    ));
+    old.routine.finish();
     let mut full = Session::open(&wiring);
     full.deliver(hello()).await;
     full.deliver(TxRelayMessage::Have(vec![(id_a, size_a, Amount::zero())]))
@@ -1065,7 +1069,7 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     .await;
     assert_eq!(full.cause.get(), None, "the peer is not faulted");
     assert!(!full.routine.machine.state.requests.contains_key(&id_a));
-    assert_eq!(tx_leased(&memory_pool), 0);
+    assert_eq!(tx_leased(&memory_pool), held);
     assert!(matches!(
         next_command(&mut inbox).await,
         PoolCommand::Released(ReservationId(1))
@@ -1074,21 +1078,38 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     // Its session claims nothing until some of its peer's bytes go back.
     assert!(full.routine.machine.part_full());
     let have_c = TxRelayMessage::Have(vec![(id_c, size_c, Amount::zero())]);
-    full.deliver(have_c.clone()).await;
+    full.deliver(have_c).await;
     let reserving = |session: &Session| session.routine.machine.state.reserving.contains_key(&id_c);
     assert!(!reserving(&full), "a full part claims nothing");
-    // A replacement session can be waiting on the same peer's old leases.
-    let wake = Arc::new(Notify::new());
-    assert!(wiring.peer_tx.wait_if_full(PeerKey(1), &wake));
-    assert!(wiring
-        .peer_tx
-        .try_charge(PeerKey(1), 1, || Err::<(), _>(Unfunded::Contended))
-        .is_err());
-    assert!(wiring.peer_tx.wait_if_full(PeerKey(1), &wake));
-    drop(held);
-    time::timeout(Duration::from_secs(1), wake.notified())
-        .await
-        .expect("lease release wakes a waiting session");
+    // A smaller acquisition that the pool refuses must leave the pause intact.
+    let rest = memory_pool
+        .try_acquire(Consumer::Tx, None, memory_pool.available_for(Consumer::Tx))
+        .unwrap();
+    assert!(matches!(
+        TxLease::take(&wiring, PeerKey(1), 1, 1),
+        Err(Unfunded::OwnLimit)
+    ));
+    drop(rest);
+    full.routine.tick();
+    assert!(full.routine.machine.part_full());
+    let reactor = tokio::spawn(run_reactor(
+        wiring.node.clone(),
+        wiring.pool.reader(),
+        wiring.may_cool.clone(),
+        wiring.base,
+        handed,
+    ));
+    time::timeout(Duration::from_secs(5), async {
+        loop {
+            full.routine.wake.notified().await;
+            if tx_leased(&memory_pool) == 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the reactor wakes the replacement without another frame");
+    reactor.abort();
     full.routine.tick();
     assert!(!full.routine.machine.part_full());
     assert!(reserving(&full), "it claims once its peer's part has room");

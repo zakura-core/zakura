@@ -25,7 +25,7 @@ pub use fields::{
     CoinbaseBundle, CoinbaseError, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
     ValueDeltas, MAX_COINBASE_DATA_LEN,
 };
-pub use registry::BundleKind;
+pub use registry::{BundleKind, IronwoodVariant};
 pub use rules::{RuleCheckError, TransactionRuleError};
 pub use sighash::{ShieldedBundle, ShieldedSighashes};
 
@@ -114,7 +114,13 @@ impl<'a> V7Ref<'a> {
 
     /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
     pub(crate) fn value_pool_deltas(&self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
-        self.pool_deltas().nonzero()
+        self.pool_deltas().nonzero(self.ironwood_variant())
+    }
+
+    /// Returns the variant of the Ironwood bundle, or variant 0 without one.
+    fn ironwood_variant(&self) -> IronwoodVariant {
+        self.ironwood
+            .map_or(IronwoodVariant::Base, IronwoodVariant::of)
     }
 
     /// Returns the bundles that have an entry in any of the transaction's maps, in bundle
@@ -132,7 +138,10 @@ impl<'a> V7Ref<'a> {
             ),
             (BundleKind::Sapling, self.sapling.is_some()),
             (BundleKind::Orchard, self.orchard.is_some()),
-            (BundleKind::Ironwood, self.ironwood.is_some()),
+            (
+                BundleKind::Ironwood(self.ironwood_variant()),
+                self.ironwood.is_some(),
+            ),
             (BundleKind::Fee, !deltas.fee.is_zero()),
             (BundleKind::Nsm, !deltas.nsm.is_zero()),
         ]

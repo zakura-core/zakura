@@ -14,11 +14,14 @@ use reddsa::{orchard::Binding, orchard::SpendAuth, Signature};
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::MAX_BLOCK_BYTES,
-    memory::{bounded_vec_capacity_bytes, vec_capacity_bytes, AttributedMemorySize},
+    memory::{
+        bounded_vec_capacity_bytes, inline_size_bytes, vec_capacity_bytes, AttributedMemorySize,
+    },
     orchard::{tree, Action, Nullifier},
     primitives::Halo2Proof,
     serialization::{
-        AtLeastOne, SerializationError, TrustedPreallocate, ZcashDeserialize, ZcashSerialize,
+        AtLeastOne, CompactSizeMessage, SerializationError, TrustedPreallocate, ZcashDeserialize,
+        ZcashSerialize,
     },
 };
 
@@ -36,7 +39,11 @@ pub(crate) fn expected_proof_size(num_actions: usize) -> usize {
 }
 
 /// A bundle of [`Action`] descriptions and signature data.
+///
+/// Deserializing one checks that it has an opaque payload per action, as
+/// [`ShieldedData::with_opaque_payloads`] does.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "UncheckedShieldedData")]
 pub struct ShieldedData {
     /// The orchard flags for this transaction.
     /// Denoted as `flagsOrchard` in the spec.
@@ -56,11 +63,73 @@ pub struct ShieldedData {
     /// A signature on the transaction `sighash`.
     /// Denoted as `bindingSigOrchard` in the spec.
     pub binding_sig: Signature<Binding>,
+    /// The opaque payload of each action, in action order, or `None` for a bundle
+    /// without them. They are boxed so that bundles without them stay small.
+    ///
+    /// Only the opaque payload variant of the v7 Ironwood bundle encodes these payloads, and it
+    /// is the variant exactly when they are present. [`ShieldedData::with_opaque_payloads`] and
+    /// deserialization are the only ways to add them, and both check there is one per
+    /// action. `actions` stays public, so the transaction encoder and the txid,
+    /// authorizing digest and signature digest paths check the count again, and also
+    /// refuse the payloads on an Orchard bundle or in a v5 or v6 transaction.
+    //
+    // Omitting `None` is only safe in self-describing serde formats, which can tell an
+    // absent field from the next one. No non-self-describing format serializes this type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opaque_payloads: Option<Box<OpaquePayloads>>,
+}
+
+/// The serde form of [`ShieldedData`], before the opaque payload count is checked.
+#[derive(Deserialize)]
+struct UncheckedShieldedData {
+    flags: Flags,
+    value_balance: Amount,
+    shared_anchor: tree::Root,
+    proof: Halo2Proof,
+    actions: AtLeastOne<AuthorizedAction>,
+    binding_sig: Signature<Binding>,
+    #[serde(default)]
+    opaque_payloads: Option<Box<OpaquePayloads>>,
+}
+
+impl TryFrom<UncheckedShieldedData> for ShieldedData {
+    type Error = PayloadCountMismatch;
+
+    fn try_from(unchecked: UncheckedShieldedData) -> Result<Self, Self::Error> {
+        let UncheckedShieldedData {
+            flags,
+            value_balance,
+            shared_anchor,
+            proof,
+            actions,
+            binding_sig,
+            opaque_payloads,
+        } = unchecked;
+        let bundle = Self {
+            flags,
+            value_balance,
+            shared_anchor,
+            proof,
+            actions,
+            binding_sig,
+            opaque_payloads: None,
+        };
+        match opaque_payloads {
+            Some(opaque_payloads) => bundle.with_opaque_payloads(*opaque_payloads),
+            None => Ok(bundle),
+        }
+    }
 }
 
 impl AttributedMemorySize for ShieldedData {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        bounded_vec_capacity_bytes(&self.actions).saturating_add(vec_capacity_bytes(&self.proof.0))
+        let opaque_payloads = self.opaque_payloads.as_ref().map_or(0, |opaque_payloads| {
+            inline_size_bytes::<OpaquePayloads>()
+                .saturating_add(vec_capacity_bytes(&opaque_payloads.bytes))
+        });
+        bounded_vec_capacity_bytes(&self.actions)
+            .saturating_add(vec_capacity_bytes(&self.proof.0))
+            .saturating_add(opaque_payloads)
     }
 }
 
@@ -97,7 +166,42 @@ impl ShieldedData {
             proof,
             actions,
             binding_sig,
+            opaque_payloads: None,
         }
+    }
+
+    /// Returns this bundle carrying `opaque_payloads`, one payload per action in action order, or
+    /// an error if the counts differ.
+    ///
+    /// Only an Ironwood bundle in a v7 transaction can carry opaque payloads: see
+    /// [`ShieldedData::opaque_payloads_match_actions`].
+    pub fn with_opaque_payloads(
+        self,
+        opaque_payloads: OpaquePayloads,
+    ) -> Result<Self, PayloadCountMismatch> {
+        if opaque_payloads.payload_count() != self.actions.len() {
+            return Err(PayloadCountMismatch {
+                actions: self.actions.len(),
+                payloads: opaque_payloads.payload_count(),
+            });
+        }
+        Ok(Self {
+            opaque_payloads: Some(Box::new(opaque_payloads)),
+            ..self
+        })
+    }
+
+    /// Returns the opaque payloads of the actions, or `None` for a bundle without them.
+    pub fn opaque_payloads(&self) -> Option<&OpaquePayloads> {
+        self.opaque_payloads.as_deref()
+    }
+
+    /// Returns `true` unless the bundle has opaque payloads and a different number of
+    /// actions, which can only happen if `actions` changed after
+    /// [`ShieldedData::with_opaque_payloads`].
+    pub fn opaque_payloads_match_actions(&self) -> bool {
+        self.opaque_payloads()
+            .is_none_or(|opaque_payloads| opaque_payloads.payload_count() == self.actions.len())
     }
 
     /// Iterate over the [`Action`]s for the [`AuthorizedAction`]s in this
@@ -214,6 +318,18 @@ impl fmt::Debug for OpaquePayloads {
     }
 }
 
+/// The payload count differs from the bundle's action count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "an Ironwood bundle with {actions} actions needs {actions} opaque payloads, not {payloads}"
+)]
+pub struct PayloadCountMismatch {
+    /// The number of actions in the bundle.
+    pub actions: usize,
+    /// The number of opaque payloads offered for it.
+    pub payloads: usize,
+}
+
 /// Payloads that [`OpaquePayloads::from_payloads`] refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OpaquePayloadError {
@@ -296,6 +412,39 @@ impl OpaquePayloads {
         let len = self.payload_len;
         (0..self.payload_count).map(move |i| &self.bytes[i * len..(i + 1) * len])
     }
+
+    /// Reads opaque payloads for `actions` actions: a canonical `compactSize`
+    /// `opaquePayloadLen`, which is checked against [`MAX_OPAQUE_PAYLOAD_LEN`] before
+    /// any payload is read or allocated, then `actions` payloads of that length.
+    pub(crate) fn read_for_actions<R: io::Read>(
+        reader: &mut ZcashReader<R>,
+        actions: usize,
+    ) -> Result<Self, SerializationError> {
+        let len = usize::from(reader.read_value::<CompactSizeMessage>()?);
+        let payload_len = Self::check_payload_len(len).map_err(|_| {
+            SerializationError::Parse(
+                "an Ironwood bundle's opaque payload length is above MAX_OPAQUE_PAYLOAD_LEN",
+            )
+        })?;
+        if actions == 0 {
+            return Err(SerializationError::Parse(
+                "an Ironwood bundle has at least one action",
+            ));
+        }
+        // The action count is bounded by the bytes its actions took, so this cannot
+        // overflow; `read_bytes` checks the product against the bytes that remain before
+        // allocating it.
+        let total = actions
+            .checked_mul(payload_len)
+            .ok_or(SerializationError::Parse(
+                "the Ironwood opaque payloads are longer than the input",
+            ))?;
+        Ok(Self {
+            payload_len,
+            payload_count: actions,
+            bytes: reader.read_bytes(total)?,
+        })
+    }
 }
 
 impl TryFrom<Vec<Vec<u8>>> for OpaquePayloads {
@@ -309,6 +458,14 @@ impl TryFrom<Vec<Vec<u8>>> for OpaquePayloads {
 impl From<OpaquePayloads> for Vec<Vec<u8>> {
     fn from(opaque_payloads: OpaquePayloads) -> Self {
         opaque_payloads.payloads().map(<[u8]>::to_vec).collect()
+    }
+}
+
+impl ZcashSerialize for OpaquePayloads {
+    /// Writes `opaquePayloadLen` as a `compactSize`, then the payloads in action order.
+    fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
+        CompactSizeMessage::try_from(self.payload_len)?.zcash_serialize(&mut *writer)?;
+        writer.write_all(&self.bytes)
     }
 }
 

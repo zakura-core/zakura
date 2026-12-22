@@ -68,7 +68,7 @@ pub enum TransactionError {
     #[error("a v7 coinbase transaction MUST NOT spend any transparent output")]
     CoinbaseHasTransparentInput,
 
-    #[error("v7 bundle {0:?} is not active in the network upgrade of the block")]
+    #[error("v7 bundle {0} is not active in the network upgrade of the block")]
     V7BundleNotActive(zakura_chain::transaction::v7::BundleKind),
 
     #[error("post-quantum inputs MUST NOT share one authorization before NU9")]
@@ -79,7 +79,7 @@ pub enum TransactionError {
     #[error("invalid shared post-quantum authorization: {0}")]
     V7SharedPqAuthorization(String),
 
-    #[error("v7 value pool delta of bundle {0:?} has no effecting bundle")]
+    #[error("v7 value pool delta of bundle {0} has no effecting bundle")]
     V7DeltaWithoutBundle(zakura_chain::transaction::v7::BundleKind),
 
     #[error("the value pool deltas of a v7 transaction MUST sum to zero")]

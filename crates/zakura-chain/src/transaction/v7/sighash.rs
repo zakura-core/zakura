@@ -22,7 +22,7 @@ use crate::{
 use super::{
     codec::{prevout_input, write_pq_output, SIGHASH_VARIANT_0},
     digest::write_bundle_id,
-    registry::BundleKind,
+    registry::{BundleKind, IronwoodVariant},
     V7Ref,
 };
 
@@ -39,16 +39,6 @@ pub enum ShieldedBundle {
     Orchard,
     /// The Ironwood bundle.
     Ironwood,
-}
-
-impl ShieldedBundle {
-    fn kind(self) -> BundleKind {
-        match self {
-            Self::Sapling => BundleKind::Sapling,
-            Self::Orchard => BundleKind::Orchard,
-            Self::Ironwood => BundleKind::Ironwood,
-        }
-    }
 }
 
 /// The digests that the signatures of one Sapling, Orchard, or Ironwood bundle of a v7
@@ -93,14 +83,18 @@ pub(crate) struct V7SighashCache {
     /// Each transparent input's signature context (S.7), or `None` if its position does
     /// not fit in two bytes.
     transparent_contexts: Vec<Option<Vec<u8>>>,
-    sapling_spends: Option<usize>,
-    orchard_actions: Option<usize>,
-    ironwood_actions: Option<usize>,
+    /// The Sapling bundle and its spend count, if the transaction has one.
+    sapling: Option<(BundleKind, usize)>,
+    /// The Orchard bundle and its action count, if the transaction has one.
+    orchard: Option<(BundleKind, usize)>,
+    /// The Ironwood bundle, with the variant whose identifier its signatures commit to,
+    /// and its action count, if the transaction has one.
+    ironwood: Option<(BundleKind, usize)>,
 }
 
 impl V7SighashCache {
     /// Precomputes the digests shared by every signature of a v7 transaction, or returns
-    /// `None` for other versions.
+    /// `None` for other versions and for transactions with no encoding.
     ///
     /// `previous_outputs` must contain the output each legacy transparent input spends, in
     /// input order, and `previous_pq_outputs` the coin each PQ input spends, in PQ input
@@ -110,7 +104,7 @@ impl V7SighashCache {
         previous_outputs: &[transparent::Output],
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Option<Self> {
-        let v7 = V7Ref::of(tx)?;
+        let v7 = V7Ref::of(tx).filter(|_| tx.opaque_payloads_are_encodable())?;
         let spent_outputs_match = previous_outputs.len() == v7.inputs.len()
             && previous_pq_outputs.len() == v7.fields.pq_inputs.len();
         let prefix = spent_outputs_match.then(|| {
@@ -136,9 +130,14 @@ impl V7SighashCache {
         Some(Self {
             prefix,
             transparent_contexts,
-            sapling_spends: v7.sapling.map(|b| b.spends().count()),
-            orchard_actions: v7.orchard.map(|b| b.actions.len()),
-            ironwood_actions: v7.ironwood.map(|b| b.actions.len()),
+            sapling: v7
+                .sapling
+                .map(|b| (BundleKind::Sapling, b.spends().count())),
+            orchard: v7.orchard.map(|b| (BundleKind::Orchard, b.actions.len())),
+            ironwood: v7.ironwood.map(|b| {
+                let variant = IronwoodVariant::of(b);
+                (BundleKind::Ironwood(variant), b.actions.len())
+            }),
         })
     }
 
@@ -162,17 +161,17 @@ impl V7SighashCache {
     /// Returns the digests of every signature of `bundle`, or `None` if the transaction
     /// has no such bundle or its spent outputs or PQ coins do not match its inputs.
     pub(crate) fn shielded(&self, bundle: ShieldedBundle) -> Option<ShieldedSighashes> {
-        let count = match bundle {
-            ShieldedBundle::Sapling => self.sapling_spends,
-            ShieldedBundle::Orchard => self.orchard_actions,
-            ShieldedBundle::Ironwood => self.ironwood_actions,
+        let (kind, count) = match bundle {
+            ShieldedBundle::Sapling => self.sapling,
+            ShieldedBundle::Orchard => self.orchard,
+            ShieldedBundle::Ironwood => self.ironwood,
         }?;
         let spend_auth = (0..count)
-            .map(|index| self.digest(bundle.kind(), &u16::try_from(index).ok()?.to_le_bytes()))
+            .map(|index| self.digest(kind, &u16::try_from(index).ok()?.to_le_bytes()))
             .collect::<Option<_>>()?;
         Some(ShieldedSighashes {
             spend_auth,
-            binding: self.digest(bundle.kind(), &[])?,
+            binding: self.digest(kind, &[])?,
         })
     }
 }

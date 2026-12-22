@@ -1,9 +1,14 @@
 //! The v7 bundle type registry of ZIP 248, for the pairs this node represents.
 
+use crate::orchard;
+
 /// A `(bundleType, bundleVariant)` pair, as a v7 transaction encodes it.
 pub(super) type BundleId = (u32, u32);
 
-/// A bundle that ZIP 248 registers for v7 transactions, in bundle type order.
+/// A bundle that ZIP 248 registers for v7 transactions, in bundle type order, with the
+/// variant that encodes it.
+///
+/// Every bundle type has one variant, except Ironwood, which has two.
 ///
 /// Registration alone does not activate a bundle: full validators check that each bundle
 /// a transaction contains is active in the consensus epoch of its block.
@@ -21,12 +26,43 @@ pub enum BundleKind {
     Sapling,
     /// The Orchard bundle, acting on the Orchard pool.
     Orchard,
-    /// The Ironwood bundle, acting on the Ironwood pool.
-    Ironwood,
+    /// The Ironwood bundle, acting on the Ironwood pool, in one of its variants.
+    Ironwood(IronwoodVariant),
     /// The transaction fee bundle of ZIP 2002.
     Fee,
     /// The NSM field of ZIP 233.
     Nsm,
+}
+
+/// The variants of the Ironwood bundle type, which share its value pool delta and
+/// authorizing data, and differ in their effecting data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    any(test, feature = "proptest-impl"),
+    derive(proptest_derive::Arbitrary)
+)]
+pub enum IronwoodVariant {
+    /// Variant 0: the actions and flags.
+    #[default]
+    Base,
+    /// Variant 2: variant 0's effecting data followed by one entry length, `opaquePayloadLen`,
+    /// and one opaque payload of that length per action, in action order.
+    ///
+    /// The number 2 is a prototype placeholder: variant 1 is provisionally ZIP 231's, and
+    /// neither is assigned in ZIP 248 yet.
+    OpaquePayloads,
+}
+
+impl IronwoodVariant {
+    /// Returns the variant that encodes `bundle`: the opaque payload variant exactly when the
+    /// bundle carries opaque payloads.
+    pub(super) fn of(bundle: &orchard::ShieldedData) -> Self {
+        if bundle.opaque_payloads().is_some() {
+            Self::OpaquePayloads
+        } else {
+            Self::Base
+        }
+    }
 }
 
 /// Which maps of a v7 transaction may contain an entry for a registered pair.
@@ -54,9 +90,29 @@ const DELTA_ONLY: Registration = Registration {
     authorizing: false,
 };
 
+impl std::fmt::Display for BundleKind {
+    /// Names the bundle in error messages: its type, and for Ironwood a variant other
+    /// than the base one.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BundleKind::Transparent => "Transparent",
+            BundleKind::Coinbase => "Coinbase",
+            BundleKind::Sapling => "Sapling",
+            BundleKind::Orchard => "Orchard",
+            BundleKind::Ironwood(IronwoodVariant::Base) => "Ironwood",
+            BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => {
+                "Ironwood with opaque payloads"
+            }
+            BundleKind::Fee => "Fee",
+            BundleKind::Nsm => "Nsm",
+        })
+    }
+}
+
 impl BundleKind {
-    /// Every bundle this node represents, in bundle type order. Each has its own bundle
-    /// type. Encoding and hashing go through this list, and decoding through [`Self::of`].
+    /// Every bundle type this node represents, in bundle type order, each in its
+    /// variant 0. Encoding and hashing go through this list, and decoding through
+    /// [`Self::of`].
     ///
     /// Post-quantum (PQ) inputs and outputs are part of the transparent bundle, so type 7,
     /// which carried them before, is not registered and does not parse in any build.
@@ -65,10 +121,15 @@ impl BundleKind {
         BundleKind::Coinbase,
         BundleKind::Sapling,
         BundleKind::Orchard,
-        BundleKind::Ironwood,
+        BundleKind::Ironwood(IronwoodVariant::Base),
         BundleKind::Fee,
         BundleKind::Nsm,
     ];
+
+    /// Every registered pair that is not in [`Self::ALL`]: the other variants of its
+    /// bundle types.
+    pub(super) const OTHER_VARIANTS: [BundleKind; 1] =
+        [BundleKind::Ironwood(IronwoodVariant::OpaquePayloads)];
 
     /// Returns the `(bundleType, bundleVariant)` pair that identifies this bundle.
     pub fn id(self) -> (u32, u32) {
@@ -77,7 +138,8 @@ impl BundleKind {
             BundleKind::Coinbase => (1, 0),
             BundleKind::Sapling => (2, 0),
             BundleKind::Orchard => (3, 0),
-            BundleKind::Ironwood => (4, 0),
+            BundleKind::Ironwood(IronwoodVariant::Base) => (4, 0),
+            BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => (4, 2),
             BundleKind::Fee => (5, 0),
             BundleKind::Nsm => (6, 0),
         }
@@ -86,7 +148,10 @@ impl BundleKind {
     /// Returns the registered bundle that `id` identifies, or `None` if the pair is not
     /// registered for v7.
     pub(super) fn of(id: BundleId) -> Option<BundleKind> {
-        BundleKind::ALL.into_iter().find(|kind| kind.id() == id)
+        BundleKind::ALL
+            .into_iter()
+            .chain(BundleKind::OTHER_VARIANTS)
+            .find(|kind| kind.id() == id)
     }
 
     /// Returns the maps a v7 transaction may contain an entry for this bundle in.
@@ -95,7 +160,7 @@ impl BundleKind {
             BundleKind::Transparent
             | BundleKind::Sapling
             | BundleKind::Orchard
-            | BundleKind::Ironwood => ALL_MAPS,
+            | BundleKind::Ironwood(_) => ALL_MAPS,
             BundleKind::Coinbase => DELTA_AND_EFFECTS,
             BundleKind::Fee | BundleKind::Nsm => DELTA_ONLY,
         }

@@ -54,6 +54,12 @@ fn tx_with_previous_outputs() -> impl Strategy<
         })
 }
 
+/// The network upgrade that `tx` names in its header.
+fn network_upgrade(tx: &Transaction) -> NetworkUpgrade {
+    tx.network_upgrade()
+        .expect("v7 transactions name their network upgrade")
+}
+
 fn fields_mut(tx: &mut Transaction) -> &mut super::super::V7Fields {
     let Transaction::V7 { v7_fields, .. } = tx else {
         panic!("the transaction is v7");
@@ -121,7 +127,7 @@ fn check_native_matches_common(
     previous_pq_outputs: &[transparent::PqOutput],
 ) -> Result<(), TestCaseError> {
     let precomputed =
-        PrecomputedTxData::new(tx, NetworkUpgrade::Nu8, previous_outputs.to_vec().into()).map_err(
+        PrecomputedTxData::new(tx, network_upgrade(tx), previous_outputs.to_vec().into()).map_err(
             |error| {
                 TestCaseError::fail(format!("zcash_primitives rejects the transaction: {error}"))
             },

@@ -689,6 +689,8 @@ of response jobs. Credit authorizes future responses; it does not allocate execu
 The implementation MUST preserve control progress while response output is blocked.
 
 Before its first page, an `Open` walks the initial target's ancestry down to the nearest locator.
+The walk goes no lower than the lowest locator hash the publisher holds, so an `Open` whose locator
+shares no hash with the publisher's chain walks nothing.
 After the subscription reaches its target, its first following page walks again, from the selected
 tip down to the target. A page pays for itself in output bytes, but a walk deeper than its page does
 not. The publisher MAY meter `Open` walks per connection and hold an `Open` until the meter allows

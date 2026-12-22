@@ -11,6 +11,59 @@ independently.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-22
+
+### Added
+
+- Added `compact_proposals` and `compact_reuse` under `[network.zakura.bpv1]`.
+  Operators can enable compact block proposals and local reconstruction
+  from the core mempool independently. Both settings default to false
+  ([#3050](https://github.com/zakura-core/zakura/pull/3050)).
+
+### Changed
+
+- Reduced database reads when validating blocks above the checkpoint by reusing
+  the spent transparent outputs that block verification already read from the
+  parent's chain ([#2199](https://github.com/zakura-core/zakura/pull/2199)).
+- Transaction relay v3 keeps v2 fees and adds `HaveCredit`. Nodes advertise `txrelay3` and negotiate streams 9 and 10 with bit 18. Peers that only support v1 or v2 open no transaction relay session with v3 peers ([#2754](https://github.com/zakura-core/zakura/pull/2754)).
+- Moved both BPv1 streams to version 3 on capability bit 15, even when
+  both compact block settings are off. Peers that only support earlier
+  versions use header sync and native block sync
+  ([#3050](https://github.com/zakura-core/zakura/pull/3050)).
+- `Verifier::verify`, `MempoolState::submit`, `TxRelayService::spawn` and
+  `tx_relay_service_observed` now take memory accounting arguments
+  ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
+
+### Fixed
+
+- When transaction relay stalls, Zakura ends only the relay session.
+  BPv1, block sync and header sync can keep using the QUIC connection.
+  Zakura waits 3 minutes before retrying relay with that peer.
+  If relay stalls again less than 3 minutes after the wait ends, Zakura
+  doubles the wait up to 24 minutes
+  ([#2887](https://github.com/zakura-core/zakura/pull/2887)).
+- Transaction relay advertises the mempool transaction size limit up to the
+  wire limit. It skips larger offers and checks available memory before
+  requesting a body. Transactions waiting for missing parents can hold at
+  most half the mempool cost limit in relay leases
+  ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
+
+- Transaction relay now leases the memory of each fetched transaction body
+  when the body arrives, not when it asks for the body. A peer that withholds
+  bodies or answers `NotFound` holds no memory. Before relay decodes a body,
+  the lease covers the body and the most it can retain once decoded, and
+  shrinks to the decoded size afterwards. The mempool holds the lease until it
+  decides the transaction and the last verification task or batch that holds
+  the transaction ends, even when it cancels the verification. A body that
+  relay has no memory for delays only that sender's offer. Other senders
+  can supply it immediately. A peer that fills its share resumes when
+  one of its leases releases memory
+  ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
+
+### Security
+
+- `tx-relay` peers can no longer make a node drop honest transaction announcements by flooding it with ids they never serve. Each session now grants its peer `Have` credit, 1,024 entries at first and more as its ids are fetched or dropped, and the sender keeps what its credit doesn't cover queued instead of losing it. This replaces the node-wide pending cap ([#2754](https://github.com/zakura-core/zakura/pull/2754)).
+
 ## [1.10.3] - 2026-12-21
 
 ### Added

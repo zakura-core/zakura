@@ -30,6 +30,8 @@ use super::{
 const SIGHASH_V7_PERSONALIZATION: &[u8; 16] = b"ZcashSigHash_v7_";
 /// S.4b `pq_spent_outputs_digest` personalization.
 const PQ_SPENT_OUTPUTS_PERSONALIZATION: &[u8; 16] = b"ZTxPqSpentOutHsh";
+/// Tag prefixing a post-quantum input's signature context in the transparent bundle.
+const PQ_SIGNATURE_CONTEXT_TAG: &[u8; 16] = b"ZTxPqSigContext_";
 /// A v7 bundle whose signatures are Sapling or Orchard-protocol signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShieldedBundle {
@@ -100,13 +102,15 @@ pub(crate) struct V7SighashCache {
 
 impl V7SighashCache {
     /// Precomputes the digests shared by every signature of a v7 transaction, or returns
-    /// `None` for other versions.
+    /// `None` for other versions, reusing `txid` when the caller already computed it from
+    /// `tx` instead of re-hashing every transaction output.
     ///
     /// `previous_outputs` must contain the output each legacy transparent input spends, in
     /// input order, and `previous_pq_outputs` the coin each PQ input spends, in PQ input
     /// order. If either does not have one entry per input, no signature has a digest.
-    pub(crate) fn new(
+    pub(crate) fn new_with_txid(
         tx: &Transaction,
+        txid: Option<crate::transaction::Hash>,
         previous_outputs: &[transparent::Output],
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Option<Self> {
@@ -114,9 +118,10 @@ impl V7SighashCache {
         let spent_outputs_match = previous_outputs.len() == v7.inputs.len()
             && previous_pq_outputs.len() == v7.fields.pq_inputs.len();
         let prefix = spent_outputs_match.then(|| {
+            let txid_bytes = txid.map(|hash| hash.0).unwrap_or_else(|| v7.txid_digest());
             let mut h = hasher(SIGHASH_V7_PERSONALIZATION);
             h.update(&[SIGHASH_VARIANT_0]);
-            h.update(&v7.txid_digest());
+            h.update(&txid_bytes);
             h.update(zip244::hash_amounts(previous_outputs).as_bytes());
             h.update(zip244::hash_scriptpubkeys(previous_outputs).as_bytes());
             // Every signature, legacy, PQ or shielded, commits to the PQ coins spent, so a
@@ -157,6 +162,35 @@ impl V7SighashCache {
         }
         let context = self.transparent_contexts.get(input_index)?.as_ref()?;
         self.digest(BundleKind::Transparent, context).map(SigHash)
+    }
+
+    /// Returns the digest that a v7 post-quantum (PQ) signature on `input` at
+    /// `input_index` signs, spending `previous_output` (ZIP 248 sighash variant 0).
+    pub(crate) fn pq(
+        &self,
+        input: &transparent::PqInput,
+        previous_output: &transparent::PqOutput,
+        input_index: usize,
+    ) -> Option<SigHash> {
+        let index = u16::try_from(input_index).ok()?;
+        let mut context = [0u8; 100];
+        {
+            let mut cursor = std::io::Cursor::new(&mut context[..]);
+            std::io::Write::write_all(&mut cursor, PQ_SIGNATURE_CONTEXT_TAG)
+                .expect("16-byte tag fits in 100-byte context");
+            input
+                .outpoint
+                .zcash_serialize(&mut cursor)
+                .expect("36-byte outpoint fits in 100-byte context");
+            write_pq_output(previous_output, &mut cursor)
+                .expect("42-byte PQ output fits in 100-byte context");
+            std::io::Write::write_all(&mut cursor, &input.sequence.to_le_bytes())
+                .expect("4-byte sequence fits in 100-byte context");
+            std::io::Write::write_all(&mut cursor, &index.to_le_bytes())
+                .expect("2-byte index fits in 100-byte context");
+            debug_assert_eq!(cursor.position(), 100);
+        }
+        self.digest(BundleKind::Transparent, &context).map(SigHash)
     }
 
     /// Returns the digests of every signature of `bundle`, or `None` if the transaction

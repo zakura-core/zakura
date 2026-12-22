@@ -56,9 +56,7 @@ pub use zcash_deserialize::{
     zcash_deserialize_string_external_count, TrustedPreallocate, ZcashDeserialize,
     ZcashDeserializeInto,
 };
-pub(crate) use zcash_serialize::{
-    compile_serialize_entry_points_here, serialized_size_with_fake_writer,
-};
+pub(crate) use zcash_serialize::serialized_size_with_fake_writer;
 pub use zcash_serialize::{
     zcash_serialize_bytes, zcash_serialize_bytes_external_count, zcash_serialize_empty_list,
     zcash_serialize_external_count, FakeWriter, ZcashSerialize, MAX_HEADERS_PER_MESSAGE,

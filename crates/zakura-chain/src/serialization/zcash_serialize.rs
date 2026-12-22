@@ -72,6 +72,7 @@ pub(crate) fn serialized_size_with_fake_writer<T: ZcashSerialize>(value: &T) -> 
 /// this macro inside a type's `ZcashSerialize` impl overrides them with
 /// non-generic methods that other crates call instead. Use it for types with
 /// large encoders that other crates serialize, such as blocks and transactions.
+#[allow(unused_macros)]
 macro_rules! compile_serialize_entry_points_here {
     () => {
         #[inline(never)]
@@ -85,7 +86,6 @@ macro_rules! compile_serialize_entry_points_here {
         }
     };
 }
-pub(crate) use compile_serialize_entry_points_here;
 
 impl ZcashSerialize for u8 {
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {

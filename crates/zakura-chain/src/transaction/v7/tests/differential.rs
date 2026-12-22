@@ -113,8 +113,9 @@ fn every_native_sighash(
     digests
 }
 
-/// Checks that the node's legacy transparent and shielded digests of `tx` equal
-/// `zcash_primitives`' for the same spent outputs and PQ coins.
+/// Checks that the node's legacy transparent, PQ, and shielded digests of `tx` equal
+/// `zcash_primitives`' for the same spent outputs and PQ coins, both with and without
+/// a precomputed txid.
 fn check_native_matches_common(
     tx: &Transaction,
     previous_outputs: &[transparent::Output],
@@ -132,6 +133,36 @@ fn check_native_matches_common(
             common_sighash(&precomputed, previous_pq_outputs, &label),
             "{}",
             label
+        );
+    }
+    let with_txid = tx
+        .sighasher_with_txid(
+            NetworkUpgrade::Nu8,
+            Some(tx.hash()),
+            previous_outputs.to_vec().into(),
+            previous_pq_outputs,
+        )
+        .map_err(|error| TestCaseError::fail(format!("sighasher_with_txid failed: {error}")))?;
+    for (index, (input, previous)) in tx.pq_inputs().iter().zip(previous_pq_outputs).enumerate() {
+        prop_assert_eq!(
+            with_txid.v7_pq_sighash(input, previous, index),
+            precomputed.pq_signature_hash(index, previous_pq_outputs),
+            "pq input {}",
+            index
+        );
+    }
+    for index in 0..tx.inputs().len() {
+        prop_assert_eq!(
+            with_txid
+                .v7_transparent_sighash(HashType::ALL, index)
+                .map(|h| h.0),
+            Some(common_sighash(
+                &precomputed,
+                previous_pq_outputs,
+                &format!("t {index}")
+            )),
+            "with_txid transparent input {}",
+            index
         );
     }
     Ok(())
@@ -236,12 +267,30 @@ proptest! {
         let _init_guard = zakura_test::init();
 
         let bytes = encode(&tx);
+        prop_assert_eq!(tx.zcash_serialized_size(), bytes.len());
         prop_assert_eq!(&decode(&bytes).expect("an encoded v7 transaction decodes"), &tx);
 
         let common = common_read(&bytes).expect("zcash_primitives decodes the encoding");
         let mut common_bytes = Vec::new();
         common.write(&mut common_bytes).expect("writing to a Vec cannot fail");
         prop_assert_eq!(&common_bytes, &bytes);
+
+        let native_rules = tx.check_v7_transaction_rules(NetworkUpgrade::Nu8);
+        let common_rules = common.check_v7_transaction_rules();
+        match (native_rules, common_rules) {
+            (Ok(()), Ok(())) => {}
+            (Err(crate::transaction::v7::RuleCheckError::Rule(a)), Err(b)) => {
+                prop_assert_eq!(a, b);
+            }
+            (native, common) => {
+                prop_assert!(
+                    false,
+                    "v7 rule mismatch: native={:?}, common={:?}",
+                    native,
+                    common
+                );
+            }
+        }
 
         prop_assert_eq!(tx.hash().0, *common.txid().as_ref());
         let common_auth: [u8; 32] = common
@@ -286,9 +335,13 @@ proptest! {
         } else {
             previous_outputs.push(extra);
         }
-        let hasher =
-            super::super::V7SighashCache::new(&tx, &previous_outputs, &previous_pq_outputs)
-                .expect("the transaction is v7");
+        let hasher = super::super::V7SighashCache::new_with_txid(
+            &tx,
+            None,
+            &previous_outputs,
+            &previous_pq_outputs,
+        )
+        .expect("the transaction is v7");
         prop_assert_eq!(hasher.transparent(HashType::ALL, 0), None);
         for bundle in [
             super::ShieldedBundle::Sapling,
@@ -296,6 +349,181 @@ proptest! {
             super::ShieldedBundle::Ironwood,
         ] {
             prop_assert_eq!(hasher.shielded(bundle), None);
+        }
+    }
+}
+
+#[test]
+fn native_v7_rules_match_librustzcash_across_non_shielded_cases() {
+    use crate::{
+        amount::{Amount, MAX_MONEY},
+        block::Height,
+        transaction::{
+            v7::{RuleCheckError, V7Fields, ValueDeltas},
+            Hash, LockTime,
+        },
+    };
+
+    let _init_guard = zakura_test::init();
+
+    let outpoint = |tag: u8| transparent::OutPoint {
+        hash: Hash([tag; 32]),
+        index: 0,
+    };
+    let input = |tag: u8| transparent::Input::PrevOut {
+        outpoint: outpoint(tag),
+        unlock_script: transparent::Script::new(&[]),
+        sequence: u32::MAX,
+    };
+    let output = |value: u64| transparent::Output {
+        value: Amount::try_from(value).expect("valid"),
+        lock_script: transparent::Script::new(&[0x51]),
+    };
+    let base_tx = || Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        inputs: vec![input(1)],
+        outputs: vec![output(90_000)],
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1_000),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: 10_000i64.try_into().expect("valid"),
+                fee: (-10_000i64).try_into().expect("valid"),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
+            ..V7Fields::default()
+        }),
+    };
+
+    let mut cases: Vec<(&str, Transaction, NetworkUpgrade)> =
+        vec![("valid", base_tx(), NetworkUpgrade::Nu8)];
+
+    // FeePositive
+    let mut tx = base_tx();
+    fields_mut(&mut tx).value_deltas.fee = 1i64.try_into().unwrap();
+    cases.push(("fee positive", tx, NetworkUpgrade::Nu8));
+
+    // NsmDeltaPositive
+    let mut tx = base_tx();
+    fields_mut(&mut tx).value_deltas.nsm = 1i64.try_into().unwrap();
+    cases.push(("nsm positive", tx, NetworkUpgrade::Nu8));
+
+    // PqInputScriptTooLarge
+    let mut tx = base_tx();
+    fields_mut(&mut tx).pq_inputs.push(transparent::PqInput {
+        outpoint: outpoint(2),
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&vec![
+            0x51;
+            zcash_script::pq::MAX_INPUT_SCRIPT_BYTES + 1
+        ]),
+    });
+    cases.push(("pq script too large", tx, NetworkUpgrade::Nu8));
+
+    // NullPrevout
+    let mut tx = base_tx();
+    if let Transaction::V7 { inputs, .. } = &mut tx {
+        inputs[0] = transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint {
+                hash: Hash([0; 32]),
+                index: u32::MAX,
+            },
+            unlock_script: transparent::Script::new(&[]),
+            sequence: u32::MAX,
+        };
+    }
+    cases.push(("null prevout", tx, NetworkUpgrade::Nu8));
+
+    // DuplicatePrevout (2 inputs and 3 inputs across legacy + PQ)
+    let mut tx = base_tx();
+    fields_mut(&mut tx).pq_inputs.push(transparent::PqInput {
+        outpoint: outpoint(1),
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[0x51]),
+    });
+    cases.push(("dup prevout 2", tx, NetworkUpgrade::Nu8));
+
+    let mut tx = base_tx();
+    if let Transaction::V7 { inputs, .. } = &mut tx {
+        inputs.push(input(2));
+    }
+    fields_mut(&mut tx).pq_inputs.push(transparent::PqInput {
+        outpoint: outpoint(2),
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[0x51]),
+    });
+    cases.push(("dup prevout 3", tx, NetworkUpgrade::Nu8));
+
+    // TransparentOutputTotalTooLarge
+    let mut tx = base_tx();
+    if let Transaction::V7 { outputs, .. } = &mut tx {
+        // Safe cast: `MAX_MONEY` is positive and fits in `u64`.
+        outputs.push(output(MAX_MONEY as u64));
+    }
+    cases.push(("output total > MAX_MONEY", tx, NetworkUpgrade::Nu8));
+
+    // TransparentDeltaMismatch
+    let mut tx = base_tx();
+    fields_mut(&mut tx).value_deltas.transparent = (-90_001i64).try_into().unwrap();
+    cases.push((
+        "transparent delta below -output_total",
+        tx,
+        NetworkUpgrade::Nu8,
+    ));
+
+    // NoInputs
+    let mut tx = base_tx();
+    if let Transaction::V7 { inputs, .. } = &mut tx {
+        inputs.clear();
+    }
+    fields_mut(&mut tx).value_deltas.transparent = (-90_000i64).try_into().unwrap();
+    fields_mut(&mut tx).value_deltas.fee = 0i64.try_into().unwrap();
+    cases.push(("no inputs", tx, NetworkUpgrade::Nu8));
+
+    // NoOutputs
+    let mut tx = base_tx();
+    if let Transaction::V7 { outputs, .. } = &mut tx {
+        outputs.clear();
+    }
+    cases.push(("no outputs", tx, NetworkUpgrade::Nu8));
+
+    // Unbalanced
+    let mut tx = base_tx();
+    fields_mut(&mut tx).value_deltas.transparent = 20_000i64.try_into().unwrap();
+    cases.push(("unbalanced", tx, NetworkUpgrade::Nu8));
+
+    // Unrepresentable: expiry > 499_999_999 and wrong branch
+    let mut tx = base_tx();
+    if let Transaction::V7 { expiry_height, .. } = &mut tx {
+        *expiry_height = Height(500_000_000);
+    }
+    cases.push(("expiry out of range", tx, NetworkUpgrade::Nu8));
+    cases.push(("wrong branch", base_tx(), NetworkUpgrade::Nu7));
+
+    for (label, tx, nu) in cases {
+        let native = tx.check_v7_transaction_rules(nu);
+        let reference = tx
+            .to_librustzcash_data(nu)
+            .map_err(RuleCheckError::Unrepresentable)
+            .and_then(|data| {
+                data.check_v7_transaction_rules()
+                    .map_err(RuleCheckError::Rule)
+            });
+        match (native, reference) {
+            (Ok(()), Ok(())) => {}
+            (Err(RuleCheckError::Rule(a)), Err(RuleCheckError::Rule(b))) => {
+                assert_eq!(a, b, "{label}");
+            }
+            (Err(RuleCheckError::Unrepresentable(_)), Err(RuleCheckError::Unrepresentable(_))) => {}
+            (native, reference) => {
+                panic!("{label}: native={native:?} != reference={reference:?}");
+            }
         }
     }
 }

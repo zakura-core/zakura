@@ -26,8 +26,8 @@ use crate::{
     primitives::{Groth16Proof, Halo2Proof},
     sapling,
     serialization::{
-        AtLeastOne, CompactSize64, CompactSizeMessage, ReadZcashExt, SerializationError,
-        TrustedPreallocate, ZcashDeserialize, ZcashReader, ZcashSerialize,
+        AtLeastOne, CompactSize64, CompactSizeMessage, FakeWriter, ReadZcashExt,
+        SerializationError, TrustedPreallocate, ZcashDeserialize, ZcashReader, ZcashSerialize,
     },
     transaction::{serialize::orchard_allowed_flag_bits, LockTime, Transaction},
     transparent,
@@ -841,72 +841,181 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
         writer.write_i64::<LittleEndian>(value.zatoshis())?;
     }
 
-    let (effects, auths) = tx.payloads()?;
-    for map in [effects, auths] {
-        CompactSizeMessage::try_from(map.len())?.zcash_serialize(writer)?;
-        for (bundle, payload) in map {
-            write_bundle_id(writer, bundle)?;
-            CompactSizeMessage::try_from(payload.len())?.zcash_serialize(writer)?;
-            writer.write_all(&payload)?;
-        }
-    }
-    Ok(())
+    tx.write_bundle_maps(writer)
 }
 
-/// The payloads of the effecting and authorizing maps, in bundle type order.
-type Payloads = (BundleMap, BundleMap);
+/// Returns the exact serialized byte length of `tx` after its 4-byte `header` field,
+/// without allocating intermediate payload buffers.
+pub(crate) fn serialized_size_after_header(tx: &V7Ref<'_>) -> io::Result<usize> {
+    if tx.network_upgrade < NetworkUpgrade::Nu8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "v7 transaction must have a NU8 or later consensus branch ID",
+        ));
+    }
+    if tx.network_upgrade.branch_id().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NU8 has no consensus branch ID",
+        ));
+    }
+
+    let mut size = FakeWriter(0);
+    // version_group_id (4) + consensus_branch_id (4) + expiry_height (4).
+    size.0 += 12;
+
+    let deltas = tx.pool_deltas().nonzero();
+    CompactSizeMessage::try_from(deltas.len())?.zcash_serialize(&mut size)?;
+    for (bundle, _) in deltas {
+        write_bundle_id(&mut size, bundle)?;
+        size.0 += 8;
+    }
+
+    let mut effects_count = 0usize;
+    let mut auths_count = 0usize;
+    let mut measure_entry = |bundle: BundleKind,
+                             count: &mut usize,
+                             write_fn: &mut dyn FnMut(&mut FakeWriter) -> io::Result<()>|
+     -> io::Result<()> {
+        *count += 1;
+        write_bundle_id(&mut size, bundle)?;
+        let mut payload_size = FakeWriter(0);
+        write_fn(&mut payload_size)?;
+        CompactSizeMessage::try_from(payload_size.0)?.zcash_serialize(&mut size)?;
+        size.0 += payload_size.0;
+        Ok(())
+    };
+
+    if tx.has_transparent_effects() {
+        measure_entry(BundleKind::Transparent, &mut effects_count, &mut |w| {
+            tx.write_transparent_effects(w)?;
+            tx.write_pq_effects(w)?;
+            if tx.has_transparent_auth() {
+                tx.lock_time.zcash_serialize(w)?;
+            }
+            Ok(())
+        })?;
+        if tx.has_transparent_auth() {
+            measure_entry(BundleKind::Transparent, &mut auths_count, &mut |w| {
+                tx.write_transparent_auth(w)?;
+                tx.write_pq_auth(w)
+            })?;
+        }
+    }
+    if let Some(coinbase) = &tx.fields.coinbase {
+        measure_entry(BundleKind::Coinbase, &mut effects_count, &mut |w| {
+            write_coinbase(coinbase, w)
+        })?;
+    }
+    if let Some(sapling) = tx.sapling {
+        measure_entry(BundleKind::Sapling, &mut effects_count, &mut |w| {
+            write_sapling_effects(sapling, w)
+        })?;
+        measure_entry(BundleKind::Sapling, &mut auths_count, &mut |w| {
+            write_sapling_auth(sapling, w)
+        })?;
+    }
+    for (pool, data) in tx.orchard_protocol_bundles() {
+        measure_entry(pool.kind(), &mut effects_count, &mut |w| {
+            write_orchard_effects(data, pool, w)
+        })?;
+        measure_entry(pool.kind(), &mut auths_count, &mut |w| {
+            write_orchard_auth(data, w)
+        })?;
+    }
+
+    CompactSizeMessage::try_from(effects_count)?.zcash_serialize(&mut size)?;
+    CompactSizeMessage::try_from(auths_count)?.zcash_serialize(&mut size)?;
+    Ok(size.0)
+}
+
+/// Adapts `&mut W` (for `W: io::Write + ?Sized`) into a `Sized` `io::Write` so a
+/// single payload encoder can measure with [`FakeWriter`] and then stream directly
+/// to `writer` without allocating an intermediate `Vec<u8>`.
+struct WriteRef<'a, W: io::Write + ?Sized>(&'a mut W);
+
+impl<W: io::Write + ?Sized> io::Write for WriteRef<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn write_framed_bundle<W: io::Write + ?Sized>(
+    writer: &mut W,
+    bundle: BundleKind,
+    write_payload: impl Fn(&mut dyn io::Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut payload_size = FakeWriter(0);
+    write_payload(&mut payload_size)?;
+    write_bundle_id(writer, bundle)?;
+    CompactSizeMessage::try_from(payload_size.0)?.zcash_serialize(writer)?;
+    let mut out = WriteRef(writer);
+    write_payload(&mut out)
+}
 
 impl V7Ref<'_> {
-    /// Encodes every bundle's effecting and authorizing payloads.
-    fn payloads(&self) -> io::Result<Payloads> {
-        let mut effects = Vec::new();
-        let mut auths = Vec::new();
-        if self.has_transparent_effects() {
-            effects.push((
-                BundleKind::Transparent,
-                payload(|w| {
-                    self.write_transparent_effects(w)?;
-                    self.write_pq_effects(w)?;
-                    if self.has_transparent_auth() {
-                        self.lock_time.zcash_serialize(w)?;
-                    }
-                    Ok(())
-                })?,
-            ));
-            if self.has_transparent_auth() {
-                auths.push((
-                    BundleKind::Transparent,
-                    payload(|w| {
-                        self.write_transparent_auth(w)?;
-                        self.write_pq_auth(w)
-                    })?,
-                ));
-            }
+    /// Writes `mEffectBundles` and `mAuthBundles` directly to `writer` without
+    /// buffering full bundle payloads in temporary `Vec<u8>` allocations.
+    fn write_bundle_maps<W: io::Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
+        let orchard_len =
+            usize::from(self.orchard.is_some()) + usize::from(self.ironwood.is_some());
+        let has_transparent_effects = self.has_transparent_effects();
+        let has_transparent_auth = has_transparent_effects && self.has_transparent_auth();
+
+        let effects_len = usize::from(has_transparent_effects)
+            + usize::from(self.fields.coinbase.is_some())
+            + usize::from(self.sapling.is_some())
+            + orchard_len;
+        CompactSizeMessage::try_from(effects_len)?.zcash_serialize(writer)?;
+        if has_transparent_effects {
+            write_framed_bundle(writer, BundleKind::Transparent, |w| {
+                self.write_transparent_effects(w)?;
+                self.write_pq_effects(w)?;
+                if self.has_transparent_auth() {
+                    self.lock_time.zcash_serialize(w)?;
+                }
+                Ok(())
+            })?;
         }
         if let Some(coinbase) = &self.fields.coinbase {
-            effects.push((
-                BundleKind::Coinbase,
-                payload(|w| write_coinbase(coinbase, w))?,
-            ));
+            write_framed_bundle(writer, BundleKind::Coinbase, |w| {
+                write_coinbase(coinbase, w)
+            })?;
         }
         if let Some(sapling) = self.sapling {
-            effects.push((
-                BundleKind::Sapling,
-                payload(|w| write_sapling_effects(sapling, w))?,
-            ));
-            auths.push((
-                BundleKind::Sapling,
-                payload(|w| write_sapling_auth(sapling, w))?,
-            ));
+            write_framed_bundle(writer, BundleKind::Sapling, |w| {
+                write_sapling_effects(sapling, w)
+            })?;
         }
         for (pool, data) in self.orchard_protocol_bundles() {
-            effects.push((
-                pool.kind(),
-                payload(|w| write_orchard_effects(data, pool, w))?,
-            ));
-            auths.push((pool.kind(), payload(|w| write_orchard_auth(data, w))?));
+            write_framed_bundle(writer, pool.kind(), |w| {
+                write_orchard_effects(data, pool, w)
+            })?;
         }
-        Ok((effects, auths))
+
+        let auths_len =
+            usize::from(has_transparent_auth) + usize::from(self.sapling.is_some()) + orchard_len;
+        CompactSizeMessage::try_from(auths_len)?.zcash_serialize(writer)?;
+        if has_transparent_auth {
+            write_framed_bundle(writer, BundleKind::Transparent, |w| {
+                self.write_transparent_auth(w)?;
+                self.write_pq_auth(w)
+            })?;
+        }
+        if let Some(sapling) = self.sapling {
+            write_framed_bundle(writer, BundleKind::Sapling, |w| {
+                write_sapling_auth(sapling, w)
+            })?;
+        }
+        for (pool, data) in self.orchard_protocol_bundles() {
+            write_framed_bundle(writer, pool.kind(), |w| write_orchard_auth(data, w))?;
+        }
+
+        Ok(())
     }
 
     /// Writes the legacy part of the transparent effecting data: each legacy input's
@@ -1009,12 +1118,6 @@ fn coinbase_input() -> io::Error {
         io::ErrorKind::InvalidData,
         "a v7 transaction has no coinbase input",
     )
-}
-
-fn payload(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> io::Result<Vec<u8>> {
-    let mut data = Vec::new();
-    write(&mut data)?;
-    Ok(data)
 }
 
 /// Writes the coinbase effecting data, which `coinbase_effects_digest` hashes exactly.

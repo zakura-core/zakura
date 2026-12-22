@@ -30,6 +30,11 @@ use crate::{
 /// The smallest transaction count that repays parallel hashing overhead in measured block mixes.
 const PARALLEL_TRANSACTION_HASHES_MIN: usize = 64;
 
+/// Minimum variable-length script/unlock payload bytes across a multi-transaction block
+/// that repays parallel hashing even when transaction count is below
+/// [`PARALLEL_TRANSACTION_HASHES_MIN`] (e.g., 18 large padded transactions).
+const PARALLEL_TRANSACTION_BYTES_MIN: usize = 256 * 1024;
+
 mod commitment;
 mod error;
 mod hash;
@@ -135,6 +140,10 @@ impl crate::serialization::ZcashSerialize for BlockRef {
         writer: &mut W,
     ) -> Result<(), std::io::Error> {
         self.0.zcash_serialize(writer)
+    }
+
+    fn zcash_serialized_size(&self) -> usize {
+        self.0.zcash_serialized_size()
     }
 }
 
@@ -551,10 +560,40 @@ impl BlockRef {
             .collect::<AuthDataRoot>()
     }
 
+    /// Returns `true` when the block's variable-length script and unlock payloads
+    /// reach [`PARALLEL_TRANSACTION_BYTES_MIN`], stopping as soon as the cutoff
+    /// is crossed.
+    fn exceeds_parallel_byte_threshold(&self) -> bool {
+        let mut bytes = 0usize;
+        for tx in self.transactions() {
+            for output in tx.outputs() {
+                bytes = bytes.saturating_add(output.lock_script.as_raw_bytes().len());
+            }
+            for input in tx.inputs() {
+                bytes = bytes.saturating_add(match input {
+                    transparent::Input::PrevOut { unlock_script, .. } => {
+                        unlock_script.as_raw_bytes().len()
+                    }
+                    transparent::Input::Coinbase { data, .. } => AsRef::<[u8]>::as_ref(data).len(),
+                });
+            }
+            for input in tx.pq_inputs() {
+                bytes = bytes.saturating_add(input.unlock_script.as_raw_bytes().len());
+            }
+            if bytes >= PARALLEL_TRANSACTION_BYTES_MIN {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Apply `f` to every transaction in block order.
     ///
-    /// Blocks with fewer than 64 transactions, and single-worker Rayon pools, run on the
-    /// calling thread, where splitting costs more than it saves.
+    /// Small blocks and single-worker Rayon pools run on the calling thread, where
+    /// splitting costs more than it saves. Blocks with at least
+    /// [`PARALLEL_TRANSACTION_HASHES_MIN`] transactions, or multiple transactions
+    /// carrying at least [`PARALLEL_TRANSACTION_BYTES_MIN`] bytes of scripts,
+    /// hash in parallel on Rayon.
     fn map_transactions<T, F>(&self, f: F) -> Vec<T>
     where
         T: Send,
@@ -562,9 +601,11 @@ impl BlockRef {
     {
         use rayon::prelude::*;
 
-        if self.0.transactions.len() < PARALLEL_TRANSACTION_HASHES_MIN
-            || rayon::current_num_threads() == 1
-        {
+        let tx_count = self.0.transactions.len();
+        let parallelize = rayon::current_num_threads() > 1
+            && (tx_count >= PARALLEL_TRANSACTION_HASHES_MIN
+                || (tx_count >= 2 && self.exceeds_parallel_byte_threshold()));
+        if !parallelize {
             self.transactions().map(f).collect()
         } else {
             self.parallel_transactions().map(f).collect()

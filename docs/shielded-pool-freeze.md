@@ -32,9 +32,11 @@ that use only Orchard, Ironwood or transparent funds keep their existing
 rules. The pause leaves existing Sapling funds in place.
 
 Mining pools, exchanges and custodians should check their payout wallets
-and older backups for Sapling funds before the pause. The proposal warns
-that some exported keys and nonstandard wallets may lack information that
-the planned recovery requires. See the proposal for wallet guidance.
+and older backups for Sapling funds. The proposal recommends moving those
+funds to Ironwood or a post-quantum transparent address before the pause.
+The planned recovery may not cover keys exported from zcashd or keys that
+do not derive from a seed phrase. Holders of those keys must move their
+funds before the pause. See the proposal for wallet guidance.
 
 The proposal calls for a future network upgrade to enable quantum recovery.
 Zakura does not lift the freeze automatically at NU9. Keep the freeze in

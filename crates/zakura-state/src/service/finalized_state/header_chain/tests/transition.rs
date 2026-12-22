@@ -1823,3 +1823,195 @@ fn store_error_exposes_its_transition_failure_as_the_source() {
         TransitionFailure::AuxiliaryLimitExceeded.to_string()
     );
 }
+
+/// Verified chain-growth and side-block commits whose headers are already
+/// retained in the header graph never call `validate_full_state_header` and
+/// must not build an unused 113-header `ValidationLease`. When a header is
+/// unretained or a retention reference needs a lease, the lease is still built.
+#[test]
+fn retained_verified_commits_skip_unused_validation_lease() {
+    let cache = tempfile::TempDir::new().expect("the temporary db directory creates");
+    let db_config = Config {
+        cache_dir: cache.path().to_owned(),
+        ephemeral: false,
+        debug_skip_non_finalized_state_backup_task: true,
+        ..Config::default()
+    };
+    let (engine_config, anchor, metadata) = fixture();
+    let store = HeaderChainStore::new(open(&db_config, engine_config.network()));
+    store
+        .initialize(metadata, anchor.clone())
+        .expect("the empty schema initializes");
+    let (runtime, _) = store
+        .startup(&engine_config)
+        .expect("the initial store audits");
+    let initial = runtime.publisher().snapshot();
+    let anchor_frontier = Frontier::new(anchor.height, anchor.hash);
+
+    let lease = runtime
+        .reader()
+        .validation_context(anchor.hash)
+        .expect("the anchor validation context is coherent")
+        .expect("the initialized anchor is retained");
+    let rules = HeaderRules::for_validation_lease(&lease)
+        .expect("the authenticated regtest policy is valid");
+    let mut child_header = *anchor.header;
+    child_header.previous_block_hash = anchor.hash;
+    child_header.time += chrono::Duration::seconds(1);
+    child_header.nonce.0[0] = 0x71;
+    let child_header = Arc::new(child_header);
+    let child_hash = child_header.hash();
+    let child = Frontier::new(
+        anchor
+            .height
+            .next()
+            .expect("the genesis anchor has a next height"),
+        child_hash,
+    );
+
+    let mut unretained_header = *child_header;
+    unretained_header.previous_block_hash = child_hash;
+    unretained_header.time += chrono::Duration::seconds(1);
+    unretained_header.nonce.0[0] = 0x72;
+    let unretained_header = Arc::new(unretained_header);
+    let unretained = Frontier::new(
+        child.height.next().expect("child has next height"),
+        unretained_header.hash(),
+    );
+
+    let insertion_batch = zakura_header_chain::prepare_headers(
+        HeaderBatchInput::new(std::slice::from_ref(&child_header)),
+        lease.parent(),
+        &rules,
+        &SystemClock,
+    )
+    .expect("child header passes production validation");
+    let source = SourceId::from_digest([0x73; 32]);
+    let owner = header_owner(&initial, child.hash, 63, 64);
+    runtime
+        .apply(
+            TransitionRequest {
+                expected_version: initial.state_version,
+                event: TransitionEvent::InsertHeaders(Box::new(InsertHeaders {
+                    owner,
+                    source,
+                    parent_hash: anchor.hash,
+                    target_tip_hash: child.hash,
+                    completion: TargetCompletion::TargetComplete {
+                        common_ancestor: anchor_frontier,
+                    },
+                    batch: insertion_batch,
+                    aux: Vec::new(),
+                })),
+            },
+            &TransitionContext {
+                config: &engine_config,
+                clock: &SystemClock,
+                full_state_authority: None,
+                retention_references: &[],
+            },
+        )
+        .expect("child header inserts into the retained graph");
+
+    let engine = runtime.transition_engine.lock().unwrap();
+    let before = engine.snapshot();
+    let base_context = TransitionContext {
+        config: &engine_config,
+        clock: &SystemClock,
+        full_state_authority: None,
+        retention_references: &[],
+    };
+
+    // Retained `VerifiedChainChanged(Grow)` skips building a validation lease.
+    let retained_grow = TransitionRequest {
+        expected_version: before.state_version,
+        event: TransitionEvent::VerifiedChainChanged(VerifiedChainChanged {
+            full_state_transition_id: EvidenceId::from_digest([0x74; 32]),
+            old_tip: anchor_frontier,
+            new_path: vec![zakura_header_chain::VerifiedHeaderRef {
+                height: child.height,
+                hash: child.hash,
+                header: child_header.clone(),
+            }],
+            cause: VerifiedChangeCause::Grow,
+        }),
+    };
+    let input = runtime
+        .build_transition_input(retained_grow.clone(), &before, &base_context, &engine)
+        .expect("retained grow builds input");
+    assert!(
+        input
+            .header_validation_facts()
+            .expect("has validation facts")
+            .validation_leases
+            .is_empty(),
+        "retained VerifiedChainChanged(Grow) must not build an unused validation lease"
+    );
+
+    // Retained `VerifiedBlockAccepted` also skips the lease.
+    let retained_side = TransitionRequest {
+        expected_version: before.state_version,
+        event: TransitionEvent::VerifiedBlockAccepted(zakura_header_chain::VerifiedBlockAccepted {
+            full_state_transition_id: EvidenceId::from_digest([0x75; 32]),
+            path: vec![zakura_header_chain::VerifiedHeaderRef {
+                height: child.height,
+                hash: child.hash,
+                header: child_header.clone(),
+            }],
+        }),
+    };
+    let side_input = runtime
+        .build_transition_input(retained_side, &before, &base_context, &engine)
+        .expect("retained side block builds input");
+    assert!(
+        side_input
+            .header_validation_facts()
+            .expect("has validation facts")
+            .validation_leases
+            .is_empty(),
+        "retained VerifiedBlockAccepted must not build an unused validation lease"
+    );
+
+    // An unauthorized retention reference still requires a lease even when headers are retained.
+    let ref_context = TransitionContext {
+        config: &engine_config,
+        clock: &SystemClock,
+        full_state_authority: None,
+        retention_references: &[anchor_frontier.hash],
+    };
+    let ref_input = runtime
+        .build_transition_input(retained_grow, &before, &ref_context, &engine)
+        .expect("retention reference builds input");
+    assert_eq!(
+        ref_input
+            .header_validation_facts()
+            .expect("has validation facts")
+            .validation_leases
+            .len(),
+        1,
+        "an unauthorized retention reference must still receive its validation lease"
+    );
+
+    // An unretained header (`CommitMined` / race) still needs `retained_verified_headers == false`.
+    let unretained_grow = TransitionEvent::VerifiedChainChanged(VerifiedChainChanged {
+        full_state_transition_id: EvidenceId::from_digest([0x76; 32]),
+        old_tip: anchor_frontier,
+        new_path: vec![
+            zakura_header_chain::VerifiedHeaderRef {
+                height: child.height,
+                hash: child.hash,
+                header: child_header,
+            },
+            zakura_header_chain::VerifiedHeaderRef {
+                height: unretained.height,
+                hash: unretained.hash,
+                header: unretained_header,
+            },
+        ],
+        cause: VerifiedChangeCause::Grow,
+    });
+    assert!(
+        !retained_verified_headers(&engine, &base_context, &unretained_grow),
+        "unretained headers must still request a validation lease"
+    );
+}

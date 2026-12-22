@@ -3467,7 +3467,7 @@ fn retained_checkpoint_fixture() -> (HeaderChainRuntime, DiskDb, Vec<VerifiedHea
 }
 
 #[test]
-fn retained_checkpoint_omits_context_but_missing_headers_and_other_causes_keep_it() {
+fn retained_verified_commits_omit_context_but_missing_headers_keep_it() {
     let (runtime, _db, path) = retained_checkpoint_fixture();
     let before = runtime.publisher().snapshot();
     let make_request = |header: VerifiedHeaderRef, cause| TransitionRequest {
@@ -3511,14 +3511,12 @@ fn retained_checkpoint_omits_context_but_missing_headers_and_other_causes_keep_i
             &lease_context,
             &engine,
         )
-        .expect("ordinary growth keeps its context");
-    assert_eq!(
-        grow.header_validation_facts()
-            .expect("growth facts exist")
-            .validation_leases
-            .len(),
-        1
-    );
+        .expect("retained ordinary growth needs no durable context");
+    assert!(grow
+        .header_validation_facts()
+        .expect("growth facts exist")
+        .validation_leases
+        .is_empty());
     let mut missing = path[3].clone();
     Arc::make_mut(&mut missing.header).nonce.0[0] ^= 0x80;
     missing.hash = missing.header.hash();

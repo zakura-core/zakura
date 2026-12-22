@@ -36,8 +36,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use chrono::{DateTime, Utc};
 use zakura_chain::transaction::UnminedTx;
 use zakura_node_services::mempool::port::{
-    ChainEvent, ChainTip, ChangeSeq, LocalFault, PoolCommand, PoolInbox, PoolSnapshot,
-    ReservationId, TxLeaseHold, Verdict,
+    ChainEvent, ChainTip, LocalFault, PoolCommand, PoolInbox, ReservationId, TxLeaseHold, Verdict,
 };
 use zakura_rt::{
     collections::HashMap,
@@ -561,16 +560,14 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
         }
         self.published = Some(now);
         let machine = &self.machine;
-        // Every change to what the pool holds is logged, so the last snapshot
-        // plus these changes is the pool now. The first snapshot starts from
-        // the empty pool the core starts with.
-        let previous = self.inbox.published();
-        let empty = PoolSnapshot::inactive(now.tip, ChangeSeq(0));
-        let previous = previous.as_deref().unwrap_or(&empty);
+        // Every change to what the pool holds is logged, so updating the last
+        // snapshot in place (or copy-on-write when a reader holds it) matches
+        // the pool now without cloning the full index maps on every admission.
         let changes: Vec<_> = batches.iter().flatten().copied().collect();
-        self.inbox.publish_batches(batches, |last_change| {
-            machine.next_snapshot(previous, &changes, last_change)
-        });
+        self.inbox
+            .publish_batches_in_place(batches, |slot, last_change| {
+                machine.update_snapshot(slot, &changes, last_change);
+            });
     }
 
     /// Starts a verification task for `job`, which keeps `tx_lease`. See

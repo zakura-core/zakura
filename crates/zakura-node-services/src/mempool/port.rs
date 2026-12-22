@@ -615,6 +615,32 @@ impl PoolSnapshot {
         order: Vec<transaction::Hash>,
         dependencies: TransactionDependencies,
     ) -> Self {
+        let mut next = self.clone();
+        next.apply_changes(tip, last_change, changes, pooled, order, dependencies);
+        next
+    }
+
+    /// Updates `self` in place with `changes`, keeping untouched entries and
+    /// their shared transaction bodies.
+    ///
+    /// Callers holding an [`Arc<PoolSnapshot>`] can call [`Arc::make_mut`]
+    /// followed by this method to update the pool indexes in place when no
+    /// reader holds the previous snapshot, avoiding cloning the full maps on
+    /// every admission.
+    ///
+    /// # Panics
+    ///
+    /// If `pooled` lacks a transaction that `changes` add and don't remove
+    /// again.
+    pub fn apply_changes<'a>(
+        &mut self,
+        tip: ChainTip,
+        last_change: ChangeSeq,
+        changes: &[Change],
+        pooled: impl Fn(&transaction::Hash) -> Option<&'a VerifiedUnminedTx>,
+        order: Vec<transaction::Hash>,
+        dependencies: TransactionDependencies,
+    ) {
         // Only where a transaction ends up counts: one step can add and
         // remove the same one.
         let mut pooled_now: HashMap<transaction::Hash, bool> = HashMap::new();
@@ -625,36 +651,31 @@ impl PoolSnapshot {
                 Change::Refused(_) => None,
             };
         }
-        let mut next = Self {
-            active: true,
-            tip,
-            last_change,
-            dependencies,
-            order,
-            by_mined_id: self.by_mined_id.clone(),
-            spent: self.spent.clone(),
-        };
+        self.active = true;
+        self.tip = tip;
+        self.last_change = last_change;
+        self.dependencies = dependencies;
+        self.order = order;
         // Every old entry goes before any new one: a transaction that
         // leaves can share an outpoint with one that arrives in its place.
         for id in pooled_now.keys() {
-            if let Some(old) = next.by_mined_id.remove(id) {
+            if let Some(old) = self.by_mined_id.remove(id) {
                 for outpoint in old.transaction.transaction().spent_outpoints() {
-                    next.spent.remove(&outpoint);
+                    self.spent.remove(&outpoint);
                 }
             }
         }
         for (id, now_pooled) in pooled_now {
             if now_pooled {
                 let tx = pooled(&id).expect("a transaction the log added and kept is pooled");
-                next.insert(Arc::new(tx.clone()));
+                self.insert(Arc::new(tx.clone()));
             }
         }
         debug_assert_eq!(
-            next.order.len(),
-            next.by_mined_id.len(),
+            self.order.len(),
+            self.by_mined_id.len(),
             "the mining order names every pooled transaction once"
         );
-        next
     }
 
     /// Indexes `tx`, but doesn't place it in the mining order.
@@ -1214,5 +1235,25 @@ impl PoolInbox {
         }
         let snapshot = Arc::new(build(last));
         self.snapshot.send_replace(Some(snapshot));
+    }
+
+    /// Publish several batches, in order, updating the stored snapshot slot in
+    /// place via `update` so unshared snapshots can be mutated without cloning
+    /// their full indexes. See [`Self::publish_batches`].
+    pub fn publish_batches_in_place<C: IntoIterator<Item = Change>>(
+        &self,
+        batches: impl IntoIterator<Item = C>,
+        update: impl FnOnce(&mut Option<Arc<PoolSnapshot>>, ChangeSeq),
+    ) {
+        let mut log = self
+            .shared
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = log.last();
+        for changes in batches {
+            last = log.append(changes);
+        }
+        self.snapshot.send_modify(|slot| update(slot, last));
     }
 }

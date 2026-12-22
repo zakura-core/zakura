@@ -43,7 +43,8 @@ use zakura_network::zakura::{FreeSlots, ZakuraBlockSyncConfig};
 
 use crate::{
     observe::{
-        BlockSyncFact, BlockSyncHolder, BlockSyncPayload, BlockSyncRetained, StorageFact, WorkOwner,
+        BlockSyncFact, BlockSyncHolder, BlockSyncPayload, BlockSyncRetained, StorageFact,
+        StorageRequest, WorkOwner,
     },
     property::{
         CheckCtx, HasView, Kind, Property, PropertyId, Source, Status, TriggerHistory, Unit,
@@ -325,9 +326,24 @@ pub enum OwnerInput {
         expected_payloads: Vec<BlockSyncPayload>,
         /// The listed holders, in the snapshot's order.
         holders: Vec<(BodyHolder, u32, u64)>,
-        /// The decoded attributed bytes of the submissions detached from
-        /// `applying`, which the driver still holds under their leases.
-        detached_decoded: u64,
+        /// Each submission detached from `applying`, by token, with the
+        /// decoded attributed bytes the driver still holds under its lease.
+        detached: BTreeMap<u64, u64>,
+    },
+    /// The sequencer closed. Its next snapshots report it letting go of
+    /// everything, though storage can still hold submissions.
+    SequencerClosed,
+    /// Block storage took submission `token` as `operation`.
+    StorageTook {
+        /// The storage operation.
+        operation: u64,
+        /// The submission's token.
+        token: u64,
+    },
+    /// Block storage completed `operation`, and let go of any body it held.
+    StorageCompleted {
+        /// The storage operation.
+        operation: u64,
     },
 }
 
@@ -480,11 +496,13 @@ impl OwnerInput {
                 let applying = applying
                     .iter()
                     .map(|body| retained(BodyHolder::Applying, body));
-                let detached_decoded = submissions
+                let detached = submissions
                     .iter()
                     .filter(|submission| submission.detached)
-                    .map(|submission| submission.decoded_attributed_memory_bytes)
-                    .fold(0, u64::saturating_add);
+                    .map(|submission| {
+                        (submission.token, submission.decoded_attributed_memory_bytes)
+                    })
+                    .collect();
                 let submissions = submissions.iter().map(|submission| {
                     let holder = if submission.detached {
                         BodyHolder::Detached(submission.token)
@@ -497,9 +515,10 @@ impl OwnerInput {
                     payloads: payloads.clone(),
                     expected_payloads,
                     holders: reorder.chain(applying).chain(submissions).collect(),
-                    detached_decoded,
+                    detached,
                 }
             }
+            BlockSyncFact::SequencerClosed => OwnerInput::SequencerClosed,
             _ => return None,
         })
     }
@@ -582,9 +601,14 @@ pub struct OwnerModel {
     /// Decoded attributed bytes held by the sequencer's retained payloads in
     /// the latest snapshot.
     sequencer_decoded: u64,
-    /// Decoded attributed bytes of the latest snapshot's detached
-    /// submissions, each under the lease its body held.
-    detached_decoded: u64,
+    /// The detached submissions of the last snapshot before the sequencer
+    /// closed, by token, with the decoded attributed bytes under the lease
+    /// each one's body held.
+    detached: BTreeMap<u64, u64>,
+    /// Whether the sequencer closed.
+    sequencer_closed: bool,
+    /// The submissions block storage holds, by operation, with their tokens.
+    in_storage: BTreeMap<u64, u64>,
     /// The first budget input the model couldn't apply.
     budget_gap: Option<String>,
     /// The first holder or handoff input the model couldn't apply.
@@ -635,12 +659,27 @@ impl OwnerModel {
     }
 
     /// Folds the input a logged block storage fact gives, if any: a
-    /// published view's verified tip.
+    /// published view's verified tip, or a submission storage took or
+    /// completed.
     pub fn observe_storage(&mut self, fact: &StorageFact) {
-        if let StorageFact::ViewPublished { verified_best, .. } = fact {
-            self.apply(OwnerInput::VerifiedTip {
-                height: verified_best.height,
-            });
+        match fact {
+            StorageFact::ViewPublished { verified_best, .. } => {
+                self.apply(OwnerInput::VerifiedTip {
+                    height: verified_best.height,
+                });
+            }
+            StorageFact::BlockSubmitted {
+                id,
+                request: StorageRequest::SubmitBlock { token, .. },
+                ..
+            } => self.apply(OwnerInput::StorageTook {
+                operation: *id,
+                token: *token,
+            }),
+            StorageFact::BlockCompleted { id, .. } => {
+                self.apply(OwnerInput::StorageCompleted { operation: *id });
+            }
+            _ => {}
         }
     }
 
@@ -776,10 +815,12 @@ impl OwnerModel {
                 holders,
                 mut payloads,
                 mut expected_payloads,
-                detached_decoded,
+                detached,
             } => {
                 self.payloads_observed = true;
-                self.detached_decoded = detached_decoded;
+                if !self.sequencer_closed {
+                    self.detached = detached;
+                }
                 self.sequencer_decoded = payloads
                     .iter()
                     .map(|p| p.decoded_attributed_memory_bytes)
@@ -799,6 +840,13 @@ impl OwnerModel {
                     ));
                 }
                 self.compare_snapshot(holders);
+            }
+            OwnerInput::SequencerClosed => self.sequencer_closed = true,
+            OwnerInput::StorageTook { operation, token } => {
+                self.in_storage.insert(operation, token);
+            }
+            OwnerInput::StorageCompleted { operation } => {
+                self.in_storage.remove(&operation);
             }
         }
     }
@@ -983,10 +1031,32 @@ impl OwnerModel {
     }
 
     /// The bodies block sync still holds: in the sequencer's input queue,
-    /// reorder buffer or `applying`, or in a submission, attached or
-    /// detached, whose completion hasn't arrived.
+    /// reorder buffer or `applying`, in a submission, attached or detached,
+    /// whose completion hasn't arrived, or in a detached submission that
+    /// storage still holds after the sequencer closed.
     pub fn held_bodies(&self) -> usize {
-        self.holders.len()
+        self.holders.len() + self.outliving().count()
+    }
+
+    /// The decoded attributed bytes of each submission that was detached
+    /// when the sequencer closed and that storage still holds. The body's
+    /// lease rides with its decoded block, so it ends when storage lets go,
+    /// not when the sequencer does.
+    fn outliving(&self) -> impl Iterator<Item = u64> + '_ {
+        self.in_storage
+            .values()
+            .filter(|_| self.sequencer_closed)
+            .filter_map(|token| self.detached.get(token).copied())
+    }
+
+    /// The decoded attributed bytes of the detached submissions whose
+    /// leases are live.
+    fn detached_decoded(&self) -> u64 {
+        if self.sequencer_closed {
+            self.outliving().fold(0, u64::saturating_add)
+        } else {
+            self.detached.values().copied().fold(0, u64::saturating_add)
+        }
     }
 
     /// The wire bytes in the sequencer's input queue.
@@ -1236,7 +1306,7 @@ where
                 owners.pool_block_leases(),
                 owners.pool_draining_receive,
                 owners.retained().saturating_add(owners.retained_decoded()),
-                owners.detached_decoded,
+                owners.detached_decoded(),
                 owners.gap(),
             )
         });
@@ -1495,6 +1565,18 @@ mod tests {
             bytes: 0,
             decoded_bytes: 0,
         });
+        let pool = one_lease();
+        assert_eq!(
+            teardown(owners.clone(), pool.clone()),
+            (Verdict::NotApplicable, None)
+        );
+        owners.apply(OwnerInput::Released { holder: detached });
+        let (verdict, _) = teardown(owners, pool);
+        assert!(violation(&verdict).1.contains("3639 B"), "{verdict:?}");
+    }
+
+    /// A pool whose one live lease covers a 3,639-byte decoded block.
+    fn one_lease() -> PoolGaugeModel {
         let mut pool = PoolGaugeModel::default();
         pool.observe(&PoolFact::Granted {
             lease_id: 1,
@@ -1507,12 +1589,36 @@ mod tests {
             total_leased: 3_639,
             pool_limit: 20_000,
         });
+        pool
+    }
+
+    /// The closing sequencer lets go of a detached submission that storage
+    /// still holds, so teardown waits for storage. A lease still live once
+    /// storage completes it is a leak.
+    #[test]
+    fn teardown_waits_for_storage_after_the_sequencer_closes() {
+        let snapshot = |detached| OwnerInput::Snapshot {
+            payloads: Vec::new(),
+            expected_payloads: Vec::new(),
+            holders: Vec::new(),
+            detached,
+        };
+        let mut owners = settled(2);
+        owners.apply(OwnerInput::StorageTook {
+            operation: 9,
+            token: 5,
+        });
+        owners.apply(snapshot(BTreeMap::from([(5, 3_639)])));
+        owners.apply(OwnerInput::SequencerClosed);
+        owners.apply(snapshot(BTreeMap::new()));
+        assert_eq!(owners.detached_decoded(), 3_639);
         assert_eq!(
-            teardown(owners.clone(), pool.clone()),
+            teardown(owners.clone(), one_lease()),
             (Verdict::NotApplicable, None)
         );
-        owners.apply(OwnerInput::Released { holder: detached });
-        let (verdict, _) = teardown(owners, pool);
+        owners.apply(OwnerInput::StorageCompleted { operation: 9 });
+        assert_eq!(owners.detached_decoded(), 0);
+        let (verdict, _) = teardown(owners, one_lease());
         assert!(violation(&verdict).1.contains("3639 B"), "{verdict:?}");
     }
 

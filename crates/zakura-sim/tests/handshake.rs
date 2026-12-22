@@ -892,9 +892,12 @@ fn pending_transport_load_bounds_outbound_control_handshakes() {
         loss_budget: 0,
     };
     scenario.peers = (0..8)
-        .map(|_| {
+        .map(|index| {
             let mut peer = PeerSpec::dialing();
-            peer.handshake = Some(HandshakeSpec::default());
+            peer.handshake = Some(HandshakeSpec {
+                dial_delay_ms: index,
+                ..HandshakeSpec::default()
+            });
             peer
         })
         .collect();
@@ -919,7 +922,7 @@ fn pending_transport_load_bounds_outbound_control_handshakes() {
         peer
     }));
     let mut input = [0; Wire::SCENARIO_BYTES];
-    input[..7].copy_from_slice(&[7, 8, 31, 0, 2, 0, 0x80]);
+    input[..7].copy_from_slice(&[7, 8, 31, 0, 2, 1, 0x80]);
     assert_eq!(Wire::draw(&input), scenario);
     let report = run(Wire::draw(&input));
     assert_held(&report, "handshake/pending-bounded");

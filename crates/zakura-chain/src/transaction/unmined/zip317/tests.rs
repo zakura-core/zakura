@@ -504,7 +504,7 @@ proptest::proptest! {
                 0,
                 0,
                 0,
-                0,
+                zcash_primitives::transaction::fees::IronwoodFeeInputs::default(),
             )
             .expect("common ZIP 317 fee calculation succeeds");
         let common_actions =

@@ -79,10 +79,6 @@ fn manifest() -> String {
 ///
 /// `memory/consensus-once-per-height` applies only at rest with a live
 /// `Consensus` lease, and every `sync/composed` input rests with none.
-///
-/// `tx-relay/stalled-peers-parked` applies only after a parked peer's
-/// readmission, three virtual minutes in. That witness runs too long for a
-/// fuzz input, and `tests/tx_relay_wire.rs` applies the property.
 const UNAPPLIED: &[(&str, &[&str])] = &[
     (
         "block_sync_storage",
@@ -296,7 +292,6 @@ const UNAPPLIED: &[(&str, &[&str])] = &[
             "tx-relay/s9v3/tx/short-payload-closes",
             "tx-relay/s9v3/tx/unsolicited-closes",
             "tx-relay/s9v3/undeclared-type-closes",
-            "tx-relay/stalled-peers-parked",
         ],
     ),
 ];

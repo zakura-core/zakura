@@ -1742,6 +1742,7 @@ pub static COVERAGE: &[Coverage] = &[
     tx_relay_table("tx-relay/s10v3/have-credit/reserved-flags-closes"),
     tx_relay_table("tx-relay/s10v3/have-credit/short-payload-closes"),
     tx_relay_table("tx-relay/s10v3/have-credit/long-payload-closes"),
+    tx_relay_table("tx-relay/s10v3/have-credit/bad-content-closes"),
     tx_relay_unreachable("tx-relay/s10v3/have-credit/cadence-never-closes", "a valid grant needs 128 entries the node sent, so no peer runs the cadence's 2,402 dry before row 18 closes it"),
     tx_relay_table("tx-relay/s10v3/not-found/reserved-flags-closes"),
     tx_relay_table("tx-relay/s10v3/not-found/short-payload-closes"),

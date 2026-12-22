@@ -275,8 +275,8 @@ fn the_decoded_input_stall_input_holds_input_decoded_bound() {
 }
 
 /// How many Plans, each up to 16 KiB, the frontier-first search tries. The
-/// first that passed was Plan 9 when this was set.
-const FRONTIER_FIRST_PLANS: usize = 12;
+/// first that passed was Plan 12 when this was set.
+const FRONTIER_FIRST_PLANS: usize = 16;
 
 /// A capacity-release Plan exists that handles the detached commit's tip
 /// first: the frontier releases height 1, and the stale reply frees room

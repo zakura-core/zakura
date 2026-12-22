@@ -36,6 +36,7 @@ use zakura_sim::{
     observe::{StreamId, TransportFact},
     peer::{
         adversary::{Act, ContentRule, CursorField, Row},
+        handshake::options::HandshakeSpec,
         honest::{CreditSpec, GrantPolicy, HonestSpec, SubscribeSpec},
         peer_addr, peer_of, PeerAction, PeerSpec,
     },
@@ -191,12 +192,21 @@ fn both_ways() -> WireScenario {
 /// `act`'s witness: M5-E1's setup history for it, with an honest peer
 /// beside the adversary that dials the node and holds its chain, so
 /// nobody subscribes to it.
+///
+/// The honest peer dials 1 ms after the adversary, so the two handshakes
+/// never share one instant. Together they can pass `sim/no-livelock`'s step
+/// limit with no task spinning.
 fn act_witness(act: Act) -> WireScenario {
     let mut scenario = act_scenario(act);
     let chain = scenario.node.main;
-    scenario
-        .peers
-        .push(honest(PeerSpec::dialing(), chain, None));
+    let dialing = PeerSpec {
+        handshake: Some(HandshakeSpec {
+            dial_delay_ms: 1,
+            ..HandshakeSpec::default()
+        }),
+        ..PeerSpec::dialing()
+    };
+    scenario.peers.push(honest(dialing, chain, None));
     scenario
 }
 

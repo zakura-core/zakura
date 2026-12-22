@@ -1050,6 +1050,24 @@ impl ControlledBlockService {
         ops.pending(id, &ops.gates(&self.inner.limits), &committed)
     }
 
+    /// Takes the body of pending submission `token` out of the pipeline, as
+    /// [`Self::complete`] does before it reports a commit, and returns whether
+    /// the service holds that body. The service keeps holding it. For a
+    /// bypass that reports a commit this service didn't make.
+    pub fn leave_pipeline(&self, token: u64) -> bool {
+        let block = self.ops().slots.values().find_map(|slot| {
+            matches!(slot.identity, RequestIdentity::Submit { token: held, .. } if held == token)
+                .then(|| slot.submitted_block().cloned())
+                .flatten()
+        });
+        // The lock is free again here: leaving drops any lease that rides
+        // with the block and wakes the pool's waiters.
+        block.is_some_and(|block| {
+            block.leave_pipeline();
+            true
+        })
+    }
+
     /// Completes pending operation `id` with `outcome`, as the module doc
     /// says. Refuses, changing nothing, if `id` isn't pending at a stage the
     /// run completes, or the contract doesn't allow `outcome` now.

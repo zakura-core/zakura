@@ -1,5 +1,5 @@
 //! Deterministic byte mutations of the known-answer vectors, which the v7 decoder and
-//! `zcash_primitives` must accept or reject alike, apart from three known divergences:
+//! `zcash_primitives` must accept or reject alike, apart from four known divergences:
 //!
 //! - The decoder keeps an Orchard or Ironwood action's `rk` as bytes and rejects only the
 //!   identity, as for v5 and v6, while `zcash_primitives` rejects any encoding that is
@@ -13,17 +13,26 @@
 //! - The decoder rejects a coinbase `blockHeight` above `Height::MAX`, which
 //!   `zcash_primitives` accepts up to 2^32 - 1. Consensus requires the block's own
 //!   height, so no valid block has one.
+//! - The decoder rejects a legacy or post-quantum (PQ) input that spends the null previous
+//!   output, which `zcash_primitives` decodes and then rejects as a transaction rule.
 
 use crate::{
     block,
+    parameters::NetworkUpgrade,
     serialization::SerializationError,
-    transaction::{v7::CoinbaseError, Transaction},
+    transaction::{
+        v7::{CoinbaseError, RuleCheckError, TransactionRuleError},
+        Transaction,
+    },
 };
 
 use super::{
-    breaks_rule_checked_at_consensus, coinbase::v7_coinbase_envelope, common_read, decode,
-    is_bundle_rule_error, transparent_envelope, usize_to_u64, vectors::TEST_VECTORS, Envelope,
-    OUTPOINT,
+    breaks_rule_checked_at_consensus,
+    coinbase::{null_outpoint, v7_coinbase_envelope},
+    common_read, decode, encode, is_bundle_rule_error, is_null_prevout, transparent_envelope,
+    usize_to_u64,
+    vectors::TEST_VECTORS,
+    Envelope, OUTPOINT,
 };
 
 /// A small deterministic generator, so the mutations are the same on every run.
@@ -111,10 +120,12 @@ enum Outcome {
     ConsensusRule,
     /// The third known divergence: a coinbase `blockHeight` above `Height::MAX`.
     CoinbaseHeightAboveMax,
+    /// The fourth known divergence: an input that spends the null previous output.
+    NullPrevout,
 }
 
 /// Decodes `bytes` with both decoders, returning a description of any divergence other
-/// than the three known ones.
+/// than the four known ones.
 fn compare(bytes: &[u8]) -> Result<Outcome, String> {
     let zakura = decode(bytes);
     let common = common_read(bytes);
@@ -136,6 +147,12 @@ fn compare(bytes: &[u8]) -> Result<Outcome, String> {
                 }) =>
         {
             Ok(Outcome::CoinbaseHeightAboveMax)
+        }
+        (Err(_), Ok(tx))
+            if is_null_prevout(&zakura)
+                && tx.check_v7_transaction_rules() == Err(TransactionRuleError::NullPrevout) =>
+        {
+            Ok(Outcome::NullPrevout)
         }
         _ => Err(format!(
             "zakura {:?}, zcash_primitives {:?}",
@@ -207,11 +224,8 @@ fn mutated_vectors_decode_alike() {
     // An `rk` that is not a valid point, nor the identity, in each Orchard-protocol pool.
     let full = bases().remove(0);
     for bundle_type in [3, 4] {
-        let mut envelope = full.clone();
-        // The rk follows the action count's one byte, the cv, and the nullifier.
-        envelope.effect_mut(bundle_type)[65..97].copy_from_slice(&[0xff; 32]);
         assert_eq!(
-            compare(&envelope.encode()),
+            compare(&with_invalid_rk(&full, bundle_type).encode()),
             Ok(Outcome::InvalidRk),
             "bundle type {bundle_type}"
         );
@@ -234,6 +248,79 @@ fn mutated_vectors_decode_alike() {
     );
     assert!(count(&coinbase_outcomes, Outcome::BothAccept) > 10);
     assert!(count(&coinbase_outcomes, Outcome::BothReject) > 10);
+}
+
+/// `envelope` with the first action of its `bundle_type` bundle carrying an `rk` that is not
+/// a valid point, nor the identity.
+fn with_invalid_rk(envelope: &Envelope, bundle_type: u64) -> Envelope {
+    let mut envelope = envelope.clone();
+    // The rk follows the action count's one byte, the cv, and the nullifier.
+    envelope.effect_mut(bundle_type)[65..97].copy_from_slice(&[0xff; 32]);
+    envelope
+}
+
+/// The decoder keeps an Orchard or Ironwood action's `rk` that is not a valid point, as it
+/// does for v5 and v6, so that decoding a block decompresses no `rk`. The transaction
+/// rules that consensus runs on every v7 transaction reject it, because
+/// `zcash_primitives` cannot represent it.
+#[test]
+fn an_invalid_rk_decodes_and_fails_the_transaction_rules() {
+    let _init_guard = zakura_test::init();
+
+    let full = bases().remove(0);
+    let valid = decode(&full.encode()).expect("the vector decodes");
+    assert_eq!(encode(&valid), full.encode());
+    assert!(!has_invalid_rk(&valid));
+    assert!(
+        !matches!(
+            valid.check_v7_transaction_rules(NetworkUpgrade::Nu8),
+            Err(RuleCheckError::Unrepresentable(_))
+        ),
+        "zcash_primitives represents the vector"
+    );
+
+    for bundle_type in [3, 4] {
+        let bytes = with_invalid_rk(&full, bundle_type).encode();
+        let tx = decode(&bytes).expect("an rk that is not a valid point decodes");
+        assert_eq!(encode(&tx), bytes, "bundle type {bundle_type}");
+        assert!(has_invalid_rk(&tx));
+        assert!(
+            matches!(
+                tx.check_v7_transaction_rules(NetworkUpgrade::Nu8),
+                Err(RuleCheckError::Unrepresentable(_))
+            ),
+            "bundle type {bundle_type}"
+        );
+    }
+}
+
+/// A legacy or PQ input that spends the null previous output is the known divergence: the
+/// decoder rejects it, and `zcash_primitives` decodes it and rejects it as a transaction
+/// rule.
+#[test]
+fn a_null_prevout_is_the_known_divergence() {
+    let _init_guard = zakura_test::init();
+
+    let legacy = transparent_envelope(null_outpoint());
+    // The legacy input's 40 bytes, as a PQ input after a non-null legacy input.
+    let mut pq = transparent_envelope(OUTPOINT);
+    let effect = pq.effect_mut(0);
+    let lock_time = effect.split_off(effect.len() - 4);
+    assert_eq!(effect.split_off(effect.len() - 2), [0, 0]);
+    effect.push(1);
+    effect.extend_from_slice(&legacy.effects[0].2[1..41]);
+    effect.push(0);
+    effect.extend(lock_time);
+    let script = pq.auths[0].2.clone();
+    pq.auth_mut(0).extend(script);
+
+    for (case, envelope) in [("a legacy input", legacy), ("a PQ input", pq)] {
+        assert_eq!(
+            compare(&envelope.encode()),
+            Ok(Outcome::NullPrevout),
+            "{case}"
+        );
+    }
 }
 
 /// Each ZIP 248 bundle-local rule is the known divergence, apart from a coinbase

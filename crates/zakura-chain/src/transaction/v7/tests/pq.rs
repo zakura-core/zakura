@@ -7,8 +7,8 @@
 use blake2b_simd::Params;
 
 use super::{
-    compact_size, decode, encode, previous_output, sighasher, transparent_auth,
-    transparent_envelope, Envelope, OUTPOINT,
+    coinbase::null_outpoint, compact_size, decode, encode, is_null_prevout, previous_output,
+    sighasher, transparent_auth, transparent_envelope, Envelope, OUTPOINT,
 };
 use crate::{
     transaction::{
@@ -1337,5 +1337,47 @@ mod with_pq {
             pq_count > 0,
             "expected Arbitrary::<Utxo> to generate PQ coins (N-I5), saw 0 of 256"
         );
+    }
+}
+
+/// The decoder rejects a PQ input that spends the null previous output, wherever it is in
+/// the list, and accepts the nearest valid previous outputs.
+#[test]
+fn a_pq_input_spending_the_null_prevout_does_not_parse() {
+    let _init_guard = zakura_test::init();
+
+    let null = null_outpoint();
+    for (case, inputs) in [
+        ("the only PQ input", vec![null]),
+        ("the last PQ input", vec![PQ_OUTPOINT, null]),
+    ] {
+        let inputs: Vec<_> = inputs.into_iter().map(|o| (o, PQ_SEQUENCE)).collect();
+        // With a legacy input and output beside the PQ inputs, and without them.
+        let mixed = with_pq(pq_effects(&inputs, &[PQ_OUTPUT]), pq_auth(inputs.len()));
+        let mut pq_only = pq_only_envelope(0, 1, true);
+        let mut effect = vec![0, 0];
+        effect.extend(pq_effects(&inputs, &[PQ_OUTPUT]));
+        effect.extend_from_slice(&0u32.to_le_bytes());
+        *pq_only.effect_mut(TRANSPARENT) = effect;
+        *pq_only.auth_mut(TRANSPARENT) = pq_auth(inputs.len());
+        for envelope in [mixed, pq_only] {
+            assert!(is_null_prevout(&decode(&envelope.encode())), "{case}");
+        }
+    }
+
+    // The null previous output with one bit of its index or its hash changed.
+    let mut index = null;
+    index[35] ^= 0x80;
+    let mut hash = null;
+    hash[0] ^= 1;
+    for outpoint in [index, hash] {
+        let bytes = with_pq(
+            pq_effects(&[(outpoint, PQ_SEQUENCE)], &[PQ_OUTPUT]),
+            pq_auth(1),
+        )
+        .encode();
+        let tx = decode(&bytes).expect("a non-null PQ previous output decodes");
+        assert_eq!(encode(&tx), bytes);
+        assert_eq!(tx.pq_inputs().len(), 1);
     }
 }

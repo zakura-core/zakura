@@ -9,7 +9,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use tower::{service_fn, ServiceExt};
+use tower::{service_fn, Service, ServiceExt};
 use zakura_chain::{
     block::Height,
     parameters::{
@@ -4143,4 +4143,112 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     ));
     non_pq_block.expect("valid V7 PQ-funding transaction with no PQ inputs passes block check");
     assert_eq!(non_pq_block_jobs, [1]);
+}
+
+/// A verifier that resolves coins from `coins` for both mempool and block requests, so one
+/// verifier can serve both kinds as the node's does.
+fn mempool_and_block_verifier(
+    coins: HashMap<OutPoint, Utxo>,
+    network: &Network,
+) -> impl Service<Request, Response = Response, Error = TransactionError> + Send {
+    let state = service_fn(move |request| {
+        let response = match request {
+            zakura_state::Request::AwaitUtxo(outpoint) => {
+                zakura_state::Response::Utxo(coins[&outpoint].clone())
+            }
+            zakura_state::Request::UnspentBestChainUtxo(outpoint) => {
+                zakura_state::Response::UnspentBestChainUtxo(coins.get(&outpoint).cloned())
+            }
+            zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                zakura_state::Response::ValidBestChainTipNullifiersAndAnchors
+            }
+            request => panic!("unexpected state request: {request:?}"),
+        };
+        async move { Ok::<_, BoxError>(response) }
+    });
+    Verifier::new_for_tests(network, state)
+}
+
+async fn verify(
+    verifier: &mut (impl Service<Request, Response = Response, Error = TransactionError> + Send),
+    request: Request,
+) -> Result<Response, TransactionError> {
+    verifier.ready().await?.call(request).await
+}
+
+fn mempool_request(transaction: &Transaction) -> Request {
+    Request::Mempool {
+        transaction: transaction.clone().into(),
+        height: ACTIVATION,
+    }
+}
+
+fn block_request(transaction: &Transaction) -> Request {
+    Request::Block {
+        transaction_id: transaction.unmined_id(),
+        transaction: Arc::new(transaction.clone()).into(),
+        known_utxos: Arc::new(HashMap::new()),
+        known_outpoint_hashes: Arc::default(),
+        parent_utxos: Arc::default(),
+        height: ACTIVATION,
+        time: DateTime::<Utc>::MAX_UTC,
+    }
+}
+
+/// Block verification skips the input checks of a transaction that passed mempool
+/// verification, and still counts its sigops and fee.
+#[tokio::test]
+async fn block_skips_input_checks_that_passed_in_mempool() {
+    let _init_guard = zakura_test::init();
+    let (transaction, coin) = standard_signed_pq_only_spend(None);
+    let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
+    let mut verifier = mempool_and_block_verifier(coins, &network(Some(ACTIVATION)));
+
+    // Sighash preparation, the PQ input check, then the sigop count.
+    let (unseen, unseen_jobs) = rayon_jobs(|| verify(&mut verifier, block_request(&transaction)));
+    assert_eq!(unseen_jobs, [1, 1, 1]);
+
+    verify(&mut verifier, mempool_request(&transaction))
+        .await
+        .expect("a signed standard PQ spend passes mempool verification");
+
+    let (seen, seen_jobs) = rayon_jobs(|| verify(&mut verifier, block_request(&transaction)));
+    assert_eq!(seen_jobs, [1, 1], "the PQ input check is not repeated");
+    assert_eq!(seen.unwrap(), unseen.unwrap());
+}
+
+/// A block transaction's input checks run when its authorizing data differs from the
+/// transaction that passed mempool verification, even though both have the same mined ID.
+#[tokio::test]
+async fn block_checks_inputs_whose_authorizing_data_differs_from_mempool() {
+    let _init_guard = zakura_test::init();
+    let (transaction, coin) = standard_signed_pq_only_spend(None);
+    let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
+
+    let mut resigned = transaction.clone();
+    let Transaction::V7 { v7_fields, .. } = &mut resigned else {
+        unreachable!("the fixture is v7")
+    };
+    let mut unlock_script = v7_fields.pq_inputs[0].unlock_script.as_raw_bytes().to_vec();
+    // A byte of the signature, past its three-byte push opcode.
+    unlock_script[100] ^= 1;
+    v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock_script);
+    assert_eq!(resigned.hash(), transaction.hash());
+    assert_ne!(resigned.unmined_id(), transaction.unmined_id());
+
+    let mut verifier = mempool_and_block_verifier(coins, &network(Some(ACTIVATION)));
+    let is_script_error =
+        |result: Result<Response, TransactionError>| matches!(result, Err(TransactionError::Script(_)));
+
+    // A failed mempool verification records nothing.
+    assert!(is_script_error(verify(&mut verifier, mempool_request(&resigned)).await));
+    assert!(is_script_error(verify(&mut verifier, block_request(&resigned)).await));
+
+    verify(&mut verifier, mempool_request(&transaction))
+        .await
+        .expect("a signed standard PQ spend passes mempool verification");
+    assert!(is_script_error(verify(&mut verifier, block_request(&resigned)).await));
+    verify(&mut verifier, block_request(&transaction))
+        .await
+        .expect("the signed spend passes block verification");
 }

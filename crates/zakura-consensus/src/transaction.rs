@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -46,9 +46,12 @@ use crate::{
     script, BoxError,
 };
 
+use verified_inputs::VerifiedInputs;
+
 pub mod check;
 #[cfg(test)]
 mod tests;
+mod verified_inputs;
 mod zip248;
 
 /// A timeout applied to UTXO lookup requests.
@@ -116,6 +119,9 @@ pub struct Verifier<ZS, Mempool> {
     // TODO: Use an enum so that this can either be Pending(oneshot::Receiver) or Initialized(MempoolService)
     mempool: Option<Timeout<Mempool>>,
     script_verifier: script::Verifier,
+    /// The transactions whose input checks passed in mempool verification, so block
+    /// verification does not repeat them.
+    verified_inputs: Arc<Mutex<VerifiedInputs>>,
     mempool_setup_rx: oneshot::Receiver<Mempool>,
 }
 
@@ -138,6 +144,7 @@ where
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
+            verified_inputs: Default::default(),
             mempool_setup_rx,
         }
     }
@@ -211,6 +218,7 @@ impl
             state: Timeout::new(TestStateService::new(state), UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
+            verified_inputs: Default::default(),
             mempool_setup_rx: oneshot::channel().1,
         }
     }
@@ -503,6 +511,7 @@ where
     // TODO: break up each chunk into its own method
     fn call(&mut self, req: Request) -> Self::Future {
         let script_verifier = self.script_verifier;
+        let verified_inputs = self.verified_inputs.clone();
         let network = self.network.clone();
         let shielded_pool_freezes = self.shielded_pool_freezes;
         let state = self.state.clone();
@@ -736,6 +745,15 @@ where
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
+            let input_checks = if !req.is_mempool()
+                && lock_verified_inputs(&verified_inputs).contains(tx_id, nu)
+            {
+                metrics::counter!("zcash.chain.verified.block.input_checks.skipped").increment(1);
+                InputChecks::PassedInMempool
+            } else {
+                InputChecks::Run
+            };
+
             // Built inside the block flush scope, so each batch request takes a flush guard.
             let build_checks = || match tx.as_ref() {
                 Transaction::V1 { .. } | Transaction::V2 { .. } | Transaction::V3 { .. } => {
@@ -748,6 +766,7 @@ where
                     &req,
                     &network,
                     script_verifier,
+                    input_checks,
                     cached_ffi_transaction.clone(),
                     joinsplit_data.as_deref(),
                     tx_id,
@@ -758,6 +777,7 @@ where
                     &req,
                     &network,
                     script_verifier,
+                    input_checks,
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v5 transaction has a witnessed transaction ID"),
                 ),
@@ -767,6 +787,7 @@ where
                     &req,
                     &network,
                     script_verifier,
+                    input_checks,
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v6 transaction has a witnessed transaction ID"),
                 ),
@@ -776,6 +797,7 @@ where
                     &req,
                     &network,
                     script_verifier,
+                    input_checks,
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v7 transaction has a witnessed transaction ID"),
                 ),
@@ -791,6 +813,12 @@ where
             async_checks.check().await?;
 
             tracing::trace!(?tx_id, "finished async checks");
+
+            // Every input check of this transaction ran and passed. `tx_id` is the ID of the
+            // `UnminedTx` in the request, which computes it from the transaction.
+            if req.is_mempool() {
+                lock_verified_inputs(&verified_inputs).insert(tx_id, nu);
+            }
 
             let rsp = match req {
                 Request::Block { .. } => {
@@ -1232,6 +1260,7 @@ where
         request: &Request,
         network: &Network,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         joinsplit_data: Option<&transaction::JoinSplitData<Groth16Proof>>,
         tx_id: UnminedTxId,
@@ -1248,6 +1277,7 @@ where
             return Self::verify_transparent_inputs_and_outputs(
                 request,
                 script_verifier,
+                input_checks,
                 cached_ffi_transaction,
             );
         }
@@ -1259,6 +1289,7 @@ where
         Ok(Self::verify_transparent_inputs_and_outputs(
             request,
             script_verifier,
+            input_checks,
             cached_ffi_transaction,
         )?
         .and(Self::verify_sprout_shielded_data(joinsplit_data, &sighash)?)
@@ -1357,6 +1388,7 @@ where
         request: &Request,
         network: &Network,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         wtx_id: transaction::WtxId,
     ) -> Result<AsyncChecks, TransactionError> {
@@ -1373,6 +1405,7 @@ where
             return Self::verify_transparent_inputs_and_outputs(
                 request,
                 script_verifier,
+                input_checks,
                 cached_ffi_transaction,
             );
         }
@@ -1384,6 +1417,7 @@ where
         Ok(Self::verify_transparent_inputs_and_outputs(
             request,
             script_verifier,
+            input_checks,
             cached_ffi_transaction,
         )?
         .and(Self::verify_sapling_bundle(
@@ -1448,6 +1482,7 @@ where
         request: &Request,
         network: &Network,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         wtx_id: transaction::WtxId,
     ) -> Result<AsyncChecks, TransactionError> {
@@ -1465,6 +1500,7 @@ where
             return Self::verify_transparent_inputs_and_outputs(
                 request,
                 script_verifier,
+                input_checks,
                 cached_ffi_transaction,
             );
         }
@@ -1476,6 +1512,7 @@ where
         Ok(Self::verify_transparent_inputs_and_outputs(
             request,
             script_verifier,
+            input_checks,
             cached_ffi_transaction,
         )?
         .and(Self::verify_sapling_bundle(
@@ -1522,6 +1559,7 @@ where
         request: &Request,
         network: &Network,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         wtx_id: transaction::WtxId,
     ) -> Result<AsyncChecks, TransactionError> {
@@ -1555,15 +1593,18 @@ where
         let mut checks = Self::verify_transparent_inputs_and_outputs(
             request,
             script_verifier,
+            input_checks,
             cached_ffi_transaction.clone(),
         )?;
-        // Each post-quantum (PQ) input is checked on its own, as each legacy input is,
-        // unless the PQ inputs share one authorization. Then the first input's script runs
-        // once, and its verdict, which covers every input and every spent coin, is the
-        // verdict of the whole transparent bundle, so one request is the work to do.
-        let pq_requests = transaction
+        // Resolve the authorization variant even when the mempool checked the inputs.
+        // A shared authorization needs one script request for the entire bundle.
+        let scripts = transaction
             .scripted_pq_inputs()
             .ok_or_else(zip248::unknown_pq_sighash_variant)?;
+        let pq_requests = match input_checks {
+            InputChecks::Run => scripts,
+            InputChecks::PassedInMempool => 0,
+        };
         checks = checks.and(
             (0..pq_requests)
                 .map(|pq_input_index| {
@@ -1614,17 +1655,18 @@ where
     }
 
     /// Verifies if a transaction's transparent inputs are valid using the provided
-    /// `script_verifier` and `cached_ffi_transaction`.
+    /// `script_verifier` and `cached_ffi_transaction`, unless `input_checks` says they passed.
     ///
     /// Returns script verification responses via the `utxo_sender`.
     fn verify_transparent_inputs_and_outputs(
         request: &Request,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
     ) -> Result<AsyncChecks, TransactionError> {
         let transaction = request.transaction();
 
-        if transaction.is_coinbase() {
+        if transaction.is_coinbase() || input_checks == InputChecks::PassedInMempool {
             // The script verifier only verifies PrevOut inputs and their corresponding UTXOs.
             // Coinbase transactions don't have any PrevOut inputs.
             Ok(AsyncChecks::new())
@@ -1937,6 +1979,26 @@ fn prepare_mempool_prechecks(
     transaction::zip317::mempool_checks(unpaid_actions, fee, unmined_tx.size())?;
 
     Ok((fee, sigops, p2sh_sigops))
+}
+
+/// Whether a transaction's transparent and post-quantum (PQ) input checks have to run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputChecks {
+    /// Check every input.
+    Run,
+    /// Mempool verification checked every input of this transaction under the same network
+    /// upgrade. See [`VerifiedInputs`].
+    PassedInMempool,
+}
+
+/// Locks `verified_inputs`. A panic while it is locked cannot leave a key that no check
+/// passed for, so a poisoned lock is still correct.
+fn lock_verified_inputs(
+    verified_inputs: &Mutex<VerifiedInputs>,
+) -> std::sync::MutexGuard<'_, VerifiedInputs> {
+    verified_inputs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Runs PQ work on Rayon and keeps transactions without PQ inputs on the calling thread.

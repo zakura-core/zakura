@@ -262,7 +262,7 @@ fn coinbase_with_ironwood(opaque_payloads: bool) -> Transaction {
 }
 
 #[test]
-fn coinbase_accepts_both_ironwood_variants_at_nu9() {
+fn coinbase_checks_and_relay_policy_are_independent() {
     for opaque_payloads in [false, true] {
         let tx = coinbase_with_ironwood(opaque_payloads);
         assert_eq!(check::coinbase_tx_no_prevout_joinsplit_spend(&tx), Ok(()));
@@ -270,5 +270,19 @@ fn coinbase_accepts_both_ironwood_variants_at_nu9() {
             zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu9),
             Ok(())
         );
+    }
+    let base = &SHIELDING_AT_NU9.tx;
+    assert_eq!(check::mempool_standard_ironwood_payloads(base), Ok(()));
+    for len in [0, 1, 1088, 1119, 1120, 1121, 2048] {
+        let tx = carrying_payloads(base, NetworkUpgrade::Nu9, len);
+        assert_eq!(
+            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu9),
+            Ok(())
+        );
+        let expected = match len {
+            0 | 1120 => Ok(()),
+            _ => Err(TransactionError::NonStandardIronwoodPayload { len }),
+        };
+        assert_eq!(check::mempool_standard_ironwood_payloads(&tx), expected);
     }
 }

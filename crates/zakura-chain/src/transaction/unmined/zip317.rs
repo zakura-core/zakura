@@ -38,6 +38,12 @@ const _: () = assert!(PQ_STANDARD_INPUT_SIZE.is_multiple_of(P2PKH_STANDARD_INPUT
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
 
+/// The size of one logical action's worth of Ironwood opaque payload, in bytes.
+///
+/// Each action of a bundle of the opaque payload variant `(4, 2)` adds one logical action per
+/// started chunk of this many bytes of its entry, so a 1,088-byte entry adds three.
+pub const OPAQUE_PAYLOAD_CHUNK_SIZE: usize = 500;
+
 /// The minimum fee for the block production weight ratio calculation, in zatoshis.
 /// If a transaction has a lower fee, this value is used instead.
 ///
@@ -204,6 +210,7 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     let n_outputs_sapling = transaction.sapling_outputs().count();
     let n_actions_orchard = transaction.orchard_actions().count();
     let n_actions_ironwood = transaction.ironwood_actions().count();
+    let n_payload_chunks = payload_chunks(transaction);
 
     let tx_in_logical_actions = tx_in_total_size.div_ceil(P2PKH_STANDARD_INPUT_SIZE);
     let tx_out_logical_actions = tx_out_total_size.div_ceil(P2PKH_STANDARD_OUTPUT_SIZE);
@@ -212,12 +219,33 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         + 2 * n_join_split
         + max(n_spends_sapling, n_outputs_sapling)
         + n_actions_orchard
-        + n_actions_ironwood;
+        + n_actions_ironwood
+        + n_payload_chunks;
     let logical_actions: u32 = logical_actions
         .try_into()
         .expect("transaction items are limited by serialized size limit");
 
     max(GRACE_ACTIONS, logical_actions)
+}
+
+/// Returns the logical actions that the Ironwood opaque payloads of `transaction` add:
+/// `nActions * ceil(opaquePayloadLen / OPAQUE_PAYLOAD_CHUNK_SIZE)`, or zero without them.
+pub fn payload_chunks(transaction: &Transaction) -> usize {
+    // Unmined transactions cache their fee before admission checks the branch
+    // against the next block height. Earlier branches never pay this surcharge.
+    if transaction.network_upgrade() < Some(crate::parameters::NetworkUpgrade::Nu9) {
+        return 0;
+    }
+
+    transaction
+        .ironwood_shielded_data()
+        .and_then(|ironwood| ironwood.opaque_payloads())
+        .map_or(0, |opaque_payloads| {
+            opaque_payloads.payload_count()
+                * opaque_payloads
+                    .payload_len()
+                    .div_ceil(OPAQUE_PAYLOAD_CHUNK_SIZE)
+        })
 }
 
 /// Make ZIP-317 checks before inserting a transaction into the mempool.

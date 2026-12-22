@@ -1,5 +1,7 @@
 //! ZIP-317 tests.
 
+use zcash_primitives::transaction::fees::{zip317::ironwood_logical_actions, IronwoodFeeInputs};
+
 use super::{
     conventional_actions, conventional_fee, conventional_fee_weight_ratio, mempool_checks,
     unpaid_actions, Amount, Error,
@@ -504,7 +506,7 @@ proptest::proptest! {
                 0,
                 0,
                 0,
-                zcash_primitives::transaction::fees::IronwoodFeeInputs::default(),
+                IronwoodFeeInputs::default(),
             )
             .expect("common ZIP 317 fee calculation succeeds");
         let common_actions =
@@ -568,4 +570,132 @@ fn zip317_counts_shared_pq_inputs_by_their_bytes() {
     );
     assert_eq!(pq_input_bytes(&large), 319_610);
     assert_eq!(conventional_actions(&large), 980);
+}
+
+/// A v7 transaction whose only part is an Ironwood bundle of `actions` actions, each with
+/// an opaque payload of `payload_len` bytes.
+fn opaque_payload_transaction(actions: usize, payload_len: usize) -> Transaction {
+    use crate::ironwood::OpaquePayloads;
+
+    let opaque_payloads = OpaquePayloads::from_payloads(vec![vec![0xd1; payload_len]; actions])
+        .expect("the test payloads are valid");
+    let bundle = ironwood_bundle(actions)
+        .with_opaque_payloads(opaque_payloads)
+        .expect("there is one payload per action");
+    let mut transaction = pq_only_transaction(0, 0, 0);
+    let Transaction::V7 {
+        network_upgrade,
+        ironwood_shielded_data,
+        ..
+    } = &mut transaction
+    else {
+        unreachable!("pq_only_transaction builds a v7 transaction")
+    };
+    *network_upgrade = NetworkUpgrade::Nu9;
+    *ironwood_shielded_data = Some(Box::new(bundle));
+    transaction
+}
+
+/// Each action of the opaque payload variant adds one logical action per started 500 bytes of
+/// its payload, to the conventional fee and to the unpaid actions of a transaction that
+/// pays only for its actions.
+#[test]
+fn zip317_counts_payload_chunks() {
+    use super::{payload_chunks, MARGINAL_FEE};
+
+    let _init_guard = zakura_test::init();
+    for (payload_len, chunks_per_payload) in [
+        (0, 0),
+        (1, 1),
+        (499, 1),
+        (500, 1),
+        (501, 2),
+        (1088, 3),
+        (1120, 3),
+        (1188, 3),
+        (1600, 4),
+        (2000, 4),
+        (2001, 5),
+        (2048, 5),
+    ] {
+        let transaction = opaque_payload_transaction(3, payload_len);
+        let chunks = 3 * chunks_per_payload;
+        assert_eq!(payload_chunks(&transaction), chunks, "{payload_len} bytes");
+        let payload_len_of_library =
+            ::orchard::bundle::opaque_payloads::OpaquePayloadLen::new(payload_len)
+                .expect("a valid length");
+        assert_eq!(
+            ironwood_logical_actions(IronwoodFeeInputs {
+                action_count: 3,
+                opaque_payload_len: Some(payload_len_of_library),
+            }),
+            Some(3 + chunks),
+            "zcash_primitives counts the same logical actions for {payload_len} bytes",
+        );
+        let actions = 3 + u32::try_from(chunks).expect("few chunks");
+        assert_eq!(
+            conventional_actions(&transaction),
+            actions,
+            "{payload_len} bytes"
+        );
+        assert_eq!(
+            conventional_fee(&transaction),
+            Amount::<NonNegative>::try_from(u64::from(actions) * MARGINAL_FEE).unwrap(),
+            "{payload_len} bytes"
+        );
+
+        let unmined = UnminedTx::from(transaction);
+        let per_action_fee = Amount::try_from(3 * MARGINAL_FEE).unwrap();
+        assert_eq!(
+            unpaid_actions(&unmined, per_action_fee),
+            actions - 3,
+            "{payload_len} bytes"
+        );
+        assert_eq!(
+            unpaid_actions(&unmined, unmined.conventional_fee()),
+            0,
+            "{payload_len} bytes"
+        );
+    }
+
+    let mut before = opaque_payload_transaction(3, 1120);
+    let Transaction::V7 {
+        network_upgrade, ..
+    } = &mut before
+    else {
+        unreachable!("the fixture is a v7 transaction")
+    };
+    *network_upgrade = NetworkUpgrade::Nu8;
+    assert_eq!(payload_chunks(&before), 0);
+    assert_eq!(conventional_actions(&before), 3);
+
+    // The same bundle without opaque payloads adds nothing.
+    let mut base = opaque_payload_transaction(3, 1);
+    if let Transaction::V7 {
+        ironwood_shielded_data: Some(bundle),
+        ..
+    } = &mut base
+    {
+        **bundle = ironwood_without_opaque_payloads(bundle);
+    }
+    assert_eq!(payload_chunks(&base), 0);
+    assert_eq!(conventional_actions(&base), 3);
+    assert_eq!(
+        ironwood_logical_actions(IronwoodFeeInputs::without_payloads(3)),
+        Some(3)
+    );
+}
+
+/// `bundle` without its opaque payloads.
+fn ironwood_without_opaque_payloads(
+    bundle: &crate::ironwood::ShieldedData,
+) -> crate::ironwood::ShieldedData {
+    crate::ironwood::ShieldedData::new(
+        bundle.flags,
+        bundle.value_balance,
+        bundle.shared_anchor,
+        bundle.proof.clone(),
+        bundle.actions.clone(),
+        bundle.binding_sig,
+    )
 }

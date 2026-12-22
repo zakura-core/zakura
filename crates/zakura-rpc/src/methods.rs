@@ -159,6 +159,26 @@ where
     service.oneshot(request).await.map_misc_error()
 }
 
+/// Side-chain replies display height -1. Look up the containing block only
+/// when its actual height is needed to decide whether to show payloads.
+async fn side_chain_payload_height(
+    state: &impl ReadStateService,
+    tx: &Transaction,
+    hash: block::Hash,
+) -> Result<Option<Height>> {
+    if tx
+        .ironwood_shielded_data()
+        .and_then(|data| data.opaque_payloads())
+        .is_none()
+    {
+        return Ok(None);
+    }
+    match call_service(state.clone(), ReadRequest::AnyChainBlock(hash.into())).await? {
+        ReadResponse::Block(block) => Ok(block.and_then(|block| block.coinbase_height())),
+        _ => unreachable!("unmatched response to an AnyChainBlock request"),
+    }
+}
+
 /// The attempts [`call_at_one_tip`] makes before it gives up.
 const ONE_TIP_ATTEMPTS: usize = 4;
 
@@ -3316,7 +3336,11 @@ where
                             GetRawTransactionResponse::Object(Box::new(
                                 TransactionObject::from_transaction(
                                     tx.transaction().clone(),
-                                    None,
+                                    // Unmined transactions are eligible for the next block.
+                                    // The response still omits the mined height.
+                                    self.latest_chain_tip
+                                        .best_tip_height()
+                                        .and_then(|tip| tip + 1),
                                     None,
                                     &self.network,
                                     None,
@@ -3405,7 +3429,13 @@ where
                         ),
                         _ => {
                             let raw_tx: TransactionHandle = tx.into();
-                            (raw_tx, None, None, None)
+                            let height = side_chain_payload_height(
+                                &self.read_state,
+                                &raw_tx,
+                                caller_block_hash,
+                            )
+                            .await?;
+                            (raw_tx, height, None, None)
                         }
                     };
 
@@ -3459,7 +3489,8 @@ where
                             Box::new(TransactionObject::from_serialized_transaction(
                                 tx.clone(),
                                 raw.to_vec().into(),
-                                None,
+                                side_chain_payload_height(&self.read_state, &tx, block_hash)
+                                    .await?,
                                 None,
                                 &self.network,
                                 None,

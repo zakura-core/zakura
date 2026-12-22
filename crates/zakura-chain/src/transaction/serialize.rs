@@ -557,14 +557,14 @@ fn deserialize_orchard_shielded_data_with_flags<R: io::Read>(
 
     let actions: AtLeastOne<orchard::AuthorizedAction> = authorized_actions.try_into()?;
 
-    Ok(Some(orchard::ShieldedData {
+    Ok(Some(orchard::ShieldedData::new(
         flags,
         value_balance,
         shared_anchor,
         proof,
         actions,
         binding_sig,
-    }))
+    )))
 }
 
 fn deserialize_orchard_flags<R: io::Read>(

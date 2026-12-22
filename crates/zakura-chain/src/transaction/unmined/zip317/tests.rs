@@ -114,14 +114,14 @@ fn ironwood_bundle(count: usize) -> crate::ironwood::ShieldedData {
         .new_tree(&mut runner)
         .expect("test action strategy creates a value")
         .current();
-    ironwood::ShieldedData {
-        flags: ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
-        value_balance: Amount::<NegativeAllowed>::zero(),
-        shared_anchor: ironwood::tree::Root::default(),
-        proof: Halo2Proof(vec![]),
-        actions: at_least_one![action; count],
-        binding_sig: [0u8; 64].into(),
-    }
+    ironwood::ShieldedData::new(
+        ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
+        Amount::<NegativeAllowed>::zero(),
+        ironwood::tree::Root::default(),
+        Halo2Proof(vec![]),
+        at_least_one![action; count],
+        [0u8; 64].into(),
+    )
 }
 
 #[test]

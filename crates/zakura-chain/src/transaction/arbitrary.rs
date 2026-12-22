@@ -809,15 +809,17 @@ impl Arbitrary for orchard::ShieldedData {
                 },
             )
             .prop_map(
-                |(flags, value_balance, shared_anchor, proof, actions, binding_sig)| Self {
-                    flags,
-                    value_balance,
-                    shared_anchor,
-                    proof,
-                    actions: actions
-                        .try_into()
-                        .expect("arbitrary vector size range produces at least one action"),
-                    binding_sig: binding_sig.0,
+                |(flags, value_balance, shared_anchor, proof, actions, binding_sig)| {
+                    Self::new(
+                        flags,
+                        value_balance,
+                        shared_anchor,
+                        proof,
+                        actions
+                            .try_into()
+                            .expect("arbitrary vector size range produces at least one action"),
+                        binding_sig.0,
+                    )
                 },
             )
             .boxed()
@@ -1237,14 +1239,14 @@ pub fn insert_fake_orchard_shielded_data(
     };
 
     // Place the dummy action inside the Orchard shielded data
-    let dummy_shielded_data = orchard::ShieldedData {
-        flags: orchard::Flags::empty(),
-        value_balance: Amount::try_from(0).expect("invalid transaction amount"),
-        shared_anchor: orchard::tree::Root::default(),
-        proof: Halo2Proof(vec![]),
-        actions: at_least_one![dummy_authorized_action],
-        binding_sig: Signature::from([0u8; 64]),
-    };
+    let dummy_shielded_data = orchard::ShieldedData::new(
+        orchard::Flags::empty(),
+        Amount::try_from(0).expect("invalid transaction amount"),
+        orchard::tree::Root::default(),
+        Halo2Proof(vec![]),
+        at_least_one![dummy_authorized_action],
+        Signature::from([0u8; 64]),
+    );
 
     // Replace the shielded data in the transaction
     match transaction {

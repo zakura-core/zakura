@@ -807,14 +807,14 @@ fn read_orchard(
         .map(|(action, sig)| orchard::AuthorizedAction::from_parts(action, sig))
         .collect::<Vec<_>>()
         .try_into()?;
-    Ok(orchard::ShieldedData {
+    Ok(orchard::ShieldedData::new(
         flags,
         value_balance,
         shared_anchor,
         proof,
         actions,
         binding_sig,
-    })
+    ))
 }
 
 // --- encoding ---------------------------------------------------------------

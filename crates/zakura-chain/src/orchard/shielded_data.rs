@@ -81,6 +81,25 @@ impl fmt::Display for ShieldedData {
 }
 
 impl ShieldedData {
+    /// Returns a bundle without opaque payloads.
+    pub fn new(
+        flags: Flags,
+        value_balance: Amount,
+        shared_anchor: tree::Root,
+        proof: Halo2Proof,
+        actions: AtLeastOne<AuthorizedAction>,
+        binding_sig: Signature<Binding>,
+    ) -> Self {
+        Self {
+            flags,
+            value_balance,
+            shared_anchor,
+            proof,
+            actions,
+            binding_sig,
+        }
+    }
+
     /// Iterate over the [`Action`]s for the [`AuthorizedAction`]s in this
     /// transaction, in the order they appear in it.
     pub fn actions(&self) -> impl Iterator<Item = &Action> {
@@ -155,6 +174,141 @@ impl AuthorizedAction {
             action,
             spend_auth_sig,
         }
+    }
+}
+
+/// The most bytes that each opaque payload of an Ironwood bundle may hold.
+pub const MAX_OPAQUE_PAYLOAD_LEN: usize = 2048;
+
+/// The opaque payloads of an Ironwood bundle: one per action, in action
+/// order, for the action's recipient, such as a key encapsulation ciphertext. Consensus
+/// never interprets them.
+///
+/// One canonical CompactSize `opaquePayloadLen` (0 to [`MAX_OPAQUE_PAYLOAD_LEN`] bytes)
+/// precedes `vOpaquePayloads`. A zero length still commits to one empty payload per
+/// action and selects variant 2. Variant 0 omits the length and payloads entirely.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "Vec<Vec<u8>>", into = "Vec<Vec<u8>>")]
+pub struct OpaquePayloads {
+    /// The length of every payload, `opaquePayloadLen`.
+    payload_len: usize,
+    /// Empty payloads take no space, so the byte length cannot tell us their count.
+    payload_count: usize,
+    /// The payloads concatenated in action order.
+    bytes: Vec<u8>,
+}
+
+/// How many leading bytes of the first payload the `Debug` output of [`OpaquePayloads`] shows.
+const OPAQUE_PAYLOAD_DEBUG_PREFIX: usize = 8;
+
+impl fmt::Debug for OpaquePayloads {
+    /// Shows the payload length, the payload count and the first few bytes, so logs stay
+    /// short however long the payloads are.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let prefix = &self.bytes[..self.bytes.len().min(OPAQUE_PAYLOAD_DEBUG_PREFIX)];
+        f.debug_struct("OpaquePayloads")
+            .field("payload_len", &self.payload_len)
+            .field("payload_count", &self.payload_count())
+            .field("prefix", &hex::encode(prefix))
+            .finish()
+    }
+}
+
+/// Payloads that [`OpaquePayloads::from_payloads`] refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OpaquePayloadError {
+    /// There are no payloads, so there is no payload length.
+    #[error("an Ironwood bundle has at least one opaque payload")]
+    NoPayloads,
+    /// The payloads are longer than [`MAX_OPAQUE_PAYLOAD_LEN`] bytes.
+    #[error("Ironwood opaque payloads hold at most {MAX_OPAQUE_PAYLOAD_LEN} bytes, not {len}")]
+    TooLong {
+        /// The length of the first payload.
+        len: usize,
+    },
+    /// A payload's length differs from the first payload's.
+    #[error("every Ironwood opaque payload has {expected} bytes, but payload {index} has {len}")]
+    UnequalLengths {
+        /// The length of the first payload.
+        expected: usize,
+        /// The position of the first payload with another length.
+        index: usize,
+        /// Its length.
+        len: usize,
+    },
+}
+
+impl OpaquePayloads {
+    /// Returns the payloads, in action order, or an error if there are
+    /// none, if they are longer than [`MAX_OPAQUE_PAYLOAD_LEN`] bytes, or if their
+    /// lengths differ.
+    pub fn from_payloads<E: AsRef<[u8]>>(
+        payloads: impl IntoIterator<Item = E>,
+    ) -> Result<Self, OpaquePayloadError> {
+        let mut payloads = payloads.into_iter();
+        let first = payloads.next().ok_or(OpaquePayloadError::NoPayloads)?;
+        let payload_len = Self::check_payload_len(first.as_ref().len())?;
+        // The payloads' own allocations bound the hint, which is exact for collections.
+        let mut bytes = Vec::with_capacity(
+            payload_len.saturating_mul(payloads.size_hint().0.saturating_add(1)),
+        );
+        bytes.extend_from_slice(first.as_ref());
+        let mut payload_count = 1;
+        for payload in payloads {
+            let payload = payload.as_ref();
+            if payload.len() != payload_len {
+                return Err(OpaquePayloadError::UnequalLengths {
+                    expected: payload_len,
+                    index: payload_count,
+                    len: payload.len(),
+                });
+            }
+            bytes.extend_from_slice(payload);
+            payload_count += 1;
+        }
+        Ok(Self {
+            payload_len,
+            payload_count,
+            bytes,
+        })
+    }
+
+    /// Returns `len` if it is a valid payload length, from 0 to [`MAX_OPAQUE_PAYLOAD_LEN`].
+    fn check_payload_len(len: usize) -> Result<usize, OpaquePayloadError> {
+        match len {
+            len if len > MAX_OPAQUE_PAYLOAD_LEN => Err(OpaquePayloadError::TooLong { len }),
+            len => Ok(len),
+        }
+    }
+
+    /// Returns the length of every payload, `opaquePayloadLen`.
+    pub fn payload_len(&self) -> usize {
+        self.payload_len
+    }
+
+    /// Returns the number of payloads.
+    pub fn payload_count(&self) -> usize {
+        self.payload_count
+    }
+
+    /// Returns the payloads, in action order.
+    pub fn payloads(&self) -> impl ExactSizeIterator<Item = &[u8]> + DoubleEndedIterator + Clone {
+        let len = self.payload_len;
+        (0..self.payload_count).map(move |i| &self.bytes[i * len..(i + 1) * len])
+    }
+}
+
+impl TryFrom<Vec<Vec<u8>>> for OpaquePayloads {
+    type Error = OpaquePayloadError;
+
+    fn try_from(payloads: Vec<Vec<u8>>) -> Result<Self, Self::Error> {
+        Self::from_payloads(payloads)
+    }
+}
+
+impl From<OpaquePayloads> for Vec<Vec<u8>> {
+    fn from(opaque_payloads: OpaquePayloads) -> Self {
+        opaque_payloads.payloads().map(<[u8]>::to_vec).collect()
     }
 }
 

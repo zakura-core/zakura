@@ -176,17 +176,17 @@ fn v7_shielded_transaction_object() {
         .new_tree(&mut TestRunner::deterministic())
         .expect("the action strategy creates a value")
         .current();
-    let ironwood = ironwood::ShieldedData {
-        flags: ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
-        value_balance: amount(15_000),
-        shared_anchor: tree::Root::default(),
-        proof: Halo2Proof(vec![1; ::orchard::Proof::expected_proof_size(1)]),
-        actions: at_least_one![ironwood::AuthorizedAction {
+    let ironwood = ironwood::ShieldedData::new(
+        ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
+        amount(15_000),
+        tree::Root::default(),
+        Halo2Proof(vec![1; ::orchard::Proof::expected_proof_size(1)]),
+        at_least_one![ironwood::AuthorizedAction {
             action,
             spend_auth_sig: [7u8; 64].into(),
         }],
-        binding_sig: [9u8; 64].into(),
-    };
+        [9u8; 64].into(),
+    );
     let tx = v7(
         Vec::new(),
         Vec::new(),

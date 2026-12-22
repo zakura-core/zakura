@@ -1,7 +1,9 @@
 name: Release PR readiness
 
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] -- no checkout of untrusted PR code; PR body read via env into a quoted heredoc; sole side effect is `gh pr ready --undo`, which returns an incomplete release PR to draft
+  # Not `pull_request_target`: GitHub blocks it on public repositories by default,
+  # and release branches live in this repository, so their token can write.
+  pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
 permissions:
@@ -13,6 +15,8 @@ jobs:
     if: startsWith(github.event.pull_request.head.ref, 'release/v')
     runs-on: ubuntu-latest
     permissions:
+      # Converting a PR to draft needs both scopes.
+      contents: write
       pull-requests: write
     steps:
       - name: Check release preparation attestations

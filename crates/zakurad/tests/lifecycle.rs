@@ -356,6 +356,15 @@ impl Run {
         self
     }
 
+    fn assert_stderr_lacks(&self, text: &str) -> &Self {
+        assert!(
+            !self.stderr.contains(text),
+            "stderr unexpectedly contains {text:?}\nstderr:\n{}",
+            self.stderr,
+        );
+        self
+    }
+
     fn assert_no_output_contains(&self, text: &str) -> &Self {
         assert!(
             !self.stdout.contains(text) && !self.stderr.contains(text),
@@ -432,10 +441,19 @@ fn legacy_config_fallback_is_used_and_stops_on_sigint() {
     let run = node.wait();
 
     run.assert_stopped_cleanly()
+        .assert_stderr_lacks("warning: zebrad.toml is deprecated")
         .assert_stdout_contains("zebrad.toml is deprecated; rename this config file to zakura.toml")
         .assert_stdout_contains(&format!("Using config file at: {config_path:?}"))
         .assert_stdout_contains("peerset_initial_target_size=13")
         .assert_stdout_contains("received SIGINT, starting shutdown");
+    assert_eq!(
+        run.stdout
+            .matches("zebrad.toml is deprecated; rename this config file to zakura.toml")
+            .count(),
+        1,
+        "default server start must emit the zebrad.toml deprecation warning once:\n{}",
+        run.stdout
+    );
 }
 
 /// Without any config file, `zakurad` uses defaults with environment overrides applied.
@@ -1062,6 +1080,10 @@ fn generated_config_file_round_trips() {
 
     let file = fs::read_to_string(&generated).expect("generated config is readable");
     assert!(file.starts_with("# Default configuration for zakurad."));
+    assert!(file.contains(&format!(
+        "config_version = \"{}\"",
+        env!("CARGO_PKG_VERSION")
+    )));
     assert_eq!(printed.stdout, format!("{file}\n"));
 
     let empty_state = scratch.path().join("empty-state");
@@ -1078,7 +1100,39 @@ fn generated_config_file_round_trips() {
     assert_eq!(run.stderr, "", "the generated config loads without errors");
 }
 
-/// The stored config fixtures load in the real binary.
+/// `generate` does not read an existing stale config in the preference directory
+/// and emits nothing to stderr.
+#[test]
+fn generate_ignores_stale_preference_dir_config() {
+    let scratch = Scratch::new();
+    scratch.write_file(
+        scratch.preference_dir().join("zakura.toml"),
+        "[mempool]\nmax_transaction_bytes = 250000\n[tracing]\nuse_journald = false\n",
+    );
+
+    let run = scratch.run(&mut scratch.command(["generate"]));
+    run.assert_status(0)
+        .assert_stdout_contains("# Default configuration for zakurad.")
+        .assert_stdout_contains(&format!(
+            "config_version = \"{}\"",
+            env!("CARGO_PKG_VERSION")
+        ));
+    assert_eq!(
+        run.stderr, "",
+        "generate must not emit config warnings to stderr"
+    );
+}
+
+/// Escapes a filesystem path as a TOML basic string literal so test configs
+/// stay valid on platforms with backslashes in paths.
+fn toml_path(path: &Path) -> String {
+    toml::Value::String(path.to_string_lossy().into_owned()).to_string()
+}
+
+/// The stored config fixtures load in the real binary, with every stamped
+/// (`config_version`-bearing) `v*.toml` fixture emitting nothing to stderr and
+/// historical unstamped fixtures emitting non-fatal `warning:` diagnostics to
+/// stderr.
 #[test]
 fn stored_config_fixtures_load() {
     let scratch = Scratch::new();
@@ -1087,6 +1141,7 @@ fn stored_config_fixtures_load() {
         .map(PathBuf::from)
         .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
         .join("tests/common/configs");
+    let current_fixture = format!("v{}.toml", env!("CARGO_PKG_VERSION"));
 
     let mut fixtures: Vec<PathBuf> = fs::read_dir(&configs)
         .expect("config fixture directory is readable")
@@ -1096,7 +1151,24 @@ fn stored_config_fixtures_load() {
     fixtures.sort();
     assert!(!fixtures.is_empty(), "{configs:?} has config fixtures");
 
+    let mut saw_current_stamped = false;
     for fixture in fixtures {
+        let file_name = fixture
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("fixture has UTF-8 filename");
+        let raw_text = fs::read_to_string(&fixture).expect("fixture file is readable");
+        let raw_table: toml::Table = toml::from_str(&raw_text)
+            .unwrap_or_else(|error| panic!("fixture {file_name} must be valid TOML: {error}"));
+        let is_stamped = raw_table.contains_key("config_version");
+        if file_name == current_fixture {
+            assert!(
+                is_stamped,
+                "current fixture {current_fixture} must be stamped with config_version"
+            );
+            saw_current_stamped = true;
+        }
+
         let run = scratch.run(&mut scratch.command([
             OsStr::new("-c"),
             fixture.as_os_str(),
@@ -1108,8 +1180,294 @@ fn stored_config_fixtures_load() {
         ]));
 
         run.assert_status(0);
-        assert_eq!(run.stderr, "", "{fixture:?} loads without errors");
+        if is_stamped {
+            assert_eq!(
+                run.stderr, "",
+                "stamped fixture {file_name} must load without warnings or errors"
+            );
+        } else {
+            assert!(
+                !run.stderr.is_empty(),
+                "unstamped historical fixture {file_name} must emit warnings on stderr"
+            );
+            for line in run.stderr.lines() {
+                assert!(
+                    line.starts_with("warning: "),
+                    "unexpected non-warning stderr line for {file_name}: {line:?}"
+                );
+            }
+        }
     }
+    assert!(
+        saw_current_stamped,
+        "expected current version fixture {current_fixture} in {configs:?}"
+    );
+}
+
+/// Config diagnostics appear on stderr immediately when `process_config` or
+/// `Tracing::new` rejects startup before tracing is active.
+#[test]
+fn startup_diagnostics_appear_on_stderr_before_process_config_failure() {
+    let scratch = Scratch::new();
+    let config = scratch.write_file(
+        "stale_invalid.toml",
+        r#"
+[mempool]
+max_transaction_bytes = 250000
+
+[network]
+network = "Regtest"
+listen_addr = "127.0.0.1:0"
+p2p_stack = "legacy"
+
+[state]
+ephemeral = true
+
+[zcashd_compat]
+block_gossip_peer_ips = ["127.0.0.1"]
+"#,
+    );
+
+    let run = scratch.run(&mut scratch.command([
+        OsStr::new("-c"),
+        config.as_os_str(),
+        OsStr::new("start"),
+    ]));
+
+    run.assert_status(1)
+        .assert_stderr_contains("warning: [mempool] max_transaction_bytes = 250000")
+        .assert_stderr_contains(
+            "zcashd_compat.block_gossip_peer_ips requires zcashd_compat.enabled = true",
+        )
+        .assert_stdout_lacks("Starting zakurad");
+
+    // Failures inside `Tracing::new` (e.g., log_file pointing to an existing directory)
+    // must also flush every config diagnostic to stderr before exiting.
+    let bad_log_config = scratch.write_file(
+        "stale_bad_log_file.toml",
+        &format!(
+            r#"
+[mempool]
+max_transaction_bytes = 250000
+
+[network]
+network = "Regtest"
+listen_addr = "127.0.0.1:0"
+p2p_stack = "legacy"
+
+[state]
+ephemeral = true
+
+[tracing]
+log_file = {}
+"#,
+            toml_path(scratch.path())
+        ),
+    );
+    let tracing_err = scratch.run(&mut scratch.command([
+        OsStr::new("-c"),
+        bad_log_config.as_os_str(),
+        OsStr::new("start"),
+    ]));
+    tracing_err
+        .assert_status(1)
+        .assert_stderr_contains("warning: [mempool] max_transaction_bytes = 250000")
+        .assert_stderr_contains("fatal error:");
+}
+
+/// Normal `start` emits each config diagnostic once via tracing (no duplicate
+/// stderr line), while `--filters error` and `tracing.log_file` mirror
+/// diagnostics to stderr AFTER `Tracing::new` (so interactive screen-clears
+/// never wipe them) and replay into `log_file`.
+#[test]
+fn startup_diagnostics_survive_error_filter_and_replay_to_log_file() {
+    let scratch = Scratch::new();
+    let state_dir = scratch.path().join("state");
+    let identity_dir = scratch.path().join("identity");
+    let config = scratch.write_file(
+        "stale_rejected_state.toml",
+        &format!(
+            r#"
+[mempool]
+max_transaction_bytes = 250000
+
+[network]
+network = "Regtest"
+listen_addr = "127.0.0.1:0"
+p2p_stack = "legacy"
+cache_dir = false
+identity_dir = {}
+
+[state]
+ephemeral = true
+cache_dir = {}
+storage_mode = {{ pruned = {{ tx_retention = 1 }} }}
+"#,
+            toml_path(&identity_dir),
+            toml_path(&state_dir),
+        ),
+    );
+
+    // Default `start` (info filter, no log_file): diagnostic appears once on stdout
+    // via tracing and is NOT duplicated to stderr.
+    let normal = scratch.run_node(&mut scratch.command([
+        OsStr::new("-c"),
+        config.as_os_str(),
+        OsStr::new("start"),
+    ]));
+    normal
+        .assert_status(1)
+        .assert_stdout_contains("max_transaction_bytes = 250000")
+        .assert_stderr_lacks("warning: [mempool] max_transaction_bytes");
+    assert_eq!(
+        normal
+            .stdout
+            .matches("max_transaction_bytes = 250000")
+            .count(),
+        1,
+        "normal start must emit each diagnostic once:\n{}",
+        normal.stdout
+    );
+
+    // With `error` tracing filter, tracing suppresses WARN on stdout, yet stderr
+    // still shows the config warning.
+    let filtered = scratch.run_node(&mut scratch.command([
+        OsStr::new("-c"),
+        config.as_os_str(),
+        OsStr::new("start"),
+        OsStr::new("error"),
+    ]));
+    filtered
+        .assert_status(1)
+        .assert_stderr_contains("warning: [mempool] max_transaction_bytes = 250000")
+        .assert_stdout_lacks("max_transaction_bytes");
+
+    // With `force_use_color = true` on Testnet (interactive banner with `\x1B[2J`
+    // clear-screen) and `error` filter, the mirrored stderr warning MUST appear
+    // AFTER `\x1B[2J` so the terminal clear-screen never wipes it.
+    let banner_config = scratch.write_file(
+        "stale_banner.toml",
+        &format!(
+            r#"
+[mempool]
+max_transaction_bytes = 250000
+
+[network]
+network = "Testnet"
+listen_addr = "127.0.0.1:0"
+p2p_stack = "legacy"
+cache_dir = false
+identity_dir = {}
+
+[state]
+ephemeral = true
+cache_dir = {}
+storage_mode = {{ pruned = {{ tx_retention = 1 }} }}
+
+[tracing]
+force_use_color = true
+"#,
+            toml_path(&identity_dir),
+            toml_path(&state_dir),
+        ),
+    );
+    let banner = scratch.run_node(&mut scratch.command([
+        OsStr::new("-c"),
+        banner_config.as_os_str(),
+        OsStr::new("start"),
+        OsStr::new("error"),
+    ]));
+    banner
+        .assert_status(1)
+        .assert_stderr_contains("\x1B[2J")
+        .assert_stderr_contains("warning: [mempool] max_transaction_bytes = 250000");
+    let clear_pos = banner
+        .stderr
+        .find("\x1B[2J")
+        .expect("interactive banner emits clear-screen");
+    let warn_pos = banner
+        .stderr
+        .find("warning: [mempool] max_transaction_bytes = 250000")
+        .expect("stderr contains mirrored warning");
+    assert!(
+        warn_pos > clear_pos,
+        "stderr warning must be printed AFTER interactive clear-screen (clear={clear_pos}, warn={warn_pos})"
+    );
+
+    // With tracing.log_file configured, diagnostics appear on BOTH stderr and the log file.
+    let log_file = scratch.path().join("logs").join("diagnostics.log");
+    let logged_config = scratch.write_file(
+        "stale_log_file.toml",
+        &format!(
+            r#"
+[mempool]
+max_transaction_bytes = 250000
+
+[network]
+network = "Regtest"
+listen_addr = "127.0.0.1:0"
+p2p_stack = "legacy"
+cache_dir = false
+identity_dir = {}
+
+[state]
+ephemeral = true
+cache_dir = {}
+storage_mode = {{ pruned = {{ tx_retention = 1 }} }}
+
+[tracing]
+log_file = {}
+"#,
+            toml_path(&identity_dir),
+            toml_path(&state_dir),
+            toml_path(&log_file),
+        ),
+    );
+
+    let logged = scratch.run_node(&mut scratch.command([
+        OsStr::new("-c"),
+        logged_config.as_os_str(),
+        OsStr::new("start"),
+    ]));
+    logged
+        .assert_status(1)
+        .assert_stderr_contains("warning: [mempool] max_transaction_bytes = 250000");
+
+    let log_contents = fs::read_to_string(&log_file).expect("log file is readable");
+    assert!(
+        log_contents.contains("max_transaction_bytes = 250000"),
+        "expected replayed diagnostic in log file, got:\n{log_contents}"
+    );
+}
+
+/// Deprecated config sources (`zebrad.toml` fallback and `ZEBRA_*` environment
+/// variables) emit warnings on stderr even for short-lived utility commands.
+#[test]
+fn deprecated_sources_warn_on_stderr_for_utility_commands() {
+    let scratch = Scratch::new();
+    let empty_state = scratch.path().join("empty-state");
+    scratch.write_config(
+        scratch.preference_dir().join("zebrad.toml"),
+        &scratch.regtest_config(),
+    );
+
+    let mut command = scratch.command([
+        OsStr::new("tip-height"),
+        OsStr::new("--network"),
+        OsStr::new("Testnet"),
+        OsStr::new("--cache-dir"),
+        empty_state.as_os_str(),
+    ]);
+    command.env("ZEBRA_TRACING__USE_COLOR", "false");
+    let run = scratch.run(&mut command);
+
+    run.assert_status(0)
+        .assert_stderr_contains(
+            "warning: zebrad.toml is deprecated; rename this config file to zakura.toml",
+        )
+        .assert_stderr_contains(
+            "warning: ZEBRA_* config environment variables are deprecated; use ZAKURA_* instead",
+        );
 }
 
 /// `generate` panics with its usual report when it can't create the output file.

@@ -6,7 +6,7 @@ use eyre::Report;
 
 use zakura_chain::common::preference_dir;
 
-use crate::config::ZakuradConfig;
+use crate::config::{ConfigDiagnostic, ConfigDiagnosticKind, ZakuradConfig};
 
 pub use self::{entry_point::EntryPoint, start::StartCmd};
 
@@ -105,10 +105,20 @@ impl ZakuradCmd {
         }
     }
 
-    /// Returns true if this command should ignore errors when
-    /// attempting to load a config file.
-    pub(crate) fn should_ignore_load_config_error(&self) -> bool {
-        matches!(self, ZakuradCmd::Generate(_))
+    /// Returns true if this command reads the node configuration file and environment.
+    ///
+    /// Commands that do not use the loaded config (such as `generate`) skip loading it
+    /// so broken or stale config files never interfere with generating a fresh config.
+    pub(crate) fn uses_config(&self) -> bool {
+        // List all the commands, so new commands have to make a choice here
+        match self {
+            Generate(_) => false,
+            #[cfg(feature = "debug-commands")]
+            VerifyHistoricalTreestates(_) => false,
+            PruneState(_) | RollbackState(_) | Start(_) | TipHeight(_) => true,
+            #[cfg(feature = "debug-commands")]
+            AuditHistoricalTreestates(_) => true,
+        }
     }
 
     /// Returns the default log level for this command, based on the `verbose` command line flag.
@@ -155,30 +165,36 @@ impl ZakuradCmd {
         }
     }
 
-    /// Returns the config file in the preference directory, if there is one.
+    /// Returns the config file in the preference directory, if there is one,
+    /// together with a deprecation diagnostic when falling back to `zebrad.toml`.
     ///
-    /// Prefers `zakura.toml`, and falls back to a legacy `zebrad.toml` with a
-    /// deprecation warning.
-    pub(crate) fn config_path(&self) -> Option<PathBuf> {
+    /// Prefers `zakura.toml`, and falls back to a legacy `zebrad.toml`.
+    pub(crate) fn resolve_config_path(&self) -> (Option<PathBuf>, Option<ConfigDiagnostic>) {
         let if_exists = |f: PathBuf| if f.exists() { Some(f) } else { None };
 
-        preference_dir().and_then(|path| {
-            let config_path = path.join(CONFIG_FILE);
-            if let Some(config_path) = if_exists(config_path) {
-                return Some(config_path);
-            }
+        preference_dir()
+            .and_then(|path| {
+                let config_path = path.join(CONFIG_FILE);
+                if let Some(config_path) = if_exists(config_path) {
+                    return Some((Some(config_path), None));
+                }
 
-            let legacy_config_path = path.join(LEGACY_CONFIG_FILE);
-            if let Some(legacy_config_path) = if_exists(legacy_config_path) {
-                tracing::warn!(
-                    config_file = ?legacy_config_path,
-                    "zebrad.toml is deprecated; rename this config file to zakura.toml"
-                );
-                return Some(legacy_config_path);
-            }
+                let legacy_config_path = path.join(LEGACY_CONFIG_FILE);
+                if let Some(legacy_config_path) = if_exists(legacy_config_path) {
+                    let diagnostic = ConfigDiagnostic {
+                        kind: ConfigDiagnosticKind::DeprecatedSource,
+                        setting: None,
+                        message: format!(
+                            "zebrad.toml is deprecated; rename this config file to zakura.toml \
+                             ({legacy_config_path:?})"
+                        ),
+                    };
+                    return Some((Some(legacy_config_path), Some(diagnostic)));
+                }
 
-            None
-        })
+                None
+            })
+            .unwrap_or((None, None))
 
         // Note: Changes in how configuration is loaded may need usage
         // edits in generate.rs

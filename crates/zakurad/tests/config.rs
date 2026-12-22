@@ -15,7 +15,7 @@ use zakurad::components::{
     tracing::{Config as TracingConfig, InnerConfig as TracingInnerConfig, ProgressConfig},
     zcashd_compat::ConfigZcashdBinarySource,
 };
-use zakurad::config::ZakuradConfig;
+use zakurad::config::{ConfigDiagnosticKind, ZakuradConfig};
 
 // Prefixes used for environment variables mapped to config values in tests.
 const CONFIG_ENV_PREFIXES: [&str; 2] = ["ZEBRA_", "ZAKURA_"];
@@ -995,4 +995,1109 @@ fn config_consensus_shielded_pool_freeze_heights() {
         "not a height",
     );
     load().expect_err("an invalid height is a config error");
+}
+
+// --- Provenance, migration, and stale-default diagnostics ---
+
+/// Returns the `(kind, setting)` summary of a loaded configuration's diagnostics.
+fn diagnostic_summary(
+    loaded: &zakurad::config::LoadedConfig,
+) -> Vec<(ConfigDiagnosticKind, Option<String>)> {
+    loaded
+        .diagnostics
+        .iter()
+        .map(|d| (d.kind, d.setting.clone()))
+        .collect()
+}
+
+/// Classify a `v*.toml` or custom fixture directory into stamped (`config_version`
+/// present) and unstamped files, verifying every stamped `v*.toml` file's version
+/// matches its filename and loads cleanly.
+fn classify_config_fixtures(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let mut stamped = Vec::new();
+    let mut unstamped = Vec::new();
+
+    for entry in fs::read_dir(dir).expect("configs directory is readable") {
+        let path = entry.expect("dir entry is readable").path();
+        let file_name = path
+            .file_name()
+            .expect("fixture has filename")
+            .to_string_lossy()
+            .into_owned();
+        if !file_name.ends_with(".toml") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("fixture is readable");
+        let table: toml::Table = toml::from_str(&text)
+            .unwrap_or_else(|error| panic!("{file_name} must be valid TOML: {error}"));
+        if table.contains_key("config_version") {
+            stamped.push(file_name);
+        } else {
+            unstamped.push(file_name);
+        }
+    }
+
+    stamped.sort();
+    unstamped.sort();
+    (stamped, unstamped)
+}
+
+/// Assert that a stamped `v<version>.toml` sparse fixture loads with zero
+/// diagnostics, `config == ZakuradConfig::default()`, and `config_version`
+/// matching its filename.
+fn assert_stamped_fixture_loads_cleanly(path: &std::path::Path) {
+    let file_name = path
+        .file_name()
+        .expect("fixture has filename")
+        .to_string_lossy();
+    let version_str = file_name
+        .strip_prefix('v')
+        .and_then(|rest| rest.strip_suffix(".toml"))
+        .unwrap_or_else(|| panic!("stamped fixture {file_name} must be named v<version>.toml"));
+    let expected_version = semver::Version::parse(version_str)
+        .unwrap_or_else(|error| panic!("stamped fixture {file_name} has invalid SemVer: {error}"));
+
+    let loaded = ZakuradConfig::load_with_diagnostics(Some(path.to_path_buf()))
+        .unwrap_or_else(|error| panic!("{file_name} must load cleanly: {error}"));
+    assert_eq!(
+        loaded.config_version,
+        Some(expected_version),
+        "unexpected config_version for {file_name}"
+    );
+    assert!(
+        loaded.diagnostics.is_empty(),
+        "stamped fixture {file_name} must produce zero diagnostics: {:#?}",
+        loaded.diagnostics
+    );
+    assert_eq!(
+        loaded.config,
+        ZakuradConfig::default(),
+        "stamped fixture {file_name} must parse to ZakuradConfig::default()"
+    );
+}
+
+/// Every stored historical and current fixture in `tests/common/configs/` loads
+/// cleanly, preserves its effective values, and emits the exact expected set of
+/// diagnostics with zero false positives.
+///
+/// Stamped `v*.toml` fixtures are classified dynamically by `config_version` so
+/// adding future release fixtures never breaks this test; the closed unstamped
+/// historical corpus and `custom-conf.toml` are checked exhaustively.
+#[test]
+fn stored_configs_diagnostics_and_effective_values_matrix() {
+    let _env = EnvGuard::new();
+    let configs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/common/configs");
+    let current_fixture = format!("v{}.toml", env!("CARGO_PKG_VERSION"));
+
+    let (stamped_files, unstamped_files) = classify_config_fixtures(&configs_dir);
+    assert!(
+        stamped_files.contains(&current_fixture),
+        "expected current version fixture {current_fixture} among stamped fixtures: {stamped_files:?}"
+    );
+    for file_name in &stamped_files {
+        assert_stamped_fixture_loads_cleanly(&configs_dir.join(file_name));
+    }
+
+    let mut expected_unstamped = vec![
+        "custom-conf.toml".to_owned(),
+        "v1.0.0.toml".to_owned(),
+        "v1.0.2.toml".to_owned(),
+        "v1.7.0.toml".to_owned(),
+        "v1.8.1.toml".to_owned(),
+        "v1.8.4.toml".to_owned(),
+        "v1.8.5.toml".to_owned(),
+        "v1.8.6.toml".to_owned(),
+        "v1.8.7.toml".to_owned(),
+        "v1.9.0-rc2-released.toml".to_owned(),
+        "v1.10.2.toml".to_owned(),
+    ];
+    expected_unstamped.sort();
+    assert_eq!(
+        unstamped_files, expected_unstamped,
+        "update this matrix test if the closed unstamped historical fixture set changes"
+    );
+
+    struct ExpectedFixtureCase {
+        file_name: &'static str,
+        diagnostics: Vec<(ConfigDiagnosticKind, &'static str)>,
+    }
+
+    use ConfigDiagnosticKind::*;
+    let expected_matrix = vec![
+        ExpectedFixtureCase {
+            file_name: "custom-conf.toml",
+            diagnostics: vec![(IgnoredSetting, "tracing.use_journald")],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.0.0.toml",
+            diagnostics: vec![
+                (
+                    IgnoredSetting,
+                    "state.repair_zakura_header_store_on_startup",
+                ),
+                (IgnoredSetting, "tracing.use_journald"),
+                (BehaviorChange, "network.zakura.bootstrap_peers"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.0.2.toml",
+            diagnostics: vec![
+                (
+                    IgnoredSetting,
+                    "state.repair_zakura_header_store_on_startup",
+                ),
+                (IgnoredSetting, "tracing.use_journald"),
+                (BehaviorChange, "network.zakura.bootstrap_peers"),
+                (StaleDefault, "mempool.max_transaction_bytes"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.7.0.toml",
+            diagnostics: vec![
+                (IgnoredSetting, "network.zakura.peer_memory_budget_bytes"),
+                (BehaviorChange, "network.zakura.bootstrap_peers"),
+                (BehaviorChange, "network.zakura.quic.receive_window_bytes"),
+                (StaleDefault, "mempool.max_transaction_bytes"),
+                (StaleDefault, "network.zakura.max_connections"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.8.1.toml",
+            diagnostics: vec![
+                (IgnoredSetting, "network.zakura.peer_memory_budget_bytes"),
+                (RenamedSetting, "network.advert_window_max"),
+                (RenamedSetting, "network.advert_window_min"),
+                (BehaviorChange, "network.zakura.bootstrap_peers"),
+                (BehaviorChange, "network.zakura.quic.receive_window_bytes"),
+                (StaleDefault, "mempool.max_transaction_bytes"),
+                (StaleDefault, "network.zakura.max_connections"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.8.4.toml",
+            diagnostics: vec![
+                (IgnoredSetting, "network.zakura.peer_memory_budget_bytes"),
+                (BehaviorChange, "network.zakura.bootstrap_peers"),
+                (BehaviorChange, "network.zakura.quic.receive_window_bytes"),
+                (StaleDefault, "mempool.max_transaction_bytes"),
+                (StaleDefault, "network.advert_window_max"),
+                (StaleDefault, "network.advert_window_min"),
+                (StaleDefault, "network.zakura.max_connections"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.8.5.toml",
+            diagnostics: vec![
+                (IgnoredSetting, "network.advert_delay_min"),
+                (IgnoredSetting, "network.zakura.peer_memory_budget_bytes"),
+                (RenamedSetting, "network.advert_window_max"),
+                (RenamedSetting, "network.advert_window_min"),
+                (BehaviorChange, "network.zakura.bootstrap_peers"),
+                (BehaviorChange, "network.zakura.quic.receive_window_bytes"),
+                (StaleDefault, "mempool.max_transaction_bytes"),
+                (StaleDefault, "network.advert_delay_max"),
+                (StaleDefault, "network.zakura.max_connections"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.8.6.toml",
+            diagnostics: vec![
+                (IgnoredSetting, "network.zakura.peer_memory_budget_bytes"),
+                (BehaviorChange, "network.zakura.bootstrap_peers"),
+                (BehaviorChange, "network.zakura.quic.receive_window_bytes"),
+                (StaleDefault, "mempool.max_transaction_bytes"),
+                (StaleDefault, "network.zakura.max_connections"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.8.7.toml",
+            diagnostics: vec![
+                (IgnoredSetting, "network.zakura.peer_memory_budget_bytes"),
+                (BehaviorChange, "network.zakura.bootstrap_peers"),
+                (BehaviorChange, "network.zakura.quic.receive_window_bytes"),
+                (StaleDefault, "mempool.max_transaction_bytes"),
+                (StaleDefault, "network.tcp_warmup.first_chunk_bytes"),
+                (StaleDefault, "network.tcp_warmup.max_chunk_bytes"),
+                (StaleDefault, "network.zakura.max_connections"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.9.0-rc2-released.toml",
+            diagnostics: vec![
+                (IgnoredSetting, "network.zakura.peer_memory_budget_bytes"),
+                (BehaviorChange, "network.zakura.quic.receive_window_bytes"),
+                (StaleDefault, "mempool.max_transaction_bytes"),
+                (StaleDefault, "network.zakura.max_connections"),
+            ],
+        },
+        ExpectedFixtureCase {
+            file_name: "v1.10.2.toml",
+            diagnostics: vec![
+                (IgnoredSetting, "network.zakura.peer_memory_budget_bytes"),
+                (BehaviorChange, "network.zakura.quic.receive_window_bytes"),
+                (StaleDefault, "network.zakura.max_connections"),
+            ],
+        },
+    ];
+
+    for ExpectedFixtureCase {
+        file_name,
+        diagnostics: expected_diags,
+    } in expected_matrix
+    {
+        let path = configs_dir.join(file_name);
+        let loaded = ZakuradConfig::load_with_diagnostics(Some(path))
+            .unwrap_or_else(|error| panic!("{file_name} must load cleanly: {error}"));
+
+        assert_eq!(
+            loaded.config_version, None,
+            "unstamped fixture {file_name} must have config_version = None"
+        );
+        let expected_pairs: Vec<(ConfigDiagnosticKind, Option<String>)> = expected_diags
+            .into_iter()
+            .map(|(kind, setting)| (kind, Some(setting.to_owned())))
+            .collect();
+        assert_eq!(
+            diagnostic_summary(&loaded),
+            expected_pairs,
+            "unexpected diagnostics for {file_name}: {:#?}",
+            loaded.diagnostics
+        );
+
+        // Verify preserved effective values and compatibility coercions per epoch.
+        assert_eq!(
+            loaded.config.network.zakura.quic.receive_window_bytes, None,
+            "{file_name}: receive_window_bytes = 33554432 must coerce to None"
+        );
+        match file_name {
+            "custom-conf.toml" => {
+                assert_eq!(loaded.config.network.peerset_initial_target_size, 25);
+                assert_eq!(loaded.config.sync.download_concurrency_limit, 50);
+                assert_eq!(loaded.config.mempool.max_transaction_bytes, 320_000);
+            }
+            "v1.0.0.toml" => {
+                assert_eq!(loaded.config.mempool.max_transaction_bytes, 320_000);
+                assert_eq!(loaded.config.network.zakura.max_connections, Some(256));
+            }
+            "v1.0.2.toml" => {
+                assert_eq!(loaded.config.mempool.max_transaction_bytes, 250_000);
+                assert_eq!(loaded.config.network.zakura.max_connections, Some(256));
+            }
+            "v1.8.4.toml" => {
+                assert_eq!(loaded.config.network.advert_window_full_block, 1000);
+                assert_eq!(loaded.config.network.advert_window_small_block, 1000);
+                assert_eq!(loaded.config.mempool.max_transaction_bytes, 250_000);
+                assert_eq!(loaded.config.network.zakura.max_connections, Some(92));
+            }
+            "v1.8.5.toml" => {
+                assert_eq!(
+                    loaded.config.network.advert_delay,
+                    std::time::Duration::ZERO
+                );
+                assert_eq!(loaded.config.network.advert_window_full_block, 32);
+                assert_eq!(loaded.config.network.advert_window_small_block, 64);
+                let advert_delay_diag = loaded
+                    .diagnostics
+                    .iter()
+                    .find(|d| d.setting.as_deref() == Some("network.advert_delay_max"))
+                    .expect("v1.8.5 must diagnose network.advert_delay_max");
+                assert_eq!(advert_delay_diag.kind, StaleDefault);
+                assert!(advert_delay_diag.message.contains("v1.8.5"));
+                assert!(advert_delay_diag.message.contains("\"0s\""));
+                assert!(advert_delay_diag.message.contains("\"500ms\""));
+                assert!(advert_delay_diag.message.contains("advert_delay"));
+            }
+            "v1.8.7.toml" => {
+                assert_eq!(loaded.config.network.tcp_warmup.first_chunk_bytes, 14_000);
+                assert_eq!(loaded.config.network.tcp_warmup.max_chunk_bytes, 2_097_144);
+                assert_eq!(loaded.config.mempool.max_transaction_bytes, 250_000);
+                assert_eq!(loaded.config.network.zakura.max_connections, Some(92));
+                // Coupled tcp_warmup settings must tell operators to remove both together.
+                for key in [
+                    "network.tcp_warmup.first_chunk_bytes",
+                    "network.tcp_warmup.max_chunk_bytes",
+                ] {
+                    let diag = loaded
+                        .diagnostics
+                        .iter()
+                        .find(|d| d.setting.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("v1.8.7 must diagnose {key}"));
+                    assert!(
+                        diag.message
+                            .contains("Remove both first_chunk_bytes and max_chunk_bytes"),
+                        "expected coupled removal note in {key}: {}",
+                        diag.message
+                    );
+                }
+            }
+            "v1.10.2.toml" => {
+                assert_eq!(loaded.config.mempool.max_transaction_bytes, 320_000);
+                assert_eq!(loaded.config.network.zakura.max_connections, Some(92));
+                let budget_diag = loaded
+                    .diagnostics
+                    .iter()
+                    .find(|d| {
+                        d.setting.as_deref() == Some("network.zakura.peer_memory_budget_bytes")
+                    })
+                    .expect("v1.10.2 must diagnose peer_memory_budget_bytes");
+                assert!(budget_diag.message.contains("[memory] budget"));
+                assert!(budget_diag.message.contains("\"auto\""));
+                let rw_diag = loaded
+                    .diagnostics
+                    .iter()
+                    .find(|d| {
+                        d.setting.as_deref() == Some("network.zakura.quic.receive_window_bytes")
+                    })
+                    .expect("v1.10.2 must diagnose receive_window_bytes");
+                assert!(rw_diag.message.contains("64 KiB"));
+            }
+            _ => {
+                assert_eq!(loaded.config.network.zakura.max_connections, Some(92));
+                assert_eq!(loaded.config.mempool.max_transaction_bytes, 250_000);
+            }
+        }
+    }
+}
+
+/// Preserving multiple released stamped `v*.toml` fixtures alongside unstamped
+/// historical fixtures classifies cleanly without breaking fixture verification.
+#[test]
+fn multiple_stamped_v_fixtures_classify_cleanly() {
+    let _env = EnvGuard::new();
+    let dir = TempDir::new().expect("create temp dir");
+    let current = env!("CARGO_PKG_VERSION");
+
+    fs::write(
+        dir.path().join(format!("v{current}.toml")),
+        format!("config_version = \"{current}\"\n[consensus]\n"),
+    )
+    .expect("write first stamped fixture");
+    fs::write(
+        dir.path().join(format!("v{current}+rel2.toml")),
+        format!("config_version = \"{current}+rel2\"\n[consensus]\n"),
+    )
+    .expect("write second stamped fixture");
+    fs::write(
+        dir.path().join("v1.10.2.toml"),
+        "[mempool]\nmax_transaction_bytes = 250000\n",
+    )
+    .expect("write unstamped fixture");
+
+    let (stamped, unstamped) = classify_config_fixtures(dir.path());
+    assert_eq!(
+        stamped,
+        vec![format!("v{current}+rel2.toml"), format!("v{current}.toml")]
+    );
+    assert_eq!(unstamped, vec!["v1.10.2.toml".to_owned()]);
+    for file_name in &stamped {
+        assert_stamped_fixture_loads_cleanly(&dir.path().join(file_name));
+    }
+}
+
+#[test]
+fn config_intent_preservation_and_stamped_semantics() {
+    let _env = EnvGuard::new();
+    let dir = TempDir::new().expect("create temp dir");
+
+    // Unstamped custom non-default operator values emit zero warnings and are preserved.
+    let custom_path = dir.path().join("custom.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[mempool]
+max_transaction_bytes = 275000
+
+[network.tcp_warmup]
+first_chunk_bytes = 250000
+max_chunk_bytes = 500000
+
+[network.zakura]
+max_connections = 64
+
+[network.zakura.quic]
+receive_window_bytes = 1048576
+"#,
+    )
+    .expect("write custom unstamped config");
+
+    let custom = ZakuradConfig::load_with_diagnostics(Some(custom_path)).expect("load custom");
+    assert!(
+        custom.diagnostics.is_empty(),
+        "custom non-default values must not trigger stale-default warnings: {:#?}",
+        custom.diagnostics
+    );
+    assert_eq!(custom.config.mempool.max_transaction_bytes, 275_000);
+    assert_eq!(custom.config.network.zakura.max_connections, Some(64));
+    assert_eq!(
+        custom.config.network.zakura.quic.receive_window_bytes,
+        Some(1_048_576)
+    );
+
+    // Stamped file with explicit historical-default values emits zero stale-default warnings.
+    let stamped_path = dir.path().join("stamped.toml");
+    fs::write(
+        &stamped_path,
+        format!(
+            r#"
+config_version = "{}"
+
+[mempool]
+max_transaction_bytes = 250000
+
+[network.tcp_warmup]
+first_chunk_bytes = 14000
+max_chunk_bytes = 2097144
+
+[network.zakura]
+max_connections = 92
+"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("write stamped config");
+
+    let stamped = ZakuradConfig::load_with_diagnostics(Some(stamped_path)).expect("load stamped");
+    assert!(
+        stamped.diagnostics.is_empty(),
+        "stamped config must suppress stale-default warnings: {:#?}",
+        stamped.diagnostics
+    );
+    assert_eq!(stamped.config.mempool.max_transaction_bytes, 250_000);
+    assert_eq!(stamped.config.network.zakura.max_connections, Some(92));
+
+    // Stamped file with ignored, renamed, and behavior-changed settings STILL warns on Rules 2-4.
+    let stamped_legacy_path = dir.path().join("stamped_legacy.toml");
+    fs::write(
+        &stamped_legacy_path,
+        format!(
+            r#"
+config_version = "{}"
+
+[consensus]
+debug_skip_parameter_preload = true
+
+[network]
+advert_delay_max = "0s"
+new_peer_interval = "2m"
+legacy_p2p = true
+v2_p2p = false
+
+[network.zakura]
+bootstrap_peers = [
+    "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca@165.22.54.66:8234",
+]
+peer_memory_budget_bytes = 8589934592
+
+[network.zakura.block_sync]
+replace_legacy_syncer = true
+max_blocks_per_response = 4
+
+[network.zakura.quic]
+receive_window_bytes = 33554432
+
+[sync]
+max_concurrent_block_requests = 80
+lookahead_limit = 1200
+
+[tracing]
+flamegraph = "/tmp/flame.svg"
+opentelemetry_endpoint = "http://localhost:4318"
+opentelemetry_service_name = "zakura"
+opentelemetry_sample_percent = 10
+use_journald = true
+
+[tracing.progress_bar]
+summary = 123
+"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("write stamped legacy config");
+
+    let stamped_legacy = ZakuradConfig::load_with_diagnostics(Some(stamped_legacy_path))
+        .expect("load stamped legacy config");
+    use ConfigDiagnosticKind::*;
+    assert_eq!(
+        diagnostic_summary(&stamped_legacy),
+        vec![
+            (
+                IgnoredSetting,
+                Some("consensus.debug_skip_parameter_preload".to_owned())
+            ),
+            (
+                IgnoredSetting,
+                Some("network.zakura.block_sync.max_blocks_per_response".to_owned())
+            ),
+            (
+                IgnoredSetting,
+                Some("network.zakura.block_sync.replace_legacy_syncer".to_owned())
+            ),
+            (
+                IgnoredSetting,
+                Some("network.zakura.peer_memory_budget_bytes".to_owned())
+            ),
+            (IgnoredSetting, Some("tracing.flamegraph".to_owned())),
+            (
+                IgnoredSetting,
+                Some("tracing.opentelemetry_endpoint".to_owned())
+            ),
+            (
+                IgnoredSetting,
+                Some("tracing.opentelemetry_sample_percent".to_owned())
+            ),
+            (
+                IgnoredSetting,
+                Some("tracing.opentelemetry_service_name".to_owned())
+            ),
+            (IgnoredSetting, Some("tracing.progress_bar".to_owned())),
+            (IgnoredSetting, Some("tracing.use_journald".to_owned())),
+            (RenamedSetting, Some("network.advert_delay_max".to_owned())),
+            (RenamedSetting, Some("network.legacy_p2p".to_owned())),
+            (RenamedSetting, Some("network.new_peer_interval".to_owned())),
+            (RenamedSetting, Some("network.v2_p2p".to_owned())),
+            (RenamedSetting, Some("sync.lookahead_limit".to_owned())),
+            (
+                RenamedSetting,
+                Some("sync.max_concurrent_block_requests".to_owned())
+            ),
+            (
+                BehaviorChange,
+                Some("network.zakura.bootstrap_peers".to_owned())
+            ),
+            (
+                BehaviorChange,
+                Some("network.zakura.quic.receive_window_bytes".to_owned())
+            ),
+        ]
+    );
+
+    let legacy_p2p_diag = stamped_legacy
+        .diagnostics
+        .iter()
+        .find(|d| d.setting.as_deref() == Some("network.legacy_p2p"))
+        .expect("stamped legacy config must diagnose network.legacy_p2p");
+    assert!(
+        legacy_p2p_diag
+            .message
+            .contains("Replace all legacy P2P stack keys"),
+        "simultaneous legacy_p2p + v2_p2p must instruct replacing all legacy P2P keys: {}",
+        legacy_p2p_diag.message
+    );
+}
+
+#[test]
+fn config_diagnostics_handle_dotted_keys_and_duration_equivalence() {
+    let _env = EnvGuard::new();
+    let dir = TempDir::new().expect("create temp dir");
+
+    // Quoted top-level dotted key + equivalent duration spelling ("0ms" == "0s").
+    let path = dir.path().join("dotted.toml");
+    fs::write(
+        &path,
+        "\"mempool.max_transaction_bytes\" = 250000\n\"network.advert_delay_max\" = \"0ms\"\n",
+    )
+    .expect("write dotted config");
+
+    let loaded = ZakuradConfig::load_with_diagnostics(Some(path)).expect("load dotted config");
+    assert_eq!(loaded.config.mempool.max_transaction_bytes, 250_000);
+    assert_eq!(
+        loaded.config.network.advert_delay,
+        std::time::Duration::ZERO
+    );
+    assert_eq!(
+        diagnostic_summary(&loaded),
+        vec![
+            (
+                ConfigDiagnosticKind::StaleDefault,
+                Some("mempool.max_transaction_bytes".to_owned())
+            ),
+            (
+                ConfigDiagnosticKind::StaleDefault,
+                Some("network.advert_delay_max".to_owned())
+            ),
+        ]
+    );
+
+    // "0.5s" equals current default "500ms" -> RenamedSetting only, NOT StaleDefault.
+    let eq_path = dir.path().join("equiv.toml");
+    fs::write(&eq_path, "[network]\nadvert_delay_max = \"0.5s\"\n").expect("write equiv config");
+    let loaded_eq = ZakuradConfig::load_with_diagnostics(Some(eq_path)).expect("load equiv config");
+    assert_eq!(
+        loaded_eq.config.network.advert_delay,
+        std::time::Duration::from_millis(500)
+    );
+    assert_eq!(
+        diagnostic_summary(&loaded_eq),
+        vec![(
+            ConfigDiagnosticKind::RenamedSetting,
+            Some("network.advert_delay_max".to_owned())
+        )]
+    );
+}
+
+#[test]
+fn config_version_validation_env_rejection_and_downgrade_warning() {
+    let env = EnvGuard::new();
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("version.toml");
+
+    // Invalid SemVer strings and non-strings are rejected by both toml::from_str and loader.
+    for invalid in [
+        "config_version = \"\"\n",
+        "config_version = \"1.10\"\n",
+        "config_version = \"not-semver\"\n",
+        "config_version = 123\n",
+        "config_version = 1.10\n",
+        "config_version = true\n",
+        "config_version = 2026-01-01\n",
+        "config_version = [\"1.10.3\"]\n",
+        "[config_version]\nmajor = 1\n",
+    ] {
+        assert!(
+            toml::from_str::<ZakuradConfig>(invalid).is_err(),
+            "toml::from_str must reject {invalid:?}"
+        );
+        fs::write(&path, invalid).expect("write invalid config_version");
+        assert!(
+            ZakuradConfig::load_with_diagnostics(Some(path.clone())).is_err(),
+            "loader must reject {invalid:?}"
+        );
+    }
+
+    // *_CONFIG_VERSION env overrides (including nested/indexed forms) are always rejected.
+    for var in [
+        "ZAKURA_CONFIG_VERSION",
+        "ZEBRA_CONFIG_VERSION",
+        "ZAKURA_CONFIG_VERSION__SUB",
+        "ZAKURA_CONFIG_VERSION[0]",
+    ] {
+        env.set_var(var, env!("CARGO_PKG_VERSION"));
+        let err = ZakuradConfig::load_with_diagnostics(None)
+            .expect_err("env config_version must be rejected")
+            .to_string();
+        env::remove_var(var);
+        assert!(err.contains("config_version"), "{var}: {err}");
+        assert!(err.contains("file-only"), "{var}: {err}");
+    }
+
+    // Newer config_version (both stable and pre-release above current) warns about downgrade hazard.
+    for newer_ver in ["99.0.0", "1.10.4-rc0"] {
+        fs::write(&path, format!("config_version = \"{newer_ver}\"\n"))
+            .expect("write newer config_version");
+        let newer = ZakuradConfig::load_with_diagnostics(Some(path.clone())).expect("load newer");
+        assert_eq!(
+            newer.config_version,
+            Some(semver::Version::parse(newer_ver).expect("valid semver"))
+        );
+        assert_eq!(
+            diagnostic_summary(&newer),
+            vec![(
+                ConfigDiagnosticKind::NewerConfigVersion,
+                Some("config_version".to_owned())
+            )]
+        );
+        assert!(newer.diagnostics[0].message.contains(newer_ver));
+    }
+
+    // Build metadata with equal precedence does not trigger NewerConfigVersion.
+    fs::write(
+        &path,
+        format!(
+            "config_version = \"{}+gabcdef\"\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("write build-metadata config_version");
+    let same_prec =
+        ZakuradConfig::load_with_diagnostics(Some(path.clone())).expect("load same precedence");
+    assert!(
+        same_prec.diagnostics.is_empty(),
+        "{:#?}",
+        same_prec.diagnostics
+    );
+
+    // Pre-sparse stamps (< 1.10.3, including pre-releases such as 1.10.3-rc0 and old releases
+    // such as 1.8.5) still scan for stale historical defaults without triggering NewerConfigVersion.
+    for pre_sparse_ver in ["1.8.5", "1.10.3-rc0"] {
+        fs::write(
+            &path,
+            format!(
+                "config_version = \"{pre_sparse_ver}\"\n[mempool]\nmax_transaction_bytes = 250000\n"
+            ),
+        )
+        .expect("write pre-sparse stamped config");
+        let pre_sparse =
+            ZakuradConfig::load_with_diagnostics(Some(path.clone())).expect("load pre-sparse");
+        assert_eq!(
+            pre_sparse.config_version,
+            Some(semver::Version::parse(pre_sparse_ver).expect("valid semver"))
+        );
+        assert_eq!(
+            diagnostic_summary(&pre_sparse),
+            vec![(
+                ConfigDiagnosticKind::StaleDefault,
+                Some("mempool.max_transaction_bytes".to_owned())
+            )],
+            "pre-sparse stamp {pre_sparse_ver} must still warn on stale defaults"
+        );
+    }
+
+    // Sparse-era stamp (>= 1.10.3) suppresses stale-default warnings.
+    fs::write(
+        &path,
+        "config_version = \"1.10.3\"\n[mempool]\nmax_transaction_bytes = 250000\n",
+    )
+    .expect("write sparse-era stamped config");
+    let sparse_stamped =
+        ZakuradConfig::load_with_diagnostics(Some(path)).expect("load sparse stamped");
+    assert_eq!(
+        sparse_stamped.config_version,
+        Some(semver::Version::new(1, 10, 3))
+    );
+    assert!(
+        sparse_stamped.diagnostics.is_empty(),
+        "{:#?}",
+        sparse_stamped.diagnostics
+    );
+}
+
+#[test]
+fn config_diagnostics_precedence_and_shadowing() {
+    let env = EnvGuard::new();
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("shadow.toml");
+
+    // Same-file advert_delay + advert_delay_max: advert_delay wins; advert_delay_max is
+    // reported as overridden (RenamedSetting, NOT StaleDefault) with real effective "250ms".
+    fs::write(
+        &path,
+        "[network]\nadvert_delay = \"250ms\"\nadvert_delay_max = \"0s\"\n",
+    )
+    .expect("write same-file shadow config");
+    let same_file = ZakuradConfig::load_with_diagnostics(Some(path.clone())).expect("load");
+    assert_eq!(
+        same_file.config.network.advert_delay,
+        std::time::Duration::from_millis(250)
+    );
+    assert_eq!(
+        diagnostic_summary(&same_file),
+        vec![(
+            ConfigDiagnosticKind::RenamedSetting,
+            Some("network.advert_delay_max".to_owned())
+        )]
+    );
+    assert!(same_file.diagnostics[0].message.contains("overridden by"));
+    assert!(same_file.diagnostics[0].message.contains("\"250ms\""));
+
+    // File advert_delay_max overridden by ZAKURA_NETWORK__ADVERT_DELAY env var.
+    fs::write(&path, "[network]\nadvert_delay_max = \"0s\"\n").expect("write legacy delay");
+    env.set_var("ZAKURA_NETWORK__ADVERT_DELAY", "250ms");
+    let env_shadow = ZakuradConfig::load_with_diagnostics(Some(path.clone())).expect("load");
+    env::remove_var("ZAKURA_NETWORK__ADVERT_DELAY");
+    assert_eq!(
+        env_shadow.config.network.advert_delay,
+        std::time::Duration::from_millis(250)
+    );
+    assert_eq!(
+        diagnostic_summary(&env_shadow),
+        vec![(
+            ConfigDiagnosticKind::RenamedSetting,
+            Some("network.advert_delay_max".to_owned())
+        )]
+    );
+    assert!(env_shadow.diagnostics[0]
+        .message
+        .contains("ZAKURA_NETWORK__ADVERT_DELAY"));
+    assert!(env_shadow.diagnostics[0].message.contains("\"250ms\""));
+
+    // Ignored peer_memory_budget_bytes reports the effective custom [memory] budget.
+    fs::write(
+        &path,
+        "[memory]\nbudget = \"32 GiB\"\n[network.zakura]\npeer_memory_budget_bytes = 8589934592\n",
+    )
+    .expect("write custom memory budget");
+    let budget = ZakuradConfig::load_with_diagnostics(Some(path)).expect("load");
+    assert_eq!(
+        diagnostic_summary(&budget),
+        vec![(
+            ConfigDiagnosticKind::IgnoredSetting,
+            Some("network.zakura.peer_memory_budget_bytes".to_owned())
+        )]
+    );
+    assert!(budget.diagnostics[0].message.contains("\"32 GiB\""));
+}
+
+#[test]
+fn config_diagnostics_mixed_file_and_env_overrides() {
+    let env = EnvGuard::new();
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("mixed.toml");
+
+    // Env overrides both a stale default and the coerced receive_window_bytes = 33554432 ->
+    // zero warnings!
+    fs::write(
+        &path,
+        "[mempool]\nmax_transaction_bytes = 250000\n\
+         [network.zakura.quic]\nreceive_window_bytes = 33554432\n",
+    )
+    .expect("write mixed file");
+    env.set_var("ZAKURA_MEMPOOL__MAX_TRANSACTION_BYTES", "320000");
+    env.set_var(
+        "ZAKURA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES",
+        "65536",
+    );
+    let overridden = ZakuradConfig::load_with_diagnostics(Some(path.clone())).expect("load");
+    assert_eq!(overridden.config.mempool.max_transaction_bytes, 320_000);
+    assert_eq!(
+        overridden.config.network.zakura.quic.receive_window_bytes,
+        Some(65_536)
+    );
+    assert!(
+        overridden.diagnostics.is_empty(),
+        "env overrides must suppress stale-default and coerced-window warnings: {:#?}",
+        overridden.diagnostics
+    );
+    env::remove_var("ZAKURA_MEMPOOL__MAX_TRANSACTION_BYTES");
+    env::remove_var("ZAKURA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES");
+
+    // File has custom receive_window_bytes = 1048576, but env overrides to coerced 33554432 ->
+    // diagnostic must blame ONLY the env var, not the file.
+    fs::write(
+        &path,
+        "[network.zakura.quic]\nreceive_window_bytes = 1048576\n",
+    )
+    .expect("write custom receive window");
+    env.set_var(
+        "ZAKURA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES",
+        "33554432",
+    );
+    let env_coerced = ZakuradConfig::load_with_diagnostics(Some(path)).expect("load");
+    env::remove_var("ZAKURA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES");
+    assert_eq!(
+        env_coerced.config.network.zakura.quic.receive_window_bytes,
+        None
+    );
+    assert_eq!(
+        diagnostic_summary(&env_coerced),
+        vec![(
+            ConfigDiagnosticKind::BehaviorChange,
+            Some("network.zakura.quic.receive_window_bytes".to_owned())
+        )]
+    );
+    assert!(env_coerced.diagnostics[0]
+        .message
+        .contains("ZAKURA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES"));
+    assert!(!env_coerced.diagnostics[0].message.contains("config file"));
+
+    // Legacy ZEBRA_* env vars emit DeprecatedSource alongside setting diagnostics.
+    env.set_var("ZEBRA_NETWORK__ADVERT_WINDOW_MIN", "16");
+    env.set_var("ZEBRA_TRACING__USE_JOURNALD", "true");
+    env.set_var("ZAKURA_NETWORK__ENABLE_P2P_V2", "true");
+    let env_only = ZakuradConfig::load_with_diagnostics(None).expect("load env-only");
+    assert_eq!(env_only.config.network.advert_window_full_block, 16);
+    assert_eq!(
+        env_only.config.network.p2p_stack,
+        zakura_network::P2pStack::Dual
+    );
+    assert_eq!(
+        diagnostic_summary(&env_only),
+        vec![
+            (ConfigDiagnosticKind::DeprecatedSource, None),
+            (
+                ConfigDiagnosticKind::IgnoredSetting,
+                Some("tracing.use_journald".to_owned())
+            ),
+            (
+                ConfigDiagnosticKind::RenamedSetting,
+                Some("network.advert_window_min".to_owned())
+            ),
+            (
+                ConfigDiagnosticKind::RenamedSetting,
+                Some("network.enable_p2p_v2".to_owned())
+            ),
+        ]
+    );
+    assert!(env_only.diagnostics[1]
+        .message
+        .contains("ZEBRA_TRACING__USE_JOURNALD"));
+    assert!(env_only.diagnostics[2]
+        .message
+        .contains("ZEBRA_NETWORK__ADVERT_WINDOW_MIN"));
+    assert!(env_only.diagnostics[3]
+        .message
+        .contains("ZAKURA_NETWORK__ENABLE_P2P_V2"));
+    assert!(env_only.diagnostics[3].message.contains("\"dual\""));
+    // Env-var suggestion must be unquoted so operators can copy-paste it directly.
+    assert!(
+        env_only.diagnostics[3]
+            .message
+            .contains("ZAKURA_NETWORK__P2P_STACK=dual"),
+        "expected unquoted env suggestion: {}",
+        env_only.diagnostics[3].message
+    );
+    assert!(
+        !env_only.diagnostics[3]
+            .message
+            .contains("ZAKURA_NETWORK__P2P_STACK=\"dual\""),
+        "env suggestion must not quote value: {}",
+        env_only.diagnostics[3].message
+    );
+    env::remove_var("ZEBRA_NETWORK__ADVERT_WINDOW_MIN");
+    env::remove_var("ZEBRA_TRACING__USE_JOURNALD");
+    env::remove_var("ZAKURA_NETWORK__ENABLE_P2P_V2");
+
+    // Both ZEBRA_* and ZAKURA_* setting the same ignored/renamed/coerced keys must report
+    // BOTH env var names, and float coercion for receive_window_bytes must be detected.
+    env.set_var("ZEBRA_TRACING__USE_JOURNALD", "true");
+    env.set_var("ZAKURA_TRACING__USE_JOURNALD", "true");
+    env.set_var("ZEBRA_NETWORK__ADVERT_WINDOW_MIN", "16");
+    env.set_var("ZAKURA_NETWORK__ADVERT_WINDOW_MIN", "20");
+    env.set_var(
+        "ZEBRA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES",
+        "33554432",
+    );
+    env.set_var(
+        "ZAKURA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES",
+        "33554432.0",
+    );
+    let dual_env = ZakuradConfig::load_with_diagnostics(None).expect("load dual env");
+    for var in [
+        "ZEBRA_TRACING__USE_JOURNALD",
+        "ZAKURA_TRACING__USE_JOURNALD",
+        "ZEBRA_NETWORK__ADVERT_WINDOW_MIN",
+        "ZAKURA_NETWORK__ADVERT_WINDOW_MIN",
+        "ZEBRA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES",
+        "ZAKURA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES",
+    ] {
+        env::remove_var(var);
+    }
+    let ignored = dual_env
+        .diagnostics
+        .iter()
+        .find(|d| d.setting.as_deref() == Some("tracing.use_journald"))
+        .expect("ignored journald diagnostic");
+    assert!(ignored.message.contains("ZEBRA_TRACING__USE_JOURNALD"));
+    assert!(ignored.message.contains("ZAKURA_TRACING__USE_JOURNALD"));
+    let renamed = dual_env
+        .diagnostics
+        .iter()
+        .find(|d| d.setting.as_deref() == Some("network.advert_window_min"))
+        .expect("renamed advert_window_min diagnostic");
+    assert!(renamed.message.contains("ZEBRA_NETWORK__ADVERT_WINDOW_MIN"));
+    assert!(renamed
+        .message
+        .contains("ZAKURA_NETWORK__ADVERT_WINDOW_MIN"));
+    let coerced = dual_env
+        .diagnostics
+        .iter()
+        .find(|d| d.setting.as_deref() == Some("network.zakura.quic.receive_window_bytes"))
+        .expect("coerced receive_window_bytes diagnostic");
+    assert!(coerced
+        .message
+        .contains("ZEBRA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES"));
+    assert!(coerced
+        .message
+        .contains("ZAKURA_NETWORK__ZAKURA__QUIC__RECEIVE_WINDOW_BYTES"));
+
+    // Simultaneous legacy_p2p + v2_p2p env vars instruct unsetting all legacy P2P vars.
+    env.set_var("ZAKURA_NETWORK__LEGACY_P2P", "true");
+    env.set_var("ZAKURA_NETWORK__V2_P2P", "false");
+    let both_p2p = ZakuradConfig::load_with_diagnostics(None).expect("load both legacy p2p");
+    env::remove_var("ZAKURA_NETWORK__LEGACY_P2P");
+    env::remove_var("ZAKURA_NETWORK__V2_P2P");
+    for key in ["network.legacy_p2p", "network.v2_p2p"] {
+        let diag = both_p2p
+            .diagnostics
+            .iter()
+            .find(|d| d.setting.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected diagnostic for {key}"));
+        assert!(
+            diag.message.contains("ZAKURA_NETWORK__P2P_STACK=legacy"),
+            "expected unquoted env suggestion for {key}: {}",
+            diag.message
+        );
+        assert!(
+            diag.message
+                .contains("all other legacy P2P stack variables"),
+            "expected simultaneous removal warning for {key}: {}",
+            diag.message
+        );
+    }
+
+    // bootstrap_peers source attribution:
+    // 1. Clean file + retired env override -> blames ONLY the env var, not the file.
+    let current_seed = zakura_network::zakura::DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[0];
+    let retired_seed_0 =
+        "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca@165.22.54.66:8234";
+    let retired_seed_1 =
+        "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618@104.131.184.123:8234";
+    let bp_path = dir.path().join("bootstrap_peers.toml");
+    fs::write(
+        &bp_path,
+        format!(
+            "config_version = \"{}\"\n[network.zakura]\nbootstrap_peers = [\"{current_seed}\"]\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("write clean bootstrap_peers");
+    env.set_var("ZAKURA_NETWORK__ZAKURA__BOOTSTRAP_PEERS[0]", retired_seed_0);
+    let clean_file_retired_env =
+        ZakuradConfig::load_with_diagnostics(Some(bp_path.clone())).expect("load");
+    env::remove_var("ZAKURA_NETWORK__ZAKURA__BOOTSTRAP_PEERS[0]");
+    assert_eq!(
+        diagnostic_summary(&clean_file_retired_env),
+        vec![(
+            ConfigDiagnosticKind::BehaviorChange,
+            Some("network.zakura.bootstrap_peers".to_owned())
+        )]
+    );
+    assert!(
+        clean_file_retired_env.diagnostics[0]
+            .message
+            .contains("ZAKURA_NETWORK__ZAKURA__BOOTSTRAP_PEERS[0]"),
+        "{}",
+        clean_file_retired_env.diagnostics[0].message
+    );
+    assert!(
+        !clean_file_retired_env.diagnostics[0]
+            .message
+            .contains("config file"),
+        "clean config file must not be blamed when only env has retired seed: {}",
+        clean_file_retired_env.diagnostics[0].message
+    );
+
+    // 2. Retired file + clean env override on index 0 (index 1 still retired from file) ->
+    //    blames ONLY the config file, not the clean env var.
+    fs::write(
+        &bp_path,
+        format!(
+            "config_version = \"{}\"\n[network.zakura]\nbootstrap_peers = [\"{retired_seed_0}\", \"{retired_seed_1}\"]\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("write retired bootstrap_peers");
+    env.set_var("ZAKURA_NETWORK__ZAKURA__BOOTSTRAP_PEERS[0]", current_seed);
+    let retired_file_clean_env = ZakuradConfig::load_with_diagnostics(Some(bp_path)).expect("load");
+    env::remove_var("ZAKURA_NETWORK__ZAKURA__BOOTSTRAP_PEERS[0]");
+    assert_eq!(
+        diagnostic_summary(&retired_file_clean_env),
+        vec![(
+            ConfigDiagnosticKind::BehaviorChange,
+            Some("network.zakura.bootstrap_peers".to_owned())
+        )]
+    );
+    assert!(
+        retired_file_clean_env.diagnostics[0]
+            .message
+            .contains("config file"),
+        "{}",
+        retired_file_clean_env.diagnostics[0].message
+    );
+    assert!(
+        !retired_file_clean_env.diagnostics[0]
+            .message
+            .contains("ZAKURA_NETWORK__ZAKURA__BOOTSTRAP_PEERS[0]"),
+        "clean env var must not be blamed when only file has retired seed: {}",
+        retired_file_clean_env.diagnostics[0].message
+    );
 }

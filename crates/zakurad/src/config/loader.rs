@@ -11,7 +11,10 @@ use serde::{
     Deserialize, Deserializer,
 };
 
-use super::{is_sensitive_leaf_key, ZakuradConfig};
+use super::{
+    is_sensitive_leaf_key, migrations, ConfigDiagnostic, ConfigDiagnosticKind, LoadedConfig,
+    ZakuradConfig,
+};
 use crate::BoxError;
 
 enum Value {
@@ -57,6 +60,8 @@ enum LoadError {
         #[source]
         source: toml::de::Error,
     },
+    #[error("invalid configuration file {path:?}: {message}")]
+    InvalidConfigVersion { path: PathBuf, message: String },
     #[error("{0}")]
     Environment(String),
 }
@@ -80,12 +85,75 @@ pub(super) fn resolve_config_file(path: PathBuf) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Load the file, then apply prefixes from lowest to highest precedence.
-pub(super) fn load(
+/// Returns whether `normalized_key` targets the file-only top-level `config_version` field.
+fn is_config_version_key(normalized_key: &str) -> bool {
+    normalized_key == "config_version"
+        || normalized_key.starts_with("config_version.")
+        || normalized_key.starts_with("config_version[")
+}
+
+/// Convert an internal loader [`Value`] to a [`toml::Value`], dropping internal
+/// [`Value::Nil`] padding entries.
+fn value_to_toml(value: &Value) -> Option<toml::Value> {
+    match value {
+        Value::Nil => None,
+        Value::Boolean(value) => Some(toml::Value::Boolean(*value)),
+        Value::Integer(value) => Some(toml::Value::Integer(*value)),
+        Value::Float(value) => Some(toml::Value::Float(*value)),
+        Value::String(value) => Some(toml::Value::String(value.clone())),
+        Value::Array(items) => Some(toml::Value::Array(
+            items.iter().filter_map(value_to_toml).collect(),
+        )),
+        Value::Table(entries) => Some(toml::Value::Table(
+            entries
+                .iter()
+                .filter_map(|(key, value)| Some((key.clone(), value_to_toml(value)?)))
+                .collect(),
+        )),
+    }
+}
+
+/// Flatten a normalized loader [`Value::Table`] into dotted leaf paths so migration
+/// diagnostics see standard `[section]` tables, inline tables, and top-level dotted
+/// keys uniformly.
+fn flatten_value(value: &Value, prefix: &str, out: &mut BTreeMap<String, toml::Value>) {
+    match value {
+        Value::Table(entries) => {
+            if entries.is_empty() {
+                if !prefix.is_empty() {
+                    out.insert(prefix.to_owned(), toml::Value::Table(toml::Table::new()));
+                }
+                return;
+            }
+            for (key, nested) in entries {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_value(nested, &path, out);
+            }
+        }
+        leaf => {
+            if !prefix.is_empty() {
+                if let Some(toml_value) = value_to_toml(leaf) {
+                    out.insert(prefix.to_owned(), toml_value);
+                }
+            }
+        }
+    }
+}
+
+/// Load the file, then apply prefixes from lowest to highest precedence,
+/// returning the effective configuration alongside provenance metadata and
+/// non-fatal diagnostics.
+pub(super) fn load_with_diagnostics(
     path: Option<PathBuf>,
     env_prefixes: &[&str],
-) -> Result<ZakuradConfig, BoxError> {
+) -> Result<LoadedConfig, BoxError> {
     let mut values = Value::Table(BTreeMap::new());
+    let mut file_entries = None;
+    let mut file_config_version = None;
     if let Some(path) = path {
         let path = resolve_config_file(path)?;
         let bytes = fs::read(&path).map_err(|source| LoadError::Read {
@@ -94,28 +162,78 @@ pub(super) fn load(
         })?;
         // Match the previous loader's BOM handling and UTF-8 replacement.
         let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
-        let table = toml::from_str::<toml::Table>(&text)
-            .map_err(|source| LoadError::Parse { path, source })?;
+        let table = toml::from_str::<toml::Table>(&text).map_err(|source| LoadError::Parse {
+            path: path.clone(),
+            source,
+        })?;
+        if let Some(raw_version) = table.get("config_version") {
+            if !raw_version.is_str() {
+                return Err(LoadError::InvalidConfigVersion {
+                    path,
+                    message: "config_version must be a SemVer string".to_owned(),
+                }
+                .into());
+            }
+        }
         for (key, value) in table {
             insert_override(&mut values, &key, Value::from(value))?;
         }
+        if let Value::Table(root) = &values {
+            if let Some(version_value) = root.get("config_version") {
+                match version_value {
+                    Value::String(raw) => {
+                        let parsed = semver::Version::parse(raw).map_err(|error| {
+                            LoadError::InvalidConfigVersion {
+                                path: path.clone(),
+                                message: format!("invalid config_version {raw:?}: {error}"),
+                            }
+                        })?;
+                        file_config_version = Some(parsed);
+                    }
+                    _ => {
+                        return Err(LoadError::InvalidConfigVersion {
+                            path,
+                            message: "config_version must be a SemVer string".to_owned(),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+        let mut entries = BTreeMap::new();
+        flatten_value(&values, "", &mut entries);
+        file_entries = Some(entries);
     }
 
-    for prefix in env_prefixes {
+    let mut env_entries: BTreeMap<String, Vec<migrations::EnvEntry>> = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for (prefix_index, prefix) in env_prefixes.iter().enumerate() {
+        // File entries carry rank 0; env prefixes carry 1-based precedence ranks
+        // matching their application order.
+        let prefix_rank = prefix_index + 1;
         let prefix_pattern = format!("{prefix}_");
-        let mut overrides = BTreeMap::new();
+        let mut matched_vars = Vec::new();
         for (key, value) in std::env::vars_os() {
             // Such names cannot identify our configuration fields. Inspect
             // values only after prefix filtering, so unrelated OS strings are
             // harmless even when they are not Unicode.
-            let Ok(key) = key.into_string() else {
+            let Ok(raw_name) = key.into_string() else {
                 continue;
             };
-            if let Some(key) = key.strip_prefix(&prefix_pattern) {
-                let leaf = key.rsplit("__").next().unwrap_or(key);
+            if let Some(stripped) = raw_name.strip_prefix(&prefix_pattern) {
+                let normalized_key = stripped.to_lowercase().replace("__", ".");
+                if is_config_version_key(&normalized_key) {
+                    return Err(LoadError::Environment(format!(
+                        "Environment variable '{raw_name}' cannot set 'config_version': \
+                         config_version is file-only provenance metadata recording which \
+                         zakurad release generated a configuration file."
+                    ))
+                    .into());
+                }
+                let leaf = stripped.rsplit("__").next().unwrap_or(stripped);
                 if is_sensitive_leaf_key(leaf) {
                     return Err(LoadError::Environment(format!(
-                        "Environment variable '{prefix_pattern}{key}' contains sensitive key \
+                        "Environment variable '{raw_name}' contains sensitive key \
                          '{leaf}' which cannot be overridden via environment variables. \
                          Use the configuration file instead to prevent process table exposure."
                     ))
@@ -123,25 +241,57 @@ pub(super) fn load(
                 }
                 let value = value.into_string().map_err(|_| {
                     LoadError::Environment(format!(
-                        "Environment variable '{prefix_pattern}{key}' contains non-Unicode data"
+                        "Environment variable '{raw_name}' contains non-Unicode data"
                     ))
                 })?;
-                overrides.insert(
-                    key.to_lowercase().replace("__", "."),
-                    parse_environment(value),
-                );
+                matched_vars.push((raw_name, normalized_key, value));
             }
         }
+        matched_vars.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut overrides = BTreeMap::new();
+        for (raw_name, normalized_key, raw_value) in matched_vars {
+            let parsed = parse_environment(raw_value);
+            if let Some(toml_value) = value_to_toml(&parsed) {
+                env_entries
+                    .entry(normalized_key.clone())
+                    .or_default()
+                    .push(migrations::EnvEntry {
+                        prefix_rank,
+                        raw_name,
+                        value: toml_value,
+                    });
+            }
+            overrides.insert(normalized_key, parsed);
+        }
         if prefix.starts_with("ZEBRA") && !overrides.is_empty() {
-            tracing::warn!(
-                "ZEBRA_* config environment variables are deprecated; use ZAKURA_* instead"
-            );
+            diagnostics.push(ConfigDiagnostic {
+                kind: ConfigDiagnosticKind::DeprecatedSource,
+                setting: None,
+                message:
+                    "ZEBRA_* config environment variables are deprecated; use ZAKURA_* instead"
+                        .to_owned(),
+            });
         }
         for (key, value) in overrides {
             insert_override(&mut values, &key, value)?;
         }
     }
-    Ok(ZakuradConfig::deserialize(ConfigValue(values))?)
+
+    let config = ZakuradConfig::deserialize(ConfigValue(values))?;
+    diagnostics.extend(migrations::diagnose(&migrations::DiagnosticInput {
+        config: &config,
+        file_config_version: file_config_version.as_ref(),
+        file_entries: file_entries.as_ref(),
+        env_entries: &env_entries,
+    }));
+    migrations::sort_diagnostics(&mut diagnostics);
+
+    Ok(LoadedConfig {
+        config,
+        config_version: file_config_version,
+        diagnostics,
+    })
 }
 
 /// Insert a legacy source path, including dotted keys and array indexes.

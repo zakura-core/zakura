@@ -682,6 +682,13 @@ fn valid_generated_config(command: &str, expect_stdout_line_contains: &str) -> R
 
     output.stdout_line_contains(expect_stdout_line_contains)?;
 
+    let stderr = String::from_utf8_lossy(&output.output.stderr);
+    assert_with_context!(
+        !stderr.contains("warning:"),
+        &output,
+        "generated config must not emit startup warnings to stderr"
+    );
+
     // [Note on port conflict](#Note on port conflict)
     output.assert_was_killed().wrap_err("Possible port or cache conflict. Are there other acceptance test, zakurad, or zcashd processes running?")?;
 
@@ -784,10 +791,13 @@ fn last_config_is_stored() -> Result<()> {
          \n\
          Or run: \n\
          cargo build --bin zakurad && \n\
-         zakurad generate | \n\
-         sed 's/cache_dir = \".*\"/cache_dir = \"cache_dir\"/' | \n\
-         sed 's/identity_dir = \".*\"/identity_dir = \"identity_dir\"/' > \n\
-         {}",
+         ./target/debug/zakurad generate | \n\
+         sed \"s#${{XDG_CACHE_HOME:-$HOME/.cache}}/zakura#cache_dir#g\" | \n\
+         sed \"s#$HOME/.zakura#identity_dir#g\" > \n\
+         {} \n\
+         \n\
+         Keep the fixtures of released versions. Delete the previous fixture only \n\
+         if its version was never tagged.",
         expected_config_path.display(),
         expected_config_path.display(),
     ))
@@ -913,15 +923,25 @@ fn stored_configs_work() -> Result<()> {
 
         let run_dir = testdir()?;
         let stored_config_path = config_file_full_path(config_file.path());
+        // Copy the fixture into the temporary run directory so startup in-place
+        // migrations (such as retired seed ID rewrites) never mutate committed
+        // fixtures in `tests/common/configs/`.
+        let copied_config_path = run_dir.path().join(config_file_name);
+        fs::copy(&stored_config_path, &copied_config_path).wrap_err_with(|| {
+            format!(
+                "copying stored config fixture {stored_config_path:?} to {copied_config_path:?}"
+            )
+        })?;
 
         tracing::info!(
             ?stored_config_path,
+            ?copied_config_path,
             "testing old config can be parsed by current zakurad"
         );
 
         // run zebra with stored config
         let mut child =
-            run_dir.spawn_child(args!["-c", stored_config_path.to_str().unwrap(), "start"])?;
+            run_dir.spawn_child(args!["-c", copied_config_path.to_str().unwrap(), "start"])?;
 
         let success_regexes = [
             // When logs are sent to the terminal, we see the config loading message and path.

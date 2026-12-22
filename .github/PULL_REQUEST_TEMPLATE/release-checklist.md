@@ -148,7 +148,8 @@ owner's. It never silently changes the requested tag.
 
 - [ ] Generate and commit the stored config for the new version — the
       `last_config_is_stored` acceptance test derives the expected filename
-      from the package version and fails without it:
+      from the package version and fails without it (keep historical `v*.toml`
+      fixtures in place):
 
 ```sh
 cargo build --bin zakurad &&

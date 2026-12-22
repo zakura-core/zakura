@@ -1451,13 +1451,15 @@ impl Topology {
     /// sync a committed verdict for the node's oldest pending submission,
     /// straight through its handle, without its block service. The
     /// sequencer finishes a submission that its block service never
-    /// committed, and the service still holds it. Records a failure if no
+    /// committed, and the service still holds it. The body leaves the
+    /// pipeline first, as it does before every commit block sync hears of,
+    /// so its memory lease ends with the submission. Records a failure if no
     /// submission is pending.
     pub(crate) fn dispatch_verdict(&self) {
         let Some((handle, pending)) = self.bypass_parts() else {
             return;
         };
-        let Some(event) = pending.into_iter().find_map(|request| match request {
+        let Some((token, event)) = pending.into_iter().find_map(|request| match request {
             RequestIdentity::Submit {
                 owner,
                 source,
@@ -1466,19 +1468,26 @@ impl Topology {
                 hash,
                 class,
                 ..
-            } => Some(HandleEvent::ApplyFinished {
-                owner,
-                source,
+            } => Some((
                 token,
-                height,
-                hash,
-                outcome: Verdict::Committed.outcome(owner, source, hash, class),
-            }),
+                HandleEvent::ApplyFinished {
+                    owner,
+                    source,
+                    token,
+                    height,
+                    hash,
+                    outcome: Verdict::Committed.outcome(owner, source, hash, class),
+                },
+            )),
             _ => None,
         }) else {
             self.fail("no submission is pending to finish");
             return;
         };
+        if !self.node_service().leave_pipeline(token) {
+            self.fail("the pending submission holds no body");
+            return;
+        }
         if BlockReplies::send(&handle, event).is_err() {
             self.fail("the node's reactor is gone");
         }

@@ -16,34 +16,64 @@ height until a freeze announcement assigns one, so by default nothing changes.
 This is a consensus rule. The `--reject-shielded-pool` flag and
 `mempool.reject_shielded_pools` setting are a separate, local mempool policy.
 
+## Proposed Sapling pause
+
+The [Sapling pause proposal](https://forum.zcashcommunity.com/t/proposal-to-disable-sapling-withdrawals-on-jan-12th-until-quantum-recovery-goes-live/60414)
+depends on community and miner agreement. The authors propose January 12,
+2027 and may recommend an earlier pause. Zakura has no built-in Sapling
+freeze height. Leave the setting unset until a coordinated announcement
+gives a block height for your network. Do not estimate a height from a date.
+
+NU8 already prevents net deposits into Sapling. Until the freeze height,
+the usual withdrawal rules apply. Starting with that block, Zakura rejects
+every transaction that uses Sapling, including a withdrawal to another
+pool or a transfer that leaves the Sapling balance unchanged. Transactions
+that use only Orchard, Ironwood or transparent funds keep their existing
+rules. The pause leaves existing Sapling funds in place.
+
+Mining pools, exchanges and custodians should check their payout wallets
+and older backups for Sapling funds before the pause. The proposal warns
+that some exported keys and nonstandard wallets may lack information that
+the planned recovery requires. See the proposal for wallet guidance.
+
+The proposal calls for a future network upgrade to enable quantum recovery.
+Zakura does not lift the freeze automatically at NU9. Keep the freeze in
+place until a coordinated upgrade defines the recovery rules. Removing the
+setting on your own could put your node on a different chain.
+
 ## Adopting a freeze
 
-When a freeze announcement assigns a height, set it in the `[consensus]` section
-of the config, then restart Zakura:
+When a freeze announcement assigns a height, set the affected pool's key
+to that integer in the config, then restart Zakura. For a Sapling pause,
+set only `sapling` in this table.
 
 ```toml
 [consensus.shielded_pool_freeze_heights]
-# An example height. Use the height from the freeze announcement.
-sapling = 4_000_000
+# sapling = <announced block height>
 ```
 
 The keys are `sapling`, `orchard`, and `ironwood`, and each one is optional.
-`ZAKURA_CONSENSUS__SHIELDED_POOL_FREEZE_HEIGHTS__SAPLING=4000000` sets a height
-from the environment. The heights apply to the configured network, including
+You can also set `ZAKURA_CONSENSUS__SHIELDED_POOL_FREEZE_HEIGHTS__SAPLING`
+to the announced height. The heights apply to the configured network, including
 Regtest and custom testnets.
 
-The Zakura release after the announcement builds the height in. A configured
-height equal to the built-in one is fine, so you can remove it after upgrading.
-Zakura refuses to start when a configured height:
+After the network enforces the freeze, a release can build the height in.
+You can remove a matching setting after upgrading to that release.
+Zakura refuses to start in any of these cases.
 
-- differs from the height built into the release;
-- is a height that a later announcement replaced;
-- is at or below the last checkpoint of the release, and the release doesn't
-  build it in. Zakura doesn't check transactions in checkpointed blocks.
+- The configured height differs from the built-in height.
+- A later announcement replaced the configured height.
+- The configured height falls at or below the last checkpoint and the release
+  lacks a built-in height for that pool. Zakura skips transaction checks in
+  checkpointed blocks.
 
 `getblockchaininfo` reports each frozen pool in `shieldedPoolFreezes`, with its
 height and whether it is `builtin` or `configured`. The field is omitted when no
 pool has a freeze height.
+
+Before activation, check that `shieldedPoolFreezes.sapling.height` matches
+the announcement on each node that verifies blocks or serves mining templates.
+The field reports the configured schedule even before the pause starts.
 
 ## What changes at the freeze height
 

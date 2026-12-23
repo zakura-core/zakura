@@ -22,6 +22,6 @@ pub(crate) use action::ActionEncoding;
 pub use commitment::ValueCommitment;
 pub use note::{EncryptedNote, Nullifier, WrappedNoteKey};
 pub use shielded_data::{
-    AuthorizedAction, Flags, OpaquePayloadError, OpaquePayloads, ShieldedData,
-    MAX_OPAQUE_PAYLOAD_LEN,
+    AuthorizedAction, Flags, OpaquePayloadError, OpaquePayloads, PayloadCountMismatch,
+    ShieldedData, MAX_OPAQUE_PAYLOAD_LEN,
 };

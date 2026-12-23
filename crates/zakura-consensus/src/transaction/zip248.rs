@@ -13,7 +13,10 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     parameters::{subsidy::SubsidyError, NetworkUpgrade},
     transaction::{
-        v7::{BundleKind, RuleCheckError, TransactionRuleError, V7Fields, ValueDeltas},
+        v7::{
+            BundleKind, IronwoodVariant, RuleCheckError, TransactionRuleError, V7Fields,
+            ValueDeltas,
+        },
         Transaction,
     },
     transparent,
@@ -47,9 +50,10 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Coinbase
         | BundleKind::Sapling
         | BundleKind::Orchard
-        | BundleKind::Ironwood
+        | BundleKind::Ironwood(IronwoodVariant::Base)
         | BundleKind::Fee
         | BundleKind::Nsm => Some(NetworkUpgrade::Nu8),
+        BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => None,
     }
 }
 
@@ -319,6 +323,14 @@ mod tests {
         block::Height,
         transaction::{v7::V7Fields, LockTime},
     };
+
+    #[test]
+    fn opaque_payloads_have_no_activation() {
+        let payloads = BundleKind::Ironwood(IronwoodVariant::OpaquePayloads);
+        assert_eq!(activation(payloads), None);
+        assert!(!is_active(payloads, NetworkUpgrade::Nu8));
+        assert!(!is_active(payloads, NetworkUpgrade::Nu9));
+    }
 
     fn pq_output(value: u64) -> transparent::PqOutput {
         transparent::PqOutput {

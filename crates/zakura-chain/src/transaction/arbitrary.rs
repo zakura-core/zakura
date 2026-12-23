@@ -190,8 +190,38 @@ impl Transaction {
     /// Default strategies never generate v7 transactions, so this is not tied to a
     /// ledger state.
     ///
+    /// The Ironwood bundle, when present, is either variant: a transaction with the
+    /// opaque payload variant is in NU9, which activates it, and any other is in NU8 or NU9.
+    /// [`Self::v7_ironwood_opaque_payloads_strategy`] always generates the opaque payload variant.
+    ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_strategy() -> BoxedStrategy<Self> {
+        Self::v7_strategy_with_ironwood(
+            option::of(prop_oneof![
+                v7_ironwood_strategy().boxed(),
+                v7_ironwood_opaque_payload_bundle_strategy(),
+            ])
+            .boxed(),
+        )
+    }
+
+    /// Generate a proptest strategy for V7 transactions as [`Self::v7_strategy`] does,
+    /// whose Ironwood bundle is always present and is the opaque payload variant: each of its
+    /// actions has an opaque payload, all of one length from 0 to
+    /// [`orchard::MAX_OPAQUE_PAYLOAD_LEN`] bytes.
+    pub fn v7_ironwood_opaque_payloads_strategy() -> BoxedStrategy<Self> {
+        Self::v7_strategy_with_ironwood(
+            v7_ironwood_opaque_payload_bundle_strategy()
+                .prop_map(Some)
+                .boxed(),
+        )
+    }
+
+    /// Generates V7 transactions as [`Self::v7_strategy`] describes, with an Ironwood
+    /// bundle from `ironwood`.
+    fn v7_strategy_with_ironwood(
+        ironwood: BoxedStrategy<Option<orchard::ShieldedData>>,
+    ) -> BoxedStrategy<Self> {
         let prevout_input = (
             any::<transparent::OutPoint>(),
             any::<transparent::Script>(),
@@ -204,13 +234,6 @@ impl Transaction {
                     sequence,
                 },
             );
-        let ironwood = (any::<orchard::ShieldedData>(), any::<bool>()).prop_map(
-            |(mut data, cross_address)| {
-                data.flags
-                    .set(orchard::Flags::ENABLE_CROSS_ADDRESS, cross_address);
-                data
-            },
-        );
         (
             any::<LockTime>(),
             // zcash_primitives rejects a v7 expiry height above the ZIP 203 range when
@@ -220,8 +243,9 @@ impl Transaction {
             vec(any::<transparent::Output>(), 0..MAX_ARBITRARY_ITEMS),
             option::of(any::<sapling::ShieldedData<sapling::SharedAnchor>>()),
             option::of(any::<orchard::ShieldedData>()),
-            option::of(ironwood),
+            ironwood,
             v7_fields_strategy(),
+            any::<bool>(),
         )
             .prop_map(
                 |(
@@ -233,6 +257,7 @@ impl Transaction {
                     mut orchard_shielded_data,
                     mut ironwood_shielded_data,
                     mut v7_fields,
+                    in_nu9,
                 )| {
                     // Fit the parts to the ZIP 248 bundle-local rules, which zcash_primitives
                     // checks when decoding: a coinbase transaction spends nothing, and a
@@ -259,8 +284,17 @@ impl Transaction {
                     } else {
                         lock_time
                     };
+                    // zcash_primitives decodes the opaque payload variant only from NU9.
+                    let has_opaque_payloads = ironwood_shielded_data
+                        .as_ref()
+                        .is_some_and(|data| data.opaque_payloads().is_some());
+                    let network_upgrade = if has_opaque_payloads || in_nu9 {
+                        NetworkUpgrade::Nu9
+                    } else {
+                        NetworkUpgrade::Nu8
+                    };
                     Transaction::V7 {
-                        network_upgrade: NetworkUpgrade::Nu8,
+                        network_upgrade,
                         lock_time,
                         expiry_height,
                         inputs,
@@ -964,6 +998,34 @@ impl Arbitrary for VerifiedUnminedTx {
 }
 
 // Utility functions
+
+/// Generates a v7 Ironwood bundle of the opaque payload variant: [`v7_ironwood_strategy`]'s
+/// bundle with an opaque payload for each action, all of one length.
+fn v7_ironwood_opaque_payload_bundle_strategy() -> BoxedStrategy<orchard::ShieldedData> {
+    v7_ironwood_strategy()
+        .prop_flat_map(|data| {
+            let actions = data.actions.len();
+            (
+                Just(data),
+                orchard::OpaquePayloads::arbitrary_for_actions(actions),
+            )
+        })
+        .prop_map(|(data, opaque_payloads)| {
+            data.with_opaque_payloads(opaque_payloads)
+                .expect("the strategy makes one opaque payload per action")
+        })
+        .boxed()
+}
+
+/// Generates variant 0 Ironwood bundles for v7 transactions, which may set the
+/// cross-address flag.
+fn v7_ironwood_strategy() -> impl Strategy<Value = orchard::ShieldedData> {
+    (any::<orchard::ShieldedData>(), any::<bool>()).prop_map(|(mut data, cross_address)| {
+        data.flags
+            .set(orchard::Flags::ENABLE_CROSS_ADDRESS, cross_address);
+        data
+    })
+}
 
 /// Generates the v7-only value pool deltas and an optional valid coinbase bundle.
 fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {

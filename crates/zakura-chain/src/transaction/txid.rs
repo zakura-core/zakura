@@ -20,8 +20,14 @@ impl<'a> TxIdBuilder<'a> {
         TxIdBuilder { trans }
     }
 
-    /// Compute the Transaction ID for the previously specified transaction.
+    /// Compute the Transaction ID for the previously specified transaction, or return
+    /// `None` if it has no encoding.
     pub(super) fn txid(self) -> Option<Hash> {
+        // The v5 to v7 IDs hash parts of the transaction rather than its encoding, so
+        // they would give an unencodable opaque payload shape the ID of another value.
+        if !self.trans.opaque_payloads_are_encodable() {
+            return None;
+        }
         match self.trans {
             Transaction::V1 { .. }
             | Transaction::V2 { .. }

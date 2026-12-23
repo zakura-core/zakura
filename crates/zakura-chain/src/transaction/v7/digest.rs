@@ -13,7 +13,7 @@ use blake2b_simd::State;
 
 use crate::{
     orchard,
-    serialization::ZcashSerialize,
+    serialization::{CompactSizeMessage, ZcashSerialize},
     transaction::serialize::header_field,
     transaction::zip244::{
         self, finalize_node_hash, hasher, BundleCommitmentFormat, HashWriter, Zip244Version,
@@ -23,7 +23,7 @@ use crate::{
 
 use super::{
     codec::{self, Pool, V7_VERSION_GROUP_ID},
-    registry::BundleKind,
+    registry::{BundleKind, IronwoodVariant},
     V7Ref,
 };
 
@@ -44,6 +44,11 @@ const SAPLING_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdSaplingH_v7";
 const ORCHARD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdOrchardH_v7";
 /// T.3.4 `ironwood_effects_digest`.
 const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
+/// `ironwood_opaque_payloads_digest`, the last input to T.3.4 for the opaque payload variant of the
+/// Ironwood bundle. It hashes the payload length and the hash of each payload.
+const IRONWOOD_OPAQUE_PAYLOADS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnPaylList";
+/// The hash of one opaque payload, an input to `ironwood_opaque_payloads_digest`.
+const IRONWOOD_OPAQUE_PAYLOAD_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnPaylLeaf";
 /// `pq_effects_digest`, the last input to T.3.0 `transparent_effects_digest`. It hashes
 /// the post-quantum (PQ) part of the transparent effecting data as it is encoded, from
 /// the PQ input count to the last PQ output. PQ inputs and outputs are not in ZIP 248
@@ -116,7 +121,7 @@ impl V7Ref<'_> {
     /// T.2 `value_pool_deltas_digest`.
     fn value_pool_deltas_digest(&self) -> [u8; 32] {
         let mut h = hasher(VALUE_POOL_DELTAS_PERSONALIZATION);
-        for (bundle, value) in self.pool_deltas().nonzero() {
+        for (bundle, value) in self.pool_deltas().nonzero(self.ironwood_variant()) {
             write_bundle_id(&mut h, bundle);
             h.update(&value.zatoshis().to_le_bytes());
         }
@@ -241,7 +246,8 @@ impl V7Ref<'_> {
     }
 }
 
-/// T.3.3 and T.3.4: the ZIP 229 action digests of the bundle's pool, and its flags.
+/// T.3.3 and T.3.4: the ZIP 229 action digests of the bundle's pool, and its flags. The
+/// opaque payload variant of the Ironwood bundle appends `ironwood_opaque_payloads_digest`.
 fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32] {
     // ZIP 248 keeps each pool's v6 action-level personalizations.
     let (personalization, format) = match pool {
@@ -249,8 +255,11 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
             ORCHARD_EFFECTS_PERSONALIZATION,
             BundleCommitmentFormat::OrchardV6,
         ),
-        Pool::Ironwood => (
-            IRONWOOD_EFFECTS_PERSONALIZATION,
+        Pool::Ironwood(variant) => (
+            match variant {
+                IronwoodVariant::Base => IRONWOOD_EFFECTS_PERSONALIZATION,
+                IronwoodVariant::OpaquePayloads => b"ZTxIdIrnV2Effect",
+            },
             BundleCommitmentFormat::IronwoodV6,
         ),
     };
@@ -259,15 +268,45 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
         h.update(digest.as_bytes());
     }
     h.update(&[bundle.flags.bits()]);
+    if pool == Pool::Ironwood(IronwoodVariant::OpaquePayloads) {
+        h.update(&ironwood_opaque_payloads_digest(bundle.opaque_payloads().expect(
+            "`IronwoodVariant::of` gives the opaque payload variant only to a bundle with opaque payloads",
+        )));
+    }
+    finalize_node_hash(h)
+}
+
+/// `ironwood_opaque_payloads_digest`: the payload length `opaquePayloadLen` as a `compactSize`, then
+/// the hash of each action's opaque payload, in action order, with no count.
+/// At length zero each action still contributes the hash of the empty byte string.
+pub(super) fn ironwood_opaque_payloads_digest(
+    opaque_payloads: &orchard::OpaquePayloads,
+) -> [u8; 32] {
+    let mut h = hasher(IRONWOOD_OPAQUE_PAYLOADS_PERSONALIZATION);
+    CompactSizeMessage::try_from(opaque_payloads.payload_len())
+        .expect("the payload length is at most MAX_OPAQUE_PAYLOAD_LEN, which fits in a compactSize")
+        .zcash_serialize(&mut HashWriter(&mut h))
+        .expect("hashing cannot fail");
+    for payload in opaque_payloads.payloads() {
+        h.update(&ironwood_opaque_payload_hash(payload));
+    }
+    finalize_node_hash(h)
+}
+
+/// The hash of one opaque payload, its bytes without a length.
+pub(super) fn ironwood_opaque_payload_hash(payload: &[u8]) -> [u8; 32] {
+    let mut h = hasher(IRONWOOD_OPAQUE_PAYLOAD_PERSONALIZATION);
+    h.update(payload);
     finalize_node_hash(h)
 }
 
 /// A.1.3 and A.1.4: the anchor, the proof bytes without their length prefix (as in
 /// ZIP 244), and each signature in its field encoding, which includes `sighashInfo`.
 fn orchard_auth_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32] {
+    // Both Ironwood variants have the same authorizing data.
     let mut h = hasher(match pool {
         Pool::Orchard => ORCHARD_AUTH_PERSONALIZATION,
-        Pool::Ironwood => IRONWOOD_AUTH_PERSONALIZATION,
+        Pool::Ironwood(_) => IRONWOOD_AUTH_PERSONALIZATION,
     });
     h.update(&<[u8; 32]>::from(bundle.shared_anchor));
     h.update(&bundle.proof.0);

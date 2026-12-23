@@ -647,10 +647,15 @@ fn v4_signature_hash(
 ///
 /// # Panics
 ///
-/// If passed a pre-v5 transaction.
+/// If passed a pre-v5 transaction, or one whose Ironwood opaque payloads cannot be
+/// encoded.
 ///
 /// [ZIP-244]: https://zips.z.cash/zip-0244
 pub(crate) fn auth_digest(tx: &Transaction) -> AuthDigest {
+    assert!(
+        tx.opaque_payloads_are_encodable(),
+        "transactions with Ironwood opaque payloads that cannot be encoded have no digests",
+    );
     // ZIP 248 v7 digests are always native.
     if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
         return v7.authorizing_digest();
@@ -681,8 +686,13 @@ pub(crate) fn auth_digest(tx: &Transaction) -> AuthDigest {
 ///
 /// # Panics
 ///
-/// If passed a pre-v5 transaction.
+/// If passed a pre-v5 transaction, or one whose Ironwood opaque payloads cannot be
+/// encoded.
 pub(crate) fn txid_and_auth_digest(tx: &Transaction) -> (Hash, AuthDigest) {
+    assert!(
+        tx.opaque_payloads_are_encodable(),
+        "transactions with Ironwood opaque payloads that cannot be encoded have no digests",
+    );
     // ZIP 248 v7 digests are always native.
     if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
         return (v7.txid(), v7.authorizing_digest());

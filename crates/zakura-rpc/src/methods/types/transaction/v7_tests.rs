@@ -282,58 +282,33 @@ fn v7_opaque_payload_transaction_object() {
     }
 
     let network = nu9_network();
-    for inactive in [
-        transaction_json(tx.clone()),
-        transaction_json_at(tx.clone(), &network, Height(999)),
-    ] {
-        assert!(inactive["ironwood"]["actions"][0]
-            .get("opaquePayload")
-            .is_none());
-    }
-
-    // A mempool entry has a candidate height, but no mined height in the response.
-    for (height, active) in [
-        (None, false),
-        (Some(Height(999)), false),
-        (Some(Height(1_000)), true),
-    ] {
+    // A rollback or a dropped side chain can leave the RPC without a current
+    // height. The payloads still belong to the transaction it already fetched.
+    for block_hash in [None, Some(zakura_chain::block::Hash([2; 32]))] {
         let object = TransactionObject::from_transaction(
             tx.clone(),
-            height,
+            None,
             None,
             &network,
             None,
-            None,
+            block_hash,
             Some(false),
             tx.hash(),
         );
-        let side = TransactionObject::from_transaction(
-            tx.clone(),
-            height,
-            None,
-            &network,
-            None,
-            Some(zakura_chain::block::Hash([2; 32])),
-            Some(false),
-            tx.hash(),
-        );
-        let side = serde_json::to_value(side).expect("the side-chain response serializes");
-        assert_eq!(side["height"], -1);
-        assert_eq!(
-            side["ironwood"]["actions"][0]
-                .get("opaquePayload")
-                .is_some(),
-            active
-        );
-        let unmined = serde_json::to_value(object).expect("the mempool response serializes");
-        assert!(unmined.get("height").is_none());
-        assert_eq!(
-            unmined["ironwood"]["actions"][0]
-                .get("opaquePayload")
-                .is_some(),
-            active
-        );
+        let json = serde_json::to_value(object).expect("the response serializes");
+        if block_hash.is_some() {
+            assert_eq!(json["height"], -1);
+        } else {
+            assert!(json.get("height").is_none());
+        }
+        assert_eq!(json["ironwood"]["actions"][0]["opaquePayload"], "cafef00d");
+        assert_eq!(json["ironwood"]["actions"][1]["opaquePayload"], "deadbeef");
     }
+    let before_activation = transaction_json_at(tx.clone(), &network, Height(999));
+    assert_eq!(
+        before_activation["ironwood"]["actions"][0]["opaquePayload"],
+        "cafef00d"
+    );
     let mut json = transaction_json_at(tx, &network, Height(1_000));
     let actions = &json["ironwood"]["actions"];
     assert_eq!(actions[0]["opaquePayload"], "cafef00d");

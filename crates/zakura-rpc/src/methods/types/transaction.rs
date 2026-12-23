@@ -1761,9 +1761,13 @@ impl Orchard {
     fn from_ironwood_shielded_data(
         shielded_data: &orchard::ShieldedData,
         value_balance: Amount<NegativeAllowed>,
-        payloads: Option<&orchard::OpaquePayloads>,
     ) -> Self {
-        Self::from_shielded_data(Some(shielded_data), value_balance, true, payloads)
+        Self::from_shielded_data(
+            Some(shielded_data),
+            value_balance,
+            true,
+            shielded_data.opaque_payloads(),
+        )
     }
 
     fn from_shielded_data(
@@ -2144,12 +2148,6 @@ impl TransactionObject {
                 Orchard::from_ironwood_shielded_data(
                     ironwood_shielded_data,
                     tx.ironwood_value_balance().ironwood_amount(),
-                    ironwood_shielded_data.opaque_payloads().filter(|_| {
-                        tx.network_upgrade() >= Some(NetworkUpgrade::Nu9)
-                            && height.is_some_and(|height| {
-                                NetworkUpgrade::current(network, height) >= NetworkUpgrade::Nu9
-                            })
-                    }),
                 )
             }),
             value_pool_deltas: tx.value_pool_deltas().map(|deltas| {

@@ -14,8 +14,7 @@ use zakura_state::constants::MAX_BLOCK_REORG_HEIGHT;
 
 use super::{
     wallet::{
-        ironwood_transfer, Fee, IronwoodKey, IronwoodTree, OwnedNote, Payment, RequestedPayloads,
-        Source, Variant,
+        ironwood_transfer, Fee, IronwoodKey, IronwoodTree, OwnedNote, Payment, Source, Variant,
     },
     *,
 };
@@ -223,16 +222,14 @@ impl PayloadChain {
         Ok(built)
     }
 
-    /// Checks that the node serves `built` with the bytes Common built and the opaque payloads
-    /// payloads the builder was asked for.
+    /// Checks the transaction bytes and verbose Ironwood actions against Common's output.
     async fn assert_reads_back(&self, built: &CommonBuilt) -> Result<()> {
         assert_reads_back(&self.node, built).await
     }
 }
 
-/// Checks that `node` serves `built` with the bytes Common built, and the opaque payloads
-/// Common built in action order in the verbose output, which are the payloads the builder
-/// was asked for, all of one length. Actions of variant 0 have no opaque payloads key.
+/// Checks the raw bytes and every action in order, including padding. Variant 0 must
+/// omit the opaque payload key entirely.
 async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
     let hash = built.tx.hash();
     let raw = node
@@ -249,16 +246,12 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
         .as_array()
         .ok_or_else(|| eyre!("{hash} has Ironwood actions"))?;
     let variant = value_pool_variant(&json, IRONWOOD)?;
-    match (built.opaque_payloads(), &built.requested_opaque_payloads) {
-        (Some(fields), Some(requested)) => {
+    assert_eq!(actions.len(), built.tx.ironwood_actions().count());
+    match built.opaque_payloads() {
+        Some(fields) => {
             assert_eq!(variant, 2, "{hash} has the opaque payload variant");
-            assert_fields_follow_request(&fields, requested);
-            assert_eq!(actions.len(), fields.len());
-            assert!(
-                fields.iter().all(|field| field.len() == fields[0].len()),
-                "the payloads of {hash} have one length",
-            );
-            for (index, (action, field)) in actions.iter().zip(&fields).enumerate() {
+            assert_eq!(actions.len(), fields.payload_count());
+            for (index, (action, field)) in actions.iter().zip(fields.payloads()).enumerate() {
                 assert_eq!(
                     action["opaquePayload"].as_str(),
                     Some(hex::encode(field).as_str()),
@@ -266,7 +259,7 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
                 );
             }
         }
-        (None, None) => {
+        None => {
             assert_eq!(variant, 0, "{hash} has Ironwood variant 0");
             assert!(
                 actions
@@ -275,36 +268,8 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
                 "the actions of {hash} have no opaque payloads",
             );
         }
-        (fields, requested) => {
-            return Err(eyre!(
-                "{hash} was built with opaque payloads {} but asked for {}",
-                fields.is_some(),
-                requested.is_some(),
-            ))
-        }
     }
     Ok(())
-}
-
-/// Checks that `fields`, in action order, hold each requested payment payload once and
-/// filler of the requested length in every other action. The builder shuffles the
-/// actions, so the payments' payloads can be in any order.
-fn assert_fields_follow_request(fields: &[Vec<u8>], requested: &RequestedPayloads) {
-    let mut unmatched: Vec<&Vec<u8>> = fields.iter().collect();
-    for (index, payload) in requested.payments.iter().enumerate() {
-        let position = unmatched
-            .iter()
-            .position(|field| *field == payload)
-            .unwrap_or_else(|| panic!("payment {index}'s payload is in an action"));
-        unmatched.swap_remove(position);
-    }
-    for field in unmatched {
-        assert_eq!(
-            field.len(),
-            requested.payload_len,
-            "a non-payment payload has the requested length"
-        );
-    }
 }
 
 /// Returns the `bundleVariant` of the value pool delta of `bundle_type` in `json`.
@@ -631,13 +596,6 @@ pub(crate) async fn opaque_payload_variant_is_mined_and_read_back_after_nu9_test
                 chain.mine_directly(&[&built.tx]).await?;
             }
             chain.assert_reads_back(built).await?;
-            let fields = built
-                .opaque_payloads()
-                .ok_or_else(|| eyre!("the transaction has opaque payloads"))?;
-            assert!(
-                fields.iter().all(|field| field.len() == len),
-                "every payload of the transaction has {len} bytes"
-            );
         }
 
         // The valid transaction it was made from is still accepted and mined.
@@ -765,7 +723,7 @@ pub(crate) async fn block_mixes_opaque_payloads_base_and_transparent_transaction
         let opaque_payloads_bytes: Vec<usize> = built
             .iter()
             .filter_map(CommonBuilt::opaque_payloads)
-            .map(|payloads| payloads.iter().map(Vec::len).sum())
+            .map(|payloads| payloads.payloads().map(<[u8]>::len).sum())
             .collect();
         let sizes: Vec<usize> = txs
             .iter()

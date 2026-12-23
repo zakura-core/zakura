@@ -12,7 +12,7 @@ use eyre::{eyre, Result};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
     builder::opaque_payloads::{FillerPayload, OutputPayloads},
-    bundle::opaque_payloads::{OpaquePayload, OpaquePayloadLen},
+    bundle::opaque_payloads::{OpaquePayload, OpaquePayloadLen, OpaquePayloads},
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     tree::MerkleHashOrchard,
     Note,
@@ -186,18 +186,7 @@ pub(crate) struct CommonBuilt {
     pub common_bytes: Vec<u8>,
     pub common_txid: [u8; 32],
     pub common_auth_digest: [u8; 32],
-    /// The opaque payloads the builder was asked for, or `None` for variant 0.
-    pub requested_opaque_payloads: Option<RequestedPayloads>,
     result: BuildResult,
-}
-
-/// The opaque payloads a transfer asked the builder for.
-pub(crate) struct RequestedPayloads {
-    /// Each payment's payload, in the order the payments were added.
-    pub payments: Vec<Vec<u8>>,
-    /// The length of every payload. Each action that pays no requested output gets random
-    /// bytes of this length.
-    pub payload_len: usize,
 }
 
 impl CommonBuilt {
@@ -213,7 +202,6 @@ impl CommonBuilt {
                 .auth_commitment()
                 .as_bytes()
                 .try_into()?,
-            requested_opaque_payloads: None,
             result,
         })
     }
@@ -866,20 +854,34 @@ pub(crate) fn ironwood_transfer(
             Source::Coin(_) => None,
         })
         .collect();
-    let mut built = build_with(
+    let built = build_with(
         builder,
         &signing_set,
         &spend_keys,
         &fixed::FeeRule::non_standard(zatoshis(fee)?),
     )?;
-    if let Variant::OpaquePayloads(payload_len) = variant {
-        built.requested_opaque_payloads = Some(RequestedPayloads {
-            payments: payments
-                .iter()
-                .map(|payment| payment.payload.clone())
-                .collect(),
-            payload_len: *payload_len,
-        });
+    match variant {
+        Variant::Base => assert!(built.opaque_payloads().is_none()),
+        Variant::OpaquePayloads(len) => {
+            let fields = built
+                .opaque_payloads()
+                .ok_or_else(|| eyre!("expected Ironwood opaque payloads"))?;
+            assert!(fields.payloads().all(|field| field.len() == *len));
+
+            // Common shuffles outputs. Follow each payment to its action so a swap
+            // with another payment or a padding action cannot pass unnoticed.
+            let meta = built.result.ironwood_meta();
+            for (index, payment) in payments.iter().enumerate() {
+                let action = meta
+                    .output_action_index(index)
+                    .ok_or_else(|| eyre!("no action for payment {index}"))?;
+                assert_eq!(
+                    fields.payload(action),
+                    Some(payment.payload.as_slice()),
+                    "payment {index} must carry its payload in action {action}",
+                );
+            }
+        }
     }
     Ok(built)
 }
@@ -887,12 +889,11 @@ pub(crate) fn ironwood_transfer(
 impl CommonBuilt {
     /// The opaque payloads of the Ironwood bundle Common built, in action order, or
     /// `None` for variant 0.
-    pub fn opaque_payloads(&self) -> Option<Vec<Vec<u8>>> {
+    pub fn opaque_payloads(&self) -> Option<&OpaquePayloads> {
         self.result
             .transaction()
             .ironwood_bundle()?
             .opaque_payloads()
-            .map(|opaque_payloads| opaque_payloads.payloads().map(<[u8]>::to_vec).collect())
     }
 }
 

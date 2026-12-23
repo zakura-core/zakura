@@ -1,8 +1,7 @@
 //! The opaque payload variant of the Ironwood bundle, `(bundleType 4, bundleVariant 2)`: its
 //! encoding, digests and signature digests, as this node computes them.
 //!
-//! Its effecting data is variant 0's followed by one `compactSize` payload length,
-//! `opaquePayloadLen`, and one payload of exactly that length per action. Apart from
+//! Its effecting data appends one 1,600-byte payload per Action. Apart from
 //! [`common_agrees_with_the_opaque_payloads_digest_known_answers`], these tests use only this
 //! node's decoder, encoder, digests and signature digests.
 
@@ -11,7 +10,7 @@ use std::sync::Arc;
 use proptest::prelude::*;
 
 use crate::{
-    orchard::{self, OpaquePayloadError, OpaquePayloads, MAX_OPAQUE_PAYLOAD_LEN},
+    orchard::{self, OpaquePayloadError, OpaquePayloads, OPAQUE_PAYLOAD_LEN},
     parameters::NetworkUpgrade,
     primitives::Halo2Proof,
     serialization::{SerializationError, ZcashSerialize},
@@ -30,30 +29,13 @@ use super::{
         registry::{BundleKind, IronwoodVariant},
         ShieldedBundle, V7Ref, V7SighashCache,
     },
-    common_read, compact_size, decode, encode, previous_output, usize_to_u64,
+    common_read, decode, encode, previous_output,
     vectors::{TestVector, TEST_VECTORS},
     Envelope,
 };
 
 /// The Ironwood bundle type.
 const IRONWOOD: u64 = 4;
-
-/// The payload lengths that the round trip covers: the ends of the range, both sides of
-/// the one-byte `compactSize` limit and of the first fee chunk, and several larger lengths.
-const LENGTHS: [usize; 12] = [
-    0,
-    1,
-    32,
-    252,
-    253,
-    499,
-    500,
-    501,
-    1088,
-    1120,
-    1568,
-    MAX_OPAQUE_PAYLOAD_LEN,
-];
 
 /// The first known-answer vector with an Ironwood bundle, which is not a coinbase
 /// transaction.
@@ -147,13 +129,13 @@ fn ironwood_entries(bytes: &[u8]) -> Vec<(&'static str, u64, Vec<u8>)> {
 }
 
 /// The opaque payloads part of the effecting data of `tx`'s Ironwood bundle, built by hand: the
-/// payload length as a `compactSize`, then the payloads with no length of their own.
+/// payloads follow one another directly.
 fn opaque_payload_encoding(tx: &Transaction) -> Vec<u8> {
     let opaque_payloads = tx
         .ironwood_shielded_data()
         .and_then(orchard::ShieldedData::opaque_payloads)
         .expect("the bundle has opaque payloads");
-    let mut bytes = compact_size(usize_to_u64(opaque_payloads.payload_len()));
+    let mut bytes = Vec::new();
     for payload in opaque_payloads.payloads() {
         bytes.extend_from_slice(payload);
     }
@@ -169,7 +151,7 @@ fn assert_round_trips(actions: usize, payload_len: usize) {
     assert_eq!(tx.zcash_serialized_size(), bytes.len(), "{case}");
 
     // Every Ironwood entry names variant 2. The effecting data is variant 0's followed by
-    // the payload length and the payloads, and the authorizing data is variant 0's.
+    // the payloads, and the authorizing data is variant 0's.
     let base = encode(&transaction(actions, None));
     let base_entries = ironwood_entries(&base);
     let entries = ironwood_entries(&bytes);
@@ -187,12 +169,10 @@ fn assert_round_trips(actions: usize, payload_len: usize) {
 }
 
 #[test]
-fn each_payload_length_round_trips() {
+fn fixed_payloads_round_trip() {
     let _init_guard = zakura_test::init();
-    for len in LENGTHS {
-        assert_round_trips(1, len);
-        assert_round_trips(3, len);
-    }
+    assert_round_trips(1, 1600);
+    assert_round_trips(3, 1600);
 }
 
 #[test]
@@ -201,8 +181,7 @@ fn the_variant_follows_the_opaque_payloads() {
     let opaque_payload_variant = BundleKind::Ironwood(IronwoodVariant::OpaquePayloads);
     for (payload_len, kind) in [
         (None, BundleKind::Ironwood(IronwoodVariant::Base)),
-        (Some(0), opaque_payload_variant),
-        (Some(32), opaque_payload_variant),
+        (Some(1600), opaque_payload_variant),
     ] {
         let tx = transaction(1, payload_len);
         assert!(tx.v7_bundles().contains(&kind), "{kind:?}");
@@ -253,8 +232,7 @@ fn ironwood_auth_digest(tx: &Transaction) -> [u8; 32] {
 fn digests_commit_to_the_variant_and_the_opaque_payloads() {
     let _init_guard = zakura_test::init();
     let base = transaction(3, None);
-    let empty = transaction(3, Some(0));
-    let with_opaque_payloads = transaction(3, Some(1088));
+    let with_opaque_payloads = transaction(3, Some(1600));
     let mut changed = with_opaque_payloads.clone();
     let ironwood = ironwood_mut(&mut changed);
     let mut changed_payloads: Vec<Vec<u8>> = ironwood
@@ -263,15 +241,13 @@ fn digests_commit_to_the_variant_and_the_opaque_payloads() {
         .payloads()
         .map(<[u8]>::to_vec)
         .collect();
-    changed_payloads[2][1087] ^= 1;
+    changed_payloads[2][1599] ^= 1;
     set_payloads(
         ironwood,
         OpaquePayloads::from_payloads(changed_payloads).expect("same lengths"),
     );
 
     // The variant and every opaque payload byte change the transaction identifier.
-    assert_ne!(base.hash(), empty.hash());
-    assert_ne!(empty.hash(), with_opaque_payloads.hash());
     assert_ne!(base.hash(), with_opaque_payloads.hash());
     assert_ne!(with_opaque_payloads.hash(), changed.hash());
 
@@ -283,19 +259,12 @@ fn digests_commit_to_the_variant_and_the_opaque_payloads() {
         ironwood_auth_digest(&with_opaque_payloads)
     );
     assert_ne!(base.auth_digest(), with_opaque_payloads.auth_digest());
-    assert_ne!(base.auth_digest(), empty.auth_digest());
-    assert_eq!(empty.auth_digest(), with_opaque_payloads.auth_digest());
     assert_eq!(with_opaque_payloads.auth_digest(), changed.auth_digest());
 
     // Every Ironwood signature digest changes with the variant and with each byte.
-    let [base_sighashes, empty_sighashes, sighashes, changed_sighashes] =
-        [&base, &empty, &with_opaque_payloads, &changed].map(ironwood_sighashes);
+    let [base_sighashes, sighashes, changed_sighashes] =
+        [&base, &with_opaque_payloads, &changed].map(ironwood_sighashes);
     for (index, digest) in sighashes.iter().enumerate() {
-        assert_ne!(
-            base_sighashes[index], empty_sighashes[index],
-            "signature {index}"
-        );
-        assert_ne!(*digest, empty_sighashes[index], "signature {index}");
         assert_ne!(*digest, base_sighashes[index], "signature {index}");
         assert_ne!(*digest, changed_sighashes[index], "signature {index}");
     }
@@ -313,10 +282,9 @@ fn blake2b_256(personalization: &[u8; 16], input: &[u8]) -> [u8; 32] {
         .expect("the hash length is 32")
 }
 
-/// `ironwood_opaque_payloads_digest` computed without this node's digest code: the payload length
-/// as a `compactSize`, followed by the hash of each payload.
-fn independent_opaque_payloads_digest(payload_len: usize, payloads: &[Vec<u8>]) -> [u8; 32] {
-    let mut input = compact_size(usize_to_u64(payload_len));
+/// Independent commitment to the ordered leaf hashes.
+fn independent_opaque_payloads_digest(payloads: &[Vec<u8>]) -> [u8; 32] {
+    let mut input = Vec::new();
     for payload in payloads {
         input.extend_from_slice(&blake2b_256(b"ZTxIdIrnPaylLeaf", payload));
     }
@@ -329,7 +297,7 @@ fn independent_opaque_payloads_digest(payload_len: usize, payloads: &[Vec<u8>]) 
 #[test]
 fn opaque_payloads_digests_have_the_specified_shape() {
     let _init_guard = zakura_test::init();
-    let tx = transaction(2, Some(253));
+    let tx = transaction(2, Some(1600));
     let ironwood = tx.ironwood_shielded_data().expect("Ironwood");
     let opaque_payloads = ironwood.opaque_payloads().expect("opaque payloads");
     let v7 = V7Ref::of(&tx).expect("v7");
@@ -337,7 +305,7 @@ fn opaque_payloads_digests_have_the_specified_shape() {
     let payloads: Vec<Vec<u8>> = opaque_payloads.payloads().map(<[u8]>::to_vec).collect();
     assert_eq!(
         ironwood_opaque_payloads_digest(opaque_payloads),
-        independent_opaque_payloads_digest(253, &payloads)
+        independent_opaque_payloads_digest(&payloads)
     );
 
     let mut h = hasher(b"ZTxIdIrnV2Effect");
@@ -348,7 +316,7 @@ fn opaque_payloads_digests_have_the_specified_shape() {
         h.update(digest.as_bytes());
     }
     h.update(&[ironwood.flags.bits()]);
-    h.update(&independent_opaque_payloads_digest(253, &payloads));
+    h.update(&independent_opaque_payloads_digest(&payloads));
     let effects = v7.effects_digests();
     assert!(effects.contains(&(
         BundleKind::Ironwood(IronwoodVariant::OpaquePayloads),
@@ -374,27 +342,15 @@ fn opaque_payloads_digests_have_the_specified_shape() {
 
 /// The known answers for `ironwood_opaque_payloads_digest`, computed by an independent
 /// implementation: the payloads, and the digest as hex.
-fn opaque_payloads_known_answers() -> [(Vec<Vec<u8>>, &'static str); 5] {
+fn opaque_payloads_known_answers() -> [(Vec<Vec<u8>>, &'static str); 2] {
     [
         (
-            vec![vec![]],
-            "3332c73ec9a9a670f3790d5d0339362df480cdebc1edae64c3c7e769131f1866",
+            vec![vec![1; 1600]],
+            "4e893098cb53cee9dc033f81ed333f3f3b896c20ab7619ca3fa8d73a582f2e0c",
         ),
         (
-            vec![vec![], vec![]],
-            "81fce9976a3f733d0afe234659e924feb918443ef2f3147566144dfe7a95fd98",
-        ),
-        (
-            vec![vec![0xab]],
-            "6e62d9b371e04dc4a195df6ada5712ed3264459e39dea9b0522f6b1fd57bd9ae",
-        ),
-        (
-            vec![vec![0x00, 0x01, 0x02], vec![0x03, 0x04, 0x05]],
-            "ef007728c251d63cf3e1592afaecf6f652879d9cec4df154a06c208fbd1cb90c",
-        ),
-        (
-            vec![vec![0x01; 1088], vec![0x02; 1088]],
-            "452a7c7621d1e8e19a164875e51b07cd5105b9d586dd402e8b4e785884a22bb5",
+            vec![vec![1; 1600], vec![2; 1600]],
+            "315b47e076c7f79998371cb16593d7c575182162bcf12f62756b80a4d586e677",
         ),
     ]
 }
@@ -412,10 +368,7 @@ fn opaque_payloads_digest_known_answers() {
         let opaque_payloads =
             OpaquePayloads::from_payloads(&payloads).expect("the known answers are valid");
         let digest = ironwood_opaque_payloads_digest(&opaque_payloads);
-        assert_eq!(
-            digest,
-            independent_opaque_payloads_digest(opaque_payloads.payload_len(), &payloads)
-        );
+        assert_eq!(digest, independent_opaque_payloads_digest(&payloads));
         assert_eq!(hex::encode(digest), expected);
     }
 }
@@ -523,20 +476,6 @@ fn assert_rejected(bytes: &[u8], case: &str, expected: &str) {
     }
 }
 
-/// Asserts that decoding `bytes` fails because a bundle payload ends before the payload
-/// length.
-#[track_caller]
-fn assert_ends_early(bytes: &[u8], case: &str) {
-    match decode(bytes) {
-        Err(SerializationError::Io(error)) => {
-            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{case}")
-        }
-        other => panic!("{case}: expected the payload to end early, got {other:?}"),
-    }
-}
-
-const TOO_LONG: &str = "an Ironwood bundle's opaque payload length is above MAX_OPAQUE_PAYLOAD_LEN";
-const NON_CANONICAL: &str = "non-canonical CompactSize";
 const TRAILING: &str = "trailing bytes in a v7 bundle payload";
 const MISSING: &str = "Byte vector exceeds available input";
 const MIXED_VARIANTS: &str = "v7 entries for one bundle type must use the same variant";
@@ -545,79 +484,18 @@ const MIXED_VARIANTS: &str = "v7 entries for one bundle type must use the same v
 fn rejects_malformed_opaque_payloads() {
     let _init_guard = zakura_test::init();
 
-    // Two actions with 3-byte payloads: the length byte 3 and six payload bytes.
-    let (envelope, index) = opaque_payloads_envelope(2, 3);
-    let opaque_payloads =
-        |bytes: &[u8]| with_opaque_payloads_bytes(envelope.clone(), index, 7, bytes);
-    let valid = [3, 1, 2, 3, 4, 5, 6];
-    decode(&opaque_payloads(&valid)).expect("two 3-byte payloads decode");
-
-    decode(&opaque_payloads(&[0])).expect("one empty payload per action");
-    assert_rejected(
-        &opaque_payloads(&[0xfd, 0, 0]),
-        "a non-canonical zero",
-        NON_CANONICAL,
-    );
-    assert_rejected(
-        &opaque_payloads(&[0, 1, 2, 3, 4, 5, 6]),
-        "a zero length followed by bytes",
-        TRAILING,
-    );
-
-    // A length above the maximum is rejected before the payloads are read: with the
-    // payloads, without them, and far beyond the input.
-    let too_long = [compact_size(2049), vec![7; 2 * 2049]].concat();
-    assert_rejected(&opaque_payloads(&too_long), "2049 bytes", TOO_LONG);
-    assert_rejected(
-        &opaque_payloads(&compact_size(2049)),
-        "2049 bytes, without the payloads",
-        TOO_LONG,
-    );
-    assert_rejected(
-        &opaque_payloads(&compact_size(0xffff)),
-        "a huge length",
-        TOO_LONG,
-    );
-
-    // The length 3 encoded in each wider `compactSize` form.
-    for (prefix, width) in [
-        (vec![0xfd, 3, 0], "three bytes"),
-        (vec![0xfe, 3, 0, 0, 0], "five bytes"),
-        (vec![0xff, 3, 0, 0, 0, 0, 0, 0, 0], "nine bytes"),
-    ] {
-        assert_rejected(
-            &opaque_payloads(&[prefix.as_slice(), &valid[1..]].concat()),
-            &format!("the length in {width}"),
-            NON_CANONICAL,
-        );
+    let (envelope, index) = opaque_payloads_envelope(2, 1600);
+    let make = |bytes: &[u8]| with_opaque_payloads_bytes(envelope.clone(), index, 3200, bytes);
+    decode(&make(&[7; 3200])).expect("correct framing");
+    for n in [0, 1600, 3199] {
+        assert_rejected(&make(&vec![7; n]), "short", MISSING);
     }
-
-    assert_rejected(
-        &opaque_payloads(&valid[..6]),
-        "a truncated last payload",
-        MISSING,
-    );
-    assert_rejected(
-        &opaque_payloads(&valid[..4]),
-        "one payload missing",
-        MISSING,
-    );
-    assert_rejected(&opaque_payloads(&[3]), "no payloads", MISSING);
-    assert_ends_early(&opaque_payloads(&[]), "no payload length");
-    assert_rejected(
-        &opaque_payloads(&[valid.as_slice(), &[7, 8, 9]].concat()),
-        "one extra payload",
-        TRAILING,
-    );
-    assert_rejected(
-        &opaque_payloads(&[valid.as_slice(), &[0xff]].concat()),
-        "a trailing byte",
-        TRAILING,
-    );
-
-    // The longest payloads decode, and their length takes three bytes.
-    let longest = [compact_size(2048), vec![7; 2 * 2048]].concat();
-    decode(&opaque_payloads(&longest)).expect("two 2048-byte payloads decode");
+    for n in [3201, 4800] {
+        assert_rejected(&make(&vec![7; n]), "extra", TRAILING);
+    }
+    let mut prefix = vec![0xfd, 0x40, 0x06];
+    prefix.extend_from_slice(&[7; 3200]);
+    assert_rejected(&make(&prefix), "prefixed", TRAILING);
 }
 
 /// A `(4, 2)` bundle with no actions is invalid: its effecting data is rejected whether
@@ -628,8 +506,8 @@ fn rejects_opaque_payload_bundles_without_actions() {
     let _init_guard = zakura_test::init();
     const EMPTY: &str = "an empty v7 Orchard-protocol bundle must be omitted";
 
-    let (envelope, index) = opaque_payloads_envelope(1, 32);
-    let flags = envelope.effects[index].2[envelope.effects[index].2.len() - 34];
+    let (envelope, index) = opaque_payloads_envelope(1, 1600);
+    let flags = envelope.effects[index].2[envelope.effects[index].2.len() - 1601];
     for (effect, case) in [
         (vec![0], "the action count alone"),
         (
@@ -658,7 +536,7 @@ fn rejects_opaque_payload_bundles_without_actions() {
 #[test]
 fn rejects_mismatched_and_unregistered_variants() {
     let _init_guard = zakura_test::init();
-    let (envelope, index) = opaque_payloads_envelope(1, 32);
+    let (envelope, index) = opaque_payloads_envelope(1, 1600);
     let bytes = envelope.encode();
     let has_delta = envelope.deltas.iter().any(|(t, _, _)| *t == IRONWOOD);
     assert!(
@@ -678,7 +556,7 @@ fn rejects_mismatched_and_unregistered_variants() {
     }
 
     // Variant 0 with opaque payloads has trailing bytes, and variant 2 without them is
-    // missing its payload length.
+    // missing its fixed payloads.
     let mut base = envelope.clone();
     set_variant(&mut base, [true; 3], 0);
     assert_rejected(
@@ -688,8 +566,12 @@ fn rejects_mismatched_and_unregistered_variants() {
     );
     let mut missing = envelope.clone();
     let effect = &mut missing.effects[index].2;
-    effect.truncate(effect.len() - 33);
-    assert_ends_early(&missing.encode(), "variant 2 without opaque payloads");
+    effect.truncate(effect.len() - 1600);
+    assert_rejected(
+        &missing.encode(),
+        "variant 2 without opaque payloads",
+        MISSING,
+    );
     set_variant(&mut missing, [true; 3], 0);
     decode(&missing.encode()).expect("the same bundle as variant 0 decodes");
 
@@ -746,7 +628,7 @@ fn only_the_v7_ironwood_bundle_carries_opaque_payloads() {
     let _init_guard = zakura_test::init();
     let carrying_payloads = |mut data: orchard::ShieldedData| {
         let count = data.actions.len();
-        set_payloads(&mut data, sample_payloads(1, count));
+        set_payloads(&mut data, sample_payloads(1600, count));
         data
     };
 
@@ -792,11 +674,11 @@ fn only_the_v7_ironwood_bundle_carries_opaque_payloads() {
     assert_unencodable(&tx, "v7 Orchard");
 
     // A v7 Ironwood bundle needs exactly one per action.
-    let tx = transaction(1, Some(1));
+    let tx = transaction(1, Some(1600));
     assert!(tx.opaque_payloads_are_encodable());
     let ironwood = tx.ironwood_shielded_data().expect("Ironwood").clone();
     assert_eq!(
-        ironwood.with_opaque_payloads(sample_payloads(1, 2)),
+        ironwood.with_opaque_payloads(sample_payloads(1600, 2)),
         Err(orchard::PayloadCountMismatch {
             actions: 1,
             payloads: 2
@@ -808,7 +690,7 @@ fn only_the_v7_ironwood_bundle_carries_opaque_payloads() {
 /// A transaction with opaque payloads whose Ironwood bundle gained an action after its
 /// opaque payloads were set, so it has two actions and one payload.
 fn transaction_with_extra_action() -> Transaction {
-    let mut tx = transaction(1, Some(1));
+    let mut tx = transaction(1, Some(1600));
     let ironwood = ironwood_mut(&mut tx);
     let action = ironwood.actions.first().clone();
     ironwood.actions = vec![action; 2].try_into().expect("two actions");
@@ -826,10 +708,10 @@ fn opaque_payloads_count_toward_attributed_memory() {
     let _init_guard = zakura_test::init();
     let base = transaction(3, None);
     for with_opaque_payloads in [
-        transaction(3, Some(1088)),
-        decode(&encode(&transaction(3, Some(1088)))).expect("the encoding decodes"),
+        transaction(3, Some(1600)),
+        decode(&encode(&transaction(3, Some(1600)))).expect("the encoding decodes"),
     ] {
-        let expected = inline_size_bytes::<OpaquePayloads>() + 3 * 1088;
+        let expected = inline_size_bytes::<OpaquePayloads>() + 3 * 1600;
         let bundle_size = |tx: &Transaction| {
             tx.ironwood_shielded_data()
                 .expect("Ironwood")
@@ -851,19 +733,12 @@ fn opaque_payloads_count_toward_attributed_memory() {
 /// bytes only.
 #[test]
 fn opaque_payloads_debug_output_is_short() {
-    let payload: Vec<u8> = (0..=255).cycle().take(MAX_OPAQUE_PAYLOAD_LEN).collect();
+    let payload: Vec<u8> = (0..=255).cycle().take(OPAQUE_PAYLOAD_LEN).collect();
     let opaque_payloads =
         OpaquePayloads::from_payloads([&payload, &payload, &payload]).expect("fits");
     assert_eq!(
         format!("{opaque_payloads:?}"),
-        r#"OpaquePayloads { payload_len: 2048, payload_count: 3, prefix: "0001020304050607" }"#
-    );
-    assert_eq!(
-        format!(
-            "{:?}",
-            OpaquePayloads::from_payloads([[0xab]]).expect("one byte")
-        ),
-        r#"OpaquePayloads { payload_len: 1, payload_count: 1, prefix: "ab" }"#
+        r#"OpaquePayloads { payload_len: 1600, payload_count: 3, prefix: "0001020304050607" }"#
     );
 }
 
@@ -872,56 +747,26 @@ fn opaque_payloads_debug_output_is_short() {
 #[test]
 fn opaque_payloads_are_checked() {
     let _init_guard = zakura_test::init();
-    let opaque_payloads = sample_payloads(MAX_OPAQUE_PAYLOAD_LEN, 2);
-    assert_eq!(
-        (
-            opaque_payloads.payload_len(),
-            opaque_payloads.payload_count()
-        ),
-        (MAX_OPAQUE_PAYLOAD_LEN, 2)
-    );
-    assert_eq!(opaque_payloads.payloads().len(), 2);
-
-    let empty = sample_payloads(0, 3);
-    assert_eq!(empty.payloads().len(), 3);
-    let json = serde_json::to_string(&empty).expect("empty payloads serialize");
-    assert_eq!(json, "[[],[],[]]");
-    assert_eq!(
-        serde_json::from_str::<OpaquePayloads>(&json).expect("empty payloads deserialize"),
-        empty
-    );
-
-    let none: [Vec<u8>; 0] = [];
+    let opaque_payloads = sample_payloads(OPAQUE_PAYLOAD_LEN, 2);
+    assert_eq!(opaque_payloads.payload_count(), 2);
     for (payloads, expected) in [
-        (none.to_vec(), OpaquePayloadError::NoPayloads),
+        (vec![], OpaquePayloadError::NoPayloads),
         (
-            vec![vec![], vec![1]],
-            OpaquePayloadError::UnequalLengths {
-                expected: 0,
+            vec![vec![]],
+            OpaquePayloadError::WrongLength { index: 0, len: 0 },
+        ),
+        (
+            vec![vec![0; 1600], vec![0; 1599]],
+            OpaquePayloadError::WrongLength {
                 index: 1,
-                len: 1,
+                len: 1599,
             },
         ),
         (
-            vec![vec![0; MAX_OPAQUE_PAYLOAD_LEN + 1]],
-            OpaquePayloadError::TooLong {
-                len: MAX_OPAQUE_PAYLOAD_LEN + 1,
-            },
-        ),
-        (
-            vec![vec![0; 3], vec![0; 3], vec![0; 4]],
-            OpaquePayloadError::UnequalLengths {
-                expected: 3,
-                index: 2,
-                len: 4,
-            },
-        ),
-        (
-            vec![vec![0; 3], vec![]],
-            OpaquePayloadError::UnequalLengths {
-                expected: 3,
-                index: 1,
-                len: 0,
+            vec![vec![0; 1601]],
+            OpaquePayloadError::WrongLength {
+                index: 0,
+                len: 1601,
             },
         ),
     ] {
@@ -955,7 +800,7 @@ proptest! {
         let ironwood = tx.ironwood_shielded_data().expect("the strategy adds an Ironwood bundle");
         let opaque_payloads = ironwood.opaque_payloads().expect("the strategy adds opaque payloads");
         prop_assert_eq!(opaque_payloads.payload_count(), ironwood.actions.len());
-        prop_assert!(opaque_payloads.payloads().all(|payload| payload.len() == opaque_payloads.payload_len()));
+        prop_assert!(opaque_payloads.payloads().all(|payload| payload.len() == OPAQUE_PAYLOAD_LEN));
         let bytes = encode(&tx);
         let decoded = decode(&bytes).expect("generated transactions decode");
         prop_assert_eq!(&decoded, &tx);
@@ -976,7 +821,7 @@ proptest! {
 /// payloads never reaches the encoder or the digests.
 #[test]
 fn deserialized_opaque_payloads_match_the_actions() {
-    let tx = transaction(3, Some(7));
+    let tx = transaction(3, Some(1600));
     let Transaction::V7 {
         ironwood_shielded_data: Some(bundle),
         ..
@@ -1026,5 +871,20 @@ fn deserialized_opaque_payloads_match_the_actions() {
         .pop();
     let error = serde_json::from_value::<orchard::ShieldedData>(json)
         .expect_err("payloads of different lengths are refused");
-    assert!(error.to_string().contains("payload 1 has 6"), "{error}");
+    assert!(error.to_string().contains("payload 1 has 1599"), "{error}");
+}
+
+/// Common built this transaction and verified its signatures and proof in
+/// signed_opaque_payload_transaction_verifies_as_a_full_node_checks_it.
+/// The ZIP 248 Python oracle computed the expected transaction ID.
+#[test]
+fn signed_ironwood_payment_matches_common_and_wallet() {
+    let bytes = hex::decode(include_str!("signed_ironwood.hex").trim()).unwrap();
+    let tx = decode(&bytes).unwrap();
+    assert_eq!(encode(&tx), bytes);
+    assert_eq!(*common_read(&bytes).unwrap().txid().as_ref(), tx.hash().0);
+    assert_eq!(
+        hex::encode(tx.hash().0),
+        "9864a0ceb58578ebea7bfb5d8134146df3c32fb7b2b1b7a8c25dc55a5500eb73"
+    );
 }

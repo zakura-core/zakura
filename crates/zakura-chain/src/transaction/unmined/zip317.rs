@@ -229,7 +229,7 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
 }
 
 /// Returns the logical actions that the Ironwood opaque payloads of `transaction` add:
-/// `nActions * ceil(opaquePayloadLen / OPAQUE_PAYLOAD_CHUNK_SIZE)`, or zero without them.
+/// `nActions * ceil(1600 / OPAQUE_PAYLOAD_CHUNK_SIZE)`, or zero without them.
 pub fn payload_chunks(transaction: &Transaction) -> usize {
     // Unmined transactions cache their fee before admission checks the branch
     // against the next block height. Earlier branches never pay this surcharge.
@@ -242,9 +242,7 @@ pub fn payload_chunks(transaction: &Transaction) -> usize {
         .and_then(|ironwood| ironwood.opaque_payloads())
         .map_or(0, |opaque_payloads| {
             opaque_payloads.payload_count()
-                * opaque_payloads
-                    .payload_len()
-                    .div_ceil(OPAQUE_PAYLOAD_CHUNK_SIZE)
+                * crate::orchard::OPAQUE_PAYLOAD_LEN.div_ceil(OPAQUE_PAYLOAD_CHUNK_SIZE)
         })
 }
 

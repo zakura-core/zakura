@@ -246,7 +246,7 @@ fn check_mutated_vectors(prefix_bytes: usize, random_positions: usize) {
         }
     }
 
-    // Every length byte affects framing. The contents are opaque, so sample the
+    // The contents are opaque, so sample the
     // first, middle and last byte of each entry, skipping duplicate positions.
     let mut opaque_payloads_outcomes = Vec::new();
     for (index, base) in bases().into_iter().enumerate().skip(TEST_VECTORS.len()) {
@@ -260,15 +260,10 @@ fn check_mutated_vectors(prefix_bytes: usize, random_positions: usize) {
             .2
             .clone();
         let start = payload.len() - entries.zcash_serialized_size();
-        let len = entries.payload_len();
-        let contents = payload.len() - len * entries.payload_count();
-        let mut positions: Vec<_> = (start..contents).collect();
-        if len > 0 {
-            for offset in (contents..payload.len()).step_by(len) {
-                positions.extend([offset, offset + len / 2, offset + len - 1]);
-            }
-            positions.dedup();
-        }
+        let len = crate::orchard::OPAQUE_PAYLOAD_LEN;
+        let positions = (start..payload.len())
+            .step_by(len)
+            .flat_map(|offset| [offset, offset + len / 2, offset + len - 1]);
         for byte in positions {
             for kind in 0..8 {
                 let (mutated, description) = mutate(&payload, byte, kind, &mut rng);

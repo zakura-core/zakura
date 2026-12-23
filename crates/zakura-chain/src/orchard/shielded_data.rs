@@ -20,8 +20,7 @@ use crate::{
     orchard::{tree, Action, Nullifier},
     primitives::Halo2Proof,
     serialization::{
-        AtLeastOne, CompactSizeMessage, SerializationError, TrustedPreallocate, ZcashDeserialize,
-        ZcashSerialize,
+        AtLeastOne, SerializationError, TrustedPreallocate, ZcashDeserialize, ZcashSerialize,
     },
 };
 
@@ -281,24 +280,13 @@ impl AuthorizedAction {
     }
 }
 
-/// The most bytes that each opaque payload of an Ironwood bundle may hold.
-pub const MAX_OPAQUE_PAYLOAD_LEN: usize = 2048;
+/// Fixed number of bytes per Ironwood variant 2 Action.
+pub const OPAQUE_PAYLOAD_LEN: usize = 1600;
 
-/// The opaque payloads of an Ironwood bundle: one per action, in action
-/// order, for the action's recipient, such as a key encapsulation ciphertext. Consensus
-/// never interprets them.
-///
-/// One canonical CompactSize `opaquePayloadLen` (0 to [`MAX_OPAQUE_PAYLOAD_LEN`] bytes)
-/// precedes `vOpaquePayloads`. A zero length still commits to one empty payload per
-/// action and selects variant 2. Variant 0 omits the length and payloads entirely.
+/// Consecutive payloads in Action order, without framing.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "Vec<Vec<u8>>", into = "Vec<Vec<u8>>")]
 pub struct OpaquePayloads {
-    /// The length of every payload, `opaquePayloadLen`.
-    payload_len: usize,
-    /// Empty payloads take no space, so the byte length cannot tell us their count.
-    payload_count: usize,
-    /// The payloads concatenated in action order.
     bytes: Vec<u8>,
 }
 
@@ -311,7 +299,7 @@ impl fmt::Debug for OpaquePayloads {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let prefix = &self.bytes[..self.bytes.len().min(OPAQUE_PAYLOAD_DEBUG_PREFIX)];
         f.debug_struct("OpaquePayloads")
-            .field("payload_len", &self.payload_len)
+            .field("payload_len", &OPAQUE_PAYLOAD_LEN)
             .field("payload_count", &self.payload_count())
             .field("prefix", &hex::encode(prefix))
             .finish()
@@ -336,96 +324,51 @@ pub enum OpaquePayloadError {
     /// There are no payloads, so there is no payload length.
     #[error("an Ironwood bundle has at least one opaque payload")]
     NoPayloads,
-    /// The payloads are longer than [`MAX_OPAQUE_PAYLOAD_LEN`] bytes.
-    #[error("Ironwood opaque payloads hold at most {MAX_OPAQUE_PAYLOAD_LEN} bytes, not {len}")]
-    TooLong {
-        /// The length of the first payload.
-        len: usize,
-    },
-    /// A payload's length differs from the first payload's.
-    #[error("every Ironwood opaque payload has {expected} bytes, but payload {index} has {len}")]
-    UnequalLengths {
-        /// The length of the first payload.
-        expected: usize,
-        /// The position of the first payload with another length.
+    /// A payload does not have the width required by variant 2.
+    #[error("Ironwood payload {index} has {len} bytes, expected {OPAQUE_PAYLOAD_LEN}")]
+    WrongLength {
+        /// Action index.
         index: usize,
-        /// Its length.
+        /// Actual byte count.
         len: usize,
     },
 }
-
 impl OpaquePayloads {
-    /// Returns the payloads, in action order, or an error if there are
-    /// none, if they are longer than [`MAX_OPAQUE_PAYLOAD_LEN`] bytes, or if their
-    /// lengths differ.
+    /// Checks each payload before appending it, without trusting a size hint.
     pub fn from_payloads<E: AsRef<[u8]>>(
         payloads: impl IntoIterator<Item = E>,
     ) -> Result<Self, OpaquePayloadError> {
-        let mut payloads = payloads.into_iter();
-        let first = payloads.next().ok_or(OpaquePayloadError::NoPayloads)?;
-        let payload_len = Self::check_payload_len(first.as_ref().len())?;
-        // The payloads' own allocations bound the hint, which is exact for collections.
-        let mut bytes = Vec::with_capacity(
-            payload_len.saturating_mul(payloads.size_hint().0.saturating_add(1)),
-        );
-        bytes.extend_from_slice(first.as_ref());
-        let mut payload_count = 1;
-        for payload in payloads {
-            let payload = payload.as_ref();
-            if payload.len() != payload_len {
-                return Err(OpaquePayloadError::UnequalLengths {
-                    expected: payload_len,
-                    index: payload_count,
+        let mut bytes = Vec::new();
+        for (index, entry) in payloads.into_iter().enumerate() {
+            let payload = entry.as_ref();
+            if payload.len() != OPAQUE_PAYLOAD_LEN {
+                return Err(OpaquePayloadError::WrongLength {
+                    index,
                     len: payload.len(),
                 });
             }
             bytes.extend_from_slice(payload);
-            payload_count += 1;
         }
-        Ok(Self {
-            payload_len,
-            payload_count,
-            bytes,
-        })
-    }
-
-    /// Returns `len` if it is a valid payload length, from 0 to [`MAX_OPAQUE_PAYLOAD_LEN`].
-    fn check_payload_len(len: usize) -> Result<usize, OpaquePayloadError> {
-        match len {
-            len if len > MAX_OPAQUE_PAYLOAD_LEN => Err(OpaquePayloadError::TooLong { len }),
-            len => Ok(len),
+        if bytes.is_empty() {
+            return Err(OpaquePayloadError::NoPayloads);
         }
+        bytes.shrink_to_fit();
+        Ok(Self { bytes })
     }
-
-    /// Returns the length of every payload, `opaquePayloadLen`.
-    pub fn payload_len(&self) -> usize {
-        self.payload_len
-    }
-
-    /// Returns the number of payloads.
+    /// Number of Actions covered.
     pub fn payload_count(&self) -> usize {
-        self.payload_count
+        self.bytes.len() / OPAQUE_PAYLOAD_LEN
     }
-
-    /// Returns the payloads, in action order.
+    /// Returns the payloads in Action order.
     pub fn payloads(&self) -> impl ExactSizeIterator<Item = &[u8]> + DoubleEndedIterator + Clone {
-        let len = self.payload_len;
-        (0..self.payload_count).map(move |i| &self.bytes[i * len..(i + 1) * len])
+        self.bytes.chunks_exact(OPAQUE_PAYLOAD_LEN)
     }
 
-    /// Reads opaque payloads for `actions` actions: a canonical `compactSize`
-    /// `opaquePayloadLen`, which is checked against [`MAX_OPAQUE_PAYLOAD_LEN`] before
-    /// any payload is read or allocated, then `actions` payloads of that length.
+    /// Reads one full payload per Action from the bounded effects reader.
     pub(crate) fn read_for_actions<R: io::Read>(
         reader: &mut ZcashReader<R>,
         actions: usize,
     ) -> Result<Self, SerializationError> {
-        let len = usize::from(reader.read_value::<CompactSizeMessage>()?);
-        let payload_len = Self::check_payload_len(len).map_err(|_| {
-            SerializationError::Parse(
-                "an Ironwood bundle's opaque payload length is above MAX_OPAQUE_PAYLOAD_LEN",
-            )
-        })?;
         if actions == 0 {
             return Err(SerializationError::Parse(
                 "an Ironwood bundle has at least one action",
@@ -435,13 +378,11 @@ impl OpaquePayloads {
         // overflow; `read_bytes` checks the product against the bytes that remain before
         // allocating it.
         let total = actions
-            .checked_mul(payload_len)
+            .checked_mul(OPAQUE_PAYLOAD_LEN)
             .ok_or(SerializationError::Parse(
                 "the Ironwood opaque payloads are longer than the input",
             ))?;
         Ok(Self {
-            payload_len,
-            payload_count: actions,
             bytes: reader.read_bytes(total)?,
         })
     }
@@ -462,9 +403,8 @@ impl From<OpaquePayloads> for Vec<Vec<u8>> {
 }
 
 impl ZcashSerialize for OpaquePayloads {
-    /// Writes `opaquePayloadLen` as a `compactSize`, then the payloads in action order.
+    /// Writes only the ordered payloads.
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
-        CompactSizeMessage::try_from(self.payload_len)?.zcash_serialize(&mut *writer)?;
         writer.write_all(&self.bytes)
     }
 }

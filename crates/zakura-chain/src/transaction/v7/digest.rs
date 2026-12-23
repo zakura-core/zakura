@@ -13,7 +13,7 @@ use blake2b_simd::State;
 
 use crate::{
     orchard,
-    serialization::{CompactSizeMessage, ZcashSerialize},
+    serialization::ZcashSerialize,
     transaction::serialize::header_field,
     transaction::zip244::{
         self, finalize_node_hash, hasher, BundleCommitmentFormat, HashWriter, Zip244Version,
@@ -276,17 +276,11 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
     finalize_node_hash(h)
 }
 
-/// `ironwood_opaque_payloads_digest`: the payload length `opaquePayloadLen` as a `compactSize`, then
-/// the hash of each action's opaque payload, in action order, with no count.
-/// At length zero each action still contributes the hash of the empty byte string.
+/// Hashes the ordered leaf hashes without a count or length.
 pub(super) fn ironwood_opaque_payloads_digest(
     opaque_payloads: &orchard::OpaquePayloads,
 ) -> [u8; 32] {
     let mut h = hasher(IRONWOOD_OPAQUE_PAYLOADS_PERSONALIZATION);
-    CompactSizeMessage::try_from(opaque_payloads.payload_len())
-        .expect("the payload length is at most MAX_OPAQUE_PAYLOAD_LEN, which fits in a compactSize")
-        .zcash_serialize(&mut HashWriter(&mut h))
-        .expect("hashing cannot fail");
     for payload in opaque_payloads.payloads() {
         h.update(&ironwood_opaque_payload_hash(payload));
     }

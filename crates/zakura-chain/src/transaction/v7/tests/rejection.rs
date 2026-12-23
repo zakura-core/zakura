@@ -471,7 +471,7 @@ fn rejects_coinbase_sapling_spends_early() {
 }
 
 /// The first Ironwood opaque payload variant vector, with its opaque payloads replaced by
-/// one-byte entries, and its number of Ironwood actions.
+/// fixed-width entries, and its number of Ironwood actions.
 fn opaque_payload_vector() -> (Envelope, usize) {
     let mut envelope = Envelope::parse(&hex::decode(OPAQUE_PAYLOAD_VECTORS[0].tx).expect("hex"));
     let ironwood = decode(&envelope.encode())
@@ -486,88 +486,50 @@ fn opaque_payload_vector() -> (Envelope, usize) {
     let actions = ironwood.actions.len();
     let effect = envelope.effect_mut(4);
     effect.truncate(effect.len() - opaque_payload_len);
-    effect.extend(one_byte_entries(actions));
+    effect.extend(fixed_entries(actions));
     (envelope, actions)
 }
 
 /// The opaque payloads of `actions` one-byte entries.
-fn one_byte_entries(actions: usize) -> Vec<u8> {
-    [vec![1], vec![0; actions]].concat()
+fn fixed_entries(actions: usize) -> Vec<u8> {
+    vec![0; 1600 * actions]
 }
 
 /// The opaque payloads vector with its opaque payloads replaced by `opaque_payloads`.
 fn with_opaque_payloads(base: &Envelope, actions: usize, opaque_payloads: &[u8]) -> Vec<u8> {
     let mut envelope = base.clone();
     let effect = envelope.effect_mut(4);
-    effect.truncate(effect.len() - one_byte_entries(actions).len());
+    effect.truncate(effect.len() - fixed_entries(actions).len());
     effect.extend_from_slice(opaque_payloads);
     envelope.encode()
-}
-
-/// The opaque payloads of `actions` entries of `len` bytes, each byte 7.
-fn entries_of(len: u64, actions: usize) -> Vec<u8> {
-    let bytes = usize::try_from(len).expect("test lengths fit in a usize") * actions;
-    [compact_size(len), vec![7; bytes]].concat()
 }
 
 #[test]
 fn rejects_malformed_opaque_payloads() {
     let _init_guard = zakura_test::init();
-
     let (base, actions) = opaque_payload_vector();
-    assert!(actions >= 2, "the vector has several Ironwood actions");
-    assert_accepted(&base.encode(), "one-byte entries");
-    for (len, case) in [
-        (0, "empty entries"),
-        (0xfc, "the longest one-byte length"),
-        (0xfd, "the shortest three-byte length"),
-        (2048, "2048-byte entries"),
+    assert_accepted(&base.encode(), "fixed entries");
+    let bytes = fixed_entries(actions);
+    for size in [
+        0,
+        1,
+        actions * 1599,
+        bytes.len() - 1,
+        bytes.len() + 1,
+        actions * 1601,
     ] {
-        assert_accepted(
-            &with_opaque_payloads(&base, actions, &entries_of(len, actions)),
-            case,
-        );
-    }
-
-    let entries = one_byte_entries(actions);
-    let mut cases = vec![
-        (
-            [vec![0], vec![0; actions]].concat(),
-            "bytes after empty entries",
-        ),
-        (vec![0xfd, 0, 0], "a non-canonical zero length"),
-        (entries_of(2049, actions), "2049-byte entries"),
-        (compact_size(0xffff), "a length beyond the input"),
-        (entries[..entries.len() - 1].to_vec(), "one entry missing"),
-        ([entries.as_slice(), &[0]].concat(), "an extra entry"),
-        (vec![1], "no entries"),
-        (Vec::new(), "no entry length"),
-    ];
-    // The length 1 in each wider `compactSize` form.
-    for prefix in [
-        vec![0xfd, 1, 0],
-        vec![0xfe, 1, 0, 0, 0],
-        vec![0xff, 1, 0, 0, 0, 0, 0, 0, 0],
-    ] {
-        cases.push((
-            [prefix, vec![0; actions]].concat(),
-            "a non-canonical length",
-        ));
-    }
-    // Two-byte entries whose last entry has one byte.
-    let two_byte = entries_of(2, actions);
-    cases.push((
-        two_byte[..two_byte.len() - 1].to_vec(),
-        "a truncated last entry",
-    ));
-    for (opaque_payloads, case) in cases {
         assert_rejected(
-            &with_opaque_payloads(&base, actions, &opaque_payloads),
-            case,
+            &with_opaque_payloads(&base, actions, &vec![7; size]),
+            "incorrect payload size",
         );
     }
+    let mut prefixed = compact_size(1600);
+    prefixed.extend_from_slice(&bytes);
+    assert_rejected(
+        &with_opaque_payloads(&base, actions, &prefixed),
+        "length prefix",
+    );
 }
-
 #[test]
 fn rejects_mismatched_and_unregistered_ironwood_variants() {
     let _init_guard = zakura_test::init();

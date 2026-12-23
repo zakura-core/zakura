@@ -187,11 +187,21 @@ class CompleteSetTests(unittest.TestCase):
             (root / PACK.CRATE_DIR / "Cargo.toml").write_text('name = "zakura-assets"\n')
             subprocess.run(["cargo", "metadata", "--format-version", "1"], cwd=root, env=self.registry.cargo_env,
                            check=True, capture_output=True, timeout=30)
+            fuzz = root / "qa/fuzz/rpc"
+            (fuzz / "src").mkdir(parents=True)
+            (fuzz / "src/lib.rs").write_text("")
+            (fuzz / "Cargo.toml").write_text(
+                '[package]\nname="rpc-fuzz"\nversion="0.0.0"\nedition="2021"\n'
+                '[workspace]\n[dependencies]\nready-consumer = { path = "../../.." }\n')
+            metadata = ["cargo", "metadata", "--format-version", "1"]
+            subprocess.run(metadata, cwd=fuzz, env=self.registry.cargo_env, check=True, capture_output=True, timeout=30)
             fetched = root / "ready-input"
             release_state.fetch_ready(READY_URL, fetched, root=root, fetch=self.store.public_fetch,
                                       registry=self.registry)
             imported = IMPORT.import_bundle(root, fetched / "bundle", fetched / "resolution.json", floor_eos=False)
             release_state.pin_ready_asset(root, fetched, imported, self.registry)
+            subprocess.run([*metadata, "--locked"], cwd=fuzz, env=self.registry.cargo_env,
+                           check=True, capture_output=True, timeout=30)
             self.assertIn('version = "=0.2.0"', (root / "Cargo.toml").read_text())
             self.assertIn('version = "0.2.0"', (root / "Cargo.lock").read_text())
             self.assertEqual((root / IMPORT.CHECKPOINTS).read_bytes(),

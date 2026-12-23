@@ -12,7 +12,7 @@ Create a **PQ-only Unified Address** on the network you mine. Zakura normally
 pays a mixed Orchard + PQ address through Ironwood. Verify the receiver list
 even if you requested only PQ.
 
-For example, with [zcashd-compat](zcashd-compat.md) v1.4.1, call these wallet
+For example, with [zcashd-compat](zcashd-compat.md) v1.4.4, call these wallet
 RPCs in order. Replace `4` with the account number returned by the first call.
 
 | Wallet RPC | JSON parameters | What to check |

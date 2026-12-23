@@ -1616,38 +1616,36 @@ where
         Ok(())
     }
 
-    /// Verifies if a transaction's transparent inputs are valid using the provided
-    /// `script_verifier` and `cached_ffi_transaction`.
-    ///
-    /// Returns script verification responses via the `utxo_sender`.
+    /// Counts legacy inputs that need script checks. Before v7, the single
+    /// coinbase input carries miner data. A v7 coinbase must have no inputs
+    /// of either transparent kind. Check that here before skipping scripts.
+    fn legacy_script_input_count(transaction: &Transaction) -> Result<usize, TransactionError> {
+        if !transaction.is_coinbase() {
+            return Ok(transaction.inputs().len());
+        }
+
+        if transaction.v7_coinbase().is_some() && transaction.has_transparent_inputs() {
+            return Err(TransactionError::CoinbaseHasTransparentInput);
+        }
+
+        Ok(0)
+    }
+
+    /// Queues one script check for each legacy transparent spend.
     fn verify_transparent_inputs_and_outputs(
         request: &Request,
         script_verifier: script::Verifier,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
     ) -> Result<AsyncChecks, TransactionError> {
-        let transaction = request.transaction();
-
-        if transaction.is_coinbase() {
-            // The script verifier only verifies PrevOut inputs and their corresponding UTXOs.
-            // Coinbase transactions don't have any PrevOut inputs.
-            Ok(AsyncChecks::new())
-        } else {
-            // feed all of the inputs to the script verifier
-            let inputs = transaction.inputs();
-
-            let script_checks = (0..inputs.len())
-                .map(move |input_index| {
-                    let request = script::Request {
-                        cached_ffi_transaction: cached_ffi_transaction.clone(),
-                        input_index,
-                    };
-
-                    script_verifier.oneshot(request)
+        let count = Self::legacy_script_input_count(&request.transaction())?;
+        Ok((0..count)
+            .map(move |input_index| {
+                script_verifier.oneshot(script::Request {
+                    cached_ffi_transaction: cached_ffi_transaction.clone(),
+                    input_index,
                 })
-                .collect();
-
-            Ok(script_checks)
-        }
+            })
+            .collect())
     }
 
     /// Verifies a transaction's Sprout shielded join split data.

@@ -22,7 +22,8 @@ The [Sapling pause proposal](https://forum.zcashcommunity.com/t/proposal-to-disa
 depends on community and miner agreement. The authors propose January 12,
 2027 and may recommend an earlier pause. Zakura has no built-in Sapling
 freeze height. Leave the setting unset until a coordinated announcement
-gives a block height for your network. Do not estimate a height from a date.
+gives a block height for your network, with coin holder vote approval of the plan. 
+Do not estimate a height from a date.
 
 NU8 already prevents net deposits into Sapling. Until the freeze height,
 the usual withdrawal rules apply. Starting with that block, Zakura rejects

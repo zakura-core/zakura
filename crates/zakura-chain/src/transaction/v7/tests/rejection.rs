@@ -256,6 +256,30 @@ fn rejects_missing_shielded_authorizing_data() {
     }
 }
 
+/// Both decoders reject an unregistered shielded variant even when all maps agree.
+#[test]
+fn rejects_unregistered_shielded_variants_in_all_maps() {
+    let _init_guard = zakura_test::init();
+
+    for bundle_type in [2, 3, 4] {
+        for variant in [1, u64::MAX] {
+            let mut envelope = full_vector();
+            for (kind, bundle_variant, _) in &mut envelope.deltas {
+                if *kind == bundle_type {
+                    *bundle_variant = variant;
+                }
+            }
+            for (kind, bundle_variant, _) in envelope.effects.iter_mut().chain(&mut envelope.auths)
+            {
+                if *kind == bundle_type {
+                    *bundle_variant = variant;
+                }
+            }
+            assert_rejected(&envelope.encode(), "an unregistered shielded variant");
+        }
+    }
+}
+
 #[test]
 fn checks_orchard_flags_per_pool() {
     let _init_guard = zakura_test::init();

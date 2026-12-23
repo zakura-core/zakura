@@ -1407,3 +1407,49 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected_after_nu8() {
         }
     }
 }
+
+/// NU9 keeps each pool frozen and rejects its components before state lookups.
+#[tokio::test]
+async fn shielded_pool_freezes_persist_after_nu9() {
+    let _init_guard = zakura_test::init();
+    let network = network_with_nu9();
+    let freeze_height = NU8_HEIGHT;
+
+    for (pool, mut tx) in [
+        (ShieldedPool::Sapling, SAPLING_SPENDING.clone()),
+        (ShieldedPool::Orchard, SPENDING_FROM_ORCHARD.tx.clone()),
+        (ShieldedPool::Ironwood, SHIELDING_TO_IRONWOOD.tx.clone()),
+    ] {
+        // Changing the branch invalidates the signatures. This test checks only
+        // that the freeze rejects before signatures, proofs, and state lookups.
+        tx.update_network_upgrade(NetworkUpgrade::Nu9)
+            .expect("V7 supports NU9");
+        let freezes = ShieldedPoolFreezes::default().with_configured_height(pool, freeze_height);
+        let tx = Arc::new(tx);
+        for height in [
+            NU9_HEIGHT,
+            NU9_HEIGHT.next().expect("NU9 is below the height limit"),
+        ] {
+            for request in freeze_requests(tx.clone(), height) {
+                let verifier = Verifier::new_for_tests(
+                    &network,
+                    service_fn(|_| async {
+                        unreachable!("the freeze rejects before state lookup")
+                    }),
+                )
+                .with_shielded_pool_freezes(freezes);
+                assert_eq!(
+                    verifier
+                        .oneshot(request)
+                        .await
+                        .map(|response| response.tx_id()),
+                    Err(TransactionError::FrozenShieldedPool {
+                        pool,
+                        freeze_height
+                    }),
+                    "{pool}, {height:?}",
+                );
+            }
+        }
+    }
+}

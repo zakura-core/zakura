@@ -719,6 +719,11 @@ pub(crate) enum Variant {
     /// The opaque payload variant: each payment's action carries its payload, which must be
     /// 1,600 bytes, and every other action carries 1,600 random bytes.
     OpaquePayloads,
+    #[cfg(feature = "regtest-mlkem")]
+    Hybrid {
+        sender: orchard::keys::OutgoingViewingKey,
+        change: Option<Payment>,
+    },
 }
 
 /// The fee a transfer pays.
@@ -811,6 +816,38 @@ pub(crate) fn ironwood_transfer(
                 }
             }
         }
+        #[cfg(feature = "regtest-mlkem")]
+        if let Variant::Hybrid {
+            sender,
+            change: destination,
+        } = variant
+        {
+            let mut receivers = Vec::new();
+            for (payment, amount) in payments
+                .iter()
+                .map(|p| (p, p.value))
+                .chain(destination.iter().map(|p| (p, change)))
+            {
+                let receiver = orchard::regtest_mlkem::Receiver::hybrid(&payment.payload)
+                    .ok_or_else(|| eyre!("invalid local receiver"))?;
+                builder
+                    .add_ironwood_output::<Infallible>(
+                        Some(sender.clone()),
+                        payment.to,
+                        zatoshis(amount)?,
+                        MemoBytes::from_bytes(b"localnet payment").unwrap(),
+                    )
+                    .map_err(|e| eyre!("{e:?}"))?;
+                receivers.push(Some(receiver));
+            }
+            if destination.is_none() {
+                key.add_output(&mut builder, change)?;
+            }
+            builder
+                .enable_regtest_hybrid::<Infallible>(&receivers)
+                .map_err(|e| eyre!("{e:?}"))?;
+            return Ok((builder, signing_set));
+        }
         for payment in payments {
             builder
                 .add_ironwood_output::<Infallible>(
@@ -857,6 +894,8 @@ pub(crate) fn ironwood_transfer(
         &fixed::FeeRule::non_standard(zatoshis(fee)?),
     )?;
     match variant {
+        #[cfg(feature = "regtest-mlkem")]
+        Variant::Hybrid { .. } => assert!(built.opaque_payloads().is_some()),
         Variant::Base => assert!(built.opaque_payloads().is_none()),
         Variant::OpaquePayloads => {
             let fields = built
@@ -940,4 +979,73 @@ pub(crate) fn coinbase_with_payload(net: &Network, template: &Transaction) -> Re
     )?)?;
     built.assert_digests_agree();
     Ok(built.tx)
+}
+
+/// A fresh copy of the regtest wallet, with no dependency on builder metadata.
+#[cfg(feature = "regtest-mlkem")]
+pub(crate) struct LocalWallet {
+    key: IronwoodKey,
+    kem: orchard::regtest_mlkem::IncomingKey,
+}
+
+#[cfg(feature = "regtest-mlkem")]
+impl LocalWallet {
+    pub fn restore(seed: &[u8]) -> Self {
+        let (sk, kem) = orchard::regtest_mlkem::account(seed, 0).unwrap();
+        Self {
+            key: IronwoodKey(sk),
+            kem,
+        }
+    }
+    pub fn payment(&self, value: u64, scope: Scope) -> Payment {
+        let to = FullViewingKey::from(&self.key.0).address_at(0u32, scope);
+        Payment {
+            to,
+            value,
+            payload: self.kem.receiver(to),
+        }
+    }
+    pub fn outgoing(&self) -> orchard::keys::OutgoingViewingKey {
+        FullViewingKey::from(&self.key.0).to_ovk(Scope::External)
+    }
+    pub fn scan(&self, raw: &[u8]) -> Result<Vec<(OwnedNote, [u8; 512])>> {
+        use orchard::keys::PreparedIncomingViewingKey;
+        let tx = zcash_primitives::transaction::Transaction::read(
+            raw,
+            zcash_protocol::consensus::BranchId::Nu9,
+        )?;
+        let mut found = Vec::new();
+        let Some(bundle) = tx.ironwood_bundle() else {
+            return Ok(found);
+        };
+        let Some(entries) = bundle.opaque_payloads() else {
+            return Ok(found);
+        };
+        let fvk = FullViewingKey::from(&self.key.0);
+        for scope in [Scope::External, Scope::Internal] {
+            let ivk = PreparedIncomingViewingKey::new(&fvk.to_ivk(scope));
+            for (action, bytes) in bundle.actions().iter().zip(entries.payloads()) {
+                if let Some((note, _, memo)) = self.kem.decrypt(&ivk, action, bytes) {
+                    found.push((
+                        OwnedNote {
+                            key: self.key.clone(),
+                            note,
+                            cmx: MerkleHashOrchard::from_cmx(action.cmx()),
+                        },
+                        memo,
+                    ));
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+#[cfg(feature = "regtest-mlkem")]
+impl OwnedNote {
+    pub fn nullifier_bytes(&self) -> [u8; 32] {
+        self.note
+            .nullifier(&FullViewingKey::from(&self.key.0))
+            .to_bytes()
+    }
 }

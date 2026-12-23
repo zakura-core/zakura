@@ -4632,3 +4632,10 @@ async fn regtest_pq_core_mempool_and_template() -> Result<()> {
     .await??;
     Ok(())
 }
+
+/// Recover a hybrid payment by scanning the node after restart and spend it.
+#[cfg(feature = "regtest-mlkem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_hybrid_payment_restore_and_spend() -> Result<()> {
+    common::zip248::opaque_payloads::hybrid_payment_test().await
+}

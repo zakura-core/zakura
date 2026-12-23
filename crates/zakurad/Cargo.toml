@@ -58,6 +58,7 @@ features = [
 ]
 
 [features]
+regtest-mlkem = ["zcash_primitives/regtest-mlkem"]
 # In release builds, don't compile debug logging code, to improve performance.
 default-release-binaries = ["release_max_level_info", "prometheus", "indexer-rpc", "x86_64-asm"]
 

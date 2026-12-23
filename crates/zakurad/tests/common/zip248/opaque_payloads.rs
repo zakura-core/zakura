@@ -93,12 +93,15 @@ impl PayloadChain {
         Height(self.tip + 1)
     }
 
-    /// Stops the node and starts it again on the same database.
+    /// Restarts on the same database and checks that mining resumes at the saved tip.
     async fn restart(self) -> Result<Self> {
-        Ok(Self {
-            node: Node::spawn(self.node.stop()?).await?,
-            ..self
-        })
+        let best = self.node.rpc.blockchain_info().await?.best_block_hash();
+        // On restart the mempool can activate before the node prints its RPC address.
+        // A template checks readiness without relying on the order of those log lines.
+        let node = Node::launch(self.node.stop()?)?;
+        assert_eq!(node.rpc.blockchain_info().await?.best_block_hash(), best);
+        assert_eq!(node.template().await?.previous_block_hash(), best);
+        Ok(Self { node, ..self })
     }
 
     /// Mines `count` blocks with the `generate` RPC, adding their Ironwood note
@@ -881,13 +884,8 @@ pub(crate) async fn opaque_payloads_survive_a_restart_test() -> Result<()> {
         for built in &built {
             before.push(chain.node.verbose_tx(built.tx.hash()).await?);
         }
-        let best = chain.node.call("getbestblockhash", "[]".to_owned()).await?;
         let mut chain = chain.restart().await?;
 
-        assert_eq!(
-            chain.node.call("getbestblockhash", "[]".to_owned()).await?,
-            best
-        );
         for (built, before) in built.iter().zip(before) {
             assert_eq!(chain.node.verbose_tx(built.tx.hash()).await?, before);
             chain.assert_reads_back(built).await?;
@@ -940,13 +938,7 @@ pub(crate) async fn opaque_payloads_survive_a_restart_from_the_finalized_state_t
             "the node finalizes the block holding the transaction",
         );
         wait_for_reorg_window_finalized(chain.state_config.clone(), &chain.net, tip).await?;
-        let best = chain.node.call("getbestblockhash", "[]".to_owned()).await?;
-
         let chain = chain.restart().await?;
-        assert_eq!(
-            chain.node.call("getbestblockhash", "[]".to_owned()).await?,
-            best
-        );
         // The restarted node's database has finalized the transaction's block.
         wait_for_reorg_window_finalized(chain.state_config.clone(), &chain.net, tip).await?;
         chain.assert_reads_back(&built).await?;

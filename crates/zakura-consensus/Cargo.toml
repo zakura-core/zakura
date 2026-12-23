@@ -1,6 +1,6 @@
 [package]
 name = "zakura-consensus"
-version = "22.0.0"
+version = "23.0.0"
 authors.workspace = true
 description = "Implementation of Zcash consensus checks for the Zakura node. Internal crate, published to support cargo install zakura"
 license.workspace = true
@@ -75,7 +75,7 @@ zakura-script = { path = "../zakura-script", version = "7.0.0" }
 zakura-state = { path = "../zakura-state", version = "22.0.0" }
 zakura-node-services = { path = "../zakura-node-services", version = "8.0.0" }
 zakura-rt = { path = "../zakura-rt", version = "0.6.0" }
-zakura-chain = { path = "../zakura-chain", version = "18.0.0" }
+zakura-chain = { path = "../zakura-chain", version = "19.0.0" }
 zakura-header-chain = { path = "../zakura-header-chain", version = "7.0.0" }
 
 zcash_protocol.workspace = true
@@ -102,7 +102,7 @@ toml = { workspace = true, features = ["display"] }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
 
 zakura-state = { path = "../zakura-state", version = "22.0.0", features = ["proptest-impl"] }
-zakura-chain = { path = "../zakura-chain", version = "18.0.0", features = ["proptest-impl", "zakura-test"] }
+zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["proptest-impl", "zakura-test"] }
 zakura-test = { path = "../zakura-test/", version = "4.0.0" }
 # Builds signed v7 transactions with real proofs for the ZIP 248 tests.
 zcash_primitives = { workspace = true, features = ["transparent-inputs", "wallet"] }

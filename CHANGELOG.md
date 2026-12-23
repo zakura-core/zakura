@@ -11,7 +11,7 @@ independently.
 
 ## [Unreleased]
 
-## [1.11.0-rc0] - 2026-12-22
+## [1.11.0] - 2026-12-23
 
 ### Added
 
@@ -19,6 +19,11 @@ independently.
   Operators can enable compact block proposals and local reconstruction
   from the core mempool independently. Both settings default to false
   ([#3050](https://github.com/zakura-core/zakura/pull/3050)).
+- Starting at the configured NU9 height, version 7 Ironwood bundles may carry
+  one opaque payload per action, all of the same length from 0 to 2,048 bytes.
+  Mainnet and default Testnet have no scheduled NU9 height ([#3083](https://github.com/zakura-core/zakura/pull/3083)).
+- Verbose transaction responses include `ironwood.actions[].opaquePayload` for
+  the NU9 opaque payload variant. Empty payloads appear as empty hex strings ([#3085](https://github.com/zakura-core/zakura/pull/3085)).
 
 ### Changed
 
@@ -33,6 +38,15 @@ independently.
 - `Verifier::verify`, `MempoolState::submit`, `TxRelayService::spawn` and
   `tx_relay_service_observed` now take memory accounting arguments
   ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
+- Regtest state from earlier builds of the NU9 opaque payload prototype must
+  be recreated ([#3083](https://github.com/zakura-core/zakura/pull/3083)).
+- At NU9, standard relay accepts empty or 1,120-byte Ironwood payloads. Mempool
+  fees and mining templates count one extra logical action per started 500 bytes
+  of payload per action ([#3084](https://github.com/zakura-core/zakura/pull/3084)).
+- Extended Mainnet support through block 3,752,904, with end of support
+  projected for January 5, 2027 at 19:00 UTC (11 AM Pacific). Actual timing
+  depends on block production
+  ([#3095](https://github.com/zakura-core/zakura/pull/3095)).
 
 ### Fixed
 

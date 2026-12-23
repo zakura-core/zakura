@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "zakura"
-version = "1.11.0-rc0"
+version = "1.11.0"
 dependencies = [
  "base64",
  "bytes",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-chain"
-version = "18.0.0"
+version = "19.0.0"
 dependencies = [
  "bech32",
  "bitflags",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-consensus"
-version = "22.0.0"
+version = "23.0.0"
 dependencies = [
  "blake2b_simd",
  "chrono",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-mempool"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "eyre",
@@ -3741,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-rpc"
-version = "24.0.0"
+version = "24.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3963,7 +3963,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-state"
-version = "22.0.0"
+version = "22.1.0"
 dependencies = [
  "blake2b_simd",
  "chrono",

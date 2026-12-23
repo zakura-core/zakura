@@ -5,6 +5,7 @@ mod agreement;
 mod coinbase;
 mod differential;
 mod known_answers;
+mod opaque_payload_vectors;
 mod opaque_payloads;
 mod pq;
 mod preallocate;

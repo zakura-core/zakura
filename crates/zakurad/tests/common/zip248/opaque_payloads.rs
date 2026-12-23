@@ -66,9 +66,16 @@ impl PayloadChain {
     /// Starts a node on [`nu9_regtest`] and mines until the coinbase outputs of the first
     /// `coins` blocks are spendable in the next block.
     async fn start(nu9: u32, coins: u32) -> Result<Self> {
+        Self::with_rpc(nu9, coins, None).await
+    }
+
+    async fn with_rpc(nu9: u32, coins: u32, port: Option<u16>) -> Result<Self> {
         let net = nu9_regtest(nu9);
         let key = TestKey::new();
         let mut config = node_config(&net)?;
+        if let Some(port) = port {
+            config.rpc.listen_addr = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        }
         config.mining.miner_address = Some(key.address().to_string().parse()?);
         let dir = testdir()?.with_config(&mut config)?;
         let mut chain = Self {
@@ -1230,4 +1237,48 @@ pub(crate) async fn hybrid_payment_test() -> Result<()> {
         Ok(())
     })
     .await?
+}
+
+/// Keep a disposable local chain alive for the desktop acceptance run.
+/// The optional input is a decoded public receiver, never seed material.
+#[cfg(feature = "regtest-mlkem")]
+pub(crate) async fn desktop_chain() -> Result<()> {
+    use super::wallet::LocalWallet;
+    let _init_guard = zakura_test::init();
+    let faucet = LocalWallet::restore(&[11; 32]);
+    let mut payment = faucet.payment(200_000_000, orchard::keys::Scope::External);
+    if let Some(path) = std::env::var_os("IRONWOOD_RECEIVER_FILE") {
+        let raw = std::fs::read(path)?;
+        let receiver = orchard::regtest_mlkem::Receiver::hybrid(&raw)
+            .ok_or_else(|| eyre!("expected a decoded regtest receiver"))?;
+        payment.to = receiver.address();
+        payment.payload = raw;
+    }
+    let mut chain = PayloadChain::with_rpc(2, 1, Some(48239)).await?;
+    let coin = chain.coin().await?;
+    let tx = chain.transfer(
+        &[Source::Coin(&coin)],
+        &[payment],
+        &Variant::Hybrid {
+            sender: faucet.outgoing(),
+            change: None,
+        },
+        2,
+    )?;
+    chain.mine(&[&tx.tx]).await?;
+    chain.assert_reads_back(&tx).await?;
+    eprintln!("Regtest ready on 127.0.0.1:48239");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(900) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !mempool(&chain.node).await?.is_empty() {
+            chain.generate(1).await?;
+        }
+        if chain.tip >= 103 {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            break;
+        }
+    }
+    chain.node.stop()?;
+    Ok(())
 }

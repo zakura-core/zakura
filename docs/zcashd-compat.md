@@ -90,16 +90,26 @@ See `install-zakura.sh --help` for the full list, including `--dry-run`.
 ## The sidecar zcashd build
 
 Zakura's embedded manifest pins the standalone Linux x86_64 executable from
-[zcashd v1.4.1](https://github.com/valargroup/zcashd/releases/tag/v1.4.1)
+[zcashd v1.4.4](https://github.com/valargroup/zcashd/releases/tag/v1.4.4)
 by SHA-256. Split-container deployments use the matching
-[zakuracore/zcashd:v1.4.1 image](https://hub.docker.com/r/zakuracore/zcashd/tags).
+[zakuracore/zcashd:v1.4.4 image](https://hub.docker.com/r/zakuracore/zcashd/tags).
+
+The wallet now defaults to 400 zatoshis per logical action. To keep the
+v1.4.1 rate, set `marginalfee=1000` in `zcash.conf`. Existing settings
+still apply.
+
+The PQ consolidation discount is **off by default**. Zakura leaves the
+choice to the operator. Enable it only if your relay and mining nodes
+support discounted transactions. Set `pqconsolidationdiscount=1` in
+`zcash.conf` and restart the sidecar, or pass `-pqconsolidationdiscount=1`
+to zcashd. The command line takes precedence over the file.
 
 Upgrade both Zakura and the sidecar before NU8 activates at Mainnet block
 3,685,000 or Testnet block 4,726,000. Sidecars older than v1.4.0 lose their
 connection to Zakura at activation. If you supply your own `zcashd` binary,
 update it separately.
 
-With v1.4.1, settling a PQ transparent payment no longer requires an unlock
+Since v1.4.1, settling a PQ transparent payment no longer requires an unlock
 to derive another key. The wallet keeps watching all stored receivers and
 returns PQ transparent change to index 0. Ordinary upgrades need no rescan.
 If you restore a backup that may be missing previously issued higher indices,

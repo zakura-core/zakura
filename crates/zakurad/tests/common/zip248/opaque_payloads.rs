@@ -289,12 +289,7 @@ fn value_pool_variant(json: &Value, bundle_type: u64) -> Result<u64> {
 /// Returns the transaction ids in `node`'s mempool.
 async fn mempool(node: &Node) -> Result<Vec<String>> {
     let ids = node.call("getrawmempool", "[]".to_owned()).await?;
-    Ok(ids
-        .as_array()
-        .ok_or_else(|| eyre!("getrawmempool returns an array"))?
-        .iter()
-        .filter_map(|id| id.as_str().map(str::to_owned))
-        .collect())
+    Ok(serde_json::from_value(ids)?)
 }
 
 /// Returns `tx` with the opaque payloads of `with` on its Ironwood bundle, keeping
@@ -953,12 +948,12 @@ pub(crate) async fn opaque_payloads_survive_a_restart_from_the_finalized_state_t
 /// chain replaces it. The pending `(4, 2)` transactions leave the mempool exactly as a
 /// `(4, 0)` transaction built for the same blocks does, since both commit to the NU9
 /// branch ID. Below NU9 again, the opaque payload variant itself is not active: opaque payloads
-/// on a transaction that commits to the NU8 branch ID are rejected for that. One `(4, 2)`
-/// transaction is mined again once the new chain passes NU9.
+/// on a transaction that commits to the NU8 branch ID are rejected for that. A new
+/// `(4, 2)` transaction spends a released coin once the new chain passes NU9.
 pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        // The coins mature at heights 101 to 104, before NU9 at 106.
+        // The coins mature at heights 101 to 105, before NU9 at 106.
         const NU9: u32 = 106;
         let mut chain = PayloadChain::start(NU9, 5).await?;
         chain.generate(NU9 - 1 - chain.tip).await?;
@@ -1003,11 +998,15 @@ pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() 
             &Variant::Base,
             2,
         )?;
-        for pending in [&pending_opaque_payloads, &pending_base] {
+        let pending_txs = [&pending_opaque_payloads, &pending_base];
+        for pending in pending_txs {
             chain.node.rpc.send_raw_transaction(&pending.tx).await?;
         }
-        let pool = mempool(&chain.node).await?;
-        assert_eq!(pool.len(), 2, "{pool:?}");
+        let mut expected = pending_txs.map(|pending| pending.tx.hash().to_string());
+        let mut pool = mempool(&chain.node).await?;
+        expected.sort_unstable();
+        pool.sort_unstable();
+        assert_eq!(pool, expected);
 
         // Roll back below NU9: invalidating the last NU8 block leaves the tip two blocks
         // before NU9, so the next block is an NU8 block again.
@@ -1019,7 +1018,7 @@ pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() 
         chain.tip = NU9 - 2;
         assert_eq!(
             chain.node.call("getblockcount", "[]".to_owned()).await?,
-            json_number(chain.tip)
+            Value::from(chain.tip)
         );
 
         // The mempool resets at the new tip and verifies the two pending transactions
@@ -1030,7 +1029,7 @@ pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() 
             r"resetting mempool.*tip_height=.*Height\({}\).*requeued_transactions=2",
             chain.tip
         ))?;
-        for pending in [&pending_opaque_payloads, &pending_base] {
+        for pending in pending_txs {
             let message = settled_rejection(&chain.node, &pending.tx).await?;
             assert!(
                 message.contains("incorrect consensus branch id"),
@@ -1138,11 +1137,6 @@ async fn settled_rejection(node: &Node, tx: &Transaction) -> Result<String> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-/// A JSON number for `value`, as `getblockcount` returns it.
-fn json_number(value: u32) -> Value {
-    Value::from(value)
 }
 
 /// A miner can attach a nonstandard payload before signing an ordinary recoverable reward.

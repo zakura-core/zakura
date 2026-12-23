@@ -138,17 +138,17 @@ pub(crate) fn build(
             .collect(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(ironwood::ShieldedData {
-            flags: orchard::Flags::ENABLE_SPENDS,
-            value_balance: Amount::zero(),
-            shared_anchor: tree::Root::default(),
-            proof: Halo2Proof(vec![0; 4992]),
-            actions: at_least_one![ironwood::AuthorizedAction {
+        ironwood_shielded_data: Some(ironwood::ShieldedData::new(
+            orchard::Flags::ENABLE_SPENDS,
+            Amount::zero(),
+            tree::Root::default(),
+            Halo2Proof(vec![0; 4992]),
+            at_least_one![ironwood::AuthorizedAction {
                 action,
                 spend_auth_sig: [0u8; 64].into(),
             }],
-            binding_sig: [0u8; 64].into(),
-        }),
+            [0u8; 64].into(),
+        )),
     };
     Tx {
         real: verified(transaction, 1_000_000),

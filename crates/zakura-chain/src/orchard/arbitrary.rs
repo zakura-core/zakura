@@ -9,7 +9,10 @@ use reddsa::{orchard::SpendAuth, Signature, SigningKey, VerificationKey, Verific
 
 use proptest::{array, collection::vec, prelude::*};
 
-use super::{keys::*, note, tree, Action, AuthorizedAction, Flags, ValueCommitment};
+use super::{
+    keys::*, note, tree, Action, AuthorizedAction, Flags, OpaquePayloads, ValueCommitment,
+    MAX_OPAQUE_PAYLOAD_LEN,
+};
 
 impl Arbitrary for Action {
     type Parameters = ();
@@ -65,6 +68,36 @@ impl Arbitrary for AuthorizedAction {
     }
 
     type Strategy = BoxedStrategy<Self>;
+}
+
+impl OpaquePayloads {
+    /// Generates opaque payloads for `actions` actions, all of one length from 0 to
+    /// [`MAX_OPAQUE_PAYLOAD_LEN`] bytes. Half of the lengths are ones where the encoding or the
+    /// fee changes: both sides of the one-byte `compactSize` limit, of the first fee
+    /// chunk, and the ends of the range. A bundle has at least one action, so `actions` is
+    /// at least 1.
+    pub fn arbitrary_for_actions(actions: usize) -> BoxedStrategy<Self> {
+        prop_oneof![
+            prop::sample::select(vec![
+                0,
+                1,
+                252,
+                253,
+                499,
+                500,
+                501,
+                1088,
+                MAX_OPAQUE_PAYLOAD_LEN
+            ]),
+            0..=MAX_OPAQUE_PAYLOAD_LEN,
+        ]
+        .prop_flat_map(move |len| vec(vec(any::<u8>(), len), actions))
+        .prop_map(|payloads| {
+            OpaquePayloads::from_payloads(payloads)
+                .expect("there is at least one payload, and they have one length in the range")
+        })
+        .boxed()
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

@@ -610,17 +610,17 @@ pub(super) fn ironwood_v6_tx(expiry_height: Height) -> (Arc<Transaction>, ironwo
         .current();
     let nullifier = action.nullifier;
 
-    let ironwood_shielded_data = ironwood::ShieldedData {
-        flags: orchard::Flags::ENABLE_SPENDS,
-        value_balance: Amount::zero(),
-        shared_anchor: tree::Root::default(),
-        proof: Halo2Proof(vec![0; 4992]),
-        actions: at_least_one![ironwood::AuthorizedAction {
+    let ironwood_shielded_data = ironwood::ShieldedData::new(
+        orchard::Flags::ENABLE_SPENDS,
+        Amount::zero(),
+        tree::Root::default(),
+        Halo2Proof(vec![0; 4992]),
+        at_least_one![ironwood::AuthorizedAction {
             action,
             spend_auth_sig: [0u8; 64].into(),
         }],
-        binding_sig: [0u8; 64].into(),
-    };
+        [0u8; 64].into(),
+    );
 
     (
         Arc::new(Transaction::V6 {

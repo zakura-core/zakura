@@ -261,16 +261,33 @@ fn check_mutated_vectors(prefix_bytes: usize, random_positions: usize) {
             .clone();
         let start = payload.len() - entries.zcash_serialized_size();
         let len = crate::orchard::OPAQUE_PAYLOAD_LEN;
-        let positions = (start..payload.len())
-            .step_by(len)
-            .flat_map(|offset| [offset, offset + len / 2, offset + len - 1]);
+        let positions = (start..payload.len()).step_by(len).flat_map(|offset| {
+            [
+                offset,
+                offset + 1,
+                offset + len / 2,
+                offset + len - 2,
+                offset + len - 1,
+            ]
+        });
         for byte in positions {
             for kind in 0..8 {
                 let (mutated, description) = mutate(&payload, byte, kind, &mut rng);
                 let mut envelope = base.clone();
                 *envelope.effect_mut(4) = mutated;
                 match compare(&envelope.encode()) {
-                    Ok(outcome) => opaque_payloads_outcomes.push(outcome),
+                    Ok(outcome) => {
+                        assert_eq!(
+                            outcome,
+                            if kind < 5 {
+                                Outcome::BothAccept
+                            } else {
+                                Outcome::BothReject
+                            },
+                            "{description}"
+                        );
+                        opaque_payloads_outcomes.push(outcome);
+                    }
                     Err(divergence) => divergences.push(format!(
                         "base {index}, opaque payloads {description}: {divergence}"
                     )),

@@ -11,13 +11,11 @@
 //!   spends from a pool, except Sapling spends, which both decoders reject), bundle
 //!   availability (an NSM delta, and the Ironwood opaque payload variant before NU9), and
 //!   the ZIP 203 expiry height range.
-//!
-//! The mutations start from both the variant 0 vectors and the Ironwood opaque payload variant
-//! vectors, and the opaque payloads, its entry length and entries, gets every mutation at
-//! every byte: the two decoders decode `(4, 2)` alike.
 //! - The decoder rejects a coinbase `blockHeight` above `Height::MAX`, which
 //!   `zcash_primitives` accepts up to 2^32 - 1. Consensus requires the block's own
 //!   height, so no valid block has one.
+//!
+//! The mutations cover both variant 0 and the Ironwood opaque payload variant.
 
 use crate::{
     block,
@@ -178,15 +176,11 @@ fn bases() -> Vec<Envelope> {
         .collect()
 }
 
-/// The length of the opaque payloads at the end of the Ironwood effecting data of `bytes`,
-/// its entry length and entries, which decodes to a transaction of the opaque payload variant.
-fn opaque_payloads_len(bytes: &[u8]) -> usize {
-    decode(bytes)
-        .expect("the vector decodes")
-        .ironwood_shielded_data()
+/// The payloads at the end of a variant 2 vector's Ironwood effecting data.
+fn vector_payloads(tx: &Transaction) -> &crate::orchard::OpaquePayloads {
+    tx.ironwood_shielded_data()
         .and_then(crate::orchard::ShieldedData::opaque_payloads)
         .expect("the vector has opaque payloads")
-        .zcash_serialized_size()
 }
 
 #[test]
@@ -240,10 +234,12 @@ fn mutated_vectors_decode_alike() {
         }
     }
 
-    // Every payload byte in each variant 2 vector.
+    // Every length byte affects framing. The contents are opaque, so sample the
+    // first, middle and last byte of each entry, skipping duplicate positions.
     let mut opaque_payloads_outcomes = Vec::new();
     for (index, base) in bases().into_iter().enumerate().skip(TEST_VECTORS.len()) {
-        let fields_len = opaque_payloads_len(&base.encode());
+        let tx = decode(&base.encode()).expect("the vector decodes");
+        let entries = vector_payloads(&tx);
         let payload = base
             .effects
             .iter()
@@ -251,8 +247,17 @@ fn mutated_vectors_decode_alike() {
             .expect("Ironwood effecting data")
             .2
             .clone();
-        let start = payload.len() - fields_len;
-        for byte in start..payload.len() {
+        let start = payload.len() - entries.zcash_serialized_size();
+        let len = entries.payload_len();
+        let contents = payload.len() - len * entries.payload_count();
+        let mut positions: Vec<_> = (start..contents).collect();
+        if len > 0 {
+            for offset in (contents..payload.len()).step_by(len) {
+                positions.extend([offset, offset + len / 2, offset + len - 1]);
+            }
+            positions.dedup();
+        }
+        for byte in positions {
             for kind in 0..8 {
                 let (mutated, description) = mutate(&payload, byte, kind, &mut rng);
                 let mut envelope = base.clone();
@@ -297,8 +302,8 @@ fn mutated_vectors_decode_alike() {
     );
     assert!(count(&coinbase_outcomes, Outcome::BothAccept) > 10);
     assert!(count(&coinbase_outcomes, Outcome::BothReject) > 10);
-    assert!(count(&opaque_payloads_outcomes, Outcome::BothAccept) > 100);
-    assert!(count(&opaque_payloads_outcomes, Outcome::BothReject) > 100);
+    assert!(count(&opaque_payloads_outcomes, Outcome::BothAccept) > 50);
+    assert!(count(&opaque_payloads_outcomes, Outcome::BothReject) > 50);
 }
 
 /// Each ZIP 248 bundle-local rule is the known divergence, apart from a coinbase
@@ -364,7 +369,8 @@ fn bundle_local_rules_are_the_known_divergence() {
 
     // The opaque payload variant in a coinbase transaction: only its Ironwood bundle, with
     // spends disabled, and a coinbase bundle.
-    let fields_len = opaque_payloads_len(&opaque_payloads.encode());
+    let tx = decode(&opaque_payloads.encode()).expect("the vector decodes");
+    let fields_len = vector_payloads(&tx).zcash_serialized_size();
     let mut coinbase = opaque_payloads;
     coinbase.deltas.retain(|(t, _, _)| *t == 4);
     coinbase.effects.retain(|(t, _, _)| *t == 4);

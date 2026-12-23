@@ -40,6 +40,8 @@ use crate::{
 
 use super::{mock_transparent_transfer, TestVerifier};
 
+mod opaque_payloads;
+
 /// The height at which [`network`] activates NU8.
 pub(super) const NU8_HEIGHT: Height = Height(13);
 
@@ -846,6 +848,12 @@ pub(super) fn orchard_address() -> ::orchard::Address {
 }
 
 fn build_ironwood_shielding() -> Signed {
+    build_ironwood_shielding_at(network(), NU8_HEIGHT)
+}
+
+/// Builds the transaction of [`SHIELDING_TO_IRONWOOD`] for the block at `height` of
+/// `network`.
+fn build_ironwood_shielding_at(network: Network, height: Height) -> Signed {
     use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
     use zcash_transparent::{
         address::{Script, TransparentAddress},
@@ -853,13 +861,17 @@ fn build_ironwood_shielding() -> Signed {
         bundle::{OutPoint, TxOut},
     };
 
-    let mut builder = v7_builder(BuildConfig::Standard {
-        sapling_anchor: None,
-        orchard_anchor: None,
-        ironwood_anchor: Some(::orchard::Anchor::empty_tree()),
-        orchard_padding: BundlePadding::DEFAULT,
-        ironwood_padding: BundlePadding::DEFAULT,
-    });
+    let mut builder = v7_builder_at(
+        network,
+        height,
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: Some(::orchard::Anchor::empty_tree()),
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    );
 
     let mut signing_set = TransparentSigningSet::new();
     let pubkey = signing_set
@@ -1015,10 +1027,16 @@ fn build_sapling_spending_transaction() -> Transaction {
 
 /// A `zcash_primitives` builder for a v7 transaction at [`NU8_HEIGHT`].
 fn v7_builder(config: BuildConfig) -> Builder<Network, ()> {
-    let mut builder = Builder::new(network(), NU8_HEIGHT.0.into(), config);
+    v7_builder_at(network(), NU8_HEIGHT, config)
+}
+
+/// A builder for a v7 transaction in the block at `height` of `network`, which must be
+/// at or after NU8.
+fn v7_builder_at(network: Network, height: Height, config: BuildConfig) -> Builder<Network, ()> {
+    let mut builder = Builder::new(network, height.0.into(), config);
     builder
         .propose_version::<Infallible>(TxVersion::V7)
-        .expect("NU8 accepts v7 transactions");
+        .expect("v7 is valid from NU8, and callers build at or after it");
     builder
 }
 
@@ -1126,22 +1144,28 @@ impl sapling_crypto::prover::OutputProver for ZeroSaplingProofs {
 
 /// The verifier checks the transparent signature against its v7 digest and each
 /// Ironwood signature against its own digest, and pays the stated fee.
-#[tokio::test]
-async fn verifier_accepts_a_signed_v7_shielding_transaction() {
+///
+/// It runs on [`zakura_test::MULTI_THREADED_RUNTIME`] because it reaches the global
+/// proof and signature verifiers, whose batch workers run on whichever runtime first
+/// touches them.
+#[test]
+fn verifier_accepts_a_signed_v7_shielding_transaction() {
     let _init_guard = zakura_test::init();
-    let Signed { tx, spent_outputs } = &*SHIELDING_TO_IRONWOOD;
-    let transparent::Input::PrevOut { outpoint, .. } = tx.inputs()[0] else {
-        unreachable!("the fixture spends a transparent output");
-    };
-    let known_utxos = HashMap::from([(
-        outpoint,
-        transparent::OrderedUtxo::new(spent_outputs[0].clone(), Height(1), 1),
-    )]);
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        let Signed { tx, spent_outputs } = &*SHIELDING_TO_IRONWOOD;
+        let transparent::Input::PrevOut { outpoint, .. } = tx.inputs()[0] else {
+            unreachable!("the fixture spends a transparent output");
+        };
+        let known_utxos = HashMap::from([(
+            outpoint,
+            transparent::OrderedUtxo::new(spent_outputs[0].clone(), Height(1), 1),
+        )]);
 
-    assert_eq!(
-        verify_in_block(tx.clone(), known_utxos, NU8_HEIGHT).await,
-        Ok(Some(15_000.try_into().expect("valid")))
-    );
+        assert_eq!(
+            verify_in_block(tx.clone(), known_utxos, NU8_HEIGHT).await,
+            Ok(Some(15_000.try_into().expect("valid")))
+        );
+    });
 }
 
 /// An Orchard or Ironwood bundle of a v7 transaction verifies against its per-signature
@@ -1235,51 +1259,57 @@ fn sapling_signatures_verify_only_against_their_per_signature_digests() {
 
 /// The mempool admits a signed v7 transaction that `zcash_primitives` builds, paying the
 /// ZIP 317 fee it states.
-#[tokio::test]
-async fn mempool_admits_a_signed_v7_shielding_transaction() {
+///
+/// It runs on [`zakura_test::MULTI_THREADED_RUNTIME`] because it reaches the global
+/// proof and signature verifiers, whose batch workers run on whichever runtime first
+/// touches them.
+#[test]
+fn mempool_admits_a_signed_v7_shielding_transaction() {
     use zakura_test::mock_service::MockService;
 
     let _init_guard = zakura_test::init();
-    let Signed { tx, spent_outputs } = &*SHIELDING_TO_IRONWOOD;
-    let transparent::Input::PrevOut { outpoint, .. } = tx.inputs()[0] else {
-        unreachable!("the fixture spends a transparent output");
-    };
-    let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
-    let verifier = Verifier::new_for_tests(&network(), state.clone());
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        let Signed { tx, spent_outputs } = &*SHIELDING_TO_IRONWOOD;
+        let transparent::Input::PrevOut { outpoint, .. } = tx.inputs()[0] else {
+            unreachable!("the fixture spends a transparent output");
+        };
+        let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+        let verifier = Verifier::new_for_tests(&network(), state.clone());
 
-    let utxo = transparent::Utxo::new(spent_outputs[0].clone(), Height(1), false);
-    tokio::spawn(async move {
-        state
-            .expect_request(zakura_state::Request::UnspentBestChainUtxo(outpoint))
-            .await
-            .expect("the verifier looks up the spent output")
-            .respond(zakura_state::Response::UnspentBestChainUtxo(Some(utxo)));
-        state
-            .expect_request_that(|request| {
-                matches!(
-                    request,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
+        let utxo = transparent::Utxo::new(spent_outputs[0].clone(), Height(1), false);
+        tokio::spawn(async move {
+            state
+                .expect_request(zakura_state::Request::UnspentBestChainUtxo(outpoint))
+                .await
+                .expect("the verifier looks up the spent output")
+                .respond(zakura_state::Response::UnspentBestChainUtxo(Some(utxo)));
+            state
+                .expect_request_that(|request| {
+                    matches!(
+                        request,
+                        zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
+                    )
+                })
+                .await
+                .expect("the verifier checks the shielded anchors")
+                .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
+        });
+
+        let response = verifier
+            .oneshot(Request::Mempool {
+                transaction: tx.clone().into(),
+                height: NU8_HEIGHT,
             })
             .await
-            .expect("the verifier checks the shielded anchors")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
+            .expect("the mempool admits the transaction");
+
+        let crate::transaction::Response::Mempool { transaction, .. } = response else {
+            unreachable!("a mempool request has a mempool response");
+        };
+        assert_eq!(i64::from(transaction.miner_fee), 15_000);
+        assert_eq!(transaction.unpaid_actions, 0);
+        assert_eq!(transaction.transaction.id(), tx.unmined_id());
     });
-
-    let response = verifier
-        .oneshot(Request::Mempool {
-            transaction: tx.clone().into(),
-            height: NU8_HEIGHT,
-        })
-        .await
-        .expect("the mempool admits the transaction");
-
-    let crate::transaction::Response::Mempool { transaction, .. } = response else {
-        unreachable!("a mempool request has a mempool response");
-    };
-    assert_eq!(i64::from(transaction.miner_fee), 15_000);
-    assert_eq!(transaction.unpaid_actions, 0);
-    assert_eq!(transaction.transaction.id(), tx.unmined_id());
 }
 
 /// A freeze from before NU8 still applies to v7 transactions after NU8 activates, in block and

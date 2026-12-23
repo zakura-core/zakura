@@ -625,6 +625,9 @@ where
 
             let nu = req.upgrade(&network);
             zip248::check_bundles_and_deltas(&tx, nu)?;
+            if req.is_mempool() && nu >= NetworkUpgrade::Nu9 {
+                check::mempool_standard_ironwood_payloads(&tx)?;
+            }
 
             // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
             //

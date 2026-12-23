@@ -345,6 +345,9 @@ pub enum TransactionError {
     #[error("mempool transaction has non-standard transparent inputs")]
     NonStandardInputs,
 
+    #[error("non-standard Ironwood payload length {len}, expected 0 or 1120 bytes")]
+    NonStandardIronwoodPayload { len: usize },
+
     #[error(
         "mempool transaction has {sigops} signature operations, \
          above the {MAX_STANDARD_TX_SIGOPS} standardness limit"
@@ -633,6 +636,7 @@ impl TransactionError {
             | Self::Zip317(_)
             | Self::NonStandardScriptSigSize { .. }
             | Self::NonStandardScriptSigNotPushOnly { .. }
+            | Self::NonStandardIronwoodPayload { .. }
             | Self::NonStandardInputs
             | Self::NonStandardSigops { .. }
             | Self::WrongConsensusBranchIdNu6_3GracePeriod => {

@@ -11,7 +11,7 @@ independently.
 
 ## [Unreleased]
 
-## [1.11.0-rc0] - 2026-12-22
+## [1.11.0] - 2026-12-23
 
 ### Added
 
@@ -19,6 +19,11 @@ independently.
   Operators can enable compact block proposals and local reconstruction
   from the core mempool independently. Both settings default to false
   ([#3050](https://github.com/zakura-core/zakura/pull/3050)).
+- Starting at the configured NU9 height, version 7 Ironwood bundles may carry
+  one opaque payload per action, all of the same length from 0 to 2,048 bytes.
+  Mainnet and default Testnet have no scheduled NU9 height ([#3083](https://github.com/zakura-core/zakura/pull/3083)).
+- Verbose transaction responses include `ironwood.actions[].opaquePayload` for
+  the NU9 opaque payload variant. Empty payloads appear as empty hex strings ([#3085](https://github.com/zakura-core/zakura/pull/3085)).
 
 ### Changed
 
@@ -33,6 +38,20 @@ independently.
 - `Verifier::verify`, `MempoolState::submit`, `TxRelayService::spawn` and
   `tx_relay_service_observed` now take memory accounting arguments
   ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
+- Regtest state from earlier builds of the NU9 opaque payload prototype must
+  be recreated ([#3083](https://github.com/zakura-core/zakura/pull/3083)).
+- At NU9, standard relay accepts empty or 1,120-byte Ironwood payloads. Mempool
+  fees and mining templates count one extra logical action per started 500 bytes
+  of payload per action ([#3084](https://github.com/zakura-core/zakura/pull/3084)).
+- Extended Mainnet support through block 3,752,904, with end of support
+  projected for January 5, 2027 at 19:00 UTC (11 AM Pacific). Actual timing
+  depends on block production
+  ([#3095](https://github.com/zakura-core/zakura/pull/3095)).
+- Updated the managed zcashd sidecar from v1.4.1 to
+  [v1.4.4](https://github.com/valargroup/zcashd/releases/tag/v1.4.4).
+  Automatic wallet fees now default to 400 zatoshis per logical action,
+  down from 1,000. The PQ consolidation discount remains off by default
+  ([#3097](https://github.com/zakura-core/zakura/pull/3097)).
 
 ### Fixed
 
@@ -45,19 +64,11 @@ independently.
 - Transaction relay advertises the mempool transaction size limit up to the
   wire limit. It skips larger offers and checks available memory before
   requesting a body. Transactions waiting for missing parents can hold at
-  most half the mempool cost limit in relay leases
-  ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
-
-- Transaction relay now leases the memory of each fetched transaction body
-  when the body arrives, not when it asks for the body. A peer that withholds
-  bodies or answers `NotFound` holds no memory. Before relay decodes a body,
-  the lease covers the body and the most it can retain once decoded, and
-  shrinks to the decoded size afterwards. The mempool holds the lease until it
-  decides the transaction and the last verification task or batch that holds
-  the transaction ends, even when it cancels the verification. A body that
-  relay has no memory for delays only that sender's offer. Other senders
-  can supply it immediately. A peer that fills its share resumes when
-  one of its leases releases memory
+  most half the mempool cost limit in relay leases.
+- Transaction relay reserves memory when a transaction body arrives and
+  holds it until the mempool has decided and verification has finished.
+  Peers that withhold bodies or reply with `NotFound` no longer tie up
+  memory. Other peers can still supply the same transaction
   ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
 
 ### Security

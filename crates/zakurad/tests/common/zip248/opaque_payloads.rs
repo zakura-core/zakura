@@ -403,33 +403,6 @@ fn with_appended(
     block
 }
 
-impl Node {
-    /// Reads the node's log until a line matches `regex`, and returns it. The node is
-    /// killed if no line matches within [`SETTLE_TIMEOUT`], since a read only checks its
-    /// deadline when a line arrives.
-    fn expect_log(&mut self, regex: &str) -> Result<String> {
-        self.child.deadline = Some(Instant::now() + SETTLE_TIMEOUT);
-        let pid = self
-            .child
-            .child
-            .as_ref()
-            .ok_or_else(|| eyre!("the node is still running"))?
-            .id();
-        let (found, deadline) = std::sync::mpsc::channel::<()>();
-        let watchdog = std::thread::spawn(move || {
-            if deadline.recv_timeout(SETTLE_TIMEOUT).is_err() {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-        });
-        let line = self.child.expect_stdout_line_matches(regex);
-        let _ = found.send(());
-        let _ = watchdog.join();
-        line
-    }
-}
-
 /// Checks that `node` rejects `block` for the same reason as a proposal and as a
 /// submission, and keeps its best chain.
 ///
@@ -452,10 +425,13 @@ async fn assert_block_rejected(
         node.rpc.submit_block_response(block).await?,
         SubmitBlockResponse::ErrorResponse(SubmitBlockErrorResponse::Rejected),
     );
-    node.expect_log(&format!(
-        "mined block failed verification.*{log_reason}.*{}",
-        block.hash()
-    ))?;
+    node.expect_log(
+        SETTLE_TIMEOUT,
+        &format!(
+            "mined block failed verification.*{log_reason}.*{}",
+            block.hash()
+        ),
+    )?;
     assert_eq!(
         node.call("getbestblockhash", "[]".to_owned()).await?,
         best,
@@ -1025,10 +1001,13 @@ pub(crate) async fn opaque_payload_transactions_across_a_reorg_below_nu9_test() 
         // again. Every transaction built for NU9 commits to its branch ID, so none of them
         // is valid in the next block: both are rejected, variant 0 and the opaque payload variant
         // alike, and the rolled-back ones do not return.
-        chain.node.expect_log(&format!(
-            r"resetting mempool.*tip_height=.*Height\({}\).*requeued_transactions=2",
-            chain.tip
-        ))?;
+        chain.node.expect_log(
+            SETTLE_TIMEOUT,
+            &format!(
+                r"resetting mempool.*tip_height=.*Height\({}\).*requeued_transactions=2",
+                chain.tip
+            ),
+        )?;
         for pending in pending_txs {
             let message = settled_rejection(&chain.node, &pending.tx).await?;
             assert!(

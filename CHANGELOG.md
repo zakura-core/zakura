@@ -47,6 +47,11 @@ independently.
   projected for January 5, 2027 at 19:00 UTC (11 AM Pacific). Actual timing
   depends on block production
   ([#3095](https://github.com/zakura-core/zakura/pull/3095)).
+- Updated the managed zcashd sidecar from v1.4.1 to
+  [v1.4.4](https://github.com/valargroup/zcashd/releases/tag/v1.4.4).
+  Automatic wallet fees now default to 400 zatoshis per logical action,
+  down from 1,000. The PQ consolidation discount remains off by default
+  ([#3097](https://github.com/zakura-core/zakura/pull/3097)).
 
 ### Fixed
 
@@ -59,19 +64,11 @@ independently.
 - Transaction relay advertises the mempool transaction size limit up to the
   wire limit. It skips larger offers and checks available memory before
   requesting a body. Transactions waiting for missing parents can hold at
-  most half the mempool cost limit in relay leases
-  ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
-
-- Transaction relay now leases the memory of each fetched transaction body
-  when the body arrives, not when it asks for the body. A peer that withholds
-  bodies or answers `NotFound` holds no memory. Before relay decodes a body,
-  the lease covers the body and the most it can retain once decoded, and
-  shrinks to the decoded size afterwards. The mempool holds the lease until it
-  decides the transaction and the last verification task or batch that holds
-  the transaction ends, even when it cancels the verification. A body that
-  relay has no memory for delays only that sender's offer. Other senders
-  can supply it immediately. A peer that fills its share resumes when
-  one of its leases releases memory
+  most half the mempool cost limit in relay leases.
+- Transaction relay reserves memory when a transaction body arrives and
+  holds it until the mempool has decided and verification has finished.
+  Peers that withhold bodies or reply with `NotFound` no longer tie up
+  memory. Other peers can still supply the same transaction
   ([#3071](https://github.com/zakura-core/zakura/pull/3071)).
 
 ### Security

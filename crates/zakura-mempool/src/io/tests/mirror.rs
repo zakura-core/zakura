@@ -423,8 +423,8 @@ impl Mirror {
             snapshot
                 .transactions_by_mining_priority()
                 .into_iter()
-                .cloned()
-                .map(|mut tx| {
+                .map(|tx| {
+                    let mut tx = (**tx).clone();
                     tx.time = None;
                     tx
                 })

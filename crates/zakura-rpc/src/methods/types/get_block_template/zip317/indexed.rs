@@ -8,6 +8,7 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
 };
 
 use zakura_chain::transaction::{self, VerifiedUnminedTx};
@@ -66,7 +67,7 @@ impl PartialEq for Priority {
 impl Eq for Priority {}
 
 /// Unselected candidate transactions by ID.
-pub(super) type Pool = HashMap<transaction::Hash, VerifiedUnminedTx>;
+pub(super) type Pool = HashMap<transaction::Hash, Arc<VerifiedUnminedTx>>;
 
 /// Returns the direct mempool parents of `id`.
 pub(super) fn parents<'a>(
@@ -146,7 +147,7 @@ pub(super) fn priority(
 /// own package, and selecting one changes no other score. So the baseline order is the selection
 /// order, and this reads `txs` only until the template is full.
 pub(super) fn select_independent(
-    txs: impl Iterator<Item = VerifiedUnminedTx>,
+    txs: impl Iterator<Item = Arc<VerifiedUnminedTx>>,
     mut limits: BlockTemplateLimits,
 ) -> Vec<SelectedMempoolTx> {
     let mut selected = Vec::new();
@@ -169,13 +170,13 @@ pub(super) fn select_independent(
 
 /// Returns the selection entry of `tx`, whose dependency depth within the template is `depth`.
 #[cfg(test)]
-fn selected_tx(depth: usize, tx: VerifiedUnminedTx) -> SelectedMempoolTx {
+fn selected_tx(depth: usize, tx: Arc<VerifiedUnminedTx>) -> SelectedMempoolTx {
     (depth, tx)
 }
 
 /// Returns the selection entry of `tx`.
 #[cfg(not(test))]
-fn selected_tx(_depth: usize, tx: VerifiedUnminedTx) -> SelectedMempoolTx {
+fn selected_tx(_depth: usize, tx: Arc<VerifiedUnminedTx>) -> SelectedMempoolTx {
     tx
 }
 
@@ -202,7 +203,7 @@ impl IndexedSelector {
     /// order. Any order gives a deterministic result, but only the mining
     /// order gives the highest-priority packages first.
     pub(super) fn new(
-        txs: Vec<VerifiedUnminedTx>,
+        txs: Vec<Arc<VerifiedUnminedTx>>,
         deps: TransactionDependencies,
         limits: BlockTemplateLimits,
     ) -> Self {

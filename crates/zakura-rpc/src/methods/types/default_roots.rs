@@ -1,6 +1,6 @@
 //! The `DefaultRoots` type is part of the `getblocktemplate` RPC method output.
 
-use std::iter;
+use std::{iter, sync::Arc};
 
 use derive_new::new;
 use getset::CopyGetters;
@@ -60,7 +60,7 @@ impl DefaultRoots {
         height: Height,
         coinbase: &TransactionTemplate<NegativeOrZero>,
         chain_history_root: Option<ChainHistoryMmrRootHash>,
-        mempool_txs: &[VerifiedUnminedTx],
+        mempool_txs: &[Arc<VerifiedUnminedTx>],
     ) -> Self {
         let chain_history_root = chain_history_root
             .or_else(|| {

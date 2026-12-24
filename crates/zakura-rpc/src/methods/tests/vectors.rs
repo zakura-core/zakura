@@ -4908,7 +4908,7 @@ async fn gbt_with(net: Network, addr: ZcashAddress) {
 
     let (get_block_template, ..) = tokio::join!(
         rpc.get_block_template(None),
-        make_mock_mempool_request_handler(vec![verified_unmined_tx], next_fake_tip_hash),
+        make_mock_mempool_request_handler(vec![Arc::new(verified_unmined_tx)], next_fake_tip_hash),
         make_mock_read_state_request_handler(),
     );
 

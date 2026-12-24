@@ -309,7 +309,7 @@ proptest! {
 
                     let mempool_query = mempool.expect_request(mempool::Request::FullTransactions)
                         .map_ok(|r| r.respond(mempool::Response::FullTransactions {
-                            transactions,
+                            transactions: transactions.into_iter().map(Arc::new).collect(),
                             transaction_dependencies,
                             last_seen_tip_hash: [0; 32].into(),
                         }));

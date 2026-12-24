@@ -615,8 +615,10 @@ impl BlockTemplateResponse {
 
         // Convert transactions into TransactionTemplates.
         #[cfg(not(test))]
-        let (mempool_tx_templates, mempool_txs): (Vec<_>, Vec<_>) =
-            mempool_txs.into_iter().map(|tx| ((&tx).into(), tx)).unzip();
+        let (mempool_tx_templates, mempool_txs): (Vec<_>, Vec<_>) = mempool_txs
+            .into_iter()
+            .map(|tx| ((&*tx).into(), tx))
+            .unzip();
 
         // Production keeps the selection order, which is deterministic and puts
         // parents before children. Tests re-sort by dependency depth, then hash,
@@ -631,10 +633,10 @@ impl BlockTemplateResponse {
             let mut mempool_txs_with_templates: Vec<(
                 InBlockTxDependenciesDepth,
                 TransactionTemplate<amount::NonNegative>,
-                VerifiedUnminedTx,
+                Arc<VerifiedUnminedTx>,
             )> = mempool_txs
                 .into_iter()
-                .map(|(min_tx_index, tx)| (min_tx_index, (&tx).into(), tx))
+                .map(|(min_tx_index, tx)| (min_tx_index, (&*tx).into(), tx))
                 .collect();
 
             // `zcashd` sorts in serialized data order, excluding the length byte.
@@ -777,7 +779,7 @@ pub(crate) fn bpv1_template_commitment_from_templates(
     proposer: &dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook,
     light_client_root: Option<block::ChainHistoryMmrRootHash>,
     height: block::Height,
-    body: &[VerifiedUnminedTx],
+    body: &[Arc<VerifiedUnminedTx>],
     templates: &[TransactionTemplate<amount::NonNegative>],
 ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
     debug_assert_eq!(body.len(), templates.len());
@@ -809,7 +811,7 @@ pub(crate) fn bpv1_template_commitment(
     proposer: &dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook,
     light_client_root: Option<block::ChainHistoryMmrRootHash>,
     height: block::Height,
-    body: &[VerifiedUnminedTx],
+    body: &[Arc<VerifiedUnminedTx>],
 ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
     use zakura_chain::serialization::ZcashSerialize;
 
@@ -1583,7 +1585,7 @@ where
 pub async fn fetch_mempool_transactions<Mempool>(
     mempool: Mempool,
     chain_tip_hash: block::Hash,
-) -> RpcResult<Option<(Vec<VerifiedUnminedTx>, TransactionDependencies)>>
+) -> RpcResult<Option<(Vec<Arc<VerifiedUnminedTx>>, TransactionDependencies)>>
 where
     Mempool: Service<
             mempool::Request,

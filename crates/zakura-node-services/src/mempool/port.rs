@@ -774,12 +774,13 @@ impl PoolSnapshot {
     ///
     /// This sorts the whole pool. Only the reader that needs the order pays
     /// for it, not every admission.
-    pub fn transactions_by_mining_priority(&self) -> Vec<&VerifiedUnminedTx> {
-        let mut scored: Vec<_> = self
-            .by_mined_id
-            .iter()
-            .map(|(id, tx)| ((Reverse(self.package_score(id, tx)), tx.time, *id), &**tx))
-            .collect();
+    pub fn transactions_by_mining_priority(&self) -> Vec<&Arc<VerifiedUnminedTx>> {
+        let mut scored = Vec::with_capacity(self.len());
+        scored.extend(
+            self.by_mined_id
+                .iter()
+                .map(|(id, tx)| ((Reverse(self.package_score(id, tx)), tx.time, id), tx)),
+        );
         scored.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         scored.into_iter().map(|(_, tx)| tx).collect()
     }

@@ -979,6 +979,7 @@ impl<E: VerifyError> MempoolState<E> {
                 snapshot
                     .transactions_by_mining_priority()
                     .into_iter()
+                    .map(|tx| &**tx)
                     .eq(self.storage.mining_transactions()),
                 "a snapshot holds the storage's mining transactions, in mining order, with their stamps"
             );

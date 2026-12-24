@@ -3235,7 +3235,7 @@ where
                 if verbose {
                     let transactions_by_id = transactions
                         .iter()
-                        .map(|unmined_tx| (unmined_tx.transaction.id().mined_id(), unmined_tx))
+                        .map(|unmined_tx| (unmined_tx.transaction.id().mined_id(), &**unmined_tx))
                         .collect::<HashMap<_, _>>();
                     let map = transactions
                         .iter()

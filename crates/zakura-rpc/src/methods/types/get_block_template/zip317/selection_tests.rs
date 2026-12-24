@@ -68,7 +68,7 @@ struct Selection {
 /// Runs the production selector. If no transaction depends on another, checks that
 /// [`select_independent`] selects the same transactions in the same order.
 fn run(
-    txs: Vec<VerifiedUnminedTx>,
+    txs: Vec<Arc<VerifiedUnminedTx>>,
     deps: TransactionDependencies,
     limits: BlockTemplateLimits,
 ) -> Selection {
@@ -278,7 +278,7 @@ impl Fixture {
                 .collect();
             deps.add(id, spent_mempool_outputs);
             cost += tx.cost();
-            pool.insert(id, tx);
+            pool.insert(id, Arc::new(tx));
         }
         let selected = std::collections::HashMap::new();
         let index = pool
@@ -348,7 +348,7 @@ impl Fixture {
         assert!(cost_limit - cost < transaction::MEMPOOL_TRANSACTION_COST_THRESHOLD);
         Self::from_transactions(txs)
     }
-    fn snapshot(&self) -> (Vec<VerifiedUnminedTx>, TransactionDependencies) {
+    fn snapshot(&self) -> (Vec<Arc<VerifiedUnminedTx>>, TransactionDependencies) {
         (
             self.index
                 .iter()
@@ -403,7 +403,7 @@ impl Mode {
 /// Selects with the production entry point's limits.
 fn select(
     mode: Mode,
-    txs: Vec<VerifiedUnminedTx>,
+    txs: Vec<Arc<VerifiedUnminedTx>>,
     deps: TransactionDependencies,
     network: &Network,
     height: Height,
@@ -427,7 +427,7 @@ fn select(
 }
 
 fn variant(
-    txs: Vec<VerifiedUnminedTx>,
+    txs: Vec<Arc<VerifiedUnminedTx>>,
     deps: TransactionDependencies,
     limits: BlockTemplateLimits,
     score: Score,
@@ -859,7 +859,7 @@ fn indexed_skips_candidates_with_unavailable_ancestors() {
     // The orphan comes first, as its baseline score would rank it.
     let selection = select(
         Mode::Production,
-        vec![orphan, available],
+        vec![Arc::new(orphan), Arc::new(available)],
         deps,
         &network,
         height,

@@ -6,30 +6,33 @@ use zakura_chain::{block::Height, transaction};
 
 use super::{LongPollId, LongPollInput, LONG_POLL_ID_LENGTH};
 
-/// Check that [`LongPollInput::new`] will sort mempool transaction ids.
+/// Check that the long poll id does not depend on the order of the mempool transaction ids.
 ///
 /// The mempool does not currently guarantee the order in which it will return transactions and
 /// may return the same items in a different order, while the long poll id should be the same if
 /// its other components are equal and no transactions have been added or removed in the mempool.
 #[test]
-fn long_poll_input_mempool_tx_ids_are_sorted() {
+fn long_poll_id_ignores_the_order_of_mempool_tx_ids() {
     use zakura_chain::transaction::UnminedTxId;
 
     let mempool_tx_ids = || {
         (0..10)
-            .map(|i| transaction::Hash::from([i; 32]))
+            .map(|i| {
+                transaction::Hash::from(std::array::from_fn(|byte| if byte == 0 { i } else { 0 }))
+            })
             .map(UnminedTxId::Legacy)
     };
 
     assert_eq!(
-        LongPollInput::new(Height::MIN, Default::default(), 0.into(), mempool_tx_ids()),
+        LongPollInput::new(Height::MIN, Default::default(), 0.into(), mempool_tx_ids())
+            .generate_id(),
         LongPollInput::new(
             Height::MIN,
             Default::default(),
             0.into(),
             mempool_tx_ids().rev()
-        ),
-        "long poll input should sort mempool tx ids"
+        )
+        .generate_id(),
     );
 }
 

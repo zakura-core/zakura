@@ -246,7 +246,7 @@ fn template_for(
         miner,
         &chain_info,
         "0".repeat(46).parse().expect("valid long poll ID"),
-        mempool.into_iter().map(|tx| (0, tx)).collect(),
+        mempool.into_iter().map(|tx| (0, Arc::new(tx))).collect(),
         None,
         None,
     )

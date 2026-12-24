@@ -510,7 +510,7 @@ impl Harness {
     }
 
     /// The `FullTransactions` answer: the transactions and the tip hash.
-    async fn full(&mut self) -> (Vec<VerifiedUnminedTx>, zakura_chain::block::Hash) {
+    async fn full(&mut self) -> (Vec<Arc<VerifiedUnminedTx>>, zakura_chain::block::Hash) {
         let Response::FullTransactions {
             transactions,
             last_seen_tip_hash,

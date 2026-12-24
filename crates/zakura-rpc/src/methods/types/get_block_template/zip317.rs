@@ -7,6 +7,8 @@
 //! ZIP-317 block size, sigop and unpaid-action limits, and the ZIP 218
 //! shielded limits once they are active.
 
+use std::sync::Arc;
+
 use zakura_chain::{
     amount::{self, Amount},
     block::{Height, MAX_BLOCK_BYTES},
@@ -45,11 +47,11 @@ use indexed::{select_independent, IndexedSelector};
 
 /// Used in the return type of [`select_mempool_transactions()`] for test compilations.
 #[cfg(test)]
-pub(crate) type SelectedMempoolTx = (InBlockTxDependenciesDepth, VerifiedUnminedTx);
+pub(crate) type SelectedMempoolTx = (InBlockTxDependenciesDepth, Arc<VerifiedUnminedTx>);
 
 /// Used in the return type of [`select_mempool_transactions()`] for non-test compilations.
 #[cfg(not(test))]
-pub(crate) type SelectedMempoolTx = VerifiedUnminedTx;
+pub(crate) type SelectedMempoolTx = Arc<VerifiedUnminedTx>;
 
 /// The serialized size of the block header nonce.
 const BLOCK_HEADER_NONCE_BYTES: usize = 32;
@@ -99,7 +101,7 @@ pub fn select_mempool_transactions(
     height: Height,
     miner_params: &MinerParams,
     nsm_value_balance: Option<Amount<amount::NonNegative>>,
-    mempool_txs: Vec<VerifiedUnminedTx>,
+    mempool_txs: Vec<Arc<VerifiedUnminedTx>>,
     mempool_tx_deps: TransactionDependencies,
     extra_coinbase_null_data_len: Option<usize>,
 ) -> Result<Vec<SelectedMempoolTx>, TransactionError> {
@@ -128,7 +130,7 @@ pub fn select_mempool_transactions(
     let checks_nu9_payloads = NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu9;
 
     // Dropping a transaction also leaves out the transactions that depend on it.
-    let is_candidate = |tx: &VerifiedUnminedTx| {
+    let is_candidate = |tx: &Arc<VerifiedUnminedTx>| {
         let transaction = tx.transaction.transaction();
         let has_early_nu9_payloads = checks_nu9_payloads
             && transaction

@@ -14,13 +14,10 @@
 //! with zero `WriteBlockWorkerTask` contention and automatic segment deletion on drop.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, Write},
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex, OnceLock, RwLock,
-    },
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, OnceLock, RwLock},
 };
 
 #[cfg(unix)]
@@ -30,6 +27,7 @@ use std::os::windows::fs::FileExt;
 
 use zakura_chain::{
     block::Block,
+    common::TempFile,
     ironwood, orchard, sapling,
     serialization::{CompactSizeMessage, ZcashDeserialize, ZcashSerialize},
     sprout,
@@ -44,14 +42,12 @@ mod tests;
 /// Older blocks spill to flat files so non-finalized RSS stays bounded across deep chains.
 pub(crate) const NON_FINALIZED_IN_MEMORY_BODY_DEPTH: u32 = 16;
 
-/// Rotate to a fresh spill segment file after this many spilled bytes (or blocks) so old
-/// finalized/orphaned segments are unlinked promptly by [`SpillSegmentGuard::drop`].
+/// Rotate to a fresh spill segment file after this many spilled bytes (or blocks), because a
+/// segment keeps its disk space until every chain drops all of its blocks.
 const MAX_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SEGMENT_BLOCKS: usize = 16;
 
 const SPILL_CHECKSUM_PERSONALIZATION: &[u8; 16] = b"ZakuraNFSpill001";
-
-static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The parts of a block's shielded data that a chain needs after it adds the block.
 ///
@@ -90,31 +86,6 @@ impl BlockShieldedNullifiers {
     }
 }
 
-/// Deletes a spill segment file once the writer has rotated past it AND every spilled
-/// block snapshot referencing it has dropped.
-#[derive(Debug)]
-struct SpillSegmentGuard {
-    path: PathBuf,
-}
-
-impl Drop for SpillSegmentGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-/// Deletes an ephemeral spill directory once the [`SpillStore`] and all its segments drop.
-#[derive(Debug)]
-struct SpillDirGuard {
-    dir: PathBuf,
-}
-
-impl Drop for SpillDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
 /// Immutable flat-file descriptor for one spilled non-finalized block.
 ///
 /// Multiple reader threads concurrently call `FileExt::read_exact_at` (`pread`) on `file`
@@ -128,8 +99,6 @@ pub(crate) struct SpilledBlockBody {
     /// enabling O(1) single-transaction `pread` (~8 KiB instead of 128 MiB).
     tx_extents: Box<[(u32, u32)]>,
     checksum: u64,
-    _segment_guard: Arc<SpillSegmentGuard>,
-    _dir_guard: Arc<SpillDirGuard>,
 }
 
 impl SpilledBlockBody {
@@ -271,16 +240,18 @@ impl StoredBlockBodyCell {
     }
 }
 
+/// The spill file that the next block goes to.
+///
+/// The file has no name in its directory. So the operating system frees its space when the last
+/// user closes it, even if this process crashes.
 struct ActiveSegment {
     file: Arc<File>,
     write_offset: u64,
     blocks: usize,
-    guard: Arc<SpillSegmentGuard>,
 }
 
-struct SpillWriterState {
-    dir_guard: Arc<SpillDirGuard>,
-    next_segment_id: u64,
+struct SpillWriter {
+    dir: PathBuf,
     active: Option<ActiveSegment>,
 }
 
@@ -296,130 +267,105 @@ struct SpillWorker {
 
 /// Append-only rotating flat-file spill store shared by a non-finalized chain and its clones.
 ///
-/// Lazily creates its segment directory and background spill worker on the first spill past
-/// depth [`NON_FINALIZED_IN_MEMORY_BODY_DEPTH`], so shallow chains (depth `<= 16`) allocate
-/// zero threads and touch zero files.
+/// Lazily starts its background spill worker on the first spill past depth
+/// [`NON_FINALIZED_IN_MEMORY_BODY_DEPTH`], so shallow chains (depth `<= 16`) allocate zero
+/// threads and touch zero files.
 #[derive(Default)]
 pub(crate) struct SpillStore {
-    base_dir: Option<PathBuf>,
-    writer: OnceLock<Arc<Mutex<SpillWriterState>>>,
+    /// The directory of the spill files. Without one, every body stays in memory.
+    dir: Option<PathBuf>,
     worker: OnceLock<SpillWorker>,
 }
 
 impl std::fmt::Debug for SpillStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpillStore")
-            .field("base_dir", &self.base_dir)
-            .field("initialized", &self.writer.get().is_some())
+            .field("dir", &self.dir)
+            .field("initialized", &self.worker.get().is_some())
             .finish()
     }
 }
 
 impl SpillStore {
-    /// Creates a spill store that writes flat files under `base_dir` (e.g. alongside the
-    /// finalized RocksDB volume so large spills never fill a RAM-backed `/tmp` `tmpfs`),
-    /// falling back to `std::env::temp_dir()` when `base_dir` is `None`.
-    pub(crate) fn with_base_dir(base_dir: Option<PathBuf>) -> Self {
+    /// Creates a spill store that writes its files to the existing directory `dir`.
+    ///
+    /// Use a directory on a disk, because a full chain can spill more than 100 GB.
+    pub(crate) fn new(dir: PathBuf) -> Self {
         Self {
-            base_dir,
-            writer: OnceLock::new(),
+            dir: Some(dir),
             worker: OnceLock::new(),
         }
     }
 
-    fn writer_state(&self) -> io::Result<&Arc<Mutex<SpillWriterState>>> {
-        if let Some(state) = self.writer.get() {
-            return Ok(state);
-        }
-        let pid = std::process::id();
-        let id = NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed);
-        let leaf = format!("zakura-nf-spill-{pid}-{id}");
-        let dir = match &self.base_dir {
-            Some(base) => {
-                let candidate = base.join(&leaf);
-                if fs::create_dir_all(&candidate).is_ok() {
-                    candidate
-                } else {
-                    let fallback = std::env::temp_dir().join(&leaf);
-                    fs::create_dir_all(&fallback)?;
-                    fallback
-                }
-            }
-            None => {
-                let fallback = std::env::temp_dir().join(&leaf);
-                fs::create_dir_all(&fallback)?;
-                fallback
-            }
-        };
-        let state = Arc::new(Mutex::new(SpillWriterState {
-            dir_guard: Arc::new(SpillDirGuard { dir }),
-            next_segment_id: 0,
-            active: None,
-        }));
-        let _ = self.writer.set(state);
-        Ok(self.writer.get().expect("just initialized"))
-    }
-
-    fn worker(&self) -> io::Result<&SpillWorker> {
-        if let Some(worker) = self.worker.get() {
-            return Ok(worker);
-        }
-        let writer = Arc::clone(self.writer_state()?);
-        // Bounded to 4 in-flight blocks so rapid block bursts exert natural backpressure
-        // instead of letting unspilled bodies accumulate unboundedly in RAM.
-        let (tx, rx) = mpsc::sync_channel::<SpillJob>(4);
-        let _ = std::thread::Builder::new()
-            .name("nf-body-spill".to_owned())
-            .spawn(move || {
-                let mut scratch = Vec::new();
-                loop {
-                    let job = if scratch.capacity() > 0 {
-                        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
-                            Ok(job) => job,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
+    fn worker(&self, dir: &Path) -> &SpillWorker {
+        self.worker.get_or_init(|| {
+            let mut writer = SpillWriter {
+                dir: dir.to_owned(),
+                active: None,
+            };
+            // Bounded to 4 in-flight blocks so rapid block bursts exert natural backpressure
+            // instead of letting unspilled bodies accumulate unboundedly in RAM.
+            let (tx, rx) = mpsc::sync_channel::<SpillJob>(4);
+            let spawned = std::thread::Builder::new()
+                .name("nf-body-spill".to_owned())
+                .spawn(move || {
+                    let mut scratch = Vec::new();
+                    loop {
+                        let job = if scratch.capacity() > 0 {
+                            match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                                Ok(job) => job,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    scratch.clear();
+                                    scratch.shrink_to_fit();
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(job) => job,
+                                Err(_) => break,
+                            }
+                        };
+                        match job {
+                            SpillJob::Spill(cell) => {
+                                if let Err(err) = spill_cell(&cell, &mut writer, &mut scratch) {
+                                    tracing::warn!(
+                                        ?err,
+                                        "failed to spill aged non-finalized block body; keeping in memory"
+                                    );
+                                }
+                            }
+                            #[cfg(test)]
+                            SpillJob::Flush(done) => {
                                 scratch.clear();
                                 scratch.shrink_to_fit();
-                                continue;
+                                let _ = done.send(());
                             }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else {
-                        match rx.recv() {
-                            Ok(job) => job,
-                            Err(_) => break,
-                        }
-                    };
-                    match job {
-                        SpillJob::Spill(cell) => {
-                            if let Err(err) = spill_cell_with_writer(&cell, &writer, &mut scratch) {
-                                tracing::warn!(
-                                    ?err,
-                                    "failed to spill aged non-finalized block body; keeping in memory"
-                                );
-                            }
-                        }
-                        #[cfg(test)]
-                        SpillJob::Flush(done) => {
-                            scratch.clear();
-                            scratch.shrink_to_fit();
-                            let _ = done.send(());
                         }
                     }
-                }
-            });
-        let _ = self.worker.set(SpillWorker { tx });
-        Ok(self.worker.get().expect("just initialized"))
+                });
+            if let Err(error) = spawned {
+                tracing::error!(
+                    %error,
+                    "couldn't start the spill thread, so non-finalized block bodies stay in memory"
+                );
+            }
+            SpillWorker { tx }
+        })
     }
 
     /// Enqueues `cell` for off-thread flat-file spilling so `WriteBlockWorkerTask` /
     /// `Chain::push` does not block on disk I/O during normal tip progression.
     pub(crate) fn enqueue_spill(&self, cell: StoredBlockBodyCell) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
         if cell.is_spilled() {
             return;
         }
-        if let Ok(worker) = self.worker() {
-            let _ = worker.tx.send(SpillJob::Spill(cell));
-        }
+        // The worker is gone only if its thread didn't start. The body then stays in memory.
+        let _ = self.worker(dir).tx.send(SpillJob::Spill(cell));
     }
 
     /// Blocks until every previously enqueued spill has completed on the background worker.
@@ -435,15 +381,15 @@ impl SpillStore {
     }
 }
 
-fn spill_cell_with_writer(
+fn spill_cell(
     cell: &StoredBlockBodyCell,
-    writer: &Arc<Mutex<SpillWriterState>>,
+    writer: &mut SpillWriter,
     scratch: &mut Vec<u8>,
 ) -> io::Result<bool> {
     let Some(handle) = cell.in_memory() else {
         return Ok(false);
     };
-    let spilled = write_block_with_writer(&handle, writer, scratch)?;
+    let spilled = writer.write_block(&handle, scratch)?;
     let old = {
         let mut guard = cell
             .0
@@ -458,63 +404,55 @@ fn spill_cell_with_writer(
     Ok(true)
 }
 
-fn write_block_with_writer(
-    block: &BlockHandle,
-    writer: &Arc<Mutex<SpillWriterState>>,
-    scratch: &mut Vec<u8>,
-) -> io::Result<SpilledBlockBody> {
-    let tx_extents = serialize_block_with_tx_extents(block, scratch)?;
-    let block_len = u32::try_from(scratch.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "block exceeds u32 length"))?;
-    let checksum = block_checksum(scratch);
+impl SpillWriter {
+    fn write_block(
+        &mut self,
+        block: &BlockHandle,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<SpilledBlockBody> {
+        let tx_extents = serialize_block_with_tx_extents(block, scratch)?;
+        let block_len = u32::try_from(scratch.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "block exceeds u32 length"))?;
+        let checksum = block_checksum(scratch);
 
-    let mut state = writer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let segment = self.segment_for(u64::from(block_len))?;
+        let block_offset = segment.write_offset;
+        // Append at `block_offset`. Non-finalized state is volatile across restarts, so no fsync
+        // is needed — sequential page-cache write keeps background spilling fast.
+        (&*segment.file).write_all(scratch)?;
+        segment.write_offset += u64::from(block_len);
+        segment.blocks += 1;
 
-    let needs_rotate = state.active.as_ref().is_none_or(|seg| {
-        seg.blocks >= MAX_SEGMENT_BLOCKS
-            || seg.write_offset.saturating_add(scratch.len() as u64) > MAX_SEGMENT_BYTES
-    });
-
-    if needs_rotate {
-        let seg_id = state.next_segment_id;
-        state.next_segment_id += 1;
-        let path = state
-            .dir_guard
-            .dir
-            .join(format!("nf_spill_{seg_id:08}.dat"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        state.active = Some(ActiveSegment {
-            file: Arc::new(file),
-            write_offset: 0,
-            blocks: 0,
-            guard: Arc::new(SpillSegmentGuard { path }),
-        });
+        Ok(SpilledBlockBody {
+            file: Arc::clone(&segment.file),
+            block_offset,
+            block_len,
+            tx_extents,
+            checksum,
+        })
     }
 
-    let dir_guard = Arc::clone(&state.dir_guard);
-    let seg = state.active.as_mut().expect("active segment initialized");
-    let block_offset = seg.write_offset;
-    // Append at `block_offset`. Non-finalized state is volatile across restarts, so no fsync
-    // is needed — sequential page-cache write keeps background spilling fast.
-    (&*seg.file).write_all(scratch)?;
-    seg.write_offset = seg.write_offset.saturating_add(scratch.len() as u64);
-    seg.blocks += 1;
-
-    Ok(SpilledBlockBody {
-        file: Arc::clone(&seg.file),
-        block_offset,
-        block_len,
-        tx_extents,
-        checksum,
-        _segment_guard: Arc::clone(&seg.guard),
-        _dir_guard: dir_guard,
-    })
+    /// Returns the segment for a block with `block_len` bytes, and starts a new one if the
+    /// active one is full.
+    fn segment_for(&mut self, block_len: u64) -> io::Result<&mut ActiveSegment> {
+        let active = self.active.take().filter(|segment| {
+            segment.blocks < MAX_SEGMENT_BLOCKS
+                && segment.write_offset + block_len <= MAX_SEGMENT_BYTES
+        });
+        let segment = match active {
+            Some(segment) => segment,
+            None => {
+                let named = TempFile::new_in(&self.dir, "nf-body-spill-")?;
+                // Dropping `named` removes the file from the directory. The clone keeps it open.
+                ActiveSegment {
+                    file: Arc::new(named.as_file().try_clone()?),
+                    write_offset: 0,
+                    blocks: 0,
+                }
+            }
+        };
+        Ok(self.active.insert(segment))
+    }
 }
 
 /// Serializes `block` in Zcash wire format into `buf` while recording each transaction's exact

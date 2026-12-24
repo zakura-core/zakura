@@ -17,6 +17,38 @@ fn vector_blocks() -> impl Iterator<Item = BlockHandle> {
     })
 }
 
+/// Spills `block`, and returns its body after the spill thread is done with it.
+fn spill(store: &SpillStore, block: &BlockHandle) -> StoredBlockBodyCell {
+    let body = StoredBlockBodyCell::new(block.clone());
+    store.enqueue_spill(body.clone());
+    store.flush();
+    body
+}
+
+/// A process that crashes can't delete its spill files, so they must have no name to delete.
+#[test]
+fn spill_files_leave_nothing_in_their_directory() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("a temporary directory can be created");
+    let block = vector_blocks().next().expect("there are test vectors");
+
+    let store = SpillStore::new(dir.path().to_owned());
+    let body = spill(&store, &block);
+
+    assert!(body.is_spilled());
+    assert_eq!(body.load_block(), block);
+    let entries = std::fs::read_dir(dir.path()).expect("the directory still exists");
+    assert_eq!(entries.count(), 0);
+}
+
+#[test]
+fn a_store_without_a_directory_keeps_bodies_in_memory() {
+    let _init_guard = zakura_test::init();
+    let block = vector_blocks().next().expect("there are test vectors");
+
+    assert!(!spill(&SpillStore::default(), &block).is_spilled());
+}
+
 /// A chain doesn't update its note commitment trees for a block without shielded data, so every
 /// block that changes a tree must be marked, whatever the versions of its transactions.
 #[test]

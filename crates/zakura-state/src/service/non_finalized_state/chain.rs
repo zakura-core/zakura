@@ -358,10 +358,11 @@ impl Chain {
         self
     }
 
-    /// Configures the base directory for witness-stripped flat-file body spills (e.g. on the
-    /// finalized RocksDB volume rather than a RAM-backed `/tmp`).
-    pub(crate) fn with_body_spill_dir(mut self, base_dir: Option<PathBuf>) -> Self {
-        self.body_spill = Arc::new(SpillStore::with_base_dir(base_dir));
+    /// Returns this chain with the bodies of its older blocks spilled to files in `dir`.
+    ///
+    /// Without a directory, a chain keeps every body in memory.
+    pub(crate) fn with_body_spill_dir(mut self, dir: PathBuf) -> Self {
+        self.body_spill = Arc::new(SpillStore::new(dir));
         self
     }
 

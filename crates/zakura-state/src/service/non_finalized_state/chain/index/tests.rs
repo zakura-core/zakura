@@ -660,7 +660,9 @@ fn finalized_and_reverted_entries_leave_only_the_changed_chain() {
 fn witness_spill_past_depth_16_concurrent_pread_reorg_and_finalization() {
     use zakura_chain::serialization::ZcashSerialize as _;
 
-    let (mut chain, mut prev) = chain_and_template(false);
+    let spill_dir = tempfile::tempdir().expect("a temporary directory can be created");
+    let (chain, mut prev) = chain_and_template(false);
+    let mut chain = chain.with_body_spill_dir(spill_dir.path().to_owned());
     let mut expected_blocks: Vec<Arc<Block>> = Vec::new();
     let mut expected_raw: Vec<Vec<u8>> = Vec::new();
 
@@ -798,7 +800,9 @@ fn witness_spill_past_depth_16_concurrent_pread_reorg_and_finalization() {
 
 #[test]
 fn witness_spill_bounds_retained_bodies_across_64_blocks() {
-    let (mut chain, mut prev) = chain_and_template(true);
+    let spill_dir = tempfile::tempdir().expect("a temporary directory can be created");
+    let (chain, mut prev) = chain_and_template(true);
+    let mut chain = chain.with_body_spill_dir(spill_dir.path().to_owned());
     let mut hashes = Vec::new();
     for idx in 0..64usize {
         let mut block = Block::clone(&prev);
@@ -971,7 +975,9 @@ fn bench_non_finalized_commit_and_rss_60_blocks() {
         ("128MB (16,000 txs x 60 blks)", 16_000usize),
     ] {
         let rss_start = rss_mib();
-        let (mut chain, template) = chain_and_template(true);
+        let spill_dir = tempfile::tempdir().expect("a temporary directory can be created");
+        let (chain, template) = chain_and_template(true);
+        let mut chain = chain.with_body_spill_dir(spill_dir.path().to_owned());
         let mut prev = template;
         let mut snapshot = chain.clone();
         let mut commit_ms = Vec::with_capacity(blocks_to_commit);

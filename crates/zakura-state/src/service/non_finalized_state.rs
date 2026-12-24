@@ -768,12 +768,7 @@ impl NonFinalizedState {
                 finalized_state.history_tree(),
                 finalized_state.finalized_value_pool(),
             )
-            .with_body_spill_dir(
-                finalized_state
-                    .path()
-                    .parent()
-                    .map(|p| p.join("nf_body_spill")),
-            )
+            .with_body_spill_dir(finalized_state.path().to_owned())
             .skipping_transparent_address_index(finalized_state.skips_transparent_indexes());
             Arc::new(chain)
         } else {
@@ -860,12 +855,7 @@ impl NonFinalizedState {
                 finalized_state.history_tree(),
                 finalized_state.finalized_value_pool(),
             )
-            .with_body_spill_dir(
-                finalized_state
-                    .path()
-                    .parent()
-                    .map(|p| p.join("nf_body_spill")),
-            )
+            .with_body_spill_dir(finalized_state.path().to_owned())
             .skipping_transparent_address_index(finalized_state.skips_transparent_indexes()))
         })();
         contextual_metrics.record_duration(

@@ -1,8 +1,8 @@
 //! Post-quantum recovery trees.
 //!
-//! A recovery tree is a second Merkle tree over the notes of a shielded pool. It holds the same
-//! notes in the same order as the pool's note commitment tree, but its hash stays collision
-//! resistant when discrete logarithms are easy to find. No consensus rule uses these trees.
+//! A recovery tree is a second Merkle tree over the notes of a shielded pool. Each position holds
+//! the same note as in the pool's note commitment tree, but the hash stays collision resistant
+//! when discrete logarithms are easy to find. No consensus rule uses these trees.
 //!
 //! See `docs/design/pq-recovery-trees.md` for the specification.
 
@@ -206,15 +206,12 @@ pub enum RecoveryTreeError {
 /// An error from decoding a recovery tree.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum RecoveryTreeDecodeError {
-    /// The input is not the length that its note count needs.
+    /// The input is not a note count followed by whole nodes, or it has nodes for an empty tree or
+    /// none for a tree with notes.
     #[error("an encoded recovery tree has the wrong length: {0} bytes")]
     Length(usize),
 
-    /// The note count is more than the tree can hold.
-    #[error("an encoded recovery tree has too many notes: {0}")]
-    Size(u64),
-
-    /// The nodes don't form a frontier.
+    /// The note count needs a different number of nodes, or is more than the tree can hold.
     #[error("an encoded recovery tree is not a frontier: {0:?}")]
     Frontier(FrontierError),
 }
@@ -242,8 +239,11 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 
     /// Appends the notes that `block` creates in this pool, and returns how many there were.
     ///
-    /// The caller must append every block of the chain once, in order. If the notes don't fit,
-    /// this returns an error and leaves the tree unchanged.
+    /// The caller must append each block that belongs in the tree once, in chain order. For
+    /// Ironwood that is every block. For Sapling and Orchard it is only the blocks below the
+    /// pool's closure height, which this does not check.
+    ///
+    /// If the notes don't fit, this returns an error and leaves the tree unchanged.
     pub fn append_block(&mut self, block: &Block) -> Result<u64, RecoveryTreeError> {
         let leaves: Vec<_> = block
             .transactions
@@ -308,29 +308,18 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 
         let (size, nodes) = bytes.split_first_chunk().ok_or_else(wrong_length)?;
         let size = u64::from_le_bytes(*size);
-        if size > Self::CAPACITY {
-            return Err(RecoveryTreeDecodeError::Size(size));
-        }
-
         let (nodes, remainder) = nodes.as_chunks::<HASH_LEN>();
         if !remainder.is_empty() {
             return Err(wrong_length());
         }
 
-        let Some(last_position) = size.checked_sub(1) else {
-            return if nodes.is_empty() {
-                Ok(Self::default())
-            } else {
-                Err(wrong_length())
-            };
+        let (last_position, leaf, ommers) = match (size.checked_sub(1), nodes.split_first()) {
+            (None, None) => return Ok(Self::default()),
+            (Some(last_position), Some((leaf, ommers))) => (last_position, leaf, ommers),
+            _ => return Err(wrong_length()),
         };
 
-        let (leaf, ommers) = nodes.split_first().ok_or_else(wrong_length)?;
-        // There is one complete subtree to the left for each set bit of the last leaf's position.
-        if ommers.len() != last_position.count_ones() as usize {
-            return Err(wrong_length());
-        }
-
+        // This checks the note count against the number of nodes and the depth of the tree.
         Frontier::from_parts(
             Position::from(last_position),
             Node::from_bytes(*leaf),

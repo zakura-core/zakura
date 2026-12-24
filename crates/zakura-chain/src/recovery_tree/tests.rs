@@ -237,25 +237,46 @@ fn ironwood_leaves_match_serialized_actions() {
     let mut block = test_blocks().next().expect("there is a test block");
     block.transactions = vec![Arc::new(transaction.clone()), Arc::new(transaction)];
 
-    let expected: Vec<Vec<u8>> = [ironwood_data, ironwood_data]
-        .into_iter()
-        .flat_map(|data| data.actions())
-        .map(|action| {
-            let bytes = action
-                .zcash_serialize_to_vec()
-                .expect("serializing to a vector succeeds");
-            // `cv`, `nullifier`, `rk` and `cmx` take 32 bytes each.
-            [&bytes[96..128], &bytes[32..64]].concat()
-        })
+    // Both transactions in the block have the same Actions.
+    let serialized_actions = |data: &crate::orchard::ShieldedData| -> Vec<Vec<u8>> {
+        data.actions()
+            .chain(data.actions())
+            .map(|action| {
+                action
+                    .zcash_serialize_to_vec()
+                    .expect("serializing to a vector succeeds")
+            })
+            .collect()
+    };
+    // `cv`, `nullifier`, `rk` and `cmx` take 32 bytes each, then come `ephemeralKey` and
+    // `encCiphertext`.
+    let ironwood_leaves: Vec<_> = serialized_actions(ironwood_data)
+        .iter()
+        .map(|bytes| [&bytes[96..128], &bytes[32..64]].concat())
+        .collect();
+    let orchard_leaves: Vec<_> = serialized_actions(orchard_data)
+        .iter()
+        .map(|bytes| bytes[96..212].to_vec())
         .collect();
 
-    let mut tree = IronwoodRecoveryTree::default();
-    let added = tree.append_block(&block).expect("the notes fit");
-
-    assert_eq!(added, expected.len() as u64);
+    let mut ironwood_tree = IronwoodRecoveryTree::default();
     assert_eq!(
-        tree.root().to_bytes(),
-        reference_root(b"IRW1", IRONWOOD_DEPTH, &expected)
+        ironwood_tree.append_block(&block),
+        Ok(ironwood_leaves.len() as u64)
+    );
+    assert_eq!(
+        ironwood_tree.root().to_bytes(),
+        reference_root(b"IRW1", IRONWOOD_DEPTH, &ironwood_leaves)
+    );
+
+    let mut orchard_tree = OrchardRecoveryTree::default();
+    assert_eq!(
+        orchard_tree.append_block(&block),
+        Ok(orchard_leaves.len() as u64)
+    );
+    assert_eq!(
+        orchard_tree.root().to_bytes(),
+        reference_root(b"STO1", CLOSED_POOL_DEPTH, &orchard_leaves)
     );
 }
 
@@ -290,6 +311,30 @@ fn full_tree_rejects_notes_and_stays_unchanged() {
     );
 }
 
+/// The stored form is the note count, the last leaf, and then the complete subtrees to its left,
+/// from the smallest to the largest.
+#[test]
+fn stored_bytes_have_a_fixed_order() {
+    type Tree = RecoveryTree<Ironwood, 4>;
+
+    let leaves = [0, 1, 2, 3].map(|byte| [byte; IRONWOOD_LEAF_LEN]);
+    let mut tree = Tree::default();
+    tree.append(&leaves).expect("the leaves fit");
+
+    let [first, second, third, last] = leaves.map(|leaf| Node::<Ironwood>::leaf(&leaf));
+    let first_pair = Node::combine(Level::from(0), &first, &second);
+    let expected = [
+        &[4, 0, 0, 0, 0, 0, 0, 0][..],
+        &last.to_bytes(),
+        &third.to_bytes(),
+        &first_pair.to_bytes(),
+    ]
+    .concat();
+
+    assert_eq!(tree.to_bytes(), expected);
+    assert_eq!(Tree::from_bytes(&expected), Ok(tree));
+}
+
 #[test]
 fn decoding_rejects_malformed_trees() {
     type Tree = RecoveryTree<Ironwood, 4>;
@@ -300,20 +345,30 @@ fn decoding_rejects_malformed_trees() {
     let bytes = tree.to_bytes();
     assert_eq!(Tree::from_bytes(&bytes), Ok(tree));
 
+    let wrong_node_count = |expected_ommers| {
+        Err(RecoveryTreeDecodeError::Frontier(
+            FrontierError::PositionMismatch { expected_ommers },
+        ))
+    };
+
+    // Six notes need the last leaf and two complete subtrees, of four notes and of one.
+    let whole_nodes = [8 + HASH_LEN, 8 + 2 * HASH_LEN];
     for length in 0..bytes.len() {
+        let expected = if whole_nodes.contains(&length) {
+            wrong_node_count(2)
+        } else {
+            Err(RecoveryTreeDecodeError::Length(length))
+        };
         assert_eq!(
             Tree::from_bytes(&bytes[..length]),
-            Err(RecoveryTreeDecodeError::Length(length)),
+            expected,
             "a truncated tree is rejected"
         );
     }
 
     let mut extra_node = bytes.clone();
     extra_node.extend([0; HASH_LEN]);
-    assert_eq!(
-        Tree::from_bytes(&extra_node),
-        Err(RecoveryTreeDecodeError::Length(extra_node.len()))
-    );
+    assert_eq!(Tree::from_bytes(&extra_node), wrong_node_count(2));
 
     let mut empty_with_node = 0u64.to_le_bytes().to_vec();
     empty_with_node.extend([0; HASH_LEN]);
@@ -322,14 +377,15 @@ fn decoding_rejects_malformed_trees() {
         Err(RecoveryTreeDecodeError::Length(empty_with_node.len()))
     );
 
-    for size in [17, u64::MAX] {
-        let mut too_many = bytes.clone();
-        too_many[..8].copy_from_slice(&size.to_le_bytes());
-        assert_eq!(
-            Tree::from_bytes(&too_many),
-            Err(RecoveryTreeDecodeError::Size(size))
-        );
-    }
+    let with_size = |size: u64| [&size.to_le_bytes()[..], &bytes[8..]].concat();
+    assert_eq!(
+        Tree::from_bytes(&with_size(18)),
+        Err(RecoveryTreeDecodeError::Frontier(
+            FrontierError::MaxDepthExceeded { depth: 5 }
+        )),
+        "18 notes need as many nodes as six, but don't fit in a tree of sixteen"
+    );
+    assert_eq!(Tree::from_bytes(&with_size(u64::MAX)), wrong_node_count(63));
 }
 
 proptest! {

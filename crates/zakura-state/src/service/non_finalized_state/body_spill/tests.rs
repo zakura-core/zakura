@@ -1,6 +1,9 @@
 //! Tests for block body spills and for the block data that chains keep in memory.
 
-use std::sync::Arc;
+use std::{
+    io::{Seek, SeekFrom, Write},
+    sync::Arc,
+};
 
 use zakura_chain::{
     block::Block, parallel::tree::NoteCommitmentTrees, serialization::ZcashDeserializeInto,
@@ -47,6 +50,59 @@ fn a_store_without_a_directory_keeps_bodies_in_memory() {
     let block = vector_blocks().next().expect("there are test vectors");
 
     assert!(!spill(&SpillStore::default(), &block).is_spilled());
+}
+
+/// A full disk must cost only the memory of the bodies that don't fit, and only until the disk
+/// has space.
+#[test]
+fn bodies_that_could_not_be_written_are_spilled_later() {
+    let _init_guard = zakura_test::init();
+    let parent = tempfile::tempdir().expect("a temporary directory can be created");
+    let dir = parent.path().join("missing");
+    let blocks: Vec<_> = vector_blocks().take(4).collect();
+
+    let store = SpillStore::new(dir.clone());
+    let mut bodies: Vec<_> = blocks[..3]
+        .iter()
+        .map(|block| spill(&store, block))
+        .collect();
+    assert!(bodies.iter().all(|body| !body.is_spilled()));
+
+    std::fs::create_dir(&dir).expect("the parent directory exists");
+    bodies.push(spill(&store, &blocks[3]));
+
+    for (body, block) in bodies.iter().zip(&blocks) {
+        assert!(body.is_spilled());
+        assert_eq!(body.load_block(), *block);
+    }
+}
+
+/// A write that fails part way leaves some of its bytes in the file.
+#[test]
+fn a_partial_write_does_not_move_the_next_block() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("a temporary directory can be created");
+    let blocks: Vec<_> = vector_blocks().take(2).collect();
+    let mut writer = SpillWriter {
+        dir: dir.path().to_owned(),
+        active: None,
+    };
+    let mut scratch = Vec::new();
+
+    let first = writer
+        .write_block(&blocks[0], &mut scratch)
+        .expect("the disk has space");
+    let mut file = &*first.file;
+    file.seek(SeekFrom::End(0)).expect("the file is open");
+    file.write_all(b"partial").expect("the disk has space");
+    let second = writer
+        .write_block(&blocks[1], &mut scratch)
+        .expect("the disk has space");
+
+    for (spilled, block) in [(first, &blocks[0]), (second, &blocks[1])] {
+        let read = spilled.read_raw_block().expect("the bytes are intact");
+        assert_eq!(read, block.zcash_serialize_to_vec().unwrap());
+    }
 }
 
 /// A chain doesn't update its note commitment trees for a block without shielded data, so every

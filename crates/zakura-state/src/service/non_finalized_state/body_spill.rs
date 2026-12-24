@@ -14,10 +14,11 @@
 //! with zero `WriteBlockWorkerTask` contention and automatic segment deletion on drop.
 
 use std::{
+    collections::VecDeque,
     fs::File,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, OnceLock, RwLock},
+    sync::{mpsc, Arc, OnceLock, RwLock, Weak},
 };
 
 #[cfg(unix)]
@@ -310,6 +311,8 @@ impl SpillStore {
                 .name("nf-body-spill".to_owned())
                 .spawn(move || {
                     let mut scratch = Vec::new();
+                    // Holds more than one body only after a failed write.
+                    let mut unspilled = VecDeque::new();
                     loop {
                         let job = if scratch.capacity() > 0 {
                             match rx.recv_timeout(std::time::Duration::from_millis(250)) {
@@ -329,12 +332,9 @@ impl SpillStore {
                         };
                         match job {
                             SpillJob::Spill(cell) => {
-                                if let Err(err) = spill_cell(&cell, &mut writer, &mut scratch) {
-                                    tracing::warn!(
-                                        ?err,
-                                        "failed to spill aged non-finalized block body; keeping in memory"
-                                    );
-                                }
+                                unspilled.push_back(Arc::downgrade(&cell.0));
+                                drop(cell);
+                                spill_in_order(&mut unspilled, &mut writer, &mut scratch);
                             }
                             #[cfg(test)]
                             SpillJob::Flush(done) => {
@@ -381,6 +381,32 @@ impl SpillStore {
     }
 }
 
+/// Spills `unspilled` in order, and stops at the first body that can't be written.
+///
+/// That body stays in memory, and the next call tries it again. So a full disk costs memory
+/// only until the disk has space.
+fn spill_in_order(
+    unspilled: &mut VecDeque<Weak<RwLock<StoredBlockBody>>>,
+    writer: &mut SpillWriter,
+    scratch: &mut Vec<u8>,
+) {
+    while let Some(body) = unspilled.front() {
+        // A body that every chain dropped needs no spill.
+        if let Some(body) = body.upgrade() {
+            if let Err(error) = spill_cell(&StoredBlockBodyCell(body), writer, scratch) {
+                tracing::warn!(
+                    %error,
+                    unspilled = unspilled.len(),
+                    "couldn't spill non-finalized block bodies, so they stay in memory until \
+                     the next block"
+                );
+                return;
+            }
+        }
+        unspilled.pop_front();
+    }
+}
+
 fn spill_cell(
     cell: &StoredBlockBodyCell,
     writer: &mut SpillWriter,
@@ -417,9 +443,9 @@ impl SpillWriter {
 
         let segment = self.segment_for(u64::from(block_len))?;
         let block_offset = segment.write_offset;
-        // Append at `block_offset`. Non-finalized state is volatile across restarts, so no fsync
-        // is needed — sequential page-cache write keeps background spilling fast.
-        (&*segment.file).write_all(scratch)?;
+        // If this write fails part way, the next block overwrites its bytes, because
+        // `write_offset` doesn't move. A restart discards every spill file, so no fsync is needed.
+        write_all_at(&segment.file, scratch, block_offset)?;
         segment.write_offset += u64::from(block_len);
         segment.blocks += 1;
 
@@ -498,6 +524,25 @@ fn block_checksum(bytes: &[u8]) -> u64 {
             .try_into()
             .expect("hash length is fixed at 8 bytes"),
     )
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    file.write_all_at(bytes, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let written = file.seek_write(bytes, offset)?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+        // `usize` fits in `u64` on every supported platform.
+        offset += written as u64;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

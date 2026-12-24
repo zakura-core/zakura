@@ -219,10 +219,10 @@ The node still commits that block and the blocks after it. It never continues a 
 left out, because every later root would be wrong.
 
 A stored body that is there but can't be decoded means that the database is damaged. In the background
-replay, that also only stops the tree, at the last block that was saved. If the block writer finds it in the last 100 blocks, it panics, as
-it does for every other damaged row that it reads. The node does not hide this, because the damaged block
-is one that it also has to serve. The operator can turn the trees off to go on without them, but has to
-sync the database again to repair it.
+replay, that also only stops the tree, at the last block that was saved. If the block writer finds it in
+the last 100 blocks, it panics, as it does for every other damaged row that it reads. The node does not
+hide this, because the damaged block is one that it also has to serve. The operator can turn the trees off
+to go on without them, but has to sync the database again to repair it.
 
 The original nullifier sets are unchanged. A note that was spent before recovery stays spent.
 

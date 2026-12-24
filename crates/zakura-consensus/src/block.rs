@@ -600,6 +600,7 @@ where
                     }
                 }
 
+                let mut stages = StageTimer::start();
                 tracing::trace!("performing block checks");
                 let height = block
                     .coinbase_height()
@@ -696,6 +697,7 @@ where
                 if is_preempted() {
                     return Err(server_template_preempted_error());
                 }
+                stages.finish("header");
                 let transaction_hashes = block.view().transaction_hashes();
                 check::merkle_root_validity(&network, &block, &transaction_hashes)?;
                 let check::CoinbaseSummary {
@@ -710,6 +712,7 @@ where
                     })?;
                 }
 
+                stages.finish("merkle");
                 // Hash each transaction's authorizing data once, for the transaction requests
                 // and the state's authorizing-data check. Offload onto Rayon when the block
                 // carries post-quantum inputs, so hashing up to ~2 MB of PQ unlock scripts
@@ -735,6 +738,7 @@ where
                     block.view().auth_data_digests()
                 };
                 auth_data_root = Some(auth_data_digests.root);
+                stages.finish("auth_digests");
 
                 // ZIP 234 derives the block subsidy from the NSM value balance after the parent
                 // block, so a block at or above the start height needs its parent's chain
@@ -793,6 +797,7 @@ where
                 // Check compatibility with ZIP-212 shielded Sapling and Orchard coinbase output decryption
                 tx::check::coinbase_outputs_are_decryptable(coinbase_tx, &network, height)?;
 
+                stages.finish("subsidy");
                 // Send transactions to the transaction verifier to be checked
                 let mut async_checks = FuturesUnordered::new();
 
@@ -830,6 +835,7 @@ where
                     }
                 }
 
+                stages.finish("parent_inputs");
                 let known_outpoint_hashes: Arc<HashSet<transaction::Hash>> =
                     Arc::new(known_utxos.keys().map(|outpoint| outpoint.hash).collect());
 
@@ -895,6 +901,7 @@ where
                     async_checks.push(rsp);
                 }
                 tracing::trace!(len = async_checks.len(), "built async tx checks");
+                stages.finish("dispatch");
 
                 // Get the transaction results back from the transaction verifier.
 
@@ -1007,6 +1014,7 @@ where
                     eprintln!("PQ_INPUTS hash={hash} eligible={eligible} hits={hits} misses={} executed={executed}", eligible-hits);
                 }
 
+                stages.finish("transactions");
                 // Check the summed block totals
 
                 if sigops > MAX_BLOCK_SIGOPS {
@@ -1063,7 +1071,10 @@ where
                     .await;
                 }
 
-                commit_prepared_block(&mut state_service, prepared_block, mined).await
+                let committed =
+                    commit_prepared_block(&mut state_service, prepared_block, mined).await;
+                stages.finish("commit");
+                committed
             }
             .await;
 
@@ -1101,6 +1112,23 @@ where
         }
         .instrument(span)
         .boxed()
+    }
+}
+
+/// Records how long each stage of one block's verification takes.
+struct StageTimer(std::time::Instant);
+
+impl StageTimer {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    /// Records the time since the previous stage finished as `stage`.
+    fn finish(&mut self, stage: &'static str) {
+        let now = std::time::Instant::now();
+        metrics::histogram!("consensus.block.stage.duration_seconds", "stage" => stage)
+            .record(now.duration_since(self.0).as_secs_f64());
+        self.0 = now;
     }
 }
 

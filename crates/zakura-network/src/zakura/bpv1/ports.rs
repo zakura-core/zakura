@@ -144,6 +144,9 @@ pub trait BodyStorePort: Send + Sync + 'static {
     /// [`OwnedBlock`] whose charge follows the handle through verification and
     /// state until the final holder drops (`dual-4`).
     fn admit_assembled(&self, block: Block) -> Result<OwnedBlock, AdmissionFailure>;
+
+    /// Admits a [`Block`] whose transactions the local mempool still holds.
+    fn admit_from_mempool(&self, block: Block) -> Result<OwnedBlock, AdmissionFailure>;
 }
 
 /// Production [`BodyStorePort`] backed by [`DecodedBlockPool`].
@@ -163,6 +166,12 @@ impl BodyStorePort for MemoryBodyStore {
     fn admit_assembled(&self, block: Block) -> Result<OwnedBlock, AdmissionFailure> {
         self.decoded_pool
             .try_admit(block, Admission::WithinLimit)
+            .map_err(|rejected| rejected.reason)
+    }
+
+    fn admit_from_mempool(&self, block: Block) -> Result<OwnedBlock, AdmissionFailure> {
+        self.decoded_pool
+            .try_admit_from_mempool(block, Admission::WithinLimit)
             .map_err(|rejected| rejected.reason)
     }
 }

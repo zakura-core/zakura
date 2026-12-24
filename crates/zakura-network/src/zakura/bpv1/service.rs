@@ -29,7 +29,7 @@ use zakura_rt::{
 };
 
 use super::{
-    assemble::assemble_for_verifier,
+    assemble::{assemble_for_verifier, assemble_from_pool},
     blocks::{
         peer_tiebreak, BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockPhase, BlockStep,
         BlockTable, FallbackReason, MetaEnvelope, PartProofKey, PartSource, PullPeerState,
@@ -321,6 +321,7 @@ impl DriverLane {
             BlockInput::HeaderAdmitted { .. }
             | BlockInput::UnknownParentChecked { .. }
             | BlockInput::CommitmentChecked { .. }
+            | BlockInput::DirectSkipped { .. }
             | BlockInput::CompactDone { .. }
             | BlockInput::StripeJobDone { .. }
             | BlockInput::BlockAssembled { .. }
@@ -894,26 +895,36 @@ impl SharedNode {
         }
     }
 
-    fn start_compact(
-        self: &Arc<Self>,
-        work_id: super::blocks::WorkId,
-        coding: Coding,
-        part_root: [u8; 32],
-        compact: super::compact::Compact,
-        (normal, urgent): (DriverTx, DriverTx),
-    ) {
+    /// Looks up a block's hints in the pool. A pool that holds the whole body
+    /// submits the block to the verifier at once. Either way the worker then
+    /// rebuilds the parts that the pool covers, which peers may still need.
+    fn start_compact(self: &Arc<Self>, job: CompactJob, (normal, urgent): (DriverTx, DriverTx)) {
+        let CompactJob {
+            work_id,
+            block_id,
+            header_bytes,
+            coinbase_bytes,
+            coding,
+            part_root,
+            compact,
+        } = job;
         let started = Instant::now();
         let snapshot = self
             .pool
             .as_ref()
             .filter(|_| self.compact_reuse.load(Ordering::Acquire))
             .and_then(|pool| pool.snapshot())
-            .filter(|snapshot| snapshot.active && snapshot.transactions().len() != 0);
+            .filter(|snapshot| snapshot.active && !snapshot.is_empty());
         let Some((snapshot, lease)) = snapshot.and_then(|snapshot| {
             self.memory
                 .lease(super::memory::COMPACT_WORK_BYTES)
                 .map(|lease| (snapshot, lease))
         }) else {
+            normal.send_input(
+                &urgent,
+                BlockInput::DirectSkipped { work_id, block_id },
+                None,
+            );
             normal.send_input(
                 &urgent,
                 BlockInput::CompactDone {
@@ -929,8 +940,11 @@ impl SharedNode {
             .record(started.elapsed().as_secs_f64());
         let node = Arc::clone(self);
         metrics::counter!("zakura.p2p.bpv1.compact.jobs").increment(1);
+        // Stripe checks of the rebuilt parts wait until the block is verified.
+        let verification_guard = self.stripe_jobs.begin_verification();
         drop(task::spawn_named("bpv1-compact", async move {
-            let (parts, lease) = task::spawn_blocking_named("bpv1-compact-rebuild", move || {
+            let profile = node.profile;
+            let looked_up = task::spawn_blocking_named("bpv1-compact-lookup", move || {
                 let lookup = Instant::now();
                 let matches = compact.lookup(
                     &coding,
@@ -938,23 +952,57 @@ impl SharedNode {
                     snapshot.transactions().map(|tx| &tx.transaction),
                 );
                 drop(snapshot);
-                let matched = Instant::now();
+                let block = compact.body(&coding, &matches).and_then(|body| {
+                    assemble_from_pool(&profile, &header_bytes, &coding, &coinbase_bytes, body)
+                });
                 metrics::histogram!("zakura.p2p.bpv1.compact.lookup.seconds")
-                    .record(matched.saturating_duration_since(lookup).as_secs_f64());
-                let parts = compact.rebuild(&coding, &part_root, matches);
-                metrics::histogram!("zakura.p2p.bpv1.compact.rebuild.seconds")
-                    .record(matched.elapsed().as_secs_f64());
-                metrics::histogram!("zakura.p2p.bpv1.compact.verified.parts")
-                    .record(parts.len() as f64);
-                let bytes: usize = parts.iter().map(|part| part.wire_payload().len()).sum();
-                metrics::histogram!("zakura.p2p.bpv1.compact.verified.bytes").record(bytes as f64);
-                (parts, Some(lease))
+                    .record(lookup.elapsed().as_secs_f64());
+                (compact, matches, block, lease)
             })
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(?error, "BPv1 compact worker failed");
-                (Vec::new(), None)
-            });
+            .await;
+            let (rebuild, block) = match looked_up {
+                Ok((compact, matches, block, lease)) => (Some((compact, matches, lease)), block),
+                Err(error) => {
+                    tracing::warn!(?error, "BPv1 compact lookup failed");
+                    (None, None)
+                }
+            };
+            let direct = if block.is_some() { "submitted" } else { "skipped" };
+            metrics::counter!("zakura.p2p.bpv1.compact.direct", "outcome" => direct).increment(1);
+            match block {
+                Some(block) => node.verify_from_pool(work_id, block_id, block, verification_guard),
+                None => {
+                    drop(verification_guard);
+                    normal.send_input(
+                        &urgent,
+                        BlockInput::DirectSkipped { work_id, block_id },
+                        None,
+                    );
+                }
+            }
+
+            let (parts, lease) = match rebuild {
+                Some((compact, matches, lease)) => {
+                    task::spawn_blocking_named("bpv1-compact-rebuild", move || {
+                        let matched = Instant::now();
+                        let parts = compact.rebuild(&coding, &part_root, matches);
+                        metrics::histogram!("zakura.p2p.bpv1.compact.rebuild.seconds")
+                            .record(matched.elapsed().as_secs_f64());
+                        metrics::histogram!("zakura.p2p.bpv1.compact.verified.parts")
+                            .record(parts.len() as f64);
+                        let bytes: usize = parts.iter().map(|part| part.wire_payload().len()).sum();
+                        metrics::histogram!("zakura.p2p.bpv1.compact.verified.bytes")
+                            .record(bytes as f64);
+                        (parts, Some(lease))
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(?error, "BPv1 compact rebuild failed");
+                        (Vec::new(), None)
+                    })
+                }
+                None => (Vec::new(), None),
+            };
             metrics::histogram!("zakura.p2p.bpv1.compact.job.seconds")
                 .record(started.elapsed().as_secs_f64());
             let peer_states = if parts.is_empty() {
@@ -972,6 +1020,56 @@ impl SharedNode {
                 lease,
             );
         }));
+    }
+
+    /// Verifies a block that the pool assembled, and reports the verdict.
+    fn verify_from_pool(
+        self: &Arc<Self>,
+        work_id: super::blocks::WorkId,
+        block_id: block::Hash,
+        block: Block,
+        verification_guard: VerificationGuard,
+    ) {
+        let node = Arc::clone(self);
+        drop(task::spawn_named("bpv1-verify-from-pool", async move {
+            // The lease covers the assembled block until its verdict.
+            let verdict = match node.memory.lease(ASSEMBLED_BLOCK_BYTES) {
+                Some(_assembled_lease) => {
+                    trace_assembled(&block);
+                    let owned = node.body_store.admit_from_mempool(block);
+                    node.verify_block(work_id, block_id, owned).await
+                }
+                None => VerifierVerdict::LocalCapacity,
+            };
+            drop(verification_guard);
+            node.drive(BlockInput::VerifierVerdict {
+                work_id,
+                block_id,
+                verdict,
+            });
+        }));
+    }
+
+    /// Hands an assembled block to the consensus verifier and waits for its verdict.
+    async fn verify_block(
+        &self,
+        work_id: super::blocks::WorkId,
+        block_id: block::Hash,
+        block: Result<
+            zakura_node_services::block_memory::OwnedBlock,
+            zakura_node_services::block_memory::AdmissionFailure,
+        >,
+    ) -> VerifierVerdict {
+        let verdict = match block {
+            Ok(owned) => {
+                tracing::info!(target: "bpv1_measure", %block_id, "bpv1_verifier_intake");
+                self.verifier.submit(owned, work_id).await
+            }
+            // Distinct local decoded-pool capacity outcome.
+            Err(_) => VerifierVerdict::LocalCapacity,
+        };
+        tracing::info!(target: "bpv1_measure", %block_id, ?verdict, "bpv1_verifier_result");
+        verdict
     }
 
     fn execute_block_output(
@@ -1119,15 +1217,24 @@ impl SharedNode {
             }
             BlockOutput::StartCompact {
                 work_id,
+                block_id,
+                header_bytes,
+                coinbase_bytes,
                 coding,
                 part_root,
                 compact,
             } => {
-                self.start_compact(
+                let job = CompactJob {
                     work_id,
+                    block_id,
+                    header_bytes,
+                    coinbase_bytes,
                     coding,
                     part_root,
                     compact,
+                };
+                self.start_compact(
+                    job,
                     (self.driver_tx.clone(), self.driver_urgent_tx.clone()),
                 );
             }
@@ -1237,37 +1344,16 @@ impl SharedNode {
                         // verdict to end verification and free the slot.
                         Err(_) => VerifierVerdict::LocalCapacity,
                         Ok(Some(block)) => {
-                            let utc = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_nanos();
-                            if let Some(dir) = std::env::var_os("TIP_TRACE") {
-                                use std::io::Write as _;
-                                let mut file = std::fs::OpenOptions::new()
-                                    .create(true)
-                                    .append(true)
-                                    .open(std::path::PathBuf::from(dir).join("bpbody.log"))
-                                    .expect("trace file");
-                                writeln!(file, "{} {utc} {}", std::process::id(), block.hash())
-                                    .expect("trace write");
-                            }
-                            tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
+                            trace_assembled(&block);
                             // BlockTable sends BlockDone only after canonical assembly succeeds.
                             node.drive(BlockInput::BlockAssembled { work_id, block_id });
-                            match node.body_store.admit_assembled(block) {
-                                Ok(owned) => {
-                                    tracing::info!(target: "bpv1_measure", %block_id, "bpv1_verifier_intake");
-                                    node.verifier.submit(owned, work_id).await
-                                }
-                                // Distinct local decoded-pool capacity outcome.
-                                Err(_) => VerifierVerdict::LocalCapacity,
-                            }
+                            let owned = node.body_store.admit_assembled(block);
+                            node.verify_block(work_id, block_id, owned).await
                         }
                         Ok(None) => VerifierVerdict::RootMismatch,
                     };
                     // Validation work is finished; release deferred stripe checks now.
                     drop(verification_guard);
-                    tracing::info!(target: "bpv1_measure", %block_id, ?verdict, "bpv1_verifier_result");
                     // The verdict frees the block's slot, so the lease ends
                     // first and the slot's next block finds it free.
                     drop(assembled_lease);
@@ -1281,6 +1367,36 @@ impl SharedNode {
             routed => unreachable!("route_block_output keeps {routed:?} off the shell"),
         }
     }
+}
+
+/// One [`BlockOutput::StartCompact`] job.
+struct CompactJob {
+    work_id: super::blocks::WorkId,
+    block_id: block::Hash,
+    header_bytes: Vec<u8>,
+    coinbase_bytes: Vec<u8>,
+    coding: Coding,
+    part_root: [u8; 32],
+    compact: super::compact::Compact,
+}
+
+/// Records when this node held `block`'s whole body, for the experiment's scorer.
+fn trace_assembled(block: &Block) {
+    let block_id = block.hash();
+    let utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    if let Some(dir) = std::env::var_os("TIP_TRACE") {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::path::PathBuf::from(dir).join("bpbody.log"))
+            .expect("trace file");
+        writeln!(file, "{} {utc} {block_id}", std::process::id()).expect("trace write");
+    }
+    tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
 }
 
 /// Whether `envelope`'s coinbase commits its layout under `chain_id` at

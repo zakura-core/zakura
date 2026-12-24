@@ -620,6 +620,14 @@ pub enum BlockInput {
         /// Snapshot of live peers' pull capacities for immediate re-plan.
         peer_states: Vec<PullPeerState>,
     },
+    /// The pool did not hold a block's whole body, so its compact worker
+    /// submitted nothing to the verifier.
+    DirectSkipped {
+        /// Admission that dispatched the compact job.
+        work_id: WorkId,
+        /// Target block.
+        block_id: block::Hash,
+    },
     /// A compact worker finished or skipped one snapshot.
     CompactDone {
         /// Admission that dispatched this job.
@@ -859,9 +867,19 @@ pub enum BlockOutput {
         block_id: block::Hash,
     },
     /// Try one pool snapshot after publishing admission.
+    ///
+    /// A pool that holds the whole body submits the block to the verifier under
+    /// `work_id` before it rebuilds the parts. Otherwise the worker answers with
+    /// [`BlockInput::DirectSkipped`].
     StartCompact {
         /// Admission that owns this work.
         work_id: WorkId,
+        /// Block hash.
+        block_id: block::Hash,
+        /// Serialized header bytes.
+        header_bytes: Vec<u8>,
+        /// Serialized coinbase bytes.
+        coinbase_bytes: Vec<u8>,
         /// Admitted layout.
         coding: Coding,
         /// Admitted part root.
@@ -1952,8 +1970,12 @@ struct ActiveBlock {
     retired_sessions: HashSet<(NodeId, u64)>,
     /// Work id of the submission in flight. `None` while `Verifying` means a
     /// retryable verdict parked the assembled block until its parent commits
-    /// (`bpv1-84`).
+    /// (`bpv1-84`). A block that is still `Collecting` has one only while the
+    /// compact worker looks up or verifies the body from the pool.
     verify_work_id: Option<WorkId>,
+    /// Whether the submission in flight takes its body from the pool, not from
+    /// the parts. Its failure says nothing about the parts, which then decide.
+    direct: bool,
     /// Monotonic verification deadline, set at the first submission
     /// (`bpv1-82`).
     verify_deadline: Option<Instant>,
@@ -2016,6 +2038,7 @@ impl ActiveBlock {
             done_peers: HashSet::new(),
             retired_sessions: HashSet::new(),
             verify_work_id: None,
+            direct: false,
             verify_deadline: None,
             parent_hash: None,
             body_claimed: false,
@@ -2801,6 +2824,9 @@ impl BlockTable {
                 }
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
                 self.plan_freed(now, peer, own, &peer_states, step);
+            }
+            BlockInput::DirectSkipped { work_id, block_id } => {
+                self.handle_direct_skipped(work_id, block_id, step);
             }
             BlockInput::CompactDone {
                 work_id,
@@ -4676,8 +4702,13 @@ impl BlockTable {
         let work_id = alloc_work_id(&mut self.next_work_id);
         self.compact_jobs.insert(work_id, (block_id, charge));
         block.compact_work = Some(work_id);
+        block.verify_work_id = Some(work_id);
+        block.direct = true;
         step.outputs.push(BlockOutput::StartCompact {
             work_id,
+            block_id,
+            header_bytes: block.meta.header_bytes.clone(),
+            coinbase_bytes: block.meta.binding.coinbase.clone(),
             coding,
             part_root: block.meta.part_root,
             compact: compact.clone(),
@@ -4703,7 +4734,8 @@ impl BlockTable {
             return;
         }
         block.compact_work = None;
-        if block.phase != BlockPhase::Collecting {
+        // A block that committed from the pool still needs its parts for peers.
+        if !matches!(block.phase, BlockPhase::Collecting | BlockPhase::Done) {
             return;
         }
         let coding = block.meta.coding;
@@ -4723,7 +4755,7 @@ impl BlockTable {
             let block = &self.blocks[&block_id];
             // A network winner or an in-flight decode already covers this slot.
             let st = &block.stripes[stripe as usize];
-            if block.phase != BlockPhase::Collecting
+            if !matches!(block.phase, BlockPhase::Collecting | BlockPhase::Done)
                 || part.part_root() != block.meta.part_root
                 || slot >= coding.k
                 || st.held_count >= coding.k
@@ -5012,10 +5044,19 @@ impl BlockTable {
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
-        // bpv1-44: `Verifying` and every later phase are past collection.
+        if !block.all_stripes_assemblable() {
+            return;
+        }
+        // A block that committed from the pool can serve every part from now on.
+        if block.phase == BlockPhase::Done {
+            block.notify_done(now, step);
+            return;
+        }
+        // bpv1-44: `Verifying` and every later phase are past collection. A
+        // submission from the pool holds the same body, so its verdict covers
+        // the parts and they need no second verification.
         if block.phase != BlockPhase::Collecting
-            || !block.all_stripes_assemblable()
-            || !self.submit_assembled(block_id, step)
+            || (block.verify_work_id.is_none() && !self.submit_assembled(block_id, step))
         {
             return;
         }
@@ -5065,6 +5106,7 @@ impl BlockTable {
 
         let work_id = alloc_work_id(&mut self.next_work_id);
         block.verify_work_id = Some(work_id);
+        block.direct = false;
 
         // `NotifyBlockDone` waits for `BlockAssembled` or a committed verdict.
         step.outputs.push(BlockOutput::SubmitVerifier {
@@ -5076,6 +5118,38 @@ impl BlockTable {
             stripe_sources,
         });
         true
+    }
+
+    /// The pool lacked part of the body, so the block needs its parts.
+    fn handle_direct_skipped(
+        &mut self,
+        work_id: WorkId,
+        block_id: block::Hash,
+        step: &mut BlockStep,
+    ) {
+        // The block left collection first, and this answer frees its slot.
+        if self.owed_verdicts.remove(&work_id) {
+            return;
+        }
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        if block.verify_work_id == Some(work_id) {
+            block.verify_work_id = None;
+            self.verify_from_parts(block_id, step);
+        }
+    }
+
+    /// Submits the parts of a block whose submission from the pool failed. A
+    /// block that is still collecting submits when it holds every part.
+    fn verify_from_parts(&mut self, block_id: block::Hash, step: &mut BlockStep) {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        block.direct = false;
+        if block.phase == BlockPhase::Verifying {
+            self.submit_assembled(block_id, step);
+        }
     }
 
     fn handle_verifier_verdict(
@@ -5101,12 +5175,25 @@ impl BlockTable {
         if block.phase == BlockPhase::Retired {
             return;
         }
-        if matches!(verdict, VerifierVerdict::Valid | VerifierVerdict::Duplicate) {
+        let direct = std::mem::take(&mut block.direct);
+        // `BlockDone` tells peers that this node serves every part. A block
+        // that committed from the pool sends it once its parts are rebuilt.
+        if matches!(verdict, VerifierVerdict::Valid | VerifierVerdict::Duplicate)
+            && block.all_stripes_assemblable()
+        {
             block.notify_done(now, step);
         }
         step.events.push(BlockEvent::Verdict { block_id, verdict });
         match verdict {
             VerifierVerdict::Valid | VerifierVerdict::Duplicate => {
+                if block.phase == BlockPhase::Collecting {
+                    // The block needs no more parts for itself.
+                    for st in &mut block.stripes {
+                        st.claims.clear();
+                        st.incoming.clear();
+                        st.rescued.clear();
+                    }
+                }
                 block.phase = BlockPhase::Done;
                 let outcome = if block.repair_round > 0 {
                     BlockOutcome::Repair
@@ -5121,6 +5208,10 @@ impl BlockTable {
                     });
                 }
             }
+            // The hints named another body than the header, or the parent or the
+            // verifier was not ready. Neither says anything about the parts.
+            VerifierVerdict::RootMismatch if direct => self.verify_from_parts(block_id, step),
+            VerifierVerdict::LocalCapacity if block.phase == BlockPhase::Collecting => {}
             // decision-8 / bpv1-43: fallback; NEVER mark the header invalid.
             VerifierVerdict::RootMismatch => {
                 self.enter_fallback(block_id, FallbackReason::RootMismatch, step);
@@ -5200,6 +5291,9 @@ impl BlockTable {
         };
         match block.phase {
             BlockPhase::Fallback => {}
+            // This node's submission from the pool can be the one that
+            // committed the block. Its verdict ends collection.
+            BlockPhase::Collecting if block.verify_work_id.is_some() => return,
             BlockPhase::Collecting => {
                 step.events.push(BlockEvent::Outcome {
                     block_id,

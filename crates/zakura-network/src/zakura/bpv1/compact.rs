@@ -188,6 +188,20 @@ impl Compact {
         Matches(candidates)
     }
 
+    /// The body after the coinbase in block order, if every hint matched exactly
+    /// one pool transaction of its length.
+    pub(super) fn body(&self, coding: &Coding, matches: &Matches) -> Option<Vec<Arc<Transaction>>> {
+        if !self.valid_layout(coding) {
+            return None;
+        }
+        self.entries(coding)
+            .map(|(_, key)| match matches.0.get(&key) {
+                Some(Candidate::Unique(tx)) => Some(Arc::clone(tx)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Serialize only transactions that contribute to at least one complete part.
     /// The caller releases the snapshot before this pass.
     pub(super) fn rebuild(

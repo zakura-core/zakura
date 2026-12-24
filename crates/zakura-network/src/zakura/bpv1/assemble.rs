@@ -6,7 +6,8 @@ use std::sync::Arc;
 use thiserror::Error;
 use zakura_chain::{
     block::{Block, Header},
-    serialization::ZcashSerialize,
+    serialization::{ZcashDeserialize, ZcashSerialize},
+    transaction::Transaction,
 };
 
 use super::profile::{Coding, Profile};
@@ -63,6 +64,43 @@ pub fn assemble_for_verifier(
         stripe_sources,
         |block, _| block,
     )
+}
+
+/// Builds the block whose transactions after the coinbase are `body`, in block
+/// order, from the local pool. Returns `None` if the header or coinbase does not
+/// parse, or the block breaks a limit that the canonical parser enforces.
+///
+/// The caller matched every hint of `coding`'s authenticated layout, so `body`
+/// serializes to `coding.body_bytes`. The verifier checks both header roots
+/// against the transactions, as it does for a block parsed from parts.
+pub(super) fn assemble_from_pool(
+    profile: &Profile,
+    header_bytes: &[u8],
+    coding: &Coding,
+    coinbase_bytes: &[u8],
+    body: Vec<Arc<Transaction>>,
+) -> Option<Block> {
+    let tx_count = body.len().checked_add(1)?;
+    // Widening usize to u64 is lossless on supported targets.
+    let prefix = (header_bytes.len() + compact_size_len(tx_count) + coinbase_bytes.len()) as u64;
+    if tx_count != coding.tx_count as usize
+        || prefix.checked_add(coding.body_bytes)? > profile.max_block_bytes
+    {
+        return None;
+    }
+    let header = parse_whole::<Header>(header_bytes)?;
+    let coinbase = parse_whole::<Transaction>(coinbase_bytes)?;
+    let transactions = std::iter::once(Arc::new(coinbase)).chain(body).collect();
+    Some(Block {
+        header: Arc::new(header),
+        transactions,
+    })
+}
+
+/// Parses a value that must fill `bytes`.
+fn parse_whole<T: ZcashDeserialize>(mut bytes: &[u8]) -> Option<T> {
+    let value = T::zcash_deserialize(&mut bytes).ok()?;
+    bytes.is_empty().then_some(value)
 }
 
 fn assemble_with<T>(

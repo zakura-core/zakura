@@ -295,6 +295,29 @@ impl DecodedBlockPool {
                 decoded_bytes: bytes,
             });
         }
+        self.admit_charged(MeasuredBlock { block, bytes }, admission)
+    }
+
+    /// Admit a block built from transactions that the local mempool also holds.
+    ///
+    /// The block is charged its whole decoded size, and the mempool charges its
+    /// own entries. A transaction that both hold is charged twice, so whichever
+    /// holder drops last still has a charge for it. A caller that shares a payload
+    /// with a holder that has no charge must use [`Self::try_admit`].
+    pub fn try_admit_from_mempool(
+        &self,
+        block: Block,
+        admission: Admission,
+    ) -> Result<OwnedBlock, RejectedBlock> {
+        self.admit_charged(MeasuredBlock::new(block), admission)
+    }
+
+    /// Charge `block` and create its shared owner.
+    fn admit_charged(
+        &self,
+        MeasuredBlock { block, bytes }: MeasuredBlock,
+        admission: Admission,
+    ) -> Result<OwnedBlock, RejectedBlock> {
         let charge = match self.reserve(bytes, admission) {
             Ok(charge) => charge,
             Err(reason) => {
@@ -1638,6 +1661,24 @@ mod tests {
         drop(header);
         assert_eq!(pool.reserved_bytes(), 0);
         assert!(actual.upgrade().is_none());
+    }
+
+    /// A block built from the mempool keeps its whole charge while the mempool still
+    /// holds a transaction, and settles it when the block drops.
+    #[test]
+    fn mempool_admission_charges_the_whole_block_while_payloads_are_shared() {
+        let pool = byte_pool(u64::MAX);
+        let original = block();
+        let pooled = original.transactions[0].clone();
+        let bytes = original.attributed_memory_size_bytes();
+        let owner = pool
+            .try_admit_from_mempool(original, Admission::WithinLimit)
+            .unwrap();
+        assert_eq!(owner.decoded_bytes(), bytes);
+        assert_eq!(pool.reserved_bytes(), bytes);
+        drop(owner);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(Arc::strong_count(&pooled), 1);
     }
 
     #[test]

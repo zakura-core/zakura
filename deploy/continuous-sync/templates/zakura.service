@@ -9,6 +9,7 @@ Type=simple
 WorkingDirectory={{REPO_DIR}}
 ExecStart={{BIN_PATH}} --config {{CONFIG_PATH}} start
 Restart=no
+TimeoutStopSec=90
 LimitNOFILE=1048576
 StandardOutput=journal
 StandardError=journal

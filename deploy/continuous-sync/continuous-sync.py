@@ -605,8 +605,9 @@ def service_active(config: Config) -> bool:
 def wait_for_restart(config: Config) -> None:
     """Let a requested restart finish, because library updates restart the node.
 
-    systemd starts the new process as soon as the old one has stopped, so a node
-    that isn't back by then crashed or was stopped for good.
+    The node unit's TimeoutStopSec bounds the wait, because systemd kills a node
+    that won't stop. It starts the new process as soon as the old one is gone, so
+    a node that isn't back by then crashed or was stopped for good.
     """
     while node_state(config) == "deactivating":
         time.sleep(1)

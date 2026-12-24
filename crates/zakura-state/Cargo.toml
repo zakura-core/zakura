@@ -153,3 +153,8 @@ required-features = ["internal-bench"]
 name = "transparent_index_worst_case"
 harness = false
 required-features = ["internal-bench"]
+
+[[bench]]
+name = "block_commit"
+harness = false
+required-features = ["internal-bench"]

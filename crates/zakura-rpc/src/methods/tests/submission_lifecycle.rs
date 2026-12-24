@@ -8,7 +8,7 @@ use std::sync::{
 use tokio::time::{Duration, Instant};
 use zakura_chain::{
     block::Block,
-    serialization::{ZcashDeserializeInto, ZcashSerialize},
+    serialization::ZcashDeserializeInto,
 };
 use zakura_state::{KnownBlock, ReadRequest, ReadResponse};
 
@@ -406,8 +406,6 @@ async fn trusted_rpc_publishes_to_bpv1_only_after_commit() {
 enum Bpv1Call {
     /// `publish_solved_block`, and whether the early announcement was already queued.
     Publish { announced_first: bool },
-    /// The proposer received the exact serialized server transactions.
-    PreparedServer,
     /// `retire_failed_block`.
     Retire,
 }
@@ -454,17 +452,6 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         !self.skips
     }
 
-    fn publish_prepared_server_block(
-        &self,
-        block: Arc<Block>,
-        height: zakura_chain::block::Height,
-        bytes: &[u8],
-    ) -> bool {
-        assert_eq!(bytes, block.transactions.zcash_serialize_to_vec().unwrap());
-        self.calls.lock().unwrap().push(Bpv1Call::PreparedServer);
-        self.publish_solved_block(block, height)
-    }
-
     fn retire_failed_block(&self, _hash: zakura_chain::block::Hash) {
         self.calls.lock().unwrap().push(Bpv1Call::Retire);
     }
@@ -504,7 +491,7 @@ async fn bpv1_calls_with_skip(
         // A ready solution publishes before verification starts.
         assert_eq!(
             calls_at_verification.calls.lock().unwrap().len(),
-            if solution_ready { 2 } else { 0 },
+            usize::from(solution_ready),
         );
         async move {
             let zakura_consensus::Request::CommitMined { admission, .. } = request else {
@@ -536,8 +523,6 @@ async fn bpv1_calls_with_skip(
         RelayPolicy::AfterStateAdmission {
             pending_blocks: PendingBlockRegistry::default(),
             optimistic_block_inventory: true,
-            server_transaction_bytes: prepared_server
-                .then(|| block.transactions.zcash_serialize_to_vec().unwrap().into()),
             bpv1_proposer: Some(bpv1.clone()),
             check_early_bpv1: prepared_server
                 .then(|| Box::new(move || solution_ready) as Box<dyn Fn() -> bool + Send + Sync>),
@@ -565,7 +550,6 @@ async fn bpv1_publishes_after_the_early_announcement_and_retires_a_failed_commit
         ))
         .await,
         [
-            Bpv1Call::PreparedServer,
             Bpv1Call::Publish {
                 announced_first: true
             },
@@ -602,11 +586,11 @@ async fn bpv1_publishes_before_admission_and_retires_a_failed_compact_solve() {
             "the write queue rejected the block".into()
         ))
         .await,
-        [Bpv1Call::PreparedServer, published(), Bpv1Call::Retire],
+        [published(), Bpv1Call::Retire],
     );
     assert_eq!(
         bpv1_calls_after_admission(true, true, Ok).await,
-        [Bpv1Call::PreparedServer, published()],
+        [published()],
     );
     assert_eq!(
         bpv1_calls_after_admission(true, true, |hash| Err(tower::BoxError::from(
@@ -615,7 +599,7 @@ async fn bpv1_publishes_before_admission_and_retires_a_failed_compact_solve() {
             )),
         )))
         .await,
-        [Bpv1Call::PreparedServer, published()],
+        [published()],
     );
 }
 
@@ -624,12 +608,9 @@ async fn bpv1_publishes_before_admission_and_retires_a_failed_compact_solve() {
 /// published, so a failed commit retires nothing.
 #[tokio::test(start_paused = true)]
 async fn a_skipped_early_publish_is_not_retried() {
-    let once = [
-        Bpv1Call::PreparedServer,
-        Bpv1Call::Publish {
-            announced_first: false,
-        },
-    ];
+    let once = [Bpv1Call::Publish {
+        announced_first: false,
+    }];
     assert_eq!(bpv1_calls_with_skip(true, true, true, Ok).await, once);
     assert_eq!(
         bpv1_calls_with_skip(true, true, true, |_| Err(

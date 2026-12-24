@@ -113,9 +113,7 @@ pub(crate) mod types;
 
 use hex_data::HexData;
 use trees::{GetSubtreesByIndexResponse, GetTreestateResponse, SubtreeRpcData};
-use types::get_block_template::prepared_candidates::{
-    serialized_transactions_from_template, ResolvePreparedCandidateError,
-};
+use types::get_block_template::prepared_candidates::ResolvePreparedCandidateError;
 
 use types::{
     chain_tips::{self, GetChainTipsResponse},
@@ -1430,15 +1428,12 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
 
     match outcome {
         Ok(Preparation::Prepared(block)) => {
-            let transaction_bytes = serialized_transactions_from_template(template);
-            gbt.prepared_candidates()
-                .insert_with_serialized_transactions(
-                    block,
-                    transaction_bytes,
-                    &work_id,
-                    zakura_consensus::PreparedCandidateSource::ServerTemplate,
-                    network,
-                );
+            gbt.prepared_candidates().insert(
+                block,
+                &work_id,
+                zakura_consensus::PreparedCandidateSource::ServerTemplate,
+                network,
+            );
             gbt.template_rejections
                 .send_if_modified(|state| state.mark_prepared(parent, &work_id));
         }
@@ -1993,16 +1988,12 @@ where
 
         let error = match preparation {
             Preparation::Prepared(block) => {
-                let transaction_bytes = serialized_transactions_from_template(&template);
-                self.gbt
-                    .prepared_candidates()
-                    .insert_with_serialized_transactions(
-                        block,
-                        transaction_bytes,
-                        template.work_id(),
-                        zakura_consensus::PreparedCandidateSource::ServerTemplate,
-                        &self.network,
-                    );
+                self.gbt.prepared_candidates().insert(
+                    block,
+                    template.work_id(),
+                    zakura_consensus::PreparedCandidateSource::ServerTemplate,
+                    &self.network,
+                );
                 return Ok(Some(template.into()));
             }
             Preparation::Rejected => {
@@ -2115,7 +2106,7 @@ where
         block: Arc<Block>,
         submitted_at: std::time::Instant,
         submission: MinedBlockSubmission,
-        server_transaction_bytes: Option<Arc<[u8]>>,
+        server_transactions_size: Option<usize>,
         keeps_prepared_time: bool,
     ) -> Result<SubmitBlockResponse> {
         let block_verifier_router = self.gbt.block_verifier_router();
@@ -2129,19 +2120,19 @@ where
         };
         // Block gossip sizes its advert fan-out from this. Sizing walks every transaction, so it
         // runs only after the reservation rejects duplicate and over-capacity submissions. A
-        // server template's serialized transactions already give their length.
-        let size = match &server_transaction_bytes {
-            Some(transactions) => block
+        // prepared server template already knows the size of its transactions.
+        let size = match server_transactions_size {
+            Some(transactions_size) => block
                 .header
                 .zcash_serialized_size()
-                .saturating_add(transactions.len()),
+                .saturating_add(transactions_size),
             None => block.zcash_serialized_size(),
         };
         let bpv1_proposer = self.gbt.bpv1_proposer();
         let check_early_bpv1 =
             (may_publish_bpv1_early(submission, keeps_prepared_time, &self.network)
                 && bpv1_proposer.is_some()
-                && server_transaction_bytes.is_some())
+                && server_transactions_size.is_some())
             .then(|| {
                 let tip = self.latest_chain_tip.clone();
                 let network = self.network.clone();
@@ -2172,7 +2163,6 @@ where
                 pending_blocks: self.gbt.pending_blocks(),
                 optimistic_block_inventory: self.gbt.optimistic_block_inventory(),
                 bpv1_proposer,
-                server_transaction_bytes,
                 check_early_bpv1,
             },
             move |outcome| {
@@ -4448,7 +4438,7 @@ where
                 resolved.block,
                 submitted_at,
                 MinedBlockSubmission::CompactHeader,
-                resolved.server_transaction_bytes,
+                resolved.server_transactions_size,
                 resolved.keeps_prepared_time,
             )
             .await?;

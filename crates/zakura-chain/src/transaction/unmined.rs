@@ -220,7 +220,7 @@ impl UnminedTxId {
 /// Its fields are private so the ID, serialized size, and conventional fee
 /// cannot diverge from the transaction. Construct values using the available
 /// [`From`] implementations.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq)]
 pub struct UnminedTx {
     /// The unmined transaction itself.
     transaction: Arc<Transaction>,
@@ -231,10 +231,21 @@ pub struct UnminedTx {
     /// The size in bytes of the serialized transaction data
     size: usize,
 
+    /// What [`Transaction::decoded_memory_size_bytes`] returns for this copy of the transaction.
+    memory_size: u64,
+
     /// The billable action count used for mempool admission and block production.
     ///
     /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
     conventional_actions: u32,
+}
+
+/// Equal transactions can hold allocations of different capacities, so the memory size takes no
+/// part. The other fields follow from the transaction.
+impl PartialEq for UnminedTx {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.transaction == other.transaction
+    }
 }
 
 impl fmt::Debug for UnminedTx {
@@ -272,6 +283,12 @@ impl UnminedTx {
         self.size
     }
 
+    /// Returns the memory that this copy of the transaction holds, as
+    /// [`Transaction::decoded_memory_size_bytes`] measures it.
+    pub fn decoded_memory_size_bytes(&self) -> u64 {
+        self.memory_size
+    }
+
     /// Returns the conventional fee for this transaction, as defined by
     /// [ZIP-317].
     ///
@@ -281,63 +298,32 @@ impl UnminedTx {
     }
 }
 
-// Each of these conversions is implemented slightly differently,
-// to avoid cloning the transaction where possible.
-
 impl From<Transaction> for UnminedTx {
     fn from(transaction: Transaction) -> Self {
-        let size = transaction.zcash_serialized_size();
-        let conventional_actions = zip317::conventional_actions(&transaction);
-
-        // The borrow is actually needed to avoid taking ownership
-        #[allow(clippy::needless_borrow)]
-        Self {
-            id: (&transaction).into(),
-            size,
-            conventional_actions,
-            transaction: Arc::new(transaction),
-        }
+        Arc::new(transaction).into()
     }
 }
 
 impl From<&Transaction> for UnminedTx {
     fn from(transaction: &Transaction) -> Self {
-        let size = transaction.zcash_serialized_size();
-        let conventional_actions = zip317::conventional_actions(transaction);
-
-        Self {
-            id: transaction.into(),
-            size,
-            conventional_actions,
-            transaction: Arc::new(transaction.clone()),
-        }
-    }
-}
-
-impl From<Arc<Transaction>> for UnminedTx {
-    fn from(transaction: Arc<Transaction>) -> Self {
-        let size = transaction.zcash_serialized_size();
-        let conventional_actions = zip317::conventional_actions(&transaction);
-
-        Self {
-            id: transaction.as_ref().into(),
-            size,
-            conventional_actions,
-            transaction,
-        }
+        Arc::new(transaction.clone()).into()
     }
 }
 
 impl From<&Arc<Transaction>> for UnminedTx {
     fn from(transaction: &Arc<Transaction>) -> Self {
-        let size = transaction.zcash_serialized_size();
-        let conventional_actions = zip317::conventional_actions(transaction);
+        transaction.clone().into()
+    }
+}
 
+impl From<Arc<Transaction>> for UnminedTx {
+    fn from(transaction: Arc<Transaction>) -> Self {
         Self {
             id: transaction.as_ref().into(),
-            size,
-            conventional_actions,
-            transaction: transaction.clone(),
+            size: transaction.zcash_serialized_size(),
+            memory_size: transaction.decoded_memory_size_bytes(),
+            conventional_actions: zip317::conventional_actions(&transaction),
+            transaction,
         }
     }
 }

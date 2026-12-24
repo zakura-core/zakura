@@ -33,17 +33,28 @@ use crate::{
 };
 
 /// A database whose blocks create notes in every pool.
-struct Fixture {
-    state: FinalizedState,
-    blocks: Vec<Arc<Block>>,
+pub(super) struct Fixture {
+    pub(super) state: FinalizedState,
+    pub(super) blocks: Vec<Arc<Block>>,
 }
 
 impl Fixture {
-    fn generate() -> Self {
+    /// Generates a chain with Ironwood notes from the block that activates the pool.
+    pub(super) fn generate() -> Self {
         Self::generate_in(&Config::ephemeral())
     }
 
     fn generate_in(config: &Config) -> Self {
+        Self::generate_chain(config, 11, &[2, 3, 0, 1])
+    }
+
+    /// Generates a chain with a few blocks after the activation of the Ironwood pool that have no
+    /// Ironwood notes, and then a block for each of `note_counts` with that many notes.
+    pub(super) fn with_ironwood_notes(note_counts: &[usize]) -> Self {
+        Self::generate_chain(&Config::ephemeral(), 16, note_counts)
+    }
+
+    fn generate_chain(config: &Config, blocks_without_notes: usize, note_counts: &[usize]) -> Self {
         let network = all_pools_network();
         let state = FinalizedState::new(config, &network).expect("opening a new database succeeds");
         let mut fixture = Self {
@@ -51,12 +62,11 @@ impl Fixture {
             blocks: Vec::new(),
         };
 
-        for block in generate_valid_commitment_chain(&network, 11) {
+        for block in generate_valid_commitment_chain(&network, blocks_without_notes) {
             fixture.commit(block);
         }
-        // The generated transactions have no Ironwood notes, so add blocks that do, starting with
-        // the block that activates the pool.
-        for note_count in [2, 3, 0, 1] {
+        // The generated transactions have no Ironwood notes, so add blocks that do.
+        for &note_count in note_counts {
             let height = Height(fixture.tip().0 + 1);
             let transactions = iter::once(coinbase_tx(
                 height,
@@ -123,7 +133,7 @@ impl Fixture {
         self.state.db.clone()
     }
 
-    fn tip(&self) -> Height {
+    pub(super) fn tip(&self) -> Height {
         self.state
             .db
             .finalized_tip_height()

@@ -154,6 +154,9 @@ pub use vct_treestate_audit::{
 pub use zakura_db::commitment_roots_db::{CommitmentRootIndexIssue, COMMITMENT_ROOTS_BY_HEIGHT};
 #[allow(unused_imports)]
 pub use zakura_db::highest_completed_checkpoint::*;
+pub use zakura_db::recovery_tree::{
+    IRONWOOD_RECOVERY_ANCHORS, IRONWOOD_RECOVERY_TIP, IRONWOOD_RECOVERY_TREE,
+};
 pub use zakura_db::ZakuraDb;
 
 #[cfg(any(test, feature = "proptest-impl"))]
@@ -229,6 +232,10 @@ pub const STATE_COLUMN_FAMILIES_IN_CODE: &[&str] = &[
     "ironwood_anchors",
     "ironwood_note_commitment_tree",
     "ironwood_note_commitment_subtree",
+    // Post-quantum recovery trees
+    IRONWOOD_RECOVERY_TREE,
+    IRONWOOD_RECOVERY_ANCHORS,
+    IRONWOOD_RECOVERY_TIP,
     // Chain
     "history_tree",
     "tip_chain_value_pool",

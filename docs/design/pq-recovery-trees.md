@@ -167,9 +167,13 @@ block body. It never reads the original trees, because checkpoint sync
 The state of a tree is its frontier: the last leaf and the completed subtrees to its left. That is enough
 to append and to compute the root. The node does not store every tree node.
 
-Each stored frontier records the height and hash of the block that it follows. The node appends a block
-only if that recorded block is its parent. A closed tree has nothing more to append, so its final frontier
-serves every later height.
+The node stores a finalized frontier for the first block of a tree, and for every later block that changes
+it. The frontier at any other height is the one before it. An Ironwood frontier takes at most 1,064 bytes.
+With them the node records the height and hash of the last block that the tree holds. It writes all of this
+in the same database transaction as the block. It appends a block only if that recorded block is its
+parent. If the recorded block is not in the node's chain, the stored tree belongs to another chain and
+the node does not use it. A closed tree has nothing more to append, so its final frontier serves every
+later height.
 
 A frontier cannot undo an append. So the node keeps the frontier after each non-finalized block, for each
 competing chain, and drops the frontiers of the blocks that a reorg removes. The
@@ -177,8 +181,9 @@ competing chain, and drops the frontiers of the blocks that a reorg removes. The
 
 An operator can also remove finalized blocks, with `zakurad rollback-state`. A
 [rollback](../../crates/zakura-state/src/service/finalized_state/zakura_db/rollback.rs) to height `H`
-deletes the recovery roots and frontiers above `H`. The tree then continues from the stored frontier at
-`H`. If there is none, the tree is unavailable until it is rebuilt.
+deletes the recovery roots and frontiers above `H`. The tree then continues from the last frontier at or
+below `H`. If there is none, the tree is unavailable until it is rebuilt. A closed tree keeps its final
+frontier unless `H` is below the block that the frontier follows.
 
 | Node | How it gets the trees |
 | --- | --- |
@@ -198,7 +203,8 @@ The original nullifier sets are unchanged. A note that was spent before recovery
 ### 5.1 Stored roots and valid anchors
 
 A **stored root** is a record that the node keeps. It stores the Ironwood recovery root at the end of every
-block, starting at the first height where it has the tree, and the final root of each closed tree.
+block, starting at the first height where it has the tree, and the final root of each closed tree. A root
+that several blocks in a row end with is stored once, with the height of the first of them.
 
 A **valid anchor** is a root that a recovery proof may refer to. The
 [book's rule](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/commitment-tree-hash.html)
@@ -225,8 +231,8 @@ the network is different, if the hash is not that of its own finalized block at 
 leaf count does not match the frontier. This catches a wrong file. It does not prove that the contents are
 right.
 
-A replay from a frontier at height `H` starts with the body of block `H + 1`. So `H` can be at most one
-below the lowest height whose body the node still has. A closed tree no longer changes, so for a closed
+A replay from a frontier at height `H` starts with the body of block `H + 1`. So `H + 1` must be at or
+above the lowest height whose body the node still has. A closed tree no longer changes, so for a closed
 pool any `H` from one below the closure height on will do, whatever bodies the node has.
 
 A pruned node keeps 10,000 blocks by default, which is about 2.9 days at the 25 second block spacing of

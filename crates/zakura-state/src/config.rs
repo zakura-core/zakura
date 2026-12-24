@@ -229,6 +229,16 @@ pub struct Config {
     /// Restoring complete address queries requires syncing a fresh indexed database.
     pub storage_mode: StorageMode,
 
+    /// Whether to build the post-quantum recovery tree of the Ironwood pool.
+    ///
+    /// Set to `false` by default. This is part of a prototype: no consensus rule uses the tree,
+    /// and its format can change. It is a second Merkle tree over the notes of the pool, which
+    /// would let their owners recover them if today's note commitment trees could be forged. See
+    /// `docs/design/pq-recovery-trees.md`.
+    ///
+    /// The tree starts when the pool activates. If this is set after that, the tree is not built.
+    pub recovery_trees: bool,
+
     // Debug configs
     //
     /// Commit blocks to the finalized state up to this height, then exit Zebra.
@@ -635,6 +645,7 @@ impl Default for Config {
             historical_frontier_artifact: None,
             delete_old_database: true,
             storage_mode: StorageMode::default(),
+            recovery_trees: false,
             debug_stop_at_height: None,
             debug_validity_check_interval: None,
             debug_skip_non_finalized_state_backup_task: false,

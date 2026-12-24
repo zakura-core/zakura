@@ -29,9 +29,15 @@ const LAST_VECTOR_HEIGHT: u32 = 10;
 /// blocks up to `tip`. The coinbase transaction of a fake block at a height in `sapling` has a
 /// Sapling output.
 fn finalized_chain(tip: u32, sapling: &[u32]) -> FinalizedState {
+    finalized_chain_with_config(&Config::ephemeral(), tip, sapling)
+}
+
+/// Returns the finalized state that [`finalized_chain`] describes, in a database opened with
+/// `config`.
+fn finalized_chain_with_config(config: &Config, tip: u32, sapling: &[u32]) -> FinalizedState {
     let network = Network::Mainnet;
-    let mut state = FinalizedState::new(&Config::ephemeral(), &network)
-        .expect("opening an ephemeral finalized state succeeds");
+    let mut state =
+        FinalizedState::new(config, &network).expect("opening a new finalized state succeeds");
 
     let mut sapling_outputs = transactions_from_blocks(network.block_iter())
         .find_map(|(_, tx)| match tx.as_ref() {
@@ -384,7 +390,15 @@ fn checks_skip_the_blocks_that_a_previous_check_covered() {
 fn rollback_shortens_the_record() {
     let _init_guard = zakura_test::init();
 
-    let state = finalized_chain(16, &[14]);
+    // A rollback reads the format version from disk, and an ephemeral database can't find its own
+    // version file again.
+    let cache_dir = tempfile::tempdir().expect("creating a temporary directory succeeds");
+    let config = Config {
+        cache_dir: cache_dir.path().to_owned(),
+        ephemeral: false,
+        ..Config::default()
+    };
+    let state = finalized_chain_with_config(&config, 16, &[14]);
     let path = record_path(&state);
     let hash = |height| {
         state

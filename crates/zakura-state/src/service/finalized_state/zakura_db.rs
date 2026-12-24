@@ -59,6 +59,7 @@ pub(crate) const PARALLEL_BLOCK_TX_THRESHOLD: usize = 16;
 pub(crate) const PARALLEL_BLOCK_READ_THRESHOLD: usize = 16;
 
 pub mod prune;
+pub mod recovery_tree;
 pub mod rollback;
 pub mod shielded;
 pub(crate) mod static_file;

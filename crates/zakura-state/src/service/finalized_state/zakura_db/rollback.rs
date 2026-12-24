@@ -578,6 +578,7 @@ fn prepare_rollback(
         options.target_height,
         &target_treestate.retained_sprout_roots,
     );
+    batch.rollback_ironwood_recovery_tree(db, options.target_height);
     clear_header_chain_engine(db, &mut batch)?;
 
     Ok(PreparedRollback {

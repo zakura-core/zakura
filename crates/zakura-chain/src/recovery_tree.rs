@@ -16,7 +16,7 @@ use incrementalmerkletree::{
 };
 use thiserror::Error;
 
-use crate::{block::Block, transaction::Transaction};
+use crate::{block::BlockRef, transaction::Transaction};
 
 #[cfg(test)]
 mod tests;
@@ -245,10 +245,9 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     /// pool's closure height, which this does not check.
     ///
     /// If the notes don't fit, this returns an error and leaves the tree unchanged.
-    pub fn append_block(&mut self, block: &Block) -> Result<u64, RecoveryTreeError> {
+    pub fn append_block(&mut self, block: &BlockRef) -> Result<u64, RecoveryTreeError> {
         let leaves: Vec<_> = block
-            .transactions
-            .iter()
+            .transactions()
             .flat_map(|transaction| P::leaves(transaction))
             .collect();
 

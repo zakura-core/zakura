@@ -6,8 +6,10 @@
 //! each time the database format (column, serialization, etc) changes.
 
 use zakura_chain::{
-    block::{merkle::AuthDataRoot, Height},
-    ironwood, orchard, sapling,
+    block::{self, merkle::AuthDataRoot, Height},
+    ironwood, orchard,
+    recovery_tree::{self, IronwoodRecoveryTree},
+    sapling,
     serialization::bincode_format,
     sprout,
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
@@ -218,6 +220,71 @@ impl FromDisk for orchard::tree::NoteCommitmentTree {
     fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
         bincode_format::deserialize(bytes.as_ref())
             .expect("deserialization format should match the serialization format used by IntoDisk")
+    }
+}
+
+/// The last block that a recovery tree holds.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryTreeTip {
+    /// The height of the block.
+    pub height: Height,
+    /// The hash of the block, which ties the tree to one chain.
+    pub hash: block::Hash,
+}
+
+impl IntoDisk for RecoveryTreeTip {
+    type Bytes = [u8; HEIGHT_DISK_BYTES + 32];
+
+    fn as_bytes(&self) -> Self::Bytes {
+        let mut bytes = [0; HEIGHT_DISK_BYTES + 32];
+        let (height, hash) = bytes.split_at_mut(HEIGHT_DISK_BYTES);
+        height.copy_from_slice(&self.height.as_bytes());
+        hash.copy_from_slice(&self.hash.as_bytes());
+        bytes
+    }
+}
+
+impl FromDisk for RecoveryTreeTip {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        let (height, hash) = bytes.as_ref().split_at(HEIGHT_DISK_BYTES);
+        Self {
+            height: Height::from_bytes(height),
+            hash: block::Hash::from_bytes(hash),
+        }
+    }
+}
+
+impl IntoDisk for IronwoodRecoveryTree {
+    type Bytes = Vec<u8>;
+
+    fn as_bytes(&self) -> Self::Bytes {
+        self.to_bytes()
+    }
+}
+
+impl FromDisk for IronwoodRecoveryTree {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        Self::from_bytes(bytes.as_ref())
+            .expect("deserialization format should match the serialization format used by IntoDisk")
+    }
+}
+
+impl IntoDisk for recovery_tree::Node<recovery_tree::Ironwood> {
+    type Bytes = [u8; 32];
+
+    fn as_bytes(&self) -> Self::Bytes {
+        self.to_bytes()
+    }
+}
+
+impl FromDisk for recovery_tree::Node<recovery_tree::Ironwood> {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        Self::from_bytes(
+            bytes
+                .as_ref()
+                .try_into()
+                .expect("a stored recovery tree root has 32 bytes"),
+        )
     }
 }
 

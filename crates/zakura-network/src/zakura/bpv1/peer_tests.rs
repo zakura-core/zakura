@@ -2609,6 +2609,66 @@ fn delayed_session(block_id: block::Hash, now: Instant, deadline: Instant) -> Pe
     )
 }
 
+/// decision-26: outside the initial group, `HeaderMeta` waits for the same
+/// deadline as the `Have`s, and goes out once.
+#[test]
+fn decision26_header_meta_waits_for_the_deadline_outside_the_group() {
+    let block_id = block::Hash([0x76; 32]);
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(500);
+    let mut peer = PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(3), 1);
+    let admission = PeerInput::BlockAdmitted(BlockAdmitted {
+        have_held_until: Some(deadline),
+        ..block_admitted(block_id, tiny(), node_id(2))
+    });
+    assert!(!queues_meta(&peer.step(now, admission.clone())));
+    assert_eq!(peer.next_deadline(), Some(deadline));
+    assert!(queues_meta(&peer.step(deadline, PeerInput::Tick)));
+    assert!(!queues_meta(&peer.step(deadline, admission)));
+    assert!(!queues_meta(&peer.step(deadline, PeerInput::Tick)));
+    peer.assert_invariants();
+}
+
+/// decision-26: a peer that has the metadata before the deadline never gets
+/// it from this node. Its own copy or its `BlockDone` shows that it has it.
+#[test]
+fn decision26_header_meta_is_not_repeated_to_a_peer_that_has_it() {
+    let block_id = block::Hash([0x77; 32]);
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(500);
+    for shows_metadata in [recv_meta(block_id), PeerInput::RecvBlockDone { block_id }] {
+        let mut peer = delayed_session(block_id, now, deadline);
+        let shown = peer.step(now, shows_metadata);
+        assert!(!queues_meta(&shown));
+        assert!(!queues_meta(&peer.step(deadline, PeerInput::Tick)));
+        peer.assert_invariants();
+    }
+}
+
+/// bpv1-8: held `HeaderMeta` goes out ahead of the first traffic that this
+/// node sends for the block, whichever output that is.
+#[test]
+fn bpv1_8_held_header_meta_precedes_the_first_block_traffic() {
+    let block_id = block::Hash([0x78; 32]);
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(500);
+    for traffic in [
+        recv_want(1, block_id, 0, &[0]),
+        ready(block_id, vec![0], true),
+    ] {
+        let mut peer = delayed_session(block_id, now, deadline);
+        let outputs = peer.step(now, traffic).outputs;
+        assert!(
+            matches!(outputs[0], PeerOutput::SendHeaderMeta(_)),
+            "{:?} went out first",
+            outputs[0]
+        );
+        assert!(outputs.len() > 1, "the block's traffic follows");
+        assert!(!queues_meta(&peer.step(deadline, PeerInput::Tick)));
+        peer.assert_invariants();
+    }
+}
+
 /// bpv1-73: at the deadline the skip rules rerun in full, so a held part of
 /// a stripe the peer can now decode is skipped.
 #[test]

@@ -85,40 +85,36 @@ impl Compact {
         (count > 0 && leaves > 0 && len <= MAX_BYTES).then_some(len)
     }
 
+    /// Names each transaction after the coinbase, whose `ids` and `lengths` are in block order.
+    ///
+    /// Building a template runs this once per body. Without its result, every peer needs the whole
+    /// body as parts.
     pub(super) fn prepare(
         encoded: &EncodedBody,
         ids: &[UnminedTxId],
         lengths: &[u32],
-    ) -> Option<Self> {
-        Self::prepare_until(encoded, ids, lengths, || false)
-    }
-
-    pub(super) fn prepare_until(
-        encoded: &EncodedBody,
-        ids: &[UnminedTxId],
-        lengths: &[u32],
-        expired: impl Fn() -> bool,
     ) -> Option<Self> {
         let coding = &encoded.coding;
         let size = Self::size(coding)?;
         if ids.len() != lengths.len() || ids.len() != usize::try_from(coding.tx_count - 1).ok()? {
             return None;
         }
+        #[cfg(not(zakura_sim))]
+        let ids = ids.par_iter().with_min_len(LOOKUP_CHUNK);
+        #[cfg(zakura_sim)]
+        let ids = ids.iter();
+        let hints: Vec<TxHint> = ids.map(|&id| TxHint::from(id)).collect();
         let mut bytes = Vec::with_capacity(size);
         bytes.push(MODE);
-        for (i, (&id, len)) in ids.iter().zip(lengths).enumerate() {
-            // Check the clock once per batch to bound excess work on dense templates.
-            if i % 64 == 0 && expired() {
-                return None;
-            }
+        for (hint, len) in hints.iter().zip(lengths) {
             bytes.extend_from_slice(&len.to_le_bytes());
-            bytes.extend_from_slice(&TxHint::from(id).0);
+            bytes.extend_from_slice(&hint.0);
         }
         for part in &encoded.parts {
             bytes.extend_from_slice(&part.leaf_hash());
         }
         let compact = Self(bytes.into());
-        (compact.valid_layout(coding) && !expired()).then_some(compact)
+        compact.valid_layout(coding).then_some(compact)
     }
 
     fn entries(&self, coding: &Coding) -> impl Iterator<Item = (usize, TxHint)> + '_ {
@@ -165,7 +161,7 @@ impl Compact {
 /// length match one alone. A hint that the block repeats matches none.
 pub(super) struct Matches(Vec<Option<UnminedTx>>);
 
-/// The hints that one task looks up.
+/// The hints that one task computes or looks up.
 const LOOKUP_CHUNK: usize = 256;
 
 impl Compact {

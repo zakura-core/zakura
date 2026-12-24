@@ -2566,6 +2566,32 @@ fn bpv1_12_part_under_another_part_root_is_not_stored() {
     );
 }
 
+/// decision-26: no peer waits for this node's own block, because until its
+/// `HeaderMeta` arrives a peer can do nothing with the block.
+#[test]
+fn decision26_the_proposers_own_block_has_no_advertisement_deadline() {
+    let encoded = encode_body(&Profile::TINY, &[0x22; 128], 2).unwrap();
+    let block_id = block::Hash([43; 32]);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let local = table.step(
+        Instant::now(),
+        BlockInput::BlockAdmittedLocal {
+            height: 1,
+            envelope: make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1)),
+            parts: encoded.parts,
+        },
+    );
+    let deadlines: Vec<_> = local
+        .outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::PublishAdmitted { admitted } => Some(admitted.have_deadline),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deadlines, [None]);
+}
+
 /// A peer's copy whose commitment check finishes after this node admitted
 /// the same block from its own miner never replaces the solved block.
 #[test]

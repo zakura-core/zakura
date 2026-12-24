@@ -1939,17 +1939,10 @@ impl Bpv1Handle {
                             let compact = compact
                                 .then(|| {
                                     let start = Instant::now();
-                                    // A 128 MB template has twice as many IDs as a 64 MB template.
-                                    let budget = if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 {
-                                        Duration::from_millis(10)
-                                    } else {
-                                        Duration::from_millis(5)
-                                    };
-                                    let result = super::compact::Compact::prepare_until(
+                                    let result = super::compact::Compact::prepare(
                                         &encoded,
                                         after_coinbase,
                                         lengths,
-                                        || start.elapsed() > budget,
                                     );
                                     let elapsed = start.elapsed();
                                     tracing::info!(

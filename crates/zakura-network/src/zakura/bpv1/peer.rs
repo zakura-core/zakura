@@ -222,7 +222,9 @@ pub struct BlockAdmitted {
     /// metadata already crossed its connection. A new session of the peer
     /// that sent it first still gets it. Every admitted block carries it,
     /// so the metadata crosses each connection before any block traffic
-    /// (bpv1-8, bpv1-14).
+    /// (bpv1-8, bpv1-14). Outside the block's `Have` initial group it waits
+    /// for `have_held_until`, for the block's first traffic, or for good if
+    /// the peer finishes the block first.
     pub header_meta: Box<Bpv1Message>,
     /// Whether this local node is the block's proposer (queues `BlockDone` right after `HeaderMeta`, bpv1-9).
     pub as_proposer: bool,
@@ -840,9 +842,9 @@ struct PeerBlockState {
     /// This session wrote the block's `HeaderMeta`. A repeated
     /// `BlockAdmitted` never writes it twice (bpv1-4).
     meta_sent: bool,
-    /// The peer sent the block's `HeaderMeta` on this connection. Admission
-    /// sets `meta_sent` or this, so the metadata crossed before any block
-    /// traffic (bpv1-8, bpv1-14).
+    /// The peer sent the block's `HeaderMeta` on this connection. Before any
+    /// block traffic leaves, `meta_sent` or this is set, so the metadata
+    /// crossed first (bpv1-8, bpv1-14).
     meta_received: bool,
     send_mark: BitSet,
     recv_record: BitSet,
@@ -860,6 +862,12 @@ struct PeerBlockState {
     have_held_until: Option<Instant>,
     /// Whether the peer is outside the block's initial group.
     have_delayed: bool,
+    /// Outside the initial group: the block's `HeaderMeta`, which waits for
+    /// `have_held_until`. It goes sooner if this session has other traffic
+    /// for the block, and never if the peer sends it or finishes the block
+    /// first. Most peers get it from the proposer, so sending it to all of
+    /// them at once would only repeat it.
+    held_meta: Option<Box<Bpv1Message>>,
 }
 
 impl PeerBlockState {
@@ -890,6 +898,17 @@ impl PeerBlockState {
             pending_have_since: None,
             have_held_until: None,
             have_delayed: false,
+            held_meta: None,
+        }
+    }
+
+    /// Sends the block's `HeaderMeta` if it still waits. Every output that
+    /// puts other traffic of the block on the data stream needs this first
+    /// (bpv1-8).
+    fn send_held_meta(&mut self, step: &mut PeerStep) {
+        if let Some(header_meta) = self.held_meta.take() {
+            self.meta_sent = true;
+            step.outputs.push(PeerOutput::SendHeaderMeta(header_meta));
         }
     }
 
@@ -1626,8 +1645,10 @@ impl PeerState {
         // on a connection that sent it. The session's own record decides,
         // because a peer's later session never received this copy.
         if !state.meta_received && !state.meta_sent {
-            state.meta_sent = true;
-            step.outputs.push(PeerOutput::SendHeaderMeta(header_meta));
+            state.held_meta = Some(header_meta);
+            if state.have_held_until.is_none() {
+                state.send_held_meta(step);
+            }
         }
 
         // bpv1-9: proposer queues BlockDone right after HeaderMeta so no peer
@@ -1663,6 +1684,7 @@ impl PeerState {
         // A dropped mark stays until admission.
         if let Some(block) = self.blocks.get_mut(&block_id) {
             block.meta_received = true;
+            block.held_meta = None;
             // Parts that waited for this `HeaderMeta` (bpv1-14) can now be accepted.
             self.replay_early_for_block(now, block_id, step);
         } else if let Some(retired) = self.retired.get_mut(&block_id) {
@@ -1942,13 +1964,15 @@ impl PeerState {
         }
     }
 
-    /// At the advertisement deadline, sends the held indices that the skip
-    /// rules still allow in one batch (decision-26, bpv1-73).
+    /// At the advertisement deadline, sends the held `HeaderMeta`, then the
+    /// held indices that the skip rules still allow in one batch (decision-26,
+    /// bpv1-73).
     fn release_held_haves(&mut self, block_id: block::Hash, step: &mut PeerStep) {
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
         block.have_held_until = None;
+        block.send_held_meta(step);
         let held_count = block.pending_have.len();
         if held_count == 0 {
             return;
@@ -2000,6 +2024,7 @@ impl PeerState {
         if flagged.is_empty() {
             return;
         }
+        block.send_held_meta(step);
         // The flagged `Have` is the only `Have` for these indices (bpv1-72).
         block
             .pending_have
@@ -2246,6 +2271,9 @@ impl PeerState {
             self.last_progress = Some(now);
         }
 
+        if let Some(block) = self.blocks.get_mut(&block_id) {
+            block.send_held_meta(step);
+        }
         // bpv1-27: create reservation BEFORE emitting the Want control write.
         self.wants_out.insert(
             want_id,
@@ -2484,7 +2512,7 @@ impl PeerState {
             self.end_want(want_id, want, 0, WantEndReason::Retired, step);
             return;
         }
-        let Some(block) = self.blocks.get(&block_id) else {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
             self.end_want(want_id, want, 0, WantEndReason::UnknownBlock, step);
             return;
         };
@@ -2517,6 +2545,7 @@ impl PeerState {
             eligible_slots.push(slot);
         }
 
+        block.send_held_meta(step);
         self.wants_in.insert(want_id, want);
         step.outputs.push(PeerOutput::ServeWant {
             want_id,
@@ -2682,6 +2711,7 @@ impl PeerState {
             return;
         }
         block.peer_block_done = true;
+        block.held_meta = None;
         // A held batch stays, so the deadline counts it as skipped. The
         // proposer's `BlockDone` means it holds every part, which it always
         // does, so its batch stays too (decision-32).
@@ -2802,7 +2832,8 @@ impl PeerState {
         for id in due_haves {
             self.flush_block_have(id, step);
         }
-        // bpv1-73: release held indices at each block's advertisement deadline.
+        // bpv1-73: release held metadata and indices at each block's
+        // advertisement deadline.
         let deadlines: Vec<block::Hash> = self
             .blocks
             .iter()

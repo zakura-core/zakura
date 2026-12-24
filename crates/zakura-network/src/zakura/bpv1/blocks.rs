@@ -408,11 +408,13 @@ pub struct AdmittedBlock {
     pub header_meta: Box<Bpv1Message>,
     /// Whether this node is the proposer.
     pub as_proposer: bool,
-    /// Peers that hear of each verified part at once (decision-26).
+    /// Peers that get the block's `HeaderMeta` and hear of each verified part
+    /// at once (decision-26).
     pub have_group: Vec<NodeId>,
-    /// When every other peer may hear of parts: admission plus the
-    /// advertisement delay. `None` for this node's own block, which it
-    /// never announces (decision-20).
+    /// When every other peer may get the `HeaderMeta` and hear of parts:
+    /// admission plus the advertisement delay. `None` for this node's own
+    /// block: its `HeaderMeta` goes to every peer at once, and its parts are
+    /// never announced (decision-20).
     pub have_deadline: Option<Instant>,
 }
 

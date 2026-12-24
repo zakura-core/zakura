@@ -123,7 +123,7 @@ The Ironwood tree grows with every Ironwood Action, and has a root for the end o
 
 The Sapling and Orchard trees stop at a **closure height**: the first block that must not create a note
 in that pool. The recovery tree holds the notes of every block below the closure height and nothing after
-it, so a closed pool has exactly one valid recovery root.
+it, so a closed pool has exactly one final recovery root.
 
 Notes made after closure must be left out even if their value appears to be zero. The proof system that
 shows a zero value is the one that an adversary can forge, as
@@ -138,13 +138,22 @@ create notes. Closure needs two new rules:
 Closure must come before anyone can find discrete logarithms. After that point an adversary can create
 notes with forged value, and a tree that is still growing would include them.
 
-Existing notes stay spendable after closure, with payments and change going to Ironwood.
+**Closure is only half of what recovery needs.** Consensus must also stop accepting the pool's old proofs
+and signatures before they can be forged. The book requires this for
+[Sapling](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/sapling-recovery.html) and for
+[Orchard](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/orchard-recovery.html). Without
+that **cutoff**, an adversary could forge spends until the pool is empty. It could also publish the
+nullifiers of other people's notes, and their recovery would then be refused as a double spend. The cutoff
+is a separate consensus rule and is out of scope for the prototype.
+
+Existing notes stay spendable after closure until that cutoff, with payments and change going to Ironwood.
+After it, only a recovery proof could spend them.
 
 An Orchard spend is an Action, and every Action carries an output commitment, even when outputs are
 disabled. So **the original Orchard tree keeps growing after closure**, and classical spends keep using
-it. Only the recovery tree is frozen.
+it until the cutoff. Only the recovery tree is frozen.
 
-This is not the emergency pool freeze in `ShieldedPoolFreezes`. A freeze rejects every use of a pool,
+Closure is not the emergency pool freeze in `ShieldedPoolFreezes`. A freeze rejects every use of a pool,
 including withdrawals.
 
 No closure height is chosen for Mainnet or Testnet. The prototype sets one on Regtest only.
@@ -158,21 +167,26 @@ block body. It never reads the original trees, because checkpoint sync
 The state of a tree is its frontier: the last leaf and the completed subtrees to its left. That is enough
 to append and to compute the root. The node does not store every tree node.
 
+Each stored frontier records the height and hash of the block that it follows. The node appends a block
+only if that recorded block is its parent. A closed tree has nothing more to append, so its final frontier
+serves every later height.
+
 A frontier cannot undo an append. So the node keeps the frontier after each non-finalized block, for each
 competing chain, and drops the frontiers of the blocks that a reorg removes. The
 [existing trees](../../crates/zakura-state/src/service/non_finalized_state/chain.rs) work the same way.
-The node also stores the Ironwood recovery root of every block, as the anchor for recovery proofs.
+
+An operator can also remove finalized blocks, with `zakurad rollback-state`. A
+[rollback](../../crates/zakura-state/src/service/finalized_state/zakura_db/rollback.rs) to height `H`
+deletes the recovery roots and frontiers above `H`. The tree then continues from the stored frontier at
+`H`. If there is none, the tree is unavailable until it is rebuilt.
 
 | Node | How it gets the trees |
 | --- | --- |
 | Syncs from genesis | Appends each block as it commits it, during checkpoint sync too |
 | Has the block bodies | Replays them in the background, then hands over to the block writer |
-| Pruned the block bodies | Imports a frontier, then replays the bodies that it still has |
+| Pruned the block bodies | Imports a frontier, then replays the bodies after it |
 
-No block header commits to a recovery root, so the chain cannot authenticate an imported frontier. The
-node takes one only from its own release, or from a file that the operator supplies for testing. It never
-accepts one from a peer. Any archive node can reproduce it. The height of the frontier must be within the
-range of bodies that the node still has, so that the node can replay every later block up to its tip.
+A replay needs every body that it has not read yet, so pruning must not overtake it.
 
 **A recovery tree never affects whether a block is valid.** If a block does not fit in a tree, or its body
 is missing during a build, that tree stops at the previous block and the node reports it as unavailable.
@@ -180,6 +194,45 @@ The node still commits that block and the blocks after it. It never continues a 
 left out, because every later root would be wrong.
 
 The original nullifier sets are unchanged. A note that was spent before recovery stays spent.
+
+### 5.1 Stored roots and valid anchors
+
+A **stored root** is a record that the node keeps. It stores the Ironwood recovery root at the end of every
+block, starting at the first height where it has the tree, and the final root of each closed tree.
+
+A **valid anchor** is a root that a recovery proof may refer to. The
+[book's rule](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/commitment-tree-hash.html)
+depends on the chain, not on what a node has stored:
+
+- **Ironwood:** the root at the end of the block preceding the activation of recovery, or of a later block.
+  That block must come before the transaction's own block.
+- **Sapling and Orchard:** the final root only. Before closure there is no valid anchor.
+
+Nodes may hold different older roots, because a node that imported a frontier lacks the ones before it.
+But every node that will check anchors must have every Ironwood root from the block preceding activation
+on. So its imported Ironwood frontier must be at or below that block.
+
+The prototype has no recovery transactions, so it checks no anchors.
+
+### 5.2 Importing a frontier
+
+No block header commits to a recovery root, so the chain cannot authenticate an imported frontier. The
+node takes one only from its own release, or from a file that the operator supplies for testing. It never
+accepts one from a peer. Any archive node can reproduce it.
+
+An imported frontier carries its network, block height, block hash and leaf count. The node refuses it if
+the network is different, if the hash is not that of its own finalized block at that height, or if the
+leaf count does not match the frontier. This catches a wrong file. It does not prove that the contents are
+right.
+
+A replay from a frontier at height `H` starts with the body of block `H + 1`. So `H` can be at most one
+below the lowest height whose body the node still has. A closed tree no longer changes, so for a closed
+pool any `H` from one below the closure height on will do, whatever bodies the node has.
+
+A pruned node keeps 10,000 blocks by default, which is about 2.9 days at the 25 second block spacing of
+NU7. For a tree that still grows, a frontier that ships in a release is often older than that when the
+node first uses it. Such a node must sync again from genesis, unless it was set to keep the bodies from
+the frontier onward.
 
 ## 6. Test vectors
 
@@ -209,6 +262,7 @@ of those two empty trees follow from the rules in section 2, not from Common.
 - **Sprout.** [ZIP 2003](https://zips.z.cash/zip-2003) disabled Sprout spending at NU7 by prohibiting
   version 4 transactions. The funds were not burned, and the ZIP leaves later recovery open. The notes
   are fixed in the chain history, so a Sprout tree can be added later.
+- The cutoff after which consensus refuses a pool's old proofs and signatures (section 4).
 - A transaction format for recovery, and its activation on any public network.
 - Serving Merkle paths to wallets.
 
@@ -216,4 +270,4 @@ of those two empty trees follow from the rules in section 2, not from Common.
 
 1. When will the book and Common agree on one tree hash?
 2. Is leaving the rest of the ciphertext out of the Sapling and Orchard leaves final?
-3. Which heights close Sapling and Orchard, and in which network upgrade?
+3. Which heights close Sapling and Orchard, and in which network upgrade? When is the cutoff for each?

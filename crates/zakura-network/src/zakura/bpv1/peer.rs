@@ -625,6 +625,8 @@ pub enum PeerOutput {
         block_id: block::Hash,
         /// Stripe index.
         stripe: u32,
+        /// The server’s reason for ending the request.
+        reason: WantEndReason,
         /// Requested slots that never arrived before `WantEnd`.
         unreceived_slots: Vec<u32>,
     },
@@ -1906,8 +1908,8 @@ impl PeerState {
             if !block.may_announce(index, to_proposer) {
                 continue;
             }
-            if !block.pending_have.contains(&index) {
-                block.pending_have.push(index);
+            if let Err(position) = block.pending_have.binary_search(&index) {
+                block.pending_have.insert(position, index);
                 block.pending_have_since.get_or_insert(now);
             }
         }
@@ -2010,8 +2012,7 @@ impl PeerState {
         }
         let mut batch = std::mem::take(&mut block.pending_have);
         block.pending_have_since = None;
-        batch.sort_unstable();
-        batch.dedup();
+
         // Rerun the skip rules of `handle_ready`: the peer may have announced,
         // sent, or finished meanwhile (bpv1-73).
         let to_proposer = self.remote_node == block.proposer_node;
@@ -2172,6 +2173,10 @@ impl PeerState {
             return;
         };
         if stripe >= block.coding.stripes || !requested.all_below(block.coding.n) {
+            reject(step);
+            return;
+        }
+        if block.local_block_done_sent || block.local_stripe_done_sent.get(stripe as usize) {
             reject(step);
             return;
         }
@@ -2536,6 +2541,7 @@ impl PeerState {
             want_id,
             block_id: want.block_id,
             stripe: want.stripe,
+            reason,
             unreceived_slots,
         });
     }

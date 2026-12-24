@@ -553,7 +553,16 @@ impl NetworkUpgrade {
     ///
     /// See [`NetworkUpgrade::target_spacing`] for details.
     pub fn target_spacing_for_height(network: &Network, height: block::Height) -> Duration {
-        NetworkUpgrade::current(network, height).target_spacing()
+        let upgrade = Self::current(network, height);
+        if matches!(upgrade, Self::Nu7 | Self::Nu8)
+            && matches!(
+                <&str>::from(network),
+                "Kresko_large_b32_C" | "Kresko_large_b64_C" | "Kresko_large_b128_C"
+            )
+        {
+            return Duration::seconds(12);
+        }
+        upgrade.target_spacing()
     }
 
     /// Returns all the target block spacings for `network` and the heights where they start.
@@ -571,7 +580,11 @@ impl NetworkUpgrade {
         .into_iter()
         .filter_map(move |(upgrade, spacing_seconds)| {
             let activation_height = upgrade.activation_height(network)?;
-            let target_spacing = Duration::seconds(spacing_seconds);
+            let target_spacing = if upgrade == NetworkUpgrade::Nu7 {
+                Self::target_spacing_for_height(network, activation_height)
+            } else {
+                Duration::seconds(spacing_seconds)
+            };
             Some((activation_height, target_spacing))
         })
     }
@@ -600,7 +613,7 @@ impl NetworkUpgrade {
                 } else {
                     PRE_NU7_TESTNET_MINIMUM_DIFFICULTY_GAP_MULTIPLIER
                 };
-                Some(network_upgrade.target_spacing() * multiplier)
+                Some(Self::target_spacing_for_height(network, height) * multiplier)
             }
         }
     }
@@ -682,7 +695,18 @@ impl NetworkUpgrade {
         network: &Network,
         height: block::Height,
     ) -> Duration {
-        NetworkUpgrade::current(network, height).averaging_window_timespan()
+        let upgrade = Self::current(network, height);
+        let spacing = Self::target_spacing_for_height(network, height);
+        if matches!(upgrade, Self::Nu7 | Self::Nu8) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                eprintln!(
+                    "TIP90_DAA network={network} spacing={}",
+                    spacing.num_seconds()
+                )
+            });
+        }
+        spacing * upgrade.averaging_window().try_into().expect("fits in i32")
     }
 
     /// Returns an iterator over [`NetworkUpgrade`] variants.

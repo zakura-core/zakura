@@ -1374,3 +1374,54 @@ fn a_queued_decode_keeps_its_lease_after_session_shutdown() {
     drop(runtime);
     assert_eq!(tx_leased(&memory_pool), 0);
 }
+
+#[tokio::test]
+async fn idle_session_releases_snapshot_and_reads_the_next_publication() {
+    let mut serving = Serving::new(1).await;
+    let pool = &serving.wiring.pool;
+    let snapshot = pool.snapshot().unwrap();
+    assert_eq!(Arc::strong_count(&snapshot), 2);
+    let id = serving.ids[0];
+    drop(snapshot);
+    publish(
+        &serving._inbox,
+        vec![Change::Removed {
+            id,
+            reason: RemovalReason::Evicted,
+        }],
+        vec![],
+    );
+    let view = serving.session.routine.current_view();
+    assert!(!view.holds(&id));
+    assert!(Arc::ptr_eq(&view.0, &pool.snapshot().unwrap()));
+}
+
+#[test]
+fn changed_ids_wake_possible_holders_and_openings_only_wake_ready_sessions() {
+    let mut shared = Shared::new(RelayConfig {
+        fan_out: ZakuraTxRelayConfig::default().fan_out(),
+        short_id_key: 7,
+    });
+    let id = transactions(1)[0].transaction.id();
+    let first = SessionId(1);
+    let other = SessionId(2);
+    let alias = SessionId(65);
+    let generation = shared.wanted.hold(id, first, Duration::ZERO);
+    shared.wanted.hold(id, alias, Duration::ZERO);
+    shared.wanted.unhold(id, generation);
+    let marks = Marks::of(&shared);
+    assert!(shared.wanted.decide(id, generation));
+    let wakes = marks.take_wakes(&mut shared);
+    assert!(wakes.wakes(first, WakeInterest::Holder));
+    assert!(wakes.wakes(alias, WakeInterest::Holder));
+    assert!(!wakes.wakes(other, WakeInterest::Ready));
+    assert!(!Marks::of(&shared).take_wakes(&mut shared).any());
+    shared.wanted.no_room(Duration::ZERO, None);
+    let marks = Marks::of(&shared);
+    shared.wanted.room();
+    let wakes = marks.take_wakes(&mut shared);
+    assert_eq!(wakes.openings, 1);
+    assert!(wakes.wakes(other, WakeInterest::Ready));
+    assert!(!wakes.wakes(first, WakeInterest::Holder));
+    assert!(!wakes.wakes(other, WakeInterest::Idle));
+}

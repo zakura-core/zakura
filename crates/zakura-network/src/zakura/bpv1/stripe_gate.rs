@@ -6,8 +6,9 @@
 //! so it can wait (`decision-10`). The gate grants at most
 //! `decode_concurrency` permits at once, as the shared semaphore before
 //! it did. A freed permit goes to the oldest waiting decode, and to the
-//! oldest waiting check when no decode waits. A check still waits for at
-//! most [`DECODES_PER_CHECK`] decodes, because a regenerated pushed seed
+//! oldest waiting check when no decode waits and no block verification
+//! is in flight. A check still waits for at most [`DECODES_PER_CHECK`]
+//! decodes once verification finishes, because a regenerated pushed seed
 //! goes out only after its stripe's check, and new blocks' decodes could
 //! otherwise hold it back for as long as they keep coming.
 
@@ -36,6 +37,8 @@ struct GateState {
     checks: VecDeque<oneshot::Sender<StripeJobPermit>>,
     /// Decodes that took a permit while the oldest check waited.
     decodes_ahead: usize,
+    /// Block verifications currently in flight; checks yield while positive.
+    verifications: usize,
 }
 
 /// One stripe job's permit. Dropping it hands the permit to the next
@@ -44,6 +47,15 @@ struct GateState {
 pub struct StripeJobPermit {
     /// `None` once the permit passed to no one and must not be freed.
     gate: Option<Arc<StripeJobGate>>,
+}
+
+/// Keeps [`StripeJob::Check`] jobs queued while an assembled block is being
+/// verified, so re-encoding parity parts does not compete with block
+/// validation on the shared Rayon pool. [`StripeJob::Decode`] jobs are
+/// unaffected.
+#[derive(Debug)]
+pub(crate) struct VerificationGuard {
+    gate: Arc<StripeJobGate>,
 }
 
 impl StripeJobGate {
@@ -55,6 +67,7 @@ impl StripeJobGate {
                 decodes: VecDeque::new(),
                 checks: VecDeque::new(),
                 decodes_ahead: 0,
+                verifications: 0,
             }),
         })
     }
@@ -63,12 +76,26 @@ impl StripeJobGate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits for a permit to run `job`. A free permit is taken at once:
-    /// one is free only while no job waits.
+    /// Marks one block verification as in flight until the returned guard drops.
+    pub(crate) fn begin_verification(self: &Arc<Self>) -> VerificationGuard {
+        let mut state = self.lock();
+        state.verifications += 1;
+        VerificationGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    /// Waits for a permit to run `job`. A free permit is taken at once,
+    /// except that [`StripeJob::Check`] waits while any block verification
+    /// is in flight.
     pub async fn acquire(self: &Arc<Self>, job: StripeJob) -> StripeJobPermit {
         let granted = {
             let mut state = self.lock();
-            if state.free > 0 {
+            let may_take_free = match job {
+                StripeJob::Decode => true,
+                StripeJob::Check => state.verifications == 0,
+            };
+            if state.free > 0 && may_take_free {
                 state.free -= 1;
                 return StripeJobPermit {
                     gate: Some(Arc::clone(self)),
@@ -94,17 +121,19 @@ impl StripeJobGate {
     }
 
     /// Passes a released permit to the oldest waiting decode, else to the
-    /// oldest waiting check, else frees it. The oldest check goes first once
-    /// [`DECODES_PER_CHECK`] decodes went ahead of it. A waiter that stopped
-    /// waiting is skipped.
+    /// oldest waiting check (when no block verification is in flight), else
+    /// frees it. The oldest check goes first once [`DECODES_PER_CHECK`]
+    /// decodes went ahead of it and no verification is in flight. A waiter
+    /// that stopped waiting is skipped.
     fn release(self: &Arc<Self>) {
         loop {
             let next = {
                 let mut state = self.lock();
-                let check_due = state.decodes_ahead >= DECODES_PER_CHECK;
+                let checks_allowed = state.verifications == 0;
+                let check_due = checks_allowed && state.decodes_ahead >= DECODES_PER_CHECK;
                 let next = match state.decodes.pop_front() {
                     Some(decode) if !check_due || state.checks.is_empty() => {
-                        if !state.checks.is_empty() {
+                        if checks_allowed && !state.checks.is_empty() {
                             state.decodes_ahead += 1;
                         }
                         Some(decode)
@@ -114,7 +143,11 @@ impl StripeJobGate {
                             state.decodes.push_front(decode);
                         }
                         state.decodes_ahead = 0;
-                        state.checks.pop_front()
+                        if checks_allowed {
+                            state.checks.pop_front()
+                        } else {
+                            None
+                        }
                     }
                 };
                 let Some(next) = next else {
@@ -132,6 +165,42 @@ impl StripeJobGate {
                 Err(mut unsent) => unsent.gate = None,
             }
         }
+    }
+
+    /// Ends one in-flight block verification and hands any free permits to
+    /// waiting checks once no verification remains.
+    fn end_verification(self: &Arc<Self>) {
+        let mut to_wake = Vec::new();
+        {
+            let mut state = self.lock();
+            state.verifications = state.verifications.saturating_sub(1);
+            if state.verifications == 0 {
+                while state.free > 0 && state.decodes.is_empty() {
+                    let Some(check) = state.checks.pop_front() else {
+                        break;
+                    };
+                    state.free -= 1;
+                    state.decodes_ahead = 0;
+                    to_wake.push(check);
+                }
+            }
+        }
+        for waiter in to_wake {
+            let permit = StripeJobPermit {
+                gate: Some(Arc::clone(self)),
+            };
+            if let Err(mut unsent) = waiter.send(permit) {
+                // Hand this unused permit to the next waiting job, or free it.
+                unsent.gate = None;
+                self.release();
+            }
+        }
+    }
+}
+
+impl Drop for VerificationGuard {
+    fn drop(&mut self) {
+        self.gate.end_verification();
     }
 }
 
@@ -261,5 +330,63 @@ mod tests {
         );
         drop(checking);
         assert!(poll(&mut decode).is_some(), "decodes go on after the check");
+    }
+
+    /// Checks wait while any block verification is in flight, even when
+    /// permits are free, while decodes still take free permits immediately.
+    #[test]
+    fn checks_yield_to_active_verifications_while_decodes_proceed() {
+        let gate = StripeJobGate::new(2);
+        let guard_one = gate.begin_verification();
+        let guard_two = gate.begin_verification();
+
+        let mut check = acquire(&gate, StripeJob::Check);
+        assert!(
+            poll(&mut check).is_none(),
+            "check must wait while verification is active"
+        );
+        assert_eq!(gate.waiting(), (0, 1));
+
+        let decode = poll(&mut acquire(&gate, StripeJob::Decode))
+            .expect("decode must not be blocked by active verification");
+        drop(decode);
+        assert!(
+            poll(&mut check).is_none(),
+            "check still waits after decode releases while verification is active"
+        );
+
+        drop(guard_one);
+        assert!(
+            poll(&mut check).is_none(),
+            "second verification keeps check waiting"
+        );
+
+        drop(guard_two);
+        let checking =
+            poll(&mut check).expect("check wakes as soon as the last verification finishes");
+        drop(checking);
+        assert_eq!(gate.waiting(), (0, 0));
+    }
+
+    /// A check cancelled while waiting on verification does not leak a permit
+    /// when verification finishes.
+    #[test]
+    fn cancelled_check_under_verification_passes_permit_on() {
+        let gate = StripeJobGate::new(1);
+        let guard = gate.begin_verification();
+        let mut cancelled = acquire(&gate, StripeJob::Check);
+        let mut surviving = acquire(&gate, StripeJob::Check);
+        assert!(poll(&mut cancelled).is_none());
+        assert!(poll(&mut surviving).is_none());
+        drop(cancelled);
+
+        drop(guard);
+        let checking = poll(&mut surviving)
+            .expect("surviving check receives the permit when the earlier waiter dropped");
+        drop(checking);
+        assert!(
+            poll(&mut acquire(&gate, StripeJob::Check)).is_some(),
+            "permit is returned cleanly"
+        );
     }
 }

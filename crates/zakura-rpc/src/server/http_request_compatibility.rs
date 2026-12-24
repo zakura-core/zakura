@@ -307,13 +307,12 @@ pub(super) fn convert_to_json_rpc_2(body: &[u8]) -> (JsonRpcVersion, Cow<'_, [u8
 }
 
 /// Maps a JSON-RPC 2.0 response to the client's JSON-RPC `version`.
-pub(super) fn response_from_json_rpc_2(version: JsonRpcVersion, json: Box<RawValue>) -> String {
-    let json = String::from(Box::<str>::from(json));
-    let jsonrpc_member = match version {
+pub(super) fn response_from_json_rpc_2(version: JsonRpcVersion, json: Vec<u8>) -> Vec<u8> {
+    let jsonrpc_member: Option<&[u8]> = match version {
         // The server already answers in JSON-RPC 2.0, with a `result` or an `error`.
         JsonRpcVersion::TwoPointZero => return json,
-        JsonRpcVersion::Bitcoind => Some(""),
-        JsonRpcVersion::Lightwalletd => Some(r#""jsonrpc":"1.0","#),
+        JsonRpcVersion::Bitcoind => Some(b""),
+        JsonRpcVersion::Lightwalletd => Some(br#""jsonrpc":"1.0","#),
         JsonRpcVersion::Unknown => None,
     };
 
@@ -325,8 +324,8 @@ pub(super) fn response_from_json_rpc_2(version: JsonRpcVersion, json: Box<RawVal
         return response;
     }
 
-    match serde_json::from_str::<'_, JsonRpcResponse>(&json) {
-        Ok(response) => serde_json::to_string(&response.into_version(version))
+    match serde_json::from_slice::<'_, JsonRpcResponse>(&json) {
+        Ok(response) => serde_json::to_vec(&response.into_version(version))
             .expect("values parsed from JSON serialize back to JSON"),
         Err(_) => json,
     }
@@ -341,35 +340,35 @@ pub(super) fn response_from_json_rpc_2(version: JsonRpcVersion, json: Box<RawVal
 /// the closing brace. Errors and batches are not written that way.
 ///
 /// [`MethodResponse`]: super::jsonrpc::MethodResponse
-fn result_response_with_null_error(response: &str, jsonrpc_member: &str) -> Option<String> {
-    const NULL_ERROR: &str = r#","error":null}"#;
+fn result_response_with_null_error(response: &[u8], jsonrpc_member: &[u8]) -> Option<Vec<u8>> {
+    const NULL_ERROR: &[u8] = br#","error":null}"#;
 
-    let after_jsonrpc = response.strip_prefix(r#"{"jsonrpc":"2.0","#)?;
-    let id_and_result = after_jsonrpc.strip_prefix(r#""id":"#)?;
+    let after_jsonrpc = response.strip_prefix(br#"{"jsonrpc":"2.0","#)?;
+    let id_and_result = after_jsonrpc.strip_prefix(br#""id":"#)?;
     let (_id, after_id) = id_and_result.split_at_checked(json_scalar_len(id_and_result)?)?;
-    if !after_id.starts_with(r#","result":"#) {
+    if !after_id.starts_with(br#","result":"#) {
         return None;
     }
-    let members = after_jsonrpc.strip_suffix('}')?;
+    let members = after_jsonrpc.strip_suffix(b"}")?;
 
     let mut mapped =
-        String::with_capacity(1 + jsonrpc_member.len() + members.len() + NULL_ERROR.len());
-    mapped.push('{');
-    mapped.push_str(jsonrpc_member);
-    mapped.push_str(members);
-    mapped.push_str(NULL_ERROR);
+        Vec::with_capacity(1 + jsonrpc_member.len() + members.len() + NULL_ERROR.len());
+    mapped.push(b'{');
+    mapped.extend_from_slice(jsonrpc_member);
+    mapped.extend_from_slice(members);
+    mapped.extend_from_slice(NULL_ERROR);
     Some(mapped)
 }
 
 /// Returns the length of the JSON string, number or `null` that `json` starts with, if another
 /// object member follows it.
-fn json_scalar_len(json: &str) -> Option<usize> {
-    if !json.starts_with('"') {
-        return json.find(',');
+fn json_scalar_len(json: &[u8]) -> Option<usize> {
+    if !json.starts_with(b"\"") {
+        return memchr::memchr(b',', json);
     }
 
     let mut is_escaped = false;
-    for (index, byte) in json.bytes().enumerate().skip(1) {
+    for (index, &byte) in json.iter().enumerate().skip(1) {
         match byte {
             _ if is_escaped => is_escaped = false,
             b'\\' => is_escaped = true,

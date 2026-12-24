@@ -15,9 +15,11 @@ use std::{
 use zakura_chain::{
     block::{Block, Header, MAX_BLOCK_BYTES},
     parameters::Network,
-    serialization::{ZcashDeserialize, ZcashSerialize},
+    serialization::{CompactSize64, ZcashDeserialize, ZcashSerialize},
 };
 use zakura_consensus::PreparedCandidateSource;
+
+use super::BlockTemplateResponse;
 
 const SERVER_MAX_ENTRIES: usize = 24;
 const SERVER_MAX_WORK_IDS: usize = 3_072;
@@ -94,7 +96,15 @@ pub(crate) struct ResolvedCandidate {
     pub(crate) keeps_prepared_time: bool,
 }
 
+struct PendingTemplate {
+    work_id: String,
+    block: Arc<Block>,
+    size: usize,
+    expires_at: Instant,
+}
+
 struct CacheInner {
+    pending: VecDeque<PendingTemplate>,
     server: Partition,
     proposals: Partition,
 }
@@ -102,10 +112,11 @@ struct CacheInner {
 impl Default for CacheInner {
     fn default() -> Self {
         Self {
+            pending: VecDeque::new(),
             server: Partition::new(PartitionLimits {
                 max_entries: SERVER_MAX_ENTRIES,
                 max_work_ids: SERVER_MAX_WORK_IDS,
-                max_bytes: SERVER_MAX_BYTES,
+                max_bytes: SERVER_MAX_BYTES * 3 / 4,
             }),
             proposals: Partition::new(PartitionLimits {
                 max_entries: PROPOSAL_MAX_ENTRIES,
@@ -158,6 +169,55 @@ impl PreparedCandidateResolver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The worker can skip a template while a miner still solves it. Keep its
+    /// body without granting any of the privileges of a prepared candidate.
+    pub(crate) fn remember_template(&self, work_id: &str, block: Arc<Block>) {
+        let size = usize::try_from(block.attributed_memory_size_bytes())
+            .unwrap_or(usize::MAX)
+            .saturating_add(size_of::<PendingTemplate>())
+            .saturating_add(work_id.len());
+        let now = Instant::now();
+        let mut inner = self.lock();
+        inner.prune_expired(now);
+        if size > inner.server.limits.max_bytes / 3
+            || inner.pending.iter().any(|item| item.work_id == work_id)
+            || inner.find_work_id(work_id).is_some()
+        {
+            return;
+        }
+        inner.pending.push_back(PendingTemplate {
+            work_id: work_id.to_owned(),
+            block,
+            size,
+            expires_at: now + ENTRY_TTL,
+        });
+        inner.trim_pending();
+    }
+
+    pub(crate) fn resolve_pending(
+        &self,
+        work_id: &str,
+        header: Header,
+    ) -> Result<ResolvedCandidate, ResolvePreparedCandidateError> {
+        let inner = self.lock();
+        let item = inner
+            .pending
+            .iter()
+            .find(|item| item.work_id == work_id && item.expires_at > Instant::now())
+            .ok_or(ResolvePreparedCandidateError::StaleWork)?;
+        if !preserved_header_fields_match(&item.block.header, &header) {
+            return Err(ResolvePreparedCandidateError::CandidateMismatch);
+        }
+        Ok(ResolvedCandidate {
+            block: Arc::new(Block {
+                header: Arc::new(header),
+                transactions: item.block.transactions.clone(),
+            }),
+            server_transaction_bytes: None,
+            keeps_prepared_time: false,
+        })
+    }
+
     /// Retains a candidate and its work ID without deriving consensus verification state.
     ///
     /// Equivalent candidates share one block within each source. An existing alias cannot be
@@ -168,16 +228,40 @@ impl PreparedCandidateResolver {
         block: Arc<Block>,
         work_id: &str,
         source: PreparedCandidateSource,
-        _network: &Network,
+        network: &Network,
     ) {
         let transaction_bytes = serialized_transactions(&block);
-        let size = candidate_size(&block);
+        self.insert_with_serialized_transactions(
+            block,
+            transaction_bytes,
+            work_id,
+            source,
+            network,
+        );
+    }
+
+    /// Like [`Self::insert`], using pre-serialized transaction list bytes (e.g. assembled from
+    /// [`BlockTemplateResponse`]) so large server templates avoid re-serializing every transaction.
+    pub(crate) fn insert_with_serialized_transactions(
+        &self,
+        block: Arc<Block>,
+        transaction_bytes: Arc<[u8]>,
+        work_id: &str,
+        source: PreparedCandidateSource,
+        _network: &Network,
+    ) {
+        let size = candidate_size_with_len(&block, transaction_bytes.len());
         let prepared_time = block.header.time;
         let alias_size = work_id_alias_size(work_id);
         let now = Instant::now();
         let mut inner = self.lock();
         inner.prune_expired(now);
 
+        if source == PreparedCandidateSource::ClientProposal
+            && inner.pending.iter().any(|item| item.work_id == work_id)
+        {
+            return;
+        }
         let limits = inner.partition(source).limits;
         if limits.max_entries == 0
             || limits.max_work_ids == 0
@@ -227,6 +311,9 @@ impl PreparedCandidateResolver {
             entry_id
         };
         partition.insert_work_id(work_id, entry_id, prepared_time, now);
+        if source == PreparedCandidateSource::ServerTemplate {
+            inner.pending.retain(|item| item.work_id != work_id);
+        }
     }
 
     /// Reconstructs a block while allowing changes only to time, nonce, and Equihash solution.
@@ -269,7 +356,7 @@ impl PreparedCandidateResolver {
     /// make enough room, the new candidate is not retained.
     pub(crate) fn retain(&self, block: Arc<Block>, source: PreparedCandidateSource) {
         let transaction_bytes = serialized_transactions(&block);
-        let size = candidate_size(&block);
+        let size = candidate_size_with_len(&block, transaction_bytes.len());
         let now = Instant::now();
         let mut inner = self.lock();
         inner.prune_expired(now);
@@ -324,7 +411,17 @@ impl PreparedCandidateResolver {
 }
 
 impl CacheInner {
+    fn trim_pending(&mut self) {
+        while self.pending.len() > self.server.limits.max_entries
+            || self.pending.iter().map(|item| item.size).sum::<usize>()
+                > self.server.limits.max_bytes / 3
+        {
+            self.pending.pop_front();
+        }
+    }
+
     fn prune_expired(&mut self, now: Instant) {
+        self.pending.retain(|item| item.expires_at > now);
         self.server.prune_expired(now);
         self.proposals.prune_expired(now);
     }
@@ -540,11 +637,38 @@ fn serialized_transactions(block: &Block) -> Arc<[u8]> {
         .into()
 }
 
+/// Assembles the serialized transaction list directly from a [`BlockTemplateResponse`]'s
+/// already-serialized coinbase and mempool transactions, matching `block.transactions.zcash_serialize_to_vec()`
+/// byte-for-byte without re-serializing every transaction.
+pub(crate) fn serialized_transactions_from_template(template: &BlockTemplateResponse) -> Arc<[u8]> {
+    let tx_count = 1 + template.transactions.len();
+    let body_bytes: usize = template.coinbase_txn.data.as_ref().len()
+        + template
+            .transactions
+            .iter()
+            .map(|tx| tx.data.as_ref().len())
+            .sum::<usize>();
+    let mut bytes = Vec::with_capacity(9 + body_bytes);
+    CompactSize64::from(u64::try_from(tx_count).expect("transaction count fits in u64"))
+        .zcash_serialize(&mut bytes)
+        .expect("writing to Vec cannot fail");
+    bytes.extend_from_slice(template.coinbase_txn.data.as_ref());
+    for tx in &template.transactions {
+        bytes.extend_from_slice(tx.data.as_ref());
+    }
+    bytes.into()
+}
+
 /// The memory an entry for `block` retains: the parsed block and its serialized transactions.
+#[cfg(test)]
 fn candidate_size(block: &Block) -> usize {
+    candidate_size_with_len(block, block.transactions.zcash_serialized_size())
+}
+
+fn candidate_size_with_len(block: &Block, serialized_txs_len: usize) -> usize {
     size_of::<Entry>()
         .saturating_add(usize::try_from(block.attributed_memory_size_bytes()).unwrap_or(usize::MAX))
-        .saturating_add(block.transactions.zcash_serialized_size())
+        .saturating_add(serialized_txs_len)
 }
 
 fn work_id_alias_size(work_id: &str) -> usize {
@@ -589,6 +713,7 @@ mod tests {
 
     fn with_limits(limits: PartitionLimits) -> PreparedCandidateResolver {
         PreparedCandidateResolver(Arc::new(Mutex::new(CacheInner {
+            pending: VecDeque::new(),
             server: Partition::new(limits),
             proposals: Partition::new(limits),
         })))
@@ -622,6 +747,44 @@ mod tests {
         block
             .zcash_serialize_to_vec()
             .expect("serialization to memory cannot fail")
+    }
+
+    #[test]
+    fn pending_work_can_reconstruct_but_cannot_publish_early() {
+        let cache = PreparedCandidateResolver::default();
+        let block = test_block();
+        cache.remember_template("pending", block.clone());
+        let header = *block.header;
+        assert_eq!(cache.resolve("pending", header), Err(StaleWork));
+        assert_eq!(
+            cache.resolve_pending("pending", *distinct_block(1).header),
+            Err(CandidateMismatch)
+        );
+        let solved = cache.resolve_pending("pending", header).unwrap();
+        assert_eq!(solved.block, block);
+        assert!(!solved.keeps_prepared_time);
+        assert!(solved.server_transaction_bytes.is_none());
+        insert(&cache, &block, "pending", ServerTemplate);
+        assert_eq!(cache.resolve_pending("pending", header), Err(StaleWork));
+        assert!(
+            cache
+                .resolve("pending", header)
+                .unwrap()
+                .keeps_prepared_time
+        );
+    }
+
+    #[test]
+    fn pending_work_expires_and_evicts_the_oldest() {
+        let cache = PreparedCandidateResolver::default();
+        let block = test_block();
+        for id in 0..=SERVER_MAX_ENTRIES {
+            cache.remember_template(&id.to_string(), block.clone());
+        }
+        assert_eq!(cache.resolve_pending("0", *block.header), Err(StaleWork));
+        assert!(cache.resolve_pending("1", *block.header).is_ok());
+        cache.lock().pending[0].expires_at = Instant::now();
+        assert_eq!(cache.resolve_pending("1", *block.header), Err(StaleWork));
     }
 
     #[test]
@@ -760,8 +923,21 @@ mod tests {
 
         let limit = usize::try_from(MAX_BLOCK_BYTES).expect("the block limit fits in memory");
         for submitted_size in [limit - 1, limit, limit + 1] {
-            let cache = PreparedCandidateResolver::default();
+            let cache = with_limits(PartitionLimits {
+                max_entries: 1,
+                max_work_ids: 1,
+                max_bytes: SERVER_MAX_BYTES,
+            });
             let mut solved = Block::clone(&test_block());
+            // Split padding across transactions when the private block limit exceeds 2 MB.
+            if MAX_BLOCK_BYTES > zakura_chain::transaction::MAX_TRANSACTION_BYTES {
+                let mut padding = solved.transactions[0].clone();
+                Arc::make_mut(&mut padding).outputs_mut()[0].lock_script =
+                    Script::new(&vec![0; 1_000_000]);
+                solved
+                    .transactions
+                    .resize(limit.div_ceil(1_000_000), padding);
+            }
             // Keep the script's CompactSize prefix width fixed while sizing the block.
             let script_len = 65_536;
             Arc::make_mut(&mut solved.transactions[0]).outputs_mut()[0].lock_script =
@@ -1311,15 +1487,10 @@ mod tests {
     #[test]
     fn server_bytes_scale_with_the_block_size_cap() {
         const MIB: usize = 1024 * 1024;
-        assert_eq!(server_max_bytes(MAX_BLOCK_BYTES), 48 * MIB);
-        // A larger cap keeps at least as many templates as `MAX_BLOCK_BYTES` does.
-        for factor in [4_u16, 16] {
-            assert!(
-                server_max_bytes(u64::from(factor) * MAX_BLOCK_BYTES)
-                    >= server_max_bytes(MAX_BLOCK_BYTES) * usize::from(factor),
-                "{factor} times MAX_BLOCK_BYTES"
-            );
-        }
+        assert_eq!(server_max_bytes(2_000_000), 48 * MIB);
+        assert_eq!(server_max_bytes(8_000_000), 256 * MIB);
+        assert_eq!(server_max_bytes(16_000_000), 512 * MIB);
+        assert_eq!(server_max_bytes(32_000_000), 1024 * MIB);
     }
 
     #[test]
@@ -1329,7 +1500,7 @@ mod tests {
         assert_eq!(inner.server.limits.max_entries, 24);
         assert_eq!(inner.server.limits.max_work_ids, 3_072);
         assert_eq!(
-            inner.server.limits.max_bytes,
+            inner.server.limits.max_bytes + inner.server.limits.max_bytes / 3,
             server_max_bytes(MAX_BLOCK_BYTES)
         );
         assert_eq!(inner.proposals.limits.max_entries, 8);

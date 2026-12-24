@@ -16,7 +16,7 @@ use zcash_transparent::address::TransparentAddress;
 
 use zakura_chain::{
     amount::NonNegative,
-    block::{self, CHAIN_HISTORY_ACTIVATION_RESERVED},
+    block::{self, CHAIN_HISTORY_ACTIVATION_RESERVED, MAX_BLOCK_BYTES},
     ironwood,
     primitives::Halo2Proof,
     sapling,
@@ -55,7 +55,7 @@ const TRANSPARENT_FEE_MULTIPLES: [u64; 5] = [1, 1, 2, 1, 3];
 fn limits(network: &Network, height: Height, miner: &MinerParams) -> BlockTemplateLimits {
     let coinbase =
         TransactionTemplate::coinbase_resource_usage(network, height, miner, None, None).unwrap();
-    BlockTemplateLimits::initial(network, height, coinbase)
+    BlockTemplateLimits::initial(network, height, coinbase, MAX_BLOCK_BYTES)
 }
 
 /// Selected transactions, and how many best packages did not fit when the

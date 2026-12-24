@@ -13,7 +13,6 @@ use reddsa::{orchard::Binding, orchard::SpendAuth, Signature};
 
 use crate::{
     amount::{Amount, NegativeAllowed},
-    block::MAX_BLOCK_BYTES,
     memory::{
         bounded_vec_capacity_bytes, inline_size_bytes, vec_capacity_bytes, AttributedMemorySize,
     },
@@ -23,6 +22,7 @@ use crate::{
         AtLeastOne, CompactSizeMessage, SerializationError, TrustedPreallocate, ZcashDeserialize,
         ZcashSerialize,
     },
+    transaction::MAX_TRANSACTION_BYTES,
 };
 
 /// Returns the canonical size in bytes of an Orchard proof for `num_actions` actions.
@@ -504,7 +504,7 @@ impl TrustedPreallocate for Action {
         // Since a serialized Vec<AuthorizedAction> uses at least one byte for its length,
         // and the signature is required,
         // a valid max allocation can never exceed this size
-        const MAX: u64 = (MAX_BLOCK_BYTES - 1) / AUTHORIZED_ACTION_SIZE;
+        const MAX: u64 = (MAX_TRANSACTION_BYTES - 1) / AUTHORIZED_ACTION_SIZE;
         // # Consensus
         //
         // > [NU5 onward] nSpendsSapling, nOutputsSapling, and nActionsOrchard MUST all be less than 2^16.

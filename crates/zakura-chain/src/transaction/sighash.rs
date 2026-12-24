@@ -159,7 +159,11 @@ impl From<SigHash> for [u8; 32] {
 /// between sighash computations for the same transaction.
 #[derive(Debug)]
 pub struct SigHasher {
-    precomputed_tx_data: PrecomputedTxData,
+    /// Only populated for v1–v3 transactions (which lack a native sighash cache)
+    /// and transactions with shielded bundles (which expose librustzcash bundles).
+    /// Non-shielded v4–v7 transactions use native caches directly without
+    /// round-tripping through `to_librustzcash_data`.
+    precomputed_tx_data: Option<PrecomputedTxData>,
     v4: Option<V4Sighash>,
     zip244: Option<Zip244SighashCache>,
     v7: Option<V7SighashCache>,
@@ -187,13 +191,48 @@ impl SigHasher {
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Result<Self, Error> {
-        let precomputed_tx_data = PrecomputedTxData::new(trans, nu, all_previous_outputs.clone())?;
+        Self::new_with_txid(trans, nu, None, all_previous_outputs, previous_pq_outputs)
+    }
+
+    /// Like [`Self::new`], reusing `txid` when the caller already computed it
+    /// from `trans` instead of re-hashing every output for v7 sighashes.
+    pub fn new_with_txid(
+        trans: &Transaction,
+        nu: NetworkUpgrade,
+        txid: Option<crate::transaction::Hash>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        previous_pq_outputs: &[transparent::PqOutput],
+    ) -> Result<Self, Error> {
+        let needs_precomputed = matches!(
+            trans,
+            Transaction::V1 { .. } | Transaction::V2 { .. } | Transaction::V3 { .. }
+        ) || trans.has_shielded_data();
+        let precomputed_tx_data = if needs_precomputed {
+            Some(PrecomputedTxData::new(
+                trans,
+                nu,
+                all_previous_outputs.clone(),
+            )?)
+        } else {
+            let branch_id = trans.librustzcash_branch_id(nu)?;
+            if matches!(trans, Transaction::V7 { .. })
+                && !zcash_primitives::transaction::TxVersion::V7.valid_in_branch(branch_id)
+            {
+                return Err(Error::InvalidConsensusBranchId);
+            }
+            None
+        };
 
         Ok(SigHasher {
             precomputed_tx_data,
             v4: V4Sighash::new(trans, nu, &all_previous_outputs),
             zip244: Zip244SighashCache::new(trans, &all_previous_outputs),
-            v7: V7SighashCache::new(trans, &all_previous_outputs, previous_pq_outputs),
+            v7: V7SighashCache::new_with_txid(
+                trans,
+                txid,
+                &all_previous_outputs,
+                previous_pq_outputs,
+            ),
         })
     }
 
@@ -261,7 +300,9 @@ impl SigHasher {
         }
 
         sighash(
-            &self.precomputed_tx_data,
+            self.precomputed_tx_data
+                .as_ref()
+                .expect("v1-v3 transactions always build PrecomputedTxData"),
             hash_type,
             input_index_script_code,
         )
@@ -302,7 +343,9 @@ impl SigHasher {
         }
 
         sighash_v4_raw(
-            &self.precomputed_tx_data,
+            self.precomputed_tx_data
+                .as_ref()
+                .expect("v1-v3 transactions always build PrecomputedTxData"),
             raw_hash_type,
             input_index_script_code,
         )
@@ -324,6 +367,22 @@ impl SigHasher {
         self.v7.as_ref()?.transparent(hash_type, input_index)
     }
 
+    /// Returns the digest that a v7 post-quantum (PQ) signature on `input` at
+    /// `input_index` signs, spending `previous_output` ([ZIP 248] sighash variant 0).
+    ///
+    /// Returns `None` if the transaction is not v7, if `input_index` does not fit in
+    /// two bytes, or if the spent outputs or PQ coins do not match the inputs.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn v7_pq_sighash(
+        &self,
+        input: &transparent::PqInput,
+        previous_output: &transparent::PqOutput,
+        input_index: usize,
+    ) -> Option<SigHash> {
+        self.v7.as_ref()?.pq(input, previous_output, input_index)
+    }
+
     /// Returns the digests that the signatures of a v7 transaction's Sapling, Orchard, or
     /// Ironwood bundle sign, for that bundle's batch validator.
     ///
@@ -337,21 +396,21 @@ impl SigHasher {
     pub fn orchard_bundle(
         &self,
     ) -> Option<::orchard::bundle::Bundle<::orchard::bundle::Authorized, ZatBalance>> {
-        self.precomputed_tx_data.orchard_bundle()
+        self.precomputed_tx_data.as_ref()?.orchard_bundle()
     }
 
     /// Returns the Ironwood bundle in the precomputed transaction data.
     pub fn ironwood_bundle(
         &self,
     ) -> Option<::orchard::bundle::Bundle<::orchard::bundle::Authorized, ZatBalance>> {
-        self.precomputed_tx_data.ironwood_bundle()
+        self.precomputed_tx_data.as_ref()?.ironwood_bundle()
     }
 
     /// Returns the Sapling bundle in the precomputed transaction data.
     pub fn sapling_bundle(
         &self,
     ) -> Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>> {
-        self.precomputed_tx_data.sapling_bundle()
+        self.precomputed_tx_data.as_ref()?.sapling_bundle()
     }
 }
 

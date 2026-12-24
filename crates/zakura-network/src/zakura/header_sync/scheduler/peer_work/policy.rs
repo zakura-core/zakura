@@ -393,7 +393,8 @@ pub(in crate::zakura::header_sync) struct OfferFacts {
     pub(in crate::zakura::header_sync) pruned_pause: bool,
     /// The target's generation and branch already finished.
     pub(in crate::zakura::header_sync) covered: bool,
-    /// The status names another target and can carry at least one header.
+    /// The status names another target that the peer's session has not
+    /// refuted, and can carry at least one header.
     pub(in crate::zakura::header_sync) eligible: bool,
     /// The peer's started work.
     pub(in crate::zakura::header_sync) work: OfferedPeerWork,

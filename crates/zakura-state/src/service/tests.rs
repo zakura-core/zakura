@@ -402,6 +402,15 @@ async fn read_workers_are_shared_with_owned_ranges_after_caller_drop() {
         panic!("the control read returns the stored tip")
     };
     assert_eq!((height, hash), (Height(0), genesis.hash()));
+    let frontier = timeout(
+        Duration::from_secs(1),
+        read.clone()
+            .oneshot(ReadRequest::RetainedHeaderFrontier { hash }),
+    )
+    .await
+    .expect("header admission must progress while the data worker stays occupied")
+    .unwrap();
+    assert!(matches!(frontier, ReadResponse::RetainedHeaderFrontier(_)));
     assert!(active.load(Ordering::SeqCst));
     assert_eq!(workers.slots.available_permits(), 0);
 

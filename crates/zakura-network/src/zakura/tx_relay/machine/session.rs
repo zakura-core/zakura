@@ -835,11 +835,35 @@ impl PeerMachine {
         self.state.announced.queued()
     }
 
-    /// The earliest time after now that something of this session's
-    /// becomes due with no other input: a deadline, a held advert, the end
-    /// of its peer's cooldown, the end of the backoff while it holds ids, or
-    /// the end of the retry delay of the id it would claim next.
-    pub(crate) fn next_deadline(&self, shared: &Shared) -> Option<Time> {
+    /// The retry timer wakes delayed ids. A reply or timeout drives the
+    /// next step when the local window fills. An id release wakes its
+    /// holders even if none of their ids were ready at the last step.
+    pub(crate) fn wake_interest(&self) -> super::WakeInterest {
+        if self.state.pending.len() == 0 {
+            super::WakeInterest::Idle
+        } else if self.state.in_flight() < self.state.window && self.state.pending.has_ready(self.now) {
+            super::WakeInterest::Ready
+        } else {
+            super::WakeInterest::Holder
+        }
+    }
+
+    /// The earliest shared-state deadline for this session (backoff while holding
+    /// pending ids, or the end of its peer's cooldown), computed under the shared lock.
+    pub(crate) fn shared_deadline(&self, shared: &Shared) -> Option<Time> {
+        if self.ended {
+            return None;
+        }
+        let now = self.now;
+        let holds = self.state.pending.len() > 0;
+        let backoff = shared.wanted.backoff_until(now).filter(|_| holds);
+        let cooling = shared.reactor.cooling_until(self.state.peer, now);
+        [backoff, cooling].into_iter().flatten().min()
+    }
+
+    /// Combines this session's local timers and pending retry times with a
+    /// [`Self::shared_deadline`] captured at the end of its last step.
+    pub(crate) fn next_deadline_with_shared(&self, shared_deadline: Option<Time>) -> Option<Time> {
         if self.ended {
             return None;
         }
@@ -849,11 +873,17 @@ impl PeerMachine {
             .iter()
             .find(|(at, timer)| *at > now && self.timer_stands(*at, *timer))
             .map(|(at, _)| at);
-        let holds = self.state.pending.len() > 0;
-        let backoff = shared.wanted.backoff_until(now).filter(|_| holds);
-        let cooling = shared.reactor.cooling_until(self.state.peer, now);
         let ready = self.state.pending.next_ready_after(now);
-        [timer, backoff, cooling, ready].into_iter().flatten().min()
+        [timer, shared_deadline, ready].into_iter().flatten().min()
+    }
+
+    /// The earliest time after now that something of this session's
+    /// becomes due with no other input: a deadline, a held advert, the end
+    /// of its peer's cooldown, the end of the backoff while it holds ids, or
+    /// the end of the retry delay of the id it would claim next.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn next_deadline(&self, shared: &Shared) -> Option<Time> {
+        self.next_deadline_with_shared(self.shared_deadline(shared))
     }
 
     /// How many timers it keeps, standing or not.
@@ -1373,7 +1403,7 @@ impl PeerMachine {
             // A cooling peer's id waiting here can be taken first by a
             // `NotFound` that its announcement overtook, and moves its slot.
             self.state.waiting.shift_remove(&id);
-            let generation = shared.wanted.hold(id, self.now);
+            let generation = shared.wanted.hold(id, self.session, self.now);
             self.state.pending.push(Pending {
                 id,
                 generation,

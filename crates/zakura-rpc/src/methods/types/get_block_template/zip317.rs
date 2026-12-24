@@ -110,7 +110,12 @@ pub fn select_mempool_transactions(
         nsm_value_balance,
         extra_coinbase_null_data_len,
     )?;
-    let limits = BlockTemplateLimits::initial(net, height, coinbase_resources);
+    let limits = BlockTemplateLimits::initial(
+        net,
+        height,
+        coinbase_resources,
+        miner_params.max_template_bytes(),
+    );
 
     // The mempool drops the transactions in a frozen pool before the freeze height, but a
     // template is built from a mempool snapshot that can be older than the tip. Dropping a
@@ -161,22 +166,33 @@ struct BlockTemplateLimits {
 }
 
 impl BlockTemplateLimits {
-    /// Returns the initial limits for a block template at `height`, with the
-    /// block overhead and coinbase resources already deducted from every
-    /// applicable limit.
-    fn initial(network: &Network, height: Height, coinbase: CoinbaseResourceUsage) -> Self {
+    /// Returns the initial limits for a block template at `height` of at
+    /// most `max_template_bytes`, with the block overhead and coinbase
+    /// resources already deducted from every applicable limit.
+    fn initial(
+        network: &Network,
+        height: Height,
+        coinbase: CoinbaseResourceUsage,
+        max_template_bytes: u64,
+    ) -> Self {
         let shielded_limits =
             Self::remaining_shielded_limits(network, height, coinbase.shielded_action_counts);
 
-        let max_block_bytes: usize = MAX_BLOCK_BYTES.try_into().expect("fits in memory");
+        let max_template_bytes = max_template_bytes.min(MAX_BLOCK_BYTES);
+        let max_block_bytes: usize = max_template_bytes.try_into().expect("fits in memory");
         let reserved_block_bytes = block_template_overhead_bytes(network)
             .checked_add(coinbase.max_serialized_size)
             .expect("block template byte reservation fits in memory");
+        // An experiment's smaller template limit may not even fit the
+        // coinbase, and then the template holds no transactions.
+        let remaining_bytes = match max_block_bytes.checked_sub(reserved_block_bytes) {
+            Some(remaining) => remaining,
+            None if max_template_bytes < MAX_BLOCK_BYTES => 0,
+            None => panic!("the coinbase and block overhead fit in a block"),
+        };
 
         Self {
-            remaining_bytes: max_block_bytes
-                .checked_sub(reserved_block_bytes)
-                .expect("the coinbase and block overhead fit in a block"),
+            remaining_bytes,
             remaining_sigops: MAX_BLOCK_SIGOPS
                 .checked_sub(coinbase.sigops)
                 .expect("coinbase sigops fit within the block limit"),

@@ -16,7 +16,13 @@ use zakura_state::SemanticallyVerifiedBlock;
 use super::PreparedCandidateSource;
 
 const SERVER_MAX_ENTRIES: usize = 24;
-const SERVER_MAX_BYTES: usize = 48 * 1024 * 1024;
+// Retained size charges two serialized copies plus indexes. The private
+// 32 MB and 128 MB profiles need room for several concurrent templates.
+const SERVER_MAX_BYTES: usize = if zakura_chain::block::MAX_BLOCK_BYTES >= 32_000_000 {
+    1024 * 1024 * 1024
+} else {
+    48 * 1024 * 1024
+};
 const PROPOSAL_MAX_ENTRIES: usize = 8;
 const PROPOSAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const ENTRY_TTL: Duration = Duration::from_secs(10 * 60);

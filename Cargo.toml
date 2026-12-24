@@ -494,3 +494,6 @@ unwrap_in_result = "warn"
 
 # TODOs: fix this lint eventually
 result_large_err = "allow"
+
+[patch.crates-io]
+zpq-blake2-160 = { path = "../bonsai.scale12" }

@@ -836,6 +836,38 @@ impl<E: VerifyError> MempoolState<E> {
         )
     }
 
+    /// Updates the published snapshot slot in place when no reader holds the
+    /// previous [`Arc<PoolSnapshot>`], or copy-on-writes via [`Arc::make_mut`]
+    /// when a reader does.
+    pub(crate) fn update_snapshot(
+        &self,
+        slot: &mut Option<Arc<PoolSnapshot>>,
+        changes: &[Change],
+        last_change: ChangeSeq,
+    ) {
+        if !self.active {
+            *slot = Some(Arc::new(PoolSnapshot::inactive(self.tip, last_change)));
+            return;
+        }
+        match slot {
+            Some(existing) if existing.active => {
+                Arc::make_mut(existing).apply_changes(
+                    self.tip,
+                    last_change,
+                    changes,
+                    |id| self.storage.transactions().get(id),
+                    self.storage.mining_order().collect(),
+                    self.storage.transaction_dependencies().clone(),
+                );
+            }
+            _ => {
+                let empty = PoolSnapshot::inactive(self.tip, ChangeSeq(0));
+                let previous = slot.as_deref().unwrap_or(&empty);
+                *slot = Some(Arc::new(self.next_snapshot(previous, changes, last_change)));
+            }
+        }
+    }
+
     /// What storage holds, for the pool's metrics.
     pub fn storage_stats(&self) -> StorageStats {
         self.storage.stats()
@@ -1579,6 +1611,19 @@ impl<E: VerifyError> MempoolState<E> {
 
     /// Starts a verification of an admission that holds its body.
     fn start_admission(&mut self, key: u64) {
+        let tx = self
+            .admission_at(key)
+            .body
+            .clone()
+            .expect("an admission is verified only once it holds its body");
+        if self.storage.reject_below_eviction_cost_before_verify(&tx) {
+            self.reject(
+                key,
+                ExactTipRejectionError::BelowEvictionCost.into(),
+                Charge::None,
+            );
+            return;
+        }
         let job = JobId(self.fresh());
         let now = self.now;
         let mut deadline = now + T_VERIFY;
@@ -1596,10 +1641,6 @@ impl<E: VerifyError> MempoolState<E> {
         let after_reset = admission.after_reset;
         // `end_tx_lease` ends the same lease.
         let tx_lease = admission.relayed.and(admission.owner);
-        let tx = admission
-            .body
-            .clone()
-            .expect("an admission is verified only once it holds its body");
         self.jobs
             .insert(job, (tx_id, job.0, self.storage.insertions()));
         self.step.effects.push(Effect::Start {

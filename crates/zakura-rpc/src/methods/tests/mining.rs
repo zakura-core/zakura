@@ -2144,4 +2144,14 @@ fn bpv1_records_each_transaction_length_in_template_order() {
     );
     assert_eq!(result, Some(BPV1_PAYLOAD));
     assert_eq!(proposer.prepared().len(), 1);
+    let templates = txs.iter().map(Into::into).collect::<Vec<_>>();
+    let cached = types::get_block_template::bpv1_template_commitment_from_templates(
+        &proposer,
+        Some([3; 32].into()),
+        Height(1),
+        &txs,
+        &templates,
+    );
+    assert_eq!(cached, result);
+    assert_eq!(proposer.prepared().len(), 2);
 }

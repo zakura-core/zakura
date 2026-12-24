@@ -35,6 +35,9 @@ pub(crate) struct Entry {
     pub(crate) claim: Option<SessionId>,
     /// How many pending sets hold it. A number, not a list.
     pub(crate) holders: usize,
+    /// Sessions that held this generation. Collisions and former holders
+    /// can cause extra wakes. Clearing a shared bit could lose a wake.
+    holder_bits: u64,
     /// When the first announcement of this generation arrived.
     pub(crate) first_seen: Time,
     /// Nobody claims it before this.
@@ -104,9 +107,11 @@ pub(crate) struct WantedIds {
     ring: VecDeque<UnminedTxId>,
     /// The ring position after its newest id.
     ring_end: u64,
+    /// The service drains these bits after each step under the node lock.
+    changed_holders: u64,
     /// Counts the times claims opened up: a backoff cleared, or its probe
     /// permit came free. Any holder may claim again after one, and no id
-    /// goes on the ring for it, so the IO wakes every routine.
+    /// goes on the ring for it, so the IO wakes ready holders.
     openings: u64,
 }
 
@@ -142,7 +147,7 @@ impl WantedIds {
 
     /// A pending set takes `id`. Makes a new entry and generation if there is
     /// none, and counts one more holder.
-    pub(crate) fn hold(&mut self, id: UnminedTxId, now: Time) -> EntryGen {
+    pub(crate) fn hold(&mut self, id: UnminedTxId, session: SessionId, now: Time) -> EntryGen {
         let next = &mut self.next_generation;
         let order = &mut self.next_order;
         let entry = self.entries.entry(id).or_insert_with(|| {
@@ -151,6 +156,7 @@ impl WantedIds {
                 generation: EntryGen(*next),
                 claim: None,
                 holders: 0,
+                holder_bits: 0,
                 first_seen: now,
                 retry_at: now,
                 retry_delay: None,
@@ -164,6 +170,7 @@ impl WantedIds {
             }
         });
         entry.holders = entry.holders.saturating_add(1);
+        entry.holder_bits |= session.wake_bit();
         entry.generation
     }
 
@@ -321,8 +328,8 @@ impl WantedIds {
             .get(&id)
             .is_some_and(|entry| entry.generation == generation)
         {
-            self.entries.remove(&id);
             self.note(id);
+            self.entries.remove(&id);
             true
         } else {
             false
@@ -426,18 +433,25 @@ impl WantedIds {
             .get(&id)
             .is_some_and(|entry| entry.holders == 0 && entry.claim.is_none())
         {
-            self.entries.remove(&id);
             self.note(id);
+            self.entries.remove(&id);
         }
     }
 
     /// Puts `id` on the ring, dropping the oldest id past [`RING_CAP`].
     fn note(&mut self, id: UnminedTxId) {
+        if let Some(entry) = self.entries.get(&id) {
+            self.changed_holders |= entry.holder_bits;
+        }
         if self.ring.len() >= RING_CAP {
             self.ring.pop_front();
         }
         self.ring.push_back(id);
         self.ring_end = self.ring_end.saturating_add(1);
+    }
+
+    pub(crate) fn take_changed_holders(&mut self) -> u64 {
+        std::mem::take(&mut self.changed_holders)
     }
 
     /// The ring position after its newest id, where a new reader starts.

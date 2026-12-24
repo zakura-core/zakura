@@ -120,6 +120,9 @@ mod tests {
             ADMISSION_CHARGE_PER_MAX_BLOCK,
             (1 + DESERIALIZED_MEM_FACTOR) * MAX_BLOCK_BYTES
         );
-        assert_eq!(WORST_CHECKPOINT_RANGE_CHARGE_BYTES, 177_772_160);
+        assert_eq!(
+            WORST_CHECKPOINT_RANGE_CHARGE_BYTES,
+            5 * (33_554_432 + MAX_BLOCK_BYTES)
+        );
     }
 }

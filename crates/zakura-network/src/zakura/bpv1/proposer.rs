@@ -37,7 +37,7 @@ use super::{
 /// fills, so the bound holds more than the last few bodies. A solve whose
 /// encoding was evicted anyway encodes its body again
 /// ([`ProposerState::restore_encoding`]).
-pub const MAX_PREPARED_ENCODINGS: usize = 16;
+pub const MAX_PREPARED_ENCODINGS: usize = if block::MAX_BLOCK_BYTES == 128_000_000 { 4 } else { 16 };
 
 /// Maximum issued commitments the proposer remembers across every body, so
 /// a solve whose encoding was evicted can still be recognized as this
@@ -653,6 +653,8 @@ impl ProposerState {
                     compact: entry.paths.compact.clone(),
                 });
 
+                tracing::info!(%block_id, compact = envelope.compact.is_some(), version, "bpv1_proposer_form");
+                let plan_start = std::time::Instant::now();
                 let plan = seed_plan_with_options(
                     &coding,
                     self.config.local_node,
@@ -665,6 +667,7 @@ impl ProposerState {
                         max_degraded_holder_ppm: self.config.max_degraded_holder_ppm,
                     },
                 );
+                let plan_us = plan_start.elapsed().as_micros();
                 step.events.push(ProposerEvent::Solved { block_id });
                 step.events.push(ProposerEvent::SeedPlanAudit {
                     block_id,
@@ -691,6 +694,11 @@ impl ProposerState {
                 // 2. Each neighbour's seeds and direct copies; its session
                 //    releases the copies once its data writer is idle.
                 let mut seeds = queue_seeds(block_id, &coding, &plan, &parts);
+                eprintln!(
+                    "BPPLAN {block_id} {plan_us} {} {}",
+                    plan_start.elapsed().as_micros(),
+                    coding.stripes
+                );
                 if self.config.holder_policy == HolderPolicy::Spread {
                     // The longest proposer-to-holder links start first.
                     seeds.sort_by_key(|output| match output {
@@ -1260,12 +1268,12 @@ pub(super) fn seed_plan_with_options(
     // Widening usize to u64 is lossless on supported targets.
     let recipients = unique.len().saturating_sub(1) as u64;
     let push_arrival = |peer: &NodeId, seed_bytes, pushed_bytes| match holder_policy {
-        HolderPolicy::Spread => paths.push_arrival_with_loss(
+        HolderPolicy::Spread => paths.push_arrival_homogeneous(
             peer,
             seed_bytes,
             pushed_bytes,
             recipients,
-            Some(HOLDER_EGRESS_BYTES_PER_SEC),
+            HOLDER_EGRESS_BYTES_PER_SEC,
         ),
         HolderPolicy::Legacy => paths.push_arrival(peer, seed_bytes, pushed_bytes),
     };
@@ -1334,6 +1342,13 @@ pub(super) fn seed_plan_with_options(
             )
         })
         .collect();
+    let total = u32::try_from(to_push.len()).unwrap_or(u32::MAX);
+    let floor = total / eligible_count;
+    let ceiling = total.div_ceil(eligible_count);
+    let per_stripe = floor
+        .div_ceil(u32::try_from(push_in.len()).unwrap_or(u32::MAX).max(1))
+        .max(1);
+    let mut counts = vec![0u32; shares.len()];
     // Each pushed part's holder, and the holder's pushed bytes through it.
     let mut pushed_by: HashMap<u32, (usize, u64)> = HashMap::new();
     // Each share's push arrival with one more part of the given size. Only
@@ -1343,9 +1358,9 @@ pub(super) fn seed_plan_with_options(
         // Widening u32 to usize is lossless on supported targets.
         let stripe = stripe_of(index) as usize;
         let bytes = bytes_of(index);
-        let mut holder: Option<((Duration, [u8; 32]), usize)> = None;
+        let mut holder: Option<((bool, Duration, [u8; 32]), usize)> = None;
         for (at, share) in shares.iter().enumerate() {
-            if share.pushed_in[stripe] >= caps[stripe] {
+            if (spread && counts[at] >= ceiling) || share.pushed_in[stripe] >= caps[stripe] {
                 continue;
             }
             let arrival = match next_push[at] {
@@ -1360,7 +1375,8 @@ pub(super) fn seed_plan_with_options(
                     arrival
                 }
             };
-            let key = (arrival, *share.peer.as_bytes());
+            let extra = spread && (counts[at] >= floor || share.pushed_in[stripe] >= per_stripe);
+            let key = (extra, arrival, *share.peer.as_bytes());
             if holder.as_ref().is_none_or(|(best, _)| key < *best) {
                 holder = Some((key, at));
             }
@@ -1374,6 +1390,7 @@ pub(super) fn seed_plan_with_options(
             ),
         };
         shares[at].give(coding, index, pushed);
+        counts[at] += u32::from(pushed);
         next_push[at] = None;
         if direct_copies && pushed {
             pushed_by.insert(index, (at, shares[at].pushed_bytes));
@@ -1465,13 +1482,18 @@ pub(super) fn seed_plan_with_options(
         }
         // Widening u32 to usize is lossless on supported targets.
         plan.audit.max_pushed_per_block = plan.audit.max_pushed_per_block.max(pushed as usize);
+        let logged_push_rate = if spread {
+            paths.holder_egress_rate(&share.peer, HOLDER_EGRESS_BYTES_PER_SEC)
+        } else {
+            paths.push_rate(&share.peer)
+        };
         plan.holders.push(HolderPlan {
             peer: share.peer,
             // Widening u32 to usize is lossless on supported targets.
             pushed: pushed as usize,
             // Widening u32 to usize is lossless on supported targets.
             other: (held - pushed) as usize,
-            push_rate: paths.push_rate(&share.peer),
+            push_rate: logged_push_rate,
             finish,
         });
     }

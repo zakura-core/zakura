@@ -53,23 +53,88 @@ pub fn encode_body(
     let part_len = coding.part_bytes as usize;
     let k = coding.k as usize;
     let n = coding.n as usize;
+    let recovery_count = n - k;
+    let stripes = coding.stripes as usize;
 
-    // Each part is written once, into its final buffer, and the encoder
-    // reads the source parts from there. Besides the parts, an encode holds
-    // only its stripe's encoder ([`encode_work_bytes`]).
-    let mut payloads: Vec<Arc<[u8]>> = Vec::with_capacity((coding.stripes as usize) * n);
-    for stripe in 0..coding.stripes as usize {
-        let mut encoder = ReedSolomonEncoder::new(k, n - k, part_len)?;
+    let mut zero_part: Option<Arc<[u8]>> = None;
+    let mut stripe_originals: Vec<Vec<Arc<[u8]>>> = Vec::with_capacity(stripes);
+    let mut stripe_recovery: Vec<Vec<Arc<[u8]>>> = Vec::with_capacity(stripes);
+    for stripe in 0..stripes {
+        let mut originals = Vec::with_capacity(k);
         for slot in 0..k {
             let start = ((stripe * k + slot) * part_len).min(body_bytes.len());
             let end = (start + part_len).min(body_bytes.len());
-            let mut shard = zeroed(part_len);
-            Arc::get_mut(&mut shard).expect("a new buffer has a single owner")[..end - start]
-                .copy_from_slice(&body_bytes[start..end]);
-            encoder.add_original_shard(&*shard)?;
-            payloads.push(shard);
+            let len = end - start;
+            let shard = if len == part_len {
+                Arc::from(&body_bytes[start..end])
+            } else if len == 0 {
+                zero_part.get_or_insert_with(|| zeroed(part_len)).clone()
+            } else {
+                let mut buf = zeroed(part_len);
+                Arc::get_mut(&mut buf).expect("freshly allocated Arc is uniquely owned")[..len]
+                    .copy_from_slice(&body_bytes[start..end]);
+                buf
+            };
+            originals.push(shard);
         }
-        payloads.extend(encoder.encode()?.recovery_iter().map(Arc::from));
+        stripe_originals.push(originals);
+        stripe_recovery.push((0..recovery_count).map(|_| zeroed(part_len)).collect());
+    }
+
+    if stripes > 0 && recovery_count > 0 {
+        let columns = if part_len < PARALLEL_MIN_PART_BYTES {
+            1
+        } else {
+            COLUMNS
+        };
+        let ranges = column_ranges(part_len, columns);
+        let mut tasks: Vec<(&[Arc<[u8]>], Range<usize>, Vec<&mut [u8]>)> =
+            Vec::with_capacity(stripes * ranges.len());
+        for (originals, recovery) in stripe_originals.iter().zip(stripe_recovery.iter_mut()) {
+            let mut per_col: Vec<Vec<&mut [u8]>> = (0..ranges.len())
+                .map(|_| Vec::with_capacity(recovery_count))
+                .collect();
+            for parity_arc in recovery.iter_mut() {
+                let slice = Arc::get_mut(parity_arc)
+                    .expect("freshly allocated recovery Arc is uniquely owned");
+                for (col_idx, chunk) in column_chunks(slice, &ranges).into_iter().enumerate() {
+                    per_col[col_idx].push(chunk);
+                }
+            }
+            for (range, chunks) in ranges.iter().cloned().zip(per_col) {
+                tasks.push((originals.as_slice(), range, chunks));
+            }
+        }
+        let encode_task = |(originals, range, chunks): (
+            &[Arc<[u8]>],
+            Range<usize>,
+            Vec<&mut [u8]>,
+        )|
+         -> Result<(), CodecError> {
+            let mut encoder = ReedSolomonEncoder::new(k, recovery_count, range.len())?;
+            for orig in originals {
+                encoder.add_original_shard(&orig[range.clone()])?;
+            }
+            let encoded = encoder.encode()?;
+            for (dst, src) in chunks.into_iter().zip(encoded.recovery_iter()) {
+                dst.copy_from_slice(src);
+            }
+            Ok(())
+        };
+        #[cfg(not(zakura_sim))]
+        if tasks.len() > 1 {
+            tasks.into_par_iter().try_for_each(encode_task)?;
+        } else {
+            tasks.into_iter().try_for_each(encode_task)?;
+        }
+        #[cfg(zakura_sim)]
+        tasks.into_iter().try_for_each(encode_task)?;
+    }
+
+    let mut payloads: Vec<Arc<[u8]>> = Vec::with_capacity(stripes * n);
+    for (originals, recovery) in stripe_originals.into_iter().zip(stripe_recovery) {
+        payloads.extend(originals);
+        payloads.extend(recovery);
     }
 
     let encoding_id = encoding_id(&coding);

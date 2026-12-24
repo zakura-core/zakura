@@ -1326,6 +1326,24 @@ impl DataQueueItem {
         }
     }
 
+    /// Encodes the item for outbound transport delivery, sharing pre-encoded
+    /// `Bytes` across peers for `Part` and `FlaggedPart` frames.
+    pub(crate) fn encode_outbound(&self) -> Option<crate::zakura::transport::OutboundFrame> {
+        use crate::zakura::transport::{OutboundFrame, PreEncodedFrame};
+        match self {
+            Self::Part { block_id, part, .. } | Self::FlaggedPart { block_id, part, .. } => {
+                let (bytes, payload_len) =
+                    part.preencoded_wire_frame(*block_id, message_type::PART);
+                Some(OutboundFrame::PreEncoded(PreEncodedFrame {
+                    bytes,
+                    message_type: message_type::PART,
+                    payload_len,
+                }))
+            }
+            _ => self.encode().map(OutboundFrame::Frame),
+        }
+    }
+
     /// Encodes the announcement preceding a flagged part.
     pub fn encode_prefix(&self) -> Result<Option<Frame>, WireError> {
         match self {
@@ -1613,7 +1631,11 @@ mod frame_cap_registry_tests {
     fn frame_caps_match_the_registry() {
         assert_eq!(
             (super::CONTROL_FRAME_CAP, super::DATA_FRAME_CAP),
-            (59, 2_071_819),
+            match zakura_chain::block::MAX_BLOCK_BYTES {
+                32_000_000 => (59, 2_080_011),
+                128_000_000 => (59, 2_333_963),
+                _ => (59, 2_071_819),
+            },
             "update the section 8 registry row with the caps"
         );
     }

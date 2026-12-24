@@ -280,31 +280,37 @@ mod tests {
     use super::*;
     use crate::zakura::bpv1::{config::DEFAULT_DECODE_CONCURRENCY, NODE_PROFILE};
 
-    /// The Mainnet reserve's terms at the default BPv1 config on an 8-thread
-    /// and a 32-thread host, which the specs quote, so a change to any of
-    /// them shows here and in `docs/changelog/params.md`. The coders' term
-    /// follows the default decode workers. Each of the eight owed verdicts
-    /// holds a 2 MB raw block and its 24 MB decoded worst case.
+    /// Check the published Mainnet terms and the private profiles independently.
     #[test]
     fn the_mainnet_reserve_terms_match_their_derivations() {
         let config = ZakuraBpv1Config::default();
-        assert_eq!(NODE_PROFILE.max_coding().encoded_bytes(), 2_735_488);
-        // 64 encoder shards of a 31,296-byte part.
-        assert_eq!(encode_work_bytes(&NODE_PROFILE), 2_002_944);
-        assert_eq!(ASSEMBLED_BLOCK_BYTES, 26_000_000);
+        let (stripes, part, metadata, jobs, meta_budget): (u64, u64, u64, u64, u64) =
+            match MAX_BLOCK_BYTES {
+                32_000_000 => (8, 65_536, 73_725, 16, 20 << 20),
+                128_000_000 => (31, 65_536, 327_677, 4, 20 << 20),
+                256_000_000 => (62, 65_536, 65_533, 16, 16 << 20),
+                4_000_000 => (1, 62_528, 65_533, 16, 16 << 20),
+                _ => (1, 31_296, 65_533, 16, 16 << 20),
+            };
+        let encoded = stripes * 86 * (part + 512);
+        let encoder = 64 * part;
+        let part_budget = (32 << 20).max(4 * stripes * 86 * 65_536);
+        assert_eq!(NODE_PROFILE.max_coding().encoded_bytes(), encoded);
+        assert_eq!(encode_work_bytes(&NODE_PROFILE), encoder);
+        assert_eq!(ASSEMBLED_BLOCK_BYTES, 13 * MAX_BLOCK_BYTES);
 
         for threads in [8, 32] {
             // Each stripe job codes four columns at once.
             let holders = coder_holders(config.decode_concurrency, threads);
             assert_eq!(holders, 4 * DEFAULT_DECODE_CONCURRENCY);
-            // 16,320-byte parts, the longest that code whole, make the widest
-            // columns: (128 decoder + 64 encoder shards) × 16,320 B.
-            assert_eq!(coder_work_bytes(&NODE_PROFILE, threads), 3_133_440);
-            let metadata = 65_533;
-            let table = (48 << 20) + 4 * (2_006_304 + metadata + 2_735_488);
-            let proposer = 33 * (2_735_488 + 2_048);
+            // The widest column is a whole small part or a quarter of a large part.
+            let column = 16_320.max(part.div_ceil(4 * 64) * 64);
+            let coder = (128 + 64) * column;
+            assert_eq!(coder_work_bytes(&NODE_PROFILE, threads), coder);
+            let table = part_budget + meta_budget + 4 * (2_006_304 + metadata + encoded);
+            let proposer = (2 * jobs + 1) * (encoded + 2_048);
             let assembled = 8 * ASSEMBLED_BLOCK_BYTES;
-            let coder_scratch = holders as u64 * 3_133_440 + 17 * 2_002_944;
+            let coder_scratch = holders as u64 * coder + (jobs + 1) * encoder;
             for compact_proposals in [false, true] {
                 for compact_reuse in [false, true] {
                     let config = ZakuraBpv1Config {
@@ -313,7 +319,8 @@ mod tests {
                         ..config.clone()
                     };
                     let reserve = PropagationReserve::new(&config, NODE_PROFILE, threads);
-                    let proposer = proposer + u64::from(compact_proposals) * 33 * metadata;
+                    let proposer =
+                        proposer + u64::from(compact_proposals) * (2 * jobs + 1) * metadata;
                     let coder_scratch = coder_scratch
                         + u64::from(compact_reuse) * 4 * (2 * MAX_BLOCK_BYTES + 32 * metadata);
                     assert_eq!(

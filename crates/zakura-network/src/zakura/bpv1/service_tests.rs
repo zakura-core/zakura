@@ -1285,9 +1285,19 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
 fn compact_proposal_respects_the_transaction_limit() {
     use super::compact::Compact;
 
-    for (after_coinbase, eligible) in [(1_024, true), (1_025, false)] {
+    let limit = super::compact::MAX_AFTER_COINBASE;
+    if limit > 1024 {
+        for bytes in [32_000_000, 64_000_000, 128_000_000] {
+            if bytes > zakura_chain::block::MAX_BLOCK_BYTES { continue; }
+            let count = (bytes / 7990) as u32;
+            let coding = Profile::W2.derive_coding(bytes, count + 1).unwrap();
+            assert!(Compact::should_propose(&coding));
+            assert!(Compact::size(&coding).unwrap() <= super::compact::MAX_BYTES);
+        }
+    }
+    for (after_coinbase, eligible) in [(limit, true), (limit + 1, false)] {
         let coding = Profile::W2
-            .derive_coding(100_000, after_coinbase + 1)
+            .derive_coding(1_500_000, after_coinbase + 1)
             .unwrap();
         assert!(Compact::size(&coding).is_some());
         assert_eq!(Compact::should_propose(&coding), eligible);

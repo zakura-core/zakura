@@ -120,6 +120,16 @@ pub struct Config {
         deserialize_with = "gateway_ids::deserialize_template_nodes"
     )]
     pub miner_mesh_template_nodes: Vec<GatewayId>,
+
+    /// The most serialized bytes a block template fills, for private
+    /// large-block experiments only.
+    ///
+    /// Zakura honors it only when built with `ZAKURA_LARGE_BLOCK_EXPERIMENT`,
+    /// and clamps it to the build's block size cap. It lets one binary with
+    /// a large cap mine smaller blocks. Unset by default, so templates fill
+    /// the whole cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_template_bytes: Option<u64>,
 }
 
 /// The most template nodes [`Config::miner_mesh_template_nodes`] may list.
@@ -218,6 +228,7 @@ impl Default for Config {
             miner_mesh: false,
             miner_mesh_gateways: Vec::new(),
             miner_mesh_template_nodes: Vec::new(),
+            max_template_bytes: None,
         }
     }
 }

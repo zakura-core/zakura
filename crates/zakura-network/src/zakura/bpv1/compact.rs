@@ -22,8 +22,18 @@ use super::{
 
 static TX_KEY: Bpv1Hash = Bpv1Hash::new("tx-key-v1");
 const ENTRY: usize = 12;
-/// Largest attainable size under 64 KiB. Both entry and leaf widths are multiples of four.
-pub const MAX_BYTES: usize = 65_533;
+/// The mode byte precedes 12-byte hints and 32-byte hashes. Round the
+/// private metadata limits down to the largest possible encoded length.
+pub const MAX_BYTES: usize = match MAX_BLOCK_BYTES {
+    32_000_000 => 72 * 1024 - 3,
+    128_000_000 => 320 * 1024 - 3,
+    _ => 65_533,
+};
+pub(super) const MAX_AFTER_COINBASE: u32 = if matches!(MAX_BLOCK_BYTES, 32_000_000 | 128_000_000) {
+    (MAX_BLOCK_BYTES / 7_990) as u32
+} else {
+    1_024
+};
 
 type Key = [u8; 8];
 
@@ -52,8 +62,6 @@ impl Compact {
     /// Dense templates carry more hints and require more pool matches per part.
     /// Only proposers apply this cutoff. Receivers accept any valid layout.
     pub(super) fn should_propose(coding: &Coding) -> bool {
-        // Allow 16 transactions per source part on average in a 64-part stripe.
-        const MAX_AFTER_COINBASE: u32 = 1_024;
         coding.tx_count <= MAX_AFTER_COINBASE + 1
             && Self::size(coding).is_some_and(|size| (size as u64) < coding.body_bytes)
     }

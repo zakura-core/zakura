@@ -1134,12 +1134,25 @@ impl Codec {
     }
 
     fn read_block(&self, reader: &mut &[u8]) -> Result<Message, Error> {
+        let utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let result = self.deserialize_block_spawning(reader);
         let block: std::sync::Arc<Block> = result?.into();
 
         #[cfg(test)]
         self.panic_at_body_decode_point(BodyDecodePanic::AfterBlockConversion);
 
+        if let Some(dir) = std::env::var_os("TIP_TRACE") {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::path::PathBuf::from(dir).join("body.log"))
+                .expect("trace file");
+            writeln!(file, "{} {utc} {}", std::process::id(), block.hash()).expect("trace write");
+        }
         Ok(Message::Block(block.into()))
     }
 

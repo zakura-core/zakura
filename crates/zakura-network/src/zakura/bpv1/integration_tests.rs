@@ -187,11 +187,11 @@ async fn level10_root_mismatch_fallback_and_legacy_first_duplicate_matrix() {
             handle_b.block_phase(&hash) == Some(BlockPhase::Retired)
         })
         .await;
-        assert_eq!(
-            handle_b.retained_part_bytes(),
-            0,
-            "retired bad encoding releases retained part memory"
-        );
+        // Deferred stripe checks drop their cloned parts as soon as verification ends.
+        wait_until("retired bad encoding releases retained part memory", || {
+            handle_b.retained_part_bytes() == 0
+        })
+        .await;
         assert!(
             !claims_b.is_claimed(hash, Instant::now()),
             "claim released for native sync recovery"

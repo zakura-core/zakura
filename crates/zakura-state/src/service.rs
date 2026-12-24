@@ -2986,6 +2986,7 @@ impl Service<ReadRequest> for ReadStateService {
             ReadRequest::Tip
             | ReadRequest::FinalizedTip
             | ReadRequest::Depth(_)
+            | ReadRequest::RetainedHeaderFrontier { .. }
             | ReadRequest::BestChainNextMedianTimePast => self.db.control_read_worker_capacity(),
             _ => self.db.read_worker_capacity(),
         };

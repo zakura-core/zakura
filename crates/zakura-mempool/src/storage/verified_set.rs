@@ -343,6 +343,11 @@ impl VerifiedSet {
         Ok(())
     }
 
+    /// Returns the lowest eviction cost currently in the verified set, if any.
+    pub(super) fn cheapest_eviction_score(&self) -> Option<EvictionCost> {
+        self.eviction_order.first().map(|(score, _, _)| *score)
+    }
+
     /// Selects the packages to evict so that `incoming` fits under `tx_cost_limit`.
     ///
     /// A package is a transaction plus its descendants: the mempool transactions

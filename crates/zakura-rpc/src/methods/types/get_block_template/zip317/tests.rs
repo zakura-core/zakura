@@ -306,7 +306,7 @@ mod zip218_template_limits {
 
     use super::{
         super::{BlockTemplateLimits, MinerParams},
-        Height, TransactionTemplate,
+        Height, TransactionTemplate, MAX_BLOCK_BYTES,
     };
 
     /// A transaction that fills the Orchard limit leaves no room under the
@@ -464,7 +464,7 @@ mod zip218_template_limits {
         )
         .expect("valid coinbase resource usage");
 
-        BlockTemplateLimits::initial(network, height, coinbase_resources)
+        BlockTemplateLimits::initial(network, height, coinbase_resources, MAX_BLOCK_BYTES)
     }
 
     fn nu7_template_limits() -> BlockTemplateLimits {
@@ -851,4 +851,54 @@ fn template_selection_counts_payload_chunks() {
         select(&network, Height(100), vec![paid_opaque_payloads, paid_base]),
         [opaque_payloads.id().mined_id(), base.id().mined_id()]
     );
+}
+
+/// `mining.max_template_bytes` takes effect only in a large-block experiment
+/// build, never above the block size cap, and a template then fills exactly
+/// that many bytes.
+#[test]
+fn max_template_bytes_is_experiment_only_and_clamped_to_the_cap() {
+    use crate::methods::types::get_block_template::template_bytes_limit;
+
+    let limit = 1_000_000;
+    assert_eq!(template_bytes_limit(None, true), MAX_BLOCK_BYTES);
+    assert_eq!(template_bytes_limit(Some(limit), false), MAX_BLOCK_BYTES);
+    assert_eq!(template_bytes_limit(Some(limit), true), limit);
+    assert_eq!(template_bytes_limit(Some(u64::MAX), true), MAX_BLOCK_BYTES);
+
+    let network = Network::Mainnet;
+    let height = Height(1_000_000);
+    let mut miner_params = MinerParams::from(MinerAddress::from(
+        TransparentAddress::PublicKeyHash([0x7e; 20]),
+    ));
+    miner_params.max_template_bytes = limit;
+    let coinbase =
+        TransactionTemplate::coinbase_resource_usage(&network, height, &miner_params, None, None)
+            .expect("coinbase resource usage");
+    let max_tx = usize::try_from(limit).unwrap()
+        - block_template_overhead_bytes(&network)
+        - coinbase.max_serialized_size;
+    let base_tx = network
+        .unmined_transactions_in_blocks(..)
+        .next()
+        .expect("unmined tx");
+    let select = |miner_params: &MinerParams, size| {
+        select_mempool_transactions(
+            &network,
+            height,
+            miner_params,
+            None,
+            vec![with_serialized_size(base_tx.clone(), size)],
+            TransactionDependencies::default(),
+            None,
+        )
+        .expect("selection succeeds")
+        .len()
+    };
+    assert_eq!(select(&miner_params, max_tx), 1);
+    assert_eq!(select(&miner_params, max_tx + 1), 0);
+
+    // A limit below the coinbase leaves an empty template.
+    miner_params.max_template_bytes = 100;
+    assert_eq!(select(&miner_params, max_tx), 0);
 }

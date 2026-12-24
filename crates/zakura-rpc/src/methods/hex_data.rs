@@ -13,10 +13,9 @@
 use std::fmt;
 
 use hex::FromHexError;
-use serde::{de, ser, Deserializer, Serialize, Serializer};
-use serde_json::value::RawValue;
+use serde::{de, Deserializer, Serializer};
 
-use crate::server::jsonrpc::is_writing_result;
+use crate::server::jsonrpc::{is_writing_result, write_hex_str};
 
 #[cfg(test)]
 mod tests;
@@ -62,21 +61,16 @@ where
     S: Serializer,
     T: AsRef<[u8]>,
 {
+    let bytes = bytes.as_ref();
     if !is_writing_result() {
         return serializer.serialize_str(&encode(bytes));
     }
 
-    let bytes = bytes.as_ref();
-    let mut json = vec![b'"'; bytes.len() * 2 + 2];
-    let hex = json
-        .get_mut(1..=bytes.len() * 2)
-        .expect("the buffer holds the hex between two quotes");
-    const_hex::encode_to_slice(bytes, hex).map_err(ser::Error::custom)?;
+    if bytes.is_empty() {
+        return serializer.serialize_str("");
+    }
 
-    let json = std::str::from_utf8(&json).map_err(ser::Error::custom)?;
-    serde_json::from_str::<&RawValue>(json)
-        .map_err(ser::Error::custom)?
-        .serialize(serializer)
+    write_hex_str(bytes, serializer)
 }
 
 /// Deserializes a hex string into bytes, like `hex::deserialize`.

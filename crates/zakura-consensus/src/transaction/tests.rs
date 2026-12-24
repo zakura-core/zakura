@@ -1429,17 +1429,6 @@ async fn mempool_request_with_present_input_is_accepted() {
                     .get(&input_outpoint)
                     .map(|utxo| utxo.utxo.clone()),
             ));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let verifier_response = verifier
@@ -1506,17 +1495,6 @@ async fn mempool_request_with_invalid_lock_time_is_rejected() {
                     .get(&input_outpoint)
                     .map(|utxo| utxo.utxo.clone()),
             ));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let verifier_response = verifier
@@ -1578,17 +1556,6 @@ async fn mempool_request_with_lock_time_max_sequence_number_is_accepted() {
                     .get(&input_outpoint)
                     .map(|utxo| utxo.utxo.clone()),
             ));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let verifier_response = verifier
@@ -1653,17 +1620,6 @@ async fn mempool_request_with_past_lock_time_is_accepted() {
                     .get(&input_outpoint)
                     .map(|utxo| utxo.utxo.clone()),
             ));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let verifier_response = verifier
@@ -1730,17 +1686,6 @@ async fn mempool_request_with_unmined_output_spends_is_accepted() {
             .await
             .expect("verifier should call mock state service with correct request")
             .respond(zakura_state::Response::UnspentBestChainUtxo(None));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let mut mempool_clone = mempool.clone();
@@ -1852,17 +1797,6 @@ async fn dont_skip_verification_of_block_transactions_in_mempool() {
             .await
             .expect("verifier should call mock state service with correct request")
             .respond(zakura_state::Response::UnspentBestChainUtxo(None));
-
-        state_clone
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let utxo = known_utxos
@@ -2047,17 +1981,6 @@ async fn mempool_request_with_immature_spend_is_rejected() {
                     utxo
                 }),
             ));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let verifier_response = verifier
@@ -2155,16 +2078,6 @@ async fn mempool_request_with_transparent_coinbase_spend_is_accepted_on_regtest(
             .expect_request(zakura_state::Request::UnspentBestChainUtxo(input_outpoint))
             .await
             .respond(zakura_state::Response::UnspentBestChainUtxo(Some(utxo)));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     verifier
@@ -2185,46 +2098,15 @@ async fn state_error_converted_correctly() {
     let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
     let verifier = Verifier::new_for_tests(&Network::Mainnet, state.clone());
 
-    let height = NetworkUpgrade::Canopy
-        .activation_height(&Network::Mainnet)
-        .expect("Canopy activation height is specified");
-    let fund_height = (height - 1).expect("fake source fund block height is too small");
-    let (input, output, known_utxos) = mock_transparent_transfer(
-        fund_height,
-        true,
-        0,
-        Amount::try_from(10001).expect("invalid value"),
-    );
-
-    // Create a non-coinbase V4 tx with the last valid expiry height.
-    let tx = Transaction::V4 {
-        inputs: vec![input],
-        outputs: vec![output],
-        lock_time: LockTime::unlocked(),
-        expiry_height: height,
-        joinsplit_data: None,
-        sapling_shielded_data: None,
-    };
-
-    let input_outpoint = match tx.inputs()[0] {
-        transparent::Input::PrevOut { outpoint, .. } => outpoint,
-        transparent::Input::Coinbase { .. } => panic!("requires a non-coinbase transaction"),
-    };
+    let tx = cacheable_mainnet_orchard_transaction();
+    let height = tx
+        .expiry_height()
+        .expect("the Orchard fixture has an expiry height");
 
     let make_validate_context_error =
         || sprout::Nullifier([0; 32].into()).duplicate_nullifier_error(true);
 
     tokio::spawn(async move {
-        state
-            .expect_request(zakura_state::Request::UnspentBestChainUtxo(input_outpoint))
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::UnspentBestChainUtxo(
-                known_utxos
-                    .get(&input_outpoint)
-                    .map(|utxo| utxo.utxo.clone()),
-            ));
-
         state
             .expect_request_that(|req| {
                 matches!(
@@ -5185,17 +5067,6 @@ async fn orchard_disabling_soft_fork_accepts_non_orchard_transactions() {
                     .get(&input_outpoint)
                     .map(|utxo| utxo.utxo.clone()),
             ));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let response = verifier
@@ -5541,18 +5412,6 @@ async fn v5_consensus_branch_ids() {
                         r.respond(zakura_state::Response::UnspentBestChainUtxo(
                             known_utxos.get(&outpoint).map(|utxo| utxo.utxo.clone()),
                         ))
-                    })
-                    .await;
-
-                state
-                    .expect_request_that(|req| {
-                        matches!(
-                            req,
-                            zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                        )
-                    })
-                    .map(|r| {
-                        r.respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors)
                     })
                     .await;
             };
@@ -6400,17 +6259,6 @@ async fn mempool_zip317_ok() {
                     .get(&input_outpoint)
                     .map(|utxo| utxo.utxo.clone()),
             ));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let verifier_response = verifier
@@ -6469,17 +6317,6 @@ async fn mempool_transaction_with_sufficient_fee_is_rejected_by_script() {
                     .get(&input_outpoint)
                     .map(|utxo| utxo.utxo.clone()),
             ));
-
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors);
     });
 
     let verifier_response = verifier

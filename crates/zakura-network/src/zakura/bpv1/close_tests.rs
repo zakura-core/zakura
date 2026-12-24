@@ -708,7 +708,7 @@ fn close_4_alternate_survives_a_wait_for_the_parent() {
 fn alternates_never_take_admitting_room_from_a_first_copy() {
     const COINBASE: usize = 1_900_000;
     let now = Instant::now();
-    // W2 allows a 2 MB block, so four envelopes fill most of the budget.
+    // Fill the admitting budget to within one envelope of its limit.
     let coding = Profile::W2.derive_coding(64, 2).unwrap();
     let big = |id: u8, root: u8| {
         let mut envelope = make_envelope(block::Hash([id; 32]), coding, [root; 32], node_id(1));
@@ -720,17 +720,20 @@ fn alternates_never_take_admitting_room_from_a_first_copy() {
     let first = copy_from(&mut table, now, big(0x40, 0xA1), a);
     copy_from(&mut table, now, big(0x41, 0xA1), a);
     copy_from(&mut table, now, big(0x42, 0xA1), a);
-    // Three first copies and one alternate fill most of the budget.
+    let capacity = super::blocks::MAX_ADMITTING_META_BYTES / big(0, 0).estimated_bytes();
+    for i in 4..capacity {
+        copy_from(&mut table, now, big(u8::try_from(i).unwrap(), 0xA1), a);
+    }
     copy_from(&mut table, now, big(0x40, 0xA2), b);
     table.assert_invariants();
-    // A fourth first copy fits only without the alternate.
+    // The next first copy fits only without the alternate.
     let fourth = copy_from(&mut table, now, big(0x43, 0xA1), a);
     assert!(fourth
         .outputs
         .iter()
         .any(|o| matches!(o, BlockOutput::AdmitHeader { .. })));
     assert!(rejected_sessions(&fourth, block::Hash([0x43; 32])).is_empty());
-    assert_eq!(table.admitting_meta_len(), 4);
+    assert_eq!(table.admitting_meta_len(), capacity);
     // No room is left for another alternate.
     copy_from(&mut table, now, big(0x41, 0xA2), b);
     table.assert_invariants();
@@ -780,7 +783,7 @@ fn pending_alternates_give_way_before_a_first_copy_is_evicted() {
     copy_from(&mut table, now, big(0x40, 0xA2), b);
     table.assert_invariants();
 
-    // A fourth first copy fits only without the alternate. Without the shed,
+    // The next first copy fits only without the alternate. Without the shed,
     // the table would evict a first copy of `a`, the heaviest peer.
     let parked = park(&mut table, big(0x43, 0xA1), c);
     assert!(parked

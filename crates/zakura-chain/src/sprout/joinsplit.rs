@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     amount::{Amount, NegativeAllowed, NonNegative},
-    block::MAX_BLOCK_BYTES,
     fmt::HexDebug,
     primitives::{Bctv14Proof, Groth16Proof, ZkSnarkProof},
     serialization::{
         ReadZcashExt, SerializationError, TrustedPreallocate, WriteZcashExt, ZcashDeserialize,
         ZcashSerialize,
     },
+    transaction::MAX_TRANSACTION_BYTES,
 };
 
 use super::{commitment, keys::EphemeralPublicKey, note, tree};
@@ -274,8 +274,8 @@ impl TrustedPreallocate for JoinSplit<Bctv14Proof> {
     fn max_allocation() -> u64 {
         // The longest Vec<JoinSplit> we receive from an honest peer must fit inside a valid block.
         // Since encoding the length of the vec takes at least one byte
-        // (MAX_BLOCK_BYTES - 1) / BCTV14_JOINSPLIT_SIZE is a loose upper bound on the max allocation
-        (MAX_BLOCK_BYTES - 1) / BCTV14_JOINSPLIT_SIZE
+        // (MAX_TRANSACTION_BYTES - 1) / BCTV14_JOINSPLIT_SIZE is a loose upper bound on the max allocation
+        (MAX_TRANSACTION_BYTES - 1) / BCTV14_JOINSPLIT_SIZE
     }
 }
 
@@ -286,9 +286,9 @@ impl TrustedPreallocate for JoinSplit<Groth16Proof> {
 
     // The longest Vec<JoinSplit> we receive from an honest peer must fit inside a valid block.
     // Since encoding the length of the vec takes at least one byte
-    // (MAX_BLOCK_BYTES - 1) / GROTH16_JOINSPLIT_SIZE is a loose upper bound on the max allocation
+    // (MAX_TRANSACTION_BYTES - 1) / GROTH16_JOINSPLIT_SIZE is a loose upper bound on the max allocation
     fn max_allocation() -> u64 {
-        (MAX_BLOCK_BYTES - 1) / GROTH16_JOINSPLIT_SIZE
+        (MAX_TRANSACTION_BYTES - 1) / GROTH16_JOINSPLIT_SIZE
     }
 }
 

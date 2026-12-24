@@ -157,9 +157,13 @@ fn build_committed_nu7_block_with_outputs(
 /// and the largest body reaches it.
 #[test]
 fn max_total_parts_bounds_every_block() {
-    assert_eq!(Profile::W2.max_total_parts(), 86);
+    let mainnet = Profile {
+        max_block_bytes: 2_000_000,
+        ..Profile::W2
+    };
+    assert_eq!(mainnet.max_total_parts(), 86);
     assert_eq!(Profile::TINY.max_total_parts(), 3_072);
-    for profile in [Profile::W2, Profile::TINY] {
+    for profile in [mainnet, Profile::W2, Profile::TINY] {
         let max = profile.max_total_parts();
         let limit = profile.max_block_bytes;
         let step = (limit / 4_000).max(1);
@@ -175,7 +179,11 @@ fn max_total_parts_bounds_every_block() {
             assert!(total <= max, "{profile:?} body {body}: {total} > {max}");
         }
         let largest = profile.derive_coding(limit, 2).unwrap();
-        assert_eq!(largest.total_parts(), Some(max), "{profile:?}");
+        // The last stripe can leave unused capacity at a private block limit.
+        assert_eq!(profile.max_coding().total_parts(), Some(max));
+        if profile.max_block_bytes <= 2_000_000 {
+            assert_eq!(largest.total_parts(), Some(max), "{profile:?}");
+        }
     }
 }
 
@@ -208,14 +216,18 @@ fn w2_part_size_follows_the_body() {
 
     // A near-2MB body has tree depth 7. Overflowing the 2,000,000-byte block
     // limit fails checked arithmetic before allocation.
-    let near_limit = Profile::W2.derive_coding(1_990_000, 100).unwrap();
+    let mainnet = Profile {
+        max_block_bytes: 2_000_000,
+        ..Profile::W2
+    };
+    let near_limit = mainnet.derive_coding(1_990_000, 100).unwrap();
     assert_eq!(
         (near_limit.tree_depth(), near_limit.stripe_tree_depth()),
         (7, 7)
     );
-    assert!(Profile::W2.validate_coding(&near_limit, 1487, 300).is_ok());
+    assert!(mainnet.validate_coding(&near_limit, 1487, 300).is_ok());
     assert!(matches!(
-        Profile::W2.validate_coding(&near_limit, 1487, 10_000),
+        mainnet.validate_coding(&near_limit, 1487, 10_000),
         Err(LayoutError::BlockTooLarge { .. })
     ));
 
@@ -1261,6 +1273,12 @@ impl MessageSample for Bpv1Message {
             part_root: [0x44; 32],
             proposer_node: node_id(1),
         };
+        // 1 mode byte + 12 bytes per non-coinbase transaction + 32 bytes per leaf.
+        let (tx_count, n) = match super::compact::MAX_BYTES {
+            73_725 => (6_134, 4),
+            327_677 => (27_302, 2),
+            _ => (5_454, 3),
+        };
         let max_header_meta = Bpv1Message::HeaderMeta {
             compact: Some(super::compact::Compact(
                 vec![1; super::compact::MAX_BYTES].into(),
@@ -1273,8 +1291,8 @@ impl MessageSample for Bpv1Message {
                 light_client_root: [0xEE; 32],
             },
             coding: Coding {
-                tx_count: 5454,
-                n: 3,
+                tx_count,
+                n,
                 stripes: 1,
                 ..sample_coding()
             },

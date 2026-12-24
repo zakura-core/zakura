@@ -18,13 +18,17 @@ use crate::{
     work::{difficulty::CompactDifficulty, equihash},
 };
 
-/// The maximum size of a Zcash block, in bytes.
-///
-/// Post-Sapling, this is also the maximum size of a transaction
-/// in the Zcash specification. (But since blocks also contain a
-/// block header and transaction count, the maximum size of a
-/// transaction in the chain is approximately 1.5 kB smaller.)
-pub const MAX_BLOCK_BYTES: u64 = 2_000_000;
+/// Maximum size of an encoded block in bytes.
+pub const MAX_BLOCK_BYTES: u64 = match option_env!("ZAKURA_PRIVATE_BLOCK_MB") {
+    Some(value) => match value.as_bytes() {
+        b"4" => 4_000_000,
+        b"32" => 32_000_000,
+        b"128" => 128_000_000,
+        b"256" => 256_000_000,
+        _ => panic!("ZAKURA_PRIVATE_BLOCK_MB must be 4, 32, 128, or 256"),
+    },
+    None => 2_000_000,
+};
 
 /// Rejects an encoding longer than [`MAX_BLOCK_BYTES`] before any of it is parsed.
 pub(crate) fn check_max_block_bytes(
@@ -175,7 +179,24 @@ impl ZcashDeserialize for CountedHeader {
 }
 
 impl ZcashSerialize for Block {
-    crate::serialization::compile_serialize_entry_points_here!();
+    #[inline(never)]
+    fn zcash_serialize_into_vec(&self, out: &mut Vec<u8>) -> Result<(), std::io::Error> {
+        self.zcash_serialize(out)
+    }
+
+    #[inline(never)]
+    fn zcash_serialized_size(&self) -> usize {
+        let tx_count: CompactSizeMessage = self
+            .transactions
+            .len()
+            .try_into()
+            .expect("transaction count fits in MAX_PROTOCOL_MESSAGE_LEN");
+        let mut size = self.header.zcash_serialized_size() + tx_count.zcash_serialized_size();
+        for tx in &self.transactions {
+            size += tx.zcash_serialized_size();
+        }
+        size
+    }
 
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
         // All block structs are validated when they are parsed.

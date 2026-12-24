@@ -8,7 +8,12 @@ use super::{AtLeastOne, CompactSizeMessage};
 /// The maximum length of a Zcash message, in bytes.
 ///
 /// This value is used to calculate safe preallocation limits for some types
-pub const MAX_PROTOCOL_MESSAGE_LEN: usize = 2 * 1024 * 1024;
+pub const MAX_PROTOCOL_MESSAGE_LEN: usize = match crate::block::MAX_BLOCK_BYTES {
+    4_000_000 => 5 * 1024 * 1024,
+    32_000_000 => 33 * 1024 * 1024,
+    128_000_000 => 129 * 1024 * 1024,
+    _ => 2 * 1024 * 1024,
+};
 
 /// The maximum number of block headers in a single `headers` protocol message.
 ///
@@ -72,6 +77,7 @@ pub(crate) fn serialized_size_with_fake_writer<T: ZcashSerialize>(value: &T) -> 
 /// this macro inside a type's `ZcashSerialize` impl overrides them with
 /// non-generic methods that other crates call instead. Use it for types with
 /// large encoders that other crates serialize, such as blocks and transactions.
+#[allow(unused_macros)]
 macro_rules! compile_serialize_entry_points_here {
     () => {
         #[inline(never)]
@@ -85,7 +91,6 @@ macro_rules! compile_serialize_entry_points_here {
         }
     };
 }
-pub(crate) use compile_serialize_entry_points_here;
 
 impl ZcashSerialize for u8 {
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {

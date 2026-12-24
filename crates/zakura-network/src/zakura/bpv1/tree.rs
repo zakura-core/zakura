@@ -16,11 +16,14 @@
 
 use std::sync::{Arc, OnceLock};
 
+use bytes::Bytes;
 #[cfg(not(zakura_sim))]
 use rayon::prelude::*;
 use thiserror::Error;
+use zakura_chain::block;
 
 use super::profile::Coding;
+use crate::zakura::handshake::FRAME_HEADER_BYTES;
 
 /// Context prefix for all W2 BLAKE3 KDF hashes.
 const HASH_CONTEXT_PREFIX: &str = "Zakura BPv1 ";
@@ -354,9 +357,23 @@ fn stripe_parts(
             encoding_id: *enc_id,
             stripe_root,
             part_root,
+            wire_frame: CachedWireFrame::default(),
         })
         .collect()
 }
+
+/// Lazily cached complete wire frame `(block_id, framed_bytes)` for zero-copy
+/// fanout of a [`VerifiedPart`] across all peers without re-encoding or copying.
+#[derive(Clone, Debug, Default)]
+struct CachedWireFrame(Arc<OnceLock<(block::Hash, Bytes)>>);
+
+impl PartialEq for CachedWireFrame {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedWireFrame {}
 
 /// A part whose Merkle proof has been verified against an admitted `part_root`,
 /// or which was locally encoded/regenerated and checked against `stripe_root`.
@@ -376,6 +393,7 @@ pub struct VerifiedPart {
     encoding_id: [u8; 32],
     stripe_root: [u8; 32],
     part_root: [u8; 32],
+    wire_frame: CachedWireFrame,
 }
 
 impl VerifiedPart {
@@ -419,6 +437,42 @@ impl VerifiedPart {
     /// Verified `stripe_root(s)` yielded by the first `log2(next_pow2(n))` levels.
     pub fn stripe_root(&self) -> [u8; 32] {
         self.stripe_root
+    }
+
+    /// Returns a shared zero-copy encoded Zakura wire frame (8-byte `Frame`
+    /// header + W2 `Part` payload) for `block_id`, caching the bytes on first
+    /// use so fanning out one part to 78 peers does zero copies.
+    pub(crate) fn preencoded_wire_frame(
+        &self,
+        block_id: block::Hash,
+        message_type: u16,
+    ) -> (Bytes, usize) {
+        let build = || {
+            let siblings = self.siblings();
+            let wire_payload = self.wire_payload();
+            let payload_len = 32 + 4 + 1 + siblings.len() * 32 + wire_payload.len();
+            let mut buf = Vec::with_capacity(FRAME_HEADER_BYTES + payload_len);
+            buf.extend_from_slice(&message_type.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            // Verified part frames are bounded well below u32::MAX.
+            buf.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            buf.extend_from_slice(&block_id.0);
+            buf.extend_from_slice(&self.index.to_le_bytes());
+            buf.push(siblings.len() as u8);
+            for sib in siblings {
+                buf.extend_from_slice(sib);
+            }
+            buf.extend_from_slice(wire_payload);
+            Bytes::from(buf)
+        };
+        let cached = self.wire_frame.0.get_or_init(|| (block_id, build()));
+        let bytes = if cached.0 == block_id {
+            cached.1.clone()
+        } else {
+            build()
+        };
+        let payload_len = bytes.len().saturating_sub(FRAME_HEADER_BYTES);
+        (bytes, payload_len)
     }
 
     /// Authenticated full-tree `part_root` this part was verified against (`bpv1-12`).
@@ -483,6 +537,7 @@ pub fn verify_part_proof(
         encoding_id: *enc_id,
         stripe_root,
         part_root: *part_root,
+        wire_frame: CachedWireFrame::default(),
     })
 }
 

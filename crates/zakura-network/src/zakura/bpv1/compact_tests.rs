@@ -101,8 +101,10 @@ fn c01_c02_c05_c08_compact_wire_vector_and_binding() {
 fn c04_c06_c07_bounded_layout_and_proof_tree() {
     let coding = Profile::W2.derive_coding(2_000_000, 5232).unwrap();
     assert_eq!(Compact::size(&coding), Some(65_525));
+    let last = 5232 + u32::try_from((super::compact::MAX_BYTES - 65_525) / 12).unwrap();
+    assert!(Compact::size(&Coding {tx_count: last, ..coding}).is_some());
     assert!(Compact::size(&Coding {
-        tx_count: 5233,
+        tx_count: last + 1,
         ..coding
     })
     .is_none());
@@ -313,15 +315,16 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
         let mut expected = parts[i..].iter();
         for output in &step.outputs {
             if let BlockOutput::PartReady { indices, push, .. } = output {
-                let index = expected
-                    .next()
-                    .expect("unexpected part notification")
-                    .index();
-                assert_eq!(indices, &[index]);
-                assert_eq!(*push, index == 1);
+                assert!(!indices.is_empty());
+                for &index in indices {
+                    assert_eq!(index, expected.next().expect("unexpected part notification").index());
+                    assert_eq!(*push, index == 1);
+                }
             }
         }
         assert!(expected.next().is_none());
+        assert!(step.outputs.iter().any(|output| matches!(output,
+            BlockOutput::PartReady { indices, .. } if indices.len() > 1)));
         for output in &step.outputs {
             if let BlockOutput::StartStripeJob {
                 work_id,
@@ -708,4 +711,30 @@ fn c15_c16_c17_paused_and_refused_jobs_leave_network_capacity_available() {
     assert!(step.outputs.is_empty() && step.events.is_empty());
     assert_eq!(table.part_buffer_bytes(), 8192);
     table.assert_invariants();
+}
+
+#[test]
+fn private_scale12_metadata_round_trip() {
+    if !matches!(zakura_chain::block::MAX_BLOCK_BYTES,32_000_000|128_000_000) {return;}
+    for mb in [32u64,64,128] {
+        if mb * 1_000_000 > zakura_chain::block::MAX_BLOCK_BYTES { continue; }
+        let count=u32::try_from(mb*1_000_000/7990).unwrap();
+        let coding=Profile::W2.derive_coding(u64::from(count)*7990,count+1).unwrap();
+        let mut bytes=vec![1u8];
+        for i in 0..count {
+            bytes.extend_from_slice(&7990u32.to_le_bytes());
+            bytes.extend_from_slice(&u64::from(i).to_le_bytes());
+        }
+        bytes.resize(Compact::size(&coding).unwrap(),0);
+        let compact=Compact(bytes.into());
+        assert!(compact.valid_layout(&coding));
+        let frame=encode_frame(&compact_meta()).unwrap();
+        let mut envelope=decode_meta_envelope(block::Hash([0;32]),decode_frame(&frame).unwrap()).unwrap();
+        envelope.coding=coding;
+        envelope.compact=Some(compact.clone());
+        let frame=encode_frame(envelope.header_meta().as_ref()).unwrap();
+        let decoded=decode_meta_envelope(block::Hash([0;32]),decode_frame(&frame).unwrap()).unwrap();
+        assert_eq!(decoded.compact.as_ref(),Some(&compact));
+        assert!(decoded.estimated_bytes()<=MetaEnvelope::MAX_ESTIMATED_BYTES);
+    }
 }

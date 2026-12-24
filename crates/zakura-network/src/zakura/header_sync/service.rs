@@ -667,7 +667,7 @@ impl HeaderSyncService {
 
     fn coordinator_demand(&self) -> Option<SessionDemand> {
         let mut service_demand = self.service_demand.clone()?;
-        if service_demand.borrow().header.is_enabled() {
+        if service_demand.borrow_and_update().header.is_enabled() {
             return None;
         }
         Some(SessionDemand::WaitForChange(Box::pin(async move {
@@ -675,7 +675,7 @@ impl HeaderSyncService {
                 if service_demand.changed().await.is_err() {
                     std::future::pending::<()>().await;
                 }
-                if service_demand.borrow().header.is_enabled() {
+                if service_demand.borrow_and_update().header.is_enabled() {
                     return;
                 }
             }

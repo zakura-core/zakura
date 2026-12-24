@@ -6,7 +6,7 @@
 //! multi-stripe blocks and deep proofs cheaply.
 
 use thiserror::Error;
-use zakura_chain::block::MAX_BLOCK_BYTES;
+use zakura_chain::{block::MAX_BLOCK_BYTES, transaction::MAX_TRANSACTION_BYTES};
 
 use crate::zakura::wire_codec::compact_size_len;
 
@@ -47,11 +47,9 @@ pub const W2_MAX_HAVE_INDICES: usize = 4_096;
 /// W2 maximum serialized header bytes (`MAX_HEADER_BYTES = 4,096`).
 pub const W2_MAX_HEADER_BYTES: usize = 4_096;
 
-/// W2 maximum serialized coinbase transaction bytes: the consensus bound,
-/// `MAX_BLOCK_BYTES` (decision-23). Consensus has no separate coinbase limit,
-/// so a tighter bound would send valid blocks to slower relay (bpv1-68).
-// `MAX_BLOCK_BYTES` (2,000,000) fits in `usize` on every supported target.
-pub const W2_MAX_COINBASE_BYTES: usize = MAX_BLOCK_BYTES as usize;
+/// Maximum size of a serialized coinbase transaction in a W2 envelope.
+// The 2 MB transaction limit fits in usize on every supported target.
+pub const W2_MAX_COINBASE_BYTES: usize = MAX_TRANSACTION_BYTES as usize;
 
 /// W2 maximum Merkle path depth for coinbase txid and auth-data proofs (`32`).
 pub const W2_MAX_COMMITMENT_PATH_DEPTH: usize = 32;

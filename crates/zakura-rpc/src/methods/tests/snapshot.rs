@@ -1067,6 +1067,7 @@ pub async fn test_mining_rpcs<State, ReadState>(
         miner_mesh: false,
         miner_mesh_gateways: Vec::new(),
         miner_mesh_template_nodes: Vec::new(),
+        max_template_bytes: None,
     };
 
     // nu5 block height

@@ -223,7 +223,7 @@ fn the_variant_follows_the_opaque_payloads() {
 
 /// Hashes the Ironwood bundle's signature digests that the native cache computes.
 fn ironwood_sighashes(tx: &Transaction) -> Vec<[u8; 32]> {
-    let cache = V7SighashCache::new(tx, &previous_outputs(ironwood_vector()), &[])
+    let cache = V7SighashCache::new_with_txid(tx, None, &previous_outputs(ironwood_vector()), &[])
         .expect("the transaction is v7");
     let sighashes = cache
         .shielded(ShieldedBundle::Ironwood)
@@ -735,7 +735,7 @@ fn assert_unencodable(tx: &Transaction, case: &str) {
     if matches!(tx, Transaction::V7 { .. }) {
         let previous = previous_outputs(ironwood_vector());
         assert!(
-            V7SighashCache::new(tx, &previous, &[]).is_none(),
+            V7SighashCache::new_with_txid(tx, None, &previous, &[]).is_none(),
             "{case}: native signature digests"
         );
     }

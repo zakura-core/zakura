@@ -220,8 +220,7 @@ impl NonFinalizedState {
     ///
     /// This method performs blocking I/O and should only be called from a blocking context.
     pub(crate) fn write_to_backup(&self, backup_dir_path: &Path) {
-        let backup_blocks: HashMap<block::Hash, PathBuf> =
-            backup::list_backup_dir_entries(backup_dir_path).collect();
+        let backup_blocks = backup::list_backup_dir_entries(backup_dir_path);
         backup::update_non_finalized_state_backup(backup_dir_path, self, backup_blocks);
     }
 

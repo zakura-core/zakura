@@ -89,6 +89,12 @@ impl<'a> V7Ref<'a> {
         codec::write(self, writer)
     }
 
+    /// Returns the exact serialized byte length of this v7 transaction,
+    /// including its 4-byte `header` field.
+    pub(crate) fn serialized_size(&self) -> std::io::Result<usize> {
+        codec::serialized_size_after_header(self).map(|after| 4 + after)
+    }
+
     /// Returns the transaction identifier.
     pub(crate) fn txid(&self) -> Hash {
         Hash(self.txid_digest())

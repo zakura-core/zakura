@@ -17,6 +17,7 @@ use super::{
         BlockAdmitted, DropReason, PartToken, PeerInput, PeerOutput, PeerState, PullGranted, Retire,
     },
     tree::VerifiedPart,
+    wire::WantEndReason,
 };
 
 /// Where a session's [`PeerOutput`] goes.
@@ -95,17 +96,21 @@ pub(crate) fn route_peer_output(
         PeerOutput::WantCompleted {
             block_id,
             stripe,
+            reason,
             unreceived_slots,
             ..
-        } if unreceived_slots.is_empty() => BlockInput::PlanPulls {
-            peer,
-            block_id,
-            stripe,
-            peer_states: peer_states(),
-        },
+        } if unreceived_slots.is_empty() && reason != WantEndReason::Retired => {
+            BlockInput::PlanPulls {
+                peer,
+                block_id,
+                stripe,
+                peer_states: peer_states(),
+            }
+        }
         PeerOutput::WantCompleted {
             block_id,
             stripe,
+            reason,
             unreceived_slots,
             ..
         } => BlockInput::ReleaseClaims {
@@ -114,7 +119,11 @@ pub(crate) fn route_peer_output(
             block_id,
             stripe,
             slots: unreceived_slots,
-            reason: ReleaseReason::Failed,
+            reason: if reason == WantEndReason::Retired {
+                ReleaseReason::Retired
+            } else {
+                ReleaseReason::Failed
+            },
             peer_states: peer_states(),
         },
         other => return PeerRoute::Session(other),

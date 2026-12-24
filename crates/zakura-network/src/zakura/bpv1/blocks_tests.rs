@@ -5921,6 +5921,84 @@ fn source_first_push_is_off_by_default() {
     assert!(!ProposerConfig::new([0; 32], node_id(1)).source_first_push);
 }
 
+/// Plan 15 Fix 2.1: an 8 MB block's 164 pushed parts over 79 holders
+/// under a balanced `Spread`. 73 holders push 2 parts, one per stripe, and
+/// 6 push 3. The per-stripe cap alone let near holders push 4. Every stripe
+/// still survives the loss of any one holder (deal-2).
+#[test]
+fn spread_balance_per_block_pushes_two_parts_per_holder() {
+    use super::{
+        config::HolderPolicy,
+        proposer::{seed_plan_with_options, SpreadOptions},
+    };
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    let mut paths = PeerPaths::new();
+    for (i, &peer) in peers.iter().enumerate() {
+        let i = i as u64;
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(1 + i * 2)),
+                rate_in: Some(250_000_000),
+                rate_out: Some(250_000_000),
+                loss_ppm: Some(0),
+            },
+        );
+    }
+    let plan = |coding: &Coding| {
+        seed_plan_with_options(
+            coding,
+            local,
+            &peers,
+            &paths,
+            false,
+            false,
+            HolderPolicy::Spread,
+            SpreadOptions::default(),
+        )
+    };
+    if Profile::W2.max_block_bytes >= 32_000_000 {
+        let large = Profile::W2.derive_coding(32_000_000, 144).unwrap();
+        let wide = plan(&large);
+        assert_eq!(wide.audit.active_holders, 79);
+        assert_eq!(wide.audit.max_pushed_per_block, 9);
+    }
+    if Profile::W2.max_block_bytes < 8_000_000 {
+        return;
+    }
+    let coding = Profile::W2.derive_coding(122 * 65_536, 100).unwrap();
+    let per_holder = |plan: &SeedPlan| {
+        let mut counts: std::collections::HashMap<NodeId, Vec<u32>> = Default::default();
+        for (peer, index) in pushed_seeds(plan) {
+            counts
+                .entry(peer)
+                .or_default()
+                .push(coding.split_index(index).unwrap().0);
+        }
+        counts
+    };
+    let balanced_plan = plan(&coding);
+    let balanced = per_holder(&balanced_plan);
+    assert_eq!(pushed_seeds(&balanced_plan).len(), 164);
+    assert_eq!(balanced.len(), 79, "every holder pushes");
+    let twos: Vec<_> = balanced.values().filter(|s| s.len() == 2).collect();
+    let threes = balanced.values().filter(|s| s.len() == 3).count();
+    assert_eq!((twos.len(), threes), (73, 6), "{balanced:?}");
+    assert!(balanced.values().all(|stripes| stripes.len() <= 3));
+    for stripes in twos {
+        let mut stripes = stripes.clone();
+        stripes.sort_unstable();
+        assert_eq!(stripes, vec![0, 1], "a 2-part holder pushes one per stripe");
+    }
+    assert!(most_pushed_in_a_stripe(&balanced_plan, &coding) <= 2);
+    for stripe in 0..coding.stripes {
+        for &lost in &peers {
+            assert!(held_after_loss(&balanced_plan, &coding, stripe, &[lost]) >= coding.k);
+        }
+    }
+}
+
 /// decision-21: `transfer = max(t_last − t_sent − min_rtt, t_last − t_first)`;
 /// `bw` is the larger of the samples' recency-weighted rate and `rate_in`,
 /// and one fast response lifts the pull cap.
@@ -6003,6 +6081,11 @@ fn decision21_rate_samples_set_bw_and_lift_the_pull_cap() {
         ReleaseReason::Refused,
         &states,
     );
+    assert!(
+        granted_slots(&s, peer).is_empty(),
+        "a refusal must not immediately repeat the grant"
+    );
+    let s = tick(&mut table, t0, &states);
     assert_eq!(
         granted_slots(&s, peer).len(),
         20,
@@ -8905,4 +8988,231 @@ fn plan14_throttled_nodes_stay_out_of_pulls_without_late_storm() {
         late <= healthy.len(),
         "no WantLate storm: {late} late pulls"
     );
+}
+
+/// Plan 17 Commit 1A: `Spread` prices holder aggregate egress from
+/// `HOLDER_EGRESS_BYTES_PER_SEC` penalized by excess loss and misses rather
+/// than noisy single-connection `rate_in`, keeping equal-RTT healthy holders
+/// balanced and logging the effective holder egress rate in `HolderPlan`.
+#[test]
+fn spread_ignores_noisy_single_stream_rate_in_and_penalizes_excess_loss() {
+    use super::{
+        config::HolderPolicy,
+        paths::HOLDER_EGRESS_BYTES_PER_SEC,
+        proposer::{seed_plan_with_options, SpreadOptions},
+    };
+    let now = Instant::now();
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    let mut paths = PeerPaths::new();
+    // 78 healthy peers at identical 50 ms RTT: half have noisy low single-stream
+    // `rate_in` (3 MB/s) and half have high `rate_in` (60 MB/s). One extra peer
+    // has 1.5% excess loss + 1 miss (not excluded, but penalized).
+    let degraded = peers[78];
+    for (i, &peer) in peers.iter().enumerate() {
+        let rate_in = if i % 2 == 0 { 3_000_000 } else { 60_000_000 };
+        let loss_ppm = if peer == degraded { 15_000 } else { 0 };
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(50)),
+                rate_in: Some(rate_in),
+                rate_out: Some(80_000_000),
+                loss_ppm: Some(loss_ppm),
+            },
+        );
+    }
+    paths.record_miss(degraded, now);
+    // 8 MB coding: 2 stripes of k = 61, n = 82 (164 pushed parts).
+    let coding = Profile::W2.derive_coding(122 * 65_536, 100).unwrap();
+    let plan = seed_plan_with_options(
+        &coding,
+        local,
+        &peers,
+        &paths,
+        false,
+        false,
+        HolderPolicy::Spread,
+        SpreadOptions::default(),
+    );
+    let mut low_in_pushed = 0usize;
+    let mut high_in_pushed = 0usize;
+    let mut degraded_plan = None;
+    for holder in &plan.holders {
+        if holder.peer == degraded {
+            degraded_plan = Some(*holder);
+            continue;
+        }
+        assert_eq!(
+            holder.push_rate, HOLDER_EGRESS_BYTES_PER_SEC,
+            "healthy Spread holder logs baseline aggregate egress rate"
+        );
+        // 50 ms * 2 + ~2–4 * 64 ms fanout is well under 450 ms (was 1,000–1,357 ms).
+        assert!(
+            holder.finish < Duration::from_millis(450),
+            "realistic Spread finish_ms expected, got {:?}",
+            holder.finish
+        );
+        let idx = peers.iter().position(|&p| p == holder.peer).unwrap();
+        if idx % 2 == 0 {
+            low_in_pushed += holder.pushed;
+        } else {
+            high_in_pushed += holder.pushed;
+        }
+    }
+    // Equal-RTT healthy holders split seeds evenly regardless of 20x `rate_in` noise.
+    assert!(
+        low_in_pushed.abs_diff(high_in_pushed) <= 4,
+        "noisy rate_in skewed Spread holders: low={low_in_pushed} high={high_in_pushed}"
+    );
+    let degraded_plan = degraded_plan.expect("degraded peer still eligible under cap");
+    assert!(
+        degraded_plan.push_rate < HOLDER_EGRESS_BYTES_PER_SEC,
+        "excess loss / miss lowers logged Spread push_rate: {:?}",
+        degraded_plan
+    );
+    assert!(
+        degraded_plan.pushed <= 2,
+        "penalized peer takes no more than average seeds: {:?}",
+        degraded_plan
+    );
+}
+
+#[test]
+fn retired_supplier_stays_excluded_through_repair_until_reconnect() {
+    use super::{
+        peer::PeerOutput,
+        route::{route_peer_output, PeerRoute},
+        wire::WantEndReason,
+    };
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let now = Instant::now();
+    let block_id = block::Hash([0xA3; 32]);
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let peer = node_id(2);
+    let live = [pull_state(peer)];
+    admit(&mut table, now, block_id, coding, [0xA3; 32]);
+    observe(&mut table, now, peer, 5, 10_000_000);
+    let step = announce(&mut table, now, peer, block_id, vec![0], &live);
+    assert_eq!(granted_slots(&step, peer), vec![0]);
+    let output = PeerOutput::WantCompleted {
+        want_id: 1,
+        block_id,
+        stripe: 0,
+        reason: WantEndReason::Retired,
+        unreceived_slots: vec![0],
+    };
+    let PeerRoute::Table(input) = route_peer_output(peer, 1, output, || live.to_vec()) else {
+        panic!("the table needs the retirement notice");
+    };
+    assert!(granted_slots(&table.step(now, input), peer).is_empty());
+    let repair = now + stall_base(table.paths(), &coding);
+    let step = tick(&mut table, repair, &live);
+    assert!(step
+        .events
+        .contains(&BlockEvent::RepairRound { block_id, round: 1 }));
+    assert!(granted_slots(&step, peer).is_empty());
+    let replacement = PullPeerState {
+        session_gen: 2,
+        ..live[0]
+    };
+    let step = announce(&mut table, repair, peer, block_id, vec![0], &[replacement]);
+    assert_eq!(granted_slots(&step, peer), vec![0]);
+    table.assert_invariants();
+}
+
+#[test]
+fn verified_tip_survives_a_competing_collector_or_fallback() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x22; 128], 2).unwrap();
+    let tip = block::Hash([41; 32]);
+    let other = block::Hash([42; 32]);
+    for fallback in [false, true] {
+        let mut config = BlockConfig::for_profile(Profile::TINY);
+        config.max_concurrent_blocks = 2;
+        let mut table = BlockTable::new(config);
+        table.step(
+            now,
+            BlockInput::BlockAdmittedLocal {
+                height: 1,
+                envelope: make_envelope(tip, encoded.coding, encoded.part_root, node_id(1)),
+                parts: encoded.parts.clone(),
+            },
+        );
+        table.step(
+            now,
+            BlockInput::TipHeight {
+                height: 1,
+                hash: tip,
+            },
+        );
+        admit(&mut table, now, other, encoded.coding, encoded.part_root);
+        let at = if fallback {
+            now + RECONSTRUCTION_DEADLINE
+        } else {
+            now
+        };
+        tick(&mut table, at, &[]);
+        assert_eq!(
+            table.block_phase(&other),
+            Some(if fallback {
+                BlockPhase::Fallback
+            } else {
+                BlockPhase::Collecting
+            })
+        );
+        admit_block(
+            &mut table,
+            at,
+            block::Hash([43; 32]),
+            2,
+            encoded.coding,
+            encoded.part_root,
+        );
+        assert_eq!(table.block_phase(&tip), Some(BlockPhase::Done));
+        assert_eq!(table.block_phase(&other), Some(BlockPhase::Retired));
+        table.assert_invariants();
+    }
+}
+
+#[test]
+fn compact_pull_wait_ends_on_miss_or_timeout() {
+    let now = Instant::now();
+    let peer = node_id(2);
+    let live = [pull_state(peer)];
+    let encoded = encode_body(&Profile::TINY, &[0x22; 128], 2).unwrap();
+    let id = block::Hash([41; 32]);
+    for timeout in [false, true] {
+        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+        let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
+        env.compact = Some(super::compact::Compact(
+            vec![1; super::compact::Compact::size(&encoded.coding).unwrap()].into(),
+        ));
+        let step = admit_meta(&mut table, now, env, 1, &[]);
+        let work_id = step
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
+                _ => None,
+            })
+            .unwrap();
+        observe(&mut table, now, peer, 5, 10_000_000);
+        let first = announce(&mut table, now, peer, id, vec![0], &live);
+        assert!(granted_slots(&first, peer).is_empty());
+        let step = if timeout {
+            tick(&mut table, now + Duration::from_millis(125), &live)
+        } else {
+            table.step(
+                now,
+                BlockInput::CompactDone {
+                    work_id,
+                    parts: vec![],
+                    peer_states: live.to_vec(),
+                },
+            )
+        };
+        assert_eq!(granted_slots(&step, peer), vec![0]);
+        table.assert_invariants();
+    }
 }

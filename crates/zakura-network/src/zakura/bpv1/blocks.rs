@@ -111,13 +111,21 @@ pub const META_GRACE_MAX: Duration = Duration::from_secs(1);
 pub const MAX_ADMITTING_META_COUNT: usize = 64;
 
 /// Maximum bytes held in metadata in header admission or the commitment check.
-pub const MAX_ADMITTING_META_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ADMITTING_META_BYTES: usize = if super::compact::MAX_BYTES > 65536 {
+    10 << 20
+} else {
+    8 << 20
+};
 
 /// Maximum metadata entries waiting on missing parents (`bpv1-11`).
 pub const MAX_PENDING_META_COUNT: usize = 64;
 
 /// Maximum bytes held in metadata waiting on missing parents (`bpv1-11`).
-pub const MAX_PENDING_META_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PENDING_META_BYTES: usize = if super::compact::MAX_BYTES > 65536 {
+    10 << 20
+} else {
+    8 << 20
+};
 
 /// Maximum metadata entries one peer keeps waiting on missing parents
 /// (`bpv1-11`). Header sync normally delivers a parent before its child's
@@ -417,6 +425,8 @@ pub enum ReleaseReason {
     /// deadline passed, or the peer already owes it on a live `Want`. The peer
     /// counts as tried.
     Failed,
+    /// The remote session no longer serves any stripe of this block.
+    Retired,
     /// A local refusal (parked, window full, no session took the grant).
     /// The peer never failed the slot, so it stays eligible.
     Refused,
@@ -1169,6 +1179,7 @@ impl NearbyRescue {
         coding: &Coding,
         room: &mut PullRoom,
         grants: &mut HashMap<NodeId, PlannedPull>,
+        retired: &HashSet<(NodeId, u64)>,
     ) {
         if self.nearby.is_zero()
             || (!self.takes_tail && st.repair_round == 0)
@@ -1221,10 +1232,13 @@ impl NearbyRescue {
                 }
                 // `pull_room` leaves out a peer with a full window, so a
                 // peer missing from it waits for room like one at zero.
-                let Some(&(ahead, _, _)) = room.get(&peer).filter(|room| room.1 > 0) else {
+                let Some(&(ahead, _, session)) = room.get(&peer).filter(|room| room.1 > 0) else {
                     room_waiters.push(peer);
                     continue;
                 };
+                if retired.contains(&(peer, session)) {
+                    continue;
+                }
                 let Some(arrival) = paths.arrival_with_room(&peer, ahead, part_bytes, now) else {
                     room_waiters.push(peer);
                     continue;
@@ -1696,6 +1710,7 @@ struct StripeState {
     /// the stripe still needed parts. Room freed on one of them plans the
     /// stripe again (`plan_freed`).
     waits_for_room: HashSet<NodeId>,
+    awaiting_compact: bool,
     /// Active decode or check worker job, if any.
     job: Option<(WorkId, StripeJob)>,
     /// The part buffer charges of the peer parts in `held`.
@@ -1751,6 +1766,7 @@ impl StripeState {
             announcers: (0..len).map(|_| HashSet::new()).collect(),
             tried: (0..len).map(|_| HashSet::new()).collect(),
             waits_for_room: HashSet::new(),
+            awaiting_compact: false,
             job: None,
             stored_charge: 0,
             assemblable: false,
@@ -1834,9 +1850,52 @@ impl StripeState {
     }
 }
 
+/// Fast zero-dependency hasher for 32-byte cryptographic [`NodeId`] keys and
+/// `(NodeId, u64)` session pairs inside per-step lookup maps (`PullRoom`,
+/// `owed_by_session`). Neither map is ever iterated for ordering decisions.
+#[derive(Copy, Clone, Default)]
+struct FastNodeHashBuilder;
+
+#[derive(Default)]
+struct FastNodeHasher(u64);
+
+impl std::hash::Hasher for FastNodeHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[..8]);
+            self.0 = self.0.rotate_left(5) ^ u64::from_le_bytes(word);
+        } else {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+            }
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.rotate_left(13) ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+impl std::hash::BuildHasher for FastNodeHashBuilder {
+    type Hasher = FastNodeHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastNodeHasher(0)
+    }
+}
+
 /// Each pullable peer's working `(ahead bytes, window, session_gen)`, which
 /// the pull planner updates as it grants.
-type PullRoom = HashMap<NodeId, (u64, u32, u64)>;
+type PullRoom = HashMap<NodeId, (u64, u32, u64), FastNodeHashBuilder>;
 
 /// The parts one peer session owes this node, by the table's records.
 #[derive(Copy, Clone, Debug, Default)]
@@ -1889,6 +1948,8 @@ struct ActiveBlock {
     reconstruction_deadline: Instant,
     /// Peers that sent `BlockDone`, which repair may ask for any part (decision-20).
     done_peers: HashSet<NodeId>,
+    /// Repair clears slot attempts but cannot restore a retired supplier.
+    retired_sessions: HashSet<(NodeId, u64)>,
     /// Work id of the submission in flight. `None` while `Verifying` means a
     /// retryable verdict parked the assembled block until its parent commits
     /// (`bpv1-84`).
@@ -1953,6 +2014,7 @@ impl ActiveBlock {
             repair_round: 0,
             reconstruction_deadline: now + RECONSTRUCTION_DEADLINE,
             done_peers: HashSet::new(),
+            retired_sessions: HashSet::new(),
             verify_work_id: None,
             verify_deadline: None,
             parent_hash: None,
@@ -2062,6 +2124,7 @@ impl ActiveBlock {
         self.meta.header_bytes = Vec::new();
         self.meta.compact = None;
         self.compact_work = None;
+        self.retired_sessions.clear();
         self.meta.binding.coinbase = Vec::new();
         self.meta.binding.txid_siblings = Vec::new();
         self.meta.binding.auth_siblings = Vec::new();
@@ -2705,6 +2768,15 @@ impl BlockTable {
                 reason,
                 peer_states,
             } => {
+                if reason == ReleaseReason::Retired
+                    && peer_states
+                        .iter()
+                        .any(|ps| ps.peer == peer && ps.session_gen == session_gen)
+                {
+                    if let Some(block) = self.blocks.get_mut(&block_id) {
+                        block.retired_sessions.insert((peer, session_gen));
+                    }
+                }
                 // A release frees the session's room even when the table
                 // already dropped the claim, as a repair round does.
                 let released = self.handle_release_claims(
@@ -2715,6 +2787,15 @@ impl BlockTable {
                     reason,
                     step,
                 );
+                // A local refusal frees no transport capacity. The same snapshot
+                // could grant the same slots forever. Retry on a tick or new room.
+                if reason == ReleaseReason::Refused
+                    && peer_states
+                        .iter()
+                        .any(|ps| ps.peer == peer && ps.session_gen == session_gen)
+                {
+                    return;
+                }
                 if reason == ReleaseReason::Late {
                     self.record_misses(now, step);
                 }
@@ -3674,8 +3755,9 @@ impl BlockTable {
 
     /// Frees a concurrent-block slot if every slot is taken.
     ///
-    /// Retires the lowest `Done` block, else the lowest `Fallback` block so a
-    /// stalled fallback never wedges admission. With `force`, retires the lowest
+    /// Prefer fallback entries and completed blocks other than the verified tip.
+    /// Retire a competing collector at or below the tip before dropping the
+    /// tip that peers may still need. With `force`, retire the lowest
     /// non-retired block as a last resort. Returns whether a slot is free.
     ///
     /// A peer block may assemble, so its slots also count each owed verdict,
@@ -3699,8 +3781,29 @@ impl BlockTable {
             if active.saturating_add(owed) < self.config.max_concurrent_blocks {
                 return true;
             }
-            let victim = lowest(&[BlockPhase::Done])
-                .or_else(|| lowest(&[BlockPhase::Fallback]))
+            let victim = lowest(&[BlockPhase::Fallback])
+                .or_else(|| {
+                    self.blocks
+                        .values()
+                        .filter(|b| {
+                            b.phase == BlockPhase::Done
+                                && Some(b.meta.block_id) != self.verified_hash
+                        })
+                        .min_by_key(|b| b.height)
+                        .map(|b| b.meta.block_id)
+                })
+                .or_else(|| {
+                    let tip = self.verified_hash?;
+                    self.blocks
+                        .get(&tip)
+                        .filter(|b| b.phase == BlockPhase::Done)?;
+                    self.blocks
+                        .values()
+                        .filter(|b| b.phase == BlockPhase::Collecting && b.height <= self.verified)
+                        .min_by_key(|b| b.height)
+                        .map(|b| b.meta.block_id)
+                        .or(Some(tip))
+                })
                 .or_else(|| {
                     force
                         .then(|| lowest(&[BlockPhase::Collecting, BlockPhase::Verifying]))
@@ -3931,7 +4034,7 @@ impl BlockTable {
     ) {
         // The session writes this batch behind the parts it already owes.
         let owed = self
-            .owed_by_session()
+            .owed_by_session(16)
             .get(&(peer, session_gen))
             .copied()
             .unwrap_or_default();
@@ -4024,6 +4127,7 @@ impl BlockTable {
 
         let mut replan: Vec<(block::Hash, u32)> = Vec::new();
         for (&block_id, block) in &mut self.blocks {
+            block.retired_sessions.remove(&(peer, session_gen));
             if block.phase == BlockPhase::Verifying {
                 for stripe in &mut block.stripes {
                     stripe.rescued.retain(|_, rescued| !ended(rescued.sender));
@@ -4172,8 +4276,14 @@ impl BlockTable {
                     });
                 }
                 st.claims.remove(&slot);
-                if reason != ReleaseReason::Refused {
-                    st.tried[slot as usize].insert(peer);
+                match reason {
+                    ReleaseReason::Refused => {
+                        st.waits_for_room.insert(peer);
+                    }
+                    ReleaseReason::Retired => {}
+                    ReleaseReason::Late | ReleaseReason::Failed => {
+                        st.tried[slot as usize].insert(peer);
+                    }
                 }
                 released_any = true;
             }
@@ -4231,7 +4341,7 @@ impl BlockTable {
                     .enumerate()
                     .filter(move |(_, st)| match peer {
                         Some(peer) => st.waits_for_room.contains(&peer),
-                        None => !st.waits_for_room.is_empty(),
+                        None => st.awaiting_compact || !st.waits_for_room.is_empty(),
                     })
                     // A stripe has at most `MAX_N` slots, so the index fits u32.
                     .map(move |(s_idx, _)| (block_id, s_idx as u32))
@@ -4248,9 +4358,13 @@ impl BlockTable {
     /// waits for its proof is no longer owed: its bytes crossed the link.
     /// A proof backlog keeps such parts owed, so the pull window holds back
     /// the node's own requests until its verifiers catch up.
-    fn owed_by_session(&self) -> HashMap<(NodeId, u64), Owed> {
+    fn owed_by_session(
+        &self,
+        capacity_hint: usize,
+    ) -> HashMap<(NodeId, u64), Owed, FastNodeHashBuilder> {
         let pipelined = self.config.pipeline_pulls && !self.proof_backed_up();
-        let mut owed: HashMap<(NodeId, u64), Owed> = HashMap::new();
+        let mut owed: HashMap<(NodeId, u64), Owed, FastNodeHashBuilder> =
+            HashMap::with_capacity_and_hasher(capacity_hint, FastNodeHashBuilder);
         for block in self.blocks.values() {
             let coding = block.meta.coding;
             let part_bytes = u64::from(coding.part_bytes);
@@ -4298,25 +4412,28 @@ impl BlockTable {
     /// after it drops claims and pushes, so it counts only what peers still
     /// owe.
     fn pull_room(&self, peer_states: &[PullPeerState]) -> PullRoom {
-        let owed = self.owed_by_session();
-        peer_states
-            .iter()
-            .filter(|ps| ps.can_pull)
-            .filter_map(|ps| {
-                let owed = owed
-                    .get(&(ps.peer, ps.session_gen))
-                    .copied()
-                    .unwrap_or_default();
-                let window = ps
-                    .window_remaining
-                    .min(PULL_WINDOW.saturating_sub(owed.claimed_parts));
+        let owed = self.owed_by_session(peer_states.len());
+        let mut room = HashMap::with_capacity_and_hasher(peer_states.len(), FastNodeHashBuilder);
+        for ps in peer_states {
+            if !ps.can_pull {
+                continue;
+            }
+            let owed = owed
+                .get(&(ps.peer, ps.session_gen))
+                .copied()
+                .unwrap_or_default();
+            let window = ps
+                .window_remaining
+                .min(PULL_WINDOW.saturating_sub(owed.claimed_parts));
+            if window > 0 {
                 let ahead = ps
                     .ahead_bytes
                     .max(owed.claimed_bytes)
                     .saturating_add(owed.incoming_bytes);
-                (window > 0).then_some((ps.peer, (ahead, window, ps.session_gen)))
-            })
-            .collect()
+                room.insert(ps.peer, (ahead, window, ps.session_gen));
+            }
+        }
+        room
     }
 
     /// Whether a plan of `stripe` of `block_id` could grant a pull: the
@@ -4391,13 +4508,18 @@ impl BlockTable {
         let coding = block.meta.coding;
         let part_bytes = u64::from(coding.part_bytes);
         let nearby = self.config.nearby_backup_pull_rtt;
+        // Allow the measured 92 ms rebuild to finish, but resume network
+        // pulls on the first tick past 125 ms even if the worker stalls.
+        let defer = block.compact_work.is_some()
+            && now.saturating_duration_since(block.admitted_at()) < Duration::from_millis(125);
         let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
         let seed = block.tiebreak_seed;
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
             return;
         };
         st.waits_for_room.clear();
-        if st.assemblable || st.decoding() {
+        st.awaiting_compact = defer && st.collecting();
+        if defer || st.assemblable || st.decoding() {
             return;
         }
         // decision-20: a repair round may also ask any `BlockDone` peer.
@@ -4408,7 +4530,15 @@ impl BlockTable {
         };
         done_peers.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         let mut grants: HashMap<NodeId, PlannedPull> = HashMap::new();
-        rescue.take_distant_tail(now, &self.paths, st, &coding, room, &mut grants);
+        rescue.take_distant_tail(
+            now,
+            &self.paths,
+            st,
+            &coding,
+            room,
+            &mut grants,
+            &block.retired_sessions,
+        );
         let already = st.held_count.saturating_add(st.pending_count());
         let mut needed = coding.k.saturating_sub(already);
 
@@ -4436,8 +4566,8 @@ impl BlockTable {
                         continue;
                     }
                     let Some((arrival, rank)) = *ranks.entry(peer).or_insert_with(|| {
-                        let &(ahead, window, _) = room.get(&peer)?;
-                        if window == 0 {
+                        let &(ahead, window, session) = room.get(&peer)?;
+                        if window == 0 || block.retired_sessions.contains(&(peer, session)) {
                             return None;
                         }
                         let arrival = self
@@ -4500,7 +4630,12 @@ impl BlockTable {
                         .iter()
                         .chain(done_peers.iter())
                         .chain(rescue.done_sources(slot, coding.k, announcers))
-                        .filter(|peer| !tried.contains(*peer)),
+                        .filter(|peer| {
+                            !tried.contains(*peer)
+                                && !room.get(*peer).is_some_and(|&(_, _, session)| {
+                                    block.retired_sessions.contains(&(**peer, session))
+                                })
+                        }),
                 );
             }
         }
@@ -4560,6 +4695,7 @@ impl BlockTable {
         let Some((block_id, _)) = self.compact_jobs.remove(&work_id) else {
             return;
         };
+        tracing::info!(%block_id, verified = parts.len(), "compact_reconstruction");
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
@@ -4567,7 +4703,7 @@ impl BlockTable {
             return;
         }
         block.compact_work = None;
-        if block.phase != BlockPhase::Collecting || parts.is_empty() {
+        if block.phase != BlockPhase::Collecting {
             return;
         }
         let coding = block.meta.coding;
@@ -4576,7 +4712,7 @@ impl BlockTable {
             .config
             .part_buffer_bytes
             .saturating_sub(self.part_buffer_bytes());
-        let mut affected = Vec::new();
+        let before = room;
         for part in parts {
             if room < charge {
                 break;
@@ -4596,20 +4732,12 @@ impl BlockTable {
                 continue;
             }
             room -= charge;
-            if let Some(stripe) =
-                self.handle_insert_part(now, block_id, part, Delivery::Local { charge }, step)
-            {
-                if affected.last() != Some(&stripe) {
-                    affected.push(stripe);
-                }
-            }
+            self.handle_insert_part(now, block_id, part, Delivery::Local { charge }, step);
         }
-        if !affected.is_empty() {
-            let mut room = self.pull_room(peer_states);
-            for stripe in affected {
-                self.plan_stripe(now, block_id, stripe, &mut room, step);
-            }
-        }
+        tracing::info!(%block_id, installed = (before - room) / charge, stripes = coding.stripes, "compact_install");
+        // A complete miss still needs to restart every deferred stripe.
+        let stripes: Vec<_> = (0..coding.stripes).collect();
+        self.plan_stripes(now, block_id, &stripes, peer_states, step);
     }
 
     /// Stores a delivered part. Returns the part's stripe when it still
@@ -4706,11 +4834,19 @@ impl BlockTable {
 
             // bpv1-71: a pushed seed goes on from whichever source delivered
             // it first; no other part ever does.
-            step.outputs.push(BlockOutput::PartReady {
-                block_id,
-                indices: vec![index],
-                push: st.pushed.contains(&slot),
-            });
+            let push = st.pushed.contains(&slot);
+            match step.outputs.last_mut() {
+                Some(BlockOutput::PartReady {
+                    block_id: previous,
+                    indices,
+                    push: previous_push,
+                }) if *previous == block_id && *previous_push == push => indices.push(index),
+                _ => step.outputs.push(BlockOutput::PartReady {
+                    block_id,
+                    indices: vec![index],
+                    push,
+                }),
+            }
 
             if st.held_count == coding.k && st.job.is_none() {
                 st.claims.clear();

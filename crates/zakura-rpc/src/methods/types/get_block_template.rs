@@ -626,11 +626,12 @@ impl BlockTemplateResponse {
                 // Selection already reserved the commitment output, so the block stays within
                 // `MAX_BLOCK_BYTES` whatever the proposer returns.
                 let bpv1_commitment = bpv1_proposer.and_then(|proposer| {
-                    bpv1_template_commitment(
+                    bpv1_template_commitment_from_templates(
                         proposer.as_ref(),
                         chain_info.chain_history_root,
                         height,
                         &mempool_txs,
+                        &mempool_tx_templates,
                     )
                 });
                 // ZIP 234 derives the subsidy from the money reserve after the parent, which
@@ -699,7 +700,7 @@ impl BlockTemplateResponse {
 
             sigop_limit: MAX_BLOCK_SIGOPS,
 
-            size_limit: MAX_BLOCK_BYTES,
+            size_limit: miner_params.max_template_bytes(),
 
             cur_time: chain_info.cur_time,
 
@@ -724,6 +725,35 @@ pub(crate) struct PrecomputedCoinbase {
     /// The BPv1 commitment payload the coinbase carries, if any.
     pub(crate) bpv1_commitment:
         Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]>,
+}
+
+/// Prepares the BPv1 commitment payload using already-serialized [`TransactionTemplate`] bytes
+/// so large templates avoid re-serializing every transaction a second time.
+pub(crate) fn bpv1_template_commitment_from_templates(
+    proposer: &dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook,
+    light_client_root: Option<block::ChainHistoryMmrRootHash>,
+    height: block::Height,
+    body: &[VerifiedUnminedTx],
+    templates: &[TransactionTemplate<amount::NonNegative>],
+) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
+    debug_assert_eq!(body.len(), templates.len());
+    let light_client_root: [u8; 32] = light_client_root?.into();
+    let total_bytes: usize = templates.iter().map(|t| t.data.as_ref().len()).sum();
+    let mut after_coinbase = Vec::with_capacity(body.len());
+    let mut body_after_coinbase = Vec::with_capacity(total_bytes);
+    let mut lengths = Vec::with_capacity(body.len());
+    for (tx, template) in body.iter().zip(templates) {
+        lengths.push(u32::try_from(template.data.as_ref().len()).ok()?);
+        after_coinbase.push(tx.transaction.id());
+        body_after_coinbase.extend_from_slice(template.data.as_ref());
+    }
+    proposer.prepare_template_with_lengths(
+        light_client_root,
+        height,
+        &after_coinbase,
+        &lengths,
+        &body_after_coinbase,
+    )
 }
 
 /// Prepares the BPv1 commitment payload for a template at `height` whose transactions after
@@ -811,6 +841,18 @@ pub struct MinerParams {
 
     /// The shielded pool freezes. No block template has a component in a frozen pool.
     shielded_pool_freezes: ShieldedPoolFreezes,
+    /// The most serialized bytes a template fills, at most [`MAX_BLOCK_BYTES`].
+    max_template_bytes: u64,
+}
+
+/// The most serialized bytes a template fills, given `configured`
+/// `mining.max_template_bytes`. Only a `ZAKURA_LARGE_BLOCK_EXPERIMENT` build
+/// (`experiment`) honors it, and never above [`MAX_BLOCK_BYTES`].
+pub(crate) fn template_bytes_limit(configured: Option<u64>, experiment: bool) -> u64 {
+    match configured {
+        Some(bytes) if experiment => bytes.min(MAX_BLOCK_BYTES),
+        _ => MAX_BLOCK_BYTES,
+    }
 }
 
 /// Builds the coinbase input data for a block Zakura constructs.
@@ -861,6 +903,10 @@ impl MinerParams {
             mesh_commitment: None,
             ironwood_rewards: true,
             shielded_pool_freezes: ShieldedPoolFreezes::builtin(net),
+            max_template_bytes: template_bytes_limit(
+                conf.max_template_bytes,
+                option_env!("ZAKURA_LARGE_BLOCK_EXPERIMENT").is_some(),
+            ),
         })
     }
 
@@ -877,6 +923,11 @@ impl MinerParams {
     /// Returns the miner memo.
     pub fn memo(&self) -> Option<&MemoBytes> {
         self.memo.as_ref()
+    }
+
+    /// Returns the most serialized bytes a template fills.
+    pub fn max_template_bytes(&self) -> u64 {
+        self.max_template_bytes
     }
 
     /// Returns the gateway every coinbase names, if the miner announces one.
@@ -937,6 +988,7 @@ impl From<MinerAddress> for MinerParams {
             mesh_commitment: None,
             ironwood_rewards: true,
             shielded_pool_freezes: ShieldedPoolFreezes::default(),
+            max_template_bytes: MAX_BLOCK_BYTES,
         }
     }
 }

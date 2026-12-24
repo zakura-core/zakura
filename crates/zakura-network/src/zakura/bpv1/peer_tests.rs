@@ -3164,3 +3164,24 @@ fn copies_start_before_a_slower_neighbours_seeds_finish() {
         assert!(mesh.verified(node, &block_id), "node {node} assembled");
     }
 }
+
+#[test]
+fn queued_grant_after_stripe_completion_sends_no_want() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x33; 32]);
+    let mut peer = tiny_session(block_id, now);
+    peer.step(
+        now,
+        PeerInput::LocalStripeDone {
+            block_id,
+            stripe: 0,
+        },
+    );
+    let step = peer.step(now, pull(block_id, 0, &[0], now));
+    assert!(sent_want(&step).is_none());
+    assert_eq!(peer.live_wants_out(), 0);
+    assert!(step
+        .outputs
+        .iter()
+        .any(|o| matches!(o, PeerOutput::ReleaseClaims { .. })));
+}

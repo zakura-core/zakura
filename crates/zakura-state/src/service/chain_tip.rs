@@ -342,7 +342,28 @@ impl ChainTipSender {
 
         let tip = new_tip.as_ref().map(|tip| (tip.hash, tip.height));
         if needs_update {
-            let _ = self.sender.send(new_tip);
+            let observation = new_tip
+                .as_ref()
+                .map(|b| (b.height.0, b.hash, b.previous_block_hash));
+            static BEGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let epoch = BEGIN.get_or_init(std::time::Instant::now);
+            if self.sender.send(new_tip).is_ok() {
+                let utc = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let mono = epoch.elapsed().as_nanos();
+                if let Some((height, hash, parent)) = observation {
+                    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let previous = active_hash.map(|h| h.to_string()).unwrap_or_default();
+                    let node = std::env::var("TIP_NODE").unwrap_or_default();
+                    eprintln!(
+                        "TIP90 {node} {} {seq} {utc} {mono} {height} {hash} {parent} {previous}",
+                        std::process::id()
+                    );
+                }
+            }
         }
         if let Some(announcements) = &self.announcements {
             announcements.publish(tip, committed);
@@ -582,10 +603,11 @@ impl ChainTipChange {
     /// If a lot of blocks are committed at the same time,
     /// the change will skip some blocks, and return a [`Reset`].
     #[instrument(
+        level = "trace",
         skip(self),
         fields(
             last_change_hash = ?self.last_change_hash,
-            network = ?self.network,
+            network = %self.network,
         ))]
     pub async fn wait_for_tip_change(&mut self) -> Result<TipAction, watch::error::RecvError> {
         let block = self.tip_block_change().await?;
@@ -610,7 +632,7 @@ impl ChainTipChange {
         skip(self),
         fields(
             last_change_hash = ?self.last_change_hash,
-            network = ?self.network,
+            network = %self.network,
         ))]
     pub fn last_tip_change(&mut self) -> Option<TipAction> {
         let block = self.latest_chain_tip.with_chain_tip_block(|block| {

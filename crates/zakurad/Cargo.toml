@@ -151,6 +151,7 @@ zakura-checkpoints = [
 ]
 
 [dependencies]
+zpq-blake2-160 = { path = "../../../bonsai.scale12", features = ["simd"] }
 zakura-chain = { path = "../zakura-chain", version = "18.0.0" }
 zakura-consensus = { path = "../zakura-consensus", version = "22.0.0" }
 zakura-header-chain = { path = "../zakura-header-chain", version = "7.0.0" }

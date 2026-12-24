@@ -33,7 +33,10 @@ use thiserror::Error;
 
 use zakura_chain::{
     block::Height,
-    transaction::{self, zip317, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
+    transaction::{
+        self, zip317, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx,
+        MEMPOOL_TRANSACTION_COST_THRESHOLD,
+    },
     transparent,
 };
 use zakura_node_services::mempool::{port::RemovalReason, TransactionDependencies};
@@ -515,6 +518,51 @@ impl<E: Clone> Storage<E> {
     /// data-carrier limit and refused shielded pools. See [`standardness`].
     pub fn standardness(&self, tx: &VerifiedUnminedTx) -> Result<(), NonStandardTransactionError> {
         standardness(tx, self.max_datacarrier_bytes, &self.reject_shielded_pools)
+    }
+
+    /// Returns `true` when `tx` is a non-coinbase v7 transaction whose stated
+    /// fee cannot beat the cheapest pooled eviction candidate while the pool
+    /// would overflow its cost limit, updating the eviction floor metric and
+    /// below-eviction-cost counter.
+    ///
+    /// Because v7 transactions carry their stated fee explicitly in
+    /// `v7_fields.value_deltas.fee` and ancestor packages can only lower a
+    /// newcomer's eviction score, any transaction rejected here is guaranteed
+    /// to fail [`Self::make_room`] with
+    /// [`ExactTipRejectionError::BelowEvictionCost`]. Rejecting it before
+    /// verification avoids running expensive signature checks on the shared
+    /// Rayon pool during a full-mempool flood.
+    pub(crate) fn reject_below_eviction_cost_before_verify(&mut self, tx: &UnminedTx) -> bool {
+        let Some(fields) = tx.transaction().v7_fields() else {
+            return false;
+        };
+        if fields.coinbase.is_some() {
+            return false;
+        }
+        // Valid non-coinbase v7 transactions store `-miner_fee` (<= 0). Leave
+        // positive fee deltas to full verification so they receive their
+        // consensus rejection and misbehavior score.
+        let fee_delta = fields.value_deltas.fee.zatoshis();
+        if fee_delta > 0 {
+            return false;
+        }
+        let fee = fee_delta.unsigned_abs();
+        let cost = u64::try_from(tx.size())
+            .expect("transaction size fits in u64")
+            .max(MEMPOOL_TRANSACTION_COST_THRESHOLD);
+        if self.verified.total_cost().saturating_add(cost) <= self.tx_cost_limit {
+            return false;
+        }
+        let Some(cheapest) = self.verified.cheapest_eviction_score() else {
+            return false;
+        };
+        let incoming = eviction_cost::EvictionCost::new(fee, cost);
+        if incoming.exceeds_by_increment(cheapest) {
+            return false;
+        }
+        self.eviction_cost_floor = cheapest.zat_per_threshold_cost() + zip317::MARGINAL_FEE as f64;
+        self.below_eviction_cost = self.below_eviction_cost.saturating_add(1);
+        true
     }
 
     /// Evicts the packages that `tx` must replace to fit under the mempool cost limit.

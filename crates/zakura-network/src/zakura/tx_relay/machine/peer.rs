@@ -702,6 +702,10 @@ impl PendingSet {
         }
     }
 
+    pub(crate) fn has_ready(&self, now: Time) -> bool {
+        self.ready.first_key_value().is_some_and(|((at, _), _)| *at <= now)
+    }
+
     /// The filed entries, first in line first.
     pub(crate) fn ready(&self) -> impl Iterator<Item = (ReadyKey, Pending)> + '_ {
         self.ready.iter().map(|(key, id)| {

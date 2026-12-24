@@ -193,14 +193,17 @@ pub fn proposal_block_from_template(
         .time_from_template(template)
         .into();
 
-    let mut transactions = vec![ZcashDeserialize::zcash_deserialize_from_slice(
+    let mut transactions = Vec::with_capacity(1 + tx_templates.len());
+    transactions.push(ZcashDeserialize::zcash_deserialize_from_slice(
         &mut coinbase_txn.data.as_ref(),
-    )?];
+    )?);
 
     for tx_template in tx_templates {
-        transactions.push(ZcashDeserialize::zcash_deserialize_from_slice(
-            &mut tx_template.data.as_ref(),
-        )?);
+        let tx = match tx_template.cached_transaction() {
+            Some(tx) => tx,
+            None => ZcashDeserialize::zcash_deserialize_from_slice(&mut tx_template.data.as_ref())?,
+        };
+        transactions.push(tx);
     }
 
     let commitment_bytes = match NetworkUpgrade::current(net, height) {

@@ -69,7 +69,7 @@ proptest! {
 
         prop_assert_eq!(&plain, &format!("\"{}\"", hex::encode(&data.0)));
         prop_assert_eq!(
-            response.as_json().get(),
+            response.as_str(),
             format!(r#"{{"jsonrpc":"2.0","id":1,"result":{plain}}}"#)
         );
     }

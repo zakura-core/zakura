@@ -113,7 +113,9 @@ pub(crate) mod types;
 
 use hex_data::HexData;
 use trees::{GetSubtreesByIndexResponse, GetTreestateResponse, SubtreeRpcData};
-use types::get_block_template::prepared_candidates::ResolvePreparedCandidateError;
+use types::get_block_template::prepared_candidates::{
+    serialized_transactions_from_template, ResolvePreparedCandidateError,
+};
 
 use types::{
     chain_tips::{self, GetChainTipsResponse},
@@ -1428,12 +1430,15 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
 
     match outcome {
         Ok(Preparation::Prepared(block)) => {
-            gbt.prepared_candidates().insert(
-                block,
-                &work_id,
-                zakura_consensus::PreparedCandidateSource::ServerTemplate,
-                network,
-            );
+            let transaction_bytes = serialized_transactions_from_template(template);
+            gbt.prepared_candidates()
+                .insert_with_serialized_transactions(
+                    block,
+                    transaction_bytes,
+                    &work_id,
+                    zakura_consensus::PreparedCandidateSource::ServerTemplate,
+                    network,
+                );
             gbt.template_rejections
                 .send_if_modified(|state| state.mark_prepared(parent, &work_id));
         }
@@ -1836,6 +1841,11 @@ where
         }
 
         if !state.needs_fallback() {
+            if let Ok(block) = proposal_block_from_template(&template, None, &self.network) {
+                self.gbt
+                    .prepared_candidates()
+                    .remember_template(template.work_id(), Arc::new(block));
+            }
             self.prepare_template_in_background(&template);
             // A rejection can land between the snapshot above and this point, which would leave
             // this brand-new work withdrawn the moment it reaches the miner. Recover instead.
@@ -1983,12 +1993,16 @@ where
 
         let error = match preparation {
             Preparation::Prepared(block) => {
-                self.gbt.prepared_candidates().insert(
-                    block,
-                    template.work_id(),
-                    zakura_consensus::PreparedCandidateSource::ServerTemplate,
-                    &self.network,
-                );
+                let transaction_bytes = serialized_transactions_from_template(&template);
+                self.gbt
+                    .prepared_candidates()
+                    .insert_with_serialized_transactions(
+                        block,
+                        transaction_bytes,
+                        template.work_id(),
+                        zakura_consensus::PreparedCandidateSource::ServerTemplate,
+                        &self.network,
+                    );
                 return Ok(Some(template.into()));
             }
             Preparation::Rejected => {
@@ -2699,7 +2713,7 @@ where
 
         // Reference for the legacy error code:
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
-        let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
+        let raw_transaction_bytes = hex_data::decode(raw_transaction_hex.as_bytes())
             .map_error(server::error::LegacyCode::Deserialization)?;
         let mut raw_transaction_reader = raw_transaction_bytes.as_slice();
         let raw_transaction = Transaction::zcash_deserialize_bounded(&mut raw_transaction_reader)
@@ -4396,7 +4410,26 @@ where
         }
 
         let reconstruction_start = std::time::Instant::now();
-        let resolved = match self.gbt.prepared_candidates().resolve(&work_id, header) {
+        let cache = self.gbt.prepared_candidates();
+        let resolved = match cache.resolve(&work_id, header).or_else(|error| {
+            if error != ResolvePreparedCandidateError::StaleWork
+                || self.latest_chain_tip.best_tip_hash() != Some(header.previous_block_hash)
+            {
+                return Err(error);
+            }
+            let pending = match cache.resolve_pending(&work_id, header) {
+                // The worker can promote the template between the two lookups.
+                Err(ResolvePreparedCandidateError::StaleWork) => {
+                    return cache.resolve(&work_id, header);
+                }
+                result => result?,
+            };
+            let state = self.gbt.template_rejections.borrow();
+            if state.parent != Some(header.previous_block_hash) || state.withdrawn(&work_id) {
+                return Err(error);
+            }
+            Ok(pending)
+        }) {
             Ok(resolved) => resolved,
             Err(ResolvePreparedCandidateError::StaleWork) => {
                 metrics::counter!("mining.compact_submission.stale_work").increment(1);

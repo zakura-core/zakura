@@ -416,6 +416,9 @@ impl EnginePort {
         };
         let mut path = match ancestry(engine, target_node, finalized, locators, max_depth)? {
             Ancestry::Path(path) => path,
+            Ancestry::NoLocator { walked } => {
+                return Ok(AcquirePathReply::NoLocatorIntersection { walked })
+            }
             Ancestry::Pruned { walked } => return Ok(AcquirePathReply::HistoryPruned { walked }),
             Ancestry::BeyondReserve => return Ok(leases.beyond_reserve()),
         };
@@ -1363,6 +1366,11 @@ pub(crate) struct Executed {
 enum Ancestry {
     /// Target first, down to the nearest locator or the finalized anchor.
     Path(Vec<zakura_header_chain::Frontier>),
+    /// No locator is on the target's ancestry.
+    NoLocator {
+        /// Parents the walk read before it passed the lowest locator it holds.
+        walked: u32,
+    },
     /// An ancestor is missing from the retained graph.
     Pruned {
         /// Parents the walk read before it found the gap.
@@ -1373,8 +1381,10 @@ enum Ancestry {
 }
 
 /// Walks from `target` toward `finalized` until it meets a locator, as
-/// `retained_ancestry_to_nearest_locator` does, over the retained graph.
-/// `max_depth` bounds the walk for a reserve-slot lease.
+/// `retained_ancestry_to_nearest_locator` does, over the retained graph. The
+/// walk reads no parent below the lowest locator the graph holds. Nothing
+/// below the anchor exists, so the graph holds every locator this port could
+/// intersect. `max_depth` bounds the walk for a reserve-slot lease.
 fn ancestry(
     engine: &HeaderChainEngine,
     target: &zakura_header_chain::HeaderNode,
@@ -1383,12 +1393,18 @@ fn ancestry(
     max_depth: Option<u32>,
 ) -> Result<Ancestry, PortError> {
     let target_height = target.height;
+    let floor = locators
+        .iter()
+        .filter_map(|hash| engine.graph().header_node(*hash))
+        .map(|node| node.height)
+        .filter(|height| *height >= finalized.height)
+        .fold(target_height, block::Height::min);
     let mut path = vec![zakura_header_chain::Frontier::new(
         target.height,
         target.hash,
     )];
     let mut current = target;
-    while current.height > finalized.height && !locators.contains(&current.hash) {
+    while current.height > floor && !locators.contains(&current.hash) {
         if max_depth.is_some_and(|max| target_height.0.saturating_sub(current.height.0) >= max) {
             return Ok(Ancestry::BeyondReserve);
         }
@@ -1408,12 +1424,23 @@ fn ancestry(
         ));
         current = parent;
     }
-    if !locators.contains(&current.hash) && path.last().copied() != Some(finalized) {
-        return Ok(Ancestry::Pruned {
+    if locators.contains(&current.hash) || path.last().copied() == Some(finalized) {
+        return Ok(Ancestry::Path(path));
+    }
+    // The walk stopped at `floor` above the anchor. A walk to the anchor would
+    // meet no locator below `floor`, and it would pass the reserve if the
+    // anchor is deeper.
+    if current.height > finalized.height {
+        if max_depth.is_some_and(|max| target_height.0.saturating_sub(finalized.height.0) > max) {
+            return Ok(Ancestry::BeyondReserve);
+        }
+        return Ok(Ancestry::NoLocator {
             walked: walked(&path),
         });
     }
-    Ok(Ancestry::Path(path))
+    Ok(Ancestry::Pruned {
+        walked: walked(&path),
+    })
 }
 
 /// The parents a target-first `path` holds, as `serving_snapshot::walked`

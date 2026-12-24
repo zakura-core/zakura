@@ -488,3 +488,80 @@ fn a_spender_replaced_in_one_step_keeps_its_outpoint_spent() {
         assert!(after.transaction(&mined(&a)).is_none());
     }
 }
+
+#[test]
+fn publish_batches_in_place_reuses_unshared_snapshot_and_cows_for_readers() {
+    use std::sync::Arc;
+
+    let tip = ChainTip {
+        hash: zakura_chain::block::Hash([0; 32]),
+        height: Height(100),
+    };
+    let mined = |tx: &zakura_chain::transaction::VerifiedUnminedTx| tx.transaction.id().mined_id();
+    let (a, b, c) = (
+        spending_until(1, 1_000_000),
+        spending_until(2, 1_000_001),
+        spending_until(3, 1_000_002),
+    );
+    let (handle, inbox) = super::pool_port();
+    inbox.publish([Change::Added(a.transaction.id())], |last_change| {
+        PoolSnapshot::new(
+            tip,
+            last_change,
+            vec![a.clone()],
+            TransactionDependencies::default(),
+        )
+    });
+    let initial_ptr = Arc::as_ptr(&inbox.published().expect("published"));
+
+    // No external reader holds the snapshot, so `publish_batches_in_place`
+    // mutates the `Arc<PoolSnapshot>` in place without cloning its maps.
+    let pool_ab = [a.clone(), b.clone()];
+    inbox.publish_batches_in_place(
+        [[Change::Added(b.transaction.id())]],
+        |slot, last_change| {
+            let snapshot = slot.as_mut().expect("snapshot already published");
+            Arc::make_mut(snapshot).apply_changes(
+                tip,
+                last_change,
+                &[Change::Added(b.transaction.id())],
+                |id| pool_ab.iter().find(|tx| mined(tx) == *id),
+                vec![mined(&a), mined(&b)],
+                TransactionDependencies::default(),
+            );
+        },
+    );
+    let reader_snapshot = handle.snapshot().expect("snapshot published");
+    assert_eq!(
+        Arc::as_ptr(&reader_snapshot),
+        initial_ptr,
+        "unshared snapshot must update in place without reallocating"
+    );
+    assert!(reader_snapshot.spends(&outpoint(1)) && reader_snapshot.spends(&outpoint(2)));
+
+    // Now a reader holds `reader_snapshot`: the next in-place publish must
+    // copy-on-write so `reader_snapshot` stays immutable.
+    let pool_bc = [b.clone(), c.clone()];
+    let changes = [
+        Change::Removed {
+            id: a.transaction.id(),
+            reason: super::RemovalReason::Evicted,
+        },
+        Change::Added(c.transaction.id()),
+    ];
+    inbox.publish_batches_in_place([changes], |slot, last_change| {
+        let snapshot = slot.as_mut().expect("snapshot already published");
+        Arc::make_mut(snapshot).apply_changes(
+            tip,
+            last_change,
+            &changes,
+            |id| pool_bc.iter().find(|tx| mined(tx) == *id),
+            vec![mined(&b), mined(&c)],
+            TransactionDependencies::default(),
+        );
+    });
+    let latest = handle.snapshot().expect("latest snapshot");
+    assert_ne!(Arc::as_ptr(&latest), Arc::as_ptr(&reader_snapshot));
+    assert!(reader_snapshot.spends(&outpoint(1)) && !reader_snapshot.spends(&outpoint(3)));
+    assert!(!latest.spends(&outpoint(1)) && latest.spends(&outpoint(3)));
+}

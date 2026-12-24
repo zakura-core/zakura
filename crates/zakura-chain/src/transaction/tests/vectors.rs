@@ -807,7 +807,7 @@ fn deserialize_large_transaction() {
     assert!(matches!(
         Transaction::zcash_deserialize_bounded(&mut input),
         Err(SerializationError::Parse(
-            "transaction is larger than MAX_BLOCK_BYTES"
+            "transaction exceeds the byte limit"
         ))
     ));
     assert_eq!(input.len(), tx_data.len(), "nothing should be parsed");

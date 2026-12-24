@@ -1480,6 +1480,15 @@ impl Default for Parameters {
     }
 }
 
+/// The default Testnet parameters, which `is_default_testnet` compares against.
+///
+/// Built once: `Network`'s `Debug` output and consensus checks such as block
+/// subsidy validation ask whether a network is the default Testnet on hot paths.
+fn default_testnet() -> &'static Parameters {
+    static DEFAULT_TESTNET: OnceLock<Parameters> = OnceLock::new();
+    DEFAULT_TESTNET.get_or_init(Parameters::default)
+}
+
 /// The default Regtest parameters, which `is_regtest` compares against.
 ///
 /// Built once: network-kind checks run on hot paths such as address encoding.
@@ -1572,7 +1581,7 @@ impl Parameters {
 
     /// Returns true if the instance of [`Parameters`] represents the default public Testnet.
     pub fn is_default_testnet(&self) -> bool {
-        self == &Self::default()
+        self == default_testnet()
     }
 
     /// Returns true if the instance of [`Parameters`] represents Regtest.

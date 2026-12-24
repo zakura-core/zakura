@@ -4020,6 +4020,7 @@ async fn zip234_mining_rpcs_include_the_reissuance_bonus() {
                     miner_mesh: false,
                     miner_mesh_gateways: Vec::new(),
                     miner_mesh_template_nodes: Vec::new(),
+                    max_template_bytes: None,
                 },
                 Default::default(),
                 "0.0.1",
@@ -4611,6 +4612,7 @@ async fn gbt_with(net: Network, addr: ZcashAddress) {
         miner_mesh: false,
         miner_mesh_gateways: Vec::new(),
         miner_mesh_template_nodes: Vec::new(),
+        max_template_bytes: None,
     };
 
     // nu5 block height
@@ -5855,6 +5857,7 @@ async fn rpc_getdifficulty() {
         miner_mesh: false,
         miner_mesh_gateways: Vec::new(),
         miner_mesh_template_nodes: Vec::new(),
+        max_template_bytes: None,
     };
 
     // nu5 block height

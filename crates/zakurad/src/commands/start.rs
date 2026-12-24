@@ -802,6 +802,34 @@ impl StartCmd {
     ) -> Result<(), Report> {
         check_tcp_slow_start_after_idle();
 
+        let block_cap = zakura_chain::block::MAX_BLOCK_BYTES;
+        if block_cap > 2_000_000 || option_env!("ZAKURA_LARGE_BLOCK_EXPERIMENT").is_some() {
+            let network = &config.network.network;
+            if !matches!(network, zakura_chain::parameters::Network::Testnet(params)
+                if matches!(params.network_name(), "Kresko_large_b32_C" | "Kresko_large_b64_C" | "Kresko_large_b128_C")
+                    && !params.is_default_testnet()
+                    && !params.is_regtest())
+                || network.magic()
+                    == zakura_chain::parameters::Network::new_default_testnet().magic()
+            {
+                return Err(eyre!(
+                    "the {block_cap}-byte build requires a configured Kresko_large_ test network"
+                ));
+            }
+            if config.network.p2p_stack != zakura_network::P2pStack::Zakura {
+                return Err(eyre!(
+                    "the {block_cap}-byte build requires the Zakura P2P stack"
+                ));
+            }
+            if config
+                .rpc
+                .listen_addr
+                .is_some_and(|address| !address.ip().is_loopback())
+            {
+                return Err(eyre!("the large-block experiment requires loopback RPC"));
+            }
+        }
+
         let is_regtest = config.network.network.is_regtest();
 
         let config = if is_regtest {

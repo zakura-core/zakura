@@ -258,7 +258,7 @@ fn untrusted_blocks_and_transactions_over_the_size_limit_are_rejected_before_par
     assert!(matches!(
         Transaction::zcash_deserialize_bounded(&mut input),
         Err(SerializationError::Parse(
-            "transaction is larger than MAX_BLOCK_BYTES"
+            "transaction exceeds the byte limit"
         ))
     ));
     assert_eq!(input.len(), data.len());
@@ -271,8 +271,7 @@ fn untrusted_blocks_and_transactions_over_the_size_limit_are_rejected_before_par
         assert!(!matches!(
             result,
             Err(SerializationError::Parse(
-                "block is larger than MAX_BLOCK_BYTES"
-                    | "transaction is larger than MAX_BLOCK_BYTES"
+                "block is larger than MAX_BLOCK_BYTES" | "transaction exceeds the byte limit"
             ))
         ));
     }

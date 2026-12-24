@@ -194,14 +194,19 @@ fn a_fork_and_an_empty_path_are_served() {
 /// the path, a scope for another target, and out-of-bounds counts.
 #[test]
 fn bad_requests_are_refused() {
-    let (port, main, _) = chain();
+    let (port, main, fork) = chain();
     assert_eq!(
         acquire(&port, peer(1), block::Hash([0xee; 32]), vec![main[0].hash]).expect("runs"),
         AcquirePathReply::TargetNotRetained { walked: 0 }
     );
     assert_eq!(
         acquire(&port, peer(1), main[4].hash, vec![block::Hash([0xee; 32])]).expect("runs"),
-        AcquirePathReply::NoLocatorIntersection { walked: 5 }
+        AcquirePathReply::NoLocatorIntersection { walked: 0 }
+    );
+    // The walk rules out a side-branch locator at its height, above the anchor.
+    assert_eq!(
+        acquire(&port, peer(1), main[4].hash, vec![fork[1].hash]).expect("runs"),
+        AcquirePathReply::NoLocatorIntersection { walked: 1 }
     );
     let mut scoped = AcquirePath {
         source: peer(1),

@@ -244,11 +244,17 @@ pub const CONTROL_RECEIVE_BYTES: u64 = if DERIVED_CONTROL_RECEIVE_BYTES > MIN_QU
 /// admitted.
 pub const HANDSHAKE_SEND_WINDOW_BYTES: u64 = MIN_QUIC_WINDOW_BYTES;
 
-/// Base send window for an admitted connection: the largest native frame
-/// (`MAX_BS_FRAME_BYTES`), which also holds every part of one largest BPv1
-/// block ([`super::bpv1::block_push_bytes`]), so propagation never needs to
-/// lease window growth to send one block.
-pub const BASE_SEND_WINDOW_BYTES: u64 = super::MAX_BS_FRAME_BYTES as u64;
+/// The transport and memory planner use the same base window. A private
+/// 4 MB block needs room for 86 coded frames of up to 64 KiB plus proofs.
+pub const BASE_SEND_WINDOW_BYTES: u64 = if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 {
+    176 * 1024 * 1024
+} else if zakura_chain::block::MAX_BLOCK_BYTES == 32_000_000 {
+    44 * 1024 * 1024
+} else if zakura_chain::block::MAX_BLOCK_BYTES == 4_000_000 {
+    6 * 1024 * 1024
+} else {
+    super::MAX_BS_FRAME_BYTES as u64
+};
 
 /// A paused stream may consume at most half the connection receive window,
 /// leaving credit for another service stream.
@@ -7543,9 +7549,9 @@ async fn persistent_stream_worker_with_policy(
                             // Encode before the request claim, so a frame that
                             // doesn't fit starts no exchange and its session can
                             // retire without closing the connection.
-                            result = queued_frame.encode_and_write_with(
-                                |frame| encode_ordered_frame(
-                                    frame, context.limits, context.outbound_frame_cap,
+                            result = queued_frame.encode_outbound_and_write_with(
+                                |outbound| encode_outbound_ordered_frame(
+                                    outbound, context.limits, context.outbound_frame_cap,
                                 ),
                                 |encoded| async {
                                 let result = sim_arg!(write_encoded_ordered_frame(
@@ -8372,9 +8378,47 @@ async fn write_ordered_frame(
 
 /// An ordered-stream frame encoded under its stream's frame cap.
 struct EncodedOrderedFrame {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     #[cfg(any(test, zakura_sim))]
     message_type: u16,
+}
+
+/// Encodes one ordered-stream outbound frame (or validates a pre-encoded shared
+/// [`Bytes`] frame without copying).
+fn encode_outbound_ordered_frame(
+    outbound: super::transport::OutboundFrame,
+    limits: ZakuraConnectionLimits,
+    max_frame_bytes: u32,
+) -> Result<EncodedOrderedFrame, BoxError> {
+    match outbound {
+        super::transport::OutboundFrame::Frame(frame) => {
+            encode_ordered_frame(frame, limits, max_frame_bytes)
+        }
+        super::transport::OutboundFrame::PreEncoded(pre) => {
+            if pre.payload_len > limits.max_message_bytes as usize {
+                return Err(OrderedFrameEncodeError::OverMessageCap {
+                    payload_len: pre.payload_len,
+                    max_message_bytes: limits.max_message_bytes,
+                }
+                .into());
+            }
+            let max_payload = (max_frame_bytes as usize).saturating_sub(FRAME_HEADER_BYTES);
+            if pre.payload_len > max_payload || pre.bytes.len() > max_frame_bytes as usize {
+                return Err(OrderedFrameEncodeError::Encode(
+                    ZakuraProtocolError::OversizedPayload {
+                        actual: pre.payload_len,
+                        max: max_payload,
+                    },
+                )
+                .into());
+            }
+            Ok(EncodedOrderedFrame {
+                bytes: pre.bytes,
+                #[cfg(any(test, zakura_sim))]
+                message_type: pre.message_type,
+            })
+        }
+    }
 }
 
 /// Encodes one ordered-stream frame, or refuses it with
@@ -8404,7 +8448,7 @@ fn encode_ordered_frame(
     // Return only the encoded bytes: the write can wait on QUIC credit, and
     // holding both copies until then doubles every queued body.
     Ok(EncodedOrderedFrame {
-        bytes,
+        bytes: Bytes::from(bytes),
         #[cfg(any(test, zakura_sim))]
         message_type: frame.message_type,
     })
@@ -8424,9 +8468,9 @@ async fn write_encoded_ordered_frame(
     #[cfg(any(test, zakura_sim))]
     let seq = tap.map(|tap| tap.write_started(message_type));
     match write_policy {
-        StreamWritePolicy::UntilCancelled => send.write_chunk(Bytes::from(frame)).await?,
+        StreamWritePolicy::UntilCancelled => send.write_chunk(frame).await?,
         StreamWritePolicy::Timeout(duration) => {
-            timeout(duration, send.write_chunk(Bytes::from(frame)))
+            timeout(duration, send.write_chunk(frame))
                 .await
                 .map_err(|_| -> BoxError { Box::new(OrderedFrameWriteTimeout) })??
         }

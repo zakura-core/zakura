@@ -190,6 +190,9 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
+    if std::env::var_os("BONSAI_PRIVATE_BATCH").is_some() {
+        return private_batch(args);
+    }
     // Cases and `--address-only` need no node, so `--testnet` picks their network.
     let offline_network = if args.testnet {
         NetworkKind::Testnet
@@ -1558,4 +1561,43 @@ mod tests {
         check_nu8_next(&info("42e13092")).unwrap();
         assert!(check_nu8_next(&info("77190ad9")).is_err());
     }
+}
+
+/// Offline private-chain fixture. The controller submits signed rows over loopback.
+fn private_batch(mut args: Args) -> Result<()> {
+    use std::io::BufRead;
+    ensure!(args.testnet && args.address_only, "use offline testnet mode");
+    let key = PqKey::from_seed(args.seed, args.profile.into());
+    let (body,lock)=key.single_key_lock()?;
+    let miner=Address::from_script_hash(NetworkKind::Testnet,OP_TRUE_SCRIPT_HASH);
+    for input in std::io::stdin().lock().lines() {
+        let line=input?;
+        let row:Value=serde_json::from_str(&line)?;
+        let outpoint=parse_outpoint(row["outpoint"].as_str().ok_or_else(||eyre!("missing outpoint"))?)
+            .map_err(|e|eyre!("{e}"))?;
+        let tx=if let Some(path)=row["reserve"].as_str(){
+            let signer=reserve::Signer::read(std::path::Path::new(path))?;
+            let address=signer.address(NetworkKind::Testnet);
+            let n:u32=field(&row,"count")?;
+            ensure!((1..=4000).contains(&n),"bad batch size");
+            let value:i64=field(&row,"amount")?;
+            let fee=5000*i64::from(n+2);
+            let change=value-args.value*i64::from(n)-fee;
+            ensure!(change>0,"insufficient value");
+            let mut tx=funding_tx(outpoint,change,args.value,n,fee,&Payee::Pq(lock),&address)?;
+            signer.sign(&mut tx,Output::new(amount(value)?,address.script()))?;
+            tx
+        } else {
+            let tier:i64=field(&row,"tier")?;
+            ensure!((0..=500).contains(&tier),"tier out of range");
+            let placeholder=single_key_unlock(&vec![0;ParameterSet::Bonsai.signature_bytes()],&body);
+            let dummy=spend_tx(outpoint,args.value,0,&placeholder,&miner)?;
+            let cost=dummy.zcash_serialize_to_vec()?.len().max(10000) as i64;
+            args.fee=Some(conventional_fee(&dummy)+tier*((400*cost+9999)/10000));
+            pq_spend(&key,&body,lock,outpoint,&args,&miner)?
+        };
+        let raw=tx.zcash_serialize_to_vec()?;
+        println!("{}",json!({"txid":tx.hash().to_string(),"raw":hex::encode(&raw),"bytes":raw.len(),"fee":args.fee}));
+    }
+    Ok(())
 }

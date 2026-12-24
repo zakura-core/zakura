@@ -47,10 +47,8 @@ impl HeaderChainAuditSnapshot<'_> {
         let Some(node) = self.get_value::<HeaderNodeDisk>(HEADER_NODE_BY_HASH, hash.0)? else {
             return Ok(None);
         };
-        if node.hash != hash
-            || node.header.hash() != hash
-            || node.header.previous_block_hash != node.parent_hash
-        {
+        // `HeaderNodeDisk::decode` already checked that the header hashes to `node.hash`.
+        if node.hash != hash || node.header.previous_block_hash != node.parent_hash {
             return Err(HeaderChainStoreError::Incoherent(
                 "retained path node key and header fields disagree",
             ));

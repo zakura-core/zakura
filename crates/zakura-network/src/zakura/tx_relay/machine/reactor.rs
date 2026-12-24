@@ -93,7 +93,7 @@ pub(crate) struct Reactor {
     /// reported it.
     rtts: HashMap<SessionId, Duration>,
     /// The deterministic source of the random places.
-    random: u64,
+    pub(in crate::zakura::tx_relay) random: u64,
     /// When the ranking is next refreshed.
     next_refresh: Option<Time>,
 }

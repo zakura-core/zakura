@@ -43,12 +43,10 @@ pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
 const REBIND_WINDOW: Duration = Duration::from_secs(60);
 /// Receive calls per wakeup before the task serves its other inputs.
 const MAX_RECVS_PER_WAKEUP: usize = 32;
-/// Datagrams or GRO batches per wakeup before the task serves its other
-/// inputs. A socket that returns one per call reaches
-/// [`MAX_RECVS_PER_WAKEUP`] first. One `recvmmsg` call returns up to 32 and
-/// saves the other 31 system calls, which cost about as much as routing the
-/// datagrams, so a wakeup routes twice as many in about the same time.
-const MAX_RECV_MESSAGES_PER_WAKEUP: usize = 64;
+/// Check elapsed time between batches. A quarter millisecond gives a busy
+/// socket several batches while limiting delay to other tasks on this worker.
+/// The call limit also bounds work when the simulator pauses its clock.
+const RECV_SLICE: Duration = Duration::from_micros(250);
 /// Endpoint events handled per wakeup.
 const MAX_EVENTS_PER_WAKEUP: usize = 64;
 /// How often the task exports its receive counters.
@@ -89,6 +87,12 @@ struct Serving {
 #[derive(Default)]
 struct RecvCounters {
     calls: u64,
+    budget_yields: u64,
+    resumes: u64,
+    resume_wait: Duration,
+    resume_max: Duration,
+    resume_over_ms: u64,
+
     datagrams: u64,
     queue_drops: u64,
     oversize_drops: u64,
@@ -113,7 +117,8 @@ pub(crate) struct EndpointTask<F: SocketFactory> {
     tasks: JoinSet<()>,
     last_rebind: Option<Instant>,
     socket_failed: bool,
-    more_to_recv: bool,
+    pub(crate) reactor: Option<Arc<crate::endpoint::EndpointReactor>>,
+    yielded_at: Option<Instant>,
     /// One buffer per message a receive call can return (`UdpIo::RECV_BATCH`).
     recv_bufs: Vec<Vec<u8>>,
     recv_metas: Vec<Option<RecvMeta>>,
@@ -164,7 +169,8 @@ impl<F: SocketFactory> EndpointTask<F> {
             tasks: JoinSet::new(),
             last_rebind: None,
             socket_failed: false,
-            more_to_recv: false,
+            reactor: None,
+            yielded_at: None,
             recv_bufs: vec![vec![0; RECV_BUFFER_BYTES]; F::Socket::RECV_BATCH.max(1)],
             recv_metas: vec![None; F::Socket::RECV_BATCH.max(1)],
             response_buf: Vec::new(),
@@ -186,7 +192,7 @@ impl<F: SocketFactory> EndpointTask<F> {
             if self.socket_failed {
                 io = None;
             }
-            let more_to_recv = self.more_to_recv;
+            let more_to_recv = self.yielded_at.is_some();
             if let Some(at) = self.close_deadline {
                 deadline
                     .as_mut()
@@ -322,6 +328,8 @@ impl<F: SocketFactory> EndpointTask<F> {
             unsent_low_watermark: config.unsent_low_watermark_bytes,
             max_bidi_streams: u64::from(self.shared.max_bidi_streams),
         };
+        // Keep protocol work and application handlers on the caller's runtime.
+        let _guard = self.reactor.as_ref().map(|r| r.application.enter());
         zakura_rt::task::spawn_named(
             "quic.connection",
             connection::run(ConnTaskParams {
@@ -378,19 +386,23 @@ impl<F: SocketFactory> EndpointTask<F> {
         let Some(io) = io_slot.as_ref() else {
             return;
         };
-        self.more_to_recv = false;
+
         let mut failure = None;
-        let mut messages = 0;
+        let started = now();
+        // Include any commands and timer work between the yield and the next receive.
+        if let Some(at) = self.yielded_at.take() {
+            let gap = started.saturating_duration_since(at);
+            self.counters.resumes += 1;
+            self.counters.resume_wait += gap;
+            self.counters.resume_max = self.counters.resume_max.max(gap);
+            self.counters.resume_over_ms += u64::from(gap >= Duration::from_millis(1));
+        }
         for _ in 0..MAX_RECVS_PER_WAKEUP {
-            if messages >= MAX_RECV_MESSAGES_PER_WAKEUP {
-                break;
-            }
             let mut bufs = std::mem::take(&mut self.recv_bufs);
             let mut metas = std::mem::take(&mut self.recv_metas);
             let result = io.try_recv_batch(&mut bufs, &mut metas);
             match result {
                 Ok(filled) => {
-                    messages += filled.max(1);
                     let mut counted = false;
                     for (buf, meta) in bufs.iter().zip(&metas).take(filled) {
                         let Some(meta) = meta else { continue };
@@ -423,7 +435,7 @@ impl<F: SocketFactory> EndpointTask<F> {
             }
             self.recv_bufs = bufs;
             self.recv_metas = metas;
-            if failure.is_some() {
+            if failure.is_some() || now().saturating_duration_since(started) >= RECV_SLICE {
                 break;
             }
         }
@@ -437,7 +449,10 @@ impl<F: SocketFactory> EndpointTask<F> {
                     *io_slot = self.socket.get();
                 }
             }
-            None => self.more_to_recv = true,
+            None => {
+                self.counters.budget_yields += 1;
+                self.yielded_at = Some(now());
+            }
         }
     }
 
@@ -589,6 +604,7 @@ impl<F: SocketFactory> EndpointTask<F> {
                             remote: raw_remote,
                             deadline: self.shared.config.handshake_timeout(),
                         });
+                        let _guard = self.reactor.as_ref().map(|r| r.application.enter());
                         self.tasks.spawn_named(
                             "quic.inbound_handshake",
                             inbound_handshake(
@@ -705,6 +721,15 @@ impl<F: SocketFactory> EndpointTask<F> {
         };
         metrics::gauge!("zakura.quic.socket.max_burst_datagrams", "family" => family)
             .set(max_burst);
+        metrics::counter!("zakura.quic.socket.recv_budget_yields")
+            .increment(counters.budget_yields);
+        metrics::counter!("zakura.quic.socket.recv_resume_count").increment(counters.resumes);
+        metrics::counter!("zakura.quic.socket.recv_resume_wait_us")
+            .increment(u64::try_from(counters.resume_wait.as_micros()).unwrap_or(u64::MAX));
+        metrics::counter!("zakura.quic.socket.recv_resume_ge_1ms")
+            .increment(counters.resume_over_ms);
+        metrics::gauge!("zakura.quic.socket.recv_resume_max_seconds", "family" => family)
+            .set(counters.resume_max.as_secs_f64());
         metrics::counter!("zakura.quic.socket.recv_calls").increment(counters.calls);
         metrics::counter!("zakura.quic.socket.datagrams_received").increment(counters.datagrams);
         metrics::counter!("zakura.quic.endpoint.queue_drops").increment(counters.queue_drops);
@@ -799,6 +824,47 @@ mod tests {
             EndpointTask::new(shared, slot, Arc::new(net), io, cmds_rx),
             cmds,
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_socket_yields_and_drains_the_remainder_without_a_new_readiness_edge() {
+        let (mut task, _cmds) = sim_task();
+        let sender = task.factory.bind("10.0.0.2:4000".parse().unwrap()).unwrap();
+        let transmit = Transmit {
+            destination: task.slot.local_addr,
+            ecn: None,
+            size: 1,
+            segment_size: None,
+            src_ip: None,
+        };
+        // Simulate batched receives large enough to cross the old 64-message limit.
+        let batch = 4;
+        task.recv_bufs
+            .resize_with(batch, || vec![0; RECV_BUFFER_BYTES]);
+        task.recv_metas.resize_with(batch, || None);
+        for _ in 0..=MAX_RECVS_PER_WAKEUP * batch {
+            sender.try_send(&transmit, &[0]).unwrap();
+        }
+        for id in task.factory.deliverable() {
+            task.factory.deliver(id).unwrap();
+        }
+        let mut io = task.socket.get();
+        task.receive(&mut io).await;
+        assert!(task.yielded_at.is_some());
+        assert_eq!(task.counters.calls, MAX_RECVS_PER_WAKEUP as u64);
+        tokio::time::advance(Duration::from_millis(3)).await;
+        task.receive(&mut io).await;
+        assert!(task.yielded_at.is_none());
+        assert_eq!(task.counters.resumes, 1);
+        assert_eq!(task.counters.resume_wait, Duration::from_millis(3));
+        assert_eq!(task.counters.resume_max, Duration::from_millis(3));
+        assert_eq!(task.counters.resume_over_ms, 1);
+        assert_eq!(task.counters.calls, MAX_RECVS_PER_WAKEUP as u64 + 1);
+        assert_eq!(task.counters.budget_yields, 1);
+        assert_eq!(
+            task.counters.datagrams,
+            (MAX_RECVS_PER_WAKEUP * batch + 1) as u64
+        );
     }
 
     /// SOCK-9: the window starts once the replacement is installed, so time

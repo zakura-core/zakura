@@ -20,7 +20,7 @@
 //! the snapshot its routine last read, and carries out the
 //! [`RelayEffect`]s. A step's effect on another session, a close or the go,
 //! is a [`NodeEffect`] the IO routes to that session, and [`Marks`] says
-//! when every session looks again. The tests compose every session's
+//! which sessions may have work. The tests compose every session's
 //! machine as one `RelayMachine`, which wakes sessions by those rules.
 //!
 //! The pool is behind effects. A reserve call goes out as
@@ -412,6 +412,12 @@ pub(crate) const PARK_COOLDOWN: Duration = Duration::from_secs(180);
 /// new one.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct SessionId(pub(crate) u64);
+
+impl SessionId {
+    pub(crate) fn wake_bit(self) -> u64 {
+        1 << (self.0 % 64)
+    }
+}
 
 /// Names one peer: its v2 peer id.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -810,12 +816,10 @@ pub(crate) enum Mail {
     Known(UnminedTxId),
 }
 
-/// Where the shared state stood before a step. Once the ring moved or
-/// claims opened up, every session looks again: any of them may hold a
-/// changed id, or may claim now.
+/// The opening count before a step lets the service distinguish a global
+/// change in capacity from changes to individual ids.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Marks {
-    ring_end: u64,
     openings: u64,
 }
 
@@ -823,15 +827,40 @@ impl Marks {
     /// The marks of `shared` now.
     pub(crate) fn of(shared: &Shared) -> Self {
         Self {
-            ring_end: shared.wanted.ring_end(),
             openings: shared.wanted.openings(),
         }
     }
 
-    /// Whether every session looks again after the step these marks came
-    /// before.
-    pub(crate) fn wake_all(self, shared: &Shared) -> bool {
-        self != Self::of(shared)
+    pub(crate) fn take_wakes(self, shared: &mut Shared) -> WakeTargets {
+        WakeTargets {
+            holders: shared.wanted.take_changed_holders(),
+            openings: shared.wanted.openings().wrapping_sub(self.openings),
+        }
+    }
+}
+
+/// Only a holder with a free window and a ready id needs a capacity wake.
+/// Other holders still need changes to their ids, including releases.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum WakeInterest {
+    Idle,
+    Holder,
+    Ready,
+}
+
+pub(crate) struct WakeTargets {
+    holders: u64,
+    pub(crate) openings: u64,
+}
+
+impl WakeTargets {
+    pub(crate) fn any(&self) -> bool {
+        self.holders != 0 || self.openings != 0
+    }
+
+    pub(crate) fn wakes(&self, session: SessionId, interest: WakeInterest) -> bool {
+        (self.openings != 0 && interest == WakeInterest::Ready)
+            || (interest != WakeInterest::Idle && self.holders & session.wake_bit() != 0)
     }
 }
 
@@ -1734,28 +1763,27 @@ impl RelayMachine {
         self.machines.retain(|_, machine| !machine.is_ended());
     }
 
-    /// The sessions a step of `stepped` owes a look, as the service's
-    /// `route` wakes them: every session but `stepped` once the ring moved
-    /// or claims opened up since `marks`, since `stepped` saw that in its
-    /// own step, and each session an effect reaches.
+    /// Apply the same pending and holder filters as the service.
+    fn collect_wakes(&mut self, marks: Marks, woken: &mut BTreeSet<SessionId>) {
+        let targets = marks.take_wakes(&mut self.shared);
+        if targets.any() {
+            woken.extend(self.machines.iter().filter_map(|(&session, machine)| {
+                targets.wakes(session, machine.wake_interest()).then_some(session)
+            }));
+        }
+    }
+
     fn owe(&mut self, marks: Marks, stepped: Option<SessionId>) -> BTreeSet<SessionId> {
         let mut woken = BTreeSet::new();
-        if marks.wake_all(&self.shared) {
-            let others = self
-                .machines
-                .keys()
-                .filter(|session| Some(**session) != stepped);
-            woken.extend(others.copied());
+        self.collect_wakes(marks, &mut woken);
+        if let Some(session) = stepped {
+            woken.remove(&session);
         }
         woken.extend(self.route());
         woken
     }
 
-    /// Hands each effect on other sessions to the sessions it reaches, until
-    /// none is left. Each reads its mail at once, as at the start of its
-    /// next step. Returns the sessions reached, and every session once a
-    /// mail read moved the ring or opened up claims, as that step wakes
-    /// them.
+    /// Deliver mail immediately and wake its recipients and any affected holders.
     fn route(&mut self) -> BTreeSet<SessionId> {
         let mut reached = BTreeSet::new();
         while !self.shared.node.is_empty() {
@@ -1769,9 +1797,7 @@ impl RelayMachine {
                     if let Some(mail) = mail {
                         let marks = Marks::of(&self.shared);
                         machine.read_mail(&mut self.shared, &self.pool, mail);
-                        if marks.wake_all(&self.shared) {
-                            reached.extend(self.machines.keys().copied());
-                        }
+                        self.collect_wakes(marks, &mut reached);
                     }
                     reached.insert(session);
                 }

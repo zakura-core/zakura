@@ -11,7 +11,7 @@ use zakura_chain::{
     },
     transparent::{self, OutPoint},
 };
-use zakura_node_services::shared_map::SharedMap;
+use zakura_node_services::{mempool::EvictionCost, shared_map::SharedMap};
 
 use crate::components::mempool::storage::{
     fixtures::TxFactory,

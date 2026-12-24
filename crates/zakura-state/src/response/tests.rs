@@ -88,6 +88,31 @@ async fn sends_all_blocks_when_no_known_tips() {
     assert_idle(&mut received).await;
 }
 
+/// The listener reads an old block from disk to send it, so a slow receiver must
+/// not make it read the whole chain into memory.
+#[tokio::test]
+async fn buffers_few_blocks_for_a_slow_receiver() {
+    let network = Network::Mainnet;
+    let blocks = fake_chain(&network, 48);
+
+    let (_tx, rx) = watch::channel(state_from_chain(&network, &blocks));
+    let listener = NonFinalizedBlocksListener::spawn(WatchReceiver::new(rx), HashSet::new());
+    let mut received = listener.unwrap();
+
+    // Wait until the listener stops sending.
+    let mut buffered = usize::MAX;
+    while buffered != received.len() {
+        buffered = received.len();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(buffered, 16);
+
+    for block in &blocks {
+        assert_eq!(recv_hash(&mut received).await, block.hash());
+    }
+    assert_idle(&mut received).await;
+}
+
 /// When the caller provides a known chain tip, only blocks above it are sent;
 /// the tip and its ancestors are skipped.
 #[tokio::test]

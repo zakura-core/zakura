@@ -14,6 +14,7 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     block::{self, ChainHistoryMmrRootHash},
     block_info::BlockInfo,
+    diagnostic::task::WaitForPanics,
     ironwood, orchard, sapling,
     serialization::DateTime32,
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
@@ -30,9 +31,11 @@ use zakura_chain::work::difficulty::{CompactDifficulty, U256};
 use crate::{ReadRequest, Request};
 
 use crate::{
-    service::read::{AddressUtxos, ChainTipInfo, PqKeyUtxos},
+    service::{
+        non_finalized_state::NON_FINALIZED_IN_MEMORY_BODY_DEPTH,
+        read::{AddressUtxos, ChainTipInfo, PqKeyUtxos},
+    },
     ContextuallyVerifiedBlock, NonFinalizedState, TransactionLocation, WatchReceiver,
-    MAX_BLOCK_REORG_HEIGHT,
 };
 
 #[cfg(test)]
@@ -363,22 +366,20 @@ impl MinedTx {
     }
 }
 
-/// How many non-finalized block references to buffer in
-/// [`NonFinalizedBlocksListener`] before blocking sends.
+/// How many non-finalized blocks to buffer in [`NonFinalizedBlocksListener`]
+/// before blocking sends.
+///
+/// The chains share the bodies of this many of their newest blocks. The buffer
+/// has its own copy of an older body, which was read from disk, so a larger
+/// buffer could hold most of a full non-finalized state in memory.
 ///
 /// # Correctness
 ///
-/// This should be large enough to typically avoid blocking the sender when the
-/// non-finalized state is full so that the [`NonFinalizedBlocksListener`]
-/// reliably receives updates whenever the non-finalized state changes.
-///
-/// If the buffer does fill, sends apply backpressure (the sender awaits a free
+/// If the buffer fills, sends apply backpressure (the sender awaits a free
 /// slot) rather than dropping blocks, so the listener still receives every
 /// block once the consumer catches up.
-// `MAX_BLOCK_REORG_HEIGHT` is a small `u32` constant (the reorg limit), so
-// widening it to `usize` and doubling it cannot overflow on any supported
-// platform.
-const NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE: usize = 2 * MAX_BLOCK_REORG_HEIGHT as usize;
+// This small constant fits in `usize` on every supported platform.
+const NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE: usize = NON_FINALIZED_IN_MEMORY_BODY_DEPTH as usize;
 
 /// A listener for changes in the non-finalized state.
 #[derive(Clone, Debug)]
@@ -410,30 +411,34 @@ impl NonFinalizedBlocksListener {
         non_finalized_state: &'a NonFinalizedState,
         take_cond: impl Fn(&&ContextuallyVerifiedBlock) -> bool + Copy + 'a,
     ) -> Result<(), tokio::sync::mpsc::error::SendError<NonFinalizedBlock>> {
-        let new_blocks = non_finalized_state
-            .chain_iter()
-            .flat_map(move |chain| {
-                // Take blocks from the chain in reverse height order until we
-                // reach a block the listener already has, then restore
-                // ascending height order.
-                let mut blocks: Vec<_> = chain
-                    .blocks
-                    .values()
-                    .rev()
-                    .map(Arc::as_ref)
-                    .take_while(take_cond)
-                    .collect();
-                blocks.reverse();
-                blocks
-            })
-            .map(|cv_block| NonFinalizedBlock {
-                hash: cv_block.hash,
-                block: cv_block.load_block(),
-                receipt_order: cv_block.receipt_order,
-            });
+        let new_blocks = non_finalized_state.chain_iter().flat_map(move |chain| {
+            // Take blocks from the chain in reverse height order until we
+            // reach a block the listener already has, then restore
+            // ascending height order.
+            let mut blocks: Vec<_> = chain
+                .blocks
+                .values()
+                .rev()
+                .map(Arc::as_ref)
+                .take_while(take_cond)
+                .collect();
+            blocks.reverse();
+            blocks
+        });
 
-        for new_block_with_hash in new_blocks {
-            sender.send(new_block_with_hash).await?;
+        for cv_block in new_blocks {
+            // Reading a spilled body blocks the thread.
+            let body = cv_block.body_cell();
+            let block = tokio::task::spawn_blocking(move || body.load_block())
+                .wait_for_panics()
+                .await;
+            sender
+                .send(NonFinalizedBlock {
+                    hash: cv_block.hash,
+                    block,
+                    receipt_order: cv_block.receipt_order,
+                })
+                .await?;
         }
 
         Ok(())

@@ -74,8 +74,8 @@ pub struct HavePacing {
     pub small_size_bytes: u64,
     /// Body size at or above which the full-block window applies.
     pub full_size_bytes: u64,
-    /// Delay from admission before peers outside the initial group hear of
-    /// any part.
+    /// Delay from admission before peers outside the initial group get the
+    /// block's `HeaderMeta` and hear of any part.
     pub delay: Duration,
 }
 

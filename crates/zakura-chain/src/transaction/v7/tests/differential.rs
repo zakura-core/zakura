@@ -143,7 +143,7 @@ fn check_native_matches_common(
     }
     let with_txid = tx
         .sighasher_with_txid(
-            NetworkUpgrade::Nu8,
+            network_upgrade(tx),
             Some(tx.hash()),
             previous_outputs.to_vec().into(),
             previous_pq_outputs,
@@ -281,7 +281,7 @@ proptest! {
         common.write(&mut common_bytes).expect("writing to a Vec cannot fail");
         prop_assert_eq!(&common_bytes, &bytes);
 
-        let native_rules = tx.check_v7_transaction_rules(NetworkUpgrade::Nu8);
+        let native_rules = tx.check_v7_transaction_rules(network_upgrade(&tx));
         let common_rules = common.check_v7_transaction_rules();
         match (native_rules, common_rules) {
             (Ok(()), Ok(())) => {}

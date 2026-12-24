@@ -1253,7 +1253,7 @@ impl MachineMesh {
                 let matches = compact.lookup(&coding, &part_root, self.pools[node].iter());
                 BlockInput::CompactDone {
                     work_id,
-                    parts: compact.rebuild(&coding, &part_root, matches),
+                    parts: compact.rebuild(&coding, &part_root, matches, false),
                     peer_states: self.peer_states_for(node),
                 }
             }

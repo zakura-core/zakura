@@ -76,10 +76,11 @@ use crate::zakura::{
         assemble::{assemble_block, assemble_from_pool},
         blocks::{
             BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult, MetaEnvelope,
-            PartProofKey, PoolBlock, PullPeerState, VerifierVerdict, WorkId,
+            PartProofKey, PullPeerState, VerifierVerdict, WorkId,
         },
         codec::{decode_and_check_stripe, encode_body, CoderPool, EncodedBody, COLUMNS},
         commitment::coinbase_paths,
+        compact::PoolBody,
         config::{HavePacing, ZakuraBpv1Config},
         paths::PathEstimate,
         peer::{
@@ -183,8 +184,8 @@ struct Session {
 enum Job {
     Compact {
         work_id: WorkId,
-        /// The block, if the node's pool held its whole body.
-        block: Option<PoolBlock>,
+        /// What the node's pool holds of the body.
+        body: Option<PoolBody>,
         parts: Vec<crate::zakura::bpv1::VerifiedPart>,
     },
     Header {
@@ -216,10 +217,14 @@ enum Job {
         coding: Coding,
         stripe_sources: Vec<Vec<Arc<[u8]>>>,
     },
-    VerifyPoolBlock {
+    VerifyPoolBody {
         work_id: WorkId,
         block_id: block::Hash,
-        block: PoolBlock,
+        header_bytes: Vec<u8>,
+        coinbase_bytes: Vec<u8>,
+        coding: Coding,
+        body: PoolBody,
+        parts: Vec<Arc<[u8]>>,
     },
     Proof {
         peer: usize,
@@ -571,11 +576,11 @@ impl Mesh {
         match job {
             Job::Compact {
                 work_id,
-                block,
+                body,
                 parts,
             } => {
-                if let Some(block) = block.filter(|_| !local_failure) {
-                    self.step_table(node, BlockInput::PoolBlockFound { work_id, block });
+                if let Some(body) = body.filter(|_| !local_failure) {
+                    self.step_table(node, BlockInput::PoolBodyFound { work_id, body });
                 }
                 self.step_table(
                     node,
@@ -679,22 +684,36 @@ impl Mesh {
                 &stripe_sources,
                 local_failure,
             ),
-            Job::VerifyPoolBlock {
+            Job::VerifyPoolBody {
                 work_id,
                 block_id,
-                block,
+                header_bytes,
+                coinbase_bytes,
+                coding,
+                body,
+                parts,
             } => {
-                let raw = Block {
-                    header: Arc::new(block.header),
-                    transactions: block
-                        .transactions
-                        .into_iter()
-                        .map(UnminedTx::into_transaction)
-                        .collect(),
-                }
-                .zcash_serialize_to_vec()
-                .expect("a block built from the pool serializes");
-                self.finish_verify(node, work_id, block_id, Some(raw), local_failure);
+                let block = assemble_from_pool(
+                    &self.profile,
+                    &header_bytes,
+                    &coding,
+                    &coinbase_bytes,
+                    &body,
+                    &parts,
+                );
+                let raw = block.map(|block| {
+                    Block {
+                        header: Arc::new(block.header),
+                        transactions: block
+                            .transactions
+                            .into_iter()
+                            .map(UnminedTx::into_transaction)
+                            .collect(),
+                    }
+                    .zcash_serialize_to_vec()
+                    .expect("a block built from the pool serializes")
+                });
+                self.finish_verify(node, work_id, block_id, raw, local_failure);
             }
             Job::Proof {
                 peer,
@@ -1683,8 +1702,6 @@ impl Mesh {
             },
             BlockOutput::StartCompact {
                 work_id,
-                header_bytes,
-                coinbase_bytes,
                 coding,
                 part_root,
                 compact,
@@ -1697,13 +1714,10 @@ impl Mesh {
                     .map(UnminedTx::from)
                     .collect::<Vec<_>>();
                 let matches = compact.lookup(&coding, &part_root, pool.iter());
-                let block = compact.body(&coding, &matches).and_then(|body| {
-                    assemble_from_pool(&self.profile, &header_bytes, &coding, &coinbase_bytes, body)
-                });
                 Job::Compact {
                     work_id,
-                    block,
-                    parts: compact.rebuild(&coding, &part_root, matches),
+                    body: compact.body(&coding, &matches, None),
+                    parts: compact.rebuild(&coding, &part_root, matches, false),
                 }
             }
             BlockOutput::StartStripeJob {
@@ -1737,14 +1751,22 @@ impl Mesh {
                 coding,
                 stripe_sources,
             },
-            BlockOutput::VerifyPoolBlock {
+            BlockOutput::VerifyPoolBody {
                 work_id,
                 block_id,
-                block,
-            } => Job::VerifyPoolBlock {
+                header_bytes,
+                coinbase_bytes,
+                coding,
+                body,
+                parts,
+            } => Job::VerifyPoolBody {
                 work_id,
                 block_id,
-                block,
+                header_bytes,
+                coinbase_bytes,
+                coding,
+                body,
+                parts,
             },
             BlockOutput::ClosePeer {
                 peer,

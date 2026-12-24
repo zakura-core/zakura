@@ -11,7 +11,7 @@ use zakura_chain::{
 };
 
 use super::{
-    blocks::PoolBlock,
+    compact::PoolBody,
     profile::{Coding, Profile},
 };
 use crate::zakura::wire_codec::{compact_size_len, write_compact_size};
@@ -69,21 +69,31 @@ pub fn assemble_for_verifier(
     )
 }
 
-/// Returns the block whose transactions after the coinbase are `body`, in block
-/// order, from the local pool. Returns `None` if the header or coinbase does not
-/// parse, or the block breaks a limit that the canonical parser enforces.
+/// A block whose transactions after the coinbase come from the local pool.
+pub(super) struct PoolBlock {
+    /// The admitted header.
+    pub(super) header: Header,
+    /// Every transaction in block order, the committed coinbase first.
+    pub(super) transactions: Vec<UnminedTx>,
+}
+
+/// Returns the block that `body` and `parts` hold, where `parts` are the
+/// payloads of `body.missing_parts`. Returns `None` if the header, the coinbase
+/// or a transaction does not parse, or if the block breaks a limit that the
+/// canonical parser enforces.
 ///
-/// The caller matched every hint of `coding`'s authenticated layout, so `body`
-/// serializes to `coding.body_bytes`. The verifier checks both header roots
-/// against the transactions, as it does for a block parsed from parts.
+/// The hints of `coding`'s authenticated layout matched, so the transactions
+/// serialize to `coding.body_bytes`. The verifier checks both header roots
+/// against them, as it does for a block parsed from parts.
 pub(super) fn assemble_from_pool(
     profile: &Profile,
     header_bytes: &[u8],
     coding: &Coding,
     coinbase_bytes: &[u8],
-    body: Vec<UnminedTx>,
+    body: &PoolBody,
+    parts: &[Arc<[u8]>],
 ) -> Option<PoolBlock> {
-    let tx_count = body.len().checked_add(1)?;
+    let tx_count = body.transactions.len().checked_add(1)?;
     // Widening usize to u64 is lossless on supported targets.
     let prefix = (header_bytes.len() + compact_size_len(tx_count) + coinbase_bytes.len()) as u64;
     if tx_count != coding.tx_count as usize
@@ -92,9 +102,11 @@ pub(super) fn assemble_from_pool(
         return None;
     }
     let coinbase = parse_whole::<Transaction>(coinbase_bytes)?;
+    let mut transactions = body.complete(coding, parts)?;
+    transactions.insert(0, coinbase.into());
     Some(PoolBlock {
         header: parse_whole(header_bytes)?,
-        transactions: std::iter::once(coinbase.into()).chain(body).collect(),
+        transactions,
     })
 }
 

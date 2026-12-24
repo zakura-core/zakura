@@ -330,12 +330,12 @@ impl DecodedBlockPool {
         admission: Admission,
     ) -> Result<OwnedBlock, AdmissionFailure> {
         let transaction_ids = transactions.iter().map(UnminedTx::id).collect();
+        // `collect` would keep the larger allocation of `transactions` for the block's life.
+        let mut shared = Vec::with_capacity(transactions.len());
+        shared.extend(transactions.into_iter().map(UnminedTx::into_transaction));
         let block = Block {
             header: Arc::new(header),
-            transactions: transactions
-                .into_iter()
-                .map(UnminedTx::into_transaction)
-                .collect(),
+            transactions: shared,
         };
         let bytes = block.attributed_memory_size_bytes();
         let charge = self.reserve(bytes, admission)?;

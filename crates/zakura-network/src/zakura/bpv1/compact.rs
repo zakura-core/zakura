@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use zakura_chain::{
     block::MAX_BLOCK_BYTES,
     serialization::ZcashSerialize,
-    transaction::{UnminedTx, UnminedTxId, MIN_TRANSPARENT_TX_SIZE},
+    transaction::{Transaction, UnminedTx, UnminedTxId, MIN_TRANSPARENT_TX_SIZE},
 };
 
 use zakura_rt::collections::HashMap;
@@ -22,6 +22,7 @@ use super::{
     profile::Coding,
     tree::{encoding_id, verify_part_proof, Bpv1Hash, PartTree, VerifiedPart},
 };
+use crate::zakura::memory::PoolLease;
 
 static TX_KEY: Bpv1Hash = Bpv1Hash::new("tx-key-v1");
 const ENTRY: usize = 12;
@@ -206,27 +207,57 @@ impl Compact {
         Matches(candidates)
     }
 
-    /// The body after the coinbase in block order, if every hint matched exactly
-    /// one pool transaction of its length.
-    pub(super) fn body(&self, coding: &Coding, matches: &Matches) -> Option<Vec<UnminedTx>> {
+    /// The body after the coinbase, with every transaction that one hint matched
+    /// alone. `None` if the pool holds none of them.
+    pub(super) fn body(
+        &self,
+        coding: &Coding,
+        matches: &Matches,
+        lease: Option<PoolLease>,
+    ) -> Option<PoolBody> {
         if !self.valid_layout(coding) {
             return None;
         }
-        self.entries(coding)
-            .map(|(_, key)| match matches.0.get(&key) {
-                Some(Candidate::Unique(tx)) => Some(tx.clone()),
-                _ => None,
+        let size = coding.part_bytes as usize;
+        let mut offset = 0;
+        let mut missing_parts: Vec<usize> = Vec::new();
+        let transactions: Vec<_> = self
+            .entries(coding)
+            .map(|(len, key)| {
+                let start = offset;
+                offset += len;
+                match matches.0.get(&key) {
+                    Some(Candidate::Unique(tx)) => (len, Some(tx.clone())),
+                    _ => {
+                        // Two neighbours can share a part, which counts once.
+                        let next = missing_parts.last().map_or(0, |last| last + 1);
+                        missing_parts.extend(next.max(start / size)..offset.div_ceil(size));
+                        (len, None)
+                    }
+                }
             })
-            .collect()
+            .collect();
+        transactions
+            .iter()
+            .any(|(_, tx)| tx.is_some())
+            .then(|| PoolBody {
+                transactions,
+                missing_parts,
+                _lease: lease.map(Arc::new),
+            })
     }
 
-    /// Serialize only transactions that contribute to at least one complete part.
-    /// The caller releases the snapshot before this pass.
+    /// Rebuilds every source part whose transactions all matched. The caller
+    /// releases the snapshot before this pass.
+    ///
+    /// `parallel` spreads the work over Rayon's global pool, for a block that
+    /// waits for its parts.
     pub(super) fn rebuild(
         &self,
         coding: &Coding,
         root: &[u8; 32],
         matches: Matches,
+        parallel: bool,
     ) -> Vec<VerifiedPart> {
         let Some(tree) = self.tree(coding).filter(|tree| tree.root() == *root) else {
             return Vec::new();
@@ -240,46 +271,154 @@ impl Compact {
         for (len, key) in self.entries(coding) {
             // valid_layout checked the prefix sums against the admitted body.
             let end = offset + len;
-            let range = offset / size..end.div_ceil(size);
             match matches.0.get(&key) {
-                Some(Candidate::Unique(tx)) => hits.push((offset, end, range, tx)),
-                _ => parts[range].fill(None),
+                Some(Candidate::Unique(tx)) => hits.push(Hit { offset, end, tx }),
+                _ => parts[offset / size..end.div_ceil(size)].fill(None),
             }
             offset = end;
         }
-        for (offset, end, range, tx) in hits {
-            if parts[range.clone()].iter().all(Option::is_none) {
-                continue;
-            }
-            let mut writer = SourceWriter {
-                parts: &mut parts,
-                size,
-                offset,
-                end,
-            };
-            if tx.transaction().zcash_serialize(&mut writer).is_err() || writer.offset != end {
-                parts[range].fill(None);
-            }
-        }
 
         let enc_id = encoding_id(coding);
+        let rebuild_stripe = |(stripe, parts): (usize, &mut [Option<Vec<u8>>])| {
+            let first = stripe * coding.k as usize;
+            write_hits(&hits, parts, size, first);
+            parts
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(slot, bytes)| {
+                    let bytes = bytes.take()?;
+                    let g = u32::try_from(first + slot).ok()?;
+                    let index = coding.wire_index(g / coding.k, g % coding.k)?;
+                    let siblings = tree.proof(coding.tree_position(index)?);
+                    verify_part_proof(coding, &enc_id, root, index, siblings, &bytes).ok()
+                })
+                .collect::<Vec<_>>()
+        };
+        #[cfg(not(zakura_sim))]
+        if parallel {
+            return parts
+                .par_chunks_mut(coding.k as usize)
+                .enumerate()
+                .flat_map_iter(rebuild_stripe)
+                .collect();
+        }
+        #[cfg(zakura_sim)]
+        let _ = parallel;
         parts
-            .into_iter()
+            .chunks_mut(coding.k as usize)
             .enumerate()
-            .filter_map(|(g, bytes)| {
-                let bytes = bytes?;
-                let g = u32::try_from(g).ok()?;
-                let index = coding.wire_index(g / coding.k, g % coding.k)?;
-                let siblings = tree.proof(coding.tree_position(index)?);
-                verify_part_proof(coding, &enc_id, root, index, siblings, &bytes).ok()
-            })
+            .flat_map(rebuild_stripe)
             .collect()
     }
 }
 
+/// A block body after the coinbase, as far as the local pool holds it.
+///
+/// The hints that name the transactions are authenticated, but they are only
+/// hints. The verifier checks the block's roots against the transactions.
+#[derive(Clone)]
+pub struct PoolBody {
+    /// Each transaction in block order: its length, and the transaction itself
+    /// if the pool holds it.
+    pub(super) transactions: Vec<(usize, Option<UnminedTx>)>,
+    /// The source parts that carry the other transactions, in ascending body
+    /// order. The first part of the body is 0.
+    pub(super) missing_parts: Vec<usize>,
+    /// Funds the transactions, which the pool can drop, until the verdict.
+    pub(super) _lease: Option<Arc<PoolLease>>,
+}
+
+impl std::fmt::Debug for PoolBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolBody")
+            .field("transactions", &self.transactions.len())
+            .field("missing_parts", &self.missing_parts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PoolBody {
+    /// Every transaction in block order. Parses those that the pool lacks from
+    /// `parts`, the payloads of [`Self::missing_parts`] in the same order.
+    /// `None` if a hint's length does not frame a transaction.
+    pub(super) fn complete(&self, coding: &Coding, parts: &[Arc<[u8]>]) -> Option<Vec<UnminedTx>> {
+        let size = coding.part_bytes as usize;
+        let mut offset = 0;
+        let located: Vec<_> = self
+            .transactions
+            .iter()
+            .map(|(len, tx)| {
+                let start = offset;
+                offset += len;
+                (start, *len, tx)
+            })
+            .collect();
+        let complete = |(start, len, tx): &(usize, usize, &Option<UnminedTx>)| {
+            if let Some(tx) = tx {
+                return Some(tx.clone());
+            }
+            let mut bytes = Vec::with_capacity(*len);
+            while bytes.len() < *len {
+                let at = start + bytes.len();
+                let part = parts.get(self.missing_parts.binary_search(&(at / size)).ok()?)?;
+                let end = size.min(at % size + len - bytes.len());
+                bytes.extend_from_slice(part.get(at % size..end)?);
+            }
+            let mut rest = bytes.as_slice();
+            let tx = Transaction::zcash_deserialize_bounded(&mut rest).ok()?;
+            rest.is_empty().then(|| tx.into())
+        };
+        #[cfg(not(zakura_sim))]
+        return located
+            .par_iter()
+            .with_min_len(COMPLETE_CHUNK)
+            .map(complete)
+            .collect();
+        #[cfg(zakura_sim)]
+        located.iter().map(complete).collect()
+    }
+}
+
+/// The fewest transactions that one task of [`PoolBody::complete`] takes.
+#[cfg(not(zakura_sim))]
+const COMPLETE_CHUNK: usize = 64;
+
+/// A pool transaction and its byte range in the body.
+struct Hit<'a> {
+    offset: usize,
+    end: usize,
+    tx: &'a UnminedTx,
+}
+
+/// Writes the bytes of `hits` that fall in `parts`, which start at the body's
+/// part `first`. Clears each part that a failed write leaves incomplete.
+fn write_hits(hits: &[Hit<'_>], parts: &mut [Option<Vec<u8>>], size: usize, first: usize) {
+    let from = hits.partition_point(|hit| hit.end <= first * size);
+    let to = hits.partition_point(|hit| hit.offset < (first + parts.len()) * size);
+    for hit in &hits[from..to] {
+        let range = (hit.offset / size).max(first) - first
+            ..hit.end.div_ceil(size).min(first + parts.len()) - first;
+        if parts[range.clone()].iter().all(Option::is_none) {
+            continue;
+        }
+        let mut writer = SourceWriter {
+            parts,
+            first,
+            size,
+            offset: hit.offset,
+            end: hit.end,
+        };
+        if hit.tx.transaction().zcash_serialize(&mut writer).is_err() || writer.offset != hit.end {
+            parts[range].fill(None);
+        }
+    }
+}
+
 /// Split the serialization across complete slots without staging a second body.
+/// Skips the bytes outside `parts`, which start at the body's part `first`.
 struct SourceWriter<'a> {
     parts: &'a mut [Option<Vec<u8>>],
+    first: usize,
     size: usize,
     offset: usize,
     end: usize,
@@ -294,7 +433,10 @@ impl Write for SourceWriter<'_> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let len = bytes.len().min(self.size - self.offset % self.size);
-        if let Some(slot) = &mut self.parts[self.offset / self.size] {
+        let slot = (self.offset / self.size)
+            .checked_sub(self.first)
+            .and_then(|slot| self.parts.get_mut(slot));
+        if let Some(Some(slot)) = slot {
             if slot.is_empty() {
                 slot.reserve_exact(self.size);
             }

@@ -8,12 +8,9 @@
 //! It holds values only: no locks, channels, tasks, or I/O handles. In
 //! production the IO layer wraps `BlockTable` in a short non-awaited `Mutex`.
 
-use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use zakura_chain::{
-    block::{self, Header},
-    transaction::UnminedTx,
-};
+use zakura_chain::block;
 use zakura_node_services::body_claims::Bpv1Window;
 use zakura_quic::NodeId;
 use zakura_rt::{
@@ -26,6 +23,7 @@ use crate::peer::block_gossip::ADVERT_RANDOM_INTERVAL;
 use super::{
     close::Bpv1CloseRow,
     commitment::CoinbaseBinding,
+    compact::PoolBody,
     config::{HavePacing, DEFAULT_VERIFY_CONCURRENCY},
     paths::{
         arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample,
@@ -451,23 +449,6 @@ pub struct PullPeerState {
     pub window_remaining: u32,
 }
 
-/// A block whose transactions after the coinbase come from the local pool.
-#[derive(Clone)]
-pub struct PoolBlock {
-    /// The admitted header.
-    pub header: Header,
-    /// Every transaction in block order, the committed coinbase first.
-    pub transactions: Vec<UnminedTx>,
-}
-
-impl fmt::Debug for PoolBlock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PoolBlock")
-            .field("transactions", &self.transactions.len())
-            .finish_non_exhaustive()
-    }
-}
-
 /// Synchronous input to [`BlockTable::step`].
 #[derive(Clone, Debug)]
 pub enum BlockInput {
@@ -640,13 +621,13 @@ pub enum BlockInput {
         /// Snapshot of live peers' pull capacities for immediate re-plan.
         peer_states: Vec<PullPeerState>,
     },
-    /// A compact worker found a block's whole body in the pool. The worker
+    /// A compact worker found a block's transactions in the pool. The worker
     /// still rebuilds the parts and sends [`Self::CompactDone`].
-    PoolBlockFound {
+    PoolBodyFound {
         /// Admission that dispatched the compact job.
         work_id: WorkId,
-        /// The block, whose body matches the authenticated hints.
-        block: PoolBlock,
+        /// What the pool holds of the body.
+        body: PoolBody,
     },
     /// A compact worker finished or skipped one snapshot.
     CompactDone {
@@ -888,15 +869,11 @@ pub enum BlockOutput {
     },
     /// Try one pool snapshot after publishing admission.
     ///
-    /// The worker answers with [`BlockInput::PoolBlockFound`] if the pool holds
-    /// the whole body, and always with [`BlockInput::CompactDone`] after that.
+    /// The worker answers with [`BlockInput::PoolBodyFound`] if the pool holds
+    /// some of the body, and always with [`BlockInput::CompactDone`] after that.
     StartCompact {
         /// Admission that owns this work.
         work_id: WorkId,
-        /// Serialized header bytes.
-        header_bytes: Vec<u8>,
-        /// Serialized coinbase bytes.
-        coinbase_bytes: Vec<u8>,
         /// Admitted layout.
         coding: Coding,
         /// Admitted part root.
@@ -904,14 +881,22 @@ pub enum BlockOutput {
         /// Authenticated hints.
         compact: super::compact::Compact,
     },
-    /// Submit a block that the pool held whole, before its parts are here.
-    VerifyPoolBlock {
+    /// Submit a block from the pool's transactions, before all parts are here.
+    VerifyPoolBody {
         /// Work identity, answered by [`BlockInput::VerifierVerdict`].
         work_id: WorkId,
         /// Block hash.
         block_id: block::Hash,
-        /// The block.
-        block: PoolBlock,
+        /// Serialized header bytes.
+        header_bytes: Vec<u8>,
+        /// Serialized coinbase bytes.
+        coinbase_bytes: Vec<u8>,
+        /// Admitted layout.
+        coding: Coding,
+        /// The transactions that the pool holds.
+        body: PoolBody,
+        /// The payloads of `body.missing_parts`, which carry the others.
+        parts: Vec<Arc<[u8]>>,
     },
     /// Decode a stripe or re-check its encoding on a worker (`bpv1-41`, `decision-10`).
     ///
@@ -1976,6 +1961,9 @@ struct Rescued {
 #[derive(Clone, Debug)]
 struct ActiveBlock {
     compact_work: Option<WorkId>,
+    /// What the pool holds of the body, until its submission. Only a collecting
+    /// block waits for the parts that carry the rest.
+    pool_body: Option<PoolBody>,
     /// The admitted `HeaderMeta`, stored once. Retirement drops its byte fields.
     meta: Box<MetaEnvelope>,
     height: u32,
@@ -2052,6 +2040,7 @@ impl ActiveBlock {
         let coding = env.coding;
         Self {
             compact_work: None,
+            pool_body: None,
             meta: env,
             height,
             as_proposer,
@@ -2174,6 +2163,7 @@ impl ActiveBlock {
         self.meta.header_bytes = Vec::new();
         self.meta.compact = None;
         self.compact_work = None;
+        self.pool_body = None;
         self.retired_sessions.clear();
         self.meta.binding.coinbase = Vec::new();
         self.meta.binding.txid_siblings = Vec::new();
@@ -2852,8 +2842,8 @@ impl BlockTable {
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
                 self.plan_freed(now, peer, own, &peer_states, step);
             }
-            BlockInput::PoolBlockFound { work_id, block } => {
-                self.submit_pool_block(work_id, block, step);
+            BlockInput::PoolBodyFound { work_id, body } => {
+                self.handle_pool_body(work_id, body, step);
             }
             BlockInput::CompactDone {
                 work_id,
@@ -4731,8 +4721,6 @@ impl BlockTable {
         block.compact_work = Some(work_id);
         step.outputs.push(BlockOutput::StartCompact {
             work_id,
-            header_bytes: block.meta.header_bytes.clone(),
-            coinbase_bytes: block.meta.binding.coinbase.clone(),
             coding,
             part_root: block.meta.part_root,
             compact: compact.clone(),
@@ -5094,6 +5082,7 @@ impl BlockTable {
         block_id: block::Hash,
         step: &mut BlockStep,
     ) {
+        self.submit_pool_body(block_id, step);
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
@@ -5173,28 +5162,61 @@ impl BlockTable {
         true
     }
 
-    /// Submits the block that the compact job `job` found in the pool, unless
-    /// its parts arrived first.
-    fn submit_pool_block(&mut self, job: WorkId, pool_block: PoolBlock, step: &mut BlockStep) {
+    /// Keeps what the compact job `job` found in the pool, unless the block's
+    /// parts arrived first.
+    fn handle_pool_body(&mut self, job: WorkId, body: PoolBody, step: &mut BlockStep) {
         let Some(&(block_id, _)) = self.compact_jobs.get(&job) else {
             return;
         };
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
-        if block.compact_work != Some(job)
-            || block.phase != BlockPhase::Collecting
-            || block.verify_work_id.is_some()
+        if block.compact_work == Some(job)
+            && block.phase == BlockPhase::Collecting
+            && block.verify_work_id.is_none()
         {
-            return;
+            block.pool_body = Some(body);
+            self.submit_pool_body(block_id, step);
         }
+    }
+
+    /// Submits a collecting block to the verifier once the pool and the parts
+    /// that are here hold every transaction between them.
+    fn submit_pool_body(&mut self, block_id: block::Hash, step: &mut BlockStep) {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        let Some(body) = &block.pool_body else {
+            return;
+        };
+        let coding = block.meta.coding;
+        let k = coding.k as usize;
+        let parts: Option<Vec<_>> = body
+            .missing_parts
+            .iter()
+            .map(|part| {
+                let held = &block.stripes.get(part / k)?.held;
+                Some(held.get(part % k)?.as_ref()?.payload_arc())
+            })
+            .collect();
+        let Some(parts) = parts else {
+            return;
+        };
+        let body = block
+            .pool_body
+            .take()
+            .expect("the body is here because the parts were found for it");
         let work_id = alloc_work_id(&mut self.next_work_id);
         block.verify_work_id = Some(work_id);
         block.from_pool = true;
-        step.outputs.push(BlockOutput::VerifyPoolBlock {
+        step.outputs.push(BlockOutput::VerifyPoolBody {
             work_id,
             block_id,
-            block: pool_block,
+            header_bytes: block.meta.header_bytes.clone(),
+            coinbase_bytes: block.meta.binding.coinbase.clone(),
+            coding,
+            body,
+            parts,
         });
     }
 
@@ -5297,6 +5319,7 @@ impl BlockTable {
         }
         block.repair_round = 0;
         block.phase = BlockPhase::Fallback;
+        block.pool_body = None;
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
         // The verifier still holds the assembled block's lease until that
         // verdict, so the verdict is owed and keeps a slot (mem-5).

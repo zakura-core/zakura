@@ -192,6 +192,12 @@ impl BlockTable {
                 "{BLOCK_REPLAY}: bpv1-63 a {:?} block holds a verifier submission",
                 block.phase
             );
+            assert!(
+                block.pool_body.is_none()
+                    || (block.phase == BlockPhase::Collecting && block.verify_work_id.is_none()),
+                "{BLOCK_REPLAY}: a {:?} block still holds pool transactions",
+                block.phase
+            );
             // bpv1-82: every verifying block has a verification deadline.
             assert!(
                 block.phase != BlockPhase::Verifying || block.verify_deadline.is_some(),

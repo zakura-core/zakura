@@ -356,7 +356,7 @@ fn block_seeds() -> Vec<Bpv1Seed> {
         // The pool's block commits before its parts are rebuilt.
         seed(
             target,
-            "pool-block",
+            "pool-body",
             ops(
                 6,
                 &[

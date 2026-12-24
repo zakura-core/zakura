@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use zakura_chain::{
-    block::{self, genesis::regtest_genesis_block, Height},
+    block::{self, Height},
     serialization::ZcashSerialize,
     transaction::UnminedTx,
 };
 use zakura_rt::time::Instant;
 
 use super::{
-    blocks::PoolBlock,
-    compact::Compact,
+    assemble::assemble_from_pool,
+    compact::{Compact, PoolBody},
     fuzz::chain::compact_meta,
     service::{data_input, decode_meta_envelope, verify_envelope_commitment},
     test_support::{
@@ -37,7 +37,11 @@ fn prepare(profile: Profile, txs: &[UnminedTx]) -> (EncodedBody, Compact) {
 
 fn rebuild(encoded: &EncodedBody, compact: &Compact, pool: &[UnminedTx]) -> Vec<VerifiedPart> {
     let matches = compact.lookup(&encoded.coding, &encoded.part_root, pool.iter());
-    compact.rebuild(&encoded.coding, &encoded.part_root, matches)
+    let parts = compact.rebuild(&encoded.coding, &encoded.part_root, matches, true);
+    let matches = compact.lookup(&encoded.coding, &encoded.part_root, pool.iter());
+    let alone = compact.rebuild(&encoded.coding, &encoded.part_root, matches, false);
+    assert_eq!(parts, alone, "a parallel rebuild changes no part");
+    parts
 }
 
 #[test]
@@ -450,7 +454,7 @@ fn compact_comparisons() {
             assert_eq!(root, encoded.part_root);
             let matches = hints.lookup(c, &encoded.part_root, txs.iter());
             let matched = Instant::now();
-            let parts = hints.rebuild(c, &encoded.part_root, matches);
+            let parts = hints.rebuild(c, &encoded.part_root, matches, true);
             let end = Instant::now();
             assert_eq!(parts.len(), 64);
             for (sample, elapsed) in samples.iter_mut().zip([
@@ -622,11 +626,14 @@ struct PoolCase {
 
 impl PoolCase {
     fn new() -> Self {
+        Self::with_body(&[UnminedTx::from(build_v6_tx(Height(1), 7))])
+    }
+
+    fn with_body(pool: &[UnminedTx]) -> Self {
         let now = Instant::now();
         let id = block::Hash([9; 32]);
-        let pool = [UnminedTx::from(build_v6_tx(Height(1), 7))];
-        let (encoded, compact) = prepare(Profile::W2, &pool);
-        let parts = rebuild(&encoded, &compact, &pool);
+        let (encoded, compact) = prepare(Profile::W2, pool);
+        let parts = rebuild(&encoded, &compact, pool);
         let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
         env.compact = Some(compact);
         let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
@@ -654,24 +661,56 @@ impl PoolCase {
         step.outputs
     }
 
-    /// The job finds the block in the pool. Returns the submission it causes.
+    /// The job finds the whole body in the pool. Returns the submission it
+    /// causes.
     fn found(&mut self) -> Option<WorkId> {
-        let block = PoolBlock {
-            header: *regtest_genesis_block().header,
-            transactions: Vec::new(),
-        };
-        let outputs = self.step(BlockInput::PoolBlockFound {
+        self.found_without(vec![])
+    }
+
+    /// The job finds the body in the pool, except what `missing_parts` carry.
+    fn found_without(&mut self, missing_parts: Vec<usize>) -> Option<WorkId> {
+        let outputs = self.step(BlockInput::PoolBodyFound {
             work_id: self.job,
-            block,
+            body: PoolBody {
+                transactions: Vec::new(),
+                missing_parts,
+                _lease: None,
+            },
         });
+        self.submitted_from_pool(&outputs)
+    }
+
+    /// The pool submission in `outputs`, if there is one.
+    fn submitted_from_pool(&self, outputs: &[BlockOutput]) -> Option<WorkId> {
         outputs.iter().find_map(|out| match out {
-            BlockOutput::VerifyPoolBlock {
-                work_id, block_id, ..
+            BlockOutput::VerifyPoolBody {
+                work_id,
+                block_id,
+                body,
+                parts,
+                ..
             } => {
                 assert_eq!(*block_id, self.id);
+                assert_eq!(parts.len(), body.missing_parts.len());
                 Some(*work_id)
             }
             _ => None,
+        })
+    }
+
+    /// `peer` delivers the source part `part`.
+    fn deliver(&mut self, part: VerifiedPart) -> Vec<BlockOutput> {
+        let peer = node_id(1);
+        self.table
+            .charge_part(self.now, &self.id, part.index(), peer, 1, 80)
+            .unwrap();
+        self.step(BlockInput::InsertPart {
+            block_id: self.id,
+            part,
+            from_peer: peer,
+            session_gen: 1,
+            auth: PartAuth::Seed,
+            peer_states: vec![],
         })
     }
 
@@ -781,25 +820,98 @@ fn an_invalid_pool_block_retires() {
     assert!(submitted(&case.rebuilt()).is_none());
 }
 
+/// A body that the pool holds in part goes to the verifier with the parts that
+/// carry the rest, before the block's other parts are here.
+#[test]
+fn a_pool_body_waits_only_for_the_parts_that_carry_missing_transactions() {
+    let txs: Vec<_> = (0..5)
+        .map(|seed| UnminedTx::from(build_large_v6_tx(Height(1), seed, 60_000)))
+        .collect();
+    let mut case = PoolCase::with_body(&txs);
+    assert!(case.parts.len() > 3, "{} parts", case.parts.len());
+    assert_eq!(case.found_without(vec![1, 2]), None);
+
+    let (first, second) = (case.parts[1].clone(), case.parts[2].clone());
+    let outputs = case.deliver(first);
+    assert_eq!(case.submitted_from_pool(&outputs), None);
+    let outputs = case.deliver(second);
+    let work_id = case.submitted_from_pool(&outputs).unwrap();
+    assert_eq!(case.phase(), Some(BlockPhase::Collecting));
+    case.verdict(work_id, VerifierVerdict::Valid);
+    assert_eq!(case.phase(), Some(BlockPhase::Done));
+
+    // The missing parts can also be here before the lookup ends.
+    let mut case = PoolCase::with_body(&txs);
+    let part = case.parts[1].clone();
+    case.deliver(part);
+    assert!(case.found_without(vec![1]).is_some());
+}
+
+/// The parts give back exactly the transactions that the pool lacks.
+#[test]
+fn missing_transactions_come_from_the_parts_that_carry_them() {
+    let mut txs = vec![UnminedTx::from(build_v6_tx(Height(1), 9))];
+    txs.extend((1..6).map(|seed| UnminedTx::from(build_large_v6_tx(Height(1), seed, 60_000))));
+    let (encoded, compact) = prepare(Profile::W2, &txs);
+    let coding = &encoded.coding;
+    let size = coding.part_bytes as usize;
+    let source = rebuild(&encoded, &compact, &txs);
+    let body_without = |missing: &[usize]| {
+        let pool = txs.iter().enumerate();
+        let pool = pool
+            .filter(|(at, _)| !missing.contains(at))
+            .map(|(_, tx)| tx);
+        let matches = compact.lookup(coding, &encoded.part_root, pool);
+        compact.body(coding, &matches, None)
+    };
+    for missing in [&[][..], &[0], &[2], &[5], &[1, 2], &[0, 3, 5]] {
+        let body = body_without(missing).unwrap();
+        let mut offset = 0;
+        let mut carriers = std::collections::BTreeSet::new();
+        for (at, tx) in txs.iter().enumerate() {
+            let end = offset + tx.size();
+            if missing.contains(&at) {
+                carriers.extend(offset / size..=(end - 1) / size);
+            }
+            offset = end;
+        }
+        assert_eq!(body.missing_parts, carriers.into_iter().collect::<Vec<_>>());
+        let parts: Vec<_> = body
+            .missing_parts
+            .iter()
+            .map(|&part| source[part].payload_arc())
+            .collect();
+        let ids = |txs: &[UnminedTx]| txs.iter().map(UnminedTx::id).collect::<Vec<_>>();
+        assert_eq!(ids(&body.complete(coding, &parts).unwrap()), ids(&txs));
+
+        // A length that does not frame a transaction fails instead of a panic.
+        if let Some(&at) = missing.iter().find(|&&at| at + 1 < txs.len()) {
+            let mut shifted = body.clone();
+            shifted.transactions[at].0 -= 1;
+            shifted.transactions[at + 1].0 += 1;
+            assert!(shifted.complete(coding, &parts).is_none());
+        }
+    }
+    assert!(body_without(&[0, 1, 2, 3, 4, 5]).is_none());
+}
+
+#[test]
+fn a_pool_block_needs_a_header_and_a_coinbase_that_parse() {
+    let txs = [UnminedTx::from(build_v6_tx(Height(1), 7))];
+    let (encoded, compact) = prepare(Profile::W2, &txs);
+    let coding = &encoded.coding;
+    let matches = compact.lookup(coding, &encoded.part_root, txs.iter());
+    let body = compact.body(coding, &matches, None).unwrap();
+    assert!(assemble_from_pool(&Profile::W2, &[0; 3], coding, &[], &body, &[]).is_none());
+}
+
 /// A slow lookup never delays a block whose parts arrive from peers.
 #[test]
 fn parts_that_arrive_before_the_pool_block_are_submitted_alone() {
     let mut case = PoolCase::new();
-    let peer = node_id(1);
     let mut from_parts = None;
     for part in case.parts.clone() {
-        case.table
-            .charge_part(case.now, &case.id, part.index(), peer, 1, 80)
-            .unwrap();
-        let outputs = case.step(BlockInput::InsertPart {
-            block_id: case.id,
-            part,
-            from_peer: peer,
-            session_gen: 1,
-            auth: PartAuth::Seed,
-            peer_states: vec![],
-        });
-        from_parts = from_parts.or(submitted(&outputs));
+        from_parts = from_parts.or(submitted(&case.deliver(part)));
     }
     assert_eq!(case.phase(), Some(BlockPhase::Verifying));
     assert_eq!(case.found(), None, "the verifier already has the body");

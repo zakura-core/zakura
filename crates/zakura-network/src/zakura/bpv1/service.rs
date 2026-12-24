@@ -322,7 +322,7 @@ impl DriverLane {
             BlockInput::HeaderAdmitted { .. }
             | BlockInput::UnknownParentChecked { .. }
             | BlockInput::CommitmentChecked { .. }
-            | BlockInput::PoolBlockFound { .. }
+            | BlockInput::PoolBodyFound { .. }
             | BlockInput::CompactDone { .. }
             | BlockInput::StripeJobDone { .. }
             | BlockInput::BlockAssembled { .. }
@@ -880,7 +880,7 @@ impl SharedNode {
             .filter(|output| {
                 matches!(
                     output,
-                    BlockOutput::SubmitVerifier { .. } | BlockOutput::VerifyPoolBlock { .. }
+                    BlockOutput::SubmitVerifier { .. } | BlockOutput::VerifyPoolBody { .. }
                 )
             })
             .map(|_| self.stripe_jobs.begin_verification())
@@ -901,18 +901,17 @@ impl SharedNode {
         }
     }
 
-    /// Looks up a block's hints in the pool. If the pool holds the whole body,
-    /// the table gets the block at once. The worker then rebuilds the parts that
-    /// the pool covers, which this node or its peers may still need.
-    fn start_compact(self: &Arc<Self>, job: CompactJob, (normal, urgent): (DriverTx, DriverTx)) {
-        let CompactJob {
-            work_id,
-            header_bytes,
-            coinbase_bytes,
-            coding,
-            part_root,
-            compact,
-        } = job;
+    /// Looks up a block's hints in the pool and gives the table what the pool
+    /// holds of the body at once. The worker then rebuilds the parts that the
+    /// pool covers, which this node or its peers may still need.
+    fn start_compact(
+        self: &Arc<Self>,
+        work_id: super::blocks::WorkId,
+        coding: Coding,
+        part_root: [u8; 32],
+        compact: super::compact::Compact,
+        (normal, urgent): (DriverTx, DriverTx),
+    ) {
         let started = Instant::now();
         let snapshot = self
             .pool
@@ -941,7 +940,7 @@ impl SharedNode {
         let node = Arc::clone(self);
         metrics::counter!("zakura.p2p.bpv1.compact.jobs").increment(1);
         drop(task::spawn_named("bpv1-compact", async move {
-            let profile = node.profile;
+            let worker = Arc::clone(&node);
             let found = (normal.clone(), urgent.clone());
             let (parts, lease) = task::spawn_blocking_named("bpv1-compact-rebuild", move || {
                 let lookup = Instant::now();
@@ -951,20 +950,27 @@ impl SharedNode {
                     snapshot.transactions().map(|tx| &tx.transaction),
                 );
                 drop(snapshot);
-                let block = compact.body(&coding, &matches).and_then(|body| {
-                    assemble_from_pool(&profile, &header_bytes, &coding, &coinbase_bytes, body)
-                });
+                // The block takes the lease that an assembled block needs. Without
+                // one, only the parts can complete the block.
+                let body = worker
+                    .memory
+                    .lease(ASSEMBLED_BLOCK_BYTES)
+                    .and_then(|lease| compact.body(&coding, &matches, Some(lease)));
                 let matched = Instant::now();
                 metrics::histogram!("zakura.p2p.bpv1.compact.lookup.seconds")
                     .record(matched.saturating_duration_since(lookup).as_secs_f64());
-                let outcome = if block.is_some() { "found" } else { "missing" };
-                metrics::counter!("zakura.p2p.bpv1.compact.pool.block", "outcome" => outcome)
-                    .increment(1);
-                if let Some(block) = block {
+                let whole = body
+                    .as_ref()
+                    .is_some_and(|body| body.missing_parts.is_empty());
+                if let Some(body) = body {
+                    metrics::histogram!("zakura.p2p.bpv1.compact.missing.parts")
+                        .record(body.missing_parts.len() as f64);
                     let (normal, urgent) = found;
-                    normal.send_input(&urgent, BlockInput::PoolBlockFound { work_id, block }, None);
+                    normal.send_input(&urgent, BlockInput::PoolBodyFound { work_id, body }, None);
                 }
-                let parts = compact.rebuild(&coding, &part_root, matches);
+                // The verifier needs Rayon's threads more than a block that waits
+                // for no part.
+                let parts = compact.rebuild(&coding, &part_root, matches, !whole);
                 metrics::histogram!("zakura.p2p.bpv1.compact.rebuild.seconds")
                     .record(matched.elapsed().as_secs_f64());
                 metrics::histogram!("zakura.p2p.bpv1.compact.verified.parts")
@@ -1164,22 +1170,16 @@ impl SharedNode {
             }
             BlockOutput::StartCompact {
                 work_id,
-                header_bytes,
-                coinbase_bytes,
                 coding,
                 part_root,
                 compact,
-            } => {
-                let job = CompactJob {
-                    work_id,
-                    header_bytes,
-                    coinbase_bytes,
-                    coding,
-                    part_root,
-                    compact,
-                };
-                self.start_compact(job, (self.driver_tx.clone(), self.driver_urgent_tx.clone()));
-            }
+            } => self.start_compact(
+                work_id,
+                coding,
+                part_root,
+                compact,
+                (self.driver_tx.clone(), self.driver_urgent_tx.clone()),
+            ),
             BlockOutput::StartStripeJob {
                 work_id,
                 kind,
@@ -1243,26 +1243,46 @@ impl SharedNode {
                     });
                 }));
             }
-            BlockOutput::VerifyPoolBlock {
+            BlockOutput::VerifyPoolBody {
                 work_id,
                 block_id,
-                block,
+                header_bytes,
+                coinbase_bytes,
+                coding,
+                body,
+                parts,
             } => {
                 let node = Arc::clone(self);
                 let verification_guard = verification_guards
                     .pop_front()
                     .expect("dispatch_block_step reserved one verification guard per submission");
-                drop(task::spawn_named("bpv1-verify-pool-block", async move {
-                    // The lease covers the block until its verdict.
-                    let verdict = match node.memory.lease(ASSEMBLED_BLOCK_BYTES) {
-                        Some(_assembled_lease) => {
+                drop(task::spawn_named("bpv1-verify-pool-body", async move {
+                    let profile = node.profile;
+                    let assembled = task::spawn_blocking(move || {
+                        let block = assemble_from_pool(
+                            &profile,
+                            &header_bytes,
+                            &coding,
+                            &coinbase_bytes,
+                            &body,
+                            &parts,
+                        );
+                        (block, body)
+                    })
+                    .await;
+                    let verdict = match assembled {
+                        // The lease in `_body` covers the block until its verdict.
+                        Ok((Some(block), _body)) => {
                             trace_assembled(block_id);
                             let owned = node
                                 .body_store
                                 .admit_from_mempool(block.header, block.transactions);
                             node.verify_block(work_id, block_id, owned).await
                         }
-                        None => VerifierVerdict::LocalCapacity,
+                        Ok((None, _)) => VerifierVerdict::RootMismatch,
+                        // The assembly task ended without a result, which says
+                        // nothing about the body.
+                        Err(_) => VerifierVerdict::LocalCapacity,
                     };
                     drop(verification_guard);
                     node.drive(BlockInput::VerifierVerdict {
@@ -1338,16 +1358,6 @@ impl SharedNode {
             routed => unreachable!("route_block_output keeps {routed:?} off the shell"),
         }
     }
-}
-
-/// One [`BlockOutput::StartCompact`] job.
-struct CompactJob {
-    work_id: super::blocks::WorkId,
-    header_bytes: Vec<u8>,
-    coinbase_bytes: Vec<u8>,
-    coding: Coding,
-    part_root: [u8; 32],
-    compact: super::compact::Compact,
 }
 
 /// Records when this node held `block`'s whole body, for the experiment's scorer.
@@ -5296,17 +5306,13 @@ mod compact_tests {
         let start = || {
             let (normal, normal_rx) = mpsc::unbounded_channel();
             let (urgent, urgent_rx) = mpsc::unbounded_channel();
-            let job = CompactJob {
-                work_id: WorkId(u64::MAX),
-                header_bytes: envelope.header_bytes.clone(),
-                coinbase_bytes: envelope.binding.coinbase.clone(),
-                coding: envelope.coding,
-                part_root: envelope.part_root,
-                compact: envelope.compact.clone().unwrap(),
-            };
-            handle
-                .node
-                .start_compact(job, (DriverTx(normal), DriverTx(urgent)));
+            handle.node.start_compact(
+                WorkId(u64::MAX),
+                envelope.coding,
+                envelope.part_root,
+                envelope.compact.clone().unwrap(),
+                (DriverTx(normal), DriverTx(urgent)),
+            );
             (normal_rx, urgent_rx)
         };
         let full = memory
@@ -5328,12 +5334,17 @@ mod compact_tests {
         for deliver in [true, false] {
             let (_, mut queue) = start();
             handle.set_compact_reuse(false);
-            // The block comes first and leaves the lease with the job.
+            // The body comes first, with its own lease.
             let DriverMsg::BlockInput(input, None) = queued(&mut queue).await else {
-                panic!("expected the pool's block without the job's lease")
+                panic!("expected the pool's body without the job's lease")
             };
-            assert!(matches!(*input, BlockInput::PoolBlockFound { .. }));
+            assert!(matches!(*input, BlockInput::PoolBodyFound { .. }));
             let msg = queued(&mut queue).await;
+            assert_eq!(
+                used(),
+                before + COMPACT_WORK_BYTES + super::super::memory::ASSEMBLED_BLOCK_BYTES
+            );
+            drop(input);
             assert_eq!(used(), before + COMPACT_WORK_BYTES);
             if deliver {
                 let DriverMsg::BlockInput(input, lease) = msg else {

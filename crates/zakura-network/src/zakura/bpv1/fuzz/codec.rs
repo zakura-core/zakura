@@ -389,7 +389,7 @@ fn check_compact(profile: &Profile, choices: &[u8], mode: u8, mask: u8, reached:
     }
     let coding = &encoded.coding;
     let matches = compact.lookup(coding, &encoded.part_root, pool.iter());
-    let actual = compact.rebuild(coding, &encoded.part_root, matches);
+    let actual = compact.rebuild(coding, &encoded.part_root, matches, false);
     let expected: Vec<_> = known
         .chunks(usize::try_from(coding.part_bytes).unwrap())
         .enumerate()

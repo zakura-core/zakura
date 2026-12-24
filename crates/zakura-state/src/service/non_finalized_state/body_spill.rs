@@ -37,6 +37,9 @@ use zakura_chain::{
 };
 use zakura_node_services::block_memory::{BlockHandle, TransactionHandle};
 
+#[cfg(test)]
+mod tests;
+
 /// Number of tip-adjacent blocks per chain whose full decoded bodies remain resident in RAM.
 /// Older blocks spill to flat files so non-finalized RSS stays bounded across deep chains.
 pub(crate) const NON_FINALIZED_IN_MEMORY_BODY_DEPTH: u32 = 16;
@@ -50,12 +53,16 @@ const SPILL_CHECKSUM_PERSONALIZATION: &[u8; 16] = b"ZakuraNFSpill001";
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Shielded nullifiers and presence flag extracted once at commit time so
-/// `Chain::revert_chain_with` can unwind or finalize spilled blocks with ZERO disk I/O,
-/// and `Chain::update_chain_tip_with_block_parallel` can skip note commitment scans on
-/// transparent/PQ-only blocks.
+/// The parts of a block's shielded data that a chain needs after it adds the block.
+///
+/// A chain keeps them in memory, so it can revert or finalize a spilled block without reading
+/// its body.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct BlockShieldedNullifiers {
+    /// Is there a JoinSplit or a Sapling, Orchard or Ironwood bundle in this block?
+    ///
+    /// Every note commitment and nullifier belongs to one of them, so a block without them
+    /// changes no note commitment tree and no nullifier set.
     pub(crate) has_shielded_data: bool,
     pub(crate) sprout: Vec<sprout::Nullifier>,
     pub(crate) sapling: Vec<sapling::Nullifier>,
@@ -66,90 +73,18 @@ pub(crate) struct BlockShieldedNullifiers {
 impl BlockShieldedNullifiers {
     pub(crate) fn from_block(block: &BlockHandle) -> Self {
         let mut out = Self::default();
-        for tx in block.view().transactions() {
-            let (
-                joinsplit_data,
-                sapling_per_anchor,
-                sapling_shared_anchor,
-                orchard_data,
-                ironwood_data,
-            ) = match tx {
-                Transaction::V4 {
-                    joinsplit_data,
-                    sapling_shielded_data,
-                    ..
-                } => (
-                    joinsplit_data.as_deref(),
-                    sapling_shielded_data.as_deref(),
-                    None,
-                    None,
-                    None,
-                ),
-                Transaction::V5 {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ..
-                } => (
-                    None,
-                    None,
-                    sapling_shielded_data.as_deref(),
-                    orchard_shielded_data.as_deref(),
-                    None,
-                ),
-                Transaction::V6 {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data,
-                    ..
-                } => (
-                    None,
-                    None,
-                    sapling_shielded_data.as_deref(),
-                    orchard_shielded_data.as_deref(),
-                    ironwood_shielded_data.as_ref(),
-                ),
-                Transaction::V7 {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data,
-                    ..
-                } => (
-                    None,
-                    None,
-                    sapling_shielded_data.as_deref(),
-                    orchard_shielded_data.as_deref(),
-                    ironwood_shielded_data.as_deref(),
-                ),
-                Transaction::V1 { .. } | Transaction::V2 { .. } | Transaction::V3 { .. } => {
-                    continue
-                }
-            };
-
-            if joinsplit_data.is_none()
-                && sapling_per_anchor.is_none()
-                && sapling_shared_anchor.is_none()
-                && orchard_data.is_none()
-                && ironwood_data.is_none()
-            {
-                continue;
-            }
-
+        let shielded_transactions = block.view().transactions().filter(|tx| {
+            tx.has_sprout_joinsplit_data()
+                || tx.has_sapling_shielded_data()
+                || tx.has_orchard_shielded_data()
+                || tx.has_ironwood_shielded_data()
+        });
+        for tx in shielded_transactions {
             out.has_shielded_data = true;
-            if let Some(js) = joinsplit_data {
-                out.sprout.extend(js.nullifiers().copied());
-            }
-            if let Some(sapling) = sapling_per_anchor {
-                out.sapling.extend(sapling.nullifiers().copied());
-            }
-            if let Some(sapling) = sapling_shared_anchor {
-                out.sapling.extend(sapling.nullifiers().copied());
-            }
-            if let Some(orchard) = orchard_data {
-                out.orchard.extend(orchard.nullifiers().copied());
-            }
-            if let Some(ironwood) = ironwood_data {
-                out.ironwood.extend(ironwood.nullifiers().copied());
-            }
+            out.sprout.extend(tx.sprout_nullifiers());
+            out.sapling.extend(tx.sapling_nullifiers());
+            out.orchard.extend(tx.orchard_nullifiers());
+            out.ironwood.extend(tx.ironwood_nullifiers());
         }
         out
     }

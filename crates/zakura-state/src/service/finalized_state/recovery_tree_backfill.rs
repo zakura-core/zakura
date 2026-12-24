@@ -123,11 +123,8 @@ impl Backfill {
             handover_blocks,
             blocks_per_write,
         };
-        let next = db
-            .ironwood_recovery_tip()
-            .map_or(start, |tip| Height(tip.0 + 1));
 
-        (!backfill.is_near_tip(next)).then_some(backfill)
+        (!backfill.is_near_tip(db.next_ironwood_recovery_height(start))).then_some(backfill)
     }
 
     /// Adds blocks until the block writer can take over, and then gives it the tree.

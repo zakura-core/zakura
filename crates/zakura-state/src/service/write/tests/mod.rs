@@ -41,7 +41,7 @@ use crate::{
         },
         non_finalized_state::NonFinalizedState,
         write::{
-            classify_verified_change, commit_contextual_finalization, commit_operator_change,
+            classify_verified_change, commit_operator_change, finalize_best_chain_root,
             receive_until_deferred_deadline, recover_resource_stall, verified_request,
             BlockWriteSender, BlockWriteTaskExit, HeaderChainAttachmentError,
             HeaderChainMaintenance, HeaderChainObservers, HeaderChainWriter,

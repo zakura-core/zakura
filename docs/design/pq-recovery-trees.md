@@ -209,6 +209,10 @@ switched to pruned storage during checkpoint sync: it keeps its old bodies, and 
 replay has read them. It does not help a node that was already pruned during checkpoint sync, because
 that node never stores the bodies of old blocks. Such a node must build the trees from the start.
 
+The offline command `zakurad prune-state` does not check for a replay that has not finished, and deletes
+bodies that it still needs. The replay then stops at the first missing body, and the tree stays
+unavailable. So let the replay finish before you run the command.
+
 Metrics show the last block that the finalized tree holds, how many finalized blocks it is behind, and
 whether it is ready, which means that it holds the finalized tip. The node reports them when it starts and
 after each write. While the tree is empty, its height is 0.

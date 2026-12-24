@@ -2,7 +2,8 @@
 //!
 //! A recovery tree holds the notes of a shielded pool under a hash that stays safe when discrete
 //! logarithms are easy to find, see [`zakura_chain::recovery_tree`]. This module replays stored
-//! blocks to build one. It only reads the database, and runs outside the block commit path.
+//! blocks to build one, and only reads the database. The node also reads blocks with
+//! [`stored_blocks`], to fill the tree that it stores.
 
 use std::{
     iter,

@@ -810,7 +810,8 @@ impl ZakuraDb {
 
     /// Returns an iterator of all [`Transaction`]s in the provided range like
     /// [`Self::transactions_by_location_range`], without read admission.
-    /// Only startup migrations and offline tools may call this.
+    /// Only startup migrations and offline tools may call this, and a running node that adds stored
+    /// blocks to the recovery tree, because it keeps only one block in memory at a time.
     #[allow(clippy::unwrap_in_result)]
     pub(in crate::service::finalized_state) fn stored_transactions_by_location_range<R>(
         &self,

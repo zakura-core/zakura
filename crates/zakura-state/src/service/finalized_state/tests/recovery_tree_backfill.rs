@@ -3,7 +3,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{atomic::AtomicBool, mpsc, Arc, Mutex},
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{self, RecvTimeoutError, SyncSender},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -37,6 +41,7 @@ use super::{
 };
 use crate::{
     config::{PruningConfig, StorageMode},
+    constants::MAX_PRUNE_HEIGHTS_PER_COMMIT,
     request::{CheckpointVerifiedBlock, SemanticallyVerifiedBlock},
     service::{
         finalized_state::{
@@ -68,6 +73,17 @@ fn start_endless_backfill(db: &ZakuraDb) -> RecoveryTreeBackfill {
     RecoveryTreeBackfill::start_with(db, 0, 0)
 }
 
+/// How long a test waits for another thread before it fails instead of hanging.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Runs `work` on another thread, and returns its result.
+fn run_with_timeout<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, result) = mpsc::channel();
+    // The test does not wait for the result any more if it has already failed.
+    thread::spawn(move || sender.send(work()).ok());
+    result.recv_timeout(TIMEOUT).expect("the work ends in time")
+}
+
 /// Returns `config` with a tree, and with only the last `tx_retention` block bodies. That can be
 /// fewer than a real node must keep, so open it with [`open_pruned`].
 fn pruned(config: Config, tx_retention: u32) -> Config {
@@ -80,6 +96,12 @@ fn pruned(config: Config, tx_retention: u32) -> Config {
 fn open_pruned(config: &Config, network: &Network) -> FinalizedState {
     FinalizedState::new_with_debug_without_storage_validation(config, network, false, false)
         .expect("the disposable database opens")
+}
+
+/// Opens an archive with the pruned `config` during checkpoint sync, far below the last checkpoint.
+/// So the node deletes its old blocks and stores no new ones.
+fn open_draining(config: &Config, network: &Network) -> FinalizedState {
+    open_pruned(config, network).with_checkpoint_raw_tx_retention(Height(1_000), config)
 }
 
 /// Deletes the body of the block at `height`.
@@ -211,15 +233,7 @@ fn a_backfill_has_the_tree_to_itself_until_it_is_stopped() {
     commit(&mut state, &chain.blocks[last..]);
     assert_eq!(stored_rows(&state.db), [0; 3]);
 
-    // If the backfill does not stop, fail instead of waiting forever.
-    let (stopped, has_stopped) = mpsc::channel();
-    thread::spawn(move || {
-        drop(backfill);
-        stopped.send(()).expect("the test waits for this");
-    });
-    has_stopped
-        .recv_timeout(Duration::from_secs(60))
-        .expect("dropping the backfill stops it");
+    run_with_timeout(move || drop(backfill));
     assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Stopped);
 }
 
@@ -232,7 +246,11 @@ fn a_forced_exit_stops_the_backfill_first() {
     let mut state = reopen_with_tree(&dir, &chain.state.network(), &chain.blocks);
     state.recovery_tree_backfill = Arc::new(start_endless_backfill(&state.db));
 
-    state.shutdown_before_exit();
+    // Dropping the state would stop the backfill too, so keep it.
+    let state = run_with_timeout(move || {
+        state.shutdown_before_exit();
+        state
+    });
 
     assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Stopped);
 }
@@ -440,6 +458,114 @@ fn checkpoint_sync_does_not_drain_an_archive_before_the_backfill() {
     assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
 }
 
+/// An archive is drained in steps. A step waits for a single block that the backfill has yet to read,
+/// but not until the backfill has ended.
+#[test]
+fn draining_an_archive_waits_for_the_last_block_that_the_backfill_needs() {
+    let _init_guard = zakura_test::init();
+    // More blocks than one step deletes, but too few for the node to start a backfill by itself.
+    let chain = Fixture::with_blocks_before_notes(106, &[1, 3, 0, 2]);
+    let network = chain.state.network();
+    let last = chain.blocks.len() - 1;
+    // The first block that stays after the first step.
+    let drain_end = Height(1 + MAX_PRUNE_HEIGHTS_PER_COMMIT);
+
+    for (unread_blocks, expected) in [(0, drain_end), (1, Height(1))] {
+        let dir = TempDir::new().expect("a temporary directory is created");
+        let off = config_at(dir.path());
+        commit(&mut open(&off, &network), &chain.blocks[..last]);
+        let mut state = open_draining(&pruned(off, 2), &network);
+
+        state
+            .db
+            .set_recovery_tree_owner(RecoveryTreeOwner::Backfill);
+        add_blocks_before(&state.db, Height(drain_end.0 - unread_blocks));
+        commit(&mut state, &chain.blocks[last..]);
+        assert_eq!(
+            state.db.lowest_retained_height(),
+            Some(expected),
+            "with {unread_blocks} unread blocks"
+        );
+
+        backfill(&state.db, 0);
+        assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+    }
+}
+
+/// Blocks commit between and during the writes of a backfill, in every storage mode.
+#[test]
+fn blocks_commit_while_a_backfill_runs() {
+    const BLOCKS_PER_WRITE: u32 = 4;
+
+    let _init_guard = zakura_test::init();
+    let notes: Vec<_> = [1, 3, 0, 2].into_iter().cycle().take(52).collect();
+    let chain = Fixture::with_blocks_before_notes(100, &notes);
+    let network = chain.state.network();
+    // Too few blocks for the node to start a backfill by itself.
+    let stored = 110;
+    let last = chain.blocks.len() - 1;
+    let tip = chain.tip().0;
+    let archive = |config| open(&with_recovery_trees(config), &network);
+    let online_pruning = |config| open_pruned(&pruned(config, 2), &network);
+    let draining = |config| open_draining(&pruned(config, 2), &network);
+    let modes: [(&dyn Fn(Config) -> FinalizedState, _); 3] = [
+        (&archive, None),
+        (&online_pruning, Some(Height(tip - 1))),
+        // Checkpoint sync does not store the last block either.
+        (&draining, Some(Height(tip + 1))),
+    ];
+
+    for (reopen, lowest_retained) in modes {
+        let dir = TempDir::new().expect("a temporary directory is created");
+        let off = config_at(dir.path());
+        commit(&mut open(&off, &network), &chain.blocks[..stored]);
+        let mut state = reopen(off);
+
+        // The backfill waits after each write until this thread takes the new height of the tree.
+        // So it can't end before blocks commit beside it.
+        let (reports, tree_heights) = mpsc::sync_channel(0);
+        let work = Backfill::new(&state.db, 2, BLOCKS_PER_WRITE).expect("there are blocks to add");
+        state
+            .db
+            .set_recovery_tree_owner(RecoveryTreeOwner::Backfill);
+        thread::spawn(move || {
+            let recorder = GaugeRecorder {
+                reports: Some(reports),
+                ..GaugeRecorder::default()
+            };
+            metrics::with_local_recorder(&recorder, || work.run(&AtomicBool::new(false)));
+        });
+        // Returns `None` after the backfill has ended.
+        let next_height = || match tree_heights.recv_timeout(TIMEOUT) {
+            Ok(height) => Some(height),
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => panic!("the backfill hangs"),
+        };
+
+        let mut heights = vec![next_height().expect("the backfill writes to the tree")];
+        assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Backfill);
+        for block in &chain.blocks[stored..last] {
+            commit(&mut state, std::slice::from_ref(block));
+            heights.extend(next_height());
+        }
+        heights.extend(std::iter::from_fn(next_height));
+
+        assert_eq!(
+            state.db.recovery_tree_owner(),
+            RecoveryTreeOwner::BlockWriter
+        );
+        assert!(
+            heights
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] <= f64::from(BLOCKS_PER_WRITE)),
+            "something else added blocks during the backfill: {heights:?}"
+        );
+        commit(&mut state, &chain.blocks[last..]);
+        assert_eq!(state.db.lowest_retained_height(), lowest_retained);
+        assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+    }
+}
+
 /// The old blocks of an archive are also deleted if the backfill only ends after checkpoint sync has
 /// reached the blocks that it keeps, and after a restart.
 #[test]
@@ -481,11 +607,14 @@ fn an_archive_is_drained_after_checkpoint_sync_reaches_the_retention_start() {
 #[derive(Default)]
 struct GaugeRecorder {
     values: Arc<Mutex<HashMap<String, f64>>>,
+    /// Also gets each reported height of the tree, if a test takes them.
+    reports: Option<SyncSender<f64>>,
 }
 
 struct RecordedGauge {
     name: String,
     values: Arc<Mutex<HashMap<String, f64>>>,
+    reports: Option<SyncSender<f64>>,
 }
 
 impl GaugeFn for RecordedGauge {
@@ -498,6 +627,10 @@ impl GaugeFn for RecordedGauge {
             .lock()
             .expect("no test panics while it holds this lock")
             .insert(self.name.clone(), value);
+        if let Some(reports) = &self.reports {
+            // The test does not take them any more if it has already failed.
+            let _ = reports.send(value);
+        }
     }
 }
 
@@ -516,6 +649,10 @@ impl Recorder for GaugeRecorder {
         Gauge::from_arc(Arc::new(RecordedGauge {
             name: key.name().to_owned(),
             values: self.values.clone(),
+            reports: self
+                .reports
+                .clone()
+                .filter(|_| key.name() == "state.finalized.ironwood_recovery_tree.height"),
         }))
     }
 

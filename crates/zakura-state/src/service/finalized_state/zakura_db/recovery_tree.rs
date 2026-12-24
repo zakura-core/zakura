@@ -146,8 +146,8 @@ impl ZakuraDb {
             return;
         };
         let tree_tip = self.ironwood_recovery_tip();
-        let next = tree_tip.map_or(start.0, |tip| tip.0 + 1);
-        let blocks_behind = (finalized_tip.0 + 1).saturating_sub(next);
+        let next = self.next_ironwood_recovery_height(start);
+        let blocks_behind = (finalized_tip.0 + 1).saturating_sub(next.0);
         let is_ready = tree_tip == Some(finalized_tip);
 
         // The genesis block is never in the tree, so 0 means that the tree is empty.
@@ -178,6 +178,16 @@ impl ZakuraDb {
         let RecoveryTreeTip { height, hash } = self.ironwood_recovery_tip_cf().zs_get(&())?;
 
         (self.hash(height) == Some(hash)).then_some(height)
+    }
+
+    /// Returns the next block to add to the Ironwood recovery tree, which begins with the block at
+    /// `start`.
+    pub(in crate::service::finalized_state) fn next_ironwood_recovery_height(
+        &self,
+        start: Height,
+    ) -> Height {
+        self.ironwood_recovery_tip()
+            .map_or(start, |tip| Height(tip.0 + 1))
     }
 
     /// Returns the Ironwood recovery tree at the end of the block at `height`, or `None` if the
@@ -330,10 +340,12 @@ impl<'a> IronwoodRecoveryTreeUpdate<'a> {
         batch: &'a mut DiskWriteBatch,
         start: Height,
     ) -> Self {
-        let stored = zakura_db
-            .ironwood_recovery_tip()
-            .and_then(|tip| Some((zakura_db.ironwood_recovery_tree(tip)?, tip.next().ok()?)));
-        let (tree, next) = stored.unwrap_or_else(|| {
+        let next = zakura_db.next_ironwood_recovery_height(start);
+        let stored = next
+            .previous()
+            .ok()
+            .and_then(|tip| zakura_db.ironwood_recovery_tree(tip));
+        let (tree, next) = stored.map(|tree| (tree, next)).unwrap_or_else(|| {
             // Rows can only be here if a chain that they belong to was rolled back by a version of
             // the node that doesn't know them.
             batch.delete_ironwood_recovery_trees_after(zakura_db, None);

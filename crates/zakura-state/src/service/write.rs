@@ -3541,6 +3541,10 @@ impl WriteBlockWorkerTask {
             // are committed in order.
             metrics::gauge!("zcash.chain.verified.block.height").set(tip_block_height.0 as f64);
 
+            // The block is already visible, and its commit has been answered, so this work
+            // delays only a block that arrives while it runs.
+            non_finalized_state.build_deferred_indexes();
+
             tracing::trace!("finished processing queued block");
         }
 

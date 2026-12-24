@@ -17,9 +17,50 @@ use crate::{
     request::ContextuallyVerifiedBlock, OutputLocation, TransactionIndex, TransactionLocation,
 };
 
+/// The transparent transfers of one non-finalized block, built the first time they are read.
+///
+/// No contextual check reads the transfers, so committing a block doesn't wait for them. The
+/// write task builds them after it publishes the block. A reader that comes first builds them
+/// itself, so no reader can observe a block without its transfers.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredTransparentTransfers(OnceLock<BlockTransparentTransfers>);
+
+impl DeferredTransparentTransfers {
+    /// Returns the transfers of `block`, building them if nothing has yet.
+    ///
+    /// Every call must supply a block with the same transactions.
+    pub(crate) fn get_or_build(
+        &self,
+        block: &ContextuallyVerifiedBlock,
+        network: &Network,
+    ) -> &BlockTransparentTransfers {
+        self.0
+            .get_or_init(|| BlockTransparentTransfers::new(block, network))
+    }
+
+    /// Returns true if nothing has read or built the transfers.
+    #[cfg(test)]
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.0.get().is_none()
+    }
+}
+
+/// The blocks of a chain determine its transfers, and comparing chains compares their blocks.
+/// So transfers that nothing has built equal any others.
+impl PartialEq for DeferredTransparentTransfers {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.0.get(), other.0.get()) {
+            (Some(transfers), Some(other)) => transfers == other,
+            (None, _) | (_, None) => true,
+        }
+    }
+}
+
+impl Eq for DeferredTransparentTransfers {}
+
 /// The transparent transfers of one non-finalized block, by address and by PQ key.
 ///
-/// Built once when the block is pushed. Every chain containing the block shares it, so
+/// Built once for each block. Every chain containing the block shares it, so
 /// finalizing or forking never copies another chain's address index. A reorg removes it with
 /// its block.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -201,11 +242,6 @@ impl BlockTransparentTransfers {
             by_address,
             by_pq_key,
         }
-    }
-
-    /// Returns true if the block has no transparent transfers to indexed addresses or PQ keys.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.by_address.is_empty() && self.by_pq_key.is_empty()
     }
 
     /// Returns `address`'s transfers in this block, if it has any.

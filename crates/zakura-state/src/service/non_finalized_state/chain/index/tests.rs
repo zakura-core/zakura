@@ -477,9 +477,9 @@ fn block_index_records_each_address_transfers() {
 
     let (spender, _) = p2pkh(7);
     let (receiver, _) = p2pkh(1_000_007);
-    let transfers = chain
-        .transparent_transfers_by_height
-        .get(&height)
+    let (_, transfers) = chain
+        .block_transfers(height..=height)
+        .next()
         .expect("the block has indexed transfers");
 
     let spent = transfers
@@ -537,6 +537,48 @@ fn block_index_records_each_address_transfers() {
     assert_eq!(
         chain.transaction_hash_by_loc(TransactionLocation::from_usize(missing_height, 0)),
         None
+    );
+}
+
+/// Pushing a block defers its transfers. A reader or the write task builds them for every
+/// snapshot that shares the block.
+#[test]
+fn block_transfers_are_built_by_the_first_reader_or_after_publication() {
+    let (chain, template) = chain_and_template(false);
+    let (block, contextual) = child_with_spends(&template, 0, 2);
+    let height = contextual.height;
+    let receiver = HashSet::from([p2pkh(1_000_000).0]);
+    let received = (Amount::<NegativeAllowed>::try_from(VALUE).unwrap(), 1_000);
+    let is_deferred = |chain: &Chain, height| {
+        chain
+            .transparent_transfers_by_height
+            .get(&height)
+            .expect("the chain indexes every block")
+            .is_deferred()
+    };
+
+    let chain = push(chain, contextual);
+    let snapshot = chain.clone();
+    assert!(is_deferred(&chain, height));
+    assert!(chain.eq_internal_state(&snapshot));
+
+    // A reader that comes first sees the complete index.
+    assert_eq!(
+        snapshot.partial_transparent_balance_change(&receiver, height),
+        received
+    );
+    assert!(!is_deferred(&chain, height));
+
+    let child = child_with_spends(&block, 10, 2).1;
+    let child_height = child.height;
+    let chain = push(chain, child);
+    let snapshot = chain.clone();
+    assert!(is_deferred(&snapshot, child_height));
+    chain.build_deferred_indexes();
+    assert!(!is_deferred(&snapshot, child_height));
+    assert_eq!(
+        snapshot.partial_transparent_balance_change(&receiver, height),
+        received
     );
 }
 

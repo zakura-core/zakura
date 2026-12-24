@@ -46,7 +46,9 @@ use crate::service::finalized_state::update_note_commitment_trees;
 use self::{
     counted_set::CountedSet,
     height_map::HeightMap,
-    index::{AddressBlockTransfers, AddressKey, BlockTransparentTransfers},
+    index::{
+        AddressBlockTransfers, AddressKey, BlockTransparentTransfers, DeferredTransparentTransfers,
+    },
 };
 use super::SharedMap;
 
@@ -263,10 +265,11 @@ pub struct ChainInner {
     // Transparent Transfers
     // TODO: move to the transparent section
     //
-    /// The transparent address index of each block in `blocks` with indexed transfers.
+    /// The transparent address index of each block in `blocks`, unless this chain skips it.
     ///
-    /// Each block's index is built once and shared by every chain containing the block.
-    pub(super) transparent_transfers_by_height: HeightMap<Arc<BlockTransparentTransfers>>,
+    /// Each block's index is built once and shared by every chain containing the block. Read it
+    /// with [`Chain::block_transfers`], which builds an index that nothing has read.
+    pub(super) transparent_transfers_by_height: HeightMap<Arc<DeferredTransparentTransfers>>,
 
     // Chain Work
     //
@@ -1791,6 +1794,31 @@ impl Chain {
 
     // Address index queries
 
+    /// Returns the transparent transfers of this chain's blocks within `heights`, with the
+    /// height of each block.
+    fn block_transfers(
+        &self,
+        heights: impl RangeBounds<Height>,
+    ) -> impl Iterator<Item = (Height, &BlockTransparentTransfers)> {
+        self.transparent_transfers_by_height
+            .range(heights)
+            .map(|(height, transfers)| {
+                let block = self
+                    .blocks
+                    .get(height)
+                    .expect("a chain adds and removes each block together with its transfers");
+                (*height, transfers.get_or_build(block, &self.network))
+            })
+    }
+
+    /// Builds the indexes that pushing a block defers.
+    ///
+    /// Call this after publishing a chain. It changes no query's result, only which thread
+    /// does the work. Skips the blocks that are already indexed.
+    pub(crate) fn build_deferred_indexes(&self) {
+        self.block_transfers(..).for_each(drop);
+    }
+
     /// Returns the transparent transfers for `addresses` in this chain's blocks within
     /// `heights`, with the height of each block.
     fn address_transfers(
@@ -1801,12 +1829,12 @@ impl Chain {
         // Each block's index is a separate map, so hash the addresses once for all of them.
         let addresses: Vec<_> = addresses.iter().copied().map(AddressKey::new).collect();
         let mut found = Vec::new();
-        for (height, transfers) in self.transparent_transfers_by_height.range(heights) {
+        for (height, transfers) in self.block_transfers(heights) {
             found.extend(
                 addresses
                     .iter()
                     .filter_map(|address| transfers.get(address))
-                    .map(|transfers| (*height, transfers)),
+                    .map(|transfers| (height, transfers)),
             );
         }
         found
@@ -1918,11 +1946,11 @@ impl Chain {
         heights: impl RangeBounds<Height>,
     ) -> Vec<(Height, &AddressBlockTransfers)> {
         let mut found = Vec::new();
-        for (height, transfers) in self.transparent_transfers_by_height.range(heights) {
+        for (height, transfers) in self.block_transfers(heights) {
             found.extend(
                 keys.iter()
                     .filter_map(|key| transfers.get_pq(key))
-                    .map(|transfers| (*height, transfers)),
+                    .map(|transfers| (height, transfers)),
             );
         }
         found
@@ -2259,11 +2287,8 @@ impl Chain {
         }
 
         if !self.skips_transparent_address_index {
-            let transfers = BlockTransparentTransfers::new(contextually_valid, &self.network);
-            if !transfers.is_empty() {
-                self.transparent_transfers_by_height
-                    .insert(height, Arc::new(transfers));
-            }
+            self.transparent_transfers_by_height
+                .insert(height, Arc::default());
         }
 
         // update the chain value pool balances

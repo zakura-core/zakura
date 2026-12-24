@@ -285,7 +285,10 @@ impl NonFinalizedState {
                         &backup_dir_path,
                         &finalized_state,
                         &shielded_pool_freezes,
-                    )
+                    );
+                    // Otherwise the first reader or commit would index every restored block.
+                    restored.build_deferred_indexes();
+                    restored
                 } else {
                     self
                 }
@@ -338,6 +341,15 @@ impl NonFinalizedState {
                 .zip(other.chain_set.iter())
                 .all(|(self_chain, other_chain)| self_chain.eq_internal_state(other_chain))
             && self.network == other.network
+    }
+
+    /// Builds the read indexes that committing blocks to the chains deferred.
+    ///
+    /// Published snapshots share these indexes, so this also builds them for current readers.
+    pub(crate) fn build_deferred_indexes(&self) {
+        for chain in self.chain_iter() {
+            chain.build_deferred_indexes();
+        }
     }
 
     /// Returns an iterator over the non-finalized chains, with the best chain first.

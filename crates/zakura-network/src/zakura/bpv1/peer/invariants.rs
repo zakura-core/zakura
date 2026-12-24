@@ -146,19 +146,16 @@ impl PeerState {
                 );
             }
             // bpv1-8: no Have, Part or Want goes out before HeaderMeta crossed.
-            // Until then this session holds it, unless the peer finished the
-            // block. A Done can precede it, because the peer keeps a Done until
-            // it admits the block.
+            // Until then this session holds it. A peer that finished the block
+            // knows its metadata, so it needs none. A Done can precede it,
+            // because the peer keeps a Done until it admits the block.
             let crossed = block.meta_sent || block.meta_received;
             let traffic = block.local_have_sent.count_ones() + block.send_mark.count_ones() > 0
                 || self.wants_out.values().any(|w| w.block_id == *block_id);
             assert!(
-                crossed || !traffic,
-                "{PEER_REPLAY}: bpv1-8 traffic for {block_id:?} before HeaderMeta crossed"
-            );
-            assert!(
-                crossed || block.held_meta.is_some() || block.peer_block_done,
-                "{PEER_REPLAY}: {block_id:?} neither sent nor holds HeaderMeta"
+                crossed || block.peer_block_done || block.held_meta.is_some() && !traffic,
+                "{PEER_REPLAY}: bpv1-8 HeaderMeta for {block_id:?} neither crossed nor held, or \
+                 traffic went first"
             );
             assert!(
                 !crossed || block.held_meta.is_none(),

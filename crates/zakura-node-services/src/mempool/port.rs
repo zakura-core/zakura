@@ -57,19 +57,27 @@ use crate::{block_memory::TransactionHandle, shared_map::SharedMap};
 #[cfg(test)]
 mod tests;
 
-/// Undecided transactions the core holds at once, node-wide. Today's
-/// `MAX_INBOUND_CONCURRENCY`.
-pub const MAX_PENDING: usize = 500;
+/// Undecided transactions the core holds at once, node-wide. Leaves room for
+/// local submissions and legacy peers beside full [`MAX_READMITTING`] and
+/// [`MAX_RELAYED`] shares.
+pub const MAX_PENDING: usize = 4_096;
 
 /// Slots that pooled transactions can hold while they are verified again
 /// after a reset. The rest of [`MAX_PENDING`] stays free for new admissions.
 /// Provisional.
-pub const MAX_READMITTING: usize = 400;
+pub const MAX_READMITTING: usize = 1_024;
 
 /// Slots that `tx-relay` fetches can hold at once, so a fetch window held
 /// open by peers never takes the slots local submissions, legacy peers and
-/// re-admissions need. Provisional.
-pub const MAX_RELAYED: usize = 250;
+/// re-admissions need.
+///
+/// A fetch holds its slot from the request to the verdict, so this limit
+/// divided by that time is the most transactions per second that the node can
+/// admit. A node that admits fewer than its peers announce never catches up.
+/// 128 MB of 8 kB transactions every 12 seconds is about 1,350 per second,
+/// which this limit admits while each takes up to 1.5 seconds. The memory
+/// pool's `Consumer::Tx`, not this limit, bounds the bytes of fetched bodies.
+pub const MAX_RELAYED: usize = 2_048;
 
 /// Entries the change log keeps. A reader that falls further behind
 /// resynchronizes from the snapshot. The pool's 8,000 transactions plus a

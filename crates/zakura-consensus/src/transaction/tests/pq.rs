@@ -19,10 +19,11 @@ use zakura_chain::{
     serialization::{ZcashDeserializeInto, ZcashSerialize},
     transaction::{
         v7::{BundleKind, V7Fields, ValueDeltas},
-        zip317, Hash, HashType, LockTime, Transaction,
+        zip317, Hash, HashType, LockTime, Transaction, UnminedTxId,
     },
     transparent::{
-        self, Input, OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters, Script, Utxo,
+        self, Input, OrderedUtxo, OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters,
+        Script, Utxo,
     },
 };
 use zakura_script::CachedFfiTransaction;
@@ -31,7 +32,11 @@ use zcash_transparent::pq::{output, single_key};
 
 use crate::{
     error::TransactionError,
-    transaction::{check, Request, Response, Verifier},
+    transaction::{
+        check,
+        mempool_checked::{BlockContext, CheckedTransaction, MempoolChecked},
+        Request, Response, Verifier,
+    },
     BoxError,
 };
 
@@ -4261,6 +4266,134 @@ async fn block_checks_inputs_whose_authorizing_data_differs_from_mempool() {
     verify(&mut verifier, block_request(&transaction))
         .await
         .expect("the signed spend passes block verification");
+}
+
+/// The batch check of a block whose verifier has read `coins`, at `height`.
+fn check_batch(
+    checker: &MempoolChecked,
+    height: Height,
+    coins: impl IntoIterator<Item = (OutPoint, Utxo)>,
+    transactions: &[&Transaction],
+) -> Result<(Vec<CheckedTransaction>, Vec<UnminedTxId>), TransactionError> {
+    let known_utxos = coins
+        .into_iter()
+        .map(|(outpoint, utxo)| (outpoint, OrderedUtxo::from_utxo(utxo, 0)))
+        .collect();
+    let block = BlockContext {
+        height,
+        time: DateTime::<Utc>::MAX_UTC,
+        known_utxos: Arc::new(known_utxos),
+        parent_utxos: Arc::default(),
+    };
+    let transactions = transactions
+        .iter()
+        .map(|&tx| (tx.unmined_id(), Arc::new(tx.clone()).into()))
+        .collect();
+    let (checked, remaining) = checker.check(&block, transactions)?;
+    Ok((checked, remaining.into_iter().map(|(id, _)| id).collect()))
+}
+
+/// The batch check of a recorded transaction gives the block the totals that the transaction's
+/// own request gives, and hands back every transaction it may not decide.
+#[tokio::test]
+async fn a_batch_decides_only_recorded_transactions_and_matches_their_own_requests() {
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    let (transaction, coin) = standard_signed_pq_only_spend(None);
+    let coin = (PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false));
+    let mut resigned = transaction.clone();
+    let Transaction::V7 { v7_fields, .. } = &mut resigned else {
+        unreachable!("the fixture is v7")
+    };
+    let mut unlock_script = v7_fields.pq_inputs[0].unlock_script.as_raw_bytes().to_vec();
+    // A byte of the signature, past its three-byte push opcode.
+    unlock_script[100] ^= 1;
+    v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock_script);
+
+    let coins = HashMap::from([coin.clone()]);
+    let state = service_fn(move |request| {
+        let zakura_state::Request::UnspentBestChainUtxo(outpoint) = request else {
+            panic!("unexpected state request: {request:?}")
+        };
+        let utxo = coins.get(&outpoint).cloned();
+        async move { Ok::<_, BoxError>(zakura_state::Response::UnspentBestChainUtxo(utxo)) }
+    });
+    let mut verifier = Verifier::new_for_tests(&net, state);
+    let checker = verifier.mempool_checked();
+    let check = |transactions: &[&Transaction]| {
+        check_batch(&checker, ACTIVATION, [coin.clone()], transactions).unwrap()
+    };
+
+    let (checked, remaining) = check(&[&transaction]);
+    assert_eq!(checked, [], "the mempool has not checked this transaction");
+    assert_eq!(remaining, [transaction.unmined_id()]);
+
+    verify(&mut verifier, mempool_request(&transaction))
+        .await
+        .expect("a signed standard PQ spend passes mempool verification");
+
+    // The other signature shares the mined ID, so only the authorizing data tells them apart.
+    let (checked, remaining) = check(&[&resigned, &transaction, &resigned]);
+    assert_eq!(remaining, [resigned.unmined_id(); 2]);
+    let mut request = block_request(&transaction);
+    let Request::Block { known_utxos, .. } = &mut request else {
+        unreachable!("block_request makes a block request")
+    };
+    *known_utxos = Arc::new(HashMap::from([(
+        coin.0,
+        OrderedUtxo::from_utxo(coin.1.clone(), 0),
+    )]));
+    let own = verify(&mut verifier, request).await.unwrap();
+    assert_eq!(
+        checked,
+        [CheckedTransaction {
+            miner_fee: own.miner_fee().unwrap(),
+            sigops: own.sigops(),
+            pq_inputs: 1,
+        }]
+    );
+
+    let (checked, remaining) = check_batch(&checker, ACTIVATION, [], &[&transaction]).unwrap();
+    assert_eq!(checked, [], "the block verifier has not read the coin");
+    assert_eq!(remaining, [transaction.unmined_id()]);
+}
+
+/// A record proves only the input checks. The batch still applies every rule that reads the
+/// block or the spent coin.
+#[tokio::test]
+async fn a_batch_applies_the_block_rules_to_recorded_transactions() {
+    let _init_guard = zakura_test::init();
+    let (transaction, coin) = standard_signed_pq_only_spend(None);
+    let utxo = Utxo::new_pq(coin, Height(1), false);
+    let coins = HashMap::from([(PQ_OUTPOINT, utxo.clone())]);
+    let state = service_fn(move |request| {
+        let zakura_state::Request::UnspentBestChainUtxo(outpoint) = request else {
+            panic!("unexpected state request: {request:?}")
+        };
+        let utxo = coins.get(&outpoint).cloned();
+        async move { Ok::<_, BoxError>(zakura_state::Response::UnspentBestChainUtxo(utxo)) }
+    });
+    let mut verifier = Verifier::new_for_tests(&network(Some(ACTIVATION)), state);
+    verify(&mut verifier, mempool_request(&transaction))
+        .await
+        .expect("a signed standard PQ spend passes mempool verification");
+    let checker = verifier.mempool_checked();
+    let check = |height, utxo| check_batch(&checker, height, [(PQ_OUTPOINT, utxo)], &[&transaction]);
+
+    let (checked, remaining) = check(ACTIVATION, utxo.clone()).unwrap();
+    assert_eq!((checked.len(), remaining.len()), (1, 0));
+
+    let expired = Height(transaction.expiry_height().unwrap().0 + 1);
+    assert!(matches!(
+        check(expired, utxo.clone()),
+        Err(TransactionError::ExpiredTransaction { .. })
+    ));
+
+    let legacy = Utxo::new(utxo.output, Height(1), false);
+    assert!(matches!(
+        check(ACTIVATION, legacy),
+        Err(TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 })
+    ));
 }
 
 #[tokio::test]

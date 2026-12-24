@@ -439,6 +439,10 @@ where
 /// and at 32 a block with 29 transparent inputs was still about 1.3 ms slower than Zebra.
 const MIN_PARALLEL_PARENT_INPUT_READS: usize = 8;
 
+/// The smallest number of parent inputs looked up in parallel when a non-finalized chain can
+/// answer them. One lookup takes about a microsecond, so fewer do not repay waking the workers.
+const MIN_PARALLEL_CHAIN_INPUT_READS: usize = 512;
+
 /// The smallest number of parent inputs read from the database on [`PARENT_INPUT_READ_POOL`].
 ///
 /// Measured on cold-cache Mainnet replays: from 128 inputs the deeper I/O queue made blocks 2-7%
@@ -488,9 +492,9 @@ enum ParentInputRead {
 /// Reads `outpoints` with `lookup`, which returns an output if it is unspent at `parent`.
 ///
 /// `reads_database` returns whether `lookup` reads the database for an outpoint. Only those reads
-/// can wait on disk, so only their number decides whether the lookups overlap and on which pool.
-/// An outpoint that a non-finalized chain answers costs a map lookup, which a thread cannot
-/// speed up.
+/// can wait on disk, so their number decides which pool the lookups overlap on. An outpoint that
+/// a non-finalized chain answers costs a map lookup, so those lookups overlap only when a block
+/// has [`MIN_PARALLEL_CHAIN_INPUT_READS`] of them.
 ///
 /// Returns [`ParentInputs::Missing`] with the first missing input in `outpoints` order, or
 /// [`ParentInputs::Unspent`] if every input was found, retaining only outputs whose locking
@@ -540,7 +544,9 @@ fn read_parent_inputs(
         .iter()
         .filter(|outpoint| reads_database(outpoint))
         .count();
-    let reads: Vec<ParentInputRead> = if database_reads >= MIN_PARALLEL_PARENT_INPUT_READS {
+    let reads: Vec<ParentInputRead> = if database_reads >= MIN_PARALLEL_PARENT_INPUT_READS
+        || outpoints.len() >= MIN_PARALLEL_CHAIN_INPUT_READS
+    {
         use rayon::prelude::*;
         let read_all = || outpoints.par_iter().enumerate().map(read).collect();
         let wide_pool = (database_reads >= MIN_WIDE_PARENT_INPUT_READS)

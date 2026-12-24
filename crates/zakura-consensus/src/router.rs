@@ -669,6 +669,7 @@ where
 
     let transaction = transaction::Verifier::new(network, transaction_state, mempool)
         .with_shielded_pool_freezes(shielded_pool_freezes);
+    let mempool_checked = transaction.mempool_checked();
     let transaction = spawn_buffer(
         BoxService::new(transaction),
         TRANSACTION_VERIFIER_BUFFER_BOUND,
@@ -694,7 +695,8 @@ where
         "initializing block verifier router"
     );
 
-    let mut block = SemanticBlockVerifier::new(network, state_service.clone(), transaction.clone());
+    let mut block = SemanticBlockVerifier::new(network, state_service.clone(), transaction.clone())
+        .with_mempool_checked(mempool_checked);
     if let Some((claims, chains)) = announcement_claims {
         block = block.with_announcement_claims(claims, chains);
     }

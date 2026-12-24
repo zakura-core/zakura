@@ -93,6 +93,19 @@ pub struct AuthDataDigests {
 }
 
 impl AuthDataDigests {
+    /// The digests that `ids` hold, for a block whose transactions have these IDs in block order.
+    pub fn from_unmined_ids(ids: &[UnminedTxId]) -> Self {
+        Self::new(ids.iter().map(UnminedTxId::auth_digest).collect())
+    }
+
+    fn new(digests: Vec<Option<AuthDigest>>) -> Self {
+        let root = digests
+            .iter()
+            .map(|auth_digest| auth_digest.unwrap_or(AUTH_DIGEST_PLACEHOLDER))
+            .collect();
+        Self { digests, root }
+    }
+
     /// Each transaction's unmined ID, pairing `hashes` with these digests in block order.
     ///
     /// # Panics
@@ -621,12 +634,7 @@ impl BlockRef {
     /// This hashes each v5/v6 transaction's scriptSigs, proofs and signatures, so callers
     /// run it only for a body whose transaction IDs already match the header.
     pub fn auth_data_digests(&self) -> AuthDataDigests {
-        let digests = self.map_transactions(Transaction::auth_digest);
-        let root = digests
-            .iter()
-            .map(|auth_digest| auth_digest.unwrap_or(AUTH_DIGEST_PLACEHOLDER))
-            .collect();
-        AuthDataDigests { digests, root }
+        AuthDataDigests::new(self.map_transactions(Transaction::auth_digest))
     }
 }
 

@@ -47,7 +47,7 @@ use std::{any::Any, fmt, io, num::NonZeroU64, ops::Deref, sync::Arc};
 use zakura_chain::{
     block::{Block, BlockRef, Header, MAX_BLOCK_BYTES},
     serialization::ZcashSerialize,
-    transaction::Transaction,
+    transaction::{Transaction, UnminedTx, UnminedTxId},
 };
 use zakura_rt::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -240,6 +240,7 @@ impl DecodedBlockPool {
         }
         Ok(Some(OwnedBlock(Arc::new(RetainedBlock {
             block,
+            transaction_ids: None,
             _retained: retained,
             bytes,
             charge,
@@ -295,29 +296,6 @@ impl DecodedBlockPool {
                 decoded_bytes: bytes,
             });
         }
-        self.admit_charged(MeasuredBlock { block, bytes }, admission)
-    }
-
-    /// Admit a block built from transactions that the local mempool also holds.
-    ///
-    /// The block is charged its whole decoded size, and the mempool charges its
-    /// own entries. A transaction that both hold is charged twice, so whichever
-    /// holder drops last still has a charge for it. A caller that shares a payload
-    /// with a holder that has no charge must use [`Self::try_admit`].
-    pub fn try_admit_from_mempool(
-        &self,
-        block: Block,
-        admission: Admission,
-    ) -> Result<OwnedBlock, RejectedBlock> {
-        self.admit_charged(MeasuredBlock::new(block), admission)
-    }
-
-    /// Charge `block` and create its shared owner.
-    fn admit_charged(
-        &self,
-        MeasuredBlock { block, bytes }: MeasuredBlock,
-        admission: Admission,
-    ) -> Result<OwnedBlock, RejectedBlock> {
         let charge = match self.reserve(bytes, admission) {
             Ok(charge) => charge,
             Err(reason) => {
@@ -330,6 +308,40 @@ impl DecodedBlockPool {
         };
         Ok(OwnedBlock(Arc::new(RetainedBlock {
             block,
+            transaction_ids: None,
+            _retained: None,
+            bytes,
+            charge,
+        })))
+    }
+
+    /// Admit a block built from transactions that the local mempool also holds.
+    ///
+    /// The block is charged its whole decoded size, and the mempool charges its
+    /// own entries. A transaction that both hold is charged twice, so whichever
+    /// holder drops last still has a charge for it. A caller that shares a payload
+    /// with a holder that has no charge must use [`Self::try_admit`].
+    ///
+    /// The block keeps the ID of each transaction, see [`BlockHandle::transaction_ids`].
+    pub fn try_admit_from_mempool(
+        &self,
+        header: Header,
+        transactions: Vec<UnminedTx>,
+        admission: Admission,
+    ) -> Result<OwnedBlock, AdmissionFailure> {
+        let transaction_ids = transactions.iter().map(UnminedTx::id).collect();
+        let block = Block {
+            header: Arc::new(header),
+            transactions: transactions
+                .into_iter()
+                .map(UnminedTx::into_transaction)
+                .collect(),
+        };
+        let bytes = block.attributed_memory_size_bytes();
+        let charge = self.reserve(bytes, admission)?;
+        Ok(OwnedBlock(Arc::new(RetainedBlock {
+            block,
+            transaction_ids: Some(transaction_ids),
             _retained: None,
             bytes,
             charge,
@@ -619,6 +631,8 @@ impl Drop for Charge {
 struct RetainedBlock {
     // Fields drop in declaration order: payload destruction precedes settlement.
     block: Block,
+    /// The IDs that the mempool computed from these transactions, in block order.
+    transaction_ids: Option<Box<[UnminedTxId]>>,
     _retained: Option<ByteLease>,
     bytes: u64,
     charge: Charge,
@@ -756,6 +770,14 @@ impl BlockHandle {
     /// shadows, and `BlockRef::header` where an extension trait's `header` shadows it.
     pub fn view(&self) -> &BlockRef {
         self.block()
+    }
+
+    /// The ID of each transaction in block order, if this block was built from the mempool.
+    ///
+    /// Each ID was computed from the transaction that the block holds, so a caller can use it
+    /// instead of hashing the transaction again.
+    pub fn transaction_ids(&self) -> Option<&[UnminedTxId]> {
+        self.owned()?.0.transaction_ids.as_deref()
     }
 
     /// Retain the header with its existing ownership.
@@ -1669,16 +1691,26 @@ mod tests {
     fn mempool_admission_charges_the_whole_block_while_payloads_are_shared() {
         let pool = byte_pool(u64::MAX);
         let original = block();
-        let pooled = original.transactions[0].clone();
         let bytes = original.attributed_memory_size_bytes();
+        let pooled: Vec<UnminedTx> = original.transactions.iter().map(Into::into).collect();
         let owner = pool
-            .try_admit_from_mempool(original, Admission::WithinLimit)
+            .try_admit_from_mempool(*original.header, pooled.clone(), Admission::WithinLimit)
             .unwrap();
-        assert_eq!(owner.decoded_bytes(), bytes);
+        let handle = BlockHandle::from(owner);
+        assert_eq!(
+            handle.view().zcash_serialize_to_vec().unwrap(),
+            original.zcash_serialize_to_vec().unwrap()
+        );
+        assert_eq!(handle.decoded_bytes(), bytes);
         assert_eq!(pool.reserved_bytes(), bytes);
-        drop(owner);
+        let ids: Vec<UnminedTxId> = original
+            .transactions
+            .iter()
+            .map(|transaction| transaction.unmined_id())
+            .collect();
+        assert_eq!(handle.transaction_ids(), Some(ids.as_slice()));
+        drop(handle);
         assert_eq!(pool.reserved_bytes(), 0);
-        assert_eq!(Arc::strong_count(&pooled), 1);
     }
 
     #[test]

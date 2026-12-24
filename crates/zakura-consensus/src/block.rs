@@ -65,6 +65,8 @@ pub struct SemanticBlockVerifier<S, V> {
     network: Network,
     state_service: S,
     transaction_verifier: V,
+    /// Checks the transactions whose inputs `transaction_verifier` checked for the mempool.
+    mempool_checked: Option<tx::MempoolChecked>,
     prepared_candidates: prepared::PreparedCandidateCache,
     receipt_orders: receipt::ReceiptRegistry,
     committed_chains: Option<zs::WatchReceiver<zs::NonFinalizedState>>,
@@ -458,11 +460,19 @@ where
             network: network.clone(),
             state_service,
             transaction_verifier,
+            mempool_checked: None,
             prepared_candidates: Default::default(),
             receipt_orders: Default::default(),
             committed_chains: None,
             active_commits: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Checks the transactions that `mempool_checked` has a record of together, instead of
+    /// sending each one to the transaction verifier.
+    pub fn with_mempool_checked(mut self, mempool_checked: tx::MempoolChecked) -> Self {
+        self.mempool_checked = Some(mempool_checked);
+        self
     }
 
     /// Ranks blocks by the claims in `claims`, which header sync creates as it admits headers.
@@ -519,6 +529,7 @@ where
         };
         let mut state_service = self.state_service.clone();
         let mut transaction_verifier = self.transaction_verifier.clone();
+        let mempool_checked = self.mempool_checked.clone();
         let network = self.network.clone();
         let prepared_candidates = self.prepared_candidates.clone();
         let active_commits = self.active_commits.clone();
@@ -698,7 +709,12 @@ where
                     return Err(server_template_preempted_error());
                 }
                 stages.finish("header");
-                let transaction_hashes = block.view().transaction_hashes();
+                // A block built from the mempool carries the IDs computed from its transactions.
+                let transaction_ids = block.transaction_ids();
+                let transaction_hashes = match transaction_ids {
+                    Some(ids) => ids.iter().map(transaction::UnminedTxId::mined_id).collect(),
+                    None => block.view().transaction_hashes(),
+                };
                 check::merkle_root_validity(&network, &block, &transaction_hashes)?;
                 let check::CoinbaseSummary {
                     coinbase_tx,
@@ -720,7 +736,9 @@ where
                 if is_preempted() {
                     return Err(server_template_preempted_error());
                 }
-                let auth_data_digests = if block
+                let auth_data_digests = if let Some(ids) = transaction_ids {
+                    block::AuthDataDigests::from_unmined_ids(ids)
+                } else if block
                     .view()
                     .transactions()
                     .any(|tx| !tx.pq_inputs().is_empty())
@@ -851,6 +869,28 @@ where
                     return Err(server_template_preempted_error());
                 }
 
+                let (checked, transparent) = match mempool_checked {
+                    Some(checker) if !transparent.is_empty() => {
+                        let context = tx::BlockContext {
+                            height,
+                            time: block.header().time,
+                            known_utxos: known_utxos.clone(),
+                            parent_utxos: parent_utxos.clone(),
+                        };
+                        primitives::spawn_fifo(move || checker.check(&context, transparent))
+                            .await
+                            .map_err(|_| VerifyBlockError::Block {
+                                source: BlockError::Other(
+                                    "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?"
+                                        .to_owned(),
+                                ),
+                            })?
+                            .map_err(VerifyBlockError::Transaction)?
+                    }
+                    _ => (Vec::new(), transparent),
+                };
+                stages.finish("mempool_checked");
+
                 // Flush the shielded batches once this block's shielded transactions have queued
                 // their items, instead of after every transaction starts. See `primitives::flush`.
                 // Keep this guard after `known_outpoint_hashes` so its `Drop` removes the
@@ -909,6 +949,14 @@ where
                 let (mut eligible, mut hits, mut executed) = (0usize, 0usize, 0usize);
                 let mut sigops: u32 = 0;
                 let mut block_transaction_fees = Ok(Amount::zero());
+                for transaction in checked {
+                    if transaction.pq_inputs > 0 {
+                        eligible += 1;
+                        hits += 1;
+                    }
+                    sigops = sigops.saturating_add(transaction.sigops);
+                    block_transaction_fees += transaction.miner_fee;
+                }
 
                 use futures::StreamExt;
                 // Collect results outside Tokio's cooperative budget. Each result is a channel

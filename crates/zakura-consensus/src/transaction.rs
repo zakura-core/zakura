@@ -49,10 +49,14 @@ use crate::{
 use verified_inputs::VerifiedInputs;
 
 pub mod check;
+mod mempool_checked;
 #[cfg(test)]
 mod tests;
 mod verified_inputs;
 mod zip248;
+
+pub(crate) use mempool_checked::BlockContext;
+pub use mempool_checked::MempoolChecked;
 
 /// A timeout applied to UTXO lookup requests.
 ///
@@ -159,6 +163,15 @@ impl<ZS, Mempool> Verifier<ZS, Mempool> {
     ) -> Self {
         self.shielded_pool_freezes = shielded_pool_freezes;
         self
+    }
+
+    /// Returns a checker for block transactions whose inputs this verifier checks for the mempool.
+    pub fn mempool_checked(&self) -> MempoolChecked {
+        MempoolChecked {
+            network: self.network.clone(),
+            shielded_pool_freezes: self.shielded_pool_freezes,
+            verified_inputs: self.verified_inputs.clone(),
+        }
     }
 }
 
@@ -540,113 +553,13 @@ where
         async move {
             tracing::trace!(?tx_id, ?req, "got tx verify request");
 
-            // Do quick checks first
-            check::version_has_a_verifier(&tx)?;
-            check::has_inputs_and_outputs(&tx)?;
-            check::has_enough_orchard_flags(&tx)?;
-            check::has_enough_ironwood_flags(&tx)?;
-            check::orchard_cross_address_disabled(&tx)?;
-            match check::consensus_branch_id(&tx, req.height(), &network) {
-                Err(TransactionError::WrongConsensusBranchId)
-                    if req.is_mempool()
-                        && is_nu6_3_branch_id_misbehavior_grace_period(&tx, req.height(), &network) =>
-                {
-                    return Err(TransactionError::WrongConsensusBranchIdNu6_3GracePeriod);
-                }
-                Err(error) => return Err(error),
-                Ok(()) => {}
-            }
-            // This is the only check on Sapling `cv` encodings before proof
-            // verification: librustzcash keeps `cv` as bytes when it parses, so
-            // `to_librustzcash` no longer rejects an invalid one. Keep it here,
-            // ahead of every conversion and proof.
-            check::sapling_point_encodings_are_valid(&tx)?;
-
-            // A transaction whose own shielded counts exceed a per-block ZIP 218
-            // limit can never be mined, so reject it on submission. ZIP 218 does
-            // not specify this rejection. The error's mempool misbehavior score
-            // is 100.
-            crate::block::check::shielded_action_limits_are_valid(
-                std::iter::once(&tx),
+            check_structure(
+                &tx,
                 req.height(),
                 &network,
+                &shielded_pool_freezes,
+                req.is_mempool(),
             )?;
-
-            // Soft fork: temporarily require transactions to not contain Orchard actions.
-            //
-            // This soft fork was added while NU 6.1 was the active epoch on the Zcash
-            // chain, but we apply it uniformly even if NU 6.1 is not active in case it is
-            // ported to other chains with a different sequence of NUs.
-            //
-            // This will be treated as "Rules that apply generally before the next NU"
-            // when we add the NU that re-enables Orchard actions.
-            if network.is_orchard_temporarily_disabled(req.height()) && tx.orchard_shielded_data().is_some() {
-                return Err(TransactionError::Other("transaction has Orchard actions (temporarily disabled)".into()));
-            }
-
-            // Require every Orchard or Ironwood proof to have the canonical length for
-            // its number of actions.
-            // A proof that is present but not canonically sized can be padded with
-            // arbitrary trailing data without affecting its validity, allowing excess
-            // bandwidth and storage costs to be imposed while paying only fees sized to a
-            // canonical proof.
-            //
-            // Transaction parsing enforces the same rule. Repeat it here for
-            // defense-in-depth and transactions constructed in memory.
-            check::shielded_proof_size_is_canonical(&tx)?;
-
-            // Validate the coinbase input consensus rules
-            if req.is_mempool() && tx.is_coinbase() {
-                return Err(TransactionError::CoinbaseInMempool);
-            }
-
-            if tx.is_coinbase() {
-                check::coinbase_tx_no_prevout_joinsplit_spend(&tx)?;
-                check::coinbase_has_no_orchard_shielded_data(&tx, req.height(), &network)?;
-                check::coinbase_has_no_sapling_outputs(&tx, req.height(), &network)?;
-            } else if !tx.is_valid_non_coinbase() {
-                return Err(TransactionError::NonCoinbaseHasCoinbaseInput);
-            } else {
-                check::non_coinbase_has_no_null_prevout(&tx)?;
-            }
-
-            // Validate `nExpiryHeight` consensus rules
-            if tx.is_coinbase() {
-                check::coinbase_expiry_height(&req.height(), &tx, &network)?;
-            } else {
-                check::non_coinbase_expiry_height(&req.height(), &tx)?;
-            }
-
-            // Consensus rule:
-            //
-            // > Either v_{pub}^{old} or v_{pub}^{new} MUST be zero.
-            //
-            // https://zips.z.cash/protocol/protocol.pdf#joinsplitdesc
-            check::joinsplit_has_vpub_zero(&tx)?;
-
-            // [Canopy onward]: `vpub_old` MUST be zero.
-            // https://zips.z.cash/protocol/protocol.pdf#joinsplitdesc
-            check::disabled_add_to_sprout_pool(&tx, req.height(), &network)?;
-            // [NU6.3 onward]: `vbalanceOrchard` MUST be non-negative.
-            check::disabled_add_to_orchard_pool(&tx, req.height(), &network)?;
-            // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
-            check::disabled_add_to_sapling_pool(&tx, req.height(), &network)?;
-
-            check::spend_conflicts(&tx)?;
-
-            let nu = req.upgrade(&network);
-            zip248::check_bundles_and_deltas(&tx, nu)?;
-            if req.is_mempool() && nu >= NetworkUpgrade::Nu9 {
-                check::mempool_standard_ironwood_payloads(&tx)?;
-            }
-
-            // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
-            //
-            // This comes after the other structural rules, so a transaction that also breaks
-            // one of them gets that rule's error and misbehaviour score, and before the state
-            // lookups, proofs and signatures, so a transaction in a frozen pool is rejected
-            // cheaply.
-            check::shielded_pools_not_frozen(&tx, req.height(), &shielded_pool_freezes)?;
 
             tracing::trace!(?tx_id, "passed quick checks");
 
@@ -684,6 +597,7 @@ where
             let (spent_utxos, spent_outputs, spent_pq_outputs, spent_mempool_outpoints) =
                 load_spent_utxos_fut.await?;
 
+            let nu = req.upgrade(&network);
             // With the quick ZIP 248 checks, this makes a v7 transaction's stated fee the
             // value it leaves, so it runs before any fee is read.
             zip248::check_spent_outputs(&tx, &spent_outputs, &spent_pq_outputs)?;
@@ -1945,6 +1859,123 @@ where
 
         async_checks
     }
+}
+
+/// Checks every rule that needs only the transaction, the height of its block and the network.
+///
+/// These rules run before any state lookup, proof or signature, so a transaction that breaks
+/// one is rejected cheaply.
+fn check_structure(
+    tx: &Transaction,
+    height: block::Height,
+    network: &Network,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
+    is_mempool: bool,
+) -> Result<(), TransactionError> {
+    check::version_has_a_verifier(tx)?;
+    check::has_inputs_and_outputs(tx)?;
+    check::has_enough_orchard_flags(tx)?;
+    check::has_enough_ironwood_flags(tx)?;
+    check::orchard_cross_address_disabled(tx)?;
+    match check::consensus_branch_id(tx, height, network) {
+        Err(TransactionError::WrongConsensusBranchId)
+            if is_mempool && is_nu6_3_branch_id_misbehavior_grace_period(tx, height, network) =>
+        {
+            return Err(TransactionError::WrongConsensusBranchIdNu6_3GracePeriod);
+        }
+        Err(error) => return Err(error),
+        Ok(()) => {}
+    }
+    // This is the only check on Sapling `cv` encodings before proof
+    // verification: librustzcash keeps `cv` as bytes when it parses, so
+    // `to_librustzcash` no longer rejects an invalid one. Keep it here,
+    // ahead of every conversion and proof.
+    check::sapling_point_encodings_are_valid(tx)?;
+
+    // A transaction whose own shielded counts exceed a per-block ZIP 218
+    // limit can never be mined, so reject it on submission. ZIP 218 does
+    // not specify this rejection. The error's mempool misbehavior score
+    // is 100.
+    crate::block::check::shielded_action_limits_are_valid(std::iter::once(tx), height, network)?;
+
+    // Soft fork: temporarily require transactions to not contain Orchard actions.
+    //
+    // This soft fork was added while NU 6.1 was the active epoch on the Zcash
+    // chain, but we apply it uniformly even if NU 6.1 is not active in case it is
+    // ported to other chains with a different sequence of NUs.
+    //
+    // This will be treated as "Rules that apply generally before the next NU"
+    // when we add the NU that re-enables Orchard actions.
+    if network.is_orchard_temporarily_disabled(height) && tx.orchard_shielded_data().is_some() {
+        return Err(TransactionError::Other(
+            "transaction has Orchard actions (temporarily disabled)".into(),
+        ));
+    }
+
+    // Require every Orchard or Ironwood proof to have the canonical length for
+    // its number of actions.
+    // A proof that is present but not canonically sized can be padded with
+    // arbitrary trailing data without affecting its validity, allowing excess
+    // bandwidth and storage costs to be imposed while paying only fees sized to a
+    // canonical proof.
+    //
+    // Transaction parsing enforces the same rule. Repeat it here for
+    // defense-in-depth and transactions constructed in memory.
+    check::shielded_proof_size_is_canonical(tx)?;
+
+    // Validate the coinbase input consensus rules
+    if is_mempool && tx.is_coinbase() {
+        return Err(TransactionError::CoinbaseInMempool);
+    }
+
+    if tx.is_coinbase() {
+        check::coinbase_tx_no_prevout_joinsplit_spend(tx)?;
+        check::coinbase_has_no_orchard_shielded_data(tx, height, network)?;
+        check::coinbase_has_no_sapling_outputs(tx, height, network)?;
+    } else if !tx.is_valid_non_coinbase() {
+        return Err(TransactionError::NonCoinbaseHasCoinbaseInput);
+    } else {
+        check::non_coinbase_has_no_null_prevout(tx)?;
+    }
+
+    // Validate `nExpiryHeight` consensus rules
+    if tx.is_coinbase() {
+        check::coinbase_expiry_height(&height, tx, network)?;
+    } else {
+        check::non_coinbase_expiry_height(&height, &tx)?;
+    }
+
+    // Consensus rule:
+    //
+    // > Either v_{pub}^{old} or v_{pub}^{new} MUST be zero.
+    //
+    // https://zips.z.cash/protocol/protocol.pdf#joinsplitdesc
+    check::joinsplit_has_vpub_zero(tx)?;
+
+    // [Canopy onward]: `vpub_old` MUST be zero.
+    // https://zips.z.cash/protocol/protocol.pdf#joinsplitdesc
+    check::disabled_add_to_sprout_pool(tx, height, network)?;
+    // [NU6.3 onward]: `vbalanceOrchard` MUST be non-negative.
+    check::disabled_add_to_orchard_pool(tx, height, network)?;
+    // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
+    check::disabled_add_to_sapling_pool(tx, height, network)?;
+
+    check::spend_conflicts(tx)?;
+
+    let nu = NetworkUpgrade::current(network, height);
+    zip248::check_bundles_and_deltas(tx, nu)?;
+    if is_mempool && nu >= NetworkUpgrade::Nu9 {
+        check::mempool_standard_ironwood_payloads(tx)?;
+    }
+
+    // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
+    //
+    // This comes after the other structural rules, so a transaction that also breaks
+    // one of them gets that rule's error and misbehaviour score, and before the state
+    // lookups, proofs and signatures, so a transaction in a frozen pool is rejected
+    // cheaply.
+    check::shielded_pools_not_frozen(tx, height, shielded_pool_freezes)?;
+    Ok(())
 }
 
 /// Returns `true` if `tx` or `spent_pq_outputs` carries post-quantum (PQ) transparent inputs,

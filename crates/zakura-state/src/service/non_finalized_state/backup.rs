@@ -113,6 +113,10 @@ pub(super) fn restore_backup(
                     "failed to commit non-finalized block from backup directory"
                 );
             }
+
+            // Otherwise the first reader or commit would index every restored block. Index each
+            // block here, because later blocks move its body to disk.
+            non_finalized_state.build_deferred_indexes();
         }
     }
 

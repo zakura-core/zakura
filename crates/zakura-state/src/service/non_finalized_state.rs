@@ -286,15 +286,12 @@ impl NonFinalizedState {
                     .expect("failed to create non-finalized state backup directory");
 
                 if should_restore_backup {
-                    let restored = backup::restore_backup(
+                    backup::restore_backup(
                         self,
                         &backup_dir_path,
                         &finalized_state,
                         &shielded_pool_freezes,
-                    );
-                    // Otherwise the first reader or commit would index every restored block.
-                    restored.build_deferred_indexes();
-                    restored
+                    )
                 } else {
                     self
                 }

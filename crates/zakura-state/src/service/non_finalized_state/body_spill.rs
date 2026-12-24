@@ -155,12 +155,6 @@ impl SpillRecord {
             ))
         }
     }
-
-    /// Checks `bytes`, and decodes the value they start with.
-    fn decode<T: ZcashDeserialize>(&self, bytes: &[u8]) -> io::Result<T> {
-        self.check(bytes)?;
-        T::zcash_deserialize(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-    }
 }
 
 /// Immutable flat-file descriptor for one spilled non-finalized block.
@@ -188,16 +182,11 @@ impl SpilledBlockBody {
         index.checked_sub(1).map_or(0, end)..end(index)
     }
 
-    /// Reads the serialized block without checking it, concurrently via lock-free `pread`.
-    fn read_unchecked(&self) -> io::Result<Vec<u8>> {
+    /// Reads the exact consensus-serialized block bytes concurrently via lock-free `pread`,
+    /// and checks them.
+    pub(crate) fn read_raw_block(&self) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; self.serialized_size()];
         read_exact_at(&self.file, &mut buf, self.block_offset)?;
-        Ok(buf)
-    }
-
-    /// Reads and checks the exact consensus-serialized block bytes.
-    pub(crate) fn read_raw_block(&self) -> io::Result<Vec<u8>> {
-        let buf = self.read_unchecked()?;
         self.records
             .par_iter()
             .enumerate()
@@ -206,22 +195,11 @@ impl SpilledBlockBody {
         Ok(buf)
     }
 
-    /// Reads, checks and decodes the full block.
-    ///
-    /// Decodes the transactions in parallel, because finalizing a spilled block calls this on the
-    /// block write thread.
+    /// Reads and decodes the full block concurrently via lock-free `pread`.
     fn read_block(&self) -> io::Result<Block> {
-        let buf = self.read_unchecked()?;
-        let header = self.records[0].decode(&buf[self.record_range(0)])?;
-        let transactions = (1..self.records.len())
-            .into_par_iter()
-            .with_min_len(TRANSACTIONS_PER_TASK)
-            .map(|index| self.records[index].decode(&buf[self.record_range(index)]))
-            .collect::<io::Result<_>>()?;
-        Ok(Block {
-            header,
-            transactions,
-        })
+        let raw = self.read_raw_block()?;
+        Block::zcash_deserialize(&raw[..])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     /// Reads and decodes the full block, like [`Self::read_block`].
@@ -247,7 +225,10 @@ impl SpilledBlockBody {
         let mut buf = vec![0u8; range.len()];
         // `usize` fits in `u64` on every supported platform.
         read_exact_at(&self.file, &mut buf, self.block_offset + range.start as u64)?;
-        record.decode(&buf).map(Some)
+        record.check(&buf)?;
+        let tx = Transaction::zcash_deserialize(&buf[..])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        Ok(Some(tx))
     }
 }
 

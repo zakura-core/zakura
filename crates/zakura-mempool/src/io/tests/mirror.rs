@@ -421,7 +421,8 @@ impl Mirror {
             .expect("the core publishes when it starts");
         let untimed = |snapshot: &PoolSnapshot| {
             snapshot
-                .transactions()
+                .transactions_by_mining_priority()
+                .into_iter()
                 .cloned()
                 .map(|mut tx| {
                     tx.time = None;

@@ -1907,7 +1907,6 @@ mod tests {
             Network::new_default_testnet(),
             fork,
             Network::new_regtest(Default::default()),
-            regtest(&[10, 20]),
         ] {
             assert_eq!(
                 reserve(&network),
@@ -1929,6 +1928,10 @@ mod tests {
         );
 
         let narrow = regtest(&[10, 20]);
+        assert_eq!(
+            reserve(&narrow),
+            BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES.max(10 * ADMISSION_CHARGE_PER_MAX_BLOCK)
+        );
         let narrow_minimum = MemoryPlan::size(256 * GIB, &zakura_cfg(&narrow), &narrow)
             .expect("sizes")
             .required_minimum_bytes();
@@ -1962,15 +1965,15 @@ mod tests {
             .expect("the serving floor holds the larger of a page and block response");
     }
 
-    /// At the minimum, a peer that stops reading holds at most one header
-    /// page, and the serving floor still holds a page for another peer.
+    /// A stalled peer can hold one maximum response at the minimum budget.
+    /// Another peer can still acquire a second maximum response.
     #[test]
     fn a_stalled_serving_peer_leaves_a_header_page_at_the_minimum() {
         use crate::zakura::{memory::LeaseDenied, ZakuraPeerId};
 
         let config = zakura_cfg(&Network::Mainnet);
-        let page = header_sync_v9::largest_header_page_bytes(&Network::Mainnet);
-        assert!(page > LARGEST_SERVED_BLOCK_RESPONSE_BYTES);
+        let largest = header_sync_v9::largest_header_page_bytes(&Network::Mainnet)
+            .max(LARGEST_SERVED_BLOCK_RESPONSE_BYTES);
         let plan = MemoryPlan::size(minimum(&config), &config, &Network::Mainnet).expect("sizes");
         assert_eq!(plan.shared_capacity(), 0);
         let pool = plan.build_pool();
@@ -1978,44 +1981,50 @@ mod tests {
         let (stalled, other) = (peer(1), peer(2));
 
         let _held = pool
-            .try_acquire_serving(&stalled, None, page, page)
-            .expect("one peer holds one header page");
+            .try_acquire_serving(&stalled, None, largest, largest)
+            .expect("one peer holds one maximum response");
         assert_eq!(
-            pool.try_acquire_serving(&stalled, None, page, 1)
+            pool.try_acquire_serving(&stalled, None, largest, 1)
                 .unwrap_err(),
             LeaseDenied::CapExceeded,
-            "one header page is all one peer may hold"
+            "one maximum response is all one peer may hold"
         );
         let _second = pool
-            .try_acquire_serving(&other, None, page, page)
-            .expect("the serving floor holds a second header page");
+            .try_acquire_serving(&other, None, largest, largest)
+            .expect("the serving floor holds a second maximum response");
     }
 
     /// One serving peer holds at most serving's protected share less one
     /// largest response (F-102). The cap binds when serving holds only its
     /// floor: under an operator cap, at the minimum plan, and below it.
-    /// Hosts of 12 GiB and up keep the derived per-peer cap.
+    /// Hosts with enough shared capacity keep the derived per-peer cap.
     #[test]
     fn one_serving_peer_leaves_one_largest_response_for_the_others() {
         let config = zakura_cfg(&Network::Mainnet);
-        let page = header_sync_v9::largest_header_page_bytes(&Network::Mainnet);
+        let largest = header_sync_v9::largest_header_page_bytes(&Network::Mainnet)
+            .max(LARGEST_SERVED_BLOCK_RESPONSE_BYTES);
         let derived = DEFAULT_ZAKURA_SEND_WINDOW + SERVE_PEER_OUTPUT_BYTES;
         let mut capped = config.clone();
         capped.zakura.block_sync.node_serve_output_bytes = Some(1);
 
+        let [small, large] = if MAX_BLOCK_BYTES == 32_000_000 {
+            [80, 96]
+        } else {
+            [12, 16]
+        };
         for (budget, config, per_peer_cap) in [
-            (host_b(12 * GIB), &config, derived),
-            (host_b(16 * GIB), &config, derived),
-            (host_b(16 * GIB), &capped, page),
-            (minimum(&config), &config, page),
-            (host_b(8 * GIB), &config, page),
+            (host_b(small * GIB), &config, derived),
+            (host_b(large * GIB), &config, derived),
+            (host_b(large * GIB), &capped, largest),
+            (minimum(&config), &config, largest),
+            (host_b(8 * GIB), &config, largest),
         ] {
             let plan = MemoryPlan::size(budget, config, &Network::Mainnet).expect("sizes");
-            assert_eq!(plan.consumer_spec(Consumer::Serving).floor, 2 * page);
+            assert_eq!(plan.consumer_spec(Consumer::Serving).floor, 2 * largest);
             assert_eq!(plan.serving_per_peer_cap, per_peer_cap, "B = {budget}");
             assert_eq!(plan.pool_config.serving_per_peer_cap, per_peer_cap);
             assert!(
-                plan.serving_per_peer_cap + page
+                plan.serving_per_peer_cap + largest
                     <= plan.consumer_protected_share(Consumer::Serving)
             );
         }
@@ -2237,10 +2246,18 @@ mod tests {
             );
         }
 
-        // 16, 32, and 64 GiB all fit and monotonically grow S and funded connections.
+        // The private profile needs a larger budget for block responses.
+        let budgets = if MAX_BLOCK_BYTES == 32_000_000 {
+            let plan = MemoryPlan::size(host_b(16 * GIB), &config, &Network::Mainnet)
+                .expect("the planner reports a shortfall");
+            assert!(plan.shortfall.is_some());
+            [80, 96, 128]
+        } else {
+            [16, 32, 64]
+        };
         let mut prev_s = 0u64;
         let mut prev_n = 0usize;
-        for host_gib in [16u64, 32, 64] {
+        for host_gib in budgets {
             let b = host_b(host_gib * GIB);
             let plan = MemoryPlan::size(b, &config, &Network::Mainnet).expect("sizes");
             assert!(plan.shortfall.is_none(), "{host_gib} GiB must fit");
@@ -2400,12 +2417,16 @@ mod tests {
 
         use crate::zakura::memory::MemoryPoolMachine;
 
-        let budget_16g = host_b(16 * GIB);
+        let budget = if MAX_BLOCK_BYTES == 32_000_000 {
+            host_b(80 * GIB)
+        } else {
+            host_b(16 * GIB)
+        };
 
         // 1. Default settings fit with no shortfall and never overrun live.
         let default_cfg = zakura_cfg(&Network::Mainnet);
         let default_plan =
-            MemoryPlan::size(budget_16g, &default_cfg, &Network::Mainnet).expect("sizes");
+            MemoryPlan::size(budget, &default_cfg, &Network::Mainnet).expect("sizes");
         assert!(default_plan.shortfall.is_none());
         let mut default_machine = MemoryPoolMachine::new(default_plan.pool_config);
         let now = Instant::now();
@@ -2424,15 +2445,15 @@ mod tests {
         let mut modest_cfg = default_cfg.clone();
         modest_cfg.zakura.max_connections = Some(64);
         let modest_plan =
-            MemoryPlan::size(budget_16g, &modest_cfg, &Network::Mainnet).expect("sizes");
+            MemoryPlan::size(budget, &modest_cfg, &Network::Mainnet).expect("sizes");
         assert!(modest_plan.shortfall.is_none());
 
         // 3. Raised settings past B start anyway and name themselves.
         let mut overrun_cfg = default_cfg.clone();
         overrun_cfg.zakura.max_connections = Some(2_000);
-        overrun_cfg.zakura.max_pending_handshakes = 50_000;
+        overrun_cfg.zakura.max_pending_handshakes = if MAX_BLOCK_BYTES == 32_000_000 { 500_000 } else { 50_000 };
         let overrun_plan =
-            MemoryPlan::size(budget_16g, &overrun_cfg, &Network::Mainnet).expect("sizes");
+            MemoryPlan::size(budget, &overrun_cfg, &Network::Mainnet).expect("sizes");
         assert_eq!(
             overrun_plan.shared_capacity(),
             0,
@@ -2449,7 +2470,7 @@ mod tests {
 
         // 4. The short plan hands the pool a live overrun.
         assert!(
-            overrun_plan.fixed.total() + overrun_plan.pool_config.total_floors() > budget_16g,
+            overrun_plan.fixed.total() + overrun_plan.pool_config.total_floors() > budget,
             "the raised fixed terms and floors exceed B"
         );
         let mut live_machine = MemoryPoolMachine::new(overrun_plan.pool_config);

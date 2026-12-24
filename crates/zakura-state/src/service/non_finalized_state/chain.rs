@@ -9,9 +9,7 @@ use std::{
     ops::{Deref, DerefMut, RangeBounds, RangeInclusive},
     sync::Arc,
 };
-use zakura_node_services::{
-    block_memory::TransactionHandle, shared_map::PARTITIONS as SHARED_MAP_PARTITIONS,
-};
+use zakura_node_services::block_memory::TransactionHandle;
 
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;

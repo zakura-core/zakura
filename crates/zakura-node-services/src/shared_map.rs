@@ -129,24 +129,6 @@ impl<K: Eq + Hash + Clone, V: Clone> SharedMap<K, V> {
         previous
     }
 
-    /// Removes the entries in partition `partition` that `keep` rejects.
-    ///
-    /// Copies a shared partition only if it has an entry to remove.
-    pub fn retain_partition(&mut self, partition: usize, mut keep: impl FnMut(&K, &V) -> bool) {
-        if self
-            .partition(partition)
-            .iter()
-            .all(|(key, value)| keep(key, value))
-        {
-            return;
-        }
-        let entries = self.partition_mut(partition);
-        let before = entries.len();
-        entries.retain(|key, value| keep(key, value));
-        let removed = before - entries.len();
-        self.len -= removed;
-    }
-
     /// The value stored for `key`, for a write.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let partition = self.partition_index(key);

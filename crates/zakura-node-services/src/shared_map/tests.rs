@@ -130,28 +130,6 @@ fn removing_an_absent_key_keeps_partitions_shared() {
 }
 
 #[test]
-fn retaining_every_entry_keeps_partitions_shared() {
-    let mut index = SharedMap::default();
-    for key in 0..1000_u32 {
-        index.insert(key, key);
-    }
-    let snapshot = index.clone();
-
-    for partition in 0..PARTITIONS {
-        index.retain_partition(partition, |_, _| true);
-    }
-    assert!(Arc::ptr_eq(&index.groups, &snapshot.groups));
-
-    let touched = index.partition_index(&0);
-    index.retain_partition(touched, |key, _| *key != 0);
-    assert_eq!(index.get(&0), None);
-    assert_eq!(snapshot.get(&0), Some(&0));
-    assert_eq!(index.len(), 999);
-    assert_eq!(snapshot.len(), 1000);
-    assert_eq!(index.shared_partitions(&snapshot), PARTITIONS - 1);
-}
-
-#[test]
 fn mutations_and_retained_snapshots_match_independent_maps() {
     let mut index = SharedMap::default();
     let mut expected = HashMap::new();

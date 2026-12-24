@@ -138,9 +138,11 @@ impl ZakuraDb {
     ///
     /// This reads the database, so call it after a write, not while preparing one.
     pub(in crate::service::finalized_state) fn report_ironwood_recovery_tree(&self) {
-        let (Some(start), Some(finalized_tip)) =
-            (self.ironwood_recovery_start(), self.finalized_tip_height())
-        else {
+        // Check this first, so that a node without the tree does not read the database.
+        let Some(start) = self.ironwood_recovery_start() else {
+            return;
+        };
+        let Some(finalized_tip) = self.finalized_tip_height() else {
             return;
         };
         let tree_tip = self.ironwood_recovery_tip();

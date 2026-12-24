@@ -1717,6 +1717,13 @@ pub(in super::super) enum RetentionPlan {
         final_chunk: bool,
     },
 
+    /// Store this block's raw transactions and prune nothing in this commit, because the recovery
+    /// tree backfill has yet to read the archive backlog that starts at `from`.
+    ///
+    /// Sets the pruning marker to `from` if there is none. Ordinary pruning continues from the
+    /// marker, so the backlog is also drained if checkpoint sync reaches the retention start first.
+    PostponeDrain { from: Height },
+
     /// Skip this checkpoint block's raw transactions (it is before the retention
     /// start with no archive backlog left to drain).
     ///
@@ -1733,7 +1740,9 @@ impl RetentionPlan {
     /// to `tx_by_loc`.
     pub(in super::super) fn stores_raw_transactions(self) -> bool {
         match self {
-            RetentionPlan::Store | RetentionPlan::Prune { .. } => true,
+            RetentionPlan::Store
+            | RetentionPlan::Prune { .. }
+            | RetentionPlan::PostponeDrain { .. } => true,
             RetentionPlan::DrainBacklog { final_chunk, .. } => !final_chunk,
             RetentionPlan::Skip { .. } => false,
         }
@@ -1799,6 +1808,12 @@ impl RetentionPlan {
                 }
 
                 batch.prepare_prune_batch(zakura_db, from, until);
+            }
+
+            RetentionPlan::PostponeDrain { from } => {
+                if !already_pruned {
+                    batch.prepare_pruning_marker_batch(zakura_db, from);
+                }
             }
 
             RetentionPlan::Skip {

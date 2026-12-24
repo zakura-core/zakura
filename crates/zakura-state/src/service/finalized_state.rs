@@ -630,9 +630,9 @@ impl FinalizedState {
                         !checkpoint_prune_range_retains_current_height(height, Some((from, until)));
 
                     // Keep the backlog, and this block with it, until the recovery tree has them.
-                    // A later commit drains both.
+                    // A later commit drains both, even if it is past the retention start.
                     if self.db.recovery_tree_needs_blocks_below(until) {
-                        return RetentionPlan::Store;
+                        return RetentionPlan::PostponeDrain { from };
                     }
 
                     return RetentionPlan::DrainBacklog {
@@ -1465,8 +1465,7 @@ impl FinalizedState {
                 // POC: emit the equivalence digest + fast-path summary before exit.
                 self.vct_log_equivalence_digest();
 
-                // We're just about to do a forced exit, so it's ok to do a forced db shutdown
-                self.db.shutdown(true);
+                self.shutdown_before_exit();
 
                 // Drops tracing log output that's hasn't already been written to stdout
                 // since this exits before calling drop on the WorkerGuard for the logger thread.
@@ -1687,6 +1686,16 @@ impl FinalizedState {
         };
 
         block_height >= debug_stop_at_height
+    }
+
+    /// Stops the recovery tree backfill and flushes the database, just before a forced exit.
+    fn shutdown_before_exit(&mut self) {
+        // The process must not exit while the backfill writes to the database. The block writer has
+        // the only copy of this state once the node has started, so this waits for the thread.
+        self.recovery_tree_backfill = Arc::default();
+
+        // We're just about to do a forced exit, so it's ok to do a forced db shutdown
+        self.db.shutdown(true);
     }
 
     /// Exit the host process.

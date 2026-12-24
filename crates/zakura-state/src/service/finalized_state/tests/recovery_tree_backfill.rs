@@ -223,6 +223,20 @@ fn a_backfill_has_the_tree_to_itself_until_it_is_stopped() {
     assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Stopped);
 }
 
+/// A node that stops at a configured height exits right after this.
+#[test]
+fn a_forced_exit_stops_the_backfill_first() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let mut state = reopen_with_tree(&dir, &chain.state.network(), &chain.blocks);
+    state.recovery_tree_backfill = Arc::new(start_endless_backfill(&state.db));
+
+    state.shutdown_before_exit();
+
+    assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Stopped);
+}
+
 /// The database can only close after the thread is gone.
 #[test]
 fn dropping_a_backfill_waits_until_it_has_ended() {
@@ -352,6 +366,45 @@ fn pruning_does_not_overtake_the_backfill() {
     assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
 }
 
+/// Pruning waits for a single block that the backfill has yet to read, but not longer.
+#[test]
+fn pruning_waits_for_the_last_block_that_the_backfill_needs() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let tx_retention = 2;
+    let middle = chain.blocks.len() - 2;
+    let height = Height(chain.tip().0 - 1);
+    // The first block that stays when the block at `height` commits.
+    let prune_end = Height(height.0 - tx_retention + 1);
+
+    for (unread_blocks, expected) in [(0, Some(prune_end)), (1, None)] {
+        let dir = TempDir::new().expect("a temporary directory is created");
+        let off = config_at(dir.path());
+        commit(&mut open(&off, &network), &chain.blocks[..middle]);
+        let mut state = open_pruned(&pruned(off, tx_retention), &network);
+
+        state
+            .db
+            .set_recovery_tree_owner(RecoveryTreeOwner::Backfill);
+        add_blocks_before(&state.db, Height(prune_end.0 - unread_blocks));
+        commit(&mut state, &chain.blocks[middle..=middle]);
+        assert_eq!(
+            state.db.lowest_retained_height(),
+            expected,
+            "with {unread_blocks} unread blocks"
+        );
+
+        backfill(&state.db, 0);
+        commit(&mut state, &chain.blocks[middle + 1..]);
+        assert_eq!(
+            state.db.lowest_retained_height(),
+            Some(Height(prune_end.0 + 1))
+        );
+        assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+    }
+}
+
 /// An archive node that is switched to pruned storage during checkpoint sync deletes its old blocks
 /// and stops storing new ones. Both wait for the backfill too.
 #[test]
@@ -372,7 +425,7 @@ fn checkpoint_sync_does_not_drain_an_archive_before_the_backfill() {
         .db
         .set_recovery_tree_owner(RecoveryTreeOwner::Backfill);
     commit(&mut state, &chain.blocks[middle..=middle]);
-    assert_eq!(state.db.lowest_retained_height(), None);
+    assert_eq!(state.db.lowest_retained_height(), Some(Height(1)));
 
     // This also reads the block that was committed during the backfill.
     backfill(&state.db, 0);
@@ -384,6 +437,43 @@ fn checkpoint_sync_does_not_drain_an_archive_before_the_backfill() {
         Some(Height(chain.tip().0 + 1))
     );
     assert!(!state.has_checkpoint_raw_tx_archive_backlog());
+    assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+}
+
+/// The old blocks of an archive are also deleted if the backfill only ends after checkpoint sync has
+/// reached the blocks that it keeps, and after a restart.
+#[test]
+fn an_archive_is_drained_after_checkpoint_sync_reaches_the_retention_start() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let middle = chain.blocks.len() - 3;
+    let last = chain.blocks.len() - 1;
+    let off = config_at(dir.path());
+    commit(&mut open(&off, &network), &chain.blocks[..middle]);
+    // The node keeps the last two blocks, so only the block at `middle` is before those.
+    let config = pruned(off, 2);
+    let open_during_checkpoint_sync =
+        || open_pruned(&config, &network).with_checkpoint_raw_tx_retention(chain.tip(), &config);
+
+    let mut state = open_during_checkpoint_sync();
+    state
+        .db
+        .set_recovery_tree_owner(RecoveryTreeOwner::Backfill);
+    commit(&mut state, &chain.blocks[middle..last]);
+    assert_eq!(state.db.lowest_retained_height(), Some(Height(1)));
+    drop(state);
+
+    let mut state = open_during_checkpoint_sync();
+    backfill(&state.db, 0);
+    commit(&mut state, &chain.blocks[last..]);
+
+    let lowest_retained = Height(chain.tip().0 - 1);
+    assert_eq!(state.db.lowest_retained_height(), Some(lowest_retained));
+    assert!(!state
+        .db
+        .raw_transactions_exist_in_range(Height(1), lowest_retained));
     assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
 }
 

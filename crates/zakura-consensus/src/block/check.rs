@@ -133,7 +133,11 @@ pub(super) fn coinbase_is_first(block: &BlockRef) -> Result<CoinbaseSummary<'_>,
 /// transaction remain the transaction verifier's responsibility and retain its error
 /// classification. Coinbase inputs do not reference outputs and are skipped.
 pub(super) fn transparent_spends_are_unique(block: &BlockRef) -> Result<(), ValidateContextError> {
-    let mut spent = HashSet::new();
+    let spend_count = block
+        .transactions()
+        .map(|transaction| transaction.spent_outpoints().count())
+        .sum();
+    let mut spent = HashSet::with_capacity(spend_count);
     for transaction in block.transactions() {
         for outpoint in transaction.spent_outpoints() {
             if spent.contains(&outpoint) {

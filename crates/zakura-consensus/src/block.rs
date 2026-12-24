@@ -827,9 +827,10 @@ where
                 let external_inputs: Arc<[transparent::OutPoint]> = block
                     .view()
                     .transactions()
-                    .flat_map(|transaction| transaction.spent_outpoints().collect::<Vec<_>>())
+                    .flat_map(|transaction| transaction.spent_outpoints())
                     .filter(|outpoint| !known_utxos.contains_key(outpoint))
                     .collect();
+                stages.finish("known_utxos");
                 let parent = block.header().previous_block_hash;
                 // Kept apart from `known_utxos`, which also becomes the block's `new_outputs`
                 // and carries the in-block ordering of each output.

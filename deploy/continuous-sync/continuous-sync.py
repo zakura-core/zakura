@@ -589,10 +589,31 @@ def stop_service(config: Config) -> None:
         )
 
 
-def service_active(config: Config) -> bool:
+def node_state(config: Config) -> str:
+    """Return systemd's state for the node, such as active, deactivating or failed."""
     return subprocess.run(
-        ["systemctl", "is-active", "--quiet", config.policy.service_name]
-    ).returncode == 0
+        ["systemctl", "is-active", config.policy.service_name],
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+
+
+def service_active(config: Config) -> bool:
+    return node_state(config) == "active"
+
+
+def wait_for_restart(config: Config) -> None:
+    """Let a requested restart finish, because library updates restart the node.
+
+    systemd starts the new process as soon as the old one has stopped, so a node
+    that isn't back by then crashed or was stopped for good.
+    """
+    while node_state(config) == "deactivating":
+        time.sleep(1)
+    time.sleep(5)
+    if not service_active(config):
+        raise ControllerError(f"{config.policy.service_name} exited before sync completion")
+    log(config, "node restarted during the sync; carrying on")
 
 
 def fetch_text(url: str, timeout: int = 15) -> str:
@@ -740,18 +761,25 @@ def wait_for_completion(
     config: Config, run_dir: Path, run_state: dict[str, Any], state: dict[str, Any]
 ) -> None:
     started = now()
+    # A restarted controller keeps the clock of the run it carries on.
+    sync_started = run_state["sync_started_at_epoch"]
     progress = SyncProgress(started)
-    sample_started = time.monotonic() if config.policy.p2p_stack in NATIVE_SYNC_MODES else None
+    sample_started = (
+        time.monotonic() - (started - sync_started)
+        if config.policy.p2p_stack in NATIVE_SYNC_MODES
+        else None
+    )
     ready_samples = 0
     samples_path = run_dir / "samples.jsonl"
 
     while True:
         ts = now()
-        if ts - started > config.policy.max_run_seconds:
+        if ts - sync_started > config.policy.max_run_seconds:
             raise ControllerError(f"run exceeded max duration {config.policy.max_run_seconds}s")
         check_free_space(config)
         if not service_active(config):
-            raise ControllerError(f"{config.policy.service_name} exited before sync completion")
+            wait_for_restart(config)
+            continue
 
         recovered_run = state.get("disk_recovery_run")
         if recovered_run and post_slack(config, f"{resumed_text(config)} | recovered run: {recovered_run}"):
@@ -992,7 +1020,24 @@ def short_reason(reason: str, limit: int = 96) -> str:
     return reason if len(reason) <= limit else reason[: limit - 3] + "..."
 
 
-def one_cycle(config: Config, state_path: Path, state: dict[str, Any]) -> dict[str, Any]:
+def interrupted_run(config: Config, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the run to carry on when this controller was restarted during its sync.
+
+    A library update can restart the controller as well as the node. A deploy
+    restarts it too, but reinstalls this script first, and its new settings need
+    a fresh run.
+    """
+    if state.get("phase") != "syncing":
+        return None
+    run_state = load_state(config.paths.runs_dir / str(state.get("current_run")) / "run.json")
+    deployed_at = Path(__file__).stat().st_mtime
+    if run_state.get("sync_started_at_epoch", 0) <= deployed_at:
+        return None
+    return run_state if node_state(config) in ("active", "deactivating") else None
+
+
+def prepare_run(config: Config, state_path: Path, state: dict[str, Any]) -> dict[str, Any]:
+    """Build the latest commit and leave the node stopped on an empty state."""
     state.pop("current_run", None)
     state["phase"] = "preflight"
     save_state(state_path, state)
@@ -1042,8 +1087,18 @@ def one_cycle(config: Config, state_path: Path, state: dict[str, Any]) -> dict[s
     write_run_json(run_dir, run_state)
     state.update({"phase": "syncing", "running_sha": sha, "current_run": run_id})
     save_state(state_path, state)
+    return run_state
+
+
+def one_cycle(config: Config, state_path: Path, state: dict[str, Any]) -> dict[str, Any]:
+    interrupted = interrupted_run(config, state)
+    run_state = interrupted or prepare_run(config, state_path, state)
+    run_dir = Path(run_state["run_dir"])
     try:
-        start_service(config)
+        if interrupted:
+            log(config, f"controller restarted; carrying on run {run_state['run_id']}")
+        else:
+            start_service(config)
         wait_for_completion(config, run_dir, run_state, state)
     finally:
         state["phase"] = "stopping"
@@ -1060,7 +1115,9 @@ def one_cycle(config: Config, state_path: Path, state: dict[str, Any]) -> dict[s
             "phase": "complete",
             "completed_at": completed_at,
             "completed_at_epoch": completed_at_epoch,
-            "sync_duration_seconds": max(0, completed_at_epoch - sync_started_at),
+            "sync_duration_seconds": max(
+                0, completed_at_epoch - run_state["sync_started_at_epoch"]
+            ),
         }
     )
     write_run_json(run_dir, run_state)
@@ -1073,16 +1130,16 @@ def one_cycle(config: Config, state_path: Path, state: dict[str, Any]) -> dict[s
     state.update(
         {
             "failed": False,
-            "last_success_sha": sha,
+            "last_success_sha": run_state["sha"],
             "last_success_at": completed_at,
-            "last_success_run": run_id,
+            "last_success_run": run_state["run_id"],
             "last_success_duration_seconds": run_state["sync_duration_seconds"],
             "last_success_end_height": run_state.get("end_height"),
             "last_success_trace_archive_url": run_state.get("trace_archive_url"),
             # Keep timings independently of run-log retention and audit cadence.
             "completion_history": (completion_history + [{
                 "number": int(state.get("runs", 0)) + 1,
-                "run_id": run_id,
+                "run_id": run_state["run_id"],
                 "duration": run_state["sync_duration_seconds"],
                 "end_height": run_state.get("end_height"),
                 "trace_archive_url": run_state.get("trace_archive_url"),

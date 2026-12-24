@@ -38,6 +38,12 @@ v2 stack.
 The same commit may be tested repeatedly. That is intentional: the fleet is a
 continuous sync canary, not a once-per-SHA CI job.
 
+Unattended library updates restart the node, the controller, or both, so that
+they load the patched libraries. The sync carries on. The controller waits for
+the node to come back, and a restarted controller picks up the run it was
+watching. The run's duration includes the gap. A deploy also restarts the
+controller, but it starts a fresh run on the new settings.
+
 For Zakura and dual-stack nodes, the controller distinguishes an idle chain from
 a stalled node. It compares the exact committed block height with the exact
 local header-chain height. A header height at or below the committed height
@@ -461,7 +467,7 @@ the run, binary commit, networking mode, and start/completion times.
 
 | Sample field | Meaning |
 | --- | --- |
-| `elapsed_seconds` | Monotonic seconds since completion polling started. Use differences between samples to calculate rates. |
+| `elapsed_seconds` | Seconds since the sync started. Use differences between samples to calculate rates. |
 | `zcash_chain_verified_block_height` | Committed block height for assigning chain regions. |
 | `sync.block.applying.unsubmitted` | Apply queue depth: downloaded, ordered blocks waiting to enter verification. |
 | `sync.block.payload.received.bytes`, `sync.block.payload.committed.bytes` | Cumulative downloaded and successfully committed Zakura block-sync payload bytes. Download bytes can include retries and exclude transport overhead. |

@@ -307,6 +307,9 @@ systemctl enable --now zakura-monitor.timer >/dev/null
 
 if [ "$start_controller" = "1" ]; then
   systemctl restart "$controller_service"
+  # This controller carries a sync through library updates, so let needrestart
+  # restart it and the node again.
+  rm -f /etc/needrestart/conf.d/zakura-continuous-sync.conf
 fi
 
 systemctl --no-pager --full status "$controller_service" || true

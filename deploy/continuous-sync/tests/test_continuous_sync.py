@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -587,12 +588,12 @@ class ContinuousSyncTests(unittest.TestCase):
                     patch.object(sync, "fetch_text", return_value=metrics),
                     patch.object(sync, "fetch_ready", return_value=(True, "ready")),
                 ):
-                    sync.wait_for_completion(config, run_dir, {}, {})
+                    sync.wait_for_completion(config, run_dir, {"sync_started_at_epoch": 400}, {})
                 rows = [json.loads(line) for line in (run_dir / "samples.jsonl").read_text().splitlines()]
                 self.assertEqual(len(rows), 2)
                 sleep.assert_called_once_with(30)
                 if mode in ("dual", "zakura"):
-                    self.assertEqual([row["elapsed_seconds"] for row in rows], [0.25, 30.75])
+                    self.assertEqual([row["elapsed_seconds"] for row in rows], [600.25, 630.75])
                     self.assertTrue(all(row["sync.block.applying.unsubmitted"] == 0 for row in rows))
                     self.assertTrue(all("sync.block.payload.received.bytes" not in row for row in rows))
                 else:
@@ -609,7 +610,7 @@ class ContinuousSyncTests(unittest.TestCase):
                 early = {"ready": True, "committed_height": 100, "height": 100, "zcash_chain_verified_block_height": 100}
                 final = {"ready": True, "height": 105, "height_source": "estimated_tip_minus_distance",
                          "zcash_chain_verified_block_height": final_height}
-                run_state = {}
+                run_state = {"sync_started_at_epoch": 1000}
                 with (
                     patch.object(sync, "service_active", return_value=True),
                     patch.object(sync, "check_free_space"),
@@ -879,6 +880,73 @@ class ContinuousSyncTests(unittest.TestCase):
             ):
                 sync.one_cycle(config, path, state)
             cleanup.assert_called_once()
+
+    def test_requested_node_restart_does_not_end_the_sync(self):
+        for name, states, survives in (
+            ("library update", ("deactivating", "deactivating", "active"), True),
+            ("crash", ("failed",), False),
+            ("stopped for good", ("deactivating", "deactivating", "inactive"), False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                config = make_config(Path(tmp))
+                run_dir = Path(tmp) / "run"
+                run_dir.mkdir()
+                outcome = contextlib.nullcontext() if survives else self.assertRaisesRegex(
+                    sync.ControllerError, "zakura.service exited before sync completion")
+                with (
+                    patch.object(sync, "node_state", side_effect=itertools.chain(
+                        states, itertools.repeat(states[-1]))),
+                    patch.object(sync, "check_free_space"),
+                    patch.object(sync, "rotate_run_logs"),
+                    patch.object(sync, "sample_status", side_effect=lambda _: {"ready": True}),
+                    patch.object(sync.time, "sleep"),
+                    outcome,
+                ):
+                    sync.wait_for_completion(
+                        config, run_dir, {"sync_started_at_epoch": sync.now()}, {})
+                self.assertEqual((run_dir / "samples.jsonl").exists(), survives)
+
+    def test_restarted_controller_carries_on_its_sync_except_after_a_deploy(self):
+        for name, node, started_after_deploy, carries_on in (
+            ("controller restarted", "active", 60, True),
+            ("node restarting too", "deactivating", 60, True),
+            ("node stopped", "inactive", 60, False),
+            ("deploy", "active", -60, False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                config = make_config(Path(tmp))
+                script = Path(tmp) / "controller.py"
+                script.touch()
+                started = int(script.stat().st_mtime) + started_after_deploy
+                run_dir = config.paths.runs_dir / "current"
+                sync.write_run_json(run_dir, {
+                    "run_id": "current", "run_dir": str(run_dir), "sha": "a" * 40,
+                    "sync_started_at_epoch": started})
+                with (
+                    patch.object(sync, "__file__", str(script)),
+                    patch.object(sync, "node_state", return_value=node),
+                    patch.object(sync, "now", return_value=started + 3600),
+                    patch.object(sync, "prepare_run", side_effect=KeyboardInterrupt) as prepare,
+                    patch.object(sync, "start_service") as start,
+                    patch.object(sync, "wait_for_completion"),
+                    patch.object(sync, "stop_service"),
+                    patch.object(sync, "rotate_run_logs"),
+                    contextlib.nullcontext() if carries_on else self.assertRaises(KeyboardInterrupt),
+                ):
+                    state = sync.one_cycle(config, config.paths.state_dir / "state.json",
+                                           {"phase": "syncing", "current_run": "current"})
+                    self.assertEqual(state["last_success_run"], "current")
+                    self.assertEqual(state["last_success_duration_seconds"], 3600)
+                self.assertEqual(prepare.called, not carries_on)
+                start.assert_not_called()
+
+    def test_run_limit_counts_from_the_start_of_the_sync(self):
+        config = make_config(Path("/tmp"))
+        with (
+            patch.object(sync, "now", return_value=config.policy.max_run_seconds + 1001),
+            self.assertRaisesRegex(sync.ControllerError, "run exceeded max duration"),
+        ):
+            sync.wait_for_completion(config, Path("/tmp"), {"sync_started_at_epoch": 1000}, {})
 
     def test_disk_failure_retries_but_sync_failure_stays_halted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2613,7 +2681,9 @@ class NotificationTests(unittest.TestCase):
             ):
                 for attempt in range(3):
                     with self.assertRaises(KeyboardInterrupt):
-                        sync.wait_for_completion(config, run_dir, {}, sync.load_state(path))
+                        sync.wait_for_completion(
+                            config, run_dir, {"sync_started_at_epoch": sync.now()},
+                            sync.load_state(path))
                     self.assertEqual("disk_recovery_run" in sync.load_state(path), attempt == 0)
             self.assertEqual(post.call_count, 2)
             self.assertEqual(post.call_args_list[0], post.call_args_list[1])

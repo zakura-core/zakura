@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
     task::{Context, Poll},
 };
 
@@ -125,7 +125,7 @@ pub struct Verifier<ZS, Mempool> {
     script_verifier: script::Verifier,
     /// The transactions whose input checks passed in mempool verification, so block
     /// verification does not repeat them.
-    verified_inputs: Arc<Mutex<VerifiedInputs>>,
+    verified_inputs: Arc<RwLock<VerifiedInputs>>,
     mempool_setup_rx: oneshot::Receiver<Mempool>,
 }
 
@@ -690,7 +690,7 @@ where
             // Only reuse the scripts for an identical PQ spend under the same upgrade.
             let pq_only = !tx.pq_inputs().is_empty() && tx.inputs().is_empty() && !tx.has_shielded_data();
             let input_checks = if (!req.is_mempool() || pq_only)
-                && lock_verified_inputs(&verified_inputs).contains(tx_id, nu)
+                && read_verified_inputs(&verified_inputs).contains(tx_id, nu)
             {
                 if req.is_mempool() {
                     metrics::counter!("mempool.verified.input_checks.skipped").increment(1);
@@ -765,7 +765,10 @@ where
             // Every input check of this transaction ran and passed. `tx_id` is the ID of the
             // `UnminedTx` in the request, which computes it from the transaction.
             if req.is_mempool() {
-                lock_verified_inputs(&verified_inputs).insert(tx_id, nu);
+                verified_inputs
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(tx_id, nu);
             }
 
             let rsp = match req {
@@ -1995,10 +1998,8 @@ fn miner_fee_for_transaction(
     tx: &Transaction,
     spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
 ) -> Result<Amount<NonNegative>, TransactionError> {
-    if let Some(fields) = tx.v7_fields() {
-        return (-fields.value_deltas.fee)
-            .constrain()
-            .map_err(|_| TransactionError::IncorrectFee);
+    if let Some(fee) = stated_miner_fee(tx) {
+        return fee;
     }
     match tx.value_balance(spent_utxos) {
         Ok(value_balance) => value_balance
@@ -2006,6 +2007,17 @@ fn miner_fee_for_transaction(
             .map_err(|_| TransactionError::IncorrectFee),
         Err(_) => Err(TransactionError::IncorrectFee),
     }
+}
+
+/// Returns the fee that a v7 transaction states, which needs no spent coin. Returns `None` for
+/// earlier versions. See [`miner_fee_for_transaction`].
+fn stated_miner_fee(tx: &Transaction) -> Option<Result<Amount<NonNegative>, TransactionError>> {
+    let fields = tx.v7_fields()?;
+    Some(
+        (-fields.value_deltas.fee)
+            .constrain()
+            .map_err(|_| TransactionError::IncorrectFee),
+    )
 }
 
 /// Validates standardness, signature-operation limits, and ZIP-317 fee policy for a mempool
@@ -2049,13 +2061,13 @@ enum InputChecks {
     PassedInMempool,
 }
 
-/// Locks `verified_inputs`. A panic while it is locked cannot leave a key that no check
+/// Reads `verified_inputs`. A panic while it is locked cannot leave a key that no check
 /// passed for, so a poisoned lock is still correct.
-fn lock_verified_inputs(
-    verified_inputs: &Mutex<VerifiedInputs>,
-) -> std::sync::MutexGuard<'_, VerifiedInputs> {
+fn read_verified_inputs(
+    verified_inputs: &RwLock<VerifiedInputs>,
+) -> std::sync::RwLockReadGuard<'_, VerifiedInputs> {
     verified_inputs
-        .lock()
+        .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 

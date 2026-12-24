@@ -1,8 +1,9 @@
 //! Consensus check functions
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 
 use zakura_chain::{
     amount::{
@@ -19,13 +20,16 @@ use zakura_chain::{
         SAPLING_BLOCK_IO_LIMIT, SPROUT_BLOCK_JOINSPLIT_LIMIT,
     },
     transaction::{self, v7::LockboxId, ShieldedActionCounts, Transaction},
-    transparent::{Address, Output},
+    transparent::{self, Address, Output},
     work::{difficulty::ExpandedDifficulty, equihash},
 };
 use zakura_header_chain::{CompactTargetError, PowPolicy};
 use zakura_state::ValidateContextError;
 
 use crate::{error::*, funding_stream_address};
+
+/// The fewest transactions one Rayon task reads.
+pub(super) const MIN_TRANSACTIONS_PER_TASK: usize = 128;
 
 /// Coinbase outputs that have not yet matched a required subsidy payment.
 ///
@@ -58,24 +62,16 @@ impl UnmatchedCoinbaseOutputs {
     }
 }
 
-/// Facts established by the coinbase-position check without another transaction pass.
-#[derive(Debug)]
-pub(super) struct CoinbaseSummary<'a> {
-    pub coinbase_tx: &'a transaction::Transaction,
-    /// Whether a non-coinbase transaction spends a transparent output.
-    pub has_transparent_spends: bool,
-}
-
 /// Checks if there is exactly one coinbase transaction in `Block`,
 /// and if that coinbase transaction is the first transaction in the block.
-/// Returns the borrowed coinbase and whether any other transaction has transparent inputs.
+/// Returns the coinbase transaction.
 ///
 /// > A transaction that has a single transparent input with a null prevout field,
 /// > is called a coinbase transaction. Every block has a single coinbase
 /// > transaction as the first transaction in the block.
 ///
 /// <https://zips.z.cash/protocol/protocol.pdf#coinbasetransactions>
-pub(super) fn coinbase_is_first(block: &BlockRef) -> Result<CoinbaseSummary<'_>, BlockError> {
+pub(super) fn coinbase_is_first(block: &BlockRef) -> Result<&Transaction, BlockError> {
     // # Consensus
     //
     // > A block MUST have at least one transaction
@@ -94,7 +90,6 @@ pub(super) fn coinbase_is_first(block: &BlockRef) -> Result<CoinbaseSummary<'_>,
     // > field, is called a coinbase transaction.
     //
     // <https://zips.z.cash/protocol/protocol.pdf#coinbasetransactions>
-    let rest = block.transactions().skip(1);
     if !first.is_coinbase() {
         Err(TransactionError::CoinbasePosition)?;
     }
@@ -111,44 +106,40 @@ pub(super) fn coinbase_is_first(block: &BlockRef) -> Result<CoinbaseSummary<'_>,
     //
     // A v7 transaction decodes a null prevout as a spend, so the block would look it up
     // in its parent's outputs. Reject it here, before that lookup.
-    let mut has_transparent_spends = false;
-    for tx in rest {
-        if !tx.is_valid_non_coinbase() {
-            Err(TransactionError::CoinbaseAfterFirst)?;
-        }
-        crate::transaction::check::non_coinbase_has_no_null_prevout(tx)?;
-        has_transparent_spends |= tx.has_transparent_inputs();
+    let rejected = block
+        .parallel_transactions()
+        .skip(1)
+        .with_min_len(MIN_TRANSACTIONS_PER_TASK)
+        .find_map_first(|tx| {
+            if !tx.is_valid_non_coinbase() {
+                return Some(TransactionError::CoinbaseAfterFirst);
+            }
+            crate::transaction::check::non_coinbase_has_no_null_prevout(tx).err()
+        });
+    match rejected {
+        Some(error) => Err(error.into()),
+        None => Ok(first),
     }
-
-    Ok(CoinbaseSummary {
-        coinbase_tx: first,
-        has_transparent_spends,
-    })
 }
 
 /// Rejects transparent outputs spent by different transactions in the same block.
+///
+/// `spends` holds each spent output in block order, with its spender's place in the block.
 ///
 /// This depends only on transaction IDs, so callers must establish the block's Merkle
 /// binding before attributing a failure to its header. Duplicate inputs within one
 /// transaction remain the transaction verifier's responsibility and retain its error
 /// classification. Coinbase inputs do not reference outputs and are skipped.
-pub(super) fn transparent_spends_are_unique(block: &BlockRef) -> Result<(), ValidateContextError> {
-    let spend_count = block
-        .transactions()
-        .map(|transaction| transaction.spent_outpoints().count())
-        .sum();
-    let mut spent = HashSet::with_capacity(spend_count);
-    for transaction in block.transactions() {
-        for outpoint in transaction.spent_outpoints() {
-            if spent.contains(&outpoint) {
-                return Err(ValidateContextError::duplicate_transparent_spend_in_block(
-                    outpoint,
-                ));
-            }
+pub(super) fn transparent_spends_are_unique(
+    spends: &[(usize, transparent::OutPoint)],
+) -> Result<(), ValidateContextError> {
+    let mut spenders = HashMap::with_capacity(spends.len());
+    for (spender, outpoint) in spends {
+        if *spenders.entry(outpoint).or_insert(spender) != spender {
+            return Err(ValidateContextError::duplicate_transparent_spend_in_block(
+                *outpoint,
+            ));
         }
-        // Insert only after checking this transaction, so an internal duplicate does
-        // not become a cross-transaction failure with a different peer penalty.
-        spent.extend(transaction.spent_outpoints());
     }
     Ok(())
 }

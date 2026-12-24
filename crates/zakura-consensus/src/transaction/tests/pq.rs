@@ -4279,18 +4279,31 @@ fn check_batch(
         .into_iter()
         .map(|(outpoint, utxo)| (outpoint, OrderedUtxo::from_utxo(utxo, 0)))
         .collect();
-    let block = BlockContext {
+    let context = BlockContext {
         height,
         time: DateTime::<Utc>::MAX_UTC,
         known_utxos: Arc::new(known_utxos),
         parent_utxos: Arc::default(),
     };
-    let transactions = transactions
-        .iter()
-        .map(|&tx| (tx.unmined_id(), Arc::new(tx.clone()).into()))
+    let ids: Vec<_> = transactions.iter().map(|tx| tx.unmined_id()).collect();
+    // The batch check reads no header field.
+    let header = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into::<zakura_chain::block::Block>()
+        .expect("the genesis block is valid")
+        .header;
+    let transactions = transactions.iter().map(|&tx| Arc::new(tx.clone())).collect();
+    let results = checker.check(
+        &context,
+        &zakura_chain::block::Block {
+            header,
+            transactions,
+        },
+        &ids,
+    )?;
+    let remaining = std::iter::zip(ids, &results)
+        .filter_map(|(id, checked)| checked.is_none().then_some(id))
         .collect();
-    let (checked, remaining) = checker.check(&block, transactions)?;
-    Ok((checked, remaining.into_iter().map(|(id, _)| id).collect()))
+    Ok((results.into_iter().flatten().collect(), remaining))
 }
 
 /// The batch check of a recorded transaction gives the block the totals that the transaction's

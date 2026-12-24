@@ -24,7 +24,15 @@ original tree, and every node that has the same chain computes the same root.
 
 All three trees use BLAKE2s with a 32-byte digest, no key, and an 8-byte personalization. This is the
 construction in the recovery circuits of [Common](https://github.com/zakura-core/common), which have
-to recompute the same roots.
+to recompute the same roots. Only the Ironwood tree is on Common's main branch. The other two are in
+open pull requests that are not merged:
+
+- Orchard: [common#1008](https://github.com/zakura-core/common/pull/1008), at commit
+  [`ac715b6`](https://github.com/zakura-core/common/commit/ac715b686e5ac942bafca0ccd4e555ec1c455952).
+- Sapling: [common#1013](https://github.com/zakura-core/common/pull/1013), at commit
+  [`5d0a82d`](https://github.com/zakura-core/common/commit/5d0a82dec4c875d184f81371ab8e3a19f88dd51c).
+
+Below, "Common" means these versions.
 
 | Hash | Personalization | Input |
 | --- | --- | --- |
@@ -45,8 +53,8 @@ height stands in for it. The root of an empty subtree at height 0 is the empty l
 | Capacity | 134,217,728 | 134,217,728 | 4,294,967,296 |
 | Mainnet notes at height 3,711,500 | 74,014,031 | 50,491,684 | 1,717,948 |
 
-The Sapling and Orchard depth is the one used by the circuit models. It is not final. A block that would
-overflow a tree is an error, never a silent truncation.
+The Sapling and Orchard depth is the one used by the circuit models. It is not final. The original trees
+have depth 32, so a valid block may not fit in a recovery tree. Section 5 says what the node does then.
 
 ### Differences from the published book
 
@@ -59,9 +67,10 @@ differ from the ones that the book defines. The two have to agree before any act
 Leaves are appended in block order, then transaction order within the block, then output or Action order
 within the transaction. This is the order of the original trees.
 
-Every output counts, including dummy outputs, outputs of zero value and coinbase outputs. Skipping one
-would shift every later position. The Sapling nullifier depends on the position, so a shifted tree would
-also break recovery of the notes after it.
+Until a tree stops growing (section 4), every output counts, including dummy outputs, outputs of zero
+value and coinbase outputs. So does every Action with outputs disabled, because the original tree appends
+its commitment too. Skipping one would shift every later position. The Sapling nullifier depends on the
+position, so a shifted tree would also break recovery of the notes after it.
 
 ### 3.1 Sapling
 
@@ -99,11 +108,10 @@ does the same.
 | Bytes | Field |
 | --- | --- |
 | 32 | `cmx`, as encoded in the transaction |
-| 32 | `rho` of the new note |
+| 32 | `rho` of the new note: the `nullifier` field of the same Action, as encoded in the transaction |
 
-For an Action, `rho` of the new note is the nullifier revealed by that same Action. The ciphertext is not
-needed: Ironwood derives the commitment randomness from the whole note, so the commitment still fixes the
-value and recipient.
+The ciphertext is not needed: Ironwood derives the commitment randomness from the whole note, so the
+commitment still fixes the value and recipient.
 
 Recovery transactions would define `rho` differently. In an Ironwood JoinSplit it is the nullifier of the
 input with the same index. In a recovery from Sapling or Orchard it is a hash of that nullifier. Neither
@@ -127,6 +135,9 @@ create notes. Closure needs two new rules:
 - **Sapling:** a transaction has no Sapling outputs.
 - **Orchard:** the `enableOutputs` flag of the Orchard bundle is not set.
 
+Closure must come before anyone can find discrete logarithms. After that point an adversary can create
+notes with forged value, and a tree that is still growing would include them.
+
 Existing notes stay spendable after closure, with payments and change going to Ironwood.
 
 An Orchard spend is an Action, and every Action carries an output commitment, even when outputs are
@@ -147,14 +158,26 @@ block body. It never reads the original trees, because checkpoint sync
 The state of a tree is its frontier: the last leaf and the completed subtrees to its left. That is enough
 to append and to compute the root. The node does not store every tree node.
 
+A frontier cannot undo an append. So the node keeps the frontier after each non-finalized block, for each
+competing chain, and drops the frontiers of the blocks that a reorg removes. The
+[existing trees](../../crates/zakura-state/src/service/non_finalized_state/chain.rs) work the same way.
+The node also stores the Ironwood recovery root of every block, as the anchor for recovery proofs.
+
 | Node | How it gets the trees |
 | --- | --- |
 | Syncs from genesis | Appends each block as it commits it, during checkpoint sync too |
 | Has the block bodies | Replays them in the background, then hands over to the block writer |
-| Pruned the block bodies | Imports a frontier that an archive node can reproduce |
+| Pruned the block bodies | Imports a frontier, then replays the bodies that it still has |
 
-A missing block body stops the build with an error. It is never skipped, because every later root would
-be wrong.
+No block header commits to a recovery root, so the chain cannot authenticate an imported frontier. The
+node takes one only from its own release, or from a file that the operator supplies for testing. It never
+accepts one from a peer. Any archive node can reproduce it. The height of the frontier must be within the
+range of bodies that the node still has, so that the node can replay every later block up to its tip.
+
+**A recovery tree never affects whether a block is valid.** If a block does not fit in a tree, or its body
+is missing during a build, that tree stops at the previous block and the node reports it as unavailable.
+The node still commits that block and the blocks after it. It never continues a tree past a block that it
+left out, because every later root would be wrong.
 
 The original nullifier sets are unchanged. A note that was spent before recovery stays spent.
 
@@ -178,7 +201,8 @@ trees, every byte of leaf `i` has the value `i`, for `i` from 1 to 5.
 | Sapling | five-leaf root | `07248ef38bc847654a00dcd1baef9c1dea77ac07a0328130e0860443e9e366a8` |
 
 The Ironwood values other than its five-leaf and empty-tree roots, and the Orchard five-leaf root, also
-appear in Common's own tests.
+appear in Common's own tests. Common does not build a Sapling or Orchard tree without leaves, so the roots
+of those two empty trees follow from the rules in section 2, not from Common.
 
 ## 7. Out of scope
 

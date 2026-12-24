@@ -722,7 +722,7 @@ fn a_solved_block_whose_parent_chain_grew_commits_the_ordinary_way() {
     let sibling = state
         .best_tip_block()
         .expect("the parent chain is present")
-        .block
+        .load_block()
         .make_fake_child()
         .set_work(2);
     assert_ne!(sibling.hash(), child.hash());

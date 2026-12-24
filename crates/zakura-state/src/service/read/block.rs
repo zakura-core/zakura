@@ -28,8 +28,8 @@ use chrono::{DateTime, Utc};
 
 use zakura_chain::{
     block::{self, Height},
-    block_info::BlockInfo,
     serialization::ZcashSerialize as _,
+    block_info::BlockInfo,
     transaction::{self},
     transparent::{self, OrderedUtxo, Utxo},
 };
@@ -38,7 +38,7 @@ use crate::{
     response::{AnyTx, MinedTx, ParentInputs, ParentUtxos},
     service::{
         finalized_state::ZakuraDb,
-        non_finalized_state::{Chain, NonFinalizedState},
+        non_finalized_state::{Chain, NonFinalizedState, StoredBlockBody},
         read::tip_height,
     },
     HashOrHeight,
@@ -60,7 +60,14 @@ pub fn any_block<'a, C: AsRef<Chain> + 'a>(
     // check the most efficient alternative first. (`chain` is always in memory,
     // but `db` stores blocks on disk, with a memory cache.)
     if let Some(contextual) = chains.find_map(|c| c.as_ref().block(hash_or_height)) {
-        return Ok(Some(contextual.block.clone()));
+        return match contextual.body.snapshot() {
+            StoredBlockBody::InMemory(handle) => Ok(Some(handle)),
+            StoredBlockBody::Spilled(spilled) => {
+                db.admit_decoded_block(spilled.serialized_size() as u64, || {
+                    spilled.read_block().ok()
+                })
+            }
+        };
     }
     db.block(hash_or_height)
 }
@@ -97,8 +104,13 @@ where
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
     {
-        let size = contextual.block.zcash_serialized_size();
-        return Ok(Some((contextual.block.clone(), size)));
+        let size = contextual.serialized_size();
+        return match contextual.body.snapshot() {
+            StoredBlockBody::InMemory(handle) => Ok(Some((handle, size))),
+            StoredBlockBody::Spilled(spilled) => Ok(db
+                .admit_decoded_block(size as u64, || spilled.read_block().ok())?
+                .map(|handle| (handle, size))),
+        };
     }
     db.block_and_size(hash_or_height)
 }
@@ -128,10 +140,7 @@ where
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
     {
-        let bytes = contextual
-            .block
-            .zcash_serialize_to_vec()
-            .expect("serializing a block to a vec cannot fail");
+        let bytes = contextual.load_raw_block();
         return db.retain_serialized_bytes(bytes).map(Some);
     }
     db.raw_block_result(hash_or_height)
@@ -158,7 +167,10 @@ where
     chain
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
-        .map(|contextual| contextual.block.retained_header())
+        .map(|contextual| match contextual.body.snapshot() {
+            StoredBlockBody::InMemory(handle) => handle.retained_header(),
+            StoredBlockBody::Spilled(_) => Arc::clone(&contextual.header).into(),
+        })
         .or_else(|| db.block_header(hash_or_height).map(Into::into))
 }
 
@@ -176,7 +188,11 @@ where
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
     {
-        return Ok(Some(contextual.block.retained_header()));
+        let header = match contextual.body.snapshot() {
+            StoredBlockBody::InMemory(handle) => handle.retained_header(),
+            StoredBlockBody::Spilled(_) => Arc::clone(&contextual.header).into(),
+        };
+        return Ok(Some(header));
     }
     db.block_header_result(hash_or_height)
 }
@@ -706,7 +722,7 @@ fn parent_inputs_at_tip(
             .blocks
             .values()
             .next()
-            .map(|root| root.block.header().previous_block_hash)
+            .map(|root| root.header.previous_block_hash)
             == Some(finalized_hash)
     } else {
         root_height <= finalized_height

@@ -1012,8 +1012,7 @@ fn prepared_relay_preflight_authorizes_a_selected_tip_child() {
         .non_finalized
         .best_tip_block()
         .expect("the test state has a best tip")
-        .block
-        .clone();
+        .load_block();
     let child = best
         .make_fake_child()
         .set_block_commitment(fixture.best_chain_commitment());

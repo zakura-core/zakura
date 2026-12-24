@@ -1445,8 +1445,10 @@ fn a_dialing_or_dialable_member_leaves_the_set_with_its_last_slot() {
 #[test]
 fn the_hold_sets_the_gateway_reserve_in_the_session_ledger() {
     let config = Config::default();
-    let plan = crate::zakura::memory::MemoryPlan::size(64 << 30, &config, &Network::Mainnet)
-        .expect("64 GiB fits the default plan");
+    let gib = if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 { 320 } else if zakura_chain::block::MAX_BLOCK_BYTES == 64_000_000 { 160 } else { 64 };
+    let plan = crate::zakura::memory::MemoryPlan::size(gib << 30, &config, &Network::Mainnet)
+        .expect("the gateway test needs a funded session reserve");
+    assert!(plan.shortfall.is_none());
     let pool = plan.build_pool();
     let handler = handler_from_config(&config).with_memory_pool(plan.clone(), pool);
     let reserve = || {
@@ -1466,17 +1468,17 @@ fn the_hold_sets_the_gateway_reserve_in_the_session_ledger() {
     assert_eq!(reserve(), 0);
 }
 
-/// A handler on a 16 GiB Mainnet host's memory plan, with its pool. That
-/// plan funds fewer full connections than it has slots.
+/// The handler uses a plan that funds fewer full connections than it has slots.
 fn funded_handler() -> (
     ZakuraProtocolHandler,
     crate::zakura::memory::MemoryPlan,
     crate::zakura::memory::MemoryPool,
 ) {
     let config = Config::default();
-    let budget = crate::zakura::memory::derive_p2p_budget(16 << 30, false).p2p_budget_b;
+    let gib = if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 { 320 } else if zakura_chain::block::MAX_BLOCK_BYTES == 64_000_000 { 160 } else { 16 };
+    let budget = crate::zakura::memory::derive_p2p_budget(gib << 30, false).p2p_budget_b;
     let plan = crate::zakura::memory::MemoryPlan::size(budget, &config, &Network::Mainnet)
-        .expect("16 GiB fits the default plan");
+        .expect("the default plan needs a funded session reserve");
     let pool = plan.build_pool();
     let handler = ZakuraProtocolHandler::new(
         ZakuraSupervisorHandle::new(DEFAULT_ZAKURA_MAX_CONNS_PER_IP),

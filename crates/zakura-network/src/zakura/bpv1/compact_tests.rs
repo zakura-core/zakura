@@ -1036,7 +1036,7 @@ fn c15_c16_c17_paused_and_refused_jobs_leave_network_capacity_available() {
 fn private_scale12_metadata_round_trip() {
     if !matches!(
         zakura_chain::block::MAX_BLOCK_BYTES,
-        32_000_000 | 128_000_000
+        32_000_000 | 64_000_000 | 128_000_000
     ) {
         return;
     }
@@ -1066,5 +1066,28 @@ fn private_scale12_metadata_round_trip() {
             decode_meta_envelope(block::Hash([0; 32]), decode_frame(&frame).unwrap()).unwrap();
         assert_eq!(decoded.compact.as_ref(), Some(&compact));
         assert!(decoded.estimated_bytes() <= MetaEnvelope::MAX_ESTIMATED_BYTES);
+    }
+}
+
+#[test]
+fn private_scale12_rebuild_matches_all_source_parts() {
+    let (count, expected) = match block::MAX_BLOCK_BYTES {
+        32_000_000 => (4004, 489),
+        64_000_000 => (8009, 977),
+        128_000_000 => (16019, 1954),
+        _ => return,
+    };
+    let overhead = build_large_v6_tx(Height(1), 1, 1000).zcash_serialized_size() - 1000;
+    let pool: Vec<_> = (1..=count)
+        .map(|height| UnminedTx::from(build_large_v6_tx(Height(height), 1, 7990 - overhead)))
+        .collect();
+    let (encoded, compact) = prepare(Profile::W2, &pool);
+    let parts = rebuild(&encoded, &compact, &pool);
+    assert_eq!(parts.len(), expected);
+    let coding = encoded.coding;
+    for (g, part) in parts.iter().enumerate() {
+        let g = u32::try_from(g).unwrap();
+        let index = coding.wire_index(g / coding.k, g % coding.k).unwrap();
+        assert_eq!(part, &encoded.parts[index as usize]);
     }
 }

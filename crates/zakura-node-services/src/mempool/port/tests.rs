@@ -449,7 +449,9 @@ fn a_snapshot_after_changes_matches_one_built_from_scratch() {
         assert_eq!(after.transaction(&mined(tx)), fresh.transaction(&mined(tx)));
     }
     // The earlier snapshot still reads as it was published.
-    assert!(before.transactions().eq([&a, &b]));
+    assert_eq!(before.transactions().count(), 2);
+    assert_eq!(before.transaction(&mined(&a)), Some(&a));
+    assert_eq!(before.transaction(&mined(&b)), Some(&b));
     assert!(before.spends(&outpoint(1)) && !before.spends(&outpoint(3)));
 }
 

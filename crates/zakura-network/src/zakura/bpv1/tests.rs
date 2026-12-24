@@ -1276,6 +1276,7 @@ impl MessageSample for Bpv1Message {
         // 1 mode byte + 12 bytes per non-coinbase transaction + 32 bytes per leaf.
         let (tx_count, n) = match super::compact::MAX_BYTES {
             73_725 => (6_134, 4),
+            163_837 => (13_646, 3),
             327_677 => (27_302, 2),
             _ => (5_454, 3),
         };

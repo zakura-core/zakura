@@ -15,7 +15,7 @@ use zakura_chain::{
     value_balance::ValueBalance,
 };
 
-use zakura_node_services::shared_map::PARTITIONS;
+use crate::service::non_finalized_state::NON_FINALIZED_IN_MEMORY_BODY_DEPTH;
 
 use crate::{
     arbitrary::Prepare, tests::FakeChainHelper, ContextuallyVerifiedBlock, OutputLocation,
@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    super::{sum_balance_changes, Chain, FINALIZED_PARTITIONS_PER_ROOT},
+    super::{sum_balance_changes, Chain},
     AddressBlockTransfers, AddressKey,
 };
 
@@ -98,9 +98,15 @@ fn assert_push_panics(chain: Chain, block: ContextuallyVerifiedBlock, expected: 
 fn finalized_entries_can_be_replaced_before_they_are_swept() {
     let (chain, template) = chain_and_template(false);
     let (root, contextual) = child_with_spends(&template, 0, 300);
-    let chain = push(chain, contextual);
-    let (tip, contextual) = child_with_spends(&root, 1_000, 0);
     let mut chain = push(chain, contextual);
+    // Push enough descendants to compact `root` into a 32-block epoch so finalizing `root`
+    // leaves finalized residue inside that epoch until the entire epoch is finalized.
+    let mut tip = root.clone();
+    for i in 0..65u32 {
+        let (child, contextual) = child_with_spends(&tip, 10_000 + i * 2, 1);
+        chain = push(chain, contextual);
+        tip = child;
+    }
     chain.pop_root();
     chain.pop_root();
 
@@ -114,7 +120,7 @@ fn finalized_entries_can_be_replaced_before_they_are_swept() {
             chain.tx_loc_by_hash.get(&tx.hash()).is_some()
                 && chain.spent_utxos.get(&outpoint).is_some()
         })
-        .expect("most finalized entries are still waiting for a sweep");
+        .expect("compacted epoch still retains finalized residue until epoch drops");
     let mut block = tip.make_fake_child();
     Arc::make_mut(&mut block)
         .transactions
@@ -627,15 +633,15 @@ fn chains_share_block_indexes_and_finalizing_drops_the_root_index() {
 }
 
 #[test]
-fn finalized_entries_are_hidden_then_swept() {
+fn finalized_entries_are_hidden_and_dropped_in_o1() {
     let (chain, template) = chain_and_template(false);
     let (root, contextual) = child_with_spends(&template, 0, 300);
     let mut chain = push(chain, contextual);
     chain.pop_root();
     let mut parent = root.clone();
-    // Enough blocks to finalize the spending block, then sweep every partition.
-    let sweeps = PARTITIONS.div_ceil(FINALIZED_PARTITIONS_PER_ROOT);
-    for _ in 0..=sweeps {
+    // Push enough blocks to trigger epoch compaction (2 * 32 = 64 segments) plus extra blocks.
+    let extra_blocks = 70usize;
+    for _ in 0..extra_blocks {
         let child = parent.make_fake_child();
         chain = push(chain, child.clone().prepare().test_with_zero_spent_utxos());
         parent = child;
@@ -646,15 +652,15 @@ fn finalized_entries_are_hidden_then_swept() {
     assert!(chain.spent_utxo(&spent).is_some());
     assert!(chain.contains_transaction(&spending));
 
+    // Popping root immediately hides finalized entries even when compacted into a 32-block epoch.
     chain.pop_root();
     assert!(chain.spent_utxo(&spent).is_none());
     assert!(chain.transaction_location(&spending).is_none());
     assert!(!chain.contains_transaction(&spending));
     assert!(chain.transaction(spending).is_none());
-    // Most of the finalized spends wait for a later sweep.
-    assert!(chain.spent_utxos.len() > 200);
 
-    for _ in 1..sweeps {
+    // Popping through the epoch boundary drops the entire finalized epoch in O(1).
+    for _ in 1..40 {
         chain.pop_root();
     }
     assert_eq!(chain.spent_utxos.len(), 0);
@@ -665,33 +671,261 @@ fn finalized_entries_are_hidden_then_swept() {
 }
 
 #[test]
-fn finalizing_copies_only_the_swept_partitions_of_a_shared_chain() {
+fn push_and_finalizing_share_all_prior_segments_zero_copy() {
     let (chain, template) = chain_and_template(false);
-    // Enough spends to put the root's entries in every partition.
     let (root, contextual) = child_with_spends(&template, 0, 4_000);
     let mut chain = push(chain, contextual);
     chain.pop_root();
-    let (_, contextual) = child_with_spends(&root, 10_000, 1);
-    let mut chain = push(chain, contextual);
+    let (second, contextual) = child_with_spends(&root, 10_000, 1);
+    let chain = push(chain, contextual);
 
     let snapshot = chain.clone();
+    let initial_spent_segs = snapshot.spent_utxos.segment_count();
+    let initial_tx_segs = snapshot.tx_loc_by_hash.segment_count();
     assert_eq!(
-        chain.spent_utxos.shared_partitions(&snapshot.spent_utxos),
-        PARTITIONS
+        chain.spent_utxos.shared_segments(&snapshot.spent_utxos),
+        initial_spent_segs
     );
-    chain.pop_root();
 
-    let copied = FINALIZED_PARTITIONS_PER_ROOT;
+    // Pushing a new block appends ONE segment and copies ZERO prior segments.
+    let (_, contextual3) = child_with_spends(&second, 20_000, 500);
+    let mut grown = chain.clone().push(contextual3).expect("push succeeds");
     assert_eq!(
-        chain.spent_utxos.shared_partitions(&snapshot.spent_utxos),
-        PARTITIONS - copied
+        grown.spent_utxos.shared_segments(&snapshot.spent_utxos),
+        initial_spent_segs
     );
     assert_eq!(
-        chain
-            .tx_loc_by_hash
-            .shared_partitions(&snapshot.tx_loc_by_hash),
-        PARTITIONS - copied
+        grown.tx_loc_by_hash.shared_segments(&snapshot.tx_loc_by_hash),
+        initial_tx_segs
     );
+
+    // Finalizing the root drops the root segment in O(1) and copies ZERO surviving segments.
+    grown.pop_root();
+    assert_eq!(
+        grown.spent_utxos.shared_segments(&snapshot.spent_utxos),
+        initial_spent_segs - 1
+    );
+    assert_eq!(
+        grown.tx_loc_by_hash.shared_segments(&snapshot.tx_loc_by_hash),
+        initial_tx_segs - 1
+    );
+}
+
+#[test]
+fn witness_spill_past_depth_16_concurrent_pread_reorg_and_finalization() {
+    use zakura_chain::serialization::ZcashSerialize as _;
+
+    let (mut chain, mut prev) = chain_and_template(false);
+    let mut expected_blocks: Vec<Arc<Block>> = Vec::new();
+    let mut expected_raw: Vec<Vec<u8>> = Vec::new();
+
+    // Push 24 additional blocks (25 total > NON_FINALIZED_IN_MEMORY_BODY_DEPTH = 16).
+    for idx in 0..24u32 {
+        let (child, contextual) = child_with_spends(&prev, (idx + 1) * 10, 3);
+        expected_raw.push(child.zcash_serialize_to_vec().unwrap());
+        expected_blocks.push(child.clone());
+        chain = push(chain, contextual);
+        prev = child;
+    }
+    chain.flush_body_spills();
+
+    // Verify exact spill boundary: top 16 blocks stay in RAM, older blocks are spilled.
+    let tip_height = chain.non_finalized_tip_height();
+    let mut in_mem_count = 0usize;
+    let mut spilled_count = 0usize;
+    for (&height, cv_block) in chain.blocks.iter() {
+        let depth_from_tip = (tip_height.0 - height.0) as usize;
+        if depth_from_tip < NON_FINALIZED_IN_MEMORY_BODY_DEPTH {
+            assert!(
+                !cv_block.is_spilled(),
+                "tip-adjacent block at depth {depth_from_tip} must stay in RAM"
+            );
+            assert!(cv_block.in_memory_block().is_some());
+            in_mem_count += 1;
+        } else {
+            assert!(
+                cv_block.is_spilled(),
+                "aged block at depth {depth_from_tip} must be spilled"
+            );
+            assert!(cv_block.in_memory_block().is_none());
+            spilled_count += 1;
+        }
+    }
+    assert_eq!(in_mem_count, NON_FINALIZED_IN_MEMORY_BODY_DEPTH);
+    assert!(spilled_count >= 9);
+
+    // Hammer concurrent lock-free `pread` from 8 reader threads across all spilled blocks,
+    // verifying full blocks, raw serialized bytes, O(1) single-tx pread, and address queries.
+    let shared_chain = Arc::new(chain.clone());
+    let shared_expected = Arc::new(expected_blocks.clone());
+    let shared_raw = Arc::new(expected_raw.clone());
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let chain_ref = Arc::clone(&shared_chain);
+            let blocks_ref = Arc::clone(&shared_expected);
+            let raw_ref = Arc::clone(&shared_raw);
+            scope.spawn(move || {
+                for (block, raw) in blocks_ref.iter().zip(raw_ref.iter()) {
+                    let hash = block.hash();
+                    let cv = chain_ref.block(hash.into()).expect("block present");
+                    assert_eq!(*cv.header, *block.header);
+                    assert_eq!(cv.serialized_size(), raw.len());
+                    assert_eq!(cv.load_raw_block(), *raw);
+                    assert_eq!(cv.load_block(), block.clone().into());
+
+                    for tx in &block.transactions {
+                        let tx_hash = tx.hash();
+                        let (loaded_tx, height, time) = chain_ref
+                            .transaction(tx_hash)
+                            .expect("tx present via O(1) pread");
+                        assert_eq!(loaded_tx.as_ref(), tx.as_ref());
+                        assert_eq!(height, block.coinbase_height().unwrap());
+                        assert_eq!(time, block.header.time);
+                    }
+                }
+            });
+        }
+    });
+
+    // Verify ReadService helpers (`any_block`, `block_and_size`, `raw_block`, `block_header`)
+    // serve spilled blocks cleanly without touching WriteBlockWorkerTask.
+    let finalized = crate::service::finalized_state::FinalizedState::new(
+        &crate::Config::ephemeral(),
+        &Network::Mainnet,
+    )
+    .expect("ephemeral finalized state opens");
+    let db = &finalized.db;
+    let spilled_block = &expected_blocks[0];
+    let spilled_hash = spilled_block.hash();
+    let chain_slice = [Arc::new(chain.clone())];
+    let got_any = crate::service::read::any_block(
+        chain_slice.iter(),
+        db,
+        spilled_hash.into(),
+    )
+    .expect("any_block succeeds")
+    .expect("spilled block found");
+    assert_eq!(got_any, spilled_block.clone().into());
+
+    let (got_sized, got_size) = crate::service::read::block_and_size(
+        Some(Arc::new(chain.clone())),
+        db,
+        spilled_hash.into(),
+    )
+    .expect("block_and_size succeeds")
+    .expect("spilled block_and_size found");
+    assert_eq!(got_sized, spilled_block.clone().into());
+    assert_eq!(got_size, expected_raw[0].len());
+
+    let got_raw = crate::service::read::raw_block(
+        Some(Arc::new(chain.clone())),
+        db,
+        spilled_hash.into(),
+    )
+    .expect("raw_block succeeds")
+    .expect("spilled raw_block found");
+    assert_eq!(got_raw.as_slice(), expected_raw[0].as_slice());
+
+    let got_header = crate::service::read::block_header(
+        Some(Arc::new(chain.clone())),
+        db,
+        spilled_hash.into(),
+    )
+    .expect("spilled block_header found");
+    assert_eq!(*got_header, *spilled_block.header);
+
+    // Verify deep fork/reorg unwinding across BOTH in-memory and spilled blocks.
+    let fork_target = expected_blocks[3].hash();
+    let forked = chain.fork(fork_target).expect("fork to spilled block succeeds");
+    assert_eq!(forked.non_finalized_tip_hash(), fork_target);
+    assert_eq!(
+        forked.tip_block().unwrap().load_block(),
+        expected_blocks[3].clone().into()
+    );
+    // Reverted transactions and spends above the fork point must be absent.
+    let reverted_tx = expected_blocks[20].transactions[1].hash();
+    assert!(!forked.contains_transaction(&reverted_tx));
+    assert!(forked.spent_utxo(&finalized_output(210).0).is_none());
+    // Surviving spilled block's spends and transactions remain intact.
+    assert!(forked.contains_transaction(&expected_blocks[3].transactions[1].hash()));
+    assert!(forked.spent_utxo(&finalized_output(40).0).is_some());
+
+    // Verify finalization (`pop_root`) on spilled blocks yields intact full blocks.
+    let mut finalizing = chain.clone();
+    // Pop template root first, then pop the first spilled child block.
+    let (_template_cv, _) = finalizing.pop_root();
+    let (spilled_cv, _) = finalizing.pop_root();
+    assert!(spilled_cv.is_spilled());
+    assert_eq!(spilled_cv.load_block(), expected_blocks[0].clone().into());
+}
+
+#[test]
+fn witness_spill_bounds_retained_bodies_across_64_blocks() {
+    let (mut chain, mut prev) = chain_and_template(true);
+    let mut hashes = Vec::new();
+    for idx in 0..64usize {
+        let mut block = Block::clone(&prev);
+        block.transactions.truncate(1);
+        block = Arc::try_unwrap(Arc::new(block).make_fake_child()).unwrap();
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes[..8].copy_from_slice(&((idx as u64) + 1).to_le_bytes());
+        let outpoint = transparent::OutPoint {
+            hash: transaction::Hash(hash_bytes),
+            index: 0,
+        };
+        let output = transparent::Output {
+            value: Amount::try_from(VALUE).unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        };
+        let mut spent = HashMap::new();
+        spent.insert(
+            outpoint,
+            transparent::OrderedUtxo::new(output.clone(), Height(1), 0),
+        );
+        // 256 KiB payload per block (16 MiB total across 64 blocks) to exercise spilling quickly.
+        let tx = Transaction::V4 {
+            inputs: vec![transparent::Input::PrevOut {
+                outpoint,
+                unlock_script: transparent::Script::new(&vec![(idx as u8).wrapping_add(1); 256 * 1024]),
+                sequence: 0,
+            }],
+            outputs: vec![output],
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(0),
+            joinsplit_data: None,
+            sapling_shielded_data: None,
+        };
+        block.transactions.push(Arc::new(tx));
+        let block = Arc::new(block);
+        hashes.push(block.hash());
+        let contextual = ContextuallyVerifiedBlock::with_block_and_spent_utxos(
+            &Network::Mainnet,
+            block.clone().prepare(),
+            spent,
+        )
+        .unwrap();
+        chain = chain.push(contextual).unwrap();
+        prev = block;
+    }
+    chain.flush_body_spills();
+
+    let in_mem = chain
+        .blocks
+        .values()
+        .filter(|b| b.in_memory_block().is_some())
+        .count();
+    let spilled = chain.blocks.values().filter(|b| b.is_spilled()).count();
+    assert_eq!(in_mem, NON_FINALIZED_IN_MEMORY_BODY_DEPTH);
+    assert_eq!(spilled, chain.blocks.len() - NON_FINALIZED_IN_MEMORY_BODY_DEPTH);
+    // Epoch compaction keeps segment count strictly bounded across 64+ blocks.
+    assert!(chain.tx_loc_by_hash.segment_count() <= 64);
+    assert!(chain.spent_utxos.segment_count() <= 64);
+
+    // Every block (spilled or in-memory) still loads cleanly.
+    for hash in [hashes[0], hashes[15], hashes[31], hashes[48], hashes[63]] {
+        let cv = chain.block(hash.into()).unwrap();
+        assert_eq!(cv.load_block().hash(), hash);
+    }
 }
 
 #[test]
@@ -714,5 +948,133 @@ fn skipped_transparent_address_index_stays_empty_through_commit_and_revert() {
         assert!(chain.spent_utxo(&spent).is_none());
         assert!(chain.spent_utxos.get(&spent).is_none());
         assert!(chain.transparent_transfers_by_height.get(&height).is_none());
+    }
+}
+
+#[ignore]
+#[test]
+fn bench_non_finalized_commit_and_rss_60_blocks() {
+    use std::time::Instant;
+
+    fn rss_mib() -> f64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: f64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                return kb / 1024.0;
+            }
+        }
+        0.0
+    }
+
+    // Build a block with `tx_count` transactions, each carrying a ~7,800-byte unlock script
+    // (matching Bonsai 32 MB @ 4,004 txs and 128 MB @ 16,000 txs).
+    fn bonsai_shaped_block(
+        prev_block: &Block,
+        block_idx: usize,
+        tx_count: usize,
+    ) -> (Arc<Block>, ContextuallyVerifiedBlock) {
+        let mut block = Block::clone(prev_block);
+        block.transactions.truncate(1);
+        block = Arc::try_unwrap(Arc::new(block).make_fake_child()).unwrap();
+
+        let script_bytes = vec![0xABu8; 7_800];
+        let mut spent = HashMap::with_capacity(tx_count);
+        for tx_i in 0..tx_count {
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[..8].copy_from_slice(&((block_idx as u64) * 100_000 + tx_i as u64 + 1).to_le_bytes());
+            let outpoint = transparent::OutPoint {
+                hash: transaction::Hash(hash_bytes),
+                index: 0,
+            };
+            let output = transparent::Output {
+                value: Amount::try_from(VALUE).unwrap(),
+                lock_script: transparent::Script::new(&[0x51]),
+            };
+            spent.insert(
+                outpoint,
+                transparent::OrderedUtxo::new(output.clone(), Height(1), tx_i),
+            );
+            let mut tx_unlock = script_bytes.clone();
+            tx_unlock[..8].copy_from_slice(&(tx_i as u64).to_le_bytes());
+            let tx = Transaction::V4 {
+                inputs: vec![transparent::Input::PrevOut {
+                    outpoint,
+                    unlock_script: transparent::Script::new(&tx_unlock),
+                    sequence: 0,
+                }],
+                outputs: vec![output],
+                lock_time: LockTime::unlocked(),
+                expiry_height: Height(0),
+                joinsplit_data: None,
+                sapling_shielded_data: None,
+            };
+            block.transactions.push(Arc::new(tx));
+        }
+
+        let block = Arc::new(block);
+        let contextual = ContextuallyVerifiedBlock::with_block_and_spent_utxos(
+            &Network::Mainnet,
+            block.clone().prepare(),
+            spent,
+        )
+        .expect("bonsai-shaped block is contextually valid");
+        (block, contextual)
+    }
+
+    let blocks_to_commit = 60usize;
+    for (label, tx_count) in [
+        ("32MB (4,004 txs x 60 blks)", 4_004usize),
+        ("128MB (16,000 txs x 60 blks)", 16_000usize),
+    ] {
+        let rss_start = rss_mib();
+        let (mut chain, template) = chain_and_template(true);
+        let mut prev = template;
+        let mut snapshot = chain.clone();
+        let mut commit_ms = Vec::with_capacity(blocks_to_commit);
+
+        for idx in 0..blocks_to_commit {
+            let (block, contextual) = bonsai_shaped_block(&prev, idx, tx_count);
+            prev = block;
+
+            // Mirror WriteBlockWorkerTask: clone shared snapshot, push block, publish new snapshot.
+            let t0 = Instant::now();
+            let next_chain = chain.clone().push(contextual).expect("push succeeds");
+            commit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            chain = next_chain;
+            snapshot = chain.clone();
+            // Let the background spill thread complete before next block (mirroring 12s block cadence).
+            chain.flush_body_spills();
+
+            if matches!(idx + 1, 1 | 16 | 30 | 60) {
+                let in_mem = chain
+                    .blocks
+                    .values()
+                    .filter(|b| b.in_memory_block().is_some())
+                    .count();
+                let spilled = chain.blocks.values().filter(|b| b.is_spilled()).count();
+                println!(
+                    "BENCH_STATE_RSS {label} after_blk={}: commit={:.2}ms in_mem={in_mem} spilled={spilled} VmRSS={:.1}MiB (delta=+{:.1}MiB)",
+                    idx + 1,
+                    commit_ms[idx],
+                    rss_mib(),
+                    rss_mib() - rss_start
+                );
+            }
+        }
+        let early_mean = commit_ms[..10].iter().sum::<f64>() / 10.0;
+        let late_mean = commit_ms[50..60].iter().sum::<f64>() / 10.0;
+        let rss_end = rss_mib();
+        println!(
+            "BENCH_STATE_SUMMARY {label}: blk1..10_mean={early_mean:.2}ms blk51..60_mean={late_mean:.2}ms VmRSS_delta=+{:.1}MiB (VmRSS={rss_end:.1}MiB)",
+            rss_end - rss_start
+        );
+        drop(snapshot);
+        drop(chain);
+        drop(prev);
     }
 }

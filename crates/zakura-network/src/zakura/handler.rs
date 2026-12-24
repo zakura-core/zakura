@@ -250,6 +250,8 @@ pub const BASE_SEND_WINDOW_BYTES: u64 = if zakura_chain::block::MAX_BLOCK_BYTES 
     176 * 1024 * 1024
 } else if zakura_chain::block::MAX_BLOCK_BYTES == 32_000_000 {
     44 * 1024 * 1024
+} else if zakura_chain::block::MAX_BLOCK_BYTES == 64_000_000 {
+    88 * 1024 * 1024
 } else if zakura_chain::block::MAX_BLOCK_BYTES == 4_000_000 {
     6 * 1024 * 1024
 } else {

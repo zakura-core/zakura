@@ -32,10 +32,11 @@ const ENTRY: usize = 12;
 /// private metadata limits down to the largest possible encoded length.
 pub const MAX_BYTES: usize = match MAX_BLOCK_BYTES {
     32_000_000 => 72 * 1024 - 3,
+    64_000_000 => 160 * 1024 - 3,
     128_000_000 => 320 * 1024 - 3,
     _ => 65_533,
 };
-pub(super) const MAX_AFTER_COINBASE: u32 = if matches!(MAX_BLOCK_BYTES, 32_000_000 | 128_000_000) {
+pub(super) const MAX_AFTER_COINBASE: u32 = if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000 | 128_000_000) {
     (MAX_BLOCK_BYTES / 7_990) as u32
 } else {
     1_024

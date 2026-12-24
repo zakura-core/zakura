@@ -23,9 +23,10 @@ pub const MAX_BLOCK_BYTES: u64 = match option_env!("ZAKURA_PRIVATE_BLOCK_MB") {
     Some(value) => match value.as_bytes() {
         b"4" => 4_000_000,
         b"32" => 32_000_000,
+        b"64" => 64_000_000,
         b"128" => 128_000_000,
         b"256" => 256_000_000,
-        _ => panic!("ZAKURA_PRIVATE_BLOCK_MB must be 4, 32, 128, or 256"),
+        _ => panic!("ZAKURA_PRIVATE_BLOCK_MB must be 4, 32, 64, 128, or 256"),
     },
     None => 2_000_000,
 };

@@ -418,7 +418,7 @@ impl NonFinalizedBlocksListener {
             })
             .map(|cv_block| NonFinalizedBlock {
                 hash: cv_block.hash,
-                block: cv_block.block.clone(),
+                block: cv_block.load_block(),
                 receipt_order: cv_block.receipt_order,
             });
 

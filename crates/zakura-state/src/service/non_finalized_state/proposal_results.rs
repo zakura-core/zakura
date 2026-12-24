@@ -133,7 +133,7 @@ impl PreparedProposal {
 
         // The transaction IDs already match, so this compares the authorizing data as well.
         if !proposal
-            .block
+            .load_block()
             .view()
             .transactions()
             .eq(solved.block.view().transactions())
@@ -141,9 +141,7 @@ impl PreparedProposal {
             return Err(NotPrepared::TransactionsDiffer);
         }
 
-        if proposal.block.header().difficulty_threshold
-            != solved.block.header().difficulty_threshold
-        {
+        if proposal.header.difficulty_threshold != solved.block.header().difficulty_threshold {
             return Err(NotPrepared::DifficultyThresholdDiffers);
         }
 
@@ -229,7 +227,7 @@ impl ProposalResults {
                 }
             });
         let entry = Entry {
-            parent_hash: proposal.block.header().previous_block_hash,
+            parent_hash: proposal.header.previous_block_hash,
             transaction_hashes: proposal.transaction_hashes.clone(),
             spent_utxos: Arc::clone(&proposal.spent_outputs),
             prepared_proposal,

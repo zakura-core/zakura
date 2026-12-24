@@ -1520,7 +1520,7 @@ mod tests {
             plan.local_limits(&config).max_connections,
             plan.planned_required_connections
         );
-        let large = MemoryPlan::size(256 * GIB, &config, &Network::Mainnet).expect("sizes");
+        let large = MemoryPlan::size(512 * GIB, &config, &Network::Mainnet).expect("sizes");
         assert_eq!(
             large.local_limits(&config).max_connections,
             large.connection_cap
@@ -1675,7 +1675,7 @@ mod tests {
     fn the_sessions_cap_counts_every_admitted_connection_in_full() {
         let mut config = zakura_cfg(&Network::Mainnet);
         config.zakura.bpv1.max_sessions = Some(1);
-        let plan = MemoryPlan::size(256 * GIB, &config, &Network::Mainnet).expect("sizes");
+        let plan = MemoryPlan::size(512 * GIB, &config, &Network::Mainnet).expect("sizes");
         let admitted = plan.connection_cap + crate::zakura::MAX_PREFERRED_GATEWAYS;
         let connection_cost = plan.bases.connection_cost(u64::MAX, true).total();
         // Test connection counts fit in u64.
@@ -1761,7 +1761,8 @@ mod tests {
                 assert!(plan.sessions_share - reserve >= floor, "{budget}");
             }
         }
-        let plan = MemoryPlan::size(64 * GIB, &config, &Network::Mainnet).expect("fits");
+        let large = if MAX_BLOCK_BYTES == 128_000_000 { 320 } else if MAX_BLOCK_BYTES == 64_000_000 { 160 } else { 64 };
+        let plan = MemoryPlan::size(large * GIB, &config, &Network::Mainnet).expect("fits");
         assert_eq!(
             plan.gateway_reserve(crate::zakura::MAX_PREFERRED_GATEWAYS),
             crate::zakura::MAX_PREFERRED_GATEWAYS as u64 * plan.bases.full_connection_bytes()
@@ -1910,7 +1911,7 @@ mod tests {
         ] {
             assert_eq!(
                 reserve(&network),
-                BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES,
+                default_consensus_floor(&network),
                 "{network:?}"
             );
         }
@@ -2003,12 +2004,12 @@ mod tests {
         let config = zakura_cfg(&Network::Mainnet);
         let largest = header_sync_v9::largest_header_page_bytes(&Network::Mainnet)
             .max(LARGEST_SERVED_BLOCK_RESPONSE_BYTES);
-        let derived = DEFAULT_ZAKURA_SEND_WINDOW + SERVE_PEER_OUTPUT_BYTES;
+        let derived = (DEFAULT_ZAKURA_SEND_WINDOW + SERVE_PEER_OUTPUT_BYTES).max(largest);
         let mut capped = config.clone();
         capped.zakura.block_sync.node_serve_output_bytes = Some(1);
 
-        let [small, large] = if MAX_BLOCK_BYTES == 32_000_000 {
-            [80, 96]
+        let [small, large] = if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000 | 128_000_000) {
+            if MAX_BLOCK_BYTES == 128_000_000 { [320, 384] } else if MAX_BLOCK_BYTES == 64_000_000 { [160, 192] } else { [80, 96] }
         } else {
             [12, 16]
         };
@@ -2086,6 +2087,15 @@ mod tests {
     /// - Every reactor passes `check_frame_cap`.
     /// - Below the smallest fitting `B`, the plan has no shared space and its
     ///   shortfall names `budget`, `base`, `ρ`, `B`, and every term.
+    fn default_consensus_floor(network: &Network) -> u64 {
+        // Default Regtest has no multi-block checkpoint range.
+        if network.is_regtest() {
+            BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES
+        } else {
+            WORST_CHECKPOINT_RANGE_CHARGE_BYTES.max(BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES)
+        }
+    }
+
     #[test]
     fn mem1_plan_fits_sweep_all_networks() {
         // 64 MiB steps up to 8 GiB, 512 MiB steps up to 32 GiB, then 4 GiB
@@ -2189,12 +2199,9 @@ mod tests {
                     plan.min_connections as u64 * plan.bases.full_connection_bytes(),
                     "{network:?} {stack:?} tx_relay={tx_relay} bpv1={bpv1}"
                 );
-                // fix-40: one checkpoint range charges less than the semantic
-                // window, so every network reserves the decoded submission
-                // bound for consensus.
                 assert_eq!(
                     plan.consumer_spec(Consumer::Consensus).floor,
-                    BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES
+                    default_consensus_floor(&network)
                 );
                 let err = MemoryPlan::size(exact_min - 1, &config, &network)
                     .expect("sizes")
@@ -2247,11 +2254,11 @@ mod tests {
         }
 
         // The private profile needs a larger budget for block responses.
-        let budgets = if MAX_BLOCK_BYTES == 32_000_000 {
+        let budgets = if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000 | 128_000_000) {
             let plan = MemoryPlan::size(host_b(16 * GIB), &config, &Network::Mainnet)
                 .expect("the planner reports a shortfall");
             assert!(plan.shortfall.is_some());
-            [80, 96, 128]
+            if MAX_BLOCK_BYTES == 128_000_000 { [320, 384, 512] } else if MAX_BLOCK_BYTES == 64_000_000 { [160, 192, 256] } else { [80, 96, 128] }
         } else {
             [16, 32, 64]
         };
@@ -2273,7 +2280,7 @@ mod tests {
 
     #[test]
     fn private_scale12_capacity() {
-        if MAX_BLOCK_BYTES != 128_000_000 {return;}
+        if !matches!(MAX_BLOCK_BYTES, 64_000_000 | 128_000_000) {return;}
         let mut config=zakura_cfg(&Network::Mainnet);
         let z=&mut config.zakura;
         z.max_connections=Some(88);
@@ -2285,9 +2292,9 @@ mod tests {
         z.memory_budget.coding_threads=8;
         z.memory_budget.read_result_byte_limit=Some(2*GIB);
         z.memory_budget.state_read_parser_bytes=10*14*MAX_BLOCK_BYTES;
-        z.bpv1.max_concurrent_blocks=2;
-        z.quic.stream_receive_window_bytes=128<<20;
-        z.quic.send_window_bytes=176<<20;
+        z.bpv1.max_concurrent_blocks=4;
+        z.quic.stream_receive_window_bytes=if MAX_BLOCK_BYTES == 64_000_000 { 68 << 20 } else { 128 << 20 };
+        z.quic.send_window_bytes=if MAX_BLOCK_BYTES == 64_000_000 { 88 << 20 } else { 176 << 20 };
         z.validate_stream_receive_window().unwrap();
         // The two halves of the balanced dial plan have 39 and 40 remote bootstrap peers.
         for count in [39,40] {
@@ -2295,7 +2302,7 @@ mod tests {
                 let id=zakura_quic::NodeSecretKey::from_bytes(&[seed; 32]).public();
                 format!("{id}@192.0.2.{seed}:48233")
             }).collect();
-            let plan = MemoryPlan::size(host_b(80*GIB), &config, &Network::Mainnet).unwrap();
+            let plan = MemoryPlan::size(host_b(if MAX_BLOCK_BYTES == 128_000_000 { 88*GIB } else { 80*GIB }), &config, &Network::Mainnet).unwrap();
             eprintln!("{plan}");
             assert!(plan.shortfall.is_none() && plan.planned_full_connections>=79);
         }
@@ -2313,15 +2320,17 @@ mod tests {
         assert!(on.zakura.bpv1.enabled, "BPv1 is on by default");
         let mut off = on.clone();
         off.zakura.bpv1.enabled = false;
-        // The private 32 MB run uses an 80 GiB logical connection budget.
-        // Check both plans against that budget and the smaller host limit separately.
-        if MAX_BLOCK_BYTES == 32_000_000 {
+        // These plans use default state and connection limits. The fleet test
+        // checks the reduced limits against its own logical budget.
+        if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000 | 128_000_000) {
             let small = MemoryPlan::size(host_b(16 * GIB), &on, &Network::Mainnet)
                 .expect("the planner reports insufficient capacity");
             assert!(small.shortfall.is_some());
         }
         let budget_b = host_b(match MAX_BLOCK_BYTES {
             32_000_000 => 80 * GIB,
+            64_000_000 => 160 * GIB,
+            128_000_000 => 320 * GIB,
             4_000_000 => 32 * GIB,
             _ => 16 * GIB,
         });
@@ -2424,7 +2433,11 @@ mod tests {
 
         use crate::zakura::memory::MemoryPoolMachine;
 
-        let budget = if MAX_BLOCK_BYTES == 32_000_000 {
+        let budget = if MAX_BLOCK_BYTES == 128_000_000 {
+            host_b(320 * GIB)
+        } else if MAX_BLOCK_BYTES == 64_000_000 {
+            host_b(160 * GIB)
+        } else if MAX_BLOCK_BYTES == 32_000_000 {
             host_b(80 * GIB)
         } else {
             host_b(16 * GIB)
@@ -2458,7 +2471,7 @@ mod tests {
         // 3. Raised settings past B start anyway and name themselves.
         let mut overrun_cfg = default_cfg.clone();
         overrun_cfg.zakura.max_connections = Some(2_000);
-        overrun_cfg.zakura.max_pending_handshakes = if MAX_BLOCK_BYTES == 32_000_000 { 500_000 } else { 50_000 };
+        overrun_cfg.zakura.max_pending_handshakes = if MAX_BLOCK_BYTES == 128_000_000 { 1_000_000 } else if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000) { 500_000 } else { 50_000 };
         let overrun_plan =
             MemoryPlan::size(budget, &overrun_cfg, &Network::Mainnet).expect("sizes");
         assert_eq!(

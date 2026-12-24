@@ -30,7 +30,10 @@ pub const DEFAULT_BS_INITIAL_INFLIGHT: u32 = 64;
 /// requests a remote peer can make us hold against it, so it doubles as a DoS bound.
 pub const MAX_BS_INFLIGHT_REQUESTS: u32 = 32_768;
 /// Default total response byte target advertised per range response.
-pub const DEFAULT_BS_MAX_RESPONSE_BYTES: u32 = 32 * 1024 * 1024;
+pub const DEFAULT_BS_MAX_RESPONSE_BYTES: u32 = match block::MAX_BLOCK_BYTES {
+    64_000_000 | 128_000_000 => block::MAX_BLOCK_BYTES as u32,
+    _ => 32 * 1024 * 1024,
+};
 /// Worst-case serialized bytes reserved per requested block body.
 ///
 /// Block-sync reserves a per-block size estimate at send time (this worst case
@@ -160,7 +163,7 @@ pub const DEFAULT_BS_BBR_DELAY_GRADIENT_PERCENT: u32 = 150;
 pub const DEFAULT_BS_BBR_RELIABILITY_WEIGHT_PERCENT: u32 = 100;
 /// Default number of slots the floor request may borrow beyond the BBR cwnd, so the
 /// lowest missing height is fetched even when every servable peer is at its cwnd.
-pub const DEFAULT_BS_FLOOR_BYPASS_SLOTS: u32 = if block::MAX_BLOCK_BYTES == 128_000_000 { 0 } else { 2 };
+pub const DEFAULT_BS_FLOOR_BYPASS_SLOTS: u32 = if block::MAX_BLOCK_BYTES >= 64_000_000 { 0 } else { 2 };
 /// Default hard cap `C` on one peer's byte cwnd: the request bytes this node
 /// authorizes one peer session to have outstanding, before the floor bypass.
 ///
@@ -170,7 +173,7 @@ pub const DEFAULT_BS_FLOOR_BYPASS_SLOTS: u32 = if block::MAX_BLOCK_BYTES == 128_
 /// (29.8 MiB). 24 MiB would cap such a peer at about 805 Mbps. 32 MiB
 /// (33,554,432 bytes) carries 1.07 Gbps at 250 ms, which leaves about 18 ms
 /// for the peer's serve time.
-pub const DEFAULT_BS_BBR_MAX_CWND_BYTES: u64 = if block::MAX_BLOCK_BYTES == 128_000_000 { 128 << 20 } else { 32 << 20 };
+pub const DEFAULT_BS_BBR_MAX_CWND_BYTES: u64 = if block::MAX_BLOCK_BYTES >= 64_000_000 { (block::MAX_BLOCK_BYTES / 1_000_000) << 20 } else { 32 << 20 };
 
 /// Unit the per-peer BBR cwnd budgets in-flight work against. The controller itself is
 /// unit-agnostic (it sizes a cwnd from measured delivery rate × RTprop); the unit only

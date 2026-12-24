@@ -1931,12 +1931,17 @@ impl Bpv1Handle {
                             let compact = compact
                                 .then(|| {
                                     let start = Instant::now();
-                                    // Give optional work 1% of the 500 ms propagation target.
+                                    // A 128 MB template has twice as many IDs as a 64 MB template.
+                                    let budget = if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 {
+                                        Duration::from_millis(10)
+                                    } else {
+                                        Duration::from_millis(5)
+                                    };
                                     let result = super::compact::Compact::prepare_until(
                                         &encoded,
                                         after_coinbase,
                                         lengths,
-                                        || start.elapsed() > Duration::from_millis(5),
+                                        || start.elapsed() > budget,
                                     );
                                     let elapsed = start.elapsed();
                                     tracing::info!(

@@ -1633,6 +1633,7 @@ mod frame_cap_registry_tests {
             (super::CONTROL_FRAME_CAP, super::DATA_FRAME_CAP),
             match zakura_chain::block::MAX_BLOCK_BYTES {
                 32_000_000 => (59, 2_080_011),
+                64_000_000 => (59, 2_170_123),
                 128_000_000 => (59, 2_333_963),
                 _ => (59, 2_071_819),
             },

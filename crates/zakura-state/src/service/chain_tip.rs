@@ -122,8 +122,9 @@ impl ChainTipBlock {
 
 impl From<ContextuallyVerifiedBlock> for ChainTipBlock {
     fn from(contextually_valid: ContextuallyVerifiedBlock) -> Self {
+        let block = contextually_valid.load_block();
         let ContextuallyVerifiedBlock {
-            block,
+            header,
             hash,
             height,
             transaction_hashes,
@@ -133,10 +134,10 @@ impl From<ContextuallyVerifiedBlock> for ChainTipBlock {
         Self {
             hash,
             height,
-            time: block.header().time,
+            time: header.time,
             transactions: block.transactions().collect(),
             transaction_hashes,
-            previous_block_hash: block.header().previous_block_hash,
+            previous_block_hash: header.previous_block_hash,
         }
     }
 }

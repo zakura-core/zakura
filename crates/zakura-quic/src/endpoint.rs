@@ -361,7 +361,7 @@ impl QuicEndpoint {
             inputs,
         });
         let reactor = if !cfg!(zakura_sim)
-            && option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("32")
+            && matches!(option_env!("ZAKURA_PRIVATE_BLOCK_MB"), Some("32" | "64" | "128"))
             && std::any::TypeId::of::<F>() == std::any::TypeId::of::<UdpFactory>()
             && std::env::var_os("BONSAI_QUIC_ISOLATE_ENDPOINT").as_deref()
                 == Some(std::ffi::OsStr::new("1"))

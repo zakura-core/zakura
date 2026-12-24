@@ -1043,3 +1043,41 @@ async fn disk_results_charge_retained_bytes_until_their_final_holders_drop() {
     assert!(db.block(Height(1).into()).unwrap().is_none());
     assert_eq!(budget.retained_bytes(), 0, "a missing block has no charge");
 }
+
+/// Exercise the database at the count and byte size of the private workload.
+/// This fixture tests storage only. The workload uses signed V7 transactions.
+#[test]
+fn private_workload_storage_round_trip() {
+    use zakura_chain::{
+        block::{tests::generate, MAX_BLOCK_BYTES},
+        transaction::{LockTime, Transaction},
+        transparent::Script,
+    };
+    if !matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000 | 128_000_000) {
+        return;
+    }
+    let (output, _) = generate::output();
+    let (input, _) = generate::input();
+    let sized = |len: usize| {
+        let mut output = output.clone();
+        output.lock_script = Script::new(&vec![0x51; len]);
+        Transaction::V1 {
+            inputs: vec![input.clone()],
+            outputs: vec![output],
+            lock_time: LockTime::unlocked(),
+        }
+    };
+    let overhead = sized(1000).zcash_serialize_to_vec().unwrap().len() - 1000;
+    let tx = sized(7990 - overhead);
+    assert_eq!(tx.zcash_serialize_to_vec().unwrap().len(), 7990);
+    let count = usize::try_from(MAX_BLOCK_BYTES / 7990).unwrap() - 1;
+    let mut transactions = vec![Arc::new(generate::transaction().0)];
+    transactions.extend(std::iter::repeat_n(Arc::new(tx), count));
+    let block = Block {
+        header: generate::block_header().0.into(),
+        transactions,
+    };
+    let bytes = block.zcash_serialize_to_vec().unwrap().len() as u64;
+    assert!((MAX_BLOCK_BYTES - 16_000..=MAX_BLOCK_BYTES).contains(&bytes));
+    test_block_db_round_trip_with(&Mainnet, iter::once(block));
+}

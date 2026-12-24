@@ -543,7 +543,7 @@ impl StateService {
         let finalized_tip_height = finalized_tip.as_ref().map(|tip| tip.height.0);
         let initial_tip = non_finalized_state
             .best_tip_block()
-            .map(|cv_block| cv_block.block.clone())
+            .map(|cv_block| cv_block.load_block())
             .map(CheckpointVerifiedBlock::from)
             .map(ChainTipBlock::from)
             .or(finalized_tip);
@@ -1444,20 +1444,12 @@ impl StateService {
                 .record(prequeue_checks_start.elapsed().as_secs_f64());
         }
 
-        // # Performance
-        //
-        // Allow other async tasks to make progress while blocks are being verified
-        // and written to disk. But wait for the blocks to finish committing,
-        // so that `StateService` multi-block queries always observe a consistent state.
-        //
-        // Since each block is spawned into its own task,
-        // there shouldn't be any other code running in the same task,
-        // so we don't need to worry about blocking it:
-        // https://docs.rs/tokio/latest/tokio/task/fn.block_in_place.html
+        // `queue_and_commit_to_non_finalized_state` only touches in-memory state and sends
+        // on an unbounded mpsc channel; avoiding `block_in_place` prevents permanently
+        // migrating Tokio async worker threads on every block commit.
         let queue_send_start = measure_submission_latency.then(Instant::now);
-        let rsp_rx = tokio::task::block_in_place(move || {
-            span.in_scope(|| self.queue_and_commit_to_non_finalized_state(block, admission))
-        });
+        let rsp_rx =
+            span.in_scope(|| self.queue_and_commit_to_non_finalized_state(block, admission));
         if let Some(queue_send_start) = queue_send_start {
             metrics::histogram!("state.semantic_commit.queue_and_commit.duration_seconds")
                 .record(queue_send_start.elapsed().as_secs_f64());
@@ -2239,9 +2231,7 @@ impl Service<Request> for StateService {
 
             // The expected error type for this request is `InvalidateError`
             Request::InvalidateBlock(block_hash) => {
-                let rsp_rx = tokio::task::block_in_place(move || {
-                    span.in_scope(|| self.send_invalidate_block(block_hash))
-                });
+                let rsp_rx = span.in_scope(|| self.send_invalidate_block(block_hash));
 
                 // Await the channel response, flatten the result, map receive errors to
                 // `InvalidateError::InvalidateRequestDropped`.
@@ -2261,9 +2251,7 @@ impl Service<Request> for StateService {
 
             // The expected error type for this request is `PreciousError`
             Request::PreciousBlock(block_hash) => {
-                let rsp_rx = tokio::task::block_in_place(move || {
-                    span.in_scope(|| self.send_precious_block(block_hash))
-                });
+                let rsp_rx = span.in_scope(|| self.send_precious_block(block_hash));
 
                 let span = Span::current();
                 async move {
@@ -2280,9 +2268,7 @@ impl Service<Request> for StateService {
 
             // The expected error type for this request is `ReconsiderError`
             Request::ReconsiderBlock(block_hash) => {
-                let rsp_rx = tokio::task::block_in_place(move || {
-                    span.in_scope(|| self.send_reconsider_block(block_hash))
-                });
+                let rsp_rx = span.in_scope(|| self.send_reconsider_block(block_hash));
 
                 // Await the channel response, flatten the result, map receive errors to
                 // `ReconsiderError::ReconsiderResponseDropped`.
@@ -2859,10 +2845,12 @@ where
                         .block(height.into())
                         .map(|block| {
                             (
-                                block.block.sapling_transactions_count(),
-                                block.block.orchard_transactions_count(),
-                                block.block.ironwood_transactions_count(),
-                                block.block.auth_data_root(),
+                                block.shielded_tx_counts.0,
+                                block.shielded_tx_counts.1,
+                                block.shielded_tx_counts.2,
+                                block
+                                    .auth_data_root
+                                    .unwrap_or_else(|| block.load_block().auth_data_root()),
                             )
                         })
                         .unwrap_or((

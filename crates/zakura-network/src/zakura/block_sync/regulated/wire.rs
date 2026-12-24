@@ -368,6 +368,8 @@ mod tests {
     #[test]
     fn the_regulated_block_envelope_accepts_the_active_block_cap() {
         let cap = block::MAX_BLOCK_BYTES as usize;
+        assert!(LARGEST_SERVED_RESPONSE.output_bytes() > block::MAX_BLOCK_BYTES);
+        assert!(u64::from(MAX_BS_RESPONSE_BYTES) >= block::MAX_BLOCK_BYTES);
         let body = vec![0x17; cap];
         let frame =
             encode_frame(&Message::Block(body)).expect("the active block cap fits the wire row");

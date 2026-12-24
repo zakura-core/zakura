@@ -30,6 +30,15 @@ use crate::{
 };
 
 mod backup;
+mod body_spill;
+mod segmented_map;
+pub(crate) use body_spill::{
+    BlockShieldedNullifiers, SpillStore, StoredBlockBody, StoredBlockBodyCell,
+    NON_FINALIZED_IN_MEMORY_BODY_DEPTH,
+};
+use segmented_map::HeightSegmentedMap;
+
+
 mod chain;
 mod proposal_results;
 
@@ -745,7 +754,7 @@ impl NonFinalizedState {
             .first()
             .ok_or(ReconsiderError::InvalidatedBlocksEmpty)?;
 
-        let root_parent_hash = invalidated_root.block.header().previous_block_hash;
+        let root_parent_hash = invalidated_root.header.previous_block_hash;
 
         // If the parent is the tip of the finalized_state we create a new chain and insert it
         // into the non finalized state
@@ -761,6 +770,12 @@ impl NonFinalizedState {
                 finalized_state.ironwood_tree_for_tip(),
                 finalized_state.history_tree(),
                 finalized_state.finalized_value_pool(),
+            )
+            .with_body_spill_dir(
+                finalized_state
+                    .path()
+                    .parent()
+                    .map(|p| p.join("nf_body_spill")),
             )
             .skipping_transparent_address_index(finalized_state.skips_transparent_indexes());
             Arc::new(chain)
@@ -847,6 +862,12 @@ impl NonFinalizedState {
                 finalized_state.ironwood_tree_for_tip(),
                 finalized_state.history_tree(),
                 finalized_state.finalized_value_pool(),
+            )
+            .with_body_spill_dir(
+                finalized_state
+                    .path()
+                    .parent()
+                    .map(|p| p.join("nf_body_spill")),
             )
             .skipping_transparent_address_index(finalized_state.skips_transparent_indexes()))
         })();
@@ -1157,11 +1178,11 @@ impl NonFinalizedState {
         let mut chain_push_result = None;
 
         // Clone function arguments for different threads
-        let block = contextual.block.clone();
+        let block = contextual.load_block();
         let network = new_chain.network();
         let history_tree = new_chain.history_block_commitment_tree();
 
-        let block2 = contextual.block.clone();
+        let block2 = block.clone();
         let height = contextual.height;
         let transaction_hashes = contextual.transaction_hashes.clone();
 
@@ -1273,7 +1294,7 @@ impl NonFinalizedState {
         hash: block::Hash,
     ) -> Option<zakura_node_services::block_memory::BlockHandle> {
         self.chain_iter()
-            .find_map(|chain| chain.block(hash.into()).map(|block| block.block.clone()))
+            .find_map(|chain| chain.block(hash.into()).map(|block| block.load_block()))
     }
 
     /// Returns the first chain satisfying the given predicate.

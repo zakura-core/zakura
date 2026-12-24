@@ -8,7 +8,6 @@ use std::{
 
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
-    block::BlockRef,
     parameters::Network,
     transparent,
 };
@@ -145,7 +144,8 @@ impl BlockTransparentTransfers {
         let mut by_address: HashMap<_, AddressBlockTransfers, _> = HashMap::default();
         let mut by_pq_key: HashMap<_, AddressBlockTransfers> = HashMap::default();
 
-        for (transaction_index, transaction) in block.block.view().transactions().enumerate() {
+        let loaded_block = block.load_block();
+        for (transaction_index, transaction) in loaded_block.view().transactions().enumerate() {
             let transaction_location =
                 TransactionLocation::from_usize(block.height, transaction_index);
 
@@ -289,43 +289,44 @@ impl AddressBlockTransfers {
         self.received
     }
 
-    /// Returns the outputs `block` sent to the address, in block order.
-    ///
-    /// `block` must be the block this index was built from. Some of the outputs might be
-    /// spent later in the chain.
-    pub(crate) fn created<'a>(
+    /// Returns the outputs `block` sent to the address, in block order, directly from
+    /// `block.new_outputs` (zero disk I/O even when `block`'s body has been spilled).
+    pub(crate) fn created_from_outputs<'a>(
         &'a self,
-        block: &'a BlockRef,
+        block: &'a ContextuallyVerifiedBlock,
     ) -> impl Iterator<Item = (OutputLocation, &'a transparent::Output)> + 'a {
         self.created.iter().map(move |location| {
-            let transaction = block
-                .transaction_at(location.transaction_index().as_usize())
-                .expect("address index locations refer to the block's transactions");
-            let output = usize::try_from(location.output_index().index())
-                .ok()
-                .and_then(|index| transaction.outputs().get(index))
-                .expect("address index locations refer to the block's outputs");
-            (*location, output)
+            let outpoint = transparent::OutPoint {
+                hash: block.transaction_hashes[location.transaction_index().as_usize()],
+                index: location.output_index().index(),
+            };
+            let utxo = block
+                .new_outputs
+                .get(&outpoint)
+                .expect("address index locations refer to the block's created outputs");
+            (*location, &utxo.utxo.output)
         })
     }
 
-    /// Returns the PQ outputs `block` locked to the key, in block order.
-    ///
-    /// `block` must be the block this index was built from, and these must be a PQ key's
-    /// transfers. Some of the outputs might be spent later in the chain.
-    pub(crate) fn created_pq<'a>(
+    /// Returns the PQ outputs `block` locked to the key, in block order, directly from
+    /// `block.new_outputs` (zero disk I/O even when `block`'s body has been spilled).
+    pub(crate) fn created_pq_from_outputs<'a>(
         &'a self,
-        block: &'a BlockRef,
-    ) -> impl Iterator<Item = (OutputLocation, &'a transparent::PqOutput)> + 'a {
+        block: &'a ContextuallyVerifiedBlock,
+    ) -> impl Iterator<Item = (OutputLocation, transparent::PqOutput)> + 'a {
         self.created.iter().map(move |location| {
-            let transaction = block
-                .transaction_at(location.transaction_index().as_usize())
-                .expect("PQ key index locations refer to the block's transactions");
-            let output = usize::try_from(location.output_index().index())
-                .ok()
-                .and_then(|index| index.checked_sub(transaction.outputs().len()))
-                .and_then(|pq_index| transaction.pq_outputs().get(pq_index))
-                .expect("PQ key index locations refer to the block's PQ outputs");
+            let outpoint = transparent::OutPoint {
+                hash: block.transaction_hashes[location.transaction_index().as_usize()],
+                index: location.output_index().index(),
+            };
+            let utxo = block
+                .new_outputs
+                .get(&outpoint)
+                .expect("PQ key index locations refer to the block's created outputs");
+            let output = utxo
+                .utxo
+                .pq_output()
+                .expect("PQ key index locations refer to PQ outputs");
             (*location, output)
         })
     }

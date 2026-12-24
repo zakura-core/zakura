@@ -238,7 +238,7 @@ struct NonFinalizedBlockBackup {
 impl From<&ContextuallyVerifiedBlock> for NonFinalizedBlockBackup {
     fn from(cv_block: &ContextuallyVerifiedBlock) -> Self {
         Self {
-            block: cv_block.block.clone(),
+            block: cv_block.load_block(),
             deferred_pool_balance_change: DeferredPoolBalanceChange::new(
                 cv_block.chain_value_pool_change.deferred_amount(),
             )

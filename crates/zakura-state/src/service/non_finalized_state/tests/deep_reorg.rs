@@ -150,7 +150,7 @@ fn assert_live_double_spends_rejected(
     live: &ContextuallyVerifiedBlock,
     finalized: &FinalizedState,
 ) {
-    let parent = copy_block_fixture(&chain.tip_block().unwrap().block);
+    let parent = copy_block_fixture(&chain.tip_block().unwrap().load_block());
     let (block, _) = mixed_child(&parent, shielded, MAX_BLOCK_REORG_HEIGHT + 1, 2);
     let mut valid = Block::clone(&block);
     let unspent = transparent::OutPoint {
@@ -208,8 +208,8 @@ fn assert_live_double_spends_rejected(
     assert!(state.best_chain().unwrap().eq_internal_state(expected));
     assert!(reader.best_chain().unwrap().eq_internal_state(expected));
 
-    let live_transaction = live
-        .block
+    let live_block = live.load_block();
+    let live_transaction = live_block
         .view()
         .transactions()
         .nth(SHIELDED_TX_INDEX)
@@ -276,7 +276,8 @@ pub(super) fn assert_membership(chain: &Chain, record: &ContextuallyVerifiedBloc
     for hash in record.transaction_hashes.iter() {
         assert_eq!(chain.contains_transaction(hash), present);
     }
-    for transaction in record.block.view().transactions().skip(1) {
+    let record_block = record.load_block();
+    for transaction in record_block.view().transactions().skip(1) {
         for outpoint in transaction
             .inputs()
             .iter()

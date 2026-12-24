@@ -355,4 +355,19 @@ mod tests {
             "pre-Ironwood/count rows must not decode"
         );
     }
+
+    #[test]
+    fn recovery_tree_tip_is_the_height_then_the_hash() {
+        let hash: [u8; 32] = std::array::from_fn(|index| {
+            u8::try_from(index).expect("an index below 32 fits in a byte")
+        });
+        let tip = RecoveryTreeTip {
+            height: Height(0x0a_0b_0c),
+            hash: block::Hash(hash),
+        };
+        let bytes = [&[0x0a, 0x0b, 0x0c][..], &hash].concat();
+
+        assert_eq!(tip.as_bytes()[..], bytes);
+        assert_eq!(RecoveryTreeTip::from_bytes(bytes), tip);
+    }
 }

@@ -22,7 +22,7 @@ use crate::{
         FinalizedState, RollbackFinalizedStateOptions, ZakuraDb, IRONWOOD_RECOVERY_ANCHORS,
         IRONWOOD_RECOVERY_TIP, IRONWOOD_RECOVERY_TREE, STATE_COLUMN_FAMILIES_IN_CODE,
     },
-    Config,
+    CommitBlockError, Config,
 };
 
 fn with_recovery_trees(config: Config) -> Config {
@@ -133,6 +133,49 @@ fn committed_blocks_extend_the_tree_across_restarts() {
     }
 
     let state = open(&config, &network);
+    assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+}
+
+/// The tree is written together with the block, so a block that isn't written leaves no trace of
+/// itself in the tree.
+#[test]
+fn a_block_that_is_not_written_does_not_change_the_tree() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let mut state = open(
+        &with_recovery_trees(Config::ephemeral()),
+        &chain.state.network(),
+    );
+    let stored = |db: &ZakuraDb| {
+        (
+            db.finalized_tip_height(),
+            db.ironwood_recovery_tip_cf().zs_get(&()),
+            db.ironwood_recovery_tree_cf().zs_items_in_range_ordered(..),
+            stored_rows(db),
+        )
+    };
+
+    for block in &chain.blocks {
+        let before = stored(&state.db);
+        state
+            .commit_finalized_direct_with(
+                CheckpointVerifiedBlock::from(block.clone()).into(),
+                None,
+                None,
+                "recovery tree test",
+                |_db, _batch, _proof| Err(CommitBlockError::WriteTaskExited.into()),
+            )
+            .expect_err("the batch is not written");
+        assert_eq!(
+            stored(&state.db),
+            before,
+            "at {:?}",
+            block.coinbase_height()
+        );
+
+        commit(&mut state, std::slice::from_ref(block));
+    }
+
     assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
 }
 

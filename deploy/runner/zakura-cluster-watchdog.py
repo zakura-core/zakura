@@ -53,8 +53,6 @@ from zakura_monitoring.suppression import suppression_until  # noqa: E402
 
 
 DOWN_HEALTH = {"down", "rpc_error"}
-# Mainnet sidecar startup took 11–12 minutes on December 14.
-ZCASHD_WARMUP_SECONDS = 15 * 60
 MAC_NODE_NAME = "mac-os-cranelift"
 COMPARISON_FAILURE_DETAILS = {
     "linux_tip": "could not read the Linux reference tip",
@@ -573,7 +571,7 @@ def node_condition(
             and row.get("name") == "zcashd-compat"
             and row.get("rpc_warmup") is True
         ):
-            threshold = max(threshold, ZCASHD_WARMUP_SECONDS)
+            threshold = max(threshold, compat.ZCASHD_WARMUP_SECONDS)
         return ("down", now, threshold)
 
     if (
@@ -1322,7 +1320,8 @@ class Watchdog:
     ) -> None:
         """Advance the compatibility incident from one completed probe.
 
-        The first completed failure alerts at once; a persistent failure,
+        The first completed failure alerts at once, except that startup gets
+        ``ZCASHD_WARMUP_SECONDS`` to end in a pass; a persistent failure,
         whatever its predicate, stays one incident; only a complete, valid pass
         recovers it. While the host reports an active deployment marker, probes
         keep running but no transition is planned, so a failure that outlives
@@ -1344,10 +1343,10 @@ class Watchdog:
                 record.pop("suppressed_until", None)
             else:
                 record["suppressed_until"] = result.suppressed_until
-        # Count warmup during the deployment mute. A change of phase does
+        # Count startup during the deployment mute. A change of phase does
         # not restart the timer or resolve an existing incident.
-        warming = result.valid and result.error_kind in compat.WARMUP_KINDS
-        if warming:
+        starting = result.valid and result.error_kind in compat.STARTUP_KINDS
+        if starting:
             record.setdefault("warmup_since", now)
         elif result.passed:
             record.pop("warmup_since", None)
@@ -1362,7 +1361,7 @@ class Watchdog:
             )
             return
         record.pop("suppressed_until", None)
-        if warming and now - record["warmup_since"] < ZCASHD_WARMUP_SECONDS:
+        if starting and now - record["warmup_since"] < compat.ZCASHD_WARMUP_SECONDS:
             return
 
         previous = dict(bucket.get(name, {}))

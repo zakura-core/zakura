@@ -79,6 +79,7 @@ RPC_ERROR_SUMMARIES = {
     "connection": "The node did not accept the connection.",
     "timeout": "The request timed out.",
     "http_status": "The node rejected the request.",
+    "restarting": "Zakura is restarting.",
     "rpc_warmup": "zcashd is starting.",
     "loading_index": "zcashd is loading the block index.",
     "scanning_wallet": "zcashd is scanning wallet history for Ironwood payments.",

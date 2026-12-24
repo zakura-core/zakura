@@ -129,10 +129,11 @@ class CheckerCase(unittest.TestCase):
     def config(self, **overrides):
         return compat.build_config(self.values(**overrides))
 
-    def cycle(self, processes=(True, True), **overrides):
+    def cycle(self, processes=(True, True), restarting=False, **overrides):
         answers = dict(zip(("zakurad", "zcashd"), processes))
         query = lambda pattern, _timeout: answers["zakurad" if "zakurad" in pattern else "zcashd"]
-        return compat.run_cycle(self.config(**overrides), time.monotonic() + 30, query)
+        return compat.run_cycle(self.config(**overrides), time.monotonic() + 30, query,
+                                restart_query=lambda _timeout: restarting)
 
 
 class PredicateParityTests(CheckerCase):
@@ -151,6 +152,18 @@ class PredicateParityTests(CheckerCase):
         self.assertEqual(self.cycle(processes=(True, False)).predicate, "zcashd_process")
         self.assertEqual(self.cycle(processes=(False, False)).predicate, "zakurad_process")
         self.assertTrue(self.cycle(processes=(True, True)).passed)
+
+    def test_a_requested_restart_explains_any_failure_but_zcashd_warmup(self):
+        self.assertEqual(self.cycle(processes=(True, False), restarting=True).error_kind,
+                         "restarting")
+        self.healthy(peers=0)
+        self.assertEqual(self.cycle(restarting=True).error_kind, "restarting")
+        self.assertIsNone(self.cycle().error_kind)
+        self.zcashd.replies["getconnectioncount"] = (
+            500, {"error": {"code": -28, "message": "Loading block index..."}})
+        self.assertEqual(self.cycle(restarting=True).error_kind, "loading_index")
+        self.healthy()
+        self.assertTrue(self.cycle(restarting=True).passed)
 
     def test_default_process_patterns_match_the_canonical_check(self):
         config = self.config()
@@ -573,6 +586,39 @@ class ProcessQueryTests(unittest.TestCase):
             self.assertFalse(compat.process_running("anything", 1))
             run.side_effect = subprocess.TimeoutExpired("pgrep", 1)
             self.assertFalse(compat.process_running("anything", 1))
+
+
+class RestartQueryTests(unittest.TestCase):
+    def requested(self, active, result, restarts, age):
+        now = 5_000_000.0
+        shown = (f"ActiveState={active}\nResult={result}\nNRestarts={restarts}\n"
+                 f"ActiveEnterTimestampMonotonic={int((now - age) * 1e6)}\n")
+        with mock.patch.object(compat.subprocess, "run") as run, \
+                mock.patch.object(compat.time, "monotonic", return_value=now):
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=shown.encode())
+            return compat.restart_requested(1)
+
+    def test_only_a_requested_restart_counts(self):
+        for name, unit, requested in (
+            ("stopping on request", ("deactivating", "success", 0, 1e6), True),
+            ("stopping on request, after older crashes", ("deactivating", "success", 7, 1e6), True),
+            ("started on request", ("active", "success", 0, 899), True),
+            ("started on request too long ago", ("active", "success", 0, 900), False),
+            ("back up after a crash", ("active", "success", 1, 5), False),
+            ("crashing", ("deactivating", "core-dump", 0, 1e6), False),
+            ("waiting to restart after a crash", ("activating", "exit-code", 0, 1e6), False),
+            ("stopped for good", ("inactive", "success", 0, 1e6), False),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.requested(*unit), requested)
+
+    def test_unreadable_unit_state_is_not_a_restart(self):
+        for error in (FileNotFoundError("systemctl"), subprocess.TimeoutExpired("systemctl", 1)):
+            with mock.patch.object(compat.subprocess, "run", side_effect=error):
+                self.assertFalse(compat.restart_requested(1))
+        with mock.patch.object(compat.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, stdout=b"")
+            self.assertFalse(compat.restart_requested(1))
 
 
 class SuppressionMarkerTests(unittest.TestCase):

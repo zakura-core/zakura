@@ -133,12 +133,29 @@ class LaneCase(unittest.TestCase):
 
 
 class TransitionTests(LaneCase):
-    def warmup(self, elapsed, kind="loading_index", until=None):
+    def warmup(self, elapsed, kind="loading_index", until=None,
+               predicate="zcashd_getconnectioncount"):
         at = NOW + elapsed
         self.step(monitor.ProbeResult(
-            True, "fail", "zcashd_getconnectioncount", kind, {}, at,
+            True, "fail", predicate, kind, {}, at,
             "active" if until else "missing", until, completed_at=at,
         ), now=at)
+
+    def test_requested_restart_is_silent_unless_it_never_ends_in_a_pass(self):
+        # A library update restarted the pair on December 24. The first probe
+        # found no zcashd and the pair was back in sync seven minutes later.
+        self.warmup(0, "restarting", predicate="zcashd_process")
+        self.warmup(60)
+        self.warmup(360, "restarting", predicate="peer_pinning")
+        self.step(passing(at=NOW + 420), now=NOW + 420)
+        self.assertEqual(self.posted, [])
+
+        for elapsed in (1000, 1899):
+            self.warmup(elapsed, "restarting", predicate="zcashd_process")
+        self.assertEqual(self.posted, [])
+        self.warmup(1900, "restarting", predicate="zcashd_process")
+        self.assertEqual(len(self.posted), 1)
+        self.assertIn("zcashd is not running. Zakura is restarting.", self.posted[0])
 
     def test_warmup_grace_spans_deploy_cleanup_phase_changes_and_restart(self):
         self.warmup(0, until=NOW + 1200)

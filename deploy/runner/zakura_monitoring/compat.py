@@ -49,6 +49,10 @@ DEFAULT_PROBE_DEADLINE = 100
 MAX_RESPONSE_BYTES = 1 << 20
 MAX_SECRET_FILE_BYTES = 64 * 1024
 MAX_PROCESS_QUERY_SECONDS = 10.0
+# Runs zakurad, which runs zcashd as its child.
+COMPAT_UNIT = "zakurad-compat.service"
+# Mainnet sidecar startup took 11–12 minutes on December 14.
+ZCASHD_WARMUP_SECONDS = 15 * 60
 NONCE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 PASS = "pass"
@@ -73,8 +77,12 @@ WARMUP_PHASES = {
     "Scanning wallet history for Ironwood payments...": "scanning_wallet",
 }
 WARMUP_KINDS = ("rpc_warmup", *WARMUP_PHASES.values())
+# Any check can fail while a requested restart brings the pair back.
+RESTARTING = "restarting"
+# The fleet lane allows these ZCASHD_WARMUP_SECONDS before it alerts.
+STARTUP_KINDS = (RESTARTING, *WARMUP_KINDS)
 ERROR_KINDS = (
-    *WARMUP_KINDS,
+    *STARTUP_KINDS,
     "auth_unavailable",
     "auth_malformed",
     "connection",
@@ -500,6 +508,43 @@ def process_running(pattern: str, timeout: float) -> bool:
     return bool(pids - own_ancestry())
 
 
+def restart_requested(timeout: float) -> bool:
+    """Whether the pair is starting up because an update, deploy or operator restarted it.
+
+    systemd keeps ``Result=success`` through a stop it was asked for and clears
+    ``NRestarts`` on the next start. A crash records a failed result, then
+    counts its automatic restart.
+    """
+    try:
+        shown = subprocess.run(
+            [
+                "systemctl", "show", COMPAT_UNIT,
+                "--property=ActiveState,Result,NRestarts,ActiveEnterTimestampMonotonic",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    lines = shown.stdout.decode("utf-8", errors="replace").splitlines()
+    unit = dict(line.split("=", 1) for line in lines if "=" in line)
+    if unit.get("Result") != "success":
+        return False
+    if unit.get("ActiveState") == "deactivating":
+        return True
+    # Microseconds on the clock that time.monotonic() reads.
+    started = unit.get("ActiveEnterTimestampMonotonic", "")
+    return (
+        unit.get("ActiveState") == "active"
+        and unit.get("NRestarts") == "0"
+        and started.isdigit()
+        and time.monotonic() - int(started) / 1e6 < ZCASHD_WARMUP_SECONDS
+    )
+
+
 @dataclass(frozen=True)
 class Outcome:
     """A typed, credential-free result of one check cycle."""
@@ -537,11 +582,15 @@ def run_cycle(
     process_query: Callable[[str, float], bool] = process_running,
     rpc: Callable[[Endpoint, str, float, float], int] = json_rpc,
     clock: Callable[[], float] = time.time,
+    restart_query: Callable[[float], bool] = restart_requested,
 ) -> Outcome:
     """Run every predicate once, stopping at the first failure."""
     details = {"height_max_drift": config.height_max_drift}
 
     def fail(predicate: str, summary: str, error_kind: str | None = None) -> Outcome:
+        # zcashd's own warmup phase says more than the restart behind it.
+        if error_kind not in WARMUP_KINDS and restart_query(MAX_PROCESS_QUERY_SECONDS):
+            error_kind = RESTARTING
         return Outcome(FAIL, predicate, summary, details, clock(), error_kind)
 
     def remaining() -> float:

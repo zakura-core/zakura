@@ -818,6 +818,7 @@ pub trait RpcServer {
     /// Zebra verifies blocks in parallel, and keeps recent chains in parallel,
     /// so moving between chains and forking chains is very cheap.
     #[method(name = "getblocktemplate")]
+    #[encode_on(blocking_thread)]
     async fn get_block_template(
         &self,
         parameters: Option<GetBlockTemplateParameters>,

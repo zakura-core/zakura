@@ -288,6 +288,17 @@ pub enum Id<'a> {
     Str(Cow<'a, str>),
 }
 
+impl Id<'_> {
+    /// Returns this ID without borrowing from the request.
+    fn into_owned(self) -> Id<'static> {
+        match self {
+            Id::Null => Id::Null,
+            Id::Number(number) => Id::Number(number),
+            Id::Str(string) => Id::Str(Cow::Owned(string.into_owned())),
+        }
+    }
+}
+
 /// A method call.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request<'a> {
@@ -726,6 +737,26 @@ impl MethodResponse {
         }
     }
 
+    /// Returns what [`Self::response`] returns, and encodes and drops `result` on a blocking
+    /// thread.
+    ///
+    /// A result of many megabytes keeps its thread busy for a long time. If that thread is an
+    /// async worker that was polling the I/O driver, no socket on the runtime makes progress
+    /// meanwhile, even if other workers are idle.
+    pub(crate) async fn response_on_blocking_thread<T: Serialize + Send + 'static>(
+        id: Id<'_>,
+        result: RpcResult<T>,
+        max_response_size: usize,
+    ) -> Self {
+        let encoded_id = id.clone().into_owned();
+        tokio::task::spawn_blocking(move || Self::response(encoded_id, &result, max_response_size))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(?error, "could not encode an RPC response");
+                Self::error(id, ErrorCode::InternalError.into())
+            })
+    }
+
     /// Returns a response with `id` whose `result` member, or whose `error` member if
     /// `error_code` is set, is the JSON that `write_member` writes.
     ///
@@ -981,6 +1012,9 @@ impl io::Write for &mut BoundedWriter {
 ///   parameters can be left out.
 ///
 /// Methods without parameters ignore any parameters they are given.
+///
+/// `#[encode_on(blocking_thread)]` after a method's name marks a method with a large result. Its
+/// response is encoded by [`MethodResponse::response_on_blocking_thread`].
 macro_rules! rpc_trait {
     (
         $(#[doc = $trait_doc:literal])*
@@ -988,6 +1022,7 @@ macro_rules! rpc_trait {
             $(
                 $(#[doc = $doc:literal])*
                 #[method(name = $name:literal)]
+                $(#[encode_on($encoder:ident)])?
                 $(#[doc = $doc_after:literal])*
                 $(async $(@$async:tt)?)? fn $method:ident(&self $(, $arg:ident: $ty:ty)* $(,)?)
                     -> $ret:ty;
@@ -1037,10 +1072,9 @@ macro_rules! rpc_trait {
                                 Err(error) => Err(error),
                             };
 
-                            $crate::server::jsonrpc::MethodResponse::response(
-                                id,
-                                &result,
-                                max_response_size,
+                            $crate::server::jsonrpc::rpc_trait!(
+                                @encode $($encoder)?;
+                                id, result, max_response_size
                             )
                         })),
                     )*
@@ -1101,6 +1135,18 @@ macro_rules! rpc_trait {
 
     (@call $call:expr, async) => { $call.await };
     (@call $call:expr) => { $call };
+
+    (@encode; $id:ident, $result:ident, $max_response_size:ident) => {
+        $crate::server::jsonrpc::MethodResponse::response($id, &$result, $max_response_size)
+    };
+    (@encode blocking_thread; $id:ident, $result:ident, $max_response_size:ident) => {
+        $crate::server::jsonrpc::MethodResponse::response_on_blocking_thread(
+            $id,
+            $result,
+            $max_response_size,
+        )
+        .await
+    };
 
     (@decode $params:ident;) => {
         $crate::server::jsonrpc::RpcResult::Ok(())

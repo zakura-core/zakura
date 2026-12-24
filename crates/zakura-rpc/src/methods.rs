@@ -818,7 +818,7 @@ pub trait RpcServer {
     /// Zebra verifies blocks in parallel, and keeps recent chains in parallel,
     /// so moving between chains and forking chains is very cheap.
     #[method(name = "getblocktemplate")]
-    #[encode_on(blocking_thread)]
+    #[encode_on_blocking_thread_if(GetBlockTemplateResponse::has_transactions)]
     async fn get_block_template(
         &self,
         parameters: Option<GetBlockTemplateParameters>,
@@ -4281,23 +4281,35 @@ where
             let extra_coinbase_null_data_len = bpv1_proposer
                 .as_ref()
                 .map(|_| zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN);
+            let nsm_value_balance = if is_zip234_active(&self.network, height) {
+                Some(
+                    parent_nsm_value_balance(chain_info.value_pools.nsm_value_balance_amount())
+                        .map_misc_error()?,
+                )
+            } else {
+                None
+            };
             let selection_started = std::time::Instant::now();
-            let mempool_txs = types::get_block_template::zip317::select_mempool_transactions(
-                &self.network,
-                height,
-                miner_params,
-                if is_zip234_active(&self.network, height) {
-                    Some(
-                        parent_nsm_value_balance(chain_info.value_pools.nsm_value_balance_amount())
-                            .map_misc_error()?,
-                    )
-                } else {
-                    None
-                },
-                mempool_txs,
-                mempool_tx_deps,
-                extra_coinbase_null_data_len,
-            )
+            let indexes_pool = !mempool_tx_deps.dependencies().is_empty();
+            let (network, selection_params) = (self.network.clone(), miner_params.clone());
+            let select = move || {
+                types::get_block_template::zip317::select_mempool_transactions(
+                    &network,
+                    height,
+                    &selection_params,
+                    nsm_value_balance,
+                    mempool_txs,
+                    mempool_tx_deps,
+                    extra_coinbase_null_data_len,
+                )
+            };
+            // Indexing a full pool takes too long for an async worker. Without dependencies,
+            // selection only reads the start of the pool's order.
+            let mempool_txs = if indexes_pool {
+                tokio::task::spawn_blocking(select).await.map_misc_error()?
+            } else {
+                select()
+            }
             .map_misc_error()?;
             let selection = selection_started.elapsed();
 

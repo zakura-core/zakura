@@ -862,6 +862,12 @@ impl GetBlockTemplateResponse {
             Self::ProposalMode(_) => None,
         }
     }
+
+    /// Whether this is a template with transactions besides the coinbase, so that it can be many
+    /// megabytes long.
+    pub(crate) fn has_transactions(&self) -> bool {
+        matches!(self, Self::TemplateMode(template) if !template.transactions.is_empty())
+    }
 }
 
 /// Miner parameters.

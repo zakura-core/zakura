@@ -1408,7 +1408,7 @@ pub async fn test_mining_rpcs<State, ReadState>(
 
     let mut server_preparation_verifier = mock_block_verifier_router.clone();
     rpc_mock_state_verifier
-        .prepare_template_in_background(QueuedTemplate::new(&server_template, &network));
+        .prepare_template_in_background(QueuedTemplate::new(&server_template, network));
     server_preparation_verifier
         .expect_request_that(|request| {
             matches!(

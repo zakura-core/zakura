@@ -781,7 +781,7 @@ impl PoolSnapshot {
                 .iter()
                 .map(|(id, tx)| ((Reverse(self.package_score(id, tx)), tx.time, id), tx)),
         );
-        scored.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        scored.sort_unstable_by_key(|&(key, _)| key);
         scored.into_iter().map(|(_, tx)| tx).collect()
     }
 

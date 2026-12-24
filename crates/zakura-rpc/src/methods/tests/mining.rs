@@ -14,16 +14,24 @@ use zakura_chain::{
     chain_tip::mock::MockChainTip,
     parameters::testnet::{ConfiguredActivationHeights, RegtestParameters},
     serialization::{DateTime32, Duration32, ZcashDeserializeInto},
+    transaction::VerifiedUnminedTx,
+    transparent::OutPoint,
 };
 use zakura_network::address_book_peers::MockAddressBookPeers;
-use zakura_node_services::BoxError;
+use zakura_node_services::{mempool::TransactionDependencies, BoxError};
 use zakura_state::GetBlockTemplateChainInfo;
 use zakura_test::mock_service::{MockService, PanicAssertion};
 use zcash_address::{ToAddress, ZcashAddress};
 
 use super::super::*;
 use super::utils::fake_history_tree;
-use crate::tests::test_rpc::TestRpcImpl;
+use crate::{
+    server::{
+        jsonrpc::{Id, MethodResponse, Params},
+        rpc_service::RpcMethods,
+    },
+    tests::test_rpc::TestRpcImpl,
+};
 
 type Mock<Req, Resp> = MockService<Req, Resp, PanicAssertion, BoxError>;
 type Verifier = Mock<zakura_consensus::Request, Hash>;
@@ -404,19 +412,30 @@ fn mining_rpc(
     zakura_chain::chain_tip::mock::MockChainTipSender,
     Verifier,
 ) {
+    mining_rpc_with_pool(info, vec![], Default::default())
+}
+
+/// Returns [`mining_rpc`]'s RPC with a mempool that holds `transactions`.
+fn mining_rpc_with_pool(
+    info: watch::Receiver<GetBlockTemplateChainInfo>,
+    transactions: Vec<Arc<VerifiedUnminedTx>>,
+    transaction_dependencies: TransactionDependencies,
+) -> (
+    TestRpcImpl,
+    zakura_chain::chain_tip::mock::MockChainTipSender,
+    Verifier,
+) {
     let (tip, sender) = MockChainTip::new();
     sender.send_best_tip_height(info.borrow().tip_height);
     sender.send_best_tip_hash(info.borrow().tip_hash);
     let mempool_info = info.clone();
     let mempool = tower::service_fn(move |_| {
-        let hash = mempool_info.borrow().tip_hash;
-        async move {
-            Ok::<_, BoxError>(mempool::Response::FullTransactions {
-                transactions: vec![],
-                transaction_dependencies: Default::default(),
-                last_seen_tip_hash: hash,
-            })
-        }
+        let response = mempool::Response::FullTransactions {
+            transactions: transactions.clone(),
+            transaction_dependencies: transaction_dependencies.clone(),
+            last_seen_tip_hash: mempool_info.borrow().tip_hash,
+        };
+        async move { Ok::<_, BoxError>(response) }
     });
     let read = tower::service_fn(move |request| {
         let info = info.borrow().clone();
@@ -592,8 +611,73 @@ fn proof_free_template_does_not_wait_for_a_blocking_thread() {
         let (_, info) = watch::channel(chain_info(2, 1, 400_000_000));
         let (rpc, _, _) = mining_rpc(info);
         let gate = BlockingPoolGate::new().await;
-        bounded(rpc.get_block_template(None)).await.unwrap();
+        let response = bounded(encoded_template(&rpc)).await;
+        assert!(!response.is_error(), "{}", response.as_str());
         gate.release().await;
+    });
+}
+
+/// Calls `getblocktemplate` as the RPC server does, up to the encoded response.
+async fn encoded_template(rpc: &TestRpcImpl) -> MethodResponse {
+    rpc.call(
+        "getblocktemplate",
+        Params::new(None),
+        Id::Number(1),
+        usize::MAX,
+    )
+    .expect("the RPC has the method")
+    .await
+}
+
+/// Work that grows with the block or the pool leaves the async worker: encoding a template that
+/// has transactions, and indexing a pool that has dependencies.
+#[test]
+fn bulk_template_work_waits_for_a_blocking_thread() {
+    use zakura_chain::transaction::arbitrary::fake_v6_with_orchard_and_ironwood_actions;
+
+    async fn waits<T>(request: impl Future<Output = T>, gate: BlockingPoolGate) -> T {
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut request)
+                .await
+                .is_err(),
+            "bulk work must not run on the async worker"
+        );
+        gate.release().await;
+        bounded(request).await
+    }
+
+    let tx = VerifiedUnminedTx::new(
+        fake_v6_with_orchard_and_ironwood_actions(NetworkUpgrade::Nu7, 0, 1).into(),
+        100_000i64.try_into().unwrap(),
+        0,
+        0,
+        Arc::default(),
+    )
+    .map(Arc::new)
+    .unwrap();
+    let mut dependencies = TransactionDependencies::default();
+    dependencies.add(
+        tx.transaction.id().mined_id(),
+        vec![OutPoint {
+            hash: transaction::Hash([1; 32]),
+            index: 0,
+        }],
+    );
+
+    mining_runtime(async {
+        let (_, info) = watch::channel(chain_info(2, 1, 400_000_000));
+        let (rpc, _, _) = mining_rpc_with_pool(info.clone(), vec![tx.clone()], Default::default());
+        let gate = BlockingPoolGate::new().await;
+        // The template itself is built in place, so only its encoding waits.
+        let template = bounded(rpc.get_block_template(None)).await.unwrap();
+        assert!(template.has_transactions());
+        let response = waits(encoded_template(&rpc), gate).await;
+        assert!(!response.is_error(), "{}", response.as_str());
+
+        let (rpc, _, _) = mining_rpc_with_pool(info, vec![tx], dependencies);
+        let gate = BlockingPoolGate::new().await;
+        waits(rpc.get_block_template(None), gate).await.unwrap();
     });
 }
 

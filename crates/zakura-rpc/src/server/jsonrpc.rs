@@ -1013,8 +1013,9 @@ impl io::Write for &mut BoundedWriter {
 ///
 /// Methods without parameters ignore any parameters they are given.
 ///
-/// `#[encode_on(blocking_thread)]` after a method's name marks a method with a large result. Its
-/// response is encoded by [`MethodResponse::response_on_blocking_thread`].
+/// `#[encode_on_blocking_thread_if(is_large)]` after a method's name marks a method that can have
+/// a large result. If `is_large(&result)`, [`MethodResponse::response_on_blocking_thread`] encodes
+/// the response. A small result is encoded sooner where it is.
 macro_rules! rpc_trait {
     (
         $(#[doc = $trait_doc:literal])*
@@ -1022,7 +1023,7 @@ macro_rules! rpc_trait {
             $(
                 $(#[doc = $doc:literal])*
                 #[method(name = $name:literal)]
-                $(#[encode_on($encoder:ident)])?
+                $(#[encode_on_blocking_thread_if($is_large:path)])?
                 $(#[doc = $doc_after:literal])*
                 $(async $(@$async:tt)?)? fn $method:ident(&self $(, $arg:ident: $ty:ty)* $(,)?)
                     -> $ret:ty;
@@ -1073,7 +1074,7 @@ macro_rules! rpc_trait {
                             };
 
                             $crate::server::jsonrpc::rpc_trait!(
-                                @encode $($encoder)?;
+                                @encode $($is_large)?;
                                 id, result, max_response_size
                             )
                         })),
@@ -1139,13 +1140,17 @@ macro_rules! rpc_trait {
     (@encode; $id:ident, $result:ident, $max_response_size:ident) => {
         $crate::server::jsonrpc::MethodResponse::response($id, &$result, $max_response_size)
     };
-    (@encode blocking_thread; $id:ident, $result:ident, $max_response_size:ident) => {
-        $crate::server::jsonrpc::MethodResponse::response_on_blocking_thread(
-            $id,
-            $result,
-            $max_response_size,
-        )
-        .await
+    (@encode $is_large:path; $id:ident, $result:ident, $max_response_size:ident) => {
+        if $result.as_ref().is_ok_and($is_large) {
+            $crate::server::jsonrpc::MethodResponse::response_on_blocking_thread(
+                $id,
+                $result,
+                $max_response_size,
+            )
+            .await
+        } else {
+            $crate::server::jsonrpc::MethodResponse::response($id, &$result, $max_response_size)
+        }
     };
 
     (@decode $params:ident;) => {

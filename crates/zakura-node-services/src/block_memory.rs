@@ -329,7 +329,7 @@ impl DecodedBlockPool {
         transactions: Vec<UnminedTx>,
         admission: Admission,
     ) -> Result<OwnedBlock, AdmissionFailure> {
-        let transaction_ids = transactions.iter().map(UnminedTx::id).collect();
+        let transaction_ids: Box<[_]> = transactions.iter().map(UnminedTx::id).collect();
         // The mempool measured each transaction when it decoded it.
         let transaction_bytes = transactions
             .iter()
@@ -342,7 +342,11 @@ impl DecodedBlockPool {
             header: Arc::new(header),
             transactions: shared,
         };
-        let bytes = block.attributed_memory_size_with(std::iter::once(transaction_bytes));
+        // `usize` fits in `u64` on every supported platform.
+        let id_bytes = size_of_val(&*transaction_ids) as u64;
+        let bytes = block
+            .attributed_memory_size_with(std::iter::once(transaction_bytes))
+            .saturating_add(id_bytes);
         let charge = self.reserve(bytes, admission)?;
         Ok(OwnedBlock(Arc::new(RetainedBlock {
             block,
@@ -1696,7 +1700,13 @@ mod tests {
     fn mempool_admission_charges_the_whole_block_while_payloads_are_shared() {
         let pool = byte_pool(u64::MAX);
         let original = block();
-        let bytes = original.attributed_memory_size_bytes();
+        let ids: Vec<UnminedTxId> = original
+            .transactions
+            .iter()
+            .map(|transaction| transaction.unmined_id())
+            .collect();
+        // `usize` fits in `u64` on every supported platform.
+        let bytes = original.attributed_memory_size_bytes() + size_of_val(&*ids) as u64;
         let pooled: Vec<UnminedTx> = original.transactions.iter().map(Into::into).collect();
         let owner = pool
             .try_admit_from_mempool(*original.header, pooled.clone(), Admission::WithinLimit)
@@ -1708,11 +1718,6 @@ mod tests {
         );
         assert_eq!(handle.decoded_bytes(), bytes);
         assert_eq!(pool.reserved_bytes(), bytes);
-        let ids: Vec<UnminedTxId> = original
-            .transactions
-            .iter()
-            .map(|transaction| transaction.unmined_id())
-            .collect();
         assert_eq!(handle.transaction_ids(), Some(ids.as_slice()));
         drop(handle);
         assert_eq!(pool.reserved_bytes(), 0);

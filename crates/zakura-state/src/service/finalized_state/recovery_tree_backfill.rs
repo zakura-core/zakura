@@ -8,6 +8,7 @@
 //! Every write adds whole blocks and records the last of them, so a restart continues from there.
 
 use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -21,8 +22,7 @@ use crate::{
     service::finalized_state::{
         disk_db::DiskWriteBatch,
         zakura_db::recovery_tree::{
-            log_stopped_ironwood_recovery_tree, report_ironwood_recovery_tree,
-            IronwoodRecoveryTreeUpdate, RecoveryTreeOwner,
+            log_stopped_ironwood_recovery_tree, IronwoodRecoveryTreeUpdate, RecoveryTreeOwner,
         },
         ZakuraDb,
     },
@@ -64,21 +64,9 @@ impl RecoveryTreeBackfill {
 
     /// Like [`Self::start`], with other values for [`HANDOVER_BLOCKS`] and [`BLOCKS_PER_WRITE`].
     pub(crate) fn start_with(db: &ZakuraDb, handover_blocks: u32, blocks_per_write: u32) -> Self {
-        let Some(start) = db.ironwood_recovery_start() else {
+        let Some(backfill) = Backfill::new(db, handover_blocks, blocks_per_write) else {
             return Self::default();
         };
-        let backfill = Backfill {
-            db: db.clone(),
-            start,
-            handover_blocks,
-            blocks_per_write,
-        };
-        let next = db
-            .ironwood_recovery_tip()
-            .map_or(start, |tip| Height(tip.0 + 1));
-        if backfill.is_near_tip(next) {
-            return Self::default();
-        }
 
         // Set this before the first commit, so that the block writer never adds a block meanwhile.
         db.set_recovery_tree_owner(RecoveryTreeOwner::Backfill);
@@ -116,7 +104,7 @@ impl Drop for RecoveryTreeBackfill {
 }
 
 /// The work of the backfill thread.
-struct Backfill {
+pub(super) struct Backfill {
     db: ZakuraDb,
     /// The first block of the tree.
     start: Height,
@@ -125,38 +113,64 @@ struct Backfill {
 }
 
 impl Backfill {
-    /// Adds blocks until the block writer can take over.
-    fn run(self, stopping: &AtomicBool) {
+    /// Returns the work that is left for `db`, or `None` if this node does not build the tree or
+    /// the block writer can add the remaining blocks.
+    pub(super) fn new(db: &ZakuraDb, handover_blocks: u32, blocks_per_write: u32) -> Option<Self> {
+        let start = db.ironwood_recovery_start()?;
+        let backfill = Self {
+            db: db.clone(),
+            start,
+            handover_blocks,
+            blocks_per_write,
+        };
+        let next = db
+            .ironwood_recovery_tip()
+            .map_or(start, |tip| Height(tip.0 + 1));
+
+        (!backfill.is_near_tip(next)).then_some(backfill)
+    }
+
+    /// Adds blocks until the block writer can take over, and then gives it the tree.
+    ///
+    /// If this ends in any other way, nobody owns the tree until the node restarts. So pruning,
+    /// which waits for a running backfill, goes on.
+    pub(super) fn run(self, stopping: &AtomicBool) {
+        // Reading a damaged row of the database panics. Nothing here is used after that, except the
+        // database, which other threads use at the same time anyway.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.add_blocks_until_near_tip(stopping)
+        }))
+        .unwrap_or_else(|_panic| Err("the recovery tree backfill panicked".into()));
+        let owner = match result {
+            Ok(true) => {
+                tracing::info!("the block writer now adds to the Ironwood recovery tree");
+                RecoveryTreeOwner::BlockWriter
+            }
+            Ok(false) => RecoveryTreeOwner::Stopped,
+            Err(error) => {
+                log_stopped_ironwood_recovery_tree(&*error);
+                RecoveryTreeOwner::Stopped
+            }
+        };
+        self.db.set_recovery_tree_owner(owner);
+    }
+
+    /// Adds blocks until the block writer can add the rest. Returns `false` if the node shuts down
+    /// before that.
+    fn add_blocks_until_near_tip(&self, stopping: &AtomicBool) -> Result<bool, BoxError> {
         tracing::info!(
             from = ?self.db.ironwood_recovery_tip(),
             tip = ?self.db.finalized_tip_height(),
             "adding stored blocks to the Ironwood recovery tree"
         );
 
-        loop {
-            // The tree still belongs to this thread, and the next start continues it.
-            if stopping.load(Ordering::Relaxed) {
-                return;
-            }
-
-            match self.add_blocks() {
-                Ok(next) if self.is_near_tip(next) => {
-                    self.db
-                        .set_recovery_tree_owner(RecoveryTreeOwner::BlockWriter);
-                    tracing::info!(
-                        ?next,
-                        "the block writer now adds to the Ironwood recovery tree"
-                    );
-                    return;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    self.db.set_recovery_tree_owner(RecoveryTreeOwner::Stopped);
-                    log_stopped_ironwood_recovery_tree(&*error);
-                    return;
-                }
+        while !stopping.load(Ordering::Relaxed) {
+            let next = self.add_blocks()?;
+            if self.is_near_tip(next) {
+                return Ok(true);
             }
         }
+        Ok(false)
     }
 
     /// Adds the next stored blocks in one database write, and returns the block after them.
@@ -170,14 +184,12 @@ impl Backfill {
             .min(self.handover_height().0);
         let result = update.add_stored_blocks_before(Height(end));
         let next = update.next_height();
-        let tree_tip = update.finish();
+        update.finish();
         // If a block is missing, keep the blocks before it.
         self.db.write_batch(batch)?;
+        self.db.report_ironwood_recovery_tree();
         result?;
 
-        if let Some(finalized_tip) = self.db.finalized_tip_height() {
-            report_ironwood_recovery_tree(finalized_tip, tree_tip);
-        }
         Ok(next)
     }
 

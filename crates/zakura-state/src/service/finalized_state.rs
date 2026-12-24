@@ -547,6 +547,7 @@ impl FinalizedState {
         // database's history, without waiting for the next block commit.
         if !read_only {
             new_state.static_file_mover.notify(&new_state.db);
+            new_state.db.report_ironwood_recovery_tree();
             new_state.recovery_tree_backfill = Arc::new(RecoveryTreeBackfill::start(&new_state.db));
         }
 
@@ -627,6 +628,12 @@ impl FinalizedState {
                     // raw transactions and clears the backlog flag afterwards.
                     let final_chunk =
                         !checkpoint_prune_range_retains_current_height(height, Some((from, until)));
+
+                    // Keep the backlog, and this block with it, until the recovery tree has them.
+                    // A later commit drains both.
+                    if self.db.recovery_tree_needs_blocks_below(until) {
+                        return RetentionPlan::Store;
+                    }
 
                     return RetentionPlan::DrainBacklog {
                         from,
@@ -1444,6 +1451,7 @@ impl FinalizedState {
             }
 
             self.static_file_mover.notify(&self.db);
+            self.db.report_ironwood_recovery_tree();
 
             // TODO: move the stop height check to the syncer (#3442)
             if self.is_at_stop_height(height) {

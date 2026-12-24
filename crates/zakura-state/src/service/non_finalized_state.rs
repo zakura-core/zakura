@@ -786,11 +786,7 @@ impl NonFinalizedState {
                 finalized_state.finalized_value_pool(),
             )
             .skipping_transparent_address_index(finalized_state.skips_transparent_indexes())
-            .building_ironwood_recovery_tree(
-                finalized_state.ironwood_recovery_start(),
-                finalized_tip_height,
-                finalized_state.ironwood_recovery_tree(finalized_tip_height),
-            );
+            .building_ironwood_recovery_tree(finalized_state, finalized_tip_height);
             Arc::new(chain)
         } else {
             // The parent is not the finalized_tip and still exist in the NonFinalizedState
@@ -877,11 +873,7 @@ impl NonFinalizedState {
                 finalized_state.finalized_value_pool(),
             )
             .skipping_transparent_address_index(finalized_state.skips_transparent_indexes())
-            .building_ironwood_recovery_tree(
-                finalized_state.ironwood_recovery_start(),
-                finalized_tip_height,
-                finalized_state.ironwood_recovery_tree(finalized_tip_height),
-            ))
+            .building_ironwood_recovery_tree(finalized_state, finalized_tip_height))
         })();
         contextual_metrics.record_duration(
             "state.contextual.chain_new.duration_seconds",

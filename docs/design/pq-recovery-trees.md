@@ -197,20 +197,32 @@ starts with the node, and only if more than 100 finalized blocks are missing. It
 every 100 blocks, and a restart continues from there. While it runs, the block writer commits blocks
 without adding them. When 100 blocks are left, the replay ends for good. With the next block that it
 finalizes, the block writer adds those blocks too, in the same transaction. Then it gives every
-non-finalized chain its frontiers, by replaying the few blocks of that chain.
+non-finalized chain its frontiers, by replaying the blocks of that chain. That happens once, and a chain
+has at most about 1,000 blocks that are not final.
+
+A read-only node that follows the database of another one never writes the finalized tree, and a chain that
+it created before that tree was complete does not get its frontiers later. Nothing reads them there yet.
 
 A replay needs every body that it has not read yet, so pruning must not overtake it. While the replay
-runs, the node does not prune a block that the replay still needs. This does not help a pruned node that
-is still in checkpoint sync, because there it never stores the bodies of old blocks. Such a node must
-build the trees from the start.
+runs, the node does not prune a block that the replay still needs. That includes an archive node that is
+switched to pruned storage during checkpoint sync: it keeps its old bodies, and stores new ones, until the
+replay has read them. It does not help a node that was already pruned during checkpoint sync, because
+that node never stores the bodies of old blocks. Such a node must build the trees from the start.
 
 Metrics show the last block that the finalized tree holds, how many finalized blocks it is behind, and
-whether it is ready, which means that it holds the finalized tip.
+whether it is ready, which means that it holds the finalized tip. The node reports them when it starts and
+after each write. While the tree is empty, its height is 0.
 
 **A recovery tree never affects whether a block is valid.** If a block does not fit in a tree, or its body
 is missing during a build, that tree stops at the previous block and the node reports it as unavailable.
 The node still commits that block and the blocks after it. It never continues a tree past a block that it
 left out, because every later root would be wrong.
+
+A stored body that is there but can't be decoded means that the database is damaged. In the background
+replay, that also only stops the tree, at the last block that was saved. If the block writer finds it in the last 100 blocks, it panics, as
+it does for every other damaged row that it reads. The node does not hide this, because the damaged block
+is one that it also has to serve. The operator can turn the trees off to go on without them, but has to
+sync the database again to repair it.
 
 The original nullifier sets are unchanged. A note that was spent before recovery stays spent.
 

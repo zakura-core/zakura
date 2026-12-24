@@ -1696,7 +1696,8 @@ fn should_log_prune_progress(
 pub(in super::super) enum RetentionPlan {
     /// Store this block's raw transactions and prune nothing in this commit.
     ///
-    /// Archive mode, or pruned mode within the retention window with nothing due.
+    /// Archive mode, or pruned mode with nothing due, or with only blocks due that the recovery
+    /// tree backfill has yet to read.
     Store,
 
     /// Store this block's raw transactions, and delete the half-open raw

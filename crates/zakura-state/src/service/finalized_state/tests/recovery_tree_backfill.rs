@@ -1,8 +1,16 @@
 //! Tests for filling the Ironwood recovery tree from stored blocks, handing it over to the block
 //! writer, and keeping it for blocks that are not final yet.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{atomic::AtomicBool, mpsc, Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
+use metrics::{
+    Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+};
 use tempfile::TempDir;
 
 use zakura_chain::{
@@ -19,25 +27,28 @@ use zakura_chain::{
 
 use super::{
     recovery_tree::{
-        assert_tree_matches_blocks, chain_with_a_late_first_note, commit, index,
-        ironwood_activation, open, stored_rows, with_recovery_trees,
+        assert_tree_matches_blocks, chain_with_a_late_first_note, commit,
+        create_db_without_the_tree, index, ironwood_activation, open, open_read_only, stored_rows,
+        with_recovery_trees,
     },
     recovery_tree_build::Fixture,
     rollback::{child_block_with_history_commitment, coinbase_tx, config_at, ironwood_v6_tx},
+    static_file::plant_tx_by_loc_row,
 };
 use crate::{
     config::{PruningConfig, StorageMode},
-    request::SemanticallyVerifiedBlock,
+    request::{CheckpointVerifiedBlock, SemanticallyVerifiedBlock},
     service::{
         finalized_state::{
-            recovery_tree_backfill::RecoveryTreeBackfill,
+            disk_format::RawBytes,
+            recovery_tree_backfill::{Backfill, RecoveryTreeBackfill},
             zakura_db::recovery_tree::{IronwoodRecoveryTreeUpdate, RecoveryTreeOwner},
             DiskWriteBatch, FinalizedState, ZakuraDb,
         },
         non_finalized_state::{Chain, NonFinalizedState},
         write::finalize_best_chain_root,
     },
-    Config,
+    Config, TransactionLocation,
 };
 
 /// Commits `blocks` without the tree, and reopens the database with it.
@@ -50,6 +61,33 @@ fn reopen_with_tree(dir: &TempDir, network: &Network, blocks: &[Arc<Block>]) -> 
 fn backfill(db: &ZakuraDb, handover_blocks: u32) {
     // Two blocks per write, so that every backfill in these tests needs several.
     RecoveryTreeBackfill::start_with(db, handover_blocks, 2).wait();
+}
+
+/// Starts a backfill that never gets anywhere, so it runs until it is stopped.
+fn start_endless_backfill(db: &ZakuraDb) -> RecoveryTreeBackfill {
+    RecoveryTreeBackfill::start_with(db, 0, 0)
+}
+
+/// Returns `config` with a tree, and with only the last `tx_retention` block bodies. That can be
+/// fewer than a real node must keep, so open it with [`open_pruned`].
+fn pruned(config: Config, tx_retention: u32) -> Config {
+    with_recovery_trees(Config {
+        storage_mode: StorageMode::Pruned(PruningConfig { tx_retention }),
+        ..config
+    })
+}
+
+fn open_pruned(config: &Config, network: &Network) -> FinalizedState {
+    FinalizedState::new_with_debug_without_storage_validation(config, network, false, false)
+        .expect("the disposable database opens")
+}
+
+/// Deletes the body of the block at `height`.
+fn delete_body(db: &ZakuraDb, height: Height) {
+    let mut batch = DiskWriteBatch::new();
+    batch.prepare_prune_batch(db, height, Height(height.0 + 1));
+    db.write_batch(batch)
+        .expect("deleting a block body succeeds");
 }
 
 /// Adds the stored blocks below `end` in one write, like a backfill that is killed after it.
@@ -136,6 +174,69 @@ fn a_node_fills_the_tree_when_it_starts() {
     assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
 }
 
+/// A read-only node leaves the tree to the node that it follows.
+#[test]
+fn a_read_only_node_does_not_start_a_backfill() {
+    let _init_guard = zakura_test::init();
+    let chain = Fixture::with_blocks_before_notes(130, &[1]);
+    let network = chain.state.network();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let off = config_at(dir.path());
+    commit(&mut open(&off, &network), &chain.blocks);
+
+    let state = FinalizedState::new_with_debug(&with_recovery_trees(off), &network, true, true)
+        .expect("the database opens");
+
+    // Starting a backfill changes the owner, and this one could never hand the tree over again.
+    assert_eq!(
+        state.db.recovery_tree_owner(),
+        RecoveryTreeOwner::BlockWriter
+    );
+    assert_eq!(stored_rows(&state.db), [0; 3]);
+}
+
+/// The block writer does not touch the tree from the moment that a backfill starts, and a shutdown
+/// ends the backfill even if it has blocks left.
+#[test]
+fn a_backfill_has_the_tree_to_itself_until_it_is_stopped() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let last = chain.blocks.len() - 1;
+    let mut state = reopen_with_tree(&dir, &network, &chain.blocks[..last]);
+
+    let backfill = start_endless_backfill(&state.db);
+    assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Backfill);
+    commit(&mut state, &chain.blocks[last..]);
+    assert_eq!(stored_rows(&state.db), [0; 3]);
+
+    // If the backfill does not stop, fail instead of waiting forever.
+    let (stopped, has_stopped) = mpsc::channel();
+    thread::spawn(move || {
+        drop(backfill);
+        stopped.send(()).expect("the test waits for this");
+    });
+    has_stopped
+        .recv_timeout(Duration::from_secs(60))
+        .expect("dropping the backfill stops it");
+    assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Stopped);
+}
+
+/// The database can only close after the thread is gone.
+#[test]
+fn dropping_a_backfill_waits_until_it_has_ended() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let state = reopen_with_tree(&dir, &chain.state.network(), &chain.blocks);
+
+    drop(RecoveryTreeBackfill::start_with(&state.db, 0, 2));
+
+    // The thread gives the tree up as the last thing that it does.
+    assert_ne!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Backfill);
+}
+
 /// The block writer leaves the tree alone while the backfill has it.
 #[test]
 fn blocks_that_commit_during_a_backfill_are_added_by_it() {
@@ -174,12 +275,7 @@ fn a_missing_block_stops_the_tree_but_not_the_chain() {
     for is_backfill in [true, false] {
         let dir = TempDir::new().expect("a temporary directory is created");
         let mut state = reopen_with_tree(&dir, &network, &chain.blocks[..last]);
-        let mut batch = DiskWriteBatch::new();
-        batch.prepare_prune_batch(&state.db, missing, Height(missing.0 + 1));
-        state
-            .db
-            .write_batch(batch)
-            .expect("deleting a block body succeeds");
+        delete_body(&state.db, missing);
 
         if is_backfill {
             backfill(&state.db, 0);
@@ -191,6 +287,42 @@ fn a_missing_block_stops_the_tree_but_not_the_chain() {
         assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Stopped);
         assert_tree_matches_blocks(&state.db, &chain.blocks, Height(missing.0 - 1));
     }
+}
+
+/// Reading a damaged transaction panics. That ends the tree, but nothing else.
+#[test]
+fn a_damaged_block_stops_the_tree_and_pruning_goes_on() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let last = chain.blocks.len() - 1;
+    let off = config_at(dir.path());
+    commit(&mut open(&off, &network), &chain.blocks[..last]);
+    let mut state = open_pruned(&pruned(off, 2), &network);
+    let activation = ironwood_activation(&network);
+    plant_tx_by_loc_row(
+        &state.db,
+        TransactionLocation::from_index(Height(activation.0 + 5), 0),
+        RawBytes::new_raw_bytes(vec![0xff; 8]),
+    );
+
+    backfill(&state.db, 0);
+
+    assert_eq!(state.db.recovery_tree_owner(), RecoveryTreeOwner::Stopped);
+    // The write that would have added the damaged block and the one before it did not happen.
+    assert_tree_stops_at(&state.db, Height(activation.0 + 3));
+
+    commit(&mut state, &chain.blocks[last..]);
+    assert_eq!(state.db.finalized_tip_height(), Some(chain.tip()));
+    assert!(state.db.lowest_retained_height().is_some());
+    assert_tree_stops_at(&state.db, Height(activation.0 + 3));
+}
+
+fn assert_tree_stops_at(db: &ZakuraDb, tip: Height) {
+    assert_eq!(db.ironwood_recovery_tip(), Some(tip));
+    assert!(db.ironwood_recovery_tree(tip).is_some());
+    assert_eq!(db.ironwood_recovery_tree(Height(tip.0 + 1)), None);
 }
 
 /// Pruning waits until the backfill has read the blocks.
@@ -206,14 +338,7 @@ fn pruning_does_not_overtake_the_backfill() {
         &chain.blocks[..middle],
     );
 
-    // Too short for a real node, so this skips the check of the configured value.
-    let config = with_recovery_trees(Config {
-        storage_mode: StorageMode::Pruned(PruningConfig { tx_retention: 2 }),
-        ..config_at(dir.path())
-    });
-    let mut state =
-        FinalizedState::new_with_debug_without_storage_validation(&config, &network, false, false)
-            .expect("the disposable database opens");
+    let mut state = open_pruned(&pruned(config_at(dir.path()), 2), &network);
 
     state
         .db
@@ -225,6 +350,208 @@ fn pruning_does_not_overtake_the_backfill() {
     commit(&mut state, &chain.blocks[middle + 1..]);
     assert!(state.db.lowest_retained_height().is_some());
     assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+}
+
+/// An archive node that is switched to pruned storage during checkpoint sync deletes its old blocks
+/// and stops storing new ones. Both wait for the backfill too.
+#[test]
+fn checkpoint_sync_does_not_drain_an_archive_before_the_backfill() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let middle = chain.blocks.len() - 2;
+    let off = config_at(dir.path());
+    commit(&mut open(&off, &network), &chain.blocks[..middle]);
+    let config = pruned(off, 2);
+    let last_checkpoint = Height(chain.tip().0 + 10);
+    let mut state =
+        open_pruned(&config, &network).with_checkpoint_raw_tx_retention(last_checkpoint, &config);
+
+    state
+        .db
+        .set_recovery_tree_owner(RecoveryTreeOwner::Backfill);
+    commit(&mut state, &chain.blocks[middle..=middle]);
+    assert_eq!(state.db.lowest_retained_height(), None);
+
+    // This also reads the block that was committed during the backfill.
+    backfill(&state.db, 0);
+    assert_tree_matches_blocks(&state.db, &chain.blocks, Height(chain.tip().0 - 1));
+
+    commit(&mut state, &chain.blocks[middle + 1..]);
+    assert_eq!(
+        state.db.lowest_retained_height(),
+        Some(Height(chain.tip().0 + 1))
+    );
+    assert!(!state.has_checkpoint_raw_tx_archive_backlog());
+    assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+}
+
+/// Keeps the last value of each gauge.
+#[derive(Default)]
+struct GaugeRecorder {
+    values: Arc<Mutex<HashMap<String, f64>>>,
+}
+
+struct RecordedGauge {
+    name: String,
+    values: Arc<Mutex<HashMap<String, f64>>>,
+}
+
+impl GaugeFn for RecordedGauge {
+    fn increment(&self, _value: f64) {}
+
+    fn decrement(&self, _value: f64) {}
+
+    fn set(&self, value: f64) {
+        self.values
+            .lock()
+            .expect("no test panics while it holds this lock")
+            .insert(self.name.clone(), value);
+    }
+}
+
+impl Recorder for GaugeRecorder {
+    fn describe_counter(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
+
+    fn describe_gauge(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
+
+    fn describe_histogram(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
+
+    fn register_counter(&self, _key: &Key, _metadata: &Metadata<'_>) -> Counter {
+        Counter::noop()
+    }
+
+    fn register_gauge(&self, key: &Key, _metadata: &Metadata<'_>) -> Gauge {
+        Gauge::from_arc(Arc::new(RecordedGauge {
+            name: key.name().to_owned(),
+            values: self.values.clone(),
+        }))
+    }
+
+    fn register_histogram(&self, _key: &Key, _metadata: &Metadata<'_>) -> Histogram {
+        Histogram::noop()
+    }
+}
+
+impl GaugeRecorder {
+    /// Returns the last reported height of the tree, how many blocks it is behind, and whether it
+    /// is ready. Each is `None` if it was never reported.
+    fn tree(&self) -> [Option<f64>; 3] {
+        let values = self
+            .values
+            .lock()
+            .expect("no test panics while it holds this lock");
+        ["height", "blocks_behind", "ready"].map(|name| {
+            values
+                .get(&format!("state.finalized.ironwood_recovery_tree.{name}"))
+                .copied()
+        })
+    }
+}
+
+/// Returns the metrics of a tree that ends at `height` and lacks `blocks_behind` blocks.
+fn tree_metrics(height: u32, blocks_behind: u32) -> [Option<f64>; 3] {
+    let ready = if blocks_behind == 0 { 1.0 } else { 0.0 };
+    [
+        Some(f64::from(height)),
+        Some(f64::from(blocks_behind)),
+        Some(ready),
+    ]
+}
+
+#[test]
+fn metrics_show_the_tree_when_a_node_starts() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let tip = chain.tip().0;
+    let activation = ironwood_activation(&network).0;
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let off = config_at(dir.path());
+    let on = with_recovery_trees(off.clone());
+    commit(&mut open(&off, &network), &chain.blocks);
+    let metrics_after_opening = |config: &Config| {
+        let recorder = GaugeRecorder::default();
+        metrics::with_local_recorder(&recorder, || drop(open(config, &network)));
+        recorder.tree()
+    };
+
+    // There are too few blocks for a backfill, so only the start can report these.
+    assert_eq!(metrics_after_opening(&off), [None; 3]);
+    let empty = tree_metrics(0, tip - activation + 1);
+    assert_eq!(metrics_after_opening(&on), empty);
+    add_blocks_before(&open(&on, &network).db, Height(tip - 1));
+    assert_eq!(metrics_after_opening(&on), tree_metrics(tip - 2, 2));
+    add_blocks_before(&open(&on, &network).db, Height(tip + 1));
+    assert_eq!(metrics_after_opening(&on), tree_metrics(tip, 0));
+}
+
+#[test]
+fn metrics_follow_a_backfill_until_it_ends() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let tip = chain.tip().0;
+    let activation = ironwood_activation(&network).0;
+
+    for (missing, expected) in [
+        (None, tree_metrics(tip, 0)),
+        // The backfill keeps the blocks before a missing one, if there are any.
+        (
+            Some(activation + 6),
+            tree_metrics(activation + 5, tip - activation - 5),
+        ),
+        (Some(activation), tree_metrics(0, tip - activation + 1)),
+    ] {
+        let dir = TempDir::new().expect("a temporary directory is created");
+        let state = reopen_with_tree(&dir, &network, &chain.blocks);
+        if let Some(missing) = missing {
+            delete_body(&state.db, Height(missing));
+        }
+
+        // A local recorder only sees this thread, so don't start another one.
+        let recorder = GaugeRecorder::default();
+        metrics::with_local_recorder(&recorder, || {
+            Backfill::new(&state.db, 0, 2)
+                .expect("there are blocks to add")
+                .run(&AtomicBool::new(false));
+        });
+
+        assert_eq!(recorder.tree(), expected, "without block {missing:?}");
+    }
+}
+
+/// The metrics never say that the tree has a block that is not stored yet.
+#[test]
+fn metrics_change_after_a_block_is_written() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let tip = chain.tip().0;
+    let last = chain.blocks.len() - 1;
+    let mut state = open(&with_recovery_trees(Config::ephemeral()), &network);
+    let recorder = GaugeRecorder::default();
+
+    metrics::with_local_recorder(&recorder, || {
+        commit(&mut state, &chain.blocks[..last]);
+        assert_eq!(recorder.tree(), tree_metrics(tip - 1, 0));
+
+        state
+            .commit_finalized_direct_with(
+                CheckpointVerifiedBlock::from(chain.blocks[last].clone()).into(),
+                None,
+                None,
+                "recovery tree test",
+                |db, batch, _proof| {
+                    assert_eq!(recorder.tree(), tree_metrics(tip - 1, 0));
+                    db.write_batch(batch).expect("writing the block succeeds");
+                    Ok(())
+                },
+            )
+            .expect("the block is a valid child of the tip");
+        assert_eq!(recorder.tree(), tree_metrics(tip, 0));
+    });
 }
 
 /// Returns a child of `parent` with one Ironwood note for each of `notes`, which must be unique in
@@ -285,8 +612,14 @@ struct Forks {
 
 impl Forks {
     fn new() -> Self {
-        let mut chain = chain_with_a_late_first_note();
-        chain.blocks.truncate(chain.blocks.len() - 4);
+        let chain = chain_with_a_late_first_note();
+        let blocks = chain.blocks.len() - 4;
+        Self::on_finalized_blocks(chain, blocks)
+    }
+
+    /// Finalizes the first `blocks` blocks of `chain`, which must not have Ironwood notes.
+    fn on_finalized_blocks(mut chain: Fixture, blocks: usize) -> Self {
+        chain.blocks.truncate(blocks);
         let network = chain.state.network();
         let dir = TempDir::new().expect("a temporary directory is created");
         let mut state = open(&with_recovery_trees(config_at(dir.path())), &network);
@@ -368,11 +701,40 @@ impl Forks {
             .clone()
     }
 
-    /// Checks that `chain` has the right tree after each of its blocks, and no other trees.
+    /// Invalidates the first block of every chain, and reconsiders it. Returns the restored chain.
+    fn invalidate_and_reconsider_root(&mut self) -> Arc<Chain> {
+        let root = self
+            .non_finalized
+            .best_chain()
+            .expect("there is a chain")
+            .non_finalized_root_hash();
+        self.non_finalized
+            .invalidate_block(root)
+            .expect("a chain has the block");
+        assert_eq!(self.non_finalized.chain_iter().count(), 0);
+
+        self.non_finalized
+            .reconsider_block(root, &self.state.db)
+            .expect("the block was valid before");
+        self.non_finalized
+            .best_chain()
+            .expect("the chain is back")
+            .clone()
+    }
+
+    fn assert_no_chain_has_trees(&self) {
+        assert!(self.non_finalized.chain_iter().count() > 0);
+        for chain in self.non_finalized.chain_iter() {
+            assert!(chain.ironwood_recovery_trees_by_height.is_empty());
+        }
+    }
+
+    /// Checks that `chain` has the right tree after each of its blocks from the activation of the
+    /// pool on, and no other trees.
     fn assert_trees_match_blocks(&self, chain: &Chain) {
-        let activation = index(ironwood_activation(&self.state.network()));
+        let activation = ironwood_activation(&self.state.network());
         let mut expected = IronwoodRecoveryTree::default();
-        for block in &self.finalized[activation..] {
+        for block in self.finalized.iter().skip(index(activation)) {
             expected.append_block(block).expect("the notes fit");
         }
 
@@ -383,7 +745,7 @@ impl Forks {
                     .ironwood_recovery_trees_by_height
                     .get(height)
                     .map(Arc::as_ref),
-                Some(&expected),
+                (*height >= activation).then_some(&expected),
                 "wrong tree at {height:?}"
             );
         }
@@ -420,6 +782,62 @@ fn competing_chains_have_their_own_trees() {
     }
 }
 
+#[test]
+fn invalidating_a_block_removes_its_tree_and_the_later_ones() {
+    let _init_guard = zakura_test::init();
+    let mut forks = Forks::new();
+    forks.grow();
+    let best = forks.non_finalized.best_chain().expect("there is a chain");
+    let invalid = Height(best.non_finalized_tip_height().0 - 1);
+    let hash = best.blocks[&invalid].hash;
+
+    forks
+        .non_finalized
+        .invalidate_block(hash)
+        .expect("the best chain has the block");
+
+    assert_eq!(forks.non_finalized.chain_iter().count(), 2);
+    forks.assert_all_trees_match_blocks();
+}
+
+#[test]
+fn a_reconsidered_chain_has_its_trees() {
+    let _init_guard = zakura_test::init();
+    let mut forks = Forks::new();
+    forks.grow();
+
+    let chain = forks.invalidate_and_reconsider_root();
+
+    assert_eq!(chain.blocks.len(), 5);
+    forks.assert_trees_match_blocks(&chain);
+}
+
+/// A chain that was created before the pool activated starts the tree itself.
+#[test]
+fn a_chain_can_start_before_the_tree() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let activation = ironwood_activation(&chain.state.network());
+    // The first non-finalized block is the last one before the activation.
+    let mut forks = Forks::on_finalized_blocks(chain, index(activation) - 1);
+    let mut tip = forks
+        .finalized
+        .last()
+        .expect("the chain is not empty")
+        .clone();
+    for notes in [&[][..], &[1], &[2, 3], &[4]] {
+        tip = forks.extend(&tip, notes);
+    }
+    forks.assert_all_trees_match_blocks();
+
+    for _ in 0..3 {
+        forks.finalize();
+        forks.assert_all_trees_match_blocks();
+    }
+    let finalized_tip = Height(activation.0 + 1);
+    assert_tree_matches_blocks(&forks.state.db, &forks.finalized, finalized_tip);
+}
+
 /// Chains that were created during a backfill get their trees when the block writer takes over.
 #[test]
 fn a_handover_adds_the_trees_of_competing_chains() {
@@ -437,20 +855,14 @@ fn a_handover_adds_the_trees_of_competing_chains() {
         .set_recovery_tree_owner(RecoveryTreeOwner::Backfill);
     forks.grow();
     forks.finalize();
-    assert!(forks
-        .non_finalized
-        .chain_iter()
-        .all(|chain| chain.ironwood_recovery_trees_by_height.is_empty()));
+    forks.assert_no_chain_has_trees();
 
     // The backfill leaves blocks to the block writer, so the chains can't have their trees yet.
     backfill(&forks.state.db, 2);
     forks
         .non_finalized
         .fill_ironwood_recovery_trees(&forks.state.db);
-    assert!(forks
-        .non_finalized
-        .chain_iter()
-        .all(|chain| chain.ironwood_recovery_trees_by_height.is_empty()));
+    forks.assert_no_chain_has_trees();
 
     forks.finalize();
     assert_eq!(forks.non_finalized.chain_iter().count(), 2);
@@ -467,21 +879,53 @@ fn a_handover_adds_the_trees_of_competing_chains() {
     forks.assert_all_trees_match_blocks();
 }
 
+/// This also holds for a node that built the tree before, and still has it at its finalized tip.
 #[test]
 fn chains_have_no_trees_unless_the_node_is_configured_to() {
     let _init_guard = zakura_test::init();
     let mut forks = Forks::new();
-    forks.state = {
-        let mut state = open(&Config::ephemeral(), &forks.state.network());
-        commit(&mut state, &forks.finalized);
-        state
-    };
-    forks.grow();
-    forks.finalize();
+    let network = forks.state.network();
+    // Close the database before opening it again.
+    forks.state = open(&Config::ephemeral(), &network);
+    forks.state = open(&config_at(forks.dir.path()), &network);
+    let rows = stored_rows(&forks.state.db);
+    assert_ne!(rows, [0; 3]);
 
-    assert!(forks
-        .non_finalized
-        .chain_iter()
-        .all(|chain| chain.ironwood_recovery_trees_by_height.is_empty()));
-    assert_eq!(stored_rows(&forks.state.db), [0; 3]);
+    forks.grow();
+    forks.assert_no_chain_has_trees();
+    forks.invalidate_and_reconsider_root();
+    forks.assert_no_chain_has_trees();
+    forks.finalize();
+    forks.assert_no_chain_has_trees();
+    assert_eq!(stored_rows(&forks.state.db), rows);
+}
+
+/// A read-only node can follow a node of a version that doesn't know the tree.
+#[test]
+fn a_read_only_node_adds_chains_to_a_database_without_the_column_families() {
+    let _init_guard = zakura_test::init();
+
+    for recovery_trees in [false, true] {
+        let mut forks = Forks::new();
+        let network = forks.state.network();
+        let dir = TempDir::new().expect("a temporary directory is created");
+        let off = config_at(dir.path());
+        forks.state = open(&Config::ephemeral(), &network);
+        forks.state.db = create_db_without_the_tree(&off, &network);
+        commit(&mut forks.state, &forks.finalized);
+        forks.state = open(&Config::ephemeral(), &network);
+        forks.state.db = open_read_only(
+            &Config {
+                recovery_trees,
+                ..off
+            },
+            &network,
+        );
+        forks.dir = dir;
+
+        forks.grow();
+        forks.assert_no_chain_has_trees();
+        forks.invalidate_and_reconsider_root();
+        forks.assert_no_chain_has_trees();
+    }
 }

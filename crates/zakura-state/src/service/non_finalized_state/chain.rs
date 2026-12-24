@@ -40,7 +40,7 @@ use crate::{
 
 #[cfg(feature = "indexer")]
 use crate::request::Spend;
-use crate::service::finalized_state::update_note_commitment_trees;
+use crate::service::finalized_state::{update_note_commitment_trees, ZakuraDb};
 
 use self::{
     counted_set::CountedSet,
@@ -374,25 +374,28 @@ impl Chain {
         self
     }
 
-    /// Returns this chain with an Ironwood recovery tree for each block that it adds.
+    /// Returns this chain with an Ironwood recovery tree for each block that it adds, if this node
+    /// builds the tree. If it doesn't, this never reads the stored tree.
     ///
-    /// `start` is the first block of the tree, or `None` if this node does not build it.
-    /// `finalized_tree` is the tree at `finalized_tip`, the parent of this chain's first block, or
-    /// `None` if the database does not have it (yet).
+    /// The trees continue the one in `finalized_state` at `finalized_tip`, which is the parent of
+    /// this chain's first block. If the database does not have it yet, they are added later by
+    /// [`Self::fill_ironwood_recovery_trees`].
     ///
     /// Call this before pushing any blocks.
     pub(crate) fn building_ironwood_recovery_tree(
         mut self,
-        start: Option<Height>,
+        finalized_state: &ZakuraDb,
         finalized_tip: Height,
-        finalized_tree: Option<IronwoodRecoveryTree>,
     ) -> Self {
         assert!(
             self.blocks.is_empty(),
             "the trees of blocks that were already pushed would be missing",
         );
-        self.ironwood_recovery_start = start;
-        if let Some(tree) = finalized_tree {
+        self.ironwood_recovery_start = finalized_state.ironwood_recovery_start();
+        if self.ironwood_recovery_start.is_none() {
+            return self;
+        }
+        if let Some(tree) = finalized_state.ironwood_recovery_tree(finalized_tip) {
             self.ironwood_recovery_trees_by_height
                 .insert(finalized_tip, Arc::new(tree));
         }

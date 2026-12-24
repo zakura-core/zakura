@@ -63,7 +63,8 @@ pub(in crate::service::finalized_state) enum RecoveryTreeOwner {
     /// The background task that adds the blocks which were stored before.
     Backfill,
 
-    /// Nobody, because a block could not be added. The node tries again when it restarts.
+    /// Nobody, because a block could not be added or the backfill ended early. The node tries again
+    /// when it restarts.
     Stopped,
 }
 
@@ -132,6 +133,33 @@ impl ZakuraDb {
                 .is_none_or(|tip| tip.0 + 1 < height.0)
     }
 
+    /// Updates the metrics for how far the stored Ironwood recovery tree has followed the finalized
+    /// chain, if this node builds the tree.
+    ///
+    /// This reads the database, so call it after a write, not while preparing one.
+    pub(in crate::service::finalized_state) fn report_ironwood_recovery_tree(&self) {
+        let (Some(start), Some(finalized_tip)) =
+            (self.ironwood_recovery_start(), self.finalized_tip_height())
+        else {
+            return;
+        };
+        let tree_tip = self.ironwood_recovery_tip();
+        let next = tree_tip.map_or(start.0, |tip| tip.0 + 1);
+        let blocks_behind = (finalized_tip.0 + 1).saturating_sub(next);
+        let is_ready = tree_tip == Some(finalized_tip);
+
+        // The genesis block is never in the tree, so 0 means that the tree is empty.
+        metrics::gauge!("state.finalized.ironwood_recovery_tree.height")
+            .set(tree_tip.map_or(0.0, |tip| f64::from(tip.0)));
+        metrics::gauge!("state.finalized.ironwood_recovery_tree.blocks_behind")
+            .set(f64::from(blocks_behind));
+        metrics::gauge!("state.finalized.ironwood_recovery_tree.ready").set(if is_ready {
+            1.0
+        } else {
+            0.0
+        });
+    }
+
     // Read methods
 
     /// Returns the last block that the Ironwood recovery tree holds.
@@ -180,29 +208,21 @@ impl DiskWriteBatch {
         let Some(start) = zakura_db.ironwood_recovery_start() else {
             return;
         };
-        if height < start {
+        if height < start || zakura_db.recovery_tree_owner() != RecoveryTreeOwner::BlockWriter {
             return;
         }
 
-        let mut tree_tip = None;
-        if zakura_db.recovery_tree_owner() == RecoveryTreeOwner::BlockWriter {
-            let mut update = IronwoodRecoveryTreeUpdate::new(zakura_db, self, start);
-            let result = update.add_stored_blocks_before(height).and_then(|()| {
-                let leaves = block.transactions().flat_map(Ironwood::leaves);
-                update.add_block(height, hash, leaves.collect())
-            });
-            tree_tip = update.finish();
+        let mut update = IronwoodRecoveryTreeUpdate::new(zakura_db, self, start);
+        let result = update.add_stored_blocks_before(height).and_then(|()| {
+            let leaves = block.transactions().flat_map(Ironwood::leaves);
+            update.add_block(height, hash, leaves.collect())
+        });
+        update.finish();
 
-            if let Err(error) = result {
-                zakura_db.set_recovery_tree_owner(RecoveryTreeOwner::Stopped);
-                log_stopped_ironwood_recovery_tree(&error);
-            }
+        if let Err(error) = result {
+            zakura_db.set_recovery_tree_owner(RecoveryTreeOwner::Stopped);
+            log_stopped_ironwood_recovery_tree(&error);
         }
-
-        report_ironwood_recovery_tree(
-            height,
-            tree_tip.or_else(|| zakura_db.ironwood_recovery_tip()),
-        );
     }
 
     /// Inserts the Ironwood recovery tree at `height`, and its root.
@@ -382,12 +402,12 @@ impl<'a> IronwoodRecoveryTreeUpdate<'a> {
         Ok(())
     }
 
-    /// Records the last block that was added, if any, and returns its height.
-    pub(in crate::service::finalized_state) fn finish(self) -> Option<Height> {
-        let RecoveryTreeTip { height, hash } = self.added?;
-        self.batch
-            .update_ironwood_recovery_tip(self.zakura_db, height, hash);
-        Some(height)
+    /// Records the last block that was added, if any.
+    pub(in crate::service::finalized_state) fn finish(self) {
+        if let Some(RecoveryTreeTip { height, hash }) = self.added {
+            self.batch
+                .update_ironwood_recovery_tip(self.zakura_db, height, hash);
+        }
     }
 }
 
@@ -398,25 +418,5 @@ pub(in crate::service::finalized_state) fn log_stopped_ironwood_recovery_tree(
     tracing::error!(
         error,
         "the Ironwood recovery tree is unavailable: it stops at the last block that was added"
-    );
-}
-
-/// Updates the metrics for how far the Ironwood recovery tree has followed the chain, given the
-/// finalized tip and the last block that the tree holds.
-pub(in crate::service::finalized_state) fn report_ironwood_recovery_tree(
-    finalized_tip: Height,
-    tree_tip: Option<Height>,
-) {
-    if let Some(tree_tip) = tree_tip {
-        metrics::gauge!("state.finalized.ironwood_recovery_tree.height").set(f64::from(tree_tip.0));
-        metrics::gauge!("state.finalized.ironwood_recovery_tree.blocks_behind")
-            .set(f64::from(finalized_tip.0.saturating_sub(tree_tip.0)));
-    }
-    metrics::gauge!("state.finalized.ironwood_recovery_tree.ready").set(
-        if tree_tip == Some(finalized_tip) {
-            1.0
-        } else {
-            0.0
-        },
     );
 }

@@ -432,18 +432,17 @@ fn a_read_only_database_without_the_column_families_has_no_tree() {
     let dir = TempDir::new().expect("a temporary directory is created");
     let config = with_recovery_trees(config_at(dir.path()));
     let network = Network::Mainnet;
-    let open_db = |column_families: Vec<&str>, read_only| {
-        ZakuraDb::new(
-            &config,
-            STATE_DATABASE_KIND,
-            &state_database_format_version_in_code(),
-            &network,
-            true,
-            column_families.into_iter().map(ToString::to_string),
-            read_only,
-        )
-        .expect("the database opens")
-    };
+    drop(create_db_without_the_tree(&config, &network));
+
+    let db = open_read_only(&config, &network);
+
+    assert_eq!(db.ironwood_recovery_tip(), None);
+    assert_eq!(db.ironwood_recovery_tree(Height(0)), None);
+}
+
+/// Creates a database like a version of the node that doesn't know the tree, which has no column
+/// families for it.
+pub(super) fn create_db_without_the_tree(config: &Config, network: &Network) -> ZakuraDb {
     let recovery_families = [
         IRONWOOD_RECOVERY_TREE,
         IRONWOOD_RECOVERY_ANCHORS,
@@ -454,15 +453,38 @@ fn a_read_only_database_without_the_column_families_has_no_tree() {
         .copied()
         .filter(|name| !recovery_families.contains(name))
         .collect();
-    let db = open_db(older, false);
+    let db = open_db(config, network, older, false);
     db.update_format_version_on_disk(&state_database_format_version_in_code())
         .expect("the test can write the version file");
-    drop(db);
+    db
+}
 
-    let db = open_db(STATE_COLUMN_FAMILIES_IN_CODE.to_vec(), true);
+/// Opens an existing database like a process that follows a running node.
+pub(super) fn open_read_only(config: &Config, network: &Network) -> ZakuraDb {
+    open_db(
+        config,
+        network,
+        STATE_COLUMN_FAMILIES_IN_CODE.to_vec(),
+        true,
+    )
+}
 
-    assert_eq!(db.ironwood_recovery_tip(), None);
-    assert_eq!(db.ironwood_recovery_tree(Height(0)), None);
+fn open_db(
+    config: &Config,
+    network: &Network,
+    column_families: Vec<&str>,
+    read_only: bool,
+) -> ZakuraDb {
+    ZakuraDb::new(
+        config,
+        STATE_DATABASE_KIND,
+        &state_database_format_version_in_code(),
+        network,
+        true,
+        column_families.into_iter().map(ToString::to_string),
+        read_only,
+    )
+    .expect("the database opens")
 }
 
 /// Copies the recovery tree of the `abandoned` chain to the database at `config`, as if a version

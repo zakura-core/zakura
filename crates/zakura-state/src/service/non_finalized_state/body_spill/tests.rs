@@ -105,6 +105,34 @@ fn a_partial_write_does_not_move_the_next_block() {
     }
 }
 
+/// Reading one transaction must find the same damage as reading the whole block.
+#[test]
+fn a_damaged_transaction_is_not_returned() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("a temporary directory can be created");
+    let block = vector_blocks()
+        .find(|block| block.view().transactions().len() > 1)
+        .expect("a test vector has several transactions");
+    let body = spill(&SpillStore::new(dir.path().to_owned()), &block);
+    let StoredBlockBody::Spilled(spilled) = body.snapshot() else {
+        panic!("the disk has space");
+    };
+
+    // The last bytes of these transactions are a number, so the damaged transaction still decodes.
+    let last_byte = spilled.record_range(1).end - 1;
+    let offset = spilled.block_offset + u64::try_from(last_byte).unwrap();
+    let mut byte = [0];
+    read_exact_at(&spilled.file, &mut byte, offset).expect("the bytes were written");
+    write_all_at(&spilled.file, &[!byte[0]], offset).expect("the disk has space");
+
+    assert!(spilled.read_transaction(0).is_err());
+    assert!(spilled.read_block().is_err());
+    let intact = spilled.read_transaction(1).expect("only one is damaged");
+    assert_eq!(intact.as_ref(), block.view().transactions().nth(1));
+    let past_the_end = block.view().transactions().len();
+    assert!(spilled.read_transaction(past_the_end).unwrap().is_none());
+}
+
 /// A chain doesn't update its note commitment trees for a block without shielded data, so every
 /// block that changes a tree must be marked, whatever the versions of its transactions.
 #[test]

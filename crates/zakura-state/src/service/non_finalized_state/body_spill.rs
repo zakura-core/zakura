@@ -17,6 +17,7 @@ use std::{
     collections::VecDeque,
     fs::File,
     io,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{mpsc, Arc, OnceLock, RwLock, Weak},
 };
@@ -25,6 +26,8 @@ use std::{
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
+
+use rayon::prelude::*;
 
 use zakura_chain::{
     block::Block,
@@ -35,6 +38,8 @@ use zakura_chain::{
     transaction::Transaction,
 };
 use zakura_node_services::block_memory::{BlockHandle, TransactionHandle};
+
+use crate::service::check::utxo::TRANSACTIONS_PER_TASK;
 
 #[cfg(test)]
 mod tests;
@@ -87,6 +92,27 @@ impl BlockShieldedNullifiers {
     }
 }
 
+/// Consecutive bytes of a spilled block that are read and checked together.
+#[derive(Debug)]
+struct SpillRecord {
+    /// The end of this record in the serialized block. It starts where the previous one ends.
+    end: u32,
+    checksum: u32,
+}
+
+impl SpillRecord {
+    fn check(&self, bytes: &[u8]) -> io::Result<()> {
+        if self.checksum == checksum(bytes) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the bytes of a spilled block don't match their checksum",
+            ))
+        }
+    }
+}
+
 /// Immutable flat-file descriptor for one spilled non-finalized block.
 ///
 /// Multiple reader threads concurrently call `FileExt::read_exact_at` (`pread`) on `file`
@@ -95,33 +121,33 @@ impl BlockShieldedNullifiers {
 pub(crate) struct SpilledBlockBody {
     file: Arc<File>,
     block_offset: u64,
-    block_len: u32,
-    /// Relative `(offset_within_block, byte_len)` for every transaction in the block,
-    /// enabling O(1) single-transaction `pread` (~8 KiB instead of 128 MiB).
-    tx_extents: Box<[(u32, u32)]>,
-    checksum: u64,
+    /// The header and the transaction count, then each transaction. So reading one transaction
+    /// (~8 KiB) doesn't read the rest of the block (128 MiB).
+    records: Box<[SpillRecord]>,
 }
 
 impl SpilledBlockBody {
     pub(crate) fn serialized_size(&self) -> usize {
-        self.block_len as usize
+        self.record_range(self.records.len() - 1).end
+    }
+
+    /// Returns the position of record `index` in the serialized block.
+    fn record_range(&self, index: usize) -> Range<usize> {
+        // `u32` fits in `usize` on every supported platform.
+        let end = |index: usize| self.records[index].end as usize;
+        index.checked_sub(1).map_or(0, end)..end(index)
     }
 
     /// Reads the exact consensus-serialized block bytes concurrently via lock-free `pread`,
-    /// verifying the 64-bit keyed BLAKE2b checksum.
+    /// and checks them.
     pub(crate) fn read_raw_block(&self) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; self.block_len as usize];
+        let mut buf = vec![0u8; self.serialized_size()];
         read_exact_at(&self.file, &mut buf, self.block_offset)?;
-        let actual = block_checksum(&buf);
-        if actual != self.checksum {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "non-finalized spill checksum mismatch: expected {:#018x}, got {actual:#018x}",
-                    self.checksum
-                ),
-            ));
-        }
+        self.records
+            .par_iter()
+            .enumerate()
+            .with_min_len(TRANSACTIONS_PER_TASK)
+            .try_for_each(|(index, record)| record.check(&buf[self.record_range(index)]))?;
         Ok(buf)
     }
 
@@ -132,18 +158,19 @@ impl SpilledBlockBody {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
-    /// Reads and decodes ONLY transaction `tx_index` via a single positioned `pread`,
+    /// Reads, checks and decodes ONLY transaction `tx_index` via a single positioned `pread`,
     /// avoiding reading or decoding the rest of a 32–128 MB block.
     pub(crate) fn read_transaction(&self, tx_index: usize) -> io::Result<Option<Transaction>> {
-        let Some(&(rel_off, tx_len)) = self.tx_extents.get(tx_index) else {
+        // The first record holds the header.
+        let index = tx_index + 1;
+        let Some(record) = self.records.get(index) else {
             return Ok(None);
         };
-        let mut buf = vec![0u8; tx_len as usize];
-        read_exact_at(
-            &self.file,
-            &mut buf,
-            self.block_offset.saturating_add(u64::from(rel_off)),
-        )?;
+        let range = self.record_range(index);
+        let mut buf = vec![0u8; range.len()];
+        // `usize` fits in `u64` on every supported platform.
+        read_exact_at(&self.file, &mut buf, self.block_offset + range.start as u64)?;
+        record.check(&buf)?;
         let tx = Transaction::zcash_deserialize(&buf[..])
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         Ok(Some(tx))
@@ -436,25 +463,22 @@ impl SpillWriter {
         block: &BlockHandle,
         scratch: &mut Vec<u8>,
     ) -> io::Result<SpilledBlockBody> {
-        let tx_extents = serialize_block_with_tx_extents(block, scratch)?;
-        let block_len = u32::try_from(scratch.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "block exceeds u32 length"))?;
-        let checksum = block_checksum(scratch);
+        let records = serialize_block(block, scratch)?;
+        // `usize` fits in `u64` on every supported platform.
+        let block_len = scratch.len() as u64;
 
-        let segment = self.segment_for(u64::from(block_len))?;
+        let segment = self.segment_for(block_len)?;
         let block_offset = segment.write_offset;
         // If this write fails part way, the next block overwrites its bytes, because
         // `write_offset` doesn't move. A restart discards every spill file, so no fsync is needed.
         write_all_at(&segment.file, scratch, block_offset)?;
-        segment.write_offset += u64::from(block_len);
+        segment.write_offset += block_len;
         segment.blocks += 1;
 
         Ok(SpilledBlockBody {
             file: Arc::clone(&segment.file),
             block_offset,
-            block_len,
-            tx_extents,
-            checksum,
+            records,
         })
     }
 
@@ -481,48 +505,45 @@ impl SpillWriter {
     }
 }
 
-/// Serializes `block` in Zcash wire format into `buf` while recording each transaction's exact
-/// `(relative_offset, byte_len)` inside the serialized byte buffer.
-fn serialize_block_with_tx_extents(
-    block: &BlockHandle,
-    buf: &mut Vec<u8>,
-) -> io::Result<Box<[(u32, u32)]>> {
+/// Serializes `block` in Zcash wire format into `buf`, and returns its records.
+fn serialize_block(block: &BlockHandle, buf: &mut Vec<u8>) -> io::Result<Box<[SpillRecord]>> {
     let view = block.view();
-    let tx_count = view.transactions().len();
-    let estimated = block.zcash_serialized_size();
     buf.clear();
-    if buf.capacity() < estimated {
-        buf.reserve(estimated - buf.capacity());
-    }
+    buf.reserve(block.zcash_serialized_size());
+    let mut records = Vec::with_capacity(1 + view.transactions().len());
+
     view.header().zcash_serialize(&mut *buf)?;
-    CompactSizeMessage::try_from(tx_count)
+    CompactSizeMessage::try_from(view.transactions().len())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
         .zcash_serialize(&mut *buf)?;
+    records.push(next_record(buf, 0)?);
 
-    let mut extents = Vec::with_capacity(tx_count);
     for tx in view.transactions() {
         let start = buf.len();
         tx.zcash_serialize(&mut *buf)?;
-        let len = buf.len() - start;
-        extents.push((
-            u32::try_from(start)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tx offset exceeds u32"))?,
-            u32::try_from(len)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tx len exceeds u32"))?,
-        ));
+        records.push(next_record(buf, start)?);
     }
-    Ok(extents.into_boxed_slice())
+    Ok(records.into_boxed_slice())
 }
 
-fn block_checksum(bytes: &[u8]) -> u64 {
+/// Returns the record of the bytes that `buf` gained since its length was `start`.
+fn next_record(buf: &[u8], start: usize) -> io::Result<SpillRecord> {
+    Ok(SpillRecord {
+        end: u32::try_from(buf.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "block exceeds u32 length"))?,
+        checksum: checksum(&buf[start..]),
+    })
+}
+
+fn checksum(bytes: &[u8]) -> u32 {
     let hash = blake2b_simd::Params::new()
-        .hash_length(8)
+        .hash_length(size_of::<u32>())
         .personal(SPILL_CHECKSUM_PERSONALIZATION)
         .hash(bytes);
-    u64::from_le_bytes(
+    u32::from_le_bytes(
         hash.as_bytes()
             .try_into()
-            .expect("hash length is fixed at 8 bytes"),
+            .expect("the hash has the length of the checksum"),
     )
 }
 

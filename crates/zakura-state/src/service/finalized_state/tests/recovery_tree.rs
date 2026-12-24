@@ -15,10 +15,12 @@ use super::{
     rollback::{config_at, open_unchecked_db},
 };
 use crate::{
+    constants::{state_database_format_version_in_code, STATE_DATABASE_KIND},
     request::CheckpointVerifiedBlock,
     service::finalized_state::{
         rollback_finalized_state, vct_fast_sync_fixture::VctFastSyncedChain, DiskWriteBatch,
-        FinalizedState, RollbackFinalizedStateOptions, ZakuraDb,
+        FinalizedState, RollbackFinalizedStateOptions, ZakuraDb, IRONWOOD_RECOVERY_ANCHORS,
+        IRONWOOD_RECOVERY_TIP, IRONWOOD_RECOVERY_TREE, STATE_COLUMN_FAMILIES_IN_CODE,
     },
     Config,
 };
@@ -282,44 +284,180 @@ fn a_tree_from_another_chain_is_replaced() {
     let config = with_recovery_trees(config_at(dir.path()));
     commit(&mut open(&config, &network), &chain.blocks[..1]);
 
-    // Copy the rows of the abandoned chain, as if only the blocks had been rolled back.
-    let mut other = open(&with_recovery_trees(Config::ephemeral()), &network);
-    commit(&mut other, &abandoned.blocks);
+    let tip = copy_abandoned_tree(&abandoned, &config);
     {
         let db = open_unchecked_db(&config, &network);
-        let mut batch = DiskWriteBatch::new();
-        for (height, tree) in other
-            .db
-            .ironwood_recovery_tree_cf()
-            .zs_items_in_range_ordered(..)
-        {
-            let _ = db
-                .ironwood_recovery_tree_cf()
-                .with_batch_for_writing(&mut batch)
-                .zs_insert(&height, &tree);
-            let _ = db
-                .ironwood_recovery_anchors_cf()
-                .with_batch_for_writing(&mut batch)
-                .zs_insert(&tree.root(), &height);
-        }
-        let tip = other
-            .db
-            .ironwood_recovery_tip_cf()
-            .zs_get(&())
-            .expect("the abandoned chain has a tree");
-        let _ = db
-            .ironwood_recovery_tip_cf()
-            .with_batch_for_writing(&mut batch)
-            .zs_insert(&(), &tip);
-        db.write_batch(batch)
-            .expect("writing the abandoned rows succeeds");
         assert_eq!(db.ironwood_recovery_tip(), None);
-        assert_eq!(db.ironwood_recovery_tree(tip.height), None);
+        assert_eq!(db.ironwood_recovery_tree(tip), None);
     }
 
     let mut state = open(&config, &network);
     commit(&mut state, &chain.blocks[1..]);
     assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+}
+
+/// A tree from another chain is not used either when this chain has grown past its last block.
+#[test]
+fn a_tree_from_another_chain_is_not_used_at_the_same_height() {
+    let _init_guard = zakura_test::init();
+    // The abandoned chain is two blocks shorter.
+    let abandoned = Fixture::with_ironwood_notes(&[2, 1]);
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    let activation = ironwood_activation(&network);
+    let shared = abandoned
+        .blocks
+        .iter()
+        .zip(&chain.blocks)
+        .take_while(|(abandoned, block)| abandoned.hash() == block.hash())
+        .count();
+    let fork = chain.blocks[shared - 1]
+        .coinbase_height()
+        .expect("every block has a height");
+    assert!(fork >= activation, "the chains share the first tree");
+
+    // A version that doesn't know the tree rolled the abandoned chain back, and then committed
+    // this chain up to the same height.
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let off = config_at(dir.path());
+    let on = with_recovery_trees(off.clone());
+    let same_height = index(abandoned.tip()) + 1;
+    commit(&mut open(&off, &network), &chain.blocks[..same_height]);
+    assert_eq!(copy_abandoned_tree(&abandoned, &off), abandoned.tip());
+
+    let mut state = open(&on, &network);
+    let assert_no_tree = |db: &ZakuraDb| {
+        assert_eq!(db.ironwood_recovery_tip(), None);
+        for height in (0..=chain.tip().0).map(Height) {
+            assert_eq!(db.ironwood_recovery_tree(height), None, "at {height:?}");
+        }
+    };
+    assert_ne!(stored_rows(&state.db), [0; 3]);
+    assert_no_tree(&state.db);
+    commit(&mut state, &chain.blocks[same_height..]);
+    assert_eq!(state.db.finalized_tip_height(), Some(chain.tip()));
+    assert_no_tree(&state.db);
+    drop(state);
+
+    // This version removes the abandoned rows, even the ones below the target.
+    roll_back(&on, &network, fork);
+    assert_eq!(stored_rows(&open(&on, &network).db), [0; 3]);
+
+    let below_activation = Height(activation.0 - 1);
+    roll_back(&on, &network, below_activation);
+    let mut state = open(&on, &network);
+    commit(&mut state, &chain.blocks[index(activation)..]);
+    assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+}
+
+/// A rollback keeps a tree that stopped at or below the target, and shortens one that stopped
+/// above it, even if the node no longer builds the tree.
+#[test]
+fn rollback_of_a_stopped_tree() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_with_a_late_first_note();
+    let network = chain.state.network();
+    // Stop after a block with notes, so that a shortened tree differs from the stopped one.
+    let stop = Height(chain.tip().0 - 2);
+
+    for target in [stop.0 + 1, stop.0, stop.0 - 1].map(Height) {
+        let dir = TempDir::new().expect("a temporary directory is created");
+        let off = config_at(dir.path());
+        let on = with_recovery_trees(off.clone());
+        commit(&mut open(&on, &network), &chain.blocks[..=index(stop)]);
+        commit(&mut open(&off, &network), &chain.blocks[index(stop) + 1..]);
+
+        roll_back(&off, &network, target);
+
+        let mut state = open(&on, &network);
+        let last = stop.min(target);
+        assert_eq!(state.db.finalized_tip_height(), Some(target));
+        assert_tree_matches_blocks(&state.db, &chain.blocks, last);
+
+        // The tree only continues if it holds the new tip.
+        commit(&mut state, &chain.blocks[index(target) + 1..]);
+        let last = if target > stop { stop } else { chain.tip() };
+        assert_tree_matches_blocks(&state.db, &chain.blocks, last);
+    }
+}
+
+/// A read-only node can open a database from a version that doesn't know the tree.
+#[test]
+fn a_read_only_database_without_the_column_families_has_no_tree() {
+    let _init_guard = zakura_test::init();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let config = with_recovery_trees(config_at(dir.path()));
+    let network = Network::Mainnet;
+    let open_db = |column_families: Vec<&str>, read_only| {
+        ZakuraDb::new(
+            &config,
+            STATE_DATABASE_KIND,
+            &state_database_format_version_in_code(),
+            &network,
+            true,
+            column_families.into_iter().map(ToString::to_string),
+            read_only,
+        )
+        .expect("the database opens")
+    };
+    let recovery_families = [
+        IRONWOOD_RECOVERY_TREE,
+        IRONWOOD_RECOVERY_ANCHORS,
+        IRONWOOD_RECOVERY_TIP,
+    ];
+    let older = STATE_COLUMN_FAMILIES_IN_CODE
+        .iter()
+        .copied()
+        .filter(|name| !recovery_families.contains(name))
+        .collect();
+    let db = open_db(older, false);
+    db.update_format_version_on_disk(&state_database_format_version_in_code())
+        .expect("the test can write the version file");
+    drop(db);
+
+    let db = open_db(STATE_COLUMN_FAMILIES_IN_CODE.to_vec(), true);
+
+    assert_eq!(db.ironwood_recovery_tip(), None);
+    assert_eq!(db.ironwood_recovery_tree(Height(0)), None);
+}
+
+/// Copies the recovery tree of the `abandoned` chain to the database at `config`, as if a version
+/// of the node that doesn't know the tree had rolled that chain back. Returns the last block of
+/// the tree.
+fn copy_abandoned_tree(abandoned: &Fixture, config: &Config) -> Height {
+    let network = abandoned.state.network();
+    let mut source = open(&with_recovery_trees(Config::ephemeral()), &network);
+    commit(&mut source, &abandoned.blocks);
+    let db = open_unchecked_db(config, &network);
+    let mut batch = DiskWriteBatch::new();
+
+    for (height, tree) in source
+        .db
+        .ironwood_recovery_tree_cf()
+        .zs_items_in_range_ordered(..)
+    {
+        let _ = db
+            .ironwood_recovery_tree_cf()
+            .with_batch_for_writing(&mut batch)
+            .zs_insert(&height, &tree);
+        let _ = db
+            .ironwood_recovery_anchors_cf()
+            .with_batch_for_writing(&mut batch)
+            .zs_insert(&tree.root(), &height);
+    }
+    let tip = source
+        .db
+        .ironwood_recovery_tip_cf()
+        .zs_get(&())
+        .expect("the abandoned chain has a tree");
+    let _ = db
+        .ironwood_recovery_tip_cf()
+        .with_batch_for_writing(&mut batch)
+        .zs_insert(&(), &tip);
+    db.write_batch(batch)
+        .expect("writing the abandoned rows succeeds");
+
+    tip.height
 }
 
 fn roll_back(config: &Config, network: &Network, target_height: Height) {

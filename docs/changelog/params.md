@@ -32,6 +32,7 @@ Keep entries **newest-first**. Each row records:
 
 | Parameter | Location | Old → New | PR | Why |
 | --- | --- | --- | --- | --- |
+| `[state] recovery_trees` | `crates/zakura-state/src/config.rs` | new → `false` | [#3112](https://github.com/zakura-core/zakura/pull/3112) | Builds the post-quantum recovery tree of the Ironwood pool. It is a prototype that no consensus rule uses, so operators opt in. |
 | `MAINNET_EOS_HEIGHT` | `crates/zakurad/src/components/sync/end_of_support.rs` | `3,728,739` → `3,752,904` | [#3095](https://github.com/zakura-core/zakura/pull/3095) | Extend Mainnet support to January 5, 2027. The first unsupported block, 3,752,905, projects to 19:00:20 UTC from Mainnet block 3,701,387 at 25-second target spacing. |
 | `[network.zakura.bpv1]` settings `compact_proposals` and `compact_reuse` | `crates/zakura-network/src/zakura/bpv1/config.rs` | new → both false | [#3050](https://github.com/zakura-core/zakura/pull/3050) | Operators can test proposals and local reconstruction independently. Dense metadata slowed receivers with empty pools in simulation. |
 | BPv1 compact proposal limit | `crates/zakura-network/src/zakura/bpv1/compact.rs` | new → 1,024 transactions after the coinbase | [#3050](https://github.com/zakura-core/zakura/pull/3050) | A receiver rebuilds a part only if it holds every transaction in it, so dense blocks gain little and carry the largest hints. |

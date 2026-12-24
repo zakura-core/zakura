@@ -182,8 +182,9 @@ competing chain, and drops the frontiers of the blocks that a reorg removes. The
 An operator can also remove finalized blocks, with `zakurad rollback-state`. A
 [rollback](../../crates/zakura-state/src/service/finalized_state/zakura_db/rollback.rs) to height `H`
 deletes the recovery roots and frontiers above `H`. The tree then continues from the last frontier at or
-below `H`. If there is none, the tree is unavailable until it is rebuilt. A closed tree keeps its final
-frontier unless `H` is below the block that the frontier follows.
+below `H`. If there is none, the tree is unavailable until it is rebuilt. A tree that had already stopped
+below `H` does not change, and stays stopped. A closed tree keeps its final frontier unless `H` is below
+the block that the frontier follows.
 
 | Node | How it gets the trees |
 | --- | --- |

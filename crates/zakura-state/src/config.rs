@@ -236,7 +236,10 @@ pub struct Config {
     /// would let their owners recover them if today's note commitment trees could be forged. See
     /// `docs/design/pq-recovery-trees.md`.
     ///
-    /// The tree starts when the pool activates. If this is set after that, the tree is not built.
+    /// The tree starts when the pool activates, and only grows if this is set for every block after
+    /// that. If this is set later, the tree is not built. If this is turned off while a block
+    /// commits, the tree stops at the block before it, and turning this on again does not
+    /// continue it.
     pub recovery_trees: bool,
 
     // Debug configs

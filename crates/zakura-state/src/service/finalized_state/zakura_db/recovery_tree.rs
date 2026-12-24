@@ -16,9 +16,7 @@ use zakura_chain::{
 };
 
 use crate::service::finalized_state::{
-    disk_db::{DiskWriteBatch, ReadDisk},
-    disk_format::shielded::RecoveryTreeTip,
-    zakura_db::ZakuraDb,
+    disk_db::DiskWriteBatch, disk_format::shielded::RecoveryTreeTip, zakura_db::ZakuraDb,
     TypedColumnFamily,
 };
 
@@ -31,6 +29,9 @@ pub type IronwoodRecoveryTreeCf<'cf> = TypedColumnFamily<'cf, Height, IronwoodRe
 
 /// The name of the column family with every root of the Ironwood recovery tree, and the first
 /// block that ended with it.
+///
+/// A root only counts while [`ZakuraDb::ironwood_recovery_tip`] returns its height or a later one.
+/// Otherwise it can belong to a block that is no longer in the chain.
 pub const IRONWOOD_RECOVERY_ANCHORS: &str = "ironwood_recovery_anchors";
 
 /// The type for reading Ironwood recovery anchors from the database.
@@ -70,6 +71,12 @@ impl ZakuraDb {
     /// Returns `None` if there is no tree, or if it holds a block that is no longer in the chain.
     /// That happens when a version of the node that doesn't know the tree rolls the chain back.
     pub fn ironwood_recovery_tip(&self) -> Option<Height> {
+        // A read-only database keeps the column families that it was written with, and versions
+        // that don't know the tree didn't create any for it.
+        if self.db.is_read_only_secondary() && self.db.cf_handle(IRONWOOD_RECOVERY_TIP).is_none() {
+            return None;
+        }
+
         let RecoveryTreeTip { height, hash } = self.ironwood_recovery_tip_cf().zs_get(&())?;
 
         (self.hash(height) == Some(hash)).then_some(height)
@@ -83,15 +90,15 @@ impl ZakuraDb {
         }
 
         // The first block of the tree always has a row, so there is no row only below it.
-        self.db
-            .zs_prev_key_value_back_from(&self.db.cf_handle(IRONWOOD_RECOVERY_TREE)?, &height)
-            .map(|(_changed_at, tree): (Height, _)| tree)
+        self.ironwood_recovery_tree_cf()
+            .zs_prev_key_value_back_from(&height)
+            .map(|(_changed_at, tree)| tree)
     }
 }
 
 impl DiskWriteBatch {
-    /// Adds the notes of the finalized `block` at `height` to the Ironwood recovery tree, if this
-    /// node builds it.
+    /// Adds the notes of the finalized `block`, which has this `height` and `hash`, to the Ironwood
+    /// recovery tree, if this node builds it.
     ///
     /// The tree starts at the activation of the pool. After that this does nothing unless the
     /// tree holds the previous block, so a gap is never skipped.
@@ -99,6 +106,7 @@ impl DiskWriteBatch {
         &mut self,
         zakura_db: &ZakuraDb,
         height: Height,
+        hash: block::Hash,
         block: &BlockRef,
     ) {
         let activation = NetworkUpgrade::Nu6_3.activation_height(&zakura_db.network());
@@ -126,7 +134,7 @@ impl DiskWriteBatch {
                 if is_first || added > 0 {
                     self.insert_ironwood_recovery_tree(zakura_db, height, &tree);
                 }
-                self.update_ironwood_recovery_tip(zakura_db, height, block.hash());
+                self.update_ironwood_recovery_tip(zakura_db, height, hash);
                 metrics::gauge!("state.finalized.ironwood_recovery_tree.height")
                     .set(f64::from(height.0));
             }

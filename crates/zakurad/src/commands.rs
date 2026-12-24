@@ -13,6 +13,7 @@ pub use self::{entry_point::EntryPoint, start::StartCmd};
 #[cfg(feature = "debug-commands")]
 use self::{
     audit_historical_treestates::AuditHistoricalTreestatesCmd,
+    build_recovery_trees::BuildRecoveryTreesCmd,
     verify_historical_treestates::VerifyHistoricalTreestatesCmd,
 };
 use self::{
@@ -24,6 +25,8 @@ pub mod start;
 
 #[cfg(feature = "debug-commands")]
 mod audit_historical_treestates;
+#[cfg(feature = "debug-commands")]
+mod build_recovery_trees;
 mod entry_point;
 mod generate;
 pub mod prune_state;
@@ -49,6 +52,10 @@ pub enum ZakuradCmd {
     /// Audit historical note commitment treestate serving in the state database
     #[cfg(feature = "debug-commands")]
     AuditHistoricalTreestates(AuditHistoricalTreestatesCmd),
+
+    /// Build the post-quantum recovery trees from the blocks in the state database
+    #[cfg(feature = "debug-commands")]
+    BuildRecoveryTrees(BuildRecoveryTreesCmd),
 
     /// Prove a historical subtree-root artifact against a note commitment frontier
     #[cfg(feature = "debug-commands")]
@@ -85,7 +92,9 @@ impl ZakuradCmd {
             // Utility commands that don't use server components
             Generate(_) | PruneState(_) | RollbackState(_) | TipHeight(_) => false,
             #[cfg(feature = "debug-commands")]
-            AuditHistoricalTreestates(_) | VerifyHistoricalTreestates(_) => false,
+            AuditHistoricalTreestates(_)
+            | BuildRecoveryTrees(_)
+            | VerifyHistoricalTreestates(_) => false,
         }
     }
 
@@ -101,7 +110,9 @@ impl ZakuradCmd {
             // Utility commands
             Generate(_) | PruneState(_) | RollbackState(_) | TipHeight(_) => false,
             #[cfg(feature = "debug-commands")]
-            AuditHistoricalTreestates(_) | VerifyHistoricalTreestates(_) => false,
+            AuditHistoricalTreestates(_)
+            | BuildRecoveryTrees(_)
+            | VerifyHistoricalTreestates(_) => false,
         }
     }
 
@@ -122,7 +133,9 @@ impl ZakuradCmd {
             // - needs to be read easily.
             Generate(_) | PruneState(_) | RollbackState(_) | TipHeight(_) => true,
             #[cfg(feature = "debug-commands")]
-            AuditHistoricalTreestates(_) | VerifyHistoricalTreestates(_) => true,
+            AuditHistoricalTreestates(_)
+            | BuildRecoveryTrees(_)
+            | VerifyHistoricalTreestates(_) => true,
 
             // Commands that generate informative logging output by default.
             Start(_) => false,
@@ -145,6 +158,8 @@ impl ZakuradCmd {
         match self {
             #[cfg(feature = "debug-commands")]
             AuditHistoricalTreestates(cmd) => cmd.run(&config),
+            #[cfg(feature = "debug-commands")]
+            BuildRecoveryTrees(cmd) => cmd.run(&config),
             Generate(cmd) => cmd.run(),
             PruneState(cmd) => cmd.run(&config),
             RollbackState(cmd) => cmd.run(&config),

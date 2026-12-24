@@ -10,8 +10,9 @@ use std::{fmt::Debug, marker::PhantomData};
 
 use halo2::pasta::group::ff::PrimeField;
 use incrementalmerkletree::{
-    frontier::{Frontier, FrontierError},
-    Hashable, Level, Position,
+    frontier::{CommitmentTree, Frontier, FrontierError},
+    witness::IncrementalWitness,
+    Hashable, Level, MerklePath, Position,
 };
 use thiserror::Error;
 
@@ -285,6 +286,12 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
         self.frontier.root()
     }
 
+    /// Starts to follow the Merkle path of the last note in the tree, if there is one.
+    pub fn witness_last(&self) -> Option<RecoveryWitness<P, DEPTH>> {
+        IncrementalWitness::from_tree(CommitmentTree::from_frontier(&self.frontier))
+            .map(|witness| RecoveryWitness { witness })
+    }
+
     /// Encodes the tree for storage.
     ///
     /// The encoding is the number of notes as a little-endian `u64`. If there are any, the last
@@ -327,5 +334,34 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
         )
         .map(|frontier| Self { frontier })
         .map_err(RecoveryTreeDecodeError::Frontier)
+    }
+}
+
+/// The Merkle path of one note in the recovery tree of the pool `P`, kept up to date as the tree
+/// grows.
+#[derive(Clone, Debug)]
+pub struct RecoveryWitness<P: RecoveryPool, const DEPTH: u8> {
+    witness: IncrementalWitness<Node<P>, DEPTH>,
+}
+
+impl<P: RecoveryPool, const DEPTH: u8> RecoveryWitness<P, DEPTH> {
+    /// Updates the path for `leaves`, which the caller just appended to the tree.
+    ///
+    /// # Panics
+    ///
+    /// If the leaves don't fit in the tree. Appending them to the tree would have failed first.
+    pub fn append(&mut self, leaves: &[P::Leaf]) {
+        for leaf in leaves {
+            self.witness
+                .append(Node::leaf(leaf))
+                .expect("the caller already appended these leaves to a tree of the same depth");
+        }
+    }
+
+    /// Returns the path from the note to the current root of the tree.
+    pub fn path(&self) -> MerklePath<Node<P>, DEPTH> {
+        self.witness
+            .path()
+            .expect("the witness has a leaf because it was made from a tree that is not empty")
     }
 }

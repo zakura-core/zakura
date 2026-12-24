@@ -87,7 +87,8 @@ sprout = ["zakura-consensus/sprout"]
 
 # Subcommands for developers and release pipelines that node operators don't need, so release
 # binaries don't carry them. Currently `audit-historical-treestates` and
-# `verify-historical-treestates`, which check historical treestate serving and artifacts.
+# `verify-historical-treestates`, which check historical treestate serving and artifacts, and
+# `build-recovery-trees`, which builds the post-quantum recovery trees from stored blocks.
 debug-commands = []
 
 # The indexer gRPC server, started when `rpc.indexer_listen_addr` is configured
@@ -318,3 +319,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_
 name = "mempool_eviction"
 harness = false
 required-features = ["mempool-bench"]
+
+[[test]]
+name = "build_recovery_trees"
+required-features = ["debug-commands"]

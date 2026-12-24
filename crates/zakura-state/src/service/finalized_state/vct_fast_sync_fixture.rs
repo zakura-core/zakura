@@ -410,7 +410,10 @@ impl VctFastSyncedChain {
 
 /// Draws a deterministic chain of blocks whose note commitments are internally consistent, so
 /// the legacy commit path produces the trees a fast-synced node must reproduce.
-fn generate_valid_commitment_chain(network: &Network, block_count: usize) -> Vec<Arc<Block>> {
+pub(super) fn generate_valid_commitment_chain(
+    network: &Network,
+    block_count: usize,
+) -> Vec<Arc<Block>> {
     let strategy =
         LedgerState::genesis_strategy(Some(network.clone()), None::<NetworkUpgrade>, None, false)
             .prop_flat_map(move |ledger| {

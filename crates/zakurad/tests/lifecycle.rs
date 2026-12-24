@@ -1182,6 +1182,7 @@ fn help_and_version_are_printed() {
     if cfg!(feature = "debug-commands") {
         subcommands.extend([
             "audit-historical-treestates",
+            "build-recovery-trees",
             "verify-historical-treestates",
         ]);
     }
@@ -1238,6 +1239,7 @@ fn debug_commands_need_their_feature() {
 
     for subcommand in [
         "audit-historical-treestates",
+        "build-recovery-trees",
         "verify-historical-treestates",
     ] {
         scratch

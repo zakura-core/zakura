@@ -280,6 +280,30 @@ fn ironwood_leaves_match_serialized_actions() {
     );
 }
 
+/// The path of every note leads to the root, at every later size of the tree.
+#[test]
+fn witnesses_follow_the_root_as_the_tree_grows() {
+    let leaves: Vec<_> = (0..8).map(|byte| [byte; IRONWOOD_LEAF_LEN]).collect();
+    let mut tree = RecoveryTree::<Ironwood, 3>::default();
+    let mut witnesses = Vec::new();
+    assert!(tree.witness_last().is_none(), "an empty tree has no notes");
+
+    for leaf in leaves.chunks(1) {
+        tree.append(leaf).expect("eight leaves fit");
+        for witness in &mut witnesses {
+            RecoveryWitness::append(witness, leaf);
+        }
+        witnesses.push(tree.witness_last().expect("the tree has a leaf"));
+
+        for (position, (witness, leaf)) in witnesses.iter().zip(&leaves).enumerate() {
+            let path = witness.path();
+            assert_eq!(u64::from(path.position()), position as u64);
+            assert_eq!(path.path_elems().len(), 3);
+            assert_eq!(path.root(Node::leaf(leaf)), tree.root());
+        }
+    }
+}
+
 #[test]
 fn full_tree_rejects_notes_and_stays_unchanged() {
     let leaf = |byte| [byte; IRONWOOD_LEAF_LEN];

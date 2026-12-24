@@ -8,7 +8,9 @@ use std::{
     ops::{Deref, DerefMut, RangeBounds, RangeInclusive},
     sync::Arc,
 };
-use zakura_node_services::block_memory::TransactionHandle;
+use zakura_node_services::{
+    block_memory::TransactionHandle, shared_map::PARTITIONS as SHARED_MAP_PARTITIONS,
+};
 
 use chrono::{DateTime, Utc};
 use tracing::instrument;
@@ -46,7 +48,7 @@ use self::{
     height_map::HeightMap,
     index::{AddressBlockTransfers, AddressKey, BlockTransparentTransfers},
 };
-use super::{shared_map::PARTITIONS as SHARED_MAP_PARTITIONS, SharedMap};
+use super::SharedMap;
 
 /// The `tx_loc_by_hash` and `spent_utxos` partitions swept for each finalized root block.
 ///

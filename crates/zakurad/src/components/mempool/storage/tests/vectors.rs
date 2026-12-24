@@ -14,6 +14,7 @@ use zakura_chain::{
 };
 
 use zakura_chain::transparent;
+use zakura_node_services::shared_map::SharedMap;
 
 use crate::components::mempool::storage::*;
 
@@ -895,8 +896,8 @@ fn mempool_removes_dependent_transactions() -> Result<()> {
     };
 
     let mut fake_spent_outpoints: Vec<OutPoint> = Vec::new();
-    let mut expected_transaction_dependencies = HashMap::new();
-    let mut expected_transaction_dependents = HashMap::new();
+    let mut expected_transaction_dependencies = SharedMap::default();
+    let mut expected_transaction_dependents = SharedMap::default();
     for unmined_tx in unmined_txs_with_transparent_outputs() {
         let tx_id = unmined_tx.transaction.id().mined_id();
         let num_outputs = unmined_tx.transaction.transaction().outputs().len();

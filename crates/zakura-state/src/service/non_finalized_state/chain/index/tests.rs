@@ -15,9 +15,11 @@ use zakura_chain::{
     value_balance::ValueBalance,
 };
 
+use zakura_node_services::shared_map::PARTITIONS;
+
 use crate::{
-    arbitrary::Prepare, service::non_finalized_state::shared_map::PARTITIONS,
-    tests::FakeChainHelper, ContextuallyVerifiedBlock, OutputLocation, TransactionLocation,
+    arbitrary::Prepare, tests::FakeChainHelper, ContextuallyVerifiedBlock, OutputLocation,
+    TransactionLocation,
 };
 
 use super::{

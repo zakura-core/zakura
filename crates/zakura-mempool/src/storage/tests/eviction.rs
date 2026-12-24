@@ -11,10 +11,10 @@ use zakura_chain::{
     },
     transparent::{self, OutPoint},
 };
+use zakura_node_services::shared_map::SharedMap;
 
 use super::{MempoolError, Storage};
 use crate::storage::{
-    eviction_cost::EvictionCost,
     fixtures::TxFactory,
     verified_set::{MAX_MEMPOOL_ANCESTORS, MAX_MEMPOOL_PACKAGE_TRANSACTIONS},
     *,
@@ -998,7 +998,7 @@ fn reference_eviction(
     let dependents = storage.verified.transaction_dependencies().dependents();
 
     let walk = |start: transaction::Hash,
-                edges: &HashMap<transaction::Hash, HashSet<transaction::Hash>>,
+                edges: &SharedMap<transaction::Hash, HashSet<transaction::Hash>>,
                 skip: &HashSet<transaction::Hash>| {
         let mut found = HashSet::new();
         let mut pending = vec![start];
@@ -1022,8 +1022,8 @@ fn reference_eviction(
         return Err(SameEffectsTipRejectionError::TooManyAncestors.into());
     }
     let mut connected = dependencies.clone();
-    for (&parent, children) in dependents {
-        connected.entry(parent).or_default().extend(children);
+    for (&parent, children) in dependents.iter() {
+        connected.get_mut_or_default(parent).extend(children);
     }
     let mut group = HashSet::new();
     for &parent in parents {

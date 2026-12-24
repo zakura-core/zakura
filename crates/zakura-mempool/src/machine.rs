@@ -831,14 +831,13 @@ impl<E: VerifyError> MempoolState<E> {
             last_change,
             changes,
             |id| self.storage.transactions().get(id),
-            self.storage.mining_order().collect(),
             self.storage.transaction_dependencies().clone(),
         )
     }
 
-    /// Updates the published snapshot slot in place when no reader holds the
-    /// previous [`Arc<PoolSnapshot>`], or copy-on-writes via [`Arc::make_mut`]
-    /// when a reader does.
+    /// Applies `changes` to the published snapshot in `slot`. A reader that
+    /// holds the previous one keeps it as it was. See
+    /// [`PoolSnapshot::apply_changes`].
     pub(crate) fn update_snapshot(
         &self,
         slot: &mut Option<Arc<PoolSnapshot>>,
@@ -856,7 +855,6 @@ impl<E: VerifyError> MempoolState<E> {
                     last_change,
                     changes,
                     |id| self.storage.transactions().get(id),
-                    self.storage.mining_order().collect(),
                     self.storage.transaction_dependencies().clone(),
                 );
             }
@@ -979,7 +977,8 @@ impl<E: VerifyError> MempoolState<E> {
         if self.active {
             assert!(
                 snapshot
-                    .transactions()
+                    .transactions_by_mining_priority()
+                    .into_iter()
                     .eq(self.storage.mining_transactions()),
                 "a snapshot holds the storage's mining transactions, in mining order, with their stamps"
             );

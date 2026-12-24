@@ -32,7 +32,6 @@ use crate::{
 mod backup;
 mod chain;
 mod proposal_results;
-mod shared_map;
 
 #[cfg(test)]
 pub(crate) use backup::MIN_DURATION_BETWEEN_BACKUP_UPDATES;
@@ -50,7 +49,7 @@ pub use chain::{
 };
 pub(crate) use chain::{Chain, SpendingTransactionId};
 use proposal_results::{NotPrepared, PreparedProposal, ProposalResults};
-pub(crate) use shared_map::SharedMap;
+pub(crate) use zakura_node_services::shared_map::SharedMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ContextualMetrics {

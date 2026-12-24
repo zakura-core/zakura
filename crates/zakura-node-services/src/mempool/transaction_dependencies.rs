@@ -1,10 +1,14 @@
 //! Representation of mempool transactions' dependencies on other transactions in the mempool.
 
-use zakura_rt::collections::{HashMap, HashSet};
+use zakura_rt::collections::HashSet;
 
 use zakura_chain::{transaction, transparent};
 
+use crate::shared_map::SharedMap;
+
 /// Representation of mempool transactions' dependencies on other transactions in the mempool.
+///
+/// Every published pool snapshot holds a clone, so the maps share what a change leaves alone.
 #[derive(Default, Debug, Clone)]
 pub struct TransactionDependencies {
     /// Lists of mempool transaction ids that create UTXOs spent by
@@ -18,12 +22,12 @@ pub struct TransactionDependencies {
     /// been committed to the best chain. Dependencies that have been committed onto side chains, or
     /// which are in the verification pipeline but have not yet been committed to the best chain,
     /// are not removed here unless and until they arrive in the best chain, and the mempool is polled.
-    dependencies: HashMap<transaction::Hash, HashSet<transaction::Hash>>,
+    dependencies: SharedMap<transaction::Hash, HashSet<transaction::Hash>>,
 
     /// Lists of transaction ids in the mempool that spend UTXOs created
     /// by a transaction in the mempool, e.g. tx1 -> set(tx2, tx3, tx4) where
     /// tx2, tx3, and tx4 spend outputs created by tx1.
-    dependents: HashMap<transaction::Hash, HashSet<transaction::Hash>>,
+    dependents: SharedMap<transaction::Hash, HashSet<transaction::Hash>>,
 }
 
 impl TransactionDependencies {
@@ -44,8 +48,7 @@ impl TransactionDependencies {
     ) {
         for &spent_mempool_outpoint in &spent_mempool_outpoints {
             self.dependents
-                .entry(spent_mempool_outpoint.hash)
-                .or_default()
+                .get_mut_or_default(spent_mempool_outpoint.hash)
                 .insert(dependent);
         }
 
@@ -129,17 +132,16 @@ impl TransactionDependencies {
 
     /// Clear the maps of transaction dependencies.
     pub fn clear(&mut self) {
-        self.dependencies.clear();
-        self.dependents.clear();
+        *self = Self::default();
     }
 
     /// Returns the map of transaction's dependencies
-    pub fn dependencies(&self) -> &HashMap<transaction::Hash, HashSet<transaction::Hash>> {
+    pub fn dependencies(&self) -> &SharedMap<transaction::Hash, HashSet<transaction::Hash>> {
         &self.dependencies
     }
 
     /// Returns the map of transaction's dependents
-    pub fn dependents(&self) -> &HashMap<transaction::Hash, HashSet<transaction::Hash>> {
+    pub fn dependents(&self) -> &SharedMap<transaction::Hash, HashSet<transaction::Hash>> {
         &self.dependents
     }
 }

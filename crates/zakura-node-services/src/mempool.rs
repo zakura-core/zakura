@@ -13,6 +13,7 @@ use zakura_chain::{
 
 use crate::BoxError;
 
+mod eviction_cost;
 mod gossip;
 mod mempool_change;
 pub mod port;
@@ -20,6 +21,7 @@ mod service_trait;
 mod transaction_dependencies;
 
 pub use self::{
+    eviction_cost::EvictionCost,
     gossip::Gossip,
     mempool_change::{MempoolChange, MempoolChangeKind, MempoolTxSubscriber},
     service_trait::MempoolService,

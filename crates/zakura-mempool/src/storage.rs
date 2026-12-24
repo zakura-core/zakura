@@ -39,7 +39,7 @@ use zakura_chain::{
     },
     transparent,
 };
-use zakura_node_services::mempool::{port::RemovalReason, TransactionDependencies};
+use zakura_node_services::mempool::{port::RemovalReason, EvictionCost, TransactionDependencies};
 use zcash_script::solver;
 
 use self::{eviction_list::EvictionList, verified_set::VerifiedSet};
@@ -55,7 +55,6 @@ use proptest_derive::Arbitrary;
 #[cfg(test)]
 pub mod tests;
 
-mod eviction_cost;
 mod eviction_list;
 #[cfg(test)]
 mod fixtures;
@@ -420,7 +419,7 @@ impl<E: Clone> Storage<E> {
     /// If the transaction does not fit under the mempool cost limit, the mempool evicts its
     /// cheapest packages first. See [`VerifiedSet::select_eviction_victims`]. The mempool admits
     /// the transaction only if its own eviction cost is at least the highest victim's plus an
-    /// increment. See [`exceeds_by_increment`](eviction_cost::EvictionCost::exceeds_by_increment).
+    /// increment. See [`EvictionCost::exceeds_by_increment`].
     /// Otherwise it rejects the transaction as
     /// [`ExactTipRejectionError::BelowEvictionCost`], and the mempool does not change.
     ///
@@ -556,7 +555,7 @@ impl<E: Clone> Storage<E> {
         let Some(cheapest) = self.verified.cheapest_eviction_score() else {
             return false;
         };
-        let incoming = eviction_cost::EvictionCost::new(fee, cost);
+        let incoming = EvictionCost::new(fee, cost);
         if incoming.exceeds_by_increment(cheapest) {
             return false;
         }

@@ -11,9 +11,9 @@ use zakura_chain::{
     transaction::{self, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
     transparent,
 };
-use zakura_node_services::mempool::{port::RemovalReason, TransactionDependencies};
+use zakura_node_services::mempool::{port::RemovalReason, EvictionCost, TransactionDependencies};
 
-use super::{eviction_cost::EvictionCost, SameEffectsTipRejectionError};
+use super::SameEffectsTipRejectionError;
 
 /// The most transactions in a connected group of unconfirmed dependencies.
 ///

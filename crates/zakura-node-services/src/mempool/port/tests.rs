@@ -431,7 +431,6 @@ fn a_snapshot_after_changes_matches_one_built_from_scratch() {
         ChangeSeq(5),
         &changes,
         |id| pool.iter().find(|tx| mined(tx) == *id),
-        vec![mined(&c), mined(&b)],
         TransactionDependencies::default(),
     );
 
@@ -441,7 +440,10 @@ fn a_snapshot_after_changes_matches_one_built_from_scratch() {
         vec![c.clone(), b.clone()],
         TransactionDependencies::default(),
     );
-    assert!(after.transactions().eq(fresh.transactions()));
+    assert_eq!(
+        after.transactions_by_mining_priority(),
+        fresh.transactions_by_mining_priority()
+    );
     for (n, tx) in [(1, &a), (2, &b), (3, &c), (4, &d)] {
         assert_eq!(after.spends(&outpoint(n)), fresh.spends(&outpoint(n)));
         assert_eq!(after.transaction(&mined(tx)), fresh.transaction(&mined(tx)));
@@ -481,7 +483,6 @@ fn a_spender_replaced_in_one_step_keeps_its_outpoint_spent() {
             ChangeSeq(3),
             &changes,
             |id| (mined(&b) == *id).then_some(&b),
-            vec![mined(&b)],
             TransactionDependencies::default(),
         );
         assert!(after.spends(&outpoint(1)), "b still spends the outpoint");
@@ -526,7 +527,6 @@ fn publish_batches_in_place_reuses_unshared_snapshot_and_cows_for_readers() {
                 last_change,
                 &[Change::Added(b.transaction.id())],
                 |id| pool_ab.iter().find(|tx| mined(tx) == *id),
-                vec![mined(&a), mined(&b)],
                 TransactionDependencies::default(),
             );
         },
@@ -556,7 +556,6 @@ fn publish_batches_in_place_reuses_unshared_snapshot_and_cows_for_readers() {
             last_change,
             &changes,
             |id| pool_bc.iter().find(|tx| mined(tx) == *id),
-            vec![mined(&b), mined(&c)],
             TransactionDependencies::default(),
         );
     });

@@ -420,7 +420,11 @@ async fn answer(
             None => return Err(OutputNotInPool.into()),
         },
         Request::FullTransactions => Response::FullTransactions {
-            transactions: snapshot.transactions().cloned().collect(),
+            transactions: snapshot
+                .transactions_by_mining_priority()
+                .into_iter()
+                .cloned()
+                .collect(),
             transaction_dependencies: snapshot.dependencies.clone(),
             last_seen_tip_hash: snapshot.tip.hash,
         },

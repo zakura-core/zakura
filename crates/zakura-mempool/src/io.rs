@@ -560,9 +560,8 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
     }
 
     /// Publishes the batches, and one snapshot after them, when a batch
-    /// changed anything or the snapshot's tip or state would differ. A
-    /// snapshot copies the pool's indexes, so steps that changed
-    /// nothing a reader sees publish nothing.
+    /// changed anything or the snapshot's tip or state would differ. Steps
+    /// that changed nothing a reader sees publish nothing.
     ///
     /// Batches with no changes are published too when anything is, so the
     /// log's batch numbers stay one per input.
@@ -576,9 +575,8 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
         }
         self.published = Some(now);
         let machine = &self.machine;
-        // Every change to what the pool holds is logged, so updating the last
-        // snapshot in place (or copy-on-write when a reader holds it) matches
-        // the pool now without cloning the full index maps on every admission.
+        // Every change to what the pool holds is logged, so the last snapshot
+        // with these changes matches the pool now.
         let changes: Vec<_> = batches.iter().flatten().copied().collect();
         self.inbox
             .publish_batches_in_place(batches, |slot, last_change| {

@@ -182,9 +182,9 @@ competing chain, and drops the frontiers of the blocks that a reorg removes. The
 An operator can also remove finalized blocks, with `zakurad rollback-state`. A
 [rollback](../../crates/zakura-state/src/service/finalized_state/zakura_db/rollback.rs) to height `H`
 deletes the recovery roots and frontiers above `H`. The tree then continues from the last frontier at or
-below `H`. If there is none, the tree is unavailable until it is rebuilt. A tree that had already stopped
-below `H` does not change, and stays stopped. A closed tree keeps its final frontier unless `H` is below
-the block that the frontier follows.
+below `H`. If there is none, the node builds the tree again from its stored blocks. A tree that had already
+stopped below `H` does not change, and the node adds the blocks that it misses. A closed tree keeps its
+final frontier unless `H` is below the block that the frontier follows.
 
 | Node | How it gets the trees |
 | --- | --- |
@@ -192,7 +192,20 @@ the block that the frontier follows.
 | Has the block bodies | Replays them in the background, then hands over to the block writer |
 | Pruned the block bodies | Imports a frontier, then replays the bodies after it |
 
-A replay needs every body that it has not read yet, so pruning must not overtake it.
+The background replay and the block writer never add to the finalized tree at the same time. The replay
+starts with the node, and only if more than 100 finalized blocks are missing. It saves its progress with
+every 100 blocks, and a restart continues from there. While it runs, the block writer commits blocks
+without adding them. When 100 blocks are left, the replay ends for good. With the next block that it
+finalizes, the block writer adds those blocks too, in the same transaction. Then it gives every
+non-finalized chain its frontiers, by replaying the few blocks of that chain.
+
+A replay needs every body that it has not read yet, so pruning must not overtake it. While the replay
+runs, the node does not prune a block that the replay still needs. This does not help a pruned node that
+is still in checkpoint sync, because there it never stores the bodies of old blocks. Such a node must
+build the trees from the start.
+
+Metrics show the last block that the finalized tree holds, how many finalized blocks it is behind, and
+whether it is ready, which means that it holds the finalized tip.
 
 **A recovery tree never affects whether a block is valid.** If a block does not fit in a tree, or its body
 is missing during a build, that tree stops at the previous block and the node reports it as unavailable.

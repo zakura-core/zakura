@@ -22,6 +22,7 @@ use std::{
     },
 };
 
+use recovery_tree_backfill::RecoveryTreeBackfill;
 use zakura_chain::{
     block, ironwood, orchard,
     parallel::tree::NoteCommitmentTrees,
@@ -83,6 +84,7 @@ pub(crate) mod commitment_aux_verify;
 mod disk_db;
 mod disk_format;
 pub(super) mod header_chain;
+mod recovery_tree_backfill;
 mod recovery_tree_build;
 mod shielded_pool_freeze;
 pub(crate) mod static_file;
@@ -348,6 +350,11 @@ pub struct FinalizedState {
     /// this clone's database handle closes.
     static_file_mover: Arc<StaticFileMover>,
 
+    /// Adds stored blocks to the Ironwood recovery tree, until the block writer can.
+    ///
+    /// Declared before `db` for the same reason.
+    recovery_tree_backfill: Arc<RecoveryTreeBackfill>,
+
     /// The underlying database.
     ///
     /// `rocksdb` allows reads and writes via a shared reference,
@@ -459,11 +466,12 @@ impl FinalizedState {
             .zip(db.finalized_tip_height())
             .is_some_and(|(last_checkpoint_height, tip)| tip < last_checkpoint_height);
 
-        let new_state = Self {
+        let mut new_state = Self {
             debug_stop_at_height: config.debug_stop_at_height.map(block::Height),
             checkpoint_raw_tx_retention_start: None,
             checkpoint_raw_tx_archive_backlog: Arc::new(AtomicBool::new(false)),
             static_file_mover: Arc::default(),
+            recovery_tree_backfill: Arc::default(),
             db,
             vct: VctCommitState::new(vct, is_vct_sync_below_last_checkpoint),
         };
@@ -539,6 +547,7 @@ impl FinalizedState {
         // database's history, without waiting for the next block commit.
         if !read_only {
             new_state.static_file_mover.notify(&new_state.db);
+            new_state.recovery_tree_backfill = Arc::new(RecoveryTreeBackfill::start(&new_state.db));
         }
 
         Ok(new_state)
@@ -640,8 +649,10 @@ impl FinalizedState {
         // checkpoint blocks within the retention window): keep raw transactions
         // and run ordinary online pruning.
         match ZakuraDb::prune_height_range(height, pruning.tx_retention, lowest_retained) {
-            Some((from, until)) => RetentionPlan::Prune { from, until },
-            None => RetentionPlan::Store,
+            Some((from, until)) if !self.db.recovery_tree_needs_blocks_below(until) => {
+                RetentionPlan::Prune { from, until }
+            }
+            _ => RetentionPlan::Store,
         }
     }
 

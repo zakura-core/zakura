@@ -51,7 +51,12 @@ impl Fixture {
     /// Generates a chain with a few blocks after the activation of the Ironwood pool that have no
     /// Ironwood notes, and then a block for each of `note_counts` with that many notes.
     pub(super) fn with_ironwood_notes(note_counts: &[usize]) -> Self {
-        Self::generate_chain(&Config::ephemeral(), 16, note_counts)
+        Self::with_blocks_before_notes(16, note_counts)
+    }
+
+    /// Like [`Self::with_ironwood_notes`], with `generated` blocks after genesis before those.
+    pub(super) fn with_blocks_before_notes(generated: usize, note_counts: &[usize]) -> Self {
+        Self::generate_chain(&Config::ephemeral(), generated, note_counts)
     }
 
     fn generate_chain(config: &Config, blocks_without_notes: usize, note_counts: &[usize]) -> Self {

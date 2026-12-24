@@ -9,7 +9,10 @@
 //! [`crate::constants::state_database_format_version_in_code()`] must be incremented
 //! each time the database format (column, serialization, etc) changes.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use crate::service::finalized_state::disk_format::upgrade::cancel_channel;
 use semver::Version;
@@ -26,6 +29,7 @@ use crate::{
             upgrade::{DbFormatChange, DbFormatChangeThreadHandle},
         },
         static_file::{blocks_per_file, StaticFiles, STATIC_FILE_DIR},
+        zakura_db::recovery_tree::RecoveryTreeOwner,
     },
     write_database_format_version_to_disk, BoxError, Config, StateInitError,
 };
@@ -155,6 +159,9 @@ pub struct ZakuraDb {
 
     /// Finalized transaction bodies moved out of `tx_by_loc`, see [`static_file`].
     static_files: Arc<StaticFiles>,
+
+    /// Who adds blocks to the stored Ironwood recovery tree.
+    recovery_tree_owner: Arc<Mutex<RecoveryTreeOwner>>,
 }
 
 impl ZakuraDb {
@@ -280,6 +287,7 @@ impl ZakuraDb {
             format_change_handle: None,
             db: disk_db,
             static_files: Arc::new(static_files),
+            recovery_tree_owner: Arc::default(),
         };
 
         // Like reth, check the static files against the database before anything

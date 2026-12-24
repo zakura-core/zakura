@@ -6,17 +6,25 @@
 //!
 //! The tree is never needed to commit a block. If it can't follow the chain it stops at the last
 //! block that it holds, and blocks keep committing without it.
+//!
+//! The block writer adds each block in the same write as the block. On a node that is far past the
+//! last block in the tree, a background task adds the stored blocks first, see
+//! [`recovery_tree_backfill`](crate::service::finalized_state::recovery_tree_backfill).
 
 use std::ops::Bound::{Excluded, Unbounded};
 
 use zakura_chain::{
     block::{self, BlockRef, Height},
     parameters::NetworkUpgrade,
-    recovery_tree::{Ironwood, IronwoodRecoveryTree, Node},
+    recovery_tree::{Ironwood, IronwoodRecoveryTree, Node, RecoveryPool},
+    shielded_pool::ShieldedPool,
 };
 
 use crate::service::finalized_state::{
-    disk_db::DiskWriteBatch, disk_format::shielded::RecoveryTreeTip, zakura_db::ZakuraDb,
+    disk_db::DiskWriteBatch,
+    disk_format::shielded::RecoveryTreeTip,
+    recovery_tree_build::{stored_blocks, RecoveryTreeBuildError},
+    zakura_db::ZakuraDb,
     TypedColumnFamily,
 };
 
@@ -43,6 +51,22 @@ pub const IRONWOOD_RECOVERY_TIP: &str = "ironwood_recovery_tip";
 /// The type for reading the last block in the Ironwood recovery tree from the database.
 pub type IronwoodRecoveryTipCf<'cf> = TypedColumnFamily<'cf, (), RecoveryTreeTip>;
 
+/// Who adds blocks to the stored Ironwood recovery tree.
+///
+/// There is never more than one, so that a block is never added twice or left out.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::service::finalized_state) enum RecoveryTreeOwner {
+    /// The block writer, in the same write as each block.
+    #[default]
+    BlockWriter,
+
+    /// The background task that adds the blocks which were stored before.
+    Backfill,
+
+    /// Nobody, because a block could not be added. The node tries again when it restarts.
+    Stopped,
+}
+
 impl ZakuraDb {
     // Column family convenience methods
 
@@ -62,6 +86,50 @@ impl ZakuraDb {
     pub(crate) fn ironwood_recovery_tip_cf(&self) -> IronwoodRecoveryTipCf<'_> {
         IronwoodRecoveryTipCf::new(&self.db, IRONWOOD_RECOVERY_TIP)
             .expect("column family was created when database was created")
+    }
+
+    // Configuration and ownership
+
+    /// Returns the first block of the Ironwood recovery tree, which is the activation of the pool,
+    /// or `None` if this node does not build the tree.
+    pub(crate) fn ironwood_recovery_start(&self) -> Option<Height> {
+        self.config()
+            .recovery_trees
+            .then(|| NetworkUpgrade::Nu6_3.activation_height(&self.network()))
+            .flatten()
+    }
+
+    /// Returns who adds blocks to the stored Ironwood recovery tree.
+    pub(in crate::service::finalized_state) fn recovery_tree_owner(&self) -> RecoveryTreeOwner {
+        *self
+            .recovery_tree_owner
+            .lock()
+            .expect("the lock is only held to copy a value, which can't panic")
+    }
+
+    /// Hands the stored Ironwood recovery tree over to `owner`.
+    ///
+    /// Only the current owner can call this, after its last write to the tree.
+    pub(in crate::service::finalized_state) fn set_recovery_tree_owner(
+        &self,
+        owner: RecoveryTreeOwner,
+    ) {
+        *self
+            .recovery_tree_owner
+            .lock()
+            .expect("the lock is only held to copy a value, which can't panic") = owner;
+    }
+
+    /// Returns whether a running backfill of the Ironwood recovery tree has yet to read a block
+    /// below `height`, which must not be pruned before that.
+    pub(in crate::service::finalized_state) fn recovery_tree_needs_blocks_below(
+        &self,
+        height: Height,
+    ) -> bool {
+        self.recovery_tree_owner() == RecoveryTreeOwner::Backfill
+            && self
+                .ironwood_recovery_tip()
+                .is_none_or(|tip| tip.0 + 1 < height.0)
     }
 
     // Read methods
@@ -98,10 +166,10 @@ impl ZakuraDb {
 
 impl DiskWriteBatch {
     /// Adds the notes of the finalized `block`, which has this `height` and `hash`, to the Ironwood
-    /// recovery tree, if this node builds it.
+    /// recovery tree, if this node builds it and the block writer owns it.
     ///
-    /// The tree starts at the activation of the pool. After that this does nothing unless the
-    /// tree holds the previous block, so a gap is never skipped.
+    /// If the tree does not hold the previous block, this adds the stored blocks before `height`
+    /// first. The backfill leaves only a few of them.
     pub fn prepare_ironwood_recovery_tree_batch(
         &mut self,
         zakura_db: &ZakuraDb,
@@ -109,42 +177,32 @@ impl DiskWriteBatch {
         hash: block::Hash,
         block: &BlockRef,
     ) {
-        let activation = NetworkUpgrade::Nu6_3.activation_height(&zakura_db.network());
-        if !zakura_db.config().recovery_trees || activation.is_none_or(|first| height < first) {
+        let Some(start) = zakura_db.ironwood_recovery_start() else {
+            return;
+        };
+        if height < start {
             return;
         }
 
-        let is_first = activation == Some(height);
-        let mut tree = if is_first {
-            // Rows can only be here if a chain that they belong to was rolled back by a version of
-            // the node that doesn't know them.
-            self.delete_ironwood_recovery_trees_after(zakura_db, None);
-            IronwoodRecoveryTree::default()
-        } else {
-            let previous = height.previous().ok();
-            let Some(tree) = previous.and_then(|height| zakura_db.ironwood_recovery_tree(height))
-            else {
-                return;
-            };
-            tree
-        };
+        let mut tree_tip = None;
+        if zakura_db.recovery_tree_owner() == RecoveryTreeOwner::BlockWriter {
+            let mut update = IronwoodRecoveryTreeUpdate::new(zakura_db, self, start);
+            let result = update.add_stored_blocks_before(height).and_then(|()| {
+                let leaves = block.transactions().flat_map(Ironwood::leaves);
+                update.add_block(height, hash, leaves.collect())
+            });
+            tree_tip = update.finish();
 
-        match tree.append_block(block) {
-            Ok(added) => {
-                if is_first || added > 0 {
-                    self.insert_ironwood_recovery_tree(zakura_db, height, &tree);
-                }
-                self.update_ironwood_recovery_tip(zakura_db, height, hash);
-                metrics::gauge!("state.finalized.ironwood_recovery_tree.height")
-                    .set(f64::from(height.0));
+            if let Err(error) = result {
+                zakura_db.set_recovery_tree_owner(RecoveryTreeOwner::Stopped);
+                log_stopped_ironwood_recovery_tree(&error);
             }
-            // Later blocks find that the tree doesn't hold this one, so this is only logged once.
-            Err(error) => tracing::error!(
-                ?height,
-                %error,
-                "the Ironwood recovery tree stops at the previous block"
-            ),
         }
+
+        report_ironwood_recovery_tree(
+            height,
+            tree_tip.or_else(|| zakura_db.ironwood_recovery_tip()),
+        );
     }
 
     /// Inserts the Ironwood recovery tree at `height`, and its root.
@@ -225,4 +283,140 @@ impl DiskWriteBatch {
                 .zs_delete(&());
         }
     }
+}
+
+/// Adds consecutive blocks to the stored Ironwood recovery tree in one database write.
+///
+/// The caller must own the tree, see [`RecoveryTreeOwner`], and must call [`Self::finish`] even if
+/// a block could not be added.
+pub(in crate::service::finalized_state) struct IronwoodRecoveryTreeUpdate<'a> {
+    zakura_db: &'a ZakuraDb,
+    batch: &'a mut DiskWriteBatch,
+    /// The first block of the tree.
+    start: Height,
+    tree: IronwoodRecoveryTree,
+    /// The next block to add.
+    next: Height,
+    /// The last block that this write added.
+    added: Option<RecoveryTreeTip>,
+}
+
+impl<'a> IronwoodRecoveryTreeUpdate<'a> {
+    /// Continues the stored tree, or starts a new one at `start` if there is none for this chain.
+    pub(in crate::service::finalized_state) fn new(
+        zakura_db: &'a ZakuraDb,
+        batch: &'a mut DiskWriteBatch,
+        start: Height,
+    ) -> Self {
+        let stored = zakura_db
+            .ironwood_recovery_tip()
+            .and_then(|tip| Some((zakura_db.ironwood_recovery_tree(tip)?, tip.next().ok()?)));
+        let (tree, next) = stored.unwrap_or_else(|| {
+            // Rows can only be here if a chain that they belong to was rolled back by a version of
+            // the node that doesn't know them.
+            batch.delete_ironwood_recovery_trees_after(zakura_db, None);
+            (IronwoodRecoveryTree::default(), start)
+        });
+
+        Self {
+            zakura_db,
+            batch,
+            start,
+            tree,
+            next,
+            added: None,
+        }
+    }
+
+    /// Returns the next block to add.
+    pub(in crate::service::finalized_state) fn next_height(&self) -> Height {
+        self.next
+    }
+
+    /// Adds the blocks of the database that are below `end` and not in the tree yet.
+    pub(in crate::service::finalized_state) fn add_stored_blocks_before(
+        &mut self,
+        end: Height,
+    ) -> Result<(), RecoveryTreeBuildError> {
+        let zakura_db = self.zakura_db;
+
+        for block in stored_blocks(zakura_db, self.next..end) {
+            let (height, transactions) = block?;
+            let hash = zakura_db
+                .hash(height)
+                .expect("a block with stored transactions has a hash");
+            let leaves = transactions.iter().flat_map(Ironwood::leaves).collect();
+            self.add_block(height, hash, leaves)?;
+        }
+
+        Ok(())
+    }
+
+    /// Adds the next block, which has these `leaves`.
+    fn add_block(
+        &mut self,
+        height: Height,
+        hash: block::Hash,
+        leaves: Vec<<Ironwood as RecoveryPool>::Leaf>,
+    ) -> Result<(), RecoveryTreeBuildError> {
+        assert_eq!(
+            height, self.next,
+            "a recovery tree never leaves out a block"
+        );
+
+        let added = self
+            .tree
+            .append(&leaves)
+            .map_err(|source| RecoveryTreeBuildError::Append {
+                pool: ShieldedPool::Ironwood,
+                height,
+                source,
+            })?;
+        if height == self.start || added > 0 {
+            self.batch
+                .insert_ironwood_recovery_tree(self.zakura_db, height, &self.tree);
+        }
+        self.added = Some(RecoveryTreeTip { height, hash });
+        self.next = Height(height.0 + 1);
+
+        Ok(())
+    }
+
+    /// Records the last block that was added, if any, and returns its height.
+    pub(in crate::service::finalized_state) fn finish(self) -> Option<Height> {
+        let RecoveryTreeTip { height, hash } = self.added?;
+        self.batch
+            .update_ironwood_recovery_tip(self.zakura_db, height, hash);
+        Some(height)
+    }
+}
+
+/// Logs that the Ironwood recovery tree can't follow the chain any more.
+pub(in crate::service::finalized_state) fn log_stopped_ironwood_recovery_tree(
+    error: &(dyn std::error::Error + 'static),
+) {
+    tracing::error!(
+        error,
+        "the Ironwood recovery tree is unavailable: it stops at the last block that was added"
+    );
+}
+
+/// Updates the metrics for how far the Ironwood recovery tree has followed the chain, given the
+/// finalized tip and the last block that the tree holds.
+pub(in crate::service::finalized_state) fn report_ironwood_recovery_tree(
+    finalized_tip: Height,
+    tree_tip: Option<Height>,
+) {
+    if let Some(tree_tip) = tree_tip {
+        metrics::gauge!("state.finalized.ironwood_recovery_tree.height").set(f64::from(tree_tip.0));
+        metrics::gauge!("state.finalized.ironwood_recovery_tree.blocks_behind")
+            .set(f64::from(finalized_tip.0.saturating_sub(tree_tip.0)));
+    }
+    metrics::gauge!("state.finalized.ironwood_recovery_tree.ready").set(
+        if tree_tip == Some(finalized_tip) {
+            1.0
+        } else {
+            0.0
+        },
+    );
 }

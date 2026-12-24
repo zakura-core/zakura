@@ -15,13 +15,14 @@ use tracing::instrument;
 
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
-    block::{self, Height},
+    block::{self, BlockRef, Height},
     block_info::BlockInfo,
     history_tree::HistoryTree,
     ironwood, orchard,
     parallel::tree::NoteCommitmentTrees,
     parameters::{Network, NetworkUpgrade},
     primitives::Groth16Proof,
+    recovery_tree::IronwoodRecoveryTree,
     sapling,
     serialization::ZcashSerialize as _,
     sprout,
@@ -101,6 +102,10 @@ pub struct Chain {
     /// queries then fail before reading this chain, so its partial index would never be read.
     /// Forks and clones keep the setting.
     skips_transparent_address_index: bool,
+
+    /// The first block of the Ironwood recovery tree, or `None` if this node does not build it.
+    /// Forks and clones keep the setting.
+    ironwood_recovery_start: Option<Height>,
 }
 
 /// Spending transaction id type when the `indexer` feature is selected.
@@ -176,6 +181,12 @@ pub struct ChainInner {
     /// When a chain is forked from the finalized tip, also contains the finalized tip tree.
     /// This extra tree is removed when the first non-finalized block is committed.
     pub(crate) ironwood_trees_by_height: HeightMap<Arc<ironwood::tree::NoteCommitmentTree>>,
+    /// The Ironwood recovery tree after each block of this chain, from the first block that this
+    /// node has it for. See `docs/design/pq-recovery-trees.md`.
+    ///
+    /// Until the first block of the chain is finalized, this can also hold the tree of its parent,
+    /// which that block extends.
+    pub(crate) ironwood_recovery_trees_by_height: HeightMap<Arc<IronwoodRecoveryTree>>,
 
     // History trees
     //
@@ -321,6 +332,7 @@ impl Chain {
             ironwood_anchors: CountedSet::new(),
             ironwood_anchors_by_height: Default::default(),
             ironwood_trees_by_height: Default::default(),
+            ironwood_recovery_trees_by_height: Default::default(),
             ironwood_subtrees: Default::default(),
             sprout_nullifiers: Default::default(),
             sapling_nullifiers: Default::default(),
@@ -338,6 +350,7 @@ impl Chain {
             inner,
             precious: None,
             skips_transparent_address_index: false,
+            ironwood_recovery_start: None,
         };
 
         chain.add_sprout_tree_and_anchor(finalized_tip_height, sprout_note_commitment_tree);
@@ -358,6 +371,31 @@ impl Chain {
             "the transparent address index setting must not change after blocks are pushed",
         );
         self.skips_transparent_address_index = skip;
+        self
+    }
+
+    /// Returns this chain with an Ironwood recovery tree for each block that it adds.
+    ///
+    /// `start` is the first block of the tree, or `None` if this node does not build it.
+    /// `finalized_tree` is the tree at `finalized_tip`, the parent of this chain's first block, or
+    /// `None` if the database does not have it (yet).
+    ///
+    /// Call this before pushing any blocks.
+    pub(crate) fn building_ironwood_recovery_tree(
+        mut self,
+        start: Option<Height>,
+        finalized_tip: Height,
+        finalized_tree: Option<IronwoodRecoveryTree>,
+    ) -> Self {
+        assert!(
+            self.blocks.is_empty(),
+            "the trees of blocks that were already pushed would be missing",
+        );
+        self.ironwood_recovery_start = start;
+        if let Some(tree) = finalized_tree {
+            self.ironwood_recovery_trees_by_height
+                .insert(finalized_tip, Arc::new(tree));
+        }
         self
     }
 
@@ -453,6 +491,7 @@ impl Chain {
             sapling_trees_by_height: _,
             orchard_trees_by_height: _,
             ironwood_trees_by_height: _,
+            ironwood_recovery_trees_by_height: _,
             sprout_anchors: _,
             sprout_anchors_by_height: _,
             sapling_anchors: _,
@@ -1416,6 +1455,65 @@ impl Chain {
         self.ironwood_anchors.insert(anchor);
     }
 
+    /// Adds the Ironwood recovery tree after `block` at `height`, if this node builds the tree and
+    /// this chain has the tree of the previous block.
+    fn add_ironwood_recovery_tree(&mut self, height: Height, block: &BlockRef) {
+        let Some(start) = self.ironwood_recovery_start else {
+            return;
+        };
+        let previous = if height == start {
+            Arc::default()
+        } else {
+            let previous = height.previous().ok();
+            let Some(tree) =
+                previous.and_then(|height| self.ironwood_recovery_trees_by_height.get(&height))
+            else {
+                return;
+            };
+            tree.clone()
+        };
+
+        let mut tree = IronwoodRecoveryTree::clone(&previous);
+        match tree.append_block(block) {
+            Ok(added) => {
+                // Blocks without notes share the tree of the block before them.
+                let tree = if added > 0 { Arc::new(tree) } else { previous };
+                self.ironwood_recovery_trees_by_height.insert(height, tree);
+            }
+            // The chain goes on without the tree, which never affects whether a block is valid.
+            Err(error) => tracing::error!(
+                ?height,
+                %error,
+                "a non-finalized block does not fit in the Ironwood recovery tree"
+            ),
+        }
+    }
+
+    /// Returns whether this node builds the Ironwood recovery tree, but did not have the tree of
+    /// the finalized chain when this chain's first block was pushed.
+    pub(crate) fn lacks_ironwood_recovery_trees(&self) -> bool {
+        let root = self.non_finalized_root_height();
+        self.ironwood_recovery_start
+            .is_some_and(|start| start <= root)
+            && !self.ironwood_recovery_trees_by_height.contains_key(&root)
+    }
+
+    /// Adds the Ironwood recovery trees of every block in this chain, given the tree at the parent
+    /// of its first block.
+    pub(crate) fn fill_ironwood_recovery_trees(&mut self, finalized_tree: IronwoodRecoveryTree) {
+        let parent = self
+            .non_finalized_root_height()
+            .previous()
+            .expect("the genesis block is always finalized, so this chain has a parent");
+        self.ironwood_recovery_trees_by_height
+            .insert(parent, Arc::new(finalized_tree));
+
+        let blocks = self.blocks.clone();
+        for (height, block) in blocks.range(..) {
+            self.add_ironwood_recovery_tree(*height, &block.block);
+        }
+    }
+
     /// Removes the Orchard tree and anchor indexes at `height`.
     ///
     /// `height` can be at two different [`RevertPosition`]s in the chain:
@@ -2055,6 +2153,7 @@ impl Chain {
         self.add_sapling_tree_and_anchor(height, nct.sapling);
         self.add_orchard_tree_and_anchor(height, nct.orchard);
         self.add_ironwood_tree_and_anchor(height, nct.ironwood);
+        self.add_ironwood_recovery_tree(height, &contextually_valid.block);
 
         if let Some(subtree) = nct.sapling_subtree {
             self.sapling_subtrees
@@ -2499,6 +2598,15 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
         self.remove_sapling_tree_and_anchor(position, height);
         self.remove_orchard_tree_and_anchor(position, height);
         self.remove_ironwood_tree_and_anchor(position, height);
+        match position {
+            // This also removes the tree of the finalized tip that this chain started from.
+            RevertPosition::Root => self
+                .ironwood_recovery_trees_by_height
+                .remove_through(height),
+            RevertPosition::Tip => {
+                self.ironwood_recovery_trees_by_height.remove(&height);
+            }
+        }
 
         // TODO: move this to the history tree UpdateWith.revert...()?
         self.remove_history_tree(position, height);

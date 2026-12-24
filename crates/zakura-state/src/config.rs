@@ -236,10 +236,11 @@ pub struct Config {
     /// would let their owners recover them if today's note commitment trees could be forged. See
     /// `docs/design/pq-recovery-trees.md`.
     ///
-    /// The tree starts at the block that activates the pool, and only grows if this is set for that
-    /// block and every block after it. If this is set later, the tree is not built. If this is
-    /// turned off while a block commits, the tree stops at the block before it, and turning this
-    /// on again does not continue it.
+    /// The tree starts when the pool activates. If this is set after that, or was turned off for a
+    /// while, the node adds its stored blocks to the tree in the background. It can't do that if
+    /// the transactions of one of those blocks were pruned: then the tree stays unavailable. The
+    /// metric `state.finalized.ironwood_recovery_tree.ready` is 1 when the tree has reached the
+    /// finalized tip.
     pub recovery_trees: bool,
 
     // Debug configs

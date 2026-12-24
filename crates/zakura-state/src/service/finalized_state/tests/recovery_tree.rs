@@ -25,7 +25,7 @@ use crate::{
     CommitBlockError, Config,
 };
 
-fn with_recovery_trees(config: Config) -> Config {
+pub(super) fn with_recovery_trees(config: Config) -> Config {
     Config {
         recovery_trees: true,
         ..config
@@ -33,15 +33,15 @@ fn with_recovery_trees(config: Config) -> Config {
 }
 
 /// Generates a chain whose first Ironwood notes come a few blocks after the pool activates.
-fn chain_with_a_late_first_note() -> Fixture {
+pub(super) fn chain_with_a_late_first_note() -> Fixture {
     Fixture::with_ironwood_notes(&[1, 3, 0, 2])
 }
 
-fn open(config: &Config, network: &Network) -> FinalizedState {
+pub(super) fn open(config: &Config, network: &Network) -> FinalizedState {
     FinalizedState::new(config, network).expect("the disposable database opens")
 }
 
-fn commit(state: &mut FinalizedState, blocks: &[Arc<Block>]) {
+pub(super) fn commit(state: &mut FinalizedState, blocks: &[Arc<Block>]) {
     for block in blocks {
         state
             .commit_finalized_direct(
@@ -54,18 +54,18 @@ fn commit(state: &mut FinalizedState, blocks: &[Arc<Block>]) {
     }
 }
 
-fn index(height: Height) -> usize {
+pub(super) fn index(height: Height) -> usize {
     usize::try_from(height.0).expect("a test height fits in usize")
 }
 
-fn ironwood_activation(network: &Network) -> Height {
+pub(super) fn ironwood_activation(network: &Network) -> Height {
     NetworkUpgrade::Nu6_3
         .activation_height(network)
         .expect("the test network activates Ironwood")
 }
 
 /// Returns the number of rows in every recovery tree column family.
-fn stored_rows(db: &ZakuraDb) -> [usize; 3] {
+pub(super) fn stored_rows(db: &ZakuraDb) -> [usize; 3] {
     [
         db.ironwood_recovery_tree_cf()
             .zs_items_in_range_ordered(..)
@@ -79,7 +79,7 @@ fn stored_rows(db: &ZakuraDb) -> [usize; 3] {
 
 /// Checks the stored tree at every height against one that is built from `blocks`, which are all
 /// the blocks up to `tip`.
-fn assert_tree_matches_blocks(db: &ZakuraDb, blocks: &[Arc<Block>], tip: Height) {
+pub(super) fn assert_tree_matches_blocks(db: &ZakuraDb, blocks: &[Arc<Block>], tip: Height) {
     let activation = ironwood_activation(&db.network());
     let mut expected = IronwoodRecoveryTree::default();
     let mut rows = 0;
@@ -205,38 +205,37 @@ fn nothing_is_stored_unless_the_node_is_configured_to() {
     assert_eq!(chain.state.db.ironwood_recovery_tip(), None);
 }
 
-/// A tree that misses a block can't continue, and doesn't stop the chain.
+/// The block writer first adds a few blocks that were stored without the tree.
 #[test]
-fn a_gap_is_never_skipped() {
+fn the_block_writer_adds_blocks_that_the_tree_missed() {
     let _init_guard = zakura_test::init();
     let chain = chain_with_a_late_first_note();
     let network = chain.state.network();
-    let activation = ironwood_activation(&network);
-    let on_dir = TempDir::new().expect("a temporary directory is created");
-    let late_dir = TempDir::new().expect("a temporary directory is created");
+    let activation = index(ironwood_activation(&network));
 
-    // Turned off for one block after it started.
-    let off = config_at(on_dir.path());
-    let on = with_recovery_trees(off.clone());
-    let stop = index(activation) + 5;
-    commit(&mut open(&on, &network), &chain.blocks[..stop]);
-    commit(&mut open(&off, &network), &chain.blocks[stop..=stop]);
-    let mut state = open(&on, &network);
-    commit(&mut state, &chain.blocks[stop + 1..]);
-    assert_eq!(state.db.finalized_tip_height(), Some(chain.tip()));
-    assert_eq!(
-        state.db.ironwood_recovery_tip(),
-        chain.blocks[stop - 1].coinbase_height()
-    );
+    // The tree is off for the blocks from `off_from` until `on_from`.
+    for (off_from, on_from) in [
+        // After it started.
+        (activation + 5, activation + 8),
+        // From the beginning, until after the pool activated.
+        (0, activation + 6),
+    ] {
+        let dir = TempDir::new().expect("a temporary directory is created");
+        let off = config_at(dir.path());
+        let on = with_recovery_trees(off.clone());
+        commit(&mut open(&on, &network), &chain.blocks[..off_from]);
+        commit(&mut open(&off, &network), &chain.blocks[off_from..on_from]);
 
-    // Turned on after the pool activated.
-    let off = config_at(late_dir.path());
-    let started = index(activation) + 1;
-    commit(&mut open(&off, &network), &chain.blocks[..started]);
-    let mut state = open(&with_recovery_trees(off), &network);
-    commit(&mut state, &chain.blocks[started..]);
-    assert_eq!(state.db.finalized_tip_height(), Some(chain.tip()));
-    assert_eq!(stored_rows(&state.db), [0; 3]);
+        let mut state = open(&on, &network);
+        commit(&mut state, &chain.blocks[on_from..=on_from]);
+        assert_tree_matches_blocks(
+            &state.db,
+            &chain.blocks,
+            Height(u32::try_from(on_from).expect("a test height fits in 32 bits")),
+        );
+        commit(&mut state, &chain.blocks[on_from + 1..]);
+        assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+    }
 }
 
 /// Notes that don't fit stop the tree at the previous block, and the chain goes on.
@@ -359,38 +358,41 @@ fn a_tree_from_another_chain_is_not_used_at_the_same_height() {
         .expect("every block has a height");
     assert!(fork >= activation, "the chains share the first tree");
 
-    // A version that doesn't know the tree rolled the abandoned chain back, and then committed
-    // this chain up to the same height.
-    let dir = TempDir::new().expect("a temporary directory is created");
-    let off = config_at(dir.path());
-    let on = with_recovery_trees(off.clone());
-    let same_height = index(abandoned.tip()) + 1;
-    commit(&mut open(&off, &network), &chain.blocks[..same_height]);
-    assert_eq!(copy_abandoned_tree(&abandoned, &off), abandoned.tip());
+    for rolled_back in [false, true] {
+        // A version that doesn't know the tree rolled the abandoned chain back, and then committed
+        // this chain up to the same height.
+        let dir = TempDir::new().expect("a temporary directory is created");
+        let off = config_at(dir.path());
+        let on = with_recovery_trees(off.clone());
+        let mut stored = index(abandoned.tip()) + 1;
+        commit(&mut open(&off, &network), &chain.blocks[..stored]);
+        assert_eq!(copy_abandoned_tree(&abandoned, &off), abandoned.tip());
 
-    let mut state = open(&on, &network);
-    let assert_no_tree = |db: &ZakuraDb| {
-        assert_eq!(db.ironwood_recovery_tip(), None);
-        for height in (0..=chain.tip().0).map(Height) {
-            assert_eq!(db.ironwood_recovery_tree(height), None, "at {height:?}");
+        {
+            let db = open_unchecked_db(&on, &network);
+            assert_ne!(stored_rows(&db), [0; 3]);
+            assert_eq!(db.ironwood_recovery_tip(), None);
+            for height in (0..=chain.tip().0).map(Height) {
+                assert_eq!(db.ironwood_recovery_tree(height), None, "at {height:?}");
+            }
         }
-    };
-    assert_ne!(stored_rows(&state.db), [0; 3]);
-    assert_no_tree(&state.db);
-    commit(&mut state, &chain.blocks[same_height..]);
-    assert_eq!(state.db.finalized_tip_height(), Some(chain.tip()));
-    assert_no_tree(&state.db);
-    drop(state);
 
-    // This version removes the abandoned rows, even the ones below the target.
-    roll_back(&on, &network, fork);
-    assert_eq!(stored_rows(&open(&on, &network).db), [0; 3]);
+        // A rollback by this version removes the abandoned rows, even the ones below the target.
+        if rolled_back {
+            roll_back(&on, &network, fork);
+            assert_eq!(stored_rows(&open_unchecked_db(&on, &network)), [0; 3]);
+            stored = index(fork) + 1;
+        }
 
-    let below_activation = Height(activation.0 - 1);
-    roll_back(&on, &network, below_activation);
-    let mut state = open(&on, &network);
-    commit(&mut state, &chain.blocks[index(activation)..]);
-    assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
+        // The next block replaces the abandoned tree with one that is built from this chain.
+        let mut state = open(&on, &network);
+        commit(&mut state, &chain.blocks[stored..=stored]);
+        assert_tree_matches_blocks(
+            &state.db,
+            &chain.blocks,
+            Height(u32::try_from(stored).expect("a test height fits in 32 bits")),
+        );
+    }
 }
 
 /// A rollback keeps a tree that stopped at or below the target, and shortens one that stopped
@@ -417,10 +419,9 @@ fn rollback_of_a_stopped_tree() {
         assert_eq!(state.db.finalized_tip_height(), Some(target));
         assert_tree_matches_blocks(&state.db, &chain.blocks, last);
 
-        // The tree only continues if it holds the new tip.
+        // The next block continues the tree, after the blocks that it missed.
         commit(&mut state, &chain.blocks[index(target) + 1..]);
-        let last = if target > stop { stop } else { chain.tip() };
-        assert_tree_matches_blocks(&state.db, &chain.blocks, last);
+        assert_tree_matches_blocks(&state.db, &chain.blocks, chain.tip());
     }
 }
 

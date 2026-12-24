@@ -280,7 +280,7 @@ impl NonFinalizedState {
                     .expect("failed to create non-finalized state backup directory");
 
                 if should_restore_backup {
-                    backup::restore_backup(
+                    let restored = backup::restore_backup(
                         self,
                         &backup_dir_path,
                         &finalized_state,
@@ -909,17 +909,25 @@ impl NonFinalizedState {
         self.check_before_contextual_update(&mut prepared)?;
 
         let transparent_spend_start = Instant::now();
-        let spent_utxos = match cached_spends {
-            Some(spent_utxos) => Ok(spent_utxos),
-            None => check::utxo::transparent_spend(&prepared, Some(&new_chain), finalized_state)
-                .map(Arc::new),
+        let spends = match cached_spends {
+            Some(spent_utxos) => {
+                let value_balances =
+                    check::utxo::transaction_value_balances(prepared.block.view(), &spent_utxos);
+                Ok((spent_utxos, value_balances))
+            }
+            None => check::utxo::transparent_spend_and_value_balances(
+                &prepared,
+                Some(&new_chain),
+                finalized_state,
+            )
+            .map(|(spent_utxos, value_balances)| (Arc::new(spent_utxos), value_balances)),
         };
         contextual_metrics.record_duration(
             "state.contextual.transparent_spend.duration_seconds",
             "state.contextual.mined.transparent_spend.duration_seconds",
             transparent_spend_start.elapsed(),
         );
-        let spent_utxos = spent_utxos?;
+        let (spent_utxos, transaction_value_balances) = spends?;
 
         // Reads from disk
         let shielded_anchor_start = Instant::now();
@@ -956,20 +964,29 @@ impl NonFinalizedState {
         let auth_data_root = prepared.auth_data_root;
         let transaction_count = prepared.block.view().transactions().len();
         let spent_utxo_count = spent_utxos.len();
-        let contextual = ContextuallyVerifiedBlock::with_block_and_shared_spent_utxos(
-            &self.network,
-            prepared,
-            spent_utxos,
-        )
-        .map_err(|value_balance_error| {
-            ValidateContextError::CalculateBlockChainValueChange {
-                value_balance_error,
-                height,
-                block_hash,
-                transaction_count,
-                spent_utxo_count,
-            }
-        });
+        let contextual = prepared
+            .block
+            .chain_value_pool_change_from_transaction_balances(
+                &self.network,
+                transaction_value_balances,
+                prepared.deferred_pool_balance_change,
+            )
+            .map(|chain_value_pool_change| {
+                ContextuallyVerifiedBlock::with_chain_value_pool_change(
+                    prepared,
+                    spent_utxos,
+                    chain_value_pool_change,
+                )
+            })
+            .map_err(
+                |value_balance_error| ValidateContextError::CalculateBlockChainValueChange {
+                    value_balance_error,
+                    height,
+                    block_hash,
+                    transaction_count,
+                    spent_utxo_count,
+                },
+            );
         contextual_metrics.record_duration(
             "state.contextual.block_construction.duration_seconds",
             "state.contextual.mined.block_construction.duration_seconds",

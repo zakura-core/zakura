@@ -1,10 +1,15 @@
 //! Consensus rule checks for the finalized state.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
+
+use rayon::prelude::*;
 
 use zakura_chain::{
-    amount,
+    amount::{self, NegativeAllowed},
+    block::BlockRef,
+    transaction::Transaction,
     transparent::{self, CoinbaseSpendRestriction::*},
+    value_balance::{ValueBalance, ValueBalanceError},
 };
 
 use crate::{
@@ -17,9 +22,50 @@ use crate::{
     },
 };
 
+/// The transactions that one parallel task checks.
+///
+/// Smaller blocks are checked on the calling thread, because handing them to another thread
+/// costs about as much as checking them.
+pub(crate) const TRANSACTIONS_PER_TASK: usize = 256;
+
+/// The value balance of every transaction in a block, in block order.
+pub type TransactionValueBalances =
+    Vec<Result<ValueBalance<NegativeAllowed>, ValueBalanceError>>;
+
+/// Applies `check` to consecutive ranges of a block's transaction indexes, in parallel for a
+/// large block, and returns the results in block order.
+fn check_transaction_ranges<T: Send>(
+    transaction_count: usize,
+    check: impl Fn(Range<usize>) -> T + Send + Sync,
+) -> Vec<T> {
+    if transaction_count <= TRANSACTIONS_PER_TASK {
+        return vec![check(0..transaction_count)];
+    }
+    (0..transaction_count.div_ceil(TRANSACTIONS_PER_TASK))
+        .into_par_iter()
+        .map(|task| {
+            let start = task * TRANSACTIONS_PER_TASK;
+            check(start..transaction_count.min(start + TRANSACTIONS_PER_TASK))
+        })
+        .collect()
+}
+
+/// Returns the transactions of `block` in `range`, with their indexes.
+fn transactions_in(
+    block: &BlockRef,
+    range: Range<usize>,
+) -> impl Iterator<Item = (usize, &Transaction)> {
+    range.map(|index| {
+        let transaction = block
+            .transaction_at(index)
+            .expect("task ranges are within the block's transactions");
+        (index, transaction)
+    })
+}
+
 /// Lookup all the [`transparent::Utxo`]s spent by a [`SemanticallyVerifiedBlock`].
 /// If any of the spends are invalid, return an error.
-/// Otherwise, return the looked up UTXOs.
+/// Otherwise, return the looked up UTXOs, and every transaction's value balance.
 ///
 /// Checks for the following kinds of invalid spends:
 ///
@@ -39,72 +85,47 @@ use crate::{
 ///
 /// `non_finalized_chain` is the parent chain the block extends, if the parent isn't the
 /// finalized tip.
-pub(crate) fn transparent_spend(
+///
+/// Returns the error of the first invalid spend in block order, whatever order the parallel
+/// tasks finish in.
+pub(crate) fn transparent_spend_and_value_balances(
     semantically_verified: &SemanticallyVerifiedBlock,
     non_finalized_chain: Option<&Chain>,
     finalized_state: &ZakuraDb,
-) -> Result<HashMap<transparent::OutPoint, transparent::OrderedUtxo>, ValidateContextError> {
-    let mut block_spends = HashMap::new();
-    let parent = semantically_verified.block.header().previous_block_hash;
+) -> Result<
+    (
+        HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+        TransactionValueBalances,
+    ),
+    ValidateContextError,
+> {
+    let block = semantically_verified.block.view();
+    let transaction_count = block.transactions().len();
+    let parent = block.header().previous_block_hash;
     let parent_utxos = Some(semantically_verified.parent_utxos.as_ref())
         .filter(|parent_utxos| parent_utxos.parent() == parent);
 
-    for (spend_tx_index_in_block, transaction) in semantically_verified
-        .block
-        .view()
-        .transactions()
-        .enumerate()
-    {
-        // Coinbase inputs represent new coins,
-        // so there are no UTXOs to mark as spent.
-        //
-        // Legacy and post-quantum (PQ) inputs spend from one UTXO set, each flagged with
-        // whether it is a PQ input.
-        let spends = transaction
-            .inputs()
-            .iter()
-            .filter_map(transparent::Input::outpoint)
-            .map(|outpoint| (outpoint, false))
-            .chain(
-                transaction
-                    .pq_inputs()
-                    .iter()
-                    .map(|input| (input.outpoint, true)),
-            );
-
-        for (spend, pq_input) in spends {
-            let utxo = transparent_spend_chain_order(
-                spend,
-                spend_tx_index_in_block,
-                &semantically_verified.new_outputs,
+    // Each task stops at its first error, and returns the valid spends before it.
+    let tasks = check_transaction_ranges(transaction_count, |range| {
+        let mut spends = Vec::with_capacity(range.len());
+        let error = transactions_in(block, range).try_for_each(|(index, transaction)| {
+            transaction_spends(
+                semantically_verified,
+                index,
+                transaction,
                 parent_utxos,
                 non_finalized_chain,
                 finalized_state,
-            )?;
+                &mut spends,
+            )
+        });
+        (spends, error)
+    });
 
-            // A legacy input may spend only a legacy coin, and a PQ input only a PQ coin.
-            if utxo.utxo.is_pq() != pq_input {
-                return Err(TransparentSpendKindMismatch {
-                    outpoint: spend,
-                    pq_input,
-                });
-            }
-
-            // The state service returns UTXOs from pending blocks,
-            // which can be rejected by later contextual checks.
-            // This is a particular issue for v5 transactions,
-            // because their authorizing data is only bound to the block data
-            // during contextual validation (#2336).
-            //
-            // We don't want to use UTXOs from invalid pending blocks,
-            // so we check transparent coinbase maturity and shielding
-            // using known valid UTXOs during non-finalized chain validation.
-            let spend_restriction = transaction.coinbase_spend_restriction(
-                &finalized_state.network(),
-                semantically_verified.height,
-            );
-            transparent_coinbase_spend(spend, spend_restriction, utxo.as_ref())?;
-
+    let spend_count = tasks.iter().map(|(spends, _)| spends.len()).sum();
+    let mut block_spends = HashMap::with_capacity(spend_count);
+    for (spends, result) in tasks {
+        for (spend, utxo) in spends {
             // We don't delete the UTXOs until the block is committed,
             // so we  need to check for duplicate spends within the same block.
             //
@@ -116,11 +137,93 @@ pub(crate) fn transparent_spend(
                 });
             }
         }
+        result?;
     }
 
-    remaining_transaction_value(semantically_verified, &block_spends)?;
+    let value_balances = remaining_transaction_value(semantically_verified, &block_spends)?;
 
-    Ok(block_spends)
+    Ok((block_spends, value_balances))
+}
+
+/// Like [`transparent_spend_and_value_balances`], but returns only the looked up UTXOs.
+#[cfg(any(test, feature = "internal-bench"))]
+pub(crate) fn transparent_spend(
+    semantically_verified: &SemanticallyVerifiedBlock,
+    non_finalized_chain: Option<&Chain>,
+    finalized_state: &ZakuraDb,
+) -> Result<HashMap<transparent::OutPoint, transparent::OrderedUtxo>, ValidateContextError> {
+    transparent_spend_and_value_balances(
+        semantically_verified,
+        non_finalized_chain,
+        finalized_state,
+    )
+    .map(|(spent_utxos, _)| spent_utxos)
+}
+
+/// Checks the transparent spends of one transaction, and adds the outputs they spend to `spends`.
+///
+/// Doesn't check for two spends of the same output in the block.
+fn transaction_spends(
+    semantically_verified: &SemanticallyVerifiedBlock,
+    spend_tx_index_in_block: usize,
+    transaction: &Transaction,
+    parent_utxos: Option<&ParentUtxos>,
+    non_finalized_chain: Option<&Chain>,
+    finalized_state: &ZakuraDb,
+    spends: &mut Vec<(transparent::OutPoint, transparent::OrderedUtxo)>,
+) -> Result<(), ValidateContextError> {
+    // Coinbase inputs represent new coins,
+    // so there are no UTXOs to mark as spent.
+    //
+    // Legacy and post-quantum (PQ) inputs spend from one UTXO set, each flagged with
+    // whether it is a PQ input.
+    let outpoints = transaction
+        .inputs()
+        .iter()
+        .filter_map(transparent::Input::outpoint)
+        .map(|outpoint| (outpoint, false))
+        .chain(
+            transaction
+                .pq_inputs()
+                .iter()
+                .map(|input| (input.outpoint, true)),
+        );
+
+    for (spend, pq_input) in outpoints {
+        let utxo = transparent_spend_chain_order(
+            spend,
+            spend_tx_index_in_block,
+            &semantically_verified.new_outputs,
+            parent_utxos,
+            non_finalized_chain,
+            finalized_state,
+        )?;
+
+        // A legacy input may spend only a legacy coin, and a PQ input only a PQ coin.
+        if utxo.utxo.is_pq() != pq_input {
+            return Err(TransparentSpendKindMismatch {
+                outpoint: spend,
+                pq_input,
+            });
+        }
+
+        // The state service returns UTXOs from pending blocks,
+        // which can be rejected by later contextual checks.
+        // This is a particular issue for v5 transactions,
+        // because their authorizing data is only bound to the block data
+        // during contextual validation (#2336).
+        //
+        // We don't want to use UTXOs from invalid pending blocks,
+        // so we check transparent coinbase maturity and shielding
+        // using known valid UTXOs during non-finalized chain validation.
+        let spend_restriction = transaction
+            .coinbase_spend_restriction(&finalized_state.network(), semantically_verified.height);
+        transparent_coinbase_spend(spend, spend_restriction, utxo.as_ref())?;
+
+        spends.push((spend, utxo));
+    }
+
+    Ok(())
 }
 
 /// Check that transparent spends occur in chain order.
@@ -252,7 +355,24 @@ pub fn transparent_coinbase_spend(
     }
 }
 
-/// Reject negative remaining transaction value.
+/// Returns the value balance of every transaction in `block`, in block order.
+///
+/// `utxos` must contain the output that each transparent input in the block spends.
+pub(crate) fn transaction_value_balances(
+    block: &BlockRef,
+    utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+) -> TransactionValueBalances {
+    check_transaction_ranges(block.transactions().len(), |range| {
+        transactions_in(block, range)
+            .map(|(_, transaction)| transaction.value_balance_from_ordered_utxos(utxos))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Reject negative remaining transaction value, and return each transaction's value balance.
 ///
 /// "As in Bitcoin, the remaining value in the transparent transaction value pool
 /// of a non-coinbase transaction is available to miners as a fee.
@@ -267,19 +387,21 @@ pub fn transparent_coinbase_spend(
 pub fn remaining_transaction_value(
     semantically_verified: &SemanticallyVerifiedBlock,
     utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
-) -> Result<(), ValidateContextError> {
-    for (tx_index_in_block, transaction) in semantically_verified
+) -> Result<TransactionValueBalances, ValidateContextError> {
+    let value_balances = transaction_value_balances(semantically_verified.block.view(), utxos);
+
+    for ((tx_index_in_block, transaction), value_balance) in semantically_verified
         .block
         .view()
         .transactions()
         .enumerate()
+        .zip(&value_balances)
     {
         if transaction.is_coinbase() {
             continue;
         }
 
         // Check the remaining transparent value pool for this transaction
-        let value_balance = transaction.value_balance_from_ordered_utxos(utxos);
         match value_balance {
             Ok(vb) => match vb.remaining_transaction_value() {
                 Ok(_) => Ok(()),
@@ -306,7 +428,7 @@ pub fn remaining_transaction_value(
             },
             Err(value_balance_error) => {
                 Err(ValidateContextError::CalculateTransactionValueBalances {
-                    value_balance_error,
+                    value_balance_error: value_balance_error.clone(),
                     height: semantically_verified.height,
                     tx_index_in_block,
                     transaction_hash: semantically_verified.transaction_hashes[tx_index_in_block],
@@ -315,5 +437,5 @@ pub fn remaining_transaction_value(
         }?
     }
 
-    Ok(())
+    Ok(value_balances)
 }

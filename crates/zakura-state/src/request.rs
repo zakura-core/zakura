@@ -772,13 +772,35 @@ impl ContextuallyVerifiedBlock {
         semantically_verified: SemanticallyVerifiedBlock,
         spent_outputs: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
     ) -> Result<Self, ValueBalanceError> {
+        let chain_value_pool_change = semantically_verified
+            .block
+            .chain_value_pool_change_from_ordered_utxos(
+                network,
+                &spent_outputs,
+                semantically_verified.deferred_pool_balance_change,
+            )?;
+        Ok(Self::with_chain_value_pool_change(
+            semantically_verified,
+            spent_outputs,
+            chain_value_pool_change,
+        ))
+    }
+
+    /// Like [`Self::with_block_and_shared_spent_utxos`], for a caller that already worked out
+    /// the block's `chain_value_pool_change` from `spent_outputs`.
+    pub(crate) fn with_chain_value_pool_change(
+        semantically_verified: SemanticallyVerifiedBlock,
+        spent_outputs: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
+        chain_value_pool_change: ValueBalance<NegativeAllowed>,
+    ) -> Self {
         let SemanticallyVerifiedBlock {
             block,
             hash,
             height,
             new_outputs,
             transaction_hashes,
-            deferred_pool_balance_change,
+            // Already folded into `chain_value_pool_change`.
+            deferred_pool_balance_change: _,
             origin: _,
             auth_data_root: _,
             receipt_order,
@@ -786,13 +808,7 @@ impl ContextuallyVerifiedBlock {
             parent_utxos: _,
         } = semantically_verified;
 
-        let chain_value_pool_change = block.chain_value_pool_change_from_ordered_utxos(
-            network,
-            &spent_outputs,
-            deferred_pool_balance_change,
-        )?;
-
-        Ok(Self {
+        Self {
             header: Arc::new(*block.header()),
             block,
             hash,
@@ -802,7 +818,7 @@ impl ContextuallyVerifiedBlock {
             transaction_hashes,
             chain_value_pool_change,
             receipt_order,
-        })
+        }
     }
 
     /// The contextual verification of a solved block, taken from the proposal it was mined from.

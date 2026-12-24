@@ -4,13 +4,14 @@
 //! The blocks hold v7 transactions built directly, with PQ inputs and outputs where the
 //! test needs them, and are added through [`Chain::push`] like the other fixtures here.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use zakura_chain::{
     amount::Amount,
     block::{Block, Height},
     parameters::{Network, NetworkUpgrade},
     transaction::{
+        self,
         v7::{CoinbaseBundle, V7Fields, ValueDeltas},
         LockTime, Transaction,
     },
@@ -21,7 +22,7 @@ use crate::{
     arbitrary::Prepare,
     service::{check, finalized_state::FinalizedState, non_finalized_state::Chain},
     tests::FakeChainHelper,
-    Config, ContextuallyVerifiedBlock, ValidateContextError,
+    Config, ContextuallyVerifiedBlock, ParentUtxos, ValidateContextError,
 };
 
 use super::deep_reorg::{
@@ -466,4 +467,109 @@ fn pq_and_cross_kind_double_spends_are_rejected_in_block_and_across_blocks() {
             "{label} must fail with DuplicateTransparentSpend"
         );
     }
+}
+
+/// Splitting a large block between tasks changes neither the reported error nor the value
+/// balances: the first invalid spend in block order wins, whichever task finds it.
+#[test]
+fn large_blocks_report_the_first_invalid_spend_in_block_order() {
+    let _guard = zakura_test::init();
+
+    let finalized = FinalizedState::new(&Config::ephemeral(), &Network::Mainnet).unwrap();
+    let (_, template, _) = fixtures(false);
+    let height = template.coinbase_height().unwrap().next().unwrap();
+    let task = check::utxo::TRANSACTIONS_PER_TASK;
+    let coin = |index: usize| {
+        let mut hash = [0; 32];
+        hash[..8].copy_from_slice(&index.to_le_bytes());
+        transparent::OutPoint {
+            hash: transaction::Hash(hash),
+            index: 0,
+        }
+    };
+    let coins: HashMap<_, _> = (0..3 * task)
+        .map(|index| {
+            let coin_height = template.coinbase_height().unwrap();
+            let output = transparent::OrderedUtxo::new_pq(pq_output(), coin_height, 1);
+            (coin(index), output)
+        })
+        .collect();
+    let missing = coin(3 * task);
+
+    // Transaction `index + 1` spends coin `index`, unless `replaced` changes its input or value.
+    let check = |replaced: &[(usize, transparent::OutPoint, i64)]| {
+        let mut block = Block::clone(&child_with(
+            &template,
+            &template,
+            v7_transaction(height, vec![], vec![], vec![], vec![]),
+        ));
+        block.transactions.truncate(1);
+        block.transactions.extend((0..3 * task).map(|index| {
+            let (_, spent, value) = replaced
+                .iter()
+                .copied()
+                .find(|(replaced, _, _)| *replaced == index)
+                .unwrap_or((index, coin(index), TRANSFER_VALUE));
+            let output = transparent::PqOutput {
+                value: Amount::try_from(value).unwrap(),
+                ..pq_output()
+            };
+            let inputs = vec![pq_input(spent)];
+            Arc::new(v7_transaction(height, vec![], vec![], inputs, vec![output]))
+        }));
+        set_merkle_root(&mut block);
+        let mut prepared = Arc::new(block).prepare();
+        prepared.parent_utxos = Arc::new(ParentUtxos::new_for_test(template.hash(), coins.clone()));
+        let result =
+            check::utxo::transparent_spend_and_value_balances(&prepared, None, &finalized.db);
+        (prepared, result)
+    };
+
+    let (prepared, result) = check(&[]);
+    let (spent, value_balances) = result.expect("every spend is valid");
+    assert_eq!(spent, coins);
+    let block = prepared.block.view();
+    let serial: Vec<_> = block
+        .transactions()
+        .map(|transaction| transaction.value_balance_from_ordered_utxos(&spent))
+        .collect();
+    assert_eq!(value_balances, serial);
+    assert_eq!(
+        block.chain_value_pool_change_from_transaction_balances(
+            &Network::Mainnet,
+            value_balances,
+            None,
+        ),
+        block.chain_value_pool_change_from_ordered_utxos(&Network::Mainnet, &spent, None),
+    );
+
+    let (middle, last) = (task + 5, 2 * task + 5);
+    let (_, result) = check(&[
+        (middle, missing, TRANSFER_VALUE),
+        (last, coin(0), TRANSFER_VALUE),
+    ]);
+    assert!(matches!(
+        result,
+        Err(ValidateContextError::MissingTransparentOutput { outpoint, .. }) if outpoint == missing
+    ));
+    let (_, result) = check(&[
+        (middle, coin(0), TRANSFER_VALUE),
+        (last, missing, TRANSFER_VALUE),
+    ]);
+    assert!(matches!(
+        result,
+        Err(ValidateContextError::DuplicateTransparentSpend { outpoint, .. })
+            if outpoint == coin(0)
+    ));
+
+    // An overspend is reported after every spend is checked, at its own transaction index.
+    let overspend = [
+        (middle, coin(middle), TRANSFER_VALUE + 1),
+        (last, coin(last), TRANSFER_VALUE + 1),
+    ];
+    assert!(matches!(
+        check(&overspend).1,
+        Err(ValidateContextError::NegativeRemainingTransactionValue { tx_index_in_block, .. })
+            if tx_index_in_block == middle + 1
+    ));
 }

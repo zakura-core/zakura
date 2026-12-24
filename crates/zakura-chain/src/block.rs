@@ -431,10 +431,11 @@ impl BlockRef {
         utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
         deferred_pool_balance_change: Option<DeferredPoolBalanceChange>,
     ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
-        self.chain_value_pool_change_from_utxos(
+        self.chain_value_pool_change_from_transaction_balances(
             network,
+            self.transactions()
+                .map(|transaction| transaction.value_balance(utxos)),
             deferred_pool_balance_change,
-            |transaction| transaction.value_balance(utxos),
         )
     }
 
@@ -456,31 +457,37 @@ impl BlockRef {
         utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
         deferred_pool_balance_change: Option<DeferredPoolBalanceChange>,
     ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
-        self.chain_value_pool_change_from_utxos(
+        self.chain_value_pool_change_from_transaction_balances(
             network,
+            self.transactions()
+                .map(|transaction| transaction.value_balance_from_ordered_utxos(utxos)),
             deferred_pool_balance_change,
-            |transaction| transaction.value_balance_from_ordered_utxos(utxos),
         )
     }
 
-    fn chain_value_pool_change_from_utxos<F>(
+    /// Returns the overall chain value pool change using the value balance of every
+    /// transaction in this block, in block order.
+    ///
+    /// Callers that already have the balances use this to avoid computing them again.
+    ///
+    /// The NSM seed is excluded, as in [`Self::chain_value_pool_change`].
+    pub fn chain_value_pool_change_from_transaction_balances(
         &self,
         network: &Network,
+        transaction_value_balances: impl IntoIterator<
+            Item = Result<ValueBalance<NegativeAllowed>, ValueBalanceError>,
+        >,
         deferred_pool_balance_change: Option<DeferredPoolBalanceChange>,
-        mut transaction_value_balance: F,
-    ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError>
-    where
-        F: FnMut(&Transaction) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError>,
-    {
-        // `Result<T, E>` implements `IntoIterator`, so a `flat_map(|t| t.value_balance(utxos))`
-        // would silently drop transactions whose value balance returns `Err`. Use `try_fold`
-        // to propagate the first error instead.
-        let tx_pool_sum = self
-            .0
-            .transactions
-            .iter()
-            .try_fold(ValueBalance::<NegativeAllowed>::zero(), |acc, tx| {
-                acc + transaction_value_balance(tx)?
+    ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
+        // `Result<T, E>` implements `IntoIterator`, so flattening the balances would silently
+        // drop transactions whose value balance is `Err`. Use `try_fold` to propagate the
+        // first error instead.
+        //
+        // Each partial sum must be in range, so add the balances in block order.
+        let tx_pool_sum = transaction_value_balances
+            .into_iter()
+            .try_fold(ValueBalance::<NegativeAllowed>::zero(), |acc, balance| {
+                acc + balance?
             })?;
 
         let deferred_pool_balance_change = deferred_pool_balance_change.unwrap_or_default();

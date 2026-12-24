@@ -156,9 +156,11 @@ impl Blocks {
     }
 }
 
-/// The first message after a quiet period arrives within one round trip:
-/// the path's delay plus the time the pacer takes to send the message at 1.25
-/// initial windows per round trip.
+/// The first message after a quiet period arrives after the path's delay plus
+/// the time the pacer needs to send it. The bucket holds the first 14.5 KB,
+/// and 1.25 initial windows per round trip carry the rest in 42 ms. A sender
+/// that wakes only when the bucket is full needs 45 ms or more, because the
+/// millisecond timer fires late (`PACING_LEAD`).
 #[tokio::test(start_paused = true)]
 async fn a_header_message_after_a_quiet_period_needs_no_extra_round_trip() {
     let pair = pair(&test_config()).await;
@@ -167,7 +169,7 @@ async fn a_header_message_after_a_quiet_period_needs_no_extra_round_trip() {
     let mut blocks = Blocks::open(&pair).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let took = blocks.deliver(HEADER_BYTES).await;
-    assert!(took < 2 * DELAY, "{took:?}");
+    assert!(took < DELAY + Duration::from_millis(44), "{took:?}");
 }
 
 /// API-10: an almost idle connection whose reader holds each frame's credit

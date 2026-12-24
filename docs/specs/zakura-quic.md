@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-24. Version 0.51.
+Status: draft for review, 2026-12-24. Version 0.52.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -151,6 +151,8 @@ and §17av lists each change.
 Version 0.51 applies RFC 7661 to `cubic`, so rare losses no longer keep an
 almost idle connection's congestion window small; it changes CTRL-3 and §16,
 and §17aw lists each change.
+Version 0.52 wakes the connection task 1 ms before the pacer's deadline, so a
+paced message arrives sooner; it changes DRV-2, and §17ax lists the change.
 
 ## 0. Conventions
 
@@ -683,7 +685,9 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
   `quinn_proto::Connection`, its timer and every stream's transport state. It
   loops `handle_event`, `handle_timeout`, `poll_transmit` and
   `poll_endpoint_events`, and sends its own datagrams. Pacing comes from
-  `quinn-proto` through `poll_timeout`.
+  `quinn-proto` through `poll_timeout`. **Changed in 0.52.** The task wakes
+  1 ms before a deadline that the pacer set, but no sooner than 0.5 ms from
+  now.
 - **DRV-3.** The endpoint task routes each datagram to its connection over a
   queue bounded at 16 MiB of datagram bytes. When the queue is full, the
   endpoint task MUST drop the datagram and count it, per socket
@@ -3337,3 +3341,22 @@ Changed:
   clears both measurements. The reduction on loss stays RFC 9438 §4.6's 0.7,
   which that section allows, instead of RFC 7661 §4.4.1's.
 - **§16.** The CUBIC row covers both rules.
+
+## 17ax. Changes in version 0.52
+
+`quinn-proto`'s pacer refills a bucket that holds about 2 ms of sending, and
+its deadline is the moment the bucket is full. Tokio rounds a deadline up to
+its next millisecond, and the task may then wait for a worker. The bucket
+gains nothing past its deadline, so a burst went out slower than the pacer's
+1.25 windows per round trip.
+
+Over loopback sockets with a relay that delays each datagram by 50 ms, a 274
+KiB message took 109 ms before the change and 91–94 ms after it, at a 512 KiB
+window. A 70 KiB message took 63 ms before and 60 ms after. Both versions sent
+the 200 datagrams of a 274 KiB message in 25–27 calls. The pacer still decides
+how much each wakeup sends.
+
+Changed:
+
+- **DRV-2.** The task wakes 1 ms before a deadline that the pacer set, but no
+  sooner than 0.5 ms from now.

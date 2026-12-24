@@ -44,6 +44,14 @@ const MAX_TRANSMITS_PER_WAKEUP: usize = 20;
 const MAX_INPUTS_PER_WAKEUP: usize = 64;
 /// The shortest gap between two warnings about failed sends.
 const SEND_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+/// How long before the pacer's deadline the task wakes to send.
+///
+/// quinn-proto's pacer refills a bucket that holds about 2 ms of sending, and
+/// its deadline is the moment the bucket is full. Tokio rounds a deadline up
+/// to its next millisecond, and the task may then wait for a worker. The
+/// bucket gains nothing in that time, so the sender falls short of the rate
+/// RFC 9002 §7.7 allows. A task that wakes early sends what the bucket holds.
+const PACING_LEAD: Duration = Duration::from_millis(1);
 /// The largest receive-window floor ([`ConnTask::receive_window_floor`]):
 /// the stream read-ahead (DRV-6), which API-10 already lets one stream
 /// over-grant.
@@ -292,6 +300,8 @@ struct ConnTask<S: UdpIo> {
     blocked: Option<(Transmit, Vec<u8>)>,
     send_allowance: Option<HandshakeAllowance>,
     more_to_send: bool,
+    /// The last deadline that quinn-proto's pacer set ([`PACING_LEAD`]).
+    paced_until: Option<Instant>,
     /// A dialer's hello whose padding (DIAL-8) is still undecided.
     hello_pad_pending: bool,
     counters: Counters,
@@ -370,6 +380,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         blocked: None,
         send_allowance,
         more_to_send: false,
+        paced_until: None,
         hello_pad_pending: false,
         counters: Counters::default(),
         exported: Exported::default(),
@@ -788,10 +799,16 @@ impl<S: UdpIo> ConnTask<S> {
         };
         for _ in 0..MAX_TRANSMITS_PER_WAKEUP {
             self.send_buf.clear();
+            let timeout = self.conn.poll_timeout();
             let Some(transmit) = self
                 .conn
                 .poll_transmit(now(), max_segments, &mut self.send_buf)
             else {
+                // Only the pacer moves a timer in a poll that sends nothing.
+                let after = self.conn.poll_timeout();
+                if after != timeout {
+                    self.paced_until = after;
+                }
                 return;
             };
             // Quinn accounts a datagram as sent when polled and may round its
@@ -1303,13 +1320,18 @@ impl<S: UdpIo> ConnTask<S> {
             .min(MAX_RECEIVE_WINDOW_FLOOR_BYTES)
     }
 
-    /// The task's next timer: quinn-proto's or the drain cap.
+    /// The task's next timer: quinn-proto's or the drain cap. The pacer's
+    /// comes [`PACING_LEAD`] early, but leaves the bucket half that time to
+    /// fill.
     fn wakeup_deadline(&mut self, closing_deadline: Option<Instant>) -> Option<Instant> {
-        self.conn
-            .poll_timeout()
-            .into_iter()
-            .chain(closing_deadline)
-            .min()
+        let timeout = self.conn.poll_timeout().map(|at| {
+            if self.paced_until == Some(at) {
+                at.min((at - PACING_LEAD).max(now() + PACING_LEAD / 2))
+            } else {
+                at
+            }
+        });
+        timeout.into_iter().chain(closing_deadline).min()
     }
 
     fn stop(&mut self, id: StreamId, code: VarInt) {
@@ -1805,6 +1827,7 @@ mod tests {
             blocked: None,
             send_allowance: None,
             more_to_send: false,
+            paced_until: None,
             hello_pad_pending: false,
             counters: Counters::default(),
             exported: Exported::default(),

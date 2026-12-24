@@ -497,6 +497,7 @@ fn large_blocks_report_the_first_invalid_spend_in_block_order() {
     let missing = coin(3 * task);
 
     // Transaction `index + 1` spends coin `index`, unless `replaced` changes its input or value.
+    // The last transaction spends the last two coins.
     let check = |retained: &HashMap<_, _>, replaced: &[(usize, transparent::OutPoint, i64)]| {
         let mut block = Block::clone(&child_with(
             &template,
@@ -504,7 +505,7 @@ fn large_blocks_report_the_first_invalid_spend_in_block_order() {
             v7_transaction(height, vec![], vec![], vec![], vec![]),
         ));
         block.transactions.truncate(1);
-        block.transactions.extend((0..3 * task).map(|index| {
+        block.transactions.extend((0..3 * task - 1).map(|index| {
             let (_, spent, value) = replaced
                 .iter()
                 .copied()
@@ -514,7 +515,10 @@ fn large_blocks_report_the_first_invalid_spend_in_block_order() {
                 value: Amount::try_from(value).unwrap(),
                 ..pq_output()
             };
-            let inputs = vec![pq_input(spent)];
+            let mut inputs = vec![pq_input(spent)];
+            if index == 3 * task - 2 {
+                inputs.push(pq_input(coin(index + 1)));
+            }
             Arc::new(v7_transaction(height, vec![], vec![], inputs, vec![output]))
         }));
         set_merkle_root(&mut block);
@@ -595,5 +599,18 @@ fn large_blocks_report_the_first_invalid_spend_in_block_order() {
         check(&coins, &overspend).1,
         Err(ValidateContextError::NegativeRemainingTransactionValue { tx_index_in_block, .. })
             if tx_index_in_block == middle + 1
+    ));
+
+    // An invalid spend in a later task takes precedence over an earlier overspend.
+    let (_, result) = check(
+        &coins,
+        &[
+            (middle, coin(middle), TRANSFER_VALUE + 1),
+            (last, missing, TRANSFER_VALUE),
+        ],
+    );
+    assert!(matches!(
+        result,
+        Err(ValidateContextError::MissingTransparentOutput { outpoint, .. }) if outpoint == missing
     ));
 }

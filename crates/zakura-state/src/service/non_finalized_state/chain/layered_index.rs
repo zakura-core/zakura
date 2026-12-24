@@ -168,7 +168,11 @@ impl<K: Eq + Hash, V: IndexedByBlock> LayeredIndex<K, V> {
     }
 }
 
-impl<K: Eq + Hash + Send + Sync, V: IndexedByBlock + Send + Sync> LayeredIndex<K, V> {
+impl<K, V> LayeredIndex<K, V>
+where
+    K: Clone + Eq + Hash + Send + Sync,
+    V: Clone + IndexedByBlock + Send + Sync,
+{
     /// Adds the `entries` of the block at `height`, which must be above every indexed block.
     ///
     /// Returns `false` if two entries have the same key, or if the index already has one of the
@@ -184,14 +188,20 @@ impl<K: Eq + Hash + Send + Sync, V: IndexedByBlock + Send + Sync> LayeredIndex<K
         if entry_count == 0 {
             return true;
         }
-        let keys_are_new = self.layers().is_empty()
-            || entries
-                .par_iter()
-                .with_min_len(LOOKUPS_PER_TASK)
-                .all(|(key, _)| self.get(key).is_none());
-
-        let mut layer = HashMap::with_capacity(entry_count);
-        layer.extend(entries);
+        let (keys_are_new, layer) = rayon::join(
+            || {
+                self.layers().is_empty()
+                    || entries
+                        .par_iter()
+                        .with_min_len(LOOKUPS_PER_TASK)
+                        .all(|(key, _)| self.get(key).is_none())
+            },
+            || {
+                let mut layer = HashMap::with_capacity(entry_count);
+                layer.extend(entries.iter().cloned());
+                layer
+            },
+        );
         let keys_are_distinct = layer.len() == entry_count;
         self.layers_mut().push(Layer {
             first: height,

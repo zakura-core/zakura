@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use zakura_chain::{
     amount::{self, NegativeAllowed},
     block::BlockRef,
+    parameters::Network,
     transaction::Transaction,
     transparent::{self, CoinbaseSpendRestriction::*},
     value_balance::{ValueBalance, ValueBalanceError},
@@ -108,64 +109,132 @@ pub(crate) fn transparent_spend_and_value_balances(
     let parent = block.header().previous_block_hash;
     let parent_utxos = Some(semantically_verified.parent_utxos.as_ref())
         .filter(|parent_utxos| parent_utxos.parent() == parent);
+    let check = SpendCheck {
+        semantically_verified,
+        parent_utxos,
+        non_finalized_chain,
+        finalized_state,
+        network: finalized_state.network(),
+    };
 
-    // Each task stops at its first error, and returns the valid spends before it.
+    // Each task stops at its first invalid spend, and returns the valid spends before it.
     let tasks = check_transaction_ranges(transaction_count, |range| {
-        let mut spends = Vec::with_capacity(range.len());
-        let error = transactions_in(block, range).try_for_each(|(index, transaction)| {
-            transaction_spends(
-                semantically_verified,
-                index,
-                transaction,
-                parent_utxos,
-                non_finalized_chain,
-                finalized_state,
-                &mut spends,
-            )
+        let mut task = SpendTask {
+            spends: Vec::with_capacity(range.len()),
+            spend_result: Ok(()),
+            value_balances: Vec::with_capacity(range.len()),
+            remaining_value_result: Ok(()),
+        };
+        task.spend_result = transactions_in(block, range).try_for_each(|(index, transaction)| {
+            let first_spend = task.spends.len();
+            check.transaction_spends(index, transaction, &mut task.spends)?;
+
+            let value_balance = transaction.value_balance_from_spent_values(
+                task.spends[first_spend..]
+                    .iter()
+                    .map(|(_, output)| output.get().utxo.output.value),
+            );
+            if task.remaining_value_result.is_ok() {
+                task.remaining_value_result = remaining_value_is_non_negative(
+                    semantically_verified,
+                    index,
+                    transaction,
+                    &value_balance,
+                );
+            }
+            task.value_balances.push(value_balance);
+            Ok(())
         });
-        (spends, error)
+        task
     });
 
-    let spend_count = tasks.iter().map(|(spends, _)| spends.len()).sum();
-    let mut block_spends = HashSet::with_capacity(spend_count);
-    for (spends, result) in &tasks {
-        for (spend, _) in spends {
+    let spend_count = tasks.iter().map(|task| task.spends.len()).sum();
+    let mut distinct_spends = HashSet::with_capacity(spend_count);
+    for task in &tasks {
+        for (spend, _) in &task.spends {
             // We don't delete the UTXOs until the block is committed,
             // so we  need to check for duplicate spends within the same block.
             //
             // See `transparent_spend_chain_order` for the relevant consensus rule.
-            if !block_spends.insert(*spend) {
+            if !distinct_spends.insert(*spend) {
                 return Err(DuplicateTransparentSpend {
                     outpoint: *spend,
                     location: "the same block",
                 });
             }
         }
-        result.clone()?;
+        task.spend_result.clone()?;
+    }
+    // An invalid spend anywhere in the block takes precedence over a negative remaining value.
+    for task in &tasks {
+        task.remaining_value_result.clone()?;
     }
 
     // The verifier usually passes on exactly the outputs that the block spends. The spends are
-    // distinct, so the counts and the lookups together show that both sets are the same.
+    // distinct, so if they all came from the verifier's map, an equal count means that the map
+    // has no others.
     let same_as_parent = parent_utxos.filter(|parent_utxos| {
         parent_utxos.len() == spend_count
-            && block_spends
+            && tasks
                 .iter()
-                .all(|spend| parent_utxos.get(spend).is_some())
+                .flat_map(|task| &task.spends)
+                .all(|(_, output)| matches!(output, SpentOutput::Verifier(_)))
     });
-    let block_spends = match same_as_parent {
-        Some(parent_utxos) => Arc::clone(parent_utxos.shared()),
-        None => Arc::new(
-            tasks
-                .into_iter()
-                .flat_map(|(spends, _)| spends)
-                .map(|(spend, utxo)| (spend, utxo.into_owned()))
-                .collect(),
-        ),
-    };
-
-    let value_balances = remaining_transaction_value(semantically_verified, &block_spends)?;
+    let mut value_balances = Vec::with_capacity(transaction_count);
+    let mut found_spends = HashMap::new();
+    for task in tasks {
+        value_balances.extend(task.value_balances);
+        if same_as_parent.is_none() {
+            found_spends.reserve(spend_count - found_spends.len());
+            found_spends.extend(
+                task.spends
+                    .into_iter()
+                    .map(|(spend, output)| (spend, output.into_owned())),
+            );
+        }
+    }
+    let block_spends = same_as_parent.map_or_else(
+        || Arc::new(found_spends),
+        |parent_utxos| Arc::clone(parent_utxos.shared()),
+    );
 
     Ok((block_spends, value_balances))
+}
+
+/// The result of checking the spends of consecutive transactions.
+struct SpendTask<'a> {
+    /// The spends before the first invalid one, in block order.
+    spends: Vec<(transparent::OutPoint, SpentOutput<'a>)>,
+    /// The first invalid spend.
+    spend_result: Result<(), ValidateContextError>,
+    /// The value balances of the transactions before the first invalid spend.
+    value_balances: TransactionValueBalances,
+    /// The first of those value balances with an invalid remaining value.
+    remaining_value_result: Result<(), ValidateContextError>,
+}
+
+/// An output that a block spends, and where the spend check found it.
+enum SpentOutput<'a> {
+    /// The verifier found this output unspent at the block's parent.
+    Verifier(&'a transparent::OrderedUtxo),
+    /// The block or the state has this output.
+    State(Cow<'a, transparent::OrderedUtxo>),
+}
+
+impl SpentOutput<'_> {
+    fn get(&self) -> &transparent::OrderedUtxo {
+        match self {
+            Self::Verifier(output) => output,
+            Self::State(output) => output,
+        }
+    }
+
+    fn into_owned(self) -> transparent::OrderedUtxo {
+        match self {
+            Self::Verifier(output) => output.clone(),
+            Self::State(output) => output.into_owned(),
+        }
+    }
 }
 
 /// Like [`transparent_spend_and_value_balances`], but returns only the looked up UTXOs.
@@ -183,70 +252,80 @@ pub(crate) fn transparent_spend(
     .map(|(spent_utxos, _)| Arc::unwrap_or_clone(spent_utxos))
 }
 
-/// Checks the transparent spends of one transaction, and adds the outputs they spend to `spends`.
-///
-/// Doesn't check for two spends of the same output in the block.
-fn transaction_spends<'a>(
+/// What a block's transparent spends are checked against.
+struct SpendCheck<'a> {
     semantically_verified: &'a SemanticallyVerifiedBlock,
-    spend_tx_index_in_block: usize,
-    transaction: &Transaction,
+    /// The outputs that the verifier found unspent at the block's parent.
     parent_utxos: Option<&'a ParentUtxos>,
     non_finalized_chain: Option<&'a Chain>,
-    finalized_state: &ZakuraDb,
-    spends: &mut Vec<(transparent::OutPoint, Cow<'a, transparent::OrderedUtxo>)>,
-) -> Result<(), ValidateContextError> {
-    // Coinbase inputs represent new coins,
-    // so there are no UTXOs to mark as spent.
-    //
-    // Legacy and post-quantum (PQ) inputs spend from one UTXO set, each flagged with
-    // whether it is a PQ input.
-    let outpoints = transaction
-        .inputs()
-        .iter()
-        .filter_map(transparent::Input::outpoint)
-        .map(|outpoint| (outpoint, false))
-        .chain(
-            transaction
-                .pq_inputs()
-                .iter()
-                .map(|input| (input.outpoint, true)),
-        );
+    finalized_state: &'a ZakuraDb,
+    /// The network of `finalized_state`, cloned once because every task reads it.
+    network: Network,
+}
 
-    for (spend, pq_input) in outpoints {
-        let utxo = transparent_spend_chain_order(
-            spend,
-            spend_tx_index_in_block,
-            &semantically_verified.new_outputs,
-            parent_utxos,
-            non_finalized_chain,
-            finalized_state,
-        )?;
+impl<'a> SpendCheck<'a> {
+    /// Checks the transparent spends of one transaction, and adds the outputs they spend to `spends`.
+    ///
+    /// Doesn't check for two spends of the same output in the block.
+    fn transaction_spends(
+        &self,
+        spend_tx_index_in_block: usize,
+        transaction: &Transaction,
+        spends: &mut Vec<(transparent::OutPoint, SpentOutput<'a>)>,
+    ) -> Result<(), ValidateContextError> {
+        // Coinbase inputs represent new coins,
+        // so there are no UTXOs to mark as spent.
+        //
+        // Legacy and post-quantum (PQ) inputs spend from one UTXO set, each flagged with
+        // whether it is a PQ input.
+        let outpoints = transaction
+            .inputs()
+            .iter()
+            .filter_map(transparent::Input::outpoint)
+            .map(|outpoint| (outpoint, false))
+            .chain(
+                transaction
+                    .pq_inputs()
+                    .iter()
+                    .map(|input| (input.outpoint, true)),
+            );
 
-        // A legacy input may spend only a legacy coin, and a PQ input only a PQ coin.
-        if utxo.utxo.is_pq() != pq_input {
-            return Err(TransparentSpendKindMismatch {
-                outpoint: spend,
-                pq_input,
-            });
+        for (spend, pq_input) in outpoints {
+            let output = transparent_spend_chain_order(
+                spend,
+                spend_tx_index_in_block,
+                &self.semantically_verified.new_outputs,
+                self.parent_utxos,
+                self.non_finalized_chain,
+                self.finalized_state,
+            )?;
+
+            // A legacy input may spend only a legacy coin, and a PQ input only a PQ coin.
+            if output.get().utxo.is_pq() != pq_input {
+                return Err(TransparentSpendKindMismatch {
+                    outpoint: spend,
+                    pq_input,
+                });
+            }
+
+            // The state service returns UTXOs from pending blocks,
+            // which can be rejected by later contextual checks.
+            // This is a particular issue for v5 transactions,
+            // because their authorizing data is only bound to the block data
+            // during contextual validation (#2336).
+            //
+            // We don't want to use UTXOs from invalid pending blocks,
+            // so we check transparent coinbase maturity and shielding
+            // using known valid UTXOs during non-finalized chain validation.
+            let spend_restriction = transaction
+                .coinbase_spend_restriction(&self.network, self.semantically_verified.height);
+            transparent_coinbase_spend(spend, spend_restriction, &output.get().utxo)?;
+
+            spends.push((spend, output));
         }
 
-        // The state service returns UTXOs from pending blocks,
-        // which can be rejected by later contextual checks.
-        // This is a particular issue for v5 transactions,
-        // because their authorizing data is only bound to the block data
-        // during contextual validation (#2336).
-        //
-        // We don't want to use UTXOs from invalid pending blocks,
-        // so we check transparent coinbase maturity and shielding
-        // using known valid UTXOs during non-finalized chain validation.
-        let spend_restriction = transaction
-            .coinbase_spend_restriction(&finalized_state.network(), semantically_verified.height);
-        transparent_coinbase_spend(spend, spend_restriction, &utxo.utxo)?;
-
-        spends.push((spend, utxo));
+        Ok(())
     }
-
-    Ok(())
 }
 
 /// Check that transparent spends occur in chain order.
@@ -283,7 +362,7 @@ fn transparent_spend_chain_order<'a>(
     parent_utxos: Option<&'a ParentUtxos>,
     non_finalized_chain: Option<&'a Chain>,
     finalized_state: &ZakuraDb,
-) -> Result<Cow<'a, transparent::OrderedUtxo>, ValidateContextError> {
+) -> Result<SpentOutput<'a>, ValidateContextError> {
     if let Some(output) = block_new_outputs.get(&spend) {
         // reject the spend if it uses an output from this block,
         // but the output was not created by an earlier transaction
@@ -297,14 +376,14 @@ fn transparent_spend_chain_order<'a>(
             return Err(EarlyTransparentSpend { outpoint: spend });
         } else {
             // a unique spend of a previous transaction's output is ok
-            return Ok(Cow::Borrowed(output));
+            return Ok(SpentOutput::State(Cow::Borrowed(output)));
         }
     }
 
     if let Some(output) = parent_utxos.and_then(|parent_utxos| parent_utxos.get_ordered(&spend)) {
         // The state found this output unspent in the chain ending at the parent, which is the
         // chain the lookups below would read.
-        return Ok(Cow::Borrowed(output));
+        return Ok(SpentOutput::Verifier(output));
     }
 
     if non_finalized_chain.is_some_and(|chain| chain.spent_utxo(&spend).is_some()) {
@@ -323,6 +402,7 @@ fn transparent_spend_chain_order<'a>(
         // TODO: if finalized UTXO disk reads show up in profiles, fetch missing
         // UTXOs in parallel.
         .or_else(|| finalized_state.utxo(&spend).map(Cow::Owned))
+        .map(SpentOutput::State)
         // we don't keep spent UTXOs in the finalized state,
         // so all we can say is that it's missing from both
         // the finalized and non-finalized chains
@@ -397,6 +477,25 @@ pub(crate) fn transaction_value_balances(
 
 /// Reject negative remaining transaction value, and return each transaction's value balance.
 ///
+/// See [`remaining_value_is_non_negative`] for the consensus rule.
+#[cfg(feature = "internal-bench")]
+pub fn remaining_transaction_value(
+    semantically_verified: &SemanticallyVerifiedBlock,
+    utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+) -> Result<TransactionValueBalances, ValidateContextError> {
+    let block = semantically_verified.block.view();
+    let value_balances = transaction_value_balances(block, utxos);
+    for ((index, transaction), value_balance) in
+        block.transactions().enumerate().zip(&value_balances)
+    {
+        remaining_value_is_non_negative(semantically_verified, index, transaction, value_balance)?;
+    }
+
+    Ok(value_balances)
+}
+
+/// Reject negative remaining transaction value.
+///
 /// "As in Bitcoin, the remaining value in the transparent transaction value pool
 /// of a non-coinbase transaction is available to miners as a fee.
 ///
@@ -407,58 +506,43 @@ pub(crate) fn transaction_value_balances(
 /// MUST be nonnegative."
 ///
 /// <https://zips.z.cash/protocol/protocol.pdf#transactions>
-pub fn remaining_transaction_value(
+fn remaining_value_is_non_negative(
     semantically_verified: &SemanticallyVerifiedBlock,
-    utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
-) -> Result<TransactionValueBalances, ValidateContextError> {
-    let value_balances = transaction_value_balances(semantically_verified.block.view(), utxos);
-
-    for ((tx_index_in_block, transaction), value_balance) in semantically_verified
-        .block
-        .view()
-        .transactions()
-        .enumerate()
-        .zip(&value_balances)
-    {
-        if transaction.is_coinbase() {
-            continue;
-        }
-
-        // Check the remaining transparent value pool for this transaction
-        match value_balance {
-            Ok(vb) => match vb.remaining_transaction_value() {
-                Ok(_) => Ok(()),
-                Err(amount_error @ amount::Error::Constraint { .. })
-                    if amount_error.invalid_value() < 0 =>
-                {
-                    Err(ValidateContextError::NegativeRemainingTransactionValue {
-                        amount_error,
-                        height: semantically_verified.height,
-                        tx_index_in_block,
-                        transaction_hash: semantically_verified.transaction_hashes
-                            [tx_index_in_block],
-                    })
-                }
-                Err(amount_error) => {
-                    Err(ValidateContextError::CalculateRemainingTransactionValue {
-                        amount_error,
-                        height: semantically_verified.height,
-                        tx_index_in_block,
-                        transaction_hash: semantically_verified.transaction_hashes
-                            [tx_index_in_block],
-                    })
-                }
-            },
-            Err(value_balance_error) => {
-                Err(ValidateContextError::CalculateTransactionValueBalances {
-                    value_balance_error: value_balance_error.clone(),
-                    height: semantically_verified.height,
-                    tx_index_in_block,
-                    transaction_hash: semantically_verified.transaction_hashes[tx_index_in_block],
-                })
-            }
-        }?
+    tx_index_in_block: usize,
+    transaction: &Transaction,
+    value_balance: &Result<ValueBalance<NegativeAllowed>, ValueBalanceError>,
+) -> Result<(), ValidateContextError> {
+    if transaction.is_coinbase() {
+        return Ok(());
     }
 
-    Ok(value_balances)
+    let height = semantically_verified.height;
+    let transaction_hash = semantically_verified.transaction_hashes[tx_index_in_block];
+    let value_balance = value_balance.as_ref().map_err(|value_balance_error| {
+        ValidateContextError::CalculateTransactionValueBalances {
+            value_balance_error: value_balance_error.clone(),
+            height,
+            tx_index_in_block,
+            transaction_hash,
+        }
+    })?;
+    match value_balance.remaining_transaction_value() {
+        Ok(_) => Ok(()),
+        Err(amount_error @ amount::Error::Constraint { .. })
+            if amount_error.invalid_value() < 0 =>
+        {
+            Err(ValidateContextError::NegativeRemainingTransactionValue {
+                amount_error,
+                height,
+                tx_index_in_block,
+                transaction_hash,
+            })
+        }
+        Err(amount_error) => Err(ValidateContextError::CalculateRemainingTransactionValue {
+            amount_error,
+            height,
+            tx_index_in_block,
+            transaction_hash,
+        }),
+    }
 }

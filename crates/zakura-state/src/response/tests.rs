@@ -15,7 +15,7 @@ use crate::{
     NonFinalizedState, WatchReceiver,
 };
 
-use super::NonFinalizedBlocksListener;
+use super::{NonFinalizedBlocksListener, NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE};
 
 /// Builds `len` fake blocks forming a single chain, in ascending height order.
 ///
@@ -105,7 +105,7 @@ async fn buffers_few_blocks_for_a_slow_receiver() {
         buffered = received.len();
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    assert_eq!(buffered, 16);
+    assert_eq!(buffered, NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE);
 
     for block in &blocks {
         assert_eq!(recv_hash(&mut received).await, block.hash());

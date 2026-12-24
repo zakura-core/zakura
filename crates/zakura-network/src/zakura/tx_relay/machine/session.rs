@@ -926,7 +926,10 @@ impl PeerMachine {
     }
 
     /// Combines this session's local timers and pending retry times with a
-    /// [`Self::shared_deadline`] captured at the end of its last step.
+    /// [`Self::shared_deadline`] captured at the end of its last step. A
+    /// decided id frees its credit when the session reads the ring, which
+    /// wakes nobody. So a session whose peer is short of credit reads it
+    /// again within a [`GRANT_INTERVAL`].
     pub(crate) fn next_deadline_with_shared(&self, shared_deadline: Option<Time>) -> Option<Time> {
         if self.ended {
             return None;
@@ -938,22 +941,40 @@ impl PeerMachine {
             .find(|(at, timer)| *at > now && self.timer_stands(*at, *timer))
             .map(|(at, _)| at);
         let ready = self.state.pending.next_ready_after(now);
-        [timer, shared_deadline, ready].into_iter().flatten().min()
+        let short = self.holds_pending() && self.state.granted < HAVE_CREDIT / 2;
+        let credit = short.then(|| now.saturating_add(GRANT_INTERVAL));
+        [timer, shared_deadline, ready, credit]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// The earliest time after now that something of this session's
     /// becomes due with no other input: a deadline, a held advert, the end
     /// of its peer's cooldown, its next look for room while it waits in line,
-    /// or the end of the retry delay of the id it would claim next.
+    /// the end of the retry delay of the id it would claim next, or its next
+    /// read of the ring while its peer is short of credit.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next_deadline(&self, shared: &Shared) -> Option<Time> {
         self.next_deadline_with_shared(self.shared_deadline(shared))
     }
 
-    /// Whether it has an id to claim now, for the composed invariants.
+    /// Whether it has an id to claim now that it knows of, for the composed
+    /// invariants.
     #[cfg(test)]
     pub(crate) fn has_claim(&self, shared: &Shared, pool: &dyn PoolView) -> bool {
-        self.next_claim(shared, pool).is_some()
+        let unread = self.unread(shared);
+        self.next_claim(shared, pool)
+            .is_some_and(|pending| !unread.contains(&pending.id))
+    }
+
+    /// The ids it holds whose change it has not read off the ring yet.
+    #[cfg(test)]
+    pub(crate) fn unread(&self, shared: &Shared) -> HashSet<UnminedTxId> {
+        match shared.wanted.changes_since(self.ring_cursor).0 {
+            Changes::Ids(ids) => ids.into_iter().collect(),
+            Changes::Overrun => self.state.pending.iter().map(|held| held.id).collect(),
+        }
     }
 
     /// How many timers it keeps, standing or not.

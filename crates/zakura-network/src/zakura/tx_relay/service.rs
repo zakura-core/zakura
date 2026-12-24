@@ -362,7 +362,7 @@ struct Handle {
     wake: Arc<Notify>,
     /// What other sessions' steps left for it.
     mail: Vec<Mail>,
-    /// Only sessions with pending ids need wakes for changed ids.
+    /// Only sessions with pending ids need wakes for freed ids.
     holds_pending: bool,
 }
 
@@ -2051,7 +2051,7 @@ impl Wakes {
 
 /// Leaves each effect on another session as mail for the sessions it
 /// reaches, and returns the wakes the step owes, by the machine's rules:
-/// sessions with mail, potential holders of changed ids, and sessions whose
+/// sessions with mail, potential holders of freed ids, and sessions whose
 /// turn for room came. The session that stepped has already read the ring.
 fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Wakes {
     let mut wakes = Wakes::default();

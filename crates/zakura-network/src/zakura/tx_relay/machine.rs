@@ -236,8 +236,11 @@
 //!   newer announcement contradicts it, its skip-set entry for the id goes,
 //!   so a later admission is announced to it.
 //! - **A decision drops the id from every pending set**, each as its
-//!   routine reads the ring. A session that still held a fetch of the
-//!   decided entry gives its reservation back then.
+//!   routine reads the ring at its next step. It wakes no routine, since
+//!   every session can hold the id and only its credit slot waits for them.
+//!   A session whose peer is short of credit steps within a
+//!   [`GRANT_INTERVAL`]. A session that still held a fetch of the decided
+//!   entry gives its reservation back then.
 //! - **The table has no cap of its own.** An entry lives while a pending set
 //!   holds it or a claim covers it, so each peer fills only its own credit,
 //!   plus its at most [`MAX_SERVES`] unsettled submissions.
@@ -873,7 +876,7 @@ impl Marks {
 
     pub(crate) fn take_wakes(self, shared: &mut Shared) -> WakeTargets {
         WakeTargets {
-            holders: shared.wanted.take_changed_holders(),
+            holders: shared.wanted.take_freed_holders(),
             called: shared.wanted.take_called(),
             recalled: shared.recalls() != self.recalls,
         }
@@ -896,7 +899,7 @@ impl WakeTargets {
         self.holders != 0 || self.recalled
     }
 
-    /// Whether `session` looks again at ids another session changed.
+    /// Whether `session` looks again at the ids another session freed.
     pub(crate) fn wakes(&self, session: SessionId, holds_pending: bool) -> bool {
         self.recalled || (holds_pending && self.holders & session.wake_bit() != 0)
     }
@@ -2105,12 +2108,16 @@ impl RelayMachine {
             // The claim queue, worked out again from the entries.
             let mut claimable: HashMap<UnminedTxId, ReadyKey> = HashMap::default();
             let mut once: zakura_rt::collections::HashSet<UnminedTxId> = Default::default();
+            let unread = machine.unread(&self.shared);
             for pending in state.pending.iter() {
-                let entry = wanted.current(pending.id, pending.generation);
-                let entry = entry.expect("relay/pending-names-the-current-entry");
-                let key = (pending.id, entry.generation);
+                let key = (pending.id, pending.generation);
                 *references.entry(key).or_default() += 1;
                 assert!(once.insert(pending.id), "relay/one-reference-per-id");
+                if unread.contains(&pending.id) {
+                    continue;
+                }
+                let entry = wanted.current(pending.id, pending.generation);
+                let entry = entry.expect("relay/pending-names-the-current-entry");
                 let tried = entry.tried.contains(&state.peer);
                 assert!(!tried, "relay/one-try-per-peer");
                 if entry.claim.is_none() {
@@ -2120,8 +2127,9 @@ impl RelayMachine {
                     );
                 }
             }
-            let filed = state.pending.filed();
+            let mut filed = state.pending.filed();
             let lined = state.pending.ready().count() == filed.len();
+            filed.retain(|(id, ..)| !unread.contains(id));
             let indexed = lined && filed.len() == claimable.len();
             assert!(indexed, "relay/claim-queue-index");
             for (id, key, at) in filed {

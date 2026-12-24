@@ -679,7 +679,8 @@ fn a_have_past_the_credit_closes() {
 
 /// A session grants only once [`GRANT_MIN`] slots are free, all of them in
 /// one grant, and at most once per [`GRANT_INTERVAL`]: a grant that has to
-/// wait sets the timer that sends it.
+/// wait sets the timer that sends it. While its peer is short of credit, it
+/// looks for decided ids once per interval.
 #[test]
 fn grants_wait_for_grant_min_and_their_interval() {
     let config = RelayConfig {
@@ -717,7 +718,13 @@ fn grants_wait_for_grant_min_and_their_interval() {
     decide(&mut shared, &ids[..GRANT_MIN - 1]);
     machine.tick(&mut shared, &pool, now);
     assert!(grants(&mut shared).is_empty(), "fewer than GRANT_MIN wait");
-    assert!(machine.next_deadline(&shared).is_none(), "with no timer");
+    let look = machine
+        .next_deadline(&shared)
+        .expect("it is short of credit");
+    assert_eq!(
+        look, GRANT_INTERVAL,
+        "only the next read of the ring is due"
+    );
     decide(&mut shared, &ids[GRANT_MIN - 1..GRANT_MIN]);
     machine.tick(&mut shared, &pool, now);
     let min = u32::try_from(GRANT_MIN).expect("small");
@@ -733,6 +740,15 @@ fn grants_wait_for_grant_min_and_their_interval() {
     assert_eq!(grants(&mut shared), [min], "when the interval ends");
     assert_eq!(machine.state.granted, 2 * GRANT_MIN);
     assert_eq!(machine.session(), session);
+
+    // Nothing wakes the session for a decision, so it looks by itself.
+    decide(&mut shared, &ids[2 * GRANT_MIN..3 * GRANT_MIN]);
+    let look = machine
+        .next_deadline(&shared)
+        .expect("it is short of credit");
+    assert_eq!(look, due + GRANT_INTERVAL);
+    machine.tick(&mut shared, &pool, look);
+    assert_eq!(grants(&mut shared), [min], "what was decided is free");
 }
 
 /// A grant outside the rule is refused and leaves the credit alone: below

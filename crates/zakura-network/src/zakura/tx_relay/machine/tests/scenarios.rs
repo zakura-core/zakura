@@ -10,7 +10,7 @@ use zakura_node_services::mempool::port::{
 
 use super::{hello, ids, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
-    peer::Hello,
+    peer::{Hello, Pending},
     reactor::Recorded,
     session::{Timer, Timers},
     CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
@@ -35,10 +35,13 @@ fn advertised(bench: &Bench, id: UnminedTxId) -> Vec<SessionId> {
     sessions
 }
 
-/// Whether `session` holds `id` pending.
+/// Whether `session` holds `id` pending, for the entry the table has now. It
+/// can keep a reference to a decided entry until it reads the ring.
 fn holds(bench: &Bench, session: SessionId, id: UnminedTxId) -> bool {
-    let state = bench.machine.session(session);
-    state.is_some_and(|state| state.pending.contains(id))
+    let held = bench.machine.session(session);
+    let held = held.and_then(|state| state.pending.of(id));
+    let current = |held: Pending| bench.machine.wanted().current(id, held.generation);
+    held.and_then(current).is_some()
 }
 
 /// The deadline of `session`'s request for `id`.
@@ -902,8 +905,8 @@ fn a_not_found_and_a_new_have_end_the_same_in_either_order() {
 
 /// A rejection of a scope the pool caches settles the id for every holder
 /// when the tip is unchanged since the call or the submission, for a
-/// verdict and a reserve answer alike: every pending set drops it at once,
-/// and nobody asks again. An uncached rejection, or one across a tip change,
+/// verdict and a reserve answer alike: no pending set holds it any more, and
+/// nobody asks again. An uncached rejection, or one across a tip change,
 /// has the id asked about again after the retry delay, and after a rejected
 /// body by another announcer.
 #[test]
@@ -995,7 +998,11 @@ fn a_full_pool_costs_one_probe_per_backoff_until_a_slot_comes_back() {
     bench.grant(bench.call(ids[1]));
     assert!(bench.calls().is_empty(), "the slot is taken");
     bench.tick(NO_ROOM_FIRST);
-    assert_eq!(called(&bench), ids[2..].to_vec(), "a grant ends the wait early");
+    assert_eq!(
+        called(&bench),
+        ids[2..].to_vec(),
+        "a grant ends the wait early"
+    );
 }
 
 /// A grant to the probe shows room this node did not know of, though no id
@@ -1166,27 +1173,30 @@ fn a_stopped_core_ends_claiming_and_an_inactive_one_waits_a_retry_delay() {
 /// The pool says another caller, such as the legacy adapter, is fetching X,
 /// so the claim waits out a retry delay. When that caller's attempt ends,
 /// the pool logs X as refused, and X is claimed again at once rather than
-/// at the end of the delay.
+/// at the end of the delay. A session outside the window, which reads the log
+/// later, claims it at once too.
 #[test]
 fn a_refusal_ends_a_retry_that_waited_for_another_caller() {
-    let mut bench = Bench::new();
-    let id = bench.id(0);
-    let session = bench.join(1);
-    bench.have(session, &[id]);
-    bench.answer(bench.call(id), Err(Unreserved::Pending));
-    assert!(bench.effects.is_empty(), "the retry waits");
-    let retry_at = bench
-        .machine
-        .wanted()
-        .entry(id)
-        .expect("still wanted")
-        .retry_at;
-    assert!(retry_at > bench.now);
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let sessions = [bench.join(1), bench.join(2)];
+    for (n, session) in (0..).zip(sessions) {
+        let id = bench.id(n);
+        bench.have(session, &[id]);
+        bench.answer(bench.call(id), Err(Unreserved::Pending));
+        assert!(bench.effects.is_empty(), "the retry waits");
+        let retry_at = bench
+            .machine
+            .wanted()
+            .entry(id)
+            .expect("still wanted")
+            .retry_at;
+        assert!(retry_at > bench.now);
 
-    // The other caller's fetch fails a tenth of a second later.
-    bench.now += Duration::from_millis(100);
-    bench.publish(vec![Change::Refused(id)]);
-    assert!(bench.reserved(id), "the id is claimed again at once");
+        // The other caller's fetch fails a tenth of a second later.
+        bench.now += Duration::from_millis(100);
+        bench.publish(vec![Change::Refused(id)]);
+        assert!(bench.reserved(id), "{session:?} claims it again at once");
+    }
 }
 
 /// A refusal ends only a retry that waited for another caller. A retry for

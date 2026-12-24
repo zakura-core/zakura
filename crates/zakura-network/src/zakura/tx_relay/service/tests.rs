@@ -1400,7 +1400,7 @@ async fn idle_session_releases_snapshot_and_reads_the_next_publication() {
 }
 
 #[test]
-fn changed_ids_wake_possible_holders_and_a_freed_slot_wakes_the_first_in_line() {
+fn a_freed_id_wakes_possible_holders_and_a_freed_slot_wakes_the_first_in_line() {
     use crate::zakura::tx_relay::machine::wanted::Admission::Closed;
 
     let mut shared = Shared::new(RelayConfig {
@@ -1411,21 +1411,31 @@ fn changed_ids_wake_possible_holders_and_a_freed_slot_wakes_the_first_in_line() 
     let first = SessionId(1);
     let other = SessionId(2);
     let alias = SessionId(65);
-    let generation = shared.wanted.hold(id, first, Duration::ZERO);
-    shared.wanted.hold(id, alias, Duration::ZERO);
+    let now = Duration::ZERO;
+    let generation = shared.wanted.hold(id, first, now);
+    shared.wanted.hold(id, alias, now);
     shared.wanted.unhold(id, generation);
     let marks = Marks::of(&shared);
-    assert!(shared.wanted.decide(id, generation));
+    shared.wanted.claim(id, generation, first);
+    assert!(
+        !marks.take_wakes(&mut shared).any(),
+        "a claim frees nothing"
+    );
+    let marks = Marks::of(&shared);
+    shared.wanted.release(id, generation, first, now, false);
     let wakes = marks.take_wakes(&mut shared);
     assert!(wakes.wakes(first, true));
     assert!(wakes.wakes(alias, true));
     assert!(!wakes.wakes(alias, false), "it holds nothing now");
     assert!(!wakes.wakes(other, true));
+    assert!(shared.wanted.decide(id, generation));
     let quiet = Marks::of(&shared).take_wakes(&mut shared);
-    assert!(!quiet.any() && quiet.called.is_empty());
+    assert!(
+        !quiet.any() && quiet.called.is_empty(),
+        "nor does a decision"
+    );
 
     // Two sessions wait for room in the full pool.
-    let now = Duration::ZERO;
     shared.wanted.no_room(now, None);
     for session in [first, other] {
         assert_eq!(shared.wanted.admission(session, now), Closed);

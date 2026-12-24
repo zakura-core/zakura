@@ -7,9 +7,10 @@
 //! the line of sessions that wait for room, which are shared too.
 //!
 //! Every change to an entry that can change how a holder files it goes on a
-//! bounded ring. Each routine reads the ring from its own cursor and files
-//! the ids it holds again. A routine that fell behind the ring files every
-//! id it holds again.
+//! bounded ring. Each routine reads the ring from its own cursor at each step
+//! and files the ids it holds again. A routine that fell behind the ring files
+//! every id it holds again. Only a change that lets a holder claim an id wakes
+//! the holders. A claim or a decision gives them nothing to do at once.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -137,8 +138,9 @@ pub(crate) struct WantedIds {
     ring: VecDeque<UnminedTxId>,
     /// The ring position after its newest id.
     ring_end: u64,
-    /// The service drains these bits after each step under the node lock.
-    changed_holders: u64,
+    /// The holders of the ids freed since the IO last took these bits, which
+    /// it wakes.
+    freed_holders: u64,
 }
 
 /// What a routine reads from the ring.
@@ -265,6 +267,7 @@ impl WantedIds {
                 entry.retry_at = entry.retry_at.min(now);
                 entry.waits_for_other = false;
                 self.note(id);
+                self.wake_holders(id);
             }
         }
     }
@@ -342,6 +345,7 @@ impl WantedIds {
             entry.retry_at = now.saturating_add(delay);
         }
         self.note(id);
+        self.wake_holders(id);
         self.collect(id);
     }
 
@@ -524,9 +528,6 @@ impl WantedIds {
 
     /// Puts `id` on the ring, dropping the oldest id past [`RING_CAP`].
     fn note(&mut self, id: UnminedTxId) {
-        if let Some(entry) = self.entries.get(&id) {
-            self.changed_holders |= entry.holder_bits;
-        }
         if self.ring.len() >= RING_CAP {
             self.ring.pop_front();
         }
@@ -534,8 +535,15 @@ impl WantedIds {
         self.ring_end = self.ring_end.saturating_add(1);
     }
 
-    pub(crate) fn take_changed_holders(&mut self) -> u64 {
-        std::mem::take(&mut self.changed_holders)
+    /// Wakes the sessions that hold `id`, one of which may claim it now.
+    fn wake_holders(&mut self, id: UnminedTxId) {
+        if let Some(entry) = self.entries.get(&id) {
+            self.freed_holders |= entry.holder_bits;
+        }
+    }
+
+    pub(crate) fn take_freed_holders(&mut self) -> u64 {
+        std::mem::take(&mut self.freed_holders)
     }
 
     /// The ring position after its newest id, where a new reader starts.

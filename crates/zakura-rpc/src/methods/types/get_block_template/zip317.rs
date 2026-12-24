@@ -41,7 +41,7 @@ use crate::methods::types::get_block_template::InBlockTxDependenciesDepth;
 
 use super::MinerParams;
 
-use indexed::IndexedSelector;
+use indexed::{select_independent, IndexedSelector};
 
 /// Used in the return type of [`select_mempool_transactions()`] for test compilations.
 #[cfg(test)]
@@ -118,31 +118,35 @@ pub fn select_mempool_transactions(
     );
 
     // The mempool drops the transactions in a frozen pool before the freeze height, but a
-    // template is built from a mempool snapshot that can be older than the tip. Dropping a
-    // transaction also leaves out the transactions that depend on it. Templates below every
-    // freeze height skip the scan.
+    // template is built from a mempool snapshot that can be older than the tip. Templates below
+    // every freeze height skip the check.
     let freezes = miner_params.shielded_pool_freezes();
-    let mut mempool_txs = mempool_txs;
+    let checks_freezes = freezes.iter().any(|(_, freeze)| height >= freeze.height);
 
     // A snapshot taken before a rollback can still contain NU9 transactions.
     // Check the block we are building, even for payloads with zero bytes.
-    if NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu9 {
-        mempool_txs.retain(|tx| {
-            tx.transaction
-                .transaction()
+    let checks_nu9_payloads = NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu9;
+
+    // Dropping a transaction also leaves out the transactions that depend on it.
+    let is_candidate = |tx: &VerifiedUnminedTx| {
+        let transaction = tx.transaction.transaction();
+        let has_early_nu9_payloads = checks_nu9_payloads
+            && transaction
                 .ironwood_shielded_data()
-                .is_none_or(|bundle| bundle.opaque_payloads().is_none())
-        });
+                .is_some_and(|bundle| bundle.opaque_payloads().is_some());
+        let uses_frozen_pool =
+            checks_freezes && freezes.frozen_pool_used_by(transaction, height).is_some();
+
+        !has_early_nu9_payloads && !uses_frozen_pool
+    };
+
+    if mempool_tx_deps.dependencies().is_empty() {
+        let candidates = mempool_txs.into_iter().filter(is_candidate);
+        return Ok(select_independent(candidates, limits));
     }
 
-    if freezes.iter().any(|(_, freeze)| height >= freeze.height) {
-        mempool_txs.retain(|tx| {
-            freezes
-                .frozen_pool_used_by(tx.transaction.transaction(), height)
-                .is_none()
-        });
-    }
-
+    let mut mempool_txs = mempool_txs;
+    mempool_txs.retain(is_candidate);
     Ok(IndexedSelector::new(mempool_txs, mempool_tx_deps, limits).select())
 }
 

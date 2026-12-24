@@ -30,8 +30,8 @@ use zakura_state::GetBlockTemplateChainInfo;
 
 use super::{
     indexed::{
-        parents, priority, IndexedSelector, Pool, Priority, MAX_CONSECUTIVE_MISFITS,
-        SELECTION_STOP_BYTES,
+        parents, priority, select_independent, IndexedSelector, Pool, Priority,
+        MAX_CONSECUTIVE_MISFITS, SELECTION_STOP_BYTES,
     },
     selection_variants::{weighted_random, Misfit, Score, VariantSelector},
     *,
@@ -65,16 +65,22 @@ struct Selection {
     misfits: usize,
 }
 
-/// Runs the production selector.
+/// Runs the production selector. If no transaction depends on another, checks that
+/// [`select_independent`] selects the same transactions in the same order.
 fn run(
     txs: Vec<VerifiedUnminedTx>,
     deps: TransactionDependencies,
     limits: BlockTemplateLimits,
 ) -> Selection {
-    Selection {
-        txs: IndexedSelector::new(txs, deps, limits).select(),
-        misfits: 0,
+    let independent = deps
+        .dependencies()
+        .is_empty()
+        .then(|| select_independent(txs.clone().into_iter(), limits.clone()));
+    let txs = IndexedSelector::new(txs, deps, limits).select();
+    if let Some(independent) = independent {
+        assert_eq!(independent, txs, "both selectors agree without dependencies");
     }
+    Selection { txs, misfits: 0 }
 }
 
 fn ids(selection: &Selection) -> Vec<transaction::Hash> {

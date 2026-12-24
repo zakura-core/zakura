@@ -2,11 +2,20 @@
 
 use std::{
     io::{Seek, SeekFrom, Write},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::Arc,
 };
 
 use zakura_chain::{
-    block::Block, parallel::tree::NoteCommitmentTrees, serialization::ZcashDeserializeInto,
+    block::Block, parallel::tree::NoteCommitmentTrees, parameters::Network,
+    serialization::ZcashDeserializeInto, value_balance::ValueBalance,
+};
+
+use crate::{
+    arbitrary::Prepare,
+    service::{finalized_state::FinalizedState, non_finalized_state::NonFinalizedState, read},
+    tests::FakeChainHelper,
+    Config,
 };
 
 use super::*;
@@ -131,6 +140,48 @@ fn a_damaged_transaction_is_not_returned() {
     assert_eq!(intact.as_ref(), block.view().transactions().nth(1));
     let past_the_end = block.view().transactions().len();
     assert!(spilled.read_transaction(past_the_end).unwrap().is_none());
+}
+
+/// A caller must not take an unreadable block for a block that isn't in the state.
+#[test]
+fn reading_a_damaged_block_is_not_a_missing_block() {
+    let _init_guard = zakura_test::init();
+    let network = Network::Mainnet;
+    let finalized = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("an ephemeral database can be opened");
+    finalized.set_finalized_value_pool(ValueBalance::fake_populated_pool());
+    // The children of a block before Heartwood need no history tree.
+    let mut block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_653599_BYTES
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+    let first = block.hash();
+    let mut state = NonFinalizedState::new(&network);
+    state
+        .commit_new_chain(block.clone().prepare(), &finalized)
+        .expect("the first block is valid");
+    for _ in 0..NON_FINALIZED_IN_MEMORY_BODY_DEPTH {
+        block = block.make_fake_child().set_work(10);
+        state
+            .commit_block(block.clone().prepare(), &finalized)
+            .expect("each child is valid");
+    }
+    let chain = state.best_chain().expect("the state has a chain");
+    chain.flush_body_spills();
+    let read = || {
+        read::block(Some(chain), &finalized.db, first.into())
+            .expect("nothing else uses read memory")
+    };
+    assert_eq!(read().expect("the block is in the chain").hash(), first);
+
+    let spilled = chain
+        .block(first.into())
+        .expect("the block is in the chain");
+    let StoredBlockBody::Spilled(spilled) = spilled.body.snapshot() else {
+        panic!("the disk has space");
+    };
+    write_all_at(&spilled.file, &[0; 32], spilled.block_offset).expect("the disk has space");
+
+    assert!(catch_unwind(AssertUnwindSafe(read)).is_err());
 }
 
 /// A chain doesn't update its note commitment trees for a block without shielded data, so every

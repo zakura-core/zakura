@@ -152,10 +152,21 @@ impl SpilledBlockBody {
     }
 
     /// Reads and decodes the full block concurrently via lock-free `pread`.
-    pub(crate) fn read_block(&self) -> io::Result<Block> {
+    fn read_block(&self) -> io::Result<Block> {
         let raw = self.read_raw_block()?;
         Block::zcash_deserialize(&raw[..])
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    /// Reads and decodes the full block, like [`Self::read_block`].
+    ///
+    /// # Panics
+    ///
+    /// If the file can't be read, or its bytes changed. The file has the only copy of the
+    /// block, so this is as serious as a failed database read.
+    pub(crate) fn load_block(&self) -> Block {
+        self.read_block()
+            .expect("spilled non-finalized block must be readable and intact")
     }
 
     /// Reads, checks and decodes ONLY transaction `tx_index` via a single positioned `pread`,
@@ -229,10 +240,7 @@ impl StoredBlockBodyCell {
                 StoredBlockBody::Spilled(spilled) => Arc::clone(spilled),
             }
         };
-        let block = spilled
-            .read_block()
-            .expect("spilled non-finalized block must be readable and intact");
-        Arc::new(block).into()
+        Arc::new(spilled.load_block()).into()
     }
 
     /// Returns the [`SpilledBlockBody`] handle if spilled, or the resident [`BlockHandle`].

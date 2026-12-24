@@ -291,8 +291,8 @@ impl ZakuraDb {
     pub(crate) fn admit_decoded_block(
         &self,
         serialized_bytes: u64,
-        decode: impl FnOnce() -> Option<Block>,
-    ) -> Result<Option<BlockHandle>, AdmissionFailure> {
+        decode: impl FnOnce() -> Block,
+    ) -> Result<BlockHandle, AdmissionFailure> {
         let reservation = self
             .read_capacity
             .memory
@@ -300,8 +300,8 @@ impl ZakuraDb {
         let block = self
             .read_capacity
             .blocks
-            .try_decode_reserved(reservation, decode)?;
-        Ok(block.map(Into::into))
+            .try_decode_reserved(reservation, || Some(decode()))?;
+        Ok(block.expect("`decode` returns a block").into())
     }
 
     /// The block's recorded serialized size, or the largest legal size when the

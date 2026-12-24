@@ -28,8 +28,8 @@ use chrono::{DateTime, Utc};
 
 use zakura_chain::{
     block::{self, Height},
-    serialization::ZcashSerialize as _,
     block_info::BlockInfo,
+    serialization::ZcashSerialize as _,
     transaction::{self},
     transparent::{self, OrderedUtxo, Utxo},
 };
@@ -41,11 +41,25 @@ use crate::{
         non_finalized_state::{Chain, NonFinalizedState, StoredBlockBody},
         read::tip_height,
     },
-    HashOrHeight,
+    ContextuallyVerifiedBlock, HashOrHeight,
 };
 
 #[cfg(feature = "indexer")]
 use crate::request::Spend;
+
+/// Returns the block of `contextual`, and reserves read memory for it if its body is on disk.
+fn chain_block(
+    contextual: &ContextuallyVerifiedBlock,
+    db: &ZakuraDb,
+) -> Result<BlockHandle, AdmissionFailure> {
+    match contextual.body.snapshot() {
+        StoredBlockBody::InMemory(handle) => Ok(handle),
+        // `usize` fits in `u64` on every supported platform.
+        StoredBlockBody::Spilled(spilled) => {
+            db.admit_decoded_block(contextual.serialized_size() as u64, || spilled.load_block())
+        }
+    }
+}
 
 /// Returns the [`Block`] with [`block::Hash`] or
 /// [`Height`], if it exists in the non-finalized `chains` or finalized `db`.
@@ -60,14 +74,7 @@ pub fn any_block<'a, C: AsRef<Chain> + 'a>(
     // check the most efficient alternative first. (`chain` is always in memory,
     // but `db` stores blocks on disk, with a memory cache.)
     if let Some(contextual) = chains.find_map(|c| c.as_ref().block(hash_or_height)) {
-        return match contextual.body.snapshot() {
-            StoredBlockBody::InMemory(handle) => Ok(Some(handle)),
-            StoredBlockBody::Spilled(spilled) => {
-                db.admit_decoded_block(spilled.serialized_size() as u64, || {
-                    spilled.read_block().ok()
-                })
-            }
-        };
+        return chain_block(contextual, db).map(Some);
     }
     db.block(hash_or_height)
 }
@@ -104,13 +111,8 @@ where
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
     {
-        let size = contextual.serialized_size();
-        return match contextual.body.snapshot() {
-            StoredBlockBody::InMemory(handle) => Ok(Some((handle, size))),
-            StoredBlockBody::Spilled(spilled) => Ok(db
-                .admit_decoded_block(size as u64, || spilled.read_block().ok())?
-                .map(|handle| (handle, size))),
-        };
+        let block = chain_block(contextual, db)?;
+        return Ok(Some((block, contextual.serialized_size())));
     }
     db.block_and_size(hash_or_height)
 }

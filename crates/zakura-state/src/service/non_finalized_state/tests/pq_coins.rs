@@ -497,7 +497,7 @@ fn large_blocks_report_the_first_invalid_spend_in_block_order() {
     let missing = coin(3 * task);
 
     // Transaction `index + 1` spends coin `index`, unless `replaced` changes its input or value.
-    let check = |replaced: &[(usize, transparent::OutPoint, i64)]| {
+    let check = |retained: &HashMap<_, _>, replaced: &[(usize, transparent::OutPoint, i64)]| {
         let mut block = Block::clone(&child_with(
             &template,
             &template,
@@ -519,15 +519,18 @@ fn large_blocks_report_the_first_invalid_spend_in_block_order() {
         }));
         set_merkle_root(&mut block);
         let mut prepared = Arc::new(block).prepare();
-        prepared.parent_utxos = Arc::new(ParentUtxos::new_for_test(template.hash(), coins.clone()));
+        prepared.parent_utxos =
+            Arc::new(ParentUtxos::new_for_test(template.hash(), retained.clone()));
         let result =
             check::utxo::transparent_spend_and_value_balances(&prepared, None, &finalized.db);
         (prepared, result)
     };
 
-    let (prepared, result) = check(&[]);
+    let (prepared, result) = check(&coins, &[]);
     let (spent, value_balances) = result.expect("every spend is valid");
-    assert_eq!(spent, coins);
+    assert_eq!(*spent, coins);
+    // The block keeps the verifier's outputs instead of a copy of them.
+    assert!(Arc::ptr_eq(&spent, prepared.parent_utxos.shared()));
     let block = prepared.block.view();
     let serial: Vec<_> = block
         .transactions()
@@ -544,18 +547,39 @@ fn large_blocks_report_the_first_invalid_spend_in_block_order() {
     );
 
     let (middle, last) = (task + 5, 2 * task + 5);
-    let (_, result) = check(&[
-        (middle, missing, TRANSFER_VALUE),
-        (last, coin(0), TRANSFER_VALUE),
-    ]);
+
+    // The block keeps only the outputs that it spends, even if the verifier passes on others.
+    let mut more_coins = coins.clone();
+    more_coins.insert(missing, coins[&coin(0)].clone());
+    assert_eq!(*check(&more_coins, &[]).1.unwrap().0, coins);
+    // As many spends as outputs, but not of the same coins.
+    let mut other_coins = more_coins;
+    other_coins.remove(&coin(last));
+    let (_, result) = check(&other_coins, &[]);
+    assert!(matches!(
+        result,
+        Err(ValidateContextError::MissingTransparentOutput { outpoint, .. })
+            if outpoint == coin(last)
+    ));
+
+    let (_, result) = check(
+        &coins,
+        &[
+            (middle, missing, TRANSFER_VALUE),
+            (last, coin(0), TRANSFER_VALUE),
+        ],
+    );
     assert!(matches!(
         result,
         Err(ValidateContextError::MissingTransparentOutput { outpoint, .. }) if outpoint == missing
     ));
-    let (_, result) = check(&[
-        (middle, coin(0), TRANSFER_VALUE),
-        (last, missing, TRANSFER_VALUE),
-    ]);
+    let (_, result) = check(
+        &coins,
+        &[
+            (middle, coin(0), TRANSFER_VALUE),
+            (last, missing, TRANSFER_VALUE),
+        ],
+    );
     assert!(matches!(
         result,
         Err(ValidateContextError::DuplicateTransparentSpend { outpoint, .. })
@@ -568,7 +592,7 @@ fn large_blocks_report_the_first_invalid_spend_in_block_order() {
         (last, coin(last), TRANSFER_VALUE + 1),
     ];
     assert!(matches!(
-        check(&overspend).1,
+        check(&coins, &overspend).1,
         Err(ValidateContextError::NegativeRemainingTransactionValue { tx_index_in_block, .. })
             if tx_index_in_block == middle + 1
     ));

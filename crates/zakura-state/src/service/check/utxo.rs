@@ -1,6 +1,11 @@
 //! Consensus rule checks for the finalized state.
 
-use std::{collections::HashMap, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
 
 use rayon::prelude::*;
 
@@ -29,8 +34,7 @@ use crate::{
 pub(crate) const TRANSACTIONS_PER_TASK: usize = 256;
 
 /// The value balance of every transaction in a block, in block order.
-pub type TransactionValueBalances =
-    Vec<Result<ValueBalance<NegativeAllowed>, ValueBalanceError>>;
+pub type TransactionValueBalances = Vec<Result<ValueBalance<NegativeAllowed>, ValueBalanceError>>;
 
 /// Applies `check` to consecutive ranges of a block's transaction indexes, in parallel for a
 /// large block, and returns the results in block order.
@@ -94,7 +98,7 @@ pub(crate) fn transparent_spend_and_value_balances(
     finalized_state: &ZakuraDb,
 ) -> Result<
     (
-        HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+        Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
         TransactionValueBalances,
     ),
     ValidateContextError,
@@ -123,22 +127,41 @@ pub(crate) fn transparent_spend_and_value_balances(
     });
 
     let spend_count = tasks.iter().map(|(spends, _)| spends.len()).sum();
-    let mut block_spends = HashMap::with_capacity(spend_count);
-    for (spends, result) in tasks {
-        for (spend, utxo) in spends {
+    let mut block_spends = HashSet::with_capacity(spend_count);
+    for (spends, result) in &tasks {
+        for (spend, _) in spends {
             // We don't delete the UTXOs until the block is committed,
             // so we  need to check for duplicate spends within the same block.
             //
             // See `transparent_spend_chain_order` for the relevant consensus rule.
-            if block_spends.insert(spend, utxo).is_some() {
+            if !block_spends.insert(*spend) {
                 return Err(DuplicateTransparentSpend {
-                    outpoint: spend,
+                    outpoint: *spend,
                     location: "the same block",
                 });
             }
         }
-        result?;
+        result.clone()?;
     }
+
+    // The verifier usually passes on exactly the outputs that the block spends. The spends are
+    // distinct, so the counts and the lookups together show that both sets are the same.
+    let same_as_parent = parent_utxos.filter(|parent_utxos| {
+        parent_utxos.len() == spend_count
+            && block_spends
+                .iter()
+                .all(|spend| parent_utxos.get(spend).is_some())
+    });
+    let block_spends = match same_as_parent {
+        Some(parent_utxos) => Arc::clone(parent_utxos.shared()),
+        None => Arc::new(
+            tasks
+                .into_iter()
+                .flat_map(|(spends, _)| spends)
+                .map(|(spend, utxo)| (spend, utxo.into_owned()))
+                .collect(),
+        ),
+    };
 
     let value_balances = remaining_transaction_value(semantically_verified, &block_spends)?;
 
@@ -157,20 +180,20 @@ pub(crate) fn transparent_spend(
         non_finalized_chain,
         finalized_state,
     )
-    .map(|(spent_utxos, _)| spent_utxos)
+    .map(|(spent_utxos, _)| Arc::unwrap_or_clone(spent_utxos))
 }
 
 /// Checks the transparent spends of one transaction, and adds the outputs they spend to `spends`.
 ///
 /// Doesn't check for two spends of the same output in the block.
-fn transaction_spends(
-    semantically_verified: &SemanticallyVerifiedBlock,
+fn transaction_spends<'a>(
+    semantically_verified: &'a SemanticallyVerifiedBlock,
     spend_tx_index_in_block: usize,
     transaction: &Transaction,
-    parent_utxos: Option<&ParentUtxos>,
-    non_finalized_chain: Option<&Chain>,
+    parent_utxos: Option<&'a ParentUtxos>,
+    non_finalized_chain: Option<&'a Chain>,
     finalized_state: &ZakuraDb,
-    spends: &mut Vec<(transparent::OutPoint, transparent::OrderedUtxo)>,
+    spends: &mut Vec<(transparent::OutPoint, Cow<'a, transparent::OrderedUtxo>)>,
 ) -> Result<(), ValidateContextError> {
     // Coinbase inputs represent new coins,
     // so there are no UTXOs to mark as spent.
@@ -218,7 +241,7 @@ fn transaction_spends(
         // using known valid UTXOs during non-finalized chain validation.
         let spend_restriction = transaction
             .coinbase_spend_restriction(&finalized_state.network(), semantically_verified.height);
-        transparent_coinbase_spend(spend, spend_restriction, utxo.as_ref())?;
+        transparent_coinbase_spend(spend, spend_restriction, &utxo.utxo)?;
 
         spends.push((spend, utxo));
     }
@@ -253,14 +276,14 @@ fn transaction_spends(
 /// > or a previous transaction in the same block.
 ///
 /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
-fn transparent_spend_chain_order(
+fn transparent_spend_chain_order<'a>(
     spend: transparent::OutPoint,
     spend_tx_index_in_block: usize,
-    block_new_outputs: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
-    parent_utxos: Option<&ParentUtxos>,
-    non_finalized_chain: Option<&Chain>,
+    block_new_outputs: &'a HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    parent_utxos: Option<&'a ParentUtxos>,
+    non_finalized_chain: Option<&'a Chain>,
     finalized_state: &ZakuraDb,
-) -> Result<transparent::OrderedUtxo, ValidateContextError> {
+) -> Result<Cow<'a, transparent::OrderedUtxo>, ValidateContextError> {
     if let Some(output) = block_new_outputs.get(&spend) {
         // reject the spend if it uses an output from this block,
         // but the output was not created by an earlier transaction
@@ -274,14 +297,14 @@ fn transparent_spend_chain_order(
             return Err(EarlyTransparentSpend { outpoint: spend });
         } else {
             // a unique spend of a previous transaction's output is ok
-            return Ok(output.clone());
+            return Ok(Cow::Borrowed(output));
         }
     }
 
     if let Some(output) = parent_utxos.and_then(|parent_utxos| parent_utxos.get_ordered(&spend)) {
         // The state found this output unspent in the chain ending at the parent, which is the
         // chain the lookups below would read.
-        return Ok(output.clone());
+        return Ok(Cow::Borrowed(output));
     }
 
     if non_finalized_chain.is_some_and(|chain| chain.spent_utxo(&spend).is_some()) {
@@ -296,10 +319,10 @@ fn transparent_spend_chain_order(
     // This lookup is unspent because the spent index was checked first.
     non_finalized_chain
         .and_then(|chain| chain.created_ordered_utxo(&spend))
-        .cloned()
+        .map(Cow::Borrowed)
         // TODO: if finalized UTXO disk reads show up in profiles, fetch missing
         // UTXOs in parallel.
-        .or_else(|| finalized_state.utxo(&spend))
+        .or_else(|| finalized_state.utxo(&spend).map(Cow::Owned))
         // we don't keep spent UTXOs in the finalized state,
         // so all we can say is that it's missing from both
         // the finalized and non-finalized chains

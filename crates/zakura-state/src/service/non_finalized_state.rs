@@ -919,8 +919,7 @@ impl NonFinalizedState {
                 &prepared,
                 Some(&new_chain),
                 finalized_state,
-            )
-            .map(|(spent_utxos, value_balances)| (Arc::new(spent_utxos), value_balances)),
+            ),
         };
         contextual_metrics.record_duration(
             "state.contextual.transparent_spend.duration_seconds",

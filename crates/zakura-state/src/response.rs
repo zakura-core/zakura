@@ -210,7 +210,9 @@ pub struct ParentUtxos {
     /// The default value has an all-zero hash and no outputs, so it never answers a lookup.
     parent: block::Hash,
     /// The retained outputs, with the index of the transaction that created each one.
-    utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    ///
+    /// A committed block that spends exactly these outputs keeps this map.
+    utxos: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
 }
 
 impl Default for ParentUtxos {
@@ -228,7 +230,10 @@ impl ParentUtxos {
         parent: block::Hash,
         utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
     ) -> Self {
-        Self { parent, utxos }
+        Self {
+            parent,
+            utxos: Arc::new(utxos),
+        }
     }
 
     /// Creates outputs for a mocked parent input check.
@@ -257,6 +262,11 @@ impl ParentUtxos {
         outpoint: &transparent::OutPoint,
     ) -> Option<&transparent::OrderedUtxo> {
         self.utxos.get(outpoint)
+    }
+
+    /// Returns every retained output, without copying them.
+    pub(crate) fn shared(&self) -> &Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>> {
+        &self.utxos
     }
 
     /// Returns the number of retained outputs.

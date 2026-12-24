@@ -8,7 +8,7 @@
 //! reorgs — only `block_sync`, RPC `getblock`/`getrawtransaction`, backup, and
 //! finalization need the raw body.
 //!
-//! This module retains full decoded [`BlockHandle`]s in RAM for the top 16 tip-adjacent
+//! This module retains full decoded [`BlockHandle`]s in RAM for tip-adjacent
 //! blocks and spills older blocks asynchronously to append-only rotating flat files,
 //! serving concurrent readers lock-free via positioned `pread` (`FileExt::read_exact_at`)
 //! with zero `WriteBlockWorkerTask` contention and automatic segment deletion on drop.
@@ -48,7 +48,14 @@ mod tests;
 
 /// Number of tip-adjacent blocks per chain whose full decoded bodies remain resident in RAM.
 /// Older blocks spill to flat files so non-finalized RSS stays bounded across deep chains.
-pub(crate) const NON_FINALIZED_IN_MEMORY_BODY_DEPTH: u32 = 16;
+///
+/// At either cap, the recent bodies hold at most 1,024,000,000 serialized bytes.
+pub(crate) const NON_FINALIZED_IN_MEMORY_BODY_DEPTH: u32 =
+    if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 {
+        8
+    } else {
+        16
+    };
 
 /// Rotate to a fresh spill segment file after this many spilled bytes (or blocks), because a
 /// segment keeps its disk space until every chain drops all of its blocks.
@@ -218,7 +225,7 @@ pub(crate) enum StoredBlockBody {
     Spilled(Arc<SpilledBlockBody>),
 }
 
-/// Shared interior-mutable body cell so spilling a block past depth 16 immediately releases
+/// Shared interior-mutable body cell so spilling a block past that depth immediately releases
 /// its 32–128 MB [`BlockHandle`] across ALL chain forks and published snapshots that share
 /// the same `Arc<ContextuallyVerifiedBlock>`.
 #[derive(Clone, Debug)]
@@ -327,7 +334,7 @@ struct SpillWorker {
 /// Append-only rotating flat-file spill store shared by a non-finalized chain and its clones.
 ///
 /// Lazily starts its background spill worker on the first spill past depth
-/// [`NON_FINALIZED_IN_MEMORY_BODY_DEPTH`], so shallow chains (depth `<= 16`) allocate zero
+/// [`NON_FINALIZED_IN_MEMORY_BODY_DEPTH`], so shallow chains allocate zero
 /// threads and touch zero files.
 #[derive(Default)]
 pub(crate) struct SpillStore {

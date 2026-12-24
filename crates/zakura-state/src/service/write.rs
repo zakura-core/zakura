@@ -1816,6 +1816,8 @@ struct WriteBlockWorkerTask {
 /// Writer outcomes that retire entries from the service's sent-block cache.
 #[derive(Clone, Debug)]
 pub(in crate::service) enum NonFinalizedWriteUpdate {
+    /// The block is in the published state, which now supplies its outputs.
+    Published(block::Hash),
     Failed(NonFinalizedWriteFailure),
     Evicted(Vec<block::Hash>),
 }
@@ -3472,6 +3474,8 @@ impl WriteBlockWorkerTask {
 
             notify_block_committed(block_commit_sender, child_hash);
 
+            let _ = non_finalized_write_update_sender
+                .send(NonFinalizedWriteUpdate::Published(child_hash));
             if !evicted.is_empty() {
                 let _ = non_finalized_write_update_sender
                     .send(NonFinalizedWriteUpdate::Evicted(evicted));

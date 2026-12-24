@@ -3,6 +3,7 @@
 use std::{
     collections::{hash_map::Drain, BTreeMap, HashMap, HashSet, VecDeque},
     iter, mem,
+    sync::Arc,
 };
 
 use tokio::sync::oneshot;
@@ -323,11 +324,11 @@ impl QueuedBlocks {
     }
 }
 
+/// The outputs of one sent block that readers can't find in the published state yet.
 #[derive(Debug)]
-struct SharedSentUtxo {
-    utxo: transparent::Utxo,
-    /// Number of distinct sent block hashes that contain this output.
-    owners: usize,
+struct SentOutputs {
+    hash: block::Hash,
+    outputs: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
 }
 
 #[derive(Debug, Default)]
@@ -341,10 +342,14 @@ pub(crate) struct SentHashes {
 
     /// Stores a set of hashes that have been sent to the block write task but
     /// may not be in the finalized state yet.
-    pub sent: HashMap<block::Hash, Vec<transparent::OutPoint>>,
+    pub sent: HashSet<block::Hash>,
 
-    /// Outputs retained until their last tracked block leaves the cache.
-    known_utxos: HashMap<transparent::OutPoint, SharedSentUtxo>,
+    /// The outputs of the blocks in `sent` that the write task hasn't published yet, in the
+    /// order the blocks were sent.
+    ///
+    /// Shares each block's own output map. At the tip this holds the block being written, so
+    /// a lookup reads one or two maps. Checkpoint verified blocks stay until the handoff.
+    unpublished_outputs: Vec<SentOutputs>,
 
     /// Whether the hashes in this struct can be used check if the chain can be forked.
     /// This is set to false until all checkpoint-verified block hashes have been pruned.
@@ -359,7 +364,12 @@ impl SentHashes {
             .chain_iter()
             .flat_map(|c| c.blocks.values())
         {
-            sent_hashes.add(&block.as_ref().clone().into());
+            // Startup visits shared ancestors once per retained chain. The published state
+            // already supplies these blocks' outputs.
+            if sent_hashes.sent.insert(block.hash) {
+                sent_hashes.curr_buf.push_back((block.hash, block.height));
+                sent_hashes.update_metrics_for_block(block.height);
+            }
         }
 
         if !sent_hashes.sent.is_empty() {
@@ -396,45 +406,39 @@ impl SentHashes {
         &mut self,
         hash: block::Hash,
         height: block::Height,
-        outputs: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+        outputs: &Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
     ) {
-        // Startup visits shared ancestors once per retained chain.
-        if self.sent.contains_key(&hash) {
+        if !self.sent.insert(hash) {
             return;
         }
 
-        let outpoints = outputs
-            .iter()
-            .map(|(outpoint, ordered_utxo)| {
-                self.known_utxos
-                    .entry(*outpoint)
-                    .and_modify(|shared| {
-                        shared.owners = shared
-                            .owners
-                            .checked_add(1)
-                            .expect("each owner occupies an allocated sent block entry");
-                        shared.utxo = ordered_utxo.utxo.clone();
-                    })
-                    .or_insert_with(|| SharedSentUtxo {
-                        utxo: ordered_utxo.utxo.clone(),
-                        owners: 1,
-                    });
-                *outpoint
-            })
-            .collect();
-
+        self.unpublished_outputs.push(SentOutputs {
+            hash,
+            outputs: outputs.clone(),
+        });
         self.curr_buf.push_back((hash, height));
-        self.sent.insert(hash, outpoints);
 
         self.update_metrics_for_block(height);
     }
 
-    /// Try to look up this UTXO in any sent block.
+    /// Try to look up this UTXO in any sent block that the write task hasn't published.
+    ///
+    /// Callers must then read the published state, which supplies the other sent blocks.
     #[instrument(level = "trace", skip(self))]
     pub fn utxo(&self, outpoint: &transparent::OutPoint) -> Option<transparent::Utxo> {
-        self.known_utxos
-            .get(outpoint)
-            .map(|shared| shared.utxo.clone())
+        // A block usually spends the outputs of recent blocks.
+        self.unpublished_outputs
+            .iter()
+            .rev()
+            .find_map(|sent| sent.outputs.get(outpoint))
+            .map(|output| output.utxo.clone())
+    }
+
+    /// Releases the outputs of the block with `hash`, which the write task has published.
+    ///
+    /// The block stays in `sent`, so it is still a duplicate and a valid parent.
+    pub fn release_published_outputs(&mut self, hash: &block::Hash) {
+        self.unpublished_outputs.retain(|sent| sent.hash != *hash);
     }
 
     /// Finishes the current block batch, and stores it for efficient pruning.
@@ -460,16 +464,15 @@ impl SentHashes {
                 if height > height_bound {
                     buf.push_front((hash, height));
                     return true;
-                } else if let Some(expired_outpoints) = self.sent.remove(&hash) {
-                    Self::release_outputs(&mut self.known_utxos, &expired_outpoints);
                 }
+                self.sent.remove(&hash);
             }
 
             false
         });
+        self.release_untracked_outputs();
 
         self.sent.shrink_to_fit();
-        self.known_utxos.shrink_to_fit();
         self.bufs.shrink_to_fit();
 
         self.update_metrics_for_cache();
@@ -477,7 +480,7 @@ impl SentHashes {
 
     /// Returns true if SentHashes contains the `hash`
     pub fn contains(&self, hash: &block::Hash) -> bool {
-        self.sent.contains_key(hash)
+        self.sent.contains(hash)
     }
 
     /// Removes a block hash and its batch entry, releasing outputs no other sent block owns.
@@ -492,39 +495,25 @@ impl SentHashes {
     pub fn remove_many(&mut self, hashes: &[block::Hash]) {
         let previous_len = self.sent.len();
         for hash in hashes {
-            if let Some(outpoints) = self.sent.remove(hash) {
-                Self::release_outputs(&mut self.known_utxos, &outpoints);
-            }
+            self.sent.remove(hash);
         }
 
         if self.sent.len() == previous_len {
             return;
         }
 
-        self.curr_buf
-            .retain(|(hash, _)| self.sent.contains_key(hash));
+        self.release_untracked_outputs();
+        self.curr_buf.retain(|(hash, _)| self.sent.contains(hash));
         self.bufs.retain_mut(|buf| {
-            buf.retain(|(hash, _)| self.sent.contains_key(hash));
+            buf.retain(|(hash, _)| self.sent.contains(hash));
             !buf.is_empty()
         });
     }
 
-    fn release_outputs(
-        known_utxos: &mut HashMap<transparent::OutPoint, SharedSentUtxo>,
-        outpoints: &[transparent::OutPoint],
-    ) {
-        for outpoint in outpoints {
-            let shared = known_utxos
-                .get_mut(outpoint)
-                .expect("each tracked output has a cache entry");
-            shared.owners = shared
-                .owners
-                .checked_sub(1)
-                .expect("each cache entry has an owning block");
-            if shared.owners == 0 {
-                known_utxos.remove(outpoint);
-            }
-        }
+    /// Releases the outputs of blocks that are no longer in `sent`.
+    fn release_untracked_outputs(&mut self) {
+        self.unpublished_outputs
+            .retain(|sent| self.sent.contains(&sent.hash));
     }
 
     /// Returns true if the chain can be forked at the provided hash

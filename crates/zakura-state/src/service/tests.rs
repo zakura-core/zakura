@@ -4543,6 +4543,38 @@ async fn assert_precious_block_request(header_runtime: bool) {
     wait_for_idle_writer(&state, limit).await;
 }
 
+/// Publishing a block releases its outputs from the sent-block cache, because the published
+/// state then answers `AwaitUtxo` for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn published_blocks_answer_await_utxo_without_the_sent_block_cache() {
+    let _init_guard = zakura_test::init();
+    let limit = Duration::from_secs(10);
+    let network = Network::new_regtest(Default::default());
+    let crate::InitializedState { mut state, .. } =
+        StateService::new(Config::ephemeral(), &network, Height::MAX, 0)
+            .await
+            .unwrap();
+    let block = commit_precious_siblings(&mut state, limit)
+        .await
+        .swap_remove(0)
+        .prepare();
+    state.drain_non_finalized_write_updates();
+
+    let sent = &state.non_finalized_block_write_sent_hashes;
+    assert!(sent.contains(&block.hash));
+    let (outpoint, output) = block
+        .new_outputs
+        .iter()
+        .next()
+        .expect("the block creates outputs");
+    assert_eq!(sent.utxo(outpoint), None);
+    let response = timeout(limit, state.call(Request::AwaitUtxo(*outpoint)))
+        .await
+        .expect("the published state has the output")
+        .unwrap();
+    assert_eq!(response, Response::Utxo(output.utxo.clone()));
+}
+
 /// Commits a regtest genesis block and its child to the finalized state, then two equal-work
 /// children of that child to the non-finalized state.
 ///

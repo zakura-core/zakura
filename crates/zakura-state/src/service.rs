@@ -923,6 +923,11 @@ impl StateService {
     fn handle_non_finalized_write_update(&mut self, update: write::NonFinalizedWriteUpdate) {
         let failure = match update {
             write::NonFinalizedWriteUpdate::Failed(failure) => failure,
+            write::NonFinalizedWriteUpdate::Published(hash) => {
+                self.non_finalized_block_write_sent_hashes
+                    .release_published_outputs(&hash);
+                return;
+            }
             write::NonFinalizedWriteUpdate::Evicted(hashes) => {
                 self.non_finalized_block_write_sent_hashes
                     .remove_many(&hashes);

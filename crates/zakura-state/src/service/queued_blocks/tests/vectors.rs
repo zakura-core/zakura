@@ -214,7 +214,7 @@ fn prune_removes_right_children() -> Result<()> {
     Ok(())
 }
 
-/// `SentHashes::remove` must drop the hash, its unshared outpoints from `known_utxos`,
+/// `SentHashes::remove` must drop the hash, the block's entry in `unpublished_outputs`,
 /// and the corresponding `(hash, height)` entry from `curr_buf` (or whichever
 /// batch buffer holds it). Without this, a rejected same-hash block would
 /// keep a later honest re-delivery of a block at the same hash locked out as
@@ -235,16 +235,16 @@ fn sent_hashes_remove_drops_rejected_hash_and_utxos() -> Result<()> {
     sent.add(&prepared1);
     sent.add(&prepared2);
 
-    // Both hashes are present, and `known_utxos` contains every outpoint from
-    // both blocks' coinbase + transparent outputs.
-    let utxos_after_add = sent.known_utxos.len();
+    // Both hashes are present, and both blocks' coinbase + transparent outputs are found.
+    let mut outpoints = prepared1
+        .new_outputs
+        .keys()
+        .chain(prepared2.new_outputs.keys());
     assert!(sent.contains(&prepared1.hash));
     assert!(sent.contains(&prepared2.hash));
-    assert!(utxos_after_add > 0);
+    assert!(outpoints.all(|outpoint| sent.utxo(outpoint).is_some()));
 
-    // Remove block1. block1's hash disappears, block2's stays, and the
-    // total number of known utxos shrinks by exactly block1's contribution.
-    let block1_utxos = prepared1.new_outputs.len();
+    // Remove block1. block1's hash and outputs disappear, and block2's stay.
     sent.remove(&prepared1.hash);
 
     assert!(
@@ -252,9 +252,15 @@ fn sent_hashes_remove_drops_rejected_hash_and_utxos() -> Result<()> {
         "removed hash must not satisfy contains()"
     );
     assert!(sent.contains(&prepared2.hash));
-    assert_eq!(
-        sent.known_utxos.len(),
-        utxos_after_add - block1_utxos,
+    assert!(prepared1
+        .new_outputs
+        .keys()
+        .all(|outpoint| sent.utxo(outpoint).is_none()));
+    assert!(
+        prepared2
+            .new_outputs
+            .keys()
+            .all(|outpoint| sent.utxo(outpoint).is_some()),
         "remove must drop only the removed block's outpoints"
     );
 
@@ -312,7 +318,7 @@ fn sent_hashes_remove_many_preserves_other_blocks_across_batches() -> Result<()>
 
     assert_eq!(sent.sent.len(), 1);
     assert!(sent.contains(&retained.hash));
-    assert_eq!(sent.known_utxos.len(), retained.new_outputs.len());
+    assert_eq!(sent.unpublished_outputs.len(), 1);
     for outpoint in retained.new_outputs.keys() {
         assert!(sent.utxo(outpoint).is_some());
     }
@@ -327,7 +333,7 @@ fn sent_hashes_remove_many_preserves_other_blocks_across_batches() -> Result<()>
     sent.add(&removed_current);
     sent.remove_many(&[retained.hash, removed_current.hash]);
     assert!(sent.sent.is_empty());
-    assert!(sent.known_utxos.is_empty());
+    assert!(sent.unpublished_outputs.is_empty());
     assert!(sent.curr_buf.is_empty());
     assert!(sent.bufs.is_empty());
     Ok(())
@@ -380,12 +386,12 @@ fn sent_hashes_shared_outputs_release_after_last_distinct_block() -> Result<()> 
         assert!(sent.utxo(outpoint).is_some());
     }
     sent.remove(&second.hash);
-    assert!(sent.known_utxos.is_empty());
+    assert!(sent.unpublished_outputs.is_empty());
     assert!(sent.bufs.iter().all(|batch| batch.is_empty()));
 
     sent.add(&second);
     sent.prune_by_height(second.height);
-    assert!(sent.known_utxos.is_empty());
+    assert!(sent.unpublished_outputs.is_empty());
     assert!(sent.sent.is_empty());
     Ok(())
 }
@@ -428,8 +434,47 @@ fn sent_hashes_pruning_keeps_outputs_owned_by_later_block() -> Result<()> {
     }
 
     sent.prune_by_height(later.height);
-    assert!(sent.known_utxos.is_empty());
+    assert!(sent.unpublished_outputs.is_empty());
     assert!(sent.sent.is_empty());
+    Ok(())
+}
+
+/// Publishing a block releases its outputs, but not its hash or another block's outputs.
+#[test]
+fn sent_hashes_release_published_outputs_keeps_the_hash() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    let block: Arc<Block> =
+        zakura_test::vectors::BLOCK_MAINNET_419201_BYTES.zcash_deserialize_into()?;
+    let published = block.clone().prepare();
+    let in_flight = block.make_fake_child().prepare();
+    let mut sent = SentHashes {
+        can_fork_chain_at_hashes: true,
+        ..SentHashes::default()
+    };
+    sent.add(&published);
+    sent.add(&in_flight);
+    assert!(Arc::ptr_eq(
+        &sent.unpublished_outputs[0].outputs,
+        &published.new_outputs
+    ));
+
+    sent.release_published_outputs(&published.hash);
+
+    assert!(published
+        .new_outputs
+        .keys()
+        .all(|outpoint| sent.utxo(outpoint).is_none()));
+    assert!(!in_flight.new_outputs.is_empty());
+    assert!(in_flight
+        .new_outputs
+        .keys()
+        .all(|outpoint| sent.utxo(outpoint).is_some()));
+    assert!(sent.contains(&published.hash));
+    assert!(sent.can_fork_chain_at(&published.hash));
+
+    // A redelivered block is a duplicate, so its outputs stay released.
+    sent.add(&published);
+    assert_eq!(sent.unpublished_outputs.len(), 1);
     Ok(())
 }
 

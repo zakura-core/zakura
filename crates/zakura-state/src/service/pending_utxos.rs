@@ -63,8 +63,14 @@ impl PendingUtxos {
         &mut self,
         ordered_utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
     ) {
+        // At the tip nothing usually waits, so don't walk or copy a large block's outputs.
+        if self.waiting.is_empty() {
+            return;
+        }
         for (outpoint, ordered_utxo) in ordered_utxos.iter() {
-            self.respond(outpoint, ordered_utxo.utxo.clone())
+            if self.waiting.contains_key(outpoint) {
+                self.respond(outpoint, ordered_utxo.utxo.clone());
+            }
         }
     }
 

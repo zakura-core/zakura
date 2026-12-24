@@ -6588,8 +6588,8 @@ async fn prepared_server_template_registers_its_rpc_work_id() {
         Err(ResolvePreparedCandidateError::StaleWork)
     );
 
-    let preparation =
-        prepare_one_server_template(&gbt, verifier.clone(), &template, &tip, &Mainnet);
+    let queued = QueuedTemplate::new(&template, &Mainnet);
+    let preparation = prepare_one_server_template(&gbt, verifier.clone(), &queued, &tip, &Mainnet);
     let respond = async {
         let request = verifier
             .expect_request_that(|request| {
@@ -6729,9 +6729,9 @@ async fn a_preparation_deadline_does_not_stop_its_computation() {
     tip_sender.send_best_tip_hash(parent);
     tip_sender.send_best_tip_height(Height(1));
 
-    let computation =
-        start_speculative_preparation(Buffer::new(verifier, 1), &template, tip, &Mainnet)
-            .expect("the template's parent is the chain tip, so verification is dispatched");
+    let queued = QueuedTemplate::new(&template, &Mainnet);
+    let computation = start_speculative_preparation(Buffer::new(verifier, 1), &queued, tip)
+        .expect("the template's parent is the chain tip, so verification is dispatched");
 
     tokio::time::advance(TEMPLATE_PREPARATION_TIMEOUT + Duration::from_secs(1)).await;
     assert!(
@@ -7103,8 +7103,8 @@ async fn an_already_stale_template_dispatches_no_verification() {
     tip_sender.send_best_tip_height(Height(2));
     tip_sender.send_best_tip_hash(Hash([9; 32]));
 
-    let dispatched =
-        start_speculative_preparation(Buffer::new(verifier, 1), &template, tip, &Mainnet);
+    let queued = QueuedTemplate::new(&template, &Mainnet);
+    let dispatched = start_speculative_preparation(Buffer::new(verifier, 1), &queued, tip);
 
     assert!(
         dispatched.is_none(),

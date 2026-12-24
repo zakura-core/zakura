@@ -325,6 +325,31 @@ impl SpeculationBreaker {
     }
 }
 
+/// A server template waiting for proposal validation.
+///
+/// It holds the template's proposal block, which shares its transactions with the mempool, and
+/// not the template, whose serialized transactions fill a block.
+#[derive(Clone, Debug)]
+pub(crate) struct QueuedTemplate {
+    pub(crate) work_id: String,
+    pub(crate) previous_block_hash: block::Hash,
+    /// The proposal block, or `None` if the template cannot form one.
+    pub(crate) block: Option<Arc<Block>>,
+}
+
+impl QueuedTemplate {
+    /// Builds the proposal block of `template` on `network`.
+    pub(crate) fn new(template: &BlockTemplateResponse, network: &Network) -> Self {
+        Self {
+            work_id: template.work_id.clone(),
+            previous_block_hash: template.previous_block_hash,
+            block: proposal::proposal_block_from_template(template, None, network)
+                .ok()
+                .map(Arc::new),
+        }
+    }
+}
+
 /// An alias to indicate that a usize value represents the depth of in-block dependencies of a
 /// transaction.
 ///
@@ -1044,7 +1069,7 @@ where
     optimistic_block_inventory: bool,
 
     /// Coalesces detached template preparation work to the newest template.
-    template_preparation_queue: TemplatePreparationQueue<BlockTemplateResponse>,
+    template_preparation_queue: TemplatePreparationQueue<QueuedTemplate>,
 
     /// Shared by foreground construction and long-poll coinbase precomputation.
     template_build_slots: Arc<Semaphore>,
@@ -1237,11 +1262,8 @@ where
     /// Queues a server template, and returns it with the worker slot for a new loop.
     pub(crate) fn queue_template_preparation(
         &self,
-        template: BlockTemplateResponse,
-    ) -> Option<(
-        BlockTemplateResponse,
-        PreparationWorker<BlockTemplateResponse>,
-    )> {
+        template: QueuedTemplate,
+    ) -> Option<(QueuedTemplate, PreparationWorker<QueuedTemplate>)> {
         self.template_preparation_queue.enqueue(template)
     }
 

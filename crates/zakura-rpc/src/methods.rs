@@ -126,7 +126,7 @@ use types::{
         synced_to_tip,
         trace::{next_request_id, BuildTimes, MiningTemplateTrace, WaitReason},
         BlockTemplateResponse, BlockTemplateTimeSource, GetBlockTemplateHandler,
-        GetBlockTemplateParameters, GetBlockTemplateResponse, TemplateBuildWork,
+        GetBlockTemplateParameters, GetBlockTemplateResponse, QueuedTemplate, TemplateBuildWork,
     },
     get_blockchain_info::GetBlockchainInfoBalance,
     get_mempool_info::GetMempoolInfoResponse,
@@ -1251,30 +1251,31 @@ enum Preparation {
 
 /// Runs one template's proposal validation to completion.
 ///
-/// This is the whole cost of preparing a template: building the proposal block, then semantically
-/// verifying every transaction in it. Nothing here is cancellable. A caller that stops waiting
-/// leaves this running, which is why callers must account for it rather than assume it stopped.
+/// This semantically verifies every transaction in the template's proposal block. Nothing here is
+/// cancellable. A caller that stops waiting leaves this running, which is why callers must account
+/// for it rather than assume it stopped.
 async fn verify_server_template<BlockVerifierRouter>(
     verifier: BlockVerifierRouter,
-    template: &BlockTemplateResponse,
-    network: &Network,
+    template: QueuedTemplate,
 ) -> Preparation
 where
     BlockVerifierRouter: BlockVerifierService,
 {
-    let Ok(block) = proposal_block_from_template(template, None, network) else {
-        tracing::warn!(work_id = %template.work_id(), "server mining template cannot form a proposal");
+    let QueuedTemplate {
+        work_id,
+        previous_block_hash: parent,
+        block,
+    } = template;
+    let Some(block) = block else {
+        tracing::warn!(%work_id, "server mining template cannot form a proposal");
         return Preparation::Rejected;
     };
 
-    // Building the block is itself CPU work, so re-check for shutdown rather than start a
-    // verification whose answer nobody will use.
+    // Do not start a verification whose answer nobody will use.
     if zakura_chain::shutdown::is_shutting_down() {
         return Preparation::Stale;
     }
 
-    let parent = block.header.previous_block_hash;
-    let block = Arc::new(block);
     let request = zakura_consensus::Request::Prepare {
         block: block.clone().into(),
         source: zakura_consensus::PreparedCandidateSource::ServerTemplate,
@@ -1286,7 +1287,7 @@ where
             let rejects_template = rejects_template(&error);
             tracing::debug!(
                 ?error,
-                work_id = %template.work_id(),
+                %work_id,
                 ?parent,
                 rejects_template,
                 "mining candidate preparation failed"
@@ -1312,9 +1313,8 @@ where
 /// one speculative worker away from a template a miner could still use.
 fn start_speculative_preparation<BlockVerifierRouter, Tip>(
     verifier: BlockVerifierRouter,
-    template: &BlockTemplateResponse,
+    template: &QueuedTemplate,
     latest_chain_tip: Tip,
-    network: &Network,
 ) -> Option<tokio::task::JoinHandle<Preparation>>
 where
     BlockVerifierRouter: BlockVerifierService,
@@ -1324,11 +1324,9 @@ where
         return None;
     }
 
-    Some(tokio::spawn({
-        let template = template.clone();
-        let network = network.clone();
-        async move { verify_server_template(verifier, &template, &network).await }.in_current_span()
-    }))
+    Some(tokio::spawn(
+        verify_server_template(verifier, template.clone()).in_current_span(),
+    ))
 }
 
 /// Validates one template in the foreground, for a caller that needs the answer now.
@@ -1364,7 +1362,7 @@ where
         _ = stale => Preparation::Stale,
         result = tokio::time::timeout(
             TEMPLATE_PREPARATION_TIMEOUT,
-            verify_server_template(verifier, template, network),
+            verify_server_template(verifier, QueuedTemplate::new(template, network)),
         ) => result.unwrap_or(Preparation::TimedOut),
     }
 }
@@ -1376,7 +1374,7 @@ where
 async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
     gbt: &GetBlockTemplateHandler<BlockVerifierRouter, SyncStatus>,
     verifier: BlockVerifierRouter,
-    template: &BlockTemplateResponse,
+    template: &QueuedTemplate,
     latest_chain_tip: &Tip,
     network: &Network,
 ) where
@@ -1385,7 +1383,7 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
     SyncStatus: ChainSyncStatus + Clone + Send + Sync + 'static,
 {
     let parent = template.previous_block_hash;
-    let work_id = template.work_id().clone();
+    let work_id = &template.work_id;
 
     // Once a parent needs recovery, only foreground-validated fallback work may be published.
     // Discard its queued speculative preparations.
@@ -1398,7 +1396,7 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
     }
 
     let Some(computation) =
-        start_speculative_preparation(verifier, template, latest_chain_tip.clone(), network)
+        start_speculative_preparation(verifier, template, latest_chain_tip.clone())
     else {
         // The chain left this template's parent while it waited its turn.
         metrics::counter!("mining.template_preparation.stale_before_dispatch").increment(1);
@@ -1430,12 +1428,12 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
         Ok(Preparation::Prepared(block)) => {
             gbt.prepared_candidates().insert(
                 block,
-                &work_id,
+                work_id,
                 zakura_consensus::PreparedCandidateSource::ServerTemplate,
                 network,
             );
             gbt.template_rejections
-                .send_if_modified(|state| state.mark_prepared(parent, &work_id));
+                .send_if_modified(|state| state.mark_prepared(parent, work_id));
         }
         Ok(Preparation::Rejected) => {
             gbt.template_rejections.send_if_modified(|state| {
@@ -1446,7 +1444,7 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
                 {
                     state.set_parent(parent);
                 }
-                state.reject(parent, &work_id)
+                state.reject(parent, work_id)
             });
             metrics::counter!("mining.template_preparation.rejected").increment(1);
         }
@@ -1836,12 +1834,13 @@ where
         }
 
         if !state.needs_fallback() {
-            if let Ok(block) = proposal_block_from_template(&template, None, &self.network) {
+            let queued = QueuedTemplate::new(&template, &self.network);
+            if let Some(block) = &queued.block {
                 self.gbt
                     .prepared_candidates()
-                    .remember_template(template.work_id(), Arc::new(block));
+                    .remember_template(&queued.work_id, block.clone());
             }
-            self.prepare_template_in_background(&template);
+            self.prepare_template_in_background(queued);
             // A rejection can land between the snapshot above and this point, which would leave
             // this brand-new work withdrawn the moment it reaches the miner. Recover instead.
             state = self.gbt.template_rejections.borrow().clone();
@@ -2062,9 +2061,8 @@ where
     /// Together they hold speculative preparation to one verification in flight at any moment.
     /// A preparation that never returns therefore stops speculation entirely, which is the safe
     /// direction: ordinary submission and foreground recovery do not go through here.
-    fn prepare_template_in_background(&self, template: &BlockTemplateResponse) {
-        let Some((template, mut worker)) = self.gbt.queue_template_preparation(template.clone())
-        else {
+    fn prepare_template_in_background(&self, template: QueuedTemplate) {
+        let Some((template, mut worker)) = self.gbt.queue_template_preparation(template) else {
             metrics::counter!("mining.template_preparation.coalesced").increment(1);
             return;
         };

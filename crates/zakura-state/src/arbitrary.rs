@@ -109,15 +109,17 @@ impl ContextuallyVerifiedBlock {
             parent_utxos: _,
         } = block.into();
 
-        let serialized_size = zakura_chain::serialization::ZcashSerialize::zcash_serialized_size(&block);
+        let serialized_size =
+            zakura_chain::serialization::ZcashSerialize::zcash_serialized_size(&block);
         let shielded_tx_counts = (
             block.sapling_transactions_count(),
             block.orchard_transactions_count(),
             block.ironwood_transactions_count(),
         );
-        let shielded_nullifiers = Arc::new(
-            crate::service::non_finalized_state::BlockShieldedNullifiers::from_block(&block),
-        );
+        let (shielded_nullifiers, _) =
+            crate::service::non_finalized_state::BlockShieldedNullifiers::from_block_with_transactions_size(
+                block.view(),
+            );
 
         Self {
             header: Arc::new(*block.header()),
@@ -127,7 +129,7 @@ impl ContextuallyVerifiedBlock {
             serialized_size,
             shielded_tx_counts,
             auth_data_root: None,
-            shielded_nullifiers,
+            shielded_nullifiers: Arc::new(shielded_nullifiers),
             new_outputs: new_outputs.clone(),
             // Just re-use the outputs we created in this block, even though that's incorrect.
             //

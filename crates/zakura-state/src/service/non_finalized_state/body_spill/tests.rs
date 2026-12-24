@@ -196,7 +196,8 @@ fn a_block_without_shielded_data_changes_no_note_commitment_tree() {
     let (mut with_shielded_data, mut without_shielded_data) = (0, 0);
 
     for block in vector_blocks() {
-        let shielded = BlockShieldedNullifiers::from_block(&block);
+        let (shielded, _) =
+            BlockShieldedNullifiers::from_block_with_transactions_size(block.view());
 
         let mut trees = NoteCommitmentTrees::default();
         trees
@@ -244,7 +245,7 @@ fn a_large_block_has_the_same_size_and_nullifiers_read_in_parallel() {
     })
     .into();
 
-    let shielded = BlockShieldedNullifiers::from_block(&block);
+    let (shielded, size) = BlockShieldedNullifiers::from_block_with_transactions_size(block.view());
 
     assert!(shielded.has_shielded_data);
     let in_order = || transactions.iter();
@@ -265,7 +266,7 @@ fn a_large_block_has_the_same_size_and_nullifiers_read_in_parallel() {
     assert_eq!(shielded.sapling, sapling);
     assert_eq!(shielded.orchard, orchard);
     assert_eq!(
-        serialized_block_size(block.view()),
+        serialized_block_size(block.view(), size),
         block.zcash_serialized_size()
     );
 }

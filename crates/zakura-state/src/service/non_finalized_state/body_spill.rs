@@ -11,7 +11,15 @@
 //! This module retains full decoded [`BlockHandle`]s in RAM for tip-adjacent
 //! blocks and spills older blocks asynchronously to append-only rotating flat files,
 //! serving concurrent readers lock-free via positioned `pread` (`FileExt::read_exact_at`)
-//! with zero `WriteBlockWorkerTask` contention and automatic segment deletion on drop.
+//! with zero `WriteBlockWorkerTask` contention.
+//!
+//! # Failures
+//!
+//! A body that can't be written stays in memory, and the spill thread tries it again with the
+//! next block. So a full disk costs memory but no blocks.
+//!
+//! A spill file has the only copy of a spilled body. Reading a body that is unreadable or
+//! damaged panics, like a failed database read.
 
 use std::{
     collections::VecDeque,
@@ -30,7 +38,7 @@ use std::os::windows::fs::FileExt;
 use rayon::prelude::*;
 
 use zakura_chain::{
-    block::Block,
+    block::{Block, BlockRef},
     common::TempFile,
     ironwood, orchard, sapling,
     serialization::{CompactSizeMessage, ZcashDeserialize, ZcashSerialize},
@@ -82,19 +90,25 @@ pub(crate) struct BlockShieldedNullifiers {
 }
 
 impl BlockShieldedNullifiers {
-    /// Reads a large block in parallel, because the state calls this while it commits the block.
-    pub(crate) fn from_block(block: &BlockHandle) -> Self {
-        let block = block.view();
-        check_transaction_ranges(block.transactions().len(), |range| {
-            let mut out = Self::default();
+    /// Returns the shielded data of `block`, and the total size of its serialized transactions.
+    ///
+    /// The state calls this while it commits the block. So it visits each transaction once, and
+    /// reads a large block in parallel.
+    pub(crate) fn from_block_with_transactions_size(block: &BlockRef) -> (Self, usize) {
+        let ranges = check_transaction_ranges(block.transactions().len(), |range| {
+            let (mut shielded, mut size) = (Self::default(), 0);
             for (_, tx) in transactions_in(block, range) {
-                out.add_transaction(tx);
+                shielded.add_transaction(tx);
+                size += tx.zcash_serialized_size();
             }
-            out
-        })
-        .into_iter()
-        .reduce(Self::followed_by)
-        .unwrap_or_default()
+            (shielded, size)
+        });
+        ranges
+            .into_iter()
+            .reduce(|(shielded, size), (next, next_size)| {
+                (shielded.followed_by(next), size + next_size)
+            })
+            .unwrap_or_default()
     }
 
     fn add_transaction(&mut self, tx: &Transaction) {
@@ -141,6 +155,12 @@ impl SpillRecord {
             ))
         }
     }
+
+    /// Checks `bytes`, and decodes the value they start with.
+    fn decode<T: ZcashDeserialize>(&self, bytes: &[u8]) -> io::Result<T> {
+        self.check(bytes)?;
+        T::zcash_deserialize(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
 }
 
 /// Immutable flat-file descriptor for one spilled non-finalized block.
@@ -168,11 +188,16 @@ impl SpilledBlockBody {
         index.checked_sub(1).map_or(0, end)..end(index)
     }
 
-    /// Reads the exact consensus-serialized block bytes concurrently via lock-free `pread`,
-    /// and checks them.
-    pub(crate) fn read_raw_block(&self) -> io::Result<Vec<u8>> {
+    /// Reads the serialized block without checking it, concurrently via lock-free `pread`.
+    fn read_unchecked(&self) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; self.serialized_size()];
         read_exact_at(&self.file, &mut buf, self.block_offset)?;
+        Ok(buf)
+    }
+
+    /// Reads and checks the exact consensus-serialized block bytes.
+    pub(crate) fn read_raw_block(&self) -> io::Result<Vec<u8>> {
+        let buf = self.read_unchecked()?;
         self.records
             .par_iter()
             .enumerate()
@@ -181,11 +206,22 @@ impl SpilledBlockBody {
         Ok(buf)
     }
 
-    /// Reads and decodes the full block concurrently via lock-free `pread`.
+    /// Reads, checks and decodes the full block.
+    ///
+    /// Decodes the transactions in parallel, because finalizing a spilled block calls this on the
+    /// block write thread.
     fn read_block(&self) -> io::Result<Block> {
-        let raw = self.read_raw_block()?;
-        Block::zcash_deserialize(&raw[..])
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        let buf = self.read_unchecked()?;
+        let header = self.records[0].decode(&buf[self.record_range(0)])?;
+        let transactions = (1..self.records.len())
+            .into_par_iter()
+            .with_min_len(TRANSACTIONS_PER_TASK)
+            .map(|index| self.records[index].decode(&buf[self.record_range(index)]))
+            .collect::<io::Result<_>>()?;
+        Ok(Block {
+            header,
+            transactions,
+        })
     }
 
     /// Reads and decodes the full block, like [`Self::read_block`].
@@ -211,10 +247,7 @@ impl SpilledBlockBody {
         let mut buf = vec![0u8; range.len()];
         // `usize` fits in `u64` on every supported platform.
         read_exact_at(&self.file, &mut buf, self.block_offset + range.start as u64)?;
-        record.check(&buf)?;
-        let tx = Transaction::zcash_deserialize(&buf[..])
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        Ok(Some(tx))
+        record.decode(&buf).map(Some)
     }
 }
 
@@ -422,6 +455,9 @@ impl SpillStore {
 
     /// Enqueues `cell` for off-thread flat-file spilling so `WriteBlockWorkerTask` /
     /// `Chain::push` does not block on disk I/O during normal tip progression.
+    ///
+    /// Waits while 4 other bodies are queued, so blocks that arrive faster than the disk can
+    /// write them don't fill the memory.
     pub(crate) fn enqueue_spill(&self, cell: StoredBlockBodyCell) {
         let Some(dir) = &self.dir else {
             return;

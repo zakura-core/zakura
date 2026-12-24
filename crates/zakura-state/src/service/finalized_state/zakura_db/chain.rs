@@ -16,8 +16,6 @@ use std::{
     sync::Arc,
 };
 
-use rayon::prelude::*;
-
 use zakura_chain::{
     amount::NonNegative,
     block::{BlockRef, Height},
@@ -48,28 +46,14 @@ use crate::{
 /// This constant should be used so the compiler can detect typos.
 pub const HISTORY_TREE: &str = "history_tree";
 
-/// Returns the serialized size of `block`, without serializing it.
-///
-/// `Block::zcash_serialized_size` returns the same size, but visits every transaction on one
-/// thread, which is slow for a block with many transactions.
-pub(crate) fn serialized_block_size(block: &BlockRef) -> usize {
-    let transaction_count = block.transactions().len();
-    let transactions_size: usize = if transaction_count >= super::PARALLEL_BLOCK_TX_THRESHOLD {
-        block
-            .parallel_transactions()
-            .map(|transaction| transaction.zcash_serialized_size())
-            .sum()
-    } else {
-        block
-            .transactions()
-            .map(|transaction| transaction.zcash_serialized_size())
-            .sum()
-    };
-    let count_size = CompactSizeMessage::try_from(transaction_count)
+/// Returns the serialized size of `block`, whose serialized transactions have
+/// `transactions_size` bytes together.
+pub(crate) fn serialized_block_size(block: &BlockRef, transactions_size: usize) -> usize {
+    let tx_count_size = CompactSizeMessage::try_from(block.transactions().len())
         .expect("block must have a valid transaction count")
         .zcash_serialized_size();
 
-    block.header().zcash_serialized_size() + count_size + transactions_size
+    block.header().zcash_serialized_size() + tx_count_size + transactions_size
 }
 
 /// The type for reading history trees from the database.
@@ -360,13 +344,40 @@ impl DiskWriteBatch {
             .with_batch_for_writing(self)
             .zs_insert(&(), &new_value_pool);
 
+        // Get the block size to store with the BlockInfo.
+        //
+        // `Block::zcash_serialized_size` walks the entire block's serialization
+        // on a single thread, which is a significant per-block cost on heavy
+        // shielded blocks (it re-traverses every transaction).
+        // Sum the independent per-transaction sizes. This is byte-count-identical
+        // to serializing the block:
+        // size = header + CompactSize(tx_count) + sum(transaction sizes).
+        // Only fan out to rayon once the block has enough transactions to
+        // amortize the fork-join cost; small blocks sum sequentially (see
+        // PARALLEL_BLOCK_TX_THRESHOLD).
+        let block_size = {
+            let block_view = finalized.block.view();
+            let transaction_count = block_view.transactions().len();
+            let transactions_size: usize =
+                if transaction_count >= super::PARALLEL_BLOCK_TX_THRESHOLD {
+                    use rayon::prelude::*;
+                    block_view
+                        .parallel_transactions()
+                        .map(|transaction| transaction.zcash_serialized_size())
+                        .sum()
+                } else {
+                    block_view
+                        .transactions()
+                        .map(|transaction| transaction.zcash_serialized_size())
+                        .sum()
+                };
+
+            serialized_block_size(block_view, transactions_size)
+        };
+
         let _ = db.block_info_cf().with_batch_for_writing(self).zs_insert(
             &finalized.height,
-            // A serialized block is far smaller than `u32::MAX` bytes.
-            &BlockInfo::new(
-                new_value_pool,
-                serialized_block_size(finalized.block.view()) as u32,
-            ),
+            &BlockInfo::new(new_value_pool, block_size as u32),
         );
 
         Ok(())

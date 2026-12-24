@@ -841,10 +841,12 @@ impl ContextuallyVerifiedBlock {
             parent_utxos: _,
         } = semantically_verified;
 
-        let serialized_size = crate::service::finalized_state::serialized_block_size(block.view());
-        let shielded_nullifiers = Arc::new(
-            crate::service::non_finalized_state::BlockShieldedNullifiers::from_block(&block),
-        );
+        let (shielded_nullifiers, transactions_size) =
+            crate::service::non_finalized_state::BlockShieldedNullifiers::from_block_with_transactions_size(
+                block.view(),
+            );
+        let serialized_size =
+            crate::service::finalized_state::serialized_block_size(block.view(), transactions_size);
         let shielded_tx_counts = if shielded_nullifiers.has_shielded_data {
             (
                 block.sapling_transactions_count(),
@@ -863,7 +865,7 @@ impl ContextuallyVerifiedBlock {
             serialized_size,
             shielded_tx_counts,
             auth_data_root,
-            shielded_nullifiers,
+            shielded_nullifiers: Arc::new(shielded_nullifiers),
             new_outputs,
             spent_outputs,
             transaction_hashes,

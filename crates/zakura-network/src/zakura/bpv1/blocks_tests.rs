@@ -9198,7 +9198,8 @@ fn compact_pull_wait_ends_on_miss_or_timeout() {
         let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
         let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
         env.compact = Some(super::compact::Compact(
-            vec![1; super::compact::Compact::size(&encoded.coding).unwrap()].into(),
+            vec![super::compact::MODE; super::compact::Compact::size(&encoded.coding).unwrap()]
+                .into(),
         ));
         let step = admit_meta(&mut table, now, env, 1, &[]);
         let work_id = step

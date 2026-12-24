@@ -1281,7 +1281,7 @@ impl MessageSample for Bpv1Message {
         };
         let max_header_meta = Bpv1Message::HeaderMeta {
             compact: Some(super::compact::Compact(
-                vec![1; super::compact::MAX_BYTES].into(),
+                vec![super::compact::MODE; super::compact::MAX_BYTES].into(),
             )),
             header: vec![0xAA; profile::W2_MAX_HEADER_BYTES],
             binding: CoinbaseBinding {

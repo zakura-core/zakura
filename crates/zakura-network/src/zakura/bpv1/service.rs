@@ -946,11 +946,9 @@ impl SharedNode {
             let found = (normal.clone(), urgent.clone());
             let (parts, lease) = task::spawn_blocking_named("bpv1-compact-rebuild", move || {
                 let lookup = Instant::now();
-                let matches = compact.lookup(
-                    &coding,
-                    &part_root,
-                    snapshot.transactions().map(|tx| &tx.transaction),
-                );
+                let matches = compact.lookup(&coding, |hint| {
+                    snapshot.hinted(hint).map(|tx| &tx.transaction)
+                });
                 drop(snapshot);
                 // The block takes the lease that an assembled block needs. Without
                 // one, only the parts can complete the block.

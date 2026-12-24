@@ -13,7 +13,7 @@ use zakura_quic::NodeId;
 
 use super::{
     commitment::CoinbaseBinding,
-    compact::{Compact, MAX_BYTES},
+    compact::{Compact, MAX_BYTES, MODE},
     profile::{
         Coding, CODING_BYTES, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH,
         W2_MAX_HAVE_INDICES, W2_MAX_HEADER_BYTES, W2_MAX_N, W2_MAX_PROOF_DEPTH, W2_MAX_STRIPES,
@@ -738,7 +738,7 @@ impl Wire for MetaLayout {
         let compact = match reader.take_remaining() {
             [0] => None,
             [0, ..] => return Err(WireError::TrailingBytes),
-            bytes @ [1, ..] => {
+            bytes @ [MODE, ..] => {
                 let size = Compact::size(&coding).ok_or(WireError::OutOfRange("compact extent"))?;
                 match bytes.len().cmp(&size) {
                     std::cmp::Ordering::Less => return Err(WireError::Truncated("compact")),

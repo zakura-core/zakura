@@ -9,7 +9,7 @@ use zakura_chain::{
 
 use super::{
     pool_port, ChainTip, Change, ChangeLog, ChangeSeq, ChangesSince, LocalFault, PoolCommand,
-    PoolSnapshot, ReservationId, Unreserved, Verdict, CHANGE_LOG_CAPACITY, COMMAND_QUEUE,
+    PoolSnapshot, ReservationId, TxHint, Unreserved, Verdict, CHANGE_LOG_CAPACITY, COMMAND_QUEUE,
 };
 use crate::mempool::TransactionDependencies;
 
@@ -447,10 +447,53 @@ fn a_snapshot_after_changes_matches_one_built_from_scratch() {
     for (n, tx) in [(1, &a), (2, &b), (3, &c), (4, &d)] {
         assert_eq!(after.spends(&outpoint(n)), fresh.spends(&outpoint(n)));
         assert_eq!(after.transaction(&mined(tx)), fresh.transaction(&mined(tx)));
+        let hint = tx.transaction.id().into();
+        assert_eq!(after.hinted(&hint), after.transaction(&mined(tx)));
     }
     // The earlier snapshot still reads as it was published.
-    assert!(before.transactions().eq([&a, &b]));
+    assert_eq!(before.len(), 2);
+    for tx in [&a, &b] {
+        assert_eq!(before.transaction(&mined(tx)), Some(tx));
+        assert_eq!(before.hinted(&tx.transaction.id().into()), Some(tx));
+    }
+    assert_eq!(before.hinted(&c.transaction.id().into()), None);
     assert!(before.spends(&outpoint(1)) && !before.spends(&outpoint(3)));
+}
+
+/// A hint that several transactions share names none of them, in whatever
+/// order they come and go, and names one again once all of them have left.
+#[test]
+fn a_shared_hint_names_no_transaction() {
+    let (a, b) = (spending(1), spending(2));
+    let mined = |tx: &zakura_chain::transaction::VerifiedUnminedTx| tx.transaction.id().mined_id();
+    let mut pool = snapshot_at(ChangeSeq(0));
+    for tx in [&a, &b] {
+        pool.insert(std::sync::Arc::new(tx.clone()));
+    }
+    let shared = TxHint([7; 8]);
+    pool.add_hint(shared, mined(&a));
+    assert_eq!(pool.hinted(&shared), Some(&a));
+    pool.add_hint(shared, mined(&b));
+    assert_eq!(pool.hinted(&shared), None);
+    pool.remove_hint(shared);
+    assert_eq!(pool.hinted(&shared), None, "nobody knows which one is left");
+    pool.remove_hint(shared);
+    pool.add_hint(shared, mined(&b));
+    assert_eq!(pool.hinted(&shared), Some(&b));
+}
+
+/// A hint covers the auth digest, so it tells two signatures of one
+/// transaction apart.
+#[test]
+fn a_hint_depends_on_the_auth_digest() {
+    let id = |auth| {
+        UnminedTxId::Witnessed(transaction::WtxId {
+            id: hash(5),
+            auth_digest: transaction::AuthDigest([auth; 32]),
+        })
+    };
+    assert_ne!(TxHint::from(id(3)), TxHint::from(id(4)));
+    assert_ne!(TxHint::from(id(3)), UnminedTxId::Legacy(hash(5)).into());
 }
 
 #[test]

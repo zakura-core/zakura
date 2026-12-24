@@ -12,7 +12,7 @@ use zakura_rt::time::Instant;
 use super::{
     assemble::assemble_from_pool,
     compact::{Compact, PoolBody},
-    fuzz::chain::compact_meta,
+    fuzz::chain::{compact_meta, name_pool},
     service::{data_input, decode_meta_envelope, verify_envelope_commitment},
     test_support::{
         admit_meta, build_large_v6_tx, build_v6_tx, make_envelope, node_id, regtest_nu7,
@@ -36,9 +36,9 @@ fn prepare(profile: Profile, txs: &[UnminedTx]) -> (EncodedBody, Compact) {
 }
 
 fn rebuild(encoded: &EncodedBody, compact: &Compact, pool: &[UnminedTx]) -> Vec<VerifiedPart> {
-    let matches = compact.lookup(&encoded.coding, &encoded.part_root, pool.iter());
+    let matches = compact.lookup(&encoded.coding, name_pool(pool));
     let parts = compact.rebuild(&encoded.coding, &encoded.part_root, matches, true);
-    let matches = compact.lookup(&encoded.coding, &encoded.part_root, pool.iter());
+    let matches = compact.lookup(&encoded.coding, name_pool(pool));
     let alone = compact.rebuild(&encoded.coding, &encoded.part_root, matches, false);
     assert_eq!(parts, alone, "a parallel rebuild changes no part");
     parts
@@ -53,7 +53,7 @@ fn c01_c02_c05_c08_compact_wire_vector_and_binding() {
     assert_eq!(
         hex::encode(&frame.payload[start..]),
         concat!(
-            "01500000003b182e168235ac05",
+            "0250000000b046f513fc28cfd9",
             "69257cec7d8b63afe4a09f7fe4bf840d4d71136c1a2c8a6f9be364b0acbf28db",
             "450e79496c3cf27c26652a594c0b8b41db3a3c2eaccd0b6e9733e981ac09c7b0"
         )
@@ -68,7 +68,7 @@ fn c01_c02_c05_c08_compact_wire_vector_and_binding() {
     let coinbase = commitment::decode_coinbase(&envelope.binding.coinbase).unwrap();
     assert_eq!(
         hex::encode(extract_single_commitment(&coinbase).unwrap()),
-        "bff3c4d5f6950ee82f62a4cdd35288811fa31c27f5695bb854b74b206f60fcc1"
+        "0db0801a1d787a5f4764e87d0108cbedec7f6a1c2575ac30bf60c92eed123cfc"
     );
     for i in 1..77 {
         let mut changed = envelope.clone();
@@ -93,7 +93,7 @@ fn c01_c02_c05_c08_compact_wire_vector_and_binding() {
     frame.payload.push(0);
     assert!(data_input(frame.clone()).is_err());
     frame.payload.pop();
-    for mode in [0, 2, 255] {
+    for mode in [0, 1, 255] {
         frame.payload[start] = mode;
         assert!(matches!(
             data_input(frame.clone()),
@@ -451,7 +451,7 @@ fn compact_comparisons() {
             let root = hints.tree(c).unwrap().root();
             let checked = Instant::now();
             assert_eq!(root, encoded.part_root);
-            let matches = hints.lookup(c, &encoded.part_root, txs.iter());
+            let matches = hints.lookup(c, name_pool(&txs));
             let matched = Instant::now();
             let parts = hints.rebuild(c, &encoded.part_root, matches, true);
             let end = Instant::now();
@@ -962,7 +962,7 @@ fn missing_transactions_come_from_the_parts_that_carry_them() {
         let pool = pool
             .filter(|(at, _)| !missing.contains(at))
             .map(|(_, tx)| tx);
-        let matches = compact.lookup(coding, &encoded.part_root, pool);
+        let matches = compact.lookup(coding, name_pool(pool));
         compact.body(coding, &matches, None)
     };
     for missing in [&[][..], &[0], &[2], &[5], &[1, 2], &[0, 3, 5]] {
@@ -1001,7 +1001,7 @@ fn a_pool_block_needs_a_header_and_a_coinbase_that_parse() {
     let txs = [UnminedTx::from(build_v6_tx(Height(1), 7))];
     let (encoded, compact) = prepare(Profile::W2, &txs);
     let coding = &encoded.coding;
-    let matches = compact.lookup(coding, &encoded.part_root, txs.iter());
+    let matches = compact.lookup(coding, name_pool(&txs));
     let body = compact.body(coding, &matches, None).unwrap();
     assert!(assemble_from_pool(&Profile::W2, &[0; 3], coding, &[], &body, &[]).is_none());
 }
@@ -1149,7 +1149,7 @@ fn private_scale12_metadata_round_trip() {
         let coding = Profile::W2
             .derive_coding(u64::from(count) * 7990, count + 1)
             .unwrap();
-        let mut bytes = vec![1u8];
+        let mut bytes = vec![compact::MODE];
         for i in 0..count {
             bytes.extend_from_slice(&7990u32.to_le_bytes());
             bytes.extend_from_slice(&u64::from(i).to_le_bytes());

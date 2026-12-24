@@ -63,7 +63,8 @@ use crate::zakura::{
 
 use super::fuzz::chain::v6_tx;
 pub(super) use super::fuzz::chain::{
-    block_of, build_v6_coinbase, build_v6_tx, committed_coinbase, regtest_nu7, regtest_nu7_at,
+    block_of, build_v6_coinbase, build_v6_tx, committed_coinbase, name_pool, regtest_nu7,
+    regtest_nu7_at,
 };
 
 /// The coders the harness's stripe jobs share.
@@ -1287,7 +1288,7 @@ impl MachineMesh {
                 compact,
                 ..
             } => {
-                let matches = compact.lookup(&coding, &part_root, self.pools[node].iter());
+                let matches = compact.lookup(&coding, name_pool(&self.pools[node]));
                 if let Some(body) = compact.body(&coding, &matches, None) {
                     let found = BlockInput::PoolBodyFound {
                         work_id,

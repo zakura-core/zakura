@@ -13,9 +13,11 @@ use zakura_chain::{
         ChainHistoryBlockTxAuthCommitmentHash, ChainHistoryMmrRootHash, Height,
     },
     parameters::{testnet::ConfiguredActivationHeights, Network, NetworkUpgrade},
-    transaction::{LockTime, Transaction},
+    transaction::{LockTime, Transaction, UnminedTx},
     transparent::{self, Output, Script},
 };
+use zakura_node_services::mempool::port::TxHint;
+use zakura_rt::collections::HashMap;
 
 /// Regtest with NU7 active from height 1.
 pub(crate) fn regtest_nu7() -> Network {
@@ -123,6 +125,20 @@ pub(crate) fn block_of(lcr: [u8; 32], txs: Vec<Arc<Transaction>>) -> Block {
         header: Arc::new(header),
         transactions: txs,
     }
+}
+
+/// Finds the transactions of `pool` by hint, as a snapshot of the pool does.
+pub(crate) fn name_pool<'a>(
+    pool: impl IntoIterator<Item = &'a UnminedTx>,
+) -> impl Fn(&TxHint) -> Option<&'a UnminedTx> + Sync {
+    let mut named: HashMap<TxHint, Option<&UnminedTx>> = HashMap::default();
+    for tx in pool {
+        named
+            .entry(tx.id().into())
+            .and_modify(|named| *named = None)
+            .or_insert(Some(tx));
+    }
+    move |hint| *named.get(hint)?
 }
 
 /// A compact proposal with a real coinbase binding for the wire replay.

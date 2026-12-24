@@ -18,16 +18,19 @@ use zakura_chain::{
     },
 };
 
+use zakura_node_services::mempool::port::TxHint;
 use zakura_rt::collections::HashMap;
 
 use super::{
     codec::EncodedBody,
     profile::Coding,
-    tree::{encoding_id, verify_part_proof, Bpv1Hash, PartTree, VerifiedPart},
+    tree::{encoding_id, verify_part_proof, PartTree, VerifiedPart},
 };
 use crate::zakura::memory::PoolLease;
 
-static TX_KEY: Bpv1Hash = Bpv1Hash::new("tx-key-v1");
+/// The layout after it: one length and one [`TxHint`] per transaction after
+/// the coinbase, then one leaf hash per coded part.
+pub(super) const MODE: u8 = 2;
 const ENTRY: usize = 12;
 /// The mode byte precedes 12-byte hints and 32-byte hashes. Round the
 /// private metadata limits down to the largest possible encoded length.
@@ -50,17 +53,6 @@ pub(super) fn rebuild_time(coding: &Coding) -> Duration {
     const BODY_BYTES: u64 = 32_000_000;
     let shares = u64::from(coding.body_bytes).div_ceil(BODY_BYTES).max(1);
     Duration::from_millis(shares.saturating_mul(125))
-}
-
-type Key = [u8; 8];
-
-fn key(root: &[u8; 32], id: UnminedTxId) -> Key {
-    let txid = id.mined_id().0;
-    let hash = match id.auth_digest() {
-        None => TX_KEY.hash(&[root, &[0], &txid]),
-        Some(auth) => TX_KEY.hash(&[root, &[1], &txid, &auth.0]),
-    };
-    hash[..8].try_into().expect("BLAKE3 returns 32 bytes")
 }
 
 /// Shared canonical mode byte, ordered entries and coded leaf hashes.
@@ -112,14 +104,14 @@ impl Compact {
             return None;
         }
         let mut bytes = Vec::with_capacity(size);
-        bytes.push(1);
+        bytes.push(MODE);
         for (i, (&id, len)) in ids.iter().zip(lengths).enumerate() {
             // Check the clock once per batch to bound excess work on dense templates.
             if i % 64 == 0 && expired() {
                 return None;
             }
             bytes.extend_from_slice(&len.to_le_bytes());
-            bytes.extend_from_slice(&key(&encoded.part_root, id));
+            bytes.extend_from_slice(&TxHint::from(id).0);
         }
         for part in &encoded.parts {
             bytes.extend_from_slice(&part.leaf_hash());
@@ -128,7 +120,7 @@ impl Compact {
         (compact.valid_layout(coding) && !expired()).then_some(compact)
     }
 
-    fn entries(&self, coding: &Coding) -> impl Iterator<Item = (usize, Key)> + '_ {
+    fn entries(&self, coding: &Coding) -> impl Iterator<Item = (usize, TxHint)> + '_ {
         // Validated counts and u32 lengths fit usize on supported platforms.
         self.0[1..]
             .as_chunks::<ENTRY>()
@@ -137,10 +129,8 @@ impl Compact {
             .take(coding.tx_count.saturating_sub(1) as usize)
             .map(|entry| {
                 let len = u32::from_le_bytes(entry[..4].try_into().expect("four length bytes"));
-                (
-                    len as usize,
-                    entry[4..].try_into().expect("eight key bytes"),
-                )
+                let hint = entry[4..].try_into().expect("eight hint bytes");
+                (len as usize, TxHint(hint))
             })
     }
 
@@ -148,7 +138,7 @@ impl Compact {
     /// to the body. A block built from the pool skips the block parser, so this
     /// also enforces the parser's limit on the size of one transaction.
     pub(super) fn valid_layout(&self, coding: &Coding) -> bool {
-        if Some(self.0.len()) != Self::size(coding) || self.0.first() != Some(&1) {
+        if Some(self.0.len()) != Self::size(coding) || self.0.first() != Some(&MODE) {
             return false;
         }
         self.entries(coding).try_fold(0u64, |offset, (len, _)| {
@@ -170,57 +160,42 @@ impl Compact {
     }
 }
 
-enum Candidate {
-    Missing(usize),
-    Unique(UnminedTx),
-    Ambiguous,
-}
+/// The pool's transaction for each hint, in block order, if the hint and the
+/// length match one alone. A hint that the block repeats matches none.
+pub(super) struct Matches(Vec<Option<UnminedTx>>);
 
-/// One pass over cached identities. A repeated key on either side excludes
-/// every occurrence, even if only one length would match.
-pub(super) struct Matches(HashMap<Key, Candidate>);
-
-/// The pool transactions that one task looks up.
-const LOOKUP_CHUNK: usize = 1024;
+/// The hints that one task looks up.
+const LOOKUP_CHUNK: usize = 256;
 
 impl Compact {
+    /// Looks every hint up with `find`.
     pub(super) fn lookup<'a>(
         &self,
         coding: &Coding,
-        root: &[u8; 32],
-        pool: impl Iterator<Item = &'a UnminedTx>,
+        find: impl Fn(&TxHint) -> Option<&'a UnminedTx> + Sync,
     ) -> Matches {
-        let mut candidates = HashMap::default();
-        candidates.reserve(coding.tx_count.saturating_sub(1) as usize);
-        for (len, key) in self.entries(coding) {
-            candidates
-                .entry(key)
-                .and_modify(|item| *item = Candidate::Ambiguous)
-                .or_insert(Candidate::Missing(len));
+        let entries: Vec<_> = self.entries(coding).collect();
+        let mut seen: HashMap<TxHint, usize> = HashMap::default();
+        for (_, hint) in &entries {
+            *seen.entry(*hint).or_default() += 1;
         }
-        // Every pool ID needs a hash that depends on the block, so the time grows with the pool.
-        // The tasks hash the IDs and return only the transactions that the block may hold.
-        let pool: Vec<&UnminedTx> = pool.collect();
-        let hits = |chunk: &[&'a UnminedTx]| {
-            chunk
-                .iter()
-                .map(|tx| (key(root, tx.id()), *tx))
-                .filter(|(key, _)| candidates.contains_key(key))
-                .collect::<Vec<_>>()
+        let find = |chunk: &[(usize, TxHint)]| {
+            let found = chunk.iter().map(|(len, hint)| {
+                find(hint)
+                    .filter(|tx| tx.size() == *len && seen[hint] == 1)
+                    .cloned()
+            });
+            found.collect::<Vec<_>>()
         };
         #[cfg(not(zakura_sim))]
-        let hits: Vec<_> = pool.par_chunks(LOOKUP_CHUNK).flat_map_iter(hits).collect();
+        return Matches(
+            entries
+                .par_chunks(LOOKUP_CHUNK)
+                .flat_map_iter(find)
+                .collect(),
+        );
         #[cfg(zakura_sim)]
-        let hits: Vec<_> = pool.chunks(LOOKUP_CHUNK).flat_map(hits).collect();
-        for (key, tx) in hits {
-            if let Some(item) = candidates.get_mut(&key) {
-                *item = match item {
-                    Candidate::Missing(len) if *len == tx.size() => Candidate::Unique(tx.clone()),
-                    _ => Candidate::Ambiguous,
-                };
-            }
-        }
-        Matches(candidates)
+        Matches(entries.chunks(LOOKUP_CHUNK).flat_map(find).collect())
     }
 
     /// The body after the coinbase, with every transaction that one hint matched
@@ -239,12 +214,13 @@ impl Compact {
         let mut missing_parts: Vec<usize> = Vec::new();
         let transactions: Vec<_> = self
             .entries(coding)
-            .map(|(len, key)| {
+            .zip(&matches.0)
+            .map(|((len, _), tx)| {
                 let start = offset;
                 offset += len;
-                match matches.0.get(&key) {
-                    Some(Candidate::Unique(tx)) => (len, Some(tx.clone())),
-                    _ => {
+                match tx {
+                    Some(tx) => (len, Some(tx.clone())),
+                    None => {
                         // Two neighbours can share a part, which counts once.
                         let next = missing_parts.last().map_or(0, |last| last + 1);
                         missing_parts.extend(next.max(start / size)..offset.div_ceil(size));
@@ -284,12 +260,12 @@ impl Compact {
         let mut parts = vec![Some(Vec::new()); count];
         let mut offset = 0;
         let mut hits = Vec::new();
-        for (len, key) in self.entries(coding) {
+        for ((len, _), tx) in self.entries(coding).zip(&matches.0) {
             // valid_layout checked the prefix sums against the admitted body.
             let end = offset + len;
-            match matches.0.get(&key) {
-                Some(Candidate::Unique(tx)) => hits.push(Hit { offset, end, tx }),
-                _ => parts[offset / size..end.div_ceil(size)].fill(None),
+            match tx {
+                Some(tx) => hits.push(Hit { offset, end, tx }),
+                None => parts[offset / size..end.div_ceil(size)].fill(None),
             }
             offset = end;
         }

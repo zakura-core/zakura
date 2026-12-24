@@ -12,7 +12,9 @@ use rayon::prelude::*;
 use zakura_chain::{
     block::MAX_BLOCK_BYTES,
     serialization::ZcashSerialize,
-    transaction::{Transaction, UnminedTx, UnminedTxId, MIN_TRANSPARENT_TX_SIZE},
+    transaction::{
+        Transaction, UnminedTx, UnminedTxId, MAX_TRANSACTION_BYTES, MIN_TRANSPARENT_TX_SIZE,
+    },
 };
 
 use zakura_rt::collections::HashMap;
@@ -131,13 +133,16 @@ impl Compact {
             })
     }
 
+    /// Whether the hints have lengths that transactions can have and that add up
+    /// to the body. A block built from the pool skips the block parser, so this
+    /// also enforces the parser's limit on the size of one transaction.
     pub(super) fn valid_layout(&self, coding: &Coding) -> bool {
         if Some(self.0.len()) != Self::size(coding) || self.0.first() != Some(&1) {
             return false;
         }
         self.entries(coding).try_fold(0u64, |offset, (len, _)| {
             let len = u64::try_from(len).ok()?;
-            (MIN_TRANSPARENT_TX_SIZE..=MAX_BLOCK_BYTES)
+            (MIN_TRANSPARENT_TX_SIZE..=MAX_TRANSACTION_BYTES)
                 .contains(&len)
                 .then_some(())?;
             offset.checked_add(len)

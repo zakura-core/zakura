@@ -139,7 +139,7 @@ fn c04_c06_c07_bounded_layout_and_proof_tree() {
     }
     for length in [
         zakura_chain::transaction::MIN_TRANSPARENT_TX_SIZE,
-        zakura_chain::block::MAX_BLOCK_BYTES,
+        zakura_chain::transaction::MAX_TRANSACTION_BYTES,
     ] {
         let mut boundary = compact.clone();
         let mut coding = encoded.coding;
@@ -150,7 +150,7 @@ fn c04_c06_c07_bounded_layout_and_proof_tree() {
             assert_eq!(
                 boundary.valid_layout(&coding),
                 (zakura_chain::transaction::MIN_TRANSPARENT_TX_SIZE
-                    ..=zakura_chain::block::MAX_BLOCK_BYTES)
+                    ..=zakura_chain::transaction::MAX_TRANSACTION_BYTES)
                     .contains(&len)
             );
         }

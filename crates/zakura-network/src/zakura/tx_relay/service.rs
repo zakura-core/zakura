@@ -19,7 +19,7 @@
 
 use std::{fmt, future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use rand_10::Rng;
 use zakura_chain::{
     amount::{Amount, NonNegative},
@@ -47,7 +47,7 @@ use super::{
         peer::Hello,
         CallId, CloseReason, Granted, HaveRoom, Mail, Marks, Paid, PeerKey, PeerMachine, PoolView,
         RelayConfig, RelayEffect, SessionId, Shared, Time, Unfunded, Unreserved, Verdict,
-        Violation, WaiterId, WakeInterest, MAX_SERVES, RANK_INTERVAL,
+        Violation, WaiterId, MAX_SERVES, RANK_INTERVAL,
     },
     sessions::{LiveSession, TxRelaySessions},
     wire::{
@@ -362,8 +362,8 @@ struct Handle {
     wake: Arc<Notify>,
     /// What other sessions' steps left for it.
     mail: Vec<Mail>,
-    /// Only sessions with pending ids need wakes for claims or openings.
-    interest: WakeInterest,
+    /// Only sessions with pending ids need wakes for changed ids.
+    holds_pending: bool,
 }
 
 /// Pool calls in flight.
@@ -1011,7 +1011,7 @@ impl Routine {
                     close: io.close.clone(),
                     wake: wake.clone(),
                     mail: Vec::new(),
-                    interest: machine.wake_interest(),
+                    holds_pending: machine.holds_pending(),
                 },
             );
             count_sessions(node);
@@ -1197,7 +1197,7 @@ impl Routine {
             }
             self.shared_deadline = self.machine.shared_deadline(&node.shared);
             if let Some(handle) = node.sessions.get_mut(&session) {
-                handle.interest = self.machine.wake_interest();
+                handle.holds_pending = self.machine.holds_pending();
             }
             let effects = std::mem::take(&mut node.shared.effects);
             #[cfg(zakura_sim)]
@@ -1206,13 +1206,15 @@ impl Routine {
             let wakes = route(node, marks, Some(session));
             (result, effects, closes, wakes)
         };
-        wakes.notify();
         for (close, reason) in closes {
             close.close(close_outcome(reason));
         }
         for effect in effects {
             self.effect(effect);
         }
+        // A session woken to use a slot this step gave back reserves it after
+        // the pool learns of it.
+        wakes.notify();
         self.stopped_reading();
         result
     }
@@ -1863,11 +1865,16 @@ impl Routine {
                     return;
                 };
                 let pool = self.wiring.pool.clone();
-                self.calls.push(Box::pin(async move {
+                let mut failed: PoolCall = Box::pin(async move {
                     pool.fetch_failed(reservation, Instant::now() + POOL_ANSWER)
                         .await;
                     PoolResult::Done
-                }));
+                });
+                // The first poll sends it if the core's queue has room, so the
+                // session woken for this slot reserves after it.
+                if failed.as_mut().now_or_never().is_none() {
+                    self.calls.push(failed);
+                }
             }
         }
     }
@@ -2027,17 +2034,14 @@ fn closers(
 #[derive(Default)]
 struct Wakes {
     recipients: Vec<Arc<Notify>>,
+    /// How many sessions' turns for room came.
     openings: u64,
-    pending: u64,
-    ready: u64,
 }
 
 impl Wakes {
     fn notify(self) {
         if self.openings != 0 {
             metrics::counter!("zakura.p2p.tx_relay.openings").increment(self.openings);
-            metrics::counter!("zakura.p2p.tx_relay.opening_pending").increment(self.pending);
-            metrics::counter!("zakura.p2p.tx_relay.opening_recipients").increment(self.ready);
         }
         for wake in self.recipients {
             wake.notify_one();
@@ -2047,8 +2051,8 @@ impl Wakes {
 
 /// Leaves each effect on another session as mail for the sessions it
 /// reaches, and returns the wakes the step owes, by the machine's rules:
-/// sessions with mail and potential holders of changed ids. The session
-/// that stepped has already read the ring.
+/// sessions with mail, potential holders of changed ids, and sessions whose
+/// turn for room came. The session that stepped has already read the ring.
 fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Wakes {
     let mut wakes = Wakes::default();
     for effect in std::mem::take(&mut node.shared.node) {
@@ -2062,19 +2066,17 @@ fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Wakes {
         }
     }
     let targets = marks.take_wakes(&mut node.shared);
-    wakes.openings = targets.openings;
     if targets.any() {
         for (&session, handle) in &node.sessions {
-            if Some(session) == stepped {
-                continue;
-            }
-            if targets.openings != 0 && handle.interest != WakeInterest::Idle {
-                wakes.pending += 1;
-                wakes.ready += u64::from(handle.interest == WakeInterest::Ready);
-            }
-            if targets.wakes(session, handle.interest) {
+            if Some(session) != stepped && targets.wakes(session, handle.holds_pending) {
                 wakes.recipients.push(handle.wake.clone());
             }
+        }
+    }
+    for session in targets.called {
+        if let Some(handle) = node.sessions.get(&session) {
+            wakes.openings += 1;
+            wakes.recipients.push(handle.wake.clone());
         }
     }
     wakes

@@ -36,10 +36,10 @@
 //!
 //! Reserve answers, verdicts and pool changes are separate inputs, in
 //! whatever order the IO receives them. A body that passes its check goes to
-//! the pool in the same step, so no checked body waits in the machine. Every
-//! session reads each batch of changes as it arrives, so only the latest
-//! batch is kept. Each input applies whatever is due first. Time is a
-//! [`Duration`] since a base the IO holds.
+//! the pool in the same step, so no checked body waits in the machine. The
+//! first session to read a batch of changes puts it on the [`feed::Feed`],
+//! where the others read it when their reads come due. Each input applies
+//! whatever is due first. Time is a [`Duration`] since a base the IO holds.
 //!
 //! The rules:
 //!
@@ -52,9 +52,8 @@
 //!   the pool answered, except a `NoRoom` answer, after which the backoff
 //!   waits rather than the id. So an id whose attempts keep ending
 //!   undecided, whoever holds it, queues behind work that was already
-//!   waiting. A slot given back is room, so it ends a `NoRoom` backoff. So
-//!   neither fresh ids nor retries starve the other. A grant whose caller
-//!   gave up goes straight back.
+//!   waiting. So neither fresh ids nor retries starve the other. A grant
+//!   whose caller gave up goes straight back.
 //! - **A session is one connection's `tx-relay` streams.** A connection
 //!   carries at most one at a time, so closing a session's connection ends
 //!   that session only. A session can end and be reopened on the same
@@ -242,8 +241,13 @@
 //! - **The table has no cap of its own.** An entry lives while a pending set
 //!   holds it or a claim covers it, so each peer fills only its own credit,
 //!   plus its at most [`MAX_SERVES`] unsettled submissions.
-//! - **A full pool costs one probe per backoff.** After a `NoRoom` nobody
-//!   claims until the backoff ends or a verdict frees a slot.
+//! - **A full pool gives out turns.** After a `NoRoom`, sessions with an id to
+//!   claim wait in line. Each slot this node gives back lets the first in
+//!   line make one reserve call. When the backoff ends, the first in line
+//!   probes for room that others gave back, and a grant passes the probe on.
+//!   A session that ends, or has nothing to claim when its turn comes, passes
+//!   the turn on. So a freed slot costs one wake, not one per session, and
+//!   no session keeps another from its turn.
 //! - **A verdict's charge goes to the peer that supplied the body**, even if
 //!   its session ended. `Cooldown` follows today's `PeerCooldowns`, and a
 //!   second cooldown closes the peer's live sessions. `Ban` cools the peer
@@ -853,11 +857,9 @@ pub(crate) enum Mail {
     Known(UnminedTxId),
 }
 
-/// The counts before a step let the service distinguish a change every
-/// session sees from changes to individual ids.
+/// How many recalls came before a step, which says whether the step made one.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Marks {
-    openings: u64,
     recalls: u64,
 }
 
@@ -865,7 +867,6 @@ impl Marks {
     /// The marks of `shared` now.
     pub(crate) fn of(shared: &Shared) -> Self {
         Self {
-            openings: shared.wanted.openings(),
             recalls: shared.recalls(),
         }
     }
@@ -873,37 +874,31 @@ impl Marks {
     pub(crate) fn take_wakes(self, shared: &mut Shared) -> WakeTargets {
         WakeTargets {
             holders: shared.wanted.take_changed_holders(),
-            openings: shared.wanted.openings().wrapping_sub(self.openings),
+            called: shared.wanted.take_called(),
             recalled: shared.recalls() != self.recalls,
         }
     }
 }
 
-/// Only a holder with a free window and a ready id needs a capacity wake.
-/// Other holders still need changes to their ids, including releases.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) enum WakeInterest {
-    Idle,
-    Holder,
-    Ready,
-}
-
+/// The sessions a step wakes.
 pub(crate) struct WakeTargets {
     holders: u64,
-    pub(crate) openings: u64,
+    /// The sessions whose turn for room came. Each one steps even if it is
+    /// the one that stepped, since a chance stays with it until it does.
+    pub(crate) called: Vec<SessionId>,
     /// Every session looks again. See [`Shared::recalls`].
     recalled: bool,
 }
 
 impl WakeTargets {
+    /// Whether [`Self::wakes`] can hold for any session.
     pub(crate) fn any(&self) -> bool {
-        self.holders != 0 || self.openings != 0 || self.recalled
+        self.holders != 0 || self.recalled
     }
 
-    pub(crate) fn wakes(&self, session: SessionId, interest: WakeInterest) -> bool {
-        self.recalled
-            || (self.openings != 0 && interest == WakeInterest::Ready)
-            || (interest != WakeInterest::Idle && self.holders & session.wake_bit() != 0)
+    /// Whether `session` looks again at ids another session changed.
+    pub(crate) fn wakes(&self, session: SessionId, holds_pending: bool) -> bool {
+        self.recalled || (holds_pending && self.holders & session.wake_bit() != 0)
     }
 }
 
@@ -1382,6 +1377,8 @@ pub(crate) struct RelayMachine {
     /// The sessions whose address is unconditional for their whole life. A
     /// routine looks its address up for each body instead.
     exempt: BTreeSet<SessionId>,
+    /// How many times a session's turn for room came.
+    called: usize,
 }
 
 #[cfg(test)]
@@ -1405,6 +1402,7 @@ impl RelayMachine {
             read_to: BTreeMap::new(),
             machines: BTreeMap::new(),
             exempt: BTreeSet::new(),
+            called: 0,
         }
     }
 
@@ -1865,24 +1863,28 @@ impl RelayMachine {
             .retain(|session, _| self.machines.contains_key(session));
     }
 
-    /// Apply the same pending and holder filters as the service.
-    fn collect_wakes(&mut self, marks: Marks, woken: &mut BTreeSet<SessionId>) {
+    /// Apply the same filters as the service's `route`.
+    fn collect_wakes(
+        &mut self,
+        marks: Marks,
+        stepped: Option<SessionId>,
+        woken: &mut BTreeSet<SessionId>,
+    ) {
         let targets = marks.take_wakes(&mut self.shared);
         if targets.any() {
             woken.extend(self.machines.iter().filter_map(|(&session, machine)| {
-                targets
-                    .wakes(session, machine.wake_interest())
-                    .then_some(session)
+                let wakes =
+                    Some(session) != stepped && targets.wakes(session, machine.holds_pending());
+                wakes.then_some(session)
             }));
         }
+        self.called += targets.called.len();
+        woken.extend(targets.called);
     }
 
     fn owe(&mut self, marks: Marks, stepped: Option<SessionId>) -> BTreeSet<SessionId> {
         let mut woken = BTreeSet::new();
-        self.collect_wakes(marks, &mut woken);
-        if let Some(session) = stepped {
-            woken.remove(&session);
-        }
+        self.collect_wakes(marks, stepped, &mut woken);
         woken.extend(self.route());
         woken
     }
@@ -1901,7 +1903,7 @@ impl RelayMachine {
                     if let Some(mail) = mail {
                         let marks = Marks::of(&self.shared);
                         machine.read_mail(&mut self.shared, &self.pool, mail);
-                        self.collect_wakes(marks, &mut reached);
+                        self.collect_wakes(marks, None, &mut reached);
                     }
                     reached.insert(session);
                 }
@@ -1917,6 +1919,11 @@ impl RelayMachine {
     /// How many timers the sessions keep, standing or not.
     pub(crate) fn timers_len(&self) -> usize {
         self.machines.values().map(PeerMachine::timers_len).sum()
+    }
+
+    /// How many times a session's turn for room came.
+    pub(crate) fn called(&self) -> usize {
+        self.called
     }
 
     /// Every live session.
@@ -2215,13 +2222,21 @@ impl RelayMachine {
                 "relay/call-in-flight"
             );
         }
-        if let Some((session, generation)) = wanted.probe() {
+        if let Some((session, chance)) = wanted.probe() {
             let machine = self.machines.get(&session);
             let mut calls = machine
                 .into_iter()
                 .flat_map(|machine| machine.state.reserving.values());
-            let probing = calls.any(|held| held.probe == Some(generation));
+            let probing = calls.any(|held| held.chance == Some(chance));
             assert!(probing, "relay/probe-is-a-call-in-flight");
+        }
+        wanted.check_line(|session| self.machines.contains_key(&session));
+        for (session, machine) in &self.machines {
+            let left = machine.has_claim(&self.shared, &self.pool);
+            assert!(
+                !left || wanted.waits(*session),
+                "relay/no-claim-left-waiting"
+            );
         }
 
         // The pool as the changes say, and what each session is told of it.

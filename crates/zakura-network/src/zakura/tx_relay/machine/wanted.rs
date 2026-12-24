@@ -4,14 +4,17 @@
 //! hold it, its timing, and which peers tried it in this generation. It
 //! holds no peer's announced size and not who announced it. Those live in
 //! each peer routine. The table also holds the pool's `NoRoom` backoff and
-//! its one probe permit, which are shared too.
+//! the line of sessions that wait for room, which are shared too.
 //!
 //! Every change to an entry that can change how a holder files it goes on a
 //! bounded ring. Each routine reads the ring from its own cursor and files
 //! the ids it holds again. A routine that fell behind the ring files every
 //! id it holds again.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use zakura_chain::transaction::UnminedTxId;
 use zakura_rt::collections::HashMap;
@@ -68,27 +71,46 @@ pub(crate) struct Entry {
     pub(crate) tried: Vec<PeerKey>,
 }
 
-/// The pool answered `NoRoom`, so nobody claims until `until`. After that
-/// one session at a time holds the probe permit and may reserve.
+/// The pool answered `NoRoom`. Until it shows room, a session reserves only
+/// with a [`Chance`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct Backoff {
+    /// When one session may probe.
     until: Time,
-    delay: Duration,
+    /// How long the next backoff lasts if the pool refuses the probe.
+    next_delay: Duration,
     /// Names this backoff, so a stale probe answer changes nothing.
     generation: u64,
-    /// The session whose reserve call is the probe.
+    /// The session with the probe.
     probe: Option<SessionId>,
 }
 
-/// What the probe permit allows a session now.
+/// Leave to make one reserve call while the pool is full.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Chance {
+    /// This node gave a slot back, which is room for one call.
+    Slot,
+    /// The backoff of this generation ended, and one call asks for room.
+    Probe(u64),
+}
+
+/// Where a session that has an id to claim stands while the pool is full.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Turn {
+    /// It waits in line at this place.
+    Waits(u64),
+    /// Its turn came. Its next step uses the chance or passes it on.
+    Called(Chance),
+}
+
+/// What a session that has an id to claim may do now.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Admission {
     /// No backoff: reserve freely.
     Open,
-    /// The backoff ended and nobody probes: this session may take the
-    /// permit, for the backoff with this generation.
-    Probe(u64),
-    /// Claim nothing now.
+    /// Its turn came: make one reserve call.
+    Chance(Chance),
+    /// Claim nothing now. The session waits in line.
     Closed,
 }
 
@@ -101,6 +123,14 @@ pub(crate) struct WantedIds {
     next_order: u64,
     backoff: Option<Backoff>,
     next_backoff: u64,
+    /// The sessions that wait for a [`Chance`], first in line first. Only a
+    /// backoff keeps anyone waiting.
+    line: BTreeMap<u64, SessionId>,
+    next_place: u64,
+    /// Each session in line, and each one called that has not stepped yet.
+    turns: HashMap<SessionId, Turn>,
+    /// The sessions called since the IO last took them, which it wakes.
+    called: Vec<SessionId>,
     /// Ids whose entry may have changed how a holder files it: claimed or
     /// released, re-timed, tried, decided or dropped, newest last. Routines
     /// read it with [`Self::changes_since`].
@@ -109,10 +139,6 @@ pub(crate) struct WantedIds {
     ring_end: u64,
     /// The service drains these bits after each step under the node lock.
     changed_holders: u64,
-    /// Counts the times claims opened up: a backoff cleared, or its probe
-    /// permit came free. Any holder may claim again after one, and no id
-    /// goes on the ring for it, so the IO wakes ready holders.
-    openings: u64,
 }
 
 /// What a routine reads from the ring.
@@ -336,94 +362,152 @@ impl WantedIds {
         }
     }
 
-    /// What `session` may do about reserving now.
-    pub(crate) fn admission(&self, session: SessionId, now: Time) -> Admission {
-        match self.backoff {
-            None => Admission::Open,
-            Some(backoff) if now < backoff.until => Admission::Closed,
-            Some(backoff) => match backoff.probe {
-                None => Admission::Probe(backoff.generation),
-                Some(holder) if holder == session => Admission::Closed,
-                Some(_) => Admission::Closed,
-            },
+    /// What `session`, which has an id to claim, may do now. During a backoff
+    /// it joins the line unless it has a chance, which this takes. The first
+    /// in line gets the probe once the backoff ends.
+    pub(crate) fn admission(&mut self, session: SessionId, now: Time) -> Admission {
+        let Some(backoff) = self.backoff else {
+            self.turns.remove(&session);
+            return Admission::Open;
+        };
+        if !self.turns.contains_key(&session) {
+            self.next_place = self.next_place.saturating_add(1);
+            self.line.insert(self.next_place, session);
+            self.turns.insert(session, Turn::Waits(self.next_place));
+        }
+        if now >= backoff.until && backoff.probe.is_none() {
+            self.call_next(Chance::Probe(backoff.generation));
+        }
+        match self.turns.get(&session) {
+            Some(Turn::Called(chance)) => {
+                let chance = *chance;
+                self.turns.remove(&session);
+                Admission::Chance(chance)
+            }
+            _ => Admission::Closed,
         }
     }
 
-    /// `session` takes the probe permit of the backoff named `generation`.
-    pub(crate) fn take_probe(&mut self, session: SessionId, generation: u64) {
-        let backoff = self
-            .backoff
-            .as_mut()
-            .filter(|backoff| backoff.generation == generation && backoff.probe.is_none())
-            .expect("the permit is taken only when it is free");
-        backoff.probe = Some(session);
+    /// `session` has nothing to claim, or ended. It leaves the line, and a
+    /// chance it had goes to the next in line.
+    pub(crate) fn leave(&mut self, session: SessionId) {
+        match self.turns.remove(&session) {
+            Some(Turn::Waits(place)) => {
+                self.line.remove(&place);
+            }
+            Some(Turn::Called(chance)) => self.pass_on(chance),
+            None => {}
+        }
     }
 
-    /// The probe of the backoff named `generation` ended without an answer
-    /// about room, or its session ended. The permit is free again.
-    pub(crate) fn return_probe(&mut self, generation: u64) {
-        if let Some(backoff) = self
-            .backoff
+    /// A call made with `chance` ended without an answer about room, or
+    /// nobody made one. The next in line gets the chance.
+    pub(crate) fn pass_on(&mut self, chance: Chance) {
+        match chance {
+            Chance::Slot => self.room(),
+            Chance::Probe(generation) => {
+                if let Some(backoff) = self.backoff_of(generation) {
+                    backoff.probe = None;
+                    self.call_next(chance);
+                }
+            }
+        }
+    }
+
+    /// Gives `chance` to the first in line. Returns whether anyone waits.
+    fn call_next(&mut self, chance: Chance) -> bool {
+        let Some((_, session)) = self.line.pop_first() else {
+            return false;
+        };
+        if let Chance::Probe(generation) = chance {
+            if let Some(backoff) = self.backoff_of(generation) {
+                backoff.probe = Some(session);
+            }
+        }
+        self.turns.insert(session, Turn::Called(chance));
+        self.called.push(session);
+        true
+    }
+
+    /// The backoff, if it is still the one named `generation`.
+    fn backoff_of(&mut self, generation: u64) -> Option<&mut Backoff> {
+        self.backoff
             .as_mut()
             .filter(|backoff| backoff.generation == generation)
-        {
-            if backoff.probe.take().is_some() {
-                self.openings = self.openings.wrapping_add(1);
-            }
-        }
     }
 
-    /// When the backoff ends, if it has not.
-    pub(crate) fn backoff_until(&self, now: Time) -> Option<Time> {
-        self.backoff
-            .map(|backoff| backoff.until)
-            .filter(|until| *until > now)
+    /// When `session` looks for room by itself, if it waits in line: when the
+    /// backoff ends. While a probe is out it looks a first backoff later,
+    /// since nobody tells it of the backoff the answer can start.
+    pub(crate) fn looks_again(&self, session: SessionId, now: Time) -> Option<Time> {
+        let waits = matches!(self.turns.get(&session), Some(Turn::Waits(_)));
+        let until = self.backoff.filter(|_| waits)?.until;
+        Some(if until > now {
+            until
+        } else {
+            now.saturating_add(NO_ROOM_FIRST)
+        })
     }
 
-    /// The pool answered `NoRoom`. `probe` names the backoff whose probe got
-    /// it: that backoff doubles. A reserve that was already in flight when
-    /// the backoff began changes nothing, and one with no backoff set starts
-    /// one.
+    /// The pool answered `NoRoom` to a call made with `chance`. If that was
+    /// the probe, a longer backoff starts. Any other refusal starts a backoff
+    /// only if there is none.
     ///
-    /// Answers are not ordered across callers, so a `NoRoom` the pool decided
-    /// before a later grant can still start a backoff, and a grant decided
-    /// before a later `NoRoom` can still clear one. Either costs at most one
-    /// backoff's pause or one extra probe. The real routine has no way to
-    /// order them better through the port.
-    pub(crate) fn no_room(&mut self, now: Time, probe: Option<u64>) {
-        match (self.backoff, probe) {
-            (Some(backoff), Some(generation)) if backoff.generation == generation => {
-                let delay = backoff.delay.saturating_mul(2).min(NO_ROOM_MAX);
-                self.set_backoff(now, delay);
+    /// Answers are not ordered across callers. A `NoRoom` the pool decided
+    /// before this node gave a slot back can start a backoff after it, and
+    /// that slot then waits for the probe, a first backoff later. The real
+    /// routine has no way to order them better through the port.
+    pub(crate) fn no_room(&mut self, now: Time, chance: Option<Chance>) {
+        let delay = match (self.backoff, chance) {
+            (None, _) => NO_ROOM_FIRST,
+            (Some(backoff), Some(Chance::Probe(generation)))
+                if backoff.generation == generation =>
+            {
+                backoff.next_delay
             }
-            (Some(_), _) => {}
-            (None, _) => self.set_backoff(now, NO_ROOM_FIRST),
-        }
-    }
-
-    /// The pool showed room: it granted a reservation, or a verdict freed a
-    /// slot.
-    pub(crate) fn room(&mut self) {
-        if self.backoff.take().is_some() {
-            self.openings = self.openings.wrapping_add(1);
-        }
-    }
-
-    /// How many times claims opened up. See the field.
-    pub(crate) fn openings(&self) -> u64 {
-        self.openings
-    }
-
-    /// Starts a backoff of `delay` from `now`, with a fresh name and a free
-    /// probe permit.
-    fn set_backoff(&mut self, now: Time, delay: Duration) {
+            (Some(_), _) => return,
+        };
         self.next_backoff = self.next_backoff.saturating_add(1);
         self.backoff = Some(Backoff {
             until: now.saturating_add(delay),
-            delay,
+            next_delay: delay.saturating_mul(2).min(NO_ROOM_MAX),
             generation: self.next_backoff,
             probe: None,
         });
+    }
+
+    /// The pool granted a call made with `chance`. If that was the probe, the
+    /// pool had room this node did not know of, so the next in line probes
+    /// for more. Any grant shows that the pool moves, so the next probe comes
+    /// within a first backoff.
+    pub(crate) fn granted(&mut self, now: Time, chance: Option<Chance>) {
+        let Some(backoff) = &mut self.backoff else {
+            return;
+        };
+        backoff.until = backoff.until.min(now.saturating_add(NO_ROOM_FIRST));
+        backoff.next_delay = NO_ROOM_FIRST;
+        if chance == Some(Chance::Probe(backoff.generation)) {
+            backoff.probe = None;
+            if !self.call_next(Chance::Probe(self.next_backoff)) {
+                self.backoff = None;
+            }
+        }
+    }
+
+    /// This node gave a slot back. The first in line gets it, and with nobody
+    /// in line the backoff ends.
+    pub(crate) fn room(&mut self) {
+        if self.backoff.is_some() && !self.call_next(Chance::Slot) {
+            self.backoff = None;
+        }
+    }
+
+    /// The sessions called since the last take that have not used their
+    /// chance yet.
+    pub(crate) fn take_called(&mut self) -> Vec<SessionId> {
+        let mut called = std::mem::take(&mut self.called);
+        called.retain(|session| matches!(self.turns.get(session), Some(Turn::Called(_))));
+        called
     }
 
     /// Drops `id`'s entry once nobody holds or claims it.
@@ -520,9 +604,30 @@ impl WantedIds {
         self.entries.iter()
     }
 
-    /// The session holding the probe permit, with its backoff's name.
-    pub(crate) fn probe(&self) -> Option<(SessionId, u64)> {
+    /// The session with the probe, and the probe's chance.
+    pub(crate) fn probe(&self) -> Option<(SessionId, Chance)> {
         let backoff = self.backoff?;
-        Some((backoff.probe?, backoff.generation))
+        Some((backoff.probe?, Chance::Probe(backoff.generation)))
+    }
+
+    /// Whether `session` waits in line.
+    pub(crate) fn waits(&self, session: SessionId) -> bool {
+        matches!(self.turns.get(&session), Some(Turn::Waits(_)))
+    }
+
+    /// Checks the line between steps, once every called session stepped.
+    pub(crate) fn check_line(&self, live: impl Fn(SessionId) -> bool) {
+        for (session, turn) in &self.turns {
+            let Turn::Waits(place) = turn else {
+                panic!("relay/no-chance-left-unused");
+            };
+            assert_eq!(self.line.get(place), Some(session), "relay/line-index");
+            assert!(live(*session), "relay/line-of-live-sessions");
+        }
+        assert_eq!(self.line.len(), self.turns.len(), "relay/line-index");
+        assert!(
+            self.line.is_empty() || self.backoff.is_some(),
+            "relay/only-a-backoff-keeps-a-line"
+        );
     }
 }

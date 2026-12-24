@@ -15,8 +15,8 @@ use zakura_rt::collections::{HashMap, HashSet};
 #[cfg(doc)]
 use super::MAX_SERVES;
 use super::{
-    CallId, EntryGen, PeerKey, Time, WaiterId, BASE_DEADLINE, HAVE_CREDIT, INITIAL_WINDOW,
-    KNOWN_CAP, MAX_OUTSTANDING_BYTES, MIN_RATE, SENDER_ALLOWANCE,
+    wanted::Chance, CallId, EntryGen, PeerKey, Time, WaiterId, BASE_DEADLINE, HAVE_CREDIT,
+    INITIAL_WINDOW, KNOWN_CAP, MAX_OUTSTANDING_BYTES, MIN_RATE, SENDER_ALLOWANCE,
 };
 
 /// What the peer said in its `Hello`.
@@ -44,8 +44,8 @@ pub(crate) struct Pending {
 pub(crate) struct Reserving {
     /// The id's pending entry.
     pub(crate) pending: Pending,
-    /// The backoff whose probe this call is, if it is one.
-    pub(crate) probe: Option<u64>,
+    /// The chance it was made with, if the pool was full.
+    pub(crate) chance: Option<Chance>,
     /// Names the call.
     pub(crate) call: CallId,
 }
@@ -700,10 +700,6 @@ impl PendingSet {
         {
             self.ready.remove(&key);
         }
-    }
-
-    pub(crate) fn has_ready(&self, now: Time) -> bool {
-        self.ready.first_key_value().is_some_and(|((at, _), _)| *at <= now)
     }
 
     /// The filed entries, first in line first.

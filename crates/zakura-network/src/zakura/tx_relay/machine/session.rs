@@ -21,7 +21,7 @@ use super::{
     file,
     peer::{Hello, PeerState, Pending, Request, Reserving},
     reactor::SessionAdmission,
-    wanted::{Admission, Changes},
+    wanted::{Admission, Chance, Changes},
     CallId, CloseReason, EntryGen, FanOut, Granted, HaveRoom, Mail, NodeEffect, Paid, PeerKey,
     PoolView, RelayEffect, SessionId, Shared, ShortIds, Time, Unfunded, Unreserved, Verdict,
     Violation, WaiterId, GRANT_INTERVAL, GRANT_MIN, HAVE_CREDIT, HAVE_RETRY, INITIAL_WINDOW,
@@ -89,7 +89,7 @@ pub(crate) struct PeerMachine {
     /// leaves another way, which costs one look.
     held_due: Option<Time>,
     /// What comes due with no input, apart from the wanted table's own
-    /// times, the backoff and its peer's cooldown. See [`Timers`].
+    /// times, its look for room and its peer's cooldown. See [`Timers`].
     timers: Timers,
     /// No `Have` goes before this: the last try found no room for every
     /// requested body, its last `Have` unwritten, or the byte rate short.
@@ -907,30 +907,22 @@ impl PeerMachine {
         self.state.announced.queued()
     }
 
-    /// The retry timer wakes delayed ids. A reply or timeout drives the
-    /// next step when the local window fills. An id release wakes its
-    /// holders even if none of their ids were ready at the last step.
-    pub(crate) fn wake_interest(&self) -> super::WakeInterest {
-        if self.state.pending.len() == 0 {
-            super::WakeInterest::Idle
-        } else if self.state.in_flight() < self.state.window && self.state.pending.has_ready(self.now) {
-            super::WakeInterest::Ready
-        } else {
-            super::WakeInterest::Holder
-        }
+    /// Whether a change to an id can concern this session: it has pending ids.
+    pub(crate) fn holds_pending(&self) -> bool {
+        self.state.pending.len() > 0
     }
 
-    /// The earliest shared-state deadline for this session (backoff while holding
-    /// pending ids, or the end of its peer's cooldown), computed under the shared lock.
+    /// The earliest shared-state deadline for this session (its next look for
+    /// room while it waits in line, or the end of its peer's cooldown),
+    /// computed under the shared lock.
     pub(crate) fn shared_deadline(&self, shared: &Shared) -> Option<Time> {
         if self.ended {
             return None;
         }
         let now = self.now;
-        let holds = self.state.pending.len() > 0;
-        let backoff = shared.wanted.backoff_until(now).filter(|_| holds);
+        let room = shared.wanted.looks_again(self.session, now);
         let cooling = shared.reactor.cooling_until(self.state.peer, now);
-        [backoff, cooling].into_iter().flatten().min()
+        [room, cooling].into_iter().flatten().min()
     }
 
     /// Combines this session's local timers and pending retry times with a
@@ -951,11 +943,17 @@ impl PeerMachine {
 
     /// The earliest time after now that something of this session's
     /// becomes due with no other input: a deadline, a held advert, the end
-    /// of its peer's cooldown, the end of the backoff while it holds ids, or
-    /// the end of the retry delay of the id it would claim next.
+    /// of its peer's cooldown, its next look for room while it waits in line,
+    /// or the end of the retry delay of the id it would claim next.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next_deadline(&self, shared: &Shared) -> Option<Time> {
         self.next_deadline_with_shared(self.shared_deadline(shared))
+    }
+
+    /// Whether it has an id to claim now, for the composed invariants.
+    #[cfg(test)]
+    pub(crate) fn has_claim(&self, shared: &Shared, pool: &dyn PoolView) -> bool {
+        self.next_claim(shared, pool).is_some()
     }
 
     /// How many timers it keeps, standing or not.
@@ -1297,7 +1295,7 @@ impl PeerMachine {
     }
 
     /// Ends this session in one step: frees its reservations, claims and
-    /// probe permit, gives up its pending ids, and hands its submissions and
+    /// place in line, gives up its pending ids, and hands its submissions and
     /// open reserve calls to the reactor with their generations.
     pub(crate) fn end_session(&mut self, shared: &mut Shared) {
         if self.ended {
@@ -1305,6 +1303,7 @@ impl PeerMachine {
         }
         self.ended = true;
         let (peer, session, now) = (self.state.peer, self.session, self.now);
+        shared.wanted.leave(session);
         // Ending with a claim out is the peer's try at that entry, so neither
         // a replacement session nor a later announcement asks it again.
         let attempts: Vec<(UnminedTxId, EntryGen)> = self
@@ -1335,8 +1334,8 @@ impl PeerMachine {
             shared
                 .wanted
                 .release(*id, reserving.pending.generation, session, now, false);
-            if let Some(generation) = reserving.probe {
-                shared.wanted.return_probe(generation);
+            if let Some(chance) = reserving.chance {
+                shared.wanted.pass_on(chance);
             }
         }
         for (id, request) in &self.state.requests {
@@ -1675,35 +1674,29 @@ impl PeerMachine {
     }
 
     /// Claims and starts reserve calls while this session has free slots,
-    /// its oldest ready id first. During a backoff only the probe's holder
-    /// may, and while its peer's quarter of `Consumer::Tx` is full
-    /// ([`Self::part_full`]) it claims nothing.
+    /// its oldest ready id first. During a backoff it waits in line and makes
+    /// one call each time its turn comes. While its peer's quarter of
+    /// `Consumer::Tx` is full ([`Self::part_full`]) it claims nothing.
     fn fill(&mut self, shared: &mut Shared, pool: &dyn PoolView) {
         loop {
             self.refile_ring(shared);
-            if self.ended || self.part_full || !pool.live() || shared.stopped {
-                return;
-            }
-            let probe = match shared.wanted.admission(self.session, self.now) {
+            let Some(pending) = self.next_claim(shared, pool) else {
+                return shared.wanted.leave(self.session);
+            };
+            let chance = match shared.wanted.admission(self.session, self.now) {
                 Admission::Closed => return,
                 Admission::Open => None,
-                Admission::Probe(generation) => Some(generation),
-            };
-            let Some(pending) = self.next_claim(shared) else {
-                return;
+                Admission::Chance(chance) => Some(chance),
             };
             shared
                 .wanted
                 .claim(pending.id, pending.generation, self.session);
-            if let Some(generation) = probe {
-                shared.wanted.take_probe(self.session, generation);
-            }
             let call = shared.new_call();
             self.state.reserving.insert(
                 pending.id,
                 Reserving {
                     pending,
-                    probe,
+                    chance,
                     call,
                 },
             );
@@ -1741,7 +1734,9 @@ impl PeerMachine {
             return shared.answer_unknown(answer);
         };
         self.state.reserving.shift_remove(&id);
-        let Reserving { pending, probe, .. } = reserving;
+        let Reserving {
+            pending, chance, ..
+        } = reserving;
         let peer = self.state.peer;
         // A rejection holds only for the chain it was made on. The caller
         // knows the tip it called at and the one it holds now, and a
@@ -1757,19 +1752,20 @@ impl PeerMachine {
                 // The core stopped. `tx-relay` claims nothing more.
                 shared.stopped = true;
                 wanted.release(id, pending.generation, session, now, false);
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
             Ok(granted) if granted.cancelled => {
                 // A cancelled token says nothing about why, so it decides
                 // nothing: the slot goes back and the id is asked about
                 // again, and the current pool answers.
+                wanted.granted(now, chance);
                 shared.give_back(granted.reservation);
-                let wanted = &mut shared.wanted;
-                wanted.release(id, pending.generation, session, now, false);
-                return_probe(wanted, probe);
+                shared
+                    .wanted
+                    .release(id, pending.generation, session, now, false);
             }
             Ok(granted) => {
-                wanted.room();
+                wanted.granted(now, chance);
                 let cooling = shared.reactor.is_cooling(peer, now);
                 let ready = still_claimed && pool.live() && !cooling;
                 if ready && !granted.has_room {
@@ -1794,15 +1790,14 @@ impl PeerMachine {
                         .wanted
                         .release(id, pending.generation, session, now, cooling);
                 }
-                return_probe(&mut shared.wanted, probe);
             }
             Err(Unreserved::NoRoom) => {
                 wanted.release_no_room(id, pending.generation, session, now);
-                wanted.no_room(now, probe);
+                wanted.no_room(now, chance);
             }
             Err(Unreserved::Pending) => {
                 wanted.release_pending(id, pending.generation, session, now);
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
             Err(Unreserved::Pooled) => {
                 // It settles the id only if the caller's current snapshot
@@ -1814,7 +1809,7 @@ impl PeerMachine {
                 if pooled {
                     wanted.decide(id, pending.generation);
                 }
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
             Err(Unreserved::Rejected { scope }) => {
                 // The same rule as a verdict's rejection.
@@ -1824,14 +1819,14 @@ impl PeerMachine {
                 if remembered {
                     wanted.decide(id, pending.generation);
                 }
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
             Err(Unreserved::Inactive) => {
                 // The pool turned off, perhaps before a snapshot said so. The
                 // id waits a retry delay, so a missed turn-off and on again
                 // costs one delay, not a busy loop.
                 wanted.release(id, pending.generation, session, now, true);
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
         }
     }
@@ -1845,7 +1840,10 @@ impl PeerMachine {
     }
 
     /// The oldest id this session may claim now, if it has a free slot.
-    fn next_claim(&self, shared: &Shared) -> Option<Pending> {
+    fn next_claim(&self, shared: &Shared, pool: &dyn PoolView) -> Option<Pending> {
+        if self.ended || self.part_full || !pool.live() || shared.stopped {
+            return None;
+        }
         let (peer, session, state) = (self.state.peer, self.session, &self.state);
         if !shared.reactor.has_go(peer, session) || shared.reactor.is_cooling(peer, self.now) {
             return None;
@@ -1949,15 +1947,15 @@ impl PeerMachine {
             .copied()
         {
             self.state.reserving.shift_remove(&id);
-            return_probe(&mut shared.wanted, reserving.probe);
+            pass_on(&mut shared.wanted, reserving.chance);
         }
     }
 }
 
-/// Frees the probe permit a call held, if it held one.
-fn return_probe(wanted: &mut super::wanted::WantedIds, probe: Option<u64>) {
-    if let Some(generation) = probe {
-        wanted.return_probe(generation);
+/// Passes on the chance a call was made with, if it had one.
+fn pass_on(wanted: &mut super::wanted::WantedIds, chance: Option<Chance>) {
+    if let Some(chance) = chance {
+        wanted.pass_on(chance);
     }
 }
 

@@ -966,7 +966,8 @@ fn an_honest_fetch_finishes_after_a_temporary_pool_refusal() {
 
 /// A full pool costs one probe per backoff: after a `NoRoom` nobody claims
 /// until the backoff ends, and then one session probes. A slot given back
-/// is room, and ends the backoff for everyone at once.
+/// is room for one call, which goes at once. The calls after it wait for
+/// their own slots, or for the probe, a first backoff after the last grant.
 #[test]
 fn a_full_pool_costs_one_probe_per_backoff_until_a_slot_comes_back() {
     let mut bench = Bench::new();
@@ -986,16 +987,22 @@ fn a_full_pool_costs_one_probe_per_backoff_until_a_slot_comes_back() {
     bench.answer(bench.calls()[0].0, Err(Unreserved::NoRoom));
     bench.tick(NO_ROOM_FIRST);
     assert!(bench.calls().is_empty(), "the refusal doubles it");
+    bench.tick(NO_ROOM_FIRST);
+    bench.answer(bench.calls()[0].0, Err(Unreserved::NoRoom));
     // The fetching peer answers: its slot goes back, which is room.
     bench.not_found(fetching, ids[0]);
-    assert_eq!(called(&bench), ids[1..].to_vec(), "room ends the backoff");
+    assert_eq!(called(&bench), ids[1..2].to_vec(), "one slot, one call");
+    bench.grant(bench.call(ids[1]));
+    assert!(bench.calls().is_empty(), "the slot is taken");
+    bench.tick(NO_ROOM_FIRST);
+    assert_eq!(called(&bench), ids[2..].to_vec(), "a grant ends the wait early");
 }
 
-/// A grant to the probe ends the backoff for every session at once, though
-/// no id changed: a session that waited behind the probe claims as soon as
-/// the probe is granted, not at its next event.
+/// A grant to the probe shows room this node did not know of, though no id
+/// changed: a session that waited behind the probe claims as soon as the
+/// probe is granted, not at its next event.
 #[test]
-fn a_granted_probe_lets_every_session_claim_at_once() {
+fn a_granted_probe_lets_the_next_session_claim_at_once() {
     let mut bench = Bench::new();
     let (probed, waiting) = (bench.id(0), bench.id(1));
     let prober = bench.join(1);
@@ -1008,7 +1015,102 @@ fn a_granted_probe_lets_every_session_claim_at_once() {
     bench.tick(NO_ROOM_FIRST);
     assert_eq!(called(&bench), vec![probed], "one probe when it ends");
     bench.grant(bench.call(probed));
-    assert!(bench.reserved(waiting), "the grant is room for everyone");
+    assert!(bench.reserved(waiting), "the grant passes the probe on");
+}
+
+/// Fills the pool against `sessions`, each of which then waits in line with
+/// one id of its own. Returns the ids, in the order of the sessions, and the
+/// id `fetching` holds a slot for.
+fn line_up(bench: &mut Bench, fetching: SessionId, sessions: &[SessionId]) -> Vec<UnminedTxId> {
+    let held = bench.id(100);
+    bench.have(fetching, &[held]);
+    bench.fetch(fetching, held);
+    let ids: Vec<UnminedTxId> = (0..).map(|n| bench.id(n)).take(sessions.len()).collect();
+    for (session, id) in sessions.iter().zip(&ids) {
+        bench.have(*session, &[*id]);
+    }
+    for (call, _) in bench.calls() {
+        bench.answer(call, Err(Unreserved::NoRoom));
+    }
+    assert!(bench.calls().is_empty(), "the pool is full");
+    ids.into_iter().chain([held]).collect()
+}
+
+/// Each slot this node gives back calls one session, first in line first,
+/// whatever number wait. None waits for the backoff.
+#[test]
+fn a_freed_slot_calls_one_session_in_line_order() {
+    let mut bench = Bench::new();
+    let fetching = bench.join(1);
+    let waiting: Vec<SessionId> = (2..42).map(|peer| bench.join(peer)).collect();
+    let ids = line_up(&mut bench, fetching, &waiting);
+    let (line, mut held) = (&ids[..40], ids[40]);
+    let mut supplier = fetching;
+    for (turn, next) in line.iter().enumerate() {
+        let called_before = bench.machine.called();
+        bench.not_found(supplier, held);
+        assert_eq!(called(&bench), vec![*next], "turn {turn}");
+        assert_eq!(bench.machine.called() - called_before, 1, "one wake");
+        bench.grant(bench.call(*next));
+        assert!(bench.calls().is_empty(), "the slot is taken");
+        (supplier, held) = (waiting[turn], *next);
+    }
+}
+
+/// A turn is never lost. A session passes it on at once if its call ends
+/// without an answer about room, or if it ends with its call out.
+#[test]
+fn a_turn_whose_call_took_no_slot_goes_to_the_next_in_line() {
+    let mut bench = Bench::new();
+    let sessions: Vec<SessionId> = (1..5).map(|peer| bench.join(peer)).collect();
+    let ids = line_up(&mut bench, sessions[0], &sessions[1..]);
+    bench.not_found(sessions[0], ids[3]);
+    assert_eq!(called(&bench), vec![ids[0]]);
+    bench.answer(bench.call(ids[0]), Err(Unreserved::Pending));
+    assert_eq!(called(&bench), vec![ids[1]], "another caller fetches it");
+    bench.end(sessions[2]);
+    assert!(
+        bench.reserved(ids[2]),
+        "the session ended with its call out"
+    );
+}
+
+/// Two sessions wait with the same id, and one with another. Two slots come
+/// back in one step and call the first two. Only one of them can claim their
+/// id, so the other passes its turn to the third.
+#[test]
+fn a_turn_with_nothing_left_to_claim_goes_to_the_next_in_line() {
+    let mut bench = Bench::new();
+    let fetching = bench.join(1);
+    let held = [bench.id(10), bench.id(11)];
+    bench.have(fetching, &held);
+    for id in held {
+        bench.fetch(fetching, id);
+    }
+    let (same, other) = (bench.id(0), bench.id(1));
+    for (peer, id) in [(2, same), (3, same), (4, other)] {
+        let session = bench.join(peer);
+        bench.have(session, &[id]);
+        if let Some((call, _)) = bench.calls().first() {
+            bench.answer(*call, Err(Unreserved::NoRoom));
+        }
+    }
+    assert!(bench.calls().is_empty(), "the pool is full");
+    bench.end(fetching);
+    assert!(bench.reserved(same) && bench.reserved(other));
+}
+
+/// A turn that comes and a session that ends in the same step leave the
+/// turn to the next in line.
+#[test]
+fn the_end_of_the_session_first_in_line_keeps_the_turn() {
+    let mut bench = Bench::new();
+    let sessions: Vec<SessionId> = (1..4).map(|peer| bench.join(peer)).collect();
+    let ids = line_up(&mut bench, sessions[0], &sessions[1..]);
+    bench.end(sessions[1]);
+    // The session with the slot ends, which gives the slot back.
+    bench.end(sessions[0]);
+    assert!(bench.reserved(ids[1]));
 }
 
 /// A stopped core ends claiming for good, whichever `Stopped` answer tells

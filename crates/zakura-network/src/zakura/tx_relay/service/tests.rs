@@ -1400,7 +1400,9 @@ async fn idle_session_releases_snapshot_and_reads_the_next_publication() {
 }
 
 #[test]
-fn changed_ids_wake_possible_holders_and_openings_only_wake_ready_sessions() {
+fn changed_ids_wake_possible_holders_and_a_freed_slot_wakes_the_first_in_line() {
+    use crate::zakura::tx_relay::machine::wanted::Admission::Closed;
+
     let mut shared = Shared::new(RelayConfig {
         fan_out: ZakuraTxRelayConfig::default().fan_out(),
         short_id_key: 7,
@@ -1415,18 +1417,24 @@ fn changed_ids_wake_possible_holders_and_openings_only_wake_ready_sessions() {
     let marks = Marks::of(&shared);
     assert!(shared.wanted.decide(id, generation));
     let wakes = marks.take_wakes(&mut shared);
-    assert!(wakes.wakes(first, WakeInterest::Holder));
-    assert!(wakes.wakes(alias, WakeInterest::Holder));
-    assert!(!wakes.wakes(other, WakeInterest::Ready));
-    assert!(!Marks::of(&shared).take_wakes(&mut shared).any());
-    shared.wanted.no_room(Duration::ZERO, None);
+    assert!(wakes.wakes(first, true));
+    assert!(wakes.wakes(alias, true));
+    assert!(!wakes.wakes(alias, false), "it holds nothing now");
+    assert!(!wakes.wakes(other, true));
+    let quiet = Marks::of(&shared).take_wakes(&mut shared);
+    assert!(!quiet.any() && quiet.called.is_empty());
+
+    // Two sessions wait for room in the full pool.
+    let now = Duration::ZERO;
+    shared.wanted.no_room(now, None);
+    for session in [first, other] {
+        assert_eq!(shared.wanted.admission(session, now), Closed);
+    }
     let marks = Marks::of(&shared);
     shared.wanted.room();
     let wakes = marks.take_wakes(&mut shared);
-    assert_eq!(wakes.openings, 1);
-    assert!(wakes.wakes(other, WakeInterest::Ready));
-    assert!(!wakes.wakes(first, WakeInterest::Holder));
-    assert!(!wakes.wakes(other, WakeInterest::Idle));
+    assert!(!wakes.any(), "a freed slot changes no id");
+    assert_eq!(wakes.called, vec![first]);
 }
 
 /// A session outside the fan-out window reads the pool late, so the end of

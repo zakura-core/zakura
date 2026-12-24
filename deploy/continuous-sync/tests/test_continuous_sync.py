@@ -882,16 +882,18 @@ class ContinuousSyncTests(unittest.TestCase):
             cleanup.assert_called_once()
 
     def test_requested_node_restart_does_not_end_the_sync(self):
-        for name, states, survives in (
-            ("library update", ("deactivating", "deactivating", "active"), True),
-            ("crash", ("failed",), False),
-            ("stopped for good", ("deactivating", "deactivating", "inactive"), False),
+        for name, states, samples in (
+            ("library update", ("deactivating", "deactivating", "active"), 6),
+            # The new process has to confirm readiness from the start.
+            ("library update at the end", ("active",) * 5 + ("deactivating", "active"), 5 + 6),
+            ("crash", ("failed",), 0),
+            ("stopped for good", ("deactivating", "deactivating", "inactive"), 0),
         ):
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
                 config = make_config(Path(tmp))
                 run_dir = Path(tmp) / "run"
                 run_dir.mkdir()
-                outcome = contextlib.nullcontext() if survives else self.assertRaisesRegex(
+                outcome = contextlib.nullcontext() if samples else self.assertRaisesRegex(
                     sync.ControllerError, "zakura.service exited before sync completion")
                 with (
                     patch.object(sync, "node_state", side_effect=itertools.chain(
@@ -904,7 +906,9 @@ class ContinuousSyncTests(unittest.TestCase):
                 ):
                     sync.wait_for_completion(
                         config, run_dir, {"sync_started_at_epoch": sync.now()}, {})
-                self.assertEqual((run_dir / "samples.jsonl").exists(), survives)
+                recorded = run_dir / "samples.jsonl"
+                self.assertEqual(
+                    recorded.read_text().count("\n") if recorded.exists() else 0, samples)
 
     def test_restarted_controller_carries_on_its_sync_except_after_a_deploy(self):
         for name, node, started_after_deploy, carries_on in (

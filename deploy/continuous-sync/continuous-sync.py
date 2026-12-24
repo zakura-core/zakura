@@ -779,6 +779,7 @@ def wait_for_completion(
         check_free_space(config)
         if not service_active(config):
             wait_for_restart(config)
+            ready_samples = 0
             continue
 
         recovered_run = state.get("disk_recovery_run")

@@ -64,6 +64,7 @@ bech32 = "0.11.0"
 bellman = { version = "=8.0.0-alpha.3", package = "zakura-bellman" }
 bitflags = "2.9"
 blake2b_simd = "1.0"
+blake2s_simd = "1.0"
 blake3 = "1.8.5"
 bls12_381 = { version = "=8.0.0-alpha.3", package = "zakura-bls12-381" }
 bs58 = "0.5"
@@ -229,6 +230,13 @@ panic = "unwind"
 # Cryptographic crates
 
 [profile.dev.package.blake2b_simd]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+incremental = false
+codegen-units = 16
+
+[profile.dev.package.blake2s_simd]
 opt-level = 3
 debug-assertions = false
 overflow-checks = false

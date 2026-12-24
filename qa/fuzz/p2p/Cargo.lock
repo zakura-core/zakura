@@ -2104,6 +2104,7 @@ dependencies = [
  "bech32",
  "bitflags",
  "blake2b_simd",
+ "blake2s_simd",
  "bounded-vec",
  "bs58",
  "byteorder",

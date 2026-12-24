@@ -43,6 +43,7 @@ pub mod orchard;
 pub mod parallel;
 pub mod parameters;
 pub mod primitives;
+pub mod recovery_tree;
 pub mod sapling;
 pub mod serialization;
 pub mod shielded_pool;

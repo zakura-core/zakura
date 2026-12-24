@@ -639,15 +639,13 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
         })
     ));
 
-    // The empty tree is well formed, so only the note count can catch it.
+    // The empty tree is well formed, so only the note count can catch it, before the build goes on.
     let wrong_tree = RecoveryTreeSnapshot {
         orchard: Some(OrchardRecoveryTree::default().to_bytes()),
         ..snapshot
     };
     assert!(matches!(
-        RecoveryTreeBuilder::resume(fixture.db(), &wrong_tree)
-            .expect("the empty tree is well formed")
-            .reports(),
+        RecoveryTreeBuilder::resume(fixture.db(), &wrong_tree),
         Err(RecoveryTreeBuildError::NoteCount {
             pool: ShieldedPool::Orchard,
             recovery: 0,

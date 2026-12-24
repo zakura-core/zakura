@@ -443,6 +443,9 @@ impl RecoveryTreeBuilder {
     }
 
     /// Continues the build that `snapshot` came from.
+    ///
+    /// Like [`Self::reports`], this checks the note counts where it can, so that a wrong snapshot
+    /// is refused before the build adds to it.
     pub fn resume(
         db: ZakuraDb,
         snapshot: &RecoveryTreeSnapshot,
@@ -483,6 +486,7 @@ impl RecoveryTreeBuilder {
         if builder.pools().is_empty() {
             return Err(RecoveryTreeBuildError::EmptySnapshot);
         }
+        builder.reports()?;
         Ok(builder)
     }
 

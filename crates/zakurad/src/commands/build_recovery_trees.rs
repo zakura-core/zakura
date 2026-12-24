@@ -172,28 +172,20 @@ impl BuildRecoveryTreesCmd {
         };
 
         let mut builder = self.start(db)?;
-        // Without this, a target above the tip only fails after every stored block was added.
-        builder.check_target(to)?;
         let first = builder.next_height();
         if let Some((pool, position)) = self.witness {
             builder.follow_note(pool, position)?;
         }
 
-        loop {
-            let stop = Height(
-                builder
-                    .next_height()
-                    .0
-                    .saturating_add(self.save_every.get() - 1)
-                    .min(to.0),
+        let builder = builder.build_with_saves(to, self.save_every, |builder| {
+            self.save(builder)?;
+            eprintln!(
+                "added blocks up to {} of {}",
+                builder.next_height().0 - 1,
+                to.0
             );
-            builder = builder.build_to(stop)?;
-            self.save(&builder)?;
-            eprintln!("added blocks up to {} of {}", stop.0, to.0);
-            if stop == to {
-                break;
-            }
-        }
+            Ok::<_, eyre::Report>(())
+        })?;
 
         let trees = builder.reports()?;
         let witness = builder.path();

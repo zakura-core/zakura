@@ -6,6 +6,7 @@
 
 use std::{
     iter,
+    num::NonZeroU32,
     ops::Range,
     time::{Duration, Instant},
 };
@@ -517,7 +518,7 @@ impl RecoveryTreeBuilder {
     }
 
     /// Checks that [`Self::build_to`] can build to `height`, without reading the blocks.
-    pub fn check_target(&self, height: Height) -> Result<(), RecoveryTreeBuildError> {
+    fn check_target(&self, height: Height) -> Result<(), RecoveryTreeBuildError> {
         let tip = self
             .db
             .finalized_tip_height()
@@ -563,6 +564,30 @@ impl RecoveryTreeBuilder {
         }
 
         Ok(self)
+    }
+
+    /// Adds every block up to and including `height`, and calls `save` after every `interval`
+    /// blocks and after the last one.
+    ///
+    /// If the build fails, what `save` stored is all that is left of it.
+    pub fn build_with_saves<E: From<RecoveryTreeBuildError>>(
+        mut self,
+        height: Height,
+        interval: NonZeroU32,
+        mut save: impl FnMut(&Self) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        // Without this, a target above the tip only fails after every stored block was added.
+        self.check_target(height)?;
+
+        loop {
+            let last = self.next_height.0.saturating_add(interval.get() - 1);
+            let last = Height(last).min(height);
+            self = self.build_to(last)?;
+            save(&self)?;
+            if last == height {
+                return Ok(self);
+            }
+        }
     }
 
     /// Returns the last block in the trees, or `None` if the build has not added any.

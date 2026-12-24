@@ -42,14 +42,14 @@ use crate::{
         chain_tip::{ChainTipBlock, ChainTipSender, LatestChainTip},
         check,
         finalized_state::{
-            commitment_aux, DiskWriteBatch, FinalizedState, FrontierArtifact, FrontierEntry,
-            VctSuccessorWitness,
+            commitment_aux, disk_db::WriteDisk, DiskWriteBatch, FinalizedState, FrontierArtifact,
+            FrontierEntry, VctSuccessorWitness,
         },
         non_finalized_state::NonFinalizedState,
         watch_receiver::WatchReceiver,
         HeaderChainSubscriptions, ReadStateService, VctRootRepairStatus,
     },
-    Config,
+    Config, TransactionLocation,
 };
 
 /// The nontrivial spacing used by the fixture's published frontier grid.
@@ -99,6 +99,25 @@ pub struct VctFastSyncedNode {
 
     _chain_tip_sender: ChainTipSender,
     _frontier_grid: Option<TempFile>,
+}
+
+impl VctFastSyncedNode {
+    /// Deletes the transactions of the block at `height`, and keeps its header.
+    pub fn delete_block_body(&self, height: Height) {
+        let db = &self.state.db;
+        let tx_by_loc = db
+            .db()
+            .cf_handle("tx_by_loc")
+            .expect("the column family exists");
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_delete_range(
+            &tx_by_loc,
+            TransactionLocation::min_for_height(height),
+            TransactionLocation::min_for_height(Height(height.0 + 1)),
+        );
+        db.write_batch(batch)
+            .expect("deleting the transactions succeeds");
+    }
 }
 
 impl VctFastSyncedChain {

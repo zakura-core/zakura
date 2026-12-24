@@ -1,6 +1,6 @@
 //! Tests for building recovery trees from stored blocks.
 
-use std::{error::Error, iter, sync::Arc};
+use std::{error::Error, iter, num::NonZeroU32, sync::Arc};
 
 use incrementalmerkletree::{Hashable, Level};
 
@@ -75,6 +75,20 @@ impl Fixture {
         }
 
         fixture
+    }
+
+    /// Commits the same blocks to another database.
+    fn copy(&self) -> Self {
+        let state = FinalizedState::new(&Config::ephemeral(), &all_pools_network())
+            .expect("opening a new database succeeds");
+        let mut copy = Self {
+            state,
+            blocks: Vec::new(),
+        };
+        for block in &self.blocks {
+            copy.commit(block.clone());
+        }
+        copy
     }
 
     fn commit(&mut self, block: Arc<Block>) {
@@ -258,6 +272,65 @@ fn resumed_build_matches_an_uninterrupted_build() {
         );
         assert_eq!(resumed.snapshot(), whole.snapshot());
     }
+}
+
+/// A build that fails partway leaves its last save, and a build that continues from it gives the
+/// same roots as one that was never interrupted.
+#[test]
+fn failed_build_continues_from_its_last_save() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    let interval = NonZeroU32::new(3).expect("three is not zero");
+    let whole = fixture.build(fixture.tip());
+
+    // The same chain, in a database that lost a transaction of one block.
+    let damaged = fixture.copy();
+    damaged.delete_transaction(Height(13), 0);
+    let mut saves = Vec::new();
+    let failed = RecoveryTreeBuilder::new(damaged.db(), &ShieldedPool::ALL)
+        .expect("every pool is active")
+        .build_with_saves(damaged.tip(), interval, |builder| {
+            saves.extend(builder.snapshot());
+            Ok(())
+        });
+
+    assert!(matches!(
+        failed,
+        Err(RecoveryTreeBuildError::MissingBlockBody(Height(13)))
+    ));
+    // The build starts at height 3, and the next save would have been at height 14.
+    assert_eq!(
+        saves.iter().map(|save| save.height).collect::<Vec<_>>(),
+        [Height(5), Height(8), Height(11)]
+    );
+
+    let last_save = saves.last().expect("there are three saves");
+    let resumed = RecoveryTreeBuilder::resume(fixture.db(), last_save)
+        .expect("both databases have the same chain");
+    let reports = resumed.reports().expect("the note counts match");
+    assert_eq!(
+        sizes_and_roots(&reports),
+        trees_from_blocks(&fixture.blocks[..=11])
+    );
+    assert!(
+        reports.iter().all(|report| report.notes > 0),
+        "every saved tree has notes"
+    );
+
+    // Two blocks at a time, the last save is after a single block.
+    let mut heights = Vec::new();
+    let resumed = resumed
+        .build_with_saves(
+            fixture.tip(),
+            NonZeroU32::new(2).expect("two is not zero"),
+            |builder| {
+                heights.push(builder.next_height().0 - 1);
+                Ok::<_, RecoveryTreeBuildError>(())
+            },
+        )
+        .expect("every block is stored");
+    assert_eq!(heights, [13, 14]);
+    assert_eq!(resumed.snapshot(), whole.snapshot());
 }
 
 /// The path of every note leads to the root of its tree.
@@ -483,17 +556,22 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
     let above_tip = Height(tip.0 + 1);
     assert_eq!(
         builder
-            .check_target(above_tip)
+            .clone()
+            .build_to(above_tip)
             .expect_err("the block is not stored")
             .to_string(),
         "can't build to height 15, the finalized tip is 14"
     );
     assert!(matches!(
-        builder.clone().build_to(above_tip),
+        builder.clone().build_to(Height(u32::MAX)),
         Err(RecoveryTreeBuildError::AboveTip { .. })
     ));
     assert!(matches!(
-        builder.clone().build_to(Height(u32::MAX)),
+        fixture.build(Height(tip.0 - 1)).build_with_saves(
+            above_tip,
+            NonZeroU32::MIN,
+            |_| -> Result<(), RecoveryTreeBuildError> { panic!("the target is checked first") }
+        ),
         Err(RecoveryTreeBuildError::AboveTip { .. })
     ));
     assert!(matches!(

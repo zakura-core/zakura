@@ -6,15 +6,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+use incrementalmerkletree::{Hashable, Level};
 use serde_json::Value;
 
+use zakura_chain::{
+    block::Height,
+    recovery_tree::{Node, Sapling},
+};
 use zakura_state::{Config, VctFastSyncedChain, VctFastSyncedNode};
 use zakurad::config::ZakuradConfig;
 
 /// A checkpoint-synced database on disk, the node that keeps it open, and a config file for it.
 struct Fixture {
     chain: VctFastSyncedChain,
-    node: VctFastSyncedNode,
+    _node: VctFastSyncedNode,
     dir: tempfile::TempDir,
 }
 
@@ -38,7 +43,11 @@ impl Fixture {
         )
         .expect("the disposable directory is writable");
 
-        Self { chain, node, dir }
+        Self {
+            chain,
+            _node: node,
+            dir,
+        }
     }
 
     /// Runs the command next to the open database.
@@ -109,22 +118,42 @@ fn trees(output: &Value) -> Vec<(Value, Value, Value)> {
         .collect()
 }
 
+/// Hashes a printed Sapling path from the leaf up.
+fn root_of_sapling_path(witness: &Value) -> String {
+    let bytes = |value: &Value| {
+        hex::decode(value.as_str().expect("the hash is text")).expect("the hash is hex")
+    };
+    let position = witness["position"]
+        .as_u64()
+        .expect("the note has a position");
+    let leaf = bytes(&witness["leaf"])
+        .try_into()
+        .expect("the leaf has the length of a Sapling leaf");
+
+    let root = witness["path"]
+        .as_array()
+        .expect("the witness has a path")
+        .iter()
+        .zip(0..)
+        .fold(Node::<Sapling>::leaf(&leaf), |node, (sibling, level)| {
+            let sibling = bytes(sibling).try_into().expect("a hash has 32 bytes");
+            let sibling = Node::from_bytes(sibling);
+            if position >> level & 1 == 0 {
+                Node::combine(Level::from(level), &node, &sibling)
+            } else {
+                Node::combine(Level::from(level), &sibling, &node)
+            }
+        });
+    hex::encode(root.to_bytes())
+}
+
 #[test]
-fn interrupted_build_matches_an_uninterrupted_build() {
+fn prints_every_tree_and_the_path_of_a_note() {
     let _init_guard = zakura_test::init();
     let fixture = Fixture::new();
-    let tip = fixture
-        .node
-        .state
-        .db
-        .finalized_tip_height()
-        .expect("the fixture has blocks");
-    let snapshot = fixture.dir.path().join("trees.json");
-    let snapshot = path_text(&snapshot);
+    let tip = fixture.chain.handoff_height();
 
     let whole = fixture.build(&["--witness", "sapling:1"]);
-    let part = fixture.build(&["--to", "20", "--save-every", "2", "--snapshot", snapshot]);
-    let rest = fixture.build(&["--snapshot", snapshot]);
 
     assert_eq!(whole["height"], tip.0);
     assert_eq!(
@@ -132,18 +161,6 @@ fn interrupted_build_matches_an_uninterrupted_build() {
         fixture.chain.block(tip).hash().to_string(),
         "the hash is in display order"
     );
-    assert_eq!(part["height"], 20);
-    assert_eq!(rest["blocks_added"], tip.0 - 20);
-    assert_eq!(trees(&rest), trees(&whole));
-    assert_eq!(whole["witness"]["position"], 1);
-    assert_eq!(
-        whole["witness"]["path"]
-            .as_array()
-            .expect("the witness has a path")
-            .len(),
-        27
-    );
-
     let sapling = &trees(&whole)[0];
     assert_eq!(sapling.0, "sapling");
     assert_eq!(
@@ -151,6 +168,56 @@ fn interrupted_build_matches_an_uninterrupted_build() {
         fixture.chain.legacy_sapling_tree(tip).count(),
         "the tree has every Sapling note"
     );
+    assert_eq!(whole["witness"]["pool"], "sapling");
+    assert_eq!(whole["witness"]["position"], 1);
+    assert_eq!(root_of_sapling_path(&whole["witness"]), sapling.1);
+}
+
+/// A build that fails partway keeps its last save, and the next run continues from it.
+#[test]
+fn failed_build_continues_from_its_last_save() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let tip = fixture.chain.handoff_height();
+    let snapshot = fixture.dir.path().join("trees.json");
+
+    // The same chain, in another database that lost the body of one block.
+    let missing = Height(37);
+    let damaged_dir = tempfile::tempdir().expect("disposable directory exists");
+    let damaged = fixture.chain.node(Config {
+        cache_dir: damaged_dir.path().to_owned(),
+        ..Config::default()
+    });
+    damaged.delete_block_body(missing);
+
+    let error = fixture.fail(&[
+        "--cache-dir",
+        path_text(damaged_dir.path()),
+        "--save-every",
+        "2",
+        "--snapshot",
+        path_text(&snapshot),
+    ]);
+    assert!(
+        error.contains("block 37 has missing transactions"),
+        "unexpected error: {error}"
+    );
+
+    // The build starts at height 15, so the save before the missing block is at height 36.
+    let saved = std::fs::read(&snapshot).expect("the failed build saved its progress");
+    let saved: Value = serde_json::from_slice(&saved).expect("a snapshot is JSON");
+    assert_eq!(saved["height"], 36);
+
+    let rest = fixture.build(&["--snapshot", path_text(&snapshot)]);
+    let whole = fixture.build(&[]);
+    assert_eq!(rest["blocks_added"], tip.0 - 36);
+    assert_eq!(trees(&rest), trees(&whole));
+    let sapling = &rest["trees"][0];
+    let notes = sapling["notes"].as_u64().expect("the count is a number");
+    let added = sapling["notes_added"]
+        .as_u64()
+        .expect("the count is a number");
+    assert!(added < notes, "the saved tree had notes: {sapling}");
 }
 
 #[test]
@@ -184,6 +251,7 @@ fn refuses_requests_that_it_cannot_answer() {
             &["--pools", "ironwood"][..],
             "none of the selected shielded pools is active before height 48",
         ),
+        (&["--network", "Mainnet"], "/mainnet"),
         (&["--witness", "sapling:1000000"], "no sapling note"),
         (&["--pools", "orchard", "--snapshot", snapshot], "--pools"),
         (&["--to", "33", "--snapshot", snapshot], "the next block"),

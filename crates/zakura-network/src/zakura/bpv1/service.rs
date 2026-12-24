@@ -1939,12 +1939,10 @@ impl Bpv1Handle {
                             let compact = compact
                                 .then(|| {
                                     let start = Instant::now();
-                                    // Give optional work 1% of the 500 ms propagation target.
-                                    let result = super::compact::Compact::prepare_until(
+                                    let result = super::compact::Compact::prepare(
                                         &encoded,
                                         after_coinbase,
                                         lengths,
-                                        || start.elapsed() > Duration::from_millis(5),
                                     );
                                     let elapsed = start.elapsed();
                                     tracing::info!(

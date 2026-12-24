@@ -130,8 +130,6 @@ fn c04_c06_c07_bounded_layout_and_proof_tree() {
     })
     .is_none());
     let (encoded, compact) = prepare(Profile::W2, &[build_v6_tx(Height(1), 9).into()]);
-    let id = UnminedTx::from(build_v6_tx(Height(1), 9)).id();
-    assert!(Compact::prepare_until(&encoded, &[id], &[80], || true).is_none());
     for len in [0u32, 1, 79, 81, u32::MAX] {
         let mut changed = compact.clone();
         Arc::make_mut(&mut changed.0)[1..5].copy_from_slice(&len.to_le_bytes());

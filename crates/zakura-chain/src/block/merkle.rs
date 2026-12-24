@@ -209,6 +209,22 @@ impl std::iter::FromIterator<VerifiedUnminedTx> for Root {
     }
 }
 
+/// Returns the parents of one tree level, applying `pair` to each two neighbouring nodes. A
+/// level with an odd number of nodes ends in a chunk of one.
+///
+/// Splits large levels across threads. Small levels stay on this thread, where splitting costs
+/// more than it saves.
+fn hash_level(
+    level: &[[u8; 32]],
+    pair: impl Fn(&[[u8; 32]]) -> [u8; 32] + Send + Sync,
+) -> Vec<[u8; 32]> {
+    if level.len() >= PARALLEL_MERKLE_LEVEL_MIN {
+        level.par_chunks(2).map(pair).collect()
+    } else {
+        level.chunks(2).map(pair).collect()
+    }
+}
+
 impl std::iter::FromIterator<transaction::Hash> for Root {
     /// # Panics
     ///
@@ -220,18 +236,11 @@ impl std::iter::FromIterator<transaction::Hash> for Root {
     {
         let mut hashes = hashes.into_iter().map(|hash| hash.0).collect::<Vec<_>>();
         while hashes.len() > 1 {
-            let pair = |chunk: &[[u8; 32]]| match chunk {
+            hashes = hash_level(&hashes, |chunk| match chunk {
                 [h1, h2] => hash_txid_pair(h1, h2),
                 [h1] => hash_txid_pair(h1, h1),
                 _ => unreachable!("chunks(2)"),
-            };
-            // Split large levels across threads. Small levels stay on this thread, where
-            // splitting costs more than it saves.
-            hashes = if hashes.len() >= PARALLEL_MERKLE_LEVEL_MIN {
-                hashes.par_chunks(2).map(pair).collect()
-            } else {
-                hashes.chunks(2).map(pair).collect()
-            };
+            });
         }
         Self(hashes[0])
     }
@@ -397,13 +406,10 @@ impl std::iter::FromIterator<transaction::AuthDigest> for AuthDataRoot {
         assert!(hashes.len().is_power_of_two());
 
         while hashes.len() > 1 {
-            hashes = hashes
-                .chunks(2)
-                .map(|chunk| match chunk {
-                    [h1, h2] => hash_auth_data_pair(h1, h2),
-                    _ => unreachable!("number of nodes is always even since tree is full"),
-                })
-                .collect();
+            hashes = hash_level(&hashes, |chunk| match chunk {
+                [h1, h2] => hash_auth_data_pair(h1, h2),
+                _ => unreachable!("number of nodes is always even since tree is full"),
+            });
         }
 
         Self(hashes[0])
@@ -464,11 +470,32 @@ mod tests {
                     level = next;
                 }
 
-                let root =
-                    pool.install(|| leaves.into_iter().map(transaction::Hash).collect::<Root>());
+                let mut auth_level = leaves.clone();
+                auth_level.resize(leaves.len().next_power_of_two(), [0; 32]);
+                while auth_level.len() > 1 {
+                    auth_level = auth_level
+                        .chunks(2)
+                        .map(|pair| hash_auth_data_pair(&pair[0], &pair[1]))
+                        .collect();
+                }
+
+                let (root, auth_root) = pool.install(|| {
+                    (
+                        leaves
+                            .iter()
+                            .copied()
+                            .map(transaction::Hash)
+                            .collect::<Root>(),
+                        leaves
+                            .iter()
+                            .copied()
+                            .map(AuthDigest)
+                            .collect::<AuthDataRoot>(),
+                    )
+                });
                 assert_eq!(
-                    root,
-                    Root(level[0]),
+                    (root, auth_root),
+                    (Root(level[0]), AuthDataRoot(auth_level[0])),
                     "{count} leaves with {threads} workers"
                 );
             }

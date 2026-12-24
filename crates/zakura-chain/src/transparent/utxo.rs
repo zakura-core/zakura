@@ -299,7 +299,11 @@ pub fn new_ordered_outputs_with_height(
     height: Height,
     transaction_hashes: &[transaction::Hash],
 ) -> HashMap<transparent::OutPoint, OrderedUtxo> {
-    let mut new_ordered_outputs = HashMap::new();
+    let output_count = block
+        .transactions()
+        .map(|transaction| transaction.outputs().len() + transaction.pq_outputs().len())
+        .sum();
+    let mut new_ordered_outputs = HashMap::with_capacity(output_count);
 
     for (tx_index_in_block, (transaction, hash)) in block
         .transactions()

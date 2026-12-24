@@ -272,6 +272,7 @@
 //! the `Have` byte rate and charging it on receipt, and decoding and writing
 //! frames.
 
+pub(crate) mod feed;
 pub(crate) mod peer;
 pub(crate) mod reactor;
 pub(crate) mod session;
@@ -292,14 +293,16 @@ use zakura_chain::{
     block::Height,
     transaction::{self, UnminedTx, UnminedTxId},
 };
+#[cfg(test)]
+use zakura_node_services::mempool::port::Change;
 use zakura_node_services::mempool::port::{
-    ChainTip, Change, Charge, LocalFault, RejectionScope, ReservationId,
+    ChainTip, Charge, LocalFault, RejectionScope, ReservationId,
 };
 use zakura_rt::collections::HashMap;
 
-#[cfg(test)]
-use self::peer::Hello;
 pub(crate) use self::session::PeerMachine;
+#[cfg(test)]
+use self::{feed::Feed, peer::Hello};
 use self::{
     peer::{PeerState, ReadyKey},
     reactor::{Reactor, Recorded},
@@ -372,6 +375,11 @@ pub(crate) const RANDOM_EVERY: usize = 4;
 
 /// How long a session outside an id's window waits to announce it.
 pub(crate) const ADVERT_DELAY: Duration = Duration::from_secs(2);
+
+/// The most times in one advert delay a session outside the fan-out window
+/// reads the pool. An advert it holds goes out at most this part of the
+/// delay early, with the older ones read beside it, and never late.
+pub(crate) const LATE_READS: u32 = 8;
 
 /// How long a session waits to try its next `Have` again while its last one
 /// is unwritten or its data writer has no room. A write frees both, and
@@ -488,6 +496,35 @@ impl FanOut {
             / range;
         self.window_full
             .saturating_add(usize::try_from(extra).unwrap_or(spread))
+    }
+}
+
+/// Gives each transaction the short id the skip sets keep: a keyed hash of
+/// its exact id, so two ids collide only by chance.
+#[derive(Clone, Debug)]
+pub(crate) struct ShortIds(blake2b_simd::Params);
+
+impl ShortIds {
+    /// The short ids under `key`.
+    pub(crate) fn new(key: u64) -> Self {
+        let mut params = blake2b_simd::Params::new();
+        params
+            .hash_length(8)
+            .key(&key.to_le_bytes())
+            .personal(b"Zakura_TxShortId");
+        Self(params)
+    }
+
+    /// The short id of `id`.
+    pub(crate) fn of(&self, id: &UnminedTxId) -> u64 {
+        let mut state = self.0.to_state();
+        state.update(&id.mined_id().0);
+        if let Some(auth) = id.auth_digest() {
+            state.update(&auth.0);
+        }
+        let mut short = [0u8; 8];
+        short.copy_from_slice(&state.finalize().as_bytes()[..8]);
+        u64::from_le_bytes(short)
     }
 }
 
@@ -816,11 +853,12 @@ pub(crate) enum Mail {
     Known(UnminedTxId),
 }
 
-/// The opening count before a step lets the service distinguish a global
-/// change in capacity from changes to individual ids.
+/// The counts before a step let the service distinguish a change every
+/// session sees from changes to individual ids.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Marks {
     openings: u64,
+    recalls: u64,
 }
 
 impl Marks {
@@ -828,6 +866,7 @@ impl Marks {
     pub(crate) fn of(shared: &Shared) -> Self {
         Self {
             openings: shared.wanted.openings(),
+            recalls: shared.recalls(),
         }
     }
 
@@ -835,6 +874,7 @@ impl Marks {
         WakeTargets {
             holders: shared.wanted.take_changed_holders(),
             openings: shared.wanted.openings().wrapping_sub(self.openings),
+            recalled: shared.recalls() != self.recalls,
         }
     }
 }
@@ -851,15 +891,18 @@ pub(crate) enum WakeInterest {
 pub(crate) struct WakeTargets {
     holders: u64,
     pub(crate) openings: u64,
+    /// Every session looks again. See [`Shared::recalls`].
+    recalled: bool,
 }
 
 impl WakeTargets {
     pub(crate) fn any(&self) -> bool {
-        self.holders != 0 || self.openings != 0
+        self.holders != 0 || self.openings != 0 || self.recalled
     }
 
     pub(crate) fn wakes(&self, session: SessionId, interest: WakeInterest) -> bool {
-        (self.openings != 0 && interest == WakeInterest::Ready)
+        self.recalled
+            || (self.openings != 0 && interest == WakeInterest::Ready)
             || (interest != WakeInterest::Idle && self.holders & session.wake_bit() != 0)
     }
 }
@@ -884,11 +927,12 @@ pub(crate) struct Shared {
     pub(crate) stopped: bool,
     /// How many sessions hear of an admission at once, and when the rest do.
     pub(crate) fan_out: FanOut,
-    /// The parameters of the keyed short-id hash.
-    short_id: blake2b_simd::Params,
-    /// The newest log position whose refusals were applied. Every routine
-    /// reads the log, and the first to read a refusal applies it.
-    log_read: u64,
+    /// Names transactions in the skip sets.
+    pub(crate) short_ids: ShortIds,
+    /// Whether the pool was on when a session last read it.
+    pool_live: bool,
+    /// Counts the times the pool turned on or off. See [`Self::recalls`].
+    pool_turns: u64,
     next_session: u64,
     next_call: u64,
     next_waiter: u64,
@@ -906,11 +950,6 @@ pub(crate) struct Shared {
 impl Shared {
     /// The shared state of a new `tx-relay`.
     pub(crate) fn new(config: RelayConfig) -> Self {
-        let mut short_id = blake2b_simd::Params::new();
-        short_id
-            .hash_length(8)
-            .key(&config.short_id_key.to_le_bytes())
-            .personal(b"Zakura_TxShortId");
         Self {
             wanted: WantedIds::default(),
             reactor: Reactor::default(),
@@ -919,8 +958,9 @@ impl Shared {
             stopped: false,
             max_tx_bytes: MAX_TX_BYTES,
             fan_out: config.fan_out,
-            short_id,
-            log_read: 0,
+            short_ids: ShortIds::new(config.short_id_key),
+            pool_live: false,
+            pool_turns: 0,
             next_session: 0,
             next_call: 0,
             next_waiter: 0,
@@ -957,19 +997,6 @@ impl Shared {
     pub(crate) fn new_waiter(&mut self) -> WaiterId {
         self.next_waiter = self.next_waiter.saturating_add(1);
         WaiterId(self.next_waiter)
-    }
-
-    /// The short id the skip sets keep for `id`: a keyed hash of its exact
-    /// bytes, so two ids collide only by chance.
-    pub(crate) fn short(&self, id: UnminedTxId) -> u64 {
-        let mut state = self.short_id.to_state();
-        state.update(&id.mined_id().0);
-        if let Some(auth) = id.auth_digest() {
-            state.update(&auth.0);
-        }
-        let mut short = [0u8; 8];
-        short.copy_from_slice(&state.finalize().as_bytes()[..8]);
-        u64::from_le_bytes(short)
     }
 
     /// Ranks the sessions again if the refresh is due at `now`.
@@ -1103,36 +1130,27 @@ impl Shared {
         }
     }
 
-    /// The changes a read of the pool's log found, as each session reads
-    /// them: each with its log position, its id's short id, and whether no
-    /// later change in the read names the same id. A refusal ends a retry
-    /// that waited for another caller.
-    pub(crate) fn log(
-        &mut self,
-        changes: impl IntoIterator<Item = (u64, Change)>,
-        now: Time,
-    ) -> Vec<Logged> {
-        let mut read: Vec<Logged> = Vec::new();
-        let mut last: HashMap<UnminedTxId, usize> = HashMap::default();
-        for (seq, change) in changes {
-            if let Change::Refused(id) = change {
-                if seq > self.log_read {
-                    self.wanted.other_ended(id, now);
-                }
-            }
-            self.log_read = self.log_read.max(seq);
-            let id = change_id(&change);
-            if let Some(earlier) = last.insert(id, read.len()) {
-                read[earlier].last = false;
-            }
-            read.push(Logged {
-                seq,
-                change,
-                short: self.short(id),
-                last: true,
-            });
+    /// The pool's log says these ids were refused, which ends a retry that
+    /// waited for another caller. The session whose read found them says so.
+    pub(crate) fn refused(&mut self, ids: &[UnminedTxId], now: Time) {
+        for id in ids {
+            self.wanted.other_ended(*id, now);
         }
-        read
+    }
+
+    /// A session read the pool, which is on if `live`.
+    pub(crate) fn pool_read(&mut self, live: bool) {
+        if self.pool_live != live {
+            self.pool_live = live;
+            self.pool_turns = self.pool_turns.wrapping_add(1);
+        }
+    }
+
+    /// How many times something changed that a session that reads the pool's
+    /// log late must see at once: the ranking, or whether the pool is on.
+    /// See [`PeerMachine::reads_from`].
+    fn recalls(&self) -> u64 {
+        self.pool_turns.wrapping_add(self.reactor.rankings())
     }
 
     /// `peer` tried `id` in `generation`. Its sessions drop their references
@@ -1182,20 +1200,6 @@ impl Shared {
     }
 }
 
-/// One change in a published batch, with what every session's read of it
-/// shares.
-#[derive(Clone, Debug)]
-pub(crate) struct Logged {
-    /// The change's position in the pool's log.
-    pub(crate) seq: u64,
-    /// The change.
-    pub(crate) change: Change,
-    /// The id's short id.
-    pub(crate) short: u64,
-    /// Whether no later change in the batch names the same id.
-    pub(crate) last: bool,
-}
-
 /// The pool as the published changes describe it, with the sizes the
 /// snapshots gave, for the composed machine.
 #[cfg(test)]
@@ -1236,15 +1240,15 @@ impl Mirror {
         self.parents.insert(child, parents);
     }
 
-    /// Applies a published batch and the snapshot after it. Returns the
-    /// batch as each session reads it.
+    /// Applies a published batch and the snapshot after it, and adds the
+    /// batch to `feed`. Returns the ids it refuses.
     pub(crate) fn publish(
         &mut self,
-        shared: &mut Shared,
+        feed: &mut Feed,
         changes: Vec<Change>,
         snapshot: SnapshotInfo,
         now: Time,
-    ) -> Vec<Logged> {
+    ) -> Vec<UnminedTxId> {
         self.live = snapshot.active;
         self.tip = snapshot.tip;
         let mut read = Vec::with_capacity(changes.len());
@@ -1265,7 +1269,7 @@ impl Mirror {
                 self.sizes.insert(id, size);
             }
         }
-        shared.log(read, now)
+        feed.push(read, self.last_seq, now, |id| self.size(id))
     }
 
     /// Takes the whole pool from a resync: `visible`, oldest first, with the
@@ -1351,17 +1355,29 @@ impl PoolView for Mirror {
     }
 }
 
+/// How far one session read the pool, as its routine keeps it.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct ReadTo {
+    seq: u64,
+    live: bool,
+}
+
 /// `tx-relay` as one machine, for the tests: every session's
 /// [`PeerMachine`], the [`Shared`] state, and the pool as the published
 /// changes describe it. An input goes to its session, and then only the
 /// sessions the step woke tick, by the rules the routines wake by. See
-/// [`Self::wake`].
+/// [`Self::wake`]. A session reads the pool when its routine would, which
+/// can be after other inputs. See [`PeerMachine::reads_from`].
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct RelayMachine {
     now: Time,
     shared: Shared,
     pool: Mirror,
+    feed: Feed,
+    /// How far each session read the pool.
+    read_to: BTreeMap<SessionId, ReadTo>,
     machines: BTreeMap<SessionId, PeerMachine>,
     /// The sessions whose address is unconditional for their whole life. A
     /// routine looks its address up for each body instead.
@@ -1377,10 +1393,16 @@ impl RelayMachine {
         snapshot: SnapshotInfo,
         visible: Vec<(UnminedTxId, u32)>,
     ) -> Self {
+        let mut shared = Shared::new(config);
+        shared.pool_read(snapshot.active);
+        let mut feed = Feed::new(shared.short_ids.clone());
+        feed.restart(0);
         Self {
             now: Duration::ZERO,
-            shared: Shared::new(config),
+            shared,
             pool: Mirror::new(&snapshot, visible),
+            feed,
+            read_to: BTreeMap::new(),
             machines: BTreeMap::new(),
             exempt: BTreeSet::new(),
         }
@@ -1399,6 +1421,7 @@ impl RelayMachine {
             self.exempt.insert(session);
         }
         self.machines.insert(session, machine);
+        self.read_to.insert(session, self.read_all());
         let woken = self.owe(marks, Some(session));
         self.wake(woken);
         session
@@ -1414,7 +1437,15 @@ impl RelayMachine {
     /// A `Have` arrived with these ids and sizes.
     pub(crate) fn have(&mut self, session: SessionId, entries: &[(UnminedTxId, u32)], now: Time) {
         self.on(session, now, |machine, shared, pool, now| {
-            machine.have(shared, pool, entries, now);
+            match machine.hear(pool, entries.to_vec()) {
+                None => machine.credit_overrun(shared, pool, now),
+                Some(wanted) if wanted.is_empty() => {
+                    if let Some(add) = machine.grant(now) {
+                        shared.effects.push(RelayEffect::Credit { session, add });
+                    }
+                }
+                Some(wanted) => machine.have(shared, pool, &wanted, now),
+            }
         });
     }
 
@@ -1460,8 +1491,12 @@ impl RelayMachine {
             .is_some_and(PeerMachine::part_full)
     }
 
-    /// A `NotFound` arrived.
+    /// A `NotFound` arrived. The session reads the pool first, as its routine
+    /// does.
     pub(crate) fn not_found(&mut self, session: SessionId, id: UnminedTxId, now: Time) {
+        self.now = self.now.max(now);
+        let woken = self.read_pool(session);
+        self.wake(woken);
         self.on(session, now, |machine, shared, pool, now| {
             machine.not_found(shared, pool, id, now);
         });
@@ -1515,9 +1550,12 @@ impl RelayMachine {
             .machines
             .iter()
             .filter(|(_, machine)| {
-                machine
-                    .next_deadline(&self.shared)
-                    .is_some_and(|at| at <= self.now)
+                let deadline = machine.next_deadline(&self.shared);
+                let read = self.next_read(machine);
+                [deadline, read]
+                    .into_iter()
+                    .flatten()
+                    .any(|at| at <= self.now)
             })
             .map(|(session, _)| *session)
             .collect();
@@ -1591,25 +1629,78 @@ impl RelayMachine {
     }
 
     /// The pool published `changes`, one batch, and `snapshot` is the pool
-    /// after it. Each session reads the batch in a step of its own, on the
-    /// pool after it, as its routine does, and a snapshot that turns the
-    /// pool on opens it there. See [`PeerMachine::pool_changed`].
+    /// after it. Each session reads the batch in a step of its own, once it
+    /// reads the pool again, as its routine does. See
+    /// [`PeerMachine::reads_from`].
     pub(crate) fn pool_changed(&mut self, changes: Vec<Change>, snapshot: SnapshotInfo, now: Time) {
         self.now = self.now.max(now);
-        let activated = !self.pool.live && snapshot.active;
-        // The first routine to read the batch logs it, in its own step.
-        let mut marks = Marks::of(&self.shared);
-        let batch = self
+        let marks = Marks::of(&self.shared);
+        let refused = self
             .pool
-            .publish(&mut self.shared, changes, snapshot, self.now);
-        let mut woken = BTreeSet::new();
+            .publish(&mut self.feed, changes, snapshot, self.now);
+        self.shared.refused(&refused, self.now);
+        let mut woken = self.owe(marks, None);
         for session in self.machines.keys().copied().collect::<Vec<_>>() {
-            let machine = self.machines.get_mut(&session).expect("listed above");
-            machine.pool_changed(&mut self.shared, &self.pool, &batch, activated, self.now);
-            woken.extend(self.owe(marks, Some(session)));
-            marks = Marks::of(&self.shared);
+            woken.extend(self.read_due(session));
         }
         self.wake(woken);
+    }
+
+    /// How far a session that reads the pool now has read it.
+    fn read_all(&self) -> ReadTo {
+        ReadTo {
+            seq: self.pool.last_seq,
+            live: self.pool.live,
+        }
+    }
+
+    /// When `machine` next reads the pool, if it has not read all of it.
+    fn next_read(&self, machine: &PeerMachine) -> Option<Time> {
+        let read_to = self.read_to[&machine.session()];
+        (read_to != self.read_all()).then(|| machine.reads_from())
+    }
+
+    /// `session` reads the pool, if it has not read all of it and reads it
+    /// by now. Returns the sessions that owes a look.
+    fn read_due(&mut self, session: SessionId) -> BTreeSet<SessionId> {
+        let machine = self.machines.get(&session);
+        let due = machine.and_then(|machine| self.next_read(machine));
+        if due.is_some_and(|at| at <= self.now) {
+            self.read_pool(session)
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    /// `session` reads the pool before a step, if the pool turned on or off
+    /// since it last did.
+    fn read_turn(&mut self, session: SessionId) -> BTreeSet<SessionId> {
+        let read_to = self.read_to.get(&session);
+        if read_to.is_some_and(|read_to| read_to.live != self.pool.live) {
+            self.read_pool(session)
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    /// `session` reads what the pool published since its last read. Returns
+    /// the sessions that owes a look.
+    fn read_pool(&mut self, session: SessionId) -> BTreeSet<SessionId> {
+        let (Some(machine), Some(read_to)) = (
+            self.machines.get_mut(&session),
+            self.read_to.get(&session).copied(),
+        ) else {
+            return BTreeSet::new();
+        };
+        let marks = Marks::of(&self.shared);
+        let activated = !read_to.live && self.pool.live;
+        let batches = self.feed.since(read_to.seq);
+        let batches = batches.expect("a test publishes less than the feed keeps");
+        machine.pool_changed(&mut self.shared, &self.pool, activated, self.now);
+        let adverts = machine.read_log(self.pool.live, &batches, self.now);
+        self.shared.effects.extend(adverts);
+        self.read_to.insert(session, self.read_all());
+        self.owe(marks, Some(session))
     }
 
     /// The IO lost its place in the pool's change log, so it hands over the
@@ -1624,11 +1715,13 @@ impl RelayMachine {
         self.now = self.now.max(now);
         let activated = !self.pool.live && snapshot.active;
         self.pool.resync(visible, snapshot);
+        self.feed.restart(self.pool.last_seq);
         let mut woken = BTreeSet::new();
         for session in self.machines.keys().copied().collect::<Vec<_>>() {
             let marks = Marks::of(&self.shared);
             let machine = self.machines.get_mut(&session).expect("listed above");
             machine.pool_resynced(&mut self.shared, &self.pool, activated, self.now);
+            self.read_to.insert(session, self.read_all());
             woken.extend(self.owe(marks, Some(session)));
         }
         self.wake(woken);
@@ -1725,7 +1818,11 @@ impl RelayMachine {
     pub(crate) fn next_deadline(&self) -> Option<Time> {
         self.machines
             .values()
-            .filter_map(|machine| machine.next_deadline(&self.shared))
+            .flat_map(|machine| {
+                let read = self.next_read(machine);
+                [machine.next_deadline(&self.shared), read]
+            })
+            .flatten()
             .min()
     }
 
@@ -1740,11 +1837,12 @@ impl RelayMachine {
         input: impl FnOnce(&mut PeerMachine, &mut Shared, &Mirror, Time),
     ) {
         self.now = self.now.max(now);
+        let mut woken = self.read_turn(session);
         let marks = Marks::of(&self.shared);
         if let Some(machine) = self.machines.get_mut(&session) {
             input(machine, &mut self.shared, &self.pool, self.now);
         }
-        let woken = self.owe(marks, Some(session));
+        woken.extend(self.owe(marks, Some(session)));
         self.wake(woken);
     }
 
@@ -1754,13 +1852,17 @@ impl RelayMachine {
     /// step, so a missing wake shows up as work left undone.
     fn wake(&mut self, mut woken: BTreeSet<SessionId>) {
         while let Some(session) = woken.pop_first() {
+            woken.extend(self.read_turn(session));
             let marks = Marks::of(&self.shared);
             if let Some(machine) = self.machines.get_mut(&session) {
                 machine.tick(&mut self.shared, &self.pool, self.now);
             }
             woken.extend(self.owe(marks, Some(session)));
+            woken.extend(self.read_due(session));
         }
         self.machines.retain(|_, machine| !machine.is_ended());
+        self.read_to
+            .retain(|session, _| self.machines.contains_key(session));
     }
 
     /// Apply the same pending and holder filters as the service.
@@ -1768,7 +1870,9 @@ impl RelayMachine {
         let targets = marks.take_wakes(&mut self.shared);
         if targets.any() {
             woken.extend(self.machines.iter().filter_map(|(&session, machine)| {
-                targets.wakes(session, machine.wake_interest()).then_some(session)
+                targets
+                    .wakes(session, machine.wake_interest())
+                    .then_some(session)
             }));
         }
     }
@@ -1940,8 +2044,8 @@ impl RelayMachine {
             );
             let told = state.announced.iter().next().is_some() || state.held.first_due().is_some();
             assert!(go || !told, "relay/only-go-is-announced-to");
-            let read = state.cursor == self.pool.last_seq;
-            assert!(read || !go, "relay/go-reads-every-batch");
+            let read = state.cursor == self.pool.last_seq || machine.reads_from() > now;
+            assert!(read || !go, "relay/go-reads-every-batch-in-time");
             let credit = state.slots().saturating_add(state.granted);
             assert!(credit <= HAVE_CREDIT, "relay/credit-bound");
             assert!(state.peer_credit <= HAVE_CREDIT, "relay/peer-credit-bound");
@@ -2122,7 +2226,10 @@ impl RelayMachine {
 
         // The pool as the changes say, and what each session is told of it.
         self.pool.assert_invariants();
-        for (_, state) in sessions() {
+        // A session that has not read the last changes is told of an id that
+        // left the pool until it does.
+        let read_all = |session: &SessionId| self.read_to[session] == self.read_all();
+        for (_, state) in sessions().filter(|(session, _)| read_all(session)) {
             // What the peer has pending or in flight, here or in a body the
             // reactor holds for it.
             let busy = |id: &UnminedTxId| {
@@ -2138,7 +2245,7 @@ impl RelayMachine {
                 assert!(!busy(id), "relay/no-advert-of-an-id-in-flight");
             }
             for id in self.pool.visible() {
-                let parked = state.parked.contains(self.shared.short(*id));
+                let parked = state.parked.contains(self.shared.short_ids.of(id));
                 assert!(!parked, "relay/parked-advert-of-an-unpooled-id");
             }
             for (id, _) in state.held.iter() {
@@ -2185,12 +2292,5 @@ fn file(state: &mut PeerState, wanted: &WantedIds, id: UnminedTxId) {
             .pending
             .file(id, state.pending.offer_key(id, ready_key(entry))),
         None => state.pending.unfile(id),
-    }
-}
-
-/// The id a change is about.
-fn change_id(change: &Change) -> UnminedTxId {
-    match *change {
-        Change::Added(id) | Change::Removed { id, .. } | Change::Refused(id) => id,
     }
 }

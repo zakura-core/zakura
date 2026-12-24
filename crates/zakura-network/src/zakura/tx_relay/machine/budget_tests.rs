@@ -536,7 +536,8 @@ fn a_decided_id_frees_its_slot_when_its_session_reads_it() {
     let now = Duration::ZERO;
     let mut holder = PeerMachine::connect(&mut shared, &pool, PeerKey(1), now);
     holder.hello(&mut shared, &pool, hello(), now);
-    holder.have(&mut shared, &pool, &ids, now);
+    let heard = holder.hear(&pool, ids.clone()).expect("within the credit");
+    holder.have(&mut shared, &pool, &heard, now);
     assert_eq!(holder.state.slots(), ids.len());
     assert_eq!(holder.state.granted, HAVE_CREDIT - ids.len());
     shared.effects.clear();
@@ -578,7 +579,8 @@ fn waiting_ids_hold_their_slots_through_the_go() {
     first.hello(&mut shared, &pool, hello(), now);
     let mut second = PeerMachine::connect(&mut shared, &pool, PeerKey(1), now);
     second.hello(&mut shared, &pool, hello(), now);
-    second.have(&mut shared, &pool, &ids, now);
+    let heard = second.hear(&pool, ids.clone()).expect("within the credit");
+    second.have(&mut shared, &pool, &heard, now);
     assert_eq!(second.state.waiting.len(), ids.len(), "it waits for the go");
     assert_eq!(second.state.slots() + second.state.granted, HAVE_CREDIT);
 
@@ -684,7 +686,8 @@ fn grants_wait_for_grant_min_and_their_interval() {
         .collect();
     let mut machine = PeerMachine::connect(&mut shared, &pool, PeerKey(1), now);
     machine.hello(&mut shared, &pool, hello(), now);
-    machine.have(&mut shared, &pool, &ids, now);
+    let heard = machine.hear(&pool, ids.clone()).expect("within the credit");
+    machine.have(&mut shared, &pool, &heard, now);
     let session = machine.session();
     let decide = |shared: &mut Shared, ids: &[(UnminedTxId, u32)]| {
         for (id, _) in ids {

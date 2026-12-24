@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use futures::FutureExt;
 use zakura_chain::{
     amount::Amount,
     block,
@@ -172,8 +173,10 @@ fn wiring_with(
             short_id_key: 7,
         },
     );
+    let feed = Feed::new(node.shared.short_ids.clone());
     let wiring = Wiring {
         node: Arc::new(Mutex::new(node)),
+        feed: Arc::new(Mutex::new(feed)),
         pool,
         peer_tx: PeerTxBytes::new(&memory_pool),
         memory_pool,
@@ -1424,4 +1427,38 @@ fn changed_ids_wake_possible_holders_and_openings_only_wake_ready_sessions() {
     assert!(wakes.wakes(other, WakeInterest::Ready));
     assert!(!wakes.wakes(first, WakeInterest::Holder));
     assert!(!wakes.wakes(other, WakeInterest::Idle));
+}
+
+/// A session outside the fan-out window reads the pool late, so the end of
+/// one inside it wakes the session that takes its place.
+#[tokio::test]
+async fn a_session_that_enters_the_window_is_woken_to_read_the_pool() {
+    let (handle, inbox) = pool_port();
+    publish(&inbox, vec![], vec![]);
+    let (wiring, _handed) = wiring(handle);
+    let window = ZakuraTxRelayConfig::default().advert_window_small_tx;
+    let mut sessions: Vec<Session> = (0..=window)
+        .map(|n| {
+            let key = u8::try_from(n).expect("a small window");
+            let peer = ZakuraPeerId::new(vec![key; 32]).expect("a valid id");
+            Session::open_as(&wiring, PeerKey(u64::from(key)), (peer, 1))
+        })
+        .collect();
+    let reads_late = |session: &Session| !session.routine.machine.reads_from().is_zero();
+    for session in &mut sessions {
+        session.routine.tick();
+    }
+    let late = sessions
+        .iter()
+        .position(reads_late)
+        .expect("one is outside");
+    let mut late = sessions.remove(late);
+    assert!(!sessions.iter().any(reads_late), "the others are inside");
+    let _ = late.routine.wake.notified().now_or_never();
+    assert!(late.routine.wake.notified().now_or_never().is_none());
+
+    sessions.remove(0).routine.finish();
+    assert!(late.routine.wake.notified().now_or_never().is_some());
+    late.routine.tick();
+    assert!(!reads_late(&late));
 }

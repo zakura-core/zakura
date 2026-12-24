@@ -15,8 +15,8 @@ use crate::zakura::tx_relay::machine::{
     session::{Timer, Timers},
     CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
     Violation, ADVERT_DELAY, BASE_COOLDOWN, GRANT_MIN, HAVE_CREDIT, HAVE_RETRY, INITIAL_WINDOW,
-    MAX_COOLDOWN, MAX_COOLDOWN_PEERS, MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST, PARK_COOLDOWN,
-    RANK_INTERVAL, RETRY_FIRST, TRIED_PER_ENTRY,
+    LATE_READS, MAX_COOLDOWN, MAX_COOLDOWN_PEERS, MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST,
+    PARK_COOLDOWN, RANK_INTERVAL, RETRY_FIRST, TRIED_PER_ENTRY,
 };
 
 /// A millisecond.
@@ -1409,6 +1409,79 @@ fn an_admission_is_announced_once_inside_the_window_at_once_and_the_rest_later()
     bench.tick(ADVERT_DELAY);
     bench.resync();
     assert!(bench.adverts().is_empty(), "each session hears once");
+}
+
+/// A session outside the window reads the pool a few times in one advert
+/// delay. What one read finds is announced together, once the oldest waited
+/// the delay, so no advert waits longer.
+#[test]
+fn a_session_outside_the_window_announces_what_one_read_found_together() {
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let (first, last) = (bench.join(1), bench.join(2));
+    let ids: Vec<UnminedTxId> = (0..3).map(|n| bench.id(n)).collect();
+    let start = Duration::from_secs(1);
+    let step = ADVERT_DELAY / LATE_READS / 4;
+    for (n, id) in (0..).zip(&ids) {
+        bench.now = start + step * n;
+        bench.add(&[*id]);
+        assert_eq!(bench.adverts(), vec![(first, *id)], "inside the window");
+    }
+    let mut late = Vec::new();
+    while bench.now < start + ADVERT_DELAY * 2 && bench.next() {
+        late.extend(
+            bench
+                .adverts()
+                .into_iter()
+                .map(|advert| (bench.now, advert)),
+        );
+    }
+    let due = |n| start + step * n + ADVERT_DELAY;
+    assert_eq!(
+        late,
+        vec![
+            (due(0), (last, ids[0])),
+            (due(1), (last, ids[1])),
+            (due(1), (last, ids[2])),
+        ],
+        "the last two came in one read"
+    );
+}
+
+/// A session that enters the window reads what it left unread at once, and
+/// announces it at once.
+#[test]
+fn a_session_that_enters_the_window_reads_the_pool_at_once() {
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let (first, last) = (bench.join(1), bench.join(2));
+    let id = bench.id(0);
+    bench.now = MS;
+    bench.add(&[id]);
+    assert_eq!(
+        bench.adverts(),
+        vec![(first, id)],
+        "the other reads it later"
+    );
+    bench.end(first);
+    assert_eq!(bench.adverts(), vec![(last, id)]);
+}
+
+/// A `NotFound` for an id the pool admitted since the session last read it
+/// lets the advert go once the delay from the admission passed.
+#[test]
+fn a_not_found_counts_the_delay_from_an_admission_not_read_yet() {
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let (_, last) = (bench.join(1), bench.join(2));
+    let id = bench.id(0);
+    bench.have(last, &[id]);
+    bench.fetch(last, id);
+    bench.now = MS;
+    bench.add(&[id]);
+    bench.now = MS * 2;
+    bench.not_found(last, id);
+    bench.tick(ADVERT_DELAY - MS * 2);
+    assert!(advertised(&bench, id).is_empty());
+    bench.tick(MS);
+    assert_eq!(advertised(&bench, id), vec![last]);
 }
 
 /// A `Have` goes only while the data writer keeps room for every body the

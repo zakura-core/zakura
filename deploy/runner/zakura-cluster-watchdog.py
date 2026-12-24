@@ -1343,9 +1343,14 @@ class Watchdog:
                 record.pop("suppressed_until", None)
             else:
                 record["suppressed_until"] = result.suppressed_until
+        # A pass ends the grace for a requested restart. A zcashd crash after it
+        # looks the same to systemd, because zakurad restarts zcashd itself.
+        restart_age = result.details.get(compat.RESTART_AGE)
+        last_pass = record.get("last_pass", {}).get("observed_at", 0)
+        restarting = restart_age is not None and last_pass < result.observed_at - restart_age
         # Count startup during the deployment mute. A change of phase does
         # not restart the timer or resolve an existing incident.
-        starting = result.valid and result.error_kind in compat.STARTUP_KINDS
+        starting = result.valid and (restarting or result.error_kind in compat.WARMUP_KINDS)
         if starting:
             record.setdefault("warmup_since", now)
         elif result.passed:

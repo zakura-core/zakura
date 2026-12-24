@@ -133,29 +133,39 @@ class LaneCase(unittest.TestCase):
 
 
 class TransitionTests(LaneCase):
-    def warmup(self, elapsed, kind="loading_index", until=None,
-               predicate="zcashd_getconnectioncount"):
+    def warmup(self, elapsed, kind="loading_index", until=None):
         at = NOW + elapsed
         self.step(monitor.ProbeResult(
-            True, "fail", predicate, kind, {}, at,
+            True, "fail", "zcashd_getconnectioncount", kind, {}, at,
             "active" if until else "missing", until, completed_at=at,
         ), now=at)
 
-    def test_requested_restart_is_silent_unless_it_never_ends_in_a_pass(self):
+    def after_restart(self, elapsed, age, predicate="zcashd_process"):
+        """Fail a check ``age`` seconds after somebody asked for a restart."""
+        result = failing(predicate, at=NOW + elapsed)
+        result.details[compat.RESTART_AGE] = age
+        self.step(result, now=NOW + elapsed)
+
+    def test_requested_restart_is_silent_until_the_pair_passes(self):
         # A library update restarted the pair on December 24. The first probe
         # found no zcashd and the pair was back in sync seven minutes later.
-        self.warmup(0, "restarting", predicate="zcashd_process")
+        self.after_restart(0, age=0)
         self.warmup(60)
-        self.warmup(360, "restarting", predicate="peer_pinning")
+        self.after_restart(360, age=340, predicate="peer_pinning")
         self.step(passing(at=NOW + 420), now=NOW + 420)
         self.assertEqual(self.posted, [])
-
-        for elapsed in (1000, 1899):
-            self.warmup(elapsed, "restarting", predicate="zcashd_process")
-        self.assertEqual(self.posted, [])
-        self.warmup(1900, "restarting", predicate="zcashd_process")
+        # A zcashd crash right after that is not part of the restart.
+        self.after_restart(480, age=460)
         self.assertEqual(len(self.posted), 1)
-        self.assertIn("zcashd is not running. Zakura is restarting.", self.posted[0])
+        self.assertIn("zcashd is not running.", self.posted[0])
+
+    def test_requested_restart_alerts_unless_it_ends_in_a_pass(self):
+        self.step(passing())
+        for elapsed in (60, 959):
+            self.after_restart(elapsed, age=elapsed - 60)
+        self.assertEqual(self.posted, [])
+        self.after_restart(960, age=899)
+        self.assertEqual(len(self.posted), 1)
 
     def test_warmup_grace_spans_deploy_cleanup_phase_changes_and_restart(self):
         self.warmup(0, until=NOW + 1200)
@@ -656,6 +666,13 @@ class ParseTests(unittest.TestCase):
                 status="fail", predicate=predicate, error_kind="rpc_warmup",
             )))
             self.assertEqual(result.valid, valid)
+
+    def test_failure_may_report_a_requested_restart(self):
+        result = self.parse(bounded(outcome_dict(
+            status="fail", predicate="zcashd_process",
+            details={"height_max_drift": 10, "restart_age_seconds": 40},
+        )))
+        self.assertTrue(result.valid)
 
     def test_valid_pass(self):
         result = self.parse(bounded(outcome_dict()))

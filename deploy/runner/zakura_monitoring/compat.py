@@ -77,12 +77,8 @@ WARMUP_PHASES = {
     "Scanning wallet history for Ironwood payments...": "scanning_wallet",
 }
 WARMUP_KINDS = ("rpc_warmup", *WARMUP_PHASES.values())
-# Any check can fail while a requested restart brings the pair back.
-RESTARTING = "restarting"
-# The fleet lane allows these ZCASHD_WARMUP_SECONDS before it alerts.
-STARTUP_KINDS = (RESTARTING, *WARMUP_KINDS)
 ERROR_KINDS = (
-    *STARTUP_KINDS,
+    *WARMUP_KINDS,
     "auth_unavailable",
     "auth_malformed",
     "connection",
@@ -102,6 +98,8 @@ DETAIL_KEYS = (
     "height_drift",
     "height_max_drift",
 )
+# An extra detail of failures that follow a requested restart.
+RESTART_AGE = "restart_age_seconds"
 
 
 class ConfigError(ValueError):
@@ -508,12 +506,14 @@ def process_running(pattern: str, timeout: float) -> bool:
     return bool(pids - own_ancestry())
 
 
-def restart_requested(timeout: float) -> bool:
-    """Whether the pair is starting up because an update, deploy or operator restarted it.
+def requested_restart_age(timeout: float) -> int | None:
+    """Seconds since an update, deploy or operator restarted the pair.
 
-    systemd keeps ``Result=success`` through a stop it was asked for and clears
-    ``NRestarts`` on the next start. A crash records a failed result, then
-    counts its automatic restart.
+    The age is 0 while the pair is still stopping, and None without such a
+    restart in the last ``ZCASHD_WARMUP_SECONDS``. systemd keeps
+    ``Result=success`` through a stop it was asked for and clears ``NRestarts``
+    on the next start. A crash records a failed result, then counts its
+    automatic restart.
     """
     try:
         shown = subprocess.run(
@@ -528,21 +528,19 @@ def restart_requested(timeout: float) -> bool:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return None
     lines = shown.stdout.decode("utf-8", errors="replace").splitlines()
     unit = dict(line.split("=", 1) for line in lines if "=" in line)
     if unit.get("Result") != "success":
-        return False
+        return None
     if unit.get("ActiveState") == "deactivating":
-        return True
-    # Microseconds on the clock that time.monotonic() reads.
+        return 0
     started = unit.get("ActiveEnterTimestampMonotonic", "")
-    return (
-        unit.get("ActiveState") == "active"
-        and unit.get("NRestarts") == "0"
-        and started.isdigit()
-        and time.monotonic() - int(started) / 1e6 < ZCASHD_WARMUP_SECONDS
-    )
+    if unit.get("ActiveState") != "active" or unit.get("NRestarts") != "0" or not started.isdigit():
+        return None
+    # Microseconds on the clock that time.monotonic() reads.
+    age = int(time.monotonic() - int(started) / 1e6)
+    return age if age < ZCASHD_WARMUP_SECONDS else None
 
 
 @dataclass(frozen=True)
@@ -582,15 +580,15 @@ def run_cycle(
     process_query: Callable[[str, float], bool] = process_running,
     rpc: Callable[[Endpoint, str, float, float], int] = json_rpc,
     clock: Callable[[], float] = time.time,
-    restart_query: Callable[[float], bool] = restart_requested,
+    restart_query: Callable[[float], int | None] = requested_restart_age,
 ) -> Outcome:
     """Run every predicate once, stopping at the first failure."""
     details = {"height_max_drift": config.height_max_drift}
 
     def fail(predicate: str, summary: str, error_kind: str | None = None) -> Outcome:
-        # zcashd's own warmup phase says more than the restart behind it.
-        if error_kind not in WARMUP_KINDS and restart_query(MAX_PROCESS_QUERY_SECONDS):
-            error_kind = RESTARTING
+        restart_age = restart_query(MAX_PROCESS_QUERY_SECONDS)
+        if restart_age is not None:
+            details[RESTART_AGE] = restart_age
         return Outcome(FAIL, predicate, summary, details, clock(), error_kind)
 
     def remaining() -> float:

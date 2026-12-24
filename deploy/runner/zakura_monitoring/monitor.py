@@ -79,7 +79,6 @@ RPC_ERROR_SUMMARIES = {
     "connection": "The node did not accept the connection.",
     "timeout": "The request timed out.",
     "http_status": "The node rejected the request.",
-    "restarting": "Zakura is restarting.",
     "rpc_warmup": "zcashd is starting.",
     "loading_index": "zcashd is loading the block index.",
     "scanning_wallet": "zcashd is scanning wallet history for Ironwood payments.",
@@ -265,7 +264,9 @@ def parse_probe_output(
         or (error_kind is not None and error_kind not in compat.ERROR_KINDS)
         or not isinstance(details, dict)
         or any(
-            key not in compat.DETAIL_KEYS or type(value) is not int or value < 0
+            key not in (*compat.DETAIL_KEYS, compat.RESTART_AGE)
+            or type(value) is not int
+            or value < 0
             for key, value in details.items()
         )
     ):

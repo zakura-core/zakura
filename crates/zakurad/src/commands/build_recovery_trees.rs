@@ -18,8 +18,8 @@ use zakura_chain::{
     block::Height, common::atomic_write, parameters::Network, shielded_pool::ShieldedPool,
 };
 use zakura_state::{
-    PruningConfig, RecoveryPathReport, RecoveryTreeBuilder, RecoveryTreeReport, StorageMode,
-    ZakuraDb,
+    PruningConfig, RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder,
+    RecoveryTreeReport, StorageMode, ZakuraDb,
 };
 
 use crate::config::ZakuradConfig;
@@ -168,10 +168,12 @@ impl BuildRecoveryTreesCmd {
             Some(height) => Height(height),
             None => db
                 .finalized_tip_height()
-                .ok_or_else(|| eyre!("the state database is empty"))?,
+                .ok_or(RecoveryTreeBuildError::EmptyDatabase)?,
         };
 
         let mut builder = self.start(db)?;
+        // Without this, a target above the tip only fails after every stored block was added.
+        builder.check_target(to)?;
         let first = builder.next_height();
         if let Some((pool, position)) = self.witness {
             builder.follow_note(pool, position)?;

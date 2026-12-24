@@ -163,8 +163,27 @@ fn refuses_requests_that_it_cannot_answer() {
     assert_ne!(part["trees"][0]["notes"], 0, "no notes to test with");
     let saved = std::fs::read(snapshot).expect("the snapshot was saved");
 
+    let unused = fixture.dir.path().join("unused.json");
+    let error = fixture.fail(&[
+        "--to",
+        "1000",
+        "--save-every",
+        "2",
+        "--snapshot",
+        path_text(&unused),
+    ]);
+    let tip = fixture.chain.handoff_height().0;
+    assert!(
+        error.contains(&format!("the finalized tip is {tip}")),
+        "unexpected error: {error}"
+    );
+    assert!(!unused.exists(), "the target is checked before any work");
+
     for (args, message) in [
-        (&["--to", "1000"][..], "the finalized tip is"),
+        (
+            &["--pools", "ironwood"][..],
+            "none of the selected shielded pools is active before height 48",
+        ),
         (&["--witness", "sapling:1000000"], "no sapling note"),
         (&["--pools", "orchard", "--snapshot", snapshot], "--pools"),
         (&["--to", "33", "--snapshot", snapshot], "the next block"),
@@ -180,6 +199,20 @@ fn refuses_requests_that_it_cannot_answer() {
         std::fs::read(snapshot).expect("the snapshot is still there"),
         saved,
         "a refused build leaves the snapshot alone"
+    );
+
+    let mut malformed: Value = serde_json::from_slice(&saved).expect("a snapshot is JSON");
+    malformed["sapling"] = "0101".into();
+    std::fs::write(snapshot, malformed.to_string()).expect("the snapshot is writable");
+    let error = fixture.fail(&["--snapshot", snapshot]);
+    assert!(
+        error.contains("the sapling tree in the snapshot is malformed"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        error.matches("has the wrong length").count(),
+        1,
+        "the cause is printed once: {error}"
     );
 
     std::fs::write(snapshot, "not a snapshot").expect("the snapshot is writable");

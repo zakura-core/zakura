@@ -17,6 +17,7 @@ use crate::{
     service::finalized_state::{
         disk_db::{DiskWriteBatch, WriteDisk},
         disk_format::{block::TransactionLocation, FromDisk},
+        recovery_tree_build::stored_blocks,
         static_file::{StaticFiles, STATIC_FILE_DIR},
         zakura_db::static_file::{StaticFileMover, STATIC_FILE_MOVE_THRESHOLD},
         CheckpointVerifiedBlock, FinalizedState, RawBytes, ZakuraDb,
@@ -295,6 +296,13 @@ fn a_lagging_secondary_reads_static_files_when_tx_by_loc_fails() {
         .map(|(_, transaction)| transaction.hash())
         .collect();
     assert_eq!(read, expected);
+
+    // A scan by block also finds every block whole.
+    let scanned: Vec<_> = stored_blocks(&secondary, Height(0)..Height(STATIC_FILE_MOVE_THRESHOLD))
+        .flat_map(|block| block.expect("every block is stored").1)
+        .map(|transaction| transaction.hash())
+        .collect();
+    assert_eq!(scanned, expected);
 }
 
 #[test]

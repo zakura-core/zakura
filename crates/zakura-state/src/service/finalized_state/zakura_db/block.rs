@@ -984,6 +984,17 @@ impl ZakuraDb {
         self.db.zs_get(&hash_by_tx_loc, &location)
     }
 
+    /// Returns whether the finalized chain has a transaction at `location`, even if its body was
+    /// pruned, or a database error instead of panicking.
+    #[allow(clippy::unwrap_in_result)]
+    pub(in crate::service::finalized_state) fn try_contains_transaction_hash(
+        &self,
+        location: TransactionLocation,
+    ) -> Result<bool, rocksdb::Error> {
+        let hash_by_tx_loc = self.db.cf_handle("hash_by_tx_loc").unwrap();
+        self.db.zs_try_contains(&hash_by_tx_loc, &location)
+    }
+
     /// Returns the [`transaction::Hash`] of the transaction that spent or revealed the given
     /// [`transparent::OutPoint`] or nullifier, if it is spent or revealed in the finalized state.
     ///

@@ -1,6 +1,6 @@
 //! Tests for building recovery trees from stored blocks.
 
-use std::{iter, sync::Arc};
+use std::{error::Error, iter, sync::Arc};
 
 use incrementalmerkletree::{Hashable, Level};
 
@@ -12,8 +12,8 @@ use zakura_chain::{
         Network,
     },
     recovery_tree::{
-        Ironwood, IronwoodRecoveryTree, Node, Orchard, OrchardRecoveryTree, RecoveryPool, Sapling,
-        SaplingRecoveryTree,
+        Ironwood, IronwoodRecoveryTree, Node, Orchard, OrchardRecoveryTree, RecoveryPool,
+        RecoveryTreeDecodeError, RecoveryTreeError, Sapling, SaplingRecoveryTree,
     },
     shielded_pool::ShieldedPool,
     transparent::Address,
@@ -23,11 +23,13 @@ use super::rollback::{child_block_with_history_commitment, coinbase_tx, ironwood
 use crate::{
     request::CheckpointVerifiedBlock,
     service::finalized_state::{
+        disk_db::WriteDisk,
+        recovery_tree_build::stored_blocks,
         vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
         DiskWriteBatch, FinalizedState, RecoveryPathReport, RecoveryTreeBuildError,
         RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot, ZakuraDb,
     },
-    Config,
+    Config, TransactionLocation,
 };
 
 /// A database whose blocks create notes in every pool.
@@ -38,19 +40,23 @@ struct Fixture {
 
 impl Fixture {
     fn generate() -> Self {
+        Self::generate_in(&Config::ephemeral())
+    }
+
+    fn generate_in(config: &Config) -> Self {
         let network = all_pools_network();
-        let state = FinalizedState::new(&Config::ephemeral(), &network)
-            .expect("opening an ephemeral database succeeds");
+        let state = FinalizedState::new(config, &network).expect("opening a new database succeeds");
         let mut fixture = Self {
             state,
             blocks: Vec::new(),
         };
 
-        for block in generate_valid_commitment_chain(&network, 16) {
+        for block in generate_valid_commitment_chain(&network, 11) {
             fixture.commit(block);
         }
-        // The generated transactions have no Ironwood notes, so add blocks that do.
-        for note_count in [1, 3, 0, 2] {
+        // The generated transactions have no Ironwood notes, so add blocks that do, starting with
+        // the block that activates the pool.
+        for note_count in [2, 3, 0, 1] {
             let height = Height(fixture.tip().0 + 1);
             let transactions = iter::once(coinbase_tx(
                 height,
@@ -81,6 +87,22 @@ impl Fixture {
             )
             .expect("the block is a valid child of the tip");
         self.blocks.push(block);
+    }
+
+    /// Deletes the body of the transaction at `index` in the block at `height`.
+    fn delete_transaction(&self, height: Height, index: u16) {
+        let tx_by_loc = self
+            .state
+            .db
+            .db()
+            .cf_handle("tx_by_loc")
+            .expect("the column family exists");
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_delete(&tx_by_loc, TransactionLocation::from_index(height, index));
+        self.state
+            .db
+            .write_batch(batch)
+            .expect("deleting a transaction succeeds");
     }
 
     fn db(&self) -> ZakuraDb {
@@ -150,6 +172,32 @@ fn sizes_and_roots(reports: &[RecoveryTreeReport]) -> Vec<(u64, [u8; 32])> {
         .iter()
         .map(|report| (report.notes, report.root))
         .collect()
+}
+
+/// A build starts at the first block that can have a note in one of its pools.
+#[test]
+fn build_starts_at_the_first_activation() {
+    let _init_guard = zakura_test::init();
+    let state = FinalizedState::new(&Config::ephemeral(), &all_pools_network())
+        .expect("opening an ephemeral database succeeds");
+
+    // These are the heights in `all_pools_network`.
+    for (pools, activation) in [
+        (&[ShieldedPool::Sapling][..], 3),
+        (&[ShieldedPool::Orchard], 7),
+        (&[ShieldedPool::Ironwood], 11),
+        (&[ShieldedPool::Ironwood, ShieldedPool::Orchard], 7),
+        (&ShieldedPool::ALL, 3),
+    ] {
+        let builder =
+            RecoveryTreeBuilder::new(state.db.clone(), pools).expect("every pool is active");
+        assert_eq!(builder.next_height(), Height(activation), "{pools:?}");
+    }
+
+    assert!(matches!(
+        RecoveryTreeBuilder::new(state.db.clone(), &[]),
+        Err(RecoveryTreeBuildError::NoActivePool)
+    ));
 }
 
 #[test]
@@ -287,7 +335,7 @@ where
 fn missing_block_stops_the_build() {
     let _init_guard = zakura_test::init();
     let fixture = Fixture::generate();
-    let missing = Height(14);
+    let missing = Height(12);
     let mut batch = DiskWriteBatch::new();
     batch.prepare_prune_batch(&fixture.state.db, missing, Height(missing.0 + 2));
     fixture
@@ -311,6 +359,119 @@ fn missing_block_stops_the_build() {
     ));
 }
 
+/// A block with only some of its transactions stops the build, whichever ones are missing.
+#[test]
+fn incomplete_block_stops_the_build() {
+    let _init_guard = zakura_test::init();
+    let incomplete = Height(12);
+
+    for deleted in [&[0][..], &[1], &[3], &[1, 2, 3]] {
+        let fixture = Fixture::generate();
+        assert_eq!(fixture.blocks[12].transactions.len(), 4);
+        for index in deleted {
+            fixture.delete_transaction(incomplete, *index);
+        }
+
+        assert!(
+            matches!(
+                RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL)
+                    .expect("every pool is active")
+                    .build_to(fixture.tip()),
+                Err(RecoveryTreeBuildError::MissingBlockBody(height)) if height == incomplete
+            ),
+            "without the transactions {deleted:?}"
+        );
+
+        // The error comes after the whole blocks, and nothing comes after the error.
+        let db = fixture.db();
+        let mut blocks = stored_blocks(&db, Height(11)..Height(14));
+        assert!(matches!(blocks.next(), Some(Ok((Height(11), _)))));
+        assert!(matches!(
+            blocks.next(),
+            Some(Err(RecoveryTreeBuildError::MissingBlockBody(height))) if height == incomplete
+        ));
+        assert!(blocks.next().is_none());
+    }
+}
+
+#[test]
+fn stored_blocks_returns_every_block_in_the_range() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    let db = fixture.db();
+
+    let blocks: Vec<_> = stored_blocks(&db, Height(0)..Height(fixture.tip().0 + 1))
+        .map(|block| block.expect("every block is stored"))
+        .collect();
+    assert_eq!(blocks.len(), fixture.blocks.len());
+    for ((height, transactions), block) in blocks.iter().zip(&fixture.blocks) {
+        assert_eq!(Some(*height), block.coinbase_height());
+        assert!(transactions
+            .iter()
+            .eq(block.transactions.iter().map(AsRef::as_ref)));
+    }
+
+    // An empty range, an inverted range, and an empty range above the tip.
+    for (start, end) in [(5, 5), (6, 5), (100, 100)] {
+        assert!(stored_blocks(&db, Height(start)..Height(end))
+            .next()
+            .is_none());
+    }
+    assert!(matches!(
+        stored_blocks(&db, Height(100)..Height(101)).next(),
+        Some(Err(RecoveryTreeBuildError::MissingBlockBody(Height(100))))
+    ));
+}
+
+/// A read-only database next to a running node can lose a file that the node replaced. If it then
+/// can't say whether a block has more transactions, the build does not assume that it has them all.
+#[test]
+fn unreadable_transaction_count_stops_the_build() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("a temporary directory can be created");
+    let config = Config {
+        cache_dir: dir.path().to_owned(),
+        ephemeral: false,
+        ..Config::default()
+    };
+    let fixture = Fixture::generate_in(&config);
+    let incomplete = Height(12);
+    // The database often knows that a hash is absent without reading the file, so look up one that
+    // is present.
+    fixture.delete_transaction(incomplete, 3);
+
+    let db = fixture.db();
+    let hashes = db
+        .db()
+        .cf_handle("hash_by_tx_loc")
+        .expect("the column family exists");
+    db.db().zs_compact_range(
+        &hashes,
+        TransactionLocation::min_for_height(Height(0)),
+        TransactionLocation::min_for_height(Height(fixture.tip().0 + 1)),
+    );
+    let files = db.live_sst_paths_for_test("hash_by_tx_loc");
+    assert!(!files.is_empty(), "the compaction writes the hashes");
+
+    let (_read_state, secondary, _non_finalized) =
+        crate::init_read_only(config, &all_pools_network())
+            .expect("a secondary opens next to the node");
+    // Damaging the files fails the reads, like a deleted file that was never opened.
+    for path in files {
+        let mut bytes = std::fs::read(&path).expect("the database file is readable");
+        let damaged = bytes.len() / 2;
+        bytes[..damaged].iter_mut().for_each(|byte| *byte ^= 0xFF);
+        std::fs::write(path, bytes).expect("the database file is writable");
+    }
+
+    assert!(matches!(
+        RecoveryTreeBuilder::new(secondary, &ShieldedPool::ALL)
+            .expect("every pool is active")
+            .build_to(fixture.tip()),
+        Err(RecoveryTreeBuildError::TransactionCount { height, .. }) if height == incomplete
+    ));
+}
+
 #[test]
 fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
     let _init_guard = zakura_test::init();
@@ -319,8 +480,16 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
     let builder = fixture.build(tip);
     let snapshot = builder.snapshot().expect("the tip is stored");
 
+    let above_tip = Height(tip.0 + 1);
+    assert_eq!(
+        builder
+            .check_target(above_tip)
+            .expect_err("the block is not stored")
+            .to_string(),
+        "can't build to height 15, the finalized tip is 14"
+    );
     assert!(matches!(
-        builder.clone().build_to(Height(tip.0 + 1)),
+        builder.clone().build_to(above_tip),
         Err(RecoveryTreeBuildError::AboveTip { .. })
     ));
     assert!(matches!(
@@ -330,6 +499,25 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
     assert!(matches!(
         builder.build_to(Height(tip.0 - 1)),
         Err(RecoveryTreeBuildError::BelowNext { .. })
+    ));
+
+    let ironwood = RecoveryTreeBuilder::new(fixture.db(), &[ShieldedPool::Ironwood])
+        .expect("every pool is active");
+    assert!(matches!(
+        ironwood.build_to(Height(9)),
+        Err(RecoveryTreeBuildError::NotActiveYet {
+            height: Height(9),
+            activation: Height(11),
+        })
+    ));
+
+    let empty = FinalizedState::new(&Config::ephemeral(), &all_pools_network())
+        .expect("opening an ephemeral database succeeds");
+    assert!(matches!(
+        RecoveryTreeBuilder::new(empty.db.clone(), &ShieldedPool::ALL)
+            .expect("every pool is active")
+            .build_to(Height(0)),
+        Err(RecoveryTreeBuildError::EmptyDatabase)
     ));
 
     let other_network = RecoveryTreeSnapshot {
@@ -348,6 +536,17 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
     assert!(matches!(
         RecoveryTreeBuilder::resume(fixture.db(), &other_chain),
         Err(RecoveryTreeBuildError::SnapshotBlock { .. })
+    ));
+
+    let without_trees = RecoveryTreeSnapshot {
+        sapling: None,
+        orchard: None,
+        ironwood: None,
+        ..snapshot.clone()
+    };
+    assert!(matches!(
+        RecoveryTreeBuilder::resume(fixture.db(), &without_trees),
+        Err(RecoveryTreeBuildError::EmptySnapshot)
     ));
 
     let malformed = RecoveryTreeSnapshot {
@@ -377,6 +576,26 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
             ..
         })
     ));
+}
+
+/// The command prints an error and then its causes, so an error must not repeat its cause.
+#[test]
+fn errors_do_not_repeat_their_cause() {
+    let full = RecoveryTreeError::Full { size: 1, added: 2 };
+    for error in [
+        RecoveryTreeBuildError::Append {
+            pool: ShieldedPool::Sapling,
+            height: Height(3),
+            source: full,
+        },
+        RecoveryTreeBuildError::SnapshotTree {
+            pool: ShieldedPool::Sapling,
+            source: RecoveryTreeDecodeError::Length(8),
+        },
+    ] {
+        let cause = error.source().expect("the error has a cause").to_string();
+        assert!(!error.to_string().contains(&cause), "{error}");
+    }
 }
 
 /// A node that synced from checkpoints has no note commitment trees for most blocks, but it has

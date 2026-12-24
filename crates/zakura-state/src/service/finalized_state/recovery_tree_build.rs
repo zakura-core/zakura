@@ -4,14 +4,18 @@
 //! logarithms are easy to find, see [`zakura_chain::recovery_tree`]. This module replays stored
 //! blocks to build one. It only reads the database, and runs outside the block commit path.
 
-use std::time::{Duration, Instant};
+use std::{
+    iter,
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use zakura_chain::{
     block::{self, Height},
-    parameters::NetworkUpgrade,
+    parameters::{Network, NetworkUpgrade},
     recovery_tree::{
         Ironwood, Orchard, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError, RecoveryTreeError,
         RecoveryWitness, Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
@@ -29,13 +33,30 @@ pub enum RecoveryTreeBuildError {
     #[error("none of the selected shielded pools is active on this network")]
     NoActivePool,
 
+    /// The database has no blocks.
+    #[error("the state database is empty")]
+    EmptyDatabase,
+
     /// The database does not reach the requested height.
-    #[error("can't build to height {}, the finalized tip is {tip:?}", height.0)]
+    #[error("can't build to height {}, the finalized tip is {}", height.0, tip.0)]
     AboveTip {
         /// The requested height.
         height: Height,
         /// The finalized tip.
-        tip: Option<Height>,
+        tip: Height,
+    },
+
+    /// No selected pool is active at the requested height.
+    #[error(
+        "can't build to height {}, none of the selected shielded pools is active before height {}",
+        height.0,
+        activation.0
+    )]
+    NotActiveYet {
+        /// The requested height.
+        height: Height,
+        /// The first height at which one of the pools is active.
+        activation: Height,
     },
 
     /// The requested height is below the blocks that are already in the trees.
@@ -47,12 +68,24 @@ pub enum RecoveryTreeBuildError {
         next: Height,
     },
 
-    /// The database does not have the transactions of a block, for example because it is pruned.
-    #[error("the transactions of block {} are missing, so no later root can be computed", .0 .0)]
+    /// The database does not have every transaction of a block, for example because it is pruned.
+    #[error("block {} has missing transactions, so no later root can be computed", .0 .0)]
     MissingBlockBody(Height),
 
+    /// The database could not say how many transactions a block has.
+    ///
+    /// This can happen in a long read-only scan next to a running node, because the node replaces
+    /// database files that the scan has not opened yet. A new scan opens the new files.
+    #[error("can't check that every transaction of block {} was read", height.0)]
+    TransactionCount {
+        /// The block.
+        height: Height,
+        /// The database error.
+        source: rocksdb::Error,
+    },
+
     /// The notes of a block could not be added.
-    #[error("can't add the notes of block {} to the {pool} recovery tree: {source}", height.0)]
+    #[error("can't add the notes of block {} to the {pool} recovery tree", height.0)]
     Append {
         /// The pool.
         pool: ShieldedPool,
@@ -97,8 +130,12 @@ pub enum RecoveryTreeBuildError {
         hash: block::Hash,
     },
 
+    /// A snapshot has no trees, so there is nothing to continue.
+    #[error("the snapshot has no recovery trees")]
+    EmptySnapshot,
+
     /// A tree in a snapshot is malformed.
-    #[error("the {pool} tree in the snapshot is malformed: {source}")]
+    #[error("the {pool} tree in the snapshot is malformed")]
     SnapshotTree {
         /// The pool.
         pool: ShieldedPool,
@@ -388,19 +425,8 @@ pub struct RecoveryTreeBuilder {
 impl RecoveryTreeBuilder {
     /// Starts empty trees for `pools`, at the first block that can create a note in one of them.
     pub fn new(db: ZakuraDb, pools: &[ShieldedPool]) -> Result<Self, RecoveryTreeBuildError> {
-        let network = db.network();
-        let next_height = pools
-            .iter()
-            .filter_map(|pool| {
-                match pool {
-                    ShieldedPool::Sapling => NetworkUpgrade::Sapling,
-                    ShieldedPool::Orchard => NetworkUpgrade::Nu5,
-                    ShieldedPool::Ironwood => NetworkUpgrade::Nu6_3,
-                }
-                .activation_height(&network)
-            })
-            .min()
-            .ok_or(RecoveryTreeBuildError::NoActivePool)?;
+        let next_height =
+            first_activation(&db.network(), pools).ok_or(RecoveryTreeBuildError::NoActivePool)?;
 
         let selected = |pool| pools.contains(&pool);
         Ok(Self {
@@ -434,7 +460,7 @@ impl RecoveryTreeBuilder {
             });
         }
 
-        Ok(Self {
+        let builder = Self {
             db,
             next_height: Height(snapshot.height.0 + 1),
             sapling: snapshot
@@ -452,7 +478,11 @@ impl RecoveryTreeBuilder {
                 .as_deref()
                 .map(|bytes| PoolBuild::decode(ShieldedPool::Ironwood, bytes))
                 .transpose()?,
-        })
+        };
+        if builder.pools().is_empty() {
+            return Err(RecoveryTreeBuildError::EmptySnapshot);
+        }
+        Ok(builder)
     }
 
     /// Follows the path of the note at `position` in `pool`, so that [`Self::path`] returns it.
@@ -486,56 +516,51 @@ impl RecoveryTreeBuilder {
         .collect()
     }
 
-    /// Adds every block up to and including `height`.
-    pub fn build_to(mut self, height: Height) -> Result<Self, RecoveryTreeBuildError> {
-        let tip = self.db.finalized_tip_height();
-        if tip.is_none_or(|tip| height > tip) {
+    /// Checks that [`Self::build_to`] can build to `height`, without reading the blocks.
+    pub fn check_target(&self, height: Height) -> Result<(), RecoveryTreeBuildError> {
+        let tip = self
+            .db
+            .finalized_tip_height()
+            .ok_or(RecoveryTreeBuildError::EmptyDatabase)?;
+        if height > tip {
             return Err(RecoveryTreeBuildError::AboveTip { height, tip });
         }
+
         // A target just below the next block adds nothing.
         if height.0 + 1 < self.next_height.0 {
-            return Err(RecoveryTreeBuildError::BelowNext {
-                height,
-                next: self.next_height,
+            let activation = first_activation(&self.db.network(), &self.pools());
+            return Err(match activation.filter(|activation| height < *activation) {
+                Some(activation) => RecoveryTreeBuildError::NotActiveYet { height, activation },
+                None => RecoveryTreeBuildError::BelowNext {
+                    height,
+                    next: self.next_height,
+                },
             });
         }
+        Ok(())
+    }
+
+    /// Adds every block up to and including `height`.
+    pub fn build_to(mut self, height: Height) -> Result<Self, RecoveryTreeBuildError> {
+        self.check_target(height)?;
 
         // The iterator borrows the database while the trees change.
         let db = self.db.clone();
-        let mut transactions = db
-            .stored_transactions_by_location_range(
-                TransactionLocation::min_for_height(self.next_height)
-                    ..=TransactionLocation::max_for_height(height),
-            )
-            .peekable();
-
-        while self.next_height <= height {
-            let block = self.next_height;
-
-            // Every block has a coinbase transaction, so a block without one was not stored.
-            if transactions
-                .peek()
-                .is_none_or(|(location, _)| *location != TransactionLocation::min_for_height(block))
-            {
-                return Err(RecoveryTreeBuildError::MissingBlockBody(block));
-            }
-            while let Some((_, transaction)) =
-                transactions.next_if(|(location, _)| location.height == block)
-            {
+        for block in stored_blocks(&db, self.next_height..Height(height.0 + 1)) {
+            let (height, transactions) = block?;
+            for transaction in &transactions {
                 if let Some(sapling) = &mut self.sapling {
-                    sapling.append(block, &transaction)?;
+                    sapling.append(height, transaction)?;
                 }
                 if let Some(orchard) = &mut self.orchard {
-                    orchard.append(block, &transaction)?;
+                    orchard.append(height, transaction)?;
                 }
                 if let Some(ironwood) = &mut self.ironwood {
-                    ironwood.append(block, &transaction)?;
+                    ironwood.append(height, transaction)?;
                 }
             }
-
-            self.next_height = Height(block.0 + 1);
+            self.next_height = Height(height.0 + 1);
         }
-        drop(transactions);
 
         Ok(self)
     }
@@ -592,4 +617,87 @@ impl RecoveryTreeBuilder {
 
         sapling.or(orchard).or(ironwood)
     }
+}
+
+/// Returns the first height at which one of `pools` can have a note, or `None` if none of them
+/// ever activates on `network`.
+fn first_activation(network: &Network, pools: &[ShieldedPool]) -> Option<Height> {
+    pools
+        .iter()
+        .filter_map(|pool| {
+            match pool {
+                ShieldedPool::Sapling => NetworkUpgrade::Sapling,
+                ShieldedPool::Orchard => NetworkUpgrade::Nu5,
+                ShieldedPool::Ironwood => NetworkUpgrade::Nu6_3,
+            }
+            .activation_height(network)
+        })
+        .min()
+}
+
+/// Returns the transactions of each block in `heights`, in chain order.
+///
+/// The last item is an error if the database does not have every transaction of a block. A block
+/// is never skipped.
+pub(super) fn stored_blocks(
+    db: &ZakuraDb,
+    heights: Range<Height>,
+) -> impl Iterator<Item = Result<(Height, Vec<Transaction>), RecoveryTreeBuildError>> + '_ {
+    // An empty or inverted range has no blocks, and no valid range of locations.
+    let mut stored = (heights.start < heights.end)
+        .then(|| {
+            db.stored_transactions_by_location_range(
+                TransactionLocation::min_for_height(heights.start)
+                    ..TransactionLocation::min_for_height(heights.end),
+            )
+        })
+        .into_iter()
+        .flatten()
+        .peekable();
+    let mut heights = (heights.start.0..heights.end.0).map(Height);
+    let mut failed = false;
+
+    iter::from_fn(move || {
+        if failed {
+            return None;
+        }
+        let height = heights.next()?;
+
+        // This stops at the first transaction that is not stored.
+        let mut transactions = Vec::new();
+        loop {
+            let next = TransactionLocation::from_usize(height, transactions.len());
+            let Some((_, transaction)) = stored.next_if(|(location, _)| *location == next) else {
+                break;
+            };
+            transactions.push(transaction);
+        }
+
+        let block =
+            check_block_is_whole(db, height, transactions.len()).map(|()| (height, transactions));
+        failed = block.is_err();
+        Some(block)
+    })
+}
+
+/// Checks that the block at `height` has no transactions after the first `read` ones.
+///
+/// The database keeps the hash of every transaction when it prunes the transaction or moves it to
+/// a static file. So one lookup, for the hash after the last transaction that was read, is enough.
+fn check_block_is_whole(
+    db: &ZakuraDb,
+    height: Height,
+    read: usize,
+) -> Result<(), RecoveryTreeBuildError> {
+    let next = TransactionLocation::from_usize(height, read);
+    // Every block has a coinbase transaction, so a block without one was not stored.
+    let is_missing = read == 0
+        || db
+            .try_contains_transaction_hash(next)
+            .map_err(|source| RecoveryTreeBuildError::TransactionCount { height, source })?;
+
+    if is_missing {
+        return Err(RecoveryTreeBuildError::MissingBlockBody(height));
+    }
+    Ok(())
 }

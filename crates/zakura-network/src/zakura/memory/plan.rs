@@ -2313,10 +2313,17 @@ mod tests {
         assert!(on.zakura.bpv1.enabled, "BPv1 is on by default");
         let mut off = on.clone();
         off.zakura.bpv1.enabled = false;
-        let budget_b = host_b(if MAX_BLOCK_BYTES == 4_000_000 {
-            32 * GIB
-        } else {
-            16 * GIB
+        // The private 32 MB run uses an 80 GiB logical connection budget.
+        // Check both plans against that budget and the smaller host limit separately.
+        if MAX_BLOCK_BYTES == 32_000_000 {
+            let small = MemoryPlan::size(host_b(16 * GIB), &on, &Network::Mainnet)
+                .expect("the planner reports insufficient capacity");
+            assert!(small.shortfall.is_some());
+        }
+        let budget_b = host_b(match MAX_BLOCK_BYTES {
+            32_000_000 => 80 * GIB,
+            4_000_000 => 32 * GIB,
+            _ => 16 * GIB,
         });
         let off_plan =
             MemoryPlan::size(budget_b, &off, &Network::Mainnet).expect("host budget fits");

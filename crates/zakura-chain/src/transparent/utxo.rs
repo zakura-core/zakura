@@ -310,7 +310,7 @@ pub fn new_ordered_outputs_with_height(
         .zip(transaction_hashes.iter().cloned())
         .enumerate()
     {
-        new_ordered_outputs.extend(new_transaction_ordered_outputs(
+        new_ordered_outputs.extend(transaction_ordered_outputs(
             transaction,
             hash,
             tx_index_in_block,
@@ -382,31 +382,28 @@ pub fn new_transaction_ordered_outputs(
     tx_index_in_block: usize,
     height: block::Height,
 ) -> HashMap<transparent::OutPoint, OrderedUtxo> {
-    let mut new_ordered_outputs = HashMap::new();
+    transaction_ordered_outputs(transaction, hash, tx_index_in_block, height).collect()
+}
 
-    let outpoint = |index: usize| transparent::OutPoint {
-        hash,
-        index: index
+/// Returns every coin that `transaction` creates with its outpoint. [`created_outputs`] numbers
+/// the outputs, so legacy and PQ outputs share one UTXO set without overlapping outpoints.
+fn transaction_ordered_outputs(
+    transaction: &Transaction,
+    hash: transaction::Hash,
+    tx_index_in_block: usize,
+    height: block::Height,
+) -> impl Iterator<Item = (transparent::OutPoint, OrderedUtxo)> + '_ {
+    created_outputs(transaction).map(move |(index, output)| {
+        let index = index
             .try_into()
-            .expect("unexpectedly large number of outputs"),
-    };
-
-    for (output_index_in_transaction, output) in transaction.outputs().iter().cloned().enumerate() {
-        new_ordered_outputs.insert(
-            outpoint(output_index_in_transaction),
-            OrderedUtxo::new(output, height, tx_index_in_block),
-        );
-    }
-
-    // PQ output `j` follows the legacy outputs, at index `tx_out_count + j`, so both kinds
-    // share one UTXO set without overlapping outpoints.
-    let tx_out_count = transaction.outputs().len();
-    for (pq_index, output) in transaction.pq_outputs().iter().copied().enumerate() {
-        new_ordered_outputs.insert(
-            outpoint(tx_out_count + pq_index),
-            OrderedUtxo::new_pq(output, height, tx_index_in_block),
-        );
-    }
-
-    new_ordered_outputs
+            .expect("unexpectedly large number of outputs");
+        let utxo = output.into_utxo(height, tx_index_in_block == 0);
+        (
+            transparent::OutPoint { hash, index },
+            OrderedUtxo {
+                utxo,
+                tx_index_in_block,
+            },
+        )
+    })
 }

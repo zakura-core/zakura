@@ -16,7 +16,7 @@ use crate::{
     block::merkle::{auth_digest_or_placeholder, AuthDataRoot, AUTH_DIGEST_PLACEHOLDER},
     fmt::DisplayToDebug,
     ironwood,
-    memory::{inline_size_bytes, vec_capacity_bytes, AttributedMemorySize},
+    memory::{inline_size_bytes, vec_capacity_bytes},
     orchard,
     parameters::{subsidy::halving_block_subsidy, Network, NetworkUpgrade},
     sapling,
@@ -218,19 +218,21 @@ impl BlockRef {
     /// control blocks, temporary allocations, external library/runtime
     /// overhead, and allocations made by downstream verifiers.
     pub fn attributed_memory_size_bytes(&self) -> u64 {
-        self.0
-            .transactions
-            .iter()
-            .map(|transaction| {
-                inline_size_bytes::<Transaction>()
-                    .saturating_add(transaction.attributed_memory_size_bytes())
-            })
-            .fold(
-                inline_size_bytes::<Block>()
-                    .saturating_add(inline_size_bytes::<Header>())
-                    .saturating_add(vec_capacity_bytes(&self.0.transactions)),
-                u64::saturating_add,
-            )
+        self.attributed_memory_size_with(
+            self.transactions()
+                .map(Transaction::decoded_memory_size_bytes),
+        )
+    }
+
+    /// Returns [`Self::attributed_memory_size_bytes`] for a caller that already knows what
+    /// [`Transaction::decoded_memory_size_bytes`] returns for each transaction.
+    pub fn attributed_memory_size_with(&self, transactions: impl Iterator<Item = u64>) -> u64 {
+        transactions.fold(
+            inline_size_bytes::<Block>()
+                .saturating_add(inline_size_bytes::<Header>())
+                .saturating_add(vec_capacity_bytes(&self.0.transactions)),
+            u64::saturating_add,
+        )
     }
 
     /// Return the block height reported in the coinbase transaction, if any.

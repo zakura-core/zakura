@@ -3568,6 +3568,7 @@ name = "zakura-node-services"
 version = "8.0.0"
 dependencies = [
  "base64",
+ "blake3",
  "bytes",
  "http-body-util",
  "hyper",

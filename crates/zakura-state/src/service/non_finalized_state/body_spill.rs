@@ -39,7 +39,7 @@ use zakura_node_services::block_memory::{BlockHandle, TransactionHandle};
 
 /// Number of tip-adjacent blocks per chain whose full decoded bodies remain resident in RAM.
 /// Older blocks spill to flat files so non-finalized RSS stays bounded across deep chains.
-pub(crate) const NON_FINALIZED_IN_MEMORY_BODY_DEPTH: usize = 16;
+pub(crate) const NON_FINALIZED_IN_MEMORY_BODY_DEPTH: u32 = 16;
 
 /// Rotate to a fresh spill segment file after this many spilled bytes (or blocks) so old
 /// finalized/orphaned segments are unlinked promptly by [`SpillSegmentGuard::drop`].
@@ -223,7 +223,8 @@ impl SpilledBlockBody {
     /// Reads and decodes the full block concurrently via lock-free `pread`.
     pub(crate) fn read_block(&self) -> io::Result<Block> {
         let raw = self.read_raw_block()?;
-        Block::zcash_deserialize(&raw[..]).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        Block::zcash_deserialize(&raw[..])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     /// Reads and decodes ONLY transaction `tx_index` via a single positioned `pread`,

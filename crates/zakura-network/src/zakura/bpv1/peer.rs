@@ -293,6 +293,9 @@ pub struct Seeds {
     /// deal-3 direct copies, in release order. They wait until the data
     /// writer is idle ([`PeerInput::DataIdle`]), so they follow the seeds.
     pub copies: Vec<VerifiedPart>,
+    /// How long the session keeps both back. Then it sends only what the peer
+    /// may still want, and nothing if the peer finished the block.
+    pub hold: Duration,
 }
 
 /// Inbound `Want` decoded on the control stream (server role).
@@ -723,6 +726,15 @@ pub enum PeerEvent {
         /// Their payload bytes.
         bytes: u64,
     },
+    /// The hold on the proposer's seeds of a compact block ended.
+    HeldSeedsEnded {
+        /// Block consensus hash.
+        block_id: block::Hash,
+        /// Seeds the peer may still want, which the session queued.
+        sent: usize,
+        /// Seeds the peer has no use for.
+        dropped: usize,
+    },
     /// `Part` prefix authorized.
     PartPrefix {
         /// Block consensus hash.
@@ -823,6 +835,8 @@ struct PeerBlockState {
     /// As the proposer: direct copies waiting for an idle data writer, in
     /// release order (decision-19).
     copies: VecDeque<VerifiedPart>,
+    /// As the proposer: seeds and copies that wait until this time.
+    held_seeds: Option<(Instant, Vec<Seed>, Vec<VerifiedPart>)>,
     /// This session wrote the block's `HeaderMeta`. A repeated
     /// `BlockAdmitted` never writes it twice (bpv1-4).
     meta_sent: bool,
@@ -861,6 +875,7 @@ impl PeerBlockState {
             flags_lost: false,
             local_flagged: BitSet::with_bits(total),
             copies: VecDeque::new(),
+            held_seeds: None,
             meta_sent: false,
             meta_received: false,
             send_mark: BitSet::with_bits(total),
@@ -1385,6 +1400,9 @@ impl PeerState {
                 }
                 _ => {}
             }
+            if let Some((until, ..)) = b.held_seeds {
+                consider(until);
+            }
         }
         for w in self.wants_out.values() {
             if !w.late_fired {
@@ -1449,7 +1467,7 @@ impl PeerState {
             }
             PeerInput::RecvHave(have) => self.handle_recv_have(now, have, &mut step),
             PeerInput::PullGranted(grant) => self.handle_pull_granted(now, grant, &mut step),
-            PeerInput::Seeds(seeds) => self.handle_seeds(seeds, &mut step),
+            PeerInput::Seeds(seeds) => self.handle_seeds(now, seeds, &mut step),
             PeerInput::RecvWant(want) => self.handle_recv_want(want, &mut step),
             PeerInput::ServePartQueued(queued) => self.handle_serve_part_queued(queued),
             PeerInput::ServeDone(done) => self.handle_serve_done(done, &mut step),
@@ -2263,11 +2281,14 @@ impl PeerState {
     /// announced, sent, or no longer needs, or one already flagged or
     /// announced on this connection, is skipped, so no index is announced
     /// twice (bpv1-25).
-    fn handle_seeds(&mut self, seeds: Seeds, step: &mut PeerStep) {
+    ///
+    /// Seeds with a `hold` wait for it first. See [`Self::release_held_seeds`].
+    fn handle_seeds(&mut self, now: Instant, seeds: Seeds, step: &mut PeerStep) {
         let Seeds {
             block_id,
             seeds,
             copies,
+            hold,
         } = seeds;
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
@@ -2276,6 +2297,47 @@ impl PeerState {
         if block.peer_block_done || !block.as_proposer {
             return;
         }
+        if hold.is_zero() {
+            self.send_seeds(block_id, seeds, copies, step);
+        } else {
+            block.held_seeds = Some((now + hold, seeds, copies));
+        }
+    }
+
+    /// Sends the seeds whose hold ended by `now`, as far as the peer may still
+    /// want them.
+    fn release_held_seeds(&mut self, now: Instant, step: &mut PeerStep) {
+        let due: Vec<_> = self
+            .blocks
+            .iter_mut()
+            .filter_map(|(&block_id, block)| {
+                let (_, seeds, copies) = block.held_seeds.take_if(|(until, ..)| now >= *until)?;
+                Some((block_id, seeds, copies))
+            })
+            .collect();
+        for (block_id, seeds, copies) in due {
+            let held = seeds.len();
+            let sent = self.send_seeds(block_id, seeds, copies, step);
+            step.events.push(PeerEvent::HeldSeedsEnded {
+                block_id,
+                sent,
+                dropped: held.saturating_sub(sent),
+            });
+        }
+    }
+
+    /// Queues `seeds` and `copies`. Returns how many seeds the peer may still
+    /// want.
+    fn send_seeds(
+        &mut self,
+        block_id: block::Hash,
+        seeds: Vec<Seed>,
+        copies: Vec<VerifiedPart>,
+        step: &mut PeerStep,
+    ) -> usize {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return 0;
+        };
         let mut relay: Vec<VerifiedPart> = Vec::new();
         let mut other: Vec<VerifiedPart> = Vec::new();
         for seed in seeds {
@@ -2292,6 +2354,7 @@ impl PeerState {
                 other.push(seed.part);
             }
         }
+        let sent = relay.len().saturating_add(other.len());
         for (flags, parts) in [(HaveFlags::Relay, relay), (HaveFlags::Push, other)] {
             for chunk in parts.chunks(W2_MAX_HAVE_INDICES) {
                 let mut indices: Vec<u32> = chunk.iter().map(VerifiedPart::index).collect();
@@ -2307,6 +2370,7 @@ impl PeerState {
             }
         }
         block.copies.extend(copies);
+        sent
     }
 
     /// Whether direct copies wait for an idle data writer
@@ -2626,6 +2690,13 @@ impl PeerState {
             block.pending_have_since = None;
         }
         block.copies.clear();
+        if let Some((_, seeds, _)) = block.held_seeds.take() {
+            step.events.push(PeerEvent::HeldSeedsEnded {
+                block_id,
+                sent: 0,
+                dropped: seeds.len(),
+            });
+        }
         step.outputs.push(PeerOutput::PurgeQueuedBlock {
             block_id,
             include_haves: false,
@@ -2741,6 +2812,7 @@ impl PeerState {
         for id in deadlines {
             self.release_held_haves(id, step);
         }
+        self.release_held_seeds(now, step);
 
         // 4. Fire late pulls (bpv1-64) and hard deadlines (bpv1-31) on outgoing Wants.
         let want_ids: Vec<u32> = self.wants_out.keys().copied().collect();

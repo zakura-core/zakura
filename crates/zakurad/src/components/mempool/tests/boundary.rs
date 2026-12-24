@@ -36,15 +36,14 @@ use zakura_chain::{
 use zakura_consensus::{error::TransactionError, transaction as tx};
 use zakura_network as zn;
 use zakura_node_services::mempool::{
-    CreatedOrSpent, Gossip, MempoolChange, MempoolChangeKind, MempoolDisabledError,
-    MempoolTxSubscriber, QueueSource, Request, Response,
+    port::MAX_PENDING, CreatedOrSpent, Gossip, MempoolChange, MempoolChangeKind,
+    MempoolDisabledError, MempoolTxSubscriber, QueueSource, Request, Response,
 };
 use zakura_state::{self as zs, ChainTipChange, LatestChainTip};
 use zakura_test::mock_service::{MockService, PanicAssertion};
 
 use super::super::{
     core::{self, Exempt, MempoolService},
-    downloads::MAX_INBOUND_CONCURRENCY,
     downloads::MAX_INBOUND_CONCURRENCY_PER_PEER,
     pending_outputs::{PendingOutputsFull, MAX_PENDING_OUTPUTS},
     Config, ExactTipRejectionError, Mempool, MempoolError, SameEffectsChainRejectionError,
@@ -1261,17 +1260,16 @@ async fn full_queue_is_refused_at_the_first_stage(mode: Mode) {
     let mut harness = pool(Config::default(), Peers::Silent, mode).await;
     harness.activate().await;
 
-    let limit = match mode {
-        Mode::Classic => MAX_INBOUND_CONCURRENCY,
-        Mode::Core => zakura_node_services::mempool::port::MAX_PENDING,
-    };
     let answers = harness
-        .queue((0..limit).map(|i| unknown_id(i).into()).collect())
+        .queue((0..MAX_PENDING).map(|i| unknown_id(i).into()).collect())
         .await;
-    assert_eq!(answers.len(), limit);
-    assert!(answers.iter().all(Result::is_ok), "{limit} fetches fit");
+    assert_eq!(answers.len(), MAX_PENDING);
+    assert!(
+        answers.iter().all(Result::is_ok),
+        "the pool has a slot for each fetch"
+    );
 
-    let extra = limit;
+    let extra = MAX_PENDING;
     for item in [
         Gossip::from(unknown_id(extra)),
         samples(1).remove(0).transaction.into(),

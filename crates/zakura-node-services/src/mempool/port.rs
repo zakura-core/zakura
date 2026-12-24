@@ -38,7 +38,13 @@
 //! Readers follow the pool without asking the core for work: the latest
 //! [`PoolSnapshot`] and the numbered [`ChangeEntry`] log.
 
-use std::{cmp::Reverse, collections::VecDeque, fmt, sync::Arc, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::VecDeque,
+    fmt,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use zakura_chain::{
     block,
@@ -558,6 +564,46 @@ impl ChangeLog {
     }
 }
 
+/// A short name for a transaction in a compact block, which lists one for each
+/// of its transactions.
+///
+/// It is the first eight bytes of a hash of the mined id and the auth digest.
+/// Two transactions share a name only by chance, or because their author
+/// searched for the pair with about 2^32 hashes. A shared name only makes a
+/// receiver fetch the part of the block that carries the transaction. A double
+/// spend does the same for less work.
+///
+/// The name depends on the transaction alone. So a reader finds a block's
+/// transactions in an index, and never hashes the whole pool for one block.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub struct TxHint(pub [u8; 8]);
+
+impl From<UnminedTxId> for TxHint {
+    fn from(id: UnminedTxId) -> Self {
+        let mut hasher = TX_HINT_HASHER.clone();
+        hasher.update(&id.mined_id().0);
+        if let Some(auth_digest) = id.auth_digest() {
+            hasher.update(&auth_digest.0);
+        }
+        let hash = *hasher.finalize().as_bytes();
+        Self(*hash.first_chunk().expect("a BLAKE3 hash has 32 bytes"))
+    }
+}
+
+/// The hasher of every [`TxHint`], with its context already absorbed.
+static TX_HINT_HASHER: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key("Zakura BPv1 tx-hint-v1"));
+
+/// What a [`TxHint`] says of the pool.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Hinted {
+    /// It names the transaction with this mined id.
+    One(transaction::Hash),
+    /// This many transactions had the same hint at once, less those that left.
+    /// It names none of them.
+    Several(u32),
+}
+
 /// The pool at one moment. Immutable once published.
 #[derive(Clone, Debug)]
 pub struct PoolSnapshot {
@@ -574,6 +620,7 @@ pub struct PoolSnapshot {
     /// A later snapshot shares every partition its changes leave alone, so
     /// publishing one costs the size of the change, not of the pool.
     by_mined_id: SharedMap<transaction::Hash, Arc<VerifiedUnminedTx>>,
+    by_hint: SharedMap<TxHint, Hinted>,
     spent: SharedMap<transparent::OutPoint, ()>,
 }
 
@@ -591,6 +638,7 @@ impl PoolSnapshot {
             last_change,
             dependencies,
             by_mined_id: SharedMap::default(),
+            by_hint: SharedMap::default(),
             spent: SharedMap::default(),
         };
         for tx in transactions {
@@ -658,6 +706,7 @@ impl PoolSnapshot {
                 for outpoint in old.transaction.transaction().spent_outpoints() {
                     self.spent.remove(&outpoint);
                 }
+                self.remove_hint(old.transaction.id().into());
             }
         }
         for (id, now_pooled) in pooled_now {
@@ -673,7 +722,42 @@ impl PoolSnapshot {
         for outpoint in tx.transaction.transaction().spent_outpoints() {
             self.spent.insert(outpoint, ());
         }
-        self.by_mined_id.insert(tx.transaction.id().mined_id(), tx);
+        let id = tx.transaction.id();
+        self.add_hint(id.into(), id.mined_id());
+        self.by_mined_id.insert(id.mined_id(), tx);
+    }
+
+    /// The transaction `mined_id`, whose hint is `hint`, entered the pool.
+    fn add_hint(&mut self, hint: TxHint, mined_id: transaction::Hash) {
+        match self.by_hint.get_mut(&hint) {
+            Some(hinted) => {
+                *hinted = Hinted::Several(match hinted {
+                    Hinted::One(_) => 2,
+                    Hinted::Several(count) => count.saturating_add(1),
+                });
+            }
+            None => {
+                self.by_hint.insert(hint, Hinted::One(mined_id));
+            }
+        }
+    }
+
+    /// A transaction that `hint` stood for left the pool.
+    fn remove_hint(&mut self, hint: TxHint) {
+        match self.by_hint.get_mut(&hint) {
+            Some(Hinted::Several(count)) if *count > 1 => *count -= 1,
+            _ => {
+                self.by_hint.remove(&hint);
+            }
+        }
+    }
+
+    /// The pooled transaction that `hint` names, if it names one alone.
+    pub fn hinted(&self, hint: &TxHint) -> Option<&VerifiedUnminedTx> {
+        match self.by_hint.get(hint)? {
+            Hinted::One(id) => self.transaction(id),
+            Hinted::Several(_) => None,
+        }
     }
 
     /// The transactions, in no particular order.

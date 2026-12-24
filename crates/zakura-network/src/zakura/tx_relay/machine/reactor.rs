@@ -89,6 +89,8 @@ pub(crate) struct Reactor {
     /// session starts or ends, and on the refresh timer, so it is sticky in
     /// between.
     places: HashMap<SessionId, usize>,
+    /// How many times it ranked the sessions.
+    rankings: u64,
     /// Each session's smoothed round-trip time, as its routine last
     /// reported it.
     rtts: HashMap<SessionId, Duration>,
@@ -413,6 +415,12 @@ impl Reactor {
             .enumerate()
             .map(|(place, session)| (*session, place))
             .collect();
+        self.rankings = self.rankings.wrapping_add(1);
+    }
+
+    /// How many times it ranked the sessions.
+    pub(crate) fn rankings(&self) -> u64 {
+        self.rankings
     }
 
     /// `session`'s place in the ranking, from 0.

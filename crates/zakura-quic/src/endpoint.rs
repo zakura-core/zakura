@@ -236,7 +236,13 @@ struct Inner {
     sockets: Vec<SocketHandle>,
 }
 
-/// The private 32 MB experiment can give the endpoint its own I/O driver.
+/// Whether the endpoint gets its own I/O driver. A private build asks for it
+/// with `BONSAI_QUIC_ISOLATE_ENDPOINT=1`, whatever its block size in MB.
+fn isolates_endpoint(private_block_mb: Option<&str>, requested: Option<&std::ffi::OsStr>) -> bool {
+    !cfg!(zakura_sim) && private_block_mb.is_some() && requested == Some(std::ffi::OsStr::new("1"))
+}
+
+/// An endpoint's own I/O driver ([`isolates_endpoint`]).
 /// The last endpoint task releases the sender on return, panic or abort.
 /// The reactor thread then drops its runtime outside any async context.
 pub(crate) struct EndpointReactor {
@@ -360,12 +366,11 @@ impl QuicEndpoint {
             network_changes: counter::AtomicU64::new(0),
             inputs,
         });
-        let reactor = if !cfg!(zakura_sim)
-            && matches!(option_env!("ZAKURA_PRIVATE_BLOCK_MB"), Some("32" | "64" | "128"))
-            && std::any::TypeId::of::<F>() == std::any::TypeId::of::<UdpFactory>()
-            && std::env::var_os("BONSAI_QUIC_ISOLATE_ENDPOINT").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
-        {
+        let reactor = if std::any::TypeId::of::<F>() == std::any::TypeId::of::<UdpFactory>()
+            && isolates_endpoint(
+                option_env!("ZAKURA_PRIVATE_BLOCK_MB"),
+                std::env::var_os("BONSAI_QUIC_ISOLATE_ENDPOINT").as_deref(),
+            ) {
             Some(
                 EndpointReactor::start().map_err(|source| BindError::Socket {
                     addr: bind.addrs[0],
@@ -1612,6 +1617,17 @@ impl Drop for ConnectionSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(zakura_sim))]
+    #[test]
+    fn every_private_block_size_can_isolate_the_endpoint() {
+        let on = Some(std::ffi::OsStr::new("1"));
+        for size in ["4", "32", "128", "256"] {
+            assert!(isolates_endpoint(Some(size), on), "{size} MB");
+            assert!(!isolates_endpoint(Some(size), None));
+        }
+        assert!(!isolates_endpoint(None, on));
+    }
 
     #[cfg(not(zakura_sim))]
     #[tokio::test(flavor = "current_thread")]

@@ -31,13 +31,10 @@ use crate::{
 
 mod backup;
 mod body_spill;
-mod segmented_map;
 pub(crate) use body_spill::{
     BlockShieldedNullifiers, SpillStore, StoredBlockBody, StoredBlockBodyCell,
     NON_FINALIZED_IN_MEMORY_BODY_DEPTH,
 };
-use segmented_map::HeightSegmentedMap;
-
 
 mod chain;
 mod proposal_results;
@@ -929,54 +926,74 @@ impl NonFinalizedState {
     ) -> Result<Arc<Chain>, ValidateContextError> {
         self.check_before_contextual_update(&mut prepared)?;
 
-        let transparent_spend_start = Instant::now();
-        let spends = match cached_spends {
-            Some(spent_utxos) => {
-                let value_balances =
-                    check::utxo::transaction_value_balances(prepared.block.view(), &spent_utxos);
-                Ok((spent_utxos, value_balances))
-            }
-            None => check::utxo::transparent_spend_and_value_balances(
-                &prepared,
-                Some(&new_chain),
-                finalized_state,
-            )
-            .map(|(spent_utxos, value_balances)| (Arc::new(spent_utxos), value_balances)),
+        let check_spends = || {
+            let start = Instant::now();
+            let spends = match cached_spends {
+                Some(spent_utxos) => {
+                    let value_balances = check::utxo::transaction_value_balances(
+                        prepared.block.view(),
+                        &spent_utxos,
+                    );
+                    Ok((spent_utxos, value_balances))
+                }
+                None => check::utxo::transparent_spend_and_value_balances(
+                    &prepared,
+                    Some(&new_chain),
+                    finalized_state,
+                ),
+            };
+            (spends, start.elapsed())
         };
-        contextual_metrics.record_duration(
-            "state.contextual.transparent_spend.duration_seconds",
-            "state.contextual.mined.transparent_spend.duration_seconds",
-            transparent_spend_start.elapsed(),
-        );
-        let (spent_utxos, transaction_value_balances) = spends?;
-
         // Reads from disk
-        let shielded_anchor_start = Instant::now();
-        let shielded_anchors =
-            check::anchors::block_sapling_orchard_ironwood_anchors_refer_to_final_treestates(
+        let check_shielded_anchors = || {
+            let start = Instant::now();
+            let result =
+                check::anchors::block_sapling_orchard_ironwood_anchors_refer_to_final_treestates(
+                    finalized_state,
+                    &new_chain,
+                    &prepared,
+                );
+            (result, start.elapsed())
+        };
+        // Reads from disk
+        let fetch_sprout_treestates = || {
+            let start = Instant::now();
+            let treestates = check::anchors::block_fetch_sprout_final_treestates(
                 finalized_state,
                 &new_chain,
                 &prepared,
             );
+            (treestates, start.elapsed())
+        };
+
+        // Each of these visits every transaction and only reads the parent chain, so run them in
+        // parallel. An invalid spend still takes precedence over an invalid anchor.
+        let (
+            (spends, spends_duration),
+            (
+                (shielded_anchors, shielded_anchors_duration),
+                (sprout_final_treestates, sprout_fetch_duration),
+            ),
+        ) = rayon::join(check_spends, || {
+            rayon::join(check_shielded_anchors, fetch_sprout_treestates)
+        });
+        contextual_metrics.record_duration(
+            "state.contextual.transparent_spend.duration_seconds",
+            "state.contextual.mined.transparent_spend.duration_seconds",
+            spends_duration,
+        );
         contextual_metrics.record_duration(
             "state.contextual.shielded_anchors.duration_seconds",
             "state.contextual.mined.shielded_anchors.duration_seconds",
-            shielded_anchor_start.elapsed(),
-        );
-        shielded_anchors?;
-
-        // Reads from disk
-        let sprout_anchor_fetch_start = Instant::now();
-        let sprout_final_treestates = check::anchors::block_fetch_sprout_final_treestates(
-            finalized_state,
-            &new_chain,
-            &prepared,
+            shielded_anchors_duration,
         );
         contextual_metrics.record_duration(
             "state.contextual.sprout_anchor_fetch.duration_seconds",
             "state.contextual.mined.sprout_anchor_fetch.duration_seconds",
-            sprout_anchor_fetch_start.elapsed(),
+            sprout_fetch_duration,
         );
+        let (spent_utxos, transaction_value_balances) = spends?;
+        shielded_anchors?;
 
         // Quick check that doesn't read from disk
         let contextual_block_start = Instant::now();
@@ -1094,12 +1111,13 @@ impl NonFinalizedState {
 
             // The header commits to its body's authorizing data and to its parent's chain
             // history, and the proposal's header committed to a different block, so this is
-            // checked again for the solved one.
+            // checked again for the solved one. The solved block's verifier supplies the root of its
+            // own authorizing data, as on the ordinary path.
             check::block_commitment_is_valid_for_chain_history(
                 solved.block.clone(),
                 &self.network,
                 &parent_history_tree,
-                None,
+                solved.auth_data_root,
             )?;
 
             let proposal = prepared_chain

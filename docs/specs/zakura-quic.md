@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-18. Version 0.49.
+Status: draft for review, 2026-12-24. Version 0.52.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -145,6 +145,14 @@ Version 0.49 replaces the per-connection memory budget with one node-wide
 memory pool, in which receive credit follows requests and send windows
 follow the congestion window; it changes ADM-12, CTRL-26, CTRL-42, §9.1,
 API-9 and §16, and §17au lists each change.
+Version 0.50 stops sending a waiting receive-window grow on a timer, so an
+almost idle connection sends no MAX_DATA packets; it changes API-10 and §16,
+and §17av lists each change.
+Version 0.51 applies RFC 7661 to `cubic`, so rare losses no longer keep an
+almost idle connection's congestion window small; it changes CTRL-3 and §16,
+and §17aw lists each change.
+Version 0.52 wakes the connection task 1 ms before the pacer's deadline, so a
+paced message arrives sooner; it changes DRV-2, and §17ax lists the change.
 
 ## 0. Conventions
 
@@ -677,7 +685,9 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
   `quinn_proto::Connection`, its timer and every stream's transport state. It
   loops `handle_event`, `handle_timeout`, `poll_transmit` and
   `poll_endpoint_events`, and sends its own datagrams. Pacing comes from
-  `quinn-proto` through `poll_timeout`.
+  `quinn-proto` through `poll_timeout`. **Changed in 0.52.** The task wakes
+  1 ms before a deadline that the pacer set, but no sooner than 0.5 ms from
+  now.
 - **DRV-3.** The endpoint task routes each datagram to its connection over a
   queue bounded at 16 MiB of datagram bytes. When the queue is full, the
   endpoint task MUST drop the datagram and count it, per socket
@@ -1205,7 +1215,7 @@ Rules for every key:
 | --- | --- | --- | --- | --- | --- | --- |
 | CTRL-1 | `recv_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_recv_buffer_size` | The Iroh backend's netwatch value |
 | CTRL-2 | `send_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_send_buffer_size` | The Iroh backend's netwatch value |
-| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). **Changed in 0.39.** `cubic` is `zakura-quic`'s RFC 9438 controller, not `quinn-proto`'s: its congestion-avoidance epoch MUST exclude idle periods (RFC 9438 §5.8): when an ACK batch leaves nothing in flight, the next ACK moves the epoch start forward by the time from draining the path to sending the next acknowledged packet, and one ACK MUST NOT grow the target window past 1.5 × the window (§4.2). `new_reno` stays `quinn-proto`'s. |
+| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). **Changed in 0.39.** `cubic` is `zakura-quic`'s RFC 9438 controller, not `quinn-proto`'s: its congestion-avoidance epoch MUST exclude idle periods (RFC 9438 §5.8): when an ACK batch leaves nothing in flight, the next ACK moves the epoch start forward by the time from draining the path to sending the next acknowledged packet, and one ACK MUST NOT grow the target window past 1.5 × the window (§4.2). **Changed in 0.51.** `cubic` follows RFC 7661 for a rate-limited sender: ACKs grow the window by the standard rules while a round trip within the last max(3 × RTT, 1 s) delivered at least half the window (§4.3), and a window that no round trip validated for 60 s becomes the larger of its half and the initial window (§4.4.3). `new_reno` stays `quinn-proto`'s. |
 | CTRL-4 | `initial_window_bytes` | optional u64 | 524,288 (512 KiB) | 14,720 – 16 MiB | `{Cubic,NewReno}Config::initial_window` | **Changed in 0.37.** Overrides `quinn-proto`'s ~12 KiB default (CTRL-0). Small per-peer BPv1 part bursts (~32–64 KiB for a 2 MiB block) leave CUBIC application-limited and trap fresh connections around 65–96 KiB for tens of minutes; starting at 512 KiB removes cold-start pacing without increasing congestion in 80-node 2 MiB fleet trials. Unset in code (`None`) keeps `quinn-proto`'s controller default. |
 | CTRL-41 | `min_window_bytes` | optional u64 | unset | 14,720 – 16 MiB | `zakura-quic`'s CUBIC | **New in 0.39.** A loss stops reducing the window at this floor. A loss below the floor keeps the current window. Persistent congestion still drops to two datagrams (RFC 9002 §7.6.2). Unset keeps RFC 9002's two-datagram minimum. Startup fails when it is set with `new_reno`. |
 | CTRL-5 | `stream_receive_window_bytes` | u32 | 16 MiB | 64 KiB – 256 MiB | `stream_receive_window` | The Iroh backend's constant |
@@ -1685,10 +1695,11 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   - `quinn-proto` queues a MAX_DATA frame for every grow. The task gives it a
     grow at once only when the grow reaches an eighth of the window, which
     is `quinn-proto`'s own rule for read credit, or when the window
-    `quinn-proto` has is at or below half. A smaller grow waits up to 10 ms
-    (`CREDIT_FLUSH_DELAY`) for more releases, and the task's timer covers the
-    wait. A shrink and a `set_limits` window apply at once. **Changed in
-    0.41.**
+    `quinn-proto` has is at or below half. A smaller grow waits for more
+    releases, with no time limit. It can't stall the peer: the window
+    `quinn-proto` has is then above half, so a peer without credit left bytes
+    to read, and those reads grant more. A shrink and a `set_limits` window
+    apply at once. **Changed in 0.50.**
   - A shrink below the bytes already granted becomes `quinn-proto` debt that
     later reads repay first, so the peer never gains credit while a hold
     covers it.
@@ -1995,7 +2006,7 @@ this release tolerates, and keep each hard change explicit.
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
 | `SendStream::stopped` resolves with the peer's code when the peer stops the stream, and with the close reason when the connection closes | API-5, DRV-9 |
 | Raising the stream limit admits a blocked opener; the load snapshot reports delivered bytes, accepted send bytes, path `cwnd`, open streams and the path; the final sample names the local close cause | API-9, OBS-3 |
-| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window or the 10 ms timer, and a shrink or a new limit applies at once | API-10 |
+| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window, however long that takes, a peer that uses its credit while a grow waits gets more from the reads alone, and a shrink or a new limit applies at once | API-10 |
 | Admission ordering, refuse, ignore, retry, timeout | ADM-1–ADM-7, SEC-3, SEC-4 |
 | Inbound connections and handshakes stop at their share while dials still get the reserved quarter | ADM-3 |
 | The endpoint counts pending handshakes under the acceptor's `pending_group` | ADM-1, ADM-7, API-3 |
@@ -2018,7 +2029,7 @@ this release tolerates, and keep each hard change explicit.
 | Config round trip, defaults, range errors, removed keys, `nat_traversal` error | CTRL-0–CTRL-24, CTRL-41, CTRL-42 |
 | With an unsent low watermark, `quinn-proto` takes the congestion window plus the watermark of a large write, and more once ACKs free room; writers blocked on the send window resume highest priority first | CTRL-40, CTRL-42 |
 | Congestion controller is Zakura's CUBIC when unset | CTRL-3 |
-| CUBIC: an idle gap or sparse sends that drain between them leave the epoch unchanged; one ACK grows the window by at most one datagram and one round trip by at most half; the window regrows past its last maximum without loss; losses respect `min_window_bytes` and persistent congestion drops below it | CTRL-3, CTRL-41 |
+| CUBIC: an idle gap leaves the epoch unchanged, and sparse sends that drain between them add at most one second to it; a burst of half the window or more grows it, and a smaller burst doesn't; a window that went unvalidated for 60 s returns to the initial window from below and halves from above, and a loss restarts the 60 s; one ACK grows the window by at most one datagram and one round trip by at most half; the window regrows past its last maximum without loss; losses respect `min_window_bytes` and persistent congestion drops below it | CTRL-3, CTRL-41 |
 | Initial congestion window defaults to 512 KiB for Cubic and NewReno, obeys explicit overrides, and keeps `quinn-proto`'s default when `None` | CTRL-4 |
 | Stats report the controller, driver and socket counters | OBS-4, OBS-12 |
 | Metrics presence and no per-peer labels | OBS-1, OBS-2 |
@@ -3282,3 +3293,70 @@ Changed:
   floor, so debt that `quinn-proto` already repaid can't stall the peer.
 - **CTRL-42.** The unsent-bytes gate caps at the connection's leased
   send window, which CTRL-7 caps.
+
+## 17av. Changes in version 0.50
+
+A connection task sent each waiting receive-window grow after 10 ms, so a
+connection that read a frame now and then sent a MAX_DATA packet for almost
+every frame. The peer acknowledged that packet, and its loss cut the
+congestion window. With 79 simulated connections that each carried 20 small
+frames per second in both directions, MAX_DATA packets were 20% of the
+datagrams.
+
+Changed:
+
+- **API-10.** A grow smaller than an eighth of the window waits for more
+  releases with no time limit, unless `quinn-proto`'s window is down to half.
+  `CREDIT_FLUSH_DELAY` is gone. Shrinks and new limits still apply at once,
+  so the hold bound is unchanged.
+- **§16.** The API-10 row covers a peer that uses all its credit while a grow
+  waits.
+
+## 17aw. Changes in version 0.51
+
+A connection between blocks carries a few packets per round trip, so almost
+no ACK may grow its window, while every loss cuts the window to 0.7 of its
+size. On an 80-node 32 MB fleet run of 2026-12-23, a connection saw a loss
+every one to ten minutes, and the median window on some nodes was 192 KiB,
+below the 512 KiB initial window. The pacer sends 1.25 windows per round
+trip, so a small window delays a block's first message. RFC 9438 §4.6 names
+this problem and points to RFC 7661.
+
+`quinn-proto` also judges whether the sender is application-limited when an
+ACK arrives. A burst that fits the window has left by then, so its ACKs never
+grew the window, however much of it the burst used.
+
+With a 100 ms round trip and one loss every ten blocks, a simulated 274 KiB
+message took 350 ms after 80 blocks before the change and 141 ms after it. A
+70 KiB message took 82 ms before and 65 ms after.
+
+Changed:
+
+- **CTRL-3.** `cubic` tracks RFC 7661's `pipeACK`, the most bytes
+  acknowledged within one round trip of the last max(3 × RTT, 1 s). While
+  `pipeACK` is at least half the window, ACKs grow the window by CUBIC's
+  rules and count toward its epoch. A window that stays unvalidated for 60 s
+  becomes the larger of its half and the initial window. RFC 7661 allows up
+  to five minutes, which on that fleet rarely passes without a loss. A loss
+  clears both measurements. The reduction on loss stays RFC 9438 §4.6's 0.7,
+  which that section allows, instead of RFC 7661 §4.4.1's.
+- **§16.** The CUBIC row covers both rules.
+
+## 17ax. Changes in version 0.52
+
+`quinn-proto`'s pacer refills a bucket that holds about 2 ms of sending, and
+its deadline is the moment the bucket is full. Tokio rounds a deadline up to
+its next millisecond, and the task may then wait for a worker. The bucket
+gains nothing past its deadline, so a burst went out slower than the pacer's
+1.25 windows per round trip.
+
+Over loopback sockets with a relay that delays each datagram by 50 ms, a 274
+KiB message took 109 ms before the change and 91–94 ms after it, at a 512 KiB
+window. A 70 KiB message took 63 ms before and 60 ms after. Both versions sent
+the 200 datagrams of a 274 KiB message in 25–27 calls. The pacer still decides
+how much each wakeup sends.
+
+Changed:
+
+- **DRV-2.** The task wakes 1 ms before a deadline that the pacer set, but no
+  sooner than 0.5 ms from now.

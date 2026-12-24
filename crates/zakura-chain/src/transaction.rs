@@ -1831,7 +1831,6 @@ impl Transaction {
     }
 
     /// Return the transparent value balance using borrowed UTXOs.
-    #[allow(clippy::unwrap_in_result)]
     fn transparent_value_balance_from_utxos<U>(
         &self,
         utxos: &HashMap<transparent::OutPoint, U>,
@@ -1839,20 +1838,30 @@ impl Transaction {
     where
         U: AsRef<transparent::Utxo>,
     {
+        self.transparent_value_balance_from_input_values(
+            self.inputs()
+                .iter()
+                .map(|input| input.value_from_utxos(utxos))
+                .chain(self.pq_inputs().iter().map(|input| {
+                    utxos
+                        .get(&input.outpoint)
+                        .expect("the caller must supply every spent UTXO")
+                        .as_ref()
+                        .output
+                        .value
+                })),
+        )
+    }
+
+    /// Return the transparent value balance using the value of every input.
+    #[allow(clippy::unwrap_in_result)]
+    fn transparent_value_balance_from_input_values(
+        &self,
+        input_values: impl Iterator<Item = Amount<NonNegative>>,
+    ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
         // PQ coins have no chain value pool of their own: their inputs and outputs count
         // toward the transparent pool, alongside the legacy ones.
-        let input_value = self
-            .inputs()
-            .iter()
-            .map(|input| input.value_from_utxos(utxos))
-            .chain(self.pq_inputs().iter().map(|input| {
-                utxos
-                    .get(&input.outpoint)
-                    .expect("the caller must supply every spent UTXO")
-                    .as_ref()
-                    .output
-                    .value
-            }))
+        let input_value = input_values
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -2246,6 +2255,24 @@ impl Transaction {
         utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
     ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
         self.value_balance_from_utxos(utxos)
+    }
+
+    /// Returns the value balances for this transaction, using the values of the outputs that it
+    /// spends.
+    ///
+    /// `spent_values` must have one value for each of [`Self::spent_outpoints`]. This gives the
+    /// same result as [`Self::value_balance_from_ordered_utxos`], for a caller that already
+    /// looked the outputs up.
+    pub fn value_balance_from_spent_values(
+        &self,
+        spent_values: impl ExactSizeIterator<Item = Amount<NonNegative>>,
+    ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
+        debug_assert_eq!(spent_values.len(), self.spent_outpoints().count());
+        self.transparent_value_balance_from_input_values(spent_values)?
+            + self.sprout_value_balance()?
+            + self.sapling_value_balance()
+            + self.orchard_value_balance()
+            + self.ironwood_value_balance()
     }
 
     fn value_balance_from_utxos<U>(

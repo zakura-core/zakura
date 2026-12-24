@@ -392,12 +392,19 @@ hash bytes.
 
 ```text
 ordinary = 00
-compact  = 01 || entry[tx_count - 1] || leaf_hash[stripes * n]
-entry    = u32(serialized_length) || key[8]
-key      = first_8_bytes(T("tx-key-v1", part_root || id_bytes))
-legacy id_bytes    = 00 || txid[32]
-witnessed id_bytes = 01 || txid[32] || auth_digest[32]
+compact  = 02 || entry[tx_count - 1] || leaf_hash[stripes * n]
+entry    = u32(serialized_length) || hint[8]
+hint     = first_8_bytes(T("tx-hint-v1", id_bytes))
+legacy id_bytes    = txid[32]
+witnessed id_bytes = txid[32] || auth_digest[32]
 ```
+
+A hint depends on its transaction alone, so a node keeps its pool indexed by
+hint and looks up only the block's hints. A hint that also covered the block
+would make every receiver hash its whole pool for every block. The author of two
+transactions can give them one hint with about 2^32 hashes. That only makes
+receivers fetch the parts that carry the transaction, as they do after a double
+spend.
 
 The proposer serializes transactions after the coinbase in block order.
 Lengths exclude the transaction count and the coinbase. Each entry covers
@@ -417,14 +424,14 @@ their tree positions.
    `MAX_BLOCK_BYTES` inclusive. Checked prefix sums MUST end exactly at
    `body_bytes`. Require the leaf tree to reach `part_root` (close-4).
    Compare complete copies, including the extension, for fault attribution.
-   A repeated key is legal.
+   A repeated hint is legal.
 3. Publish admission before announcing any part. A node MAY start one
    independent job per admitted block. Take at most one immutable snapshot
    of the active core pool. Never wait for it, reserve a slot on a hint,
    subscribe to changes or request a transaction. Continue ordinary BPv1
    even if the job never finishes.
-4. Match cached unmined IDs and exact sizes. Skip ambiguous and repeated
-   keys. A missing range excludes only the source slots it intersects.
+4. Look each hint up in the snapshot and match exact sizes. Skip ambiguous
+   and repeated hints. A missing range excludes only the source slots it intersects.
    Serialize unique matches in block order into complete slots. For global
    source number `g`, use index `floor(g/k)*n + g mod k`. Use the real wire
    length, the ordinary zero padding and the sibling path from the admitted
@@ -467,10 +474,10 @@ line and both leaf lines.
 ```text
 coding      020050000000000000000200000000100000010000000100000002000000
 part_root   fc1887df192f9aef6f41206832b15090cdc4aaa3d8b61b88b87e62f16a6a02bd
-mode+entry  01500000003b182e168235ac05
+mode+entry  0250000000b046f513fc28cfd9
 source leaf 69257cec7d8b63afe4a09f7fe4bf840d4d71136c1a2c8a6f9be364b0acbf28db
 parity leaf 450e79496c3cf27c26652a594c0b8b41db3a3c2eaccd0b6e9733e981ac09c7b0
-script      6a23425002bff3c4d5f6950ee82f62a4cdd35288811fa31c27f5695bb854b74b206f60fcc1
+script      6a234250020db0801a1d787a5f4764e87d0108cbedec7f6a1c2575ac30bf60c92eed123cfc
 ```
 
 ### Authenticate parts and reconstruction

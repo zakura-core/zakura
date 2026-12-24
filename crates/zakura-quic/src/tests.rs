@@ -21,6 +21,8 @@ use crate::{
     QuicBindConfig, QuicConfig, QuicEndpoint, SocketBuffers, SocketStats, VarInt,
 };
 
+mod idle_burst;
+
 const ALPN: &[u8] = b"p2p-v2/3";
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 

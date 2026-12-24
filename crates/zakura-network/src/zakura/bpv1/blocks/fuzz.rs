@@ -350,6 +350,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                     missing_parts: (0..8).filter(|part| b & (1 << part) != 0).collect(),
                     _lease: None,
                 },
+                peer_states,
             },
             // Bit 7 completes a local job. Select the body independently to cross results.
             5 if a & 0x80 != 0 => BlockInput::CompactDone {

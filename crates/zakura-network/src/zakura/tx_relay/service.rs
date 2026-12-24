@@ -10,6 +10,9 @@
 //! those an effect reaches, which read their mail first at their next step,
 //! and all of them once the wanted table's ring moved or claims opened up.
 //! See [`Marks`] and [`NodeEffect::reach`](super::machine::NodeEffect::reach).
+//! The routines share the pool's change log through a [`Feed`] behind a lock
+//! of its own: the first to read a publication adds it, and each reads it
+//! from there without the node's lock.
 //! A session that ends hands its unanswered reserve calls and verdicts to
 //! the reactor task, which applies them to the shared state. So all the
 //! rules live in the machines, and this file only moves data.
@@ -39,9 +42,12 @@ use zakura_rt::{
 use super::sim::{Received, SimEffect, SimState, TxRelayEvent, TxRelayObserver};
 use super::{
     machine::{
-        body_lease, peer::Hello, CallId, CloseReason, Granted, HaveRoom, Mail, Marks, Paid,
-        PeerKey, PeerMachine, PoolView, RelayConfig, RelayEffect, SessionId, Shared, Time,
-        Unfunded, Unreserved, Verdict, Violation, WaiterId, WakeInterest, MAX_SERVES, RANK_INTERVAL,
+        body_lease,
+        feed::{Batch, Feed},
+        peer::Hello,
+        CallId, CloseReason, Granted, HaveRoom, Mail, Marks, Paid, PeerKey, PeerMachine, PoolView,
+        RelayConfig, RelayEffect, SessionId, Shared, Time, Unfunded, Unreserved, Verdict,
+        Violation, WaiterId, WakeInterest, MAX_SERVES, RANK_INTERVAL,
     },
     sessions::{LiveSession, TxRelaySessions},
     wire::{
@@ -467,8 +473,10 @@ impl TxRelayService {
         zakura_rt::rand::rng().fill_bytes(&mut key);
         node.shared.reactor.random = u64::from_le_bytes(key);
         let (handoff, handed) = mpsc::unbounded_channel();
+        let feed = Feed::new(node.shared.short_ids.clone());
         let wiring = Wiring {
             node: Arc::new(Mutex::new(node)),
+            feed: Arc::new(Mutex::new(feed)),
             pool,
             peer_tx: PeerTxBytes::new(&memory_pool),
             memory_pool,
@@ -896,6 +904,9 @@ impl PoolView for SnapshotView {
 #[derive(Clone)]
 struct Wiring {
     node: Arc<Mutex<Node>>,
+    /// The pool's change log, as every routine reads it. No routine takes
+    /// the node's lock while it holds this one.
+    feed: Arc<Mutex<Feed>>,
     pool: PoolHandle,
     /// The node's memory pool, whose `Consumer::Tx` funds each fetched body
     /// from its arrival (`02 §7` item 7).
@@ -916,6 +927,17 @@ struct Wiring {
     observer: Option<TxRelayObserver>,
 }
 
+/// What a routine reads of the pool at once.
+struct PoolRead {
+    /// The pool's newest publication.
+    snapshot: Arc<PoolSnapshot>,
+    /// The changes up to it since the routine's last read, or `None` if the
+    /// routine has no place in the log.
+    batches: Option<Vec<Arc<Batch>>>,
+    /// The refusals this read added to the feed, which it applies.
+    refused: Vec<UnminedTxId>,
+}
+
 /// One session's routine. See the module docs.
 struct Routine {
     machine: PeerMachine,
@@ -932,9 +954,11 @@ struct Routine {
     /// reports to the ranking once a [`RANK_INTERVAL`], from `rtt_due` on.
     rtt: Option<zakura_quic::RttReader>,
     rtt_due: Instant,
-    /// An idle session must let the publisher update the indexes in place.
-    view: std::sync::Weak<PoolSnapshot>,
+    /// Whether the pool was on when it last read it.
     pool_active: bool,
+    /// How far it read the pool's change log, once it has read the pool. It
+    /// holds no snapshot between steps, so the publisher can update the
+    /// indexes in place.
     cursor: Option<ChangeSeq>,
     /// Whether the core behind the pool is still running.
     pool_open: bool,
@@ -1020,7 +1044,6 @@ impl Routine {
             cancel,
             rtt,
             rtt_due: Instant::now(),
-            view: std::sync::Weak::new(),
             pool_active: false,
             cursor: None,
             pool_open: true,
@@ -1064,7 +1087,12 @@ impl Routine {
             let sleep = time::sleep(Duration::ZERO);
         }
         while !self.machine.is_ended() {
-            match self.next_wake() {
+            // Until then the pool's publications wait, and the next read
+            // takes them together.
+            let reads_from = Some(self.wiring.base + self.machine.reads_from())
+                .filter(|at| *at > Instant::now());
+            let reads_again = reads_from.filter(|_| self.pool_open);
+            match self.next_wake().into_iter().chain(reads_again).min() {
                 Some(deadline) if sleep_deadline != Some(deadline) => {
                     sleep.as_mut().reset(deadline);
                     sleep_deadline = Some(deadline);
@@ -1089,7 +1117,7 @@ impl Routine {
                 Some(result) = self.calls.next(), if !self.calls.is_empty() => {
                     self.pool_result(result);
                 }
-                changed = reader.snapshot_changed(), if self.pool_open => {
+                changed = reader.snapshot_changed(), if self.pool_open && reads_from.is_none() => {
                     if changed {
                         self.read_pool();
                     } else {
@@ -1103,7 +1131,9 @@ impl Routine {
                 }
                 () = &mut sleep, if sleep_deadline.is_some() => {
                     sleep_deadline = None;
-                    self.tick();
+                    if self.next_wake().is_some_and(|at| at <= Instant::now()) {
+                        self.tick();
+                    }
                 }
             }
             self.after_step();
@@ -1333,7 +1363,19 @@ impl Routine {
                     .into_iter()
                     .map(|(id, size, _fee)| (id, size))
                     .collect();
-                self.step(|machine, shared, pool, now| machine.have(shared, pool, &entries, now));
+                let view = self.current_view();
+                match self.machine.hear(&view, entries) {
+                    None => self.step(PeerMachine::credit_overrun),
+                    Some(wanted) if wanted.is_empty() => {
+                        if let Some(add) = self.machine.grant(self.now()) {
+                            let session = self.machine.session();
+                            self.effect(RelayEffect::Credit { session, add });
+                        }
+                    }
+                    Some(wanted) => self.step(|machine, shared, pool, now| {
+                        machine.have(shared, pool, &wanted, now);
+                    }),
+                }
             }
             TxRelayMessage::GetTxs(id) => {
                 // The writer reports an answer it started before handing it
@@ -1345,6 +1387,10 @@ impl Routine {
                 self.step(|machine, shared, pool, now| machine.get_txs(shared, pool, id, now));
             }
             TxRelayMessage::NotFound(id) => {
+                // The machine may announce the id now, and counts the advert
+                // delay from the admission, which this session may not have
+                // read yet.
+                self.read_pool();
                 self.step(|machine, shared, pool, now| machine.not_found(shared, pool, id, now));
             }
             TxRelayMessage::Tx { id, body } => {
@@ -1507,12 +1553,15 @@ impl Routine {
         }
     }
 
-    /// When the publisher replaces or mutates the snapshot, catch up with
-    /// its log before using the new indexes for another input.
+    /// The pool's newest publication, for one step. This session's place in
+    /// the log can be behind it. A session that has not read the pool, or a
+    /// pool that turned on or off since, reads it first.
     fn current_view(&mut self) -> SnapshotView {
-        match self.view.upgrade() {
-            Some(snapshot) => SnapshotView(snapshot),
-            None => self.read_pool(),
+        match self.wiring.pool.snapshot() {
+            Some(snapshot) if self.cursor.is_some() && snapshot.active == self.pool_active => {
+                SnapshotView(snapshot)
+            }
+            _ => self.read_pool(),
         }
     }
 
@@ -1520,43 +1569,68 @@ impl Routine {
     /// every change after this routine's place, or the whole pool when it
     /// has no place in the log.
     fn read_pool(&mut self) -> SnapshotView {
-        let initial = self.cursor.is_none();
-        let view = match self.cursor {
-            Some(cursor) => self.wiring.pool.view(cursor),
-            None => self.wiring.pool.snapshot().map(|snapshot| PortView {
-                snapshot,
-                changes: ChangesSince::Resync,
-            }),
-        };
-        let Some(view) = view else {
+        let Some(read) = self.read_feed() else {
             return SnapshotView::empty();
         };
-        let activated = !self.pool_active && view.snapshot.active;
-        self.cursor = Some(view.snapshot.last_change);
-        self.pool_active = view.snapshot.active;
-        self.view = Arc::downgrade(&view.snapshot);
-        let snapshot = SnapshotView(view.snapshot);
-        match view.changes {
-            ChangesSince::Entries(entries) => {
-                let changes: Vec<(u64, _)> = entries
-                    .into_iter()
-                    .map(|entry| (entry.seq.0, entry.change))
-                    .collect();
+        let snapshot = SnapshotView(read.snapshot);
+        let (batches, refused) = (read.batches, read.refused);
+        let initial = self.cursor.is_none();
+        let activated = !self.pool_active && snapshot.live();
+        self.cursor = Some(snapshot.0.last_change);
+        self.pool_active = snapshot.live();
+        match batches {
+            Some(batches) => {
                 self.step_with_view(snapshot.clone(), |machine, shared, pool, now| {
-                    let read = shared.log(changes, now);
-                    machine.pool_changed(shared, pool, &read, activated, now);
+                    shared.refused(&refused, now);
+                    machine.pool_changed(shared, pool, activated, now);
                 });
+                let now = self.now();
+                for advert in self.machine.read_log(snapshot.live(), &batches, now) {
+                    self.effect(advert);
+                }
             }
-            ChangesSince::Resync => {
+            None => {
                 if !initial {
                     metrics::counter!("zakura.p2p.tx_relay.pool_resyncs").increment(1);
                 }
                 self.step_with_view(snapshot.clone(), |machine, shared, pool, now| {
+                    shared.refused(&refused, now);
                     machine.pool_resynced(shared, pool, activated, now);
                 });
             }
         }
         snapshot
+    }
+
+    /// Brings the feed up to the pool's newest publication and reads it from
+    /// this routine's place. `None` until the core has published.
+    fn read_feed(&self) -> Option<PoolRead> {
+        let mut feed = self.wiring.feed.lock().expect("the feed is never poisoned");
+        let pool = &self.wiring.pool;
+        let PortView { snapshot, changes } = match feed.end() {
+            Some(end) => pool.view(ChangeSeq(end))?,
+            None => PortView {
+                snapshot: pool.snapshot()?,
+                changes: ChangesSince::Resync,
+            },
+        };
+        let end = snapshot.last_change.0;
+        let refused = match changes {
+            ChangesSince::Entries(entries) => {
+                let changes = entries.into_iter().map(|entry| (entry.seq.0, entry.change));
+                feed.push(changes, end, self.now(), |id| size_in(&snapshot, *id))
+            }
+            ChangesSince::Resync => {
+                feed.restart(end);
+                Vec::new()
+            }
+        };
+        let batches = self.cursor.and_then(|cursor| feed.since(cursor.0));
+        Some(PoolRead {
+            snapshot,
+            batches,
+            refused,
+        })
     }
 
     /// The core is gone. Its receiver stays ready, so this routine stops
@@ -1842,6 +1916,9 @@ impl Routine {
     /// so while it waits, new announcements join the frame, and a session
     /// batches only under load.
     fn flush_adverts(&mut self) {
+        if !self.machine.wants_have() {
+            return;
+        }
         let view = self.current_view();
         loop {
             // One instant for the check, the machine's decision and the
@@ -1988,10 +2065,10 @@ fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Wakes {
     wakes.openings = targets.openings;
     if targets.any() {
         for (&session, handle) in &node.sessions {
-            if Some(session) == stepped || handle.interest == WakeInterest::Idle {
+            if Some(session) == stepped {
                 continue;
             }
-            if targets.openings != 0 {
+            if targets.openings != 0 && handle.interest != WakeInterest::Idle {
                 wakes.pending += 1;
                 wakes.ready += u64::from(handle.interest == WakeInterest::Ready);
             }

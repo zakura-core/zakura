@@ -66,7 +66,7 @@ use zakura_quic::NodeId;
 use zakura_rt::{collections::HashSet, time::Instant};
 
 use super::{
-    chain::{block_of, build_v6_tx, committed_coinbase, regtest_nu7},
+    chain::{block_of, build_v6_tx, committed_coinbase, name_pool, regtest_nu7},
     fuzz_node,
     quality::{hit_block_step, hit_peer_step, proposer_input_name, Reached},
     FuzzBytes,
@@ -580,7 +580,14 @@ impl Mesh {
                 parts,
             } => {
                 if let Some(body) = body.filter(|_| !local_failure) {
-                    self.step_table(node, BlockInput::PoolBodyFound { work_id, body });
+                    self.step_table(
+                        node,
+                        BlockInput::PoolBodyFound {
+                            work_id,
+                            body,
+                            peer_states: self.peer_states(node),
+                        },
+                    );
                 }
                 self.step_table(
                     node,
@@ -1305,6 +1312,7 @@ impl Mesh {
                     block_id,
                     seeds,
                     copies,
+                    hold,
                 } => {
                     let Some(to) = self.index_of(&peer) else {
                         continue;
@@ -1323,6 +1331,7 @@ impl Mesh {
                             block_id,
                             seeds,
                             copies,
+                            hold,
                         }),
                     );
                 }
@@ -1713,7 +1722,7 @@ impl Mesh {
                     .step_by(node.max(1))
                     .map(UnminedTx::from)
                     .collect::<Vec<_>>();
-                let matches = compact.lookup(&coding, &part_root, pool.iter());
+                let matches = compact.lookup(&coding, name_pool(&pool));
                 Job::Compact {
                     work_id,
                     body: compact.body(&coding, &matches, None),

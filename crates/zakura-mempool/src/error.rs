@@ -67,7 +67,7 @@ pub enum MempoolError<E> {
     /// The mempool crawler should discover this transaction later.
     /// If it is mined into a block, it will be downloaded by the syncer, or the inbound block downloader.
     ///
-    /// The queue's capacity is `MAX_INBOUND_CONCURRENCY`.
+    /// The queue's capacity is [`MAX_PENDING`](zakura_node_services::mempool::port::MAX_PENDING).
     #[error("transaction dropped because the queue is full")]
     FullQueue,
 

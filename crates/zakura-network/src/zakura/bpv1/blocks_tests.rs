@@ -4855,7 +4855,13 @@ fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
         let stripe = |index: u32| coding.split_index(index).unwrap().0;
         let peers: Vec<NodeId> = (2..5).map(node_id).collect();
         let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
-        let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
+        let outputs = queue_seeds(
+            block::Hash([0x5A; 32]),
+            &coding,
+            &plan,
+            &encoded.parts,
+            |_| Duration::ZERO,
+        );
         let mut multi_stripe = [0u32; 2];
         for (output, (peer, planned)) in outputs.iter().zip(by_peer(&plan.covering)) {
             let ProposerOutput::QueueSeeds {
@@ -4931,7 +4937,13 @@ fn queue_seeds_puts_parity_after_every_source_seed() {
         ],
         ..SeedPlan::default()
     };
-    let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
+    let outputs = queue_seeds(
+        block::Hash([0x5A; 32]),
+        &coding,
+        &plan,
+        &encoded.parts,
+        |_| Duration::ZERO,
+    );
     let [ProposerOutput::QueueSeeds { seeds, .. }] = outputs.as_slice() else {
         unreachable!("one neighbour gets one QueueSeeds");
     };
@@ -9186,7 +9198,8 @@ fn compact_pull_wait_ends_on_miss_or_timeout() {
         let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
         let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
         env.compact = Some(super::compact::Compact(
-            vec![1; super::compact::Compact::size(&encoded.coding).unwrap()].into(),
+            vec![super::compact::MODE; super::compact::Compact::size(&encoded.coding).unwrap()]
+                .into(),
         ));
         let step = admit_meta(&mut table, now, env, 1, &[]);
         let work_id = step

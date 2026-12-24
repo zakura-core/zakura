@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    super::{sum_balance_changes, Chain, FINALIZED_PARTITIONS_PER_ROOT},
+    super::{sum_balance_changes, Chain},
     AddressBlockTransfers, AddressKey,
 };
 
@@ -95,26 +95,21 @@ fn assert_push_panics(chain: Chain, block: ContextuallyVerifiedBlock, expected: 
 }
 
 #[test]
-fn finalized_entries_can_be_replaced_before_they_are_swept() {
+fn finalized_entries_can_be_replaced_while_a_merged_layer_holds_them() {
     let (chain, template) = chain_and_template(false);
-    let (root, contextual) = child_with_spends(&template, 0, 300);
+    let (root, contextual) = child_with_spends(&template, 0, 1);
     let chain = push(chain, contextual);
-    let (tip, contextual) = child_with_spends(&root, 1_000, 0);
+    let (child, contextual) = child_with_spends(&root, 1_000, 1);
+    let chain = push(chain, contextual);
+    let (tip, contextual) = child_with_spends(&child, 2_000, 1);
     let mut chain = push(chain, contextual);
+    // Merges the four blocks, so finalizing two of them can't free their entries.
+    chain.build_deferred_indexes();
     chain.pop_root();
     chain.pop_root();
 
-    let (seed, transaction) = root
-        .transactions
-        .iter()
-        .skip(1)
-        .enumerate()
-        .find(|(seed, tx)| {
-            let outpoint = finalized_output(u32::try_from(*seed).unwrap()).0;
-            chain.tx_loc_by_hash.get(&tx.hash()).is_some()
-                && chain.spent_utxos.get(&outpoint).is_some()
-        })
-        .expect("most finalized entries are still waiting for a sweep");
+    let transaction = &root.transactions[1];
+    let (outpoint, output) = finalized_output(0);
     let mut block = tip.make_fake_child();
     Arc::make_mut(&mut block)
         .transactions
@@ -122,12 +117,12 @@ fn finalized_entries_can_be_replaced_before_they_are_swept() {
     let contextual = ContextuallyVerifiedBlock::with_block_and_spent_utxos(
         &Network::Mainnet,
         block.prepare(),
-        HashMap::from([finalized_output(u32::try_from(seed).unwrap())]),
+        HashMap::from([(outpoint, output)]),
     )
     .expect("the repeated transaction preserves value");
     let height = contextual.height;
     // Exercise only the index backstop: full validation would reject spending an
-    // already-finalized output, but finalized index residue must allow replacement.
+    // already-finalized output, but its hidden index entry must allow replacement.
     let chain = push(chain, contextual);
     assert_eq!(
         chain
@@ -136,9 +131,7 @@ fn finalized_entries_can_be_replaced_before_they_are_swept() {
             .height,
         height
     );
-    assert!(chain
-        .spent_utxo(&finalized_output(u32::try_from(seed).unwrap()).0)
-        .is_some());
+    assert!(chain.spent_utxo(&outpoint).is_some());
 }
 
 #[test]
@@ -627,71 +620,42 @@ fn chains_share_block_indexes_and_finalizing_drops_the_root_index() {
 }
 
 #[test]
-fn finalized_entries_are_hidden_then_swept() {
+fn finalized_and_reverted_entries_leave_only_the_changed_chain() {
     let (chain, template) = chain_and_template(false);
-    let (root, contextual) = child_with_spends(&template, 0, 300);
-    let mut chain = push(chain, contextual);
-    chain.pop_root();
-    let mut parent = root.clone();
-    // Enough blocks to finalize the spending block, then sweep every partition.
-    let sweeps = PARTITIONS.div_ceil(FINALIZED_PARTITIONS_PER_ROOT);
-    for _ in 0..=sweeps {
-        let child = parent.make_fake_child();
-        chain = push(chain, child.clone().prepare().test_with_zero_spent_utxos());
-        parent = child;
+    let (first, contextual) = child_with_spends(&template, 0, 300);
+    let chain = push(chain, contextual);
+    let (second, contextual) = child_with_spends(&first, 1_000, 300);
+    let chain = push(chain, contextual);
+
+    let has_block = |chain: &Chain, block: &Block, first_seed: u32| {
+        let spent = finalized_output(first_seed).0;
+        let transaction = block.transactions[1].hash();
+        let found = chain.contains_transaction(&transaction);
+        assert_eq!(chain.spent_utxo(&spent).is_some(), found);
+        assert_eq!(chain.transaction(transaction).is_some(), found);
+        assert_eq!(chain.transaction_location(&transaction).is_some(), found);
+        found
+    };
+
+    // Merging must not bring the removed blocks back.
+    for merge in [false, true] {
+        let mut finalized = chain.clone();
+        // The template, then the first spending block.
+        finalized.pop_root();
+        finalized.pop_root();
+        let mut reverted = chain.clone();
+        reverted.pop_tip();
+        if merge {
+            finalized.build_deferred_indexes();
+            reverted.build_deferred_indexes();
+        }
+        assert!(!has_block(&finalized, &first, 0));
+        assert!(has_block(&finalized, &second, 1_000));
+        assert!(has_block(&reverted, &first, 0));
+        assert!(!has_block(&reverted, &second, 1_000));
     }
-
-    let spent = finalized_output(0).0;
-    let spending = root.transactions[1].hash();
-    assert!(chain.spent_utxo(&spent).is_some());
-    assert!(chain.contains_transaction(&spending));
-
-    chain.pop_root();
-    assert!(chain.spent_utxo(&spent).is_none());
-    assert!(chain.transaction_location(&spending).is_none());
-    assert!(!chain.contains_transaction(&spending));
-    assert!(chain.transaction(spending).is_none());
-    // Most of the finalized spends wait for a later sweep.
-    assert!(chain.spent_utxos.len() > 200);
-
-    for _ in 1..sweeps {
-        chain.pop_root();
-    }
-    assert_eq!(chain.spent_utxos.len(), 0);
-    assert!(root
-        .transactions
-        .iter()
-        .all(|transaction| chain.tx_loc_by_hash.get(&transaction.hash()).is_none()));
-}
-
-#[test]
-fn finalizing_copies_only_the_swept_partitions_of_a_shared_chain() {
-    let (chain, template) = chain_and_template(false);
-    // Enough spends to put the root's entries in every partition.
-    let (root, contextual) = child_with_spends(&template, 0, 4_000);
-    let mut chain = push(chain, contextual);
-    chain.pop_root();
-    let (_, contextual) = child_with_spends(&root, 10_000, 1);
-    let mut chain = push(chain, contextual);
-
-    let snapshot = chain.clone();
-    assert_eq!(
-        chain.spent_utxos.shared_partitions(&snapshot.spent_utxos),
-        PARTITIONS
-    );
-    chain.pop_root();
-
-    let copied = FINALIZED_PARTITIONS_PER_ROOT;
-    assert_eq!(
-        chain.spent_utxos.shared_partitions(&snapshot.spent_utxos),
-        PARTITIONS - copied
-    );
-    assert_eq!(
-        chain
-            .tx_loc_by_hash
-            .shared_partitions(&snapshot.tx_loc_by_hash),
-        PARTITIONS - copied
-    );
+    assert!(has_block(&chain, &first, 0));
+    assert!(has_block(&chain, &second, 1_000));
 }
 
 #[test]

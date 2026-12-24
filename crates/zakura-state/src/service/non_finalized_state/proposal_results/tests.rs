@@ -378,7 +378,7 @@ fn a_repeated_proposal_preserves_the_cached_result_when_its_spend_check_fails() 
         .commit_block(child.clone().prepare(), &finalized)
         .expect("the first proposal is valid and records its spent output");
 
-    // Hide the output only from the repeated proposal's parent snapshot to force
+    // Hide the outputs only from the repeated proposal's parent snapshot to force
     // a lookup failure. The writer retains the valid parent and cached result.
     // This makes cache preservation observable without relying on thread timing.
     let mut proposal_chain = state
@@ -386,7 +386,7 @@ fn a_repeated_proposal_preserves_the_cached_result_when_its_spend_check_fails() 
         .expect("the parent is present")
         .as_ref()
         .clone();
-    proposal_chain.tx_loc_by_hash.remove(&outpoint.hash);
+    proposal_chain.tx_loc_by_hash = Default::default();
     let result = proposal_state.validate_and_commit(
         Arc::new(proposal_chain),
         child.clone().prepare(),

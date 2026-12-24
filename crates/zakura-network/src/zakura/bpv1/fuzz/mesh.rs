@@ -57,10 +57,10 @@ use std::{
 };
 
 use zakura_chain::{
-    block::{self, Header, Height},
+    block::{self, Block, Header, Height},
     parameters::Network,
     serialization::{ZcashDeserialize, ZcashSerialize},
-    transaction::Transaction,
+    transaction::{Transaction, UnminedTx},
 };
 use zakura_quic::NodeId;
 use zakura_rt::{collections::HashSet, time::Instant};
@@ -73,10 +73,10 @@ use super::{
 };
 use crate::zakura::{
     bpv1::{
-        assemble::assemble_block,
+        assemble::{assemble_block, assemble_from_pool},
         blocks::{
             BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult, MetaEnvelope,
-            PartProofKey, PullPeerState, VerifierVerdict, WorkId,
+            PartProofKey, PoolBlock, PullPeerState, VerifierVerdict, WorkId,
         },
         codec::{decode_and_check_stripe, encode_body, CoderPool, EncodedBody, COLUMNS},
         commitment::coinbase_paths,
@@ -183,6 +183,8 @@ struct Session {
 enum Job {
     Compact {
         work_id: WorkId,
+        /// The block, if the node's pool held its whole body.
+        block: Option<PoolBlock>,
         parts: Vec<crate::zakura::bpv1::VerifiedPart>,
     },
     Header {
@@ -213,6 +215,11 @@ enum Job {
         coinbase_bytes: Vec<u8>,
         coding: Coding,
         stripe_sources: Vec<Vec<Arc<[u8]>>>,
+    },
+    VerifyPoolBlock {
+        work_id: WorkId,
+        block_id: block::Hash,
+        block: PoolBlock,
     },
     Proof {
         peer: usize,
@@ -562,7 +569,14 @@ impl Mesh {
         }
         let job = jobs.remove(usize::from(b) % jobs.len());
         match job {
-            Job::Compact { work_id, parts } => {
+            Job::Compact {
+                work_id,
+                block,
+                parts,
+            } => {
+                if let Some(block) = block.filter(|_| !local_failure) {
+                    self.step_table(node, BlockInput::PoolBlockFound { work_id, block });
+                }
                 self.step_table(
                     node,
                     BlockInput::CompactDone {
@@ -665,6 +679,23 @@ impl Mesh {
                 &stripe_sources,
                 local_failure,
             ),
+            Job::VerifyPoolBlock {
+                work_id,
+                block_id,
+                block,
+            } => {
+                let raw = Block {
+                    header: Arc::new(block.header),
+                    transactions: block
+                        .transactions
+                        .into_iter()
+                        .map(UnminedTx::into_transaction)
+                        .collect(),
+                }
+                .zcash_serialize_to_vec()
+                .expect("a block built from the pool serializes");
+                self.finish_verify(node, work_id, block_id, Some(raw), local_failure);
+            }
             Job::Proof {
                 peer,
                 session_gen,
@@ -756,9 +787,26 @@ impl Mesh {
                     stripe_sources,
                 )
                 .ok()
-            });
-        let verdict = match assembled {
-            Some((raw, _)) => {
+            })
+            .map(|(raw, _)| raw);
+        if assembled.is_some() {
+            self.step_table(node, BlockInput::BlockAssembled { work_id, block_id });
+        }
+        self.finish_verify(node, work_id, block_id, assembled, local_failure);
+    }
+
+    /// Answers the verdict on the block that serializes to `raw`, or on a body
+    /// that did not assemble.
+    fn finish_verify(
+        &mut self,
+        node: usize,
+        work_id: WorkId,
+        block_id: block::Hash,
+        raw: Option<Vec<u8>>,
+        local_failure: bool,
+    ) {
+        let verdict = match raw {
+            Some(raw) => {
                 let solved = self
                     .solved
                     .iter()
@@ -770,7 +818,6 @@ impl Mesh {
                     raw == solved.raw,
                     "{MESH}: bpv1-42 node {node} assembled another body for {block_id:?}"
                 );
-                self.step_table(node, BlockInput::BlockAssembled { work_id, block_id });
                 if local_failure {
                     VerifierVerdict::LocalCapacity
                 } else {
@@ -1636,6 +1683,8 @@ impl Mesh {
             },
             BlockOutput::StartCompact {
                 work_id,
+                header_bytes,
+                coinbase_bytes,
                 coding,
                 part_root,
                 compact,
@@ -1645,11 +1694,15 @@ impl Mesh {
                     .iter()
                     .flat_map(|block| block.txs.iter())
                     .step_by(node.max(1))
-                    .map(zakura_chain::transaction::UnminedTx::from)
+                    .map(UnminedTx::from)
                     .collect::<Vec<_>>();
                 let matches = compact.lookup(&coding, &part_root, pool.iter());
+                let block = compact.body(&coding, &matches).and_then(|body| {
+                    assemble_from_pool(&self.profile, &header_bytes, &coding, &coinbase_bytes, body)
+                });
                 Job::Compact {
                     work_id,
+                    block,
                     parts: compact.rebuild(&coding, &part_root, matches),
                 }
             }
@@ -1683,6 +1736,15 @@ impl Mesh {
                 coinbase_bytes,
                 coding,
                 stripe_sources,
+            },
+            BlockOutput::VerifyPoolBlock {
+                work_id,
+                block_id,
+                block,
+            } => Job::VerifyPoolBlock {
+                work_id,
+                block_id,
+                block,
             },
             BlockOutput::ClosePeer {
                 peer,

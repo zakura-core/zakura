@@ -8,9 +8,12 @@
 //! It holds values only: no locks, channels, tasks, or I/O handles. In
 //! production the IO layer wraps `BlockTable` in a short non-awaited `Mutex`.
 
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
 
-use zakura_chain::block;
+use zakura_chain::{
+    block::{self, Header},
+    transaction::UnminedTx,
+};
 use zakura_node_services::body_claims::Bpv1Window;
 use zakura_quic::NodeId;
 use zakura_rt::{
@@ -448,6 +451,23 @@ pub struct PullPeerState {
     pub window_remaining: u32,
 }
 
+/// A block whose transactions after the coinbase come from the local pool.
+#[derive(Clone)]
+pub struct PoolBlock {
+    /// The admitted header.
+    pub header: Header,
+    /// Every transaction in block order, the committed coinbase first.
+    pub transactions: Vec<UnminedTx>,
+}
+
+impl fmt::Debug for PoolBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolBlock")
+            .field("transactions", &self.transactions.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Synchronous input to [`BlockTable::step`].
 #[derive(Clone, Debug)]
 pub enum BlockInput {
@@ -620,13 +640,13 @@ pub enum BlockInput {
         /// Snapshot of live peers' pull capacities for immediate re-plan.
         peer_states: Vec<PullPeerState>,
     },
-    /// The pool did not hold a block's whole body, so its compact worker
-    /// submitted nothing to the verifier.
-    DirectSkipped {
+    /// A compact worker found a block's whole body in the pool. The worker
+    /// still rebuilds the parts and sends [`Self::CompactDone`].
+    PoolBlockFound {
         /// Admission that dispatched the compact job.
         work_id: WorkId,
-        /// Target block.
-        block_id: block::Hash,
+        /// The block, whose body matches the authenticated hints.
+        block: PoolBlock,
     },
     /// A compact worker finished or skipped one snapshot.
     CompactDone {
@@ -868,14 +888,11 @@ pub enum BlockOutput {
     },
     /// Try one pool snapshot after publishing admission.
     ///
-    /// A pool that holds the whole body submits the block to the verifier under
-    /// `work_id` before it rebuilds the parts. Otherwise the worker answers with
-    /// [`BlockInput::DirectSkipped`].
+    /// The worker answers with [`BlockInput::PoolBlockFound`] if the pool holds
+    /// the whole body, and always with [`BlockInput::CompactDone`] after that.
     StartCompact {
         /// Admission that owns this work.
         work_id: WorkId,
-        /// Block hash.
-        block_id: block::Hash,
         /// Serialized header bytes.
         header_bytes: Vec<u8>,
         /// Serialized coinbase bytes.
@@ -886,6 +903,15 @@ pub enum BlockOutput {
         part_root: [u8; 32],
         /// Authenticated hints.
         compact: super::compact::Compact,
+    },
+    /// Submit a block that the pool held whole, before its parts are here.
+    VerifyPoolBlock {
+        /// Work identity, answered by [`BlockInput::VerifierVerdict`].
+        work_id: WorkId,
+        /// Block hash.
+        block_id: block::Hash,
+        /// The block.
+        block: PoolBlock,
     },
     /// Decode a stripe or re-check its encoding on a worker (`bpv1-41`, `decision-10`).
     ///
@@ -1971,11 +1997,12 @@ struct ActiveBlock {
     /// Work id of the submission in flight. `None` while `Verifying` means a
     /// retryable verdict parked the assembled block until its parent commits
     /// (`bpv1-84`). A block that is still `Collecting` has one only while the
-    /// compact worker looks up or verifies the body from the pool.
+    /// verifier holds the block that the pool gave.
     verify_work_id: Option<WorkId>,
-    /// Whether the submission in flight takes its body from the pool, not from
-    /// the parts. Its failure says nothing about the parts, which then decide.
-    direct: bool,
+    /// Whether the submission in flight is the pool's block, not one assembled
+    /// from the parts. Its failure says nothing about the parts, which then
+    /// decide.
+    from_pool: bool,
     /// Monotonic verification deadline, set at the first submission
     /// (`bpv1-82`).
     verify_deadline: Option<Instant>,
@@ -2038,7 +2065,7 @@ impl ActiveBlock {
             done_peers: HashSet::new(),
             retired_sessions: HashSet::new(),
             verify_work_id: None,
-            direct: false,
+            from_pool: false,
             verify_deadline: None,
             parent_hash: None,
             body_claimed: false,
@@ -2825,8 +2852,8 @@ impl BlockTable {
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
                 self.plan_freed(now, peer, own, &peer_states, step);
             }
-            BlockInput::DirectSkipped { work_id, block_id } => {
-                self.handle_direct_skipped(work_id, block_id, step);
+            BlockInput::PoolBlockFound { work_id, block } => {
+                self.submit_pool_block(work_id, block, step);
             }
             BlockInput::CompactDone {
                 work_id,
@@ -4702,11 +4729,8 @@ impl BlockTable {
         let work_id = alloc_work_id(&mut self.next_work_id);
         self.compact_jobs.insert(work_id, (block_id, charge));
         block.compact_work = Some(work_id);
-        block.verify_work_id = Some(work_id);
-        block.direct = true;
         step.outputs.push(BlockOutput::StartCompact {
             work_id,
-            block_id,
             header_bytes: block.meta.header_bytes.clone(),
             coinbase_bytes: block.meta.binding.coinbase.clone(),
             coding,
@@ -4758,22 +4782,28 @@ impl BlockTable {
             if !matches!(block.phase, BlockPhase::Collecting | BlockPhase::Done)
                 || part.part_root() != block.meta.part_root
                 || slot >= coding.k
-                || st.held_count >= coding.k
+                || !st.collecting()
                 || st.has(slot, coding.k)
             {
                 continue;
             }
             room -= charge;
-            self.handle_insert_part(now, block_id, part, Delivery::Local { charge }, step);
+            self.store_part(now, block_id, part, Delivery::Local { charge }, step);
         }
+        // Start the jobs only now, so a stripe whose sources are all here needs no decode for
+        // the parity parts that peers pushed in the meantime.
+        for stripe in 0..coding.stripes {
+            self.start_stripe_job(now, block_id, stripe, step);
+        }
+        self.maybe_assemble_and_verify(now, block_id, step);
         tracing::info!(%block_id, installed = (before - room) / charge, stripes = coding.stripes, "compact_install");
         // A complete miss still needs to restart every deferred stripe.
         let stripes: Vec<_> = (0..coding.stripes).collect();
         self.plan_stripes(now, block_id, &stripes, peer_states, step);
     }
 
-    /// Stores a delivered part. Returns the part's stripe when it still
-    /// needs parts, to plan again.
+    /// Stores a delivered part and goes on with its block. Returns the part's
+    /// stripe when it still needs parts, to plan again.
     fn handle_insert_part(
         &mut self,
         now: Instant,
@@ -4782,152 +4812,175 @@ impl BlockTable {
         delivery: Delivery,
         step: &mut BlockStep,
     ) -> Option<u32> {
-        let index = part.index();
-        let mut replan_stripe: Option<u32> = None;
-
-        {
-            let block = self.blocks.get_mut(&block_id)?;
-            // 03 §4: every peer part is charged before proof. Removing the charge
-            // here releases it on every early return; storing the part keeps it.
-            let charge = match delivery {
-                Delivery::Peer {
-                    from_peer,
-                    session_gen,
-                    ..
-                } => block.take_charge((index, from_peer, session_gen))?.0,
-                Delivery::Local { charge } => charge,
-            };
-            if matches!(block.phase, BlockPhase::Retired | BlockPhase::Fallback) {
-                return None;
-            }
-            // Defense-in-depth check that the part was verified
-            // against this block's admitted `part_root`.
-            if part.part_root() != block.meta.part_root {
-                return None;
-            }
-            let coding = block.meta.coding;
-            let (stripe, slot) = coding.split_index(index)?;
-            let st = &mut block.stripes[stripe as usize];
-            let first = st.store(slot, coding.k, part);
-            if let Delivery::Peer {
-                from_peer, auth, ..
-            } = delivery
-            {
-                let source = match auth {
-                    PartAuth::Seed if st.pushed.contains(&slot) => PartSource::Seed,
-                    PartAuth::Seed => PartSource::Direct,
-                    PartAuth::Push => PartSource::Push,
-                    PartAuth::Want(_) if st.repair_round > 0 => PartSource::Repair,
-                    PartAuth::Want(_) => PartSource::Pull,
-                };
-                step.events.push(BlockEvent::PartInserted {
-                    block_id,
-                    index,
-                    first,
-                    from_peer,
-                    source,
-                });
-            } else if first {
-                step.events.push(BlockEvent::CompactInstalled);
-            }
-            if !first {
-                // bpv1-22: first valid copy wins; duplicate drops cleanly.
-                block.duplicates = block.duplicates.saturating_add(1);
-                return None;
-            }
-            st.claims.remove(&slot);
-            // A part outside the stripe's claims (a seed, or a part that a
-            // released claim still delivered) can leave more claims than the
-            // stripe needs. Drop the excess, highest slot first, so held +
-            // claims stays within `k` (bpv1-28). Their `Want`s stay live, and
-            // any part they deliver is still stored.
-            // A stripe has at most `MAX_N` slots, so the count fits u32.
-            while st.held_count.saturating_add(st.claims.len() as u32) > coding.k {
-                let Some(&excess) = st.claims.keys().max() else {
-                    break;
-                };
-                st.claims.remove(&excess);
-            }
-            // Progress resets the stall timers, NEVER reconstruction_deadline (bpv1-57).
-            st.last_part_at = Some(now);
-            st.stored_charge += charge;
-            block.stored_charge += charge;
-            if matches!(delivery, Delivery::Peer { .. })
-                && !std::mem::replace(&mut block.first_part_stored, true)
-            {
-                let first_part_at = block.first_part_at.unwrap_or(now);
-                step.events.push(BlockEvent::FirstPartStored {
-                    block_id,
-                    meta_to_first_part: first_part_at
-                        .saturating_duration_since(block.meta_arrived_at),
-                    first_part_to_stored: now.saturating_duration_since(first_part_at),
-                });
-            }
-
-            // bpv1-71: a pushed seed goes on from whichever source delivered
-            // it first; no other part ever does.
-            let push = st.pushed.contains(&slot);
-            match step.outputs.last_mut() {
-                Some(BlockOutput::PartReady {
-                    block_id: previous,
-                    indices,
-                    push: previous_push,
-                }) if *previous == block_id && *previous_push == push => indices.push(index),
-                _ => step.outputs.push(BlockOutput::PartReady {
-                    block_id,
-                    indices: vec![index],
-                    push,
-                }),
-            }
-
-            if st.held_count == coding.k && st.job.is_none() {
-                st.claims.clear();
-                st.incoming.clear();
-                // After StripeDone we discard even on-time copies before
-                // charging them. Only deadlines already due can count.
-                st.rescued
-                    .retain(|_, rescued| rescued.late_at.is_some_and(|at| at <= now));
-                step.events
-                    .push(BlockEvent::StripeReachedK { block_id, stripe });
-                step.outputs
-                    .push(BlockOutput::NotifyStripeDone { block_id, stripe });
-
-                // decision-10: with all `k` source parts the stripe is assemblable
-                // now and only needs a low-priority re-encode check.
-                let kind = if st.source_held_count == coding.k {
-                    st.assemblable = true;
-                    StripeJob::Check
-                } else {
-                    StripeJob::Decode
-                };
-                let work_id = alloc_work_id(&mut self.next_work_id);
-                st.job = Some((work_id, kind));
-                self.stripe_jobs.insert(
-                    work_id,
-                    StripeJobInputs {
-                        block_id,
-                        charge: st.stored_charge,
-                        retired: false,
-                    },
-                );
-                step.outputs.push(BlockOutput::StartStripeJob {
-                    work_id,
-                    kind,
-                    block_id,
-                    stripe,
-                    coding,
-                    enc_id: block.enc_id,
-                    held: st.held.clone(),
-                });
-            } else if st.held_count < coding.k {
-                replan_stripe = Some(stripe);
-            }
-        }
-
+        let stripe = self.store_part(now, block_id, part, delivery, step)?;
+        self.start_stripe_job(now, block_id, stripe, step);
         // Check if every stripe is now assemblable (e.g., all-systematic fast path).
         self.maybe_assemble_and_verify(now, block_id, step);
+        let block = self.blocks.get(&block_id)?;
+        (block.stripes[stripe as usize].held_count < block.meta.coding.k).then_some(stripe)
+    }
 
-        replan_stripe
+    /// Stores a delivered part. Returns its stripe unless the stripe already
+    /// holds the part or the block takes no parts.
+    fn store_part(
+        &mut self,
+        now: Instant,
+        block_id: block::Hash,
+        part: VerifiedPart,
+        delivery: Delivery,
+        step: &mut BlockStep,
+    ) -> Option<u32> {
+        let index = part.index();
+        let block = self.blocks.get_mut(&block_id)?;
+        // 03 §4: every peer part is charged before proof. Removing the charge
+        // here releases it on every early return; storing the part keeps it.
+        let charge = match delivery {
+            Delivery::Peer {
+                from_peer,
+                session_gen,
+                ..
+            } => block.take_charge((index, from_peer, session_gen))?.0,
+            Delivery::Local { charge } => charge,
+        };
+        if matches!(block.phase, BlockPhase::Retired | BlockPhase::Fallback) {
+            return None;
+        }
+        // Defense-in-depth check that the part was verified
+        // against this block's admitted `part_root`.
+        if part.part_root() != block.meta.part_root {
+            return None;
+        }
+        let coding = block.meta.coding;
+        let (stripe, slot) = coding.split_index(index)?;
+        let st = &mut block.stripes[stripe as usize];
+        let first = st.store(slot, coding.k, part);
+        if let Delivery::Peer {
+            from_peer, auth, ..
+        } = delivery
+        {
+            let source = match auth {
+                PartAuth::Seed if st.pushed.contains(&slot) => PartSource::Seed,
+                PartAuth::Seed => PartSource::Direct,
+                PartAuth::Push => PartSource::Push,
+                PartAuth::Want(_) if st.repair_round > 0 => PartSource::Repair,
+                PartAuth::Want(_) => PartSource::Pull,
+            };
+            step.events.push(BlockEvent::PartInserted {
+                block_id,
+                index,
+                first,
+                from_peer,
+                source,
+            });
+        } else if first {
+            step.events.push(BlockEvent::CompactInstalled);
+        }
+        if !first {
+            // bpv1-22: first valid copy wins; duplicate drops cleanly.
+            block.duplicates = block.duplicates.saturating_add(1);
+            return None;
+        }
+        st.claims.remove(&slot);
+        // A part outside the stripe's claims (a seed, or a part that a
+        // released claim still delivered) can leave more claims than the
+        // stripe needs. Drop the excess, highest slot first, so held +
+        // claims stays within `k` (bpv1-28). Their `Want`s stay live, and
+        // any part they deliver is still stored.
+        // A stripe has at most `MAX_N` slots, so the count fits u32.
+        while st.held_count.saturating_add(st.claims.len() as u32) > coding.k {
+            let Some(&excess) = st.claims.keys().max() else {
+                break;
+            };
+            st.claims.remove(&excess);
+        }
+        // Progress resets the stall timers, NEVER reconstruction_deadline (bpv1-57).
+        st.last_part_at = Some(now);
+        st.stored_charge += charge;
+        block.stored_charge += charge;
+        if matches!(delivery, Delivery::Peer { .. })
+            && !std::mem::replace(&mut block.first_part_stored, true)
+        {
+            let first_part_at = block.first_part_at.unwrap_or(now);
+            step.events.push(BlockEvent::FirstPartStored {
+                block_id,
+                meta_to_first_part: first_part_at.saturating_duration_since(block.meta_arrived_at),
+                first_part_to_stored: now.saturating_duration_since(first_part_at),
+            });
+        }
+
+        // bpv1-71: a pushed seed goes on from whichever source delivered
+        // it first; no other part ever does.
+        let push = st.pushed.contains(&slot);
+        match step.outputs.last_mut() {
+            Some(BlockOutput::PartReady {
+                block_id: previous,
+                indices,
+                push: previous_push,
+            }) if *previous == block_id && *previous_push == push => indices.push(index),
+            _ => step.outputs.push(BlockOutput::PartReady {
+                block_id,
+                indices: vec![index],
+                push,
+            }),
+        }
+        Some(stripe)
+    }
+
+    /// Starts the decode or check of a stripe that holds enough parts, unless
+    /// one started before.
+    fn start_stripe_job(
+        &mut self,
+        now: Instant,
+        block_id: block::Hash,
+        stripe: u32,
+        step: &mut BlockStep,
+    ) {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        let coding = block.meta.coding;
+        let st = &mut block.stripes[stripe as usize];
+        if st.held_count < coding.k || st.job.is_some() || st.assemblable {
+            return;
+        }
+        st.claims.clear();
+        st.incoming.clear();
+        // After StripeDone we discard even on-time copies before
+        // charging them. Only deadlines already due can count.
+        st.rescued
+            .retain(|_, rescued| rescued.late_at.is_some_and(|at| at <= now));
+        step.events
+            .push(BlockEvent::StripeReachedK { block_id, stripe });
+        step.outputs
+            .push(BlockOutput::NotifyStripeDone { block_id, stripe });
+
+        // decision-10: with all `k` source parts the stripe is assemblable
+        // now and only needs a low-priority re-encode check.
+        let kind = if st.source_held_count == coding.k {
+            st.assemblable = true;
+            StripeJob::Check
+        } else {
+            StripeJob::Decode
+        };
+        let work_id = alloc_work_id(&mut self.next_work_id);
+        st.job = Some((work_id, kind));
+        self.stripe_jobs.insert(
+            work_id,
+            StripeJobInputs {
+                block_id,
+                charge: st.stored_charge,
+                retired: false,
+            },
+        );
+        step.outputs.push(BlockOutput::StartStripeJob {
+            work_id,
+            kind,
+            block_id,
+            stripe,
+            coding,
+            enc_id: block.enc_id,
+            held: st.held.clone(),
+        });
     }
 
     fn handle_stripe_checked(
@@ -5052,9 +5105,9 @@ impl BlockTable {
             block.notify_done(now, step);
             return;
         }
-        // bpv1-44: `Verifying` and every later phase are past collection. A
-        // submission from the pool holds the same body, so its verdict covers
-        // the parts and they need no second verification.
+        // bpv1-44: `Verifying` and every later phase are past collection. The
+        // pool's block has the same body, so while the verifier holds it, the
+        // parts need no second verification.
         if block.phase != BlockPhase::Collecting
             || (block.verify_work_id.is_none() && !self.submit_assembled(block_id, step))
         {
@@ -5106,7 +5159,7 @@ impl BlockTable {
 
         let work_id = alloc_work_id(&mut self.next_work_id);
         block.verify_work_id = Some(work_id);
-        block.direct = false;
+        block.from_pool = false;
 
         // `NotifyBlockDone` waits for `BlockAssembled` or a committed verdict.
         step.outputs.push(BlockOutput::SubmitVerifier {
@@ -5120,36 +5173,29 @@ impl BlockTable {
         true
     }
 
-    /// The pool lacked part of the body, so the block needs its parts.
-    fn handle_direct_skipped(
-        &mut self,
-        work_id: WorkId,
-        block_id: block::Hash,
-        step: &mut BlockStep,
-    ) {
-        // The block left collection first, and this answer frees its slot.
-        if self.owed_verdicts.remove(&work_id) {
+    /// Submits the block that the compact job `job` found in the pool, unless
+    /// its parts arrived first.
+    fn submit_pool_block(&mut self, job: WorkId, pool_block: PoolBlock, step: &mut BlockStep) {
+        let Some(&(block_id, _)) = self.compact_jobs.get(&job) else {
             return;
-        }
+        };
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
-        if block.verify_work_id == Some(work_id) {
-            block.verify_work_id = None;
-            self.verify_from_parts(block_id, step);
-        }
-    }
-
-    /// Submits the parts of a block whose submission from the pool failed. A
-    /// block that is still collecting submits when it holds every part.
-    fn verify_from_parts(&mut self, block_id: block::Hash, step: &mut BlockStep) {
-        let Some(block) = self.blocks.get_mut(&block_id) else {
+        if block.compact_work != Some(job)
+            || block.phase != BlockPhase::Collecting
+            || block.verify_work_id.is_some()
+        {
             return;
-        };
-        block.direct = false;
-        if block.phase == BlockPhase::Verifying {
-            self.submit_assembled(block_id, step);
         }
+        let work_id = alloc_work_id(&mut self.next_work_id);
+        block.verify_work_id = Some(work_id);
+        block.from_pool = true;
+        step.outputs.push(BlockOutput::VerifyPoolBlock {
+            work_id,
+            block_id,
+            block: pool_block,
+        });
     }
 
     fn handle_verifier_verdict(
@@ -5175,7 +5221,7 @@ impl BlockTable {
         if block.phase == BlockPhase::Retired {
             return;
         }
-        let direct = std::mem::take(&mut block.direct);
+        let from_pool = std::mem::take(&mut block.from_pool);
         // `BlockDone` tells peers that this node serves every part. A block
         // that committed from the pool sends it once its parts are rebuilt.
         if matches!(verdict, VerifierVerdict::Valid | VerifierVerdict::Duplicate)
@@ -5208,10 +5254,15 @@ impl BlockTable {
                     });
                 }
             }
-            // The hints named another body than the header, or the parent or the
-            // verifier was not ready. Neither says anything about the parts.
-            VerifierVerdict::RootMismatch if direct => self.verify_from_parts(block_id, step),
-            VerifierVerdict::LocalCapacity if block.phase == BlockPhase::Collecting => {}
+            // The pool's block failed for a reason that says nothing about the
+            // parts: the hints named another body than the header, or the
+            // parent or the verifier was not ready. The parts decide. A block
+            // that is still collecting submits them once it holds them all.
+            VerifierVerdict::RootMismatch | VerifierVerdict::LocalCapacity if from_pool => {
+                if block.phase == BlockPhase::Verifying {
+                    self.submit_assembled(block_id, step);
+                }
+            }
             // decision-8 / bpv1-43: fallback; NEVER mark the header invalid.
             VerifierVerdict::RootMismatch => {
                 self.enter_fallback(block_id, FallbackReason::RootMismatch, step);
@@ -5291,8 +5342,8 @@ impl BlockTable {
         };
         match block.phase {
             BlockPhase::Fallback => {}
-            // This node's submission from the pool can be the one that
-            // committed the block. Its verdict ends collection.
+            // The pool's block can be the one that committed. Its verdict ends
+            // collection.
             BlockPhase::Collecting if block.verify_work_id.is_some() => return,
             BlockPhase::Collecting => {
                 step.events.push(BlockEvent::Outcome {

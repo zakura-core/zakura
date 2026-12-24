@@ -7,10 +7,13 @@ use thiserror::Error;
 use zakura_chain::{
     block::{Block, Header},
     serialization::{ZcashDeserialize, ZcashSerialize},
-    transaction::Transaction,
+    transaction::{Transaction, UnminedTx},
 };
 
-use super::profile::{Coding, Profile};
+use super::{
+    blocks::PoolBlock,
+    profile::{Coding, Profile},
+};
 use crate::zakura::wire_codec::{compact_size_len, write_compact_size};
 
 /// Assembles a canonical block from the admitted `header`, committed
@@ -66,7 +69,7 @@ pub fn assemble_for_verifier(
     )
 }
 
-/// Builds the block whose transactions after the coinbase are `body`, in block
+/// Returns the block whose transactions after the coinbase are `body`, in block
 /// order, from the local pool. Returns `None` if the header or coinbase does not
 /// parse, or the block breaks a limit that the canonical parser enforces.
 ///
@@ -78,8 +81,8 @@ pub(super) fn assemble_from_pool(
     header_bytes: &[u8],
     coding: &Coding,
     coinbase_bytes: &[u8],
-    body: Vec<Arc<Transaction>>,
-) -> Option<Block> {
+    body: Vec<UnminedTx>,
+) -> Option<PoolBlock> {
     let tx_count = body.len().checked_add(1)?;
     // Widening usize to u64 is lossless on supported targets.
     let prefix = (header_bytes.len() + compact_size_len(tx_count) + coinbase_bytes.len()) as u64;
@@ -88,12 +91,10 @@ pub(super) fn assemble_from_pool(
     {
         return None;
     }
-    let header = parse_whole::<Header>(header_bytes)?;
     let coinbase = parse_whole::<Transaction>(coinbase_bytes)?;
-    let transactions = std::iter::once(Arc::new(coinbase)).chain(body).collect();
-    Some(Block {
-        header: Arc::new(header),
-        transactions,
+    Some(PoolBlock {
+        header: parse_whole(header_bytes)?,
+        transactions: std::iter::once(coinbase.into()).chain(body).collect(),
     })
 }
 

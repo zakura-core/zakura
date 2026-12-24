@@ -353,6 +353,22 @@ fn block_seeds() -> Vec<Bpv1Seed> {
                 ],
             ),
         ),
+        // The pool's block commits before its parts are rebuilt.
+        seed(
+            target,
+            "pool-block",
+            ops(
+                6,
+                &[
+                    (2, 1, 128),
+                    (3, 0, 0),
+                    (5, 0, 0),
+                    (5, 0xC0, 0),
+                    (BLOCK_VERDICT, 0, 0),
+                    (5, 128, 255),
+                ],
+            ),
+        ),
         seed(
             target,
             "compact-refusal",

@@ -9,7 +9,10 @@
 
 use std::{future::Future, num::NonZeroU64, pin::Pin, sync::Arc};
 
-use zakura_chain::block::{self, Block, Header};
+use zakura_chain::{
+    block::{self, Block, Header},
+    transaction::UnminedTx,
+};
 use zakura_header_chain::{BodyVerificationClass, SourceId};
 use zakura_node_services::{
     block_memory::{Admission, AdmissionFailure, DecodedBlockPool, OwnedBlock},
@@ -145,8 +148,12 @@ pub trait BodyStorePort: Send + Sync + 'static {
     /// state until the final holder drops (`dual-4`).
     fn admit_assembled(&self, block: Block) -> Result<OwnedBlock, AdmissionFailure>;
 
-    /// Admits a [`Block`] whose transactions the local mempool still holds.
-    fn admit_from_mempool(&self, block: Block) -> Result<OwnedBlock, AdmissionFailure>;
+    /// Admits a block built from transactions that the local mempool still holds.
+    fn admit_from_mempool(
+        &self,
+        header: Header,
+        transactions: Vec<UnminedTx>,
+    ) -> Result<OwnedBlock, AdmissionFailure>;
 }
 
 /// Production [`BodyStorePort`] backed by [`DecodedBlockPool`].
@@ -169,10 +176,13 @@ impl BodyStorePort for MemoryBodyStore {
             .map_err(|rejected| rejected.reason)
     }
 
-    fn admit_from_mempool(&self, block: Block) -> Result<OwnedBlock, AdmissionFailure> {
+    fn admit_from_mempool(
+        &self,
+        header: Header,
+        transactions: Vec<UnminedTx>,
+    ) -> Result<OwnedBlock, AdmissionFailure> {
         self.decoded_pool
-            .try_admit_from_mempool(block, Admission::WithinLimit)
-            .map_err(|rejected| rejected.reason)
+            .try_admit_from_mempool(header, transactions, Admission::WithinLimit)
     }
 }
 

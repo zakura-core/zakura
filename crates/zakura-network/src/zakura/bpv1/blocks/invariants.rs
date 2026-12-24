@@ -183,9 +183,12 @@ impl BlockTable {
                 assert_eq!(block.repair_round, 0);
                 assert!(!block.body_claimed);
             }
-            // bpv1-63: only a verifying block has a submission in flight.
+            // bpv1-63: only a verifying block has a submission in flight, or a
+            // collecting block whose body the verifier got from the pool.
             assert!(
-                block.verify_work_id.is_none() || block.phase == BlockPhase::Verifying,
+                block.verify_work_id.is_none()
+                    || block.phase == BlockPhase::Verifying
+                    || (block.phase == BlockPhase::Collecting && block.from_pool),
                 "{BLOCK_REPLAY}: bpv1-63 a {:?} block holds a verifier submission",
                 block.phase
             );

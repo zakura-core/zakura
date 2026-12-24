@@ -18,13 +18,13 @@
 
 use std::time::Duration;
 
-use zakura_chain::block;
+use zakura_chain::block::{self, genesis::regtest_genesis_block};
 use zakura_quic::NodeId;
 use zakura_rt::time::Instant;
 
 use super::{
-    BlockInput, BlockOutput, BlockTable, HeaderAdmissionResult, MetaEnvelope, PullPeerState,
-    ReleaseReason, VerifierVerdict, WorkId,
+    BlockInput, BlockOutput, BlockTable, HeaderAdmissionResult, MetaEnvelope, PoolBlock,
+    PullPeerState, ReleaseReason, VerifierVerdict, WorkId,
 };
 use crate::zakura::bpv1::{
     close::Bpv1CloseRow,
@@ -176,6 +176,14 @@ struct Ledger {
 }
 
 impl Ledger {
+    /// The newest work of `kind`.
+    fn latest(&self, kind: u8) -> Option<WorkId> {
+        self.issued
+            .iter()
+            .rfind(|(_, work)| work.kind() == kind)
+            .map(|(id, _)| *id)
+    }
+
     /// Issued work of `kind`, picked by `pick`, recording whether the answer
     /// is current or stale. `None` when no such work was issued.
     fn answer(&mut self, kind: u8, pick: u8, reached: &mut Reached) -> Option<(WorkId, Work)> {
@@ -331,6 +339,14 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                     UnknownParentVerdict::Invalid(Bpv1CloseRow::Row3InvalidHeader),
                     UnknownParentVerdict::Invalid(Bpv1CloseRow::Row4BadMetaOrCommitment),
                 ][usize::from(a % 4)],
+            },
+            // Bits 6 and 7 find the block in the pool. The job goes on.
+            5 if a & 0xC0 == 0xC0 => BlockInput::PoolBlockFound {
+                work_id: ledger.latest(5).unwrap_or_else(|| unknown_work(reached, b)),
+                block: PoolBlock {
+                    header: *regtest_genesis_block().header,
+                    transactions: Vec::new(),
+                },
             },
             // Bit 7 completes a local job. Select the body independently to cross results.
             5 if a & 0x80 != 0 => BlockInput::CompactDone {
@@ -641,6 +657,9 @@ fn step(
                 },
             )),
             BlockOutput::SubmitVerifier {
+                work_id, block_id, ..
+            }
+            | BlockOutput::VerifyPoolBlock {
                 work_id, block_id, ..
             } => Some((work_id, Work::Verify { block_id })),
             // A peer's `HeaderMeta` never brings a retired block back, even

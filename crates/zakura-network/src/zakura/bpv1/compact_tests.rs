@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use zakura_chain::{
-    block::{self, Height},
+    block::{self, genesis::regtest_genesis_block, Height},
     serialization::ZcashSerialize,
     transaction::UnminedTx,
 };
 use zakura_rt::time::Instant;
 
 use super::{
+    blocks::PoolBlock,
     compact::Compact,
     fuzz::chain::compact_meta,
     service::{data_input, decode_meta_envelope, verify_envelope_commitment},
@@ -102,7 +103,11 @@ fn c04_c06_c07_bounded_layout_and_proof_tree() {
     let coding = Profile::W2.derive_coding(2_000_000, 5232).unwrap();
     assert_eq!(Compact::size(&coding), Some(65_525));
     let last = 5232 + u32::try_from((super::compact::MAX_BYTES - 65_525) / 12).unwrap();
-    assert!(Compact::size(&Coding {tx_count: last, ..coding}).is_some());
+    assert!(Compact::size(&Coding {
+        tx_count: last,
+        ..coding
+    })
+    .is_some());
     assert!(Compact::size(&Coding {
         tx_count: last + 1,
         ..coding
@@ -317,7 +322,13 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
             if let BlockOutput::PartReady { indices, push, .. } = output {
                 assert!(!indices.is_empty());
                 for &index in indices {
-                    assert_eq!(index, expected.next().expect("unexpected part notification").index());
+                    assert_eq!(
+                        index,
+                        expected
+                            .next()
+                            .expect("unexpected part notification")
+                            .index()
+                    );
                     assert_eq!(*push, index == 1);
                 }
             }
@@ -600,6 +611,202 @@ fn compact_comparisons() {
     }
 }
 
+/// A block whose body the pool holds whole, with its compact job started.
+struct PoolCase {
+    table: BlockTable,
+    now: Instant,
+    id: block::Hash,
+    job: WorkId,
+    parts: Vec<VerifiedPart>,
+}
+
+impl PoolCase {
+    fn new() -> Self {
+        let now = Instant::now();
+        let id = block::Hash([9; 32]);
+        let pool = [UnminedTx::from(build_v6_tx(Height(1), 7))];
+        let (encoded, compact) = prepare(Profile::W2, &pool);
+        let parts = rebuild(&encoded, &compact, &pool);
+        let mut env = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
+        env.compact = Some(compact);
+        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+        let step = admit_meta(&mut table, now, env, 1, &[]);
+        let job = step
+            .outputs
+            .iter()
+            .find_map(|out| match out {
+                BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
+                _ => None,
+            })
+            .unwrap();
+        Self {
+            table,
+            now,
+            id,
+            job,
+            parts,
+        }
+    }
+
+    fn step(&mut self, input: BlockInput) -> Vec<BlockOutput> {
+        let step = self.table.step(self.now, input);
+        self.table.assert_invariants();
+        step.outputs
+    }
+
+    /// The job finds the block in the pool. Returns the submission it causes.
+    fn found(&mut self) -> Option<WorkId> {
+        let block = PoolBlock {
+            header: *regtest_genesis_block().header,
+            transactions: Vec::new(),
+        };
+        let outputs = self.step(BlockInput::PoolBlockFound {
+            work_id: self.job,
+            block,
+        });
+        outputs.iter().find_map(|out| match out {
+            BlockOutput::VerifyPoolBlock {
+                work_id, block_id, ..
+            } => {
+                assert_eq!(*block_id, self.id);
+                Some(*work_id)
+            }
+            _ => None,
+        })
+    }
+
+    /// The job delivers the rebuilt parts.
+    fn rebuilt(&mut self) -> Vec<BlockOutput> {
+        self.step(BlockInput::CompactDone {
+            work_id: self.job,
+            parts: self.parts.clone(),
+            peer_states: vec![],
+        })
+    }
+
+    fn verdict(&mut self, work_id: WorkId, verdict: VerifierVerdict) -> Vec<BlockOutput> {
+        self.step(BlockInput::VerifierVerdict {
+            work_id,
+            block_id: self.id,
+            verdict,
+        })
+    }
+
+    fn phase(&self) -> Option<BlockPhase> {
+        self.table.block_phase(&self.id)
+    }
+}
+
+/// The submission from the parts in `outputs`, if there is one.
+fn submitted(outputs: &[BlockOutput]) -> Option<WorkId> {
+    outputs.iter().find_map(|out| match out {
+        BlockOutput::SubmitVerifier { work_id, .. } => Some(*work_id),
+        _ => None,
+    })
+}
+
+fn block_done(outputs: &[BlockOutput]) -> usize {
+    outputs
+        .iter()
+        .filter(|out| matches!(out, BlockOutput::NotifyBlockDone { .. }))
+        .count()
+}
+
+#[test]
+fn a_pool_block_is_verified_once_and_announced_when_its_parts_are_here() {
+    // The verdict comes before the parts.
+    let mut case = PoolCase::new();
+    let work_id = case.found().unwrap();
+    assert_eq!(case.phase(), Some(BlockPhase::Collecting));
+    assert_eq!(
+        block_done(&case.verdict(work_id, VerifierVerdict::Valid)),
+        0
+    );
+    assert_eq!(case.phase(), Some(BlockPhase::Done));
+    let outputs = case.rebuilt();
+    assert_eq!(submitted(&outputs), None);
+    assert_eq!(block_done(&outputs), 1);
+    assert!(case.table.get_part(&case.id, 0).is_some());
+
+    // The parts come before the verdict.
+    let mut case = PoolCase::new();
+    let work_id = case.found().unwrap();
+    let outputs = case.rebuilt();
+    assert_eq!(
+        submitted(&outputs),
+        None,
+        "the verifier already has the body"
+    );
+    assert_eq!(block_done(&outputs), 0);
+    assert_eq!(case.phase(), Some(BlockPhase::Verifying));
+    assert_eq!(
+        block_done(&case.verdict(work_id, VerifierVerdict::Valid)),
+        1
+    );
+    assert_eq!(case.phase(), Some(BlockPhase::Done));
+}
+
+#[test]
+fn a_failed_pool_block_leaves_the_decision_to_the_parts() {
+    for failed in [
+        VerifierVerdict::RootMismatch,
+        VerifierVerdict::LocalCapacity,
+    ] {
+        // The verdict comes before the parts.
+        let mut case = PoolCase::new();
+        let work_id = case.found().unwrap();
+        assert!(case.verdict(work_id, failed).is_empty());
+        assert_eq!(case.phase(), Some(BlockPhase::Collecting));
+        let from_parts = submitted(&case.rebuilt()).unwrap();
+        case.verdict(from_parts, VerifierVerdict::Valid);
+        assert_eq!(case.phase(), Some(BlockPhase::Done));
+
+        // The parts come before the verdict.
+        let mut case = PoolCase::new();
+        let work_id = case.found().unwrap();
+        case.rebuilt();
+        let from_parts = submitted(&case.verdict(work_id, failed)).unwrap();
+        assert_eq!(case.phase(), Some(BlockPhase::Verifying));
+        case.verdict(from_parts, VerifierVerdict::Valid);
+        assert_eq!(case.phase(), Some(BlockPhase::Done));
+    }
+}
+
+#[test]
+fn an_invalid_pool_block_retires() {
+    let mut case = PoolCase::new();
+    let work_id = case.found().unwrap();
+    case.verdict(work_id, VerifierVerdict::Invalid);
+    assert_eq!(case.phase(), Some(BlockPhase::Retired));
+    assert!(submitted(&case.rebuilt()).is_none());
+}
+
+/// A slow lookup never delays a block whose parts arrive from peers.
+#[test]
+fn parts_that_arrive_before_the_pool_block_are_submitted_alone() {
+    let mut case = PoolCase::new();
+    let peer = node_id(1);
+    let mut from_parts = None;
+    for part in case.parts.clone() {
+        case.table
+            .charge_part(case.now, &case.id, part.index(), peer, 1, 80)
+            .unwrap();
+        let outputs = case.step(BlockInput::InsertPart {
+            block_id: case.id,
+            part,
+            from_peer: peer,
+            session_gen: 1,
+            auth: PartAuth::Seed,
+            peer_states: vec![],
+        });
+        from_parts = from_parts.or(submitted(&outputs));
+    }
+    assert_eq!(case.phase(), Some(BlockPhase::Verifying));
+    assert_eq!(case.found(), None, "the verifier already has the body");
+    case.verdict(from_parts.unwrap(), VerifierVerdict::Valid);
+    assert_eq!(case.phase(), Some(BlockPhase::Done));
+}
+
 #[test]
 fn c09_c18_only_the_failed_compact_copy_closes() {
     use super::blocks_tests::{closed_sessions, commitment_ok, header_result};
@@ -715,26 +922,37 @@ fn c15_c16_c17_paused_and_refused_jobs_leave_network_capacity_available() {
 
 #[test]
 fn private_scale12_metadata_round_trip() {
-    if !matches!(zakura_chain::block::MAX_BLOCK_BYTES,32_000_000|128_000_000) {return;}
-    for mb in [32u64,64,128] {
-        if mb * 1_000_000 > zakura_chain::block::MAX_BLOCK_BYTES { continue; }
-        let count=u32::try_from(mb*1_000_000/7990).unwrap();
-        let coding=Profile::W2.derive_coding(u64::from(count)*7990,count+1).unwrap();
-        let mut bytes=vec![1u8];
+    if !matches!(
+        zakura_chain::block::MAX_BLOCK_BYTES,
+        32_000_000 | 128_000_000
+    ) {
+        return;
+    }
+    for mb in [32u64, 64, 128] {
+        if mb * 1_000_000 > zakura_chain::block::MAX_BLOCK_BYTES {
+            continue;
+        }
+        let count = u32::try_from(mb * 1_000_000 / 7990).unwrap();
+        let coding = Profile::W2
+            .derive_coding(u64::from(count) * 7990, count + 1)
+            .unwrap();
+        let mut bytes = vec![1u8];
         for i in 0..count {
             bytes.extend_from_slice(&7990u32.to_le_bytes());
             bytes.extend_from_slice(&u64::from(i).to_le_bytes());
         }
-        bytes.resize(Compact::size(&coding).unwrap(),0);
-        let compact=Compact(bytes.into());
+        bytes.resize(Compact::size(&coding).unwrap(), 0);
+        let compact = Compact(bytes.into());
         assert!(compact.valid_layout(&coding));
-        let frame=encode_frame(&compact_meta()).unwrap();
-        let mut envelope=decode_meta_envelope(block::Hash([0;32]),decode_frame(&frame).unwrap()).unwrap();
-        envelope.coding=coding;
-        envelope.compact=Some(compact.clone());
-        let frame=encode_frame(envelope.header_meta().as_ref()).unwrap();
-        let decoded=decode_meta_envelope(block::Hash([0;32]),decode_frame(&frame).unwrap()).unwrap();
-        assert_eq!(decoded.compact.as_ref(),Some(&compact));
-        assert!(decoded.estimated_bytes()<=MetaEnvelope::MAX_ESTIMATED_BYTES);
+        let frame = encode_frame(&compact_meta()).unwrap();
+        let mut envelope =
+            decode_meta_envelope(block::Hash([0; 32]), decode_frame(&frame).unwrap()).unwrap();
+        envelope.coding = coding;
+        envelope.compact = Some(compact.clone());
+        let frame = encode_frame(envelope.header_meta().as_ref()).unwrap();
+        let decoded =
+            decode_meta_envelope(block::Hash([0; 32]), decode_frame(&frame).unwrap()).unwrap();
+        assert_eq!(decoded.compact.as_ref(), Some(&compact));
+        assert!(decoded.estimated_bytes() <= MetaEnvelope::MAX_ESTIMATED_BYTES);
     }
 }

@@ -6,10 +6,13 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(not(zakura_sim))]
+use rayon::prelude::*;
+
 use zakura_chain::{
     block::MAX_BLOCK_BYTES,
     serialization::ZcashSerialize,
-    transaction::{Transaction, UnminedTx, UnminedTxId, MIN_TRANSPARENT_TX_SIZE},
+    transaction::{UnminedTx, UnminedTxId, MIN_TRANSPARENT_TX_SIZE},
 };
 
 use zakura_rt::collections::HashMap;
@@ -152,13 +155,16 @@ impl Compact {
 
 enum Candidate {
     Missing(usize),
-    Unique(Arc<Transaction>),
+    Unique(UnminedTx),
     Ambiguous,
 }
 
 /// One pass over cached identities. A repeated key on either side excludes
 /// every occurrence, even if only one length would match.
 pub(super) struct Matches(HashMap<Key, Candidate>);
+
+/// The pool transactions that one task looks up.
+const LOOKUP_CHUNK: usize = 1024;
 
 impl Compact {
     pub(super) fn lookup<'a>(
@@ -175,12 +181,24 @@ impl Compact {
                 .and_modify(|item| *item = Candidate::Ambiguous)
                 .or_insert(Candidate::Missing(len));
         }
-        for tx in pool {
-            if let Some(item) = candidates.get_mut(&key(root, tx.id())) {
+        // Every pool ID needs a hash that depends on the block, so the time grows with the pool.
+        // The tasks hash the IDs and return only the transactions that the block may hold.
+        let pool: Vec<&UnminedTx> = pool.collect();
+        let hits = |chunk: &[&'a UnminedTx]| {
+            chunk
+                .iter()
+                .map(|tx| (key(root, tx.id()), *tx))
+                .filter(|(key, _)| candidates.contains_key(key))
+                .collect::<Vec<_>>()
+        };
+        #[cfg(not(zakura_sim))]
+        let hits: Vec<_> = pool.par_chunks(LOOKUP_CHUNK).flat_map_iter(hits).collect();
+        #[cfg(zakura_sim)]
+        let hits: Vec<_> = pool.chunks(LOOKUP_CHUNK).flat_map(hits).collect();
+        for (key, tx) in hits {
+            if let Some(item) = candidates.get_mut(&key) {
                 *item = match item {
-                    Candidate::Missing(len) if *len == tx.size() => {
-                        Candidate::Unique(Arc::clone(tx.transaction()))
-                    }
+                    Candidate::Missing(len) if *len == tx.size() => Candidate::Unique(tx.clone()),
                     _ => Candidate::Ambiguous,
                 };
             }
@@ -190,13 +208,13 @@ impl Compact {
 
     /// The body after the coinbase in block order, if every hint matched exactly
     /// one pool transaction of its length.
-    pub(super) fn body(&self, coding: &Coding, matches: &Matches) -> Option<Vec<Arc<Transaction>>> {
+    pub(super) fn body(&self, coding: &Coding, matches: &Matches) -> Option<Vec<UnminedTx>> {
         if !self.valid_layout(coding) {
             return None;
         }
         self.entries(coding)
             .map(|(_, key)| match matches.0.get(&key) {
-                Some(Candidate::Unique(tx)) => Some(Arc::clone(tx)),
+                Some(Candidate::Unique(tx)) => Some(tx.clone()),
                 _ => None,
             })
             .collect()
@@ -239,7 +257,7 @@ impl Compact {
                 offset,
                 end,
             };
-            if tx.zcash_serialize(&mut writer).is_err() || writer.offset != end {
+            if tx.transaction().zcash_serialize(&mut writer).is_err() || writer.offset != end {
                 parts[range].fill(None);
             }
         }

@@ -1,6 +1,8 @@
 use hex::FromHex;
 use proptest::prelude::*;
 
+use zakura_chain::transaction::{AuthDigest, Hash};
+
 use super::{decode, encode, HexData};
 use crate::server::jsonrpc::{Id, MethodResponse};
 
@@ -49,6 +51,36 @@ fn hex_data_round_trips_through_json() {
     assert!(serde_json::from_str::<HexData>("\"0g\"").is_err());
     assert!(serde_json::from_str::<HexData>("\"000\"").is_err());
     assert!(serde_json::from_str::<HexData>("12").is_err());
+}
+
+/// A template's transaction hashes keep the JSON that the `hex` crate gives them.
+#[test]
+fn display_hash_matches_the_hex_crate() {
+    #[derive(serde::Serialize)]
+    struct Reference(
+        #[serde(with = "hex")] Hash,
+        #[serde(with = "hex")] AuthDigest,
+    );
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Hashes(
+        #[serde(with = "super::display_hash")] Hash,
+        #[serde(with = "super::display_hash")] AuthDigest,
+    );
+
+    let hash = Hash(std::array::from_fn(|i| u8::try_from(i).unwrap()));
+    let digest = AuthDigest(std::array::from_fn(|i| 0xff - u8::try_from(i).unwrap()));
+
+    let json = serde_json::to_string(&Hashes(hash, digest)).expect("hashes serialize");
+    assert_eq!(
+        json,
+        serde_json::to_string(&Reference(hash, digest)).expect("hashes serialize")
+    );
+    assert_eq!(
+        serde_json::from_str::<Hashes>(&json).expect("hashes deserialize"),
+        Hashes(hash, digest)
+    );
+    assert!(serde_json::from_str::<Hashes>(r#"["00","00"]"#).is_err());
 }
 
 /// Hex written into a response as finished JSON still counts toward the response size limit.

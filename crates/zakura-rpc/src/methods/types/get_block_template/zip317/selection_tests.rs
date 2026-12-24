@@ -78,7 +78,10 @@ fn run(
         .then(|| select_independent(txs.clone().into_iter(), limits.clone()));
     let txs = IndexedSelector::new(txs, deps, limits).select();
     if let Some(independent) = independent {
-        assert_eq!(independent, txs, "both selectors agree without dependencies");
+        assert_eq!(
+            independent, txs,
+            "both selectors agree without dependencies"
+        );
     }
     Selection { txs, misfits: 0 }
 }

@@ -87,13 +87,13 @@ where
     pub(crate) data: SerializedTransaction,
 
     /// The transaction ID of this transaction.
-    #[serde(with = "hex")]
+    #[serde(with = "crate::methods::hex_data::display_hash")]
     #[getset(get_copy = "pub")]
     pub(crate) hash: transaction::Hash,
 
     /// The authorizing data digest of a v5 transaction, or a placeholder for older versions.
     #[serde(rename = "authdigest")]
-    #[serde(with = "hex")]
+    #[serde(with = "crate::methods::hex_data::display_hash")]
     #[getset(get_copy = "pub")]
     pub(crate) auth_digest: transaction::AuthDigest,
 
@@ -150,8 +150,14 @@ impl From<&VerifiedUnminedTx> for TransactionTemplate<NonNegative> {
             "unexpected coinbase transaction in mempool"
         );
 
+        let mut data = Vec::with_capacity(tx.transaction.size());
+        tx.transaction
+            .transaction()
+            .zcash_serialize(&mut data)
+            .expect("writing to a `Vec` cannot fail");
+
         Self {
-            data: tx.transaction.transaction().as_ref().into(),
+            data: data.into(),
             hash: tx.transaction.id().mined_id(),
             auth_digest: tx
                 .transaction

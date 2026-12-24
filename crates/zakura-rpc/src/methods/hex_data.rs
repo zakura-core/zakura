@@ -7,8 +7,9 @@
 //! identical to the `hex` crate's.
 //!
 //! Use it with `#[serde(with = "...::hex_data")]` only for types whose hex form
-//! is their raw bytes in order. Hashes display reversed bytes through their
-//! `hex::ToHex` implementations, so they keep `#[serde(with = "hex")]`.
+//! is their raw bytes in order. Hashes display reversed bytes. The hashes of a
+//! template's transactions use [`display_hash`], and others keep
+//! `#[serde(with = "hex")]`.
 
 use std::fmt;
 
@@ -94,4 +95,33 @@ where
     }
 
     deserializer.deserialize_str(HexVisitor).map(T::from)
+}
+
+/// Hex encoding for a 32-byte hash in display order, like `#[serde(with = "hex")]`.
+///
+/// A block template holds two hashes for each transaction, so they are encoded on the stack.
+pub(crate) mod display_hash {
+    use hex::FromHex;
+    use serde::{Deserializer, Serializer};
+    use zakura_chain::serialization::BytesInDisplayOrder;
+
+    /// Serializes `hash` as `hex::serialize` does.
+    pub(crate) fn serialize<S, T>(hash: &T, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: BytesInDisplayOrder<true>,
+    {
+        let mut hex = const_hex::Buffer::<32>::new();
+        serializer.serialize_str(hex.format(&hash.bytes_in_display_order()))
+    }
+
+    /// Deserializes a hash as `hex::deserialize` does.
+    pub(crate) fn deserialize<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: FromHex,
+        T::Error: std::fmt::Display,
+    {
+        hex::serde::deserialize(deserializer)
+    }
 }

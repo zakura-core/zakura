@@ -23,6 +23,8 @@ pub type RpcResult<T> = Result<T, ErrorObject>;
 thread_local! {
     /// Whether this thread is serializing a method's result into its response.
     static IS_WRITING_RESULT: Cell<bool> = const { Cell::new(false) };
+    /// The bytes [`hint_response_capacity`] expects, until the response's writer reserves them.
+    static RESPONSE_CAPACITY_HINT: Cell<usize> = const { Cell::new(0) };
     /// Scratch buffer holding SIMD-encoded ASCII hex bytes for [`CompactHexFormatter`]
     /// to flush directly into [`BoundedWriter`] without JSON string-escape scanning.
     static HEX_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -32,6 +34,16 @@ thread_local! {
 /// response.
 pub(crate) fn is_writing_result() -> bool {
     IS_WRITING_RESULT.get()
+}
+
+/// Tells the response being written on this thread to reserve room for `additional_bytes` more,
+/// so that a large result does not copy itself each time the response outgrows its buffer.
+///
+/// Does nothing unless [`is_writing_result()`] is true.
+pub(crate) fn hint_response_capacity(additional_bytes: usize) {
+    if is_writing_result() {
+        RESPONSE_CAPACITY_HINT.set(additional_bytes);
+    }
 }
 
 /// Encodes `bytes` as lowercase hex and streams them directly through [`CompactHexFormatter`]
@@ -93,6 +105,7 @@ impl Drop for WritingResult {
     fn drop(&mut self) {
         IS_WRITING_RESULT.set(self.was_writing_result);
         if !self.was_writing_result {
+            RESPONSE_CAPACITY_HINT.set(0);
             HEX_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
                 scratch.clear();
@@ -936,6 +949,12 @@ fn write_bytes(mut writer: &mut BoundedWriter, bytes: &[u8]) -> serde_json::Resu
 
 impl io::Write for &mut BoundedWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let expected = RESPONSE_CAPACITY_HINT.take();
+        if expected > 0 {
+            let allowed = self.max_len.saturating_sub(self.buf.len());
+            self.buf.reserve_exact(expected.min(allowed));
+        }
+
         if self.buf.len() + buf.len() > self.max_len {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,

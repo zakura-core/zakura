@@ -6,10 +6,7 @@ use std::sync::{
 };
 
 use tokio::time::{Duration, Instant};
-use zakura_chain::{
-    block::Block,
-    serialization::ZcashDeserializeInto,
-};
+use zakura_chain::{block::Block, serialization::ZcashDeserializeInto};
 use zakura_state::{KnownBlock, ReadRequest, ReadResponse};
 
 use crate::methods::{

@@ -20,7 +20,7 @@ mod resolution;
 
 #[cfg(test)]
 pub(super) use resolution::size_label;
-pub(super) use resolution::{ClaimOutcome, ClaimSource};
+pub(super) use resolution::{size_within_classes, ClaimOutcome, ClaimSource};
 
 use announced::Announcements;
 #[cfg(test)]

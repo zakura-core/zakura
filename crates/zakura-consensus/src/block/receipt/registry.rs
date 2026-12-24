@@ -5,11 +5,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use zakura_chain::{block, serialization::ZcashSerialize};
+use zakura_chain::block;
 use zakura_node_services::block_memory::BlockHandle;
 
 use super::{
-    claims::{AnnouncementClaims, ClaimOutcome, MinedGuard},
+    claims::{size_within_classes, AnnouncementClaims, ClaimOutcome, MinedGuard},
     order::BodyArrival,
 };
 
@@ -99,7 +99,7 @@ impl ReceiptRegistry {
     ) -> ReceiptGuard {
         let (receipt, counted) = self.draw(hash, block, arrival);
         if let Some(claim) = counted {
-            claim.record(hash, receipt.order, || block.zcash_serialized_size());
+            claim.record(hash, receipt.order, || size_within_classes(block.view()));
         }
         receipt
     }

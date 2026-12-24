@@ -304,6 +304,24 @@ fn size_labels_split_at_their_bounds() {
     assert_eq!(size_label(1_000_000), "1MB_or_more");
 }
 
+/// Counting stops only inside the largest class, so the label never changes.
+#[test]
+fn a_bounded_size_keeps_the_label_of_the_whole_size() {
+    let mut block: Block = zakura_test::vectors::BLOCK_MAINNET_1687107_BYTES
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+    while block.zcash_serialized_size() < 4_000_000 {
+        assert_eq!(
+            size_label(size_within_classes(&block)),
+            size_label(block.zcash_serialized_size()),
+        );
+        block.transactions.extend_from_within(..);
+    }
+    let counted = size_within_classes(&block);
+    assert_eq!(size_label(counted), "1MB_or_more");
+    assert!(counted < block.zcash_serialized_size());
+}
+
 #[test]
 fn a_claim_lasts_while_any_apply_covering_it_runs_or_succeeds() {
     let claims = AnnouncementClaims::default();

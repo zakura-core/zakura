@@ -11,14 +11,14 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use zakura_chain::{
     block::{self, Block},
-    serialization::ZcashDeserializeInto,
+    serialization::{ZcashDeserializeInto, ZcashSerialize},
 };
 use zakura_node_services::block_memory::BlockHandle;
 
 use super::{
     claims::{
-        size_label, AnnouncementClaims, ClaimOutcome, ClaimSource, CLAIM_BODY_DEADLINE,
-        MAX_ANNOUNCED_BLOCKS, MAX_ANNOUNCEMENT_CLAIMS, MINED_RECORD_LIFETIME,
+        size_label, size_within_classes, AnnouncementClaims, ClaimOutcome, ClaimSource,
+        CLAIM_BODY_DEADLINE, MAX_ANNOUNCED_BLOCKS, MAX_ANNOUNCEMENT_CLAIMS, MINED_RECORD_LIFETIME,
     },
     order::{self, BodyArrival},
     registry::{ReceiptGuard, ReceiptRegistry, MAX_BODIES_PER_HASH},

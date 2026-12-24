@@ -5212,3 +5212,61 @@ async fn local_sibling_commits_survive_a_delayed_announcement_consumer() {
     }
     assert!(futures::poll!(Box::pin(announcements.recv(true))).is_pending());
 }
+
+/// Review only: a request for an output of an invalidated block, made before the block is
+/// reconsidered. 0751032042 answers it at once from the sent-block cache.
+/// A block that waits for an output of an invalidated block verifies when the operator
+/// reconsiders that block.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconsidered_block_answers_waiting_utxo_requests() {
+    let _init_guard = zakura_test::init();
+    let limit = Duration::from_secs(10);
+    let chain = v4_coinbase_mainnet_chain();
+    let mut state = state_with_finalized_parent(&chain).await;
+    let block = chain[2].clone().prepare();
+    let (outpoint, output) = block
+        .new_outputs
+        .iter()
+        .next()
+        .expect("a coinbase transaction has an output");
+    let (outpoint, output, hash) = (*outpoint, output.utxo.clone(), block.hash);
+    timeout(
+        limit,
+        state.queue_and_commit_to_non_finalized_state(block, None),
+    )
+    .await
+    .expect("the block commits in time")
+    .expect("the write task answers")
+    .expect("the block is valid");
+
+    let state = Buffer::new(BoxService::new(state), 10);
+    timeout(limit, state.clone().oneshot(Request::InvalidateBlock(hash)))
+        .await
+        .expect("the invalidation ends in time")
+        .expect("the block is in the chain");
+    let mut waiting = tokio::spawn(state.clone().oneshot(Request::AwaitUtxo(outpoint)));
+    assert!(
+        timeout(Duration::from_secs(1), &mut waiting).await.is_err(),
+        "no block has the output"
+    );
+
+    timeout(limit, state.clone().oneshot(Request::ReconsiderBlock(hash)))
+        .await
+        .expect("the reconsideration ends in time")
+        .expect("the block was invalidated");
+    // The service reads the write task's updates when it gets its next request.
+    state
+        .clone()
+        .ready()
+        .await
+        .expect("the state runs")
+        .call(Request::Tip)
+        .await
+        .expect("the state has a tip");
+    let response = timeout(limit, waiting)
+        .await
+        .expect("the reconsidered block answers the request")
+        .expect("the request does not panic")
+        .expect("the request succeeds");
+    assert_eq!(response, Response::Utxo(output));
+}

@@ -1329,6 +1329,21 @@ impl NonFinalizedState {
             .find_map(|chain| chain.created_utxo(outpoint))
     }
 
+    /// Returns the outputs that each block in `hashes` created, for the blocks in any chain.
+    pub(crate) fn block_outputs(
+        &self,
+        hashes: &[block::Hash],
+    ) -> Vec<Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>> {
+        hashes
+            .iter()
+            .filter_map(|hash| {
+                self.chain_iter()
+                    .find_map(|chain| chain.block((*hash).into()))
+            })
+            .map(|block| block.new_outputs.clone())
+            .collect()
+    }
+
     /// Returns the tip of the best chain.
     #[allow(dead_code)]
     pub fn best_tip(&self) -> Option<(block::Height, block::Hash)> {

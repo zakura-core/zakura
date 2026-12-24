@@ -928,6 +928,12 @@ impl StateService {
                     .release_published_outputs(&hash);
                 return;
             }
+            write::NonFinalizedWriteUpdate::Restored(outputs) => {
+                for outputs in outputs {
+                    self.pending_utxos.check_against_ordered(&outputs);
+                }
+                return;
+            }
             write::NonFinalizedWriteUpdate::Evicted(hashes) => {
                 self.non_finalized_block_write_sent_hashes
                     .remove_many(&hashes);

@@ -20,6 +20,7 @@ use tracing::Span;
 use zakura_chain::{
     block::{self, Height},
     parallel::tree::NoteCommitmentTrees,
+    transparent,
 };
 use zakura_header_chain::{
     checkpoint_finality_evidence, full_state_finality_evidence, ApplyResult, AuxEvidence,
@@ -1818,6 +1819,8 @@ struct WriteBlockWorkerTask {
 pub(in crate::service) enum NonFinalizedWriteUpdate {
     /// The block is in the published state, which now supplies its outputs.
     Published(block::Hash),
+    /// The outputs of each block that a reconsideration put back into the published state.
+    Restored(Vec<Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>>),
     Failed(NonFinalizedWriteFailure),
     Evicted(Vec<block::Hash>),
 }
@@ -3247,7 +3250,7 @@ impl WriteBlockWorkerTask {
                     } else {
                         non_finalized_state.reconsider_block(hash, &finalized_state.db)
                     };
-                    if result.is_ok() {
+                    if let Ok(restored) = &result {
                         let evicted = non_finalized_state_sender
                             .borrow()
                             .evicted_blocks(non_finalized_state);
@@ -3263,8 +3266,13 @@ impl WriteBlockWorkerTask {
                                 .send(NonFinalizedWriteUpdate::Evicted(evicted));
                         }
                         // Reconsideration restores blocks without committing them,
-                        // so wake readers waiting for one of those blocks.
+                        // so wake readers waiting for one of those blocks or its outputs.
                         block_commit_sender.send_modify(|_| {});
+                        let _ = non_finalized_write_update_sender.send(
+                            NonFinalizedWriteUpdate::Restored(
+                                non_finalized_state.block_outputs(restored),
+                            ),
+                        );
                     }
                     let _ = rsp_tx.send(result);
                     None

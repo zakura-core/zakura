@@ -23,7 +23,7 @@ use crate::peer::block_gossip::ADVERT_RANDOM_INTERVAL;
 use super::{
     close::Bpv1CloseRow,
     commitment::CoinbaseBinding,
-    compact::PoolBody,
+    compact::{rebuild_time, PoolBody},
     config::{HavePacing, DEFAULT_VERIFY_CONCURRENCY},
     paths::{
         arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample,
@@ -628,6 +628,8 @@ pub enum BlockInput {
         work_id: WorkId,
         /// What the pool holds of the body.
         body: PoolBody,
+        /// Live pull capacity for the parts that the pool can't rebuild.
+        peer_states: Vec<PullPeerState>,
     },
     /// A compact worker finished or skipped one snapshot.
     CompactDone {
@@ -1961,6 +1963,9 @@ struct Rescued {
 #[derive(Clone, Debug)]
 struct ActiveBlock {
     compact_work: Option<WorkId>,
+    /// The source parts that the compact job can't rebuild, in order, once its
+    /// lookup found what the pool holds of the body.
+    rebuild_lacks: Option<Vec<usize>>,
     /// What the pool holds of the body, until its submission. Only a collecting
     /// block waits for the parts that carry the rest.
     pool_body: Option<PoolBody>,
@@ -2040,6 +2045,7 @@ impl ActiveBlock {
         let coding = env.coding;
         Self {
             compact_work: None,
+            rebuild_lacks: None,
             pool_body: None,
             meta: env,
             height,
@@ -2163,6 +2169,7 @@ impl ActiveBlock {
         self.meta.header_bytes = Vec::new();
         self.meta.compact = None;
         self.compact_work = None;
+        self.rebuild_lacks = None;
         self.pool_body = None;
         self.retired_sessions.clear();
         self.meta.binding.coinbase = Vec::new();
@@ -2184,12 +2191,70 @@ impl ActiveBlock {
 
     /// When `st` stalls: `base × 2^r` after the stripe's own clock, where
     /// `r` counts the repair rounds the stripe itself stalled into, or after
-    /// admission before the stripe stored a part or repaired. Parts and
-    /// stalls of another stripe never move a stripe's clock or interval.
+    /// [`Self::parts_expected_at`] before the stripe stored a part or repaired.
+    /// Parts and stalls of another stripe never move a stripe's clock or
+    /// interval.
     fn stripe_stall_at(&self, st: &StripeState, base: Duration) -> Instant {
         let shift = u32::from(st.repair_round);
         let mult = 1u32.checked_shl(shift.min(16)).unwrap_or(u32::MAX);
-        st.last_part_at.unwrap_or_else(|| self.admitted_at()) + base.saturating_mul(mult)
+        let expected = self.parts_expected_at();
+        let clock = st.last_part_at.map_or(expected, |last| last.max(expected));
+        clock + base.saturating_mul(mult)
+    }
+
+    /// When the block's parts should come in at the latest: at admission, or
+    /// once a compact block had the time that its rebuild takes, for which the
+    /// proposer keeps its seeds.
+    fn parts_expected_at(&self) -> Instant {
+        let rebuild = self
+            .meta
+            .compact
+            .as_ref()
+            .map(|_| rebuild_time(&self.meta.coding));
+        self.admitted_at() + rebuild.unwrap_or_default()
+    }
+
+    /// The source slots of `stripe` that the running compact job can't fill.
+    /// `None` when no job is known to fill the others: its lookup has not
+    /// ended, it is done, or the stripe stalled and no longer trusts it.
+    fn rebuild_lacks_in(&self, stripe: u32) -> Option<Vec<u32>> {
+        self.compact_work?;
+        // Widening u32 to usize is lossless on supported targets.
+        if self.stripes.get(stripe as usize)?.repair_round > 0 {
+            return None;
+        }
+        let k = self.meta.coding.k as usize;
+        let start = stripe as usize * k;
+        let lacks = self.rebuild_lacks.as_ref()?.iter();
+        Some(
+            lacks
+                .filter(|part| (start..start + k).contains(*part))
+                // A slot is below `MAX_N`, so it fits u32.
+                .map(|part| (part - start) as u32)
+                .collect(),
+        )
+    }
+
+    /// Whether this node may ask the proposer for any part it lacks, before a
+    /// repair. Every receiver can lack the same parts, because their
+    /// transactions went into the block before the network had seen them. So a
+    /// receiver asks for at most two parts per stripe: one transaction can
+    /// span two, and `n` receivers then ask for no more than two coded copies
+    /// of the block. With more to fetch it waits for its peers and the
+    /// proposer's seeds.
+    fn asks_proposer(&self) -> bool {
+        let k = self.meta.coding.k;
+        let mut lacks = 0;
+        for (stripe, st) in (0..).zip(&self.stripes) {
+            if st.collecting() {
+                lacks += match self.rebuild_lacks_in(stripe) {
+                    Some(slots) => slots.iter().filter(|&&slot| !st.has(slot, k)).count(),
+                    // Widening u32 to usize is lossless on supported targets.
+                    None => k.saturating_sub(st.held_count) as usize,
+                };
+            }
+        }
+        lacks <= self.stripes.len().saturating_mul(2)
     }
 
     /// When the next repair round starts: the earliest stall among the
@@ -2842,8 +2907,12 @@ impl BlockTable {
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
                 self.plan_freed(now, peer, own, &peer_states, step);
             }
-            BlockInput::PoolBodyFound { work_id, body } => {
-                self.handle_pool_body(work_id, body, step);
+            BlockInput::PoolBodyFound {
+                work_id,
+                body,
+                peer_states,
+            } => {
+                self.handle_pool_body(now, work_id, body, &peer_states, step);
             }
             BlockInput::CompactDone {
                 work_id,
@@ -3999,9 +4068,11 @@ impl BlockTable {
         if !block.done_peers.insert(peer) {
             return;
         }
-        // A nearby `BlockDone` peer serves source slots before repair.
-        let rescues = peer != block.meta.proposer_node
-            && is_nearby(&self.paths, &peer, self.config.nearby_backup_pull_rtt);
+        // A nearby `BlockDone` peer serves source slots before repair, and any
+        // `BlockDone` peer serves what the pool lacks of a compact block.
+        let rescues = block.meta.compact.is_some()
+            || peer != block.meta.proposer_node
+                && is_nearby(&self.paths, &peer, self.config.nearby_backup_pull_rtt);
         let stripes: Vec<u32> = (0..block.meta.coding.stripes)
             .filter(|&stripe| rescues || block.stripes[stripe as usize].repair_round > 0)
             .collect();
@@ -4551,10 +4622,14 @@ impl BlockTable {
         let coding = block.meta.coding;
         let part_bytes = u64::from(coding.part_bytes);
         let nearby = self.config.nearby_backup_pull_rtt;
-        // Allow the measured 92 ms rebuild to finish, but resume network
-        // pulls on the first tick past 125 ms even if the worker stalls.
+        // Until the compact job's lookup ends, nobody knows which parts to
+        // pull. The first tick past the rebuild's time pulls them even if the
+        // worker stalls.
         let defer = block.compact_work.is_some()
-            && now.saturating_duration_since(block.admitted_at()) < Duration::from_millis(125);
+            && block.rebuild_lacks.is_none()
+            && now < block.parts_expected_at();
+        let lacks = block.rebuild_lacks_in(stripe);
+        let asks_proposer = block.meta.compact.is_some() && block.asks_proposer();
         let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
         let seed = block.tiebreak_seed;
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
@@ -4565,9 +4640,16 @@ impl BlockTable {
         if defer || st.assemblable || st.decoding() {
             return;
         }
-        // decision-20: a repair round may also ask any `BlockDone` peer.
+        // decision-20: a repair round may also ask any `BlockDone` peer. So
+        // may a plan of a compact block, whose proposer seeds only the peers
+        // that can't rebuild it.
         let mut done_peers: Vec<NodeId> = if st.repair_round > 0 {
             block.done_peers.iter().copied().collect()
+        } else if block.meta.compact.is_some() {
+            let proposer = block.meta.proposer_node;
+            let done = block.done_peers.iter().copied();
+            done.filter(|peer| asks_proposer || *peer != proposer)
+                .collect()
         } else {
             Vec::new()
         };
@@ -4584,6 +4666,12 @@ impl BlockTable {
         );
         let already = st.held_count.saturating_add(st.pending_count());
         let mut needed = coding.k.saturating_sub(already);
+        // The slots to pull: every slot, or while the compact job rebuilds the
+        // others, the source slots that it can't.
+        let slots: Vec<u32> = lacks.unwrap_or_else(|| (0..coding.n).collect());
+        // A stripe has at most `MAX_N` slots, so the count fits u32.
+        let open = slots.iter().filter(|&&slot| st.open(slot, coding.k));
+        needed = needed.min(open.count() as u32);
 
         // Only the winner spends room. Keep other suppliers' estimates
         // across slots and grants in this plan, including full windows.
@@ -4594,7 +4682,7 @@ impl BlockTable {
             // (`decision-10`), then supplier rank, then slot.
             let mut best: Option<((u128, bool, SupplierRank, u32), Arrival, u32, NodeId)> = None;
 
-            for slot in 0..coding.n {
+            for &slot in &slots {
                 if !st.open(slot, coding.k) {
                     continue;
                 }
@@ -4662,7 +4750,7 @@ impl BlockTable {
         // Short of `k`, every untried source of a free slot lacked room, or
         // the loop would have granted it one. The stripe waits for them.
         if needed > 0 {
-            for slot in 0..coding.n {
+            for &slot in &slots {
                 if !st.open(slot, coding.k) {
                     continue;
                 }
@@ -4746,6 +4834,7 @@ impl BlockTable {
             return;
         }
         block.compact_work = None;
+        block.rebuild_lacks = None;
         // A block that committed from the pool still needs its parts for peers.
         if !matches!(block.phase, BlockPhase::Collecting | BlockPhase::Done) {
             return;
@@ -5163,8 +5252,15 @@ impl BlockTable {
     }
 
     /// Keeps what the compact job `job` found in the pool, unless the block's
-    /// parts arrived first.
-    fn handle_pool_body(&mut self, job: WorkId, body: PoolBody, step: &mut BlockStep) {
+    /// parts arrived first, and pulls the parts that the pool can't rebuild.
+    fn handle_pool_body(
+        &mut self,
+        now: Instant,
+        job: WorkId,
+        body: PoolBody,
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
         let Some(&(block_id, _)) = self.compact_jobs.get(&job) else {
             return;
         };
@@ -5175,8 +5271,18 @@ impl BlockTable {
             && block.phase == BlockPhase::Collecting
             && block.verify_work_id.is_none()
         {
+            let k = block.meta.coding.k as usize;
+            let mut stripes: Vec<u32> = body
+                .missing_parts
+                .iter()
+                // A block has fewer than 2^32 stripes.
+                .map(|part| (part / k) as u32)
+                .collect();
+            stripes.dedup();
+            block.rebuild_lacks = Some(body.missing_parts.clone());
             block.pool_body = Some(body);
             self.submit_pool_body(block_id, step);
+            self.plan_stripes(now, block_id, &stripes, peer_states, step);
         }
     }
 

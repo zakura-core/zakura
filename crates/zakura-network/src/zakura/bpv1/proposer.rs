@@ -25,6 +25,7 @@ use super::{
         check_block_commitments, commit_hash, commitment_script, decode_coinbase,
         versioned_commitment, CoinbaseBinding, CommitmentFields, COMMITMENT_SCRIPT_LEN,
     },
+    compact::rebuild_time,
     config::HolderPolicy,
     paths::{PeerPaths, DEFAULT_MAX_DEGRADED_HOLDER_PPM, HOLDER_EGRESS_BYTES_PER_SEC},
     profile::{Coding, W2_PROFILE_ID},
@@ -37,7 +38,11 @@ use super::{
 /// fills, so the bound holds more than the last few bodies. A solve whose
 /// encoding was evicted anyway encodes its body again
 /// ([`ProposerState::restore_encoding`]).
-pub const MAX_PREPARED_ENCODINGS: usize = if block::MAX_BLOCK_BYTES == 128_000_000 { 4 } else { 16 };
+pub const MAX_PREPARED_ENCODINGS: usize = if block::MAX_BLOCK_BYTES == 128_000_000 {
+    4
+} else {
+    16
+};
 
 /// Maximum issued commitments the proposer remembers across every body, so
 /// a solve whose encoding was evicted can still be recognized as this
@@ -204,9 +209,9 @@ pub enum ProposerOutput {
         /// All `stripes * n` verified parts.
         parts: Vec<VerifiedPart>,
     },
-    /// Queue `peer`'s seeds (`bpv1-9`, `bpv1-17`). The session writes the
-    /// deal-1 and deal-2 seeds at once and releases the direct copies to
-    /// its idle data writer.
+    /// Queue `peer`'s seeds (`bpv1-9`, `bpv1-17`). After `hold`, the session
+    /// writes the deal-1 and deal-2 seeds at once and releases the direct
+    /// copies to its idle data writer.
     QueueSeeds {
         /// Seeded neighbour.
         peer: NodeId,
@@ -216,6 +221,9 @@ pub enum ProposerOutput {
         seeds: Vec<QueuedSeed>,
         /// deal-3 direct copies, in release order.
         copies: Vec<VerifiedPart>,
+        /// How long the session keeps them for a peer that may rebuild the
+        /// block from its pool. See [`seed_hold`].
+        hold: Duration,
     },
 }
 
@@ -693,7 +701,14 @@ impl ProposerState {
                 });
                 // 2. Each neighbour's seeds and direct copies; its session
                 //    releases the copies once its data writer is idle.
-                let mut seeds = queue_seeds(block_id, &coding, &plan, &parts);
+                let compact = entry.paths.compact.is_some();
+                let mut seeds = queue_seeds(block_id, &coding, &plan, &parts, |peer| {
+                    if compact {
+                        seed_hold(&coding, &paths, peer)
+                    } else {
+                        Duration::ZERO
+                    }
+                });
                 eprintln!(
                     "BPPLAN {block_id} {plan_us} {} {}",
                     plan_start.elapsed().as_micros(),
@@ -901,9 +916,20 @@ pub fn by_peer(seeds: &[PlannedSeed]) -> Vec<(NodeId, Vec<PlannedSeed>)> {
     groups
 }
 
+/// How long the proposer keeps `peer`'s seeds of a compact block. A peer whose
+/// pool holds the block needs none of them, and says so with `BlockDone` once
+/// it has rebuilt the parts. That takes a round trip and the rebuild. A peer
+/// that is not done by then gets every seed it may still want, so a block that
+/// no pool holds spreads as one without hints does, this much later.
+pub(super) fn seed_hold(coding: &Coding, paths: &PeerPaths, peer: &NodeId) -> Duration {
+    let rtt = paths.get(peer).and_then(|path| path.min_rtt);
+    rtt.unwrap_or_else(|| paths.median_rtt())
+        .saturating_add(rebuild_time(coding))
+}
+
 /// One [`ProposerOutput::QueueSeeds`] per neighbour in `plan`: its deal-1
 /// and deal-2 seeds, then its direct copies, the neighbours in order of
-/// their first seed.
+/// their first seed. `hold` says how long each neighbour's session keeps them.
 ///
 /// A neighbour's source seeds go before its parity seeds. The proposer
 /// queues every seed at once, and its link drains the neighbours' queues
@@ -920,6 +946,7 @@ pub fn queue_seeds(
     coding: &Coding,
     plan: &SeedPlan,
     parts: &[VerifiedPart],
+    hold: impl Fn(&NodeId) -> Duration,
 ) -> Vec<ProposerOutput> {
     // Widening u32 to usize is lossless on supported targets.
     let part = |seed: &PlannedSeed| parts[seed.index as usize].clone();
@@ -951,6 +978,7 @@ pub fn queue_seeds(
                 })
                 .collect(),
             copies: copies.iter().map(part).collect(),
+            hold: hold(&peer),
         });
     }
     for (peer, copies) in copies {
@@ -959,6 +987,7 @@ pub fn queue_seeds(
             block_id,
             seeds: Vec::new(),
             copies: copies.iter().map(part).collect(),
+            hold: hold(&peer),
         });
     }
     outputs

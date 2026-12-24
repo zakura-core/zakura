@@ -385,8 +385,9 @@ fn decode(
                 rate_bps: 1_000_000,
             },
         }),
-        // Seeds for the parts `b` selects, relayed when `a` bit 6 is set;
-        // the parts `b` leaves out become direct copies when bit 5 is.
+        // Seeds for the parts `b` selects, relayed when `a` bit 6 is set and
+        // held when bit 7 is; the parts `b` leaves out become direct copies
+        // when bit 5 is.
         10 => {
             let seeds = block
                 .indices(b)
@@ -410,6 +411,7 @@ fn decode(
                 block_id: block.id,
                 seeds,
                 copies,
+                hold: Duration::from_millis(if a & 0x80 != 0 { 40 } else { 0 }),
             })
         }
         // A zero id when `a` bit 7 is set (row 2 at the decoder; the

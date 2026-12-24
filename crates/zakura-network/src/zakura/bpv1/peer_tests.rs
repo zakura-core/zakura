@@ -1417,6 +1417,7 @@ fn decision19_proposer_flags_its_seeds_ahead_of_them_once() {
                     })
                     .collect(),
                 copies: Vec::new(),
+                hold: Duration::ZERO,
             }),
         )
         .outputs
@@ -2968,6 +2969,7 @@ fn copy_session(body: &[u8], copies: &[u32]) -> (PeerState, block::Hash, Coding)
                 // Widening u32 to usize is lossless on supported targets.
                 .map(|&index| encoded.parts[index as usize].clone())
                 .collect(),
+            hold: Duration::ZERO,
         }),
     );
     (peer, block_id, encoded.coding)

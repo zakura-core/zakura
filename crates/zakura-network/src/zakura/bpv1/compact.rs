@@ -4,6 +4,7 @@
 use std::{
     io::{self, Write},
     sync::Arc,
+    time::Duration,
 };
 
 #[cfg(not(zakura_sim))]
@@ -40,6 +41,16 @@ pub(super) const MAX_AFTER_COINBASE: u32 = if matches!(MAX_BLOCK_BYTES, 32_000_0
 } else {
     1_024
 };
+
+/// How long a peer gets to look a compact block of layout `coding` up in its
+/// pool and to rebuild its parts: 125 ms for each 32 MB of body. The rebuild
+/// of 32 MB took 92 ms on the measured fleet. Until then a receiver pulls only
+/// the parts that it knows it can't rebuild, and the proposer keeps its seeds.
+pub(super) fn rebuild_time(coding: &Coding) -> Duration {
+    const BODY_BYTES: u64 = 32_000_000;
+    let shares = u64::from(coding.body_bytes).div_ceil(BODY_BYTES).max(1);
+    Duration::from_millis(shares.saturating_mul(125))
+}
 
 type Key = [u8; 8];
 

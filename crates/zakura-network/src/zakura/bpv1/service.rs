@@ -818,8 +818,9 @@ impl SharedNode {
                     block_id,
                     seeds,
                     copies,
+                    hold,
                 } => {
-                    for seed in &seeds {
+                    for seed in seeds.iter().filter(|_| hold.is_zero()) {
                         let deal = match seed.deal {
                             SeedDeal::One => "1",
                             SeedDeal::Two => "2",
@@ -845,6 +846,7 @@ impl SharedNode {
                             block_id,
                             seeds,
                             copies,
+                            hold,
                         }),
                     );
                 }
@@ -929,7 +931,7 @@ impl SharedNode {
                 BlockInput::CompactDone {
                     work_id,
                     parts: Vec::new(),
-                    peer_states: Vec::new(),
+                    peer_states: self.collect_peer_states(),
                 },
                 None,
             );
@@ -966,7 +968,20 @@ impl SharedNode {
                     metrics::histogram!("zakura.p2p.bpv1.compact.missing.parts")
                         .record(body.missing_parts.len() as f64);
                     let (normal, urgent) = found;
-                    normal.send_input(&urgent, BlockInput::PoolBodyFound { work_id, body }, None);
+                    let peer_states = if body.missing_parts.is_empty() {
+                        Vec::new()
+                    } else {
+                        worker.collect_peer_states()
+                    };
+                    normal.send_input(
+                        &urgent,
+                        BlockInput::PoolBodyFound {
+                            work_id,
+                            body,
+                            peer_states,
+                        },
+                        None,
+                    );
                 }
                 // The verifier needs Rayon's threads more than a block that waits
                 // for no part.
@@ -986,17 +1001,12 @@ impl SharedNode {
             });
             metrics::histogram!("zakura.p2p.bpv1.compact.job.seconds")
                 .record(started.elapsed().as_secs_f64());
-            let peer_states = if parts.is_empty() {
-                Vec::new()
-            } else {
-                node.collect_peer_states()
-            };
             normal.send_input(
                 &urgent,
                 BlockInput::CompactDone {
                     work_id,
                     parts,
-                    peer_states,
+                    peer_states: node.collect_peer_states(),
                 },
                 lease,
             );
@@ -4111,6 +4121,18 @@ fn record_peer_event(event: &PeerEvent, peer: &NodeId) {
         PeerEvent::ProposerHeardHave { block_id, indices } => {
             tracing::debug!(target: "bpv1_stage", %block_id, ?peer, ?indices,
                 "proposer_heard_have");
+        }
+        PeerEvent::HeldSeedsEnded {
+            block_id,
+            sent,
+            dropped,
+        } => {
+            tracing::debug!(target: "bpv1_stage", %block_id, sent, dropped, "held_seeds_ended");
+            // Widening usize to u64 is lossless on supported 64-bit targets.
+            metrics::counter!("zakura.p2p.bpv1.seed.held", "outcome" => "sent")
+                .increment(*sent as u64);
+            metrics::counter!("zakura.p2p.bpv1.seed.held", "outcome" => "dropped")
+                .increment(*dropped as u64);
         }
         PeerEvent::CopiesQueued { bytes, .. } => {
             metrics::counter!("zakura.p2p.bpv1.seed.bytes", "deal" => "direct").increment(*bytes);

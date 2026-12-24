@@ -1,6 +1,6 @@
 //! Compact BPv1 conformance, reconstruction and admission races.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use zakura_chain::{
     block::{self, Height},
@@ -410,7 +410,6 @@ fn c14_c17_concurrent_jobs_race_network_and_retirement() {
 fn compact_comparisons() {
     use super::paths::PathEstimate;
     use super::test_support::{LinkProfile, MachineMesh};
-    use std::time::Duration;
 
     use zakura_chain::{
         parameters::NetworkUpgrade,
@@ -615,6 +614,107 @@ fn compact_comparisons() {
     }
 }
 
+/// Eight nodes on 40 ms round trips. The first proposes one 2 MB block of 64
+/// equal transactions. Receiver `node` has each transaction that
+/// `pooled(node, transaction)` says, and rebuilds its parts in 20 ms.
+struct PoolMesh {
+    mesh: super::test_support::MachineMesh,
+    start: Instant,
+    id: block::Hash,
+}
+
+impl PoolMesh {
+    fn run(pooled: impl Fn(usize, usize) -> bool) -> Self {
+        use super::{
+            paths::PathEstimate,
+            test_support::{LinkProfile, MachineMesh},
+        };
+        let txs: Vec<_> = (0..64)
+            .map(|seed| UnminedTx::from(build_large_v6_tx(Height(seed + 1), 1, 31_000)))
+            .collect();
+        let (encoded, compact) = prepare(Profile::W2, &txs);
+        let mut mesh = MachineMesh::new(8, BlockConfig::for_profile(Profile::W2));
+        mesh.rebuild_takes = Duration::from_millis(20);
+        let link = LinkProfile::new(Duration::from_millis(20), 12_500_000);
+        let estimate = Some(PathEstimate {
+            loss_ppm: None,
+            min_rtt: Some(Duration::from_millis(40)),
+            rate_in: Some(12_500_000),
+            rate_out: Some(12_500_000),
+        });
+        for a in 0..8 {
+            for b in a + 1..8 {
+                let config = PeerConfig::for_profile(Profile::W2);
+                mesh.connect(a, b, link, link, config, estimate, estimate);
+            }
+            let held = txs.iter().enumerate().filter(|(at, _)| pooled(a, *at));
+            mesh.pools[a] = held.map(|(_, tx)| tx.clone()).collect();
+        }
+        let id = block::Hash([7; 32]);
+        let mut envelope = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
+        envelope.compact = Some(compact);
+        let start = mesh.now;
+        mesh.propose(0, envelope, encoded.parts);
+        mesh.run_until(start + Duration::from_secs(2));
+        mesh.assert_honest_links_open();
+        Self { mesh, start, id }
+    }
+
+    /// How long after the solve each receiver could verify the block.
+    fn times(&self) -> Vec<Duration> {
+        let receivers = self.mesh.nodes[1..].iter();
+        receivers
+            .map(|node| node.verified[&self.id] - self.start)
+            .collect()
+    }
+
+    /// How many parts all nodes sent.
+    fn parts(&self) -> usize {
+        self.mesh.parts_sent
+    }
+}
+
+/// A block that every pool holds costs its metadata and no part.
+#[test]
+fn a_block_that_every_pool_holds_sends_no_part() {
+    let run = PoolMesh::run(|_, _| true);
+    assert_eq!(run.parts(), 0);
+    let slowest = run.times().into_iter().max().unwrap();
+    assert!(slowest < Duration::from_millis(30), "{slowest:?}");
+}
+
+/// Receivers pull what their pools lack right after the lookup. They wait
+/// neither for the rebuild nor for the proposer's seeds.
+#[test]
+fn receivers_pull_the_parts_their_pools_lack() {
+    let run = PoolMesh::run(|_, tx| tx != 40);
+    // The transaction spans two parts, and seven receivers lack it.
+    assert_eq!(run.parts(), 14);
+    let slowest = run.times().into_iter().max().unwrap();
+    assert!(slowest < Duration::from_millis(100), "{slowest:?}");
+}
+
+/// A block that no pool holds still reaches everybody, from the seeds that the
+/// proposer kept back.
+#[test]
+fn a_block_that_no_pool_holds_spreads_by_seeds() {
+    let run = PoolMesh::run(|node, _| node == 0);
+    // Seven receivers need 62 parts each.
+    assert!(run.parts() < 2 * 7 * 62, "sent {} parts", run.parts());
+    let slowest = run.times().into_iter().max().unwrap();
+    assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+}
+
+/// One node with an empty pool gets the block from the nodes that rebuilt it.
+#[test]
+fn a_node_with_an_empty_pool_pulls_from_its_peers() {
+    let run = PoolMesh::run(|node, _| node != 5);
+    // It needs 62 parts.
+    assert!(run.parts() < 2 * 62, "sent {} parts", run.parts());
+    let slowest = run.times().into_iter().max().unwrap();
+    assert!(slowest < Duration::from_millis(250), "{slowest:?}");
+}
+
 /// A block whose body the pool holds whole, with its compact job started.
 struct PoolCase {
     table: BlockTable,
@@ -676,6 +776,7 @@ impl PoolCase {
                 missing_parts,
                 _lease: None,
             },
+            peer_states: vec![],
         });
         self.submitted_from_pool(&outputs)
     }

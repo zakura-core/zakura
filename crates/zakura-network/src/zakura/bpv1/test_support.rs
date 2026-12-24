@@ -41,7 +41,7 @@ use super::{
     },
     ports::{BlockVerifierPort, HeaderAdmissionPort, MemoryBodyStore, PortFuture},
     profile::{Coding, Profile},
-    proposer::{queue_seeds, seed_plan, ProposerOutput},
+    proposer::{queue_seeds, seed_hold, seed_plan, ProposerOutput},
     route::{
         charge_part, held_parts, pull_state, refused_grant, route_block_output, route_peer_output,
         BlockRoute, PeerRoute,
@@ -742,7 +742,11 @@ pub(super) struct MachineMesh {
     /// Change only queue order, preserving the seed assignments.
     pub(super) parity_first: bool,
     pub(super) immediate_compact_have: bool,
+    /// How long after its lookup a compact job delivers the rebuilt parts.
+    pub(super) rebuild_takes: Duration,
+    rebuilds: Vec<(Instant, usize, WorkId, Vec<VerifiedPart>)>,
     pub(super) bytes_sent: Vec<u64>,
+    pub(super) parts_sent: usize,
     pub(super) now: Instant,
     pub(super) direct_copies: bool,
     seq: u64,
@@ -776,7 +780,10 @@ impl MachineMesh {
             pools: vec![vec![]; usize::from(node_count)],
             parity_first: false,
             immediate_compact_have: false,
+            rebuild_takes: Duration::ZERO,
+            rebuilds: Vec::new(),
             bytes_sent: vec![0; usize::from(node_count)],
+            parts_sent: 0,
             direct_copies: false,
             seq: 0,
             nodes,
@@ -863,11 +870,18 @@ impl MachineMesh {
                 parts: parts.clone(),
             },
         );
-        for output in queue_seeds(block_id, &coding, &plan, &parts) {
+        let paths = self.nodes[node].table.paths().clone();
+        let compact = self.envelopes[&block_id].compact.is_some();
+        let hold = |peer: &NodeId| match compact {
+            true => seed_hold(&coding, &paths, peer),
+            false => Duration::ZERO,
+        };
+        for output in queue_seeds(block_id, &coding, &plan, &parts, hold) {
             let ProposerOutput::QueueSeeds {
                 peer,
                 seeds,
                 copies,
+                hold,
                 ..
             } = output
             else {
@@ -890,6 +904,7 @@ impl MachineMesh {
                     block_id,
                     seeds,
                     copies,
+                    hold,
                 }),
             );
         }
@@ -1031,9 +1046,15 @@ impl MachineMesh {
     pub(super) fn run_until(&mut self, end: Instant) {
         let mut next_tick = self.now + MESH_TICK;
         loop {
+            self.finish_rebuilds();
             self.release_copies();
             let next_frame = self.queue.peek().map(|r| r.0.deliver_at);
-            let next_event = next_frame.into_iter().chain(self.next_copy_release()).min();
+            let next_rebuild = self.rebuilds.iter().map(|(at, ..)| *at).min();
+            let next_event = next_frame
+                .into_iter()
+                .chain(self.next_copy_release())
+                .chain(next_rebuild)
+                .min();
             match next_event {
                 Some(at) if at <= next_tick && at <= end => {
                     self.now = self.now.max(at);
@@ -1058,6 +1079,22 @@ impl MachineMesh {
                     }
                 }
             }
+        }
+    }
+
+    /// Delivers the parts of every compact job that is done by now.
+    fn finish_rebuilds(&mut self) {
+        while let Some(at) = self.rebuilds.iter().position(|(at, ..)| *at <= self.now) {
+            let (_, node, work_id, parts) = self.rebuilds.remove(at);
+            let peer_states = self.peer_states_for(node);
+            self.step_table(
+                node,
+                BlockInput::CompactDone {
+                    work_id,
+                    parts,
+                    peer_states,
+                },
+            );
         }
     }
 
@@ -1251,10 +1288,27 @@ impl MachineMesh {
                 ..
             } => {
                 let matches = compact.lookup(&coding, &part_root, self.pools[node].iter());
-                BlockInput::CompactDone {
+                if let Some(body) = compact.body(&coding, &matches, None) {
+                    let found = BlockInput::PoolBodyFound {
+                        work_id,
+                        body,
+                        peer_states: self.peer_states_for(node),
+                    };
+                    self.step_table(node, found);
+                }
+                let parts = compact.rebuild(&coding, &part_root, matches, false);
+                self.rebuilds
+                    .push((self.now + self.rebuild_takes, node, work_id, parts));
+                return;
+            }
+            BlockOutput::VerifyPoolBody {
+                work_id, block_id, ..
+            } => {
+                self.nodes[node].verified.insert(block_id, self.now);
+                BlockInput::VerifierVerdict {
                     work_id,
-                    parts: compact.rebuild(&coding, &part_root, matches, false),
-                    peer_states: self.peer_states_for(node),
+                    block_id,
+                    verdict: VerifierVerdict::Valid,
                 }
             }
             BlockOutput::StartStripeJob {
@@ -1612,6 +1666,7 @@ impl MachineMesh {
             MeshFrame::WantEnd { .. } => 7,
         };
         self.bytes_sent[from] += bytes;
+        self.parts_sent += usize::from(matches!(frame, MeshFrame::Part { .. }));
         let tx_ns = u128::from(bytes)
             .saturating_mul(1_000_000_000)
             .div_ceil(u128::from(link.rate_bps.max(1)));

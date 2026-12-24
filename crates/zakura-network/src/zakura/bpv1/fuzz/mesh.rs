@@ -580,7 +580,14 @@ impl Mesh {
                 parts,
             } => {
                 if let Some(body) = body.filter(|_| !local_failure) {
-                    self.step_table(node, BlockInput::PoolBodyFound { work_id, body });
+                    self.step_table(
+                        node,
+                        BlockInput::PoolBodyFound {
+                            work_id,
+                            body,
+                            peer_states: self.peer_states(node),
+                        },
+                    );
                 }
                 self.step_table(
                     node,
@@ -1305,6 +1312,7 @@ impl Mesh {
                     block_id,
                     seeds,
                     copies,
+                    hold,
                 } => {
                     let Some(to) = self.index_of(&peer) else {
                         continue;
@@ -1323,6 +1331,7 @@ impl Mesh {
                             block_id,
                             seeds,
                             copies,
+                            hold,
                         }),
                     );
                 }

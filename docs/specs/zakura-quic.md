@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-18. Version 0.49.
+Status: draft for review, 2026-12-24. Version 0.50.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -145,6 +145,9 @@ Version 0.49 replaces the per-connection memory budget with one node-wide
 memory pool, in which receive credit follows requests and send windows
 follow the congestion window; it changes ADM-12, CTRL-26, CTRL-42, §9.1,
 API-9 and §16, and §17au lists each change.
+Version 0.50 stops sending a waiting receive-window grow on a timer, so an
+almost idle connection sends no MAX_DATA packets; it changes API-10 and §16,
+and §17av lists each change.
 
 ## 0. Conventions
 
@@ -1685,10 +1688,11 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   - `quinn-proto` queues a MAX_DATA frame for every grow. The task gives it a
     grow at once only when the grow reaches an eighth of the window, which
     is `quinn-proto`'s own rule for read credit, or when the window
-    `quinn-proto` has is at or below half. A smaller grow waits up to 10 ms
-    (`CREDIT_FLUSH_DELAY`) for more releases, and the task's timer covers the
-    wait. A shrink and a `set_limits` window apply at once. **Changed in
-    0.41.**
+    `quinn-proto` has is at or below half. A smaller grow waits for more
+    releases, with no time limit. It can't stall the peer: the window
+    `quinn-proto` has is then above half, so a peer without credit left bytes
+    to read, and those reads grant more. A shrink and a `set_limits` window
+    apply at once. **Changed in 0.50.**
   - A shrink below the bytes already granted becomes `quinn-proto` debt that
     later reads repay first, so the peer never gains credit while a hold
     covers it.
@@ -1995,7 +1999,7 @@ this release tolerates, and keep each hard change explicit.
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
 | `SendStream::stopped` resolves with the peer's code when the peer stops the stream, and with the close reason when the connection closes | API-5, DRV-9 |
 | Raising the stream limit admits a blocked opener; the load snapshot reports delivered bytes, accepted send bytes, path `cwnd`, open streams and the path; the final sample names the local close cause | API-9, OBS-3 |
-| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window or the 10 ms timer, and a shrink or a new limit applies at once | API-10 |
+| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window, however long that takes, a peer that uses its credit while a grow waits gets more from the reads alone, and a shrink or a new limit applies at once | API-10 |
 | Admission ordering, refuse, ignore, retry, timeout | ADM-1–ADM-7, SEC-3, SEC-4 |
 | Inbound connections and handshakes stop at their share while dials still get the reserved quarter | ADM-3 |
 | The endpoint counts pending handshakes under the acceptor's `pending_group` | ADM-1, ADM-7, API-3 |
@@ -3282,3 +3286,21 @@ Changed:
   floor, so debt that `quinn-proto` already repaid can't stall the peer.
 - **CTRL-42.** The unsent-bytes gate caps at the connection's leased
   send window, which CTRL-7 caps.
+
+## 17av. Changes in version 0.50
+
+A connection task sent each waiting receive-window grow after 10 ms, so a
+connection that read a frame now and then sent a MAX_DATA packet for almost
+every frame. The peer acknowledged that packet, and its loss cut the
+congestion window. With 79 simulated connections that each carried 20 small
+frames per second in both directions, MAX_DATA packets were 20% of the
+datagrams.
+
+Changed:
+
+- **API-10.** A grow smaller than an eighth of the window waits for more
+  releases with no time limit, unless `quinn-proto`'s window is down to half.
+  `CREDIT_FLUSH_DELAY` is gone. Shrinks and new limits still apply at once,
+  so the hold bound is unchanged.
+- **§16.** The API-10 row covers a peer that uses all its credit while a grow
+  waits.

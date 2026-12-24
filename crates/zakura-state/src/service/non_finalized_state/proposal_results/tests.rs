@@ -7,8 +7,11 @@ use std::{
 
 use zakura_chain::{
     amount::{Amount, NonNegative},
-    block::{Block, CommitmentError, Hash, Height},
-    parameters::{Network, NetworkUpgrade},
+    block::{
+        genesis::regtest_genesis_block, Block, ChainHistoryBlockTxAuthCommitmentHash,
+        ChainHistoryMmrRootHash, CommitmentError, Hash, Height, CHAIN_HISTORY_ACTIVATION_RESERVED,
+    },
+    parameters::{testnet::ConfiguredActivationHeights, Network, NetworkUpgrade},
     serialization::ZcashDeserializeInto,
     transaction::{LockTime, Transaction},
     transparent,
@@ -22,7 +25,7 @@ use crate::{
         finalized_state::FinalizedState,
         non_finalized_state::{Chain, ContextualMetrics, NonFinalizedState},
     },
-    tests::FakeChainHelper,
+    tests::{setup::transaction_v4_from_coinbase, FakeChainHelper},
     Config, ContextuallyVerifiedBlock, SemanticallyVerifiedBlock, ValidateContextError,
 };
 
@@ -947,6 +950,65 @@ fn the_prepared_path_still_checks_the_solved_block_commitment() {
         state
             .best_chain()
             .expect("the ordinary commit added the block")
+    ));
+}
+
+/// Hashing the authorizing data reads the whole block, so the prepared path checks the solved
+/// block's commitment with the root that its verifier already computed.
+#[test]
+fn the_prepared_path_uses_the_verifier_auth_data_root() {
+    let _init_guard = zakura_test::init();
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu5: Some(1),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let finalized = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("opening an ephemeral database succeeds");
+    let mut state = NonFinalizedState::new(&network);
+    let commit_to = |block: Arc<Block>, history_root: ChainHistoryMmrRootHash| {
+        let commitment = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+            &history_root,
+            &block.auth_data_root(),
+        );
+        block.set_block_commitment(commitment.into())
+    };
+
+    let mut parent = regtest_genesis_block().make_fake_child();
+    let coinbase = transaction_v4_from_coinbase(&parent.transactions[0]);
+    Arc::make_mut(&mut parent).transactions[0] = Arc::new(coinbase);
+    let parent = commit_to(parent, CHAIN_HISTORY_ACTIVATION_RESERVED.into());
+    state
+        .commit_new_chain(parent.clone().prepare(), &finalized)
+        .expect("the parent commits");
+    let history_root = state
+        .best_chain()
+        .expect("the parent committed")
+        .history_block_commitment_tree()
+        .hash()
+        .expect("NU5 is active");
+    let child = commit_to(parent.make_fake_child(), history_root);
+    let (parent_chain, prepared) = prepare(&state, &finalized, child.clone().prepare());
+
+    let finish = |auth_data_root| {
+        let mut solved = solve(&child).prepare();
+        solved.auth_data_root = auth_data_root;
+        state.finish_prepared_chain(
+            prepared.clone(),
+            solved,
+            &parent_chain,
+            ContextualMetrics::Disabled,
+        )
+    };
+    finish(Some(child.auth_data_root())).expect("the header commits to the supplied root");
+    finish(None).expect("the header commits to the computed root");
+    assert!(matches!(
+        finish(Some([1; 32].into())),
+        Err(ValidateContextError::InvalidBlockCommitment(
+            CommitmentError::InvalidChainHistoryBlockTxAuthCommitment { .. }
+        )),
     ));
 }
 

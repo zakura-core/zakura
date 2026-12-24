@@ -1093,12 +1093,13 @@ impl NonFinalizedState {
 
             // The header commits to its body's authorizing data and to its parent's chain
             // history, and the proposal's header committed to a different block, so this is
-            // checked again for the solved one.
+            // checked again for the solved one. The solved block's verifier supplies the root of its
+            // own authorizing data, as on the ordinary path.
             check::block_commitment_is_valid_for_chain_history(
                 solved.block.clone(),
                 &self.network,
                 &parent_history_tree,
-                None,
+                solved.auth_data_root,
             )?;
 
             let proposal = prepared_chain

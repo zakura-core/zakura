@@ -803,7 +803,7 @@ impl StartCmd {
         check_tcp_slow_start_after_idle();
 
         let block_cap = zakura_chain::block::MAX_BLOCK_BYTES;
-        if block_cap > 2_000_000 || option_env!("ZAKURA_LARGE_BLOCK_EXPERIMENT").is_some() {
+        if !config.network.network.is_regtest() && (block_cap > 2_000_000 || option_env!("ZAKURA_LARGE_BLOCK_EXPERIMENT").is_some()) {
             let network = &config.network.network;
             if !matches!(network, zakura_chain::parameters::Network::Testnet(params)
                 if matches!(params.network_name(), "Kresko_large_b32_C" | "Kresko_large_b64_C" | "Kresko_large_b128_C")

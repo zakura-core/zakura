@@ -188,6 +188,9 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::var_os("REGTEST_FIXTURE").is_some() {
+        return regtest_fixture();
+    }
     let args = Args::parse();
 
     if std::env::var_os("BONSAI_PRIVATE_BATCH").is_some() {
@@ -1600,4 +1603,50 @@ fn private_batch(mut args: Args) -> Result<()> {
         println!("{}",json!({"txid":tx.hash().to_string(),"raw":hex::encode(&raw),"bytes":raw.len(),"fee":args.fee}));
     }
     Ok(())
+}
+
+/// Local benchmark fixture. Prints one funding transaction and `count` Bonsai spends of it.
+///
+/// Arguments: funding txid, output index, value in zats, spend count, key seed.
+fn regtest_fixture() -> Result<()> {
+    const COIN: i64 = 20_000;
+    const SPEND_FEE: i64 = 4_000;
+    let a: Vec<_> = std::env::args().collect();
+    let prev = OutPoint { hash: a[1].parse()?, index: a[2].parse()? };
+    let total: i64 = a[3].parse()?;
+    let count: u32 = a[4].parse()?;
+    let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
+    let key = PqKey::from_seed(a[5].parse()?, Profile::HighVolume.into());
+    let (body, lock) = key.single_key_lock()?;
+    let fee = 5_000 * i64::from(count + 2);
+    let change = total - fee - COIN * i64::from(count);
+    ensure!(change > 0, "coin too small: {total}");
+    let fund = funding_tx(prev, change, COIN, count, fee, &Payee::Pq(lock), &miner)?;
+    let hash = fund.hash();
+    println!("{}", hex::encode(fund.zcash_serialize_to_vec()?));
+    let make = |i: u32| -> Result<String> {
+        let mut tx = spend_tx(OutPoint { hash, index: i + 1 }, COIN, SPEND_FEE, &[], &miner)?;
+        let digest = tx
+            .v7_pq_input_sighash(&[], &[PqOutput { value: amount(COIN)?, lock }], HashType::ALL, 0)
+            .ok_or_else(|| eyre!("the spend has one PQ input"))?;
+        let sig = key.sign(&digest.0, output::SIGNING_CONTEXT)?;
+        if let Transaction::V7 { v7_fields, .. } = &mut tx {
+            v7_fields.pq_inputs[0].unlock_script = Script::new(&single_key_unlock(&sig, &body));
+        }
+        Ok(hex::encode(tx.zcash_serialize_to_vec()?))
+    };
+    std::thread::scope(|s| -> Result<()> {
+        let jobs: Vec<_> = (0..20)
+            .map(|j| {
+                let make = &make;
+                s.spawn(move || (j..count).step_by(20).map(make).collect::<Result<Vec<_>>>())
+            })
+            .collect();
+        for job in jobs {
+            for line in job.join().map_err(|_| eyre!("a signing thread panicked"))?? {
+                println!("{line}");
+            }
+        }
+        Ok(())
+    })
 }

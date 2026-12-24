@@ -39,7 +39,9 @@ use zakura_chain::{
 };
 use zakura_node_services::block_memory::{BlockHandle, TransactionHandle};
 
-use crate::service::check::utxo::TRANSACTIONS_PER_TASK;
+use crate::service::check::utxo::{
+    check_transaction_ranges, transactions_in, TRANSACTIONS_PER_TASK,
+};
 
 #[cfg(test)]
 mod tests;
@@ -73,22 +75,43 @@ pub(crate) struct BlockShieldedNullifiers {
 }
 
 impl BlockShieldedNullifiers {
+    /// Reads a large block in parallel, because the state calls this while it commits the block.
     pub(crate) fn from_block(block: &BlockHandle) -> Self {
-        let mut out = Self::default();
-        let shielded_transactions = block.view().transactions().filter(|tx| {
-            tx.has_sprout_joinsplit_data()
-                || tx.has_sapling_shielded_data()
-                || tx.has_orchard_shielded_data()
-                || tx.has_ironwood_shielded_data()
-        });
-        for tx in shielded_transactions {
-            out.has_shielded_data = true;
-            out.sprout.extend(tx.sprout_nullifiers());
-            out.sapling.extend(tx.sapling_nullifiers());
-            out.orchard.extend(tx.orchard_nullifiers());
-            out.ironwood.extend(tx.ironwood_nullifiers());
+        let block = block.view();
+        check_transaction_ranges(block.transactions().len(), |range| {
+            let mut out = Self::default();
+            for (_, tx) in transactions_in(block, range) {
+                out.add_transaction(tx);
+            }
+            out
+        })
+        .into_iter()
+        .reduce(Self::followed_by)
+        .unwrap_or_default()
+    }
+
+    fn add_transaction(&mut self, tx: &Transaction) {
+        if tx.has_sprout_joinsplit_data()
+            || tx.has_sapling_shielded_data()
+            || tx.has_orchard_shielded_data()
+            || tx.has_ironwood_shielded_data()
+        {
+            self.has_shielded_data = true;
+            self.sprout.extend(tx.sprout_nullifiers());
+            self.sapling.extend(tx.sapling_nullifiers());
+            self.orchard.extend(tx.orchard_nullifiers());
+            self.ironwood.extend(tx.ironwood_nullifiers());
         }
-        out
+    }
+
+    /// Returns the shielded data of these transactions and then `next`'s, in block order.
+    fn followed_by(mut self, next: Self) -> Self {
+        self.has_shielded_data |= next.has_shielded_data;
+        self.sprout.extend(next.sprout);
+        self.sapling.extend(next.sapling);
+        self.orchard.extend(next.orchard);
+        self.ironwood.extend(next.ironwood);
+        self
     }
 }
 

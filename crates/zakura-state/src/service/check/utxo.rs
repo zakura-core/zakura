@@ -39,7 +39,7 @@ pub type TransactionValueBalances = Vec<Result<ValueBalance<NegativeAllowed>, Va
 
 /// Applies `check` to consecutive ranges of a block's transaction indexes, in parallel for a
 /// large block, and returns the results in block order.
-fn check_transaction_ranges<T: Send>(
+pub(crate) fn check_transaction_ranges<T: Send>(
     transaction_count: usize,
     check: impl Fn(Range<usize>) -> T + Send + Sync,
 ) -> Vec<T> {
@@ -56,7 +56,7 @@ fn check_transaction_ranges<T: Send>(
 }
 
 /// Returns the transactions of `block` in `range`, with their indexes.
-fn transactions_in(
+pub(crate) fn transactions_in(
     block: &BlockRef,
     range: Range<usize>,
 ) -> impl Iterator<Item = (usize, &Transaction)> {

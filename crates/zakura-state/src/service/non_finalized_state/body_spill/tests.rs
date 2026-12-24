@@ -13,7 +13,11 @@ use zakura_chain::{
 
 use crate::{
     arbitrary::Prepare,
-    service::{finalized_state::FinalizedState, non_finalized_state::NonFinalizedState, read},
+    service::{
+        finalized_state::{serialized_block_size, FinalizedState},
+        non_finalized_state::NonFinalizedState,
+        read,
+    },
     tests::FakeChainHelper,
     Config,
 };
@@ -205,35 +209,6 @@ fn a_block_without_shielded_data_changes_no_note_commitment_tree() {
             "the block at {:?} changes a tree",
             block.coinbase_height(),
         );
-        for (nullifiers, expected) in [
-            (
-                shielded.sprout.len(),
-                block
-                    .view()
-                    .transactions()
-                    .flat_map(|tx| tx.sprout_nullifiers())
-                    .count(),
-            ),
-            (
-                shielded.sapling.len(),
-                block
-                    .view()
-                    .transactions()
-                    .flat_map(|tx| tx.sapling_nullifiers())
-                    .count(),
-            ),
-            (
-                shielded.orchard.len(),
-                block
-                    .view()
-                    .transactions()
-                    .flat_map(|tx| tx.orchard_nullifiers())
-                    .count(),
-            ),
-        ] {
-            assert_eq!(nullifiers, expected);
-        }
-
         if shielded.has_shielded_data {
             with_shielded_data += 1;
         } else {
@@ -243,4 +218,54 @@ fn a_block_without_shielded_data_changes_no_note_commitment_tree() {
 
     assert!(with_shielded_data > 0);
     assert!(without_shielded_data > 0);
+}
+
+/// The state reads a block with more than [`TRANSACTIONS_PER_TASK`] transactions in parallel.
+#[test]
+fn a_large_block_has_the_same_size_and_nullifiers_read_in_parallel() {
+    let _init_guard = zakura_test::init();
+    let blocks: Vec<Arc<Block>> = zakura_test::vectors::BLOCKS
+        .iter()
+        .map(|bytes| {
+            bytes
+                .zcash_deserialize_into()
+                .expect("test vectors are valid blocks")
+        })
+        .collect();
+    let transactions: Vec<_> = blocks
+        .iter()
+        .flat_map(|block| block.transactions.iter().cloned())
+        .cycle()
+        .take(3 * TRANSACTIONS_PER_TASK + 1)
+        .collect();
+    let block: BlockHandle = Arc::new(Block {
+        header: blocks[0].header.clone(),
+        transactions: transactions.clone(),
+    })
+    .into();
+
+    let shielded = BlockShieldedNullifiers::from_block(&block);
+
+    assert!(shielded.has_shielded_data);
+    let in_order = || transactions.iter();
+    let sprout: Vec<_> = in_order()
+        .flat_map(|tx| tx.sprout_nullifiers())
+        .copied()
+        .collect();
+    let sapling: Vec<_> = in_order()
+        .flat_map(|tx| tx.sapling_nullifiers())
+        .copied()
+        .collect();
+    let orchard: Vec<_> = in_order()
+        .flat_map(|tx| tx.orchard_nullifiers())
+        .copied()
+        .collect();
+    assert!(!sprout.is_empty() && !sapling.is_empty() && !orchard.is_empty());
+    assert_eq!(shielded.sprout, sprout);
+    assert_eq!(shielded.sapling, sapling);
+    assert_eq!(shielded.orchard, orchard);
+    assert_eq!(
+        serialized_block_size(block.view()),
+        block.zcash_serialized_size()
+    );
 }

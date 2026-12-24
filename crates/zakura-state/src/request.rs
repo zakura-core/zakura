@@ -28,7 +28,7 @@ use zakura_chain::{
     parallel::tree::NoteCommitmentTrees,
     parameters::Network,
     sapling,
-    serialization::{SerializationError, ZcashSerialize as _},
+    serialization::SerializationError,
     sprout,
     subtree::{NoteCommitmentSubtree, NoteCommitmentSubtreeIndex},
     transaction::{self, UnminedTx},
@@ -841,15 +841,19 @@ impl ContextuallyVerifiedBlock {
             parent_utxos: _,
         } = semantically_verified;
 
-        let serialized_size = block.zcash_serialized_size();
-        let shielded_tx_counts = (
-            block.sapling_transactions_count(),
-            block.orchard_transactions_count(),
-            block.ironwood_transactions_count(),
-        );
+        let serialized_size = crate::service::finalized_state::serialized_block_size(block.view());
         let shielded_nullifiers = Arc::new(
             crate::service::non_finalized_state::BlockShieldedNullifiers::from_block(&block),
         );
+        let shielded_tx_counts = if shielded_nullifiers.has_shielded_data {
+            (
+                block.sapling_transactions_count(),
+                block.orchard_transactions_count(),
+                block.ironwood_transactions_count(),
+            )
+        } else {
+            (0, 0, 0)
+        };
 
         Self {
             header: Arc::new(*block.header()),
@@ -909,7 +913,6 @@ impl ContextuallyVerifiedBlock {
     pub(crate) fn is_spilled(&self) -> bool {
         self.body.is_spilled()
     }
-
 
     /// The contextual verification of a solved block, taken from the proposal it was mined from.
     ///

@@ -47,7 +47,7 @@ async fn rebuilt_paths_recover_notes() {
         .await;
     node.call("generate", json!([1])).await;
     let file_height = Height(7);
-    let file = node_section_roots(&net, &node, file_height).await;
+    let file = node_section_roots(&net, &node, file_height, dir.path()).await;
     node.call("generate", json!([4])).await;
     let first_anchor = Height(11);
 
@@ -206,10 +206,18 @@ async fn follow_blocks(
 /// Returns the section roots file that the builder of the node makes for the chain up to `height`.
 ///
 /// The builder reads the database, and a node keeps its last 1,000 blocks out of that. So this stores the
-/// blocks in another database, as a node does that syncs from checkpoints.
-async fn node_section_roots(net: &Network, node: &RunningNode, height: Height) -> Vec<u8> {
-    let mut state =
-        FinalizedState::new(&Config::ephemeral(), net).expect("an empty database opens");
+/// blocks in another database below `dir`, as a node does that syncs from checkpoints.
+async fn node_section_roots(
+    net: &Network,
+    node: &RunningNode,
+    height: Height,
+    dir: &Path,
+) -> Vec<u8> {
+    let config = Config {
+        cache_dir: dir.join("file-state"),
+        ..Config::default()
+    };
+    let mut state = FinalizedState::new(&config, net).expect("an empty database opens");
     for height in 0..=height.0 {
         let block = Arc::new(node.block(height).await);
         state

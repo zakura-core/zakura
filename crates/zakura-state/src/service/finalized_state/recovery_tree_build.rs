@@ -176,6 +176,9 @@ pub struct RecoveryTreeSnapshot {
     /// The followed note and its current path, once the build has reached it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witness: Option<RecoveryPathReport>,
+    /// The pool and position of the followed note, until the build has reached it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaited_note: Option<(ShieldedPool, u64)>,
 }
 
 /// One tree in a [`RecoveryTreeSnapshot`].
@@ -533,6 +536,9 @@ impl RecoveryTreeBuilder {
             }
             .ok_or(RecoveryTreeBuildError::WitnessPool(saved.pool))??;
         }
+        if let Some((pool, position)) = snapshot.awaited_note {
+            builder.follow_note(pool, position)?;
+        }
         Ok(builder)
     }
 
@@ -665,10 +671,10 @@ impl RecoveryTreeBuilder {
 
     /// Returns a snapshot that [`Self::resume`] can continue from.
     ///
-    /// The path is saved once the note appears. Repeat [`Self::follow_note`] on
-    /// resume to also cover saves made before the note first appeared.
+    /// The snapshot also has the followed note, so the build continues to follow it.
     pub fn snapshot(&self) -> Option<RecoveryTreeSnapshot> {
         let (height, hash) = self.built_block()?;
+        let witness = self.path();
         Some(RecoveryTreeSnapshot {
             network: self.db.network().to_string(),
             height,
@@ -676,7 +682,8 @@ impl RecoveryTreeBuilder {
             sapling: self.sapling.as_ref().map(PoolBuild::save),
             orchard: self.orchard.as_ref().map(PoolBuild::save),
             ironwood: self.ironwood.as_ref().map(PoolBuild::save),
-            witness: self.path(),
+            awaited_note: self.target.filter(|_| witness.is_none()),
+            witness,
         })
     }
 

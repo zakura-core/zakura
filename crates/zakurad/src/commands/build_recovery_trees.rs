@@ -68,7 +68,7 @@ pub struct BuildRecoveryTreesCmd {
         long,
         value_name = "POOL:POSITION",
         value_parser = parse_note,
-        help = "also print the leaf and Merkle path of this note (repeat the same selection on resume)"
+        help = "also print the leaf and Merkle path of this note (repeat it on resume to print them)"
     )]
     witness: Option<(ShieldedPool, u64)>,
 }

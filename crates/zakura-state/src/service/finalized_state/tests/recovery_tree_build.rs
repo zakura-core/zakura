@@ -415,6 +415,46 @@ fn following_another_note_cannot_replace_the_selected_path() {
     assert_eq!(builder.path(), Some(first));
 }
 
+/// A build can be interrupted before the followed note, and then continue without naming the note again.
+#[test]
+fn a_note_is_still_followed_after_a_save_before_it() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    let start = || {
+        let mut builder = RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL)
+            .expect("every pool is active");
+        builder
+            .follow_note(ShieldedPool::Ironwood, 1)
+            .expect("the build is starting");
+        builder
+    };
+    let whole = start()
+        .build_to(fixture.tip())
+        .expect("every block is stored");
+    assert!(whole.path().is_some());
+
+    // The first Ironwood notes are in block 11.
+    let before = start().build_to(Height(10)).expect("every block is stored");
+    assert!(before.path().is_none());
+    let snapshot = before.snapshot().expect("the block is stored");
+    let saved = serde_json::to_vec(&snapshot).expect("a snapshot can be saved");
+    let mut loaded: RecoveryTreeSnapshot =
+        serde_json::from_slice(&saved).expect("a saved snapshot can be loaded");
+    let resumed = RecoveryTreeBuilder::resume(fixture.db(), &loaded)
+        .expect("the snapshot is from this database")
+        .build_to(fixture.tip())
+        .expect("every block is stored");
+    assert_eq!(resumed.path(), whole.path());
+    assert_eq!(resumed.snapshot(), whole.snapshot());
+
+    // A note that is already in the tree can't be waited for.
+    loaded.awaited_note = Some((ShieldedPool::Sapling, 0));
+    assert!(matches!(
+        RecoveryTreeBuilder::resume(fixture.db(), &loaded),
+        Err(RecoveryTreeBuildError::WitnessPosition { position: 0, .. })
+    ));
+}
+
 #[test]
 fn saved_paths_resume_only_with_the_matching_tree() {
     let _init_guard = zakura_test::init();

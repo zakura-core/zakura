@@ -6,6 +6,7 @@
 
 use std::{
     num::NonZeroU32,
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -14,7 +15,7 @@ use thiserror::Error;
 
 use zakura_chain::{
     block::{self, Height},
-    parameters::Network,
+    parameters::{Network, RecoveryFrontier},
     recovery_tree::{
         Ironwood, Orchard, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError, RecoveryWitness,
         Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH, RECOVERY_TREE_CONSTRUCTION,
@@ -24,11 +25,13 @@ use zakura_chain::{
 };
 
 use crate::service::finalized_state::{
-    recovery_tree_blocks::first_block,
+    recovery_tree_blocks::{last_block, recovery_tree_blocks_until_freeze},
     recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
     ZakuraDb,
 };
 
+mod release;
+pub use release::RecoveryTreeOmission;
 mod snapshot;
 pub use snapshot::{RecoveryPathReport, RecoveryTreeSnapshot, SavedRecoveryTree};
 
@@ -144,6 +147,22 @@ pub enum RecoveryTreeBuildError {
     #[error("the snapshot contains both a pending note and a witness")]
     ConflictingSnapshotNotes,
 
+    /// A tree in a snapshot does not end at the block that it has to end at on this network.
+    #[error(
+        "the {pool} tree in the snapshot holds {}, but this build needs {}{}",
+        blocks_up_to(*snapshot),
+        blocks_up_to(*expected),
+        end_hint(*pool)
+    )]
+    SnapshotLastBlock {
+        /// The pool.
+        pool: ShieldedPool,
+        /// The last block that the tree holds.
+        snapshot: Option<Height>,
+        /// The last block that it has to hold.
+        expected: Option<Height>,
+    },
+
     /// The saved leaf and path do not match the saved recovery tree.
     #[error("the saved note or path does not match the {0} recovery tree")]
     SnapshotWitness(ShieldedPool),
@@ -180,11 +199,31 @@ pub enum RecoveryTreeBuildError {
     },
 }
 
+/// Describes the blocks of a tree whose last block is `last`.
+fn blocks_up_to(last: Option<Height>) -> String {
+    last.map_or("no blocks".to_owned(), |last| {
+        format!("the blocks up to height {}", last.0)
+    })
+}
+
+/// Tells what decides where the tree of `pool` ends, if it ends.
+fn end_hint(pool: ShieldedPool) -> &'static str {
+    match pool {
+        ShieldedPool::Sapling => ": check that the snapshot was made with the same freeze height",
+        ShieldedPool::Orchard => {
+            ": check that the snapshot was made with the same activation height of recovery"
+        }
+        ShieldedPool::Ironwood => "",
+    }
+}
+
 /// The result of building one recovery tree.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RecoveryTreeReport {
     /// The pool.
     pub pool: ShieldedPool,
+    /// Last block included for this pool, or `None` if no block belongs to its tree yet.
+    pub last_height: Option<Height>,
     /// The root of the tree, or `None` if it has no notes.
     #[serde(serialize_with = "serialize_optional_hash")]
     pub root: Option<[u8; 32]>,
@@ -221,6 +260,8 @@ enum WitnessState<P: RecoveryPool, const DEPTH: u8> {
 /// One recovery tree that is being built.
 #[derive(Clone, Debug)]
 struct PoolBuild<P: RecoveryPool, const DEPTH: u8> {
+    /// The blocks whose notes belong in the tree.
+    blocks: Range<Height>,
     tree: RecoveryTree<P, DEPTH>,
     witness: WitnessState<P, DEPTH>,
     notes_added: u64,
@@ -228,8 +269,15 @@ struct PoolBuild<P: RecoveryPool, const DEPTH: u8> {
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
-    fn new(tree: RecoveryTree<P, DEPTH>) -> Self {
+    fn new(
+        network: &Network,
+        sapling_freeze: Option<Height>,
+        tree: RecoveryTree<P, DEPTH>,
+    ) -> Self {
         Self {
+            // A pool that never activates has no blocks.
+            blocks: recovery_tree_blocks_until_freeze(network, P::POOL, sapling_freeze)
+                .unwrap_or(Height::MIN..Height::MIN),
             tree,
             witness: WitnessState::Unselected,
             notes_added: 0,
@@ -258,12 +306,16 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         Ok(())
     }
 
-    /// Adds the notes that `transaction`, in the block at `height`, creates in this pool.
+    /// Adds the notes that `transaction`, in the block at `height`, creates in this pool, unless the
+    /// block does not belong in the tree.
     fn append(
         &mut self,
         height: Height,
         transaction: &Transaction,
     ) -> Result<(), RecoveryTreeBlockError> {
+        if !self.blocks.contains(&height) {
+            return Ok(());
+        }
         let start = Instant::now();
         let leaves: Vec<_> = P::leaves(transaction).collect();
 
@@ -320,7 +372,12 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         db: &ZakuraDb,
         height: Height,
     ) -> Result<RecoveryTreeReport, RecoveryTreeBuildError> {
-        let original = db.note_count(P::POOL, height);
+        let last_height = last_block(&self.blocks, height);
+        let (height, original) = match last_height {
+            Some(last) => (last, db.note_count(P::POOL, last)),
+            // The note commitment tree can have notes, but none that belong in this tree.
+            None => (height, Some(0)),
+        };
         let notes = self.tree.size();
         if let Some(original) = original.filter(|original| *original != notes) {
             return Err(RecoveryTreeBuildError::NoteCount {
@@ -333,12 +390,25 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
 
         Ok(RecoveryTreeReport {
             pool: P::POOL,
+            last_height,
             root: self.tree.root().map(|root| root.to_bytes()),
             notes,
             notes_checked: original.is_some(),
             notes_added: self.notes_added,
             hashing_time: self.hashing_time,
         })
+    }
+
+    /// Returns the last block that the tree holds, if the build ended with the block at `height`.
+    fn last_block(&self, db: &ZakuraDb, height: Height) -> Option<(Height, block::Hash)> {
+        let last = last_block(&self.blocks, height)?;
+        db.hash(last).map(|hash| (last, hash))
+    }
+
+    /// Returns the tree as a value that a release can hardcode, see [`Self::last_block`].
+    fn frontier(&self, db: &ZakuraDb, height: Height) -> Option<RecoveryFrontier> {
+        let (height, hash) = self.last_block(db, height)?;
+        Some(RecoveryFrontier::new(height, hash, &self.tree))
     }
 
     fn path_report(&self) -> Option<RecoveryPathReport> {
@@ -376,20 +446,28 @@ pub struct RecoveryTreeBuilder {
 
 impl RecoveryTreeBuilder {
     /// Starts empty trees for `pools`, at the first block that can create a note in one of them.
-    pub fn new(db: ZakuraDb, pools: &[ShieldedPool]) -> Result<Self, RecoveryTreeBuildError> {
+    ///
+    /// The Orchard tree stops at the last block before recovery activates, and the Sapling tree at the
+    /// last block before `sapling_freeze`.
+    pub fn new(
+        db: ZakuraDb,
+        pools: &[ShieldedPool],
+        sapling_freeze: Option<Height>,
+    ) -> Result<Self, RecoveryTreeBuildError> {
+        let network = db.network();
         let next_height =
-            first_activation(&db.network(), pools).ok_or(RecoveryTreeBuildError::NoActivePool)?;
+            first_activation(&network, pools).ok_or(RecoveryTreeBuildError::NoActivePool)?;
 
         let selected = |pool| pools.contains(&pool);
         Ok(Self {
             db,
             next_height,
             sapling: selected(ShieldedPool::Sapling)
-                .then(|| PoolBuild::new(RecoveryTree::default())),
+                .then(|| PoolBuild::new(&network, sapling_freeze, RecoveryTree::default())),
             orchard: selected(ShieldedPool::Orchard)
-                .then(|| PoolBuild::new(RecoveryTree::default())),
+                .then(|| PoolBuild::new(&network, sapling_freeze, RecoveryTree::default())),
             ironwood: selected(ShieldedPool::Ironwood)
-                .then(|| PoolBuild::new(RecoveryTree::default())),
+                .then(|| PoolBuild::new(&network, sapling_freeze, RecoveryTree::default())),
         })
     }
 
@@ -507,14 +585,14 @@ impl RecoveryTreeBuilder {
     /// Adds every block up to and including `height`, and calls `save` after every `interval`
     /// blocks and after the last one. It checks the trees like [`Self::reports`] before each save.
     ///
-    /// Returns the last saved snapshot and the reports checked for that save.
+    /// Returns the finished builder, the last saved snapshot and its checked reports.
     /// If the build fails, what `save` stored is all that is left of it.
     pub fn build_with_saves<E: From<RecoveryTreeBuildError>>(
         mut self,
         height: Height,
         interval: NonZeroU32,
         mut save: impl FnMut(&RecoveryTreeSnapshot) -> Result<(), E>,
-    ) -> Result<(RecoveryTreeSnapshot, Vec<RecoveryTreeReport>), E> {
+    ) -> Result<(Self, RecoveryTreeSnapshot, Vec<RecoveryTreeReport>), E> {
         // Without this, a target above the tip only fails after every stored block was added.
         self.check_target(height)?;
 
@@ -528,12 +606,12 @@ impl RecoveryTreeBuilder {
                 .ok_or(RecoveryTreeBuildError::MissingBlock(last))?;
             save(&snapshot)?;
             if last == height {
-                return Ok((snapshot, reports));
+                return Ok((self, snapshot, reports));
             }
         }
     }
 
-    /// Returns the last block in the trees, or `None` if the build has not added any.
+    /// Returns the last block that the build read, or `None` if it has not read any.
     fn built_block(&self) -> Option<(Height, block::Hash)> {
         let height = Height(self.next_height.0.checked_sub(1)?);
         self.db.hash(height).map(|hash| (height, hash))
@@ -543,6 +621,7 @@ impl RecoveryTreeBuilder {
     ///
     /// This returns an error if a tree does not have as many notes as the pool's note commitment
     /// tree at the same height. The check is skipped where the database does not store that tree.
+    /// Both are compared at the last block that the recovery tree holds.
     pub fn reports(&self) -> Result<Vec<RecoveryTreeReport>, RecoveryTreeBuildError> {
         let Some((height, _)) = self.built_block() else {
             return Ok(Vec::new());
@@ -580,6 +659,7 @@ impl RecoveryTreeBuilder {
 fn first_activation(network: &Network, pools: &[ShieldedPool]) -> Option<Height> {
     pools
         .iter()
-        .filter_map(|pool| first_block(network, *pool))
+        .filter_map(|pool| network.recovery_tree_blocks(*pool))
+        .map(|blocks| blocks.start)
         .min()
 }

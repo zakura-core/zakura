@@ -444,7 +444,7 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 
     /// Returns the hash of the last leaf, and then the hashes of the completed subtrees to its left,
     /// from the smallest to the largest. A tree without notes has none.
-    fn frontier_hashes(&self) -> Vec<[u8; HASH_LEN]> {
+    pub(crate) fn frontier_hashes(&self) -> Vec<[u8; HASH_LEN]> {
         self.frontier
             .iter()
             .flat_map(|frontier| iter::once(&frontier.leaf).chain(frontier.subtrees.iter().rev()))
@@ -456,7 +456,7 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     ///
     /// This checks the shape of the tree, not that its hashes came from the notes of a chain.
     #[allow(clippy::unwrap_in_result)]
-    fn from_frontier_hashes(
+    pub(crate) fn from_frontier_hashes(
         size: u64,
         hashes: &[[u8; HASH_LEN]],
     ) -> Result<Self, RecoveryTreeDecodeError> {

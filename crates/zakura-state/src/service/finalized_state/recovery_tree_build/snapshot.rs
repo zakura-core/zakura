@@ -7,7 +7,10 @@ use zakura_chain::{
     shielded_pool::ShieldedPool,
 };
 
-use super::{PoolBuild, RecoveryTreeBuildError, RecoveryTreeBuilder, WitnessState, ZakuraDb};
+use super::{
+    last_block, Network, PoolBuild, RecoveryTreeBuildError, RecoveryTreeBuilder, WitnessState,
+    ZakuraDb,
+};
 
 /// The recovery trees at the end of one block.
 ///
@@ -20,9 +23,9 @@ pub struct RecoveryTreeSnapshot {
     pub construction: String,
     /// The name of the network.
     pub network: String,
-    /// The height of the last block in the trees.
+    /// The height of the last block that the build read.
     pub height: Height,
-    /// The hash of the last block in the trees, in the byte order that block explorers show.
+    /// The hash of that block, in the byte order that block explorers show.
     #[serde(with = "hex_hash")]
     pub hash: block::Hash,
     /// The Sapling tree, if it was built.
@@ -46,6 +49,12 @@ pub struct RecoveryTreeSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedRecoveryTree {
+    /// The last block that the tree holds, or `None` if it holds no block.
+    ///
+    /// This is below the height of the snapshot if the tree ended before that. The network name does
+    /// not say when that happens, so without this a tree that was built with another height would look
+    /// right.
+    pub last_height: Option<Height>,
     /// The encoded tree.
     #[serde(serialize_with = "serialize_hex", deserialize_with = "deserialize_hex")]
     pub tree: Vec<u8>,
@@ -121,20 +130,35 @@ fn serialize_path<S: serde::Serializer>(
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
-    /// Continues from the `saved` tree of a snapshot.
-    fn resume(saved: &SavedRecoveryTree) -> Result<Self, RecoveryTreeBuildError> {
+    /// Continues from the `saved` tree of a snapshot at `height`.
+    fn resume(
+        network: &Network,
+        sapling_freeze: Option<Height>,
+        height: Height,
+        saved: &SavedRecoveryTree,
+    ) -> Result<Self, RecoveryTreeBuildError> {
         let tree = RecoveryTree::from_bytes(&saved.tree).map_err(|source| {
             RecoveryTreeBuildError::SnapshotTree {
                 pool: P::POOL,
                 source,
             }
         })?;
-        Ok(Self::new(tree))
+        let build = Self::new(network, sapling_freeze, tree);
+        let expected = last_block(&build.blocks, height);
+        if saved.last_height != expected {
+            return Err(RecoveryTreeBuildError::SnapshotLastBlock {
+                pool: P::POOL,
+                snapshot: saved.last_height,
+                expected,
+            });
+        }
+        Ok(build)
     }
 
-    /// Saves the tree for a snapshot.
-    fn save(&self) -> SavedRecoveryTree {
+    /// Saves the tree for a snapshot at `height`.
+    fn save(&self, height: Height) -> SavedRecoveryTree {
         SavedRecoveryTree {
+            last_height: last_block(&self.blocks, height),
             tree: self.tree.to_bytes(),
         }
     }
@@ -162,13 +186,15 @@ impl RecoveryTreeBuilder {
     pub fn resume(
         db: ZakuraDb,
         snapshot: &RecoveryTreeSnapshot,
+        sapling_freeze: Option<Height>,
     ) -> Result<Self, RecoveryTreeBuildError> {
         if snapshot.construction != RECOVERY_TREE_CONSTRUCTION {
             return Err(RecoveryTreeBuildError::SnapshotConstruction {
                 snapshot: snapshot.construction.clone(),
             });
         }
-        let database = db.network().to_string();
+        let network = db.network();
+        let database = network.to_string();
         if snapshot.network != database {
             return Err(RecoveryTreeBuildError::SnapshotNetwork {
                 snapshot: snapshot.network.clone(),
@@ -188,17 +214,17 @@ impl RecoveryTreeBuilder {
             sapling: snapshot
                 .sapling
                 .as_ref()
-                .map(PoolBuild::resume)
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
                 .transpose()?,
             orchard: snapshot
                 .orchard
                 .as_ref()
-                .map(PoolBuild::resume)
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
                 .transpose()?,
             ironwood: snapshot
                 .ironwood
                 .as_ref()
-                .map(PoolBuild::resume)
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
                 .transpose()?,
         };
         if builder.pools().is_empty() {
@@ -242,9 +268,9 @@ impl RecoveryTreeBuilder {
             network: self.db.network().to_string(),
             height,
             hash,
-            sapling: self.sapling.as_ref().map(PoolBuild::save),
-            orchard: self.orchard.as_ref().map(PoolBuild::save),
-            ironwood: self.ironwood.as_ref().map(PoolBuild::save),
+            sapling: self.sapling.as_ref().map(|build| build.save(height)),
+            orchard: self.orchard.as_ref().map(|build| build.save(height)),
+            ironwood: self.ironwood.as_ref().map(|build| build.save(height)),
             awaited_note: if witness.is_none() {
                 self.selected_note()
             } else {

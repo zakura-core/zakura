@@ -25,6 +25,7 @@ pub mod difficulty;
 pub mod find;
 pub mod historical_tree;
 pub mod pq_key;
+pub mod recovery_tree;
 pub mod tree;
 
 #[cfg(test)]

@@ -32,9 +32,9 @@ use crate::{
     request::{FinalizedBlock, Treestate},
     service::finalized_state::{
         disk_db::{DiskWriteBatch, ReadDisk, WriteDisk},
-        disk_format::{IntoDisk, RawBytes},
+        disk_format::{shielded::note_count_of_row, IntoDisk, RawBytes},
         vct::VctWriteData,
-        zakura_db::ZakuraDb,
+        zakura_db::{block::StoredRowError, ZakuraDb},
         PRUNING_METADATA,
     },
     MissingSproutTipTree, TransactionLocation, ValidateContextError,
@@ -768,16 +768,33 @@ impl ZakuraDb {
 
     /// Returns the size of the note commitment tree of `pool` at the end of the block at `height`, if
     /// the database has that tree.
+    ///
+    /// This finds the same trees as [`Self::sapling_tree_by_height`] and the methods for the other
+    /// pools, but returns an error where those panic. It does not notice damage after the note count.
+    #[allow(clippy::unwrap_in_result)]
     pub(in crate::service::finalized_state) fn note_count(
         &self,
         pool: ShieldedPool,
         height: Height,
-    ) -> Option<u64> {
-        match pool {
-            ShieldedPool::Sapling => Some(self.sapling_tree_by_height(&height)?.count()),
-            ShieldedPool::Orchard => Some(self.orchard_tree_by_height(&height)?.count()),
-            ShieldedPool::Ironwood => Some(self.ironwood_tree_by_height(&height)?.count()),
+    ) -> Result<Option<u64>, StoredRowError> {
+        let is_above_tip = self.finalized_tip_height().is_none_or(|tip| height > tip);
+        if is_above_tip || self.vct_tree_absent(height) {
+            return Ok(None);
         }
+
+        let table = match pool {
+            ShieldedPool::Sapling => "sapling_note_commitment_tree",
+            ShieldedPool::Orchard => "orchard_note_commitment_tree",
+            ShieldedPool::Ironwood => "ironwood_note_commitment_tree",
+        };
+        let trees = self.db.cf_handle(table).unwrap();
+        let row: Option<(Height, RawBytes)> =
+            self.db.zs_try_prev_key_value_back_from(&trees, &height)?;
+        // The first block has a tree, so there is always one at or below `height`.
+        let (_first_duplicate_height, tree) = row.ok_or(StoredRowError::Missing(table))?;
+        note_count_of_row(tree.raw_bytes())
+            .map(Some)
+            .ok_or(StoredRowError::Damaged(table))
     }
 }
 

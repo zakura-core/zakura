@@ -211,7 +211,7 @@ impl BuildRecoveryTreesCmd {
             ));
         }
         let snapshot = builder
-            .snapshot()
+            .snapshot()?
             .ok_or_else(|| eyre!("the block at height {} is not in the database", to.0))?;
 
         let output = Output {
@@ -223,7 +223,7 @@ impl BuildRecoveryTreesCmd {
             trees: trees.into_iter().map(TreeOutput::from).collect(),
             witness,
         };
-        let mut values = builder.hardcoded_values();
+        let mut values = builder.hardcoded_values()?;
         let freeze_problem = sapling_freeze
             .filter(|_| values.sapling.is_some())
             .and_then(|freeze| constants::freeze_problem(&builder, freeze, tip));
@@ -285,7 +285,7 @@ impl BuildRecoveryTreesCmd {
 
     /// Saves a snapshot, if there is a file for it.
     fn save(&self, builder: &RecoveryTreeBuilder) -> Result<()> {
-        let (Some(path), Some(snapshot)) = (&self.snapshot, builder.snapshot()) else {
+        let (Some(path), Some(snapshot)) = (&self.snapshot, builder.snapshot()?) else {
             return Ok(());
         };
         // A bare file name has an empty parent, which can't be created as a directory.

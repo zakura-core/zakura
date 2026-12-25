@@ -27,12 +27,17 @@ use zakura_chain::{
 use crate::service::finalized_state::{
     recovery_tree_blocks::{last_block, recovery_tree_blocks_until_freeze},
     recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
+    zakura_db::block::StoredRowError,
     ZakuraDb,
 };
 
 /// An error from building recovery trees.
 #[derive(Debug, Error)]
 pub enum RecoveryTreeBuildError {
+    /// The hash of a block, or the number of notes at its end, can't be read.
+    #[error(transparent)]
+    Unreadable(#[from] StoredRowError),
+
     /// None of the selected pools exists on this network.
     #[error("none of the selected shielded pools is active on this network")]
     NoActivePool,
@@ -478,7 +483,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         height: Height,
     ) -> Result<RecoveryTreeReport, RecoveryTreeBuildError> {
         let (height, original) = match last_block(&self.blocks, height) {
-            Some(last) => (last, db.note_count(P::POOL, last)),
+            Some(last) => (last, db.note_count(P::POOL, last)?),
             // The note commitment tree can have notes, but none that belong in this tree.
             None => (height, Some(0)),
         };
@@ -503,15 +508,25 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
     }
 
     /// Returns the last block that the tree holds, if the build ended with the block at `height`.
-    fn last_block(&self, db: &ZakuraDb, height: Height) -> Option<(Height, block::Hash)> {
-        let last = last_block(&self.blocks, height)?;
-        db.hash(last).map(|hash| (last, hash))
+    fn last_block(
+        &self,
+        db: &ZakuraDb,
+        height: Height,
+    ) -> Result<Option<(Height, block::Hash)>, StoredRowError> {
+        let Some(last) = last_block(&self.blocks, height) else {
+            return Ok(None);
+        };
+        Ok(db.try_hash(last)?.map(|hash| (last, hash)))
     }
 
     /// Returns the tree as a value that a release can hardcode, see [`Self::last_block`].
-    fn frontier(&self, db: &ZakuraDb, height: Height) -> Option<RecoveryFrontier> {
-        let (height, hash) = self.last_block(db, height)?;
-        Some(RecoveryFrontier::new(height, hash, &self.tree))
+    fn frontier(
+        &self,
+        db: &ZakuraDb,
+        height: Height,
+    ) -> Result<Option<RecoveryFrontier>, StoredRowError> {
+        let last = self.last_block(db, height)?;
+        Ok(last.map(|(height, hash)| RecoveryFrontier::new(height, hash, &self.tree)))
     }
 
     fn path_report(&self) -> Option<RecoveryPathReport> {
@@ -597,7 +612,7 @@ impl RecoveryTreeBuilder {
                 database,
             });
         }
-        if db.hash(snapshot.height) != Some(snapshot.hash) {
+        if db.try_hash(snapshot.height)? != Some(snapshot.hash) {
             return Err(RecoveryTreeBuildError::SnapshotBlock {
                 height: snapshot.height,
                 hash: snapshot.hash,
@@ -777,18 +792,23 @@ impl RecoveryTreeBuilder {
     }
 
     /// Returns the last block that the build read, or `None` if it has not read any.
-    fn built_block(&self) -> Option<(Height, block::Hash)> {
-        let height = Height(self.next_height.0.checked_sub(1)?);
-        self.db.hash(height).map(|hash| (height, hash))
+    fn built_block(&self) -> Result<Option<(Height, block::Hash)>, StoredRowError> {
+        let Some(height) = self.next_height.0.checked_sub(1).map(Height) else {
+            return Ok(None);
+        };
+        Ok(self.db.try_hash(height)?.map(|hash| (height, hash)))
     }
 
     /// Returns a snapshot that [`Self::resume`] can continue from.
     ///
-    /// The snapshot also has the followed note, so the build continues to follow it.
-    pub fn snapshot(&self) -> Option<RecoveryTreeSnapshot> {
-        let (height, hash) = self.built_block()?;
+    /// The snapshot also has the followed note, so the build continues to follow it. There is none if
+    /// the build has not read any block. It is an error if the hash of the last block is missing.
+    pub fn snapshot(&self) -> Result<Option<RecoveryTreeSnapshot>, RecoveryTreeBuildError> {
+        let Some((height, hash)) = self.built_block()? else {
+            return Ok(None);
+        };
         let witness = self.path();
-        Some(RecoveryTreeSnapshot {
+        Ok(Some(RecoveryTreeSnapshot {
             construction: RECOVERY_TREE_CONSTRUCTION.to_owned(),
             network: self.db.network().to_string(),
             height,
@@ -798,7 +818,7 @@ impl RecoveryTreeBuilder {
             ironwood: self.ironwood.as_ref().map(|build| build.save(height)),
             awaited_note: self.target.filter(|_| witness.is_none()),
             witness,
-        })
+        }))
     }
 
     /// Checks and reports each tree.
@@ -807,7 +827,7 @@ impl RecoveryTreeBuilder {
     /// tree at the same height. The check is skipped where the database does not store that tree.
     /// Both are compared at the last block that the recovery tree holds.
     pub fn reports(&self) -> Result<Vec<RecoveryTreeReport>, RecoveryTreeBuildError> {
-        let Some((height, _)) = self.built_block() else {
+        let Some((height, _)) = self.built_block()? else {
             return Ok(Vec::new());
         };
 
@@ -826,36 +846,36 @@ impl RecoveryTreeBuilder {
     /// The Sapling root is only final when the build has reached the last block before the pool is
     /// frozen, so there is none before that. There is no Ironwood frontier once recovery has activated,
     /// see [`Network::hardcoded_recovery_tree_blocks`].
-    pub fn hardcoded_values(&self) -> HardcodedRecoveryTrees {
-        let Some((height, _)) = self.built_block() else {
-            return HardcodedRecoveryTrees::NONE;
+    pub fn hardcoded_values(&self) -> Result<HardcodedRecoveryTrees, RecoveryTreeBuildError> {
+        let Some((height, _)) = self.built_block()? else {
+            return Ok(HardcodedRecoveryTrees::NONE);
         };
         let db = &self.db;
 
-        HardcodedRecoveryTrees {
+        let sapling = match &self.sapling {
+            Some(build) if build.blocks.end <= self.next_height => build
+                .last_block(db, height)?
+                .map(|(height, hash)| RecoveryRoot::new(height, hash, &build.tree)),
+            _ => None,
+        };
+        let orchard = match &self.orchard {
+            Some(build) => build.frontier(db, height)?,
+            None => None,
+        };
+        let ironwood = match &self.ironwood {
+            Some(build) => build.frontier(db, height)?.filter(|frontier| {
+                db.network()
+                    .hardcoded_recovery_tree_blocks(ShieldedPool::Ironwood)
+                    .is_some_and(|blocks| blocks.contains(&frontier.end.height))
+            }),
+            None => None,
+        };
+        Ok(HardcodedRecoveryTrees {
             construction: RECOVERY_TREE_CONSTRUCTION,
-            sapling: self
-                .sapling
-                .as_ref()
-                .filter(|build| build.blocks.end <= self.next_height)
-                .and_then(|build| {
-                    let (height, hash) = build.last_block(db, height)?;
-                    Some(RecoveryRoot::new(height, hash, &build.tree))
-                }),
-            orchard: self
-                .orchard
-                .as_ref()
-                .and_then(|build| build.frontier(db, height)),
-            ironwood: self
-                .ironwood
-                .as_ref()
-                .and_then(|build| build.frontier(db, height))
-                .filter(|frontier| {
-                    db.network()
-                        .hardcoded_recovery_tree_blocks(ShieldedPool::Ironwood)
-                        .is_some_and(|blocks| blocks.contains(&frontier.end.height))
-                }),
-        }
+            sapling,
+            orchard,
+            ironwood,
+        })
     }
 
     /// Returns the first of the blocks at `heights` with a Sapling spend or output, if there is one.

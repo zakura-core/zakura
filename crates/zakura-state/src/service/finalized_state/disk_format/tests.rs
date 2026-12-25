@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 mod prop;
 #[cfg(test)]
 mod snapshot;
+#[cfg(test)]
+mod vectors;
 
 /// A formatting struct for raw key-value data
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]

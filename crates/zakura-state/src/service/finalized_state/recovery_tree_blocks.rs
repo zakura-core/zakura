@@ -20,6 +20,29 @@ pub(super) fn recovery_tree_blocks_until_freeze(
     Some(blocks.start..end)
 }
 
+/// Returns the blocks that a node adds to the tree of `pool` that it stores, or `None` if nodes do
+/// not store that tree.
+///
+/// They come after the hardcoded frontier, if `network` has one. If it does not, nodes build the
+/// Orchard tree only if recovery activates, because it has no final root before that. Nodes never
+/// store a Sapling tree, because its final root is hardcoded.
+pub(super) fn stored_recovery_tree_blocks(
+    network: &Network,
+    pool: ShieldedPool,
+) -> Option<Range<Height>> {
+    let blocks = network.recovery_tree_blocks(pool)?;
+    if let Some(frontier) = network.recovery_trees().frontier(pool) {
+        return Some(Height(frontier.end.height.0 + 1)..blocks.end);
+    }
+
+    let is_stored = match pool {
+        ShieldedPool::Sapling => false,
+        ShieldedPool::Orchard => network.recovery_activation_height().is_some(),
+        ShieldedPool::Ironwood => true,
+    };
+    (is_stored && !blocks.is_empty()).then_some(blocks)
+}
+
 /// Returns the last of `blocks` that is not above `height`, if there is one.
 pub(super) fn last_block(blocks: &Range<Height>, height: Height) -> Option<Height> {
     let last = height.min(blocks.end.previous().ok()?);

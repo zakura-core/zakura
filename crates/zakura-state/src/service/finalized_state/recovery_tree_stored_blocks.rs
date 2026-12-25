@@ -8,8 +8,8 @@ use std::{
 use thiserror::Error;
 
 use zakura_chain::{
-    block::Height,
-    recovery_tree::RecoveryTreeError,
+    block::{self, Height},
+    recovery_tree::{RecoveryPool, RecoveryTree, RecoveryTreeError},
     serialization::{SerializationError, ZcashDeserialize},
     shielded_pool::ShieldedPool,
     transaction::Transaction,
@@ -17,7 +17,8 @@ use zakura_chain::{
 
 use crate::{
     service::finalized_state::{
-        zakura_db::block::StoredTransactionsError, RawBytes, ZakuraDb, MAX_ON_DISK_HEIGHT,
+        zakura_db::block::{StoredRowError, StoredTransactionsError},
+        RawBytes, ZakuraDb, MAX_ON_DISK_HEIGHT,
     },
     TransactionLocation,
 };
@@ -29,13 +30,26 @@ pub enum RecoveryTreeBlockError {
     #[error("block {} has missing transactions, so no later root can be computed", .0 .0)]
     MissingBlockBody(Height),
 
+    /// The database has the transactions of a block, but not its hash.
+    #[error("block {} has no hash in the database", .0 .0)]
+    MissingHash(Height),
+
+    /// The hash of a block can't be read.
+    #[error("can't read the hash of block {}: {source}", height.0)]
+    UnreadableHash {
+        /// The block.
+        height: Height,
+        /// Why the read failed.
+        source: StoredRowError,
+    },
+
     /// The database could not be read.
     ///
     /// This can happen in a long read-only scan next to a running node, because the node replaces
     /// database files that the scan has not opened yet. A new scan opens the new files.
-    #[error("can't read the transactions of block {}", height.0)]
+    #[error("can't read the transactions at or after block {}", height.0)]
     Unreadable {
-        /// The block.
+        /// The block that the scan was waiting for. The damage can be in a later one.
         height: Height,
         /// Why the read failed.
         source: StoredTransactionsError,
@@ -60,6 +74,36 @@ pub enum RecoveryTreeBlockError {
         /// Why the notes were refused.
         source: RecoveryTreeError,
     },
+}
+
+/// Adds the notes of the stored blocks in `heights` to `tree`, which must hold the block before them.
+///
+/// After each block, this calls `on_added` with its height and hash, the tree, and whether the
+/// block changed the tree. An error keeps the blocks before it in the tree.
+pub(super) fn append_stored_blocks<P: RecoveryPool, const DEPTH: u8>(
+    db: &ZakuraDb,
+    tree: &mut RecoveryTree<P, DEPTH>,
+    heights: Range<Height>,
+    mut on_added: impl FnMut(Height, block::Hash, &RecoveryTree<P, DEPTH>, bool),
+) -> Result<(), RecoveryTreeBlockError> {
+    for block in stored_blocks(db, heights) {
+        let (height, transactions) = block?;
+        // Look this up first, because an error must not leave the notes of this block in the tree.
+        let hash = db
+            .try_hash(height)
+            .map_err(|source| RecoveryTreeBlockError::UnreadableHash { height, source })?
+            .ok_or(RecoveryTreeBlockError::MissingHash(height))?;
+        let leaves: Vec<_> = transactions.iter().flat_map(P::leaves).collect();
+        let added = tree
+            .append(&leaves)
+            .map_err(|source| RecoveryTreeBlockError::Append {
+                pool: P::POOL,
+                height,
+                source,
+            })?;
+        on_added(height, hash, tree, added > 0);
+    }
+    Ok(())
 }
 
 /// Returns the transactions of each block in `heights`, in chain order.

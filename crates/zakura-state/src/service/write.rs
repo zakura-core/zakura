@@ -1370,6 +1370,34 @@ fn finalization_request(
     ))
 }
 
+/// Moves the lowest block of the best chain from the non-finalized state to the finalized state,
+/// together with its header transition if the header chain is attached.
+pub(in crate::service) fn finalize_best_chain_root(
+    header_chain: Option<&HeaderChainWriter>,
+    finalized_state: &mut FinalizedState,
+    non_finalized_state: &mut NonFinalizedState,
+    prev_note_commitment_trees: Option<NoteCommitmentTrees>,
+) -> Result<(block::Hash, NoteCommitmentTrees), CommitCheckpointVerifiedError> {
+    let committed = if let Some(writer) = header_chain {
+        commit_contextual_finalization(
+            writer,
+            finalized_state,
+            non_finalized_state,
+            prev_note_commitment_trees,
+        )
+    } else {
+        finalized_state.commit_finalized_direct(
+            non_finalized_state.finalize(),
+            prev_note_commitment_trees,
+            None,
+            "commit contextually-verified request",
+        )
+    }?;
+    non_finalized_state.fill_recovery_trees(&finalized_state.db);
+
+    Ok(committed)
+}
+
 fn commit_contextual_finalization(
     writer: &HeaderChainWriter,
     finalized_state: &mut FinalizedState,
@@ -3486,22 +3514,12 @@ impl WriteBlockWorkerTask {
                 > MAX_BLOCK_REORG_HEIGHT
             {
                 tracing::trace!("finalizing block past the reorg limit");
-                let commit_result = if let Some(writer) = header_chain.as_ref() {
-                    commit_contextual_finalization(
-                        writer,
-                        finalized_state,
-                        non_finalized_state,
-                        prev_finalized_note_commitment_trees.take(),
-                    )
-                } else {
-                    let finalizable = non_finalized_state.finalize();
-                    finalized_state.commit_finalized_direct(
-                        finalizable,
-                        prev_finalized_note_commitment_trees.take(),
-                        None,
-                        "commit contextually-verified request",
-                    )
-                };
+                let commit_result = finalize_best_chain_root(
+                    header_chain.as_ref(),
+                    finalized_state,
+                    non_finalized_state,
+                    prev_finalized_note_commitment_trees.take(),
+                );
                 prev_finalized_note_commitment_trees = match commit_result {
                     Ok((_, trees)) => Some(trees),
                     Err(error) => {

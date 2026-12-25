@@ -4078,6 +4078,7 @@ dependencies = [
  "futures",
  "getset",
  "hex",
+ "incrementalmerkletree",
  "indexmap",
  "insta",
  "itertools 0.14.0",

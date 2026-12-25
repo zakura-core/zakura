@@ -108,6 +108,7 @@ proptest-derive = { workspace = true }
 rand_10 = { workspace = true }
 
 halo2 = { workspace = true }
+incrementalmerkletree = { workspace = true }
 orchard = { workspace = true }
 
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "test-util", "time"] }

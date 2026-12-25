@@ -22,6 +22,7 @@ use zakura_chain::{
     parallel::tree::NoteCommitmentTrees,
     parameters::{Network, NetworkUpgrade},
     primitives::Groth16Proof,
+    recovery_tree::{Ironwood, Orchard, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH},
     sapling,
     serialization::ZcashSerialize as _,
     sprout,
@@ -45,6 +46,7 @@ use self::{
     counted_set::CountedSet,
     height_map::HeightMap,
     index::{AddressBlockTransfers, AddressKey, BlockTransparentTransfers},
+    recovery_trees::ChainRecoveryTrees,
 };
 use super::{shared_map::PARTITIONS as SHARED_MAP_PARTITIONS, SharedMap};
 
@@ -61,6 +63,8 @@ mod height_map;
 #[cfg(feature = "internal-bench")]
 pub use height_map::benchmark::{benchmark_height_map, HeightMapBenchmarkSample};
 mod index;
+mod recovery_trees;
+pub(in crate::service) use recovery_trees::ChainRecoveryPool;
 #[cfg(feature = "internal-bench")]
 mod snapshot_cycle_benchmark;
 #[cfg(feature = "internal-bench")]
@@ -176,6 +180,13 @@ pub struct ChainInner {
     /// When a chain is forked from the finalized tip, also contains the finalized tip tree.
     /// This extra tree is removed when the first non-finalized block is committed.
     pub(crate) ironwood_trees_by_height: HeightMap<Arc<ironwood::tree::NoteCommitmentTree>>,
+
+    // Recovery trees
+    //
+    /// The Orchard recovery tree after each block of this chain that belongs in it.
+    orchard_recovery_trees: ChainRecoveryTrees<Orchard, CLOSED_POOL_DEPTH>,
+    /// The Ironwood recovery tree after each block of this chain that belongs in it.
+    ironwood_recovery_trees: ChainRecoveryTrees<Ironwood, IRONWOOD_DEPTH>,
 
     // History trees
     //
@@ -318,10 +329,12 @@ impl Chain {
             orchard_anchors_by_height: Default::default(),
             orchard_trees_by_height: Default::default(),
             orchard_subtrees: Default::default(),
+            orchard_recovery_trees: Default::default(),
             ironwood_anchors: CountedSet::new(),
             ironwood_anchors_by_height: Default::default(),
             ironwood_trees_by_height: Default::default(),
             ironwood_subtrees: Default::default(),
+            ironwood_recovery_trees: Default::default(),
             sprout_nullifiers: Default::default(),
             sapling_nullifiers: Default::default(),
             orchard_nullifiers: Default::default(),
@@ -461,7 +474,9 @@ impl Chain {
             orchard_anchors: _,
             orchard_anchors_by_height: _,
             orchard_subtrees: _,
+            orchard_recovery_trees: _,
             ironwood_subtrees: _,
+            ironwood_recovery_trees: _,
             ironwood_anchors: _,
             ironwood_anchors_by_height: _,
             sprout_nullifiers: _,
@@ -2055,6 +2070,10 @@ impl Chain {
         self.add_sapling_tree_and_anchor(height, nct.sapling);
         self.add_orchard_tree_and_anchor(height, nct.orchard);
         self.add_ironwood_tree_and_anchor(height, nct.ironwood);
+        self.orchard_recovery_trees
+            .add_block(height, &contextually_valid.block);
+        self.ironwood_recovery_trees
+            .add_block(height, &contextually_valid.block);
 
         if let Some(subtree) = nct.sapling_subtree {
             self.sapling_subtrees
@@ -2499,6 +2518,8 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
         self.remove_sapling_tree_and_anchor(position, height);
         self.remove_orchard_tree_and_anchor(position, height);
         self.remove_ironwood_tree_and_anchor(position, height);
+        self.orchard_recovery_trees.remove(position, height);
+        self.ironwood_recovery_trees.remove(position, height);
 
         // TODO: move this to the history tree UpdateWith.revert...()?
         self.remove_history_tree(position, height);

@@ -108,7 +108,7 @@ fn raw_blocks(
 
 /// Writes `raw` to `tx_by_loc` at `location`, like a row a deleted SST file
 /// brought back.
-fn plant_tx_by_loc_row(db: &ZakuraDb, location: TransactionLocation, raw: RawBytes) {
+pub(super) fn plant_tx_by_loc_row(db: &ZakuraDb, location: TransactionLocation, raw: RawBytes) {
     let tx_by_loc = db
         .db()
         .cf_handle("tx_by_loc")

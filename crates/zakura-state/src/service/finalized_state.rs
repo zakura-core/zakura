@@ -157,6 +157,10 @@ pub use vct_treestate_audit::{
 pub use zakura_db::commitment_roots_db::{CommitmentRootIndexIssue, COMMITMENT_ROOTS_BY_HEIGHT};
 #[allow(unused_imports)]
 pub use zakura_db::highest_completed_checkpoint::*;
+pub(in crate::service) use zakura_db::recovery_tree::StoredRecoveryTree;
+pub use zakura_db::recovery_tree::{
+    IRONWOOD_RECOVERY_ANCHORS, IRONWOOD_RECOVERY_TREE, LATEST_RECOVERY_TREE,
+};
 pub use zakura_db::ZakuraDb;
 
 #[cfg(any(test, feature = "proptest-impl"))]
@@ -232,6 +236,10 @@ pub const STATE_COLUMN_FAMILIES_IN_CODE: &[&str] = &[
     "ironwood_anchors",
     "ironwood_note_commitment_tree",
     "ironwood_note_commitment_subtree",
+    // Post-quantum recovery trees
+    LATEST_RECOVERY_TREE,
+    IRONWOOD_RECOVERY_TREE,
+    IRONWOOD_RECOVERY_ANCHORS,
     // Chain
     "history_tree",
     "tip_chain_value_pool",
@@ -535,6 +543,7 @@ impl FinalizedState {
         // database's history, without waiting for the next block commit.
         if !read_only {
             new_state.static_file_mover.notify(&new_state.db);
+            new_state.db.report_recovery_trees();
         }
 
         Ok(new_state)
@@ -615,6 +624,12 @@ impl FinalizedState {
                     let final_chunk =
                         !checkpoint_prune_range_retains_current_height(height, Some((from, until)));
 
+                    // Keep the backlog, and this block with it, until each recovery tree has them.
+                    // A later commit drains both, even if it is past the retention start.
+                    if self.db.recovery_trees_need_blocks_below(until) {
+                        return RetentionPlan::PostponeDrain { from };
+                    }
+
                     return RetentionPlan::DrainBacklog {
                         from,
                         until,
@@ -636,8 +651,10 @@ impl FinalizedState {
         // checkpoint blocks within the retention window): keep raw transactions
         // and run ordinary online pruning.
         match ZakuraDb::prune_height_range(height, pruning.tx_retention, lowest_retained) {
-            Some((from, until)) => RetentionPlan::Prune { from, until },
-            None => RetentionPlan::Store,
+            Some((from, until)) if !self.db.recovery_trees_need_blocks_below(until) => {
+                RetentionPlan::Prune { from, until }
+            }
+            _ => RetentionPlan::Store,
         }
     }
 
@@ -1429,6 +1446,7 @@ impl FinalizedState {
             }
 
             self.static_file_mover.notify(&self.db);
+            self.db.report_recovery_trees();
 
             // TODO: move the stop height check to the syncer (#3442)
             if self.is_at_stop_height(height) {

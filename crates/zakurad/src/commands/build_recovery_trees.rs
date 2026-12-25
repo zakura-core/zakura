@@ -19,7 +19,7 @@ use zakura_chain::{
 };
 use zakura_state::{
     PruningConfig, RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder,
-    RecoveryTreeReport, StorageMode, ZakuraDb,
+    RecoveryTreeReport, RecoveryTreeSnapshot, StorageMode, ZakuraDb,
 };
 
 use crate::config::ZakuradConfig;
@@ -177,33 +177,25 @@ impl BuildRecoveryTreesCmd {
             builder.follow_note(pool, position)?;
         }
 
-        let builder = builder.build_with_saves(to, self.save_every, |builder| {
-            self.save(builder)?;
-            eprintln!(
-                "added blocks up to {} of {}",
-                builder.next_height().0 - 1,
-                to.0
-            );
+        let (snapshot, trees) = builder.build_with_saves(to, self.save_every, |snapshot| {
+            self.save(snapshot)?;
+            eprintln!("added blocks up to {} of {}", snapshot.height.0, to.0);
             Ok::<_, eyre::Report>(())
         })?;
 
-        let trees = builder.reports()?;
-        let witness = self.witness.and_then(|_| builder.path());
+        let witness = self.witness.and(snapshot.witness);
         if let (Some((pool, position)), None) = (self.witness, &witness) {
             return Err(eyre!(
                 "there is no {pool} note at position {position} up to height {}",
                 to.0
             ));
         }
-        let snapshot = builder
-            .snapshot()
-            .ok_or_else(|| eyre!("the block at height {} is not in the database", to.0))?;
 
         Ok(Output {
             network: snapshot.network,
             height: snapshot.height,
             hash: snapshot.hash.to_string(),
-            blocks_added: builder.next_height().0 - first.0,
+            blocks_added: snapshot.height.0 + 1 - first.0,
             elapsed_seconds: start.elapsed().as_secs_f64(),
             trees: trees.into_iter().map(TreeOutput::from).collect(),
             witness,
@@ -240,13 +232,13 @@ impl BuildRecoveryTreesCmd {
     }
 
     /// Saves a snapshot, if there is a file for it.
-    fn save(&self, builder: &RecoveryTreeBuilder) -> Result<()> {
-        let (Some(path), Some(snapshot)) = (&self.snapshot, builder.snapshot()) else {
+    fn save(&self, snapshot: &RecoveryTreeSnapshot) -> Result<()> {
+        let Some(path) = &self.snapshot else {
             return Ok(());
         };
         // A bare file name has an empty parent, which can't be created as a directory.
         let path = std::path::absolute(path).wrap_err("the snapshot path is invalid")?;
-        atomic_write(path, &serde_json::to_vec_pretty(&snapshot)?)
+        atomic_write(path, &serde_json::to_vec_pretty(snapshot)?)
             .and_then(|moved| moved)
             .wrap_err("can't save the snapshot")?;
         Ok(())

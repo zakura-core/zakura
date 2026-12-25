@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use thiserror::Error;
 
 use zakura_chain::{
@@ -29,6 +29,9 @@ use crate::service::finalized_state::{
     ZakuraDb,
 };
 
+mod snapshot;
+pub use snapshot::{RecoveryPathReport, RecoveryTreeSnapshot, SavedRecoveryTree};
+
 /// An error from building recovery trees.
 #[derive(Debug, Error)]
 pub enum RecoveryTreeBuildError {
@@ -39,6 +42,10 @@ pub enum RecoveryTreeBuildError {
     /// The database has no blocks.
     #[error("the state database is empty")]
     EmptyDatabase,
+
+    /// The database has no hash for the block being saved.
+    #[error("the block at height {} is not in the database", .0.0)]
+    MissingBlock(Height),
 
     /// The database does not reach the requested height.
     #[error("can't build to height {}, the finalized tip is {}", height.0, tip.0)]
@@ -133,6 +140,10 @@ pub enum RecoveryTreeBuildError {
         source: RecoveryTreeDecodeError,
     },
 
+    /// A saved build cannot both await a note and already have a path.
+    #[error("the snapshot contains both a pending note and a witness")]
+    ConflictingSnapshotNotes,
+
     /// The saved leaf and path do not match the saved recovery tree.
     #[error("the saved note or path does not match the {0} recovery tree")]
     SnapshotWitness(ShieldedPool),
@@ -169,66 +180,6 @@ pub enum RecoveryTreeBuildError {
     },
 }
 
-/// The recovery trees at the end of one block.
-///
-/// This is enough to continue a build. The block hash ties it to one chain, but nothing on the
-/// chain commits to the trees, so it has to come from a trusted source.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryTreeSnapshot {
-    /// The [`RECOVERY_TREE_CONSTRUCTION`] of the trees.
-    pub construction: String,
-    /// The name of the network.
-    pub network: String,
-    /// The height of the last block in the trees.
-    pub height: Height,
-    /// The hash of the last block in the trees, in the byte order that block explorers show.
-    #[serde(with = "hex_hash")]
-    pub hash: block::Hash,
-    /// The Sapling tree, if it was built.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sapling: Option<SavedRecoveryTree>,
-    /// The Orchard tree, if it was built.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orchard: Option<SavedRecoveryTree>,
-    /// The Ironwood tree, if it was built.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ironwood: Option<SavedRecoveryTree>,
-    /// The followed note and its current path, once the build has reached it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub witness: Option<RecoveryPathReport>,
-    /// The pool and position of the followed note, until the build has reached it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub awaited_note: Option<(ShieldedPool, u64)>,
-}
-
-/// One tree in a [`RecoveryTreeSnapshot`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SavedRecoveryTree {
-    /// The encoded tree.
-    #[serde(serialize_with = "serialize_hex", deserialize_with = "deserialize_hex")]
-    pub tree: Vec<u8>,
-}
-
-/// Writes a block hash as hex, in display order.
-mod hex_hash {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use zakura_chain::block;
-
-    pub fn serialize<S: Serializer>(hash: &block::Hash, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(hash)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<block::Hash, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
 /// The result of building one recovery tree.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RecoveryTreeReport {
@@ -248,49 +199,6 @@ pub struct RecoveryTreeReport {
     pub hashing_time: Duration,
 }
 
-/// The Merkle path of a note in a recovery tree.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryPathReport {
-    /// The pool.
-    pub pool: ShieldedPool,
-    /// The position of the note.
-    pub position: u64,
-    /// The contents of the leaf, before it is hashed.
-    #[serde(serialize_with = "serialize_hex", deserialize_with = "deserialize_hex")]
-    pub leaf: Vec<u8>,
-    /// The sibling at each level, from the leaf up. It is `None` where the tree has no note below the
-    /// right child yet.
-    #[serde(
-        serialize_with = "serialize_path",
-        deserialize_with = "deserialize_path"
-    )]
-    pub path: Vec<Option<[u8; 32]>>,
-}
-
-fn deserialize_hex<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<u8>, D::Error> {
-    hex::decode(String::deserialize(decoder)?).map_err(serde::de::Error::custom)
-}
-
-fn deserialize_path<'de, D: serde::Deserializer<'de>>(
-    decoder: D,
-) -> Result<Vec<Option<[u8; 32]>>, D::Error> {
-    use hex::FromHex;
-    Vec::<Option<String>>::deserialize(decoder)?
-        .into_iter()
-        .map(|hash| hash.map(<[u8; 32]>::from_hex).transpose())
-        .collect::<Result<_, _>>()
-        .map_err(serde::de::Error::custom)
-}
-
-/// Writes bytes as hex.
-fn serialize_hex<S: serde::Serializer>(
-    bytes: &impl AsRef<[u8]>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(&hex::encode(bytes))
-}
-
 /// Writes a hash as hex, or null if there is none.
 fn serialize_optional_hash<S: serde::Serializer>(
     hash: &Option<[u8; 32]>,
@@ -299,20 +207,22 @@ fn serialize_optional_hash<S: serde::Serializer>(
     hash.map(hex::encode).serialize(serializer)
 }
 
-/// Writes each hash of a path as hex, or null where there is none.
-fn serialize_path<S: serde::Serializer>(
-    path: &[Option<[u8; 32]>],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(path.iter().map(|hash| hash.map(hex::encode)))
+/// A selected note starts with a position and gains a path when its transaction arrives.
+#[derive(Clone, Debug)]
+enum WitnessState<P: RecoveryPool, const DEPTH: u8> {
+    Unselected,
+    Waiting(u64),
+    Following {
+        leaf: P::Leaf,
+        witness: RecoveryWitness<P, DEPTH>,
+    },
 }
 
 /// One recovery tree that is being built.
 #[derive(Clone, Debug)]
 struct PoolBuild<P: RecoveryPool, const DEPTH: u8> {
     tree: RecoveryTree<P, DEPTH>,
-    /// The selected note and its path, from the block that creates it.
-    witness: Option<(P::Leaf, RecoveryWitness<P, DEPTH>)>,
+    witness: WitnessState<P, DEPTH>,
     notes_added: u64,
     hashing_time: Duration,
 }
@@ -321,24 +231,22 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
     fn new(tree: RecoveryTree<P, DEPTH>) -> Self {
         Self {
             tree,
-            witness: None,
+            witness: WitnessState::Unselected,
             notes_added: 0,
             hashing_time: Duration::ZERO,
         }
     }
 
-    /// Continues from the `saved` tree of a snapshot.
-    fn resume(saved: &SavedRecoveryTree) -> Result<Self, RecoveryTreeBuildError> {
-        let tree = RecoveryTree::from_bytes(&saved.tree).map_err(|source| {
-            RecoveryTreeBuildError::SnapshotTree {
-                pool: P::POOL,
-                source,
-            }
-        })?;
-        Ok(Self::new(tree))
+    fn selected_note(&self) -> Option<(ShieldedPool, u64)> {
+        let position = match &self.witness {
+            WitnessState::Unselected => return None,
+            WitnessState::Waiting(position) => *position,
+            WitnessState::Following { witness, .. } => witness.path().position().into(),
+        };
+        Some((P::POOL, position))
     }
 
-    fn check_position(&self, position: u64) -> Result<(), RecoveryTreeBuildError> {
+    fn follow_note(&mut self, position: u64) -> Result<(), RecoveryTreeBuildError> {
         let pool = P::POOL;
         if position >= RecoveryTree::<P, DEPTH>::CAPACITY {
             return Err(RecoveryTreeBuildError::WitnessOutOfRange { pool, position });
@@ -346,27 +254,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         if position < self.tree.size() {
             return Err(RecoveryTreeBuildError::WitnessPosition { pool, position });
         }
-        Ok(())
-    }
-
-    /// Saves the tree for a snapshot.
-    fn save(&self) -> SavedRecoveryTree {
-        SavedRecoveryTree {
-            tree: self.tree.to_bytes(),
-        }
-    }
-
-    fn restore_path(&mut self, saved: &RecoveryPathReport) -> Result<(), RecoveryTreeBuildError>
-    where
-        P::Leaf: for<'a> TryFrom<&'a [u8]>,
-    {
-        let invalid = || RecoveryTreeBuildError::SnapshotWitness(P::POOL);
-        let leaf = saved.leaf.as_slice().try_into().map_err(|_| invalid())?;
-        let witness = self
-            .tree
-            .restore_witness(saved.position, &leaf, &saved.path)
-            .ok_or_else(invalid)?;
-        self.witness = Some((leaf, witness));
+        self.witness = WitnessState::Waiting(position);
         Ok(())
     }
 
@@ -375,17 +263,18 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         &mut self,
         height: Height,
         transaction: &Transaction,
-        target: Option<(ShieldedPool, u64)>,
     ) -> Result<(), RecoveryTreeBlockError> {
         let start = Instant::now();
         let leaves: Vec<_> = P::leaves(transaction).collect();
 
         // Split after the followed note, so that the tree ends with it when its path starts.
-        let followed = target
-            .filter(|(pool, _)| *pool == P::POOL)
-            .and_then(|(_, position)| position.checked_sub(self.tree.size()))
-            .and_then(|index| usize::try_from(index).ok())
-            .filter(|index| *index < leaves.len());
+        let followed = match self.witness {
+            WitnessState::Waiting(position) => position
+                .checked_sub(self.tree.size())
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|index| *index < leaves.len()),
+            _ => None,
+        };
         let (before, after) = leaves.split_at(followed.map_or(0, |index| index + 1));
 
         self.append_leaves(height, before)?;
@@ -394,11 +283,14 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
                 .tree
                 .witness_last()
                 .expect("the tree has a last note because one was just appended");
-            self.witness = Some((*leaf, witness));
+            self.witness = WitnessState::Following {
+                leaf: *leaf,
+                witness,
+            };
         }
 
         self.append_leaves(height, after)?;
-        if let Some((_, witness)) = &mut self.witness {
+        if let WitnessState::Following { witness, .. } = &mut self.witness {
             witness.append(after);
         }
 
@@ -450,7 +342,9 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
     }
 
     fn path_report(&self) -> Option<RecoveryPathReport> {
-        let (leaf, witness) = self.witness.as_ref()?;
+        let WitnessState::Following { leaf, witness } = &self.witness else {
+            return None;
+        };
         let path = witness.path();
 
         Some(RecoveryPathReport {
@@ -473,8 +367,6 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
 #[derive(Clone, Debug)]
 pub struct RecoveryTreeBuilder {
     db: ZakuraDb,
-    /// Only this note may have a path, even before its block has been read.
-    target: Option<(ShieldedPool, u64)>,
     /// The next block to add.
     next_height: Height,
     sapling: Option<PoolBuild<Sapling, CLOSED_POOL_DEPTH>>,
@@ -491,7 +383,6 @@ impl RecoveryTreeBuilder {
         let selected = |pool| pools.contains(&pool);
         Ok(Self {
             db,
-            target: None,
             next_height,
             sapling: selected(ShieldedPool::Sapling)
                 .then(|| PoolBuild::new(RecoveryTree::default())),
@@ -502,81 +393,12 @@ impl RecoveryTreeBuilder {
         })
     }
 
-    /// Continues the build that `snapshot` came from.
-    ///
-    /// Like [`Self::reports`], this checks the note counts where it can, so that a wrong snapshot
-    /// is refused before the build adds to it.
-    pub fn resume(
-        db: ZakuraDb,
-        snapshot: &RecoveryTreeSnapshot,
-    ) -> Result<Self, RecoveryTreeBuildError> {
-        if snapshot.construction != RECOVERY_TREE_CONSTRUCTION {
-            return Err(RecoveryTreeBuildError::SnapshotConstruction {
-                snapshot: snapshot.construction.clone(),
-            });
-        }
-        let database = db.network().to_string();
-        if snapshot.network != database {
-            return Err(RecoveryTreeBuildError::SnapshotNetwork {
-                snapshot: snapshot.network.clone(),
-                database,
-            });
-        }
-        if db.hash(snapshot.height) != Some(snapshot.hash) {
-            return Err(RecoveryTreeBuildError::SnapshotBlock {
-                height: snapshot.height,
-                hash: snapshot.hash,
-            });
-        }
-
-        let mut builder = Self {
-            db,
-            target: snapshot
-                .witness
-                .as_ref()
-                .map(|saved| (saved.pool, saved.position)),
-            next_height: Height(snapshot.height.0 + 1),
-            sapling: snapshot
-                .sapling
-                .as_ref()
-                .map(PoolBuild::resume)
-                .transpose()?,
-            orchard: snapshot
-                .orchard
-                .as_ref()
-                .map(PoolBuild::resume)
-                .transpose()?,
-            ironwood: snapshot
-                .ironwood
-                .as_ref()
-                .map(PoolBuild::resume)
-                .transpose()?,
-        };
-        if builder.pools().is_empty() {
-            return Err(RecoveryTreeBuildError::EmptySnapshot);
-        }
-        builder.reports()?;
-        if let Some(saved) = &snapshot.witness {
-            match saved.pool {
-                ShieldedPool::Sapling => builder
-                    .sapling
-                    .as_mut()
-                    .map(|build| build.restore_path(saved)),
-                ShieldedPool::Orchard => builder
-                    .orchard
-                    .as_mut()
-                    .map(|build| build.restore_path(saved)),
-                ShieldedPool::Ironwood => builder
-                    .ironwood
-                    .as_mut()
-                    .map(|build| build.restore_path(saved)),
-            }
-            .ok_or(RecoveryTreeBuildError::WitnessPool(saved.pool))??;
-        }
-        if let Some((pool, position)) = snapshot.awaited_note {
-            builder.follow_note(pool, position)?;
-        }
-        Ok(builder)
+    fn selected_note(&self) -> Option<(ShieldedPool, u64)> {
+        self.sapling
+            .as_ref()
+            .and_then(PoolBuild::selected_note)
+            .or_else(|| self.orchard.as_ref().and_then(PoolBuild::selected_note))
+            .or_else(|| self.ironwood.as_ref().and_then(PoolBuild::selected_note))
     }
 
     /// Follows the path of the note at `position` in `pool`, so that [`Self::path`] returns it.
@@ -589,7 +411,7 @@ impl RecoveryTreeBuilder {
         pool: ShieldedPool,
         position: u64,
     ) -> Result<(), RecoveryTreeBuildError> {
-        if let Some((selected, index)) = self.target {
+        if let Some((selected, index)) = self.selected_note() {
             if (selected, index) == (pool, position) {
                 return Ok(());
             }
@@ -601,19 +423,18 @@ impl RecoveryTreeBuilder {
         match pool {
             ShieldedPool::Sapling => self
                 .sapling
-                .as_ref()
-                .map(|build| build.check_position(position)),
+                .as_mut()
+                .map(|build| build.follow_note(position)),
             ShieldedPool::Orchard => self
                 .orchard
-                .as_ref()
-                .map(|build| build.check_position(position)),
+                .as_mut()
+                .map(|build| build.follow_note(position)),
             ShieldedPool::Ironwood => self
                 .ironwood
-                .as_ref()
-                .map(|build| build.check_position(position)),
+                .as_mut()
+                .map(|build| build.follow_note(position)),
         }
         .ok_or(RecoveryTreeBuildError::WitnessPool(pool))??;
-        self.target = Some((pool, position));
         Ok(())
     }
 
@@ -668,13 +489,13 @@ impl RecoveryTreeBuilder {
             let (height, transactions) = block?;
             for transaction in &transactions {
                 if let Some(sapling) = &mut self.sapling {
-                    sapling.append(height, transaction, self.target)?;
+                    sapling.append(height, transaction)?;
                 }
                 if let Some(orchard) = &mut self.orchard {
-                    orchard.append(height, transaction, self.target)?;
+                    orchard.append(height, transaction)?;
                 }
                 if let Some(ironwood) = &mut self.ironwood {
-                    ironwood.append(height, transaction, self.target)?;
+                    ironwood.append(height, transaction)?;
                 }
             }
             self.next_height = Height(height.0 + 1);
@@ -686,13 +507,14 @@ impl RecoveryTreeBuilder {
     /// Adds every block up to and including `height`, and calls `save` after every `interval`
     /// blocks and after the last one. It checks the trees like [`Self::reports`] before each save.
     ///
+    /// Returns the last saved snapshot and the reports checked for that save.
     /// If the build fails, what `save` stored is all that is left of it.
     pub fn build_with_saves<E: From<RecoveryTreeBuildError>>(
         mut self,
         height: Height,
         interval: NonZeroU32,
-        mut save: impl FnMut(&Self) -> Result<(), E>,
-    ) -> Result<Self, E> {
+        mut save: impl FnMut(&RecoveryTreeSnapshot) -> Result<(), E>,
+    ) -> Result<(RecoveryTreeSnapshot, Vec<RecoveryTreeReport>), E> {
         // Without this, a target above the tip only fails after every stored block was added.
         self.check_target(height)?;
 
@@ -700,10 +522,13 @@ impl RecoveryTreeBuilder {
             let last = self.next_height.0.saturating_add(interval.get() - 1);
             let last = Height(last).min(height);
             self = self.build_to(last)?;
-            self.reports()?;
-            save(&self)?;
+            let reports = self.reports_at(last)?;
+            let snapshot = self
+                .snapshot()
+                .ok_or(RecoveryTreeBuildError::MissingBlock(last))?;
+            save(&snapshot)?;
             if last == height {
-                return Ok(self);
+                return Ok((snapshot, reports));
             }
         }
     }
@@ -712,25 +537,6 @@ impl RecoveryTreeBuilder {
     fn built_block(&self) -> Option<(Height, block::Hash)> {
         let height = Height(self.next_height.0.checked_sub(1)?);
         self.db.hash(height).map(|hash| (height, hash))
-    }
-
-    /// Returns a snapshot that [`Self::resume`] can continue from.
-    ///
-    /// The snapshot also has the followed note, so the build continues to follow it.
-    pub fn snapshot(&self) -> Option<RecoveryTreeSnapshot> {
-        let (height, hash) = self.built_block()?;
-        let witness = self.path();
-        Some(RecoveryTreeSnapshot {
-            construction: RECOVERY_TREE_CONSTRUCTION.to_owned(),
-            network: self.db.network().to_string(),
-            height,
-            hash,
-            sapling: self.sapling.as_ref().map(PoolBuild::save),
-            orchard: self.orchard.as_ref().map(PoolBuild::save),
-            ironwood: self.ironwood.as_ref().map(PoolBuild::save),
-            awaited_note: self.target.filter(|_| witness.is_none()),
-            witness,
-        })
     }
 
     /// Checks and reports each tree.
@@ -742,6 +548,13 @@ impl RecoveryTreeBuilder {
             return Ok(Vec::new());
         };
 
+        self.reports_at(height)
+    }
+
+    fn reports_at(
+        &self,
+        height: Height,
+    ) -> Result<Vec<RecoveryTreeReport>, RecoveryTreeBuildError> {
         let sapling = self.sapling.as_ref();
         let sapling = sapling.map(|build| build.report(&self.db, height));
         let orchard = self.orchard.as_ref();
@@ -754,11 +567,11 @@ impl RecoveryTreeBuilder {
 
     /// Returns the path of the followed note, or `None` if no block so far created that note.
     pub fn path(&self) -> Option<RecoveryPathReport> {
-        match self.target?.0 {
-            ShieldedPool::Sapling => self.sapling.as_ref()?.path_report(),
-            ShieldedPool::Orchard => self.orchard.as_ref()?.path_report(),
-            ShieldedPool::Ironwood => self.ironwood.as_ref()?.path_report(),
-        }
+        self.sapling
+            .as_ref()
+            .and_then(PoolBuild::path_report)
+            .or_else(|| self.orchard.as_ref().and_then(PoolBuild::path_report))
+            .or_else(|| self.ironwood.as_ref().and_then(PoolBuild::path_report))
     }
 }
 

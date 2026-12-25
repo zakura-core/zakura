@@ -6,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use incrementalmerkletree::{Hashable, Level};
 use serde_json::Value;
 
 use zakura_chain::{
@@ -126,6 +125,7 @@ fn root_of_sapling_path(witness: &Value) -> String {
     let position = witness["position"]
         .as_u64()
         .expect("the note has a position");
+    let position = u32::try_from(position).expect("a position has 32 bits");
     let leaf = bytes(&witness["leaf"])
         .try_into()
         .expect("the leaf has the length of a Sapling leaf");
@@ -135,15 +135,21 @@ fn root_of_sapling_path(witness: &Value) -> String {
         .expect("the witness has a path")
         .iter()
         .zip(0..)
-        .fold(Node::<Sapling>::leaf(&leaf), |node, (sibling, level)| {
-            let sibling = bytes(sibling).try_into().expect("a hash has 32 bytes");
-            let sibling = Node::from_bytes(sibling);
-            if position >> level & 1 == 0 {
-                Node::combine(Level::from(level), &node, &sibling)
-            } else {
-                Node::combine(Level::from(level), &sibling, &node)
-            }
-        });
+        .fold(
+            Node::<Sapling>::leaf(position, &leaf),
+            |node, (sibling, level)| {
+                // It is null where the tree has no notes to the right yet.
+                let sibling = (!sibling.is_null()).then(|| {
+                    Node::from_bytes(bytes(sibling).try_into().expect("a hash has 32 bytes"))
+                });
+                if position >> level & 1 == 0 {
+                    Node::parent(level, position, &node, sibling.as_ref())
+                } else {
+                    let left = sibling.expect("a right child has a left sibling");
+                    Node::parent(level, position, &left, Some(&node))
+                }
+            },
+        );
     hex::encode(root.to_bytes())
 }
 

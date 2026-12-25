@@ -2,8 +2,6 @@
 
 use std::{error::Error, iter, num::NonZeroU32, sync::Arc};
 
-use incrementalmerkletree::{Hashable, Level};
-
 use zakura_chain::{
     amount::Amount,
     block::{self, Block, Height},
@@ -165,7 +163,9 @@ fn all_pools_network() -> Network {
 }
 
 /// Returns the size and root of every pool's tree, built from `blocks` without a database.
-fn trees_from_blocks<'a>(blocks: impl IntoIterator<Item = &'a Arc<Block>>) -> [(u64, [u8; 32]); 3] {
+fn trees_from_blocks<'a>(
+    blocks: impl IntoIterator<Item = &'a Arc<Block>>,
+) -> [(u64, Option<[u8; 32]>); 3] {
     let mut sapling = SaplingRecoveryTree::default();
     let mut orchard = OrchardRecoveryTree::default();
     let mut ironwood = IronwoodRecoveryTree::default();
@@ -176,13 +176,13 @@ fn trees_from_blocks<'a>(blocks: impl IntoIterator<Item = &'a Arc<Block>>) -> [(
     }
 
     [
-        (sapling.size(), sapling.root().to_bytes()),
-        (orchard.size(), orchard.root().to_bytes()),
-        (ironwood.size(), ironwood.root().to_bytes()),
+        (sapling.size(), sapling.root().map(Node::to_bytes)),
+        (orchard.size(), orchard.root().map(Node::to_bytes)),
+        (ironwood.size(), ironwood.root().map(Node::to_bytes)),
     ]
 }
 
-fn sizes_and_roots(reports: &[RecoveryTreeReport]) -> Vec<(u64, [u8; 32])> {
+fn sizes_and_roots(reports: &[RecoveryTreeReport]) -> Vec<(u64, Option<[u8; 32]>)> {
     reports
         .iter()
         .map(|report| (report.notes, report.root))
@@ -363,7 +363,7 @@ fn followed_note_has_a_path_to_the_root() {
                     ShieldedPool::Orchard => root_of_path::<Orchard>(&path),
                     ShieldedPool::Ironwood => root_of_path::<Ironwood>(&path),
                 },
-                report.root
+                report.root.expect("the tree has the note")
             );
         }
     }
@@ -447,7 +447,8 @@ fn saved_paths_resume_only_with_the_matching_tree() {
             .witness
             .as_mut()
             .expect("every pool has notes by block 11");
-        saved.path[0][0] ^= 1;
+        let last = saved.path.last_mut().expect("the path has siblings");
+        assert_eq!(last.replace([1; 32]), None);
         assert!(matches!(
             RecoveryTreeBuilder::resume(fixture.db(), &loaded),
             Err(RecoveryTreeBuildError::SnapshotWitness(p)) if p == pool
@@ -474,18 +475,23 @@ where
     let Ok(leaf) = P::Leaf::try_from(&path.leaf) else {
         panic!("the leaf has the wrong length for its pool");
     };
+    let position = u32::try_from(path.position).expect("a position has 32 bits");
 
     path.path
         .iter()
         .zip(0..)
-        .fold(Node::<P>::leaf(&leaf), |node, (sibling, level)| {
-            let sibling = Node::from_bytes(*sibling);
-            if path.position >> level & 1 == 0 {
-                Node::combine(Level::from(level), &node, &sibling)
-            } else {
-                Node::combine(Level::from(level), &sibling, &node)
-            }
-        })
+        .fold(
+            Node::<P>::leaf(position, &leaf),
+            |node, (sibling, level)| {
+                let sibling = sibling.map(Node::from_bytes);
+                if position >> level & 1 == 0 {
+                    Node::parent(level, position, &node, sibling.as_ref())
+                } else {
+                    let left = sibling.expect("a right child has a left sibling");
+                    Node::parent(level, position, &left, Some(&node))
+                }
+            },
+        )
         .to_bytes()
 }
 

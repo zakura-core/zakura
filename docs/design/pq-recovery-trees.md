@@ -24,28 +24,45 @@ original tree, and every node that has the same chain computes the same root.
 
 All three trees use BLAKE2s with a 32-byte digest, no key, and an 8-byte personalization. This is the
 construction in the recovery circuits of [Common](https://github.com/zakura-core/common), which have
-to recompute the same roots. Only the Ironwood tree is on Common's main branch. The other two are in
-open pull requests that are not merged:
+to recompute the same roots. All three trees are on Common's main branch, at commit
+[`a094573`](https://github.com/zakura-core/common/commit/a09457376d674e8e9a256c4ade6f654d308b4ce2):
 
-- Orchard: [common#1008](https://github.com/zakura-core/common/pull/1008), at commit
-  [`ac715b6`](https://github.com/zakura-core/common/commit/ac715b686e5ac942bafca0ccd4e555ec1c455952).
-- Sapling: [common#1013](https://github.com/zakura-core/common/pull/1013), at commit
-  [`5d0a82d`](https://github.com/zakura-core/common/commit/5d0a82dec4c875d184f81371ab8e3a19f88dd51c).
+- Ironwood: [common#1024](https://github.com/zakura-core/common/pull/1024).
+- Orchard: [common#1008](https://github.com/zakura-core/common/pull/1008), and
+  [common#1043](https://github.com/zakura-core/common/pull/1043), which adds `rho` to the leaf.
+- Sapling: [common#1013](https://github.com/zakura-core/common/pull/1013).
 
-Below, "Common" means these versions.
+Below, "Common" means that commit.
 
-| Hash | Personalization | Input |
+The open pull request [common#1047](https://github.com/zakura-core/common/pull/1047) would give each pool
+an eight-byte tag in the personalization and move the layer and the position to the salt of the hash. Every
+root would change again. This document follows it once it is merged.
+
+The personalization is the address of the hash: where in which tree it is. So no two hashes in the trees have
+the same one.
+
+| Bytes | Field | Value |
 | --- | --- | --- |
-| Leaf | `<pool>Leaf` | the leaf contents in section 3 |
-| Empty leaf | `<pool>Empt` | nothing |
-| Node at level `l` | `<pool>Nod` followed by the byte `l` | left child, then right child (64 bytes) |
+| 3 | pool | `STS` for Sapling, `STO` for Orchard and `IRW` for Ironwood, in ASCII |
+| 1 | layer | `0xff` for a leaf. For a node, its level: 0 for the parents of leaves, then 1, and so on |
+| 4 | position | the position of the leftmost leaf below the node, as a little-endian integer. For a leaf, its own |
 
-`<pool>` is four ASCII bytes: `STS1` for Sapling, `STO1` for Orchard and `IRW1` for Ironwood. Level 0
-holds the parents of leaves.
+| Hash | Input |
+| --- | --- |
+| Leaf | the leaf contents in section 3 |
+| Node with two children | left child, then right child (64 bytes) |
+| Node without a right child | left child (32 bytes) |
 
-A tree fills from the left. Where a node has no right child yet, the root of an empty subtree of that
-height stands in for it. The root of an empty subtree at height 0 is the empty leaf hash, and at height
-`l + 1` it is the level `l` node hash of two empty subtrees of height `l`.
+The leftmost leaf below the node at level `l` above the leaf at position `p` is at `p` with its low `l + 1`
+bits cleared.
+
+A tree fills from the left. A node exists only if there is a leaf below it, so a node can lack a right child,
+but never a left one. **There are no hashes of empty subtrees.** The root is always the node at the full depth
+of the tree, even if most nodes on the way to it have one child. In a path, the sibling of a left child can be
+missing, and the sibling of a right child can't.
+
+**An empty tree has no root.** So a block before the first note of a pool has no recovery root for it, and is
+no anchor. A pool that closes without a note has no final root, and there is nothing in it to recover.
 
 | | Sapling | Orchard | Ironwood |
 | --- | --- | --- | --- |
@@ -58,9 +75,14 @@ have depth 32, so a valid block may not fit in a recovery tree. Section 5 says w
 
 ### Differences from the published book
 
-The book specifies keyed BLAKE3, with the pool, level and position of every node in the key, and hashes a
-node without a right child from its left child alone. This prototype follows Common instead, so its roots
-differ from the ones that the book defines. The two have to agree before any activation.
+The shape of the tree is the one in the book: every hash has its own address, a node without a right child is
+hashed from its left child alone, and an empty tree has no root. Two things differ, as in Common:
+
+- **Hash.** The book specifies BLAKE3. This prototype has BLAKE2s-256.
+- **Address.** The book puts it in the 32-byte key of the hash. Here it is in the personalization, which only
+  has 8 bytes, so it is encoded in another way.
+
+So the roots differ from the ones that the book defines. The two have to agree before any activation.
 
 ## 3. Leaves
 
@@ -84,11 +106,12 @@ position, so a shifted tree would also break recovery of the notes after it.
 
 ### 3.2 Orchard
 
-116 bytes, from each Orchard Action in transactions of version 5 and later:
+148 bytes, from each Orchard Action in transactions of version 5 and later:
 
 | Bytes | Field |
 | --- | --- |
 | 32 | `cmx`, as encoded in the transaction |
+| 32 | `rho` of the new note: the `nullifier` field of the same Action, as encoded in the transaction |
 | 32 | `ephemeralKey`, as encoded in the transaction |
 | 52 | the first 52 bytes of `encCiphertext` |
 
@@ -96,6 +119,11 @@ The first 52 ciphertext bytes hold the encrypted lead byte, diversifier, value a
 proof decrypts them inside the circuit. An old note commitment alone no longer fixes the value and
 recipient of its note once discrete logarithms are easy, and the ciphertext was fixed when the note was
 made.
+
+The recovery proof computes the note commitment again from the fields of the note, and `rho` is one of them.
+It is not in the ciphertext, but the Action has it next to the commitment. The nullifier of the note depends
+on it too. So the leaf holds it, and a proof has to use that value. The position of `rho` in the leaf follows
+Common.
 
 The published book also puts a digest of the remaining ciphertext bytes in these leaves. The open draft
 [pqzcash#87](https://github.com/zcash/pqzcash/pull/87) removes it, and so does Common. This prototype
@@ -198,15 +226,17 @@ The original nullifier sets are unchanged. A note that was spent before recovery
 ### 5.1 Stored roots and valid anchors
 
 A **stored root** is a record that the node keeps. It stores the Ironwood recovery root at the end of every
-block, starting at the first height where it has the tree, and the final root of each closed tree.
+block, starting at the first height where it has a tree with notes, and the final root of each closed tree.
 
 A **valid anchor** is a root that a recovery proof may refer to. The
 [book's rule](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/commitment-tree-hash.html)
 depends on the chain, not on what a node has stored:
 
 - **Ironwood:** the root at the end of the block preceding the activation of recovery, or of a later block.
-  That block must come before the transaction's own block.
-- **Sapling and Orchard:** the final root only. Before closure there is no valid anchor.
+  That block must come before the transaction's own block. A block before the first note has no root, so it
+  adds no anchor.
+- **Sapling and Orchard:** the final root only. Before closure there is no valid anchor. After it, there is
+  still none if the tree has no notes.
 
 Nodes may hold different older roots, because a node that imported a frontier lacks the ones before it.
 But every node that will check anchors must have every Ironwood root from the block preceding activation
@@ -236,26 +266,66 @@ the frontier onward.
 
 ## 6. Test vectors
 
-These were computed with Python's `hashlib`, independently of the Rust implementations. In the five-leaf
-trees, every byte of leaf `i` has the value `i`, for `i` from 1 to 5.
+These were computed with Python's `hashlib`, independently of the Rust implementations.
+
+In the five-leaf trees, every byte of leaf `i` has the value `i`, for `i` from 1 to 5. The other values are
+for the Ironwood leaf with the bytes `00` to `3f`.
 
 | Tree | Value | Digest |
 | --- | --- | --- |
-| Ironwood | empty leaf | `85ea2dd1bbd917791b7b431dc34cc87755ec23feb0f2a340a1c32d30a1e8f79b` |
-| Ironwood | root of the empty tree | `19c1e0a1e4c400958e0fb00d966678e4df13fb8b0fc1b1aad21245fa5ee3a0fc` |
-| Ironwood | leaf hash of bytes `00` to `3f` | `8f587669c6727ac1e4172ffb92f33d939f29b58b5b6eef894dc9dbceb035aa51` |
-| Ironwood | root with only that leaf | `cb5686c60a828ed647b6b3d00821bfb6acfcb81e59c861f1cf06296838b30b91` |
-| Ironwood | five-leaf root | `2c02a45e458c422a410f18f81387da55d090b54054defc7aee239bc28db6f11f` |
-| Orchard | empty leaf | `2316c764dcce05c16fe333d819769eed9f5ee9c09fb6856f38ce70c07af1eb2c` |
-| Orchard | root of the empty tree | `8ea89b2f9b9659de1c540e3f4ca63663646d347922f9478de3ca0523c8397117` |
-| Orchard | five-leaf root | `254521b173de6bfd9675ca03412f9a22f5a3ecde1c27e3d95754656e956cef54` |
-| Sapling | empty leaf | `d2383767e5ae86d57673471bf7ebf154b4b122b1c4786791979c64d057a66997` |
-| Sapling | root of the empty tree | `fd9acedd92e1a5837d02e6cd1747eb3b344ae7ba009c9c55519598502245a67d` |
-| Sapling | five-leaf root | `07248ef38bc847654a00dcd1baef9c1dea77ac07a0328130e0860443e9e366a8` |
+| Ironwood | that leaf at position `0x81234567` | `8d0d497995654d74bc832d62c38c6101af3aa7f5dc918f4468c592dc64379635` |
+| Ironwood | the level 0 node above that leaf, with 32 zero bytes as the left child and that hash as the right child | `a655ddc70a0b4d848960bd4e2b618af3c3c2297450df153d37f443d7b5fa19d0` |
+| Ironwood | root with only that leaf, at position 0 | `f58016d850100e6615093218a04665b03ad44d835de1d1c48bf52dab22254be2` |
+| Sapling | the leaf hash described below | `1133eee8f8781d1ed34a929c13046c44f0bcac9aa0194ea12aeebd7287a93403` |
+| Orchard | the leaf hash described below | `cf23b49edc4051b9ca433bdbd662865c171e92747432e13721eea5961141f3ac` |
+| Ironwood | the leaf hash described below | `e43c373ebdde30108d6affb20aa6c8506b95cffc5910038a6bc4bfc4e46acc01` |
+| Ironwood | five-leaf root | `2c854a9ca9c163d34de2bbccff15f856c94268c28aa0d6d5b37327476ab8b7c0` |
+| Orchard | five-leaf root | `926108b892d76e16af4a275b9f88b619b5f2e4353ff0810395f6c537aea7ef06` |
+| Sapling | five-leaf root | `d77de3d6b1e7758929463f7815afbd44287453caf26320d418f17cc86704373c` |
 
-The Ironwood values other than its five-leaf and empty-tree roots, and the Orchard five-leaf root, also
-appear in Common's own tests. Common does not build a Sapling or Orchard tree without leaves, so the roots
-of those two empty trees follow from the rules in section 2, not from Common.
+The first three also appear in Common's tests of the Ironwood tree, and the Orchard five-leaf root in its
+tests of the Orchard tree. The leaf hashes are for a leaf at position 5 whose bytes count up from `00`: to
+`73` for Sapling, to `93` for Orchard and to `3f` for Ironwood.
+
+In the trees below, each leaf repeats the 4 little-endian bytes of its position, up to the length of a leaf.
+
+| Tree | Leaves | Root |
+| --- | --- | --- |
+| Ironwood | 1 | `84ff9c378b2a0340c67b93225a2333139ea4c07b74a25e4a155b32363beda504` |
+| Ironwood | 2 | `db0968fc1aeb90acfaac8c2354bb0cceedfa7470c707abc36984c7f7e55b23db` |
+| Ironwood | 3 | `82e18b7a6f70276dc03454d80a2c152372bf109bb57b26fe543748223a815e82` |
+| Ironwood | 5 | `ea6c0e05452d82bbb2511208bc20de1df1161d806a726c55d58cec67e8a9a29e` |
+| Ironwood | 8 | `3bf7c3a616ca9d01ea8af04b75408b301f51213ad3810c5751a45e48ceea050e` |
+| Ironwood | 13 | `d7b4ecf47efa4ac71d888832bf0462f097b74b6e34cf04b290c94522b7085268` |
+| Orchard | 1 | `2fdf2bb3a62c1ae9e593684c736c1fdd61224af26bdf6af3c9ce105dfdd6fbcc` |
+| Orchard | 2 | `8844c4e2aa2ca35bbcc0c3094ea0df75ad24b9e257c233911c16f440d1c4de42` |
+| Orchard | 3 | `5d89fb24faa175cf8e3ee6e0c7c1a2583428edc2f3363b2c0a57cdf83c21ef95` |
+| Orchard | 5 | `c02571f4ddefd8a7d0781fa4d2cacb7b345178e968e8481a05d1cfc1ae7af8f3` |
+| Orchard | 8 | `8c2ca6edcf613e187870b3a3994c924a66d4289fc8f5ea5887fb96288d02b804` |
+| Orchard | 13 | `ada3903b061e2c5f068776748a29c323f6182005253ee0b8ceba493a7fe01f0e` |
+| Sapling | 1 | `4377275f12d0bd99c0d7664712b8be483ad1b84df858cd18b91bae7e3855d285` |
+| Sapling | 2 | `db0500696605c3e077346660213bf5ae67b68c5a651ad6a44d3160d748b31bec` |
+| Sapling | 3 | `608f5e4c7c4ecea98e684bd41d57176ff06c937f4211edc77559cfbb0463dddc` |
+| Sapling | 5 | `201f88c51a91033b46f5c16c8690e6b93d9186577fc466d5e7c426fb064670b2` |
+| Sapling | 8 | `3f99a10b86ad6d3ca8c6acfe5f734dff669a9939141ea4b1322530201f22ec7e` |
+| Sapling | 13 | `0e78ee4ecdbf798aaf848a7c735fde1c1601ba4dd37cef1aca37e6adf9344f6d` |
+
+The path of the leaf at position 9 in the trees with 13 leaves has these siblings. It has none from level 4 on.
+
+| Tree | Level | Sibling |
+| --- | --- | --- |
+| Ironwood | 0 | `3d5efbbd0371adbf4d99f949a77c7e9d760e508c79eda205e7197613c9faf901` |
+| Ironwood | 1 | `1a6e225f13bc67830462a2654ee4b7e2b6ad0a008c4e8463e58946ae2d26c5ec` |
+| Ironwood | 2 | `f085229aa0ea3e211e6c65094648bc4ec31c94f8b9a6620673c11903ac4f40d6` |
+| Ironwood | 3 | `b14e9829ea1d93ff9453e0734ab0ab6032f06805e36c46647b4a1235e5e047ab` |
+| Orchard | 0 | `f15f9db8d1b9ce61ce5e6cbb6d18fa2c81c7299708f7daa581e2763101f5a720` |
+| Orchard | 1 | `8adef0456b719faf684ef02cb70d74a2a3e25624cbcd00df8a17b9c8092c996a` |
+| Orchard | 2 | `b7543825d9cca064877a08fd4edd008aad2ac625fb11684434ebacb07ead00fb` |
+| Orchard | 3 | `5a5532441919d69a961306ec7930e749fdc4a30575ccdca88a46a3db7546edfb` |
+| Sapling | 0 | `f8c5a26c4d2613849f5f70ea79ddb5ce15a79174e862f0323c2228f4122e6fc6` |
+| Sapling | 1 | `e23e1f41360a6f6827b66440828060584d3790135efd5b4e4e295a66600c4018` |
+| Sapling | 2 | `24448ea4a79834e3074e61d245ef56a9e3da47bf0380d5c6ea6cc3d97d94a8a4` |
+| Sapling | 3 | `324689c83f6dbb2d74daa2c0c57de533da50e8af39fd73cfe1e46bdc5143a738` |
 
 ## 7. Out of scope
 
@@ -268,6 +338,6 @@ of those two empty trees follow from the rules in section 2, not from Common.
 
 ## 8. Open questions
 
-1. When will the book and Common agree on one tree hash?
+1. When will the book and Common agree on one tree hash? The choice of BLAKE2s still needs a protocol review.
 2. Is leaving the rest of the ciphertext out of the Sapling and Orchard leaves final?
 3. Which heights close Sapling and Orchard, and in which network upgrade? When is the cutoff for each?

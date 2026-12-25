@@ -245,9 +245,9 @@ mod hex_option {
 pub struct RecoveryTreeReport {
     /// The pool.
     pub pool: ShieldedPool,
-    /// The root of the tree.
-    #[serde(serialize_with = "serialize_hex")]
-    pub root: [u8; 32],
+    /// The root of the tree, or `None` if it has no notes.
+    #[serde(serialize_with = "serialize_optional_hash")]
+    pub root: Option<[u8; 32]>,
     /// The number of notes in the tree.
     pub notes: u64,
     /// Whether the number of notes was compared with the pool's note commitment tree. A node that
@@ -273,12 +273,13 @@ pub struct RecoveryPathReport {
         deserialize_with = "deserialize_leaf"
     )]
     pub leaf: Vec<u8>,
-    /// The siblings on the path, from the leaf up.
+    /// The sibling at each level, from the leaf up. It is `None` where the tree has no note below the
+    /// right child yet.
     #[serde(
         serialize_with = "serialize_path",
         deserialize_with = "deserialize_path"
     )]
-    pub path: Vec<[u8; 32]>,
+    pub path: Vec<Option<[u8; 32]>>,
 }
 
 fn deserialize_leaf<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<u8>, D::Error> {
@@ -287,12 +288,13 @@ fn deserialize_leaf<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<
 
 fn deserialize_path<'de, D: serde::Deserializer<'de>>(
     decoder: D,
-) -> Result<Vec<[u8; 32]>, D::Error> {
+) -> Result<Vec<Option<[u8; 32]>>, D::Error> {
     use hex::FromHex;
-    Vec::<String>::deserialize(decoder)?
+    Vec::<Option<String>>::deserialize(decoder)?
         .into_iter()
-        .map(|hash| <[u8; 32]>::from_hex(hash).map_err(serde::de::Error::custom))
-        .collect()
+        .map(|hash| hash.map(<[u8; 32]>::from_hex).transpose())
+        .collect::<Result<_, _>>()
+        .map_err(serde::de::Error::custom)
 }
 
 /// Writes bytes as hex.
@@ -303,12 +305,20 @@ fn serialize_hex<S: serde::Serializer>(
     serializer.collect_str(&hex::encode(bytes))
 }
 
-/// Writes each hash of a path as hex.
-fn serialize_path<S: serde::Serializer>(
-    path: &[[u8; 32]],
+/// Writes a hash as hex, or null if there is none.
+fn serialize_optional_hash<S: serde::Serializer>(
+    hash: &Option<[u8; 32]>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(path.iter().map(hex::encode))
+    hash.map(hex::encode).serialize(serializer)
+}
+
+/// Writes each hash of a path as hex, or null where there is none.
+fn serialize_path<S: serde::Serializer>(
+    path: &[Option<[u8; 32]>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(path.iter().map(|hash| hash.map(hex::encode)))
 }
 
 /// One recovery tree that is being built.
@@ -425,7 +435,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
 
         Ok(RecoveryTreeReport {
             pool: self.pool,
-            root: self.tree.root().to_bytes(),
+            root: self.tree.root().map(|root| root.to_bytes()),
             notes,
             notes_checked: original.is_some(),
             notes_added: self.notes_added,
@@ -442,9 +452,9 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             position: path.position().into(),
             leaf: leaf.as_ref().to_vec(),
             path: path
-                .path_elems()
+                .siblings()
                 .iter()
-                .map(|node| node.to_bytes())
+                .map(|sibling| sibling.map(|node| node.to_bytes()))
                 .collect(),
         })
     }

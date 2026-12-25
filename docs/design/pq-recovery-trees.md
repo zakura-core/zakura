@@ -75,12 +75,14 @@ have depth 32, so a valid block may not fit in a recovery tree. Section 5 says w
 
 ### Differences from the published book
 
-The shape of the tree is the one in the book: every hash has its own address, a node without a right child is
-hashed from its left child alone, and an empty tree has no root. Two things differ, as in Common:
+The shape of the tree is the one in the book: every hash has its own address, and a node without a right child
+is hashed from its left child alone. The leaves hold the same bytes (section 3). Three things differ, as in
+Common:
 
 - **Hash.** The book specifies BLAKE3. This prototype has BLAKE2s-256.
 - **Address.** The book puts it in the 32-byte key of the hash. Here it is in the personalization, which only
   has 8 bytes, so it is encoded in another way.
+- **Empty tree.** In the book its root is the empty byte sequence. Here it has none.
 
 So the roots differ from the ones that the book defines. The two have to agree before any activation.
 
@@ -122,12 +124,10 @@ made.
 
 The recovery proof computes the note commitment again from the fields of the note, and `rho` is one of them.
 It is not in the ciphertext, but the Action has it next to the commitment. The nullifier of the note depends
-on it too. So the leaf holds it, and a proof has to use that value. The position of `rho` in the leaf follows
-Common.
+on it too. So the leaf holds it, and a proof has to use that value.
 
-The published book also puts a digest of the remaining ciphertext bytes in these leaves. The open draft
-[pqzcash#87](https://github.com/zcash/pqzcash/pull/87) removes it, and so does Common. This prototype
-does the same.
+These Sapling and Orchard leaves are the ones that the book defines. The rest of the ciphertext is not in
+them, because no recovery proof reads it.
 
 ### 3.3 Ironwood
 
@@ -141,9 +141,9 @@ does the same.
 The ciphertext is not needed: Ironwood derives the commitment randomness from the whole note, so the
 commitment still fixes the value and recipient.
 
-Recovery transactions would define `rho` differently. In an Ironwood JoinSplit it is the nullifier of the
-input with the same index. In a recovery from Sapling or Orchard it is a hash of that nullifier. Neither
-has a transaction format yet, so the prototype only reads Actions.
+Recovery transactions would make their new notes in an Ironwood JoinSplit, where `rho` of an output is the
+nullifier of the input with the same index. A recovery from Sapling or Orchard makes no notes itself. None
+of these has a transaction format yet, so the prototype only reads Actions.
 
 ## 4. When a tree stops growing
 
@@ -155,7 +155,7 @@ it, so a closed pool has exactly one final recovery root.
 
 Notes made after closure must be left out even if their value appears to be zero. The proof system that
 shows a zero value is the one that an adversary can forge, as
-[the book explains](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/toironwood-security.html).
+[the book explains](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/recovery-security.html).
 
 Today neither pool is closed in this sense. Both reject net deposits, but transfers within a pool still
 create notes. Closure needs two new rules:
@@ -339,5 +339,4 @@ The path of the leaf at position 9 in the trees with 13 leaves has these sibling
 ## 8. Open questions
 
 1. When will the book and Common agree on one tree hash? The choice of BLAKE2s still needs a protocol review.
-2. Is leaving the rest of the ciphertext out of the Sapling and Orchard leaves final?
-3. Which heights close Sapling and Orchard, and in which network upgrade? When is the cutoff for each?
+2. Which heights close Sapling and Orchard, and in which network upgrade? When is the cutoff for each?

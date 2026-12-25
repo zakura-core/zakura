@@ -442,7 +442,12 @@ jobs:
           tool: cargo-nextest
       - uses: ./.github/actions/setup-zakura-build
       - name: Run network-dependent acceptance tests
-        run: cargo nextest run --profile zakura-network-dependent --locked --features default-release-binaries --no-fail-fast
+        run: cargo nextest run --profile zakura-network-dependent --locked --features default-release-binaries,debug-commands --no-fail-fast
+      # The shared archive has no developer commands, so that its tests can check that such builds
+      # refuse them. This job compiles zakurad anyway, and both steps have the same features, so
+      # only this one test file is added.
+      - name: Test the build-recovery-trees command
+        run: cargo nextest run --profile all-tests --locked --features default-release-binaries,debug-commands --test build_recovery_trees
 
   pruned-storage:
     name: pruned storage acceptance test

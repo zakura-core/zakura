@@ -286,14 +286,21 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
         self.frontier.root()
     }
 
-    /// Starts to follow the Merkle path of the last note in the tree, if there is one.
+    /// Starts to follow the Merkle path of the last note in the tree.
+    ///
+    /// Returns `None` for an empty tree or a depth-zero tree. Incremental witnesses
+    /// require at least one level above the leaf.
     pub fn witness_last(&self) -> Option<RecoveryWitness<P, DEPTH>> {
+        if DEPTH == 0 {
+            return None;
+        }
+
         IncrementalWitness::from_tree(CommitmentTree::from_frontier(&self.frontier))
             .map(|witness| RecoveryWitness { witness })
     }
 
     /// Resumes following a saved path at this tree's current size. Returns `None` if the
-    /// position, leaf or siblings are inconsistent with this tree.
+    /// tree has depth zero or the position, leaf or siblings are inconsistent with this tree.
     pub fn restore_witness(
         &self,
         position: u64,
@@ -302,7 +309,7 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     ) -> Option<RecoveryWitness<P, DEPTH>> {
         let tip = self.frontier.value()?;
         let position = Position::from(position);
-        if position > tip.position() || siblings.len() != usize::from(DEPTH) {
+        if DEPTH == 0 || position > tip.position() || siblings.len() != usize::from(DEPTH) {
             return None;
         }
 

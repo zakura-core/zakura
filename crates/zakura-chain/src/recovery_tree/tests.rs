@@ -280,6 +280,16 @@ fn ironwood_leaves_match_serialized_actions() {
     );
 }
 
+#[test]
+fn a_zero_depth_tree_cannot_create_or_restore_a_witness() {
+    let mut tree = RecoveryTree::<Ironwood, 0>::default();
+    let leaf = [1; IRONWOOD_LEAF_LEN];
+    tree.append(&[leaf]).expect("one leaf fits at depth zero");
+
+    assert!(tree.witness_last().is_none());
+    assert!(tree.restore_witness(0, &leaf, &[]).is_none());
+}
+
 /// The path of every note leads to the root, at every later size of the tree.
 #[test]
 fn witnesses_follow_the_root_as_the_tree_grows() {

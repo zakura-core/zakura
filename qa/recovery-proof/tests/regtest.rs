@@ -55,7 +55,9 @@ use zakura_chain::{
         },
         Network,
     },
-    recovery_tree::{Ironwood, IronwoodRecoveryTree, Node, RecoveryPool},
+    recovery_tree::{
+        Ironwood, IronwoodRecoveryTree, Node, RecoveryPath as NodeRecoveryPath, RecoveryPool,
+    },
     serialization::{ZcashDeserializeInto, ZcashSerialize},
     shielded_pool::ShieldedPool,
 };
@@ -110,8 +112,8 @@ async fn mined_notes_are_recovered_once() {
 
     // The last block whose root is not valid any more.
     let too_old_height = Height(3);
-    let old_tree = node.recovery_tree(too_old_height).await;
-    let tree = node.recovery_tree(tip).await;
+    let old_root = root(&node.recovery_tree(too_old_height).await);
+    let new_root = root(&node.recovery_tree(tip).await);
 
     // The chain has no Orchard notes. Its Orchard tree is final from the block before activation on.
     for (height, is_final) in [(3, false), (4, true), (5, true)] {
@@ -135,17 +137,13 @@ async fn mined_notes_are_recovered_once() {
     ];
     node.stop();
 
-    let (sender, proofs) = mpsc::channel();
-    thread::spawn(move || {
+    let (key, good, too_old, twice) = in_proof_time(move || {
         let key = JoinSplitRecoveryKey::<2>::new().expect("the statement compiles");
-        let good = wallet.recover(&key, &tree, good);
-        let too_old = wallet.recover(&key, &old_tree, too_old);
-        let twice = wallet.recover(&key, &tree, twice);
-        sender.send((key, good, too_old, twice))
+        let good = wallet.recover(&key, new_root, good);
+        let too_old = wallet.recover(&key, old_root, too_old);
+        let twice = wallet.recover(&key, new_root, twice);
+        (key, good, too_old, twice)
     });
-    let (key, good, too_old, twice) = proofs
-        .recv_timeout(PROOF_TIMEOUT)
-        .expect("the proofs are made in time");
 
     // All three are proofs of true statements. Only the chain can tell that two must be refused.
     for (statement, proof) in [&good, &too_old, &twice] {
@@ -226,6 +224,15 @@ async fn mined_notes_are_recovered_once() {
         "another transaction"
     );
     assert!(key.verify(&statement, &SIGHASH, &proof));
+}
+
+/// Runs `prove` in another thread, and fails if it takes too long.
+fn in_proof_time<T: Send + 'static>(prove: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, proofs) = mpsc::channel();
+    thread::spawn(move || sender.send(prove()));
+    proofs
+        .recv_timeout(PROOF_TIMEOUT)
+        .expect("the proofs are made in time")
 }
 
 /// Asks the state of a node whether `statement` fits its chain.
@@ -433,11 +440,11 @@ impl Wallet {
         bytes
     }
 
-    /// Moves the value of `inputs` to new notes, with a recovery proof for the root of `tree`.
+    /// Moves the value of `inputs` to new notes, with a recovery proof for the tree with this `root`.
     fn recover(
         &self,
         key: &JoinSplitRecoveryKey<2>,
-        tree: &IronwoodRecoveryTree,
+        root: RecoveryAnchor,
         inputs: [(Note, JoinSplitRecoveryInput); 2],
     ) -> (JoinSplitRecoveryStatement<2>, JoinSplitRecoveryProof) {
         let outputs = inputs.each_ref().map(|(note, _)| {
@@ -448,7 +455,7 @@ impl Wallet {
         });
         let witness = JoinSplitRecoveryWitness::new(
             self.key,
-            anchor(tree.root().expect("the tree has the notes")),
+            root,
             inputs.map(|(_, input)| input),
             outputs,
             rand::rng(),
@@ -470,14 +477,51 @@ fn anchor(root: Node<Ironwood>) -> RecoveryAnchor {
     RecoveryAnchor::from_bytes(root.to_bytes())
 }
 
-/// Returns the path of `note` in the recovery tree at the end of the block at `height`.
-///
-/// It starts from the frontier that the node returns for the block before the note, as a wallet would.
+fn root(tree: &IronwoodRecoveryTree) -> RecoveryAnchor {
+    anchor(tree.root().expect("the tree has the notes of the wallet"))
+}
+
+/// Returns `note` as an input for a proof, with its path in the recovery tree at the end of the block
+/// at `height`.
 async fn recovery_input(
     node: &RunningNode,
     note: &WalletNote,
     height: Height,
 ) -> (Note, JoinSplitRecoveryInput) {
+    let path = node_path(node, note, height).await;
+    proof_input(note.note, path.position(), &siblings(&path))
+}
+
+/// Returns `note` as an input for a proof, with its position and the siblings on its path.
+fn proof_input(
+    note: Note,
+    position: u32,
+    siblings: &[Option<[u8; 32]>],
+) -> (Note, JoinSplitRecoveryInput) {
+    let siblings = siblings.try_into().expect("the tree has 32 levels");
+    let path = RecoveryPath::new(position, LegacyLeaf::from(&note), siblings)
+        .expect("the path has every sibling on the left");
+    (note, JoinSplitRecoveryInput::new(note, path))
+}
+
+/// Returns the siblings on `path`. The tree can lack notes to the right of the path, and then there is
+/// no sibling.
+fn siblings<P: RecoveryPool>(path: &NodeRecoveryPath<P>) -> Vec<Option<[u8; 32]>> {
+    path.siblings()
+        .iter()
+        .map(|sibling| sibling.map(|node| node.to_bytes()))
+        .collect()
+}
+
+/// Returns the path of `note` in the recovery tree at the end of the block at `height`, from the tree
+/// code of the node.
+///
+/// It starts from the frontier that the node returns for the block before the note.
+async fn node_path(
+    node: &RunningNode,
+    note: &WalletNote,
+    height: Height,
+) -> NodeRecoveryPath<Ironwood> {
     let blocks = node.blocks().await;
     let leaves = |height: usize| -> Vec<_> {
         blocks[height - 1]
@@ -505,17 +549,7 @@ async fn recovery_input(
         witness.append(&leaves(height));
     }
 
-    let path = witness.path();
-    // A sibling on the right has no hash until a note comes below it.
-    let siblings: Vec<Option<[u8; 32]>> = path
-        .siblings()
-        .iter()
-        .map(|sibling| sibling.map(|node| node.to_bytes()))
-        .collect();
-    let siblings = siblings.try_into().expect("the tree has 32 levels");
-    let path = RecoveryPath::new(path.position(), LegacyLeaf::from(&note.note), siblings)
-        .expect("the path has every sibling on the left");
-    (note.note, JoinSplitRecoveryInput::new(note.note, path))
+    witness.path()
 }
 
 /// A Regtest network that has the Ironwood pool from the first block on, and where recovery activates at
@@ -644,13 +678,8 @@ impl RunningNode {
         let tip = self.call("getblockcount", json!([])).await;
         let mut blocks = Vec::new();
         for height in 1..=tip.as_u64().expect("the height is a number") {
-            let block = self.call("getblock", json!([height.to_string(), 0])).await;
-            blocks.push(
-                hex::decode(block.as_str().expect("the block is text"))
-                    .expect("the block is hex")
-                    .zcash_deserialize_into()
-                    .expect("the block of the node is valid"),
-            );
+            let height = u32::try_from(height).expect("the chain is short");
+            blocks.push(self.block(height).await);
         }
         blocks
     }
@@ -659,6 +688,14 @@ impl RunningNode {
     async fn recovery_trees(&self, height: Height) -> Value {
         self.call("z_getrecoverytreestate", json!([height.0.to_string()]))
             .await
+    }
+
+    async fn block(&self, height: u32) -> Block {
+        let block = self.call("getblock", json!([height.to_string(), 0])).await;
+        hex::decode(block.as_str().expect("the block is text"))
+            .expect("the block is hex")
+            .zcash_deserialize_into()
+            .expect("the block of the node is valid")
     }
 
     /// Returns the Ironwood recovery tree at the end of the block at `height`.

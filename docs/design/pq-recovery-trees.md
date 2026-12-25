@@ -22,30 +22,36 @@ original tree, and every node that has the same chain computes the same root.
 
 ## 2. Tree construction
 
-All three trees use BLAKE2s with a 32-byte digest, no key, and an 8-byte personalization. This is the
-construction in the recovery circuits of [Common](https://github.com/zakura-core/common), which have
+All three trees use BLAKE2s with a 32-byte digest, no key, an 8-byte personalization and an 8-byte salt. This
+is the construction in the recovery circuits of [Common](https://github.com/zakura-core/common), which have
 to recompute the same roots. All three trees are on Common's main branch, at commit
-[`a094573`](https://github.com/zakura-core/common/commit/a09457376d674e8e9a256c4ade6f654d308b4ce2):
+[`45a1034`](https://github.com/zakura-core/common/commit/45a1034671451cebba97dc20b7e558d638e14b7c):
 
 - Ironwood: [common#1024](https://github.com/zakura-core/common/pull/1024).
 - Orchard: [common#1008](https://github.com/zakura-core/common/pull/1008), and
   [common#1043](https://github.com/zakura-core/common/pull/1043), which adds `rho` to the leaf.
 - Sapling: [common#1013](https://github.com/zakura-core/common/pull/1013).
+- The hash of all three: [common#1047](https://github.com/zakura-core/common/pull/1047).
 
 Below, "Common" means that commit.
 
-The open pull request [common#1047](https://github.com/zakura-core/common/pull/1047) would give each pool
-an eight-byte tag in the personalization and move the layer and the position to the salt of the hash. Every
-root would change again. This document follows it once it is merged.
+The personalization is the tag of the pool, in ASCII:
 
-The personalization is the address of the hash: where in which tree it is. So no two hashes in the trees have
-the same one.
+| Pool | Personalization |
+| --- | --- |
+| Sapling | `ZcashSAP` |
+| Orchard | `ZcashORC` |
+| Ironwood | `ZcashIRW` |
+
+The salt says where in the tree the hash is:
 
 | Bytes | Field | Value |
 | --- | --- | --- |
-| 3 | pool | `STS` for Sapling, `STO` for Orchard and `IRW` for Ironwood, in ASCII |
-| 1 | layer | `0xff` for a leaf. For a node, its level: 0 for the parents of leaves, then 1, and so on |
-| 4 | position | the position of the leftmost leaf below the node, as a little-endian integer. For a leaf, its own |
+| 4 | layer | 255 for a leaf. For a node, its level: 0 for the parents of leaves, then 1, and so on |
+| 4 | position | the position of the leftmost leaf below the node. For a leaf, its own |
+
+Both are little-endian integers. The tag, the layer and the position are the address of the hash, and no two
+hashes in the trees have the same one.
 
 | Hash | Input |
 | --- | --- |
@@ -80,8 +86,8 @@ is hashed from its left child alone. The leaves hold the same bytes (section 3).
 Common:
 
 - **Hash.** The book specifies BLAKE3. This prototype has BLAKE2s-256.
-- **Address.** The book puts it in the 32-byte key of the hash. Here it is in the personalization, which only
-  has 8 bytes, so it is encoded in another way.
+- **Address.** The book puts it in the 32-byte key of the hash. Here it is in the personalization and the salt,
+  which have 8 bytes each, so the pool has a shorter tag.
 - **Empty tree.** In the book its root is the empty byte sequence. Here it has none.
 
 So the roots differ from the ones that the book defines. The two have to agree before any activation.
@@ -268,64 +274,65 @@ the frontier onward.
 
 These were computed with Python's `hashlib`, independently of the Rust implementations.
 
-In the five-leaf trees, every byte of leaf `i` has the value `i`, for `i` from 1 to 5. The other values are
-for the Ironwood leaf with the bytes `00` to `3f`.
+In the five-leaf trees, each field of a leaf repeats one byte. In leaf `i`, for `i` from 1 to 5, that byte is
+`i` for the commitment, `i + 1` for `rho`, `i + 2` for the ephemeral key and `i + 3` for the ciphertext. The
+first three values are for the Ironwood leaf with the bytes `00` to `3f`.
 
 | Tree | Value | Digest |
 | --- | --- | --- |
-| Ironwood | that leaf at position `0x81234567` | `8d0d497995654d74bc832d62c38c6101af3aa7f5dc918f4468c592dc64379635` |
-| Ironwood | the level 0 node above that leaf, with 32 zero bytes as the left child and that hash as the right child | `a655ddc70a0b4d848960bd4e2b618af3c3c2297450df153d37f443d7b5fa19d0` |
-| Ironwood | root with only that leaf, at position 0 | `f58016d850100e6615093218a04665b03ad44d835de1d1c48bf52dab22254be2` |
-| Sapling | the leaf hash described below | `1133eee8f8781d1ed34a929c13046c44f0bcac9aa0194ea12aeebd7287a93403` |
-| Orchard | the leaf hash described below | `cf23b49edc4051b9ca433bdbd662865c171e92747432e13721eea5961141f3ac` |
-| Ironwood | the leaf hash described below | `e43c373ebdde30108d6affb20aa6c8506b95cffc5910038a6bc4bfc4e46acc01` |
-| Ironwood | five-leaf root | `2c854a9ca9c163d34de2bbccff15f856c94268c28aa0d6d5b37327476ab8b7c0` |
-| Orchard | five-leaf root | `926108b892d76e16af4a275b9f88b619b5f2e4353ff0810395f6c537aea7ef06` |
-| Sapling | five-leaf root | `d77de3d6b1e7758929463f7815afbd44287453caf26320d418f17cc86704373c` |
+| Ironwood | that leaf at position `0x81234567` | `d6ec819be28e172447557fa3650dec9da22857147fe6bc8ec8134d65b10d2c2d` |
+| Ironwood | the level 0 node above that leaf, with 32 zero bytes as the left child and that hash as the right child | `95711ad8159565d79663a5ad75aca7478a5a3ff43199e6fd23eb5168a041d7ec` |
+| Ironwood | root with only that leaf, at position 0 | `74e1cbf6dcdb41fae8043b29f7e0a32a6fb4901bfe114e2ce8cce810bb749d32` |
+| Sapling | the leaf hash described below | `a0d26b3df33c766144b87d2a00f327d23aadec0bcc2ee1c02d9815dff0424368` |
+| Orchard | the leaf hash described below | `395f74fd0a2730cb911e278577bf4de9b907cad28258c2230e1e6d2765e6f08d` |
+| Ironwood | the leaf hash described below | `4264a9f7475f85445e1118741e598934c07968ae260787edad918aaaf6731f9f` |
+| Ironwood | five-leaf root | `07995cb335b79d227f2a824345d098fa7d0504373058a5f97e6e75e8636ae76f` |
+| Orchard | five-leaf root | `c5ad5947fcf94b4968fbf3d31b98be3e770653696ef99dbeb00789dda7b4058d` |
+| Sapling | five-leaf root | `506fad05f10acbec9e45d43bf286d7f7c6cbaba4a63f4ebe3bbd85651c9d3961` |
 
-The first three also appear in Common's tests of the Ironwood tree, and the Orchard five-leaf root in its
-tests of the Orchard tree. The leaf hashes are for a leaf at position 5 whose bytes count up from `00`: to
+The first three also appear in Common's tests of the Ironwood tree, and the Orchard and Sapling five-leaf roots
+in its tests of those trees. The leaf hashes are for a leaf at position 5 whose bytes count up from `00`: to
 `73` for Sapling, to `93` for Orchard and to `3f` for Ironwood.
 
 In the trees below, each leaf repeats the 4 little-endian bytes of its position, up to the length of a leaf.
 
 | Tree | Leaves | Root |
 | --- | --- | --- |
-| Ironwood | 1 | `84ff9c378b2a0340c67b93225a2333139ea4c07b74a25e4a155b32363beda504` |
-| Ironwood | 2 | `db0968fc1aeb90acfaac8c2354bb0cceedfa7470c707abc36984c7f7e55b23db` |
-| Ironwood | 3 | `82e18b7a6f70276dc03454d80a2c152372bf109bb57b26fe543748223a815e82` |
-| Ironwood | 5 | `ea6c0e05452d82bbb2511208bc20de1df1161d806a726c55d58cec67e8a9a29e` |
-| Ironwood | 8 | `3bf7c3a616ca9d01ea8af04b75408b301f51213ad3810c5751a45e48ceea050e` |
-| Ironwood | 13 | `d7b4ecf47efa4ac71d888832bf0462f097b74b6e34cf04b290c94522b7085268` |
-| Orchard | 1 | `2fdf2bb3a62c1ae9e593684c736c1fdd61224af26bdf6af3c9ce105dfdd6fbcc` |
-| Orchard | 2 | `8844c4e2aa2ca35bbcc0c3094ea0df75ad24b9e257c233911c16f440d1c4de42` |
-| Orchard | 3 | `5d89fb24faa175cf8e3ee6e0c7c1a2583428edc2f3363b2c0a57cdf83c21ef95` |
-| Orchard | 5 | `c02571f4ddefd8a7d0781fa4d2cacb7b345178e968e8481a05d1cfc1ae7af8f3` |
-| Orchard | 8 | `8c2ca6edcf613e187870b3a3994c924a66d4289fc8f5ea5887fb96288d02b804` |
-| Orchard | 13 | `ada3903b061e2c5f068776748a29c323f6182005253ee0b8ceba493a7fe01f0e` |
-| Sapling | 1 | `4377275f12d0bd99c0d7664712b8be483ad1b84df858cd18b91bae7e3855d285` |
-| Sapling | 2 | `db0500696605c3e077346660213bf5ae67b68c5a651ad6a44d3160d748b31bec` |
-| Sapling | 3 | `608f5e4c7c4ecea98e684bd41d57176ff06c937f4211edc77559cfbb0463dddc` |
-| Sapling | 5 | `201f88c51a91033b46f5c16c8690e6b93d9186577fc466d5e7c426fb064670b2` |
-| Sapling | 8 | `3f99a10b86ad6d3ca8c6acfe5f734dff669a9939141ea4b1322530201f22ec7e` |
-| Sapling | 13 | `0e78ee4ecdbf798aaf848a7c735fde1c1601ba4dd37cef1aca37e6adf9344f6d` |
+| Ironwood | 1 | `8045ab19549263ba9a2222be924de4271d57e00eedec4069572437acbe621bcb` |
+| Ironwood | 2 | `318ca55889b163aafb6d8cc1824fa08cc2096e388d9b96d06c615d47443b34b0` |
+| Ironwood | 3 | `ebe002825faa7a6a3855474722fa169c245490175cab1380e4bb5503edd66607` |
+| Ironwood | 5 | `3c3cc9c908e1d9609c6342ef2b62c803c8b788dd38dba506634147291b743e98` |
+| Ironwood | 8 | `bf662f940a9b67649eefb3c94d880f82b871c73abeb0c41992701ad71b0d261b` |
+| Ironwood | 13 | `83f856791d4ea6a8bc4a71c39a7b57feb8f4bdfc928eccda7150e6752c197653` |
+| Orchard | 1 | `18a0aba6fe6cb738a40ce2d2a209444ff0016078f637436d270f6e3cd9b82895` |
+| Orchard | 2 | `a55b6eabf26e364b002fed30b251e00a586f9531767e3befa181a7158b2c4a3c` |
+| Orchard | 3 | `810fe8be48226e5321e4d1686e98d829d5f6911a507e85e0d201ba935517cb69` |
+| Orchard | 5 | `2da5ee690f53ca5dc1995c7d28abd0a49c792acdd5c532ec821d500881d3bda5` |
+| Orchard | 8 | `de2602ac58cef2d4c3952d1ef50324eb3ecae0c010de233c3b41563717066eaa` |
+| Orchard | 13 | `444466b072986106297845910519b487446ac67c8109ef4d1cb499c3501923f6` |
+| Sapling | 1 | `af4b21ed9e276a89f4ec2034104ca0acb26a5ab949ae8212553c972d7828c128` |
+| Sapling | 2 | `894dd7025a14072aad225fc31f3569029fa39ee3fbedd4df3f394aa300275e78` |
+| Sapling | 3 | `6a7763c9390e31131db60f6cb63d172f15c4abc0c41a980544fe2b762294b3c8` |
+| Sapling | 5 | `b96cb6389213991b796ec9da97f87f961c7bc849e868c0dc9657605aa71faf6d` |
+| Sapling | 8 | `6c55490f8133e4f7152f587b78b75efae1ee4ea2df1092cbedaeaa460687b7a2` |
+| Sapling | 13 | `b16f3f8fe1fafe2ab55730cb7c3a670f78e2682da55bd51642d2ec4180b17625` |
 
 The path of the leaf at position 9 in the trees with 13 leaves has these siblings. It has none from level 4 on.
 
 | Tree | Level | Sibling |
 | --- | --- | --- |
-| Ironwood | 0 | `3d5efbbd0371adbf4d99f949a77c7e9d760e508c79eda205e7197613c9faf901` |
-| Ironwood | 1 | `1a6e225f13bc67830462a2654ee4b7e2b6ad0a008c4e8463e58946ae2d26c5ec` |
-| Ironwood | 2 | `f085229aa0ea3e211e6c65094648bc4ec31c94f8b9a6620673c11903ac4f40d6` |
-| Ironwood | 3 | `b14e9829ea1d93ff9453e0734ab0ab6032f06805e36c46647b4a1235e5e047ab` |
-| Orchard | 0 | `f15f9db8d1b9ce61ce5e6cbb6d18fa2c81c7299708f7daa581e2763101f5a720` |
-| Orchard | 1 | `8adef0456b719faf684ef02cb70d74a2a3e25624cbcd00df8a17b9c8092c996a` |
-| Orchard | 2 | `b7543825d9cca064877a08fd4edd008aad2ac625fb11684434ebacb07ead00fb` |
-| Orchard | 3 | `5a5532441919d69a961306ec7930e749fdc4a30575ccdca88a46a3db7546edfb` |
-| Sapling | 0 | `f8c5a26c4d2613849f5f70ea79ddb5ce15a79174e862f0323c2228f4122e6fc6` |
-| Sapling | 1 | `e23e1f41360a6f6827b66440828060584d3790135efd5b4e4e295a66600c4018` |
-| Sapling | 2 | `24448ea4a79834e3074e61d245ef56a9e3da47bf0380d5c6ea6cc3d97d94a8a4` |
-| Sapling | 3 | `324689c83f6dbb2d74daa2c0c57de533da50e8af39fd73cfe1e46bdc5143a738` |
+| Ironwood | 0 | `6cd45457e7ed7aed0e6fd3ccc48e2f7a3af6c72447e5f80e5c5697581d8b7004` |
+| Ironwood | 1 | `ac662ee46b9441b8ed1ef7186e360e44cbdaa2956747c72d24d90456716c019b` |
+| Ironwood | 2 | `022d1ca27bee349552686f783375fd0dbf9a178d3b66902434d4ce72cd891aa6` |
+| Ironwood | 3 | `fd35ba3f8d7be38ba71d130afaa5d8a42cc14953551f0902b9567299ecd54c8d` |
+| Orchard | 0 | `011833dc15feb71ae711394c162b0d33e5e03b745a9f76dc083cc0df0b597a6a` |
+| Orchard | 1 | `0cb14112b80c7b10bac3bce38542f003783bf99ba91ed8cf71e8c175a89e2b5f` |
+| Orchard | 2 | `7e78eb93b57de9d3c4b895221882f92da397eeb4a4b6784f52e793cf9be522d0` |
+| Orchard | 3 | `bd475f4bfb0e55ecc32c620eb14699701a9071a45674687541aef79806648c85` |
+| Sapling | 0 | `467c497661dd20e453d9c621bbc097e9c4d7afc3f5fe4011d1616d2aa82e9ba1` |
+| Sapling | 1 | `8a6c3cc291cb967222d9e9289851662b0d5a093a6501ae5851778c79f907821a` |
+| Sapling | 2 | `baf297ae36496549f6d6e6234b2bcc373cbecff1221abe6ee4f650dd2d29fcae` |
+| Sapling | 3 | `4d33ea8dbd8cd9c0bca49b88f634e15d138ed0feb4764b4b8cb6fee9cceb8dc6` |
 
 ## 7. Out of scope
 

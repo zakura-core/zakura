@@ -4,17 +4,21 @@ use std::sync::Arc;
 
 use zakura_chain::{
     block::{Block, Height},
+    parameters::testnet::ParametersBuilder,
     recovery_tree::{
         Ironwood, Node, Orchard, RecoveryPool, Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
     },
     shielded_pool::ShieldedPool,
 };
 
-use super::recovery_tree_build::Fixture;
+use super::recovery_tree_build::{
+    all_pools_activation_heights, chain_past_recovery_activation, index, Fixture,
+    RECOVERY_ACTIVATION,
+};
 use crate::{
     service::finalized_state::{
-        RecoverySectionLevel, RecoveryTreeBuildError, RecoveryTreeBuilder, RecoveryTreeSnapshot,
-        SavedRecoveryTree,
+        FinalizedState, RecoverySectionLevel, RecoveryTreeBuildError, RecoveryTreeBuilder,
+        RecoveryTreeSnapshot, SavedRecoveryTree,
     },
     Config,
 };
@@ -258,6 +262,110 @@ fn frozen_pool_ends_before_its_freeze() {
         .expect("there are Sapling notes before the freeze");
     assert_eq!(expected.sections[0].1, freeze.0 - 1);
     assert_eq!(pools, [expected]);
+}
+
+/// The sections of the Orchard tree end with it, although later blocks have more notes. The other pools
+/// go on.
+#[test]
+fn closed_orchard_pool_ends_before_the_other_pools() {
+    let _init_guard = zakura_test::init();
+    let fixture = chain_past_recovery_activation();
+    let in_tree = &fixture.blocks[..index(RECOVERY_ACTIVATION)];
+    let last = Height(RECOVERY_ACTIVATION.0 - 1);
+
+    for level in [1, 2, 16] {
+        let whole = start(&fixture, level)
+            .build_to(fixture.tip())
+            .expect("every block is stored");
+        let mut expected = expected_entries(&fixture, level, fixture.tip());
+        expected[1] = expected_entry::<Orchard, CLOSED_POOL_DEPTH>(b'O', level, in_tree)
+            .expect("there are Orchard notes before the pool closes");
+        assert_eq!(expected[1].height, last.0);
+        let (_, _, pools) = parse(&file(&whole));
+        assert_eq!(pools, expected, "level {level}");
+
+        // A build that stops around the last block of the tree goes on in the same way.
+        for stop in [last.0 - 1, last.0, last.0 + 1] {
+            let part = start(&fixture, level)
+                .build_to(Height(stop))
+                .expect("every block is stored");
+            let snapshot = reload(&snapshot_of(&part));
+            let resumed = RecoveryTreeBuilder::resume(fixture.state.db.clone(), &snapshot, None)
+                .expect("the snapshot is from this database")
+                .build_to(fixture.tip())
+                .expect("every block is stored");
+            assert_eq!(file(&resumed), file(&whole), "resumed after {stop}");
+        }
+    }
+}
+
+/// Following a note splits the notes of its block, but the file stays the same. A build that was saved
+/// before or after that block goes on with both the section roots and the path.
+#[test]
+fn followed_note_does_not_change_the_file() {
+    let _init_guard = zakura_test::init();
+    // One block has seven notes, which end several sections before and after the followed one.
+    let fixture = chain_with_ironwood_notes(&[1, 7, 0]);
+    let tip = fixture.tip();
+
+    for level in [1, 2, 3, 16] {
+        let whole = start(&fixture, level)
+            .build_to(tip)
+            .expect("every block is stored");
+        for position in 0..8 {
+            let mut builder = start(&fixture, level);
+            builder
+                .follow_note(ShieldedPool::Ironwood, position)
+                .expect("the pool is being built");
+            let followed = builder
+                .clone()
+                .build_to(tip)
+                .expect("every block is stored");
+            assert!(followed.path().is_some(), "the note exists");
+            assert_eq!(
+                file(&followed),
+                file(&whole),
+                "level {level}, following note {position}"
+            );
+
+            for stop in tip.0 - 3..tip.0 {
+                let part = builder
+                    .clone()
+                    .build_to(Height(stop))
+                    .expect("every block is stored");
+                let snapshot = reload(&snapshot_of(&part));
+                let resumed =
+                    RecoveryTreeBuilder::resume(fixture.state.db.clone(), &snapshot, None)
+                        .expect("the snapshot is from this database")
+                        .build_to(tip)
+                        .expect("every block is stored");
+                assert_eq!(file(&resumed), file(&whole), "resumed after {stop}");
+                assert_eq!(resumed.path(), followed.path(), "resumed after {stop}");
+            }
+        }
+    }
+}
+
+/// A wallet could not tell which network such a file is for.
+#[test]
+fn refuses_a_network_with_an_empty_name() {
+    let _init_guard = zakura_test::init();
+    let network = ParametersBuilder::default()
+        .with_network_name("")
+        .and_then(|builder| builder.with_activation_heights(all_pools_activation_heights()))
+        .expect("the name and the activation heights are allowed")
+        .extend_funding_streams()
+        .to_network()
+        .expect("the network parameters are valid");
+    let state = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("opening a new database succeeds");
+    let mut builder = RecoveryTreeBuilder::new(state.db.clone(), &ShieldedPool::ALL, None)
+        .expect("every pool is active");
+
+    assert!(matches!(
+        builder.record_section_roots(section_level(16)),
+        Err(RecoveryTreeBuildError::UnnamedNetwork)
+    ));
 }
 
 /// Nothing changes for a build that does not record section roots, and it can't start to in the middle.

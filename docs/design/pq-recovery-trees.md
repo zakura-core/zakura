@@ -448,7 +448,7 @@ constants. The command is only in builds with the `debug-commands` feature. It s
 the freeze height in the consensus configuration, and the Orchard tree before the activation height of
 recovery. If it can't print a final Sapling root, or if there is no Ironwood frontier because recovery is active
 by then, it says why. It also warns if the freeze is not final yet. It can save its progress in a file of its
-own, which no node reads. It can also write a file for wallets (section 5.5).
+own, which no node reads. It can also write a file for wallets (section 5.6).
 
 The network can replace a freeze height that it did not enforce, and the chain then goes on with Sapling spends
 or outputs. So the command prints a Sapling root only if no stored block from the freeze height to the height at

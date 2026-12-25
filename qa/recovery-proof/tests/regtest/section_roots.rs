@@ -1,6 +1,7 @@
 //! Rebuilds the paths of notes from section roots and compact blocks, as a wallet does.
 //!
-//! The wallet library shares no code with the node or with Common, so these tests compare all three.
+//! The wallet library shares no tree code with the node or with Common. So the Ironwood test compares all
+//! three, and the Sapling and Orchard tests compare the wallet library with the node.
 
 use std::sync::Arc;
 

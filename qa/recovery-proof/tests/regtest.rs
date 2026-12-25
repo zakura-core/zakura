@@ -1,6 +1,9 @@
 //! Recovers Ironwood notes that a Regtest node mined, with a real recovery proof.
 //!
 //! The wallet side uses Zakura Common, and gets everything about the chain from the RPCs of the node.
+//! The tests in `section_roots` are different: their wallet side also reads a section roots file that the
+//! test makes, and the Sapling and Orchard ones start no node.
+//!
 //! The node side verifies the proof with Common, and checks the anchor and the nullifiers against the
 //! state that the node leaves behind.
 

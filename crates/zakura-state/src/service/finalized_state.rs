@@ -132,8 +132,8 @@ pub use header_chain::{
 pub use header_chain::{replay_recovery_rows_bytes, RecoveryRowsReplaySummary};
 pub use recovery_tree_build::{
     RecoveryPathReport, RecoverySectionLevel, RecoverySectionLevelError, RecoverySectionRoot,
-    RecoveryTreeBuildError, RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot,
-    SavedRecoveryTree,
+    RecoveryTreeBuildError, RecoveryTreeBuilder, RecoveryTreeOmission, RecoveryTreeReport,
+    RecoveryTreeSnapshot, SavedRecoveryTree,
 };
 pub use recovery_tree_stored_blocks::RecoveryTreeBlockError;
 pub use shielded_pool_freeze::StoredChainFreezeError;

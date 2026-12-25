@@ -12,7 +12,7 @@ use zakura_chain::{
     shielded_pool::ShieldedPool,
 };
 
-use super::serialize_hex;
+use super::snapshot::serialize_hex;
 
 #[cfg(test)]
 mod tests;

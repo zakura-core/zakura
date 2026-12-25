@@ -15,7 +15,7 @@ use zakura_chain::{
     history_tree::HistoryTree,
     ironwood, orchard,
     parameters::{HardcodedRecoveryTrees, Network, NetworkUpgrade},
-    recovery_tree::{Ironwood, Orchard, RecoveryTree},
+    recovery_tree::{Ironwood, Orchard, RecoveryTree, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH},
     shielded_pool::ShieldedPool,
     transaction::{LockTime, Transaction},
     transparent::Address,
@@ -308,6 +308,10 @@ impl Forks {
                 heights.insert(*height);
             }
             assert_eq!(
+                P::chain_trees(chain).tree(*height).map(Arc::as_ref),
+                belongs.then_some(&expected),
+            );
+            assert_eq!(
                 recovery_tree(Some(chain), &self.state.db, *height).as_ref(),
                 (belongs || is_before).then_some(&expected),
                 "wrong {} tree at {height:?}",
@@ -395,23 +399,29 @@ fn a_reorg_across_activation_changes_the_final_orchard_tree() {
     while parent.coinbase_height() < last.previous().ok() {
         parent = forks.extend(&parent, &[]);
     }
-    let final_tree = |forks: &Forks| {
-        let chain = forks.non_finalized.best_chain();
-        recovery_tree::<Orchard, _>(chain, &forks.state.db, last).expect("the chain has the tree")
+    let best_chain_tree = |forks: &Forks| {
+        let chain = forks
+            .non_finalized
+            .best_chain()
+            .expect("there is a best chain");
+        Orchard::chain_trees(chain)
+            .tree(last)
+            .expect("the chain has the tree")
+            .clone()
     };
 
     // The best chain goes past activation. Its later blocks do not change the tree.
     let old = forks.extend(&parent, &[1]);
-    let old_tree = final_tree(&forks);
+    let old_tree = best_chain_tree(&forks);
     let at_activation = forks.extend(&old, &[2]);
     assert_eq!(at_activation.coinbase_height(), Some(RECOVERY_ACTIVATION));
-    assert_eq!(final_tree(&forks), old_tree);
+    assert_eq!(best_chain_tree(&forks), old_tree);
 
     // Another chain with as many notes replaces it.
     let new = forks.extend(&parent, &[3]);
     let new = forks.extend(&new, &[4]);
     forks.extend(&new, &[]);
-    let new_tree = final_tree(&forks);
+    let new_tree = best_chain_tree(&forks);
     assert_eq!(new_tree.size(), old_tree.size());
     assert_ne!(new_tree.root(), old_tree.root());
     forks.assert_all_trees_match_blocks();
@@ -419,11 +429,21 @@ fn a_reorg_across_activation_changes_the_final_orchard_tree() {
     // The tree is the same once it is final, also after the block at activation and a restart.
     while forks.state.db.finalized_tip_height() < Some(RECOVERY_ACTIVATION) {
         forks.finalize();
-        assert_eq!(final_tree(&forks), new_tree);
+        if forks.finalized_tip() < last {
+            assert_eq!(best_chain_tree(&forks), new_tree);
+        } else {
+            assert_eq!(
+                Orchard::tree(&forks.state.db, last).as_ref(),
+                Some(new_tree.as_ref())
+            );
+        }
         forks.assert_all_trees_match_blocks();
     }
     forks.reopen(&with_recovery_trees(config_at(forks.dir.path())));
-    assert_eq!(final_tree(&forks), new_tree);
+    assert_eq!(
+        Orchard::tree(&forks.state.db, last).as_ref(),
+        Some(new_tree.as_ref())
+    );
     assert_trees(&forks.state.db, &forks.finalized, RECOVERY_ACTIVATION);
 }
 
@@ -457,10 +477,9 @@ fn a_reconsidered_chain_has_its_trees() {
     forks.assert_trees_match_blocks(&chain);
 }
 
-/// A reader can still have a chain that lost against another one. It does not get the trees of the
-/// other chain, even if its own chain has none.
+/// Finalizing the winning fork leaves the losing fork's tree storage empty.
 #[test]
-fn a_chain_without_trees_does_not_show_those_of_another_chain() {
+fn finalizing_the_best_chain_leaves_the_side_chain_without_trees() {
     let _init_guard = zakura_test::init();
     let forks = Forks::new(HardcodedRecoveryTrees::NONE);
     let mut forks = Forks::on_blocks_without_trees(&forks.state.network(), &forks.finalized);
@@ -481,8 +500,10 @@ fn a_chain_without_trees_does_not_show_those_of_another_chain() {
     let db = &forks.state.db;
     assert_eq!(db.finalized_tip_height(), Some(last));
     assert_ne!(db.hash(last), Some(side.blocks[&last].hash));
-    assert!(recovery_tree::<Orchard, _>(None, db, last).is_some());
-    assert!(recovery_tree::<Ironwood, _>(None, db, last).is_some());
+    assert!(Orchard::tree(db, last).is_some());
+    assert!(Ironwood::tree(db, last).is_some());
+    assert_eq!(Orchard::chain_trees(&side).tree(last), None);
+    assert_eq!(Ironwood::chain_trees(&side).tree(last), None);
     assert_eq!(recovery_tree::<Orchard, _>(Some(&side), db, last), None);
     assert_eq!(recovery_tree::<Ironwood, _>(Some(&side), db, last), None);
 }
@@ -505,6 +526,55 @@ fn a_chain_can_start_before_the_tree() {
         forks.assert_all_trees_match_blocks();
         assert_trees(&forks.state.db, &forks.finalized, forks.finalized_tip());
     }
+}
+
+/// Without an Orchard cutoff or frontier, only Ironwood tracks the competing chains.
+#[test]
+fn ironwood_alone_shares_its_tree_across_blocks_without_notes() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_past_recovery_activation();
+    let network = network_with(None, HardcodedRecoveryTrees::NONE);
+    let mut forks = Forks::on_network(&network, &chain.blocks[..21]);
+    let tip = forks.finalized_tip();
+    forks.grow();
+    forks.finalize();
+    assert_eq!(forks.non_finalized.chain_iter().count(), 2);
+    forks.assert_all_trees_match_blocks();
+    for chain in forks.non_finalized.chain_iter() {
+        assert_eq!(Orchard::chain_trees(chain), &Default::default());
+        let trees = Ironwood::chain_trees(chain);
+        // The fourth block on each fork has no notes.
+        let before = trees
+            .tree(Height(tip.0 + 3))
+            .expect("the third block has notes");
+        let after = trees
+            .tree(Height(tip.0 + 4))
+            .expect("the fourth block has a tree");
+        assert!(Arc::ptr_eq(before, after));
+    }
+}
+
+#[test]
+fn competing_chains_share_the_finalized_tree_after_catch_up() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_past_recovery_activation();
+    let mut forks = Forks::on_blocks_without_trees(&chain.state.network(), &chain.blocks[..21]);
+    forks.grow();
+    forks.assert_no_chain_has_trees();
+    forks.finalize();
+    forks.assert_all_trees_match_blocks();
+
+    let parents: Vec<_> = forks
+        .non_finalized
+        .chain_iter()
+        .map(|chain| {
+            Ironwood::chain_trees(chain)
+                .tree(forks.finalized_tip())
+                .expect("each fork has the finalized parent tree")
+        })
+        .collect();
+    assert_eq!(parents.len(), 2);
+    assert!(Arc::ptr_eq(parents[0], parents[1]));
 }
 
 /// Chains that were created while the finalized trees lacked blocks get their trees once those have
@@ -561,6 +631,65 @@ fn chains_have_no_trees_unless_the_node_is_configured_to() {
     forks.finalize();
     forks.assert_no_chain_has_trees();
     assert_eq!(stored_rows(&forks.state.db), rows);
+}
+
+/// Both the writer and the follower learn that the cached trees started from wrong frontiers.
+#[test]
+fn recompute_refutes_the_frontiers_of_cached_trees() {
+    let _init_guard = zakura_test::init();
+    let blocks = chain_past_recovery_activation().blocks;
+    // Without an activation height, the Orchard tree does not end.
+    let network = network_with(None, wrong_frontiers(&blocks));
+    let mut forks = Forks::on_network(&network, &blocks);
+    forks.grow();
+    let config = with_recompute(with_recovery_trees(config_at(forks.dir.path())));
+    let follower = open_read_only(&config, &network);
+    let best = forks
+        .non_finalized
+        .best_chain()
+        .expect("there is a chain")
+        .clone();
+    let tip = best.non_finalized_tip_height();
+    assert!(Orchard::chain_trees(&best).tree(tip).is_some());
+    assert!(Ironwood::chain_trees(&best).tree(tip).is_some());
+    let refuted = |db: &ZakuraDb| {
+        [
+            db.is_recovery_frontier_refuted::<Orchard, CLOSED_POOL_DEPTH>()
+                .expect("the Orchard result is readable"),
+            db.is_recovery_frontier_refuted::<Ironwood, IRONWOOD_DEPTH>()
+                .expect("the Ironwood result is readable"),
+        ]
+    };
+    assert_eq!(refuted(&forks.state.db), [false; 2]);
+    assert_eq!(refuted(&follower), [false; 2]);
+
+    forks.reopen(&config);
+    wait(&forks.state);
+    follower
+        .try_catch_up_with_primary()
+        .expect("the follower reads the new rows");
+
+    assert_eq!(refuted(&forks.state.db), [true; 2]);
+    assert_eq!(refuted(&follower), [true; 2]);
+
+    let table = "hash_by_height";
+    for height in [ORCHARD_FRONTIER, IRONWOOD_FRONTIER] {
+        let hash = replace_row(&forks.state.db, table, height, Some(vec![1; 31]));
+        if height == ORCHARD_FRONTIER {
+            assert!(forks
+                .state
+                .db
+                .is_recovery_frontier_refuted::<Orchard, CLOSED_POOL_DEPTH>()
+                .is_err());
+        } else {
+            assert!(forks
+                .state
+                .db
+                .is_recovery_frontier_refuted::<Ironwood, IRONWOOD_DEPTH>()
+                .is_err());
+        }
+        replace_row(&forks.state.db, table, height, hash);
+    }
 }
 
 /// Nobody can read a tree of a block that is not final if it continues a frontier that a recompute found to

@@ -216,6 +216,9 @@ pub struct ShieldedPoolFreezes {
 }
 
 impl ShieldedPoolFreezes {
+    /// Blocks after the freeze height before a continuously enforced freeze is final.
+    pub const BLOCKS_UNTIL_FINAL: u32 = 1_000;
+
     /// Returns the freeze heights that this release has built in for `network`.
     pub fn builtin(network: &Network) -> Self {
         Self::builtin_from(|pool| builtin_freeze_height(network, pool))

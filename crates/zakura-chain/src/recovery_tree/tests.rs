@@ -664,6 +664,105 @@ fn the_tree_of_each_pool_can_be_filled() {
 }
 
 #[test]
+fn a_zero_depth_tree_cannot_create_or_restore_a_witness() {
+    let mut tree = RecoveryTree::<Ironwood, 0>::default();
+    let leaf = [1; IRONWOOD_LEAF_LEN];
+    tree.append(&[leaf]).expect("one leaf fits at depth zero");
+
+    assert!(tree.witness_last().is_none());
+    assert!(tree.restore_witness(0, &leaf, &[]).is_none());
+}
+
+/// The path of every note has the right siblings and leads to the root, at every later size of the tree.
+/// It is saved and restored at each of them.
+#[test]
+fn witnesses_follow_the_root_as_the_tree_grows() {
+    const DEPTH: u8 = 5;
+    let leaves = numbered_leaves::<IRONWOOD_LEAF_LEN>(1 << DEPTH);
+    let mut tree = RecoveryTree::<Ironwood, DEPTH>::default();
+    let mut witnesses: Vec<RecoveryWitness<Ironwood, DEPTH>> = Vec::new();
+    assert!(tree.witness_last().is_none(), "an empty tree has no notes");
+
+    for size in 1..=leaves.len() {
+        let leaf = &leaves[size - 1..size];
+        tree.append(leaf).expect("the leaves fill the tree");
+        for witness in &mut witnesses {
+            witness.append(leaf);
+        }
+        witnesses.push(tree.witness_last().expect("the tree has a leaf"));
+
+        let levels = reference_levels(b"ZcashIRW", DEPTH, &leaves[..size]);
+        for (position, (witness, leaf)) in witnesses.iter_mut().zip(&leaves).enumerate() {
+            let path = witness.path();
+            let siblings = sibling_bytes(&path);
+            let expected: Vec<_> = levels[..usize::from(DEPTH)]
+                .iter()
+                .enumerate()
+                .map(|(level, nodes)| nodes.get(position >> level ^ 1).copied())
+                .collect();
+            assert_eq!(path.position() as usize, position);
+            assert_eq!(siblings, expected, "position {position} of {size}");
+            assert_eq!(path.root(Node::leaf(path.position(), leaf)), tree.root());
+
+            // The next iteration appends to the restored witness, including when a
+            // right subtree was only partially filled at the time of the save.
+            *witness = tree
+                .restore_witness(path.position().into(), leaf, &siblings)
+                .expect("the path was saved from this tree");
+            assert_eq!(witness.path(), path);
+        }
+    }
+}
+
+fn sibling_bytes(path: &RecoveryPath<Ironwood>) -> Vec<Option<[u8; HASH_LEN]>> {
+    path.siblings()
+        .iter()
+        .map(|sibling| sibling.map(Node::to_bytes))
+        .collect()
+}
+
+#[test]
+fn restoring_a_witness_requires_the_correct_leaf_position_and_siblings() {
+    let leaves = numbered_leaves::<IRONWOOD_LEAF_LEN>(7);
+    let mut tree = RecoveryTree::<Ironwood, 4>::default();
+    tree.append(&leaves[..2]).expect("the first leaves fit");
+    let mut witness = tree.witness_last().expect("the tree has two leaves");
+    tree.append(&leaves[2..]).expect("seven leaves fit");
+    witness.append(&leaves[2..]);
+
+    // The siblings of the second note are the first note, a complete subtree, one that still grows, and
+    // one without notes.
+    let siblings = sibling_bytes(&witness.path());
+    assert_eq!(
+        siblings.iter().filter(|sibling| sibling.is_none()).count(),
+        1
+    );
+    let restore = |position, leaf, siblings: &[_]| tree.restore_witness(position, leaf, siblings);
+    assert!(restore(1, &leaves[1], &siblings).is_some());
+
+    assert!(restore(1, &leaves[2], &siblings).is_none());
+    for position in [0, 2, 3, 7, 1 << 32 | 1] {
+        assert!(restore(position, &leaves[1], &siblings).is_none());
+    }
+    assert!(restore(1, &leaves[1], &siblings[..3]).is_none());
+    for level in 0..siblings.len() {
+        let mut corrupted = siblings.clone();
+        corrupted[level] = match corrupted[level] {
+            Some(mut hash) => {
+                hash[0] ^= 1;
+                Some(hash)
+            }
+            None => Some([0; HASH_LEN]),
+        };
+        assert!(restore(1, &leaves[1], &corrupted).is_none());
+
+        corrupted[level] = None;
+        let is_same = corrupted == siblings;
+        assert_eq!(restore(1, &leaves[1], &corrupted).is_some(), is_same);
+    }
+}
+
+#[test]
 fn full_tree_rejects_notes_and_stays_unchanged() {
     let leaf = |byte| [byte; IRONWOOD_LEAF_LEN];
     let mut tree = RecoveryTree::<Ironwood, 2>::default();

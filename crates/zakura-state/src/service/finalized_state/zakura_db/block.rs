@@ -17,6 +17,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use itertools::{EitherOrBoth, Itertools};
+use thiserror::Error;
 use zakura_node_services::block_memory::{
     AdmissionFailure, BlockHandle, HeaderHandle, OwnedRawBlock, OwnedRawTransaction,
     ReadMemoryExhausted, TransactionHandle,
@@ -46,6 +47,7 @@ use crate::{
             block::TransactionLocation,
             transparent::{AddressBalanceLocationUpdates, OutputLocation},
         },
+        static_file::StaticFileError,
         vct::VctWriteData,
         zakura_db::{metrics::block_precommit_metrics, ZakuraDb},
         FromDisk, IntoDisk, RawBytes, PRUNING_METADATA, VCT_SYNC_METADATA, VCT_UPGRADE_METADATA,
@@ -69,6 +71,18 @@ pub(in crate::service::finalized_state) const ZAKURA_HEADER_BY_HEIGHT: &str =
 /// Its writer was removed with the fork-aware header engine; body-size hints now come from
 /// hash-keyed auxiliary deliveries and committed `BlockInfo`. Nothing reads or writes it.
 pub const ZAKURA_HEADER_BODY_SIZE_BY_HEIGHT: &str = "zakura_header_body_size_by_height";
+
+/// Why stored transactions can't be read.
+#[derive(Debug, Error)]
+pub enum StoredTransactionsError {
+    /// RocksDB failed, and static files don't have the transactions.
+    #[error("the state database can't be read: {0}")]
+    Database(rocksdb::Error),
+
+    /// A static file is damaged.
+    #[error("a static file of the state database can't be read: {0}")]
+    StaticFile(StaticFileError),
+}
 
 /// How much of a block's transactions one disk read fetches when the whole block is read.
 ///
@@ -839,6 +853,19 @@ impl ZakuraDb {
     where
         R: RangeBounds<TransactionLocation>,
     {
+        self.try_raw_transactions_by_location_range(range)
+            .map(|row| row.unwrap_or_else(|error| panic!("{error}")))
+    }
+
+    /// Returns the same iterator as [`Self::raw_transactions_by_location_range`], but with an error
+    /// where that one panics. The iterator ends after its first error.
+    pub(in crate::service::finalized_state) fn try_raw_transactions_by_location_range<R>(
+        &self,
+        range: R,
+    ) -> impl Iterator<Item = Result<(TransactionLocation, RawBytes), StoredTransactionsError>> + '_
+    where
+        R: RangeBounds<TransactionLocation>,
+    {
         let (start, end) = (range.start_bound().cloned(), range.end_bound().cloned());
         let mut rows = self.raw_transactions_in_bounds(start, end, None);
         let mut last = None;
@@ -846,32 +873,37 @@ impl ZakuraDb {
         // on a secondary can outlast more than one move, so each failure may
         // resume once the static files have grown past that tip.
         let mut resumed_from: Option<Option<Height>> = None;
+        let mut finished = false;
         std::iter::from_fn(move || loop {
-            match rows.next()? {
+            if finished {
+                return None;
+            }
+            let error = match rows.next()? {
                 Ok(row) => {
                     last = Some(row.0);
-                    return Some(row);
+                    return Some(Ok(row));
                 }
-                Err(error) => {
-                    let message = error.to_string();
-                    let static_tip = self.static_file_tip_after_failed_read(error);
-                    if resumed_from.is_some_and(|previous| static_tip <= previous) {
-                        panic!(
-                            "a tx_by_loc read failed again without the static files growing: \
-                             {message}"
-                        );
+                Err(error) => error,
+            };
+            if let StoredTransactionsError::Database(error) = &error {
+                if self.db.is_read_only_secondary() {
+                    let static_tip = self.static_file_tip_after_failed_read(error.clone());
+                    if resumed_from.is_none_or(|previous| static_tip > previous) {
+                        resumed_from = Some(static_tip);
+                        let start = last.map_or(start, Bound::Excluded);
+                        rows = self.raw_transactions_in_bounds(start, end, static_tip);
+                        continue;
                     }
-                    resumed_from = Some(static_tip);
-                    let start = last.map_or(start, Bound::Excluded);
-                    rows = self.raw_transactions_in_bounds(start, end, static_tip);
                 }
             }
+            finished = true;
+            return Some(Err(error));
         })
     }
 
     /// Returns the raw transactions between `start` and `end`, from `tx_by_loc`
-    /// and static files merged in location order, or the first `tx_by_loc`
-    /// read error. With `static_tip`, blocks up to it only come from static
+    /// and static files merged in location order, or the first read error. With
+    /// `static_tip`, blocks up to it only come from static
     /// files, read up to their own tip.
     #[allow(clippy::unwrap_in_result)]
     fn raw_transactions_in_bounds(
@@ -879,7 +911,8 @@ impl ZakuraDb {
         start: Bound<TransactionLocation>,
         end: Bound<TransactionLocation>,
         static_tip: Option<Height>,
-    ) -> impl Iterator<Item = Result<(TransactionLocation, RawBytes), rocksdb::Error>> + '_ {
+    ) -> impl Iterator<Item = Result<(TransactionLocation, RawBytes), StoredTransactionsError>> + '_
+    {
         let bounds = (start, end);
         let row_start = match (static_tip, start) {
             (Some(tip), Bound::Included(location) | Bound::Excluded(location))
@@ -918,18 +951,23 @@ impl ZakuraDb {
             .into_iter()
             .flat_map(|heights| (heights.start().0..=heights.end().0).map(Height))
             .flat_map(move |height| {
-                let transactions = match static_tip {
-                    Some(_) => self.rescanned_static_file_block_transactions(height),
-                    None => self.static_file_block_transactions(height),
-                };
+                // An error is at the start of the block, so it comes after the blocks before it.
+                let (transactions, error) =
+                    match self.try_static_file_block_transactions(height, static_tip.is_some()) {
+                        Ok(transactions) => (transactions.unwrap_or_default(), None),
+                        Err(error) => (Vec::new(), Some(error)),
+                    };
                 transactions
-                    .unwrap_or_default()
                     .into_iter()
                     .enumerate()
                     .map(move |(index, raw)| (TransactionLocation::from_usize(height, index), raw))
-            })
-            .filter(move |(location, _)| bounds.contains(location))
-            .map(Ok);
+                    .filter(move |(location, _)| bounds.contains(location))
+                    .map(|(location, raw)| (location, Ok(raw)))
+                    .chain(
+                        error
+                            .map(|error| (TransactionLocation::min_for_height(height), Err(error))),
+                    )
+            });
 
         // Moved heights only read static files, see `Self::is_moved_height`.
         let rows = rows.filter(move |row| match row {
@@ -939,13 +977,16 @@ impl ZakuraDb {
             }
             Err(_) => true,
         });
-        // An error sorts first, so it ends the merge as soon as it is read.
-        rows.merge_join_by(static_rows, |row, static_row| match (row, static_row) {
-            (Ok(row), Ok(static_row)) => row.0.cmp(&static_row.0),
-            _ => std::cmp::Ordering::Less,
+        // A `tx_by_loc` error sorts first, so it ends the merge as soon as it is read.
+        rows.merge_join_by(static_rows, |row, static_row| match row {
+            Ok(row) => row.0.cmp(&static_row.0),
+            Err(_) => std::cmp::Ordering::Less,
         })
         .map(|rows| match rows {
-            EitherOrBoth::Left(row) | EitherOrBoth::Right(row) | EitherOrBoth::Both(_, row) => row,
+            EitherOrBoth::Left(row) => row.map_err(StoredTransactionsError::Database),
+            EitherOrBoth::Right((location, raw)) | EitherOrBoth::Both(_, (location, raw)) => raw
+                .map(|raw| (location, raw))
+                .map_err(StoredTransactionsError::StaticFile),
         })
     }
 
@@ -982,6 +1023,17 @@ impl ZakuraDb {
     pub fn transaction_hash(&self, location: TransactionLocation) -> Option<transaction::Hash> {
         let hash_by_tx_loc = self.db.cf_handle("hash_by_tx_loc").unwrap();
         self.db.zs_get(&hash_by_tx_loc, &location)
+    }
+
+    /// Returns whether the finalized chain has a transaction at `location`, even if its body was
+    /// pruned, or a database error instead of panicking.
+    #[allow(clippy::unwrap_in_result)]
+    pub(in crate::service::finalized_state) fn try_contains_transaction_hash(
+        &self,
+        location: TransactionLocation,
+    ) -> Result<bool, rocksdb::Error> {
+        let hash_by_tx_loc = self.db.cf_handle("hash_by_tx_loc").unwrap();
+        self.db.zs_try_contains(&hash_by_tx_loc, &location)
     }
 
     /// Returns the [`transaction::Hash`] of the transaction that spent or revealed the given

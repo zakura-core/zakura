@@ -83,6 +83,9 @@ pub(crate) mod commitment_aux_verify;
 mod disk_db;
 mod disk_format;
 pub(super) mod header_chain;
+mod recovery_tree_blocks;
+mod recovery_tree_build;
+mod recovery_tree_stored_blocks;
 mod shielded_pool_freeze;
 pub(crate) mod static_file;
 pub mod treestate_artifact;
@@ -125,6 +128,11 @@ pub use header_chain::{
 };
 #[cfg(any(test, feature = "header-fuzz"))]
 pub use header_chain::{replay_recovery_rows_bytes, RecoveryRowsReplaySummary};
+pub use recovery_tree_build::{
+    RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder, RecoveryTreeReport,
+    RecoveryTreeSnapshot, SavedRecoveryTree,
+};
+pub use recovery_tree_stored_blocks::RecoveryTreeBlockError;
 pub use shielded_pool_freeze::StoredChainFreezeError;
 pub(crate) use treestate_artifact::{
     embedded_historical_frontier_artifact, embedded_historical_subtrees,

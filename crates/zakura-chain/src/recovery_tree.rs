@@ -6,12 +6,12 @@
 //!
 //! See `docs/design/pq-recovery-trees.md` for the specification.
 
-use std::{fmt::Debug, iter, marker::PhantomData};
+use std::{fmt::Debug, iter, marker::PhantomData, slice};
 
 use halo2::pasta::group::ff::PrimeField;
 use thiserror::Error;
 
-use crate::{block::Block, transaction::Transaction};
+use crate::{block::Block, shielded_pool::ShieldedPool, transaction::Transaction};
 
 #[cfg(test)]
 mod tests;
@@ -63,6 +63,9 @@ pub type IronwoodRecoveryTree = RecoveryTree<Ironwood, IRONWOOD_DEPTH>;
 
 /// A shielded pool that has a recovery tree.
 pub trait RecoveryPool: Copy + Debug + Eq + Send + Sync + 'static {
+    /// The pool.
+    const POOL: ShieldedPool;
+
     /// The personalization of every hash in this pool's tree.
     const TAG: [u8; 8];
 
@@ -87,6 +90,8 @@ pub struct Orchard;
 pub struct Ironwood;
 
 impl RecoveryPool for Sapling {
+    const POOL: ShieldedPool = ShieldedPool::Sapling;
+
     const TAG: [u8; 8] = *b"ZcashSAP";
 
     type Leaf = [u8; SAPLING_LEAF_LEN];
@@ -103,6 +108,8 @@ impl RecoveryPool for Sapling {
 }
 
 impl RecoveryPool for Orchard {
+    const POOL: ShieldedPool = ShieldedPool::Orchard;
+
     const TAG: [u8; 8] = *b"ZcashORC";
 
     type Leaf = [u8; ORCHARD_LEAF_LEN];
@@ -121,6 +128,8 @@ impl RecoveryPool for Orchard {
 }
 
 impl RecoveryPool for Ironwood {
+    const POOL: ShieldedPool = ShieldedPool::Ironwood;
+
     const TAG: [u8; 8] = *b"ZcashIRW";
 
     type Leaf = [u8; IRONWOOD_LEAF_LEN];
@@ -378,6 +387,61 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
             .map(|frontier| frontier.subtree(DEPTH))
     }
 
+    /// Starts to follow the Merkle path of the last note in the tree.
+    ///
+    /// Returns `None` for an empty tree, and for a tree of depth zero, where a note has no path.
+    pub fn witness_last(&self) -> Option<RecoveryWitness<P, DEPTH>> {
+        let frontier = self.frontier.as_ref()?;
+        if DEPTH == 0 {
+            return None;
+        }
+
+        let mut smallest_first = frontier.subtrees.iter().rev().copied();
+        let siblings = (0..DEPTH)
+            .map(|level| {
+                is_right_child(frontier.position, level)
+                    .then(|| smallest_first.next())
+                    .flatten()
+            })
+            .collect();
+
+        Some(RecoveryWitness {
+            position: frontier.position,
+            siblings,
+            tree: self.clone(),
+        })
+    }
+
+    /// Resumes following a saved path at this tree's current size. Returns `None` if the tree has depth
+    /// zero, or if the position, leaf or siblings are inconsistent with this tree.
+    pub fn restore_witness(
+        &self,
+        position: u64,
+        leaf: &P::Leaf,
+        siblings: &[Option<[u8; HASH_LEN]>],
+    ) -> Option<RecoveryWitness<P, DEPTH>> {
+        let last = self.frontier.as_ref()?.position;
+        let position = u32::try_from(position).ok()?;
+        if DEPTH == 0 || position > last || siblings.len() != usize::from(DEPTH) {
+            return None;
+        }
+
+        let saved = RecoveryPath {
+            position,
+            siblings: siblings
+                .iter()
+                .map(|sibling| sibling.map(Node::from_bytes))
+                .collect(),
+        };
+        // The root depends on every sibling, and on which ones are missing.
+        let is_consistent = saved.root(Node::leaf(position, leaf)) == self.root();
+        is_consistent.then(|| RecoveryWitness {
+            position,
+            siblings: saved.siblings,
+            tree: self.clone(),
+        })
+    }
+
     /// Returns the hash of the last leaf, and then the hashes of the completed subtrees to its left,
     /// from the smallest to the largest. A tree without notes has none.
     fn frontier_hashes(&self) -> Vec<[u8; HASH_LEN]> {
@@ -458,5 +522,102 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
         }
 
         Self::from_frontier_hashes(u64::from_le_bytes(*size), hashes)
+    }
+}
+
+/// The Merkle path of one note in the recovery tree of the pool `P`, kept up to date as the tree
+/// grows.
+#[derive(Clone, Debug)]
+pub struct RecoveryWitness<P: RecoveryPool, const DEPTH: u8> {
+    /// The position of the note.
+    position: u32,
+    /// The sibling at each level, from the leaf up. The one that is not complete yet can be missing or
+    /// out of date, see [`Self::path`].
+    siblings: Vec<Option<Node<P>>>,
+    /// The tree with every leaf so far. Its frontier gives the sibling that is not complete yet.
+    tree: RecoveryTree<P, DEPTH>,
+}
+
+impl<P: RecoveryPool, const DEPTH: u8> RecoveryWitness<P, DEPTH> {
+    /// Updates the path for `leaves`, which the caller just appended to the tree.
+    ///
+    /// # Panics
+    ///
+    /// If the leaves don't fit in the tree. Appending them to the tree would have failed first.
+    pub fn append(&mut self, leaves: &[P::Leaf]) {
+        for leaf in leaves {
+            self.tree
+                .append(slice::from_ref(leaf))
+                .expect("the caller already appended these leaves to a tree of the same depth");
+
+            // The next leaf can be outside the sibling that holds this one, so keep the sibling when
+            // this leaf completes it.
+            let (level, frontier) = self
+                .growing_sibling()
+                .expect("the new leaf comes after the note");
+            if frontier.position.trailing_ones() >= u32::from(level) {
+                self.siblings[usize::from(level)] = Some(frontier.subtree(level));
+            }
+        }
+    }
+
+    /// Returns the path from the note to the current root of the tree.
+    pub fn path(&self) -> RecoveryPath<P> {
+        let mut siblings = self.siblings.clone();
+        if let Some((level, frontier)) = self.growing_sibling() {
+            siblings[usize::from(level)] = Some(frontier.subtree(level));
+        }
+
+        RecoveryPath {
+            position: self.position,
+            siblings,
+        }
+    }
+
+    /// Returns the level of the sibling that holds the last leaf of the tree, and the frontier that
+    /// ends with that leaf. Returns `None` if the note itself is the last leaf.
+    fn growing_sibling(&self) -> Option<(u8, &Frontier<P>)> {
+        let frontier = self.tree.frontier.as_ref()?;
+        // The paths of two leaves meet above the highest bit in which their positions differ.
+        let level = (self.position ^ frontier.position).checked_ilog2()?;
+        // The logarithm of a `u32` is below 32, so it fits in a byte.
+        Some((level as u8, frontier))
+    }
+}
+
+/// The Merkle path of a note in the recovery tree of the pool `P`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryPath<P> {
+    position: u32,
+    siblings: Vec<Option<Node<P>>>,
+}
+
+impl<P: RecoveryPool> RecoveryPath<P> {
+    /// Returns the position of the note.
+    pub fn position(&self) -> u32 {
+        self.position
+    }
+
+    /// Returns the sibling at each level of the tree, from the leaf up.
+    ///
+    /// It is `None` where the note is below a left child, and the tree has no leaf below the right
+    /// child yet.
+    pub fn siblings(&self) -> &[Option<Node<P>>] {
+        &self.siblings
+    }
+
+    /// Returns the root that this path leads to from the hash of the note's leaf, or `None` if the
+    /// sibling of a right child is missing.
+    pub fn root(&self, leaf: Node<P>) -> Option<Node<P>> {
+        (0..)
+            .zip(&self.siblings)
+            .try_fold(leaf, |node, (level, sibling)| {
+                if is_right_child(self.position, level) {
+                    let left = sibling.as_ref()?;
+                    Some(Node::parent(level, self.position, left, Some(&node)))
+                } else {
+                    Some(Node::parent(level, self.position, &node, sibling.as_ref()))
+                }
+            })
     }
 }

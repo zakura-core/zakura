@@ -302,7 +302,9 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 
     /// Decodes a tree that [`Self::to_bytes`] encoded.
     ///
-    /// This checks the shape of the tree, not that its hashes came from the notes of a chain.
+    /// This checks the shape of the tree. The caller must establish which pool and block
+    /// the bytes belong to. A changed hash or a count that needs the same number of hashes
+    /// can still describe a valid shape.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RecoveryTreeDecodeError> {
         let wrong_length = || RecoveryTreeDecodeError::Length(bytes.len());
 
@@ -319,9 +321,18 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
             _ => return Err(wrong_length()),
         };
 
-        // This checks the note count against the number of nodes and the depth of the tree.
+        // Check the borrowed slice before copying it. The position bounds the allocation
+        // even if the input contains arbitrarily many extra hashes.
+        let position = Position::from(last_position);
+        let expected_ommers = position.past_ommer_count();
+        if ommers.len() != usize::from(expected_ommers) {
+            return Err(RecoveryTreeDecodeError::Frontier(
+                FrontierError::PositionMismatch { expected_ommers },
+            ));
+        }
+
         Frontier::from_parts(
-            Position::from(last_position),
+            position,
             Node::from_bytes(*leaf),
             ommers.iter().copied().map(Node::from_bytes).collect(),
         )

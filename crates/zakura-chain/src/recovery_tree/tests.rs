@@ -209,6 +209,28 @@ fn orchard_leaves_match_serialized_actions() {
     );
 }
 
+/// Mainnet block 3,428,143 had no Ironwood notes. The next block's two Actions
+/// therefore occupy positions zero and one in the recovery tree.
+#[test]
+fn first_mainnet_ironwood_notes_match_the_recovery_root() {
+    let mut bytes = &include_bytes!("block-main-3-428-144.bin")[..];
+    let block = Block::zcash_deserialize_bounded(&mut bytes).expect("the Mainnet block decodes");
+    assert!(bytes.is_empty());
+    assert_eq!(
+        block.hash().to_string(),
+        "00000000001c9023a5266987592d05daf36331d702478bbdf13e0b7e63253403"
+    );
+
+    let mut tree = IronwoodRecoveryTree::default();
+    assert_eq!(tree.append_block(&block), Ok(2));
+    // Computed independently with hashlib from the two serialized Actions and
+    // checked against Common's Ironwood recovery paths at both positions.
+    assert_eq!(
+        tree.root().to_bytes(),
+        digest("4f4e7fe068d14af1e14fbdfa6bcf34c47f0687d2eb031b1cba153d103d065173")
+    );
+}
+
 /// Ironwood leaves hold each Action's commitment and nullifier, and Orchard and Ironwood
 /// Actions in one transaction go to their own trees.
 #[test]
@@ -333,6 +355,23 @@ fn stored_bytes_have_a_fixed_order() {
 
     assert_eq!(tree.to_bytes(), expected);
     assert_eq!(Tree::from_bytes(&expected), Ok(tree));
+}
+
+#[test]
+fn decoding_rejects_excess_hashes_before_allocating() {
+    // A tree with one note needs just the leaf, regardless of how many hashes follow it.
+    let mut bytes = 1u64.to_le_bytes().to_vec();
+    bytes.resize(bytes.len() + (1 + 32_768) * HASH_LEN, 0);
+
+    let (result, allocations) =
+        zakura_test::allocations::measure(|| IronwoodRecoveryTree::from_bytes(&bytes));
+    assert_eq!(
+        result,
+        Err(RecoveryTreeDecodeError::Frontier(
+            FrontierError::PositionMismatch { expected_ommers: 0 }
+        ))
+    );
+    assert_eq!(allocations.requests, 0);
 }
 
 #[test]

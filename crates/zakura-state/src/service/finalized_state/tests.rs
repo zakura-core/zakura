@@ -21,6 +21,7 @@ mod prop;
 mod recovery_tree;
 mod recovery_tree_build;
 mod recovery_tree_chains;
+mod recovery_tree_recompute;
 mod rollback;
 mod sprout_tree;
 mod static_file;

@@ -191,6 +191,7 @@ debug_skip_non_finalized_state_backup_task = false
 delete_old_database = true
 ephemeral = false
 read_concurrency_limit = 64
+recompute_recovery_trees = false
 recovery_trees = false
 should_backup_non_finalized_state = true
 storage_mode = "archive"

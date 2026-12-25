@@ -45,6 +45,7 @@ use crate::{
             shielded::{RecoveryTreeTip, RecoveryTreeWithTip},
             FromDisk, IntoDisk, RawBytes,
         },
+        preview_rollback_finalized_state,
         recovery_tree_stored_blocks::append_stored_blocks,
         rollback_finalized_state,
         vct_fast_sync_fixture::VctFastSyncedChain,
@@ -57,11 +58,11 @@ use crate::{
 };
 
 /// The pools whose trees a node stores.
-const STORED_POOLS: [ShieldedPool; 2] = [ShieldedPool::Orchard, ShieldedPool::Ironwood];
+pub(super) const STORED_POOLS: [ShieldedPool; 2] = [ShieldedPool::Orchard, ShieldedPool::Ironwood];
 
 /// The heights of the hardcoded frontiers in most tests. There are notes before and after both.
-const ORCHARD_FRONTIER: Height = Height(18);
-const IRONWOOD_FRONTIER: Height = Height(21);
+pub(super) const ORCHARD_FRONTIER: Height = Height(18);
+pub(super) const IRONWOOD_FRONTIER: Height = Height(21);
 
 pub(super) fn with_recovery_trees(config: Config) -> Config {
     Config {
@@ -117,7 +118,7 @@ fn height(index: usize) -> Height {
 }
 
 /// Returns a network where recovery activates as in [`chain_past_recovery_activation`].
-fn network(trees: &HardcodedRecoveryTrees) -> Network {
+pub(super) fn network(trees: &HardcodedRecoveryTrees) -> Network {
     network_with(Some(RECOVERY_ACTIVATION), trees.clone())
 }
 
@@ -143,7 +144,7 @@ pub(super) fn frontiers(
 }
 
 /// Returns frontiers at the usual heights that have the right number of notes, in another order.
-fn wrong_frontiers(blocks: &[Arc<Block>]) -> HardcodedRecoveryTrees {
+pub(super) fn wrong_frontiers(blocks: &[Arc<Block>]) -> HardcodedRecoveryTrees {
     fn wrong<P: RecoveryPool, const DEPTH: u8>(
         blocks: &[Arc<Block>],
         height: Height,
@@ -277,7 +278,7 @@ pub(super) fn assert_trees(db: &ZakuraDb, blocks: &[Arc<Block>], tip: Height) {
     assert_eq!(stored_rows(db)[2], trees);
 }
 
-fn assert_no_tree_is_used(db: &ZakuraDb) {
+pub(super) fn assert_no_tree_is_used(db: &ZakuraDb) {
     assert_eq!(Orchard::tip(db), None);
     assert_eq!(Ironwood::tip(db), None);
     for height in (0..40).map(Height) {
@@ -286,7 +287,7 @@ fn assert_no_tree_is_used(db: &ZakuraDb) {
     }
 }
 
-fn assert_stopped(db: &ZakuraDb, stopped: &[ShieldedPool]) {
+pub(super) fn assert_stopped(db: &ZakuraDb, stopped: &[ShieldedPool]) {
     for pool in STORED_POOLS {
         assert_eq!(
             db.is_recovery_tree_stopped(pool),
@@ -311,7 +312,7 @@ pub(super) fn long_chain() -> (Fixture, Network) {
 }
 
 /// Deletes the body of the block at `height`.
-fn delete_body(db: &ZakuraDb, height: Height) {
+pub(super) fn delete_body(db: &ZakuraDb, height: Height) {
     let mut batch = DiskWriteBatch::new();
     batch.prepare_prune_batch(db, height, Height(height.0 + 1));
     db.write_batch(batch)
@@ -397,13 +398,16 @@ fn make_transaction_count_unreadable(
     (open(), repair)
 }
 
-/// Keeps the errors that are logged on one thread, see [`logged_errors`].
-#[derive(Clone, Default)]
-struct ErrorLog(Arc<Mutex<Vec<String>>>);
+/// Keeps the messages of one level that are logged on one thread, see [`logged`].
+#[derive(Clone)]
+struct MessageLog {
+    level: Level,
+    messages: Arc<Mutex<Vec<String>>>,
+}
 
-impl Subscriber for ErrorLog {
+impl Subscriber for MessageLog {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == Level::ERROR
+        *metadata.level() == self.level
     }
 
     fn event(&self, event: &Event<'_>) {
@@ -419,7 +423,7 @@ impl Subscriber for ErrorLog {
 
         let mut text = Text(String::new());
         event.record(&mut text);
-        self.0
+        self.messages
             .lock()
             .expect("no test panics while it holds this lock")
             .push(text.0);
@@ -435,15 +439,23 @@ impl Subscriber for ErrorLog {
 }
 
 /// Runs `work`, and returns its result and the errors that this thread logged meanwhile.
-fn logged_errors<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
-    let log = ErrorLog::default();
+pub(super) fn logged_errors<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
+    logged(Level::ERROR, work)
+}
+
+/// Runs `work`, and returns its result and what this thread logged with this `level` meanwhile.
+pub(super) fn logged<T>(level: Level, work: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let log = MessageLog {
+        level,
+        messages: Arc::default(),
+    };
     let result = tracing::subscriber::with_default(log.clone(), work);
-    let errors = log
-        .0
+    let messages = log
+        .messages
         .lock()
         .expect("nothing panicked with this lock")
         .clone();
-    (result, errors)
+    (result, messages)
 }
 
 /// Keeps the last value of each gauge.
@@ -1543,7 +1555,12 @@ fn a_replaced_tree_is_not_read() {
 }
 
 /// Replaces the stored value at `key`.
-fn damage(db: &ZakuraDb, column_family: &str, key: impl IntoDisk + fmt::Debug, value: Vec<u8>) {
+pub(super) fn damage(
+    db: &ZakuraDb,
+    column_family: &str,
+    key: impl IntoDisk + fmt::Debug,
+    value: Vec<u8>,
+) {
     let rows = db
         .db()
         .cf_handle(column_family)
@@ -1654,6 +1671,56 @@ fn a_rollback_goes_past_a_damaged_tree() {
         commit(&mut state, &chain.blocks[index(target) + 1..]);
         assert_trees(&state.db, &chain.blocks, chain.tip());
     }
+}
+
+/// A rollback fails if it can't read the earlier trees. It must not take that for a tree without them, and
+/// delete everything. The preview fails in the same way.
+#[test]
+fn a_rollback_keeps_trees_that_it_can_not_read() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_past_recovery_activation();
+    let network = chain.state.network();
+    let dir = TempDir::new().expect("a temporary directory is created");
+    let config = with_recovery_trees(config_at(dir.path()));
+    let mut state = open(&config, &network);
+    commit(&mut state, &chain.blocks);
+    let rows = stored_rows(&state.db);
+    write_files_of(&state.db, IRONWOOD_RECOVERY_TREE);
+    // Damage only the rows. A read-only database ignores a file that it can't open.
+    let files = state.db.live_sst_paths_for_test(IRONWOOD_RECOVERY_TREE);
+    let flip_first_byte = || {
+        for path in &files {
+            let mut bytes = std::fs::read(path).expect("the database file is readable");
+            bytes[0] ^= 0xff;
+            std::fs::write(path, bytes).expect("the database file is writable");
+        }
+    };
+    drop(state);
+    flip_first_byte();
+
+    let options = RollbackFinalizedStateOptions {
+        target_height: Height(12),
+        keep_rolled_back_blocks: false,
+        max_checkpoint_height: None,
+    };
+    for result in [
+        preview_rollback_finalized_state(config.clone(), &network, options.clone()),
+        rollback_finalized_state(config.clone(), &network, options),
+    ] {
+        let error = result.expect_err("the trees can't be read").to_string();
+        // It says what is wrong, and what to do.
+        assert!(
+            error.contains("the state database can't be read"),
+            "{error}"
+        );
+        assert!(error.contains("sync again"), "{error}");
+    }
+
+    // This repairs them.
+    flip_first_byte();
+    let state = open(&config, &network);
+    assert_eq!(stored_rows(&state.db), rows);
+    assert_trees(&state.db, &chain.blocks, chain.tip());
 }
 
 /// A frontier can come before the first note. It has no root, and so does every block until that note. The
@@ -2023,7 +2090,7 @@ fn open_db(
     .expect("the database opens")
 }
 
-fn roll_back(config: &Config, network: &Network, target_height: Height) {
+pub(super) fn roll_back(config: &Config, network: &Network, target_height: Height) {
     rollback_finalized_state(
         config.clone(),
         network,

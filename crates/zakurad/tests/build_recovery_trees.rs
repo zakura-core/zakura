@@ -377,6 +377,23 @@ fn parse_bytes(numbers: &mut impl Iterator<Item = u64>) -> [u8; 32] {
     })
 }
 
+/// The config of an archive node can have an option that a pruned node refuses. The command opens another
+/// database like a pruned node, but only reads it.
+#[test]
+fn ignores_the_recompute_of_the_config() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let path = fixture.dir.path().join("zakura.toml");
+    let config = std::fs::read_to_string(&path).expect("the config is readable");
+    let mut config: toml::Table = config.parse().expect("the config is valid");
+    config["state"]["recompute_recovery_trees"] = true.into();
+    std::fs::write(&path, config.to_string()).expect("the config is writable");
+
+    let output = fixture.build(&["--cache-dir", path_text(fixture.dir.path())]);
+
+    assert_eq!(output["height"], fixture.chain.handoff_height().0);
+}
+
 /// A build that fails partway keeps its last save, and the next run continues from it.
 #[test]
 fn failed_build_continues_from_its_last_save() {

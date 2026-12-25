@@ -256,6 +256,19 @@ pub struct Config {
     /// block before recovery activates.
     pub recovery_trees: bool,
 
+    /// Whether to compute the recovery trees again from every stored block, to check the values that
+    /// are hardcoded in this release.
+    ///
+    /// Set to `false` by default. This is only for archive nodes: the node does not start if
+    /// `storage_mode` is `pruned`. It does not need `recovery_trees`.
+    ///
+    /// For each pool with a hardcoded value, the node waits until it has the block of that value.
+    /// Then it reads the blocks from the activation of the pool to that one in the background. This can
+    /// take long, and continues after a restart. At the end, the node logs whether the root and the
+    /// number of notes match. If they don't, it logs an error and does not use the hardcoded value, even
+    /// if this is turned off later.
+    pub recompute_recovery_trees: bool,
+
     // Debug configs
     //
     /// Commit blocks to the finalized state up to this height, then exit Zebra.
@@ -379,6 +392,9 @@ impl Config {
     /// the network-specific floor ([`min_pruning_retention`]). A retention window
     /// at or below the reorg depth could let pruning delete data that a rollback
     /// needs to read.
+    ///
+    /// Also returns an error if pruned mode is selected with
+    /// [`recompute_recovery_trees`](Self::recompute_recovery_trees), which needs every block.
     pub fn validate_storage_mode(&self, network: &Network) -> Result<(), BoxError> {
         if let Some(pruning) = self.pruning_config() {
             let floor = min_pruning_retention(network);
@@ -389,6 +405,13 @@ impl Config {
                     pruning.tx_retention,
                 )
                 .into());
+            }
+            if self.recompute_recovery_trees {
+                return Err(
+                    "invalid state configuration: recompute_recovery_trees reads every block, so \
+                     it needs storage_mode = \"archive\""
+                        .into(),
+                );
             }
         }
 
@@ -670,6 +693,7 @@ impl Default for Config {
             delete_old_database: true,
             storage_mode: StorageMode::default(),
             recovery_trees: false,
+            recompute_recovery_trees: false,
             debug_stop_at_height: None,
             debug_validity_check_interval: None,
             debug_skip_non_finalized_state_backup_task: false,

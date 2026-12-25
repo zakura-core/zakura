@@ -4,7 +4,8 @@
 //! that does not have every old block takes these values from its own source code. They are Rust
 //! constants in this file, and never come from the config, the environment, a file or a peer.
 //!
-//! `zakurad build-recovery-trees` prints the constants for a network.
+//! `zakurad build-recovery-trees` prints the constants for a network. A node that has every block
+//! can compute them again with `state.recompute_recovery_trees`.
 
 use std::{borrow::Cow, ops::Range};
 

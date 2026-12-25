@@ -35,8 +35,8 @@ use crate::{
         vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
         zakura_db::block::StoredTransactionsError,
         DiskWriteBatch, FinalizedState, RawBytes, RecoveryPathReport, RecoveryTreeBuildError,
-        RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot, SavedRecoveryTree, ZakuraDb,
-        MAX_ON_DISK_HEIGHT,
+        RecoveryTreeBuilder, RecoveryTreeOmission, RecoveryTreeReport, RecoveryTreeSnapshot,
+        SavedRecoveryTree, ZakuraDb, MAX_ON_DISK_HEIGHT,
     },
     Config, TransactionLocation,
 };
@@ -1273,6 +1273,14 @@ fn the_offline_values_are_right() {
             .expect("every block is stored")
     };
 
+    let frozen_before_activation = build(&[ShieldedPool::Sapling], Some(Height(1)), chain.tip());
+    let (values, omissions) = frozen_before_activation.hardcoded_values();
+    assert_eq!(values, HardcodedRecoveryTrees::NONE);
+    assert!(matches!(
+        omissions.as_slice(),
+        [RecoveryTreeOmission::NoSaplingBlocks]
+    ));
+
     for height in (7..=chain.tip().0).map(Height) {
         let builder = build(&ShieldedPool::ALL, Some(SAPLING_FREEZE), height);
         // A build that is saved and loaded finds the same values.
@@ -1280,17 +1288,12 @@ fn the_offline_values_are_right() {
         let resumed = RecoveryTreeBuilder::resume(chain.db(), &snapshot, Some(SAPLING_FREEZE))
             .expect("the snapshot is from this database");
 
-        let last_sapling = Height(SAPLING_FREEZE.0 - 1);
         let last_orchard = height.min(Height(RECOVERY_ACTIVATION.0 - 1));
         let hash = |height| blocks[index(height)].hash();
         let expected = HardcodedRecoveryTrees {
             construction: RECOVERY_TREE_CONSTRUCTION,
-            // The root is not final before the last block.
-            sapling: (height >= last_sapling).then(|| {
-                let tree: SaplingRecoveryTree = tree_from_blocks(blocks, last_sapling);
-                assert!(tree.size() > 0);
-                RecoveryRoot::new(last_sapling, hash(last_sapling), &tree)
-            }),
+            // This chain is too short to establish a final Sapling freeze.
+            sapling: None,
             orchard: Some(RecoveryFrontier::new(
                 last_orchard,
                 hash(last_orchard),
@@ -1308,13 +1311,72 @@ fn the_offline_values_are_right() {
                 }),
         };
         for builder in [&builder, &resumed] {
-            assert_eq!(builder.hardcoded_values(), expected, "{height:?}");
+            let (values, omissions) = builder.hardcoded_values();
+            assert_eq!(values, expected, "{height:?}");
+            let skipped_ironwood = omissions.iter().any(|why| {
+                matches!(why, RecoveryTreeOmission::IronwoodAfterActivation(h) if *h == RECOVERY_ACTIVATION)
+            });
+            assert_eq!(skipped_ironwood, height >= RECOVERY_ACTIVATION);
             let reports = builder.reports().expect("the note counts match");
+            let last = height.min(Height(SAPLING_FREEZE.0 - 1));
+            let sapling: SaplingRecoveryTree = tree_from_blocks(blocks, last);
+            assert_eq!(reports[0].root, sapling.root().map(|root| root.to_bytes()));
             assert!(reports.iter().all(|report| report.notes_checked));
         }
 
         // Without a freeze height, the Sapling pool has no final root.
         let open_pool = build(&[ShieldedPool::Sapling], None, height);
-        assert_eq!(open_pool.hardcoded_values(), HardcodedRecoveryTrees::NONE);
+        let (values, omissions) = open_pool.hardcoded_values();
+        assert_eq!(values, HardcodedRecoveryTrees::NONE);
+        assert!(matches!(
+            omissions.as_slice(),
+            [RecoveryTreeOmission::NoFreeze]
+        ));
     }
+}
+
+/// Even when the offline build ends before the freeze, the database must prove it was followed.
+#[test]
+fn sapling_constants_require_a_complete_freeze_window() {
+    let _init_guard = zakura_test::init();
+    let network = all_pools_network();
+    let mut chain = Fixture::generate_chain(&Config::ephemeral(), 20, &[]);
+    let last = chain.tip();
+    let freeze = Height(last.0 + 1);
+    let builder = RecoveryTreeBuilder::new(chain.db(), &[ShieldedPool::Sapling], Some(freeze))
+        .expect("Sapling is active")
+        .build_to(last)
+        .expect("the blocks are stored");
+    let tree: SaplingRecoveryTree = tree_from_blocks(&chain.blocks, last);
+    assert!(tree.size() > 0);
+    let expected = RecoveryRoot::new(last, chain.blocks[index(last)].hash(), &tree);
+
+    let final_at = Height(freeze.0 + 1_000);
+    let address = Address::from_script_hash(network.kind(), [0; 20]);
+    for height in (freeze.0..=final_at.0).map(Height) {
+        if height == final_at {
+            let (values, omissions) = builder.hardcoded_values();
+            assert_eq!(values.sapling, None);
+            assert!(
+                matches!(omissions.as_slice(), [RecoveryTreeOmission::Pending(h, tip)] if *h == final_at && *tip == chain.tip())
+            );
+        }
+        chain.commit(child_block_with_history_commitment(
+            chain.blocks.last().expect("the chain is not empty"),
+            vec![coinbase_tx(height, Amount::zero(), &address)],
+            &network,
+            &chain.state.db.history_tree(),
+        ));
+    }
+    let (values, omissions) = builder.hardcoded_values();
+    assert!(omissions.is_empty(), "{omissions:?}");
+    assert_eq!(values.sapling, Some(expected));
+
+    chain.delete_transaction(final_at, 0);
+    let (values, omissions) = builder.hardcoded_values();
+    assert_eq!(values.sapling, None);
+    assert!(matches!(
+        omissions.as_slice(),
+        [RecoveryTreeOmission::Unverified(_)]
+    ));
 }

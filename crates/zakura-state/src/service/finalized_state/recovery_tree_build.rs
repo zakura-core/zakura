@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use zakura_chain::{
     block::{self, Height},
-    parameters::{HardcodedRecoveryTrees, Network, RecoveryFrontier, RecoveryRoot},
+    parameters::{Network, RecoveryFrontier},
     recovery_tree::{
         Ironwood, Orchard, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError, RecoveryWitness,
         Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH, RECOVERY_TREE_CONSTRUCTION,
@@ -30,6 +30,8 @@ use crate::service::finalized_state::{
     ZakuraDb,
 };
 
+mod release;
+pub use release::RecoveryTreeOmission;
 mod snapshot;
 pub use snapshot::{RecoveryPathReport, RecoveryTreeSnapshot, SavedRecoveryTree};
 
@@ -636,60 +638,6 @@ impl RecoveryTreeBuilder {
         let ironwood = ironwood.map(|build| build.report(&self.db, height));
 
         [sapling, orchard, ironwood].into_iter().flatten().collect()
-    }
-
-    /// Returns the values that a release can hardcode for this network, as far as they are built.
-    ///
-    /// The Sapling root is only final when the build has reached the last block before the pool is
-    /// frozen, so there is none before that. There is no Ironwood frontier once recovery has activated,
-    /// see [`Network::hardcoded_recovery_tree_blocks`].
-    pub fn hardcoded_values(&self) -> HardcodedRecoveryTrees {
-        let Some((height, _)) = self.built_block() else {
-            return HardcodedRecoveryTrees::NONE;
-        };
-        let db = &self.db;
-
-        HardcodedRecoveryTrees {
-            construction: RECOVERY_TREE_CONSTRUCTION,
-            sapling: self
-                .sapling
-                .as_ref()
-                .filter(|build| build.blocks.end <= self.next_height)
-                .and_then(|build| {
-                    let (height, hash) = build.last_block(db, height)?;
-                    Some(RecoveryRoot::new(height, hash, &build.tree))
-                }),
-            orchard: self
-                .orchard
-                .as_ref()
-                .and_then(|build| build.frontier(db, height)),
-            ironwood: self
-                .ironwood
-                .as_ref()
-                .and_then(|build| build.frontier(db, height))
-                .filter(|frontier| {
-                    db.network()
-                        .hardcoded_recovery_tree_blocks(ShieldedPool::Ironwood)
-                        .is_some_and(|blocks| blocks.contains(&frontier.end.height))
-                }),
-        }
-    }
-
-    /// Returns the first of the blocks at `heights` with a Sapling spend or output, if there is one.
-    pub fn first_sapling_use(
-        &self,
-        heights: Range<Height>,
-    ) -> Result<Option<Height>, RecoveryTreeBlockError> {
-        for block in stored_blocks(&self.db, heights) {
-            let (height, transactions) = block?;
-            if transactions
-                .iter()
-                .any(|transaction| transaction.uses_shielded_pool(ShieldedPool::Sapling))
-            {
-                return Ok(Some(height));
-            }
-        }
-        Ok(None)
     }
 
     /// Returns the path of the followed note, or `None` if no block so far created that note.

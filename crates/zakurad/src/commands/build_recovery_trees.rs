@@ -18,7 +18,7 @@ use serde::Serialize;
 use zakura_chain::{
     block::Height,
     common::atomic_write,
-    parameters::{HardcodedRecoveryTrees, Network, NetworkUpgrade, ShieldedPoolFreezes},
+    parameters::{HardcodedRecoveryTrees, Network, ShieldedPoolFreezes},
     shielded_pool::ShieldedPool,
 };
 use zakura_state::{
@@ -185,7 +185,6 @@ impl BuildRecoveryTreesCmd {
             .ok_or(RecoveryTreeBuildError::EmptyDatabase)?;
         let to = self.to.map_or(tip, Height);
 
-        let network = db.network();
         let mut builder = self.start(db, sapling_freeze)?;
         let first = builder.next_height();
         if let Some((pool, position)) = self.witness {
@@ -216,33 +215,9 @@ impl BuildRecoveryTreesCmd {
             trees: trees.into_iter().map(TreeOutput::from).collect(),
             witness,
         };
-        let mut values = builder.hardcoded_values();
-        let freeze_problem = sapling_freeze
-            .filter(|_| values.sapling.is_some())
-            .and_then(|freeze| constants::freeze_problem(&builder, freeze, tip));
-        if freeze_problem.is_some() {
-            values.sapling = None;
-        }
-        let pools = builder.pools();
-        let sapling_note = NetworkUpgrade::Sapling
-            .activation_height(&network)
-            .filter(|_| pools.contains(&ShieldedPool::Sapling))
-            .and_then(|activation| {
-                constants::sapling_note(
-                    &values,
-                    activation,
-                    sapling_freeze,
-                    to,
-                    tip,
-                    freeze_problem,
-                )
-            });
-        let ironwood_note = pools
-            .contains(&ShieldedPool::Ironwood)
-            .then(|| constants::ironwood_note(&network, to))
-            .flatten();
-        for note in sapling_note.into_iter().chain(ironwood_note) {
-            eprintln!("{note}");
+        let (values, omissions) = builder.hardcoded_values();
+        for reason in omissions {
+            eprintln!("{reason}");
         }
         Ok((output, values))
     }

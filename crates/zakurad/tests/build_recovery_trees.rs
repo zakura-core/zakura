@@ -229,7 +229,7 @@ fn prints_the_values_for_a_release() {
     let orchard = tree_from_blocks::<Orchard>(&fixture.chain, tip);
     let hash = |height| fixture.chain.block(height).hash();
     let expected = HardcodedRecoveryTrees {
-        sapling: Some(RecoveryRoot::new(tip, hash(tip), &sapling)),
+        sapling: None,
         orchard: Some(RecoveryFrontier::new(tip, hash(tip), &orchard)),
         // Ironwood is not active yet.
         ..HardcodedRecoveryTrees::NONE
@@ -239,6 +239,11 @@ fn prints_the_values_for_a_release() {
         "no notes to test with"
     );
     assert_eq!(parse_constants(constants), expected);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the command prints JSON");
+    assert_eq!(
+        trees(&report)[0].1,
+        hex::encode(sapling.root().expect("Sapling has notes").to_bytes())
+    );
 
     // Sapling has no final root before the last block, without a freeze, or if the chain did not follow
     // the freeze.
@@ -292,7 +297,7 @@ fn tree_from_blocks<P: RecoveryPool>(
     tree
 }
 
-/// Reads printed constants with a Sapling root, an Orchard frontier and no Ironwood frontier. Checks
+/// Reads printed constants with only an Orchard frontier. Checks
 /// that nothing but the numbers differs from what belongs in the source.
 fn parse_constants(text: &str) -> HardcodedRecoveryTrees {
     let code: String = text
@@ -316,7 +321,6 @@ fn parse_constants(text: &str) -> HardcodedRecoveryTrees {
         .expect("the numbers are valid");
     let mut numbers = numbers.into_iter().peekable();
 
-    let sapling = parse_root(&mut numbers);
     let end = parse_root(&mut numbers);
     let mut hashes = Vec::new();
     while numbers.peek().is_some() {
@@ -340,15 +344,13 @@ fn parse_constants(text: &str) -> HardcodedRecoveryTrees {
     assert_eq!(
         code,
         format!(
-            "HardcodedRecoveryTrees{{sapling:Some({}),orchard:Some(RecoveryFrontier{{end:{},\
+            "HardcodedRecoveryTrees{{sapling:None,orchard:Some(RecoveryFrontier{{end:{},\
              hashes:Cow::Borrowed(&[{frontier}]),}}),ironwood:None,}}",
-            root(&sapling),
             root(&end)
         )
     );
 
     HardcodedRecoveryTrees {
-        sapling: Some(sapling),
         orchard: Some(RecoveryFrontier {
             end,
             hashes: hashes.into(),

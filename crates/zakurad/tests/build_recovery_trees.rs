@@ -9,8 +9,15 @@ use std::{
 use serde_json::Value;
 
 use zakura_chain::{
-    block::Height,
-    recovery_tree::{Node, Sapling},
+    block::{self, Height},
+    parameters::{
+        testnet::ConfiguredCheckpoints, HardcodedRecoveryTrees, RecoveryFrontier, RecoveryRoot,
+    },
+    recovery_tree::{
+        Node, Orchard, RecoveryPool, RecoveryTree, Sapling, CLOSED_POOL_DEPTH,
+        RECOVERY_TREE_CONSTRUCTION,
+    },
+    shielded_pool::ShieldedPool,
 };
 use zakura_state::{Config, VctFastSyncedChain, VctFastSyncedNode};
 use zakurad::config::ZakuradConfig;
@@ -24,18 +31,36 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_chain(VctFastSyncedChain::generate(), None)
+    }
+
+    /// Stores `chain`, with a config that freezes the Sapling pool at `freeze`.
+    fn with_chain(chain: VctFastSyncedChain, freeze: Option<Height>) -> Self {
         let dir = tempfile::tempdir().expect("disposable directory exists");
-        let chain = VctFastSyncedChain::generate();
         let mut config = ZakuradConfig::default();
         config.network.network = chain.network().clone();
         // A custom test network can't use the default peers.
         config.network.initial_testnet_peers = Default::default();
         config.network.zakura.bootstrap_peers = Vec::new();
+        config.consensus.shielded_pool_freeze_heights.sapling = freeze;
         config.state = Config {
             cache_dir: dir.path().to_owned(),
             ..Config::default()
         };
         let node = chain.node(config.state.clone());
+        let mut config = toml::Table::try_from(&config).expect("the config can be written");
+        if freeze.is_some() {
+            // A configured freeze must be above the last checkpoint. The default ones are far above
+            // this chain.
+            let last = Height(30);
+            let checkpoints = vec![
+                (Height(0), chain.network().genesis_hash()),
+                (last, chain.block(last).hash()),
+            ];
+            config["network"]["network"]["checkpoints"] =
+                toml::Value::try_from(ConfiguredCheckpoints::HeightsAndHashes(checkpoints))
+                    .expect("the checkpoints can be written");
+        }
         std::fs::write(
             dir.path().join("zakura.toml"),
             toml::to_string(&config).expect("the config can be written"),
@@ -178,6 +203,178 @@ fn prints_every_tree_and_the_path_of_a_note() {
     assert_eq!(whole["witness"]["pool"], "sapling");
     assert_eq!(whole["witness"]["position"], 1);
     assert_eq!(root_of_sapling_path(&whole["witness"]), sapling.1);
+}
+
+/// The printed constants are the trees of the blocks up to the end of each pool.
+#[test]
+fn prints_the_values_for_a_release() {
+    let _init_guard = zakura_test::init();
+    // The last block is right before Ironwood activates, and there are Orchard notes by then.
+    let chain = VctFastSyncedChain::generate_past_nu5(12);
+    let tip = chain.handoff_height();
+    let freeze = Height(tip.0 + 1);
+    let fixture = Fixture::with_chain(chain, Some(freeze));
+
+    let output = fixture.run(&[]);
+    let stderr = String::from_utf8(output.stderr).expect("the constants are text");
+    assert!(output.status.success(), "{stderr}");
+    let (before, constants) = stderr
+        .split_once("constants:\n")
+        .expect("the command prints the constants");
+    // The chain is much too short for a final freeze.
+    let is_final_at = format!("only final at height {}", freeze.0 + 1_000);
+    assert!(before.contains(&is_final_at), "{stderr}");
+
+    let sapling = tree_from_blocks::<Sapling>(&fixture.chain, tip);
+    let orchard = tree_from_blocks::<Orchard>(&fixture.chain, tip);
+    let hash = |height| fixture.chain.block(height).hash();
+    let expected = HardcodedRecoveryTrees {
+        sapling: Some(RecoveryRoot::new(tip, hash(tip), &sapling)),
+        orchard: Some(RecoveryFrontier::new(tip, hash(tip), &orchard)),
+        // Ironwood is not active yet.
+        ..HardcodedRecoveryTrees::NONE
+    };
+    assert!(
+        sapling.size() > 0 && orchard.size() > 1,
+        "no notes to test with"
+    );
+    assert_eq!(parse_constants(constants), expected);
+
+    // Sapling has no final root before the last block, without a freeze, or if the chain did not follow
+    // the freeze.
+    let ignored_freeze = Height(37);
+    let ignores_freeze = Fixture::with_chain(
+        VctFastSyncedChain::generate_past_nu5(12),
+        Some(ignored_freeze),
+    );
+    let used = (ignored_freeze.0..=ignores_freeze.chain.handoff_height().0)
+        .find(|height| {
+            let block = ignores_freeze.chain.block(Height(*height));
+            let mut transactions = block.transactions.iter();
+            transactions.any(|transaction| transaction.uses_shielded_pool(ShieldedPool::Sapling))
+        })
+        .expect("the chain uses Sapling after the freeze");
+    let used = format!("block {used} has a Sapling spend or output");
+    for (fixture, args, reason) in [
+        (
+            &fixture,
+            &["--to", "35"][..],
+            "the build ended at height 35",
+        ),
+        (&ignores_freeze, &[], &used),
+        (&ignores_freeze, &["--to", "36"], &used),
+        (&Fixture::new(), &[], "no height is set"),
+    ] {
+        let output = fixture.run(args);
+        let stderr = String::from_utf8(output.stderr).expect("the constants are text");
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("\n    sapling: None,\n"), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+
+    // There is nothing to say about a tree that was not asked for.
+    let output = fixture.run(&["--pools", "orchard"]);
+    let stderr = String::from_utf8(output.stderr).expect("the constants are text");
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("Sapling"), "{stderr}");
+}
+
+/// Returns the tree with the notes of every block of `chain` up to the one at `last`.
+fn tree_from_blocks<P: RecoveryPool>(
+    chain: &VctFastSyncedChain,
+    last: Height,
+) -> RecoveryTree<P, CLOSED_POOL_DEPTH> {
+    let mut tree = RecoveryTree::default();
+    for height in 0..=last.0 {
+        tree.append_block(&chain.block(Height(height)))
+            .expect("the notes fit");
+    }
+    tree
+}
+
+/// Reads printed constants with a Sapling root, an Orchard frontier and no Ironwood frontier. Checks
+/// that nothing but the numbers differs from what belongs in the source.
+fn parse_constants(text: &str) -> HardcodedRecoveryTrees {
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.chars().filter(|char| !char.is_whitespace()))
+        .collect();
+    // The name has digits too.
+    let construction = format!("construction:\"{RECOVERY_TREE_CONSTRUCTION}\",");
+    assert_eq!(code.matches(&construction).count(), 1, "{code}");
+    let code = code.replace(&construction, "");
+    let is_number = |word: &&str| word.starts_with(|first: char| first.is_ascii_digit());
+    let numbers: Vec<u64> = code
+        .split(|char: char| !char.is_ascii_alphanumeric())
+        .filter(is_number)
+        .map(|word| match word.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16),
+            None => word.parse(),
+        })
+        .collect::<Result<_, _>>()
+        .expect("the numbers are valid");
+    let mut numbers = numbers.into_iter().peekable();
+
+    let sapling = parse_root(&mut numbers);
+    let end = parse_root(&mut numbers);
+    let mut hashes = Vec::new();
+    while numbers.peek().is_some() {
+        hashes.push(parse_bytes(&mut numbers));
+    }
+
+    let bytes = |bytes: &[u8; 32]| {
+        let bytes: Vec<_> = bytes.iter().map(|byte| format!("0x{byte:02x}")).collect();
+        format!("[{}]", bytes.join(","))
+    };
+    let root = |end: &RecoveryRoot| {
+        format!(
+            "RecoveryRoot{{height:Height({}),hash:block::Hash({}),notes:{},root:Some({}),}}",
+            end.height.0,
+            bytes(&end.hash.0),
+            end.notes,
+            bytes(&end.root.expect("the tree has notes"))
+        )
+    };
+    let frontier: String = hashes.iter().map(|hash| bytes(hash) + ",").collect();
+    assert_eq!(
+        code,
+        format!(
+            "HardcodedRecoveryTrees{{sapling:Some({}),orchard:Some(RecoveryFrontier{{end:{},\
+             hashes:Cow::Borrowed(&[{frontier}]),}}),ironwood:None,}}",
+            root(&sapling),
+            root(&end)
+        )
+    );
+
+    HardcodedRecoveryTrees {
+        sapling: Some(sapling),
+        orchard: Some(RecoveryFrontier {
+            end,
+            hashes: hashes.into(),
+        }),
+        ..HardcodedRecoveryTrees::NONE
+    }
+}
+
+fn parse_root(numbers: &mut impl Iterator<Item = u64>) -> RecoveryRoot {
+    let mut number = || numbers.next().expect("a root has every number");
+    let height = Height(u32::try_from(number()).expect("the height is small"));
+    let hash = block::Hash(parse_bytes(numbers));
+    let notes = numbers.next().expect("a root has a note count");
+    RecoveryRoot {
+        height,
+        hash,
+        notes,
+        root: Some(parse_bytes(numbers)),
+    }
+}
+
+fn parse_bytes(numbers: &mut impl Iterator<Item = u64>) -> [u8; 32] {
+    std::array::from_fn(|_| {
+        let byte = numbers.next().expect("a hash has 32 bytes");
+        u8::try_from(byte).expect("each part of a hash is a byte")
+    })
 }
 
 /// A build that fails partway keeps its last save, and the next run continues from it.
@@ -370,6 +567,24 @@ fn refuses_requests_that_it_cannot_answer() {
         error.matches("has the wrong length").count(),
         1,
         "the cause is printed once: {error}"
+    );
+
+    let mut other_end: Value = serde_json::from_slice(&saved).expect("a snapshot is JSON");
+    other_end["sapling"]["last_height"] = 33.into();
+    std::fs::write(snapshot, other_end.to_string()).expect("the snapshot is writable");
+    let error = fixture.fail(&["--snapshot", snapshot]);
+    assert!(
+        error.contains(
+            "holds the blocks up to height 33, but this build needs the blocks up to height 34: \
+             check that the snapshot was made with the same freeze height"
+        ),
+        "unexpected error: {error}"
+    );
+
+    let error = fixture.fail(&["--snapshot", path_text(fixture.dir.path())]);
+    assert!(
+        error.contains("can't read the snapshot"),
+        "unexpected error: {error}"
     );
 
     std::fs::write(snapshot, "not a snapshot").expect("the snapshot is writable");

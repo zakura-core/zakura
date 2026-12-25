@@ -11,8 +11,8 @@ pools, and how the node keeps them. The prototype changes no consensus rule on M
 
 **What exists so far.** `zakurad build-recovery-trees` builds the trees from the blocks of an existing
 database, and Regtest can end ordinary use of Orchard (section 4.2). The node itself keeps no recovery tree of
-any pool yet, so section 5 describes a plan. The tool does not know where the Sapling and Orchard trees end
-(sections 4.1 and 4.2).
+any pool yet, so section 5 describes a plan, except that the types for the values in section 5.2 exist and the
+tool prints those values.
 
 ## 1. Why the existing trees are not enough
 
@@ -218,9 +218,9 @@ from the recovery tree, and old proofs would be valid again.
 If Ironwood is frozen too, the same upgrade must amend that freeze, because the recovered value goes to
 Ironwood. If Orchard is frozen, the upgrade must amend that freeze for Orchard recovery proofs.
 
-**What is built.** The node enforces a freeze, but keeps no Sapling recovery tree. The tool does not stop the
-Sapling tree at a freeze height: it adds every block up to the one that `--to` names. So its result is the final
-root only if that is the block before the freeze, or a later one on a chain that followed the freeze.
+**What is built.** The node enforces a freeze, but keeps no Sapling recovery tree. `zakurad
+build-recovery-trees` ends its Sapling tree at the last block before the freeze height in the consensus
+configuration.
 
 ### 4.2 Orchard: the activation of recovery
 
@@ -248,9 +248,8 @@ value. So the recovery tree would also have to end at the closure height.
 Activation does not end ordinary Sapling or Ironwood transactions. Ordinary use of Sapling ends with its
 freeze.
 
-**What is built.** The node applies the rule for transactions, but keeps no Orchard recovery tree. The tool does
-not stop the Orchard tree at the activation height either, so its result is the final root only if `--to` names
-the block before activation, or a later one on a chain that followed the rule.
+**What is built.** The node applies the rule for transactions, but keeps no Orchard recovery tree. The Orchard
+tree that `zakurad build-recovery-trees` builds ends at the last block before the activation height.
 
 The prototype activates recovery on Regtest only, with the network parameter `recovery_activation_height`.
 The node refuses that parameter on any other network. The parameter is not a network upgrade of its own, so
@@ -262,7 +261,7 @@ new height. After a lower height, the chain could have Orchard notes that the re
 
 ## 5. How a node builds the trees
 
-The node does none of this yet. This section says how it will.
+The node does none of this yet. This section says how it will. Section 5.2 says which part is built.
 
 One operation, "append the leaves of this block", serves every pool and every path below. It reads the
 block body. It never reads the original trees, because checkpoint sync
@@ -288,7 +287,7 @@ deletes the recovery roots and frontiers above `H`. The tree then continues from
 | --- | --- |
 | Syncs from genesis | Appends each block as it commits it, during checkpoint sync too |
 | Has the block bodies | Replays them in the background, then hands over to the block writer |
-| Pruned the block bodies | Imports a frontier, then replays the bodies after it |
+| Pruned the block bodies | Starts from the frontier in its release (section 5.2), then replays the bodies after it |
 
 A replay needs every body that it has not read yet, so pruning must not overtake it.
 
@@ -317,35 +316,68 @@ depends on the chain, not on what a node has stored:
   (section 4.1). The Orchard root is the one at the end of the block preceding activation, on the chain of the
   transaction's own block.
 
-Nodes may hold different older roots, because a node that imported a frontier lacks the ones before it.
+Nodes may hold different older roots, because a node that started from a frontier lacks the ones before it.
 But every node that will check anchors must have every Ironwood root from the block preceding activation
-on. So its imported Ironwood frontier must be at or below that block.
+on. So its Ironwood frontier must be at or below that block.
 
 The prototype has no recovery transactions, so it checks no recovery anchors.
 
-**Planned, not built:** once a Sapling freeze is final, a release can include the final Sapling recovery
-root and the number of notes under it. A node can then check a Sapling anchor without building the tree,
-and can check an imported tree against both values.
+### 5.2 Hardcoded values
 
-### 5.2 Importing a frontier
+No block header commits to a recovery root, so the chain cannot authenticate one. A pruned node does not
+have the old blocks either. So a release carries these values for each network:
 
-No block header commits to a recovery root, so the chain cannot authenticate an imported frontier. The
-node takes one only from its own release, or from a file that the operator supplies for testing. It never
-accepts one from a peer. Any archive node can reproduce it.
+| Pool | Values | At which block |
+| --- | --- | --- |
+| Sapling | height, block hash, number of notes, root | the last block before the freeze |
+| Orchard | the same, and the frontier | a block below the activation height of recovery |
+| Ironwood | the same, and the frontier | a block of the pool below the activation height of recovery |
 
-An imported frontier carries its network, block height, block hash and leaf count. The node refuses it if
-the network is different, if the hash is not that of its own finalized block at that height, or if the
-leaf count does not match the frontier. This catches a wrong file. It does not prove that the contents are
-right.
+**Hardcoded** means typed Rust constants next to the other
+[network parameters](../../crates/zakura-chain/src/parameters/recovery_trees.rs), which are compiled into
+the node. A node never reads these values from its config, the environment, a file or a peer. Only code can
+give Regtest other values, for tests. A frontier is the hash of the last leaf and the hashes of the
+completed subtrees, which are at most 33 hashes.
 
-A replay from a frontier at height `H` starts with the body of block `H + 1`. So `H` can be at most one
-below the lowest height whose body the node still has. A tree that has ended no longer changes, so for such a
-tree any `H` from its last block on will do, whatever bodies the node has.
+The values also carry the name of the tree construction (section 2), because a Sapling root does not show that
+it is from another one.
 
-A pruned node keeps 10,000 blocks by default, which is about 2.9 days at the 25 second block spacing of
-NU7. For a tree that still grows, a frontier that ships in a release is often older than that when the
-node first uses it. Such a node must sync again from genesis, unless it was set to keep the bodies from
-the frontier onward.
+A tree without notes has no root and no hashes, so its values say that there are none. No recovery proof is then
+valid for that Sapling tree.
+
+The two kinds of values differ in what they mean:
+
+- **The final Sapling root is a protocol constant.** A Sapling recovery proof is valid only for this root,
+  so every implementation must have the same one, and it belongs in the ZIP. It is certain only when the
+  freeze is final (section 4.1).
+- **The Orchard and Ironwood frontiers are starting points.** They are not part of the protocol. An
+  implementation may choose another block, or none and compute the trees from the start. A full recompute
+  must reproduce them.
+
+The block of a frontier must be final when the release is made, and must not be later than the block
+preceding the activation of recovery.
+
+**What is built.** The types and an empty set of values for each network. No value for Mainnet or Testnet is
+computed yet, and the node does not use the values yet.
+
+`zakurad build-recovery-trees` computes the values from the blocks of an archive node, and prints the
+constants. The command is only in builds with the `debug-commands` feature. It stops the Sapling tree before
+the freeze height in the consensus configuration, and the Orchard tree before the activation height of
+recovery. If it can't print a final Sapling root or an Ironwood frontier, it says why, and it warns if the
+freeze is not final yet. It can save its progress in a file of its own, which no node reads.
+
+The network can replace a freeze height that it did not enforce, and the chain then goes on with Sapling spends
+or outputs. So the command prints a Sapling root only if no stored block from the freeze height to the height at
+which the freeze is final has one.
+
+A test of the source code checks the values of a release: they have the name of the construction in the source, a
+Sapling root is for the block before a freeze height that is built into the release, and the frontiers are for
+blocks in the table above.
+
+A replay from a frontier at height `H` starts with the body of block `H + 1`. A pruned node keeps 10,000
+blocks by default, which is about 2.9 days at the 25 second block spacing of NU7. A frontier in a release is
+often older than that when the node first uses it. If the node lacks a block after the frontier, it must start
+again from a published snapshot of a node's database.
 
 ## 6. Test vectors
 

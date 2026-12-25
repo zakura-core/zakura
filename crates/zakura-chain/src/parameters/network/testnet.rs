@@ -14,6 +14,7 @@ use crate::{
         constants::{magics, SLOW_START_INTERVAL, SLOW_START_SHIFT},
         network::error::ParametersBuilderError,
         network_upgrade::{TESTNET_ACTIVATION_HEIGHTS, TESTNET_MAX_TIME_START_HEIGHT},
+        recovery_trees::{self, HardcodedRecoveryTrees},
         subsidy::{
             constants::mainnet,
             constants::testnet,
@@ -1212,6 +1213,7 @@ impl ParametersBuilder {
             nsm_reissuance_crossing_height: DerivedHeight::default(),
             initial_nsm_value_balance,
             recovery_activation_height: None,
+            recovery_trees: HardcodedRecoveryTrees::NONE,
         };
 
         // ZIP 218 moves the third halving, and ZIP 214 Revision 3 moves the end of the
@@ -1446,6 +1448,9 @@ pub struct Parameters {
     initial_nsm_value_balance: Option<Amount<NonNegative>>,
     /// The height at which post-quantum recovery activates.
     recovery_activation_height: Option<Height>,
+    /// The recovery tree values that are hardcoded for this network. Only Regtest can have others than
+    /// the ones in [`recovery_trees`], see [`Parameters::with_recovery_trees`].
+    recovery_trees: HardcodedRecoveryTrees,
 }
 
 /// A height derived from the other [`Parameters`] fields and computed on first use.
@@ -1478,6 +1483,7 @@ impl Default for Parameters {
             #[cfg(any(test, feature = "proptest-impl"))]
             test_nsm_reissuance_height: None,
             initial_nsm_value_balance: Some(testnet::INITIAL_NSM_VALUE_BALANCE),
+            recovery_trees: recovery_trees::TESTNET,
             ..Self::build().finish()
         }
     }
@@ -1615,6 +1621,8 @@ impl Parameters {
             initial_nsm_value_balance: _,
             // The activation height of recovery is configurable on Regtest
             recovery_activation_height: _,
+            // Regtest chains differ, so their recovery trees do too
+            recovery_trees: _,
         } = default_regtest();
 
         self.network_name == *network_name
@@ -1761,6 +1769,23 @@ impl Parameters {
     /// Returns the height at which post-quantum recovery activates, if it does.
     pub fn recovery_activation_height(&self) -> Option<Height> {
         self.recovery_activation_height
+    }
+
+    /// Returns these parameters with `recovery_trees` as the hardcoded values, or `None` if they are
+    /// not Regtest parameters.
+    ///
+    /// This is for code that creates its own Regtest chain. No config option sets it, and the other
+    /// networks only have the values in the source code.
+    pub fn with_recovery_trees(self, recovery_trees: HardcodedRecoveryTrees) -> Option<Self> {
+        self.is_regtest().then_some(Self {
+            recovery_trees,
+            ..self
+        })
+    }
+
+    /// Returns the recovery tree values of this network.
+    pub(crate) fn recovery_trees(&self) -> &HardcodedRecoveryTrees {
+        &self.recovery_trees
     }
 
     /// Returns an explicit seed override, or `None` to derive it from chain state.

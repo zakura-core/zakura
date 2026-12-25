@@ -8,14 +8,19 @@ use zakura_chain::{
     amount::Amount,
     block::{self, Block, Height},
     parameters::{
-        testnet::{ConfiguredActivationHeights, ParametersBuilder},
-        Network,
+        testnet::{
+            self, ConfiguredActivationHeights, ConfiguredCheckpoints, ParametersBuilder,
+            RegtestParameters,
+        },
+        HardcodedRecoveryTrees, Network, RecoveryFrontier, RecoveryRoot,
     },
     recovery_tree::{
         Ironwood, IronwoodRecoveryTree, Node, Orchard, OrchardRecoveryTree, RecoveryPool,
-        RecoveryTreeDecodeError, RecoveryTreeError, Sapling, SaplingRecoveryTree,
+        RecoveryTree, RecoveryTreeDecodeError, RecoveryTreeError, Sapling, SaplingRecoveryTree,
+        CLOSED_POOL_DEPTH, IRONWOOD_DEPTH, RECOVERY_TREE_CONSTRUCTION,
     },
     shielded_pool::ShieldedPool,
+    transaction::Transaction,
     transparent::Address,
 };
 
@@ -37,9 +42,9 @@ use crate::{
 };
 
 /// A database whose blocks create notes in every pool.
-struct Fixture {
-    state: FinalizedState,
-    blocks: Vec<Arc<Block>>,
+pub(super) struct Fixture {
+    pub(super) state: FinalizedState,
+    pub(super) blocks: Vec<Arc<Block>>,
 }
 
 impl Fixture {
@@ -48,31 +53,53 @@ impl Fixture {
     }
 
     fn generate_in(config: &Config) -> Self {
-        let network = all_pools_network();
-        let state = FinalizedState::new(config, &network).expect("opening a new database succeeds");
+        Self::generate_chain(config, 11, &[2, 3, 0, 1])
+    }
+
+    fn generate_chain(config: &Config, blocks_without_notes: usize, note_counts: &[usize]) -> Self {
+        Self::generate_chain_on(
+            &all_pools_network(),
+            config,
+            blocks_without_notes,
+            note_counts,
+        )
+    }
+
+    /// Generates a chain with notes in every pool on `network`, which must have the activation
+    /// heights of [`all_pools_network`].
+    ///
+    /// The blocks ignore the heights at which pools close. The state does not check that rule.
+    pub(super) fn generate_chain_on(
+        network: &Network,
+        config: &Config,
+        blocks_without_notes: usize,
+        note_counts: &[usize],
+    ) -> Self {
+        let state = FinalizedState::new(config, network).expect("opening a new database succeeds");
         let mut fixture = Self {
             state,
             blocks: Vec::new(),
         };
 
-        for block in generate_valid_commitment_chain(&network, 11) {
+        for block in generate_valid_commitment_chain(network, blocks_without_notes) {
             fixture.commit(block);
         }
-        // The generated transactions have no Ironwood notes, so add blocks that do, starting with
-        // the block that activates the pool.
-        for note_count in [2, 3, 0, 1] {
+        // The generated transactions have no Ironwood notes, so add blocks that do. They all have an
+        // Orchard note too.
+        for &note_count in note_counts {
             let height = Height(fixture.tip().0 + 1);
             let transactions = iter::once(coinbase_tx(
                 height,
                 Amount::zero(),
                 &Address::from_script_hash(network.kind(), [0; 20]),
             ))
+            .chain(iter::once(orchard_tx(height)))
             .chain(iter::repeat_with(|| ironwood_v6_tx(height).0).take(note_count))
             .collect();
             let block = child_block_with_history_commitment(
                 fixture.blocks.last().expect("the chain is not empty"),
                 transactions,
-                &network,
+                network,
                 &fixture.state.db.history_tree(),
             );
             fixture.commit(block);
@@ -127,7 +154,7 @@ impl Fixture {
         self.state.db.clone()
     }
 
-    fn tip(&self) -> Height {
+    pub(super) fn tip(&self) -> Height {
         self.state
             .db
             .finalized_tip_height()
@@ -136,11 +163,27 @@ impl Fixture {
 
     /// Builds every pool up to `height` without stopping.
     fn build(&self, height: Height) -> RecoveryTreeBuilder {
-        RecoveryTreeBuilder::new(self.db(), &ShieldedPool::ALL)
+        RecoveryTreeBuilder::new(self.db(), &ShieldedPool::ALL, None)
             .expect("every pool is active")
             .build_to(height)
             .expect("every block is stored")
     }
+}
+
+/// Returns a transaction with one Orchard Action.
+fn orchard_tx(expiry_height: Height) -> Arc<Transaction> {
+    let (mut transaction, _nullifier) = ironwood_v6_tx(expiry_height);
+    let Transaction::V6 {
+        orchard_shielded_data,
+        ironwood_shielded_data,
+        ..
+    } = Arc::make_mut(&mut transaction)
+    else {
+        panic!("the transaction has version 6");
+    };
+    // Both pools have the same Actions.
+    *orchard_shielded_data = ironwood_shielded_data.take().map(Box::new);
+    transaction
 }
 
 /// Creates a database in `dir`, and opens it again without the format checks, so that a test can damage it.
@@ -172,28 +215,102 @@ fn damage_files_of(db: &ZakuraDb, family: &str) {
     }
 }
 
+/// Returns heights that activate Sapling at 3, Orchard at 7 and Ironwood at 11.
+pub(super) fn all_pools_activation_heights() -> ConfiguredActivationHeights {
+    ConfiguredActivationHeights {
+        before_overwinter: Some(1),
+        overwinter: Some(2),
+        sapling: Some(3),
+        blossom: Some(4),
+        heartwood: Some(5),
+        canopy: Some(6),
+        nu5: Some(7),
+        nu6: Some(8),
+        nu6_1: Some(9),
+        nu6_2: Some(10),
+        nu6_3: Some(11),
+        nu7: None,
+        nu8: None,
+        nu9: None,
+    }
+}
+
 fn all_pools_network() -> Network {
     ParametersBuilder::default()
-        .with_activation_heights(ConfiguredActivationHeights {
-            before_overwinter: Some(1),
-            overwinter: Some(2),
-            sapling: Some(3),
-            blossom: Some(4),
-            heartwood: Some(5),
-            canopy: Some(6),
-            nu5: Some(7),
-            nu6: Some(8),
-            nu6_1: Some(9),
-            nu6_2: Some(10),
-            nu6_3: Some(11),
-            nu7: None,
-            nu8: None,
-            nu9: None,
-        })
+        .with_activation_heights(all_pools_activation_heights())
         .expect("the activation heights are ordered")
         .extend_funding_streams()
         .to_network()
         .expect("the network parameters are valid")
+}
+
+/// The first height without ordinary Orchard Actions in [`chain_past_recovery_activation`].
+pub(super) const RECOVERY_ACTIVATION: Height = Height(24);
+
+/// The height at which the Sapling pool is frozen. The state doesn't check that rule.
+const SAPLING_FREEZE: Height = Height(17);
+
+/// Returns a Regtest network with [`all_pools_activation_heights`].
+pub(super) fn network_with(activation: Option<Height>, trees: HardcodedRecoveryTrees) -> Network {
+    // A network that activates Canopy after genesis must have a checkpoint before it. These tests
+    // commit blocks without the verifiers that would use it.
+    let checkpoints = ConfiguredCheckpoints::HeightsAndHashes(vec![
+        (
+            Height(0),
+            Network::new_regtest(Default::default()).genesis_hash(),
+        ),
+        (Height(5), block::Hash([5; 32])),
+    ]);
+    let mut parameters = testnet::Parameters::new_regtest(RegtestParameters {
+        activation_heights: all_pools_activation_heights(),
+        checkpoints: Some(checkpoints),
+        ..Default::default()
+    })
+    .expect("the parameters are valid")
+    .with_recovery_trees(trees)
+    .expect("these are Regtest parameters");
+    if let Some(activation) = activation {
+        parameters = parameters
+            .with_recovery_activation_height(activation)
+            .expect("these are Regtest parameters");
+    }
+    Network::new_configured_testnet(parameters)
+}
+
+/// Generates a chain with notes in every pool on a network where recovery activates. The Ironwood notes
+/// start at height 20. The state does not check that there are no later Orchard Actions.
+pub(super) fn chain_past_recovery_activation() -> Fixture {
+    let network = network_with(Some(RECOVERY_ACTIVATION), HardcodedRecoveryTrees::NONE);
+    let chain = Fixture::generate_chain_on(
+        &network,
+        &Config::ephemeral(),
+        20,
+        &[1, 3, 0, 2, 1, 1, 0, 3, 0, 2],
+    );
+
+    // Without these notes, the tests would not see a tree that ends at the wrong block.
+    let last = index(RECOVERY_ACTIVATION) - 1;
+    for block in &chain.blocks[last..=last + 1] {
+        assert!(block.orchard_note_commitments().count() > 0);
+    }
+    chain
+}
+
+/// Returns the index of the block at `height` in a chain that starts with the genesis block.
+pub(super) fn index(height: Height) -> usize {
+    usize::try_from(height.0).expect("a test height fits")
+}
+
+/// Returns the tree with the notes of `blocks` up to the one at `last`.
+pub(super) fn tree_from_blocks<P: RecoveryPool, const DEPTH: u8>(
+    blocks: &[Arc<Block>],
+    last: Height,
+) -> RecoveryTree<P, DEPTH> {
+    let mut tree = RecoveryTree::default();
+    for block in &blocks[..=index(last)] {
+        tree.append_block(block).expect("the notes fit");
+    }
+    tree
 }
 
 /// Returns the size and root of every pool's tree, built from `blocks` without a database.
@@ -230,7 +347,7 @@ fn build_starts_at_the_first_activation() {
     let state = FinalizedState::new(&Config::ephemeral(), &all_pools_network())
         .expect("opening an ephemeral database succeeds");
 
-    // These are the heights in `all_pools_network`.
+    // These are the heights in `all_pools_activation_heights`.
     for (pools, activation) in [
         (&[ShieldedPool::Sapling][..], 3),
         (&[ShieldedPool::Orchard], 7),
@@ -239,12 +356,12 @@ fn build_starts_at_the_first_activation() {
         (&ShieldedPool::ALL, 3),
     ] {
         let builder =
-            RecoveryTreeBuilder::new(state.db.clone(), pools).expect("every pool is active");
+            RecoveryTreeBuilder::new(state.db.clone(), pools, None).expect("every pool is active");
         assert_eq!(builder.next_height(), Height(activation), "{pools:?}");
     }
 
     assert!(matches!(
-        RecoveryTreeBuilder::new(state.db.clone(), &[]),
+        RecoveryTreeBuilder::new(state.db.clone(), &[], None),
         Err(RecoveryTreeBuildError::NoActivePool)
     ));
 }
@@ -283,7 +400,7 @@ fn resumed_build_matches_an_uninterrupted_build() {
     let expected = sizes_and_roots(&whole.reports().expect("the note counts match"));
 
     // Start from the block before the first one that can have a note, when every tree is empty.
-    let first = RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL)
+    let first = RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL, None)
         .expect("every pool is active")
         .next_height();
     for stop in first.0 - 1..=fixture.tip().0 {
@@ -295,7 +412,7 @@ fn resumed_build_matches_an_uninterrupted_build() {
         let loaded = serde_json::from_str(&saved).expect("a saved snapshot can be loaded");
         assert_eq!(snapshot, loaded);
 
-        let resumed = RecoveryTreeBuilder::resume(fixture.db(), &loaded)
+        let resumed = RecoveryTreeBuilder::resume(fixture.db(), &loaded, None)
             .expect("the snapshot is from this database")
             .build_to(fixture.tip())
             .expect("every block is stored");
@@ -322,7 +439,7 @@ fn failed_build_continues_from_its_last_save() {
     let damaged = fixture.copy();
     damaged.delete_transaction(Height(13), 0);
     let mut saves = Vec::new();
-    let failed = RecoveryTreeBuilder::new(damaged.db(), &ShieldedPool::ALL)
+    let failed = RecoveryTreeBuilder::new(damaged.db(), &ShieldedPool::ALL, None)
         .expect("every pool is active")
         .build_with_saves(damaged.tip(), interval, |builder| {
             saves.extend(builder.snapshot());
@@ -342,7 +459,7 @@ fn failed_build_continues_from_its_last_save() {
     );
 
     let last_save = saves.last().expect("there are three saves");
-    let resumed = RecoveryTreeBuilder::resume(fixture.db(), last_save)
+    let resumed = RecoveryTreeBuilder::resume(fixture.db(), last_save, None)
         .expect("both databases have the same chain");
     let reports = resumed.reports().expect("the note counts match");
     assert_eq!(
@@ -396,7 +513,7 @@ fn a_tree_with_a_wrong_note_count_is_not_saved() {
 
     for (interval, saves) in [(3, &[5][..]), (100, &[])] {
         let mut saved = Vec::new();
-        let failed = RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL)
+        let failed = RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL, None)
             .expect("every pool is active")
             .build_with_saves(
                 tip,
@@ -429,7 +546,7 @@ fn followed_note_has_a_path_to_the_root() {
 
     for report in &reports {
         for position in 0..report.notes {
-            let mut builder = RecoveryTreeBuilder::new(fixture.db(), &[report.pool])
+            let mut builder = RecoveryTreeBuilder::new(fixture.db(), &[report.pool], None)
                 .expect("every pool is active");
             builder
                 .follow_note(report.pool, position)
@@ -456,7 +573,7 @@ fn followed_note_has_a_path_to_the_root() {
         builder.follow_note(ShieldedPool::Ironwood, 0),
         Err(RecoveryTreeBuildError::WitnessPosition { position: 0, .. })
     ));
-    let mut sapling = RecoveryTreeBuilder::new(fixture.db(), &[ShieldedPool::Sapling])
+    let mut sapling = RecoveryTreeBuilder::new(fixture.db(), &[ShieldedPool::Sapling], None)
         .expect("every pool is active");
     assert!(matches!(
         sapling.follow_note(ShieldedPool::Orchard, 0),
@@ -468,8 +585,8 @@ fn followed_note_has_a_path_to_the_root() {
 fn following_another_note_cannot_replace_the_selected_path() {
     let _init_guard = zakura_test::init();
     let fixture = Fixture::generate();
-    let mut builder =
-        RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL).expect("every pool is active");
+    let mut builder = RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL, None)
+        .expect("every pool is active");
     builder
         .follow_note(ShieldedPool::Ironwood, 0)
         .expect("the build is starting");
@@ -502,7 +619,7 @@ fn a_note_is_still_followed_after_a_save_before_it() {
     let _init_guard = zakura_test::init();
     let fixture = Fixture::generate();
     let start = || {
-        let mut builder = RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL)
+        let mut builder = RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL, None)
             .expect("every pool is active");
         builder
             .follow_note(ShieldedPool::Ironwood, 1)
@@ -521,7 +638,7 @@ fn a_note_is_still_followed_after_a_save_before_it() {
     let saved = serde_json::to_vec(&snapshot).expect("a snapshot can be saved");
     let mut loaded: RecoveryTreeSnapshot =
         serde_json::from_slice(&saved).expect("a saved snapshot can be loaded");
-    let resumed = RecoveryTreeBuilder::resume(fixture.db(), &loaded)
+    let resumed = RecoveryTreeBuilder::resume(fixture.db(), &loaded, None)
         .expect("the snapshot is from this database")
         .build_to(fixture.tip())
         .expect("every block is stored");
@@ -531,7 +648,7 @@ fn a_note_is_still_followed_after_a_save_before_it() {
     // A note that is already in the tree can't be waited for.
     loaded.awaited_note = Some((ShieldedPool::Sapling, 0));
     assert!(matches!(
-        RecoveryTreeBuilder::resume(fixture.db(), &loaded),
+        RecoveryTreeBuilder::resume(fixture.db(), &loaded, None),
         Err(RecoveryTreeBuildError::WitnessPosition { position: 0, .. })
     ));
 }
@@ -542,7 +659,7 @@ fn saved_paths_resume_only_with_the_matching_tree() {
     let fixture = Fixture::generate();
     for pool in ShieldedPool::ALL {
         let mut builder =
-            RecoveryTreeBuilder::new(fixture.db(), &[pool]).expect("the pool is active");
+            RecoveryTreeBuilder::new(fixture.db(), &[pool], None).expect("the pool is active");
         builder.follow_note(pool, 0).expect("the build is starting");
         let partial = builder.build_to(Height(11)).expect("every block is stored");
         let snapshot = partial.snapshot().expect("the block is stored");
@@ -550,8 +667,8 @@ fn saved_paths_resume_only_with_the_matching_tree() {
         let mut loaded: RecoveryTreeSnapshot =
             serde_json::from_slice(&encoded).expect("the path deserializes");
         assert_eq!(loaded, snapshot);
-        let mut resumed =
-            RecoveryTreeBuilder::resume(fixture.db(), &loaded).expect("the saved path matches");
+        let mut resumed = RecoveryTreeBuilder::resume(fixture.db(), &loaded, None)
+            .expect("the saved path matches");
         resumed
             .follow_note(pool, 0)
             .expect("the same note can be requested on restart");
@@ -573,7 +690,7 @@ fn saved_paths_resume_only_with_the_matching_tree() {
         let last = saved.path.last_mut().expect("the path has siblings");
         assert_eq!(last.replace([1; 32]), None);
         assert!(matches!(
-            RecoveryTreeBuilder::resume(fixture.db(), &loaded),
+            RecoveryTreeBuilder::resume(fixture.db(), &loaded, None),
             Err(RecoveryTreeBuildError::SnapshotWitness(p)) if p == pool
         ));
         loaded.witness = snapshot.witness;
@@ -584,7 +701,7 @@ fn saved_paths_resume_only_with_the_matching_tree() {
             .leaf
             .clear();
         assert!(matches!(
-            RecoveryTreeBuilder::resume(fixture.db(), &loaded),
+            RecoveryTreeBuilder::resume(fixture.db(), &loaded, None),
             Err(RecoveryTreeBuildError::SnapshotWitness(p)) if p == pool
         ));
     }
@@ -632,7 +749,7 @@ fn missing_block_stops_the_build() {
         .write_batch(batch)
         .expect("deleting block bodies succeeds");
 
-    let before = RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL)
+    let before = RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL, None)
         .expect("every pool is active")
         .build_to(Height(missing.0 - 1))
         .expect("the blocks before the missing one are stored");
@@ -653,16 +770,16 @@ fn incomplete_block_stops_the_build() {
     let _init_guard = zakura_test::init();
     let incomplete = Height(12);
 
-    for deleted in [&[0][..], &[1], &[3], &[1, 2, 3]] {
+    for deleted in [&[0][..], &[1], &[4], &[1, 2, 3, 4]] {
         let fixture = Fixture::generate();
-        assert_eq!(fixture.blocks[12].transactions.len(), 4);
+        assert_eq!(fixture.blocks[12].transactions.len(), 5);
         for index in deleted {
             fixture.delete_transaction(incomplete, *index);
         }
 
         assert!(
             matches!(
-                RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL)
+                RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL, None)
                     .expect("every pool is active")
                     .build_to(fixture.tip()),
                 Err(RecoveryTreeBuildError::Block(RecoveryTreeBlockError::MissingBlockBody(height))) if height == incomplete
@@ -824,7 +941,7 @@ fn unreadable_transaction_count_stops_the_build() {
     damage_files_of(&fixture.db(), "hash_by_tx_loc");
 
     assert!(matches!(
-        RecoveryTreeBuilder::new(secondary, &ShieldedPool::ALL)
+        RecoveryTreeBuilder::new(secondary, &ShieldedPool::ALL, None)
             .expect("every pool is active")
             .build_to(fixture.tip()),
         Err(RecoveryTreeBuildError::Block(RecoveryTreeBlockError::Unreadable { height, .. })) if height == incomplete
@@ -865,7 +982,7 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
         Err(RecoveryTreeBuildError::BelowNext { .. })
     ));
 
-    let ironwood = RecoveryTreeBuilder::new(fixture.db(), &[ShieldedPool::Ironwood])
+    let ironwood = RecoveryTreeBuilder::new(fixture.db(), &[ShieldedPool::Ironwood], None)
         .expect("every pool is active");
     assert!(matches!(
         ironwood.build_to(Height(9)),
@@ -878,7 +995,7 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
     let empty = FinalizedState::new(&Config::ephemeral(), &all_pools_network())
         .expect("opening an ephemeral database succeeds");
     assert!(matches!(
-        RecoveryTreeBuilder::new(empty.db.clone(), &ShieldedPool::ALL)
+        RecoveryTreeBuilder::new(empty.db.clone(), &ShieldedPool::ALL, None)
             .expect("every pool is active")
             .build_to(Height(0)),
         Err(RecoveryTreeBuildError::EmptyDatabase)
@@ -890,7 +1007,7 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
         ..snapshot.clone()
     };
     assert!(matches!(
-        RecoveryTreeBuilder::resume(fixture.db(), &other_construction),
+        RecoveryTreeBuilder::resume(fixture.db(), &other_construction, None),
         Err(RecoveryTreeBuildError::SnapshotConstruction { snapshot }) if snapshot == "another_hash"
     ));
     let mut unnamed = serde_json::to_value(&snapshot).expect("a snapshot can be saved");
@@ -905,7 +1022,7 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
         ..snapshot.clone()
     };
     assert!(matches!(
-        RecoveryTreeBuilder::resume(fixture.db(), &other_network),
+        RecoveryTreeBuilder::resume(fixture.db(), &other_network, None),
         Err(RecoveryTreeBuildError::SnapshotNetwork { .. })
     ));
 
@@ -914,7 +1031,7 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
         ..snapshot.clone()
     };
     assert!(matches!(
-        RecoveryTreeBuilder::resume(fixture.db(), &other_chain),
+        RecoveryTreeBuilder::resume(fixture.db(), &other_chain, None),
         Err(RecoveryTreeBuildError::SnapshotBlock { .. })
     ));
 
@@ -925,16 +1042,19 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
         ..snapshot.clone()
     };
     assert!(matches!(
-        RecoveryTreeBuilder::resume(fixture.db(), &without_trees),
+        RecoveryTreeBuilder::resume(fixture.db(), &without_trees, None),
         Err(RecoveryTreeBuildError::EmptySnapshot)
     ));
 
     let malformed = RecoveryTreeSnapshot {
-        orchard: Some(SavedRecoveryTree { tree: vec![1; 8] }),
+        orchard: Some(SavedRecoveryTree {
+            last_height: Some(tip),
+            tree: vec![1; 8],
+        }),
         ..snapshot.clone()
     };
     assert!(matches!(
-        RecoveryTreeBuilder::resume(fixture.db(), &malformed),
+        RecoveryTreeBuilder::resume(fixture.db(), &malformed, None),
         Err(RecoveryTreeBuildError::SnapshotTree {
             pool: ShieldedPool::Orchard,
             ..
@@ -944,18 +1064,58 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
     // The empty tree is well formed, so only the note count can catch it, before the build goes on.
     let wrong_tree = RecoveryTreeSnapshot {
         orchard: Some(SavedRecoveryTree {
+            last_height: Some(tip),
             tree: OrchardRecoveryTree::default().to_bytes(),
         }),
         ..snapshot
     };
     assert!(matches!(
-        RecoveryTreeBuilder::resume(fixture.db(), &wrong_tree),
+        RecoveryTreeBuilder::resume(fixture.db(), &wrong_tree, None),
         Err(RecoveryTreeBuildError::NoteCount {
             pool: ShieldedPool::Orchard,
             recovery: 0,
             ..
         })
     ));
+}
+
+/// A snapshot whose tree ends at another block is refused, and the error names the height to check.
+#[test]
+fn a_snapshot_with_another_last_block_names_the_height_to_check() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    let snapshot = fixture
+        .build(fixture.tip())
+        .snapshot()
+        .expect("the tip is stored");
+
+    let trees: [(
+        fn(&mut RecoveryTreeSnapshot) -> &mut Option<SavedRecoveryTree>,
+        _,
+    ); 3] = [
+        (
+            |snapshot| &mut snapshot.sapling,
+            "up to height 14: check that the snapshot was made with the same freeze height",
+        ),
+        (
+            |snapshot| &mut snapshot.orchard,
+            "up to height 14: check that the snapshot was made with the same activation height of \
+             recovery",
+        ),
+        // Nothing can end this tree.
+        (|snapshot| &mut snapshot.ironwood, "up to height 14"),
+    ];
+    for (tree, expected) in trees {
+        let mut snapshot = snapshot.clone();
+        tree(&mut snapshot)
+            .as_mut()
+            .expect("the snapshot has every pool")
+            .last_height = Some(Height(13));
+        let error = RecoveryTreeBuilder::resume(fixture.db(), &snapshot, None)
+            .expect_err("the tree ends too early")
+            .to_string();
+        assert!(error.ends_with(expected), "{error}");
+    }
 }
 
 /// The command prints an error and then its causes, so an error must not repeat its cause.
@@ -990,6 +1150,7 @@ fn builds_from_a_checkpoint_synced_database() {
     let reports = RecoveryTreeBuilder::new(
         node.state.db.clone(),
         &[ShieldedPool::Sapling, ShieldedPool::Orchard],
+        None,
     )
     .expect("both pools are active")
     .build_to(height)
@@ -1002,4 +1163,63 @@ fn builds_from_a_checkpoint_synced_database() {
     assert!(reports.iter().all(|report| !report.notes_checked));
     assert_eq!(reports[0].notes, chain.legacy_sapling_tree(height).count());
     assert_eq!(reports[1].notes, chain.legacy_orchard_tree(height).count());
+}
+
+/// Each tree ends with its last block, and the values for a release are the trees up to there.
+#[test]
+fn the_offline_values_are_right() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_past_recovery_activation();
+    let blocks = &chain.blocks;
+    let build = |pools: &[ShieldedPool], freeze, height| {
+        RecoveryTreeBuilder::new(chain.db(), pools, freeze)
+            .expect("the pools are active")
+            .build_to(height)
+            .expect("every block is stored")
+    };
+
+    for height in (7..=chain.tip().0).map(Height) {
+        let builder = build(&ShieldedPool::ALL, Some(SAPLING_FREEZE), height);
+        // A build that is saved and loaded finds the same values.
+        let snapshot = builder.snapshot().expect("the block is stored");
+        let resumed = RecoveryTreeBuilder::resume(chain.db(), &snapshot, Some(SAPLING_FREEZE))
+            .expect("the snapshot is from this database");
+
+        let last_sapling = Height(SAPLING_FREEZE.0 - 1);
+        let last_orchard = height.min(Height(RECOVERY_ACTIVATION.0 - 1));
+        let hash = |height| blocks[index(height)].hash();
+        let expected = HardcodedRecoveryTrees {
+            construction: RECOVERY_TREE_CONSTRUCTION,
+            // The root is not final before the last block.
+            sapling: (height >= last_sapling).then(|| {
+                let tree: SaplingRecoveryTree = tree_from_blocks(blocks, last_sapling);
+                assert!(tree.size() > 0);
+                RecoveryRoot::new(last_sapling, hash(last_sapling), &tree)
+            }),
+            orchard: Some(RecoveryFrontier::new(
+                last_orchard,
+                hash(last_orchard),
+                &tree_from_blocks::<Orchard, CLOSED_POOL_DEPTH>(blocks, last_orchard),
+            )),
+            // Ironwood activates at height 11, and nodes can't start after recovery activates.
+            ironwood: (Height(11)..RECOVERY_ACTIVATION)
+                .contains(&height)
+                .then(|| {
+                    RecoveryFrontier::new(
+                        height,
+                        hash(height),
+                        &tree_from_blocks::<Ironwood, IRONWOOD_DEPTH>(blocks, height),
+                    )
+                }),
+        };
+        for builder in [&builder, &resumed] {
+            assert_eq!(builder.hardcoded_values(), expected, "{height:?}");
+            let reports = builder.reports().expect("the note counts match");
+            assert!(reports.iter().all(|report| report.notes_checked));
+        }
+
+        // Without a freeze height, the Sapling pool has no final root.
+        let open_pool = build(&[ShieldedPool::Sapling], None, height);
+        assert_eq!(open_pool.hardcoded_values(), HardcodedRecoveryTrees::NONE);
+    }
 }

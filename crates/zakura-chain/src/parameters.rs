@@ -18,6 +18,7 @@ mod genesis;
 mod network;
 mod network_upgrade;
 mod recovery_activation;
+mod recovery_trees;
 mod shielded_pool_freeze;
 mod transaction;
 
@@ -27,6 +28,9 @@ pub mod arbitrary;
 pub use genesis::*;
 pub use network::{magic::Magic, subsidy, testnet, Network, NetworkKind};
 pub use network_upgrade::*;
+pub use recovery_trees::{
+    HardcodedRecoveryTrees, RecoveryFrontier, RecoveryFrontierError, RecoveryRoot,
+};
 pub use shielded_pool_freeze::{
     FreezeHeightSource, ShieldedPoolFreeze, ShieldedPoolFreezeError, ShieldedPoolFreezeHeights,
     ShieldedPoolFreezes,

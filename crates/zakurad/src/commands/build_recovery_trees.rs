@@ -1,7 +1,8 @@
 //! `build-recovery-trees` subcommand - builds post-quantum recovery trees from stored blocks.
 //!
 //! See `docs/design/pq-recovery-trees.md` for what the trees are for. The command opens the state
-//! database read-only, so it can run next to a node, and prints its results as JSON.
+//! database read-only, so it can run next to a node. It prints its results as JSON, and then the
+//! values that a release can hardcode, as Rust constants on stderr.
 
 use std::{
     fs, io,
@@ -15,7 +16,10 @@ use eyre::{eyre, Result, WrapErr};
 use serde::Serialize;
 
 use zakura_chain::{
-    block::Height, common::atomic_write, parameters::Network, shielded_pool::ShieldedPool,
+    block::Height,
+    common::atomic_write,
+    parameters::{HardcodedRecoveryTrees, Network, NetworkUpgrade, ShieldedPoolFreezes},
+    shielded_pool::ShieldedPool,
 };
 use zakura_state::{
     PruningConfig, RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder,
@@ -24,7 +28,13 @@ use zakura_state::{
 
 use crate::config::ZakuradConfig;
 
+mod constants;
+
 /// Build the post-quantum recovery trees from the blocks in an existing state database
+///
+/// Prints the trees as JSON on stdout. Prints the values that a release can hardcode on stderr: the final
+/// Sapling root, and the Orchard and Ironwood frontiers, as Rust constants for
+/// crates/zakura-chain/src/parameters/recovery_trees.rs.
 #[derive(Debug, Parser)]
 pub struct BuildRecoveryTreesCmd {
     /// Path to Zakura's cached state. Defaults to the path in the config file.
@@ -44,7 +54,8 @@ pub struct BuildRecoveryTreesCmd {
     )]
     pools: Vec<ShieldedPool>,
 
-    /// The last block to add. Defaults to the finalized tip.
+    /// The last block to add. Defaults to the finalized tip. The Sapling tree ends before that if the
+    /// pool is frozen, and the Orchard tree if recovery activates.
     #[clap(long, help = "last block height to add")]
     to: Option<u32>,
 
@@ -130,9 +141,10 @@ impl BuildRecoveryTreesCmd {
     pub(crate) fn run(&self, config: &ZakuradConfig) -> Result<()> {
         let network = self.network.as_ref().unwrap_or(&config.network.network);
         self.open_state(config.mirrored_state_config(), network)
-            .and_then(|db| self.build(db))
-            .and_then(|output| {
+            .and_then(|db| self.build(db, sapling_freeze(config, network)?))
+            .and_then(|(output, values)| {
                 println!("{}", serde_json::to_string_pretty(&output)?);
+                eprintln!("constants:\n{}", constants::rust_source(&values));
                 Ok(())
             })
             .inspect_err(|error| eprintln!("Failed to build recovery trees: {error:#}"))
@@ -162,16 +174,19 @@ impl BuildRecoveryTreesCmd {
 
     /// Builds the trees, saving progress on the way.
     #[allow(clippy::print_stderr)]
-    fn build(&self, db: ZakuraDb) -> Result<Output> {
+    fn build(
+        &self,
+        db: ZakuraDb,
+        sapling_freeze: Option<Height>,
+    ) -> Result<(Output, HardcodedRecoveryTrees)> {
         let start = Instant::now();
-        let to = match self.to {
-            Some(height) => Height(height),
-            None => db
-                .finalized_tip_height()
-                .ok_or(RecoveryTreeBuildError::EmptyDatabase)?,
-        };
+        let tip = db
+            .finalized_tip_height()
+            .ok_or(RecoveryTreeBuildError::EmptyDatabase)?;
+        let to = self.to.map_or(tip, Height);
 
-        let mut builder = self.start(db)?;
+        let network = db.network();
+        let mut builder = self.start(db, sapling_freeze)?;
         let first = builder.next_height();
         if let Some((pool, position)) = self.witness {
             builder.follow_note(pool, position)?;
@@ -199,7 +214,7 @@ impl BuildRecoveryTreesCmd {
             .snapshot()
             .ok_or_else(|| eyre!("the block at height {} is not in the database", to.0))?;
 
-        Ok(Output {
+        let output = Output {
             network: snapshot.network,
             height: snapshot.height,
             hash: snapshot.hash.to_string(),
@@ -207,11 +222,40 @@ impl BuildRecoveryTreesCmd {
             elapsed_seconds: start.elapsed().as_secs_f64(),
             trees: trees.into_iter().map(TreeOutput::from).collect(),
             witness,
-        })
+        };
+        let mut values = builder.hardcoded_values();
+        let freeze_problem = sapling_freeze
+            .filter(|_| values.sapling.is_some())
+            .and_then(|freeze| constants::freeze_problem(&builder, freeze, tip));
+        if freeze_problem.is_some() {
+            values.sapling = None;
+        }
+        let pools = builder.pools();
+        let sapling_note = NetworkUpgrade::Sapling
+            .activation_height(&network)
+            .filter(|_| pools.contains(&ShieldedPool::Sapling))
+            .and_then(|activation| {
+                constants::sapling_note(
+                    &values,
+                    activation,
+                    sapling_freeze,
+                    to,
+                    tip,
+                    freeze_problem,
+                )
+            });
+        let ironwood_note = pools
+            .contains(&ShieldedPool::Ironwood)
+            .then(|| constants::ironwood_note(&network, to))
+            .flatten();
+        for note in sapling_note.into_iter().chain(ironwood_note) {
+            eprintln!("{note}");
+        }
+        Ok((output, values))
     }
 
     /// Continues from the snapshot file if there is one, or starts empty trees.
-    fn start(&self, db: ZakuraDb) -> Result<RecoveryTreeBuilder> {
+    fn start(&self, db: ZakuraDb, sapling_freeze: Option<Height>) -> Result<RecoveryTreeBuilder> {
         let saved = match &self.snapshot {
             Some(path) => read_if_exists(path)?,
             None => None,
@@ -222,11 +266,11 @@ impl BuildRecoveryTreesCmd {
             } else {
                 &self.pools
             };
-            return Ok(RecoveryTreeBuilder::new(db, pools)?);
+            return Ok(RecoveryTreeBuilder::new(db, pools, sapling_freeze)?);
         };
 
         let snapshot = serde_json::from_slice(&saved).wrap_err("the snapshot file is malformed")?;
-        let builder = RecoveryTreeBuilder::resume(db, &snapshot)?;
+        let builder = RecoveryTreeBuilder::resume(db, &snapshot, sapling_freeze)?;
         let built = builder.pools();
         let same_pools = built.iter().all(|pool| self.pools.contains(pool))
             && self.pools.iter().all(|pool| built.contains(pool));
@@ -253,11 +297,46 @@ impl BuildRecoveryTreesCmd {
     }
 }
 
+/// Returns the height at which the Sapling pool is frozen on `network`, if there is one.
+fn sapling_freeze(config: &ZakuradConfig, network: &Network) -> Result<Option<Height>> {
+    // The heights in the config are for the network in the config.
+    let freezes = if *network == config.network.network {
+        config.consensus.shielded_pool_freezes(network)?
+    } else {
+        ShieldedPoolFreezes::builtin(network)
+    };
+
+    Ok(freezes
+        .get(ShieldedPool::Sapling)
+        .map(|freeze| freeze.height))
+}
+
 /// Reads a file, or returns `None` if it does not exist.
 fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).wrap_err("can't read the snapshot"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The configured freeze heights are only for the configured network.
+    #[test]
+    fn another_network_does_not_use_the_configured_freeze_heights() {
+        let _init_guard = zakura_test::init();
+        let testnet = Network::new_default_testnet();
+        let freeze = Height(testnet.checkpoint_list().max_height().0 + 1_000);
+        let mut config = ZakuradConfig::default();
+        config.network.network = testnet.clone();
+        config.consensus.shielded_pool_freeze_heights.sapling = Some(freeze);
+
+        for (network, expected) in [(testnet, Some(freeze)), (Network::Mainnet, None)] {
+            let found = sapling_freeze(&config, &network).expect("the heights are valid");
+            assert_eq!(found, expected, "{network}");
+        }
     }
 }

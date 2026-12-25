@@ -136,6 +136,13 @@ impl VctFastSyncedChain {
     /// The chain is deterministic: proptest's fixed-seed runner draws it once, so a failure
     /// reproduces rather than depending on the case a property test happened to pick.
     pub fn generate() -> Self {
+        // Four blocks past NU5 so the handoff, its successor witness, and a probe height below
+        // the handoff all have Orchard commitments to derive.
+        Self::generate_past_nu5(4)
+    }
+
+    /// Like [`Self::generate`], with this many blocks after the activation of NU5.
+    pub fn generate_past_nu5(blocks_past_nu5: u32) -> Self {
         let network = ParametersBuilder::default()
             .with_activation_heights(ConfiguredActivationHeights {
                 before_overwinter: Some(1),
@@ -165,10 +172,8 @@ impl VctFastSyncedChain {
             .activation_height(&network)
             .expect("Heartwood activation height is configured");
 
-        // Four blocks past NU5 so the handoff, its successor witness, and a probe height below
-        // the handoff all have Orchard commitments to derive.
-        let block_count =
-            usize::try_from(nu5_height.0 + 4).expect("the fixture activation height fits in usize");
+        let block_count = usize::try_from(nu5_height.0 + blocks_past_nu5)
+            .expect("the fixture activation height fits in usize");
         let blocks = generate_valid_commitment_chain(&network, block_count);
         let handoff = Height(
             u32::try_from(blocks.len() - 1).expect("the fixture chain is shorter than Height::MAX"),

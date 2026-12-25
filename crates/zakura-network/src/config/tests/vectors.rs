@@ -2036,6 +2036,21 @@ fn only_regtest_accepts_a_recovery_activation_height() {
     );
 }
 
+/// The hardcoded recovery trees are part of the source, so no config can set them.
+#[test]
+fn no_config_sets_the_recovery_trees() {
+    for network in [
+        "network = 'Regtest'\n[testnet_parameters]\nrecovery_trees = {}",
+        "[network]\nregtest = true\n[network.params]\nrecovery_trees = {}",
+        "[network]\nnetwork_name = 'Other'\nrecovery_trees = {}",
+    ] {
+        let error = toml::from_str::<Config>(network)
+            .expect_err("the key is unknown")
+            .to_string();
+        assert!(error.contains("recovery_trees"), "{error}");
+    }
+}
+
 #[test]
 fn configured_network_rejects_an_oversized_omitted_nsm_seed() {
     let network = testnet::Parameters::build()

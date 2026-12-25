@@ -16,7 +16,7 @@ use zakura_state::{Config, FinalizedState, RecoverySectionLevel, RecoveryTreeBui
 
 use super::*;
 
-mod wallet_paths;
+pub(super) mod wallet_paths;
 
 use wallet_paths::{
     checked_path, CompactAction, CompactBlock, CompactOutput, PathBuilder, TreeSizes,
@@ -143,15 +143,15 @@ async fn rebuilt_paths_recover_notes() {
 }
 
 /// A note of the wallet, with its place in the recovery tree.
-struct LocatedNote {
+pub(super) struct LocatedNote {
     note: WalletNote,
-    position: u32,
-    leaf: Leaf,
+    pub(super) position: u32,
+    pub(super) leaf: Leaf,
 }
 
 impl LocatedNote {
     /// Finds the first of `notes` in the block at `height`.
-    fn find(notes: &[WalletNote], chain: &[CompactBlock], height: Height) -> Self {
+    pub(super) fn find(notes: &[WalletNote], chain: &[CompactBlock], height: Height) -> Self {
         let note = notes
             .iter()
             .find(|note| note.height == height)
@@ -170,9 +170,9 @@ impl LocatedNote {
         }
     }
 
-    /// Returns the note as an input for a proof, with the `path` that the wallet rebuilt for the tree at
+    /// Returns the note as an input for a proof, with the `path` that the wallet has for the tree at
     /// the end of the block at `height`. Checks that the node has the same path.
-    async fn input(
+    pub(super) async fn input(
         &self,
         node: &RunningNode,
         height: Height,
@@ -245,7 +245,7 @@ async fn node_section_roots(
 }
 
 /// Returns the Ironwood tree at the end of the block at `height`, as the node reports it.
-async fn trusted_tree(node: &RunningNode, height: Height) -> TreeState {
+pub(super) async fn trusted_tree(node: &RunningNode, height: Height) -> TreeState {
     let response = node.recovery_trees(height).await;
     let hash = |value: &Value| -> [u8; 32] {
         hex::decode(value.as_str().expect("the hash is text"))
@@ -267,7 +267,7 @@ async fn trusted_tree(node: &RunningNode, height: Height) -> TreeState {
 }
 
 /// Returns every block of `node` after genesis as a compact block.
-async fn compact_blocks(node: &RunningNode) -> Vec<CompactBlock> {
+pub(super) async fn compact_blocks(node: &RunningNode) -> Vec<CompactBlock> {
     let mut chain = Vec::new();
     for (block, height) in node.blocks().await.iter().zip(1..) {
         let response = node.call("getblock", json!([height.to_string(), 1])).await;

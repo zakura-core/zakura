@@ -2,7 +2,8 @@
 //!
 //! The wallet side uses Zakura Common, and gets everything about the chain from the RPCs of the node.
 //! The tests in `section_roots` are different: their wallet side also reads a section roots file that the
-//! test makes, and the Sapling and Orchard ones start no node.
+//! test makes, and the Sapling and Orchard ones start no node. In the test in `recovery_witness`, the wallet
+//! gets its paths from a server with encrypted queries.
 //!
 //! The node side verifies the proof with Common, and checks the anchor and the nullifiers against the
 //! state that the node leaves behind.
@@ -69,6 +70,8 @@ use zakura_node_services::rpc_client::RpcRequestClient;
 use zakura_state::{ReadRequest, ReadStateService, RecoverySpend, RecoverySpendError};
 use zakurad::config::ZakuradConfig;
 
+#[path = "regtest/recovery_witness.rs"]
+mod recovery_witness;
 #[path = "regtest/section_roots.rs"]
 mod section_roots;
 

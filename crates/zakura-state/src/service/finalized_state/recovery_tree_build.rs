@@ -31,6 +31,11 @@ use crate::service::finalized_state::{
     ZakuraDb,
 };
 
+mod sections;
+
+use sections::{encode_file, root_of_sections, PoolSections};
+pub use sections::{RecoverySectionLevel, RecoverySectionLevelError, RecoverySectionRoot};
+
 /// An error from building recovery trees.
 #[derive(Debug, Error)]
 pub enum RecoveryTreeBuildError {
@@ -155,6 +160,30 @@ pub enum RecoveryTreeBuildError {
         expected: Option<Height>,
     },
 
+    /// The section roots in a snapshot don't have the root of its tree, or end at impossible blocks.
+    #[error("the {0} section roots in the snapshot do not fit the {0} tree in it")]
+    SnapshotSectionRoots(ShieldedPool),
+
+    /// The section roots can't be recorded, because the trees already have blocks.
+    #[error(
+        "the trees already hold blocks whose section roots were not recorded: start again without \
+         the snapshot"
+    )]
+    SectionRootsNotRecorded,
+
+    /// The section roots were recorded for sections of another size.
+    #[error("the build records section roots at level {}, not {}", recorded.get(), requested.get())]
+    SectionLevel {
+        /// The level of the recorded roots.
+        recorded: RecoverySectionLevel,
+        /// The requested level.
+        requested: RecoverySectionLevel,
+    },
+
+    /// A section roots file has to name its network.
+    #[error("can't record section roots for a network with an empty name")]
+    UnnamedNetwork,
+
     /// The saved leaf and path do not match the saved recovery tree.
     #[error("the saved note or path does not match the {0} recovery tree")]
     SnapshotWitness(ShieldedPool),
@@ -216,6 +245,9 @@ pub struct RecoveryTreeSnapshot {
     /// The hash of that block, in the byte order that block explorers show.
     #[serde(with = "hex_hash")]
     pub hash: block::Hash,
+    /// The size of the sections whose roots the trees have, if they were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_level: Option<RecoverySectionLevel>,
     /// The Sapling tree, if it was built.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sapling: Option<SavedRecoveryTree>,
@@ -246,6 +278,9 @@ pub struct SavedRecoveryTree {
     /// The encoded tree.
     #[serde(serialize_with = "serialize_hex", deserialize_with = "deserialize_hex")]
     pub tree: Vec<u8>,
+    /// The roots of the full sections of the tree, if they were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_roots: Vec<RecoverySectionRoot>,
 }
 
 /// Writes a block hash as hex, in display order.
@@ -350,6 +385,8 @@ struct PoolBuild<P: RecoveryPool, const DEPTH: u8> {
     /// The blocks whose notes belong in the tree.
     blocks: Range<Height>,
     tree: RecoveryTree<P, DEPTH>,
+    /// The roots of the full sections of the tree, if the builder records them.
+    full_sections: Vec<RecoverySectionRoot>,
     /// The selected note and its path, from the block that creates it.
     witness: Option<(P::Leaf, RecoveryWitness<P, DEPTH>)>,
     notes_added: u64,
@@ -367,6 +404,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             blocks: recovery_tree_blocks_until_freeze(network, P::POOL, sapling_freeze)
                 .unwrap_or(Height::MIN..Height::MIN),
             tree,
+            full_sections: Vec::new(),
             witness: None,
             notes_added: 0,
             hashing_time: Duration::ZERO,
@@ -378,6 +416,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         network: &Network,
         sapling_freeze: Option<Height>,
         height: Height,
+        section_level: Option<RecoverySectionLevel>,
         saved: &SavedRecoveryTree,
     ) -> Result<Self, RecoveryTreeBuildError> {
         let tree = RecoveryTree::from_bytes(&saved.tree).map_err(|source| {
@@ -386,7 +425,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
                 source,
             }
         })?;
-        let build = Self::new(network, sapling_freeze, tree);
+        let mut build = Self::new(network, sapling_freeze, tree);
         let expected = last_block(&build.blocks, height);
         if saved.last_height != expected {
             return Err(RecoveryTreeBuildError::SnapshotLastBlock {
@@ -395,7 +434,81 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
                 expected,
             });
         }
+        build.full_sections = saved.section_roots.clone();
+        if !build.has_valid_sections(section_level, expected) {
+            return Err(RecoveryTreeBuildError::SnapshotSectionRoots(P::POOL));
+        }
         Ok(build)
+    }
+
+    /// Returns whether the full sections are the ones of the tree, which ends with the block at
+    /// `last`. Their roots are compared with the tree, but nothing in the tree has the end heights, so
+    /// this only checks that those are possible.
+    fn has_valid_sections(
+        &self,
+        section_level: Option<RecoverySectionLevel>,
+        last: Option<Height>,
+    ) -> bool {
+        let (Some(level), Some(last)) = (section_level, last) else {
+            return self.full_sections.is_empty();
+        };
+        let count = u64::try_from(self.full_sections.len());
+        let ends: Vec<_> = self
+            .full_sections
+            .iter()
+            .map(|end| end.end_height)
+            .collect();
+
+        count == Ok(self.tree.size() / level.notes())
+            && ends.is_sorted()
+            && ends
+                .iter()
+                .all(|end| self.blocks.contains(end) && *end <= last)
+            && root_of_sections::<P, DEPTH>(level, &self.sections(level, last))
+                == self.tree.root().map(|root| root.to_bytes())
+    }
+
+    /// Returns every section of the tree, which ends with the block at `last`. The last section can
+    /// have room for more notes.
+    fn sections(&self, level: RecoverySectionLevel, last: Height) -> Vec<RecoverySectionRoot> {
+        let mut sections = self.full_sections.clone();
+        if !self.tree.size().is_multiple_of(level.notes()) {
+            sections.extend(self.last_section(level, last));
+        }
+        sections
+    }
+
+    /// Returns the section that holds the last note, if there is one, with this `end_height`.
+    fn last_section(
+        &self,
+        level: RecoverySectionLevel,
+        end_height: Height,
+    ) -> Option<RecoverySectionRoot> {
+        let root = self.tree.last_subtree_root(level.get())?.to_bytes();
+        Some(RecoverySectionRoot { root, end_height })
+    }
+
+    /// Returns what a section roots file has for this pool if the build ended with the block at
+    /// `height`, or `None` if the tree has no notes.
+    fn pool_sections(
+        &self,
+        db: &ZakuraDb,
+        level: RecoverySectionLevel,
+        height: Height,
+    ) -> Result<Option<PoolSections>, RecoveryTreeBuildError> {
+        let (Some(root), Some((last, hash))) = (self.tree.root(), self.last_block(db, height)?)
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(PoolSections {
+            pool: P::POOL,
+            height: last,
+            hash,
+            notes: self.tree.size(),
+            root: root.to_bytes(),
+            sections: self.sections(level, last),
+        }))
     }
 
     /// Saves the tree for a snapshot at `height`.
@@ -403,6 +516,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         SavedRecoveryTree {
             last_height: last_block(&self.blocks, height),
             tree: self.tree.to_bytes(),
+            section_roots: self.full_sections.clone(),
         }
     }
 
@@ -421,12 +535,14 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
     }
 
     /// Adds the notes that `transaction`, in the block at `height`, creates in this pool, unless the
-    /// block does not belong in the tree.
+    /// block does not belong in the tree. Records the roots of the sections that they fill, if there
+    /// is a `section_level`.
     fn append(
         &mut self,
         height: Height,
         transaction: &Transaction,
         target: Option<(ShieldedPool, u64)>,
+        section_level: Option<RecoverySectionLevel>,
     ) -> Result<(), RecoveryTreeBlockError> {
         if !self.blocks.contains(&height) {
             return Ok(());
@@ -442,7 +558,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             .filter(|index| *index < leaves.len());
         let (before, after) = leaves.split_at(followed.map_or(0, |index| index + 1));
 
-        self.append_leaves(height, before)?;
+        self.append_leaves(height, before, section_level)?;
         if let Some(leaf) = before.last() {
             let witness = self
                 .tree
@@ -451,7 +567,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             self.witness = Some((*leaf, witness));
         }
 
-        self.append_leaves(height, after)?;
+        self.append_leaves(height, after, section_level)?;
         if let Some((_, witness)) = &mut self.witness {
             witness.append(after);
         }
@@ -463,16 +579,33 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
     fn append_leaves(
         &mut self,
         height: Height,
-        leaves: &[P::Leaf],
+        mut leaves: &[P::Leaf],
+        section_level: Option<RecoverySectionLevel>,
     ) -> Result<(), RecoveryTreeBlockError> {
-        self.notes_added +=
-            self.tree
-                .append(leaves)
-                .map_err(|source| RecoveryTreeBlockError::Append {
-                    pool: P::POOL,
-                    height,
-                    source,
-                })?;
+        while !leaves.is_empty() {
+            // Split after the last note of a section, so that the tree ends with it when its root is
+            // computed.
+            let room = section_level.map(|level| level.notes() - self.tree.size() % level.notes());
+            let batch;
+            (batch, leaves) = room
+                .and_then(|room| usize::try_from(room).ok())
+                .and_then(|room| leaves.split_at_checked(room))
+                .unwrap_or((leaves, &[]));
+
+            self.notes_added +=
+                self.tree
+                    .append(batch)
+                    .map_err(|source| RecoveryTreeBlockError::Append {
+                        pool: P::POOL,
+                        height,
+                        source,
+                    })?;
+            if let Some(level) = section_level {
+                if self.tree.size().is_multiple_of(level.notes()) {
+                    self.full_sections.extend(self.last_section(level, height));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -557,6 +690,8 @@ pub struct RecoveryTreeBuilder {
     target: Option<(ShieldedPool, u64)>,
     /// The next block to add.
     next_height: Height,
+    /// The size of the sections whose roots are recorded, if they are.
+    section_level: Option<RecoverySectionLevel>,
     sapling: Option<PoolBuild<Sapling, CLOSED_POOL_DEPTH>>,
     orchard: Option<PoolBuild<Orchard, CLOSED_POOL_DEPTH>>,
     ironwood: Option<PoolBuild<Ironwood, IRONWOOD_DEPTH>>,
@@ -581,6 +716,7 @@ impl RecoveryTreeBuilder {
             db,
             target: None,
             next_height,
+            section_level: None,
             sapling: selected(ShieldedPool::Sapling)
                 .then(|| PoolBuild::new(&network, sapling_freeze, RecoveryTree::default())),
             orchard: selected(ShieldedPool::Orchard)
@@ -594,6 +730,8 @@ impl RecoveryTreeBuilder {
     ///
     /// Like [`Self::reports`], this checks the note counts where it can, so that a wrong snapshot
     /// is refused before the build adds to it.
+    ///
+    /// If the snapshot has section roots, the build goes on recording them.
     pub fn resume(
         db: ZakuraDb,
         snapshot: &RecoveryTreeSnapshot,
@@ -619,27 +757,30 @@ impl RecoveryTreeBuilder {
             });
         }
 
+        let level = snapshot.section_level;
+        let height = snapshot.height;
         let mut builder = Self {
             db,
             target: snapshot
                 .witness
                 .as_ref()
                 .map(|saved| (saved.pool, saved.position)),
-            next_height: Height(snapshot.height.0 + 1),
+            next_height: Height(height.0 + 1),
+            section_level: level,
             sapling: snapshot
                 .sapling
                 .as_ref()
-                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, height, level, saved))
                 .transpose()?,
             orchard: snapshot
                 .orchard
                 .as_ref()
-                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, height, level, saved))
                 .transpose()?,
             ironwood: snapshot
                 .ironwood
                 .as_ref()
-                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, height, level, saved))
                 .transpose()?,
         };
         if builder.pools().is_empty() {
@@ -700,6 +841,38 @@ impl RecoveryTreeBuilder {
         Ok(())
     }
 
+    /// Records the roots of the sections with this `level`, so that [`Self::section_roots_file`]
+    /// returns them.
+    ///
+    /// This has to start before the first block is added, because the trees can't give older roots.
+    /// It does nothing if the builder resumed from a snapshot that has section roots with this level.
+    pub fn record_section_roots(
+        &mut self,
+        level: RecoverySectionLevel,
+    ) -> Result<(), RecoveryTreeBuildError> {
+        match self.section_level {
+            Some(recorded) if recorded == level => return Ok(()),
+            Some(recorded) => {
+                return Err(RecoveryTreeBuildError::SectionLevel {
+                    recorded,
+                    requested: level,
+                })
+            }
+            None => {}
+        }
+
+        let network = self.db.network();
+        if network.to_string().is_empty() {
+            return Err(RecoveryTreeBuildError::UnnamedNetwork);
+        }
+        let first = first_activation(&network, &self.pools());
+        if first.is_some_and(|first| first < self.next_height) {
+            return Err(RecoveryTreeBuildError::SectionRootsNotRecorded);
+        }
+        self.section_level = Some(level);
+        Ok(())
+    }
+
     /// Returns the next block that the build needs.
     pub fn next_height(&self) -> Height {
         self.next_height
@@ -751,13 +924,13 @@ impl RecoveryTreeBuilder {
             let (height, transactions) = block?;
             for transaction in &transactions {
                 if let Some(sapling) = &mut self.sapling {
-                    sapling.append(height, transaction, self.target)?;
+                    sapling.append(height, transaction, self.target, self.section_level)?;
                 }
                 if let Some(orchard) = &mut self.orchard {
-                    orchard.append(height, transaction, self.target)?;
+                    orchard.append(height, transaction, self.target, self.section_level)?;
                 }
                 if let Some(ironwood) = &mut self.ironwood {
-                    ironwood.append(height, transaction, self.target)?;
+                    ironwood.append(height, transaction, self.target, self.section_level)?;
                 }
             }
             self.next_height = Height(height.0 + 1);
@@ -813,6 +986,7 @@ impl RecoveryTreeBuilder {
             network: self.db.network().to_string(),
             height,
             hash,
+            section_level: self.section_level,
             sapling: self.sapling.as_ref().map(|build| build.save(height)),
             orchard: self.orchard.as_ref().map(|build| build.save(height)),
             ironwood: self.ironwood.as_ref().map(|build| build.save(height)),
@@ -839,6 +1013,34 @@ impl RecoveryTreeBuilder {
         let ironwood = ironwood.map(|build| build.report(&self.db, height));
 
         [sapling, orchard, ironwood].into_iter().flatten().collect()
+    }
+
+    /// Returns the contents of a section roots file for the trees, or `None` if the section roots were
+    /// not recorded.
+    ///
+    /// The file is for wallets, see `docs/design/pq-recovery-trees.md`. It has every section of every
+    /// tree that has notes.
+    pub fn section_roots_file(&self) -> Result<Option<Vec<u8>>, RecoveryTreeBuildError> {
+        let (Some(level), Some(height)) = (self.section_level, self.next_height.0.checked_sub(1))
+        else {
+            return Ok(None);
+        };
+        let height = Height(height);
+        let db = &self.db;
+
+        let sapling = self.sapling.as_ref();
+        let sapling = sapling.map(|build| build.pool_sections(db, level, height));
+        let orchard = self.orchard.as_ref();
+        let orchard = orchard.map(|build| build.pool_sections(db, level, height));
+        let ironwood = self.ironwood.as_ref();
+        let ironwood = ironwood.map(|build| build.pool_sections(db, level, height));
+
+        let pools: Vec<_> = [sapling, orchard, ironwood]
+            .into_iter()
+            .flatten()
+            .filter_map(Result::transpose)
+            .collect::<Result<_, _>>()?;
+        Ok(Some(encode_file(&db.network().to_string(), level, &pools)))
     }
 
     /// Returns the values that a release can hardcode for this network, as far as they are built.

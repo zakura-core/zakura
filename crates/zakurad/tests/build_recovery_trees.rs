@@ -14,10 +14,9 @@ use zakura_chain::{
         testnet::ConfiguredCheckpoints, HardcodedRecoveryTrees, RecoveryFrontier, RecoveryRoot,
     },
     recovery_tree::{
-        Node, Orchard, RecoveryPool, RecoveryTree, Sapling, CLOSED_POOL_DEPTH,
+        Node, Orchard, RecoveryPool, RecoveryTree, Sapling, SaplingRecoveryTree, CLOSED_POOL_DEPTH,
         RECOVERY_TREE_CONSTRUCTION,
     },
-    shielded_pool::ShieldedPool,
 };
 use zakura_state::{Config, VctFastSyncedChain, VctFastSyncedNode};
 use zakurad::config::ZakuradConfig;
@@ -229,7 +228,7 @@ fn prints_the_values_for_a_release() {
     let orchard = tree_from_blocks::<Orchard>(&fixture.chain, tip);
     let hash = |height| fixture.chain.block(height).hash();
     let expected = HardcodedRecoveryTrees {
-        sapling: Some(RecoveryRoot::new(tip, hash(tip), &sapling)),
+        sapling: None,
         orchard: Some(RecoveryFrontier::new(tip, hash(tip), &orchard)),
         // Ironwood is not active yet.
         ..HardcodedRecoveryTrees::NONE
@@ -239,30 +238,31 @@ fn prints_the_values_for_a_release() {
         "no notes to test with"
     );
     assert_eq!(parse_constants(constants), expected);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the command prints JSON");
+    assert_eq!(
+        trees(&report)[0].1,
+        hex::encode(sapling.root().expect("Sapling has notes").to_bytes())
+    );
 
-    // Sapling has no final root before the last block, without a freeze, or if the chain did not follow
-    // the freeze.
+    // A pending freeze caps the Sapling report even when later blocks use Sapling.
     let ignored_freeze = Height(37);
     let ignores_freeze = Fixture::with_chain(
         VctFastSyncedChain::generate_past_nu5(12),
         Some(ignored_freeze),
     );
-    let used = (ignored_freeze.0..=ignores_freeze.chain.handoff_height().0)
-        .find(|height| {
-            let block = ignores_freeze.chain.block(Height(*height));
-            let mut transactions = block.transactions.iter();
-            transactions.any(|transaction| transaction.uses_shielded_pool(ShieldedPool::Sapling))
-        })
-        .expect("the chain uses Sapling after the freeze");
-    let used = format!("block {used} has a Sapling spend or output");
+    let capped = ignores_freeze.build(&[]);
+    assert_eq!(capped["height"], tip.0);
+    assert_eq!(capped["trees"][0]["last_height"], ignored_freeze.0 - 1);
+    assert_eq!(capped["trees"][1]["last_height"], tip.0);
+    let pending = "only final at height 1037";
     for (fixture, args, reason) in [
         (
             &fixture,
             &["--to", "35"][..],
             "the build ended at height 35",
         ),
-        (&ignores_freeze, &[], &used),
-        (&ignores_freeze, &["--to", "36"], &used),
+        (&ignores_freeze, &[], pending),
+        (&ignores_freeze, &["--to", "36"], pending),
         (&Fixture::new(), &[], "no height is set"),
     ] {
         let output = fixture.run(args);
@@ -292,7 +292,7 @@ fn tree_from_blocks<P: RecoveryPool>(
     tree
 }
 
-/// Reads printed constants with a Sapling root, an Orchard frontier and no Ironwood frontier. Checks
+/// Reads printed constants with only an Orchard frontier. Checks
 /// that nothing but the numbers differs from what belongs in the source.
 fn parse_constants(text: &str) -> HardcodedRecoveryTrees {
     let code: String = text
@@ -316,7 +316,6 @@ fn parse_constants(text: &str) -> HardcodedRecoveryTrees {
         .expect("the numbers are valid");
     let mut numbers = numbers.into_iter().peekable();
 
-    let sapling = parse_root(&mut numbers);
     let end = parse_root(&mut numbers);
     let mut hashes = Vec::new();
     while numbers.peek().is_some() {
@@ -340,15 +339,13 @@ fn parse_constants(text: &str) -> HardcodedRecoveryTrees {
     assert_eq!(
         code,
         format!(
-            "HardcodedRecoveryTrees{{sapling:Some({}),orchard:Some(RecoveryFrontier{{end:{},\
+            "HardcodedRecoveryTrees{{sapling:None,orchard:Some(RecoveryFrontier{{end:{},\
              hashes:Cow::Borrowed(&[{frontier}]),}}),ironwood:None,}}",
-            root(&sapling),
             root(&end)
         )
     );
 
     HardcodedRecoveryTrees {
-        sapling: Some(sapling),
         orchard: Some(RecoveryFrontier {
             end,
             hashes: hashes.into(),
@@ -788,6 +785,18 @@ fn refuses_requests_that_it_cannot_answer() {
     let part = fixture.build(&["--pools", "sapling", "--to", "34", "--snapshot", snapshot]);
     assert_ne!(part["trees"][0]["notes"], 0, "no notes to test with");
     let saved = std::fs::read(snapshot).expect("the snapshot was saved");
+
+    let impossible = format!("sapling:{}", SaplingRecoveryTree::CAPACITY);
+    let error = fixture.fail(&["--witness", &impossible, "--snapshot", snapshot]);
+    assert_eq!(
+        std::fs::read(snapshot).expect("the snapshot is still there"),
+        saved,
+        "an impossible position must not change the saved build"
+    );
+    assert!(
+        error.contains("outside the sapling recovery tree"),
+        "{error}"
+    );
 
     let unused = fixture.dir.path().join("unused.json");
     let error = fixture.fail(&[

@@ -86,13 +86,16 @@ impl<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8> ChainRecoveryTrees<P, DEPTH>
             tree.clone()
         };
 
-        let mut tree = RecoveryTree::clone(&previous);
         let leaves: Vec<_> = block.transactions().flat_map(P::leaves).collect();
+        if leaves.is_empty() {
+            self.by_height.insert(height, previous);
+            return;
+        }
+
+        let mut tree = RecoveryTree::clone(&previous);
         match tree.append(&leaves) {
-            Ok(added) => {
-                // Blocks without notes share the tree of the block before them.
-                let tree = if added > 0 { Arc::new(tree) } else { previous };
-                self.by_height.insert(height, tree);
+            Ok(_) => {
+                self.by_height.insert(height, Arc::new(tree));
             }
             // The chain goes on without the tree, which never affects whether a block is valid.
             Err(error) => tracing::error!(
@@ -106,6 +109,9 @@ impl<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8> ChainRecoveryTrees<P, DEPTH>
 
     /// Removes the tree of a block that leaves the chain at `position`.
     pub(super) fn remove(&mut self, position: RevertPosition, height: Height) {
+        if self.blocks.is_none() {
+            return;
+        }
         match position {
             // This also removes the tree of the finalized tip that the chain started from.
             RevertPosition::Root => self.by_height.remove_through(height),
@@ -118,7 +124,7 @@ impl<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8> ChainRecoveryTrees<P, DEPTH>
     /// Returns whether a chain that starts with the block at `root` should have the tree after that
     /// block, but does not, because the finalized chain did not have its tree when that block was
     /// pushed.
-    pub(in crate::service) fn lacks_trees(&self, root: Height) -> bool {
+    fn lacks_trees(&self, root: Height) -> bool {
         self.blocks
             .as_ref()
             .is_some_and(|blocks| blocks.contains(&root))
@@ -130,16 +136,17 @@ impl<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8> ChainRecoveryTrees<P, DEPTH>
     fn fill(
         &mut self,
         parent: Height,
-        parent_tree: RecoveryTree<P, DEPTH>,
+        parent_tree: Arc<RecoveryTree<P, DEPTH>>,
         blocks: &HeightMap<Arc<ContextuallyVerifiedBlock>>,
     ) {
-        self.by_height.insert(parent, Arc::new(parent_tree));
+        self.by_height.insert(parent, parent_tree);
         for (height, block) in blocks.range(..) {
             self.add_block(*height, &block.block);
         }
     }
 
     /// Returns the tree after the block at `height`, if this has it.
+    #[cfg(test)]
     pub(in crate::service) fn tree(&self, height: Height) -> Option<&Arc<RecoveryTree<P, DEPTH>>> {
         self.by_height.get(&height)
     }
@@ -212,7 +219,7 @@ impl Chain {
     /// block.
     pub(in crate::service) fn fill_recovery_trees<P: ChainRecoveryPool<DEPTH>, const DEPTH: u8>(
         &mut self,
-        finalized_tree: RecoveryTree<P, DEPTH>,
+        finalized_tree: Arc<RecoveryTree<P, DEPTH>>,
     ) {
         let parent = self
             .non_finalized_root_height()

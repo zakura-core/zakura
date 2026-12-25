@@ -104,7 +104,7 @@ jobs:
           # The binary version check reads earlier release tags, including maintenance releases.
           fetch-depth: 0
 
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           # This job compiles the release tag with a current stable toolchain, so
@@ -212,7 +212,7 @@ jobs:
           # The binary version check reads earlier release tags, including maintenance releases.
           fetch-depth: 0
 
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           # This job packages crates with --no-verify but never compiles them,
@@ -315,7 +315,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           # The published tag is compiled with a current stable toolchain, so

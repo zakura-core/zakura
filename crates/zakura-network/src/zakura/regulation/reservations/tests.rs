@@ -477,7 +477,7 @@ fn a_full_pool_waits_without_lost_or_spurious_wakeups() {
     let waker = Waker::from(wakes.clone());
     let mut context = Context::from_waker(&waker);
     let mut first = Box::pin(pool.entry());
-    let mut second = Box::pin(pool.entry());
+    let mut second = std::pin::pin!(pool.entry());
     assert!(first.as_mut().poll(&mut context).is_pending());
     assert!(second.as_mut().poll(&mut context).is_pending());
     // Waiting allocates nothing.

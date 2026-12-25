@@ -13,12 +13,12 @@ const OPAQUE_PAYLOAD: BundleKind = BundleKind::Ironwood(IronwoodVariant::OpaqueP
 static SHIELDING_AT_NU9: LazyLock<Signed> =
     LazyLock::new(|| build_ironwood_shielding_at(network_with_nu9(), NU9_HEIGHT));
 
-/// `tx` with one 1,120-byte opaque payload per Ironwood action and the branch ID of
+/// `tx` with one 1,600-byte opaque payload per Ironwood action and the branch ID of
 /// `network_upgrade`, after a round trip through its encoding, as a peer sends it.
 ///
 /// The payloads change the transaction's digests, so its signatures no longer verify.
 fn carrying_opaque_payloads(tx: &Transaction, network_upgrade: NetworkUpgrade) -> Transaction {
-    carrying_payloads(tx, network_upgrade, 1120)
+    carrying_payloads(tx, network_upgrade, 1600)
 }
 
 fn carrying_payloads(tx: &Transaction, network_upgrade: NetworkUpgrade, len: usize) -> Transaction {
@@ -138,9 +138,8 @@ fn verifier_checks_the_opaque_payload_variant_against_nu9() {
 
 async fn assert_inactive(network: &Network, height: Height) {
     let base = &*SHIELDING_TO_IRONWOOD;
-    // An empty payload still selects variant 2. Use the correct branch ID
-    // so a branch mismatch cannot hide an early activation.
-    for len in [0, 1120] {
+    {
+        let len = 1600;
         let tx = carrying_payloads(&base.tx, NetworkUpgrade::Nu8, len);
         assert_eq!(
             verify_in_block_on(network, tx.clone(), known_utxos(base), height).await,
@@ -242,8 +241,9 @@ fn coinbase_with_ironwood(opaque_payloads: bool) -> Transaction {
     let mut bundle =
         super::super::ironwood_shielded_data(0, zakura_chain::orchard::Flags::ENABLE_OUTPUTS);
     if opaque_payloads {
-        let payloads = ironwood::OpaquePayloads::from_payloads(vec![[0xd1]; bundle.actions.len()])
-            .expect("the fixture has an action");
+        let payloads =
+            ironwood::OpaquePayloads::from_payloads(vec![[0xd1; 1600]; bundle.actions.len()])
+                .expect("the fixture has an action");
         bundle = bundle
             .with_opaque_payloads(payloads)
             .expect("there is one payload per action");
@@ -262,7 +262,7 @@ fn coinbase_with_ironwood(opaque_payloads: bool) -> Transaction {
 }
 
 #[test]
-fn coinbase_checks_and_relay_policy_are_independent() {
+fn coinbase_checks_accept_both_ironwood_variants() {
     for opaque_payloads in [false, true] {
         let tx = coinbase_with_ironwood(opaque_payloads);
         assert_eq!(check::coinbase_tx_no_prevout_joinsplit_spend(&tx), Ok(()));
@@ -270,19 +270,5 @@ fn coinbase_checks_and_relay_policy_are_independent() {
             zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu9),
             Ok(())
         );
-    }
-    let base = &SHIELDING_AT_NU9.tx;
-    assert_eq!(check::mempool_standard_ironwood_payloads(base), Ok(()));
-    for len in [0, 1, 1088, 1119, 1120, 1121, 2048] {
-        let tx = carrying_payloads(base, NetworkUpgrade::Nu9, len);
-        assert_eq!(
-            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu9),
-            Ok(())
-        );
-        let expected = match len {
-            0 | 1120 => Ok(()),
-            _ => Err(TransactionError::NonStandardIronwoodPayload { len }),
-        };
-        assert_eq!(check::mempool_standard_ironwood_payloads(&tx), expected);
     }
 }

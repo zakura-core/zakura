@@ -45,8 +45,7 @@ pub enum IronwoodVariant {
     /// Variant 0: the actions and flags.
     #[default]
     Base,
-    /// Variant 2: variant 0's effecting data followed by one entry length, `opaquePayloadLen`,
-    /// and one opaque payload of that length per action, in action order.
+    /// Variant 2 appends one 1,600-byte payload per Action in Action order.
     ///
     /// The number 2 is a prototype placeholder: variant 1 is provisionally ZIP 231's, and
     /// neither is assigned in ZIP 248 yet.

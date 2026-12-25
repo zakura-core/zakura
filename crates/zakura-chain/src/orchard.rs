@@ -23,5 +23,5 @@ pub use commitment::ValueCommitment;
 pub use note::{EncryptedNote, Nullifier, WrappedNoteKey};
 pub use shielded_data::{
     AuthorizedAction, Flags, OpaquePayloadError, OpaquePayloads, PayloadCountMismatch,
-    ShieldedData, MAX_OPAQUE_PAYLOAD_LEN,
+    ShieldedData, OPAQUE_PAYLOAD_LEN,
 };

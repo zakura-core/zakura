@@ -300,7 +300,7 @@ fn a_lagging_secondary_reads_static_files_when_tx_by_loc_fails() {
     // A scan by block also finds every block whole.
     let scanned: Vec<_> = stored_blocks(&secondary, Height(0)..Height(STATIC_FILE_MOVE_THRESHOLD))
         .flat_map(|block| block.expect("every block is stored").1)
-        .map(|transaction| transaction.hash())
+        .map(|row| zakura_chain::transaction::Transaction::from_bytes(row.raw_bytes()).hash())
         .collect();
     assert_eq!(scanned, expected);
 }

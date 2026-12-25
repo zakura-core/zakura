@@ -9,6 +9,7 @@ use crate::{
     parameters::{Network, NetworkUpgrade::Nu6_3},
     sapling::OutputInTransactionV4,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
+    shielded_pool::ShieldedPool,
     transaction::{arbitrary::v5_transactions, LockTime},
 };
 
@@ -130,6 +131,77 @@ fn test_blocks() -> impl Iterator<Item = Block> {
             })
             .collect::<Vec<Block>>()
     })
+}
+
+/// Compare bytes, including ordering and duplicates, against the full transaction decoder.
+fn check_recovery_read(transaction: &Transaction) {
+    let bytes = transaction
+        .zcash_serialize_to_vec()
+        .expect("a vector is writable");
+    let mut actual = RecoveryLeaves::default();
+    actual
+        .read_transaction(&bytes, &ShieldedPool::ALL)
+        .expect("valid stored transaction");
+    assert_eq!(
+        actual.sapling,
+        Sapling::leaves(transaction).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        actual.orchard,
+        Orchard::leaves(transaction).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        actual.ironwood,
+        Ironwood::leaves(transaction).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn recovery_reader_matches_transaction_leaves() {
+    let _init_guard = zakura_test::init();
+    for block in test_blocks() {
+        for transaction in block.transactions {
+            check_recovery_read(&transaction);
+        }
+    }
+}
+
+#[test]
+fn recovery_reader_checks_unselected_bundles_before_appending() {
+    let _init_guard = zakura_test::init();
+    let bundle = Network::iter()
+        .flat_map(|network| v5_transactions(network.block_iter()))
+        .find_map(|tx| tx.orchard_shielded_data().cloned())
+        .expect("a test transaction contains Orchard actions");
+    let tx = Transaction::V6 {
+        network_upgrade: Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: crate::block::Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: Some(Box::new(bundle.clone())),
+        ironwood_shielded_data: Some(bundle),
+    };
+    check_recovery_read(&tx);
+    let mut bytes = tx.zcash_serialize_to_vec().expect("a vector is writable");
+    let mut leaves = RecoveryLeaves::default();
+    let pools = &[ShieldedPool::Orchard];
+    leaves.read_transaction(&bytes, pools).expect("valid V6");
+    let expected = Orchard::leaves(&tx).collect::<Vec<_>>();
+    assert!(!expected.is_empty());
+    // Truncate the unselected Ironwood signature after all the Orchard leaves.
+    assert!(leaves
+        .read_transaction(&bytes[..bytes.len() - 1], pools)
+        .is_err());
+    bytes.push(0);
+    assert!(leaves.read_transaction(&bytes, pools).is_err());
+    bytes.pop();
+    // Corrupt the version group ID while keeping the V6 header.
+    bytes[4] ^= 1;
+    assert!(leaves.read_transaction(&bytes, pools).is_err());
+    assert_eq!(leaves.orchard, expected);
+    assert!(leaves.ironwood.is_empty() && leaves.sapling.is_empty());
 }
 
 /// Checks that a tree holds the notes of the test blocks, given how to read a transaction's

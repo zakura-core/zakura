@@ -27,7 +27,7 @@ use crate::{
         recovery_tree_build::stored_blocks,
         vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
         zakura_db::static_file::STATIC_FILE_MOVE_THRESHOLD,
-        DiskWriteBatch, FinalizedState, RecoveryPathReport, RecoveryTreeBuildError,
+        DiskWriteBatch, FinalizedState, FromDisk, RecoveryPathReport, RecoveryTreeBuildError,
         RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot, ZakuraDb,
     },
     Config, TransactionLocation,
@@ -539,7 +539,8 @@ fn stored_blocks_returns_every_block_in_the_range() {
         assert_eq!(Some(*height), block.coinbase_height());
         assert!(transactions
             .iter()
-            .eq(block.transactions.iter().map(AsRef::as_ref)));
+            .map(|row| zakura_chain::transaction::Transaction::from_bytes(row.raw_bytes()))
+            .eq(block.transactions.iter().map(|tx| tx.as_ref().clone())));
     }
 
     // An empty range, an inverted range, and an empty range above the tip.

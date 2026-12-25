@@ -1,6 +1,8 @@
 //! Contains impls of `ZcashSerialize`, `ZcashDeserialize` for all of the
 //! transaction types, so that all of the serialization logic is in one place.
 
+mod recovery;
+
 use crate::serialization::ZcashReader;
 use std::{borrow::Borrow, io, sync::Arc};
 
@@ -211,8 +213,19 @@ impl ZcashDeserialize for Option<sapling::ShieldedData<sapling::SharedAnchor>> {
     fn zcash_deserialize_from<R: io::Read>(
         reader: &mut ZcashReader<R>,
     ) -> Result<Self, SerializationError> {
-        deserialize_v5_sapling_shielded_data(reader, false)
+        Ok(read_sapling_parts(reader, false)?.map(SaplingParts::into_bundle))
     }
+}
+
+struct SaplingParts {
+    value_balance: amount::Amount,
+    shared_anchor: Option<sapling::tree::Root>,
+    spend_prefixes: Vec<sapling::SpendPrefixInTransactionV5>,
+    output_prefixes: Vec<sapling::OutputPrefixInTransactionV5>,
+    spend_proofs: Vec<Groth16Proof>,
+    spend_sigs: Vec<redjubjub::Signature<redjubjub::SpendAuth>>,
+    output_proofs: Vec<Groth16Proof>,
+    binding_sig: redjubjub::Signature<redjubjub::Binding>,
 }
 
 /// Deserialize V5/V6 Sapling shielded data with an optional early coinbase
@@ -222,10 +235,10 @@ impl ZcashDeserialize for Option<sapling::ShieldedData<sapling::SharedAnchor>> {
 /// **before** allocating the spend vector, closing the late-validation gap
 /// described in GHSA-rgwx-8r98-p34c.
 #[allow(clippy::unwrap_in_result)]
-fn deserialize_v5_sapling_shielded_data<R: io::Read>(
+fn read_sapling_parts<R: io::Read>(
     reader: &mut ZcashReader<R>,
     is_coinbase: bool,
-) -> Result<Option<sapling::ShieldedData<sapling::SharedAnchor>>, SerializationError> {
+) -> Result<Option<SaplingParts>, SerializationError> {
     // Denoted as `nSpendsSapling` in the spec — read count before allocating.
     let spend_count: CompactSizeMessage = reader.read_value()?;
     let spend_count: usize = spend_count.into();
@@ -331,59 +344,85 @@ fn deserialize_v5_sapling_shielded_data<R: io::Read>(
     // Denoted as `bindingSigSapling` in the spec.
     let binding_sig = reader.read_64_bytes()?.into();
 
-    // Create shielded spends from deserialized parts
-    let spends: Vec<_> = spend_prefixes
-        .into_iter()
-        .zip(spend_proofs)
-        .zip(spend_sigs)
-        .map(|((prefix, proof), sig)| {
-            sapling::Spend::<sapling::SharedAnchor>::from_v5_parts(prefix, proof, sig)
-        })
-        .collect();
-
-    // Create shielded outputs from deserialized parts
-    let outputs = output_prefixes
-        .into_iter()
-        .zip(output_proofs)
-        .map(|(prefix, proof)| sapling::Output::from_v5_parts(prefix, proof))
-        .collect();
-
-    // Create transfers
-    //
-    // # Consensus
-    //
-    // > The anchor of each Spend description MUST refer to some earlier
-    // > block’s final Sapling treestate. The anchor is encoded separately
-    // > in each Spend description for v4 transactions, or encoded once and
-    // > shared between all Spend descriptions in a v5 transaction.
-    //
-    // <https://zips.z.cash/protocol/protocol.pdf#spendsandoutputs>
-    //
-    // This rule is also implemented in
-    // [`zakura_state::service::check::anchor`] and
-    // [`zakura_chain::sapling::spend`].
-    //
-    // The "anchor encoding for v5 transactions" is implemented here.
-    let transfers = match shared_anchor {
-        Some(shared_anchor) => sapling::TransferData::SpendsAndMaybeOutputs {
-            shared_anchor,
-            spends: spends
-                .try_into()
-                .expect("checked spends when parsing shared anchor"),
-            maybe_outputs: outputs,
-        },
-        None => sapling::TransferData::JustOutputs {
-            outputs: outputs
-                .try_into()
-                .expect("checked spends or outputs and returned early"),
-        },
-    };
-
-    Ok(Some(sapling::ShieldedData {
+    Ok(Some(SaplingParts {
         value_balance,
-        transfers,
+        shared_anchor,
+        spend_prefixes,
+        output_prefixes,
+        spend_proofs,
+        spend_sigs,
+        output_proofs,
         binding_sig,
     }))
+}
+
+impl SaplingParts {
+    fn into_bundle(self) -> sapling::ShieldedData<sapling::SharedAnchor> {
+        let Self {
+            value_balance,
+            shared_anchor,
+            spend_prefixes,
+            output_prefixes,
+            spend_proofs,
+            spend_sigs,
+            output_proofs,
+            binding_sig,
+        } = self;
+
+        // Create shielded spends from deserialized parts
+        let spends: Vec<_> = spend_prefixes
+            .into_iter()
+            .zip(spend_proofs)
+            .zip(spend_sigs)
+            .map(|((prefix, proof), sig)| {
+                sapling::Spend::<sapling::SharedAnchor>::from_v5_parts(prefix, proof, sig)
+            })
+            .collect();
+
+        // Create shielded outputs from deserialized parts
+        let outputs = output_prefixes
+            .into_iter()
+            .zip(output_proofs)
+            .map(|(prefix, proof)| sapling::Output::from_v5_parts(prefix, proof))
+            .collect();
+
+        // Create transfers
+        //
+        // # Consensus
+        //
+        // > The anchor of each Spend description MUST refer to some earlier
+        // > block’s final Sapling treestate. The anchor is encoded separately
+        // > in each Spend description for v4 transactions, or encoded once and
+        // > shared between all Spend descriptions in a v5 transaction.
+        //
+        // <https://zips.z.cash/protocol/protocol.pdf#spendsandoutputs>
+        //
+        // This rule is also implemented in
+        // [`zakura_state::service::check::anchor`] and
+        // [`zakura_chain::sapling::spend`].
+        //
+        // The "anchor encoding for v5 transactions" is implemented here.
+        let transfers = match shared_anchor {
+            Some(shared_anchor) => sapling::TransferData::SpendsAndMaybeOutputs {
+                shared_anchor,
+                spends: spends
+                    .try_into()
+                    .expect("checked spends when parsing shared anchor"),
+                maybe_outputs: outputs,
+            },
+            None => sapling::TransferData::JustOutputs {
+                outputs: outputs
+                    .try_into()
+                    .expect("checked spends or outputs and returned early"),
+            },
+        };
+
+        sapling::ShieldedData {
+            value_balance,
+            transfers,
+            binding_sig,
+        }
+    }
 }
 
 impl ZcashSerialize for Option<orchard::ShieldedData> {
@@ -499,10 +538,20 @@ fn serialize_orchard_flags<W: io::Write + ?Sized>(
     Ok(())
 }
 
-fn deserialize_orchard_shielded_data_with_flags<R: io::Read>(
+struct OrchardParts {
+    flags: orchard::Flags,
+    value_balance: amount::Amount,
+    shared_anchor: orchard::tree::Root,
+    proof: Halo2Proof,
+    actions: Vec<orchard::Action>,
+    sigs: Vec<Signature<SpendAuth>>,
+    binding_sig: Signature<Binding>,
+}
+
+fn read_orchard_parts<R: io::Read>(
     reader: &mut ZcashReader<R>,
     allow_cross_address_bit: bool,
-) -> Result<Option<orchard::ShieldedData>, SerializationError> {
+) -> Result<Option<OrchardParts>, SerializationError> {
     // Denoted as `nActionsOrchard` and `vActionsOrchard` in the spec.
     // The actions' points are decompressed together once the whole list is read.
     let actions: Vec<orchard::ActionEncoding> = reader.read_value()?;
@@ -554,25 +603,48 @@ fn deserialize_orchard_shielded_data_with_flags<R: io::Read>(
     // Denoted as `bindingSigOrchard` in the spec.
     let binding_sig: Signature<Binding> = reader.read_value()?;
 
-    // Create the AuthorizedAction from deserialized parts
-    let authorized_actions: Vec<orchard::AuthorizedAction> = actions
-        .into_iter()
-        .zip(sigs)
-        .map(|(action, spend_auth_sig)| {
-            orchard::AuthorizedAction::from_parts(action, spend_auth_sig)
-        })
-        .collect();
-
-    let actions: AtLeastOne<orchard::AuthorizedAction> = authorized_actions.try_into()?;
-
-    Ok(Some(orchard::ShieldedData::new(
+    Ok(Some(OrchardParts {
         flags,
         value_balance,
         shared_anchor,
         proof,
         actions,
+        sigs,
         binding_sig,
-    )))
+    }))
+}
+
+impl OrchardParts {
+    fn into_bundle(self) -> Result<orchard::ShieldedData, SerializationError> {
+        let Self {
+            flags,
+            value_balance,
+            shared_anchor,
+            proof,
+            actions,
+            sigs,
+            binding_sig,
+        } = self;
+        // Create the AuthorizedAction from deserialized parts
+        let authorized_actions: Vec<orchard::AuthorizedAction> = actions
+            .into_iter()
+            .zip(sigs)
+            .map(|(action, spend_auth_sig)| {
+                orchard::AuthorizedAction::from_parts(action, spend_auth_sig)
+            })
+            .collect();
+
+        let actions: AtLeastOne<orchard::AuthorizedAction> = authorized_actions.try_into()?;
+
+        Ok(orchard::ShieldedData::new(
+            flags,
+            value_balance,
+            shared_anchor,
+            proof,
+            actions,
+            binding_sig,
+        ))
+    }
 }
 
 fn deserialize_orchard_flags<R: io::Read>(
@@ -595,7 +667,9 @@ impl ZcashDeserialize for Option<orchard::ShieldedData> {
     fn zcash_deserialize_from<R: io::Read>(
         reader: &mut ZcashReader<R>,
     ) -> Result<Self, SerializationError> {
-        deserialize_orchard_shielded_data_with_flags(reader, !ALLOW_CROSS_ADDRESS_BIT)
+        read_orchard_parts(reader, !ALLOW_CROSS_ADDRESS_BIT)?
+            .map(OrchardParts::into_bundle)
+            .transpose()
     }
 }
 
@@ -929,6 +1003,73 @@ impl Transaction {
     }
 }
 
+/// Decoded fields shared by V5 and V6. Recovery visits the outputs and actions before
+/// pairing them with proofs and signatures to build a full transaction.
+struct ShieldedTransaction {
+    network_upgrade: NetworkUpgrade,
+    lock_time: LockTime,
+    expiry_height: block::Height,
+    inputs: Vec<transparent::Input>,
+    outputs: Vec<transparent::Output>,
+    sapling: Option<SaplingParts>,
+    orchard: Option<OrchardParts>,
+    ironwood: Option<OrchardParts>,
+}
+
+impl ShieldedTransaction {
+    fn read<R: io::Read>(
+        reader: &mut ZcashReader<R>,
+        version: u32,
+    ) -> Result<Self, SerializationError> {
+        let id = reader.read_u32::<LittleEndian>()?;
+        match version {
+            5 if id != TX_V5_VERSION_GROUP_ID => {
+                return Err(SerializationError::Parse("expected TX_V5_VERSION_GROUP_ID"))
+            }
+            6 if id != TX_V6_VERSION_GROUP_ID => {
+                return Err(SerializationError::Parse("expected TX_V6_VERSION_GROUP_ID"))
+            }
+            5 | 6 => {}
+            _ => return Err(SerializationError::Parse("bad tx header")),
+        }
+        let network_upgrade = NetworkUpgrade::try_from(reader.read_u32::<LittleEndian>()?)?;
+        if version == 5 && network_upgrade < NetworkUpgrade::Nu5 {
+            return Err(SerializationError::Parse(
+                "v5 transaction must have NU5 or later consensus branch ID",
+            ));
+        }
+        if version == 6 && network_upgrade < NetworkUpgrade::Nu6_3 {
+            return Err(SerializationError::Parse(
+                "v6 transaction must have a NU6.3 or later consensus branch ID",
+            ));
+        }
+
+        let lock_time = reader.read_value()?;
+        let expiry_height = block::Height(reader.read_u32::<LittleEndian>()?);
+        let inputs: Vec<transparent::Input> = reader.read_value()?;
+        let outputs = reader.read_value()?;
+        let is_coinbase = matches!(inputs.as_slice(), [transparent::Input::Coinbase { .. }]);
+        let sapling = read_sapling_parts(reader, is_coinbase)?;
+        let orchard = read_orchard_parts(reader, !ALLOW_CROSS_ADDRESS_BIT)?;
+        // Only the Ironwood slot in V6 permits the cross-address flag.
+        let ironwood = if version == 6 {
+            read_orchard_parts(reader, ALLOW_CROSS_ADDRESS_BIT)?
+        } else {
+            None
+        };
+        Ok(Self {
+            network_upgrade,
+            lock_time,
+            expiry_height,
+            inputs,
+            outputs,
+            sapling,
+            orchard,
+            ironwood,
+        })
+    }
+}
+
 impl ZcashDeserialize for Transaction {
     crate::serialization::compile_deserialize_entry_points_here!();
 
@@ -1137,133 +1278,46 @@ impl ZcashDeserialize for Transaction {
                     joinsplit_data: joinsplit_data.map(Box::new),
                 })
             }
-            (5, true) => {
-                // Transaction V5 spec:
-                // https://zips.z.cash/protocol/protocol.pdf#txnencoding
-
-                // Denoted as `nVersionGroupId` in the spec.
-                let id = reader.read_u32::<LittleEndian>()?;
-                if id != TX_V5_VERSION_GROUP_ID {
-                    return Err(SerializationError::Parse("expected TX_V5_VERSION_GROUP_ID"));
-                }
-                // Denoted as `nConsensusBranchId` in the spec.
-                // Convert it to a NetworkUpgrade
-                let network_upgrade = NetworkUpgrade::try_from(reader.read_u32::<LittleEndian>()?)?;
-
-                // # Consensus
-                //
-                // > [NU5 onward] The transaction version number MUST be 4 or 5.
-                //
-                // V5 transactions are only valid from NU5 onward, so reject
-                // transactions with pre-NU5 consensus branch IDs.
-                if network_upgrade < NetworkUpgrade::Nu5 {
-                    return Err(SerializationError::Parse(
-                        "v5 transaction must have NU5 or later consensus branch ID",
-                    ));
-                }
-
-                // Denoted as `lock_time` in the spec.
-                let lock_time = reader.read_value::<LockTime>()?;
-
-                // Denoted as `nExpiryHeight` in the spec.
-                let expiry_height = block::Height(reader.read_u32::<LittleEndian>()?);
-
-                // Denoted as `tx_in_count` and `tx_in` in the spec.
-                let inputs: Vec<transparent::Input> = reader.read_value::<Vec<_>>()?;
-
-                // Denoted as `tx_out_count` and `tx_out` in the spec.
-                let outputs = reader.read_value::<Vec<_>>()?;
-
-                let is_coinbase = inputs.len() == 1
-                    && matches!(inputs.first(), Some(transparent::Input::Coinbase { .. }));
-
-                // A bundle of fields denoted in the spec as `nSpendsSapling`, `vSpendsSapling`,
-                // `nOutputsSapling`,`vOutputsSapling`, `valueBalanceSapling`, `anchorSapling`,
-                // `vSpendProofsSapling`, `vSpendAuthSigsSapling`, `vOutputProofsSapling` and
-                // `bindingSigSapling`.
-                let sapling_shielded_data =
-                    deserialize_v5_sapling_shielded_data(reader, is_coinbase)?;
-
-                // A bundle of fields denoted in the spec as `nActionsOrchard`, `vActionsOrchard`,
-                // `flagsOrchard`,`valueBalanceOrchard`, `anchorOrchard`, `sizeProofsOrchard`,
-                // `proofsOrchard`, `vSpendAuthSigsOrchard`, and `bindingSigOrchard`.
-                let orchard_shielded_data =
-                    deserialize_orchard_shielded_data_with_flags(reader, !ALLOW_CROSS_ADDRESS_BIT)?;
-
-                Ok(Transaction::V5 {
+            (5 | 6, true) => {
+                let ShieldedTransaction {
                     network_upgrade,
                     lock_time,
                     expiry_height,
                     inputs,
                     outputs,
-                    sapling_shielded_data: sapling_shielded_data.map(Box::new),
-                    orchard_shielded_data: orchard_shielded_data.map(Box::new),
-                })
-            }
-            (6, true) => {
-                // Transaction V6 spec:
-                // https://zips.z.cash/zip-0229
-
-                // Denoted as `nVersionGroupId` in the spec.
-                let id = reader.read_u32::<LittleEndian>()?;
-                if id != TX_V6_VERSION_GROUP_ID {
-                    return Err(SerializationError::Parse("expected TX_V6_VERSION_GROUP_ID"));
+                    sapling,
+                    orchard,
+                    ironwood,
+                } = ShieldedTransaction::read(reader, version)?;
+                let sapling_shielded_data = sapling.map(SaplingParts::into_bundle).map(Box::new);
+                let orchard_shielded_data = orchard
+                    .map(OrchardParts::into_bundle)
+                    .transpose()?
+                    .map(Box::new);
+                if version == 5 {
+                    Ok(Transaction::V5 {
+                        network_upgrade,
+                        lock_time,
+                        expiry_height,
+                        inputs,
+                        outputs,
+                        sapling_shielded_data,
+                        orchard_shielded_data,
+                    })
+                } else {
+                    Ok(Transaction::V6 {
+                        network_upgrade,
+                        lock_time,
+                        expiry_height,
+                        inputs,
+                        outputs,
+                        sapling_shielded_data,
+                        orchard_shielded_data,
+                        ironwood_shielded_data: ironwood
+                            .map(OrchardParts::into_bundle)
+                            .transpose()?,
+                    })
                 }
-                // Denoted as `nConsensusBranchId` in the spec.
-                // Convert it to a NetworkUpgrade
-                let network_upgrade = NetworkUpgrade::try_from(reader.read_u32::<LittleEndian>()?)?;
-                if network_upgrade < NetworkUpgrade::Nu6_3 {
-                    return Err(SerializationError::Parse(
-                        "v6 transaction must have a NU6.3 or later consensus branch ID",
-                    ));
-                }
-                // Denoted as `lock_time` in the spec.
-                let lock_time = reader.read_value::<LockTime>()?;
-
-                // Denoted as `nExpiryHeight` in the spec.
-                let expiry_height = block::Height(reader.read_u32::<LittleEndian>()?);
-
-                // Denoted as `tx_in_count` and `tx_in` in the spec.
-                let inputs: Vec<transparent::Input> = reader.read_value::<Vec<_>>()?;
-
-                // Denoted as `tx_out_count` and `tx_out` in the spec.
-                let outputs = reader.read_value::<Vec<_>>()?;
-
-                let is_coinbase = inputs.len() == 1
-                    && matches!(inputs.first(), Some(transparent::Input::Coinbase { .. }));
-
-                // A bundle of fields denoted in the spec as `nSpendsSapling`,
-                // `vSpendsSapling`, `nOutputsSapling`, `vOutputsSapling`,
-                // `valueBalanceSapling`, `anchorSapling`, `vSpendProofsSapling`,
-                // `vSpendAuthSigsSapling`, `vOutputProofsSapling` and
-                // `bindingSigSapling`.
-                let sapling_shielded_data =
-                    deserialize_v5_sapling_shielded_data(reader, is_coinbase)?;
-
-                // A bundle of fields denoted in the spec as `nActionsOrchard`, `vActionsOrchard`,
-                // `flagsOrchard`,`valueBalanceOrchard`, `anchorOrchard`, `sizeProofsOrchard`,
-                // `proofsOrchard`, `vSpendAuthSigsOrchard`, and `bindingSigOrchard`.
-                // V6 Orchard still reserves bit 2; only the Ironwood slot below permits it.
-                let orchard_shielded_data =
-                    deserialize_orchard_shielded_data_with_flags(reader, !ALLOW_CROSS_ADDRESS_BIT)?;
-
-                // A bundle of fields denoted in the spec as `nActionsIronwood`,
-                // `vActionsIronwood`, `flagsIronwood`, `valueBalanceIronwood`,
-                // `anchorIronwood`, `sizeProofsIronwood`, `proofsIronwood`,
-                // `vSpendAuthSigsIronwood`, and `bindingSigIronwood`.
-                let ironwood_shielded_data =
-                    deserialize_orchard_shielded_data_with_flags(reader, ALLOW_CROSS_ADDRESS_BIT)?;
-
-                Ok(Transaction::V6 {
-                    network_upgrade,
-                    lock_time,
-                    expiry_height,
-                    inputs,
-                    outputs,
-                    sapling_shielded_data: sapling_shielded_data.map(Box::new),
-                    orchard_shielded_data: orchard_shielded_data.map(Box::new),
-                    ironwood_shielded_data,
-                })
             }
             (7, true) => v7::read(reader),
             (_, _) => Err(SerializationError::Parse("bad tx header")),

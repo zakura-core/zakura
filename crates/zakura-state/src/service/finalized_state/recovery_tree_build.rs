@@ -19,14 +19,16 @@ use zakura_chain::{
     block::{self, Height},
     parameters::{Network, NetworkUpgrade},
     recovery_tree::{
-        Ironwood, Orchard, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError, RecoveryTreeError,
-        RecoveryWitness, Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
+        Ironwood, Orchard, RecoveryLeaves, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError,
+        RecoveryTreeError, RecoveryWitness, Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
     },
     shielded_pool::ShieldedPool,
-    transaction::Transaction,
 };
 
-use crate::{service::finalized_state::ZakuraDb, TransactionLocation};
+use crate::{
+    service::finalized_state::{RawBytes, ZakuraDb},
+    TransactionLocation,
+};
 
 /// An error from building recovery trees.
 #[derive(Debug, Error)]
@@ -662,22 +664,13 @@ fn first_activation(network: &Network, pools: &[ShieldedPool]) -> Option<Height>
         .min()
 }
 
-/// The leaves of a whole block, in transaction order. A worker drops each decoded block
-/// before reading the next one, and only these bytes wait for the other worker.
-#[derive(Default)]
-pub(super) struct BlockLeaves {
-    sapling: Vec<<Sapling as RecoveryPool>::Leaf>,
-    orchard: Vec<<Orchard as RecoveryPool>::Leaf>,
-    pub(super) ironwood: Vec<<Ironwood as RecoveryPool>::Leaf>,
-}
-
 /// Reads two disjoint ranges at a time. Only the caller mutates the trees, in height order.
 /// In particular, the backfill can still save the complete prefix before a missing block.
 pub(super) fn replay_blocks(
     db: &ZakuraDb,
     heights: Range<Height>,
     pools: &[ShieldedPool],
-    mut apply: impl FnMut(Height, BlockLeaves) -> Result<(), RecoveryTreeBuildError>,
+    mut apply: impl FnMut(Height, RecoveryLeaves) -> Result<(), RecoveryTreeBuildError>,
 ) -> Result<(), RecoveryTreeBuildError> {
     // Amortize each database iterator over several blocks, while bounding the queued leaves.
     const BLOCKS_PER_READER: u32 = 8;
@@ -686,17 +679,11 @@ pub(super) fn replay_blocks(
         stored_blocks(db, range)
             .map(|block| {
                 let (height, transactions) = block?;
-                let mut leaves = BlockLeaves::default();
-                for transaction in &transactions {
-                    if pools.contains(&ShieldedPool::Sapling) {
-                        leaves.sapling.extend(Sapling::leaves(transaction));
-                    }
-                    if pools.contains(&ShieldedPool::Orchard) {
-                        leaves.orchard.extend(Orchard::leaves(transaction));
-                    }
-                    if pools.contains(&ShieldedPool::Ironwood) {
-                        leaves.ironwood.extend(Ironwood::leaves(transaction));
-                    }
+                let mut leaves = RecoveryLeaves::default();
+                for transaction in transactions {
+                    leaves
+                        .read_transaction(transaction.raw_bytes(), pools)
+                        .expect("stored transactions must match their serialized format");
                 }
                 Ok::<_, RecoveryTreeBuildError>((height, leaves))
             })
@@ -721,19 +708,19 @@ pub(super) fn replay_blocks(
     Ok(())
 }
 
-/// Returns the transactions of each block in `heights`, in chain order.
+/// Returns the encoded transactions of each block in `heights`, in chain order.
 ///
 /// The last item is an error if the database does not have every transaction of a block. A block
 /// is never skipped.
 pub(super) fn stored_blocks(
     db: &ZakuraDb,
     heights: Range<Height>,
-) -> impl Iterator<Item = Result<(Height, Vec<Transaction>), RecoveryTreeBuildError>> + '_ {
+) -> impl Iterator<Item = Result<(Height, Vec<RawBytes>), RecoveryTreeBuildError>> + '_ {
     // Keep the last height inclusive. The static file iterator reads a whole block
     // before filtering locations, so using the next coinbase would read a block twice.
     let mut stored = (heights.start < heights.end)
         .then(|| {
-            db.stored_transactions_by_location_range(
+            db.raw_transactions_by_location_range(
                 TransactionLocation::min_for_height(heights.start)
                     ..=TransactionLocation::max_for_height(Height(heights.end.0 - 1)),
             )

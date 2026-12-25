@@ -74,6 +74,17 @@ pub struct Orchard;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Ironwood;
 
+/// Ordered leaves extracted from stored transactions for one or more recovery trees.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RecoveryLeaves {
+    /// Sapling outputs in transaction order.
+    pub sapling: Vec<<Sapling as RecoveryPool>::Leaf>,
+    /// Orchard actions in transaction order.
+    pub orchard: Vec<<Orchard as RecoveryPool>::Leaf>,
+    /// Ironwood actions in transaction order.
+    pub ironwood: Vec<<Ironwood as RecoveryPool>::Leaf>,
+}
+
 impl RecoveryPool for Sapling {
     const TAG: [u8; 4] = *b"STS1";
 
@@ -96,13 +107,17 @@ impl RecoveryPool for Orchard {
     type Leaf = [u8; CIPHERTEXT_LEAF_LEN];
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
-        transaction.orchard_actions().map(|action| {
-            ciphertext_leaf(
-                action.cm_x.to_repr(),
-                (&action.ephemeral_key).into(),
-                &action.enc_ciphertext.0,
-            )
-        })
+        transaction.orchard_actions().map(Self::action_leaf)
+    }
+}
+
+impl Orchard {
+    pub(crate) fn action_leaf(action: &crate::orchard::Action) -> <Self as RecoveryPool>::Leaf {
+        ciphertext_leaf(
+            action.cm_x.to_repr(),
+            (&action.ephemeral_key).into(),
+            &action.enc_ciphertext.0,
+        )
     }
 }
 
@@ -112,19 +127,23 @@ impl RecoveryPool for Ironwood {
     type Leaf = [u8; IRONWOOD_LEAF_LEN];
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
-        transaction.ironwood_actions().map(|action| {
-            let mut leaf = [0; IRONWOOD_LEAF_LEN];
-            let (commitment, rho) = leaf.split_at_mut(HASH_LEN);
-            commitment.copy_from_slice(&action.cm_x.to_repr());
-            // The `rho` of the note that an Action creates is the nullifier that it reveals.
-            rho.copy_from_slice(&<[u8; HASH_LEN]>::from(action.nullifier));
-            leaf
-        })
+        transaction.ironwood_actions().map(Self::action_leaf)
+    }
+}
+
+impl Ironwood {
+    pub(crate) fn action_leaf(action: &crate::orchard::Action) -> <Self as RecoveryPool>::Leaf {
+        let mut leaf = [0; IRONWOOD_LEAF_LEN];
+        let (commitment, rho) = leaf.split_at_mut(HASH_LEN);
+        commitment.copy_from_slice(&action.cm_x.to_repr());
+        // The `rho` of the note that an Action creates is the nullifier that it reveals.
+        rho.copy_from_slice(&<[u8; HASH_LEN]>::from(action.nullifier));
+        leaf
     }
 }
 
 /// Returns the leaf of a note whose recovery decrypts its ciphertext.
-fn ciphertext_leaf(
+pub(crate) fn ciphertext_leaf(
     commitment: [u8; HASH_LEN],
     ephemeral_key: [u8; HASH_LEN],
     ciphertext: &[u8; 580],

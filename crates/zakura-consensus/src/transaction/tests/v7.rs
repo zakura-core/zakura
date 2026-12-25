@@ -1322,6 +1322,90 @@ fn mempool_admits_a_signed_v7_shielding_transaction() {
     });
 }
 
+/// Submit the same transaction for a block and for mempool admission at its height.
+fn freeze_requests(tx: Arc<Transaction>, height: Height) -> [Request; 2] {
+    [
+        Request::Block {
+            transaction_id: tx.unmined_id(),
+            transaction: tx.clone().into(),
+            known_utxos: Arc::default(),
+            parent_utxos: Arc::default(),
+            known_outpoint_hashes: Arc::default(),
+            height,
+            time: DateTime::<Utc>::MAX_UTC,
+        },
+        Request::Mempool {
+            transaction: tx.into(),
+            height,
+        },
+    ]
+}
+
+/// NU8 forbids net deposits but still accepts withdrawals. A Sapling freeze changes
+/// that decision for both block and mempool verification within the same NU.
+#[tokio::test]
+async fn sapling_freeze_stops_v7_withdrawals_at_the_configured_height() {
+    let _init_guard = zakura_test::init();
+    let network = network();
+    let freeze_height = NU8_HEIGHT.next().expect("room for the freeze");
+    let freezes =
+        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, freeze_height);
+
+    // We used build_sapling_spending_transaction with the Sapling spend and output
+    // provers in place of ZeroSaplingProofs. CI can verify the 70,000 zatoshi
+    // withdrawal without installing the proving parameters.
+    let tx: Transaction = hex::decode(include_str!("sapling-withdrawal-v7.txt").trim())
+        .expect("hex fixture")
+        .zcash_deserialize_into()
+        .expect("v7 withdrawal");
+    assert_eq!(tx.version(), 7);
+    assert_eq!(tx.sapling_value_balance().sapling_amount(), amount(70_000));
+    let tx = Arc::new(tx);
+    let accepted = Ok(Some(15_000.try_into().expect("valid fee")));
+    let rejected = Err(TransactionError::FrozenShieldedPool {
+        pool: ShieldedPool::Sapling,
+        freeze_height,
+    });
+
+    for (height, schedule, expected) in [
+        (NU8_HEIGHT, freezes, &accepted),
+        (freeze_height, ShieldedPoolFreezes::default(), &accepted),
+        (freeze_height, freezes, &rejected),
+        (
+            freeze_height.next().expect("room after the freeze"),
+            freezes,
+            &rejected,
+        ),
+    ] {
+        for request in freeze_requests(tx.clone(), height) {
+            let mempool = request.is_mempool();
+            let state = service_fn(|request| async move {
+                assert!(matches!(
+                    request,
+                    zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
+                ));
+                Ok(zakura_state::Response::ValidBestChainTipNullifiersAndAnchors)
+            });
+            let result = Verifier::new_for_tests(&network, state)
+                .with_shielded_pool_freezes(schedule)
+                .oneshot(request)
+                .await
+                .map(|response| response.miner_fee());
+            assert_eq!(
+                &result, expected,
+                "{height:?}, {schedule:?}, mempool={mempool}"
+            );
+        }
+    }
+
+    for other in [&SPENDING_FROM_ORCHARD.tx, &SHIELDING_TO_IRONWOOD.tx] {
+        assert_eq!(
+            check::shielded_pools_not_frozen(other, freeze_height, &freezes),
+            Ok(())
+        );
+    }
+}
+
 /// A freeze from before NU8 still applies to v7 transactions after NU8 activates, in block and
 /// mempool requests, for each pool. The freeze rejects them before any state lookup.
 #[tokio::test]
@@ -1352,25 +1436,60 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected_after_nu8() {
             freeze_height,
         });
 
-        let block = verifier()
-            .oneshot(Request::Block {
-                transaction_id: tx.unmined_id(),
-                transaction: tx.clone().into(),
-                known_utxos: Arc::new(HashMap::new()),
-                parent_utxos: Arc::default(),
-                known_outpoint_hashes: Arc::new(HashSet::new()),
-                height: NU8_HEIGHT,
-                time: DateTime::<Utc>::MAX_UTC,
-            })
-            .await;
-        assert_eq!(block.map(|response| response.tx_id()), expected, "{pool}");
+        for request in freeze_requests(tx, NU8_HEIGHT) {
+            let mempool = request.is_mempool();
+            let result = verifier().oneshot(request).await;
+            assert_eq!(
+                result.map(|response| response.tx_id()),
+                expected,
+                "{pool}, mempool={mempool}"
+            );
+        }
+    }
+}
 
-        let mempool = verifier()
-            .oneshot(Request::Mempool {
-                transaction: tx.into(),
-                height: NU8_HEIGHT,
-            })
-            .await;
-        assert_eq!(mempool.map(|response| response.tx_id()), expected, "{pool}");
+/// NU9 keeps each pool frozen and rejects its components before state lookups.
+#[tokio::test]
+async fn shielded_pool_freezes_persist_after_nu9() {
+    let _init_guard = zakura_test::init();
+    let network = network_with_nu9();
+    let freeze_height = NU8_HEIGHT;
+
+    for (pool, mut tx) in [
+        (ShieldedPool::Sapling, SAPLING_SPENDING.clone()),
+        (ShieldedPool::Orchard, SPENDING_FROM_ORCHARD.tx.clone()),
+        (ShieldedPool::Ironwood, SHIELDING_TO_IRONWOOD.tx.clone()),
+    ] {
+        // Changing the branch invalidates the signatures. This test checks only
+        // that the freeze rejects before signatures, proofs, and state lookups.
+        tx.update_network_upgrade(NetworkUpgrade::Nu9)
+            .expect("V7 supports NU9");
+        let freezes = ShieldedPoolFreezes::default().with_configured_height(pool, freeze_height);
+        let tx = Arc::new(tx);
+        for height in [
+            NU9_HEIGHT,
+            NU9_HEIGHT.next().expect("NU9 is below the height limit"),
+        ] {
+            for request in freeze_requests(tx.clone(), height) {
+                let verifier = Verifier::new_for_tests(
+                    &network,
+                    service_fn(|_| async {
+                        unreachable!("the freeze rejects before state lookup")
+                    }),
+                )
+                .with_shielded_pool_freezes(freezes);
+                assert_eq!(
+                    verifier
+                        .oneshot(request)
+                        .await
+                        .map(|response| response.tx_id()),
+                    Err(TransactionError::FrozenShieldedPool {
+                        pool,
+                        freeze_height
+                    }),
+                    "{pool}, {height:?}",
+                );
+            }
+        }
     }
 }

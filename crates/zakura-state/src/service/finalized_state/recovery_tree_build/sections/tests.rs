@@ -68,43 +68,43 @@ fn sapling_sections_match_vectors() {
     check_vectors::<Sapling, CLOSED_POOL_DEPTH, _>(&[
         (
             1,
-            "4377275f12d0bd99c0d7664712b8be483ad1b84df858cd18b91bae7e3855d285",
-            &["45bb3f7082e40fccd9d5d50b9e79667a51984be58ce6cd9e0b57e65d0261cc32"],
+            "af4b21ed9e276a89f4ec2034104ca0acb26a5ab949ae8212553c972d7828c128",
+            &["c8430b8cad7bfa7f46aaa1636dadc3bee998a5ffc57877b31bda22deeeb41fd9"],
         ),
         (
             2,
-            "db0500696605c3e077346660213bf5ae67b68c5a651ad6a44d3160d748b31bec",
-            &["755be8bac9ebd6beba91b4607f9592c28d8b5f3101d4787f39d1a20e4c8769cd"],
+            "894dd7025a14072aad225fc31f3569029fa39ee3fbedd4df3f394aa300275e78",
+            &["838a4b3fa91cee8526a4d1568ed8f95a61383c62c2f8ba9ca6693447955c8308"],
         ),
         (
             3,
-            "608f5e4c7c4ecea98e684bd41d57176ff06c937f4211edc77559cfbb0463dddc",
-            &["ac9746b759fdd6694d7a47917b29a87c954d1e4cb4dbf8d6f11ba93818838eb0"],
+            "6a7763c9390e31131db60f6cb63d172f15c4abc0c41a980544fe2b762294b3c8",
+            &["e74c2dd55707f67472d7673c1267f95d33d5f495fa6f9cb65745d8657c620520"],
         ),
         (
             5,
-            "201f88c51a91033b46f5c16c8690e6b93d9186577fc466d5e7c426fb064670b2",
+            "b96cb6389213991b796ec9da97f87f961c7bc849e868c0dc9657605aa71faf6d",
             &[
-                "beff3d68771c7a9581e1508b146c13cf6c340ab46dbedfcf6a4cacb381d3f1fb",
-                "8d1130eb44ec384b6c11a9ef9c4261030d2ea85c015e633920d75e6730f23038",
+                "c450691bcc3b209d246727a8854b0758200d9bb496020ff85dfab2f15c5fc240",
+                "2f612c0b6fd496dac37a984ca2645409850adc536fc4ff69656c25224121e032",
             ],
         ),
         (
             8,
-            "3f99a10b86ad6d3ca8c6acfe5f734dff669a9939141ea4b1322530201f22ec7e",
+            "6c55490f8133e4f7152f587b78b75efae1ee4ea2df1092cbedaeaa460687b7a2",
             &[
-                "beff3d68771c7a9581e1508b146c13cf6c340ab46dbedfcf6a4cacb381d3f1fb",
-                "5fe550663b06197efc96862a9afa68e843afeb461398d58bea2f00a2c1baa872",
+                "c450691bcc3b209d246727a8854b0758200d9bb496020ff85dfab2f15c5fc240",
+                "e68a2c56f84f2fbd9c71d479bff492af9e067e3f51625b420f09246dafbd33e2",
             ],
         ),
         (
             13,
-            "0e78ee4ecdbf798aaf848a7c735fde1c1601ba4dd37cef1aca37e6adf9344f6d",
+            "b16f3f8fe1fafe2ab55730cb7c3a670f78e2682da55bd51642d2ec4180b17625",
             &[
-                "beff3d68771c7a9581e1508b146c13cf6c340ab46dbedfcf6a4cacb381d3f1fb",
-                "5fe550663b06197efc96862a9afa68e843afeb461398d58bea2f00a2c1baa872",
-                "1ad0fa8e506eb193d9b72a865e5b37edfa4e1b5b4cb58ffce5be400f154f15de",
-                "24448ea4a79834e3074e61d245ef56a9e3da47bf0380d5c6ea6cc3d97d94a8a4",
+                "c450691bcc3b209d246727a8854b0758200d9bb496020ff85dfab2f15c5fc240",
+                "e68a2c56f84f2fbd9c71d479bff492af9e067e3f51625b420f09246dafbd33e2",
+                "5984e6669d84c4b87d67d0e490fc661ee0f6ef44fde34b3b415a78013e7edcd3",
+                "baf297ae36496549f6d6e6234b2bcc373cbecff1221abe6ee4f650dd2d29fcae",
             ],
         ),
     ]);
@@ -115,43 +115,43 @@ fn orchard_sections_match_vectors() {
     check_vectors::<Orchard, CLOSED_POOL_DEPTH, _>(&[
         (
             1,
-            "2fdf2bb3a62c1ae9e593684c736c1fdd61224af26bdf6af3c9ce105dfdd6fbcc",
-            &["578328efb0842c9ca259e943c38393f72fb2de9194182adbb7e2cac8cd1b093c"],
+            "18a0aba6fe6cb738a40ce2d2a209444ff0016078f637436d270f6e3cd9b82895",
+            &["2bf8b2fca2fe290f5a17e8a36de1cfc8f7eff7414ddc77822ff5c3b1bd0072be"],
         ),
         (
             2,
-            "8844c4e2aa2ca35bbcc0c3094ea0df75ad24b9e257c233911c16f440d1c4de42",
-            &["6d5dbc08d8725eaafeca7df3f02088fe62dcd1ebede4acf6a91932b78b7abc83"],
+            "a55b6eabf26e364b002fed30b251e00a586f9531767e3befa181a7158b2c4a3c",
+            &["531919cf200afad7a8992011a06d693807524ffb6cadafac61c37f9954ccfc66"],
         ),
         (
             3,
-            "5d89fb24faa175cf8e3ee6e0c7c1a2583428edc2f3363b2c0a57cdf83c21ef95",
-            &["5272a149414c0da33a6360bd7d5fa13dc32a3b85c0a1957a86ee63e53e2e7d3a"],
+            "810fe8be48226e5321e4d1686e98d829d5f6911a507e85e0d201ba935517cb69",
+            &["5a7b9c2773d92514743c68e9e53691e082984a924fb3af0af476f0d5dfccb143"],
         ),
         (
             5,
-            "c02571f4ddefd8a7d0781fa4d2cacb7b345178e968e8481a05d1cfc1ae7af8f3",
+            "2da5ee690f53ca5dc1995c7d28abd0a49c792acdd5c532ec821d500881d3bda5",
             &[
-                "bd63cb7274c7e4e010198d79fe86dd44fdf0ec0119a8aa88ae40eeaa687f14e6",
-                "be0b59e489a540bcacce2273762b665f1ced499eeebcce491f1a0a5abfb591ef",
+                "9733bf61f828c4d014e855be020932ef2e66a55bf8834031579e20d44ffa9005",
+                "a9e7a44d347af678e9fc5bf05f60f67fa632aaf4baf6d53e9a64ab4b9cb4854e",
             ],
         ),
         (
             8,
-            "8c2ca6edcf613e187870b3a3994c924a66d4289fc8f5ea5887fb96288d02b804",
+            "de2602ac58cef2d4c3952d1ef50324eb3ecae0c010de233c3b41563717066eaa",
             &[
-                "bd63cb7274c7e4e010198d79fe86dd44fdf0ec0119a8aa88ae40eeaa687f14e6",
-                "0ec39dae2a0da1ff09f465027dd7170ed50563c656e950f55485350f77714faf",
+                "9733bf61f828c4d014e855be020932ef2e66a55bf8834031579e20d44ffa9005",
+                "90a3dba1f873fb93711ac810084adc2473798193f9460b7997efb4b6564d487b",
             ],
         ),
         (
             13,
-            "ada3903b061e2c5f068776748a29c323f6182005253ee0b8ceba493a7fe01f0e",
+            "444466b072986106297845910519b487446ac67c8109ef4d1cb499c3501923f6",
             &[
-                "bd63cb7274c7e4e010198d79fe86dd44fdf0ec0119a8aa88ae40eeaa687f14e6",
-                "0ec39dae2a0da1ff09f465027dd7170ed50563c656e950f55485350f77714faf",
-                "44f497c656bc67bc8dc662241c4eacfe94a05a3891d8a3567157e6eab875a922",
-                "b7543825d9cca064877a08fd4edd008aad2ac625fb11684434ebacb07ead00fb",
+                "9733bf61f828c4d014e855be020932ef2e66a55bf8834031579e20d44ffa9005",
+                "90a3dba1f873fb93711ac810084adc2473798193f9460b7997efb4b6564d487b",
+                "6d7734f233dba97665c31114c5bac38fb44d7f2025d44a73677d105a20f721d5",
+                "7e78eb93b57de9d3c4b895221882f92da397eeb4a4b6784f52e793cf9be522d0",
             ],
         ),
     ]);
@@ -162,43 +162,43 @@ fn ironwood_sections_match_vectors() {
     check_vectors::<Ironwood, IRONWOOD_DEPTH, _>(&[
         (
             1,
-            "84ff9c378b2a0340c67b93225a2333139ea4c07b74a25e4a155b32363beda504",
-            &["bcac7222288c7941e4f54cfd829fb53d2097f44e2617fe2040d9e1fbde9ef076"],
+            "8045ab19549263ba9a2222be924de4271d57e00eedec4069572437acbe621bcb",
+            &["145860e007d37376467cb0b97eeed3d18273ad1ddb25c241fe223a0b09fa9ff5"],
         ),
         (
             2,
-            "db0968fc1aeb90acfaac8c2354bb0cceedfa7470c707abc36984c7f7e55b23db",
-            &["9a7c1945053ac3536f3c70f38fa7f9be5d635de963dca8b19719f6b82907ab80"],
+            "318ca55889b163aafb6d8cc1824fa08cc2096e388d9b96d06c615d47443b34b0",
+            &["5507855503e79a17071e2124470ecd1ec58aac2327c5530b5519909eda1ed02b"],
         ),
         (
             3,
-            "82e18b7a6f70276dc03454d80a2c152372bf109bb57b26fe543748223a815e82",
-            &["56102653686150ca477c968166a1c964d050b37089ce6d8e7d1c985c855d78cd"],
+            "ebe002825faa7a6a3855474722fa169c245490175cab1380e4bb5503edd66607",
+            &["28b77d1ee6f396562e6e3f1e462a3e0e66d8156f836e3d538b06c4fdb011aded"],
         ),
         (
             5,
-            "ea6c0e05452d82bbb2511208bc20de1df1161d806a726c55d58cec67e8a9a29e",
+            "3c3cc9c908e1d9609c6342ef2b62c803c8b788dd38dba506634147291b743e98",
             &[
-                "dfcd04119e75601c50f6616a4eb65b611007a92b38518a500b500f6c0a80d31f",
-                "52276062d4eac3e9dfad2b0fa9ab4f8d34ae9e34cb535781e6dd471973bdb8dc",
+                "17d8bd5972a60c3012844880d9cabf86645509ec4aa74ec71474c1879b62fdf5",
+                "f5316b2c5ab34deb871545a969d7c4c33ad36bba4ea148cdfbffb57f6ec9a5b5",
             ],
         ),
         (
             8,
-            "3bf7c3a616ca9d01ea8af04b75408b301f51213ad3810c5751a45e48ceea050e",
+            "bf662f940a9b67649eefb3c94d880f82b871c73abeb0c41992701ad71b0d261b",
             &[
-                "dfcd04119e75601c50f6616a4eb65b611007a92b38518a500b500f6c0a80d31f",
-                "52d7e0a1071d3292007b658347881fbbaf2b925e45153441b0c7bf6295df4466",
+                "17d8bd5972a60c3012844880d9cabf86645509ec4aa74ec71474c1879b62fdf5",
+                "a68af7faa6f335970bc291dde18c7014c6244bb3ff351a6316ab6323489b37d7",
             ],
         ),
         (
             13,
-            "d7b4ecf47efa4ac71d888832bf0462f097b74b6e34cf04b290c94522b7085268",
+            "83f856791d4ea6a8bc4a71c39a7b57feb8f4bdfc928eccda7150e6752c197653",
             &[
-                "dfcd04119e75601c50f6616a4eb65b611007a92b38518a500b500f6c0a80d31f",
-                "52d7e0a1071d3292007b658347881fbbaf2b925e45153441b0c7bf6295df4466",
-                "e63d47ac8c177d977ea9d7140f83936ee5fb2bdbb6aff1d090df16b091b1dcf2",
-                "f085229aa0ea3e211e6c65094648bc4ec31c94f8b9a6620673c11903ac4f40d6",
+                "17d8bd5972a60c3012844880d9cabf86645509ec4aa74ec71474c1879b62fdf5",
+                "a68af7faa6f335970bc291dde18c7014c6244bb3ff351a6316ab6323489b37d7",
+                "b9a89d6f90d5ea0eb320ca998075fe0dc6ddadf19d476e0071ab8e67c8e50f6a",
+                "022d1ca27bee349552686f783375fd0dbf9a178d3b66902434d4ce72cd891aa6",
             ],
         ),
     ]);
@@ -251,13 +251,13 @@ fn production_sections_match_specification_vectors() {
     assert_eq!(
         roots,
         [
-            "ea40c3c54fc4b7d3e62ec05b12fa92442758e86e474bbeba3bb23554a7185d2e",
-            "f2689c9cfc0f7d74a56a33be4a937c7b80c17867c311069c0f8d9cdfb85e5c08",
+            "053f379a457d5b1a1652cff4e1b5d118c217e21ce9da1c7ffb511abeeeb7478a",
+            "3a506d1a4f71bbda822d4c54f63d27fc4a9a9f1ebcf3558115c5db5f5d12f44b",
         ]
     );
     assert_eq!(
         build.tree.root().map(|root| hex::encode(root.to_bytes())),
-        Some("b9e14d6b493672bba082ad11bf2a7c6c2a4b1a0e5609f8be583bdbddf6c2c523".to_owned())
+        Some("2d8498e4a343daf2f0f932436584f516b2de0df5580b2ba0a1531a586b3146d8".to_owned())
     );
 }
 

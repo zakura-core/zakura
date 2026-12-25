@@ -455,7 +455,7 @@ recovery must turn it on for every node, early enough that the trees have caught
 The hash of the recovery trees differs from the one of the original trees, so a wallet needs a new path for
 each of its notes. It does not need the whole tree for that. A **section** is a run of 65,536 notes: section
 `k` holds the positions from `65,536 * k` to `65,536 * k + 65,535`. Its root is the node above all of those
-leaves: the output of the hash with layer byte 15 at position `65,536 * k`. The wallet can compute the lower
+leaves: the output of the hash with layer 15 at position `65,536 * k`. The wallet can compute the lower
 16 siblings of a path from the leaves of the section that holds its note, and the upper ones from the roots of
 all sections and the notes after them. A wallet that downloads only the sections of its own notes shows the
 server which sections those are, and so about when it received the notes.
@@ -470,7 +470,7 @@ follows the last pool:
 | 1 | version of the format: 1 |
 | 1 | length of the network name, from 1 to 64 |
 | that length | name of the network in UTF-8, as the node prints it: `Mainnet`, `Testnet`, `Regtest` or a configured name |
-| 1 | section level: 16. This counts the levels above the leaves, so it is one more than the layer byte of a section root. A section has room for 2 to the power of this many notes |
+| 1 | section level: 16. This counts the levels above the leaves, so it is one more than the layer of a section root. A section has room for 2 to the power of this many notes |
 | 1 | number of pools |
 
 Then for each pool, in the order Sapling, Orchard, Ironwood. A pool without notes is left out, so the file can
@@ -563,9 +563,9 @@ An Ironwood tree with 65,537 of those leaves has two sections. The second one on
 
 | Value | Digest |
 | --- | --- |
-| root of section 0 | `ea40c3c54fc4b7d3e62ec05b12fa92442758e86e474bbeba3bb23554a7185d2e` |
-| root of section 1 | `f2689c9cfc0f7d74a56a33be4a937c7b80c17867c311069c0f8d9cdfb85e5c08` |
-| root of the tree | `b9e14d6b493672bba082ad11bf2a7c6c2a4b1a0e5609f8be583bdbddf6c2c523` |
+| root of section 0 | `053f379a457d5b1a1652cff4e1b5d118c217e21ce9da1c7ffb511abeeeb7478a` |
+| root of section 1 | `3a506d1a4f71bbda822d4c54f63d27fc4a9a9f1ebcf3558115c5db5f5d12f44b` |
+| root of the tree | `2d8498e4a343daf2f0f932436584f516b2de0df5580b2ba0a1531a586b3146d8` |
 
 The path of the leaf at position 9 in the trees with 13 leaves has these siblings. It has none from level 4 on.
 

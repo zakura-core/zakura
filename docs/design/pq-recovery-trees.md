@@ -454,9 +454,11 @@ recovery must turn it on for every node, early enough that the trees have caught
 
 The hash of the recovery trees differs from the one of the original trees, so a wallet needs a new path for
 each of its notes. It does not need the whole tree for that. A **section** is a run of 65,536 notes: section
-`k` holds the positions from `65,536 * k` to `65,536 * k + 65,535`. Its root is the node at level 16 above
-those leaves. The wallet can compute the lower 16 siblings of a path from the leaves of the section that
-holds its note, and the upper ones from the roots of all sections and the notes after them.
+`k` holds the positions from `65,536 * k` to `65,536 * k + 65,535`. Its root is the node above all of those
+leaves: the output of the hash with layer byte 15 at position `65,536 * k`. The wallet can compute the lower
+16 siblings of a path from the leaves of the section that holds its note, and the upper ones from the roots of
+all sections and the notes after them. A wallet that downloads only the sections of its own notes shows the
+server which sections those are, and so about when it received the notes.
 
 `zakurad build-recovery-trees --section-roots <file>` writes those roots. **A node never reads this file.** It
 is for wallets only, and nothing in consensus depends on it. All integers are little-endian, and nothing
@@ -468,7 +470,7 @@ follows the last pool:
 | 1 | version of the format: 1 |
 | 1 | length of the network name, from 1 to 64 |
 | that length | name of the network in UTF-8, as the node prints it: `Mainnet`, `Testnet`, `Regtest` or a configured name |
-| 1 | section level: 16. A section has room for 2 to the power of this many notes |
+| 1 | section level: 16. This counts the levels above the leaves, so it is one more than the layer byte of a section root. A section has room for 2 to the power of this many notes |
 | 1 | number of pools |
 
 Then for each pool, in the order Sapling, Orchard, Ironwood. A pool without notes is left out, so the file can
@@ -497,6 +499,9 @@ The file is not signed, and no block commits to it. **A wallet must check it** b
 - The last block, the number of notes and the root of the tree are the ones of a tree that the wallet already
   trusts, such as a value in section 5.2 for the same block.
 - The section roots hash to that root.
+
+The file does not say which tree construction it has (section 2). These checks refuse a file with another one,
+because its root is not the trusted one.
 
 The tree does not commit to the end heights. A wrong one makes the wallet read the wrong blocks. So the wallet
 must also compare the root of each section that it rebuilds from blocks with the one in the file.
@@ -551,6 +556,15 @@ In the trees below, each leaf repeats the 4 little-endian bytes of its position,
 | Sapling | 5 | `b96cb6389213991b796ec9da97f87f961c7bc849e868c0dc9657605aa71faf6d` |
 | Sapling | 8 | `6c55490f8133e4f7152f587b78b75efae1ee4ea2df1092cbedaeaa460687b7a2` |
 | Sapling | 13 | `b16f3f8fe1fafe2ab55730cb7c3a670f78e2682da55bd51642d2ec4180b17625` |
+
+An Ironwood tree with 65,537 of those leaves has two sections. The second one only has the leaf at position
+65,536.
+
+| Value | Digest |
+| --- | --- |
+| root of section 0 | `ea40c3c54fc4b7d3e62ec05b12fa92442758e86e474bbeba3bb23554a7185d2e` |
+| root of section 1 | `f2689c9cfc0f7d74a56a33be4a937c7b80c17867c311069c0f8d9cdfb85e5c08` |
+| root of the tree | `b9e14d6b493672bba082ad11bf2a7c6c2a4b1a0e5609f8be583bdbddf6c2c523` |
 
 The path of the leaf at position 9 in the trees with 13 leaves has these siblings. It has none from level 4 on.
 

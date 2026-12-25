@@ -230,6 +230,37 @@ fn production_section_has_65536_notes() {
     );
 }
 
+/// The vectors in the specification for sections of the size that wallets expect.
+#[test]
+fn production_sections_match_specification_vectors() {
+    let level = RecoverySectionLevel::PRODUCTION;
+    let leaves: Vec<_> = (0..65_537_u32)
+        .map(|position| std::array::from_fn(|index| position.to_le_bytes()[index % 4]))
+        .collect();
+    let mut build =
+        PoolBuild::<Ironwood, IRONWOOD_DEPTH>::new(&Network::Mainnet, None, Default::default());
+    build
+        .append_leaves(Height(1), &leaves, Some(level))
+        .expect("the leaves fit");
+
+    let roots: Vec<_> = build
+        .sections(level, Height(1))
+        .iter()
+        .map(|section| hex::encode(section.root))
+        .collect();
+    assert_eq!(
+        roots,
+        [
+            "ea40c3c54fc4b7d3e62ec05b12fa92442758e86e474bbeba3bb23554a7185d2e",
+            "f2689c9cfc0f7d74a56a33be4a937c7b80c17867c311069c0f8d9cdfb85e5c08",
+        ]
+    );
+    assert_eq!(
+        build.tree.root().map(|root| hex::encode(root.to_bytes())),
+        Some("b9e14d6b493672bba082ad11bf2a7c6c2a4b1a0e5609f8be583bdbddf6c2c523".to_owned())
+    );
+}
+
 /// The bytes of a file with one pool, written out by hand.
 #[test]
 fn file_has_the_specified_bytes() {

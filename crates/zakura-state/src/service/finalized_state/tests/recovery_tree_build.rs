@@ -24,7 +24,7 @@ use crate::{
     request::CheckpointVerifiedBlock,
     service::finalized_state::{
         disk_db::WriteDisk,
-        recovery_tree_build::stored_blocks,
+        recovery_tree_build::{replay_blocks, stored_blocks},
         vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
         zakura_db::static_file::STATIC_FILE_MOVE_THRESHOLD,
         DiskWriteBatch, FinalizedState, FromDisk, RecoveryPathReport, RecoveryTreeBuildError,
@@ -489,6 +489,81 @@ fn missing_block_stops_the_build() {
         before.build_to(fixture.tip()),
         Err(RecoveryTreeBuildError::MissingBlockBody(height)) if height == missing
     ));
+}
+
+/// A file with valid row checksums can still omit the last transaction.
+/// The hash index must catch it before any leaves from that block are applied.
+#[test]
+fn prefetched_block_must_include_the_last_transaction() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    let db = fixture.db();
+    let mut blocks: Vec<_> = stored_blocks(&db, Height(11)..Height(14))
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(blocks[1].1.len(), 4);
+    blocks[1].1.pop();
+    db.append_static_file_blocks_for_test(&blocks);
+    let mut seen = Vec::new();
+    let result = replay_blocks(
+        &db,
+        Height(11)..Height(14),
+        &ShieldedPool::ALL,
+        |height, _| {
+            seen.push(height);
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(RecoveryTreeBuildError::MissingBlockBody(Height(12)))
+    ));
+    assert_eq!(seen, [Height(11)]);
+}
+
+/// Read past several queue slots, then stop the consumer while the reader still
+/// has work. No later block may be delivered after the first error.
+#[test]
+fn prefetched_blocks_are_applied_in_order_until_a_failure() {
+    use crate::service::finalized_state::RawBytes;
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    let db = fixture.db();
+    let (_, rows) = stored_blocks(&db, Height(12)..Height(13))
+        .next()
+        .unwrap()
+        .unwrap();
+    // Reuse one small block so the test needs no large generated chain.
+    let start = 100;
+    let blocks: Vec<_> = (start..start + 1_100)
+        .map(|h| {
+            let mut txs = rows.clone();
+            if h == start + 300 || h == start + 303 {
+                txs[1] = RawBytes::new_raw_bytes(vec![0xff]);
+            }
+            (Height(h), txs)
+        })
+        .collect();
+    db.append_static_file_blocks_for_test(&blocks);
+    let mut seen = Vec::new();
+    let result = replay_blocks(
+        &db,
+        Height(start)..Height(start + 1_100),
+        &ShieldedPool::ALL,
+        |height, _| {
+            seen.push(height);
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(RecoveryTreeBuildError::InvalidTransaction {
+            height: Height(400),
+            index: 1,
+            ..
+        })
+    ));
+    assert_eq!(seen, (start..400).map(Height).collect::<Vec<_>>());
 }
 
 /// A failure in a later range cannot obscure the first unavailable height.

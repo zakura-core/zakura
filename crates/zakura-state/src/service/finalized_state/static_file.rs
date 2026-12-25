@@ -77,6 +77,9 @@ use zakura_chain::{
 
 use super::disk_format::RawBytes;
 
+mod batch;
+pub(super) use batch::BlockBatch;
+
 #[cfg(test)]
 mod tests;
 

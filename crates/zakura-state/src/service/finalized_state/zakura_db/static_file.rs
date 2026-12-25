@@ -35,7 +35,7 @@ use crate::{
     service::finalized_state::{
         disk_db::{DiskWriteBatch, ReadDisk, WriteDisk},
         disk_format::block::TransactionLocation,
-        static_file::StaticFileError,
+        static_file::{BlockBatch, StaticFileError},
         zakura_db::ZakuraDb,
         FromDisk, IntoDisk, RawBytes, PRUNING_METADATA,
     },
@@ -399,6 +399,21 @@ impl ZakuraDb {
         }
         self.static_file_transactions_tip()
             .is_some_and(|recorded| height <= recorded)
+    }
+
+    /// Prefetch only retained blocks visible to this database view. If the
+    /// archive is changing or a read fails, the caller resumes its ordinary
+    /// iterator at this exact height, preserving retries and error ordering.
+    pub(in super::super) fn recovery_batch(
+        &self,
+        heights: std::ops::Range<Height>,
+    ) -> Option<BlockBatch> {
+        if heights.is_empty() || self.is_pruned_height(heights.start) {
+            return None;
+        }
+        let visible =
+            self.readable_static_file_heights(heights.start..=Height(heights.end.0 - 1))?;
+        self.static_files.block_batch(visible).ok().flatten()
     }
 
     /// Returns the raw transactions of block `height` from static files.

@@ -3,7 +3,7 @@
 //! A recovery tree holds the notes of a shielded pool under a hash that stays safe when discrete
 //! logarithms are easy to find, see [`zakura_chain::recovery_tree`]. This module replays stored
 //! blocks to build one, and only reads the database. The node also reads blocks with
-//! [`stored_blocks`], to fill the tree that it stores.
+//! [`replay_blocks`], to fill the tree that it stores.
 
 use std::{
     iter,
@@ -677,7 +677,7 @@ fn first_activation(network: &Network, pools: &[ShieldedPool]) -> Option<Height>
         .min()
 }
 
-/// Keep eight readers even on four vCPUs so other reads can proceed while some wait for disk.
+/// Use the same eight workers for decoding prefetched blocks and for live reads.
 /// On four vCPUs, eight readers were faster on dense Mainnet blocks and four were faster on
 /// recent blocks. The short comparison gave no clear reason to vary the limit by CPU count.
 const REPLAY_READERS: usize = 8;
@@ -697,9 +697,104 @@ static REPLAY_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
         .ok()
 });
 
-/// Reads disjoint ranges in parallel. Only the caller mutates the trees, in height order.
-/// In particular, the backfill can still save the complete prefix before a missing block.
+/// Read the archive ahead of the decoders. Only the caller advances the trees,
+/// so a missing or invalid block leaves exactly the preceding prefix available.
 pub(super) fn replay_blocks(
+    db: &ZakuraDb,
+    heights: Range<Height>,
+    pools: &[ShieldedPool],
+    mut apply: impl FnMut(Height, RecoveryLeaves) -> Result<(), RecoveryTreeBuildError>,
+) -> Result<(), RecoveryTreeBuildError> {
+    use rayon::prelude::*;
+
+    let mut next = heights.start;
+    // Genesis stays in RocksDB even on an archive node.
+    if next == Height(0) && next < heights.end {
+        replay_rows(db, next..Height(1), pools, &mut apply)?;
+        next = Height(1);
+    }
+    let end = heights.end;
+    if let Some(first) = db.recovery_batch(next..end) {
+        std::thread::scope(|scope| {
+            // At most one batch in the decoders, one waiting and one being read.
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let mut start = first.end();
+            if start < end {
+                let producer = std::thread::Builder::new()
+                    .name("recovery-prefetch".into())
+                    .spawn_scoped(scope, move || {
+                        while let Some(batch) = db.recovery_batch(start..end) {
+                            start = batch.end();
+                            if send.send(batch).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                if let Err(error) = producer {
+                    tracing::warn!(
+                        ?error,
+                        "recovery prefetch unavailable, continuing with ordinary reads"
+                    );
+                }
+            } else {
+                drop(send);
+            }
+            for batch in iter::once(first).chain(receive) {
+                let prepare = || {
+                    (next.0..batch.end().0)
+                        .into_par_iter()
+                        .map(|h| {
+                            let height = Height(h);
+                            batch.transactions(height).map(|rows| {
+                                check_block_is_whole(db, height, rows.len())?;
+                                decode(height, rows, pools)
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let decoded = match REPLAY_POOL.as_ref() {
+                    Some(pool) => pool.install(prepare),
+                    None => prepare(),
+                };
+                for block in decoded {
+                    let after = Height(next.0 + 1);
+                    if let Some(leaves) = block {
+                        apply(next, leaves?)?;
+                    } else {
+                        // Retry a checksum failure in order, so a secondary can rescan
+                        // and a later bad row cannot obscure an earlier replay error.
+                        replay_rows(db, next..after, pools, &mut apply)?;
+                    }
+                    next = after;
+                }
+            }
+            Ok::<_, RecoveryTreeBuildError>(())
+        })?;
+    }
+    replay_rows(db, next..end, pools, &mut apply)
+}
+
+fn decode<'a>(
+    height: Height,
+    transactions: impl Iterator<Item = &'a [u8]>,
+    pools: &[ShieldedPool],
+) -> Result<RecoveryLeaves, RecoveryTreeBuildError> {
+    let mut leaves = RecoveryLeaves::default();
+    for (index, bytes) in transactions.enumerate() {
+        leaves.read_transaction(bytes, pools).map_err(|source| {
+            RecoveryTreeBuildError::InvalidTransaction {
+                height,
+                index,
+                source,
+            }
+        })?;
+    }
+    Ok(leaves)
+}
+
+/// Keep the snapshot and retry behavior of the merged iterator for live rows
+/// and heights that could not be prefetched from static files.
+fn replay_rows(
     db: &ZakuraDb,
     heights: Range<Height>,
     pools: &[ShieldedPool],
@@ -714,16 +809,11 @@ pub(super) fn replay_blocks(
         stored_blocks(db, range)
             .map(|block| {
                 let (height, transactions) = block?;
-                let mut leaves = RecoveryLeaves::default();
-                for (index, transaction) in transactions.into_iter().enumerate() {
-                    leaves
-                        .read_transaction(transaction.raw_bytes(), pools)
-                        .map_err(|source| RecoveryTreeBuildError::InvalidTransaction {
-                            height,
-                            index,
-                            source,
-                        })?;
-                }
+                let leaves = decode(
+                    height,
+                    transactions.iter().map(|row| row.raw_bytes().as_slice()),
+                    pools,
+                )?;
                 Ok::<_, RecoveryTreeBuildError>((height, leaves))
             })
             .collect::<Vec<_>>()

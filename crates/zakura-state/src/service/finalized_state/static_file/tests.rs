@@ -330,6 +330,10 @@ fn hostile_offsets_are_rejected_without_large_allocations() {
 
     let reopened = open(dir.path(), 1_000);
     assert!(matches!(
+        reopened.block_batch(Height(0)..=Height(4)),
+        Err(StaticFileError::Corrupt { .. })
+    ));
+    assert!(matches!(
         reopened.block_transactions(Height(2)),
         Err(StaticFileError::Corrupt { .. })
     ));
@@ -354,6 +358,10 @@ fn repeated_offsets_are_corrupt() {
     write_all_at(&off, &first, INDEX_HEADER_LEN + 8 * 4).unwrap();
 
     let reopened = open(dir.path(), 1_000);
+    assert!(matches!(
+        reopened.block_batch(Height(0)..=Height(4)),
+        Err(StaticFileError::Corrupt { .. })
+    ));
     assert!(matches!(
         reopened.block_transactions(Height(2)),
         Err(StaticFileError::Corrupt { .. })
@@ -385,6 +393,13 @@ fn a_changed_transaction_byte_fails_its_checksum() {
     write_all_at(&data, &[byte[0] ^ 1], before as u64).unwrap();
 
     let reopened = open(dir.path(), 1_000);
+    let batch = reopened
+        .block_batch(Height(0)..=Height(4))
+        .unwrap()
+        .unwrap();
+    assert!(batch.transactions(Height(1)).is_some());
+    assert!(batch.transactions(Height(2)).is_none());
+    assert!(batch.transactions(Height(3)).is_some());
     assert!(matches!(
         reopened.block_transactions(Height(2)),
         Err(StaticFileError::Corrupt { .. })

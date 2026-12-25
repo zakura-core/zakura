@@ -30,6 +30,9 @@ use zakura_state::{
 use crate::config::ZakuradConfig;
 
 mod constants;
+mod section_roots;
+
+use section_roots::SectionRootsTarget;
 
 /// Build the post-quantum recovery trees from the blocks in an existing state database
 ///
@@ -145,6 +148,14 @@ impl From<RecoveryTreeReport> for TreeOutput {
     }
 }
 
+/// What a build found, for the command to print and write.
+struct Results {
+    output: Output,
+    values: HardcodedRecoveryTrees,
+    /// The contents of the section roots file, and where they go, if they were asked for.
+    section_roots: Option<(SectionRootsTarget, Vec<u8>)>,
+}
+
 impl BuildRecoveryTreesCmd {
     /// `build-recovery-trees` sub-command entrypoint.
     #[allow(clippy::print_stdout, clippy::print_stderr)]
@@ -152,10 +163,14 @@ impl BuildRecoveryTreesCmd {
         let network = self.network.as_ref().unwrap_or(&config.network.network);
         self.open_state(config.mirrored_state_config(), network)
             .and_then(|db| self.build(db, sapling_freeze(config, network)?))
-            .and_then(|(output, values)| {
-                println!("{}", serde_json::to_string_pretty(&output)?);
-                eprintln!("constants:\n{}", constants::rust_source(&values));
-                Ok(())
+            .and_then(|results| {
+                println!("{}", serde_json::to_string_pretty(&results.output)?);
+                eprintln!("constants:\n{}", constants::rust_source(&results.values));
+                // This comes last, so that a failed write does not lose the other results.
+                match results.section_roots {
+                    Some((target, contents)) => target.write(&contents),
+                    None => Ok(()),
+                }
             })
             .inspect_err(|error| eprintln!("Failed to build recovery trees: {error:#}"))
     }
@@ -184,18 +199,18 @@ impl BuildRecoveryTreesCmd {
 
     /// Builds the trees, saving progress on the way.
     #[allow(clippy::print_stderr)]
-    fn build(
-        &self,
-        db: ZakuraDb,
-        sapling_freeze: Option<Height>,
-    ) -> Result<(Output, HardcodedRecoveryTrees)> {
+    fn build(&self, db: ZakuraDb, sapling_freeze: Option<Height>) -> Result<Results> {
         let start = Instant::now();
         let tip = db
             .finalized_tip_height()
             .ok_or(RecoveryTreeBuildError::EmptyDatabase)?;
         let to = self.to.map_or(tip, Height);
         // A build can take hours, so refuse a bad path before it.
-        let section_roots = self.section_roots_path()?;
+        let section_roots = self
+            .section_roots
+            .as_ref()
+            .map(|path| SectionRootsTarget::check(path, self.snapshot.as_deref()))
+            .transpose()?;
 
         let network = db.network();
         let mut builder = self.start(db, sapling_freeze)?;
@@ -230,9 +245,7 @@ impl BuildRecoveryTreesCmd {
         let snapshot = builder
             .snapshot()?
             .ok_or_else(|| eyre!("the block at height {} is not in the database", to.0))?;
-        if let (Some(path), Some(file)) = (section_roots, builder.section_roots_file()?) {
-            replace_file(path, &file).wrap_err("can't write the section roots")?;
-        }
+        let section_roots = section_roots.zip(builder.section_roots_file()?);
 
         let output = Output {
             network: snapshot.network,
@@ -271,7 +284,11 @@ impl BuildRecoveryTreesCmd {
         for note in sapling_note.into_iter().chain(ironwood_note) {
             eprintln!("{note}");
         }
-        Ok((output, values))
+        Ok(Results {
+            output,
+            values,
+            section_roots,
+        })
     }
 
     /// Continues from the snapshot file if there is one, or starts empty trees.
@@ -312,22 +329,6 @@ impl BuildRecoveryTreesCmd {
         let path = std::path::absolute(path).wrap_err("the snapshot path is invalid")?;
         replace_file(path, &serde_json::to_vec_pretty(&snapshot)?)
             .wrap_err("can't save the snapshot")
-    }
-
-    /// Returns the absolute path of the section roots file, if one was asked for.
-    fn section_roots_path(&self) -> Result<Option<PathBuf>> {
-        let Some(path) = &self.section_roots else {
-            return Ok(None);
-        };
-        let path = std::path::absolute(path).wrap_err("the --section-roots path is invalid")?;
-        if path.is_dir() || path.file_name().is_none() {
-            return Err(eyre!("--section-roots needs a file, not a directory"));
-        }
-        let snapshot = self.snapshot.as_ref().map(std::path::absolute);
-        if snapshot.is_some_and(|snapshot| snapshot.is_ok_and(|snapshot| snapshot == path)) {
-            return Err(eyre!("--section-roots and --snapshot need different files"));
-        }
-        Ok(Some(path))
     }
 }
 

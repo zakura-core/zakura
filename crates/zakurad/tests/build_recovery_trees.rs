@@ -615,6 +615,150 @@ fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).expect("the command wrote the file")
 }
 
+/// A build can take hours, so a path that the section roots can't be written to is refused before it.
+#[test]
+fn refuses_a_bad_section_roots_path_before_the_build() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+    std::fs::write(in_dir("file"), "a file").expect("the directory is writable");
+
+    let refuse = |name: &str| {
+        let error = fixture.fail(&["--section-roots", path_text(&in_dir(name))]);
+        assert!(error.contains("--section-roots"), "{name}: {error}");
+        assert!(!error.contains("added blocks"), "{name}: {error}");
+    };
+    refuse("missing/");
+    refuse("file/");
+    refuse("file/roots.bin");
+    assert_eq!(read(&in_dir("file")), b"a file");
+
+    #[cfg(unix)]
+    {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let read_only = in_dir("read-only");
+        std::fs::create_dir(&read_only).expect("the directory is writable");
+        std::fs::write(read_only.join("old.bin"), "old roots").expect("the directory is writable");
+        std::fs::set_permissions(&read_only, Permissions::from_mode(0o555))
+            .expect("the owner can change the permissions");
+        // Root can write to it anyway.
+        if std::fs::write(read_only.join("probe"), "").is_err() {
+            refuse("read-only/new.bin");
+            // The command replaces a file, so it is not enough that the old one is writable.
+            refuse("read-only/old.bin");
+        }
+        std::fs::set_permissions(&read_only, Permissions::from_mode(0o755))
+            .expect("the owner can change the permissions");
+    }
+
+    // The check leaves nothing behind when the build is refused for another reason.
+    let roots = in_dir("roots.bin");
+    fixture.fail(&["--section-roots", path_text(&roots), "--to", "1000"]);
+    assert!(!roots.exists());
+}
+
+/// Only the last write fails, so the trees are printed, but the command does not succeed.
+#[test]
+fn prints_the_trees_if_the_section_roots_cannot_be_written() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    // Saving the snapshot makes a directory where the section roots should go.
+    let roots = fixture.dir.path().join("roots");
+    let snapshot = roots.join("trees.json");
+
+    let output = fixture.run(&[
+        "--section-roots",
+        path_text(&roots),
+        "--snapshot",
+        path_text(&snapshot),
+    ]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).expect("the error is text");
+    assert!(error.contains("can't write the section roots"), "{error}");
+    let printed: Value = serde_json::from_slice(&output.stdout).expect("the command prints JSON");
+    assert_eq!(trees(&printed), trees(&fixture.build(&[])));
+}
+
+/// The section roots never replace the saved progress, however the two paths are written.
+#[test]
+fn refuses_to_write_the_section_roots_over_the_snapshot() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+    std::fs::create_dir(in_dir("sub")).expect("the directory is writable");
+    let mut other_names = vec!["sub/../trees.json"];
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(fixture.dir.path(), in_dir("link"))
+            .expect("the directory is writable");
+        other_names.push("link/trees.json");
+    }
+    // Some disks ignore case.
+    std::fs::write(in_dir("probe"), "").expect("the directory is writable");
+    if in_dir("PROBE").exists() {
+        other_names.push("TREES.json");
+    }
+
+    let snapshot = in_dir("trees.json");
+    let refuse = |roots: &str| {
+        let error = fixture.fail(&[
+            "--snapshot",
+            path_text(&snapshot),
+            "--section-roots",
+            path_text(&in_dir(roots)),
+        ]);
+        assert!(error.contains("different files"), "{roots}: {error}");
+    };
+    for roots in &other_names {
+        refuse(roots);
+        assert!(!snapshot.exists(), "the check leaves no file behind");
+    }
+
+    fixture.build(&["--snapshot", path_text(&snapshot)]);
+    let saved = read(&snapshot);
+    for roots in &other_names {
+        refuse(roots);
+        assert_eq!(read(&snapshot), saved, "the progress is left alone");
+    }
+}
+
+/// The section roots file is for publishing, so others can read it if they can read other new files.
+#[cfg(unix)]
+#[test]
+fn section_roots_have_ordinary_permissions() {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+    let mode = |path: &Path| {
+        let metadata = std::fs::metadata(path).expect("the file exists");
+        metadata.permissions().mode() & 0o777
+    };
+    let (roots, snapshot) = (in_dir("roots.bin"), in_dir("trees.json"));
+    let args = [
+        "--section-roots",
+        path_text(&roots),
+        "--snapshot",
+        path_text(&snapshot),
+    ];
+
+    let ordinary = in_dir("ordinary");
+    std::fs::write(&ordinary, "").expect("the directory is writable");
+    fixture.build(&args);
+    assert_eq!(mode(&roots), mode(&ordinary));
+    assert_eq!(mode(&snapshot), 0o600, "the snapshot stays private");
+
+    // A file that is replaced keeps its permissions.
+    std::fs::set_permissions(&roots, Permissions::from_mode(0o644))
+        .expect("the owner can change the permissions");
+    fixture.build(&args);
+    assert_eq!(mode(&roots), 0o644);
+}
+
 #[test]
 fn refuses_requests_that_it_cannot_answer() {
     let _init_guard = zakura_test::init();

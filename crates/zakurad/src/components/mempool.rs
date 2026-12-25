@@ -486,7 +486,6 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         Zip317(_)
         | NonStandardScriptSigSize { .. }
         | NonStandardScriptSigNotPushOnly { .. }
-        | NonStandardIronwoodPayload { .. }
         | NonStandardInputs
         | NonStandardSigops { .. } => Ignore,
 

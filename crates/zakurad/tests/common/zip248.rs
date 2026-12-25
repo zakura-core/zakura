@@ -56,6 +56,7 @@ use super::{
     regtest::MiningRpcMethods,
 };
 
+pub(crate) mod opaque_payloads;
 pub(crate) mod shared;
 pub(crate) mod threshold;
 mod wallet;
@@ -641,14 +642,21 @@ impl Node {
     }
 
     /// Waits for a stdout line that matches `regex`, for at most [`RELAY_TIMEOUT`].
+    fn wait_for_log(mut self, regex: String) -> Result<Self> {
+        self.expect_log(RELAY_TIMEOUT, &regex)?;
+        Ok(self)
+    }
+
+    /// Waits for a matching stdout line, killing the node if the timeout expires.
     ///
     /// Reading the output line by line keeps the node's log queue draining, but a read
     /// only checks the timeout when a line arrives. If the line never comes, an idle node
     /// prints nothing more, so a watchdog kills it at the deadline. That ends the output
     /// and fails the wait instead of blocking until the CI job's time limit.
-    fn wait_for_log(self, regex: String) -> Result<Self> {
-        let Node { child, rpc } = self;
-        let mut child = child.with_timeout(RELAY_TIMEOUT);
+    fn expect_log(&mut self, timeout: Duration, regex: &str) -> Result<()> {
+        let child = &mut self.child;
+        child.timeout = Some(timeout);
+        child.deadline = Some(std::time::Instant::now() + timeout);
         let pid = child
             .child
             .as_ref()
@@ -656,7 +664,10 @@ impl Node {
             .id();
         let (found, deadline) = std::sync::mpsc::channel::<()>();
         let watchdog = std::thread::spawn(move || {
-            if deadline.recv_timeout(RELAY_TIMEOUT).is_err() {
+            if matches!(
+                deadline.recv_timeout(timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
                 let _ = std::process::Command::new("kill")
                     .args(["-KILL", &pid.to_string()])
                     .status();
@@ -665,8 +676,7 @@ impl Node {
         let matched = child.expect_stdout_line_matches(regex);
         let _ = found.send(());
         let _ = watchdog.join();
-        matched?;
-        Ok(Node { child, rpc })
+        matched.map(|_| ())
     }
 
     /// Waits until this node's mempool holds `hash`.

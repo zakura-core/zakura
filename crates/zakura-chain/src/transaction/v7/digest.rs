@@ -13,7 +13,7 @@ use blake2b_simd::State;
 
 use crate::{
     orchard,
-    serialization::{CompactSizeMessage, ZcashSerialize},
+    serialization::ZcashSerialize,
     transaction::serialize::header_field,
     transaction::zip244::{
         self, finalize_node_hash, hasher, BundleCommitmentFormat, HashWriter, Zip244Version,
@@ -45,7 +45,7 @@ const ORCHARD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdOrchardH_v7";
 /// T.3.4 `ironwood_effects_digest`.
 const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
 /// `ironwood_opaque_payloads_digest`, the last input to T.3.4 for the opaque payload variant of the
-/// Ironwood bundle. It hashes the payload length and the hash of each payload.
+/// Ironwood bundle. It hashes the hash of each payload, in action order.
 const IRONWOOD_OPAQUE_PAYLOADS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnPaylList";
 /// The hash of one opaque payload, an input to `ironwood_opaque_payloads_digest`.
 const IRONWOOD_OPAQUE_PAYLOAD_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnPaylLeaf";
@@ -276,17 +276,11 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
     finalize_node_hash(h)
 }
 
-/// `ironwood_opaque_payloads_digest`: the payload length `opaquePayloadLen` as a `compactSize`, then
-/// the hash of each action's opaque payload, in action order, with no count.
-/// At length zero each action still contributes the hash of the empty byte string.
+/// Hashes the ordered leaf hashes without a count or length.
 pub(super) fn ironwood_opaque_payloads_digest(
     opaque_payloads: &orchard::OpaquePayloads,
 ) -> [u8; 32] {
     let mut h = hasher(IRONWOOD_OPAQUE_PAYLOADS_PERSONALIZATION);
-    CompactSizeMessage::try_from(opaque_payloads.payload_len())
-        .expect("the payload length is at most MAX_OPAQUE_PAYLOAD_LEN, which fits in a compactSize")
-        .zcash_serialize(&mut HashWriter(&mut h))
-        .expect("hashing cannot fail");
     for payload in opaque_payloads.payloads() {
         h.update(&ironwood_opaque_payload_hash(payload));
     }

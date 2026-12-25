@@ -120,7 +120,7 @@ pub fn select_mempool_transactions(
     let mut mempool_txs = mempool_txs;
 
     // A snapshot taken before a rollback can still contain NU9 transactions.
-    // Check the block we are building, even for payloads with zero bytes.
+    // Leave out the opaque payload variant when the block we are building is below NU9.
     if NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu9 {
         mempool_txs.retain(|tx| {
             tx.transaction

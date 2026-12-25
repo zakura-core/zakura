@@ -18,7 +18,11 @@ use zakura_chain::{diagnostic::task::WaitForPanics, parameters::Network};
 use zakura_node_services::block_memory::{DecodedBlockPool, ReadMemoryBudget};
 
 use crate::{
-    config::database_format_version_on_disk,
+    config::{
+        database_format_version_at_path, database_format_version_on_disk,
+        hidden::write_database_format_version_at_path,
+    },
+    constants::DATABASE_FORMAT_VERSION_FILE_NAME,
     service::finalized_state::{
         disk_db::DiskDb,
         disk_format::{
@@ -27,7 +31,7 @@ use crate::{
         },
         static_file::{blocks_per_file, StaticFiles, STATIC_FILE_DIR},
     },
-    write_database_format_version_to_disk, BoxError, Config, StateInitError,
+    BoxError, Config, StateInitError,
 };
 
 use super::disk_format::upgrade::restorable_db_versions;
@@ -197,12 +201,10 @@ impl ZakuraDb {
         // on-disk database) and reads the on-disk format version directly. The cache directory is
         // checked for readability first, so a missing or unreadable directory returns a typed
         // `ReadOnlyCacheDirUnreadable` error here instead of panicking on the version-file read.
-        let version_path =
-            config.version_file_path(&db_kind, format_version_in_code.major, network);
         let read_disk_version = || {
             database_format_version_on_disk(config, &db_kind, format_version_in_code.major, network)
                 .map_err(|source| StateInitError::DatabaseFormatVersion {
-                    path: version_path.clone(),
+                    path: config.version_file_path(&db_kind, format_version_in_code.major, network),
                     source,
                 })
         };
@@ -447,11 +449,10 @@ impl ZakuraDb {
     ///
     /// See `database_format_version_on_disk()` for details.
     pub fn format_version_on_disk(&self) -> Result<Option<Version>, BoxError> {
-        database_format_version_on_disk(
-            self.config(),
-            self.db_kind(),
+        database_format_version_at_path(
+            &self.path().join(DATABASE_FORMAT_VERSION_FILE_NAME),
+            self.path(),
             self.major_version(),
-            &self.network(),
         )
     }
 
@@ -462,12 +463,9 @@ impl ZakuraDb {
         &self,
         new_version: &Version,
     ) -> Result<(), BoxError> {
-        write_database_format_version_to_disk(
-            self.config(),
-            self.db_kind(),
-            self.major_version(),
+        write_database_format_version_at_path(
+            &self.path().join(DATABASE_FORMAT_VERSION_FILE_NAME),
             new_version,
-            &self.network(),
         )
     }
 
@@ -550,13 +548,9 @@ impl ZakuraDb {
             // which would then make unrelated PRs fail when Zebra starts up.
 
             // If the upgrade has completed, or we've done a downgrade, check the state is valid.
-            let disk_version = database_format_version_on_disk(
-                &self.config,
-                self.db_kind(),
-                self.major_version(),
-                &self.network(),
-            )
-            .expect("unexpected invalid or unreadable database version file");
+            let disk_version = self
+                .format_version_on_disk()
+                .expect("unexpected invalid or unreadable database version file");
 
             if let Some(disk_version) = disk_version {
                 // We need to keep the cancel handle until the format check has finished,
@@ -765,6 +759,49 @@ mod tests {
                 .map(ToString::to_string),
             read_only,
         )
+    }
+
+    #[test]
+    fn ephemeral_versions_belong_to_the_open_database() {
+        let _init_guard = zakura_test::init();
+        let config = Config::ephemeral();
+        let network = Network::Mainnet;
+        let version = state_database_format_version_in_code();
+        assert_eq!(
+            database_format_version_on_disk(&config, STATE_DATABASE_KIND, version.major, &network)
+                .expect("checking for a prior database succeeds"),
+            None
+        );
+        let db = ZakuraDb::new(
+            &config,
+            STATE_DATABASE_KIND,
+            &version,
+            &network,
+            true,
+            STATE_COLUMN_FAMILIES_IN_CODE
+                .iter()
+                .map(ToString::to_string),
+            false,
+        )
+        .expect("a fresh temporary database opens");
+        let path = db.path().to_owned();
+        let mut marker = version;
+        marker.patch += 1;
+        db.update_format_version_on_disk(&marker)
+            .expect("write the temporary database version");
+        let other = db.clone();
+        drop(db);
+        assert_eq!(
+            other
+                .format_version_on_disk()
+                .expect("read the same version"),
+            Some(marker)
+        );
+        drop(other);
+        assert!(
+            !path.exists(),
+            "the last owner removes the temporary database"
+        );
     }
 
     /// Creates a database at `disk_version`, optionally marked as built by the VCT fast path.

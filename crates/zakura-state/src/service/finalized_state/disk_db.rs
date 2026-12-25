@@ -1291,7 +1291,13 @@ impl DiskDb {
         }
 
         let db_kind = db_kind.as_ref();
-        let path = config.db_path(db_kind, format_version_in_code.major, network);
+        let temporary_dir = config
+            .ephemeral
+            .then(|| Config::temporary_db_dir(db_kind, format_version_in_code.major, network));
+        let path = match &temporary_dir {
+            Some(dir) => dir.path().to_owned(),
+            None => config.db_path(db_kind, format_version_in_code.major, network),
+        };
 
         let db_options = DiskDb::options();
 
@@ -1346,6 +1352,10 @@ impl DiskDb {
                     retained_block_height: tokio::sync::watch::channel(Height::MIN).0,
                 };
 
+                // DiskDb now owns cleanup. A failed open drops the directory guard instead.
+                if let Some(dir) = temporary_dir {
+                    dir.keep();
+                }
                 db.publish_retained_block_height();
                 db.assert_default_cf_is_empty();
                 db.refresh_cached_size();
@@ -1656,6 +1666,10 @@ impl DiskDb {
         db_kind: impl AsRef<str>,
         network: &Network,
     ) -> Option<Version> {
+        if config.ephemeral {
+            return None;
+        }
+
         if let Some(&major_db_ver) = restorable_db_versions
             .iter()
             .find(|v| **v == format_version_in_code.major)

@@ -2874,7 +2874,7 @@ async fn accounting_failure_during_dequeue_prevents_verifier_start() {
         controls.fail_accounting();
         counted.fetch_add(1, Ordering::SeqCst);
     }))));
-    let mut reservation = Box::pin(actions.reserve());
+    let mut reservation = std::pin::pin!(actions.reserve());
     assert!(reservation
         .as_mut()
         .poll(&mut Context::from_waker(&waker))

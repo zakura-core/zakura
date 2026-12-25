@@ -601,7 +601,7 @@ pub(crate) mod tests {
         let funding = budget.charge_owned(400).unwrap();
         let clone = budget.clone();
         let reader = budget.reader();
-        let mut closed = Box::pin(reader.closed());
+        let mut closed = std::pin::pin!(reader.closed());
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = wakes.clone();
         let waker = callback_waker(move || {

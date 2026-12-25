@@ -620,7 +620,7 @@ fn the_node_slot_returns_before_the_peer_slot() {
         free_at_wake: AtomicUsize::new(usize::MAX),
     });
     let waker = Waker::from(observer.clone());
-    let mut waiting = Box::pin(peer.reserve());
+    let mut waiting = std::pin::pin!(peer.reserve());
     assert!(waiting
         .as_mut()
         .poll(&mut Context::from_waker(&waker))

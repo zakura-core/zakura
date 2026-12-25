@@ -9,6 +9,7 @@ use std::{
     iter,
     num::NonZeroU32,
     ops::Range,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -676,7 +677,27 @@ fn first_activation(network: &Network, pools: &[ShieldedPool]) -> Option<Height>
         .min()
 }
 
-/// Reads two disjoint ranges at a time. Only the caller mutates the trees, in height order.
+/// Keep eight readers even on four vCPUs so other reads can proceed while some wait for disk.
+/// On four vCPUs, eight readers were faster on dense Mainnet blocks and four were faster on
+/// recent blocks. The short comparison gave no clear reason to vary the limit by CPU count.
+const REPLAY_READERS: usize = 8;
+
+/// Keep archive reads off the shared Rayon pool, whose size normally follows the CPU count.
+static REPLAY_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(REPLAY_READERS)
+        .thread_name(|i| format!("recovery-read-{i}"))
+        .build()
+        .inspect_err(|error| {
+            tracing::warn!(
+                ?error,
+                "could not create recovery readers, using the shared pool"
+            )
+        })
+        .ok()
+});
+
+/// Reads disjoint ranges in parallel. Only the caller mutates the trees, in height order.
 /// In particular, the backfill can still save the complete prefix before a missing block.
 pub(super) fn replay_blocks(
     db: &ZakuraDb,
@@ -684,6 +705,8 @@ pub(super) fn replay_blocks(
     pools: &[ShieldedPool],
     mut apply: impl FnMut(Height, RecoveryLeaves) -> Result<(), RecoveryTreeBuildError>,
 ) -> Result<(), RecoveryTreeBuildError> {
+    use rayon::prelude::*;
+
     // Amortize each database iterator over several blocks, while bounding the queued leaves.
     const BLOCKS_PER_READER: u32 = 8;
 
@@ -708,18 +731,28 @@ pub(super) fn replay_blocks(
 
     let mut start = heights.start;
     while start < heights.end {
-        let mid = Height(start.0.saturating_add(BLOCKS_PER_READER)).min(heights.end);
-        let end = Height(mid.0.saturating_add(BLOCKS_PER_READER)).min(heights.end);
-        let (first, second) = if mid == end {
-            (read(start..mid), Vec::new())
+        let mut ranges = Vec::with_capacity(REPLAY_READERS);
+        while ranges.len() < REPLAY_READERS && start < heights.end {
+            let end = Height(start.0.saturating_add(BLOCKS_PER_READER)).min(heights.end);
+            ranges.push(start..end);
+            start = end;
+        }
+
+        // Collect each range separately so the first error in chain order wins,
+        // even when a later range finishes first.
+        let batches = if ranges.len() == 1 {
+            ranges.into_iter().map(read).collect::<Vec<_>>()
         } else {
-            rayon::join(|| read(start..mid), || read(mid..end))
+            let prepare = || ranges.into_par_iter().map(read).collect::<Vec<_>>();
+            match REPLAY_POOL.as_ref() {
+                Some(pool) => pool.install(prepare),
+                None => prepare(),
+            }
         };
-        for block in first.into_iter().chain(second) {
+        for block in batches.into_iter().flatten() {
             let (height, leaves) = block?;
             apply(height, leaves)?;
         }
-        start = end;
     }
     Ok(())
 }

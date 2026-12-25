@@ -261,7 +261,8 @@ fn builds_every_pool_from_stored_blocks() {
 fn shared_replay_crosses_from_static_files_to_live_rows() {
     let _init_guard = zakura_test::init();
     let boundary = Height(STATIC_FILE_MOVE_THRESHOLD);
-    let chain = Fixture::with_ironwood_notes(&[2, 0, 1, 3].repeat(12));
+    // Cross a full batch of eight readers and end partway through the next batch.
+    let chain = Fixture::with_ironwood_notes(&[2, 0, 1, 3].repeat(16));
     let mut fixture = Fixture {
         state: FinalizedState::new(&Config::ephemeral(), &all_pools_network())
             .expect("opening a new database succeeds"),

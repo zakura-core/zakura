@@ -28,6 +28,9 @@ zakura-network = { path = "../../crates/zakura-network" }
 zakura-node-services = { path = "../../crates/zakura-node-services", features = ["rpc-client"] }
 zakura-state = { path = "../../crates/zakura-state" }
 
+# What a wallet uses to rebuild the paths of its notes. It shares no code with the node or with Common.
+zakura-recovery-tree = { git = "https://github.com/zakura-core/wallet-libraries", rev = "cf91196e07b3e1b6f43798d9d87f9ee76263e4af" }
+
 # The node uses the published crates of Common, and the wallet in the test uses this commit. They only
 # exchange bytes. All of these must have the same `rev`.
 orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "a1d0017f8083238d72d4a25125e55765695e305e", features = ["recovery-circuit"] }

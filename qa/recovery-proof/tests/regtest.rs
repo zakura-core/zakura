@@ -66,6 +66,9 @@ use zakura_node_services::rpc_client::RpcRequestClient;
 use zakura_state::{ReadRequest, ReadStateService, RecoverySpend, RecoverySpendError};
 use zakurad::config::ZakuradConfig;
 
+#[path = "regtest/section_roots.rs"]
+mod section_roots;
+
 /// The digest of the transaction that the proofs are part of. There is no transaction format yet.
 const SIGHASH: [u8; 32] = [0x5a; 32];
 

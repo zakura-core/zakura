@@ -17,7 +17,7 @@ use crate::{
     service::finalized_state::{
         disk_db::{DiskWriteBatch, WriteDisk},
         disk_format::{block::TransactionLocation, FromDisk},
-        recovery_tree_build::stored_blocks,
+        recovery_tree_stored_blocks::stored_blocks,
         static_file::{StaticFiles, STATIC_FILE_DIR},
         zakura_db::static_file::{StaticFileMover, STATIC_FILE_MOVE_THRESHOLD},
         CheckpointVerifiedBlock, FinalizedState, RawBytes, ZakuraDb,

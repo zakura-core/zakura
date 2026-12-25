@@ -21,7 +21,9 @@ use zakura_chain::{
     block::Height,
     ironwood, orchard,
     parallel::{commitment_aux::BlockCommitmentRoots, tree::NoteCommitmentTrees},
-    sapling, sprout,
+    sapling,
+    shielded_pool::ShieldedPool,
+    sprout,
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
     transaction::Transaction,
 };
@@ -760,6 +762,22 @@ impl ZakuraDb {
             ironwood: self.ironwood_tree_for_tip(),
             ironwood_subtree: self.ironwood_subtree_for_tip(),
         })
+    }
+
+    // Note counts
+
+    /// Returns the size of the note commitment tree of `pool` at the end of the block at `height`, if
+    /// the database has that tree.
+    pub(in crate::service::finalized_state) fn note_count(
+        &self,
+        pool: ShieldedPool,
+        height: Height,
+    ) -> Option<u64> {
+        match pool {
+            ShieldedPool::Sapling => Some(self.sapling_tree_by_height(&height)?.count()),
+            ShieldedPool::Orchard => Some(self.orchard_tree_by_height(&height)?.count()),
+            ShieldedPool::Ironwood => Some(self.ironwood_tree_by_height(&height)?.count()),
+        }
     }
 }
 

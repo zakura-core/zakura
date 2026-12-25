@@ -5,9 +5,7 @@
 //! blocks to build one. It only reads the database, and runs outside the block commit path.
 
 use std::{
-    iter,
     num::NonZeroU32,
-    ops::{Bound, Range},
     time::{Duration, Instant},
 };
 
@@ -16,18 +14,19 @@ use thiserror::Error;
 
 use zakura_chain::{
     block::{self, Height},
-    parameters::{Network, NetworkUpgrade},
+    parameters::Network,
     recovery_tree::{
-        Ironwood, Orchard, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError, RecoveryTreeError,
-        RecoveryWitness, Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
+        Ironwood, Orchard, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError, RecoveryWitness,
+        Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
     },
     shielded_pool::ShieldedPool,
     transaction::Transaction,
 };
 
-use crate::{
-    service::finalized_state::{ZakuraDb, MAX_ON_DISK_HEIGHT},
-    TransactionLocation,
+use crate::service::finalized_state::{
+    recovery_tree_blocks::first_block,
+    recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
+    ZakuraDb,
 };
 
 /// An error from building recovery trees.
@@ -72,32 +71,9 @@ pub enum RecoveryTreeBuildError {
         next: Height,
     },
 
-    /// The database does not have every transaction of a block, for example because it is pruned.
-    #[error("block {} has missing transactions, so no later root can be computed", .0 .0)]
-    MissingBlockBody(Height),
-
-    /// The database could not say how many transactions a block has.
-    ///
-    /// This can happen in a long read-only scan next to a running node, because the node replaces
-    /// database files that the scan has not opened yet. A new scan opens the new files.
-    #[error("can't check that every transaction of block {} was read", height.0)]
-    TransactionCount {
-        /// The block.
-        height: Height,
-        /// The database error.
-        source: rocksdb::Error,
-    },
-
-    /// The notes of a block could not be added.
-    #[error("can't add the notes of block {} to the {pool} recovery tree", height.0)]
-    Append {
-        /// The pool.
-        pool: ShieldedPool,
-        /// The block.
-        height: Height,
-        /// Why the notes were refused.
-        source: RecoveryTreeError,
-    },
+    /// The notes of a stored block could not be added.
+    #[error(transparent)]
+    Block(#[from] RecoveryTreeBlockError),
 
     /// A recovery tree does not have as many notes as the pool's note commitment tree.
     #[error(
@@ -188,18 +164,27 @@ pub struct RecoveryTreeSnapshot {
     /// The hash of the last block in the trees, in the byte order that block explorers show.
     #[serde(with = "hex_hash")]
     pub hash: block::Hash,
-    /// The encoded Sapling tree, if it was built.
-    #[serde(default, with = "hex_option", skip_serializing_if = "Option::is_none")]
-    pub sapling: Option<Vec<u8>>,
-    /// The encoded Orchard tree, if it was built.
-    #[serde(default, with = "hex_option", skip_serializing_if = "Option::is_none")]
-    pub orchard: Option<Vec<u8>>,
-    /// The encoded Ironwood tree, if it was built.
-    #[serde(default, with = "hex_option", skip_serializing_if = "Option::is_none")]
-    pub ironwood: Option<Vec<u8>>,
+    /// The Sapling tree, if it was built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sapling: Option<SavedRecoveryTree>,
+    /// The Orchard tree, if it was built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard: Option<SavedRecoveryTree>,
+    /// The Ironwood tree, if it was built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ironwood: Option<SavedRecoveryTree>,
     /// The followed note and its current path, once the build has reached it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witness: Option<RecoveryPathReport>,
+}
+
+/// One tree in a [`RecoveryTreeSnapshot`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedRecoveryTree {
+    /// The encoded tree.
+    #[serde(serialize_with = "serialize_hex", deserialize_with = "deserialize_hex")]
+    pub tree: Vec<u8>,
 }
 
 /// Writes a block hash as hex, in display order.
@@ -217,26 +202,6 @@ mod hex_hash {
         String::deserialize(deserializer)?
             .parse()
             .map_err(serde::de::Error::custom)
-    }
-}
-
-/// Writes optional bytes as hex.
-mod hex_option {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(
-        bytes: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        bytes.as_ref().map(hex::encode).serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<u8>>, D::Error> {
-        Option::<String>::deserialize(deserializer)?
-            .map(|text| hex::decode(text).map_err(serde::de::Error::custom))
-            .transpose()
     }
 }
 
@@ -268,10 +233,7 @@ pub struct RecoveryPathReport {
     /// The position of the note.
     pub position: u64,
     /// The contents of the leaf, before it is hashed.
-    #[serde(
-        serialize_with = "serialize_hex",
-        deserialize_with = "deserialize_leaf"
-    )]
+    #[serde(serialize_with = "serialize_hex", deserialize_with = "deserialize_hex")]
     pub leaf: Vec<u8>,
     /// The sibling at each level, from the leaf up. It is `None` where the tree has no note below the
     /// right child yet.
@@ -282,7 +244,7 @@ pub struct RecoveryPathReport {
     pub path: Vec<Option<[u8; 32]>>,
 }
 
-fn deserialize_leaf<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<u8>, D::Error> {
+fn deserialize_hex<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<u8>, D::Error> {
     hex::decode(String::deserialize(decoder)?).map_err(serde::de::Error::custom)
 }
 
@@ -324,7 +286,6 @@ fn serialize_path<S: serde::Serializer>(
 /// One recovery tree that is being built.
 #[derive(Clone, Debug)]
 struct PoolBuild<P: RecoveryPool, const DEPTH: u8> {
-    pool: ShieldedPool,
     tree: RecoveryTree<P, DEPTH>,
     /// The selected note and its path, from the block that creates it.
     witness: Option<(P::Leaf, RecoveryWitness<P, DEPTH>)>,
@@ -333,9 +294,8 @@ struct PoolBuild<P: RecoveryPool, const DEPTH: u8> {
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
-    fn new(pool: ShieldedPool, tree: RecoveryTree<P, DEPTH>) -> Self {
+    fn new(tree: RecoveryTree<P, DEPTH>) -> Self {
         Self {
-            pool,
             tree,
             witness: None,
             notes_added: 0,
@@ -343,18 +303,29 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         }
     }
 
-    /// Continues from an encoded tree in a snapshot.
-    fn decode(pool: ShieldedPool, bytes: &[u8]) -> Result<Self, RecoveryTreeBuildError> {
-        RecoveryTree::from_bytes(bytes)
-            .map(|tree| Self::new(pool, tree))
-            .map_err(|source| RecoveryTreeBuildError::SnapshotTree { pool, source })
+    /// Continues from the `saved` tree of a snapshot.
+    fn resume(saved: &SavedRecoveryTree) -> Result<Self, RecoveryTreeBuildError> {
+        let tree = RecoveryTree::from_bytes(&saved.tree).map_err(|source| {
+            RecoveryTreeBuildError::SnapshotTree {
+                pool: P::POOL,
+                source,
+            }
+        })?;
+        Ok(Self::new(tree))
+    }
+
+    /// Saves the tree for a snapshot.
+    fn save(&self) -> SavedRecoveryTree {
+        SavedRecoveryTree {
+            tree: self.tree.to_bytes(),
+        }
     }
 
     fn restore_path(&mut self, saved: &RecoveryPathReport) -> Result<(), RecoveryTreeBuildError>
     where
         P::Leaf: for<'a> TryFrom<&'a [u8]>,
     {
-        let invalid = || RecoveryTreeBuildError::SnapshotWitness(self.pool);
+        let invalid = || RecoveryTreeBuildError::SnapshotWitness(P::POOL);
         let leaf = saved.leaf.as_slice().try_into().map_err(|_| invalid())?;
         let witness = self
             .tree
@@ -370,13 +341,13 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         height: Height,
         transaction: &Transaction,
         target: Option<(ShieldedPool, u64)>,
-    ) -> Result<(), RecoveryTreeBuildError> {
+    ) -> Result<(), RecoveryTreeBlockError> {
         let start = Instant::now();
         let leaves: Vec<_> = P::leaves(transaction).collect();
 
         // Split after the followed note, so that the tree ends with it when its path starts.
         let followed = target
-            .filter(|(pool, _)| *pool == self.pool)
+            .filter(|(pool, _)| *pool == P::POOL)
             .and_then(|(_, position)| position.checked_sub(self.tree.size()))
             .and_then(|index| usize::try_from(index).ok())
             .filter(|index| *index < leaves.len());
@@ -404,29 +375,29 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         &mut self,
         height: Height,
         leaves: &[P::Leaf],
-    ) -> Result<(), RecoveryTreeBuildError> {
+    ) -> Result<(), RecoveryTreeBlockError> {
         self.notes_added +=
             self.tree
                 .append(leaves)
-                .map_err(|source| RecoveryTreeBuildError::Append {
-                    pool: self.pool,
+                .map_err(|source| RecoveryTreeBlockError::Append {
+                    pool: P::POOL,
                     height,
                     source,
                 })?;
         Ok(())
     }
 
-    /// Checks the number of notes against `original`, the size of the pool's note commitment tree
-    /// at `height` if the database has it, and reports the result.
+    /// Checks the number of notes at the end of the block at `height`, and reports the result.
     fn report(
         &self,
+        db: &ZakuraDb,
         height: Height,
-        original: Option<u64>,
     ) -> Result<RecoveryTreeReport, RecoveryTreeBuildError> {
+        let original = db.note_count(P::POOL, height);
         let notes = self.tree.size();
         if let Some(original) = original.filter(|original| *original != notes) {
             return Err(RecoveryTreeBuildError::NoteCount {
-                pool: self.pool,
+                pool: P::POOL,
                 height,
                 recovery: notes,
                 original,
@@ -434,7 +405,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         }
 
         Ok(RecoveryTreeReport {
-            pool: self.pool,
+            pool: P::POOL,
             root: self.tree.root().map(|root| root.to_bytes()),
             notes,
             notes_checked: original.is_some(),
@@ -448,7 +419,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         let path = witness.path();
 
         Some(RecoveryPathReport {
-            pool: self.pool,
+            pool: P::POOL,
             position: path.position().into(),
             leaf: leaf.as_ref().to_vec(),
             path: path
@@ -488,11 +459,11 @@ impl RecoveryTreeBuilder {
             target: None,
             next_height,
             sapling: selected(ShieldedPool::Sapling)
-                .then(|| PoolBuild::new(ShieldedPool::Sapling, RecoveryTree::default())),
+                .then(|| PoolBuild::new(RecoveryTree::default())),
             orchard: selected(ShieldedPool::Orchard)
-                .then(|| PoolBuild::new(ShieldedPool::Orchard, RecoveryTree::default())),
+                .then(|| PoolBuild::new(RecoveryTree::default())),
             ironwood: selected(ShieldedPool::Ironwood)
-                .then(|| PoolBuild::new(ShieldedPool::Ironwood, RecoveryTree::default())),
+                .then(|| PoolBuild::new(RecoveryTree::default())),
         })
     }
 
@@ -527,18 +498,18 @@ impl RecoveryTreeBuilder {
             next_height: Height(snapshot.height.0 + 1),
             sapling: snapshot
                 .sapling
-                .as_deref()
-                .map(|bytes| PoolBuild::decode(ShieldedPool::Sapling, bytes))
+                .as_ref()
+                .map(PoolBuild::resume)
                 .transpose()?,
             orchard: snapshot
                 .orchard
-                .as_deref()
-                .map(|bytes| PoolBuild::decode(ShieldedPool::Orchard, bytes))
+                .as_ref()
+                .map(PoolBuild::resume)
                 .transpose()?,
             ironwood: snapshot
                 .ironwood
-                .as_deref()
-                .map(|bytes| PoolBuild::decode(ShieldedPool::Ironwood, bytes))
+                .as_ref()
+                .map(PoolBuild::resume)
                 .transpose()?,
         };
         if builder.pools().is_empty() {
@@ -604,9 +575,9 @@ impl RecoveryTreeBuilder {
     /// Returns the pools whose trees are being built.
     pub fn pools(&self) -> Vec<ShieldedPool> {
         [
-            self.sapling.as_ref().map(|build| build.pool),
-            self.orchard.as_ref().map(|build| build.pool),
-            self.ironwood.as_ref().map(|build| build.pool),
+            self.sapling.as_ref().map(|_| Sapling::POOL),
+            self.orchard.as_ref().map(|_| Orchard::POOL),
+            self.ironwood.as_ref().map(|_| Ironwood::POOL),
         ]
         .into_iter()
         .flatten()
@@ -702,9 +673,9 @@ impl RecoveryTreeBuilder {
             network: self.db.network().to_string(),
             height,
             hash,
-            sapling: self.sapling.as_ref().map(|build| build.tree.to_bytes()),
-            orchard: self.orchard.as_ref().map(|build| build.tree.to_bytes()),
-            ironwood: self.ironwood.as_ref().map(|build| build.tree.to_bytes()),
+            sapling: self.sapling.as_ref().map(PoolBuild::save),
+            orchard: self.orchard.as_ref().map(PoolBuild::save),
+            ironwood: self.ironwood.as_ref().map(PoolBuild::save),
             witness: self.path(),
         })
     }
@@ -718,18 +689,12 @@ impl RecoveryTreeBuilder {
             return Ok(Vec::new());
         };
 
-        let sapling = self.sapling.as_ref().map(|build| {
-            let original = self.db.sapling_tree_by_height(&height);
-            build.report(height, original.map(|tree| tree.count()))
-        });
-        let orchard = self.orchard.as_ref().map(|build| {
-            let original = self.db.orchard_tree_by_height(&height);
-            build.report(height, original.map(|tree| tree.count()))
-        });
-        let ironwood = self.ironwood.as_ref().map(|build| {
-            let original = self.db.ironwood_tree_by_height(&height);
-            build.report(height, original.map(|tree| tree.count()))
-        });
+        let sapling = self.sapling.as_ref();
+        let sapling = sapling.map(|build| build.report(&self.db, height));
+        let orchard = self.orchard.as_ref();
+        let orchard = orchard.map(|build| build.report(&self.db, height));
+        let ironwood = self.ironwood.as_ref();
+        let ironwood = ironwood.map(|build| build.report(&self.db, height));
 
         [sapling, orchard, ironwood].into_iter().flatten().collect()
     }
@@ -749,85 +714,6 @@ impl RecoveryTreeBuilder {
 fn first_activation(network: &Network, pools: &[ShieldedPool]) -> Option<Height> {
     pools
         .iter()
-        .filter_map(|pool| {
-            match pool {
-                ShieldedPool::Sapling => NetworkUpgrade::Sapling,
-                ShieldedPool::Orchard => NetworkUpgrade::Nu5,
-                ShieldedPool::Ironwood => NetworkUpgrade::Nu6_3,
-            }
-            .activation_height(network)
-        })
+        .filter_map(|pool| first_block(network, *pool))
         .min()
-}
-
-/// Returns the transactions of each block in `heights`, in chain order.
-///
-/// The last item is an error if the database does not have every transaction of a block. A block
-/// is never skipped.
-pub(super) fn stored_blocks(
-    db: &ZakuraDb,
-    heights: Range<Height>,
-) -> impl Iterator<Item = Result<(Height, Vec<Transaction>), RecoveryTreeBuildError>> + '_ {
-    // An empty or inverted range has no blocks, and no valid range of locations.
-    let mut stored = (heights.start < heights.end)
-        .then(|| {
-            let start = Bound::Included(TransactionLocation::min_for_height(heights.start));
-            // Encoding the height after the last on-disk height would clamp it
-            // back to that block and exclude every transaction in it.
-            let end = if heights.end > MAX_ON_DISK_HEIGHT {
-                Bound::Unbounded
-            } else {
-                Bound::Excluded(TransactionLocation::min_for_height(heights.end))
-            };
-            db.stored_transactions_by_location_range((start, end))
-        })
-        .into_iter()
-        .flatten()
-        .peekable();
-    let mut heights = (heights.start.0..heights.end.0).map(Height);
-    let mut failed = false;
-
-    iter::from_fn(move || {
-        if failed {
-            return None;
-        }
-        let height = heights.next()?;
-
-        // This stops at the first transaction that is not stored.
-        let mut transactions = Vec::new();
-        loop {
-            let next = TransactionLocation::from_usize(height, transactions.len());
-            let Some((_, transaction)) = stored.next_if(|(location, _)| *location == next) else {
-                break;
-            };
-            transactions.push(transaction);
-        }
-
-        let block =
-            check_block_is_whole(db, height, transactions.len()).map(|()| (height, transactions));
-        failed = block.is_err();
-        Some(block)
-    })
-}
-
-/// Checks that the block at `height` has no transactions after the first `read` ones.
-///
-/// The database keeps the hash of every transaction when it prunes the transaction or moves it to
-/// a static file. So one lookup, for the hash after the last transaction that was read, is enough.
-fn check_block_is_whole(
-    db: &ZakuraDb,
-    height: Height,
-    read: usize,
-) -> Result<(), RecoveryTreeBuildError> {
-    let next = TransactionLocation::from_usize(height, read);
-    // Every block has a coinbase transaction, so a block without one was not stored.
-    let is_missing = read == 0
-        || db
-            .try_contains_transaction_hash(next)
-            .map_err(|source| RecoveryTreeBuildError::TransactionCount { height, source })?;
-
-    if is_missing {
-        return Err(RecoveryTreeBuildError::MissingBlockBody(height));
-    }
-    Ok(())
 }

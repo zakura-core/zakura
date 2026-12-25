@@ -22,10 +22,10 @@ use crate::{
     request::CheckpointVerifiedBlock,
     service::finalized_state::{
         disk_db::WriteDisk,
-        recovery_tree_build::stored_blocks,
+        recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
         vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
         DiskWriteBatch, FinalizedState, RecoveryPathReport, RecoveryTreeBuildError,
-        RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot, ZakuraDb,
+        RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot, SavedRecoveryTree, ZakuraDb,
         MAX_ON_DISK_HEIGHT,
     },
     Config, TransactionLocation,
@@ -292,12 +292,14 @@ fn failed_build_continues_from_its_last_save() {
         .expect("every pool is active")
         .build_with_saves(damaged.tip(), interval, |builder| {
             saves.extend(builder.snapshot());
-            Ok(())
+            Ok::<_, RecoveryTreeBuildError>(())
         });
 
     assert!(matches!(
         failed,
-        Err(RecoveryTreeBuildError::MissingBlockBody(Height(13)))
+        Err(RecoveryTreeBuildError::Block(
+            RecoveryTreeBlockError::MissingBlockBody(Height(13))
+        ))
     ));
     // The build starts at height 3, and the next save would have been at height 14.
     assert_eq!(
@@ -520,7 +522,7 @@ fn missing_block_stops_the_build() {
     );
     assert!(matches!(
         before.build_to(fixture.tip()),
-        Err(RecoveryTreeBuildError::MissingBlockBody(height)) if height == missing
+        Err(RecoveryTreeBuildError::Block(RecoveryTreeBlockError::MissingBlockBody(height))) if height == missing
     ));
 }
 
@@ -542,7 +544,7 @@ fn incomplete_block_stops_the_build() {
                 RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL)
                     .expect("every pool is active")
                     .build_to(fixture.tip()),
-                Err(RecoveryTreeBuildError::MissingBlockBody(height)) if height == incomplete
+                Err(RecoveryTreeBuildError::Block(RecoveryTreeBlockError::MissingBlockBody(height))) if height == incomplete
             ),
             "without the transactions {deleted:?}"
         );
@@ -553,7 +555,7 @@ fn incomplete_block_stops_the_build() {
         assert!(matches!(blocks.next(), Some(Ok((Height(11), _)))));
         assert!(matches!(
             blocks.next(),
-            Some(Err(RecoveryTreeBuildError::MissingBlockBody(height))) if height == incomplete
+            Some(Err(RecoveryTreeBlockError::MissingBlockBody(height))) if height == incomplete
         ));
         assert!(blocks.next().is_none());
     }
@@ -584,7 +586,7 @@ fn stored_blocks_returns_every_block_in_the_range() {
     }
     assert!(matches!(
         stored_blocks(&db, Height(100)..Height(101)).next(),
-        Some(Err(RecoveryTreeBuildError::MissingBlockBody(Height(100))))
+        Some(Err(RecoveryTreeBlockError::MissingBlockBody(Height(100))))
     ));
 }
 
@@ -667,7 +669,7 @@ fn unreadable_transaction_count_stops_the_build() {
         RecoveryTreeBuilder::new(secondary, &ShieldedPool::ALL)
             .expect("every pool is active")
             .build_to(fixture.tip()),
-        Err(RecoveryTreeBuildError::TransactionCount { height, .. }) if height == incomplete
+        Err(RecoveryTreeBuildError::Block(RecoveryTreeBlockError::TransactionCount { height, .. })) if height == incomplete
     ));
 }
 
@@ -754,7 +756,7 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
     ));
 
     let malformed = RecoveryTreeSnapshot {
-        orchard: Some(vec![1; 8]),
+        orchard: Some(SavedRecoveryTree { tree: vec![1; 8] }),
         ..snapshot.clone()
     };
     assert!(matches!(
@@ -767,7 +769,9 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
 
     // The empty tree is well formed, so only the note count can catch it, before the build goes on.
     let wrong_tree = RecoveryTreeSnapshot {
-        orchard: Some(OrchardRecoveryTree::default().to_bytes()),
+        orchard: Some(SavedRecoveryTree {
+            tree: OrchardRecoveryTree::default().to_bytes(),
+        }),
         ..snapshot
     };
     assert!(matches!(
@@ -785,11 +789,11 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
 fn errors_do_not_repeat_their_cause() {
     let full = RecoveryTreeError::Full { size: 1, added: 2 };
     for error in [
-        RecoveryTreeBuildError::Append {
+        RecoveryTreeBuildError::Block(RecoveryTreeBlockError::Append {
             pool: ShieldedPool::Sapling,
             height: Height(3),
             source: full,
-        },
+        }),
         RecoveryTreeBuildError::SnapshotTree {
             pool: ShieldedPool::Sapling,
             source: RecoveryTreeDecodeError::Length(8),

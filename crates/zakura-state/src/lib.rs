@@ -124,8 +124,8 @@ pub use service::finalized_state::{
     validate_final_frontiers_bytes, FinalFrontiersGenerationError, FinalFrontiersValidationError,
 };
 pub use service::finalized_state::{
-    RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder, RecoveryTreeReport,
-    RecoveryTreeSnapshot,
+    RecoveryPathReport, RecoveryTreeBlockError, RecoveryTreeBuildError, RecoveryTreeBuilder,
+    RecoveryTreeReport, RecoveryTreeSnapshot, SavedRecoveryTree,
 };
 #[cfg(feature = "internal-bench")]
 pub use service::non_finalized_state::{

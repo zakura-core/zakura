@@ -323,7 +323,7 @@ fn refuses_requests_that_it_cannot_answer() {
     );
 
     let mut malformed: Value = serde_json::from_slice(&saved).expect("a snapshot is JSON");
-    malformed["sapling"] = "0101".into();
+    malformed["sapling"]["tree"] = "0101".into();
     std::fs::write(snapshot, malformed.to_string()).expect("the snapshot is writable");
     let error = fixture.fail(&["--snapshot", snapshot]);
     assert!(

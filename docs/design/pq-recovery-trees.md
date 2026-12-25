@@ -290,8 +290,11 @@ that a reorg removes. The
 [existing trees](../../crates/zakura-state/src/service/non_finalized_state/chain.rs) work the same way.
 So the node knows the final Orchard root of each chain as soon as the chain has the block before activation,
 even if that block is not final. While the finalized tree is catching up, the chains have no frontiers. They get
-them with the commit that completes the finalized tree. For a block of a non-finalized chain, the node never
-answers with the finalized tree at the same height, because that can belong to another chain by then.
+them with the commit that completes the finalized tree.
+
+Nothing reads the trees of the node yet. Whatever does must take the tree of a non-finalized block from the
+chain of that block, and never from the finalized tree at the same height, because that can belong to another
+chain by then.
 
 **Rollback.** An operator can remove finalized blocks, with `zakurad rollback-state`. A
 [rollback](../../crates/zakura-state/src/service/finalized_state/zakura_db/rollback.rs) to height `H`

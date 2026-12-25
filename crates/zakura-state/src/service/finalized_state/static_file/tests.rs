@@ -756,3 +756,212 @@ fn a_junction_static_file_directory_is_rejected() {
     assert!(StaticFiles::open(static_dir.clone(), true, 1_000).is_err());
     assert!(StaticFiles::open(static_dir, false, 1_000).is_err());
 }
+
+/// Returns the height and the transactions of each block in the batch from `first`.
+fn read_batch(
+    static_files: &StaticFiles,
+    first: u32,
+    limits: BatchLimits,
+) -> Vec<(Height, Vec<RawBytes>)> {
+    let batch = static_files
+        .read_batch(Height(first)..=Height(2_000), limits)
+        .expect("the files are not damaged")
+        .expect("the first block is in a file");
+    batch
+        .heights()
+        .map(|height| {
+            let transactions = batch.transactions(height).expect("the checksums are right");
+            let transactions = transactions
+                .into_iter()
+                .map(|bytes| RawBytes::new_raw_bytes(bytes.to_vec()))
+                .collect();
+            (height, transactions)
+        })
+        .collect()
+}
+
+/// A batch has as many whole blocks as fit in each limit, but at least one, and ends with its file.
+#[test]
+fn a_batch_has_the_blocks_that_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let static_files = open(dir.path(), 1_000);
+    // Each block has two transactions, with 5 bytes together. Block 998 has 21.
+    let expected: Vec<_> = (990..1_005)
+        .map(|height| {
+            let long = if height == 998 { 20 } else { 4 };
+            let transactions = [vec![height as u8; long], vec![1]].map(RawBytes::new_raw_bytes);
+            (Height(height), transactions.to_vec())
+        })
+        .collect();
+    static_files.append_blocks(&expected).unwrap();
+
+    let no_limit = BatchLimits::DEFAULT;
+    for (first, limits, count) in [
+        (990, no_limit, 10),
+        (1_000, no_limit, 5),
+        (999, no_limit, 1),
+        (
+            990,
+            BatchLimits {
+                blocks: 3,
+                ..no_limit
+            },
+            3,
+        ),
+        (
+            990,
+            BatchLimits {
+                blocks: 0,
+                ..no_limit
+            },
+            1,
+        ),
+        (
+            990,
+            BatchLimits {
+                transactions: 5,
+                ..no_limit
+            },
+            2,
+        ),
+        (
+            990,
+            BatchLimits {
+                transactions: 6,
+                ..no_limit
+            },
+            3,
+        ),
+        (
+            990,
+            BatchLimits {
+                transactions: 1,
+                ..no_limit
+            },
+            1,
+        ),
+        (
+            990,
+            BatchLimits {
+                bytes: 14,
+                ..no_limit
+            },
+            2,
+        ),
+        (
+            990,
+            BatchLimits {
+                bytes: 15,
+                ..no_limit
+            },
+            3,
+        ),
+        (
+            997,
+            BatchLimits {
+                bytes: 15,
+                ..no_limit
+            },
+            1,
+        ),
+        (
+            998,
+            BatchLimits {
+                bytes: 15,
+                ..no_limit
+            },
+            1,
+        ),
+    ] {
+        // Widening a `u32` to `usize` is lossless on supported targets.
+        let start = first as usize - 990;
+        assert_eq!(
+            read_batch(&static_files, first, limits),
+            expected[start..start + count],
+            "from {first} with {limits:?}"
+        );
+    }
+
+    let batch = |first, last| {
+        static_files
+            .read_batch(Height(first)..=Height(last), no_limit)
+            .unwrap()
+    };
+    assert_eq!(batch(991, 993).unwrap().end(), Height(994));
+    assert!(batch(991, 990).is_none());
+    assert!(batch(989, 995).is_none());
+    assert!(batch(1_005, 1_010).is_none());
+    let two = batch(991, 992).unwrap();
+    assert!(two.transactions(Height(990)).is_none());
+    assert!(two.transactions(Height(993)).is_none());
+}
+
+/// The most transactions and bytes that a valid block can have fit in the default limits, which the memory
+/// bound of a batch relies on. A batch refuses a block with more.
+#[test]
+fn a_batch_refuses_impossible_blocks() {
+    let limits = BatchLimits::DEFAULT;
+    assert!(Transaction::max_allocation() <= limits.transactions);
+    assert!(MAX_BLOCK_BYTES <= limits.bytes);
+
+    let max_transactions = usize::try_from(Transaction::max_allocation()).unwrap();
+    let max_bytes = usize::try_from(MAX_BLOCK_BYTES).unwrap();
+    let one_byte = |count| vec![RawBytes::new_raw_bytes(vec![1]); count];
+    let one_transaction = |len| {
+        vec![
+            RawBytes::new_raw_bytes(vec![1]),
+            RawBytes::new_raw_bytes(vec![1; len - 1]),
+        ]
+    };
+    for (block, is_valid) in [
+        (one_byte(max_transactions), true),
+        (one_byte(max_transactions + 1), false),
+        (one_transaction(max_bytes), true),
+        (one_transaction(max_bytes + 1), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let static_files = open(dir.path(), 1_000);
+        static_files.append_blocks(&[(Height(0), block)]).unwrap();
+        let batch = static_files.read_batch(Height(0)..=Height(0), limits);
+        assert_eq!(batch.is_ok(), is_valid);
+        assert_eq!(static_files.block_transactions(Height(0)).is_ok(), is_valid);
+    }
+}
+
+/// An index that points past what the config commits is damage, even if the file goes on there.
+#[test]
+fn a_batch_refuses_positions_past_the_committed_ones() {
+    let committed = blocks(0..5);
+    let rows: usize = committed.iter().map(|(_, block)| block.len()).sum();
+    // Widening a `usize` to `u64` is lossless on supported targets.
+    for (suffix, last_entry) in [("blk", committed.len()), ("off", rows)] {
+        let dir = tempfile::tempdir().unwrap();
+        let static_files = open(dir.path(), 1_000);
+        static_files.append_blocks(&committed).unwrap();
+        let read = || static_files.read_batch(Height(0)..=Height(4), BatchLimits::DEFAULT);
+        assert!(read().unwrap().is_some());
+
+        // What an interrupted append leaves behind.
+        let base = jar_base(&dir.path().join(STATIC_FILE_DIR), 0, 999);
+        for file in [base.clone(), suffixed(&base, "off"), suffixed(&base, "sum")] {
+            let file = OpenOptions::new().write(true).open(file).unwrap();
+            file.set_len(file.metadata().unwrap().len() + 64).unwrap();
+        }
+        let index = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(suffixed(&base, suffix))
+            .unwrap();
+        let at = INDEX_HEADER_LEN + 8 * last_entry as u64;
+        let mut entry = [0; 8];
+        read_exact_at(&index, &mut entry, at).unwrap();
+        let past = u64::from_le_bytes(entry) + 1;
+        write_all_at(&index, &past.to_le_bytes(), at).unwrap();
+
+        let result = read();
+        assert!(
+            matches!(&result, Err(StaticFileError::Corrupt { path, .. }) if *path == suffixed(&base, suffix)),
+            "{result:?}"
+        );
+    }
+}

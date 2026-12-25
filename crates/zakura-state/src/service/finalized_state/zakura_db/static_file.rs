@@ -19,7 +19,7 @@
 
 use std::{
     collections::VecDeque,
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
@@ -35,7 +35,7 @@ use crate::{
     service::finalized_state::{
         disk_db::{DiskWriteBatch, ReadDisk, WriteDisk},
         disk_format::block::TransactionLocation,
-        static_file::StaticFileError,
+        static_file::{BatchLimits, BlockBatch, StaticFileError},
         zakura_db::ZakuraDb,
         FromDisk, IntoDisk, RawBytes, PRUNING_METADATA,
     },
@@ -425,6 +425,27 @@ impl ZakuraDb {
             return Ok(None);
         }
         self.read_static_file(|| self.static_files.block_transactions(height))
+    }
+
+    /// Reads the first blocks of `heights` from static files, as many as fit in `limits`.
+    ///
+    /// Returns `None` if the first block is not there, or if the read fails. This does not retry or
+    /// report a failure. The caller has to read the block again in another way, which does.
+    pub(in super::super) fn static_file_batch(
+        &self,
+        heights: Range<Height>,
+        limits: BatchLimits,
+    ) -> Option<BlockBatch> {
+        if heights.is_empty() || self.is_pruned_height(heights.start) {
+            return None;
+        }
+        // The range is not empty, so its end is above 0.
+        let last = Height(heights.end.0 - 1);
+        let heights = self.readable_static_file_heights(heights.start..=last)?;
+        self.static_files
+            .read_batch(heights, limits)
+            .inspect_err(|error| tracing::debug!(?error, "can't read a batch of blocks"))
+            .ok()?
     }
 
     /// Returns the raw transaction at `location` from static files.

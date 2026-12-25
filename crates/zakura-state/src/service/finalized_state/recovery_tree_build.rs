@@ -26,6 +26,7 @@ use zakura_chain::{
 
 use crate::service::finalized_state::{
     recovery_tree_blocks::{last_block, recovery_tree_blocks_until_freeze},
+    recovery_tree_replay::replay_blocks,
     recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
     zakura_db::block::StoredRowError,
     ZakuraDb,
@@ -268,7 +269,7 @@ pub struct RecoveryTreeReport {
     pub notes_checked: bool,
     /// The number of notes that this run added.
     pub notes_added: u64,
-    /// The time that this run spent reading and hashing the notes of already decoded blocks.
+    /// The time that this run spent adding the notes of already decoded blocks to the tree.
     pub hashing_time: Duration,
 }
 
@@ -412,20 +413,18 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         Ok(())
     }
 
-    /// Adds the notes that `transaction`, in the block at `height`, creates in this pool, unless the
-    /// block does not belong in the tree. Records the roots of the sections that they fill, if there
-    /// is a `section_level`.
+    /// Adds the `leaves` of one transaction in the block at `height`, unless the block does not belong
+    /// in the tree.
     fn append(
         &mut self,
         height: Height,
-        transaction: &Transaction,
+        leaves: &[P::Leaf],
         section_level: Option<RecoverySectionLevel>,
     ) -> Result<(), RecoveryTreeBlockError> {
         if !self.blocks.contains(&height) {
             return Ok(());
         }
         let start = Instant::now();
-        let leaves: Vec<_> = P::leaves(transaction).collect();
 
         // Split after the followed note, so that the tree ends with it when its path starts.
         let followed = match self.witness {
@@ -731,23 +730,33 @@ impl RecoveryTreeBuilder {
     pub fn build_to(mut self, height: Height) -> Result<Self, RecoveryTreeBuildError> {
         self.check_target(height)?;
 
-        // The iterator borrows the database while the trees change.
+        // The replay borrows the database while the trees change.
         let db = self.db.clone();
-        for block in stored_blocks(&db, self.next_height..Height(height.0 + 1)) {
-            let (height, transactions) = block?;
-            for transaction in &transactions {
+        let heights = self.next_height..Height(height.0 + 1);
+        // Other threads read the leaves of the pools that are being built.
+        let pools = self.pools();
+        let leaves = |transaction: &Transaction| {
+            (
+                leaves_if_built::<Sapling>(&pools, transaction),
+                leaves_if_built::<Orchard>(&pools, transaction),
+                leaves_if_built::<Ironwood>(&pools, transaction),
+            )
+        };
+        replay_blocks(&db, heights, leaves, |height, transactions| {
+            for (sapling_leaves, orchard_leaves, ironwood_leaves) in &transactions {
                 if let Some(sapling) = &mut self.sapling {
-                    sapling.append(height, transaction, self.section_level)?;
+                    sapling.append(height, sapling_leaves, self.section_level)?;
                 }
                 if let Some(orchard) = &mut self.orchard {
-                    orchard.append(height, transaction, self.section_level)?;
+                    orchard.append(height, orchard_leaves, self.section_level)?;
                 }
                 if let Some(ironwood) = &mut self.ironwood {
-                    ironwood.append(height, transaction, self.section_level)?;
+                    ironwood.append(height, ironwood_leaves, self.section_level)?;
                 }
             }
             self.next_height = Height(height.0 + 1);
-        }
+            Ok(())
+        })?;
 
         Ok(self)
     }
@@ -851,6 +860,18 @@ impl RecoveryTreeBuilder {
             .and_then(PoolBuild::path_report)
             .or_else(|| self.orchard.as_ref().and_then(PoolBuild::path_report))
             .or_else(|| self.ironwood.as_ref().and_then(PoolBuild::path_report))
+    }
+}
+
+/// Returns the leaves of `transaction` in the pool `P`, or none if that is not one of `pools`.
+fn leaves_if_built<P: RecoveryPool>(
+    pools: &[ShieldedPool],
+    transaction: &Transaction,
+) -> Vec<P::Leaf> {
+    if pools.contains(&P::POOL) {
+        P::leaves(transaction).collect()
+    } else {
+        Vec::new()
     }
 }
 

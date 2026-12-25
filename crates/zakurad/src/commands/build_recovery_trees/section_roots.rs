@@ -1,15 +1,14 @@
 //! The file that the section roots are written to.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use eyre::{eyre, Result, WrapErr};
 
 use zakura_chain::common::TempFile;
-
-use super::replace_file;
 
 /// A place for the section roots that was checked before the build.
 pub(super) struct SectionRootsTarget {
@@ -42,11 +41,25 @@ impl SectionRootsTarget {
 
     /// Writes the section roots.
     pub(super) fn write(self, contents: &[u8]) -> Result<()> {
-        replace_file(self.path.clone(), contents)
-            // The file is for publishing, but only its owner can read what `replace_file` writes.
-            .and_then(|()| Ok(fs::set_permissions(&self.path, self.permissions)?))
-            .wrap_err("can't write the section roots")
+        publish(&self.path, contents, self.permissions).wrap_err("can't write the section roots")
     }
+}
+
+/// Replaces the file at this absolute path in one step, so there is never a partial file or one with
+/// other permissions.
+fn publish(path: &Path, contents: &[u8], permissions: fs::Permissions) -> io::Result<()> {
+    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut file = TempFile::new_in(directory, ".tmp.")?;
+    file.as_file_mut().write_all(contents)?;
+    // Only its owner can read a temporary file, but this one is for publishing. The permissions are set
+    // on the open file, because `path` could lead to another file by the time that this one is there.
+    file.as_file().set_permissions(permissions)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 /// Returns the permissions of the file at this absolute path, and whether it is the `snapshot` file.

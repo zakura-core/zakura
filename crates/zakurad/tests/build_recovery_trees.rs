@@ -668,10 +668,14 @@ fn accepts_any_path_for_a_new_section_roots_file() {
 
     fixture.build(&["--section-roots", "roots.bin"]);
     fixture.build(&["--section-roots", "new/directory/roots.bin"]);
+    // A file name can have 255 bytes on most disks, so there is little room for a longer temporary one.
+    let long_name = "r".repeat(250);
+    fixture.build(&["--section-roots", &long_name]);
 
     let roots = read(&in_dir("roots.bin"));
     assert!(roots.starts_with(b"ZRSR"));
     assert_eq!(read(&in_dir("new/directory/roots.bin")), roots);
+    assert_eq!(read(&in_dir(&long_name)), roots);
 }
 
 /// Only the last write fails, so the trees are printed, but the command does not succeed.

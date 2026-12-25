@@ -11,8 +11,8 @@ pools, and how the node keeps them. The prototype changes no consensus rule on M
 
 **What exists so far.** `zakurad build-recovery-trees` builds the trees from the blocks of an existing
 database. With `state.recovery_trees`, which is off by default, the node keeps the Orchard and the Ironwood
-tree as it follows the chain. Regtest can end ordinary use of Orchard (section 4.2). Nothing reads the trees of the
-node yet.
+tree as it follows the chain. Regtest can end ordinary use of Orchard (section 4.2). The node can return the
+trees and check the anchor of a recovery proof (section 5.1), but no transaction can carry such a proof yet.
 
 ## 1. Why the existing trees are not enough
 
@@ -293,6 +293,10 @@ even if that block is not final. While the finalized tree is catching up, the ch
 them with the commit that completes the finalized tree. For a block of a non-finalized chain, the node never
 answers with the finalized tree at the same height, because that can belong to another chain by then.
 
+A read-only node that follows the database of another one never writes the finalized tree, and a chain that it
+created before that tree was complete does not get its frontiers later. Until the node creates the chain again,
+it reports the tree as unavailable for the blocks that are not final.
+
 **Rollback.** An operator can remove finalized blocks, with `zakurad rollback-state`. A
 [rollback](../../crates/zakura-state/src/service/finalized_state/zakura_db/rollback.rs) to height `H`
 deletes the Ironwood frontiers above `H`, and the tree continues from the last one that is left. A tree without
@@ -348,7 +352,51 @@ Nodes may hold different older roots, because a node that started from a frontie
 But every node that will check anchors must have every Ironwood root from the block preceding activation
 on. So its Ironwood frontier must be at or below that block.
 
-The prototype has no recovery transactions, so it checks no recovery anchors.
+There is no recovery transaction yet, so no consensus rule uses these anchors. The state service can already
+answer whether a proof with a given anchor and nullifiers fits the next block of the best chain. The network
+parameter `recovery_activation_height` alone says whether recovery is active in that block. Without it,
+recovery is never active. The state refuses an anchor that is not valid, a note that was already spent, and a
+proof that spends the same note twice. If the node lacks a root that the anchor could be, it says so and does
+not call the anchor wrong. For Sapling, that is the case while the node has no hardcoded root that it can use
+(section 5.2). A tree without notes has no root, so no anchor is right for it. Verifying the proof itself is
+up to the caller. An [end-to-end test](../../qa/recovery-proof/README.md) does both with real Ironwood
+proofs.
+
+A consensus rule needs more than that. These parts wait for the transaction format:
+
+- **Chain.** The rule must check a proof against the chain that ends with the parent of its block. The state
+  service always uses the best chain. A rule that did the same would accept or refuse a block depending on which
+  chain a node prefers at that moment, so honest nodes could disagree.
+- **Double spends.** The state compares the nullifiers of one proof with each other and with the chain. No
+  other recovery proof and no ordinary spend in the same transaction or block may spend one of these notes
+  either. The node must also add the nullifiers of an accepted proof to the nullifier set of the pool, or a
+  later block could recover the same notes again.
+- **Value.** The proof shows that its value balance is right, not that the transaction pays for it. A proof
+  can have only zero-value inputs and a large output. So the balance must count toward the value of the
+  transaction and of the pool, or anyone could create money. The node must also check that the balance is in
+  the range that the transaction format allows, because Common leaves that to the caller of the verifier.
+- **Transaction.** The node must work out the signed digest itself, from the whole transaction, including
+  the encrypted notes. Otherwise a proof could be moved to another transaction.
+- **New notes.** The node must append the Ironwood notes that a recovery makes to the note commitment tree and
+  to the Ironwood recovery tree, in the same order. Otherwise nobody could spend or recover them, and every later
+  position in the two trees would differ.
+
+A wallet needs the path from its note to a valid anchor. The `z_getrecoverytreestate` RPC returns what the
+node has for each pool at the end of a block: the root and the number of notes, and for Orchard and Ironwood
+also the frontier. A tree without notes has no root, so the RPC leaves it out. The root is in the byte order
+of the hash. The frontier is encoded as the number of notes in 8 little-endian bytes. If there are any, the
+32-byte hash of the last leaf follows, and then the hashes of the completed subtrees to its left, from the
+smallest to the largest.
+
+- **Ironwood:** a wallet that starts from the frontier before its own note, and appends every later leaf, has
+  the path to every later root. A node that started from a hardcoded frontier has none for older blocks.
+- **Orchard:** the RPC returns the final tree for the block before activation and every later one, also when
+  that block is not final yet. A reorg can then still change the tree.
+- **Sapling:** the RPC returns the final root for the last block of the tree and every later one, but only once
+  that block is final, and only if the node has a hardcoded root that it can use. No release has one yet.
+
+A wallet with a Sapling or Orchard note must append every leaf from the start of the pool. It can compare the
+root that it gets with the final one.
 
 ### 5.2 Hardcoded values
 
@@ -390,8 +438,9 @@ No value for Mainnet or Testnet is computed yet.
 Before the node uses a frontier, it checks that the pool is active at that height, that recovery is not, that
 the frontier has the hardcoded root and number of notes, and that the block hash is the one in its own
 finalized chain. Where it stores the pool's note commitment tree at that block, it also compares the number of
-notes. A node that synced from checkpoints does not store it for most blocks. The node does not use the
-Sapling root yet.
+notes. A node that synced from checkpoints does not store it for most blocks. The node checks the Sapling root
+in the same way whenever it needs it, and only once the block of that root is final. It logs a wrong one the
+first time.
 
 `zakurad build-recovery-trees` computes the values from the blocks of an archive node, and prints the
 constants. The command is only in builds with the `debug-commands` feature. It stops the Sapling tree before

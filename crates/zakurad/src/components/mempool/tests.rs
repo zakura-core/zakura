@@ -25,6 +25,7 @@ use zakura_state::{ChainTipBlock, ChainTipSender};
 
 mod boundary;
 mod prop;
+mod recovery_activation;
 mod vector;
 
 #[test]

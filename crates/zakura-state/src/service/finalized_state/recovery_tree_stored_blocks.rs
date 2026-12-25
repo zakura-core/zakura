@@ -111,9 +111,15 @@ fn block_transactions(
         let Some(Ok((_, raw))) = stored.next_if(is_next) else {
             break;
         };
-        let transaction =
-            Transaction::zcash_deserialize_from_slice(&mut raw.raw_bytes().as_slice())
-                .map_err(|source| RecoveryTreeBlockError::Undecodable { height, source })?;
+        let mut bytes = raw.raw_bytes().as_slice();
+        let transaction = Transaction::zcash_deserialize_from_slice(&mut bytes)
+            .map_err(|source| RecoveryTreeBlockError::Undecodable { height, source })?;
+        if !bytes.is_empty() {
+            return Err(RecoveryTreeBlockError::Undecodable {
+                height,
+                source: SerializationError::Parse("trailing bytes after a stored transaction"),
+            });
+        }
         transactions.push(transaction);
     }
 

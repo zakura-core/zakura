@@ -465,6 +465,27 @@ fn followed_note_has_a_path_to_the_root() {
 }
 
 #[test]
+fn only_positions_that_fit_the_tree_can_be_followed() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    for (pool, capacity) in [
+        (ShieldedPool::Sapling, SaplingRecoveryTree::CAPACITY),
+        (ShieldedPool::Orchard, OrchardRecoveryTree::CAPACITY),
+        (ShieldedPool::Ironwood, IronwoodRecoveryTree::CAPACITY),
+    ] {
+        let mut builder = fixture.build(fixture.tip());
+        let mut saved = builder.snapshot().expect("the tip is stored");
+        assert!(builder.follow_note(pool, capacity).is_err());
+        assert_eq!(builder.snapshot().as_ref(), Some(&saved));
+        saved.awaited_note = Some((pool, capacity));
+        assert!(RecoveryTreeBuilder::resume(fixture.db(), &saved).is_err());
+        builder
+            .follow_note(pool, capacity - 1)
+            .expect("the last position fits");
+    }
+}
+
+#[test]
 fn following_another_note_cannot_replace_the_selected_path() {
     let _init_guard = zakura_test::init();
     let fixture = Fixture::generate();
@@ -767,6 +788,37 @@ fn unreadable_transactions_stop_the_build() {
         assert!(matches!(source, StoredTransactionsError::Database(_)));
         assert!(blocks.next().is_none());
     }
+}
+
+#[test]
+fn trailing_bytes_after_a_stored_transaction_stop_the_build() {
+    let _init_guard = zakura_test::init();
+    let dir = TempDir::new().expect("a temporary directory can be created");
+    let (_config, db) = unchecked_db_in(&dir);
+    let location = TransactionLocation::from_index(Height(12), 1);
+    let (_, raw) = db
+        .raw_transactions_by_location_range(location..=location)
+        .next()
+        .expect("the transaction is stored");
+    let mut bytes = raw.raw_bytes().clone();
+    bytes.push(0);
+    let tx_by_loc = db
+        .db()
+        .cf_handle("tx_by_loc")
+        .expect("the column family exists");
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(&tx_by_loc, location, RawBytes::new_raw_bytes(bytes));
+    db.write_batch(batch).expect("the row is written");
+
+    let mut blocks = stored_blocks(&db, Height(12)..Height(14));
+    assert!(matches!(
+        blocks.next(),
+        Some(Err(RecoveryTreeBlockError::Undecodable {
+            height: Height(12),
+            ..
+        }))
+    ));
+    assert!(blocks.next().is_none());
 }
 
 /// A damaged transaction ends the scan with an error for its own block, whichever one it is.

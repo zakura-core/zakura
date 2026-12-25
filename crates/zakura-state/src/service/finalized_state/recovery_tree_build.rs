@@ -150,6 +150,15 @@ pub enum RecoveryTreeBuildError {
     #[error("can't follow a {0} note, because the {0} recovery tree is not being built")]
     WitnessPool(ShieldedPool),
 
+    /// No note in this pool can have the requested position.
+    #[error("position {position} is outside the {pool} recovery tree")]
+    WitnessOutOfRange {
+        /// The pool.
+        pool: ShieldedPool,
+        /// The requested position.
+        position: u64,
+    },
+
     /// The path of a note can't be followed, because the note is already in the tree.
     #[error("can't follow the {pool} note at position {position}, the build is already past it")]
     WitnessPosition {
@@ -327,6 +336,17 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             }
         })?;
         Ok(Self::new(tree))
+    }
+
+    fn check_position(&self, position: u64) -> Result<(), RecoveryTreeBuildError> {
+        let pool = P::POOL;
+        if position >= RecoveryTree::<P, DEPTH>::CAPACITY {
+            return Err(RecoveryTreeBuildError::WitnessOutOfRange { pool, position });
+        }
+        if position < self.tree.size() {
+            return Err(RecoveryTreeBuildError::WitnessPosition { pool, position });
+        }
+        Ok(())
     }
 
     /// Saves the tree for a snapshot.
@@ -562,7 +582,8 @@ impl RecoveryTreeBuilder {
     /// Follows the path of the note at `position` in `pool`, so that [`Self::path`] returns it.
     ///
     /// Repeating the same request is harmless, including after resuming a saved path.
-    /// Rejects another target, an unselected pool, or a note already passed without a path.
+    /// Rejects another target, an unselected pool, a position outside the tree, or a note
+    /// already passed without a path.
     pub fn follow_note(
         &mut self,
         pool: ShieldedPool,
@@ -577,15 +598,21 @@ impl RecoveryTreeBuilder {
                 position: index,
             });
         }
-        let size = match pool {
-            ShieldedPool::Sapling => self.sapling.as_ref().map(|build| build.tree.size()),
-            ShieldedPool::Orchard => self.orchard.as_ref().map(|build| build.tree.size()),
-            ShieldedPool::Ironwood => self.ironwood.as_ref().map(|build| build.tree.size()),
+        match pool {
+            ShieldedPool::Sapling => self
+                .sapling
+                .as_ref()
+                .map(|build| build.check_position(position)),
+            ShieldedPool::Orchard => self
+                .orchard
+                .as_ref()
+                .map(|build| build.check_position(position)),
+            ShieldedPool::Ironwood => self
+                .ironwood
+                .as_ref()
+                .map(|build| build.check_position(position)),
         }
-        .ok_or(RecoveryTreeBuildError::WitnessPool(pool))?;
-        if position < size {
-            return Err(RecoveryTreeBuildError::WitnessPosition { pool, position });
-        }
+        .ok_or(RecoveryTreeBuildError::WitnessPool(pool))??;
         self.target = Some((pool, position));
         Ok(())
     }

@@ -484,6 +484,32 @@ fn a_chain_can_start_before_the_tree() {
     }
 }
 
+/// Without an Orchard cutoff or frontier, only Ironwood tracks the competing chains.
+#[test]
+fn ironwood_alone_shares_its_tree_across_blocks_without_notes() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_past_recovery_activation();
+    let network = network_with(None, HardcodedRecoveryTrees::NONE);
+    let mut forks = Forks::on_network(&network, &chain.blocks[..21]);
+    let tip = forks.finalized_tip();
+    forks.grow();
+    forks.finalize();
+    assert_eq!(forks.non_finalized.chain_iter().count(), 2);
+    forks.assert_all_trees_match_blocks();
+    for chain in forks.non_finalized.chain_iter() {
+        assert_eq!(Orchard::chain_trees(chain), &Default::default());
+        let trees = Ironwood::chain_trees(chain);
+        // The fourth block on each fork has no notes.
+        let before = trees
+            .tree(Height(tip.0 + 3))
+            .expect("the third block has notes");
+        let after = trees
+            .tree(Height(tip.0 + 4))
+            .expect("the fourth block has a tree");
+        assert!(Arc::ptr_eq(before, after));
+    }
+}
+
 /// Chains that were created while the finalized trees lacked blocks get their trees once those have
 /// caught up.
 #[test]

@@ -524,6 +524,10 @@ impl NonFinalizedState {
         &mut self,
         finalized_state: &ZakuraDb,
     ) {
+        // Skip the fork scan entirely when this node does not build the pool.
+        if P::blocks(finalized_state).is_none() {
+            return;
+        }
         if !self
             .chain_iter()
             .any(|chain| chain.lacks_recovery_trees::<P, DEPTH>())

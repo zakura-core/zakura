@@ -508,7 +508,8 @@ must also compare the root of each section that it rebuilds from blocks with the
 
 With `--snapshot`, the command saves the section roots that it has so far together with the trees. It refuses to
 write section roots for a snapshot that was made without them, because the older ones can't be computed from the
-trees.
+trees. It can't notice every wrong end height in a snapshot that someone changed, so the snapshot must come
+from a trusted place.
 
 ## 6. Test vectors
 

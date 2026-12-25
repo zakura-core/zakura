@@ -658,6 +658,22 @@ fn refuses_a_bad_section_roots_path_before_the_build() {
     assert!(!roots.exists());
 }
 
+/// A name without a directory means the current one, and a missing directory is created.
+#[test]
+fn accepts_any_path_for_a_new_section_roots_file() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    // The command runs in this directory.
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+
+    fixture.build(&["--section-roots", "roots.bin"]);
+    fixture.build(&["--section-roots", "new/directory/roots.bin"]);
+
+    let roots = read(&in_dir("roots.bin"));
+    assert!(roots.starts_with(b"ZRSR"));
+    assert_eq!(read(&in_dir("new/directory/roots.bin")), roots);
+}
+
 /// Only the last write fails, so the trees are printed, but the command does not succeed.
 #[test]
 fn prints_the_trees_if_the_section_roots_cannot_be_written() {

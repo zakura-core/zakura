@@ -1737,8 +1737,8 @@ pub struct OrchardAction {
     #[getset(get_copy = "pub")]
     out_ciphertext: [u8; 80],
     /// The opaque payload of this action, present only in the opaque payload variant of the
-    /// v7 Ironwood bundle. Entries share a length of 0 to 2,048 bytes. An empty
-    /// entry is the empty hex string, while the base variant omits this field.
+    /// v7 Ironwood bundle. Every entry is 1,600 bytes, which is 3,200 hex digits. The base
+    /// variant omits this field.
     #[serde(
         rename = "opaquePayload",
         default,

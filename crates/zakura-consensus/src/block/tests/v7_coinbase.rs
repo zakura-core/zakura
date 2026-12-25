@@ -791,7 +791,7 @@ async fn v7_coinbase_payloads_do_not_bypass_output_recovery() {
         .expect("the test vectors have an Orchard bundle");
     // A coinbase transaction must not enable spends, which is checked first.
     bundle.flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
-    let entries = ironwood::OpaquePayloads::from_payloads(vec![[0xd1]; bundle.actions.len()])
+    let entries = ironwood::OpaquePayloads::from_payloads(vec![[0xd1; 1600]; bundle.actions.len()])
         .expect("an Orchard bundle has an action");
     let with_fields = bundle
         .clone()

@@ -41,7 +41,8 @@ const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
 /// The size of one logical action's worth of Ironwood opaque payload, in bytes.
 ///
 /// Each action of a bundle of the opaque payload variant `(4, 2)` adds one logical action per
-/// started chunk of this many bytes of its entry, so a 1,088-byte entry adds three.
+/// started chunk of this many bytes of its entry, so each 1,600-byte entry
+/// adds four.
 pub const OPAQUE_PAYLOAD_CHUNK_SIZE: usize = 500;
 
 /// The minimum fee for the block production weight ratio calculation, in zatoshis.
@@ -229,7 +230,7 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
 }
 
 /// Returns the logical actions that the Ironwood opaque payloads of `transaction` add:
-/// `nActions * ceil(opaquePayloadLen / OPAQUE_PAYLOAD_CHUNK_SIZE)`, or zero without them.
+/// `nActions * ceil(1600 / OPAQUE_PAYLOAD_CHUNK_SIZE)`, or zero without them.
 pub fn payload_chunks(transaction: &Transaction) -> usize {
     // Unmined transactions cache their fee before admission checks the branch
     // against the next block height. Earlier branches never pay this surcharge.
@@ -242,9 +243,7 @@ pub fn payload_chunks(transaction: &Transaction) -> usize {
         .and_then(|ironwood| ironwood.opaque_payloads())
         .map_or(0, |opaque_payloads| {
             opaque_payloads.payload_count()
-                * opaque_payloads
-                    .payload_len()
-                    .div_ceil(OPAQUE_PAYLOAD_CHUNK_SIZE)
+                * crate::orchard::OPAQUE_PAYLOAD_LEN.div_ceil(OPAQUE_PAYLOAD_CHUNK_SIZE)
         })
 }
 

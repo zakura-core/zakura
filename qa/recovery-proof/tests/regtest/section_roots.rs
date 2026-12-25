@@ -367,14 +367,15 @@ fn orchard_paths_match_the_node() {
 /// Compares the root and the path of every note in `pool`, on a chain that only has the named blocks.
 fn check_stored_blocks<P: RecoveryPool>(pool: Pool, names: &[&str]) {
     let blocks: Vec<Block> = names.iter().map(|name| stored_block(name)).collect();
+    let count = |notes: usize| u64::try_from(notes).expect("a block has few notes");
     let mut tree_sizes = TreeSizes::default();
     let chain: Vec<CompactBlock> = blocks
         .iter()
         .zip(1..)
         .map(|(block, height)| {
             for transaction in &block.transactions {
-                tree_sizes.sapling += transaction.sapling_outputs().count() as u64;
-                tree_sizes.orchard += transaction.orchard_actions().count() as u64;
+                tree_sizes.sapling += count(transaction.sapling_outputs().count());
+                tree_sizes.orchard += count(transaction.orchard_actions().count());
             }
             compact_block(height, block, tree_sizes)
         })
@@ -409,7 +410,8 @@ fn check_all_paths<P: RecoveryPool>(
 ) {
     let sections = paths.sections();
     assert_eq!(tree.root(), Some(expected.state().root));
-    assert_eq!(tree.notes(), expected.witnesses.len() as u64);
+    let notes = u64::try_from(expected.witnesses.len()).expect("the chain is short");
+    assert_eq!(tree.notes(), notes);
 
     let leaves = chain.iter().flat_map(|block| block.leaves(sections.pool()));
     for (leaf, witness) in leaves.zip(&expected.witnesses) {

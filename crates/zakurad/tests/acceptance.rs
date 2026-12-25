@@ -4632,3 +4632,18 @@ async fn regtest_pq_core_mempool_and_template() -> Result<()> {
     .await??;
     Ok(())
 }
+
+/// Recover a hybrid payment by scanning the node after restart and spend it.
+#[cfg(feature = "regtest-mlkem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_hybrid_payment_restore_and_spend() -> Result<()> {
+    common::zip248::opaque_payloads::hybrid_payment_test().await
+}
+
+/// Start a loopback node and mine the next two desktop transactions.
+#[cfg(feature = "regtest-mlkem")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an external wallet on loopback"]
+async fn regtest_hybrid_desktop_chain() -> Result<()> {
+    common::zip248::opaque_payloads::desktop_chain().await
+}

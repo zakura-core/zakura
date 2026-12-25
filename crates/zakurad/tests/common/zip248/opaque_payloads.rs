@@ -66,9 +66,16 @@ impl PayloadChain {
     /// Starts a node on [`nu9_regtest`] and mines until the coinbase outputs of the first
     /// `coins` blocks are spendable in the next block.
     async fn start(nu9: u32, coins: u32) -> Result<Self> {
+        Self::with_rpc(nu9, coins, None).await
+    }
+
+    async fn with_rpc(nu9: u32, coins: u32, port: Option<u16>) -> Result<Self> {
         let net = nu9_regtest(nu9);
         let key = TestKey::new();
         let mut config = node_config(&net)?;
+        if let Some(port) = port {
+            config.rpc.listen_addr = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        }
         config.mining.miner_address = Some(key.address().to_string().parse()?);
         let dir = testdir()?.with_config(&mut config)?;
         let mut chain = Self {
@@ -1115,4 +1122,163 @@ pub(crate) async fn coinbase_with_opaque_payloads_is_mined_after_nu9_test() -> R
         Ok(())
     })
     .await?
+}
+
+/// Rescan every mined Ironwood transaction, with no sender hints or cached witnesses.
+#[cfg(feature = "regtest-mlkem")]
+async fn rescan(
+    chain: &PayloadChain,
+    wallet: &super::wallet::LocalWallet,
+) -> Result<(IronwoodTree, Vec<OwnedNote>)> {
+    let mut tree = IronwoodTree::default();
+    let mut notes = Vec::new();
+    for height in 1..=chain.tip {
+        let block = chain.node.block(i32::try_from(height)?).await?;
+        tree.add_block(&block)?;
+        for tx in &block.transactions {
+            if tx.ironwood_actions().next().is_none() {
+                continue;
+            }
+            let bytes = tx.zcash_serialize_to_vec()?;
+            for (note, memo) in wallet.scan(&bytes)? {
+                assert_eq!(&memo[..16], b"localnet payment");
+                notes.push(note);
+            }
+            for nf in tx.ironwood_nullifiers() {
+                notes.retain(|n| n.nullifier_bytes() != <[u8; 32]>::from(*nf));
+            }
+        }
+    }
+    Ok((tree, notes))
+}
+
+#[cfg(feature = "regtest-mlkem")]
+pub(crate) async fn hybrid_payment_test() -> Result<()> {
+    use super::wallet::LocalWallet;
+    use orchard::keys::Scope;
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = PayloadChain::start(2, 1).await?;
+        let coin = chain.coin().await?;
+        let alice = LocalWallet::restore(&[11; 32]);
+        let bob = LocalWallet::restore(&[22; 32]);
+        let paid = chain.transfer(
+            &[Source::Coin(&coin)],
+            &[bob.payment(100_000_000, Scope::External)],
+            &Variant::Hybrid {
+                sender: alice.outgoing(),
+                change: None,
+            },
+            2,
+        )?;
+        chain.mine(&[&paid.tx]).await?;
+        chain.assert_reads_back(&paid).await?;
+        let mined = chain.node.block(i32::try_from(chain.tip)?).await?;
+        let raw = mined
+            .transactions
+            .iter()
+            .find(|tx| tx.hash() == paid.tx.hash())
+            .unwrap()
+            .zcash_serialize_to_vec()?;
+        let decoded = zcash_primitives::transaction::Transaction::read(
+            &raw[..],
+            zcash_protocol::consensus::BranchId::Nu9,
+        )?;
+        let bundle = decoded.ironwood_bundle().unwrap();
+        let recovered: Vec<_> = bundle
+            .actions()
+            .iter()
+            .zip(bundle.opaque_payloads().unwrap().payloads())
+            .filter_map(|(action, payload)| {
+                orchard::regtest_mlkem::recover(&alice.outgoing(), action, payload)
+            })
+            .collect();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0.value().inner(), 100_000_000);
+        assert_eq!(recovered[0].1, bob.payment(0, Scope::External).to);
+        assert_eq!(&recovered[0].2[..16], b"localnet payment");
+        let (_, received) = rescan(&chain, &bob).await?;
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].value(), 100_000_000);
+        let nf = received[0].nullifier_bytes();
+        drop(received);
+        drop(bob);
+        drop(paid);
+        chain = chain.restart().await?;
+        let restored = LocalWallet::restore(&[22; 32]);
+        let (tree, notes) = rescan(&chain, &restored).await?;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].nullifier_bytes(), nf);
+        chain.tree = tree;
+        let spent = chain.transfer(
+            &[Source::Note(&notes[0])],
+            &[alice.payment(50_000_000, Scope::External)],
+            &Variant::Hybrid {
+                sender: restored.outgoing(),
+                change: Some(restored.payment(0, Scope::Internal)),
+            },
+            2,
+        )?;
+        chain.mine(&[&spent.tx]).await?;
+        chain.assert_reads_back(&spent).await?;
+        let tip = chain.node.block(i32::try_from(chain.tip)?).await?;
+        assert!(tip
+            .transactions
+            .iter()
+            .flat_map(|tx| tx.ironwood_nullifiers())
+            .any(|n| <[u8; 32]>::from(*n) == nf));
+        let (_, refund) = rescan(&chain, &alice).await?;
+        assert_eq!(refund.len(), 1);
+        assert_eq!(refund[0].value(), 50_000_000);
+        let (_, change) = rescan(&chain, &restored).await?;
+        assert_eq!(change.len(), 1);
+        assert_eq!(change[0].value(), 50_000_000 - 10 * 5_000);
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// Keep a disposable local chain alive for the desktop acceptance run.
+/// The optional input is a decoded public receiver, never seed material.
+#[cfg(feature = "regtest-mlkem")]
+pub(crate) async fn desktop_chain() -> Result<()> {
+    use super::wallet::LocalWallet;
+    let _init_guard = zakura_test::init();
+    let faucet = LocalWallet::restore(&[11; 32]);
+    let mut payment = faucet.payment(200_000_000, orchard::keys::Scope::External);
+    if let Some(path) = std::env::var_os("IRONWOOD_RECEIVER_FILE") {
+        let raw = std::fs::read(path)?;
+        let receiver = orchard::regtest_mlkem::Receiver::hybrid(&raw)
+            .ok_or_else(|| eyre!("expected a decoded regtest receiver"))?;
+        payment.to = receiver.address();
+        payment.payload = raw;
+    }
+    let mut chain = PayloadChain::with_rpc(2, 1, Some(48239)).await?;
+    let coin = chain.coin().await?;
+    let tx = chain.transfer(
+        &[Source::Coin(&coin)],
+        &[payment],
+        &Variant::Hybrid {
+            sender: faucet.outgoing(),
+            change: None,
+        },
+        2,
+    )?;
+    chain.mine(&[&tx.tx]).await?;
+    chain.assert_reads_back(&tx).await?;
+    eprintln!("Regtest ready on 127.0.0.1:48239");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(900) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !mempool(&chain.node).await?.is_empty() {
+            chain.generate(1).await?;
+        }
+        if chain.tip >= 103 {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            break;
+        }
+    }
+    chain.node.stop()?;
+    Ok(())
 }

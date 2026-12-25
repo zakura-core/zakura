@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use zakura_chain::{
     block::{self, merkle::AuthDataRoot, Hash, Height},
     parameters::{Network, ShieldedPoolFreezes},
+    recovery_tree::{Ironwood, Orchard},
     sprout::{self},
     transparent,
 };
@@ -41,6 +42,7 @@ pub(crate) use backup::MIN_DURATION_BETWEEN_BACKUP_UPDATES;
 mod tests;
 
 pub(crate) use backup::write_semantically_verified_backup_block;
+pub(in crate::service) use chain::ChainRecoveryPool;
 #[cfg(feature = "internal-bench")]
 pub use chain::{
     benchmark_chain_snapshot_cycle, benchmark_height_map, benchmark_transparent_indexes,
@@ -508,6 +510,53 @@ impl NonFinalizedState {
         FinalizableBlock::new(Arc::unwrap_or_clone(best_chain_root), root_treestate)
     }
 
+    /// Adds the recovery trees to chains that were created before the finalized chain had its tree, if it
+    /// has one now.
+    ///
+    /// This only does something once the finalized tree has caught up with the finalized chain.
+    pub(crate) fn fill_recovery_trees(&mut self, finalized_state: &ZakuraDb) {
+        self.fill_recovery_trees_of::<Orchard, _>(finalized_state);
+        self.fill_recovery_trees_of::<Ironwood, _>(finalized_state);
+    }
+
+    /// Adds the recovery trees of one pool, see [`Self::fill_recovery_trees`].
+    fn fill_recovery_trees_of<P: ChainRecoveryPool<DEPTH>, const DEPTH: u8>(
+        &mut self,
+        finalized_state: &ZakuraDb,
+    ) {
+        // Skip the fork scan entirely when this node does not build the pool.
+        if P::blocks(finalized_state).is_none() {
+            return;
+        }
+        if !self
+            .chain_iter()
+            .any(|chain| chain.lacks_recovery_trees::<P, DEPTH>())
+        {
+            return;
+        }
+        let Some(finalized_tree) = finalized_state
+            .finalized_tip_height()
+            .and_then(|height| P::tree(finalized_state, height))
+        else {
+            return;
+        };
+
+        let finalized_tree = Arc::new(finalized_tree);
+
+        // The trees don't affect the order of the chains.
+        #[allow(clippy::mutable_key_type)]
+        let chains = mem::take(&mut self.chain_set);
+        self.chain_set = chains
+            .into_iter()
+            .map(|mut chain| {
+                if chain.lacks_recovery_trees::<P, DEPTH>() {
+                    Arc::make_mut(&mut chain).fill_recovery_trees(Arc::clone(&finalized_tree));
+                }
+                chain
+            })
+            .collect();
+    }
+
     /// Commit block to the non-finalized state, on top of:
     /// - an existing chain's tip, or
     /// - a newly forked chain.
@@ -740,11 +789,12 @@ impl NonFinalizedState {
         // If the parent is the tip of the finalized_state we create a new chain and insert it
         // into the non finalized state
         let chain_result = if root_parent_hash == finalized_state.finalized_tip_hash() {
+            let finalized_tip_height = finalized_state
+                .finalized_tip_height()
+                .ok_or(ReconsiderError::ParentChainNotFound(block_hash))?;
             let chain = Chain::new(
                 &self.network,
-                finalized_state
-                    .finalized_tip_height()
-                    .ok_or(ReconsiderError::ParentChainNotFound(block_hash))?,
+                finalized_tip_height,
                 finalized_state.sprout_tree_for_tip()?,
                 finalized_state.sapling_tree_for_tip(),
                 finalized_state.orchard_tree_for_tip(),
@@ -752,7 +802,8 @@ impl NonFinalizedState {
                 finalized_state.history_tree(),
                 finalized_state.finalized_value_pool(),
             )
-            .skipping_transparent_address_index(finalized_state.skips_transparent_indexes());
+            .skipping_transparent_address_index(finalized_state.skips_transparent_indexes())
+            .building_recovery_trees(finalized_state, finalized_tip_height);
             Arc::new(chain)
         } else {
             // The parent is not the finalized_tip and still exist in the NonFinalizedState
@@ -838,7 +889,8 @@ impl NonFinalizedState {
                 finalized_state.history_tree(),
                 finalized_state.finalized_value_pool(),
             )
-            .skipping_transparent_address_index(finalized_state.skips_transparent_indexes()))
+            .skipping_transparent_address_index(finalized_state.skips_transparent_indexes())
+            .building_recovery_trees(finalized_state, finalized_tip_height))
         })();
         contextual_metrics.record_duration(
             "state.contextual.chain_new.duration_seconds",

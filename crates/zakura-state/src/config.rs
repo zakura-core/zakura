@@ -229,6 +229,33 @@ pub struct Config {
     /// Restoring complete address queries requires syncing a fresh indexed database.
     pub storage_mode: StorageMode,
 
+    /// Whether to build the post-quantum recovery trees.
+    ///
+    /// Set to `false` by default. This is part of a prototype: no consensus rule uses the trees,
+    /// and their format can change. They are second Merkle trees over the notes of the shielded
+    /// pools, which would let their owners recover them if today's note commitment trees could be
+    /// forged. See `docs/design/pq-recovery-trees.md`.
+    ///
+    /// The Ironwood tree never ends. The Orchard tree ends with the last block before recovery
+    /// activates. If this release has a hardcoded frontier of a tree for the network, the node starts
+    /// from it and adds every later block, so it needs no blocks before it. Otherwise the tree starts
+    /// when its pool activates, and the Orchard tree is only built if recovery activates. No release
+    /// has a frontier yet, and recovery can only activate on Regtest. For Sapling the node stores no
+    /// tree, because it only needs the final root, which is also hardcoded.
+    ///
+    /// If this is set late, or was turned off for a while, the node adds some of its stored blocks to
+    /// the trees with each block that it finalizes, until they have caught up. That can take days.
+    /// Until then a node with pruned storage does not delete the blocks that a tree still needs, so its
+    /// disk use grows. An archive node that is switched to pruned storage during checkpoint sync can't
+    /// switch back, even if it has not deleted a block yet. `zakurad prune-state` does not wait for the
+    /// trees: run it after they have caught up.
+    ///
+    /// The node can't add a stored block if its transactions were pruned. Then it logs an error, and goes
+    /// on without that tree. The metric `state.finalized.ironwood_recovery_tree.ready` is 1 when the tree
+    /// has reached the finalized tip. The same metric for `orchard` stays 1 once the tree holds every
+    /// block before recovery activates.
+    pub recovery_trees: bool,
+
     // Debug configs
     //
     /// Commit blocks to the finalized state up to this height, then exit Zebra.
@@ -642,6 +669,7 @@ impl Default for Config {
             historical_frontier_artifact: None,
             delete_old_database: true,
             storage_mode: StorageMode::default(),
+            recovery_trees: false,
             debug_stop_at_height: None,
             debug_validity_check_interval: None,
             debug_skip_non_finalized_state_backup_task: false,

@@ -27,6 +27,7 @@ use zakura_chain::{
 use crate::service::finalized_state::{
     recovery_tree_blocks::{last_block, recovery_tree_blocks_until_freeze},
     recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
+    zakura_db::block::StoredRowError,
     ZakuraDb,
 };
 
@@ -38,6 +39,10 @@ pub use snapshot::{RecoveryPathReport, RecoveryTreeSnapshot, SavedRecoveryTree};
 /// An error from building recovery trees.
 #[derive(Debug, Error)]
 pub enum RecoveryTreeBuildError {
+    /// The hash of a block, or the number of notes at its end, can't be read.
+    #[error(transparent)]
+    Unreadable(#[from] StoredRowError),
+
     /// None of the selected pools exists on this network.
     #[error("none of the selected shielded pools is active on this network")]
     NoActivePool,
@@ -374,7 +379,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
     ) -> Result<RecoveryTreeReport, RecoveryTreeBuildError> {
         let last_height = last_block(&self.blocks, height);
         let (height, original) = match last_height {
-            Some(last) => (last, db.note_count(P::POOL, last)),
+            Some(last) => (last, db.note_count(P::POOL, last)?),
             // The note commitment tree can have notes, but none that belong in this tree.
             None => (height, Some(0)),
         };
@@ -400,15 +405,25 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
     }
 
     /// Returns the last block that the tree holds, if the build ended with the block at `height`.
-    fn last_block(&self, db: &ZakuraDb, height: Height) -> Option<(Height, block::Hash)> {
-        let last = last_block(&self.blocks, height)?;
-        db.hash(last).map(|hash| (last, hash))
+    fn last_block(
+        &self,
+        db: &ZakuraDb,
+        height: Height,
+    ) -> Result<Option<(Height, block::Hash)>, StoredRowError> {
+        let Some(last) = last_block(&self.blocks, height) else {
+            return Ok(None);
+        };
+        Ok(db.try_hash(last)?.map(|hash| (last, hash)))
     }
 
     /// Returns the tree as a value that a release can hardcode, see [`Self::last_block`].
-    fn frontier(&self, db: &ZakuraDb, height: Height) -> Option<RecoveryFrontier> {
-        let (height, hash) = self.last_block(db, height)?;
-        Some(RecoveryFrontier::new(height, hash, &self.tree))
+    fn frontier(
+        &self,
+        db: &ZakuraDb,
+        height: Height,
+    ) -> Result<Option<RecoveryFrontier>, StoredRowError> {
+        let last = self.last_block(db, height)?;
+        Ok(last.map(|(height, hash)| RecoveryFrontier::new(height, hash, &self.tree)))
     }
 
     fn path_report(&self) -> Option<RecoveryPathReport> {
@@ -602,7 +617,7 @@ impl RecoveryTreeBuilder {
             self = self.build_to(last)?;
             let reports = self.reports_at(last)?;
             let snapshot = self
-                .snapshot()
+                .snapshot()?
                 .ok_or(RecoveryTreeBuildError::MissingBlock(last))?;
             save(&snapshot)?;
             if last == height {
@@ -612,9 +627,11 @@ impl RecoveryTreeBuilder {
     }
 
     /// Returns the last block that the build read, or `None` if it has not read any.
-    fn built_block(&self) -> Option<(Height, block::Hash)> {
-        let height = Height(self.next_height.0.checked_sub(1)?);
-        self.db.hash(height).map(|hash| (height, hash))
+    fn built_block(&self) -> Result<Option<(Height, block::Hash)>, StoredRowError> {
+        let Some(height) = self.next_height.0.checked_sub(1).map(Height) else {
+            return Ok(None);
+        };
+        Ok(self.db.try_hash(height)?.map(|hash| (height, hash)))
     }
 
     /// Checks and reports each tree.
@@ -623,7 +640,7 @@ impl RecoveryTreeBuilder {
     /// tree at the same height. The check is skipped where the database does not store that tree.
     /// Both are compared at the last block that the recovery tree holds.
     pub fn reports(&self) -> Result<Vec<RecoveryTreeReport>, RecoveryTreeBuildError> {
-        let Some((height, _)) = self.built_block() else {
+        let Some((height, _)) = self.built_block()? else {
             return Ok(Vec::new());
         };
 

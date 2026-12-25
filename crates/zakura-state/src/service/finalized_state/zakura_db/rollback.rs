@@ -39,6 +39,7 @@ use crate::{
                 IntoDisk, RawBytes, TransactionLocation,
             },
             zakura_db::{
+                block::StoredRowError,
                 chain::BLOCK_INFO,
                 transparent::{
                     BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC,
@@ -239,6 +240,10 @@ pub enum RollbackFinalizedStateError {
         /// Missing tree height.
         height: block::Height,
     },
+
+    /// A stored recovery tree could not be read.
+    #[error("failed to read a recovery tree")]
+    RecoveryTree(#[from] StoredRowError),
 
     /// Address balance arithmetic failed while reversing transparent indexes.
     #[error("transparent address balance update failed")]
@@ -582,6 +587,7 @@ fn prepare_rollback(
         options.target_height,
         &target_treestate.retained_sprout_roots,
     );
+    batch.rollback_recovery_trees(db, options.target_height)?;
     clear_header_chain_engine(db, &mut batch)?;
 
     Ok(PreparedRollback {

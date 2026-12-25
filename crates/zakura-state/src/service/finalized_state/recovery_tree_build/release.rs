@@ -8,7 +8,9 @@ use zakura_chain::{
     shielded_pool::ShieldedPool,
 };
 
-use super::{stored_blocks, PoolBuild, RecoveryTreeBlockError, RecoveryTreeBuilder};
+use super::{
+    stored_blocks, PoolBuild, RecoveryTreeBlockError, RecoveryTreeBuildError, RecoveryTreeBuilder,
+};
 
 /// Why a requested recovery value was left out of the generated constants.
 #[derive(Debug, Error)]
@@ -44,11 +46,13 @@ impl RecoveryTreeBuilder {
     ///
     /// Once the database reaches freeze finality, checks the full window even if the build stopped earlier.
     /// This does not change the trees or the ordinary reports.
-    pub fn hardcoded_values(&self) -> (HardcodedRecoveryTrees, Vec<RecoveryTreeOmission>) {
+    pub fn hardcoded_values(
+        &self,
+    ) -> Result<(HardcodedRecoveryTrees, Vec<RecoveryTreeOmission>), RecoveryTreeBuildError> {
         let mut values = HardcodedRecoveryTrees::NONE;
         let mut omissions = Vec::new();
-        let Some((height, _)) = self.built_block() else {
-            return (values, omissions);
+        let Some((height, _)) = self.built_block()? else {
+            return Ok((values, omissions));
         };
         let network = self.db.network();
         if let Some(build) = &self.sapling {
@@ -56,16 +60,19 @@ impl RecoveryTreeBuilder {
                 .recovery_tree_blocks(ShieldedPool::Sapling)
                 .is_some()
             {
-                match self.final_sapling_root(build, height) {
-                    Ok(root) => values.sapling = Some(root),
+                match self.check_sapling_freeze(build, height) {
+                    Ok(()) => {
+                        values.sapling = build
+                            .last_block(&self.db, height)?
+                            .map(|(last, hash)| RecoveryRoot::new(last, hash, &build.tree))
+                    }
                     Err(reason) => omissions.push(reason),
                 }
             }
         }
-        values.orchard = self
-            .orchard
-            .as_ref()
-            .and_then(|build| build.frontier(&self.db, height));
+        if let Some(build) = &self.orchard {
+            values.orchard = build.frontier(&self.db, height)?;
+        }
         if let (Some(build), Some(range)) = (
             &self.ironwood,
             network.hardcoded_recovery_tree_blocks(ShieldedPool::Ironwood),
@@ -73,17 +80,17 @@ impl RecoveryTreeBuilder {
             if height >= range.end {
                 omissions.push(RecoveryTreeOmission::IronwoodAfterActivation(range.end));
             } else {
-                values.ironwood = build.frontier(&self.db, height);
+                values.ironwood = build.frontier(&self.db, height)?;
             }
         }
-        (values, omissions)
+        Ok((values, omissions))
     }
 
-    fn final_sapling_root(
+    fn check_sapling_freeze(
         &self,
         build: &PoolBuild<Sapling, CLOSED_POOL_DEPTH>,
         height: Height,
-    ) -> Result<RecoveryRoot, RecoveryTreeOmission> {
+    ) -> Result<(), RecoveryTreeOmission> {
         use RecoveryTreeOmission::*;
         let freeze = build.blocks.end;
         if freeze == Height::MAX {
@@ -109,7 +116,6 @@ impl RecoveryTreeBuilder {
                 return Err(SaplingUse(height));
             }
         }
-        let (last, hash) = build.last_block(&self.db, height).ok_or(MissingBlock)?;
-        Ok(RecoveryRoot::new(last, hash, &build.tree))
+        Ok(())
     }
 }

@@ -84,6 +84,22 @@ pub enum StoredTransactionsError {
     StaticFile(StaticFileError),
 }
 
+/// Why a row can't be used. Ordinary reads panic then.
+#[derive(Debug, Error)]
+pub enum StoredRowError {
+    /// RocksDB failed.
+    #[error("the state database can't be read: {0}")]
+    Database(#[from] rocksdb::Error),
+
+    /// The row is not what this version writes.
+    #[error("a row of the table `{0}` is damaged")]
+    Damaged(&'static str),
+
+    /// A row that every database with these blocks has is absent.
+    #[error("a row of the table `{0}` is missing")]
+    Missing(&'static str),
+}
+
 /// How much of a block's transactions one disk read fetches when the whole block is read.
 ///
 /// This is the largest read-ahead RocksDB reaches on its own after several sequential
@@ -188,6 +204,29 @@ impl ZakuraDb {
     pub fn hash(&self, height: block::Height) -> Option<block::Hash> {
         let hash_by_height = self.db.cf_handle("hash_by_height").unwrap();
         self.db.zs_get(&hash_by_height, &height)
+    }
+
+    /// Returns the same hash as [`Self::hash`], but an error where that one panics, or if a final block has
+    /// no hash. So this is only `None` above the finalized tip.
+    #[allow(clippy::unwrap_in_result)]
+    pub(in crate::service::finalized_state) fn try_hash(
+        &self,
+        height: block::Height,
+    ) -> Result<Option<block::Hash>, StoredRowError> {
+        let table = "hash_by_height";
+        let hash_by_height = self.db.cf_handle(table).unwrap();
+        let row: Option<RawBytes> = self.db.zs_try_get(&hash_by_height, &height)?;
+        let Some(row) = row else {
+            let is_final = self.finalized_tip_height().is_some_and(|tip| height <= tip);
+            return if is_final {
+                Err(StoredRowError::Missing(table))
+            } else {
+                Ok(None)
+            };
+        };
+        let hash = row.raw_bytes().as_slice().try_into();
+        hash.map(|hash| Some(block::Hash(hash)))
+            .map_err(|_wrong_length| StoredRowError::Damaged(table))
     }
 
     /// Returns the first height in `[start, end]` whose block body is not retained, if any.
@@ -1737,7 +1776,8 @@ fn should_log_prune_progress(
 pub(in super::super) enum RetentionPlan {
     /// Store this block's raw transactions and prune nothing in this commit.
     ///
-    /// Archive mode, or pruned mode within the retention window with nothing due.
+    /// Archive mode, or pruned mode with nothing due, or with only blocks due that a recovery
+    /// tree still needs.
     Store,
 
     /// Store this block's raw transactions, and delete the half-open raw
@@ -1757,6 +1797,13 @@ pub(in super::super) enum RetentionPlan {
         final_chunk: bool,
     },
 
+    /// Store this block's raw transactions and prune nothing in this commit, because a
+    /// recovery tree still needs some of the archive backlog that starts at `from`.
+    ///
+    /// Sets the pruning marker to `from` if there is none. Ordinary pruning continues from the
+    /// marker, so the backlog is also drained if checkpoint sync reaches the retention start first.
+    PostponeDrain { from: Height },
+
     /// Skip this checkpoint block's raw transactions (it is before the retention
     /// start with no archive backlog left to drain).
     ///
@@ -1773,7 +1820,9 @@ impl RetentionPlan {
     /// to `tx_by_loc`.
     pub(in super::super) fn stores_raw_transactions(self) -> bool {
         match self {
-            RetentionPlan::Store | RetentionPlan::Prune { .. } => true,
+            RetentionPlan::Store
+            | RetentionPlan::Prune { .. }
+            | RetentionPlan::PostponeDrain { .. } => true,
             RetentionPlan::DrainBacklog { final_chunk, .. } => !final_chunk,
             RetentionPlan::Skip { .. } => false,
         }
@@ -1839,6 +1888,12 @@ impl RetentionPlan {
                 }
 
                 batch.prepare_prune_batch(zakura_db, from, until);
+            }
+
+            RetentionPlan::PostponeDrain { from } => {
+                if !already_pruned {
+                    batch.prepare_pruning_marker_batch(zakura_db, from);
+                }
             }
 
             RetentionPlan::Skip {
@@ -1912,6 +1967,12 @@ impl DiskWriteBatch {
         // In Zebra we include the nullifiers and note commitments in the genesis block because it simplifies our code.
         self.prepare_shielded_transaction_batch(zakura_db, finalized);
         self.prepare_trees_batch(zakura_db, finalized, prev_note_commitment_trees, vct_data)?;
+        self.prepare_recovery_trees_batch(
+            zakura_db,
+            finalized.height,
+            finalized.hash,
+            &finalized.block,
+        );
 
         // # Consensus
         //

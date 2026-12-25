@@ -9,12 +9,18 @@
 //! [`crate::constants::state_database_format_version_in_code()`] must be incremented
 //! each time the database format (column, serialization, etc) changes.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use crate::service::finalized_state::disk_format::upgrade::cancel_channel;
 use semver::Version;
 
-use zakura_chain::{diagnostic::task::WaitForPanics, parameters::Network};
+use zakura_chain::{
+    diagnostic::task::WaitForPanics, parameters::Network, shielded_pool::ShieldedPool,
+};
 use zakura_node_services::block_memory::{DecodedBlockPool, ReadMemoryBudget};
 
 use crate::{
@@ -63,6 +69,7 @@ pub(crate) const PARALLEL_BLOCK_TX_THRESHOLD: usize = 16;
 pub(crate) const PARALLEL_BLOCK_READ_THRESHOLD: usize = 16;
 
 pub mod prune;
+pub mod recovery_tree;
 pub mod rollback;
 pub mod shielded;
 pub(crate) mod static_file;
@@ -158,6 +165,9 @@ pub struct ZakuraDb {
 
     /// Finalized transaction bodies moved out of `tx_by_loc`, see [`static_file`].
     static_files: Arc<StaticFiles>,
+
+    /// The pools whose recovery tree can't follow the chain, until the node restarts.
+    stopped_recovery_trees: Arc<Mutex<BTreeSet<ShieldedPool>>>,
 }
 
 impl ZakuraDb {
@@ -281,6 +291,7 @@ impl ZakuraDb {
             format_change_handle: None,
             db: disk_db,
             static_files: Arc::new(static_files),
+            stopped_recovery_trees: Arc::default(),
         };
 
         // Like reth, check the static files against the database before anything

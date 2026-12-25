@@ -10,9 +10,9 @@ This document defines the trees that the Zakura prototype builds for the Sapling
 pools, and how the node keeps them. The prototype changes no consensus rule on Mainnet or Testnet.
 
 **What exists so far.** `zakurad build-recovery-trees` builds the trees from the blocks of an existing
-database, and Regtest can end ordinary use of Orchard (section 4.2). The node itself keeps no recovery tree of
-any pool yet, so section 5 describes a plan, except that the types for the values in section 5.2 exist and the
-tool prints those values.
+database. With `state.recovery_trees`, which is off by default, the node keeps the Orchard and the Ironwood
+tree as it follows the chain. Regtest can end ordinary use of Orchard (section 4.2). Nothing reads the trees of the
+node yet.
 
 ## 1. Why the existing trees are not enough
 
@@ -248,8 +248,8 @@ value. So the recovery tree would also have to end at the closure height.
 Activation does not end ordinary Sapling or Ironwood transactions. Ordinary use of Sapling ends with its
 freeze.
 
-**What is built.** The node applies the rule for transactions, but keeps no Orchard recovery tree. The Orchard
-tree that `zakurad build-recovery-trees` builds ends at the last block before the activation height.
+**What is built.** The node applies the rule for transactions, and its Orchard recovery tree ends at the last
+block before the activation height. So does the one that `zakurad build-recovery-trees` builds.
 
 The prototype activates recovery on Regtest only, with the network parameter `recovery_activation_height`.
 The node refuses that parameter on any other network. The parameter is not a network upgrade of its own, so
@@ -257,11 +257,10 @@ the consensus branch ID does not change at that height. As with other rules for 
 the last checkpoint are not checked.
 
 The height must not change on an existing chain, because the node does not check its stored blocks against a
-new height. After a lower height, the chain could have Orchard notes that the recovery tree must not hold.
+new height. After a lower height, the chain could have Orchard notes that the recovery tree must not hold. The
+node starts a recovery tree that goes past the lower height over (section 5.3).
 
 ## 5. How a node builds the trees
-
-The node does none of this yet. This section says how it will. Section 5.2 says which part is built.
 
 One operation, "append the leaves of this block", serves every pool and every path below. It reads the
 block body. It never reads the original trees, because checkpoint sync
@@ -270,39 +269,67 @@ block body. It never reads the original trees, because checkpoint sync
 The state of a tree is its frontier: the last leaf and the completed subtrees to its left. That is enough
 to append and to compute the root. The node does not store every tree node.
 
-Each stored frontier records the height and hash of the block that it follows. The node appends a block
-only if that recorded block is its parent. A tree that has ended has nothing more to append, so its final
-frontier serves every later height.
+**What is stored.** For each of the two trees, the node stores the latest finalized frontier, with the height and
+hash of the block that it follows and the hardcoded frontier that the tree started from, if any. The final
+Orchard root is the only one that can be an anchor, so nothing else is stored for Orchard. Every Ironwood root
+can be one. So the node also stores the Ironwood frontier of the first block in its tree and of every later block
+that changes it. The frontier at any other height is the one before it. A frontier takes at most 1,064 bytes.
+The node stores no Sapling tree, because a release has its final root in its source code (section 5.2).
 
-A frontier cannot undo an append. So the node keeps the frontier after each non-finalized block, for each
-competing chain, and drops the frontiers of the blocks that a reorg removes. The
+**The block writer adds the blocks.** It writes the trees in the same database transaction as the block,
+during checkpoint sync too. If a tree lacks earlier blocks, each commit also adds up to 100 stored ones, so
+the tree catches up while the node follows the chain. That limit keeps a commit short: for each tree, 100 full
+blocks take less than a second, and 100 blocks of 50 kB about 12 ms. A tree that is one year behind catches up
+in about four days. A restart continues where the last commit ended. When the last Orchard block is in, there
+is nothing more to append, and the tree stays complete.
+
+**Non-finalized chains.** A frontier cannot undo an append. So the node keeps the frontiers after each
+non-finalized block that belongs in a tree, for each competing chain, and drops those of the blocks
+that a reorg removes. The
 [existing trees](../../crates/zakura-state/src/service/non_finalized_state/chain.rs) work the same way.
+So the node knows the final Orchard root of each chain as soon as the chain has the block before activation,
+even if that block is not final. While the finalized tree is catching up, the chains have no frontiers. They get
+them with the commit that completes the finalized tree.
 
-An operator can also remove finalized blocks, with `zakurad rollback-state`. A
+Nothing reads the trees of the node yet. Whatever does must take the tree of a non-finalized block from the
+chain of that block, and never from the finalized tree at the same height, because that can belong to another
+chain by then.
+
+**Rollback.** An operator can remove finalized blocks, with `zakurad rollback-state`. A
 [rollback](../../crates/zakura-state/src/service/finalized_state/zakura_db/rollback.rs) to height `H`
-deletes the recovery roots and frontiers above `H`. The tree then continues from the stored frontier at
-`H`. If there is none, the tree is unavailable until it is rebuilt.
+deletes the Ironwood frontiers above `H`, and the tree continues from the last one that is left. A tree without
+one is deleted and starts over. That is also the case for an Orchard tree that ends above `H`, because the node
+has no earlier frontier of it. A pruned node can lack the blocks for that. A tree that ends at or
+below `H` does not change.
 
-| Node | How it gets the trees |
-| --- | --- |
-| Syncs from genesis | Appends each block as it commits it, during checkpoint sync too |
-| Has the block bodies | Replays them in the background, then hands over to the block writer |
-| Pruned the block bodies | Starts from the frontier in its release (section 5.2), then replays the bodies after it |
+**Pruning.** The node does not prune a block that a tree still needs. That includes an archive node that is
+switched to pruned storage during checkpoint sync: it keeps its old bodies, and stores new ones, until the
+trees have them, so its disk use grows. During checkpoint sync the switch to pruned storage is final from the
+first block on, also while the node deletes nothing yet. After that it is final once the node deletes a block.
+The offline command `zakurad prune-state` does not check what the trees need. So let them catch up before you
+run it.
 
-A replay needs every body that it has not read yet, so pruning must not overtake it.
+**A recovery tree never affects whether a block is valid.** A tree is either being built or stopped. If
+something prevents the next block from being added, the tree stops at the previous block, and the node logs an
+error. That is the case if a stored block is missing or can't be read or decoded, if a block does not fit in
+the tree, if the database can't be read to check the stored tree, or if the hardcoded frontier is refused. The
+node tries again only when it restarts, so pruning goes on. The other tree is not affected.
 
-**A recovery tree never affects whether a block is valid.** If a block does not fit in a tree, or its body
-is missing during a build, that tree stops at the previous block and the node reports it as unavailable.
-The node still commits that block and the blocks after it. It never continues a tree past a block that it
+The node still commits the block. It never continues a tree past a block that it
 left out, because every later root would be wrong.
+
+Metrics show the last block that each finalized tree holds, how many finalized blocks it is behind, and
+whether it is ready, which means that it holds the last finalized block that belongs in it. While a tree
+holds no block, or waits for its frontier, its height is 0.
 
 The original nullifier sets are unchanged. A note that was spent before recovery stays spent.
 
 ### 5.1 Stored roots and valid anchors
 
-A **stored root** is a record that the node will keep. It will store the Ironwood recovery root at the end of
-every block, starting at the first height where it has a tree with notes, and the final root of each tree that
-ends.
+A **stored root** is a record that the node keeps. It stores the Ironwood recovery root at the end of every
+block, starting at the first height where it has a tree with notes. A root that several blocks in a row end
+with is stored once, with the height of the first of them that the node has the tree for. The final Orchard
+root comes from the stored Orchard frontier. The final Sapling root is hardcoded.
 
 A **valid anchor** is a root that a recovery proof may refer to. The
 [book's rule](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/commitment-tree-hash.html)
@@ -357,8 +384,13 @@ The two kinds of values differ in what they mean:
 The block of a frontier must be final when the release is made, and must not be later than the block
 preceding the activation of recovery.
 
-**What is built.** The types and an empty set of values for each network. No value for Mainnet or Testnet is
-computed yet, and the node does not use the values yet.
+No value for Mainnet or Testnet is computed yet.
+
+Before the node uses a frontier, it checks that the pool is active at that height, that recovery is not, that
+the frontier has the hardcoded root and number of notes, and that the block hash is the one in its own
+finalized chain. Where it stores the pool's note commitment tree at that block, it also compares the number of
+notes. A node that synced from checkpoints does not store it for most blocks. The node does not use the
+Sapling root yet.
 
 `zakurad build-recovery-trees` computes the values from the blocks of an archive node, and prints the
 constants. The command is only in builds with the `debug-commands` feature. It stops the Sapling tree before
@@ -377,10 +409,51 @@ A test of the source code checks the values of a release: they have the name of 
 Sapling root is for the block before a freeze height that is built into the release, and the frontiers are for
 blocks in the table above.
 
-A replay from a frontier at height `H` starts with the body of block `H + 1`. A pruned node keeps 10,000
-blocks by default, which is about 2.9 days at the 25 second block spacing of NU7. A frontier in a release is
-often older than that when the node first uses it. If the node lacks a block after the frontier, it must start
-again from a published snapshot of a node's database.
+### 5.3 Where a tree starts, and when it starts over
+
+A tree starts from the hardcoded frontier. The node takes it together with the first block after it. A network
+without a frontier for the pool starts an empty tree at the activation of the pool. It has an Orchard tree
+only if it also has an activation height for recovery, because without that there is no final root to build.
+
+One rule says whether the node can use a stored tree:
+
+1. it carries the name of the tree construction in the source (section 2),
+2. its last block is in the node's chain, and belongs in the tree, and
+3. the tree started where this release says: from exactly the same frontier, or empty if there is none.
+
+With each block, the node does one of three things:
+
+- **Wait**, if the block is not after the frontier yet.
+- **Continue** the stored tree, if the rule allows it.
+- **Start over** from the start that this release says, and add the stored blocks from there on. This deletes
+  every row of the old tree at once, without reading them, in the same write that adds the first block after
+  the start. If the node can't add that block, the old rows stay but are not used. A later release with the old
+  frontier goes on with them.
+
+So the node never compares its own tree with a hardcoded one. **A release that adds or moves a frontier makes
+every node start over**, even if the old tree was right:
+
+- An archive node loses nothing but time.
+- **A pruned node loses the tree** if it no longer has every body after the new frontier. By default it keeps
+  10,000 blocks, which is about 2.9 days at the 25 second block spacing of NU7. A frontier in a
+  release is often older than that. The tree then stays unavailable until the node starts again from a
+  published snapshot of a database that has the trees.
+
+So a release should not move a frontier that an earlier release had, unless it was wrong. **Whoever publishes
+a snapshot must take it from a node that has the trees.**
+
+### 5.4 Activation
+
+A node that follows the chain without a tree is only acceptable while no consensus rule uses the trees. **From
+the activation of recovery on, a node without complete trees must refuse to continue**, because it cannot tell
+whether a recovery proof is valid. This has no code yet, because no public network has an activation height.
+
+Today a tree only catches up while blocks commit (at most 100 stored blocks with each). A node that refuses to
+continue commits none, so it would never catch up. The work on activation must therefore also add a way to catch
+up without new blocks.
+
+For the same reason, `state.recovery_trees` is off by default only in the prototype. A release that activates
+recovery must turn it on for every node, early enough that the trees have caught up by then.
 
 ## 6. Test vectors
 

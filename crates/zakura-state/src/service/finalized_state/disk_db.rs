@@ -904,6 +904,24 @@ impl DiskDb {
         Ok(self.db.get_pinned_cf(cf, key.as_bytes())?.is_some())
     }
 
+    /// Returns the item with the highest key in `cf` that is at most `upper_bound`, like
+    /// [`ReadDisk::zs_prev_key_value_back_from`], but returns a database error instead of panicking.
+    #[allow(clippy::unwrap_in_result)]
+    pub(crate) fn zs_try_prev_key_value_back_from<C, K, V>(
+        &self,
+        cf: &C,
+        upper_bound: &K,
+    ) -> Result<Option<(K, V)>, rocksdb::Error>
+    where
+        C: rocksdb::AsColumnFamilyRef,
+        K: IntoDisk + FromDisk,
+        V: FromDisk,
+    {
+        self.zs_try_range_iter_with_direction(cf, ..=upper_bound, true, None)
+            .next()
+            .transpose()
+    }
+
     /// Returns a forward iterator over the items in `cf` in `range`, like
     /// [`Self::zs_forward_range_iter_with_read_ahead`] when `read_ahead_bytes` is
     /// set, that yields a database error instead of panicking. The iterator ends

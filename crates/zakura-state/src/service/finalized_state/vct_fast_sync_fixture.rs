@@ -168,13 +168,20 @@ impl VctFastSyncedChain {
         let nu5_height = NetworkUpgrade::Nu5
             .activation_height(&network)
             .expect("NU5 activation height is configured");
-        let upgrade = NetworkUpgrade::Heartwood
-            .activation_height(&network)
-            .expect("Heartwood activation height is configured");
 
         let block_count = usize::try_from(nu5_height.0 + blocks_past_nu5)
             .expect("the fixture activation height fits in usize");
         let blocks = generate_valid_commitment_chain(&network, block_count);
+
+        Self::from_blocks(network, blocks)
+    }
+
+    /// Commits a chain of valid blocks that goes past Heartwood through the legacy path, to
+    /// collect the golden trees. The last block is the checkpoint handoff.
+    pub(super) fn from_blocks(network: Network, blocks: Vec<Arc<Block>>) -> Self {
+        let upgrade = NetworkUpgrade::Heartwood
+            .activation_height(&network)
+            .expect("Heartwood activation height is configured");
         let handoff = Height(
             u32::try_from(blocks.len() - 1).expect("the fixture chain is shorter than Height::MAX"),
         );

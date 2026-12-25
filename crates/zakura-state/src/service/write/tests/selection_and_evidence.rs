@@ -1,3 +1,5 @@
+use zakura_chain::recovery_tree::Ironwood;
+
 use super::*;
 
 #[test]
@@ -373,9 +375,22 @@ fn header_valid_body_invalidity_reselects_after_authenticated_evidence() {
 #[test]
 fn contextual_finalization_commits_full_state_header_rows_and_memory_together() {
     let _init_guard = zakura_test::init();
-    let network = Network::new_regtest(Default::default());
-    let mut finalized_state = FinalizedState::new(&Config::ephemeral(), &network)
-        .expect("the fixture finalized state opens");
+    // Every upgrade is active from the first block, so the recovery tree also starts there.
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu6_3: Some(1),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let dir = tempfile::TempDir::new().expect("a temporary directory is created");
+    let config = Config {
+        cache_dir: dir.path().to_path_buf(),
+        ephemeral: false,
+        ..Config::default()
+    };
+    let mut finalized_state =
+        FinalizedState::new(&config, &network).expect("the fixture finalized state opens");
     let genesis = regtest_genesis_block();
     finalized_state
         .commit_finalized_direct(
@@ -385,8 +400,7 @@ fn contextual_finalization_commits_full_state_header_rows_and_memory_together() 
             "shared finalization fixture genesis",
         )
         .expect("genesis commits");
-    let mut block1 = genesis.make_fake_child();
-    Arc::make_mut(&mut Arc::make_mut(&mut block1).header).time += chrono::Duration::seconds(1);
+    let block1 = make_child(&genesis, &network, &finalized_state.db.history_tree());
     finalized_state
         .commit_finalized_direct(
             CheckpointVerifiedBlock::from(block1.clone()).into(),
@@ -395,52 +409,128 @@ fn contextual_finalization_commits_full_state_header_rows_and_memory_together() 
             "shared finalization fixture block one",
         )
         .expect("block one commits");
+    // The finalized chain only gets its recovery tree with the next block that it finalizes, so
+    // the live chain starts without one.
+    drop(finalized_state);
+    let config = Config {
+        recovery_trees: true,
+        ..config
+    };
+    let mut finalized_state =
+        FinalizedState::new(&config, &network).expect("the fixture finalized state reopens");
+
     let mut live = NonFinalizedState::new(&network);
     let writer = HeaderChainWriter::attach_at_semantic_handoff(&finalized_state, &live)
         .expect("the header engine attaches from authenticated finalized state");
-    let mut block2 = block1.make_fake_child();
-    Arc::make_mut(&mut Arc::make_mut(&mut block2).header).time += chrono::Duration::seconds(1);
-    let block2_height = block2.coinbase_height().expect("block two has a height");
-    let mut block2_tx = transaction_to_fake_v5(&block2.transactions[0], &network, block2_height);
+    let block2 = make_child(&block1, &network, &finalized_state.db.history_tree());
+    let block2_frontier = commit_live_child(&writer, &finalized_state, &mut live, &block2);
+    let history_tree = live
+        .best_chain()
+        .expect("block two is in the live chain")
+        .history_tree(block2.hash().into())
+        .expect("the live chain has the history tree of its tip");
+    let block3 = make_child(&block2, &network, &history_tree);
+    let block3_frontier = commit_live_child(&writer, &finalized_state, &mut live, &block3);
+    assert!(live
+        .chain_iter()
+        .all(|chain| chain.lacks_recovery_trees::<Ironwood, _>()));
+
+    finalize_best_chain_root(Some(&writer), &mut finalized_state, &mut live, None)
+        .expect("block two and its header transition commit together");
+
+    assert_eq!(live.chain_iter().count(), 1);
+    assert!(live
+        .chain_iter()
+        .all(|chain| !chain.lacks_recovery_trees::<Ironwood, _>()));
+    let snapshot = writer.runtime.publisher().snapshot();
+    assert_eq!(snapshot.frontiers.finalized, block2_frontier);
+    assert_eq!(snapshot.frontiers.verified_best, block3_frontier);
+
+    finalize_best_chain_root(Some(&writer), &mut finalized_state, &mut live, None)
+        .expect("block three and its header transition commit together");
+
+    assert!(live.is_chain_set_empty());
+    assert_eq!(
+        finalized_state.db.tip(),
+        Some((block3_frontier.height, block3_frontier.hash))
+    );
+    let snapshot = writer.runtime.publisher().snapshot();
+    assert_eq!(snapshot.frontiers.finalized, block3_frontier);
+    assert_eq!(snapshot.frontiers.verified_best, block3_frontier);
+    let (reopened, _) = HeaderChainStore::new(finalized_state.db.db().clone())
+        .startup(&writer.config)
+        .expect("the combined finalized/header transaction reopens coherently");
+    assert_eq!(reopened.publisher().snapshot(), snapshot);
+}
+
+/// Returns a child of `parent` that is valid on a `network` where NU5 is active, given the history
+/// tree after `parent`.
+fn make_child(parent: &Arc<Block>, network: &Network, history_tree: &HistoryTree) -> Arc<Block> {
+    let mut child = parent.make_fake_child();
+    let height = child.coinbase_height().expect("the child has a height");
+    let mut transaction = transaction_to_fake_v5(&child.transactions[0], network, height);
     let Transaction::V5 {
-        network_upgrade, ..
-    } = &mut block2_tx
+        network_upgrade,
+        expiry_height,
+        ..
+    } = &mut transaction
     else {
         unreachable!("the fake-v5 converter always returns v5 for genesis transactions")
     };
-    *network_upgrade = NetworkUpgrade::Nu5;
-    Arc::make_mut(&mut block2).transactions[0] = Arc::new(block2_tx);
-    Arc::make_mut(&mut Arc::make_mut(&mut block2).header).merkle_root =
-        block2.transactions.iter().cloned().collect();
-    let history_root = finalized_state
-        .db
-        .history_tree()
-        .hash()
-        .expect("the finalized parent has a history root");
-    let commitment: [u8; 32] = history_root.into();
-    Arc::make_mut(&mut Arc::make_mut(&mut block2).header).commitment_bytes = commitment.into();
-    let frontier = Frontier::new(block2_height, block2.hash());
+    *network_upgrade = NetworkUpgrade::current(network, height);
+    // This also gives every coinbase transaction another ID.
+    *expiry_height = height;
+    // There is no history tree before the block that activates Heartwood.
+    let history_root = history_tree.hash().unwrap_or([0; 32].into());
+
+    let block = Arc::make_mut(&mut child);
+    block.transactions[0] = Arc::new(transaction);
+    let merkle_root = block.transactions.iter().cloned().collect();
+    let commitment: [u8; 32] = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+        &history_root,
+        &block.auth_data_root(),
+    )
+    .into();
+    let header = Arc::make_mut(&mut block.header);
+    header.time += chrono::Duration::seconds(1);
+    header.merkle_root = merkle_root;
+    header.commitment_bytes = commitment.into();
+    child
+}
+
+/// Commits `block`, a child of the best tip, to the header chain and to `live`.
+fn commit_live_child(
+    writer: &HeaderChainWriter,
+    finalized_state: &FinalizedState,
+    live: &mut NonFinalizedState,
+    block: &Arc<Block>,
+) -> Frontier {
+    let height = block.coinbase_height().expect("the block has a height");
+    let frontier = Frontier::new(height, block.hash());
     let lease = writer
         .runtime
         .reader()
-        .validation_context(block1.hash())
-        .expect("the block-one validation context is coherent")
-        .expect("the finalized parent has a validation context");
+        .validation_context(block.header.previous_block_hash)
+        .expect("the parent's validation context is coherent")
+        .expect("the parent has a validation context");
     let rules = HeaderRules::for_validation_lease(&lease)
         .expect("the validation lease carries the configured rules");
     zakura_header_chain::prepare_headers(
-        HeaderBatchInput::new(std::slice::from_ref(&block2.header)),
+        HeaderBatchInput::new(std::slice::from_ref(&block.header)),
         lease.parent(),
         &rules,
         &SystemClock,
     )
     .expect("the full-state test block passes shared header validation");
     let mut staged = live.clone();
-    staged
-        .commit_new_chain(block2.prepare(), &finalized_state.db)
-        .expect("block two validates into staged full state");
-    let (evidence, event_path, request) = verified_request(&writer, &live, &staged, frontier)
-        .expect("block two produces exact verified growth");
+    if live.is_chain_set_empty() {
+        staged.commit_new_chain(block.clone().prepare(), &finalized_state.db)
+    } else {
+        staged.commit_block(block.clone().prepare(), &finalized_state.db)
+    }
+    .expect("the block validates into staged full state");
+    let (evidence, event_path, request) = verified_request(writer, live, &staged, frontier)
+        .expect("the block produces exact verified growth");
     PreparedFullStateTransition::new(
         evidence,
         writer
@@ -454,23 +544,8 @@ fn contextual_finalization_commits_full_state_header_rows_and_memory_together() 
         None,
         request,
     )
-    .expect("block two staging facts agree")
-    .commit(&writer.runtime, &mut live, &writer.context())
-    .expect("block two commits to both live views");
-
-    commit_contextual_finalization(&writer, &mut finalized_state, &mut live, None)
-        .expect("the finalized block and header transition commit together");
-
-    assert!(live.is_chain_set_empty());
-    assert_eq!(
-        finalized_state.db.tip(),
-        Some((frontier.height, frontier.hash))
-    );
-    let snapshot = writer.runtime.publisher().snapshot();
-    assert_eq!(snapshot.frontiers.finalized, frontier);
-    assert_eq!(snapshot.frontiers.verified_best, frontier);
-    let (reopened, _) = HeaderChainStore::new(finalized_state.db.db().clone())
-        .startup(&writer.config)
-        .expect("the combined finalized/header transaction reopens coherently");
-    assert_eq!(reopened.publisher().snapshot(), snapshot);
+    .expect("the staging facts agree")
+    .commit(&writer.runtime, live, &writer.context())
+    .expect("the block commits to both live views");
+    frontier
 }

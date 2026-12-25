@@ -194,7 +194,13 @@ fn format_upgrades(
             "add the FDLDF lockbox chain value pool",
             Version::new(35, 0, 0),
         )),
-    ] as [Box<dyn DiskFormatUpgrade>; 18])
+        // The column families are created on open. Nothing else needs them, and older binaries
+        // keep them unchanged.
+        Box::new(no_migration::NoMigration::new(
+            "add the recovery trees",
+            Version::new(35, 1, 0),
+        )),
+    ] as [Box<dyn DiskFormatUpgrade>; 19])
         .into_iter()
         .filter(move |upgrade| upgrade.version() > min_version())
 }
@@ -1190,7 +1196,7 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
 
     let upgrades: Vec<_> = format_upgrades(Some(Version::new(27, 3, 0))).collect();
 
-    assert_eq!(upgrades.len(), 14);
+    assert_eq!(upgrades.len(), 15);
     assert_eq!(upgrades[0].version(), Version::new(28, 0, 0));
     assert_eq!(upgrades[1].version(), Version::new(28, 0, 1));
     assert_eq!(upgrades[2].version(), Version::new(28, 0, 2));
@@ -1213,6 +1219,8 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
     assert_eq!(upgrades[13].version(), Version::new(35, 0, 0));
     assert!(upgrades[13].is_reusable_major_upgrade());
     assert!(!upgrades[13].needs_migration());
+    assert_eq!(upgrades[14].version(), Version::new(35, 1, 0));
+    assert!(!upgrades[14].needs_migration());
     assert!(
         !upgrades[3].needs_migration(),
         "the header-chain column families are created on open without rebasing authenticated roots"

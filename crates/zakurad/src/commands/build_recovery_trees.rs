@@ -206,7 +206,7 @@ impl BuildRecoveryTreesCmd {
             ));
         }
 
-        let (values, omissions) = builder.hardcoded_values();
+        let (values, omissions) = builder.hardcoded_values()?;
         let output = Output {
             network: snapshot.network,
             height: snapshot.height,

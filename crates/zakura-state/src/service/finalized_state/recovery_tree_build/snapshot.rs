@@ -201,7 +201,7 @@ impl RecoveryTreeBuilder {
                 database,
             });
         }
-        if db.hash(snapshot.height) != Some(snapshot.hash) {
+        if db.try_hash(snapshot.height)? != Some(snapshot.hash) {
             return Err(RecoveryTreeBuildError::SnapshotBlock {
                 height: snapshot.height,
                 hash: snapshot.hash,
@@ -260,10 +260,12 @@ impl RecoveryTreeBuilder {
     /// Returns a snapshot that [`Self::resume`] can continue from.
     ///
     /// The snapshot also has the followed note, so the build continues to follow it.
-    pub fn snapshot(&self) -> Option<RecoveryTreeSnapshot> {
-        let (height, hash) = self.built_block()?;
+    pub fn snapshot(&self) -> Result<Option<RecoveryTreeSnapshot>, RecoveryTreeBuildError> {
+        let Some((height, hash)) = self.built_block()? else {
+            return Ok(None);
+        };
         let witness = self.path();
-        Some(RecoveryTreeSnapshot {
+        Ok(Some(RecoveryTreeSnapshot {
             construction: RECOVERY_TREE_CONSTRUCTION.to_owned(),
             network: self.db.network().to_string(),
             height,
@@ -277,6 +279,6 @@ impl RecoveryTreeBuilder {
                 None
             },
             witness,
-        })
+        }))
     }
 }

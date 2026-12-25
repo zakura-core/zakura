@@ -6,8 +6,11 @@
 //! each time the database format (column, serialization, etc) changes.
 
 use zakura_chain::{
-    block::{merkle::AuthDataRoot, Height},
-    ironwood, orchard, sapling,
+    block::{self, merkle::AuthDataRoot, Height},
+    ironwood, orchard,
+    parameters::RecoveryRoot,
+    recovery_tree::{self, RecoveryPool, RecoveryTree, RECOVERY_TREE_CONSTRUCTION},
+    sapling,
     serialization::bincode_format,
     sprout,
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
@@ -221,6 +224,161 @@ impl FromDisk for orchard::tree::NoteCommitmentTree {
     }
 }
 
+/// Returns how many notes the stored Sapling, Orchard or Ironwood note commitment tree in `row` has, or
+/// `None` if the row does not start like one.
+///
+/// This reads the [`bincode_format`] up to the position of the last note, and ignores the rest: decoding a
+/// whole tree panics if one of its hashes or its shape is damaged.
+pub fn note_count_of_row(row: &[u8]) -> Option<u64> {
+    let last_position = match *row {
+        // A tree without notes has no last note.
+        [0, ..] => return Some(0),
+        [1, position @ 0..=250, ..] => position.into(),
+        [1, 251, a, b, ..] => u16::from_le_bytes([a, b]).into(),
+        // The trees have 32 levels, so no position is larger than this.
+        [1, 252, a, b, c, d, ..] => u32::from_le_bytes([a, b, c, d]),
+        _ => return None,
+    };
+    Some(u64::from(last_position) + 1)
+}
+
+/// The length of an encoded [`RecoveryRoot`]: the height, the block hash, the note count and the root.
+const RECOVERY_ROOT_DISK_BYTES: usize = HEIGHT_DISK_BYTES + 32 + 8 + 32;
+
+/// The length of an encoded [`RecoveryTreeTip`].
+const RECOVERY_TREE_TIP_DISK_BYTES: usize = HEIGHT_DISK_BYTES + 32 + RECOVERY_ROOT_DISK_BYTES;
+
+impl IntoDisk for RecoveryRoot {
+    type Bytes = [u8; RECOVERY_ROOT_DISK_BYTES];
+
+    /// A tree without notes has no root, and has zeros in its place.
+    fn as_bytes(&self) -> Self::Bytes {
+        let mut bytes = [0; RECOVERY_ROOT_DISK_BYTES];
+        let (height, rest) = bytes.split_at_mut(HEIGHT_DISK_BYTES);
+        let (hash, rest) = rest.split_at_mut(32);
+        let (notes, root) = rest.split_at_mut(8);
+        height.copy_from_slice(&self.height.as_bytes());
+        hash.copy_from_slice(&self.hash.as_bytes());
+        notes.copy_from_slice(&self.notes.to_be_bytes());
+        if let Some(hash) = &self.root {
+            root.copy_from_slice(hash);
+        }
+        bytes
+    }
+}
+
+impl FromDisk for RecoveryRoot {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        let (height, rest) = bytes.as_ref().split_at(HEIGHT_DISK_BYTES);
+        let (hash, rest) = rest.split_at(32);
+        let (notes, root) = rest.split_at(8);
+        let notes = u64::from_be_bytes(notes.try_into().expect("the slice was split at 8 bytes"));
+        Self {
+            height: Height::from_bytes(height),
+            hash: block::Hash::from_bytes(hash),
+            notes,
+            root: (notes > 0).then(|| root.try_into().expect("a stored root has 32 bytes")),
+        }
+    }
+}
+
+/// The last block that a recovery tree holds.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryTreeTip {
+    /// The height of the block.
+    pub height: Height,
+    /// The hash of the block, which ties the tree to one chain.
+    pub hash: block::Hash,
+    /// The hardcoded frontier that the tree started from, or `None` if it was built from the
+    /// activation of its pool. This shows when a release has another frontier.
+    pub frontier: Option<RecoveryRoot>,
+}
+
+impl IntoDisk for RecoveryTreeTip {
+    type Bytes = [u8; RECOVERY_TREE_TIP_DISK_BYTES];
+
+    /// A tree without a frontier has zeros in its place. No frontier looks like that, because its
+    /// block has a hash.
+    fn as_bytes(&self) -> Self::Bytes {
+        let mut bytes = [0; RECOVERY_TREE_TIP_DISK_BYTES];
+        let (height, rest) = bytes.split_at_mut(HEIGHT_DISK_BYTES);
+        let (hash, frontier) = rest.split_at_mut(32);
+        height.copy_from_slice(&self.height.as_bytes());
+        hash.copy_from_slice(&self.hash.as_bytes());
+        if let Some(root) = &self.frontier {
+            frontier.copy_from_slice(&root.as_bytes());
+        }
+        bytes
+    }
+}
+
+impl FromDisk for RecoveryTreeTip {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        let (height, rest) = bytes.as_ref().split_at(HEIGHT_DISK_BYTES);
+        let (hash, frontier) = rest.split_at(32);
+        Self {
+            height: Height::from_bytes(height),
+            hash: block::Hash::from_bytes(hash),
+            frontier: (frontier != [0; RECOVERY_ROOT_DISK_BYTES])
+                .then(|| RecoveryRoot::from_bytes(frontier)),
+        }
+    }
+}
+
+/// A recovery tree at the end of the last block that it holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryTreeWithTip<P: RecoveryPool, const DEPTH: u8> {
+    /// The last block that the tree holds.
+    pub tip: RecoveryTreeTip,
+    /// The tree.
+    pub tree: RecoveryTree<P, DEPTH>,
+}
+
+impl<P: RecoveryPool, const DEPTH: u8> RecoveryTreeWithTip<P, DEPTH> {
+    /// Encodes the tree and its last block for storage, after the name of the tree construction.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [
+            RECOVERY_TREE_CONSTRUCTION.as_bytes(),
+            &self.tip.as_bytes(),
+            &self.tree.to_bytes(),
+        ]
+        .concat()
+    }
+
+    /// Decodes what [`Self::to_bytes`] encoded, or returns `None` if the bytes are damaged or have the
+    /// name of another tree construction.
+    ///
+    /// This is not [`FromDisk`], which can't fail: a damaged tree must not stop the node.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (tip, tree) = bytes
+            .strip_prefix(RECOVERY_TREE_CONSTRUCTION.as_bytes())?
+            .split_at_checked(RECOVERY_TREE_TIP_DISK_BYTES)?;
+        Some(Self {
+            tip: RecoveryTreeTip::from_bytes(tip),
+            tree: RecoveryTree::from_bytes(tree).ok()?,
+        })
+    }
+}
+
+impl IntoDisk for recovery_tree::Node<recovery_tree::Ironwood> {
+    type Bytes = [u8; 32];
+
+    fn as_bytes(&self) -> Self::Bytes {
+        self.to_bytes()
+    }
+}
+
+impl FromDisk for recovery_tree::Node<recovery_tree::Ironwood> {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        Self::from_bytes(
+            bytes
+                .as_ref()
+                .try_into()
+                .expect("a stored recovery tree root has 32 bytes"),
+        )
+    }
+}
+
 impl IntoDisk for sapling_crypto::Node {
     type Bytes = Vec<u8>;
 
@@ -287,5 +445,75 @@ mod tests {
             std::panic::catch_unwind(|| CommitmentRootsByHeight::from_bytes([0u8; 96])).is_err(),
             "pre-Ironwood/count rows must not decode"
         );
+    }
+
+    #[test]
+    fn recovery_tree_rows_have_a_fixed_order() {
+        let hash: [u8; 32] = std::array::from_fn(|index| {
+            u8::try_from(index).expect("an index below 32 fits in a byte")
+        });
+        let from_activation = RecoveryTreeTip {
+            height: Height(0x0a_0b_0c),
+            hash: block::Hash(hash),
+            frontier: None,
+        };
+        let from_frontier = RecoveryTreeTip {
+            frontier: Some(RecoveryRoot {
+                height: Height(0x01_02_03),
+                hash: block::Hash([4; 32]),
+                notes: 0x0506,
+                root: Some([7; 32]),
+            }),
+            ..from_activation
+        };
+        let from_empty_frontier = RecoveryTreeTip {
+            frontier: Some(RecoveryRoot {
+                height: Height(0x01_02_03),
+                hash: block::Hash([4; 32]),
+                notes: 0,
+                root: None,
+            }),
+            ..from_activation
+        };
+        let block = [&[0x0a, 0x0b, 0x0c][..], &hash].concat();
+        let frontier = [
+            &[1, 2, 3][..],
+            &[4; 32],
+            &[0, 0, 0, 0, 0, 0, 5, 6],
+            &[7; 32],
+        ]
+        .concat();
+
+        for (tip, bytes) in [
+            (from_activation, [&block[..], &[0; 75]].concat()),
+            (from_frontier, [&block[..], &frontier].concat()),
+            // Without notes there is no root, and zeros take its place.
+            (
+                from_empty_frontier,
+                [&block[..], &frontier[..35], &[0; 40]].concat(),
+            ),
+        ] {
+            assert_eq!(tip.as_bytes()[..], bytes);
+            assert_eq!(RecoveryTreeTip::from_bytes(&bytes), tip);
+
+            let mut tree = recovery_tree::OrchardRecoveryTree::default();
+            tree.append(&[[1; 148], [2; 148], [3; 148]])
+                .expect("three notes fit");
+            let stored = RecoveryTreeWithTip { tip, tree };
+            let name = RECOVERY_TREE_CONSTRUCTION.as_bytes().to_vec();
+            let bytes = [name, bytes, stored.tree.to_bytes()].concat();
+            assert_eq!(stored.to_bytes(), bytes);
+            for len in 0..bytes.len() {
+                let decoded =
+                    RecoveryTreeWithTip::<recovery_tree::Orchard, 27>::from_bytes(&bytes[..len]);
+                assert_eq!(decoded, None, "{len} bytes");
+            }
+            assert_eq!(RecoveryTreeWithTip::from_bytes(&bytes), Some(stored));
+            let mut other_construction = bytes;
+            other_construction[0] ^= 1;
+            let decoded =
+                RecoveryTreeWithTip::<recovery_tree::Orchard, 27>::from_bytes(&other_construction);
+            assert_eq!(decoded, None);
+        }
     }
 }

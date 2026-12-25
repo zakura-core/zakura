@@ -493,7 +493,7 @@ pub fn no_orchard_actions_after_recovery_activation(
     height: Height,
     network: &Network,
 ) -> Result<(), TransactionError> {
-    if network.recovery_forbids(tx, height) {
+    if network.orchard_closed_by_recovery(height) && tx.has_orchard_shielded_data() {
         return Err(TransactionError::OrchardAfterRecoveryActivation);
     }
 

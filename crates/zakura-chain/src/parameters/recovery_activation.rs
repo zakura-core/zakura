@@ -8,7 +8,7 @@
 //! No activation height is chosen for Mainnet or Testnet, so this is a prototype that only Regtest
 //! can turn on.
 
-use crate::{block::Height, shielded_pool::ShieldedPool, transaction::Transaction};
+use crate::block::Height;
 
 use super::Network;
 
@@ -22,13 +22,9 @@ impl Network {
         }
     }
 
-    /// Returns whether `transaction` can't be in a block at `height` because recovery is active
-    /// there and the transaction uses the Orchard pool in the ordinary way.
-    ///
-    /// This applies to coinbase transactions too. The Sapling and Ironwood pools are not affected.
-    pub fn recovery_forbids(&self, transaction: &Transaction, height: Height) -> bool {
+    /// Returns whether recovery has closed Orchard to ordinary transactions at `height`.
+    pub fn orchard_closed_by_recovery(&self, height: Height) -> bool {
         self.recovery_activation_height()
             .is_some_and(|activation| height >= activation)
-            && transaction.uses_shielded_pool(ShieldedPool::Orchard)
     }
 }

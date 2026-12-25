@@ -14,7 +14,7 @@ use zakura_chain::{
         testnet::ConfiguredCheckpoints, HardcodedRecoveryTrees, RecoveryFrontier, RecoveryRoot,
     },
     recovery_tree::{
-        Node, Orchard, RecoveryPool, RecoveryTree, Sapling, CLOSED_POOL_DEPTH,
+        Node, Orchard, RecoveryPool, RecoveryTree, Sapling, SaplingRecoveryTree, CLOSED_POOL_DEPTH,
         RECOVERY_TREE_CONSTRUCTION,
     },
     shielded_pool::ShieldedPool,
@@ -506,6 +506,18 @@ fn refuses_requests_that_it_cannot_answer() {
     let part = fixture.build(&["--pools", "sapling", "--to", "34", "--snapshot", snapshot]);
     assert_ne!(part["trees"][0]["notes"], 0, "no notes to test with");
     let saved = std::fs::read(snapshot).expect("the snapshot was saved");
+
+    let impossible = format!("sapling:{}", SaplingRecoveryTree::CAPACITY);
+    let error = fixture.fail(&["--witness", &impossible, "--snapshot", snapshot]);
+    assert_eq!(
+        std::fs::read(snapshot).expect("the snapshot is still there"),
+        saved,
+        "an impossible position must not change the saved build"
+    );
+    assert!(
+        error.contains("outside the sapling recovery tree"),
+        "{error}"
+    );
 
     let unused = fixture.dir.path().join("unused.json");
     let error = fixture.fail(&[

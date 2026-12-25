@@ -441,8 +441,8 @@ fn failed_build_continues_from_its_last_save() {
     let mut saves = Vec::new();
     let failed = RecoveryTreeBuilder::new(damaged.db(), &ShieldedPool::ALL, None)
         .expect("every pool is active")
-        .build_with_saves(damaged.tip(), interval, |builder| {
-            saves.extend(builder.snapshot());
+        .build_with_saves(damaged.tip(), interval, |snapshot| {
+            saves.push(snapshot.clone());
             Ok::<_, RecoveryTreeBuildError>(())
         });
 
@@ -473,18 +473,53 @@ fn failed_build_continues_from_its_last_save() {
 
     // Two blocks at a time, the last save is after a single block.
     let mut heights = Vec::new();
-    let resumed = resumed
+    let (_, snapshot, reports) = resumed
         .build_with_saves(
             fixture.tip(),
             NonZeroU32::new(2).expect("two is not zero"),
-            |builder| {
-                heights.push(builder.next_height().0 - 1);
+            |snapshot| {
+                heights.push(snapshot.height.0);
                 Ok::<_, RecoveryTreeBuildError>(())
             },
         )
         .expect("every block is stored");
     assert_eq!(heights, [13, 14]);
-    assert_eq!(resumed.snapshot(), whole.snapshot());
+    assert_eq!(Some(snapshot), whole.snapshot());
+    assert_eq!(
+        sizes_and_roots(&reports),
+        trees_from_blocks(&fixture.blocks)
+    );
+}
+
+#[test]
+fn missing_block_hash_stops_before_saving() {
+    let _init_guard = zakura_test::init();
+    let dir = TempDir::new().expect("a temporary directory can be created");
+    let (_config, db) = unchecked_db_in(&dir);
+    let hashes = db
+        .db()
+        .cf_handle("hash_by_height")
+        .expect("the column family exists");
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_delete(&hashes, Height(8));
+    db.write_batch(batch).expect("the hash is removed");
+
+    let mut saved = Vec::new();
+    let result = RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL, None)
+        .expect("every pool is active")
+        .build_with_saves(
+            Height(11),
+            NonZeroU32::new(3).expect("three is not zero"),
+            |snapshot| {
+                saved.push(snapshot.height);
+                Ok::<_, RecoveryTreeBuildError>(())
+            },
+        );
+    assert!(matches!(
+        result,
+        Err(RecoveryTreeBuildError::MissingBlock(Height(8)))
+    ));
+    assert_eq!(saved, [Height(5)]);
 }
 
 /// A save is only made of trees that have the right number of notes. A build could not continue from
@@ -518,8 +553,8 @@ fn a_tree_with_a_wrong_note_count_is_not_saved() {
             .build_with_saves(
                 tip,
                 NonZeroU32::new(interval).expect("the interval is not zero"),
-                |builder| {
-                    saved.push(builder.next_height().0 - 1);
+                |snapshot| {
+                    saved.push(snapshot.height.0);
                     Ok::<_, RecoveryTreeBuildError>(())
                 },
             );
@@ -579,6 +614,27 @@ fn followed_note_has_a_path_to_the_root() {
         sapling.follow_note(ShieldedPool::Orchard, 0),
         Err(RecoveryTreeBuildError::WitnessPool(ShieldedPool::Orchard))
     ));
+}
+
+#[test]
+fn only_positions_that_fit_the_tree_can_be_followed() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    for (pool, capacity) in [
+        (ShieldedPool::Sapling, SaplingRecoveryTree::CAPACITY),
+        (ShieldedPool::Orchard, OrchardRecoveryTree::CAPACITY),
+        (ShieldedPool::Ironwood, IronwoodRecoveryTree::CAPACITY),
+    ] {
+        let mut builder = fixture.build(fixture.tip());
+        let mut saved = builder.snapshot().expect("the tip is stored");
+        assert!(builder.follow_note(pool, capacity).is_err());
+        assert_eq!(builder.snapshot().as_ref(), Some(&saved));
+        saved.awaited_note = Some((pool, capacity));
+        assert!(RecoveryTreeBuilder::resume(fixture.db(), &saved, None).is_err());
+        builder
+            .follow_note(pool, capacity - 1)
+            .expect("the last position fits");
+    }
 }
 
 #[test]
@@ -682,6 +738,14 @@ fn saved_paths_resume_only_with_the_matching_tree() {
                 .expect("every block is stored")
                 .path()
         );
+
+        // Even the same note cannot be both pending and already witnessed.
+        loaded.awaited_note = Some((pool, 0));
+        assert!(matches!(
+            RecoveryTreeBuilder::resume(fixture.db(), &loaded, None),
+            Err(RecoveryTreeBuildError::ConflictingSnapshotNotes)
+        ));
+        loaded.awaited_note = None;
 
         let saved = loaded
             .witness
@@ -884,6 +948,37 @@ fn unreadable_transactions_stop_the_build() {
         assert!(matches!(source, StoredTransactionsError::Database(_)));
         assert!(blocks.next().is_none());
     }
+}
+
+#[test]
+fn trailing_bytes_after_a_stored_transaction_stop_the_build() {
+    let _init_guard = zakura_test::init();
+    let dir = TempDir::new().expect("a temporary directory can be created");
+    let (_config, db) = unchecked_db_in(&dir);
+    let location = TransactionLocation::from_index(Height(12), 1);
+    let (_, raw) = db
+        .raw_transactions_by_location_range(location..=location)
+        .next()
+        .expect("the transaction is stored");
+    let mut bytes = raw.raw_bytes().clone();
+    bytes.push(0);
+    let tx_by_loc = db
+        .db()
+        .cf_handle("tx_by_loc")
+        .expect("the column family exists");
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(&tx_by_loc, location, RawBytes::new_raw_bytes(bytes));
+    db.write_batch(batch).expect("the row is written");
+
+    let mut blocks = stored_blocks(&db, Height(12)..Height(14));
+    assert!(matches!(
+        blocks.next(),
+        Some(Err(RecoveryTreeBlockError::Undecodable {
+            height: Height(12),
+            ..
+        }))
+    ));
+    assert!(blocks.next().is_none());
 }
 
 /// A damaged transaction ends the scan with an error for its own block, whichever one it is.

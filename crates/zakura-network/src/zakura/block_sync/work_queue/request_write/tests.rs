@@ -1434,7 +1434,7 @@ fn capacity_release_wakes_after_unlocking_the_work_queue() {
             }
         });
         let mut context = Context::from_waker(&waker);
-        let mut notified = Box::pin(f.budget.subscribe_capacity().notified());
+        let mut notified = std::pin::pin!(f.budget.subscribe_capacity().notified());
         assert!(notified.as_mut().poll(&mut context).is_pending());
         match operation {
             0 => {
@@ -1539,7 +1539,7 @@ fn accounting_closure_wakes_its_waiter() {
     for operation in 0..6 {
         let mut f = Fixture::new();
         let reader = f.budget.reader();
-        let mut closed = Box::pin(reader.closed());
+        let mut closed = std::pin::pin!(reader.closed());
         let wakes = Arc::new(AtomicUsize::new(0));
         let waker = callback_waker({
             let wakes = wakes.clone();
@@ -1614,7 +1614,7 @@ fn accounting_closure_wakes_its_waiter() {
         );
         assert!(closed.as_mut().poll(&mut cx).is_ready());
         assert!(
-            Box::pin(reader.closed()).as_mut().poll(&mut cx).is_ready(),
+            std::pin::pin!(reader.closed()).poll(&mut cx).is_ready(),
             "late registration observes closure"
         );
         drop(claims);
@@ -1777,7 +1777,7 @@ fn rejected_publication_releases_funding_after_unlock() {
         move || unlocked.store(work.inner.try_lock().is_ok(), Ordering::SeqCst)
     });
     let mut context = Context::from_waker(&waker);
-    let mut released = Box::pin(f.budget.subscribe_capacity().notified());
+    let mut released = std::pin::pin!(f.budget.subscribe_capacity().notified());
     assert!(released.as_mut().poll(&mut context).is_pending());
     f.cancel.cancel();
     assert!(request

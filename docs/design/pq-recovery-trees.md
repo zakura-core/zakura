@@ -396,13 +396,15 @@ Sapling root yet.
 `zakurad build-recovery-trees` computes the values from the blocks of an archive node, and prints the
 constants. The command is only in builds with the `debug-commands` feature. It stops the Sapling tree before
 the freeze height in the consensus configuration, and the Orchard tree before the activation height of
-recovery. If it can't print a final Sapling root, or if there is no Ironwood frontier because recovery is active
-by then, it says why. It also warns if the freeze is not final yet. It can save its progress in a file of its
-own, which no node reads.
+recovery. The JSON report includes the computed Sapling root, but the generated constants omit it until
+the freeze is final. The JSON field `height` is the last block processed. Each tree reports its own
+`last_height`, or `null` if the build included no blocks for that pool. The command explains missing
+values and can save progress in a file of its own, which no node reads.
 
 The network can replace a freeze height that it did not enforce, and the chain then goes on with Sapling spends
-or outputs. So the command prints a Sapling root only if no stored block from the freeze height to the height at
-which the freeze is final has one.
+or outputs. Once the database reaches the finality height, the command checks the full interval from
+the freeze height through finality. It prints a Sapling constant only if no block in that interval used Sapling.
+The reported `elapsed_seconds` includes this check.
 
 A test of the source code checks the values of a release: they have the name of the construction in the source, a
 Sapling root is for the block before a freeze height that is built into the release, and the frontiers are for

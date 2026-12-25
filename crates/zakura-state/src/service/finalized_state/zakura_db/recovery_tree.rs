@@ -273,6 +273,11 @@ impl StoredRecoveryTree<IRONWOOD_DEPTH> for Ironwood {
     }
 }
 
+/// Returns the next block to add, starting at the pool's first configured block if no tree is stored.
+fn next_recovery_height(start: Height, tip: Option<Height>) -> Height {
+    tip.map_or(start, |height| Height(height.0 + 1))
+}
+
 /// Returns the key of the stored tree of the pool `P`.
 fn recovery_tree_key<P: RecoveryPool>() -> RawBytes {
     RawBytes::new_raw_bytes(P::TAG.to_vec())
@@ -350,7 +355,7 @@ impl ZakuraDb {
         let first_missing = self
             .finalized_tip_height()
             .map_or(Height::MIN, |tip| Height(tip.0 + 1));
-        let next = P::tip(self).map_or(blocks.start, |tip| Height(tip.0 + 1));
+        let next = next_recovery_height(blocks.start, P::tip(self));
         next < height.min(first_missing).min(blocks.end)
     }
 
@@ -373,10 +378,10 @@ impl ZakuraDb {
             return;
         };
         let tree_tip = P::tip(self);
-        let next = tree_tip.map_or(blocks.start, |tip| Height(tip.0 + 1));
+        let next = next_recovery_height(blocks.start, tree_tip);
         // A tree that ends is complete once it holds its last block.
         let end = blocks.end.0.min(finalized_tip.0 + 1);
-        let is_ready = tree_tip.is_some_and(|tip| tip.0 + 1 == end);
+        let is_ready = tree_tip.is_some() && next.0 == end;
 
         let gauge =
             |name| metrics::gauge!(format!("state.finalized.{}_recovery_tree.{name}", P::POOL));
@@ -430,7 +435,7 @@ impl DiskWriteBatch {
     /// tree that this node builds.
     ///
     /// A tree that can't follow the chain never makes the block fail.
-    pub fn prepare_recovery_trees_batch(
+    pub(in crate::service::finalized_state) fn prepare_recovery_trees_batch(
         &mut self,
         zakura_db: &ZakuraDb,
         height: Height,
@@ -479,10 +484,12 @@ impl DiskWriteBatch {
         let frontier = network.recovery_trees().frontier(P::POOL);
         let stored = P::usable(zakura_db)?;
         let starts_over = stored.is_none();
-        let (mut tree, mut next) = match (stored, frontier) {
-            (Some(stored), _) => (stored.tree, Height(stored.tip.height.0 + 1)),
-            (None, None) => (RecoveryTree::default(), blocks.start),
-            (None, Some(frontier)) => (zakura_db.hardcoded_recovery_tree(frontier)?, blocks.start),
+        let mut next =
+            next_recovery_height(blocks.start, stored.as_ref().map(|row| row.tip.height));
+        let mut tree = match (stored, frontier) {
+            (Some(stored), _) => stored.tree,
+            (None, None) => RecoveryTree::default(),
+            (None, Some(frontier)) => zakura_db.hardcoded_recovery_tree(frontier)?,
         };
         let mut rows = RecoveryTreeRows::<P, DEPTH> {
             batch: self,

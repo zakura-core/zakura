@@ -86,6 +86,10 @@ pub(super) fn append_stored_blocks<P: RecoveryPool, const DEPTH: u8>(
     heights: Range<Height>,
     mut on_added: impl FnMut(Height, block::Hash, &RecoveryTree<P, DEPTH>, bool),
 ) -> Result<(), RecoveryTreeBlockError> {
+    if heights.is_empty() {
+        return Ok(());
+    }
+
     for block in stored_blocks(db, heights) {
         let (height, transactions) = block?;
         // Look this up first, because an error must not leave the notes of this block in the tree.

@@ -7,7 +7,7 @@ use zakura_chain::{
     block,
     chain_tip::{ChainTip, NoChainTip},
     parameters::{
-        testnet::{ConfiguredActivationHeights, RegtestParameters},
+        testnet::{self, ConfiguredActivationHeights, RegtestParameters},
         Network,
         Network::*,
     },
@@ -200,6 +200,39 @@ fn post_quantum_activation_resets_the_chain_tip() {
     assert!(
         matches!(changes.last_tip_change(), Some(TipAction::Grow { .. })),
         "without NU8 there is nothing to reset for"
+    );
+}
+
+/// The tip change resets when post-quantum recovery activates in the next block, so that the mempool
+/// drops the transactions with Orchard Actions.
+#[test]
+fn chain_tip_change_resets_before_recovery_activates() {
+    let _init_guard = zakura_test::init();
+
+    let block_1 = tip(1, 1, 0);
+    let block_2 = tip(2, 2, 1);
+    let block_3 = tip(3, 3, 2);
+
+    let parameters = testnet::Parameters::new_regtest(Default::default())
+        .expect("the default Regtest parameters are valid")
+        .with_recovery_activation_height(block::Height(3))
+        .expect("these are Regtest parameters");
+    let network = Network::new_configured_testnet(parameters);
+    let (mut chain_tip_sender, _latest_chain_tip, mut chain_tip_change) =
+        ChainTipSender::new(None, &network);
+
+    chain_tip_sender.set_finalized_tip(block_1);
+    chain_tip_change.last_tip_change();
+
+    chain_tip_sender.set_finalized_tip(block_2.clone());
+    assert_eq!(
+        chain_tip_change.last_tip_change(),
+        Some(TipAction::reset_with(block_2)),
+    );
+    chain_tip_sender.set_finalized_tip(block_3.clone());
+    assert_eq!(
+        chain_tip_change.last_tip_change(),
+        Some(TipAction::grow_with(block_3)),
     );
 }
 

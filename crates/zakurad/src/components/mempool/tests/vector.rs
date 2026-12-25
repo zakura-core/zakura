@@ -379,6 +379,8 @@ fn tip_dependent_failures_never_ban() {
         TransactionError::LockedUntilAfterBlockTime(chrono::Utc::now()),
         // An honest peer whose tip is before the upgrade can relay this.
         TransactionError::DisabledAddToSproutPool,
+        // An honest peer whose tip is before the activation of recovery can relay this.
+        TransactionError::OrchardAfterRecoveryActivation,
         // The verifier failed to run the script, so the script is not at fault.
         TransactionError::Script(zakura_script::Error::TxIndex),
     ] {
@@ -404,6 +406,26 @@ fn sprout_deposits_start_cooldowns() {
             ),
             Some(test_peer()),
             "{error:?}"
+        );
+    }
+}
+
+/// The branch ID does not change when recovery activates, so a peer that is a block behind relays these
+/// transactions honestly.
+#[test]
+fn orchard_transactions_after_recovery_activates_start_no_cooldown() {
+    let error = TransactionError::OrchardAfterRecoveryActivation;
+    for transaction_version in [5, 6, 7] {
+        let failure = relayed_transaction_failure(error.clone(), transaction_version);
+        assert_eq!(transaction_ban_peer(&failure), None);
+        assert_eq!(
+            transaction_cooldown_peer(
+                &failure,
+                Some(block::Height(100)),
+                NetworkUpgrade::Nu6_3,
+                None
+            ),
+            None
         );
     }
 }

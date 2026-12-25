@@ -21,9 +21,9 @@ use secp256k1::{Message, PublicKey, SecretKey};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, BuildResult, Builder, BundlePadding},
     fees::{fixed, zip317::FeeRule},
-    TxVersion,
+    Transaction as CommonTransaction, TxVersion,
 };
-use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
+use zcash_protocol::{consensus::BranchId, memo::MemoBytes, value::Zatoshis};
 use zcash_transparent::{
     address::{Script as CommonScript, TransparentAddress},
     builder::TransparentSigningSet,
@@ -45,6 +45,10 @@ pub(crate) const TRANSPARENT_FEE: u64 = 10_000;
 /// The ZIP 317 fee of a transaction with one transparent input or output and one
 /// Ironwood bundle, which the builder pads to two actions.
 pub(crate) const IRONWOOD_FEE: u64 = 15_000;
+
+/// The ZIP 317 fee of a transaction with only an Orchard and an Ironwood bundle, which are both
+/// padded to two actions.
+pub(crate) const POOL_MOVE_FEE: u64 = 20_000;
 
 /// `SIGHASH_ALL`, the only hash type a v7 transparent signature may use.
 pub(crate) const SIGHASH_ALL: u8 = 0x01;
@@ -191,11 +195,10 @@ pub(crate) struct CommonBuilt {
 
 impl CommonBuilt {
     fn new(result: BuildResult) -> Result<Self> {
-        let mut bytes = Vec::new();
-        result.transaction().write(&mut bytes)?;
+        let common_bytes = encode(result.transaction())?;
         Ok(Self {
-            tx: bytes.as_slice().zcash_deserialize_into()?,
-            common_bytes: bytes,
+            tx: common_bytes.as_slice().zcash_deserialize_into()?,
+            common_bytes,
             common_txid: *result.transaction().txid().as_ref(),
             common_auth_digest: result
                 .transaction()
@@ -237,7 +240,7 @@ pub(crate) fn transparent_transfer(
     if !(1..=2).contains(&coins.len()) || !(1..=2).contains(&outputs) {
         return Err(eyre!("a transfer has one or two inputs and outputs"));
     }
-    let mut builder = builder(net, height, version, None)?;
+    let mut builder = builder(net, height, version, None, None)?;
     let mut signing_set = TransparentSigningSet::new();
     for coin in coins {
         key.add_input(&mut builder, &mut signing_set, coin)?;
@@ -252,18 +255,19 @@ pub(crate) fn transparent_transfer(
 }
 
 /// Builds a v7 transaction for the block at `height`, which spends the test key's `coin`
-/// to [`ironwood_address`], less the ZIP 317 fee, with real proofs. Returns it with the
+/// to [`shielded_address`], less the ZIP 317 fee, with real proofs. Returns it with the
 /// note it creates.
 pub(crate) fn shield_to_ironwood(
     net: &Network,
     height: Height,
     key: &TestKey,
     coin: &Coin,
-) -> Result<(CommonBuilt, IronwoodNote)> {
+) -> Result<(CommonBuilt, OrchardTypeNote)> {
     let mut builder = builder(
         net,
         height,
         TxVersion::V7,
+        None,
         Some(orchard::Anchor::empty_tree()),
     )?;
     let mut signing_set = TransparentSigningSet::new();
@@ -271,7 +275,7 @@ pub(crate) fn shield_to_ironwood(
     builder
         .add_ironwood_output::<Infallible>(
             None,
-            ironwood_address(),
+            shielded_address(),
             zatoshis(coin.value() - IRONWOOD_FEE)?,
             MemoBytes::empty(),
         )
@@ -283,39 +287,96 @@ pub(crate) fn shield_to_ironwood(
         .transaction()
         .ironwood_bundle()
         .ok_or_else(|| eyre!("the shielding transaction has an Ironwood bundle"))?;
-    let ivk = FullViewingKey::from(&ironwood_spending_key()).to_ivk(Scope::External);
-    let (position, _, note, _, _) = bundle
-        .decrypt_outputs_with_keys(&[ivk])
-        .into_iter()
-        .next()
-        .ok_or_else(|| eyre!("the test key decrypts its own Ironwood output"))?;
-    let commitments = bundle
-        .actions()
-        .iter()
-        .map(|action| MerkleHashOrchard::from_cmx(action.cmx()))
-        .collect();
+    let note = OrchardTypeNote::in_bundle(bundle)?;
 
-    Ok((
-        built,
-        IronwoodNote {
-            note,
-            position,
-            commitments,
-        },
-    ))
+    Ok((built, note))
 }
 
-/// A note that [`shield_to_ironwood`] created, with the commitments that its block adds to
-/// the Ironwood note commitment tree.
-pub(crate) struct IronwoodNote {
+/// Returns the coinbase of block 1 of a Regtest chain with the lockbox of
+/// [`super::regtest_parameters`], which activates NU6.2 but not NU6.3 there. It pays the miner's
+/// reward to [`shielded_address`] in the Orchard pool. Also returns the note.
+///
+/// Common only proves Orchard bundles for NU6.3 onward, when nothing can be added to the pool any
+/// more. So this coinbase is recorded, from version 0.31.1 of the upstream `zcash_primitives`.
+///
+/// To record it again, use the transaction builder of that version with `BuildConfig::Coinbase`,
+/// for height 1 of a network with the upgrades above. Add the lockbox disbursement of
+/// [`super::regtest_parameters`] as a transparent output, and the block subsidy less the lockbox
+/// deposit as an Orchard output to [`shielded_address`]. That output needs the all-zero outgoing
+/// viewing key, because consensus requires coinbase outputs to be decryptable with it. Write the
+/// transaction to `orchard_coinbase.txt` in hex.
+pub(crate) fn orchard_coinbase() -> Result<(Transaction, OrchardTypeNote)> {
+    let bytes = hex::decode(include_str!("orchard_coinbase.txt").trim())?;
+    let coinbase = CommonTransaction::read(bytes.as_slice(), BranchId::Nu6_2)?;
+    let bundle = coinbase
+        .orchard_bundle()
+        .ok_or_else(|| eyre!("the recorded coinbase has an Orchard bundle"))?;
+
+    let transaction = encode(&coinbase)?.zcash_deserialize_into()?;
+    Ok((transaction, OrchardTypeNote::in_bundle(bundle)?))
+}
+
+/// An Orchard or Ironwood note of the test key, with the commitments that its block adds to the note
+/// commitment tree of its pool.
+pub(crate) struct OrchardTypeNote {
     note: Note,
     position: usize,
     commitments: Vec<MerkleHashOrchard>,
 }
 
-impl IronwoodNote {
+impl OrchardTypeNote {
+    /// Returns the test key's note in `bundle`, which must be the only one of its pool in the
+    /// block.
+    fn in_bundle<V>(bundle: &orchard::Bundle<orchard::bundle::Authorized, V>) -> Result<Self> {
+        let ivk = FullViewingKey::from(&shielded_spending_key()).to_ivk(Scope::External);
+        let (position, _, note, _, _) = bundle
+            .decrypt_outputs_with_keys(&[ivk])
+            .into_iter()
+            .next()
+            .ok_or_else(|| eyre!("the test key decrypts its own output"))?;
+
+        Ok(Self {
+            note,
+            position,
+            commitments: bundle
+                .actions()
+                .iter()
+                .map(|action| MerkleHashOrchard::from_cmx(action.cmx()))
+                .collect(),
+        })
+    }
+
     pub fn value(&self) -> u64 {
         self.note.value().inner()
+    }
+
+    /// Returns the root of the note commitment tree, and the note's path to it.
+    ///
+    /// The note must be in the first block that added to the note commitment tree of its pool, so
+    /// that the tree holds just the commitments here.
+    fn anchor_and_path(&self) -> Result<(orchard::Anchor, orchard::tree::MerklePath)> {
+        let mut tree = CommitmentTree::<MerkleHashOrchard, 32>::empty();
+        let mut witness = None;
+        for (position, commitment) in self.commitments.iter().enumerate() {
+            match &mut witness {
+                None => {
+                    tree.append(*commitment)
+                        .map_err(|_| eyre!("the tree has room"))?;
+                    if position == self.position {
+                        witness = IncrementalWitness::from_tree(tree.clone());
+                    }
+                }
+                Some(witness) => witness
+                    .append(*commitment)
+                    .map_err(|_| eyre!("the witness has room"))?,
+            }
+        }
+        let witness = witness.ok_or_else(|| eyre!("the note is in its block's commitments"))?;
+        let path = witness
+            .path()
+            .ok_or_else(|| eyre!("the witness has a path"))?;
+
+        Ok((witness.root().into(), path.into()))
     }
 }
 
@@ -327,38 +388,14 @@ impl IronwoodNote {
 pub(crate) fn unshield_from_ironwood(
     net: &Network,
     height: Height,
-    note: &IronwoodNote,
+    note: &OrchardTypeNote,
     key: &TestKey,
 ) -> Result<CommonBuilt> {
-    let mut tree = CommitmentTree::<MerkleHashOrchard, 32>::empty();
-    let mut witness = None;
-    for (position, commitment) in note.commitments.iter().enumerate() {
-        match &mut witness {
-            None => {
-                tree.append(*commitment)
-                    .map_err(|_| eyre!("the tree has room"))?;
-                if position == note.position {
-                    witness = IncrementalWitness::from_tree(tree.clone());
-                }
-            }
-            Some(witness) => witness
-                .append(*commitment)
-                .map_err(|_| eyre!("the witness has room"))?,
-        }
-    }
-    let witness = witness.ok_or_else(|| eyre!("the note is in its block's commitments"))?;
-    let path = witness
-        .path()
-        .ok_or_else(|| eyre!("the witness has a path"))?;
-
-    let spending_key = ironwood_spending_key();
-    let mut builder = builder(net, height, TxVersion::V7, Some(witness.root().into()))?;
+    let (anchor, path) = note.anchor_and_path()?;
+    let spending_key = shielded_spending_key();
+    let mut builder = builder(net, height, TxVersion::V7, None, Some(anchor))?;
     builder
-        .add_ironwood_spend::<Infallible>(
-            FullViewingKey::from(&spending_key),
-            note.note,
-            path.into(),
-        )
+        .add_ironwood_spend::<Infallible>(FullViewingKey::from(&spending_key), note.note, path)
         .map_err(|error| eyre!("{error:?}"))?;
     key.add_output(&mut builder, note.value() - IRONWOOD_FEE)?;
     build(
@@ -368,13 +405,56 @@ pub(crate) fn unshield_from_ironwood(
     )
 }
 
-fn ironwood_spending_key() -> SpendingKey {
+/// Builds a v6 transaction for the block at `height`, which spends the Orchard `note` and pays it
+/// to the test key in the Ironwood pool, less the ZIP 317 fee, with real proofs.
+pub(crate) fn move_from_orchard_to_ironwood(
+    net: &Network,
+    height: Height,
+    note: &OrchardTypeNote,
+) -> Result<Transaction> {
+    let (anchor, path) = note.anchor_and_path()?;
+    let spending_key = shielded_spending_key();
+    let mut builder = builder(
+        net,
+        height,
+        TxVersion::V6,
+        Some(anchor),
+        Some(orchard::Anchor::empty_tree()),
+    )?;
+    builder
+        .add_orchard_spend::<Infallible>(FullViewingKey::from(&spending_key), note.note, path)
+        .map_err(|error| eyre!("{error:?}"))?;
+    builder
+        .add_ironwood_output::<Infallible>(
+            None,
+            shielded_address(),
+            zatoshis(note.value() - POOL_MOVE_FEE)?,
+            MemoBytes::empty(),
+        )
+        .map_err(|error| eyre!("{error:?}"))?;
+
+    let built = build(
+        builder,
+        &TransparentSigningSet::new(),
+        &[SpendAuthorizingKey::from(&spending_key)],
+    )?;
+    Ok(built.tx)
+}
+
+/// Encodes a transaction with Common.
+fn encode(transaction: &CommonTransaction) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    transaction.write(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn shielded_spending_key() -> SpendingKey {
     SpendingKey::from_bytes([7; 32]).expect("valid spending key")
 }
 
-/// The Ironwood address that [`shield_to_ironwood`] pays.
-fn ironwood_address() -> orchard::Address {
-    FullViewingKey::from(&ironwood_spending_key()).address(
+/// The address of every shielded output in the tests.
+fn shielded_address() -> orchard::Address {
+    FullViewingKey::from(&shielded_spending_key()).address(
         orchard::keys::Diversifier::from_bytes([0; 11]),
         Scope::External,
     )
@@ -384,6 +464,7 @@ fn builder(
     net: &Network,
     height: Height,
     version: TxVersion,
+    orchard_anchor: Option<orchard::Anchor>,
     ironwood_anchor: Option<orchard::Anchor>,
 ) -> Result<Builder<Network, ()>> {
     let mut builder = Builder::new(
@@ -391,7 +472,7 @@ fn builder(
         height.0.into(),
         BuildConfig::Standard {
             sapling_anchor: None,
-            orchard_anchor: None,
+            orchard_anchor,
             ironwood_anchor,
             orchard_padding: BundlePadding::DEFAULT,
             ironwood_padding: BundlePadding::DEFAULT,
@@ -406,16 +487,16 @@ fn builder(
 fn build(
     builder: Builder<Network, ()>,
     signing_set: &TransparentSigningSet,
-    ironwood_keys: &[SpendAuthorizingKey],
+    shielded_keys: &[SpendAuthorizingKey],
 ) -> Result<CommonBuilt> {
-    build_with(builder, signing_set, ironwood_keys, &FeeRule::standard())
+    build_with(builder, signing_set, shielded_keys, &FeeRule::standard())
 }
 
 /// Builds `builder`'s transaction with the fee that `fee_rule` requires.
 fn build_with<FR>(
     builder: Builder<Network, ()>,
     signing_set: &TransparentSigningSet,
-    ironwood_keys: &[SpendAuthorizingKey],
+    shielded_keys: &[SpendAuthorizingKey],
     fee_rule: &FR,
 ) -> Result<CommonBuilt>
 where
@@ -426,7 +507,7 @@ where
         .build(
             signing_set,
             &[],
-            ironwood_keys,
+            shielded_keys,
             rand_10::rng(),
             &NoSaplingProver,
             &NoSaplingProver,
@@ -929,7 +1010,7 @@ pub(crate) fn coinbase_with_payload(net: &Network, template: &Transaction) -> Re
     builder.enable_ironwood_opaque_payloads::<Infallible>(output_payloads)?;
     builder.add_ironwood_output::<Infallible>(
         Some(orchard::keys::OutgoingViewingKey::from([0; 32])),
-        ironwood_address(),
+        shielded_address(),
         value,
         MemoBytes::empty(),
     )?;

@@ -57,6 +57,7 @@ use super::{
 };
 
 pub(crate) mod opaque_payloads;
+pub(crate) mod recovery_activation;
 pub(crate) mod shared;
 pub(crate) mod threshold;
 mod wallet;
@@ -501,24 +502,32 @@ fn free_udp_addr() -> Result<SocketAddr> {
 
 /// A Regtest network whose upgrades through NU7 activate at height 1, and NU8 at
 /// `nu8`.
-///
-/// Funding streams deposit [`LOCKBOX_PERCENT`] of each subsidy into the lockbox, so v7
-/// coinbases state a nonzero lockbox value. Height 1 is the NU6.1 activation block, whose
-/// coinbase pays a ZIP 271 disbursement that fits in its own lockbox deposit.
 fn nu8_regtest(nu8: u32) -> Network {
     regtest_activating(nu8, None)
 }
 
 /// [`nu8_regtest`] that also activates NU9 at `nu9`, or never for `None`.
 fn regtest_activating(nu8: u32, nu9: Option<u32>) -> Network {
-    Network::new_regtest(RegtestParameters {
-        activation_heights: ConfiguredActivationHeights {
-            nu6_3: Some(1),
-            nu7: Some(1),
-            nu8: Some(nu8),
-            nu9,
-            ..Default::default()
-        },
+    Network::new_regtest(regtest_parameters(ConfiguredActivationHeights {
+        nu6_3: Some(1),
+        nu7: Some(1),
+        nu8: Some(nu8),
+        nu9,
+        ..Default::default()
+    }))
+}
+
+/// Regtest parameters with `activation_heights`, which must activate NU6.1 at height 1.
+///
+/// Funding streams deposit [`LOCKBOX_PERCENT`] of each subsidy into the lockbox, so v7
+/// coinbases state a nonzero lockbox value. Height 1 is the NU6.1 activation block, whose
+/// coinbase pays a ZIP 271 disbursement that fits in its own lockbox deposit.
+///
+/// The recorded coinbase of [`wallet::orchard_coinbase`] pays exactly these amounts, so record it
+/// again after changing the subsidy, the lockbox percentage or the disbursement.
+fn regtest_parameters(activation_heights: ConfiguredActivationHeights) -> RegtestParameters {
+    RegtestParameters {
+        activation_heights,
         funding_streams: Some(vec![ConfiguredFundingStreams {
             height_range: Some(Height(1)..Height(1_000)),
             recipients: Some(vec![ConfiguredFundingStreamRecipient {
@@ -533,7 +542,7 @@ fn regtest_activating(nu8: u32, nu9: Option<u32>) -> Network {
             amount: Amount::new(1_500_000),
         }]),
         ..Default::default()
-    })
+    }
 }
 
 /// A node config for `net` whose mempool is active from genesis and whose state
@@ -1591,9 +1600,21 @@ fn template_block_with_coinbase(
     net: &Network,
     edit: impl FnOnce(&mut Transaction) -> Result<()>,
 ) -> Result<Block> {
+    template_block_with(template, net, |transactions| {
+        edit(Arc::make_mut(&mut transactions[0]))
+    })
+}
+
+/// Returns the block of `template` with its transactions changed by `edit`, and the header roots
+/// recomputed for the changed transactions.
+fn template_block_with(
+    template: &BlockTemplateResponse,
+    net: &Network,
+    edit: impl FnOnce(&mut Vec<Arc<Transaction>>) -> Result<()>,
+) -> Result<Block> {
     let mut block =
         proposal_block_from_template(template, BlockTemplateTimeSource::default(), net)?;
-    edit(Arc::make_mut(&mut block.transactions[0]))?;
+    edit(&mut block.transactions)?;
 
     let merkle_root: merkle::Root = block.transactions.iter().collect();
     let commitment = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(

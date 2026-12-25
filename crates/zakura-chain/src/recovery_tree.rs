@@ -29,7 +29,7 @@ pub const RECOVERY_TREE_CONSTRUCTION: &str = "salt_f57767e1";
 /// The length of a node, and of an encoded note commitment, ephemeral key or `rho`.
 const HASH_LEN: usize = 32;
 
-/// The length of the start of a note ciphertext that a closed pool's leaf holds. It covers the
+/// The length of the start of a note ciphertext that a Sapling or Orchard leaf holds. It covers the
 /// encrypted lead byte, diversifier, value and note seed, and leaves out the memo.
 const COMPACT_CIPHERTEXT_LEN: usize = 52;
 
@@ -339,7 +339,7 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     ///
     /// The caller must append each block that belongs in the tree once, in chain order. For
     /// Ironwood that is every block. For Sapling and Orchard it is only the blocks below the
-    /// pool's closure height, which this does not check.
+    /// height at which the pool's tree ends, which this does not check.
     ///
     /// If the notes don't fit, this returns an error and leaves the tree unchanged.
     pub fn append_block(&mut self, block: &Block) -> Result<u64, RecoveryTreeError> {

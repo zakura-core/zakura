@@ -681,6 +681,84 @@ fn excludes_txs_in_frozen_pools() {
     );
 }
 
+/// Transaction selection leaves out the transactions with Orchard Actions once post-quantum recovery
+/// is active, and the ones that depend on them, and keeps the others.
+#[test]
+fn excludes_orchard_txs_after_recovery_activates() {
+    use zakura_chain::parameters::testnet;
+
+    let _init_guard = zakura_test::init();
+    let height = Height(100);
+    let unmined_txs: Vec<_> = Network::Mainnet
+        .unmined_transactions_in_blocks(..)
+        .filter(|tx| !tx.transaction.transaction().is_coinbase())
+        .collect();
+    let uses_orchard = |tx: &&transaction::VerifiedUnminedTx| {
+        tx.transaction.transaction().has_orchard_shielded_data()
+    };
+    let orchard_tx = unmined_txs
+        .iter()
+        .find(uses_orchard)
+        .expect("the test blocks have an Orchard transaction");
+    let mut other_txs = unmined_txs.iter().filter(|tx| !uses_orchard(tx));
+    let [independent_tx, child_tx, grandchild_tx] = std::array::from_fn(|_| {
+        other_txs
+            .next()
+            .expect("the test blocks have other transactions")
+    });
+
+    let mut mempool_tx_deps = TransactionDependencies::default();
+    for (parent, child) in [(orchard_tx, child_tx), (child_tx, grandchild_tx)] {
+        mempool_tx_deps.add(
+            child.transaction.id().mined_id(),
+            vec![OutPoint::from_usize(parent.transaction.id().mined_id(), 0)],
+        );
+    }
+
+    let ids = |txs: &[&transaction::VerifiedUnminedTx]| {
+        let mut ids: Vec<_> = txs
+            .iter()
+            .map(|tx| tx.transaction.id().mined_id())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let all = [orchard_tx, independent_tx, child_tx, grandchild_tx];
+    let select = |parameters| {
+        let selected = select_mempool_transactions(
+            &Network::new_configured_testnet(parameters),
+            height,
+            &MinerParams::from(MinerAddress::from(TransparentAddress::PublicKeyHash(
+                [0x7e; 20],
+            ))),
+            None,
+            all.map(Clone::clone).to_vec(),
+            mempool_tx_deps.clone(),
+            None,
+        )
+        .expect("the transparent coinbase is valid");
+        let selected: Vec<_> = selected.iter().map(|(_, tx)| tx).collect();
+        ids(&selected)
+    };
+
+    let regtest = || {
+        testnet::Parameters::new_regtest(Default::default())
+            .expect("the default Regtest parameters are valid")
+    };
+    let activating_at = |activation| {
+        regtest()
+            .with_recovery_activation_height(activation)
+            .expect("these are Regtest parameters")
+    };
+    assert_eq!(select(regtest()), ids(&all));
+    assert_eq!(select(activating_at(Height(height.0 + 1))), ids(&all));
+    assert_eq!(select(activating_at(height)), ids(&[independent_tx]));
+    assert_eq!(
+        select(activating_at(Height(height.0 - 1))),
+        ids(&[independent_tx])
+    );
+}
+
 /// A NU9 v7 transaction whose Ironwood bundle has two actions, with 1,600-byte opaque payloads
 /// entries when `opaque_payloads` is set. Its proof and signatures are placeholders.
 fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {

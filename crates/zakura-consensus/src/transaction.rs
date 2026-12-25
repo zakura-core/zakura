@@ -620,6 +620,8 @@ where
             check::disabled_add_to_orchard_pool(&tx, req.height(), &network)?;
             // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
             check::disabled_add_to_sapling_pool(&tx, req.height(), &network)?;
+            // [Regtest only]: no Orchard Actions from the activation of post-quantum recovery.
+            check::no_orchard_actions_after_recovery_activation(&tx, req.height(), &network)?;
 
             check::spend_conflicts(&tx)?;
 

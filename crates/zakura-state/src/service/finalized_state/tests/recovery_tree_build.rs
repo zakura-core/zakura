@@ -1319,6 +1319,12 @@ fn the_offline_values_are_right() {
             assert_eq!(skipped_ironwood, height >= RECOVERY_ACTIVATION);
             let reports = builder.reports().expect("the note counts match");
             let last = height.min(Height(SAPLING_FREEZE.0 - 1));
+            assert_eq!(reports[0].last_height, Some(last));
+            assert_eq!(reports[1].last_height, Some(last_orchard));
+            assert_eq!(
+                reports[2].last_height,
+                (height >= Height(11)).then_some(height)
+            );
             let sapling: SaplingRecoveryTree = tree_from_blocks(blocks, last);
             assert_eq!(reports[0].root, sapling.root().map(|root| root.to_bytes()));
             assert!(reports.iter().all(|report| report.notes_checked));
@@ -1351,6 +1357,25 @@ fn sapling_constants_require_a_complete_freeze_window() {
     assert!(tree.size() > 0);
     let expected = RecoveryRoot::new(last, chain.blocks[index(last)].hash(), &tree);
 
+    // The same chain violates an earlier freeze. Do not scan it until the window is complete.
+    let used = (4..=last.0)
+        .map(Height)
+        .find(|h| {
+            chain.blocks[index(*h)]
+                .transactions
+                .iter()
+                .any(|tx| tx.uses_shielded_pool(ShieldedPool::Sapling))
+        })
+        .expect("the chain uses Sapling");
+    let early = RecoveryTreeBuilder::new(chain.db(), &[ShieldedPool::Sapling], Some(used))
+        .expect("Sapling is active")
+        .build_to(Height(used.0 - 1))
+        .expect("the blocks are stored");
+    assert!(matches!(
+        early.hardcoded_values().1.as_slice(),
+        [RecoveryTreeOmission::Pending(..)]
+    ));
+
     let final_at = Height(freeze.0 + 1_000);
     let address = Address::from_script_hash(network.kind(), [0; 20]);
     for height in (freeze.0..=final_at.0).map(Height) {
@@ -1371,6 +1396,9 @@ fn sapling_constants_require_a_complete_freeze_window() {
     let (values, omissions) = builder.hardcoded_values();
     assert!(omissions.is_empty(), "{omissions:?}");
     assert_eq!(values.sapling, Some(expected));
+    assert!(
+        matches!(early.hardcoded_values().1.as_slice(), [RecoveryTreeOmission::SaplingUse(h)] if *h == used)
+    );
 
     chain.delete_transaction(final_at, 0);
     let (values, omissions) = builder.hardcoded_values();

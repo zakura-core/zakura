@@ -222,6 +222,8 @@ fn end_hint(pool: ShieldedPool) -> &'static str {
 pub struct RecoveryTreeReport {
     /// The pool.
     pub pool: ShieldedPool,
+    /// Last block included for this pool, or `None` if no block belongs to its tree yet.
+    pub last_height: Option<Height>,
     /// The root of the tree, or `None` if it has no notes.
     #[serde(serialize_with = "serialize_optional_hash")]
     pub root: Option<[u8; 32]>,
@@ -370,7 +372,8 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         db: &ZakuraDb,
         height: Height,
     ) -> Result<RecoveryTreeReport, RecoveryTreeBuildError> {
-        let (height, original) = match last_block(&self.blocks, height) {
+        let last_height = last_block(&self.blocks, height);
+        let (height, original) = match last_height {
             Some(last) => (last, db.note_count(P::POOL, last)),
             // The note commitment tree can have notes, but none that belong in this tree.
             None => (height, Some(0)),
@@ -387,6 +390,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
 
         Ok(RecoveryTreeReport {
             pool: P::POOL,
+            last_height,
             root: self.tree.root().map(|root| root.to_bytes()),
             notes,
             notes_checked: original.is_some(),

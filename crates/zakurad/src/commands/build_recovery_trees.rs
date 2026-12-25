@@ -100,13 +100,13 @@ fn parse_note(note: &str) -> Result<(ShieldedPool, u64), String> {
 #[derive(Debug, Serialize)]
 struct Output {
     network: String,
-    /// The last block in the trees.
+    /// The last block processed by the build. Individual pools can end earlier.
     height: Height,
     /// The hash of that block, in the byte order that block explorers show.
     hash: String,
     /// The number of blocks that this run added.
     blocks_added: u32,
-    /// The time that this run took, including reading and decoding blocks.
+    /// The time that this run took, including verification of release constants.
     elapsed_seconds: f64,
     trees: Vec<TreeOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,6 +206,7 @@ impl BuildRecoveryTreesCmd {
             ));
         }
 
+        let (values, omissions) = builder.hardcoded_values();
         let output = Output {
             network: snapshot.network,
             height: snapshot.height,
@@ -215,7 +216,6 @@ impl BuildRecoveryTreesCmd {
             trees: trees.into_iter().map(TreeOutput::from).collect(),
             witness,
         };
-        let (values, omissions) = builder.hardcoded_values();
         for reason in omissions {
             eprintln!("{reason}");
         }

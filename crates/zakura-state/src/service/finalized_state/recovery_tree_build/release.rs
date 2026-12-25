@@ -42,7 +42,7 @@ pub enum RecoveryTreeOmission {
 impl RecoveryTreeBuilder {
     /// Returns release constants and the reasons for withholding requested values.
     ///
-    /// Checks the stored chain through freeze finality even when the build stopped earlier.
+    /// Once the database reaches freeze finality, checks the full window even if the build stopped earlier.
     /// This does not change the trees or the ordinary reports.
     pub fn hardcoded_values(&self) -> (HardcodedRecoveryTrees, Vec<RecoveryTreeOmission>) {
         let mut values = HardcodedRecoveryTrees::NONE;
@@ -97,20 +97,17 @@ impl RecoveryTreeBuilder {
         }
         let tip = self.db.finalized_tip_height().ok_or(MissingBlock)?;
         let final_at = Height(freeze.0 + ShieldedPoolFreezes::BLOCKS_UNTIL_FINAL);
-        let last = tip.min(final_at);
-        if last >= freeze {
-            for block in stored_blocks(&self.db, freeze..Height(last.0 + 1)) {
-                let (height, transactions) = block?;
-                if transactions
-                    .iter()
-                    .any(|tx| tx.uses_shielded_pool(ShieldedPool::Sapling))
-                {
-                    return Err(SaplingUse(height));
-                }
-            }
-        }
         if tip < final_at {
             return Err(Pending(final_at, tip));
+        }
+        for block in stored_blocks(&self.db, freeze..Height(final_at.0 + 1)) {
+            let (height, transactions) = block?;
+            if transactions
+                .iter()
+                .any(|tx| tx.uses_shielded_pool(ShieldedPool::Sapling))
+            {
+                return Err(SaplingUse(height));
+            }
         }
         let (last, hash) = build.last_block(&self.db, height).ok_or(MissingBlock)?;
         Ok(RecoveryRoot::new(last, hash, &build.tree))

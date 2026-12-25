@@ -17,7 +17,6 @@ use zakura_chain::{
         Node, Orchard, RecoveryPool, RecoveryTree, Sapling, SaplingRecoveryTree, CLOSED_POOL_DEPTH,
         RECOVERY_TREE_CONSTRUCTION,
     },
-    shielded_pool::ShieldedPool,
 };
 use zakura_state::{Config, VctFastSyncedChain, VctFastSyncedNode};
 use zakurad::config::ZakuradConfig;
@@ -245,29 +244,25 @@ fn prints_the_values_for_a_release() {
         hex::encode(sapling.root().expect("Sapling has notes").to_bytes())
     );
 
-    // Sapling has no final root before the last block, without a freeze, or if the chain did not follow
-    // the freeze.
+    // A pending freeze caps the Sapling report even when later blocks use Sapling.
     let ignored_freeze = Height(37);
     let ignores_freeze = Fixture::with_chain(
         VctFastSyncedChain::generate_past_nu5(12),
         Some(ignored_freeze),
     );
-    let used = (ignored_freeze.0..=ignores_freeze.chain.handoff_height().0)
-        .find(|height| {
-            let block = ignores_freeze.chain.block(Height(*height));
-            let mut transactions = block.transactions.iter();
-            transactions.any(|transaction| transaction.uses_shielded_pool(ShieldedPool::Sapling))
-        })
-        .expect("the chain uses Sapling after the freeze");
-    let used = format!("block {used} has a Sapling spend or output");
+    let capped = ignores_freeze.build(&[]);
+    assert_eq!(capped["height"], tip.0);
+    assert_eq!(capped["trees"][0]["last_height"], ignored_freeze.0 - 1);
+    assert_eq!(capped["trees"][1]["last_height"], tip.0);
+    let pending = "only final at height 1037";
     for (fixture, args, reason) in [
         (
             &fixture,
             &["--to", "35"][..],
             "the build ended at height 35",
         ),
-        (&ignores_freeze, &[], &used),
-        (&ignores_freeze, &["--to", "36"], &used),
+        (&ignores_freeze, &[], pending),
+        (&ignores_freeze, &["--to", "36"], pending),
         (&Fixture::new(), &[], "no height is set"),
     ] {
         let output = fixture.run(args);

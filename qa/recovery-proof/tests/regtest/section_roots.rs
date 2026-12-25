@@ -55,6 +55,10 @@ async fn rebuilt_paths_recover_notes() {
     assert_eq!(trusted.notes, 9);
     let mut paths =
         PathBuilder::from_file(&file, "Regtest", section_level(), Pool::Ironwood, &trusted);
+    // The trusted root does not cover the end heights, and reading the file does not check them.
+    let sections = paths.sections().sections().iter();
+    let end_heights: Vec<u32> = sections.map(|section| section.end_height).collect();
+    assert_eq!(end_heights, [4, 7, 7], "the end heights in the file");
     assert_eq!(paths.sections().full_sections(), 2);
 
     // The old note is in the second section, whose root is in the file. The new one is in the last

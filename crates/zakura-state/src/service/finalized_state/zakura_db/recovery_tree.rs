@@ -23,7 +23,7 @@ use zakura_chain::{
 use crate::service::finalized_state::{
     disk_db::DiskWriteBatch,
     disk_format::shielded::RecoveryTreeTip,
-    recovery_tree_build::{stored_blocks, RecoveryTreeBuildError},
+    recovery_tree_build::{replay_blocks, RecoveryTreeBuildError},
     zakura_db::ZakuraDb,
     TypedColumnFamily,
 };
@@ -374,16 +374,17 @@ impl<'a> IronwoodRecoveryTreeUpdate<'a> {
     ) -> Result<(), RecoveryTreeBuildError> {
         let zakura_db = self.zakura_db;
 
-        for block in stored_blocks(zakura_db, self.next..end) {
-            let (height, transactions) = block?;
-            let hash = zakura_db
-                .hash(height)
-                .expect("a block with stored transactions has a hash");
-            let leaves = transactions.iter().flat_map(Ironwood::leaves).collect();
-            self.add_block(height, hash, leaves)?;
-        }
-
-        Ok(())
+        replay_blocks(
+            zakura_db,
+            self.next..end,
+            &[ShieldedPool::Ironwood],
+            |height, leaves| {
+                let hash = zakura_db
+                    .hash(height)
+                    .expect("a block with stored transactions has a hash");
+                self.add_block(height, hash, leaves.ironwood)
+            },
+        )
     }
 
     /// Adds the next block, which has these `leaves`.

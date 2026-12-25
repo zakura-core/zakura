@@ -237,7 +237,7 @@ pub struct RecoveryTreeReport {
     pub notes_checked: bool,
     /// The number of notes that this run added.
     pub notes_added: u64,
-    /// The time that this run spent reading and hashing the notes of already decoded blocks.
+    /// The time that this run spent adding the extracted leaves to this tree.
     pub hashing_time: Duration,
 }
 
@@ -315,14 +315,9 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         Ok(())
     }
 
-    /// Adds the notes that `transaction`, in the block at `height`, creates in this pool.
-    fn append(
-        &mut self,
-        height: Height,
-        transaction: &Transaction,
-    ) -> Result<(), RecoveryTreeBuildError> {
+    /// Adds the leaves of one complete block to this pool.
+    fn append(&mut self, height: Height, leaves: &[P::Leaf]) -> Result<(), RecoveryTreeBuildError> {
         let start = Instant::now();
-        let leaves: Vec<_> = P::leaves(transaction).collect();
 
         // Split after the followed note, so that the tree ends with it when its path starts.
         let followed = self
@@ -550,23 +545,25 @@ impl RecoveryTreeBuilder {
     pub fn build_to(mut self, height: Height) -> Result<Self, RecoveryTreeBuildError> {
         self.check_target(height)?;
 
-        // The iterator borrows the database while the trees change.
         let db = self.db.clone();
-        for block in stored_blocks(&db, self.next_height..Height(height.0 + 1)) {
-            let (height, transactions) = block?;
-            for transaction in &transactions {
+        replay_blocks(
+            &db,
+            self.next_height..Height(height.0 + 1),
+            &self.pools(),
+            |height, leaves| {
                 if let Some(sapling) = &mut self.sapling {
-                    sapling.append(height, transaction)?;
+                    sapling.append(height, &leaves.sapling)?;
                 }
                 if let Some(orchard) = &mut self.orchard {
-                    orchard.append(height, transaction)?;
+                    orchard.append(height, &leaves.orchard)?;
                 }
                 if let Some(ironwood) = &mut self.ironwood {
-                    ironwood.append(height, transaction)?;
+                    ironwood.append(height, &leaves.ironwood)?;
                 }
-            }
-            self.next_height = Height(height.0 + 1);
-        }
+                self.next_height = Height(height.0 + 1);
+                Ok(())
+            },
+        )?;
 
         Ok(self)
     }
@@ -665,6 +662,65 @@ fn first_activation(network: &Network, pools: &[ShieldedPool]) -> Option<Height>
         .min()
 }
 
+/// The leaves of a whole block, in transaction order. A worker drops each decoded block
+/// before reading the next one, and only these bytes wait for the other worker.
+#[derive(Default)]
+pub(super) struct BlockLeaves {
+    sapling: Vec<<Sapling as RecoveryPool>::Leaf>,
+    orchard: Vec<<Orchard as RecoveryPool>::Leaf>,
+    pub(super) ironwood: Vec<<Ironwood as RecoveryPool>::Leaf>,
+}
+
+/// Reads two disjoint ranges at a time. Only the caller mutates the trees, in height order.
+/// In particular, the backfill can still save the complete prefix before a missing block.
+pub(super) fn replay_blocks(
+    db: &ZakuraDb,
+    heights: Range<Height>,
+    pools: &[ShieldedPool],
+    mut apply: impl FnMut(Height, BlockLeaves) -> Result<(), RecoveryTreeBuildError>,
+) -> Result<(), RecoveryTreeBuildError> {
+    // Amortize each database iterator over several blocks, while bounding the queued leaves.
+    const BLOCKS_PER_READER: u32 = 8;
+
+    let read = |range| {
+        stored_blocks(db, range)
+            .map(|block| {
+                let (height, transactions) = block?;
+                let mut leaves = BlockLeaves::default();
+                for transaction in &transactions {
+                    if pools.contains(&ShieldedPool::Sapling) {
+                        leaves.sapling.extend(Sapling::leaves(transaction));
+                    }
+                    if pools.contains(&ShieldedPool::Orchard) {
+                        leaves.orchard.extend(Orchard::leaves(transaction));
+                    }
+                    if pools.contains(&ShieldedPool::Ironwood) {
+                        leaves.ironwood.extend(Ironwood::leaves(transaction));
+                    }
+                }
+                Ok::<_, RecoveryTreeBuildError>((height, leaves))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut start = heights.start;
+    while start < heights.end {
+        let mid = Height(start.0.saturating_add(BLOCKS_PER_READER)).min(heights.end);
+        let end = Height(mid.0.saturating_add(BLOCKS_PER_READER)).min(heights.end);
+        let (first, second) = if mid == end {
+            (read(start..mid), Vec::new())
+        } else {
+            rayon::join(|| read(start..mid), || read(mid..end))
+        };
+        for block in first.into_iter().chain(second) {
+            let (height, leaves) = block?;
+            apply(height, leaves)?;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// Returns the transactions of each block in `heights`, in chain order.
 ///
 /// The last item is an error if the database does not have every transaction of a block. A block
@@ -673,12 +729,13 @@ pub(super) fn stored_blocks(
     db: &ZakuraDb,
     heights: Range<Height>,
 ) -> impl Iterator<Item = Result<(Height, Vec<Transaction>), RecoveryTreeBuildError>> + '_ {
-    // An empty or inverted range has no blocks, and no valid range of locations.
+    // Keep the last height inclusive. The static file iterator reads a whole block
+    // before filtering locations, so using the next coinbase would read a block twice.
     let mut stored = (heights.start < heights.end)
         .then(|| {
             db.stored_transactions_by_location_range(
                 TransactionLocation::min_for_height(heights.start)
-                    ..TransactionLocation::min_for_height(heights.end),
+                    ..=TransactionLocation::max_for_height(Height(heights.end.0 - 1)),
             )
         })
         .into_iter()

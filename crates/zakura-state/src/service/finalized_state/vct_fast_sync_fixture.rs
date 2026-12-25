@@ -118,6 +118,15 @@ impl VctFastSyncedNode {
         db.write_batch(batch)
             .expect("deleting the transactions succeeds");
     }
+
+    /// Prunes the transactions of the blocks below `height`, like a node in pruned mode.
+    pub fn prune_below(&self, height: Height) {
+        let db = &self.state.db;
+        let mut batch = DiskWriteBatch::new();
+        batch.prepare_prune_batch(db, Height(1), height);
+        db.write_batch(batch)
+            .expect("pruning the transactions succeeds");
+    }
 }
 
 impl VctFastSyncedChain {

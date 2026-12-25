@@ -17,7 +17,7 @@ use zakura_chain::{
     parameters::Network,
     recovery_tree::{
         Ironwood, Orchard, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError, RecoveryWitness,
-        Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
+        Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH, RECOVERY_TREE_CONSTRUCTION,
     },
     shielded_pool::ShieldedPool,
     transaction::Transaction,
@@ -92,6 +92,16 @@ pub enum RecoveryTreeBuildError {
         original: u64,
     },
 
+    /// A snapshot has trees with other hashes or leaves than the ones that this version builds.
+    #[error(
+        "the snapshot has {snapshot} trees, but this version builds {RECOVERY_TREE_CONSTRUCTION} \
+         ones: delete the snapshot and build again from the start"
+    )]
+    SnapshotConstruction {
+        /// The tree construction of the snapshot.
+        snapshot: String,
+    },
+
     /// A snapshot was made on another network.
     #[error("the snapshot is for {snapshot}, but the database is for {database}")]
     SnapshotNetwork {
@@ -157,6 +167,8 @@ pub enum RecoveryTreeBuildError {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryTreeSnapshot {
+    /// The [`RECOVERY_TREE_CONSTRUCTION`] of the trees.
+    pub construction: String,
     /// The name of the network.
     pub network: String,
     /// The height of the last block in the trees.
@@ -478,6 +490,11 @@ impl RecoveryTreeBuilder {
         db: ZakuraDb,
         snapshot: &RecoveryTreeSnapshot,
     ) -> Result<Self, RecoveryTreeBuildError> {
+        if snapshot.construction != RECOVERY_TREE_CONSTRUCTION {
+            return Err(RecoveryTreeBuildError::SnapshotConstruction {
+                snapshot: snapshot.construction.clone(),
+            });
+        }
         let database = db.network().to_string();
         if snapshot.network != database {
             return Err(RecoveryTreeBuildError::SnapshotNetwork {
@@ -640,7 +657,7 @@ impl RecoveryTreeBuilder {
     }
 
     /// Adds every block up to and including `height`, and calls `save` after every `interval`
-    /// blocks and after the last one.
+    /// blocks and after the last one. It checks the trees like [`Self::reports`] before each save.
     ///
     /// If the build fails, what `save` stored is all that is left of it.
     pub fn build_with_saves<E: From<RecoveryTreeBuildError>>(
@@ -656,6 +673,7 @@ impl RecoveryTreeBuilder {
             let last = self.next_height.0.saturating_add(interval.get() - 1);
             let last = Height(last).min(height);
             self = self.build_to(last)?;
+            self.reports()?;
             save(&self)?;
             if last == height {
                 return Ok(self);
@@ -676,6 +694,7 @@ impl RecoveryTreeBuilder {
         let (height, hash) = self.built_block()?;
         let witness = self.path();
         Some(RecoveryTreeSnapshot {
+            construction: RECOVERY_TREE_CONSTRUCTION.to_owned(),
             network: self.db.network().to_string(),
             height,
             hash,

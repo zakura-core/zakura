@@ -312,14 +312,6 @@ fn is_right_child(position: u32, level: u8) -> bool {
     position >> level & 1 == 1
 }
 
-/// Returns whether a tree whose last leaf is at `last` has every leaf below the sibling at `level` of the
-/// path of the leaf at `position`.
-fn is_sibling_complete(position: u32, level: u8, last: u32) -> bool {
-    let sibling = (u64::from(position) >> level) ^ 1;
-    let end = (sibling + 1) << level;
-    end <= u64::from(last) + 1
-}
-
 /// The recovery tree of the pool `P`, with room for `2^DEPTH` notes.
 ///
 /// This holds the frontier of the tree: the last leaf, and the complete subtrees to its left.
@@ -441,21 +433,13 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
                 .map(|sibling| sibling.map(Node::from_bytes))
                 .collect(),
         };
-        // The tree has the sibling that still grows, so the witness only holds the complete ones.
-        let siblings = (0..DEPTH)
-            .zip(&saved.siblings)
-            .map(|(level, sibling)| sibling.filter(|_| is_sibling_complete(position, level, last)))
-            .collect();
-        let witness = RecoveryWitness {
+        // The root depends on every sibling, and on which ones are missing.
+        let is_consistent = saved.root(Node::leaf(position, leaf)) == self.root();
+        is_consistent.then(|| RecoveryWitness {
             position,
-            siblings,
+            siblings: saved.siblings,
             tree: self.clone(),
-        };
-
-        // This also checks the siblings that the witness does not take from the saved path.
-        let is_consistent =
-            witness.path() == saved && saved.root(Node::leaf(position, leaf)) == self.root();
-        is_consistent.then_some(witness)
+        })
     }
 
     /// Returns the hash of the last leaf, and then the hashes of the completed subtrees to its left,
@@ -547,9 +531,10 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 pub struct RecoveryWitness<P: RecoveryPool, const DEPTH: u8> {
     /// The position of the note.
     position: u32,
-    /// The sibling at each level, from the leaf up, if its subtree is complete.
+    /// The sibling at each level, from the leaf up. The one that is not complete yet can be missing or
+    /// out of date, see [`Self::path`].
     siblings: Vec<Option<Node<P>>>,
-    /// The tree with every leaf so far, which has the sibling that is not complete yet.
+    /// The tree with every leaf so far. Its frontier gives the sibling that is not complete yet.
     tree: RecoveryTree<P, DEPTH>,
 }
 

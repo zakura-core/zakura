@@ -59,6 +59,7 @@ impl Fixture {
             .arg(self.dir.path().join("zakura.toml"))
             .arg("build-recovery-trees")
             .args(args)
+            .current_dir(self.dir.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -226,6 +227,32 @@ fn failed_build_continues_from_its_last_save() {
     assert!(added < notes, "the saved tree had notes: {sapling}");
 }
 
+/// The config has an archive node, but `--cache-dir` can also name the database of a pruned one. A saved
+/// build can go on there after the blocks that are gone.
+#[test]
+fn continues_a_save_in_a_pruned_database() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let snapshot = fixture.dir.path().join("trees.json");
+    // A file name without a directory is a file in the working directory.
+    fixture.build(&["--to", "36", "--snapshot", "trees.json"]);
+    assert!(snapshot.exists());
+
+    let pruned_dir = tempfile::tempdir().expect("disposable directory exists");
+    let pruned = fixture.chain.node(Config {
+        cache_dir: pruned_dir.path().to_owned(),
+        ..Config::default()
+    });
+    pruned.prune_below(Height(37));
+    let pruned_dir = path_text(pruned_dir.path());
+
+    let error = fixture.fail(&["--cache-dir", pruned_dir]);
+    assert!(error.contains("has missing transactions"), "{error}");
+    let rest = fixture.build(&["--cache-dir", pruned_dir, "--snapshot", "trees.json"]);
+    assert_eq!(rest["blocks_added"], fixture.chain.handoff_height().0 - 36);
+    assert_eq!(trees(&rest), trees(&fixture.build(&[])));
+}
+
 #[test]
 fn interrupted_witness_resumes_from_a_save_after_the_note() {
     let _init_guard = zakura_test::init();
@@ -320,6 +347,15 @@ fn refuses_requests_that_it_cannot_answer() {
         std::fs::read(snapshot).expect("the snapshot is still there"),
         saved,
         "a refused build leaves the snapshot alone"
+    );
+
+    let mut old: Value = serde_json::from_slice(&saved).expect("a snapshot is JSON");
+    old["construction"] = "another_hash".into();
+    std::fs::write(snapshot, old.to_string()).expect("the snapshot is writable");
+    let error = fixture.fail(&["--snapshot", snapshot]);
+    assert!(
+        error.contains("the snapshot has another_hash trees"),
+        "unexpected error: {error}"
     );
 
     let mut malformed: Value = serde_json::from_slice(&saved).expect("a snapshot is JSON");

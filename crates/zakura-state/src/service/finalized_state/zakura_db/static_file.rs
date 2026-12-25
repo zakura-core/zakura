@@ -77,6 +77,16 @@ impl IntoDisk for StaticFileTransactionsTipKey {
     }
 }
 
+/// Panics because a static file read failed on the primary, or after a secondary's
+/// rescans. It doesn't report the body as missing instead, because a reader could
+/// take damage for a pruned body or the end of history.
+fn panic_on_damaged_static_file(error: &StaticFileError) -> ! {
+    panic!(
+        "static file reads check offsets and checksums against configs the primary \
+         committed; an error that outlasts rescans means the files were damaged: {error}"
+    )
+}
+
 impl ZakuraDb {
     /// Returns the highest block whose transactions were moved to static files
     /// and deleted from `tx_by_loc`.
@@ -347,16 +357,13 @@ impl ZakuraDb {
         self.lowest_retained_height().unwrap_or(Height(0))
     }
 
-    /// Runs a static file `read`, and panics if it fails, because only damaged
-    /// files make it fail. A secondary can also race the primary's prunes,
-    /// truncations and crash recovery, so it first rescans and retries up to
-    /// [`SECONDARY_STATIC_FILE_RESCANS`] times. It doesn't report the body as
-    /// missing instead, because a reader could take damage for a pruned body or
-    /// the end of history.
+    /// Runs a static file `read`. Only damaged files make it fail. A secondary
+    /// can also race the primary's prunes, truncations and crash recovery, so it
+    /// first rescans and retries up to [`SECONDARY_STATIC_FILE_RESCANS`] times.
     fn read_static_file<T>(
         &self,
         read: impl Fn() -> Result<Option<T>, StaticFileError>,
-    ) -> Option<T> {
+    ) -> Result<Option<T>, StaticFileError> {
         let mut result = read();
         if self.db.is_read_only_secondary() {
             for _ in 0..SECONDARY_STATIC_FILE_RESCANS {
@@ -373,12 +380,7 @@ impl ZakuraDb {
                     .and_then(|()| read());
             }
         }
-        result.unwrap_or_else(|error| {
-            panic!(
-                "static file reads check offsets and checksums against configs the primary \
-                 committed; an error that outlasts rescans means the files were damaged: {error}"
-            )
-        })
+        result
     }
 
     /// Returns `true` if `height`'s body was moved to static files, by the
@@ -403,10 +405,25 @@ impl ZakuraDb {
 
     /// Returns the raw transactions of block `height` from static files.
     pub(crate) fn static_file_block_transactions(&self, height: Height) -> Option<Vec<RawBytes>> {
-        if self.is_pruned_height(height) {
-            return None;
+        self.try_static_file_block_transactions(height, false)
+            .unwrap_or_else(|error| panic_on_damaged_static_file(&error))
+    }
+
+    /// Returns the raw transactions of block `height` from static files, like
+    /// [`Self::static_file_block_transactions`], or an error if they are damaged.
+    ///
+    /// With `is_rescanned`, this reads up to the static files' own tip, see
+    /// [`Self::static_file_tip_after_failed_read`].
+    pub(crate) fn try_static_file_block_transactions(
+        &self,
+        height: Height,
+        is_rescanned: bool,
+    ) -> Result<Option<Vec<RawBytes>>, StaticFileError> {
+        let is_readable = !self.is_pruned_height(height)
+            && (is_rescanned || self.readable_static_file_heights(height..=height).is_some());
+        if !is_readable {
+            return Ok(None);
         }
-        self.readable_static_file_heights(height..=height)?;
         self.read_static_file(|| self.static_files.block_transactions(height))
     }
 
@@ -423,6 +440,7 @@ impl ZakuraDb {
             self.static_files
                 .transaction(location.height, location.index.as_usize())
         })
+        .unwrap_or_else(|error| panic_on_damaged_static_file(&error))
     }
 
     /// Returns `true` if the body of block `height` is in static files.
@@ -500,10 +518,8 @@ impl ZakuraDb {
         &self,
         height: Height,
     ) -> Option<Vec<RawBytes>> {
-        if self.is_pruned_height(height) {
-            return None;
-        }
-        self.read_static_file(|| self.static_files.block_transactions(height))
+        self.try_static_file_block_transactions(height, true)
+            .unwrap_or_else(|error| panic_on_damaged_static_file(&error))
     }
 
     /// Returns the static file block ranges within `heights`, like

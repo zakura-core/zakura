@@ -17,15 +17,18 @@ use crate::{
     service::finalized_state::{
         disk_db::{DiskWriteBatch, WriteDisk},
         disk_format::{block::TransactionLocation, FromDisk},
-        recovery_tree_stored_blocks::stored_blocks,
+        recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
         static_file::{StaticFiles, STATIC_FILE_DIR},
-        zakura_db::static_file::{StaticFileMover, STATIC_FILE_MOVE_THRESHOLD},
+        zakura_db::{
+            block::StoredTransactionsError,
+            static_file::{StaticFileMover, STATIC_FILE_MOVE_THRESHOLD},
+        },
         CheckpointVerifiedBlock, FinalizedState, RawBytes, ZakuraDb,
     },
     RollbackFinalizedStateOptions, StateInitError,
 };
 
-use super::rollback::{child_block, coinbase_tx};
+use super::rollback::{child_block, coinbase_tx, open_unchecked_db};
 
 /// The tip of the test chain. Moves happen at heights 49 and 99, so blocks
 /// `0..=99` end up in static files and `100..=TEST_TIP` stay in `tx_by_loc`.
@@ -450,16 +453,7 @@ fn a_secondary_panics_on_a_damaged_body_instead_of_reporting_it_missing() {
         crate::init_read_only(config, &network).expect("secondary opens alongside the primary");
     drop(primary);
 
-    // Flip a byte inside block 1's body, in the jar data file, which is the
-    // file without a suffix.
-    let data = std::fs::read_dir(&static_dir)
-        .expect("static file dir lists")
-        .map(|entry| entry.expect("entry reads").path())
-        .find(|path| path.extension().is_none())
-        .expect("the jar has a data file");
-    let mut bytes = std::fs::read(&data).expect("data file reads");
-    bytes[10] ^= 1;
-    std::fs::write(&data, bytes).expect("data file writes");
+    damage_first_moved_body(&static_dir);
 
     // Rescans can't fix a damaged byte, so the read panics, as on the primary.
     // The panic is caught so both databases still close normally.
@@ -471,6 +465,49 @@ fn a_secondary_panics_on_a_damaged_body_instead_of_reporting_it_missing() {
         .downcast_ref::<String>()
         .expect("the panic message is a string");
     assert!(message.contains("the files were damaged"), "{message}");
+}
+
+/// Flips a byte inside block 1's body, in the jar data file, which is the file without a suffix.
+fn damage_first_moved_body(static_dir: &std::path::Path) {
+    let data = std::fs::read_dir(static_dir)
+        .expect("static file dir lists")
+        .map(|entry| entry.expect("entry reads").path())
+        .find(|path| path.extension().is_none())
+        .expect("the jar has a data file");
+    let mut bytes = std::fs::read(&data).expect("data file reads");
+    bytes[10] ^= 1;
+    std::fs::write(&data, bytes).expect("data file writes");
+}
+
+#[test]
+fn a_scan_by_block_reports_a_damaged_static_file_without_panicking() {
+    let _init_guard = zakura_test::init();
+    let network = Network::Mainnet;
+    let blocks = test_chain();
+    let dir = TempDir::new().expect("temp dir");
+    let config = config_at(dir.path());
+    let mut primary = FinalizedState::new(&config, &network).expect("state opens");
+    commit(&mut primary, &blocks);
+    drop(primary);
+    // The format checks would find the damage when the database closes.
+    let primary = open_unchecked_db(&config, &network);
+    let (_read_state, secondary, _non_finalized) =
+        crate::init_read_only(config, &network).expect("secondary opens alongside the primary");
+    damage_first_moved_body(&primary.path().join(STATIC_FILE_DIR));
+
+    for db in [&primary, &secondary] {
+        let mut scan = stored_blocks(db, Height(0)..Height(3));
+        assert!(matches!(scan.next(), Some(Ok((Height(0), _)))));
+        let Some(Err(RecoveryTreeBlockError::Unreadable { height, source })) = scan.next() else {
+            panic!("block 1 is damaged");
+        };
+        assert_eq!(height, Height(1));
+        assert!(matches!(source, StoredTransactionsError::StaticFile(_)));
+        assert!(scan.next().is_none());
+
+        // The damage does not hide the blocks after it.
+        assert!(stored_blocks(db, Height(2)..Height(5)).all(|block| block.is_ok()));
+    }
 }
 
 #[test]

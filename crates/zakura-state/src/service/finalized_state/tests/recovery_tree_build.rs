@@ -2,6 +2,8 @@
 
 use std::{error::Error, iter, num::NonZeroU32, sync::Arc};
 
+use tempfile::TempDir;
+
 use zakura_chain::{
     amount::Amount,
     block::{self, Block, Height},
@@ -17,14 +19,17 @@ use zakura_chain::{
     transparent::Address,
 };
 
-use super::rollback::{child_block_with_history_commitment, coinbase_tx, ironwood_v6_tx};
+use super::rollback::{
+    child_block_with_history_commitment, coinbase_tx, config_at, ironwood_v6_tx, open_unchecked_db,
+};
 use crate::{
     request::CheckpointVerifiedBlock,
     service::finalized_state::{
         disk_db::WriteDisk,
         recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
         vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
-        DiskWriteBatch, FinalizedState, RecoveryPathReport, RecoveryTreeBuildError,
+        zakura_db::block::StoredTransactionsError,
+        DiskWriteBatch, FinalizedState, RawBytes, RecoveryPathReport, RecoveryTreeBuildError,
         RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot, SavedRecoveryTree, ZakuraDb,
         MAX_ON_DISK_HEIGHT,
     },
@@ -135,6 +140,35 @@ impl Fixture {
             .expect("every pool is active")
             .build_to(height)
             .expect("every block is stored")
+    }
+}
+
+/// Creates a database in `dir`, and opens it again without the format checks, so that a test can damage it.
+fn unchecked_db_in(dir: &TempDir) -> (Config, ZakuraDb) {
+    let config = config_at(dir.path());
+    drop(Fixture::generate_in(&config));
+    let db = open_unchecked_db(&config, &all_pools_network());
+    (config, db)
+}
+
+/// Writes the rows of `family`, which has transaction locations as keys, to database files.
+fn write_files_of(db: &ZakuraDb, family: &str) {
+    let handle = db.db().cf_handle(family).expect("the column family exists");
+    db.db().zs_compact_range(
+        &handle,
+        TransactionLocation::min_for_height(Height(0)),
+        TransactionLocation::min_for_height(Height(100)),
+    );
+    assert!(!db.live_sst_paths_for_test(family).is_empty());
+}
+
+/// Damages the files of `family`. This fails the reads, like a deleted file that was never opened.
+fn damage_files_of(db: &ZakuraDb, family: &str) {
+    for path in db.live_sst_paths_for_test(family) {
+        let mut bytes = std::fs::read(&path).expect("the database file is readable");
+        let damaged = bytes.len() / 2;
+        bytes[..damaged].iter_mut().for_each(|byte| *byte ^= 0xFF);
+        std::fs::write(path, bytes).expect("the database file is writable");
     }
 }
 
@@ -334,6 +368,53 @@ fn failed_build_continues_from_its_last_save() {
         .expect("every block is stored");
     assert_eq!(heights, [13, 14]);
     assert_eq!(resumed.snapshot(), whole.snapshot());
+}
+
+/// A save is only made of trees that have the right number of notes. A build could not continue from
+/// any other one.
+#[test]
+fn a_tree_with_a_wrong_note_count_is_not_saved() {
+    let _init_guard = zakura_test::init();
+    let dir = TempDir::new().expect("a temporary directory can be created");
+    let (_config, db) = unchecked_db_in(&dir);
+    let tip = db.finalized_tip_height().expect("there are blocks");
+    // The node's own tree is wrong from height 7 on, which the build can't tell from a tree that is
+    // wrong itself.
+    let trees = db
+        .db()
+        .cf_handle("sapling_note_commitment_tree")
+        .expect("the column family exists");
+    let mut batch = DiskWriteBatch::new();
+    for height in 7..=tip.0 {
+        batch.zs_insert(
+            &trees,
+            Height(height),
+            zakura_chain::sapling::tree::NoteCommitmentTree::default(),
+        );
+    }
+    db.write_batch(batch).expect("the trees are written");
+
+    for (interval, saves) in [(3, &[5][..]), (100, &[])] {
+        let mut saved = Vec::new();
+        let failed = RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL)
+            .expect("every pool is active")
+            .build_with_saves(
+                tip,
+                NonZeroU32::new(interval).expect("the interval is not zero"),
+                |builder| {
+                    saved.push(builder.next_height().0 - 1);
+                    Ok::<_, RecoveryTreeBuildError>(())
+                },
+            );
+        assert!(matches!(
+            failed,
+            Err(RecoveryTreeBuildError::NoteCount {
+                pool: ShieldedPool::Sapling,
+                ..
+            })
+        ));
+        assert_eq!(saved, saves);
+    }
 }
 
 /// The path of every note leads to the root of its tree.
@@ -664,6 +745,61 @@ fn stored_blocks_includes_the_last_height_that_fits_on_disk() {
     assert!(blocks.next().is_none());
 }
 
+/// If the transactions of a block can't be read, the scan ends with an error that says so, and not with
+/// a missing block or a panic.
+#[test]
+fn unreadable_transactions_stop_the_build() {
+    let _init_guard = zakura_test::init();
+    let dir = TempDir::new().expect("a temporary directory can be created");
+    let (config, primary) = unchecked_db_in(&dir);
+    write_files_of(&primary, "tx_by_loc");
+    let (_read_state, secondary, _non_finalized) =
+        crate::init_read_only(config, &all_pools_network())
+            .expect("a secondary opens next to the node");
+    damage_files_of(&primary, "tx_by_loc");
+
+    for db in [primary, secondary] {
+        let mut blocks = stored_blocks(&db, Height(3)..Height(6));
+        let Some(Err(RecoveryTreeBlockError::Unreadable { height, source })) = blocks.next() else {
+            panic!("the first block can't be read");
+        };
+        assert_eq!(height, Height(3));
+        assert!(matches!(source, StoredTransactionsError::Database(_)));
+        assert!(blocks.next().is_none());
+    }
+}
+
+/// A damaged transaction ends the scan with an error for its own block, whichever one it is.
+#[test]
+fn undecodable_transaction_stops_the_build() {
+    let _init_guard = zakura_test::init();
+    let damaged = Height(12);
+
+    for index in [0, 1, 3] {
+        let dir = TempDir::new().expect("a temporary directory can be created");
+        let (_config, db) = unchecked_db_in(&dir);
+        let tx_by_loc = db
+            .db()
+            .cf_handle("tx_by_loc")
+            .expect("the column family exists");
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_insert(
+            &tx_by_loc,
+            TransactionLocation::from_index(damaged, index),
+            RawBytes::new_raw_bytes(vec![0xff; 8]),
+        );
+        db.write_batch(batch).expect("the row is written");
+
+        let mut blocks = stored_blocks(&db, Height(11)..Height(14));
+        assert!(matches!(blocks.next(), Some(Ok((Height(11), _)))));
+        assert!(matches!(
+            blocks.next(),
+            Some(Err(RecoveryTreeBlockError::Undecodable { height, .. })) if height == damaged
+        ));
+        assert!(blocks.next().is_none());
+    }
+}
+
 /// A read-only database next to a running node can lose a file that the node replaced. If it then
 /// can't say whether a block has more transactions, the build does not assume that it has them all.
 #[test]
@@ -681,35 +817,17 @@ fn unreadable_transaction_count_stops_the_build() {
     // is present.
     fixture.delete_transaction(incomplete, 3);
 
-    let db = fixture.db();
-    let hashes = db
-        .db()
-        .cf_handle("hash_by_tx_loc")
-        .expect("the column family exists");
-    db.db().zs_compact_range(
-        &hashes,
-        TransactionLocation::min_for_height(Height(0)),
-        TransactionLocation::min_for_height(Height(fixture.tip().0 + 1)),
-    );
-    let files = db.live_sst_paths_for_test("hash_by_tx_loc");
-    assert!(!files.is_empty(), "the compaction writes the hashes");
-
+    write_files_of(&fixture.db(), "hash_by_tx_loc");
     let (_read_state, secondary, _non_finalized) =
         crate::init_read_only(config, &all_pools_network())
             .expect("a secondary opens next to the node");
-    // Damaging the files fails the reads, like a deleted file that was never opened.
-    for path in files {
-        let mut bytes = std::fs::read(&path).expect("the database file is readable");
-        let damaged = bytes.len() / 2;
-        bytes[..damaged].iter_mut().for_each(|byte| *byte ^= 0xFF);
-        std::fs::write(path, bytes).expect("the database file is writable");
-    }
+    damage_files_of(&fixture.db(), "hash_by_tx_loc");
 
     assert!(matches!(
         RecoveryTreeBuilder::new(secondary, &ShieldedPool::ALL)
             .expect("every pool is active")
             .build_to(fixture.tip()),
-        Err(RecoveryTreeBuildError::Block(RecoveryTreeBlockError::TransactionCount { height, .. })) if height == incomplete
+        Err(RecoveryTreeBuildError::Block(RecoveryTreeBlockError::Unreadable { height, .. })) if height == incomplete
     ));
 }
 
@@ -765,6 +883,22 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
             .build_to(Height(0)),
         Err(RecoveryTreeBuildError::EmptyDatabase)
     ));
+
+    // The hashes don't show that another version made them, so the snapshot has to say it.
+    let other_construction = RecoveryTreeSnapshot {
+        construction: "another_hash".to_string(),
+        ..snapshot.clone()
+    };
+    assert!(matches!(
+        RecoveryTreeBuilder::resume(fixture.db(), &other_construction),
+        Err(RecoveryTreeBuildError::SnapshotConstruction { snapshot }) if snapshot == "another_hash"
+    ));
+    let mut unnamed = serde_json::to_value(&snapshot).expect("a snapshot can be saved");
+    let fields = unnamed.as_object_mut().expect("a snapshot has fields");
+    assert!(fields.remove("construction").is_some());
+    let error = serde_json::from_value::<RecoveryTreeSnapshot>(unnamed)
+        .expect_err("a snapshot without the name is refused");
+    assert!(error.to_string().contains("missing field `construction`"));
 
     let other_network = RecoveryTreeSnapshot {
         network: "Mainnet".to_string(),

@@ -1,19 +1,24 @@
 //! Reads the blocks that a database already has, to add their notes to a recovery tree.
 
 use std::{
-    iter,
+    iter::{self, Peekable},
     ops::{Bound, Range},
 };
 
 use thiserror::Error;
 
 use zakura_chain::{
-    block::Height, recovery_tree::RecoveryTreeError, shielded_pool::ShieldedPool,
+    block::Height,
+    recovery_tree::RecoveryTreeError,
+    serialization::{SerializationError, ZcashDeserialize},
+    shielded_pool::ShieldedPool,
     transaction::Transaction,
 };
 
 use crate::{
-    service::finalized_state::{ZakuraDb, MAX_ON_DISK_HEIGHT},
+    service::finalized_state::{
+        zakura_db::block::StoredTransactionsError, RawBytes, ZakuraDb, MAX_ON_DISK_HEIGHT,
+    },
     TransactionLocation,
 };
 
@@ -24,16 +29,25 @@ pub enum RecoveryTreeBlockError {
     #[error("block {} has missing transactions, so no later root can be computed", .0 .0)]
     MissingBlockBody(Height),
 
-    /// The database could not say how many transactions a block has.
+    /// The database could not be read.
     ///
     /// This can happen in a long read-only scan next to a running node, because the node replaces
     /// database files that the scan has not opened yet. A new scan opens the new files.
-    #[error("can't check that every transaction of block {} was read", height.0)]
-    TransactionCount {
+    #[error("can't read the transactions of block {}", height.0)]
+    Unreadable {
         /// The block.
         height: Height,
-        /// The database error.
-        source: rocksdb::Error,
+        /// Why the read failed.
+        source: StoredTransactionsError,
+    },
+
+    /// A stored transaction is damaged.
+    #[error("can't decode a transaction of block {}", height.0)]
+    Undecodable {
+        /// The block.
+        height: Height,
+        /// Why the transaction was refused.
+        source: SerializationError,
     },
 
     /// The notes of a block could not be added.
@@ -50,27 +64,22 @@ pub enum RecoveryTreeBlockError {
 
 /// Returns the transactions of each block in `heights`, in chain order.
 ///
-/// The last item is an error if the database does not have every transaction of a block. A block
-/// is never skipped.
+/// The last item is an error if the database does not have every transaction of a block, or can't read
+/// or decode one. A block is never skipped.
 pub(super) fn stored_blocks(
     db: &ZakuraDb,
     heights: Range<Height>,
 ) -> impl Iterator<Item = Result<(Height, Vec<Transaction>), RecoveryTreeBlockError>> + '_ {
-    // An empty or inverted range has no blocks, and no valid range of locations.
-    let mut stored = (heights.start < heights.end)
-        .then(|| {
-            let start = Bound::Included(TransactionLocation::min_for_height(heights.start));
-            // Encoding the height after the last on-disk height would clamp it
-            // back to that block and exclude every transaction in it.
-            let end = if heights.end > MAX_ON_DISK_HEIGHT {
-                Bound::Unbounded
-            } else {
-                Bound::Excluded(TransactionLocation::min_for_height(heights.end))
-            };
-            db.stored_transactions_by_location_range((start, end))
-        })
-        .into_iter()
-        .flatten()
+    let start = Bound::Included(TransactionLocation::min_for_height(heights.start));
+    // Encoding the height after the last on-disk height would clamp it
+    // back to that block and exclude every transaction in it.
+    let end = if heights.end > MAX_ON_DISK_HEIGHT {
+        Bound::Unbounded
+    } else {
+        Bound::Excluded(TransactionLocation::min_for_height(heights.end))
+    };
+    let mut stored = db
+        .try_raw_transactions_by_location_range((start, end))
         .peekable();
     let mut heights = (heights.start.0..heights.end.0).map(Height);
     let mut failed = false;
@@ -80,42 +89,61 @@ pub(super) fn stored_blocks(
             return None;
         }
         let height = heights.next()?;
-
-        // This stops at the first transaction that is not stored.
-        let mut transactions = Vec::new();
-        loop {
-            let next = TransactionLocation::from_usize(height, transactions.len());
-            let Some((_, transaction)) = stored.next_if(|(location, _)| *location == next) else {
-                break;
-            };
-            transactions.push(transaction);
-        }
-
-        let block =
-            check_block_is_whole(db, height, transactions.len()).map(|()| (height, transactions));
-        failed = block.is_err();
-        Some(block)
+        let transactions = block_transactions(db, height, &mut stored);
+        failed = transactions.is_err();
+        Some(transactions.map(|transactions| (height, transactions)))
     })
 }
 
-/// Checks that the block at `height` has no transactions after the first `read` ones.
+/// Returns every transaction of the block at `height`. They are the next ones in `stored`.
+fn block_transactions(
+    db: &ZakuraDb,
+    height: Height,
+    stored: &mut Peekable<
+        impl Iterator<Item = Result<(TransactionLocation, RawBytes), StoredTransactionsError>>,
+    >,
+) -> Result<Vec<Transaction>, RecoveryTreeBlockError> {
+    // This stops at the first transaction that is not stored.
+    let mut transactions = Vec::new();
+    loop {
+        let next = TransactionLocation::from_usize(height, transactions.len());
+        let is_next = |row: &Result<_, _>| matches!(row, Ok((location, _)) if *location == next);
+        let Some(Ok((_, raw))) = stored.next_if(is_next) else {
+            break;
+        };
+        let transaction =
+            Transaction::zcash_deserialize_from_slice(&mut raw.raw_bytes().as_slice())
+                .map_err(|source| RecoveryTreeBlockError::Undecodable { height, source })?;
+        transactions.push(transaction);
+    }
+
+    if is_whole_block(db, height, transactions.len())? {
+        return Ok(transactions);
+    }
+    match stored.next_if(Result::is_err) {
+        Some(Err(source)) => Err(RecoveryTreeBlockError::Unreadable { height, source }),
+        _ => Err(RecoveryTreeBlockError::MissingBlockBody(height)),
+    }
+}
+
+/// Returns whether the block at `height` has no transactions after the first `read` ones.
 ///
 /// The database keeps the hash of every transaction when it prunes the transaction or moves it to
 /// a static file. So one lookup, for the hash after the last transaction that was read, is enough.
-fn check_block_is_whole(
+fn is_whole_block(
     db: &ZakuraDb,
     height: Height,
     read: usize,
-) -> Result<(), RecoveryTreeBlockError> {
-    let next = TransactionLocation::from_usize(height, read);
+) -> Result<bool, RecoveryTreeBlockError> {
     // Every block has a coinbase transaction, so a block without one was not stored.
-    let is_missing = read == 0
-        || db
-            .try_contains_transaction_hash(next)
-            .map_err(|source| RecoveryTreeBlockError::TransactionCount { height, source })?;
-
-    if is_missing {
-        return Err(RecoveryTreeBlockError::MissingBlockBody(height));
+    if read == 0 {
+        return Ok(false);
     }
-    Ok(())
+    let next = TransactionLocation::from_usize(height, read);
+    db.try_contains_transaction_hash(next)
+        .map(|has_more| !has_more)
+        .map_err(|source| RecoveryTreeBlockError::Unreadable {
+            height,
+            source: StoredTransactionsError::Database(source),
+        })
 }

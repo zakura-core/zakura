@@ -221,6 +221,53 @@ fn failed_build_continues_from_its_last_save() {
 }
 
 #[test]
+fn interrupted_witness_resumes_from_a_save_after_the_note() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let snapshot = fixture.dir.path().join("witness.json");
+    let args = [
+        "--witness",
+        "sapling:0",
+        "--snapshot",
+        path_text(&snapshot),
+        "--save-every",
+        "2",
+    ];
+    let damaged_dir = tempfile::tempdir().expect("disposable directory exists");
+    let damaged = fixture.chain.node(Config {
+        cache_dir: damaged_dir.path().to_owned(),
+        ..Config::default()
+    });
+    damaged.delete_block_body(Height(37));
+    let mut interrupted = vec!["--cache-dir", path_text(damaged_dir.path())];
+    interrupted.extend(args);
+    assert!(fixture
+        .fail(&interrupted)
+        .contains("block 37 has missing transactions"));
+
+    let resumed = fixture.build(&args);
+    let whole = fixture.build(&["--witness", "sapling:0"]);
+    assert_eq!(
+        resumed["blocks_added"],
+        fixture.chain.handoff_height().0 - 36
+    );
+    assert_eq!(trees(&resumed), trees(&whole));
+    assert_eq!(resumed["witness"], whole["witness"]);
+    assert_eq!(
+        root_of_sapling_path(&resumed["witness"]),
+        trees(&resumed)[0].1
+    );
+    let roots_only = fixture.build(&["--snapshot", path_text(&snapshot)]);
+    assert!(roots_only.get("witness").is_none());
+    assert_eq!(fixture.build(&args)["witness"], whole["witness"]);
+    let error = fixture.fail(&["--snapshot", path_text(&snapshot), "--witness", "orchard:0"]);
+    assert!(
+        error.contains("already following the sapling note at position 0"),
+        "{error}"
+    );
+}
+
+#[test]
 fn refuses_requests_that_it_cannot_answer() {
     let _init_guard = zakura_test::init();
     let fixture = Fixture::new();

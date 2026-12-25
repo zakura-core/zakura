@@ -295,12 +295,49 @@ fn witnesses_follow_the_root_as_the_tree_grows() {
         }
         witnesses.push(tree.witness_last().expect("the tree has a leaf"));
 
-        for (position, (witness, leaf)) in witnesses.iter().zip(&leaves).enumerate() {
+        for (position, (witness, leaf)) in witnesses.iter_mut().zip(&leaves).enumerate() {
             let path = witness.path();
             assert_eq!(u64::from(path.position()), position as u64);
             assert_eq!(path.path_elems().len(), 3);
             assert_eq!(path.root(Node::leaf(leaf)), tree.root());
+            // The next iteration appends to the restored witness, including when a
+            // right subtree was only partially filled at the time of the save.
+            let siblings: Vec<_> = path
+                .path_elems()
+                .iter()
+                .map(|node| node.to_bytes())
+                .collect();
+            *witness = tree
+                .restore_witness(path.position().into(), leaf, &siblings)
+                .expect("the path was saved from this tree");
+            assert_eq!(witness.path(), path);
         }
+    }
+}
+
+#[test]
+fn restoring_a_witness_requires_the_correct_leaf_position_and_siblings() {
+    let mut tree = RecoveryTree::<Ironwood, 3>::default();
+    let leaf = [1; IRONWOOD_LEAF_LEN];
+    tree.append(&[leaf]).expect("the first leaf fits");
+    let mut witness = tree.witness_last().expect("the tree has one leaf");
+    let more = [[2; IRONWOOD_LEAF_LEN], [3; IRONWOOD_LEAF_LEN]];
+    tree.append(&more).expect("three leaves fit");
+    witness.append(&more);
+    let path = witness.path();
+    let siblings: Vec<_> = path
+        .path_elems()
+        .iter()
+        .map(|node| node.to_bytes())
+        .collect();
+    assert!(tree.restore_witness(0, &more[0], &siblings).is_none());
+    assert!(tree.restore_witness(1, &leaf, &siblings).is_none());
+    assert!(tree.restore_witness(3, &leaf, &siblings).is_none());
+    assert!(tree.restore_witness(0, &leaf, &siblings[..2]).is_none());
+    for level in 0..siblings.len() {
+        let mut corrupted = siblings.clone();
+        corrupted[level][0] ^= 1;
+        assert!(tree.restore_witness(0, &leaf, &corrupted).is_none());
     }
 }
 

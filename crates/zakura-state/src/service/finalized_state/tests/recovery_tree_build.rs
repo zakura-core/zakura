@@ -380,6 +380,91 @@ fn followed_note_has_a_path_to_the_root() {
     ));
 }
 
+#[test]
+fn following_another_note_cannot_replace_the_selected_path() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    let mut builder =
+        RecoveryTreeBuilder::new(fixture.db(), &ShieldedPool::ALL).expect("every pool is active");
+    builder
+        .follow_note(ShieldedPool::Ironwood, 0)
+        .expect("the build is starting");
+    assert!(matches!(
+        builder.follow_note(ShieldedPool::Orchard, 0),
+        Err(RecoveryTreeBuildError::AlreadyFollowing {
+            pool: ShieldedPool::Ironwood,
+            position: 0
+        })
+    ));
+    assert!(builder.path().is_none());
+    let mut builder = builder.build_to(Height(11)).expect("every block is stored");
+    let first = builder
+        .path()
+        .expect("the first Ironwood note is in block 11");
+    assert_eq!((first.pool, first.position), (ShieldedPool::Ironwood, 0));
+    assert!(builder.follow_note(ShieldedPool::Ironwood, 2).is_err());
+    assert!(builder
+        .follow_note(ShieldedPool::Sapling, 1_000_000)
+        .is_err());
+    builder
+        .follow_note(ShieldedPool::Ironwood, 0)
+        .expect("the same request is harmless");
+    assert_eq!(builder.path(), Some(first));
+}
+
+#[test]
+fn saved_paths_resume_only_with_the_matching_tree() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    for pool in ShieldedPool::ALL {
+        let mut builder =
+            RecoveryTreeBuilder::new(fixture.db(), &[pool]).expect("the pool is active");
+        builder.follow_note(pool, 0).expect("the build is starting");
+        let partial = builder.build_to(Height(11)).expect("every block is stored");
+        let snapshot = partial.snapshot().expect("the block is stored");
+        let encoded = serde_json::to_vec(&snapshot).expect("the path serializes");
+        let mut loaded: RecoveryTreeSnapshot =
+            serde_json::from_slice(&encoded).expect("the path deserializes");
+        assert_eq!(loaded, snapshot);
+        let mut resumed =
+            RecoveryTreeBuilder::resume(fixture.db(), &loaded).expect("the saved path matches");
+        resumed
+            .follow_note(pool, 0)
+            .expect("the same note can be requested on restart");
+        assert_eq!(
+            resumed
+                .build_to(fixture.tip())
+                .expect("every block is stored")
+                .path(),
+            partial
+                .build_to(fixture.tip())
+                .expect("every block is stored")
+                .path()
+        );
+
+        let saved = loaded
+            .witness
+            .as_mut()
+            .expect("every pool has notes by block 11");
+        saved.path[0][0] ^= 1;
+        assert!(matches!(
+            RecoveryTreeBuilder::resume(fixture.db(), &loaded),
+            Err(RecoveryTreeBuildError::SnapshotWitness(p)) if p == pool
+        ));
+        loaded.witness = snapshot.witness;
+        loaded
+            .witness
+            .as_mut()
+            .expect("the original note is present")
+            .leaf
+            .clear();
+        assert!(matches!(
+            RecoveryTreeBuilder::resume(fixture.db(), &loaded),
+            Err(RecoveryTreeBuildError::SnapshotWitness(p)) if p == pool
+        ));
+    }
+}
+
 /// Hashes an exported path from the leaf up.
 fn root_of_path<P: RecoveryPool>(path: &RecoveryPathReport) -> [u8; 32]
 where

@@ -51,7 +51,7 @@ pub struct BuildRecoveryTreesCmd {
     /// A file to continue from, if it exists, and to save progress to.
     #[clap(
         long,
-        help = "file to continue from if it exists, and to save progress to"
+        help = "trusted file to resume from and save progress to, including the followed note and its path"
     )]
     snapshot: Option<PathBuf>,
 
@@ -68,7 +68,7 @@ pub struct BuildRecoveryTreesCmd {
         long,
         value_name = "POOL:POSITION",
         value_parser = parse_note,
-        help = "also print the leaf and Merkle path of this note"
+        help = "also print the leaf and Merkle path of this note (repeat the same selection on resume)"
     )]
     witness: Option<(ShieldedPool, u64)>,
 }
@@ -188,7 +188,7 @@ impl BuildRecoveryTreesCmd {
         })?;
 
         let trees = builder.reports()?;
-        let witness = builder.path();
+        let witness = self.witness.and_then(|_| builder.path());
         if let (Some((pool, position)), None) = (self.witness, &witness) {
             return Err(eyre!(
                 "there is no {pool} note at position {position} up to height {}",

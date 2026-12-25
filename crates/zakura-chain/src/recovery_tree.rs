@@ -12,7 +12,7 @@ use halo2::pasta::group::ff::PrimeField;
 use incrementalmerkletree::{
     frontier::{CommitmentTree, Frontier, FrontierError},
     witness::IncrementalWitness,
-    Hashable, Level, MerklePath, Position,
+    Hashable, Level, MerklePath, Position, Source,
 };
 use thiserror::Error;
 
@@ -290,6 +290,66 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     pub fn witness_last(&self) -> Option<RecoveryWitness<P, DEPTH>> {
         IncrementalWitness::from_tree(CommitmentTree::from_frontier(&self.frontier))
             .map(|witness| RecoveryWitness { witness })
+    }
+
+    /// Resumes following a saved path at this tree's current size. Returns `None` if the
+    /// position, leaf or siblings are inconsistent with this tree.
+    pub fn restore_witness(
+        &self,
+        position: u64,
+        leaf: &P::Leaf,
+        siblings: &[[u8; HASH_LEN]],
+    ) -> Option<RecoveryWitness<P, DEPTH>> {
+        let tip = self.frontier.value()?;
+        let position = Position::from(position);
+        if position > tip.position() || siblings.len() != usize::from(DEPTH) {
+            return None;
+        }
+
+        // Left siblings form the frontier when the note arrived. Completed right
+        // siblings were added since then. Only one right sibling can still be growing.
+        let mut left = Vec::new();
+        let mut filled = Vec::new();
+        let mut cursor = None;
+        for ((address, source), &hash) in position.witness_addrs(Level::from(DEPTH)).zip(siblings) {
+            match source {
+                Source::Past(_) => left.push(Node::from_bytes(hash)),
+                Source::Future if address.max_position() <= tip.position() => {
+                    filled.push(Node::from_bytes(hash));
+                }
+                Source::Future if address.position_range().contains(&tip.position()) => {
+                    // The unfinished subtree shares the last leaf and the lowest
+                    // left siblings of the full tree, relative to its own start.
+                    let local = tip.position() - u64::from(address.position_range_start());
+                    let count = usize::from(local.past_ommer_count());
+                    let frontier = Frontier::from_parts(
+                        local,
+                        *tip.leaf(),
+                        tip.ommers().get(..count)?.to_vec(),
+                    )
+                    .ok()?;
+                    cursor = Some(CommitmentTree::from_frontier(&frontier));
+                }
+                // Higher levels can still have left siblings above an empty right one.
+                Source::Future => {}
+            }
+        }
+        let start = Frontier::from_parts(position, Node::leaf(leaf), left).ok()?;
+        let witness =
+            IncrementalWitness::from_parts(CommitmentTree::from_frontier(&start), filled, cursor)?;
+        // Also check the supplied hashes for unfinished and empty siblings, which
+        // the witness regenerates instead of storing.
+        let path = witness.path()?;
+        if !path
+            .path_elems()
+            .iter()
+            .map(|node| node.to_bytes())
+            .eq(siblings.iter().copied())
+            || witness.root() != self.root()
+        {
+            return None;
+        }
+        Some(RecoveryWitness { witness })
     }
 
     /// Encodes the tree for storage.

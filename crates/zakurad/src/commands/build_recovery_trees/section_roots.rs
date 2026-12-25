@@ -49,6 +49,8 @@ impl SectionRootsTarget {
 /// other permissions.
 fn publish(path: &Path, contents: &[u8], permissions: fs::Permissions) -> io::Result<()> {
     let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    // A build can take hours, so the directory can be gone since the check.
+    fs::create_dir_all(directory)?;
     let mut file = TempFile::new_in(directory, ".tmp.")?;
     file.as_file_mut().write_all(contents)?;
     // Only its owner can read a temporary file, but this one is for publishing. The permissions are set
@@ -102,4 +104,24 @@ fn is_same_file(a: &Path, b: &Path) -> io::Result<bool> {
 #[cfg(not(unix))]
 fn is_same_file(a: &Path, b: &Path) -> io::Result<bool> {
     Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_creates_a_directory_that_was_removed_since_the_check() {
+        let parent = tempfile::tempdir().expect("disposable directory exists");
+        let directory = parent.path().join("roots");
+        let path = directory.join("roots.bin");
+
+        let target = SectionRootsTarget::check(&path, None).expect("the path is writable");
+        fs::remove_dir(&directory).expect("the check leaves an empty directory");
+        target
+            .write(b"section roots")
+            .expect("the path is writable");
+
+        assert_eq!(fs::read(&path).expect("the file exists"), b"section roots");
+    }
 }

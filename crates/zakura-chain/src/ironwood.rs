@@ -8,5 +8,5 @@
 pub use crate::orchard::{
     tree, Action, AuthorizedAction, EncryptedNote, Flags, Nullifier, OpaquePayloadError,
     OpaquePayloads, PayloadCountMismatch, ShieldedData, ValueCommitment, WrappedNoteKey,
-    MAX_OPAQUE_PAYLOAD_LEN,
+    OPAQUE_PAYLOAD_LEN,
 };

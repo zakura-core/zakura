@@ -681,7 +681,7 @@ fn excludes_txs_in_frozen_pools() {
     );
 }
 
-/// A NU9 v7 transaction whose Ironwood bundle has two actions, with 1,088-byte opaque payloads
+/// A NU9 v7 transaction whose Ironwood bundle has two actions, with 1,600-byte opaque payloads
 /// entries when `opaque_payloads` is set. Its proof and signatures are placeholders.
 fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {
     use proptest::{
@@ -721,7 +721,7 @@ fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {
     if opaque_payloads {
         bundle = bundle
             .with_opaque_payloads(
-                ironwood::OpaquePayloads::from_payloads([[0xd1; 1088], [0xd2; 1088]])
+                ironwood::OpaquePayloads::from_payloads([[0xd1; 1600], [0xd2; 1600]])
                     .expect("valid entries"),
             )
             .expect("one entry per action");
@@ -748,10 +748,10 @@ fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {
 
 /// The unpaid actions that the block template checks, and the fee-weight ratio that the
 /// mempool keeps with each transaction, count the payload chunks of a `(4, 2)` bundle:
-/// three for each 1,088-byte entry.
+/// four for each 1,600-byte entry.
 ///
 /// Paying the marginal fee for its two actions, a `(4, 0)` transaction is selected, while
-/// the `(4, 2)` one has six unpaid actions, a quarter of the ratio, and is left out of the
+/// the `(4, 2)` one has eight unpaid actions, a fifth of the ratio, and is left out of the
 /// template, as the mempool would refuse it. Paying for its chunks too, it is selected.
 #[test]
 fn template_selection_counts_payload_chunks() {
@@ -765,7 +765,7 @@ fn template_selection_counts_payload_chunks() {
     assert_eq!(zip317::conventional_actions(base.transaction()), 2);
     assert_eq!(
         zip317::conventional_actions(opaque_payloads.transaction()),
-        8
+        10
     );
 
     let verify = |tx: &transaction::UnminedTx, fee: u64| {
@@ -829,15 +829,15 @@ fn template_selection_counts_payload_chunks() {
         height: None,
         spent_outputs: std::sync::Arc::new(Vec::new()),
     };
-    assert_eq!(underpaid.unpaid_actions, 6);
-    assert_eq!(underpaid.fee_weight_ratio, 0.25);
+    assert_eq!(underpaid.unpaid_actions, 8);
+    assert_eq!(underpaid.fee_weight_ratio, 0.2);
     assert_eq!(
         select(&network, Height(100), vec![underpaid, paid_base.clone()]),
         [base.id().mined_id()]
     );
 
     // Paying for the chunks too, the opaque payload transaction is selected beside the other.
-    let paid_opaque_payloads = verify(&opaque_payloads, 8 * MARGINAL_FEE)
+    let paid_opaque_payloads = verify(&opaque_payloads, 10 * MARGINAL_FEE)
         .expect("the opaque payload transaction pays its fee");
     assert_eq!(paid_opaque_payloads.unpaid_actions, 0);
     assert_eq!(paid_opaque_payloads.fee_weight_ratio, 1.0);

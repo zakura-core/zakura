@@ -604,30 +604,16 @@ fn zip317_counts_payload_chunks() {
     use super::{payload_chunks, MARGINAL_FEE};
 
     let _init_guard = zakura_test::init();
-    for (payload_len, chunks_per_payload) in [
-        (0, 0),
-        (1, 1),
-        (499, 1),
-        (500, 1),
-        (501, 2),
-        (1088, 3),
-        (1120, 3),
-        (1188, 3),
-        (1600, 4),
-        (2000, 4),
-        (2001, 5),
-        (2048, 5),
-    ] {
+    {
+        let payload_len = 1600;
+        let chunks_per_payload = 4;
         let transaction = opaque_payload_transaction(3, payload_len);
         let chunks = 3 * chunks_per_payload;
         assert_eq!(payload_chunks(&transaction), chunks, "{payload_len} bytes");
-        let payload_len_of_library =
-            ::orchard::bundle::opaque_payloads::OpaquePayloadLen::new(payload_len)
-                .expect("a valid length");
         assert_eq!(
             ironwood_logical_actions(IronwoodFeeInputs {
                 action_count: 3,
-                opaque_payload_len: Some(payload_len_of_library),
+                has_opaque_payloads: true,
             }),
             Some(3 + chunks),
             "zcash_primitives counts the same logical actions for {payload_len} bytes",
@@ -658,7 +644,7 @@ fn zip317_counts_payload_chunks() {
         );
     }
 
-    let mut before = opaque_payload_transaction(3, 1120);
+    let mut before = opaque_payload_transaction(3, 1600);
     let Transaction::V7 {
         network_upgrade, ..
     } = &mut before
@@ -670,7 +656,7 @@ fn zip317_counts_payload_chunks() {
     assert_eq!(conventional_actions(&before), 3);
 
     // The same bundle without opaque payloads adds nothing.
-    let mut base = opaque_payload_transaction(3, 1);
+    let mut base = opaque_payload_transaction(3, 1600);
     if let Transaction::V7 {
         ironwood_shielded_data: Some(bundle),
         ..

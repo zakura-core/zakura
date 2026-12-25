@@ -70,8 +70,7 @@ fn vectors_round_trip_and_match_known_digests() {
 #[test]
 fn opaque_payload_vectors_round_trip_and_match_known_digests() {
     let _init_guard = zakura_test::init();
-    // The last two vectors commit to one and two empty entries respectively.
-    let mut payload_lengths = Vec::new();
+    let mut action_counts = Vec::new();
     for vector in OPAQUE_PAYLOAD_VECTORS {
         let tx = vector_transaction(&hex::decode(vector.tx).expect("vectors are hex"));
         assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu9));
@@ -85,9 +84,9 @@ fn opaque_payload_vectors_round_trip_and_match_known_digests() {
             .ironwood_shielded_data()
             .and_then(|bundle| bundle.opaque_payloads())
             .expect("an opaque_payloads vector has opaque payloads");
-        payload_lengths.push(opaque_payloads.payload_len());
+        action_counts.push(opaque_payloads.payload_count());
     }
-    assert_eq!(payload_lengths, [2048, 1, 253, 1088, 0, 0]);
+    assert_eq!(action_counts, [2, 2, 1]);
     assert_known_answers(OPAQUE_PAYLOAD_VECTORS);
 }
 

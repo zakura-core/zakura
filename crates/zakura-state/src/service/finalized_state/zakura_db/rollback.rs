@@ -357,7 +357,7 @@ impl ZakuraDb {
         network: &Network,
         options: RollbackFinalizedStateOptions,
     ) -> Result<RollbackFinalizedStateSummary, RollbackFinalizedStateError> {
-        check_format_version(self.config(), network)?;
+        validate_format_version(self.format_version_on_disk())?;
         rollback_open_db(self, network, options)
     }
 }
@@ -366,12 +366,16 @@ fn check_format_version(
     config: &Config,
     network: &Network,
 ) -> Result<(), RollbackFinalizedStateError> {
+    validate_format_version(state_database_format_version_on_disk(config, network))
+}
+
+fn validate_format_version(
+    on_disk: Result<Option<Version>, crate::BoxError>,
+) -> Result<(), RollbackFinalizedStateError> {
     let in_code = state_database_format_version_in_code();
-    let on_disk = state_database_format_version_on_disk(config, network).map_err(|_| {
-        RollbackFinalizedStateError::FormatMismatch {
-            on_disk: None,
-            in_code: in_code.clone(),
-        }
+    let on_disk = on_disk.map_err(|_| RollbackFinalizedStateError::FormatMismatch {
+        on_disk: None,
+        in_code: in_code.clone(),
     })?;
 
     match on_disk {

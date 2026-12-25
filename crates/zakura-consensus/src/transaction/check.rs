@@ -512,21 +512,6 @@ pub fn coinbase_has_no_sapling_outputs(
     Ok(())
 }
 
-/// Initial standard relay policy for opaque Ironwood payloads. Block verification
-/// accepts the full consensus range, independent of local relay policy.
-pub fn mempool_standard_ironwood_payloads(tx: &Transaction) -> Result<(), TransactionError> {
-    if let Some(payloads) = tx
-        .ironwood_shielded_data()
-        .and_then(|bundle| bundle.opaque_payloads())
-    {
-        let len = payloads.payload_len();
-        if !matches!(len, 0 | 1_120) {
-            return Err(TransactionError::NonStandardIronwoodPayload { len });
-        }
-    }
-    Ok(())
-}
-
 /// Check if a transaction has any internal spend conflicts.
 ///
 /// An internal spend conflict happens if the transaction spends a UTXO more than once or if it

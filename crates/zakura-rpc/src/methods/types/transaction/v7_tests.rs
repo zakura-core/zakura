@@ -251,11 +251,8 @@ fn v7_opaque_payload_transaction_object() {
         at_least_one![action(), action()],
         [9u8; 64].into(),
     );
-    let payloads = ironwood::OpaquePayloads::from_payloads([
-        [0xca, 0xfe, 0xf0, 0x0d],
-        [0xde, 0xad, 0xbe, 0xef],
-    ])
-    .expect("the payloads have one valid length");
+    let payloads = ironwood::OpaquePayloads::from_payloads([[0xca; 1600], [0xde; 1600]])
+        .expect("the payloads have one valid length");
     let ironwood = ironwood
         .with_opaque_payloads(payloads)
         .expect("there is one payload per action");
@@ -301,28 +298,34 @@ fn v7_opaque_payload_transaction_object() {
         } else {
             assert!(json.get("height").is_none());
         }
-        assert_eq!(json["ironwood"]["actions"][0]["opaquePayload"], "cafef00d");
-        assert_eq!(json["ironwood"]["actions"][1]["opaquePayload"], "deadbeef");
+        assert_eq!(
+            json["ironwood"]["actions"][0]["opaquePayload"],
+            "ca".repeat(1600)
+        );
+        assert_eq!(
+            json["ironwood"]["actions"][1]["opaquePayload"],
+            "de".repeat(1600)
+        );
     }
     let before_activation = transaction_json_at(tx.clone(), &network, Height(999));
     assert_eq!(
         before_activation["ironwood"]["actions"][0]["opaquePayload"],
-        "cafef00d"
+        "ca".repeat(1600)
     );
     let mut json = transaction_json_at(tx, &network, Height(1_000));
     let actions = &json["ironwood"]["actions"];
-    assert_eq!(actions[0]["opaquePayload"], "cafef00d");
-    assert_eq!(actions[1]["opaquePayload"], "deadbeef");
+    assert_eq!(actions[0]["opaquePayload"], "ca".repeat(1600));
+    assert_eq!(actions[1]["opaquePayload"], "de".repeat(1600));
     let object: TransactionObject =
         serde_json::from_value(json.clone()).expect("the transaction object deserializes");
     let ironwood = object.ironwood().as_ref().expect("the bundle is shown");
     assert_eq!(
         ironwood.actions()[0].opaque_payload(),
-        Some(&[0xca, 0xfe, 0xf0, 0x0d][..])
+        Some(&[0xca; 1600][..])
     );
     assert_eq!(
         ironwood.actions()[1].opaque_payload(),
-        Some(&[0xde, 0xad, 0xbe, 0xef][..])
+        Some(&[0xde; 1600][..])
     );
 
     // The txid and auth digest commit to these bulk bytes.
@@ -331,9 +334,9 @@ fn v7_opaque_payload_transaction_object() {
     insta::assert_json_snapshot!("v7_opaque_payload_transaction", json);
 }
 
-/// Verbose output distinguishes an absent opaque payload from an empty payload.
+/// Verbose output distinguishes an absent opaque payload from a zero-filled payload.
 #[test]
-fn v7_ironwood_distinguishes_empty_and_absent_opaque_payloads() {
+fn v7_ironwood_distinguishes_zero_and_absent_opaque_payloads() {
     let _init_guard = zakura_test::init();
     let action = any::<ironwood::Action>()
         .new_tree(&mut TestRunner::deterministic())
@@ -371,17 +374,23 @@ fn v7_ironwood_distinguishes_empty_and_absent_opaque_payloads() {
         .expect("the action is an object");
     assert!(!action.contains_key("opaquePayload"), "{action:?}");
 
-    let empty =
-        ironwood::OpaquePayloads::from_payloads([Vec::<u8>::new()]).expect("one empty payload");
+    let zero =
+        ironwood::OpaquePayloads::from_payloads([[0; 1600]]).expect("one zero-filled payload");
     let json = verbose(
         ironwood
-            .with_opaque_payloads(empty)
+            .with_opaque_payloads(zero)
             .expect("one payload per action"),
     );
-    assert_eq!(json["ironwood"]["actions"][0]["opaquePayload"], "");
+    assert_eq!(
+        json["ironwood"]["actions"][0]["opaquePayload"],
+        "00".repeat(1600)
+    );
     let object: TransactionObject = serde_json::from_value(json).expect("valid verbose output");
     let bundle = object.ironwood().as_ref().expect("Ironwood bundle");
-    assert_eq!(bundle.actions()[0].opaque_payload(), Some([].as_slice()));
+    assert_eq!(
+        bundle.actions()[0].opaque_payload(),
+        Some([0; 1600].as_slice())
+    );
 }
 
 fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {

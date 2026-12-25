@@ -1,6 +1,6 @@
 //! Tests for the post-quantum recovery trees.
 
-use std::sync::Arc;
+use std::{slice, sync::Arc};
 
 use proptest::prelude::*;
 
@@ -436,6 +436,52 @@ fn v6_transaction(
     }
 }
 
+/// The name of the construction ends with a digest of trees with real notes, so a change to a hash, a
+/// leaf or the encoding can't keep the name.
+#[test]
+fn the_construction_name_fits_the_trees() {
+    let _init_guard = zakura_test::init();
+
+    /// Adds every tree with 1 to 9 of the notes in `transactions` to `digest`.
+    fn add_trees<P: RecoveryPool, const DEPTH: u8>(
+        digest: &mut blake2s_simd::State,
+        transactions: &[Arc<Transaction>],
+    ) {
+        let leaves: Vec<_> = transactions.iter().flat_map(|tx| P::leaves(tx)).collect();
+        assert!(leaves.len() > 1, "no notes to test with");
+        let mut tree = RecoveryTree::<P, DEPTH>::default();
+        for leaf in leaves.iter().cycle().take(9) {
+            tree.append(slice::from_ref(leaf)).expect("the leaf fits");
+            digest.update(&root_bytes(&tree).expect("the tree has a leaf"));
+            digest.update(&tree.to_bytes());
+        }
+    }
+
+    // This block has Sapling outputs and Orchard Actions.
+    let block: Block = zakura_test::vectors::BLOCK_MAINNET_1687118_BYTES
+        .zcash_deserialize_into()
+        .expect("the test block deserializes");
+    let mut transactions = block.transactions;
+    let actions = transactions
+        .iter()
+        .find_map(|transaction| transaction.orchard_shielded_data())
+        .expect("the block has Orchard Actions");
+    let ironwood = Arc::new(v6_transaction(actions, actions));
+    transactions.push(ironwood);
+
+    let mut digest = blake2s_simd::Params::new().hash_length(4).to_state();
+    add_trees::<Sapling, CLOSED_POOL_DEPTH>(&mut digest, &transactions);
+    add_trees::<Orchard, CLOSED_POOL_DEPTH>(&mut digest, &transactions);
+    add_trees::<Ironwood, IRONWOOD_DEPTH>(&mut digest, &transactions);
+    let digest = digest.finalize().to_hex();
+
+    assert!(
+        RECOVERY_TREE_CONSTRUCTION.ends_with(&format!("_{digest}")),
+        "the recovery trees changed, so RECOVERY_TREE_CONSTRUCTION needs a new name that ends with \
+         _{digest}, not {RECOVERY_TREE_CONSTRUCTION}"
+    );
+}
+
 /// Mainnet block 3,428,143 had no Ironwood notes. The next block's two Actions
 /// therefore occupy positions zero and one in the recovery tree.
 #[test]
@@ -567,28 +613,28 @@ fn roots_are_right_around_powers_of_two() {
     check_sizes::<Ironwood, IRONWOOD_DEPTH, IRONWOOD_LEAF_LEN>();
 }
 
-/// The last position of the deepest tree is a right child at every level.
-#[test]
-fn deepest_tree_can_be_filled() {
-    let capacity = IronwoodRecoveryTree::CAPACITY;
-    assert_eq!(capacity, 1 << 32);
-    let leaf = [1; IRONWOOD_LEAF_LEN];
-    let last = [2; IRONWOOD_LEAF_LEN];
+/// Adds the last leaf to a tree with room for one more, and checks the root. That leaf is a right child
+/// at every level.
+fn check_last_leaf<P: RecoveryPool<Leaf = [u8; LEN]>, const DEPTH: u8, const LEN: usize>() {
+    let capacity = RecoveryTree::<P, DEPTH>::CAPACITY;
+    assert_eq!(capacity, 1 << DEPTH);
+    let leaf = [1; LEN];
+    let last = [2; LEN];
 
     // Every subtree except the last pair of leaves is complete.
-    let subtrees: Vec<_> = (1..=31).map(|level| [level; HASH_LEN]).collect();
-    let mut position = 0xffff_fffe_usize;
-    let mut left = vec![reference_hash(b"IRW", 0xff, position, &leaf)];
+    let subtrees: Vec<_> = (1..DEPTH).map(|level| [level; HASH_LEN]).collect();
+    let mut position = usize::try_from(capacity).expect("a tree has at most 2^32 leaves") - 2;
+    let mut left = vec![reference_hash(&P::TAG, 0xff, position, &leaf)];
     let hashes = [&left[..], &subtrees].concat();
-    let mut tree = IronwoodRecoveryTree::from_frontier_hashes(capacity - 1, &hashes)
+    let mut tree = RecoveryTree::<P, DEPTH>::from_frontier_hashes(capacity - 1, &hashes)
         .expect("one leaf is missing");
     tree.append(&[last]).expect("the last leaf fits");
 
     left.extend(subtrees);
-    let mut expected = reference_hash(b"IRW", 0xff, position + 1, &last);
+    let mut expected = reference_hash(&P::TAG, 0xff, position + 1, &last);
     for (level, left) in (0..).zip(&left) {
         position &= usize::MAX << (level + 1);
-        expected = reference_hash(b"IRW", level, position, &[*left, expected].concat());
+        expected = reference_hash(&P::TAG, level, position, &[*left, expected].concat());
     }
     assert_eq!(position, 0);
     assert_eq!(root_bytes(&tree), Some(expected));
@@ -600,7 +646,14 @@ fn deepest_tree_can_be_filled() {
             added: 1
         })
     );
-    assert_eq!(IronwoodRecoveryTree::from_bytes(&tree.to_bytes()), Ok(tree));
+    assert_eq!(RecoveryTree::from_bytes(&tree.to_bytes()), Ok(tree));
+}
+
+#[test]
+fn the_tree_of_each_pool_can_be_filled() {
+    check_last_leaf::<Sapling, CLOSED_POOL_DEPTH, SAPLING_LEAF_LEN>();
+    check_last_leaf::<Orchard, CLOSED_POOL_DEPTH, ORCHARD_LEAF_LEN>();
+    check_last_leaf::<Ironwood, IRONWOOD_DEPTH, IRONWOOD_LEAF_LEN>();
 }
 
 #[test]

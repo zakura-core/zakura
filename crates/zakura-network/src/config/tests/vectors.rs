@@ -1998,6 +1998,45 @@ fn configured_nsm_seed_roundtrip_distinguishes_derived_and_explicit_zero() {
 }
 
 #[test]
+fn only_regtest_accepts_a_recovery_activation_height() {
+    let activation = "recovery_activation_height = 9";
+    for regtest in [
+        format!("network = 'Regtest'\n[testnet_parameters]\n{activation}"),
+        format!("[network]\nregtest = true\n[network.params]\n{activation}"),
+    ] {
+        let config: Config =
+            toml::from_str(&regtest).expect("Regtest accepts an activation height");
+        let roundtrip: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(config.network, roundtrip.network);
+        assert_eq!(
+            roundtrip.network.recovery_activation_height(),
+            Some(Height(9))
+        );
+    }
+
+    let regtest = |height: u32| {
+        let activation = format!("recovery_activation_height = {height}");
+        toml::from_str::<Config>(&format!(
+            "[network]\nregtest = true\n[network.params]\n{activation}"
+        ))
+    };
+    let last = regtest(2_147_483_647).expect("the last block height is accepted");
+    assert_eq!(last.network.recovery_activation_height(), Some(Height::MAX));
+    regtest(2_147_483_648).expect_err("no block can have this height");
+
+    let testnet = format!("[network]\nnetwork_name = 'Other'\n{activation}");
+    let error = toml::from_str::<Config>(&testnet)
+        .expect_err("a configured Testnet can't activate recovery")
+        .to_string();
+    assert!(error.contains("only applies to Regtest"), "{error}");
+
+    assert_eq!(
+        testnet::Parameters::default().with_recovery_activation_height(Height(9)),
+        None,
+    );
+}
+
+#[test]
 fn configured_network_rejects_an_oversized_omitted_nsm_seed() {
     let network = testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {

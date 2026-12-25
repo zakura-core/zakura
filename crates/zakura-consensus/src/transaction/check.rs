@@ -485,6 +485,21 @@ pub fn shielded_pools_not_frozen(
     }
 }
 
+/// Checks that a transaction has no Orchard Actions if post-quantum recovery is active at `height`.
+///
+/// This applies to coinbase transactions too. See `docs/design/pq-recovery-trees.md`.
+pub fn no_orchard_actions_after_recovery_activation(
+    tx: &Transaction,
+    height: Height,
+    network: &Network,
+) -> Result<(), TransactionError> {
+    if network.recovery_forbids(tx, height) {
+        return Err(TransactionError::OrchardAfterRecoveryActivation);
+    }
+
+    Ok(())
+}
+
 /// Checks that a coinbase transaction has no Sapling outputs from NU8 activation.
 ///
 /// # Consensus

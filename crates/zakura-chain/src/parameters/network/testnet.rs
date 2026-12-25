@@ -1211,6 +1211,7 @@ impl ParametersBuilder {
             test_nsm_reissuance_height,
             nsm_reissuance_crossing_height: DerivedHeight::default(),
             initial_nsm_value_balance,
+            recovery_activation_height: None,
         };
 
         // ZIP 218 moves the third halving, and ZIP 214 Revision 3 moves the end of the
@@ -1443,6 +1444,8 @@ pub struct Parameters {
     nsm_reissuance_crossing_height: DerivedHeight,
     /// The NSM value balance immediately before NU7 activates.
     initial_nsm_value_balance: Option<Amount<NonNegative>>,
+    /// The height at which post-quantum recovery activates.
+    recovery_activation_height: Option<Height>,
 }
 
 /// A height derived from the other [`Parameters`] fields and computed on first use.
@@ -1610,6 +1613,8 @@ impl Parameters {
             // identity check for the same reason the halving interval stays in: it is
             // derived from the defaults above, not chosen.
             initial_nsm_value_balance: _,
+            // The activation height of recovery is configurable on Regtest
+            recovery_activation_height: _,
         } = default_regtest();
 
         self.network_name == *network_name
@@ -1740,6 +1745,22 @@ impl Parameters {
     /// See [`ParametersBuilder::with_initial_nsm_value_balance`].
     pub fn initial_nsm_value_balance(&self) -> Amount<NonNegative> {
         self.initial_nsm_value_balance.unwrap_or_default()
+    }
+
+    /// Returns these parameters with post-quantum recovery active from `height`, or `None` if they
+    /// are not Regtest parameters.
+    ///
+    /// Recovery is a prototype, so no other network can use it.
+    pub fn with_recovery_activation_height(self, height: Height) -> Option<Self> {
+        self.is_regtest().then_some(Self {
+            recovery_activation_height: Some(height),
+            ..self
+        })
+    }
+
+    /// Returns the height at which post-quantum recovery activates, if it does.
+    pub fn recovery_activation_height(&self) -> Option<Height> {
+        self.recovery_activation_height
     }
 
     /// Returns an explicit seed override, or `None` to derive it from chain state.

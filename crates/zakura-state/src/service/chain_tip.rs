@@ -714,7 +714,8 @@ impl ChainTipChange {
         // upgrade, but it has the same memory-pool requirement: once the chain tip
         // reaches its activation height, the mempool must drop any transactions
         // that are no longer valid under the new rule. So we also reset there, and at
-        // each shielded pool freeze height for the same reason.
+        // each shielded pool freeze height and at the activation of post-quantum recovery, for
+        // the same reason.
         //
         // Post-quantum (PQ) inputs and outputs activate with NU8, so the network upgrade
         // reset covers them: the pool is checked again under the new rules rather than
@@ -734,6 +735,7 @@ impl ChainTipChange {
                 .network
                 .is_temporary_orchard_disabling_soft_fork_activation_height(next_height)
             || self.shielded_pool_freezes.is_freeze_height(next_height)
+            || self.network.recovery_activation_height() == Some(next_height)
         {
             TipAction::reset_with(block)
         } else {

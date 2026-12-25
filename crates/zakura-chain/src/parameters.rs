@@ -17,6 +17,7 @@ pub mod constants;
 mod genesis;
 mod network;
 mod network_upgrade;
+mod recovery_activation;
 mod shielded_pool_freeze;
 mod transaction;
 

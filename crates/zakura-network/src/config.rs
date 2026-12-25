@@ -1524,6 +1524,14 @@ struct DTestnetParameters {
     /// scheduled issuance and monetary pools. The cumulative schedule through the block
     /// before NU7 must then fit in `MAX_MONEY`. An explicit value overrides that derivation.
     initial_nsm_value_balance: Option<u64>,
+    /// The height at which post-quantum recovery activates.
+    ///
+    /// From this height on, no transaction can have Orchard Actions.
+    ///
+    /// Part of the post-quantum recovery prototype. Only Regtest accepts it. The height must not
+    /// change on an existing chain, because the node does not check its stored blocks against a new
+    /// height. Blocks up to the last checkpoint are not checked either.
+    recovery_activation_height: Option<u32>,
     /// If `true`, a transaction may spend coinbase outputs to transparent and post-quantum
     /// outputs, as on Regtest, instead of only to shielded outputs.
     ///
@@ -1775,6 +1783,7 @@ impl From<Arc<testnet::Parameters>> for DTestnetParameters {
                     u64::try_from(i64::from(balance)).expect("configured seeds are nonnegative")
                 },
             ),
+            recovery_activation_height: params.recovery_activation_height().map(|height| height.0),
             allow_unshielded_coinbase_spends: (!params.is_regtest()
                 && params.should_allow_unshielded_coinbase_spends())
             .then_some(true),
@@ -2187,11 +2196,19 @@ where
         extend_funding_stream_addresses_as_required,
         temporary_orchard_disabling_soft_fork_height,
         initial_nsm_value_balance,
+        recovery_activation_height,
         allow_unshielded_coinbase_spends,
         // Deserialization only builds a configured Testnet from a table without these.
         params: _,
         regtest: _,
     } = params;
+
+    if recovery_activation_height.is_some() {
+        return Err(de::Error::custom(
+            "recovery_activation_height only applies to Regtest: no activation height is chosen \
+             for another network",
+        ));
+    }
 
     let mut params_builder = testnet::Parameters::build();
 
@@ -2348,6 +2365,7 @@ where
         extend_funding_stream_addresses_as_required,
         max_block_time_start_height,
         initial_nsm_value_balance,
+        recovery_activation_height,
         ..
     } = params;
 
@@ -2392,7 +2410,13 @@ where
         ..Default::default()
     };
 
-    testnet::Parameters::new_regtest(params)
-        .map(Network::new_configured_testnet)
-        .map_err(de::Error::custom)
+    let mut params = testnet::Parameters::new_regtest(params).map_err(de::Error::custom)?;
+
+    if let Some(height) = recovery_activation_height {
+        params = params
+            .with_recovery_activation_height(height.try_into().map_err(de::Error::custom)?)
+            .expect("new_regtest returns Regtest parameters");
+    }
+
+    Ok(Network::new_configured_testnet(params))
 }

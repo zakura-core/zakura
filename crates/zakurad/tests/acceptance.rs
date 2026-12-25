@@ -2740,6 +2740,12 @@ async fn regtest_v7_ironwood_round_trip() -> Result<()> {
     common::zip248::v7_ironwood_round_trip_test().await
 }
 
+/// Refuses an ordinary Orchard spend from the activation of post-quantum recovery on Regtest.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_recovery_activation_ends_orchard_spends() -> Result<()> {
+    common::zip248::recovery_activation::recovery_activation_ends_orchard_spends_test().await
+}
+
 /// Recovers from a failed Ironwood freeze on Regtest by moving its height and restarting.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_shielded_pool_freeze_recovers_after_restart() -> Result<()> {

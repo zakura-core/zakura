@@ -138,6 +138,9 @@ pub fn select_mempool_transactions(
         });
     }
 
+    // The snapshot can also hold Orchard transactions from before post-quantum recovery activated.
+    mempool_txs.retain(|tx| !net.recovery_forbids(tx.transaction.transaction(), height));
+
     Ok(IndexedSelector::new(mempool_txs, mempool_tx_deps, limits).select())
 }
 

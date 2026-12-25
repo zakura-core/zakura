@@ -2754,7 +2754,7 @@ async fn regtest_opaque_payload_variant_is_rejected_before_nu9() -> Result<()> {
 }
 
 /// After NU9 `(4, 2)` transactions are mined and read back with every opaque payload
-/// unchanged, from empty payloads to 2048-byte payloads.
+/// unchanged, including all 1,600 bytes of each Action.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_opaque_payload_variant_is_mined_and_read_back_after_nu9() -> Result<()> {
     common::zip248::opaque_payloads::opaque_payload_variant_is_mined_and_read_back_after_nu9_test()

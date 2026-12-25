@@ -207,8 +207,7 @@ impl Transaction {
 
     /// Generate a proptest strategy for V7 transactions as [`Self::v7_strategy`] does,
     /// whose Ironwood bundle is always present and is the opaque payload variant: each of its
-    /// actions has an opaque payload, all of one length from 0 to
-    /// [`orchard::MAX_OPAQUE_PAYLOAD_LEN`] bytes.
+    /// actions has a 1,600-byte opaque payload.
     pub fn v7_ironwood_opaque_payloads_strategy() -> BoxedStrategy<Self> {
         Self::v7_strategy_with_ironwood(
             v7_ironwood_opaque_payload_bundle_strategy()

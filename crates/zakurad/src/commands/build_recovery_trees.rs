@@ -18,12 +18,12 @@ use serde::Serialize;
 use zakura_chain::{
     block::Height,
     common::atomic_write,
-    parameters::{HardcodedRecoveryTrees, Network, NetworkUpgrade, ShieldedPoolFreezes},
+    parameters::{HardcodedRecoveryTrees, Network, ShieldedPoolFreezes},
     shielded_pool::ShieldedPool,
 };
 use zakura_state::{
     PruningConfig, RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder,
-    RecoveryTreeReport, StorageMode, ZakuraDb,
+    RecoveryTreeReport, RecoveryTreeSnapshot, StorageMode, ZakuraDb,
 };
 
 use crate::config::ZakuradConfig;
@@ -100,13 +100,13 @@ fn parse_note(note: &str) -> Result<(ShieldedPool, u64), String> {
 #[derive(Debug, Serialize)]
 struct Output {
     network: String,
-    /// The last block in the trees.
+    /// The last block processed by the build. Individual pools can end earlier.
     height: Height,
     /// The hash of that block, in the byte order that block explorers show.
     hash: String,
     /// The number of blocks that this run added.
     blocks_added: u32,
-    /// The time that this run took, including reading and decoding blocks.
+    /// The time that this run took, including verification of release constants.
     elapsed_seconds: f64,
     trees: Vec<TreeOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,71 +185,39 @@ impl BuildRecoveryTreesCmd {
             .ok_or(RecoveryTreeBuildError::EmptyDatabase)?;
         let to = self.to.map_or(tip, Height);
 
-        let network = db.network();
         let mut builder = self.start(db, sapling_freeze)?;
         let first = builder.next_height();
         if let Some((pool, position)) = self.witness {
             builder.follow_note(pool, position)?;
         }
 
-        let builder = builder.build_with_saves(to, self.save_every, |builder| {
-            self.save(builder)?;
-            eprintln!(
-                "added blocks up to {} of {}",
-                builder.next_height().0 - 1,
-                to.0
-            );
-            Ok::<_, eyre::Report>(())
-        })?;
+        let (builder, snapshot, trees) =
+            builder.build_with_saves(to, self.save_every, |snapshot| {
+                self.save(snapshot)?;
+                eprintln!("added blocks up to {} of {}", snapshot.height.0, to.0);
+                Ok::<_, eyre::Report>(())
+            })?;
 
-        let trees = builder.reports()?;
-        let witness = self.witness.and_then(|_| builder.path());
+        let witness = self.witness.and(snapshot.witness);
         if let (Some((pool, position)), None) = (self.witness, &witness) {
             return Err(eyre!(
                 "there is no {pool} note at position {position} up to height {}",
                 to.0
             ));
         }
-        let snapshot = builder
-            .snapshot()?
-            .ok_or_else(|| eyre!("the block at height {} is not in the database", to.0))?;
 
+        let (values, omissions) = builder.hardcoded_values()?;
         let output = Output {
             network: snapshot.network,
             height: snapshot.height,
             hash: snapshot.hash.to_string(),
-            blocks_added: builder.next_height().0 - first.0,
+            blocks_added: snapshot.height.0 + 1 - first.0,
             elapsed_seconds: start.elapsed().as_secs_f64(),
             trees: trees.into_iter().map(TreeOutput::from).collect(),
             witness,
         };
-        let mut values = builder.hardcoded_values()?;
-        let freeze_problem = sapling_freeze
-            .filter(|_| values.sapling.is_some())
-            .and_then(|freeze| constants::freeze_problem(&builder, freeze, tip));
-        if freeze_problem.is_some() {
-            values.sapling = None;
-        }
-        let pools = builder.pools();
-        let sapling_note = NetworkUpgrade::Sapling
-            .activation_height(&network)
-            .filter(|_| pools.contains(&ShieldedPool::Sapling))
-            .and_then(|activation| {
-                constants::sapling_note(
-                    &values,
-                    activation,
-                    sapling_freeze,
-                    to,
-                    tip,
-                    freeze_problem,
-                )
-            });
-        let ironwood_note = pools
-            .contains(&ShieldedPool::Ironwood)
-            .then(|| constants::ironwood_note(&network, to))
-            .flatten();
-        for note in sapling_note.into_iter().chain(ironwood_note) {
-            eprintln!("{note}");
+        for reason in omissions {
+            eprintln!("{reason}");
         }
         Ok((output, values))
     }
@@ -284,13 +252,13 @@ impl BuildRecoveryTreesCmd {
     }
 
     /// Saves a snapshot, if there is a file for it.
-    fn save(&self, builder: &RecoveryTreeBuilder) -> Result<()> {
-        let (Some(path), Some(snapshot)) = (&self.snapshot, builder.snapshot()?) else {
+    fn save(&self, snapshot: &RecoveryTreeSnapshot) -> Result<()> {
+        let Some(path) = &self.snapshot else {
             return Ok(());
         };
         // A bare file name has an empty parent, which can't be created as a directory.
         let path = std::path::absolute(path).wrap_err("the snapshot path is invalid")?;
-        atomic_write(path, &serde_json::to_vec_pretty(&snapshot)?)
+        atomic_write(path, &serde_json::to_vec_pretty(snapshot)?)
             .and_then(|moved| moved)
             .wrap_err("can't save the snapshot")?;
         Ok(())

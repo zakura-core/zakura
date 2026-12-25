@@ -1167,9 +1167,10 @@ fn a_full_tree_does_not_stop_the_chain() {
         let size = RecoveryTree::<P, DEPTH>::CAPACITY - (notes - 1);
         // The last leaf, and one node for each completed subtree beside it.
         let nodes = 1 + usize::try_from((size - 1).count_ones()).expect("a bit count fits");
+        let mut encoded = size.to_le_bytes().to_vec();
+        encoded.resize(encoded.len() + 32 * nodes, 7);
         let nearly_full =
-            RecoveryTree::<P, DEPTH>::from_frontier_hashes(size, &vec![[7; 32]; nodes])
-                .expect("the tree is well formed");
+            RecoveryTree::<P, DEPTH>::from_bytes(&encoded).expect("the tree is well formed");
         let previous = RecoveryTreeTip {
             height: height(full - 1),
             hash: chain.blocks[full - 1].hash(),

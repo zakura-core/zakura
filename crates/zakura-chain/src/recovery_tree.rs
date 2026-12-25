@@ -16,6 +16,16 @@ use crate::{block::Block, transaction::Transaction};
 #[cfg(test)]
 mod tests;
 
+/// The name of the rules that turn the notes of a chain into recovery trees.
+///
+/// Nothing in a saved tree tells which rules it was built with. So whoever saves one also saves this
+/// name, and does not use a tree that has another name.
+///
+/// Change it whenever the same notes give another root or another encoded tree in any pool: when the
+/// hash, its personalization, the contents or order of the leaves, the depth or shape of a tree, or
+/// its encoding changes. It ends with a digest of some trees, and a test fails until that fits.
+pub const RECOVERY_TREE_CONSTRUCTION: &str = "position_06306d64";
+
 /// The length of a node, and of an encoded note commitment, ephemeral key or `rho`.
 const HASH_LEN: usize = 32;
 

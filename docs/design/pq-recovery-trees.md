@@ -86,6 +86,10 @@ Common:
 
 So the roots differ from the ones that the book defines. The two have to agree before any activation.
 
+Nothing in a tree tells which hash made it. So the source code gives the hash, the leaves and the encoding of
+section 5 one name together, `RECOVERY_TREE_CONSTRUCTION`, which changes with any of them. Whatever stores a
+tree stores this name too, and a tree with another name is never used.
+
 ## 3. Leaves
 
 Leaves are appended in block order, then transaction order within the block, then output or Action order

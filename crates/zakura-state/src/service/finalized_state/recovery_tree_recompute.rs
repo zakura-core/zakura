@@ -2,8 +2,9 @@
 //!
 //! This only runs with [`Config::recompute_recovery_trees`](crate::Config). Each tree has its own
 //! thread, which waits until the node has the block of the hardcoded value. Then it adds every block from
-//! the first one of the pool to that one. It never touches the tree that the node stores for its own
-//! use. Every write adds whole blocks and records the last of them, so a restart continues from there.
+//! the first one of the pool to that one. Other threads read and decode the blocks for it. It never
+//! touches the tree that the node stores for its own use. Every write adds whole blocks and records the
+//! last of them, so a restart continues from there.
 //!
 //! The finished tree stays in the database. Whoever uses a hardcoded value compares it with that
 //! tree first, see [`ZakuraDb::check_recomputed_recovery_root`]. So a wrong value stays unused after
@@ -26,13 +27,15 @@ use zakura_chain::{
     recovery_tree::{
         Ironwood, Orchard, RecoveryPool, RecoveryTree, Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
     },
+    transaction::Transaction,
 };
 
 use crate::{
     service::finalized_state::{
         disk_db::DiskWriteBatch,
         disk_format::shielded::{RecoveryTreeTip, RecoveryTreeWithTip},
-        recovery_tree_stored_blocks::append_stored_blocks,
+        recovery_tree_replay::replay_blocks,
+        recovery_tree_stored_blocks::append_block,
         zakura_db::recovery_tree::hardcoded::{decode_frontier, HardcodedRecoveryTreeError},
         ZakuraDb,
     },
@@ -241,18 +244,17 @@ impl<P: RecoveryPool, const DEPTH: u8> Recompute<P, DEPTH> {
         let end = Height(start.0.saturating_add(BLOCKS_PER_WRITE)).min(self.blocks.end);
 
         let mut tip = None;
-        let result = append_stored_blocks(
-            &self.db,
-            &mut tree,
-            start..end,
-            |height, hash, _tree, _is_changed| {
-                tip = Some(RecoveryTreeTip {
-                    height,
-                    hash,
-                    frontier: None,
-                });
-            },
-        );
+        let leaves = |transaction: &Transaction| P::leaves(transaction).collect::<Vec<_>>();
+        let result = replay_blocks(&self.db, start..end, leaves, |height, transactions| {
+            let (hash, _is_changed) =
+                append_block(&self.db, &mut tree, height, &transactions.concat())?;
+            tip = Some(RecoveryTreeTip {
+                height,
+                hash,
+                frontier: None,
+            });
+            Ok(())
+        });
 
         // If a block can't be added, keep the blocks before it.
         let mut next = start;

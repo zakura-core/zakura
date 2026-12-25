@@ -264,9 +264,9 @@ pub struct Config {
     ///
     /// For each pool with a hardcoded value, the node waits until it has the block of that value.
     /// Then it reads the blocks from the activation of the pool to that one in the background. This can
-    /// take long, and continues after a restart. At the end, the node logs whether the root and the
-    /// number of notes match. If they don't, it logs an error and does not use the hardcoded value, even
-    /// if this is turned off later.
+    /// take long, decodes on up to eight threads, and continues after a restart. At the end, the node logs
+    /// whether the root and the number of notes match. If they don't, it logs an error and does not use the
+    /// hardcoded value, even if this is turned off later.
     pub recompute_recovery_trees: bool,
 
     // Debug configs

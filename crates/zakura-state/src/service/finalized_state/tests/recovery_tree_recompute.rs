@@ -826,6 +826,41 @@ fn a_recompute_keeps_the_blocks_before_a_missing_one() {
     assert_eq!(recomputed_heights(&state.db), [missing.previous().ok(); 3]);
 }
 
+/// If the hash of a block is missing or can't be read, its notes are not in the stored tree.
+#[test]
+fn a_recompute_keeps_the_blocks_before_one_without_a_hash() {
+    let _init_guard = zakura_test::init();
+    let blocks = chain_past_recovery_activation().blocks;
+    let mut state = open(&Config::ephemeral(), &network(&right_values(&blocks)));
+    commit(&mut state, &blocks);
+    let hashes = "hash_by_height";
+    let first = Height(21);
+    let recompute = Recompute::<Ironwood, IRONWOOD_DEPTH>::new(&state.db).expect("it has a value");
+    let original = replace_row(&state.db, hashes, first, None);
+
+    for replacement in [None, Some(vec![1; 31])] {
+        replace_row(&state.db, hashes, first, replacement);
+        let error = recompute.add_blocks().expect_err("the hash is not usable");
+        let is_expected = matches!(
+            error.downcast_ref(),
+            Some(RecoveryTreeBlockError::UnreadableHash { height, .. }) if *height == first
+        );
+        assert!(is_expected, "{error}");
+
+        let stored = state
+            .db
+            .recomputed_recovery_tree::<Ironwood, IRONWOOD_DEPTH>()
+            .expect("the tree is readable")
+            .expect("the blocks before are stored");
+        let last = Height(first.0 - 1);
+        assert_eq!(stored.tip.height, last);
+        assert_eq!(stored.tree, tree_from_blocks(&blocks, last));
+    }
+    assert!(blocks[index(first)].ironwood_note_commitments().count() > 0);
+    replace_row(&state.db, hashes, first, original);
+    assert_all_match(&state.db);
+}
+
 /// A recomputed tree from another chain says nothing about this one.
 #[test]
 fn a_recomputed_tree_from_another_chain_is_ignored() {

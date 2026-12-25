@@ -104,8 +104,8 @@ fn ironwood_recovery_root_matches_across_v7_payload_variants() {
         assert_eq!(tree.append(&leaves), Ok(2));
         // Computed with hashlib from the commitment and nullifier bytes in each Action.
         assert_eq!(
-            hex32(tree.root().to_bytes()),
-            "889aa8a66b88c8f4da1956f24a5b55e5d5773a22f00025d515f4d57eefc2cf71"
+            tree.root().map(|root| hex32(root.to_bytes())).as_deref(),
+            Some("2bf5d121297f133ed3e3b575c97de44b30599f8b7546d628ec1fc39d47062556")
         );
     }
 }

@@ -6,13 +6,9 @@
 //!
 //! See `docs/design/pq-recovery-trees.md` for the specification.
 
-use std::{fmt::Debug, marker::PhantomData};
+use std::{fmt::Debug, iter, marker::PhantomData};
 
 use halo2::pasta::group::ff::PrimeField;
-use incrementalmerkletree::{
-    frontier::{Frontier, FrontierError},
-    Hashable, Level, Position,
-};
 use thiserror::Error;
 
 use crate::{block::Block, transaction::Transaction};
@@ -27,11 +23,18 @@ const HASH_LEN: usize = 32;
 /// encrypted lead byte, diversifier, value and note seed, and leaves out the memo.
 const COMPACT_CIPHERTEXT_LEN: usize = 52;
 
-/// The length of a Sapling or Orchard leaf before it is hashed.
-const CIPHERTEXT_LEAF_LEN: usize = 2 * HASH_LEN + COMPACT_CIPHERTEXT_LEN;
+/// The length of a Sapling leaf before it is hashed.
+const SAPLING_LEAF_LEN: usize = 2 * HASH_LEN + COMPACT_CIPHERTEXT_LEN;
+
+/// The length of an Orchard leaf before it is hashed.
+const ORCHARD_LEAF_LEN: usize = 3 * HASH_LEN + COMPACT_CIPHERTEXT_LEN;
 
 /// The length of an Ironwood leaf before it is hashed.
 const IRONWOOD_LEAF_LEN: usize = 2 * HASH_LEN;
+
+/// The layer in the personalization of a leaf hash. The layer of a node is its level, from 0 for the
+/// parents of the leaves, and is always less than this.
+const LEAF_LAYER: u8 = 0xff;
 
 /// The depth of the recovery trees of the Sapling and Orchard pools.
 pub const CLOSED_POOL_DEPTH: u8 = 27;
@@ -51,7 +54,7 @@ pub type IronwoodRecoveryTree = RecoveryTree<Ironwood, IRONWOOD_DEPTH>;
 /// A shielded pool that has a recovery tree.
 pub trait RecoveryPool: Copy + Debug + Eq + Send + Sync + 'static {
     /// The bytes that start every hash personalization in this pool's tree.
-    const TAG: [u8; 4];
+    const TAG: [u8; 3];
 
     /// The contents of a leaf, before it is hashed.
     type Leaf: AsRef<[u8]> + Copy + Debug + Eq;
@@ -74,39 +77,41 @@ pub struct Orchard;
 pub struct Ironwood;
 
 impl RecoveryPool for Sapling {
-    const TAG: [u8; 4] = *b"STS1";
+    const TAG: [u8; 3] = *b"STS";
 
-    type Leaf = [u8; CIPHERTEXT_LEAF_LEN];
+    type Leaf = [u8; SAPLING_LEAF_LEN];
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
         transaction.sapling_outputs().map(|output| {
-            ciphertext_leaf(
-                output.cm_u.to_bytes(),
-                (&output.ephemeral_key).into(),
-                &output.enc_ciphertext.0,
-            )
+            let mut leaf = [0; SAPLING_LEAF_LEN];
+            leaf[..32].copy_from_slice(&output.cm_u.to_bytes());
+            leaf[32..64].copy_from_slice(&<[u8; HASH_LEN]>::from(&output.ephemeral_key));
+            leaf[64..].copy_from_slice(&output.enc_ciphertext.0[..COMPACT_CIPHERTEXT_LEN]);
+            leaf
         })
     }
 }
 
 impl RecoveryPool for Orchard {
-    const TAG: [u8; 4] = *b"STO1";
+    const TAG: [u8; 3] = *b"STO";
 
-    type Leaf = [u8; CIPHERTEXT_LEAF_LEN];
+    type Leaf = [u8; ORCHARD_LEAF_LEN];
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
         transaction.orchard_actions().map(|action| {
-            ciphertext_leaf(
-                action.cm_x.to_repr(),
-                (&action.ephemeral_key).into(),
-                &action.enc_ciphertext.0,
-            )
+            let mut leaf = [0; ORCHARD_LEAF_LEN];
+            leaf[..32].copy_from_slice(&action.cm_x.to_repr());
+            // The `rho` of the note that an Action creates is the nullifier that it reveals.
+            leaf[32..64].copy_from_slice(&<[u8; HASH_LEN]>::from(action.nullifier));
+            leaf[64..96].copy_from_slice(&<[u8; HASH_LEN]>::from(&action.ephemeral_key));
+            leaf[96..].copy_from_slice(&action.enc_ciphertext.0[..COMPACT_CIPHERTEXT_LEN]);
+            leaf
         })
     }
 }
 
 impl RecoveryPool for Ironwood {
-    const TAG: [u8; 4] = *b"IRW1";
+    const TAG: [u8; 3] = *b"IRW";
 
     type Leaf = [u8; IRONWOOD_LEAF_LEN];
 
@@ -122,20 +127,9 @@ impl RecoveryPool for Ironwood {
     }
 }
 
-/// Returns the leaf of a note whose recovery decrypts its ciphertext.
-fn ciphertext_leaf(
-    commitment: [u8; HASH_LEN],
-    ephemeral_key: [u8; HASH_LEN],
-    ciphertext: &[u8; 580],
-) -> [u8; CIPHERTEXT_LEAF_LEN] {
-    let mut leaf = [0; CIPHERTEXT_LEAF_LEN];
-    leaf[..HASH_LEN].copy_from_slice(&commitment);
-    leaf[HASH_LEN..2 * HASH_LEN].copy_from_slice(&ephemeral_key);
-    leaf[2 * HASH_LEN..].copy_from_slice(&ciphertext[..COMPACT_CIPHERTEXT_LEN]);
-    leaf
-}
-
 /// A hash in the recovery tree of the pool `P`: a leaf, an inner node or the root.
+///
+/// Every hash depends on where it is in the tree, and there is no hash for an empty subtree.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Node<P> {
     digest: [u8; HASH_LEN],
@@ -143,9 +137,28 @@ pub struct Node<P> {
 }
 
 impl<P: RecoveryPool> Node<P> {
-    /// Hashes the contents of a leaf.
-    pub fn leaf(leaf: &P::Leaf) -> Self {
-        Self::hash(*b"Leaf", leaf.as_ref())
+    /// Hashes the contents of the leaf at `position`.
+    pub fn leaf(position: u32, leaf: &P::Leaf) -> Self {
+        Self::hash(LEAF_LAYER, position, leaf.as_ref())
+    }
+
+    /// Hashes the children of a node at `level`, which is 0 for the parents of leaves and at most 31.
+    ///
+    /// `position` is the position of any leaf below the node. `right` is `None` if the tree has no
+    /// leaf below the right child yet.
+    pub fn parent(level: u8, position: u32, left: &Self, right: Option<&Self>) -> Self {
+        // Clear the low `level + 1` bits. At level 31 that is every bit, which one shift can't do.
+        let leftmost = position & (u32::MAX << level << 1);
+
+        let mut children = [0; 2 * HASH_LEN];
+        children[..HASH_LEN].copy_from_slice(&left.digest);
+        match right {
+            Some(right) => {
+                children[HASH_LEN..].copy_from_slice(&right.digest);
+                Self::hash(level, leftmost, &children)
+            }
+            None => Self::hash(level, leftmost, &children[..HASH_LEN]),
+        }
     }
 
     /// Returns the node with these bytes, without checking that they are a hash.
@@ -161,11 +174,12 @@ impl<P: RecoveryPool> Node<P> {
         self.digest
     }
 
-    /// Hashes `input` with the personalization that `kind` has in this pool's tree.
-    fn hash(kind: [u8; 4], input: &[u8]) -> Self {
+    /// Hashes `input` for the node in this `layer` whose leftmost leaf is at `position`.
+    fn hash(layer: u8, position: u32, input: &[u8]) -> Self {
         let mut personalization = [0; blake2s_simd::PERSONALBYTES];
-        personalization[..4].copy_from_slice(&P::TAG);
-        personalization[4..].copy_from_slice(&kind);
+        personalization[..3].copy_from_slice(&P::TAG);
+        personalization[3] = layer;
+        personalization[4..].copy_from_slice(&position.to_le_bytes());
 
         let digest = blake2s_simd::Params::new()
             .hash_length(HASH_LEN)
@@ -173,20 +187,6 @@ impl<P: RecoveryPool> Node<P> {
             .hash(input);
 
         Self::from_bytes(*digest.as_array())
-    }
-}
-
-impl<P: RecoveryPool> Hashable for Node<P> {
-    fn empty_leaf() -> Self {
-        Self::hash(*b"Empt", &[])
-    }
-
-    fn combine(level: Level, left: &Self, right: &Self) -> Self {
-        let mut children = [0; 2 * HASH_LEN];
-        children[..HASH_LEN].copy_from_slice(&left.digest);
-        children[HASH_LEN..].copy_from_slice(&right.digest);
-
-        Self::hash([b'N', b'o', b'd', level.into()], &children)
     }
 }
 
@@ -206,14 +206,91 @@ pub enum RecoveryTreeError {
 /// An error from decoding a recovery tree.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum RecoveryTreeDecodeError {
-    /// The input is not a note count followed by whole nodes, or it has nodes for an empty tree or
-    /// none for a tree with notes.
+    /// The input is not a note count followed by whole nodes.
     #[error("an encoded recovery tree has the wrong length: {0} bytes")]
     Length(usize),
 
-    /// The note count needs a different number of nodes, or is more than the tree can hold.
-    #[error("an encoded recovery tree is not a frontier: {0:?}")]
-    Frontier(FrontierError),
+    /// The note count is more than the tree can hold.
+    #[error("a recovery tree can't have {size} notes, it holds at most {capacity}")]
+    Capacity {
+        /// The number of notes.
+        size: u64,
+        /// The most notes that the tree can hold.
+        capacity: u64,
+    },
+
+    /// The note count needs a different number of hashes.
+    #[error("a recovery tree with {size} notes can't have {hashes} hashes")]
+    Hashes {
+        /// The number of notes.
+        size: u64,
+        /// The number of hashes.
+        hashes: usize,
+    },
+}
+
+/// The right edge of a tree that has notes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Frontier<P> {
+    /// The position of the last leaf.
+    position: u32,
+    /// The hash of the last leaf.
+    leaf: Node<P>,
+    /// The completed subtrees to the left of the last leaf, from the largest to the smallest. There
+    /// is one with `2^level` leaves for every bit `level` that is set in `position`.
+    subtrees: Vec<Node<P>>,
+}
+
+impl<P: RecoveryPool> Frontier<P> {
+    /// Returns the frontier of a tree with one leaf.
+    fn new(leaf: &P::Leaf) -> Self {
+        Self {
+            position: 0,
+            leaf: Node::leaf(0, leaf),
+            subtrees: Vec::new(),
+        }
+    }
+
+    /// Adds `leaf` after the last one. The caller checks that the tree has room for it.
+    fn append(&mut self, leaf: &P::Leaf) {
+        // The old last leaf is now to the left of the last one. It completes each subtree that it is
+        // the last leaf of, and the largest of them replaces the smaller ones.
+        let mut completed = self.leaf;
+        for level in 0..self.position.trailing_ones() {
+            let left = self
+                .subtrees
+                .pop()
+                .expect("there is a subtree for every bit that is set in the position");
+            // A `u32` has at most 32 trailing ones, so the level fits in a byte.
+            completed = Node::parent(level as u8, self.position, &left, Some(&completed));
+        }
+        self.subtrees.push(completed);
+
+        self.position += 1;
+        self.leaf = Node::leaf(self.position, leaf);
+    }
+
+    /// Returns the hash of the subtree with room for `2^height` leaves that holds the last leaf.
+    fn subtree(&self, height: u8) -> Node<P> {
+        let mut smallest_first = self.subtrees.iter().rev();
+
+        (0..height).fold(self.leaf, |node, level| {
+            if is_right_child(self.position, level) {
+                let left = smallest_first
+                    .next()
+                    .expect("there is a subtree for every bit that is set in the position");
+                Node::parent(level, self.position, left, Some(&node))
+            } else {
+                Node::parent(level, self.position, &node, None)
+            }
+        })
+    }
+}
+
+/// Returns whether the node at `level` above the leaf at `position` is a right child. Level 0 is the
+/// leaf itself.
+fn is_right_child(position: u32, level: u8) -> bool {
+    position >> level & 1 == 1
 }
 
 /// The recovery tree of the pool `P`, with room for `2^DEPTH` notes.
@@ -222,20 +299,22 @@ pub enum RecoveryTreeDecodeError {
 /// That is enough to append notes and to compute the root, but not to look up older notes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryTree<P: RecoveryPool, const DEPTH: u8> {
-    frontier: Frontier<Node<P>, DEPTH>,
+    /// The frontier, or `None` if the tree has no notes.
+    frontier: Option<Frontier<P>>,
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> Default for RecoveryTree<P, DEPTH> {
     fn default() -> Self {
-        Self {
-            frontier: Frontier::empty(),
-        }
+        Self { frontier: None }
     }
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     /// The most notes that this tree can hold.
-    pub const CAPACITY: u64 = 1 << DEPTH;
+    pub const CAPACITY: u64 = {
+        assert!(DEPTH <= 32, "a position has 32 bits");
+        1 << DEPTH
+    };
 
     /// Appends the notes that `block` creates in this pool, and returns how many there were.
     ///
@@ -266,10 +345,10 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
         }
 
         for leaf in leaves {
-            assert!(
-                self.frontier.append(Node::leaf(leaf)),
-                "every leaf fits because the free capacity was just checked"
-            );
+            match &mut self.frontier {
+                Some(frontier) => frontier.append(leaf),
+                None => self.frontier = Some(Frontier::new(leaf)),
+            }
         }
 
         Ok(added)
@@ -277,66 +356,97 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 
     /// Returns the number of notes in the tree.
     pub fn size(&self) -> u64 {
-        self.frontier.tree_size()
+        self.frontier
+            .as_ref()
+            .map_or(0, |frontier| u64::from(frontier.position) + 1)
     }
 
-    /// Computes the root of the tree.
-    pub fn root(&self) -> Node<P> {
-        self.frontier.root()
+    /// Computes the root of the tree. A tree without notes has none.
+    pub fn root(&self) -> Option<Node<P>> {
+        self.frontier
+            .as_ref()
+            .map(|frontier| frontier.subtree(DEPTH))
+    }
+
+    /// Returns the hash of the last leaf, and then the hashes of the completed subtrees to its left,
+    /// from the smallest to the largest. A tree without notes has none.
+    fn frontier_hashes(&self) -> Vec<[u8; HASH_LEN]> {
+        self.frontier
+            .iter()
+            .flat_map(|frontier| iter::once(&frontier.leaf).chain(frontier.subtrees.iter().rev()))
+            .map(|node| node.to_bytes())
+            .collect()
+    }
+
+    /// Returns the tree with `size` notes and these [`Self::frontier_hashes`].
+    ///
+    /// This checks the shape of the tree, not that its hashes came from the notes of a chain.
+    #[allow(clippy::unwrap_in_result)]
+    fn from_frontier_hashes(
+        size: u64,
+        hashes: &[[u8; HASH_LEN]],
+    ) -> Result<Self, RecoveryTreeDecodeError> {
+        if size > Self::CAPACITY {
+            return Err(RecoveryTreeDecodeError::Capacity {
+                size,
+                capacity: Self::CAPACITY,
+            });
+        }
+        let wrong_count = RecoveryTreeDecodeError::Hashes {
+            size,
+            hashes: hashes.len(),
+        };
+
+        let (last_position, leaf, subtrees) = match (size.checked_sub(1), hashes.split_first()) {
+            (None, None) => return Ok(Self::default()),
+            (Some(last_position), Some((leaf, subtrees))) => (last_position, leaf, subtrees),
+            _ => return Err(wrong_count),
+        };
+        let position = u32::try_from(last_position)
+            .expect("the last position is below the capacity, which is at most 2^32");
+        if u32::try_from(subtrees.len()) != Ok(position.count_ones()) {
+            return Err(wrong_count);
+        }
+
+        Ok(Self {
+            frontier: Some(Frontier {
+                position,
+                leaf: Node::from_bytes(*leaf),
+                subtrees: subtrees
+                    .iter()
+                    .rev()
+                    .copied()
+                    .map(Node::from_bytes)
+                    .collect(),
+            }),
+        })
     }
 
     /// Encodes the tree for storage.
     ///
-    /// The encoding is the number of notes as a little-endian `u64`. If there are any, the last
-    /// leaf follows, and then the complete subtrees to its left, from the smallest to the largest.
+    /// The encoding is the number of notes as a little-endian `u64`. If there are any, the hash of
+    /// the last leaf follows, and then the hashes of the completed subtrees to its left, from the
+    /// smallest to the largest.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = self.size().to_le_bytes().to_vec();
-        if let Some(frontier) = self.frontier.value() {
-            bytes.extend(frontier.leaf().digest);
-            for ommer in frontier.ommers() {
-                bytes.extend(ommer.digest);
-            }
-        }
+        bytes.extend(self.frontier_hashes().as_flattened());
         bytes
     }
 
     /// Decodes a tree that [`Self::to_bytes`] encoded.
     ///
-    /// This checks the shape of the tree. The caller must establish which pool and block
-    /// the bytes belong to. A changed hash or a count that needs the same number of hashes
-    /// can still describe a valid shape.
+    /// This checks the shape of the tree. The caller must establish which pool and block the
+    /// bytes belong to. A changed hash or a count that needs the same number of hashes can still
+    /// describe a valid shape.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RecoveryTreeDecodeError> {
         let wrong_length = || RecoveryTreeDecodeError::Length(bytes.len());
 
-        let (size, nodes) = bytes.split_first_chunk().ok_or_else(wrong_length)?;
-        let size = u64::from_le_bytes(*size);
-        let (nodes, remainder) = nodes.as_chunks::<HASH_LEN>();
+        let (size, hashes) = bytes.split_first_chunk().ok_or_else(wrong_length)?;
+        let (hashes, remainder) = hashes.as_chunks::<HASH_LEN>();
         if !remainder.is_empty() {
             return Err(wrong_length());
         }
 
-        let (last_position, leaf, ommers) = match (size.checked_sub(1), nodes.split_first()) {
-            (None, None) => return Ok(Self::default()),
-            (Some(last_position), Some((leaf, ommers))) => (last_position, leaf, ommers),
-            _ => return Err(wrong_length()),
-        };
-
-        // Check the borrowed slice before copying it. The position bounds the allocation
-        // even if the input contains arbitrarily many extra hashes.
-        let position = Position::from(last_position);
-        let expected_ommers = position.past_ommer_count();
-        if ommers.len() != usize::from(expected_ommers) {
-            return Err(RecoveryTreeDecodeError::Frontier(
-                FrontierError::PositionMismatch { expected_ommers },
-            ));
-        }
-
-        Frontier::from_parts(
-            position,
-            Node::from_bytes(*leaf),
-            ommers.iter().copied().map(Node::from_bytes).collect(),
-        )
-        .map(|frontier| Self { frontier })
-        .map_err(RecoveryTreeDecodeError::Frontier)
+        Self::from_frontier_hashes(u64::from_le_bytes(*size), hashes)
     }
 }

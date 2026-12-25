@@ -22,34 +22,54 @@ fn digest(hex: &str) -> [u8; HASH_LEN] {
         .expect("the vector is one hash")
 }
 
-/// Computes a root by hashing every level of the tree, with the personalizations written out.
-fn reference_root(tag: &[u8; 4], depth: u8, leaves: &[impl AsRef<[u8]>]) -> [u8; HASH_LEN] {
-    let hash = |kind: &[u8], input: &[u8]| -> [u8; HASH_LEN] {
-        *blake2s_simd::Params::new()
-            .personal(&[&tag[..], kind].concat())
-            .hash(input)
-            .as_array()
-    };
+/// Hashes with the personalization written out: the pool, the layer, and the position of the leftmost
+/// leaf below the node.
+fn reference_hash(tag: &[u8; 3], layer: u8, leftmost: usize, input: &[u8]) -> [u8; HASH_LEN] {
+    let leftmost = u32::try_from(leftmost).expect("a position fits in 32 bits");
+    *blake2s_simd::Params::new()
+        .personal(&[&tag[..], &[layer], &leftmost.to_le_bytes()].concat())
+        .hash(input)
+        .as_array()
+}
 
-    let mut empty = hash(b"Empt", &[]);
-    let mut nodes: Vec<_> = leaves
-        .iter()
-        .map(|leaf| hash(b"Leaf", leaf.as_ref()))
-        .collect();
+/// Computes every node of a tree that has leaves, by level. The last level only has the root.
+fn reference_levels(
+    tag: &[u8; 3],
+    depth: u8,
+    leaves: &[impl AsRef<[u8]>],
+) -> Vec<Vec<[u8; HASH_LEN]>> {
+    let leaves = leaves.iter().enumerate();
+    let mut levels: Vec<Vec<_>> = vec![leaves
+        .map(|(position, leaf)| reference_hash(tag, 0xff, position, leaf.as_ref()))
+        .collect()];
 
     for level in 0..depth {
-        let kind = [b'N', b'o', b'd', level];
-        nodes = nodes
+        let children = &levels[usize::from(level)];
+        let parents = children
             .chunks(2)
-            .map(|pair| {
-                let right = pair.get(1).unwrap_or(&empty);
-                hash(&kind, &[&pair[0][..], &right[..]].concat())
+            .enumerate()
+            // A node without a right child hashes its left child alone.
+            .map(|(index, pair)| {
+                reference_hash(tag, level, (2 * index) << level, pair.as_flattened())
             })
             .collect();
-        empty = hash(&kind, &[empty, empty].concat());
+        levels.push(parents);
     }
+    levels
+}
 
-    nodes.first().copied().unwrap_or(empty)
+/// Computes a root by hashing every level of the tree. An empty tree has none.
+fn reference_root(tag: &[u8; 3], depth: u8, leaves: &[impl AsRef<[u8]>]) -> Option<[u8; HASH_LEN]> {
+    reference_levels(tag, depth, leaves)
+        .last()
+        .and_then(|root| root.first().copied())
+}
+
+/// Returns the bytes of the root of `tree`.
+fn root_bytes<P: RecoveryPool, const DEPTH: u8>(
+    tree: &RecoveryTree<P, DEPTH>,
+) -> Option<[u8; HASH_LEN]> {
+    tree.root().map(Node::to_bytes)
 }
 
 /// The five leaves of the specification's vectors. Every byte of leaf `i` is `i`.
@@ -57,64 +77,222 @@ fn five_leaves<const LEN: usize>() -> [[u8; LEN]; 5] {
     [1, 2, 3, 4, 5].map(|byte| [byte; LEN])
 }
 
-/// Checks a tree against the specification's vectors.
-fn check_vectors<P: RecoveryPool, const DEPTH: u8>(
-    leaves: &[P::Leaf],
-    empty_leaf: &str,
-    empty_root: &str,
-    root: &str,
-) {
-    let mut tree = RecoveryTree::<P, DEPTH>::default();
-    assert_eq!(Node::<P>::empty_leaf().to_bytes(), digest(empty_leaf));
-    assert_eq!(tree.root().to_bytes(), digest(empty_root));
+/// Returns leaves that differ from each other. Each one repeats the 4 bytes of its position.
+fn numbered_leaves<const LEN: usize>(count: usize) -> Vec<[u8; LEN]> {
+    (0..count)
+        .map(|position| {
+            let position = u32::try_from(position).expect("the tests use few leaves");
+            std::array::from_fn(|index| position.to_le_bytes()[index % 4])
+        })
+        .collect()
+}
 
-    tree.append(leaves).expect("the leaves fit");
-    assert_eq!(tree.root().to_bytes(), digest(root));
+/// Checks a tree against vectors that were computed with Python's `hashlib`.
+///
+/// `roots` has the roots of trees with some numbers of [`numbered_leaves`]. `siblings` are the ones
+/// of the leaf at position 9 in the tree with 13 leaves. There are none above them. They check
+/// [`reference_levels`], which the other tests compare the trees with.
+fn check_vectors<P: RecoveryPool<Leaf = [u8; LEN]>, const DEPTH: u8, const LEN: usize>(
+    five_leaves: [[u8; LEN]; 5],
+    five_leaf_root: &str,
+    roots: [(usize, &str); 6],
+    siblings: [&str; 4],
+) {
+    let tree = |leaves: &[[u8; LEN]]| {
+        let mut tree = RecoveryTree::<P, DEPTH>::default();
+        tree.append(leaves).expect("the leaves fit");
+        tree
+    };
+    assert_eq!(tree(&[]).root(), None, "an empty tree has no root");
+    assert_eq!(
+        root_bytes(&tree(&five_leaves)),
+        Some(digest(five_leaf_root))
+    );
+    for (size, root) in roots {
+        let tree = tree(&numbered_leaves(size));
+        assert_eq!(root_bytes(&tree), Some(digest(root)), "{size} leaves");
+    }
+
+    let levels = reference_levels(&P::TAG, DEPTH, &numbered_leaves::<LEN>(13));
+    for (level, nodes) in levels.iter().take(usize::from(DEPTH)).enumerate() {
+        // The sibling of a node has its index with the lowest bit flipped.
+        let sibling = nodes.get((9 >> level) ^ 1).copied();
+        assert_eq!(
+            sibling,
+            siblings.get(level).copied().map(digest),
+            "level {level}"
+        );
+    }
 }
 
 #[test]
 fn sapling_matches_specification_vectors() {
-    check_vectors::<Sapling, CLOSED_POOL_DEPTH>(
-        &five_leaves(),
-        "d2383767e5ae86d57673471bf7ebf154b4b122b1c4786791979c64d057a66997",
-        "fd9acedd92e1a5837d02e6cd1747eb3b344ae7ba009c9c55519598502245a67d",
-        "07248ef38bc847654a00dcd1baef9c1dea77ac07a0328130e0860443e9e366a8",
+    check_vectors::<Sapling, CLOSED_POOL_DEPTH, _>(
+        five_leaves(),
+        "d77de3d6b1e7758929463f7815afbd44287453caf26320d418f17cc86704373c",
+        [
+            (
+                1,
+                "4377275f12d0bd99c0d7664712b8be483ad1b84df858cd18b91bae7e3855d285",
+            ),
+            (
+                2,
+                "db0500696605c3e077346660213bf5ae67b68c5a651ad6a44d3160d748b31bec",
+            ),
+            (
+                3,
+                "608f5e4c7c4ecea98e684bd41d57176ff06c937f4211edc77559cfbb0463dddc",
+            ),
+            (
+                5,
+                "201f88c51a91033b46f5c16c8690e6b93d9186577fc466d5e7c426fb064670b2",
+            ),
+            (
+                8,
+                "3f99a10b86ad6d3ca8c6acfe5f734dff669a9939141ea4b1322530201f22ec7e",
+            ),
+            (
+                13,
+                "0e78ee4ecdbf798aaf848a7c735fde1c1601ba4dd37cef1aca37e6adf9344f6d",
+            ),
+        ],
+        [
+            "f8c5a26c4d2613849f5f70ea79ddb5ce15a79174e862f0323c2228f4122e6fc6",
+            "e23e1f41360a6f6827b66440828060584d3790135efd5b4e4e295a66600c4018",
+            "24448ea4a79834e3074e61d245ef56a9e3da47bf0380d5c6ea6cc3d97d94a8a4",
+            "324689c83f6dbb2d74daa2c0c57de533da50e8af39fd73cfe1e46bdc5143a738",
+        ],
     );
 }
 
 #[test]
 fn orchard_matches_specification_vectors() {
-    check_vectors::<Orchard, CLOSED_POOL_DEPTH>(
-        &five_leaves(),
-        "2316c764dcce05c16fe333d819769eed9f5ee9c09fb6856f38ce70c07af1eb2c",
-        "8ea89b2f9b9659de1c540e3f4ca63663646d347922f9478de3ca0523c8397117",
-        "254521b173de6bfd9675ca03412f9a22f5a3ecde1c27e3d95754656e956cef54",
+    check_vectors::<Orchard, CLOSED_POOL_DEPTH, _>(
+        five_leaves(),
+        "926108b892d76e16af4a275b9f88b619b5f2e4353ff0810395f6c537aea7ef06",
+        [
+            (
+                1,
+                "2fdf2bb3a62c1ae9e593684c736c1fdd61224af26bdf6af3c9ce105dfdd6fbcc",
+            ),
+            (
+                2,
+                "8844c4e2aa2ca35bbcc0c3094ea0df75ad24b9e257c233911c16f440d1c4de42",
+            ),
+            (
+                3,
+                "5d89fb24faa175cf8e3ee6e0c7c1a2583428edc2f3363b2c0a57cdf83c21ef95",
+            ),
+            (
+                5,
+                "c02571f4ddefd8a7d0781fa4d2cacb7b345178e968e8481a05d1cfc1ae7af8f3",
+            ),
+            (
+                8,
+                "8c2ca6edcf613e187870b3a3994c924a66d4289fc8f5ea5887fb96288d02b804",
+            ),
+            (
+                13,
+                "ada3903b061e2c5f068776748a29c323f6182005253ee0b8ceba493a7fe01f0e",
+            ),
+        ],
+        [
+            "f15f9db8d1b9ce61ce5e6cbb6d18fa2c81c7299708f7daa581e2763101f5a720",
+            "8adef0456b719faf684ef02cb70d74a2a3e25624cbcd00df8a17b9c8092c996a",
+            "b7543825d9cca064877a08fd4edd008aad2ac625fb11684434ebacb07ead00fb",
+            "5a5532441919d69a961306ec7930e749fdc4a30575ccdca88a46a3db7546edfb",
+        ],
     );
 }
 
 #[test]
 fn ironwood_matches_specification_vectors() {
-    let empty_leaf = "85ea2dd1bbd917791b7b431dc34cc87755ec23feb0f2a340a1c32d30a1e8f79b";
-    let empty_root = "19c1e0a1e4c400958e0fb00d966678e4df13fb8b0fc1b1aad21245fa5ee3a0fc";
-
-    check_vectors::<Ironwood, IRONWOOD_DEPTH>(
-        &five_leaves(),
-        empty_leaf,
-        empty_root,
-        "2c02a45e458c422a410f18f81387da55d090b54054defc7aee239bc28db6f11f",
+    check_vectors::<Ironwood, IRONWOOD_DEPTH, _>(
+        five_leaves(),
+        "2c854a9ca9c163d34de2bbccff15f856c94268c28aa0d6d5b37327476ab8b7c0",
+        [
+            (
+                1,
+                "84ff9c378b2a0340c67b93225a2333139ea4c07b74a25e4a155b32363beda504",
+            ),
+            (
+                2,
+                "db0968fc1aeb90acfaac8c2354bb0cceedfa7470c707abc36984c7f7e55b23db",
+            ),
+            (
+                3,
+                "82e18b7a6f70276dc03454d80a2c152372bf109bb57b26fe543748223a815e82",
+            ),
+            (
+                5,
+                "ea6c0e05452d82bbb2511208bc20de1df1161d806a726c55d58cec67e8a9a29e",
+            ),
+            (
+                8,
+                "3bf7c3a616ca9d01ea8af04b75408b301f51213ad3810c5751a45e48ceea050e",
+            ),
+            (
+                13,
+                "d7b4ecf47efa4ac71d888832bf0462f097b74b6e34cf04b290c94522b7085268",
+            ),
+        ],
+        [
+            "3d5efbbd0371adbf4d99f949a77c7e9d760e508c79eda205e7197613c9faf901",
+            "1a6e225f13bc67830462a2654ee4b7e2b6ad0a008c4e8463e58946ae2d26c5ec",
+            "f085229aa0ea3e211e6c65094648bc4ec31c94f8b9a6620673c11903ac4f40d6",
+            "b14e9829ea1d93ff9453e0734ab0ab6032f06805e36c46647b4a1235e5e047ab",
+        ],
     );
+}
 
-    // The recovery circuit's own vector: one leaf that holds the bytes 0 to 63.
+/// Checks the hash of a leaf at position 5 whose bytes count up from 0, so that no two fields are equal.
+fn check_leaf_hash<P: RecoveryPool<Leaf = [u8; LEN]>, const LEN: usize>(expected: &str) {
+    let leaf = std::array::from_fn(|index| u8::try_from(index).expect("a leaf is short"));
+    assert_eq!(Node::<P>::leaf(5, &leaf).to_bytes(), digest(expected));
+}
+
+#[test]
+fn leaf_hashes_match_specification_vectors() {
+    check_leaf_hash::<Sapling, 116>(
+        "1133eee8f8781d1ed34a929c13046c44f0bcac9aa0194ea12aeebd7287a93403",
+    );
+    check_leaf_hash::<Orchard, 148>(
+        "cf23b49edc4051b9ca433bdbd662865c171e92747432e13721eea5961141f3ac",
+    );
+    check_leaf_hash::<Ironwood, 64>(
+        "e43c373ebdde30108d6affb20aa6c8506b95cffc5910038a6bc4bfc4e46acc01",
+    );
+}
+
+/// The vectors in the tests of the Ironwood recovery circuit, for one leaf with the bytes 0 to 63.
+#[test]
+fn ironwood_matches_circuit_vectors() {
     let leaf = std::array::from_fn(|index| u8::try_from(index).expect("the index is below 64"));
+
+    let high = Node::<Ironwood>::leaf(0x8123_4567, &leaf);
     assert_eq!(
-        Node::<Ironwood>::leaf(&leaf).to_bytes(),
-        digest("8f587669c6727ac1e4172ffb92f33d939f29b58b5b6eef894dc9dbceb035aa51"),
+        high.to_bytes(),
+        digest("8d0d497995654d74bc832d62c38c6101af3aa7f5dc918f4468c592dc64379635"),
     );
-    check_vectors::<Ironwood, IRONWOOD_DEPTH>(
-        &[leaf],
-        empty_leaf,
-        empty_root,
-        "cb5686c60a828ed647b6b3d00821bfb6acfcb81e59c861f1cf06296838b30b91",
+    // A leaf at an odd position is the right child of its parent.
+    let parent = Node::parent(
+        0,
+        0x8123_4567,
+        &Node::from_bytes([0; HASH_LEN]),
+        Some(&high),
+    );
+    assert_eq!(
+        parent.to_bytes(),
+        digest("a655ddc70a0b4d848960bd4e2b618af3c3c2297450df153d37f443d7b5fa19d0"),
+    );
+
+    let mut tree = IronwoodRecoveryTree::default();
+    tree.append(&[leaf]).expect("one leaf fits");
+    assert_eq!(
+        root_bytes(&tree),
+        Some(digest(
+            "f58016d850100e6615093218a04665b03ad44d835de1d1c48bf52dab22254be2"
+        )),
     );
 }
 
@@ -160,10 +338,7 @@ fn check_test_blocks<P, const DEPTH: u8>(
 
     assert!(expected.len() > 1, "the test blocks create several notes");
     assert_eq!(tree.size(), expected.len() as u64);
-    assert_eq!(
-        tree.root().to_bytes(),
-        reference_root(&P::TAG, DEPTH, &expected)
-    );
+    assert_eq!(root_bytes(&tree), reference_root(&P::TAG, DEPTH, &expected));
 }
 
 #[test]
@@ -187,6 +362,43 @@ fn sapling_leaves_match_serialized_outputs() {
     );
 }
 
+/// Returns the leaf of a serialized Action. `cv`, `nullifier`, `rk` and `cmx` take 32 bytes each, then
+/// come `ephemeralKey` and `encCiphertext`.
+fn orchard_leaf(action: &[u8]) -> Vec<u8> {
+    [&action[96..128], &action[32..64], &action[128..212]].concat()
+}
+
+/// An Orchard leaf has the commitment, the nullifier of the same Action, the ephemeral key and the
+/// start of the ciphertext, in this order.
+#[test]
+fn orchard_leaf_has_the_fields_of_its_action() {
+    let _init_guard = zakura_test::init();
+    let blocks: Vec<_> = test_blocks().collect();
+    let transactions = || blocks.iter().flat_map(|block| &block.transactions);
+    let actions: Vec<_> = transactions().flat_map(|tx| tx.orchard_actions()).collect();
+    let leaves: Vec<_> = transactions().flat_map(|tx| Orchard::leaves(tx)).collect();
+    assert_eq!(leaves.len(), actions.len());
+    assert!(actions.len() > 1, "no notes to test with");
+
+    for (index, (leaf, action)) in leaves.iter().zip(&actions).enumerate() {
+        assert_eq!(leaf.len(), 148);
+        assert_eq!(leaf[..32], action.cm_x.to_repr(), "commitment of {index}");
+        let nullifier = <[u8; 32]>::from(action.nullifier);
+        assert_eq!(leaf[32..64], nullifier, "nullifier of {index}");
+        let key = <[u8; 32]>::from(&action.ephemeral_key);
+        assert_eq!(leaf[64..96], key, "ephemeral key of {index}");
+        assert_eq!(
+            leaf[96..],
+            action.enc_ciphertext.0[..52],
+            "ciphertext of {index}"
+        );
+
+        // Otherwise the nullifier of another Action would pass.
+        let is_other = |other: &&&crate::orchard::Action| other.nullifier != action.nullifier;
+        assert_eq!(actions.iter().filter(is_other).count(), actions.len() - 1);
+    }
+}
+
 #[test]
 fn orchard_leaves_match_serialized_actions() {
     let _init_guard = zakura_test::init();
@@ -200,13 +412,28 @@ fn orchard_leaves_match_serialized_actions() {
                     let bytes = action
                         .zcash_serialize_to_vec()
                         .expect("serializing to a vector succeeds");
-                    // `cv`, `nullifier` and `rk` take 32 bytes each, then come `cmx`,
-                    // `ephemeralKey` and `encCiphertext`.
-                    bytes[96..212].to_vec()
+                    orchard_leaf(&bytes)
                 })
                 .collect()
         },
     );
+}
+
+/// Returns a transaction with these Orchard and Ironwood Actions. Both bundles have the same encoding.
+fn v6_transaction(
+    orchard_data: &crate::orchard::ShieldedData,
+    ironwood_data: &crate::orchard::ShieldedData,
+) -> Transaction {
+    Transaction::V6 {
+        network_upgrade: Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: crate::block::Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: Some(Box::new(orchard_data.clone())),
+        ironwood_shielded_data: Some(ironwood_data.clone()),
+    }
 }
 
 /// Mainnet block 3,428,143 had no Ironwood notes. The next block's two Actions
@@ -223,11 +450,12 @@ fn first_mainnet_ironwood_notes_match_the_recovery_root() {
 
     let mut tree = IronwoodRecoveryTree::default();
     assert_eq!(tree.append_block(&block), Ok(2));
-    // Computed independently with hashlib from the two serialized Actions and
-    // checked against Common's Ironwood recovery paths at both positions.
+    // Computed independently with hashlib from the two serialized Actions.
     assert_eq!(
-        tree.root().to_bytes(),
-        digest("4f4e7fe068d14af1e14fbdfa6bcf34c47f0687d2eb031b1cba153d103d065173")
+        root_bytes(&tree),
+        Some(digest(
+            "f7f5ba349f1b45aa55092766f4241971c9973d59a1f4b6f1ddcd0708c7bfaa72"
+        ))
     );
 }
 
@@ -245,17 +473,7 @@ fn ironwood_leaves_match_serialized_actions() {
     let ironwood_data = bundles.last().expect("a test vector has Orchard data");
     assert_ne!(orchard_data, ironwood_data, "the bundles are different");
 
-    // Ironwood bundles have the same encoding as Orchard bundles.
-    let transaction = Transaction::V6 {
-        network_upgrade: Nu6_3,
-        lock_time: LockTime::unlocked(),
-        expiry_height: crate::block::Height(1),
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        sapling_shielded_data: None,
-        orchard_shielded_data: Some(Box::new(orchard_data.clone())),
-        ironwood_shielded_data: Some(ironwood_data.clone()),
-    };
+    let transaction = v6_transaction(orchard_data, ironwood_data);
     let mut block = test_blocks().next().expect("there is a test block");
     block.transactions = vec![Arc::new(transaction.clone()), Arc::new(transaction)];
 
@@ -278,7 +496,7 @@ fn ironwood_leaves_match_serialized_actions() {
         .collect();
     let orchard_leaves: Vec<_> = serialized_actions(orchard_data)
         .iter()
-        .map(|bytes| bytes[96..212].to_vec())
+        .map(|bytes| orchard_leaf(bytes))
         .collect();
 
     let mut ironwood_tree = IronwoodRecoveryTree::default();
@@ -287,8 +505,8 @@ fn ironwood_leaves_match_serialized_actions() {
         Ok(ironwood_leaves.len() as u64)
     );
     assert_eq!(
-        ironwood_tree.root().to_bytes(),
-        reference_root(b"IRW1", IRONWOOD_DEPTH, &ironwood_leaves)
+        root_bytes(&ironwood_tree),
+        reference_root(b"IRW", IRONWOOD_DEPTH, &ironwood_leaves)
     );
 
     let mut orchard_tree = OrchardRecoveryTree::default();
@@ -297,9 +515,92 @@ fn ironwood_leaves_match_serialized_actions() {
         Ok(orchard_leaves.len() as u64)
     );
     assert_eq!(
-        orchard_tree.root().to_bytes(),
-        reference_root(b"STO1", CLOSED_POOL_DEPTH, &orchard_leaves)
+        root_bytes(&orchard_tree),
+        reference_root(b"STO", CLOSED_POOL_DEPTH, &orchard_leaves)
     );
+}
+
+/// Checks the root at sizes around each power of two, for leaves that are added one at a time, in one
+/// batch, and in two batches with the tree stored in between.
+fn check_sizes<P: RecoveryPool<Leaf = [u8; LEN]>, const DEPTH: u8, const LEN: usize>() {
+    let leaves = numbered_leaves::<LEN>(1 + (1 << 9));
+    let mut one_at_a_time = RecoveryTree::<P, DEPTH>::default();
+
+    for size in (0..=9).flat_map(|power| (1 << power) - 1..=(1 << power) + 1) {
+        let leaves = &leaves[..size];
+        let expected = reference_root(&P::TAG, DEPTH, leaves);
+
+        // The sizes around 1, 2 and 4 overlap.
+        let added = usize::try_from(one_at_a_time.size()).expect("the tree is small");
+        for leaf in leaves.iter().skip(added) {
+            one_at_a_time.append(&[*leaf]).expect("the leaves fit");
+        }
+        if size >= added {
+            assert_eq!(root_bytes(&one_at_a_time), expected, "{size} leaves");
+        }
+
+        for split in [0, size / 3, size / 2, size.saturating_sub(1), size] {
+            let (first, second) = leaves.split_at(split);
+            let mut tree = RecoveryTree::<P, DEPTH>::default();
+            tree.append(first).expect("the leaves fit");
+            assert_eq!(
+                root_bytes(&tree),
+                reference_root(&P::TAG, DEPTH, first),
+                "{split} leaves"
+            );
+            let mut tree = RecoveryTree::<P, DEPTH>::from_bytes(&tree.to_bytes())
+                .expect("a stored tree can be read");
+            tree.append(second).expect("the leaves fit");
+            assert_eq!(
+                root_bytes(&tree),
+                expected,
+                "{size} leaves, stored after {split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn roots_are_right_around_powers_of_two() {
+    check_sizes::<Sapling, CLOSED_POOL_DEPTH, SAPLING_LEAF_LEN>();
+    check_sizes::<Orchard, CLOSED_POOL_DEPTH, ORCHARD_LEAF_LEN>();
+    check_sizes::<Ironwood, IRONWOOD_DEPTH, IRONWOOD_LEAF_LEN>();
+}
+
+/// The last position of the deepest tree is a right child at every level.
+#[test]
+fn deepest_tree_can_be_filled() {
+    let capacity = IronwoodRecoveryTree::CAPACITY;
+    assert_eq!(capacity, 1 << 32);
+    let leaf = [1; IRONWOOD_LEAF_LEN];
+    let last = [2; IRONWOOD_LEAF_LEN];
+
+    // Every subtree except the last pair of leaves is complete.
+    let subtrees: Vec<_> = (1..=31).map(|level| [level; HASH_LEN]).collect();
+    let mut position = 0xffff_fffe_usize;
+    let mut left = vec![reference_hash(b"IRW", 0xff, position, &leaf)];
+    let hashes = [&left[..], &subtrees].concat();
+    let mut tree = IronwoodRecoveryTree::from_frontier_hashes(capacity - 1, &hashes)
+        .expect("one leaf is missing");
+    tree.append(&[last]).expect("the last leaf fits");
+
+    left.extend(subtrees);
+    let mut expected = reference_hash(b"IRW", 0xff, position + 1, &last);
+    for (level, left) in (0..).zip(&left) {
+        position &= usize::MAX << (level + 1);
+        expected = reference_hash(b"IRW", level, position, &[*left, expected].concat());
+    }
+    assert_eq!(position, 0);
+    assert_eq!(root_bytes(&tree), Some(expected));
+
+    assert_eq!(
+        tree.append(&[leaf]),
+        Err(RecoveryTreeError::Full {
+            size: capacity,
+            added: 1
+        })
+    );
+    assert_eq!(IronwoodRecoveryTree::from_bytes(&tree.to_bytes()), Ok(tree));
 }
 
 #[test]
@@ -318,8 +619,8 @@ fn full_tree_rejects_notes_and_stays_unchanged() {
 
     tree.append(&[leaf(3)]).expect("the fourth leaf fits");
     assert_eq!(
-        tree.root().to_bytes(),
-        reference_root(b"IRW1", 2, &[leaf(0), leaf(1), leaf(2), leaf(3)])
+        root_bytes(&tree),
+        reference_root(b"IRW", 2, &[leaf(0), leaf(1), leaf(2), leaf(3)])
     );
     assert_eq!(
         tree.append(&[leaf(4)]),
@@ -343,12 +644,12 @@ fn stored_bytes_have_a_fixed_order() {
     let mut tree = Tree::default();
     tree.append(&leaves).expect("the leaves fit");
 
-    let [first, second, third, last] = leaves.map(|leaf| Node::<Ironwood>::leaf(&leaf));
-    let first_pair = Node::combine(Level::from(0), &first, &second);
+    let leaf = |position| Node::<Ironwood>::leaf(position, &leaves[position as usize]);
+    let first_pair = Node::parent(0, 0, &leaf(0), Some(&leaf(1)));
     let expected = [
         &[4, 0, 0, 0, 0, 0, 0, 0][..],
-        &last.to_bytes(),
-        &third.to_bytes(),
+        &leaf(3).to_bytes(),
+        &leaf(2).to_bytes(),
         &first_pair.to_bytes(),
     ]
     .concat();
@@ -367,9 +668,10 @@ fn decoding_rejects_excess_hashes_before_allocating() {
         zakura_test::allocations::measure(|| IronwoodRecoveryTree::from_bytes(&bytes));
     assert_eq!(
         result,
-        Err(RecoveryTreeDecodeError::Frontier(
-            FrontierError::PositionMismatch { expected_ommers: 0 }
-        ))
+        Err(RecoveryTreeDecodeError::Hashes {
+            size: 1,
+            hashes: 32_769
+        })
     );
     assert_eq!(allocations.requests, 0);
 }
@@ -384,19 +686,13 @@ fn decoding_rejects_malformed_trees() {
     let bytes = tree.to_bytes();
     assert_eq!(Tree::from_bytes(&bytes), Ok(tree));
 
-    let wrong_node_count = |expected_ommers| {
-        Err(RecoveryTreeDecodeError::Frontier(
-            FrontierError::PositionMismatch { expected_ommers },
-        ))
-    };
+    let wrong_hash_count = |size, hashes| Err(RecoveryTreeDecodeError::Hashes { size, hashes });
 
     // Six notes need the last leaf and two complete subtrees, of four notes and of one.
-    let whole_nodes = [8 + HASH_LEN, 8 + 2 * HASH_LEN];
     for length in 0..bytes.len() {
-        let expected = if whole_nodes.contains(&length) {
-            wrong_node_count(2)
-        } else {
-            Err(RecoveryTreeDecodeError::Length(length))
+        let expected = match length.checked_sub(8) {
+            Some(hashes) if hashes % HASH_LEN == 0 => wrong_hash_count(6, hashes / HASH_LEN),
+            _ => Err(RecoveryTreeDecodeError::Length(length)),
         };
         assert_eq!(
             Tree::from_bytes(&bytes[..length]),
@@ -407,24 +703,21 @@ fn decoding_rejects_malformed_trees() {
 
     let mut extra_node = bytes.clone();
     extra_node.extend([0; HASH_LEN]);
-    assert_eq!(Tree::from_bytes(&extra_node), wrong_node_count(2));
+    assert_eq!(Tree::from_bytes(&extra_node), wrong_hash_count(6, 4));
 
     let mut empty_with_node = 0u64.to_le_bytes().to_vec();
     empty_with_node.extend([0; HASH_LEN]);
-    assert_eq!(
-        Tree::from_bytes(&empty_with_node),
-        Err(RecoveryTreeDecodeError::Length(empty_with_node.len()))
-    );
+    assert_eq!(Tree::from_bytes(&empty_with_node), wrong_hash_count(0, 1));
 
     let with_size = |size: u64| [&size.to_le_bytes()[..], &bytes[8..]].concat();
-    assert_eq!(
-        Tree::from_bytes(&with_size(18)),
-        Err(RecoveryTreeDecodeError::Frontier(
-            FrontierError::MaxDepthExceeded { depth: 5 }
-        )),
-        "18 notes need as many nodes as six, but don't fit in a tree of sixteen"
-    );
-    assert_eq!(Tree::from_bytes(&with_size(u64::MAX)), wrong_node_count(63));
+    assert_eq!(Tree::from_bytes(&with_size(8)), wrong_hash_count(8, 3));
+    // 18 notes need as many hashes as six, but don't fit in a tree of sixteen.
+    for size in [18, u64::MAX] {
+        assert_eq!(
+            Tree::from_bytes(&with_size(size)),
+            Err(RecoveryTreeDecodeError::Capacity { size, capacity: 16 })
+        );
+    }
 }
 
 proptest! {
@@ -444,9 +737,9 @@ proptest! {
             let leaves: Vec<_> = batch
                 .into_iter()
                 .map(|seed| {
-                    let mut leaf = [0; CIPHERTEXT_LEAF_LEN];
+                    let mut leaf = [0; SAPLING_LEAF_LEN];
                     leaf[..32].copy_from_slice(&seed);
-                    leaf[CIPHERTEXT_LEAF_LEN - 32..].copy_from_slice(&seed);
+                    leaf[SAPLING_LEAF_LEN - 32..].copy_from_slice(&seed);
                     leaf
                 })
                 .collect();
@@ -459,8 +752,8 @@ proptest! {
             tree = restored.expect("the tree was just compared");
 
             prop_assert_eq!(
-                tree.root().to_bytes(),
-                reference_root(b"STS1", CLOSED_POOL_DEPTH, &all_leaves)
+                root_bytes(&tree),
+                reference_root(b"STS", CLOSED_POOL_DEPTH, &all_leaves)
             );
         }
     }

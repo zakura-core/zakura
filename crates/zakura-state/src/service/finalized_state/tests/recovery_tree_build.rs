@@ -490,6 +490,37 @@ fn missing_block_stops_the_build() {
     ));
 }
 
+/// A failure in a later range cannot obscure the first unavailable height.
+#[test]
+fn replay_reports_failures_in_chain_order() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::generate();
+    let db = fixture.db();
+    super::static_file::plant_tx_by_loc_row(
+        &db,
+        TransactionLocation::from_index(Height(12), 1),
+        crate::service::finalized_state::RawBytes::new_raw_bytes(vec![0xff; 8]),
+    );
+    let build = || {
+        RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL)
+            .expect("the pools are active")
+            .build_to(fixture.tip())
+    };
+    assert!(matches!(
+        build(),
+        Err(RecoveryTreeBuildError::InvalidTransaction {
+            height: Height(12),
+            index: 1,
+            ..
+        })
+    ));
+    fixture.delete_transaction(Height(6), 0);
+    assert!(matches!(
+        build(),
+        Err(RecoveryTreeBuildError::MissingBlockBody(Height(6)))
+    ));
+}
+
 /// A block with only some of its transactions stops the build, whichever ones are missing.
 #[test]
 fn incomplete_block_stops_the_build() {

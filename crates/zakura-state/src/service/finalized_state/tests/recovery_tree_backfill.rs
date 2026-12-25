@@ -321,7 +321,7 @@ fn a_missing_block_stops_the_tree_but_not_the_chain() {
     }
 }
 
-/// Reading a damaged transaction panics. That ends the tree, but nothing else.
+/// A damaged transaction stops the tree without committing the damaged batch.
 #[test]
 fn a_damaged_block_stops_the_tree_and_pruning_goes_on() {
     let _init_guard = zakura_test::init();

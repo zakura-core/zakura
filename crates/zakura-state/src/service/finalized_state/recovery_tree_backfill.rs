@@ -24,7 +24,7 @@ use crate::{
         zakura_db::recovery_tree::{
             log_stopped_ironwood_recovery_tree, IronwoodRecoveryTreeUpdate, RecoveryTreeOwner,
         },
-        ZakuraDb,
+        RecoveryTreeBuildError, ZakuraDb,
     },
     BoxError,
 };
@@ -182,7 +182,11 @@ impl Backfill {
         let result = update.add_stored_blocks_before(Height(end));
         let next = update.next_height();
         update.finish();
-        // If a block is missing, keep the blocks before it.
+        // A corrupt transaction invalidates the pending write, as a damaged database
+        // row does. For missing blocks, keep the complete prefix before the gap.
+        if let Err(error @ RecoveryTreeBuildError::InvalidTransaction { .. }) = result {
+            return Err(error.into());
+        }
         self.db.write_batch(batch)?;
         self.db.report_ironwood_recovery_tree();
         result?;

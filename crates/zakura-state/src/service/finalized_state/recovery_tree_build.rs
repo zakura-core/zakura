@@ -76,6 +76,18 @@ pub enum RecoveryTreeBuildError {
     #[error("block {} has missing transactions, so no later root can be computed", .0 .0)]
     MissingBlockBody(Height),
 
+    /// A stored transaction could not be decoded.
+    #[error("can't decode transaction {index} in block {}", height.0)]
+    InvalidTransaction {
+        /// The block containing the transaction.
+        height: Height,
+        /// Zero-based position within that block.
+        index: usize,
+        /// The failed encoding check.
+        #[source]
+        source: zakura_chain::serialization::SerializationError,
+    },
+
     /// The database could not say how many transactions a block has.
     ///
     /// This can happen in a long read-only scan next to a running node, because the node replaces
@@ -680,10 +692,14 @@ pub(super) fn replay_blocks(
             .map(|block| {
                 let (height, transactions) = block?;
                 let mut leaves = RecoveryLeaves::default();
-                for transaction in transactions {
+                for (index, transaction) in transactions.into_iter().enumerate() {
                     leaves
                         .read_transaction(transaction.raw_bytes(), pools)
-                        .expect("stored transactions must match their serialized format");
+                        .map_err(|source| RecoveryTreeBuildError::InvalidTransaction {
+                            height,
+                            index,
+                            source,
+                        })?;
                 }
                 Ok::<_, RecoveryTreeBuildError>((height, leaves))
             })

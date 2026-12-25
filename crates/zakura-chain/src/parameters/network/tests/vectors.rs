@@ -819,6 +819,32 @@ fn check_configured_network_name() {
     );
 }
 
+/// Checks that configured testnets can't use a reserved name in another case, since a network's
+/// state directory is its lowercase name.
+#[test]
+fn check_reserved_network_names_in_any_case() {
+    let public_networks = [
+        Network::Mainnet,
+        Network::new_default_testnet(),
+        Network::new_regtest(RegtestParameters::default()),
+    ];
+    let public_directory_names = public_networks.iter().map(Network::lowercase_name);
+    let case_variants = RESERVED_NETWORK_NAMES
+        .iter()
+        .flat_map(|name| [name.to_ascii_lowercase(), name.to_ascii_uppercase()]);
+
+    for network_name in public_directory_names.chain(case_variants) {
+        let err = testnet::Parameters::build()
+            .with_network_name(&network_name)
+            .expect_err("should fail when using a reserved network name in another case");
+
+        assert!(
+            matches!(err, ParametersBuilderError::ReservedNetworkName { .. }),
+            "unexpected error for {network_name}: {err:?}"
+        );
+    }
+}
+
 /// Checks that configured testnet names are validated and used correctly.
 #[test]
 fn check_network_name() {

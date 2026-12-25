@@ -524,6 +524,29 @@ fn ironwood_alone_shares_its_tree_across_blocks_without_notes() {
     }
 }
 
+#[test]
+fn competing_chains_share_the_finalized_tree_after_catch_up() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_past_recovery_activation();
+    let mut forks = Forks::on_blocks_without_trees(&chain.state.network(), &chain.blocks[..21]);
+    forks.grow();
+    forks.assert_no_chain_has_trees();
+    forks.finalize();
+    forks.assert_all_trees_match_blocks();
+
+    let parents: Vec<_> = forks
+        .non_finalized
+        .chain_iter()
+        .map(|chain| {
+            Ironwood::chain_trees(chain)
+                .tree(forks.finalized_tip())
+                .expect("each fork has the finalized parent tree")
+        })
+        .collect();
+    assert_eq!(parents.len(), 2);
+    assert!(Arc::ptr_eq(parents[0], parents[1]));
+}
+
 /// Chains that were created while the finalized trees lacked blocks get their trees once those have
 /// caught up.
 #[test]

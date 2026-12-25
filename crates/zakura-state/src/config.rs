@@ -255,13 +255,21 @@ pub struct Config {
     pub debug_skip_non_finalized_state_backup_task: bool,
 }
 
-fn gen_temp_path(prefix: &str) -> PathBuf {
-    zakura_chain::common::TempDir::new_in(std::env::temp_dir(), prefix)
-        .expect("temporary directory is created successfully")
-        .keep()
-}
-
 impl Config {
+    /// Reserve a private directory until the open database takes over cleanup.
+    pub(crate) fn temporary_db_dir(
+        db_kind: &str,
+        major_version: u64,
+        network: &Network,
+    ) -> zakura_chain::common::TempDir {
+        let net_dir = network.lowercase_name();
+        zakura_chain::common::TempDir::new_in(
+            std::env::temp_dir(),
+            format!("zebra-{db_kind}-v{major_version}-{net_dir}-"),
+        )
+        .expect("temporary directory is created successfully")
+    }
+
     /// Whether this configuration stops optional transparent index updates.
     pub(crate) fn skips_transparent_indexes(&self) -> bool {
         self.pruning_config().is_some() && self.checkpoint_sync
@@ -269,6 +277,8 @@ impl Config {
 
     /// Returns the path for the database, based on the kind, major version and network.
     /// Each incompatible database format or network gets its own unique path.
+    /// For ephemeral configs each call creates a new directory owned by the caller.
+    /// Use the open database's path to access an existing temporary database.
     pub fn db_path(
         &self,
         db_kind: impl AsRef<str>,
@@ -276,16 +286,13 @@ impl Config {
         network: &Network,
     ) -> PathBuf {
         let db_kind = db_kind.as_ref();
-        let major_version = format!("v{major_version}");
-        let net_dir = network.lowercase_name();
-
         if self.ephemeral {
-            gen_temp_path(&format!("zebra-{db_kind}-{major_version}-{net_dir}-"))
+            Self::temporary_db_dir(db_kind, major_version, network).keep()
         } else {
             self.cache_dir
                 .join(db_kind)
-                .join(major_version)
-                .join(net_dir)
+                .join(format!("v{major_version}"))
+                .join(network.lowercase_name())
         }
     }
 
@@ -1129,8 +1136,12 @@ pub fn database_format_version_on_disk(
     major_version: u64,
     network: &Network,
 ) -> Result<Option<Version>, BoxError> {
-    let version_path = config.version_file_path(&db_kind, major_version, network);
+    // Each ephemeral open starts fresh. Only the open handle knows its directory.
+    if config.ephemeral {
+        return Ok(None);
+    }
     let db_path = config.db_path(db_kind, major_version, network);
+    let version_path = db_path.join(DATABASE_FORMAT_VERSION_FILE_NAME);
 
     database_format_version_at_path(&version_path, &db_path, major_version)
 }
@@ -1237,10 +1248,25 @@ pub(crate) mod hidden {
         changed_version: &Version,
         network: &Network,
     ) -> Result<(), BoxError> {
+        if config.ephemeral {
+            return Err(
+                "a temporary database version must be written through its open handle".into(),
+            );
+        }
+        write_database_format_version_at_path(
+            &config.version_file_path(db_kind, major_version_in_code, network),
+            changed_version,
+        )
+    }
+
+    pub(crate) fn write_database_format_version_at_path(
+        version_path: &Path,
+        changed_version: &Version,
+    ) -> Result<(), BoxError> {
         // Write the version file atomically so the cache is not corrupted if Zebra shuts down or
         // crashes.
         atomic_write(
-            config.version_file_path(db_kind, major_version_in_code, network),
+            version_path.to_owned(),
             changed_version.to_string().as_bytes(),
         )??;
 

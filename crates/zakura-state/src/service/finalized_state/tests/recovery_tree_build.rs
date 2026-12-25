@@ -26,6 +26,7 @@ use crate::{
         disk_db::WriteDisk,
         recovery_tree_build::stored_blocks,
         vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
+        zakura_db::static_file::STATIC_FILE_MOVE_THRESHOLD,
         DiskWriteBatch, FinalizedState, RecoveryPathReport, RecoveryTreeBuildError,
         RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot, ZakuraDb,
     },
@@ -251,6 +252,48 @@ fn builds_every_pool_from_stored_blocks() {
         assert!(report.notes > 0, "no {} notes to test with", report.pool);
         assert!(report.notes_checked);
         assert_eq!(report.notes_added, report.notes);
+    }
+}
+
+/// A single scan across the archive boundary must give each pool exactly the leaves it
+/// would have seen on its own, including when a block contains several transactions.
+#[test]
+fn shared_replay_crosses_from_static_files_to_live_rows() {
+    let _init_guard = zakura_test::init();
+    let boundary = Height(STATIC_FILE_MOVE_THRESHOLD);
+    let chain = Fixture::with_ironwood_notes(&[2, 0, 1, 3].repeat(12));
+    let mut fixture = Fixture {
+        state: FinalizedState::new(&Config::ephemeral(), &all_pools_network())
+            .expect("opening a new database succeeds"),
+        blocks: Vec::new(),
+    };
+    for block in chain.blocks {
+        fixture.commit(block);
+        // Finish the first move before committing the remaining blocks.
+        if fixture.tip() == boundary {
+            fixture.state.static_file_mover.wait();
+        }
+    }
+    fixture.state.static_file_mover.wait();
+    assert_eq!(fixture.db().static_file_transactions_tip(), Some(boundary));
+    assert!(fixture.tip() > boundary);
+
+    let reports = fixture
+        .build(fixture.tip())
+        .reports()
+        .expect("counts match");
+    assert_eq!(
+        sizes_and_roots(&reports),
+        trees_from_blocks(&fixture.blocks)
+    );
+    for report in reports {
+        let separate = RecoveryTreeBuilder::new(fixture.db(), &[report.pool])
+            .expect("the pool is active")
+            .build_to(fixture.tip())
+            .expect("all blocks are available")
+            .reports()
+            .expect("counts match");
+        assert_eq!(sizes_and_roots(&separate), [(report.notes, report.root)]);
     }
 }
 

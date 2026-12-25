@@ -271,6 +271,26 @@ fn leaf_hashes_match_specification_vectors() {
     );
 }
 
+/// The subtree with the last leaf has the last hash of its level.
+#[test]
+fn last_subtree_matches_the_full_tree() {
+    let mut tree = IronwoodRecoveryTree::default();
+    assert_eq!(tree.last_subtree_root(0), None, "there is no last leaf");
+
+    let leaves = numbered_leaves(40);
+    for (index, leaf) in leaves.iter().enumerate() {
+        tree.append(slice::from_ref(leaf)).expect("one leaf fits");
+        let levels = reference_levels(&Ironwood::TAG, IRONWOOD_DEPTH, &leaves[..=index]);
+        for (level, hashes) in (0..).zip(&levels) {
+            assert_eq!(
+                tree.last_subtree_root(level).map(Node::to_bytes),
+                hashes.last().copied(),
+                "level {level} of a tree whose last leaf is at position {index}"
+            );
+        }
+    }
+}
+
 /// The vectors in the tests of the Ironwood recovery circuit, for one leaf with the bytes 0 to 63.
 #[test]
 fn ironwood_matches_circuit_vectors() {

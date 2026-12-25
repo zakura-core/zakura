@@ -131,8 +131,9 @@ pub use header_chain::{
 #[cfg(any(test, feature = "header-fuzz"))]
 pub use header_chain::{replay_recovery_rows_bytes, RecoveryRowsReplaySummary};
 pub use recovery_tree_build::{
-    RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder, RecoveryTreeReport,
-    RecoveryTreeSnapshot, SavedRecoveryTree,
+    RecoveryPathReport, RecoverySectionLevel, RecoverySectionLevelError, RecoverySectionRoot,
+    RecoveryTreeBuildError, RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot,
+    SavedRecoveryTree,
 };
 pub use recovery_tree_stored_blocks::RecoveryTreeBlockError;
 pub use shielded_pool_freeze::StoredChainFreezeError;

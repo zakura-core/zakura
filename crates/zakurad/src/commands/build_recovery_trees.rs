@@ -2,7 +2,8 @@
 //!
 //! See `docs/design/pq-recovery-trees.md` for what the trees are for. The command opens the state
 //! database read-only, so it can run next to a node. It prints its results as JSON, and then the
-//! values that a release can hardcode, as Rust constants on stderr.
+//! values that a release can hardcode, as Rust constants on stderr. It can also write the section roots
+//! file that wallets read.
 
 use std::{
     fs, io,
@@ -22,13 +23,16 @@ use zakura_chain::{
     shielded_pool::ShieldedPool,
 };
 use zakura_state::{
-    PruningConfig, RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder,
-    RecoveryTreeReport, StorageMode, ZakuraDb,
+    PruningConfig, RecoveryPathReport, RecoverySectionLevel, RecoveryTreeBuildError,
+    RecoveryTreeBuilder, RecoveryTreeReport, StorageMode, ZakuraDb,
 };
 
 use crate::config::ZakuradConfig;
 
 mod constants;
+mod section_roots;
+
+use section_roots::SectionRootsTarget;
 
 /// Build the post-quantum recovery trees from the blocks in an existing state database
 ///
@@ -73,6 +77,15 @@ pub struct BuildRecoveryTreesCmd {
         help = "number of blocks between progress reports and saves"
     )]
     save_every: NonZeroU32,
+
+    /// The file to write the root of every section of 65,536 notes to, for wallets. A snapshot that was
+    /// made without this option can't be continued with it.
+    #[clap(
+        long,
+        value_name = "FILE",
+        help = "also write the root of every 65,536-note section to this file"
+    )]
+    section_roots: Option<PathBuf>,
 
     /// The note whose leaf and Merkle path to print.
     #[clap(
@@ -135,6 +148,14 @@ impl From<RecoveryTreeReport> for TreeOutput {
     }
 }
 
+/// What a build found, for the command to print and write.
+struct Results {
+    output: Output,
+    values: HardcodedRecoveryTrees,
+    /// The contents of the section roots file, and where they go, if they were asked for.
+    section_roots: Option<(SectionRootsTarget, Vec<u8>)>,
+}
+
 impl BuildRecoveryTreesCmd {
     /// `build-recovery-trees` sub-command entrypoint.
     #[allow(clippy::print_stdout, clippy::print_stderr)]
@@ -142,10 +163,14 @@ impl BuildRecoveryTreesCmd {
         let network = self.network.as_ref().unwrap_or(&config.network.network);
         self.open_state(config.mirrored_state_config(), network)
             .and_then(|db| self.build(db, sapling_freeze(config, network)?))
-            .and_then(|(output, values)| {
-                println!("{}", serde_json::to_string_pretty(&output)?);
-                eprintln!("constants:\n{}", constants::rust_source(&values));
-                Ok(())
+            .and_then(|results| {
+                println!("{}", serde_json::to_string_pretty(&results.output)?);
+                eprintln!("constants:\n{}", constants::rust_source(&results.values));
+                // This comes last, so that a failed write does not lose the other results.
+                match results.section_roots {
+                    Some((target, contents)) => target.write(&contents),
+                    None => Ok(()),
+                }
             })
             .inspect_err(|error| eprintln!("Failed to build recovery trees: {error:#}"))
     }
@@ -176,22 +201,29 @@ impl BuildRecoveryTreesCmd {
 
     /// Builds the trees, saving progress on the way.
     #[allow(clippy::print_stderr)]
-    fn build(
-        &self,
-        db: ZakuraDb,
-        sapling_freeze: Option<Height>,
-    ) -> Result<(Output, HardcodedRecoveryTrees)> {
+    fn build(&self, db: ZakuraDb, sapling_freeze: Option<Height>) -> Result<Results> {
         let start = Instant::now();
         let tip = db
             .finalized_tip_height()
             .ok_or(RecoveryTreeBuildError::EmptyDatabase)?;
         let to = self.to.map_or(tip, Height);
+        // A build can take hours, so refuse a bad path before it.
+        let section_roots = self
+            .section_roots
+            .as_ref()
+            .map(|path| SectionRootsTarget::check(path, self.snapshot.as_deref()))
+            .transpose()?;
 
         let network = db.network();
         let mut builder = self.start(db, sapling_freeze)?;
         let first = builder.next_height();
         if let Some((pool, position)) = self.witness {
             builder.follow_note(pool, position)?;
+        }
+        if section_roots.is_some() {
+            builder
+                .record_section_roots(RecoverySectionLevel::PRODUCTION)
+                .wrap_err("can't write section roots for this build")?;
         }
 
         let builder = builder.build_with_saves(to, self.save_every, |builder| {
@@ -215,6 +247,7 @@ impl BuildRecoveryTreesCmd {
         let snapshot = builder
             .snapshot()?
             .ok_or_else(|| eyre!("the block at height {} is not in the database", to.0))?;
+        let section_roots = section_roots.zip(builder.section_roots_file()?);
 
         let output = Output {
             network: snapshot.network,
@@ -253,7 +286,11 @@ impl BuildRecoveryTreesCmd {
         for note in sapling_note.into_iter().chain(ironwood_note) {
             eprintln!("{note}");
         }
-        Ok((output, values))
+        Ok(Results {
+            output,
+            values,
+            section_roots,
+        })
     }
 
     /// Continues from the snapshot file if there is one, or starts empty trees.
@@ -292,11 +329,15 @@ impl BuildRecoveryTreesCmd {
         };
         // A bare file name has an empty parent, which can't be created as a directory.
         let path = std::path::absolute(path).wrap_err("the snapshot path is invalid")?;
-        atomic_write(path, &serde_json::to_vec_pretty(&snapshot)?)
-            .and_then(|moved| moved)
-            .wrap_err("can't save the snapshot")?;
-        Ok(())
+        replace_file(path, &serde_json::to_vec_pretty(&snapshot)?)
+            .wrap_err("can't save the snapshot")
     }
+}
+
+/// Writes `contents` to the file at this absolute path. An interrupted write leaves the old file.
+fn replace_file(path: PathBuf, contents: &[u8]) -> Result<()> {
+    atomic_write(path, contents).and_then(|moved| moved)?;
+    Ok(())
 }
 
 /// Returns the height at which the Sapling pool is frozen on `network`, if there is one.

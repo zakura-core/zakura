@@ -447,7 +447,7 @@ constants. The command is only in builds with the `debug-commands` feature. It s
 the freeze height in the consensus configuration, and the Orchard tree before the activation height of
 recovery. If it can't print a final Sapling root, or if there is no Ironwood frontier because recovery is active
 by then, it says why. It also warns if the freeze is not final yet. It can save its progress in a file of its
-own, which no node reads.
+own, which no node reads. It can also write a file for wallets (section 5.5).
 
 The network can replace a freeze height that it did not enforce, and the chain then goes on with Sapling spends
 or outputs. So the command prints a Sapling root only if no stored block from the freeze height to the height at
@@ -536,6 +536,67 @@ A computed tree that can be read but not decoded counts as missing. So **the nod
 it is hardcoded, until a recompute finds the difference again. The node logs a warning when it starts with such a
 tree.
 
+### 5.6 Section roots for wallets
+
+The hash of the recovery trees differs from the one of the original trees, so a wallet needs a new path for
+each of its notes. It does not need the whole tree for that. A **section** is a run of 65,536 notes: section
+`k` holds the positions from `65,536 * k` to `65,536 * k + 65,535`. Its root is the node above all of those
+leaves: the output of the hash with layer 15 at position `65,536 * k`. The wallet can compute the lower
+16 siblings of a path from the leaves of the section that holds its note, and the upper ones from the roots of
+all sections and the notes after them. A wallet that downloads only the sections of its own notes shows the
+server which sections those are, and so about when it received the notes.
+
+`zakurad build-recovery-trees --section-roots <file>` writes those roots. **A node never reads this file.** It
+is for wallets only, and nothing in consensus depends on it. All integers are little-endian, and nothing
+follows the last pool:
+
+| Bytes | Field |
+| --- | --- |
+| 4 | `ZRSR`, in ASCII |
+| 1 | version of the format: 1 |
+| 1 | length of the network name, from 1 to 64 |
+| that length | name of the network in UTF-8, as the node prints it: `Mainnet`, `Testnet`, `Regtest` or a configured name |
+| 1 | section level: 16. This counts the levels above the leaves, so it is one more than the layer of a section root. A section has room for 2 to the power of this many notes |
+| 1 | number of pools |
+
+Then for each pool, in the order Sapling, Orchard, Ironwood. A pool without notes is left out, so the file can
+have no pool at all:
+
+| Bytes | Field |
+| --- | --- |
+| 1 | `S` for Sapling, `O` for Orchard or `I` for Ironwood, in ASCII |
+| 4 | height of the last block that the tree holds |
+| 32 | hash of that block, in the byte order of the block header, which is the reverse of what explorers show |
+| 8 | number of notes in the tree |
+| 32 | root of the tree |
+| 4 | number of sections: the number of notes divided by the size of a section, rounded up |
+| 36 for each section | root of the section (32), then its end height (4) |
+
+The last section can have room for more notes. Its root follows the rule for nodes without a right child, like
+every other node. The **end height** of a full section is the height of the block with its last note. The one of
+a section with room is the height of the last block that the tree holds, even if that block has no note. The
+next section can start in the block where the previous one ends, and one block can end several sections. So end
+heights never decrease, but they can repeat.
+
+The file is not signed, and no block commits to it. **A wallet must check it** before it uses a root:
+
+- The format, version, network and section level are the expected ones, and the numbers of notes and sections
+  fit each other and the tree.
+- The last block, the number of notes and the root of the tree are the ones of a tree that the wallet already
+  trusts, such as a value in section 5.2 for the same block.
+- The section roots hash to that root.
+
+The file does not say which tree construction it has (section 2). These checks refuse a file with another one,
+because its root is not the trusted one.
+
+The tree does not commit to the end heights. A wrong one makes the wallet read the wrong blocks. So the wallet
+must also compare the root of each section that it rebuilds from blocks with the one in the file.
+
+With `--snapshot`, the command saves the section roots that it has so far together with the trees. It refuses to
+write section roots for a snapshot that was made without them, because the older ones can't be computed from the
+trees. It can't notice every wrong end height in a snapshot that someone changed, so the snapshot must come
+from a trusted place.
+
 ## 6. Test vectors
 
 These were computed with Python's `hashlib`, independently of the Rust implementations.
@@ -582,6 +643,15 @@ In the trees below, each leaf repeats the 4 little-endian bytes of its position,
 | Sapling | 5 | `b96cb6389213991b796ec9da97f87f961c7bc849e868c0dc9657605aa71faf6d` |
 | Sapling | 8 | `6c55490f8133e4f7152f587b78b75efae1ee4ea2df1092cbedaeaa460687b7a2` |
 | Sapling | 13 | `b16f3f8fe1fafe2ab55730cb7c3a670f78e2682da55bd51642d2ec4180b17625` |
+
+An Ironwood tree with 65,537 of those leaves has two sections. The second one only has the leaf at position
+65,536.
+
+| Value | Digest |
+| --- | --- |
+| root of section 0 | `053f379a457d5b1a1652cff4e1b5d118c217e21ce9da1c7ffb511abeeeb7478a` |
+| root of section 1 | `3a506d1a4f71bbda822d4c54f63d27fc4a9a9f1ebcf3558115c5db5f5d12f44b` |
+| root of the tree | `2d8498e4a343daf2f0f932436584f516b2de0df5580b2ba0a1531a586b3146d8` |
 
 The path of the leaf at position 9 in the trees with 13 leaves has these siblings. It has none from level 4 on.
 

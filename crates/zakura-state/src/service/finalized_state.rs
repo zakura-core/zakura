@@ -87,6 +87,7 @@ pub(super) mod header_chain;
 mod recovery_tree_blocks;
 mod recovery_tree_build;
 mod recovery_tree_recompute;
+mod recovery_tree_replay;
 mod recovery_tree_stored_blocks;
 mod shielded_pool_freeze;
 pub(crate) mod static_file;

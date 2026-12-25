@@ -90,6 +90,25 @@ fn opaque_payload_vectors_round_trip_and_match_known_digests() {
     assert_known_answers(OPAQUE_PAYLOAD_VECTORS);
 }
 
+/// The first vector in each set has the same two Ironwood commitments and
+/// nullifiers alongside a separate Orchard bundle. Payloads do not enter the tree.
+#[test]
+fn ironwood_recovery_root_matches_across_v7_payload_variants() {
+    use crate::recovery_tree::{Ironwood, IronwoodRecoveryTree, RecoveryPool};
+
+    for vector in [&TEST_VECTORS[0], &OPAQUE_PAYLOAD_VECTORS[0]] {
+        let tx = vector_transaction(&hex::decode(vector.tx).expect("vectors are hex"));
+        let leaves: Vec<_> = Ironwood::leaves(&tx).collect();
+        let mut tree = IronwoodRecoveryTree::default();
+        assert_eq!(tree.append(&leaves), Ok(2));
+        // Computed with hashlib from the commitment and nullifier bytes in each Action.
+        assert_eq!(
+            tree.root().map(|root| hex32(root.to_bytes())).as_deref(),
+            Some("e634e9af52eee8c4a04049bbf729f5c0e9e395ab42c28d63fc28c03fd33d68b7")
+        );
+    }
+}
+
 #[test]
 fn block_auth_root_commits_to_a_v7_transparent_spend() {
     // A coinbase without authorizing data followed by a transaction with transparent inputs.

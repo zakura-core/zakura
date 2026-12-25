@@ -395,8 +395,9 @@ smallest to the largest.
 - **Sapling:** the RPC returns the final root for the last block of the tree and every later one, but only once
   that block is final, and only if the node has a hardcoded root that it can use. No release has one yet.
 
-A wallet with a Sapling or Orchard note must append every leaf from the start of the pool. It can compare the
-root that it gets with the final one.
+From this RPC alone, a wallet with a Sapling or Orchard note must append every leaf from the start of the pool.
+It can compare the root that it gets with the final one. With the section roots of the pool (section 5.6), the
+leaves of one section are enough.
 
 ### 5.2 Hardcoded values
 

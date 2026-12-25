@@ -330,7 +330,7 @@ fn hostile_offsets_are_rejected_without_large_allocations() {
 
     let reopened = open(dir.path(), 1_000);
     assert!(matches!(
-        reopened.block_batch(Height(0)..=Height(4)),
+        reopened.plan_batch(Height(0)..=Height(4)),
         Err(StaticFileError::Corrupt { .. })
     ));
     assert!(matches!(
@@ -359,7 +359,7 @@ fn repeated_offsets_are_corrupt() {
 
     let reopened = open(dir.path(), 1_000);
     assert!(matches!(
-        reopened.block_batch(Height(0)..=Height(4)),
+        reopened.plan_batch(Height(0)..=Height(4)),
         Err(StaticFileError::Corrupt { .. })
     ));
     assert!(matches!(
@@ -394,8 +394,10 @@ fn a_changed_transaction_byte_fails_its_checksum() {
 
     let reopened = open(dir.path(), 1_000);
     let batch = reopened
-        .block_batch(Height(0)..=Height(4))
+        .plan_batch(Height(0)..=Height(4))
         .unwrap()
+        .unwrap()
+        .read()
         .unwrap();
     assert!(batch.transactions(Height(1)).is_some());
     assert!(batch.transactions(Height(2)).is_none());

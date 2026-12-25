@@ -714,21 +714,24 @@ pub(super) fn replay_blocks(
         next = Height(1);
     }
     let end = heights.end;
-    if let Some(first) = db.recovery_batch(next..end) {
+    if let Some(first) = db
+        .plan_recovery_batch(next..end)
+        .and_then(|plan| plan.read().ok())
+    {
         std::thread::scope(|scope| {
-            // At most one batch in the decoders, one waiting and one being read.
+            // At most one batch in the decoders, one waiting and two being read.
             let (send, receive) = std::sync::mpsc::sync_channel(1);
             let mut start = first.end();
             if start < end {
                 let producer = std::thread::Builder::new()
                     .name("recovery-prefetch".into())
                     .spawn_scoped(scope, move || {
-                        while let Some(batch) = db.recovery_batch(start..end) {
-                            start = batch.end();
-                            if send.send(batch).is_err() {
-                                break;
-                            }
-                        }
+                        let plans = iter::from_fn(|| {
+                            let plan = db.plan_recovery_batch(start..end)?;
+                            start = plan.end();
+                            Some(plan)
+                        });
+                        super::static_file::prefetch(plans, send);
                     });
                 if let Err(error) = producer {
                     tracing::warn!(

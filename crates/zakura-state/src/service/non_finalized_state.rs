@@ -524,6 +524,10 @@ impl NonFinalizedState {
         &mut self,
         finalized_state: &ZakuraDb,
     ) {
+        // Skip the fork scan entirely when this node does not build the pool.
+        if P::blocks(finalized_state).is_none() {
+            return;
+        }
         if !self
             .chain_iter()
             .any(|chain| chain.lacks_recovery_trees::<P, DEPTH>())
@@ -537,6 +541,8 @@ impl NonFinalizedState {
             return;
         };
 
+        let finalized_tree = Arc::new(finalized_tree);
+
         // The trees don't affect the order of the chains.
         #[allow(clippy::mutable_key_type)]
         let chains = mem::take(&mut self.chain_set);
@@ -544,7 +550,7 @@ impl NonFinalizedState {
             .into_iter()
             .map(|mut chain| {
                 if chain.lacks_recovery_trees::<P, DEPTH>() {
-                    Arc::make_mut(&mut chain).fill_recovery_trees(finalized_tree.clone());
+                    Arc::make_mut(&mut chain).fill_recovery_trees(Arc::clone(&finalized_tree));
                 }
                 chain
             })

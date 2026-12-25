@@ -126,7 +126,7 @@ pub use service::finalized_state::{
 };
 pub use service::finalized_state::{
     RecoveryPathReport, RecoveryTreeBlockError, RecoveryTreeBuildError, RecoveryTreeBuilder,
-    RecoveryTreeReport, RecoveryTreeSnapshot, SavedRecoveryTree,
+    RecoveryTreeOmission, RecoveryTreeReport, RecoveryTreeSnapshot, SavedRecoveryTree,
 };
 #[cfg(feature = "internal-bench")]
 pub use service::non_finalized_state::{

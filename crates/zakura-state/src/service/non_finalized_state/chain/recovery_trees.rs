@@ -146,6 +146,7 @@ impl<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8> ChainRecoveryTrees<P, DEPTH>
     }
 
     /// Returns the tree after the block at `height`, if this has it.
+    #[cfg(test)]
     pub(in crate::service) fn tree(&self, height: Height) -> Option<&Arc<RecoveryTree<P, DEPTH>>> {
         self.by_height.get(&height)
     }

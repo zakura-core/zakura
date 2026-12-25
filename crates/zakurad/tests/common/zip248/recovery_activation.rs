@@ -12,6 +12,7 @@ use zakura_chain::{
     },
 };
 use zakura_rpc::client::{BlockProposalResponse, SubmitBlockErrorResponse, SubmitBlockResponse};
+use zakurad::components::mempool::MempoolError;
 
 use super::super::{config::testdir, regtest::MiningRpcMethods};
 use super::{
@@ -71,11 +72,24 @@ pub(crate) async fn recovery_activation_ends_orchard_spends_test() -> Result<()>
         .await
         .map_err(|error| eyre!("the mempool drops the spend: {error}"))?;
 
-        let message = node.send_rejected(&spend).await?;
-        assert!(
-            message.contains("only recovery can spend Orchard notes now"),
-            "the mempool refuses the spend from activation on: {message}",
-        );
+        // A tip reset empties the mempool before it finishes rechecking the old spend.
+        // Retry only while that same spend is still queued for verification.
+        node.wait_until(|node| {
+            let spend = &spend;
+            async move {
+                let message = node.send_rejected(spend).await?;
+                if message == MempoolError::AlreadyQueued.to_string() {
+                    return Ok(false);
+                }
+                assert!(
+                    message.contains("only recovery can spend Orchard notes now"),
+                    "the mempool refuses the spend from activation on: {message}",
+                );
+                Ok(true)
+            }
+        })
+        .await
+        .map_err(|error| eyre!("waiting for the Orchard spend to finish revalidation: {error}"))?;
 
         let template = node.template().await?;
         assert_eq!(template.height(), ACTIVATION.0);

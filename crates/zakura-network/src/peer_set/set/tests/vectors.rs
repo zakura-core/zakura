@@ -2230,6 +2230,56 @@ async fn reconnect_replaces_a_closed_ready_connection() {
     .expect("the reconnect is admitted in place of the closed connection");
 }
 
+/// A peer that reconnects from a new source port is not counted against the per-IP limit by its
+/// closed connection.
+#[tokio::test(start_paused = true)]
+async fn reconnect_from_a_new_port_replaces_a_closed_ready_connection() {
+    let _init = zakura_test::init();
+    timeout(Duration::from_secs(10), async {
+        let (discovery, discovered) = futures::channel::mpsc::unbounded();
+        let (minimum, _tip) = MinimumPeerVersion::with_mock_chain_tip(&Network::Mainnet);
+        let (mut peers, _guard) = PeerSetBuilder::new()
+            .with_discover(discovered)
+            .with_minimum_peer_version(minimum)
+            .max_conns_per_ip(1)
+            .build();
+        let old_address: PeerSocketAddr = "127.0.0.1:50000".parse::<SocketAddr>().unwrap().into();
+        let new_address: PeerSocketAddr = "127.0.0.1:50001".parse::<SocketAddr>().unwrap().into();
+        let (first, first_handle) = ClientTestHarness::build()
+            .with_version(CURRENT_NETWORK_PROTOCOL_VERSION)
+            .with_connected_addr(ConnectedAddr::InboundDirect { addr: old_address })
+            .finish();
+        discovery
+            .unbounded_send(Ok::<_, BoxError>(Change::Insert(old_address, first.into())))
+            .unwrap();
+        peers
+            .ready()
+            .await
+            .expect("the first connection becomes ready");
+
+        // The first connection closes, and the peer reconnects before the next poll.
+        first_handle.stop_connection_task().await;
+        let (second, _second_handle) = ClientTestHarness::build()
+            .with_version(CURRENT_NETWORK_PROTOCOL_VERSION)
+            .with_connected_addr(ConnectedAddr::InboundDirect { addr: new_address })
+            .finish();
+        discovery
+            .unbounded_send(Ok(Change::Insert(new_address, second.into())))
+            .unwrap();
+
+        peers
+            .ready()
+            .await
+            .expect("the reconnected peer becomes ready");
+        assert_eq!(
+            peers.ready_services.keys().collect::<Vec<_>>(),
+            [&new_address]
+        );
+    })
+    .await
+    .expect("the reconnect is admitted in place of the closed connection");
+}
+
 /// A block advert refresh that finds no usable peer asks the crawler for more, since adverts never
 /// reach the request path that normally sends that demand.
 #[tokio::test(start_paused = true)]

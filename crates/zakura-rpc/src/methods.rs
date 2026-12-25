@@ -112,7 +112,9 @@ pub(crate) mod trees;
 pub(crate) mod types;
 
 use hex_data::HexData;
-use trees::{GetSubtreesByIndexResponse, GetTreestateResponse, SubtreeRpcData};
+use trees::{
+    GetRecoveryTreestateResponse, GetSubtreesByIndexResponse, GetTreestateResponse, SubtreeRpcData,
+};
 use types::get_block_template::prepared_candidates::ResolvePreparedCandidateError;
 
 use types::{
@@ -282,6 +284,7 @@ pub(crate) const RPC_METHOD_ACCESS: &[(&str, RpcAccess)] = &[
     ("getmempoolinfo", RpcAccess::Unauthenticated),
     ("getrawmempool", RpcAccess::Unauthenticated),
     ("z_gettreestate", RpcAccess::Unauthenticated),
+    ("z_getrecoverytreestate", RpcAccess::Unauthenticated),
     ("z_getsubtreesbyindex", RpcAccess::Unauthenticated),
     ("getrawtransaction", RpcAccess::Unauthenticated),
     ("getaddresstxids", RpcAccess::Unauthenticated),
@@ -635,6 +638,38 @@ pub trait RpcServer {
     /// state is available for the requested block.
     #[method(name = "z_gettreestate")]
     async fn z_get_treestate(&self, hash_or_height: String) -> Result<GetTreestateResponse>;
+
+    /// Returns the post-quantum recovery trees at the end of the given block.
+    ///
+    /// zcashd reference: none
+    /// method: post
+    /// tags: blockchain
+    ///
+    /// # Parameters
+    ///
+    /// - `hash | height`: (string, required, example="3428143") The block hash or height.
+    ///
+    /// # Notes
+    ///
+    /// This is experimental. A pool is left out if this node has nothing for it at this block:
+    ///
+    /// - Ironwood: the tree at the end of this block. It needs `state.recovery_trees`, and a node
+    ///   that starts from a hardcoded tree has none for older blocks.
+    /// - Orchard: the final tree, from the end of the block before recovery activates on. A reorg that
+    ///   replaces that block can change it. It also needs `state.recovery_trees`.
+    /// - Sapling: the final root and size without a frontier, from the last block of the tree on, once
+    ///   that block is final. They are hardcoded in the release. A node leaves them out if its release
+    ///   has none, or if it found that they are wrong.
+    ///
+    /// `root` is in the byte order of the hash, while `z_gettreestate` reverses the Sapling root. It
+    /// is left out if the tree has no notes. `size` is the number of notes. `frontier` is what a
+    /// wallet needs to append later notes. It is not in the format of `z_gettreestate`, but in the
+    /// one of `docs/design/pq-recovery-trees.md`, section 5.1.
+    #[method(name = "z_getrecoverytreestate")]
+    async fn z_get_recovery_treestate(
+        &self,
+        hash_or_height: String,
+    ) -> Result<GetRecoveryTreestateResponse>;
 
     /// Returns information about a range of shielded subtrees.
     ///
@@ -3591,6 +3626,36 @@ where
             Treestate::new(trees::Commitments::new(orchard_root, orchard_tree)),
             ironwood,
         ))
+    }
+
+    async fn z_get_recovery_treestate(
+        &self,
+        hash_or_height: String,
+    ) -> Result<GetRecoveryTreestateResponse> {
+        let hash_or_height =
+            HashOrHeight::new(&hash_or_height, self.latest_chain_tip.best_tip_height())
+                .map_error(server::error::LegacyCode::InvalidParameter)?;
+
+        let zakura_state::ReadResponse::RecoveryTreeState(trees) = call_service(
+            self.read_state.clone(),
+            zakura_state::ReadRequest::RecoveryTreeState(hash_or_height),
+        )
+        .await?
+        else {
+            unreachable!("unmatched response to a recovery tree request")
+        };
+        let trees = trees
+            .ok_or("the requested block is not in the main chain")
+            .map_error(server::error::LegacyCode::InvalidParameter)?;
+
+        GetRecoveryTreestateResponse::from_state(&trees)
+            .ok_or(
+                "this node has no recovery tree at the requested block: turn on \
+                 `state.recovery_trees`, or wait until the node has built the trees up to it. If a tree \
+                 has stopped for good, the log of the node says so. A node that starts from a \
+                 hardcoded tree never has trees for older blocks",
+            )
+            .map_misc_error()
     }
 
     async fn z_get_subtrees_by_index(

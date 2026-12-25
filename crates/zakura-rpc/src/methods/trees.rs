@@ -5,6 +5,8 @@ use getset::{CopyGetters, Getters};
 use zakura_chain::{
     block::Hash,
     block::Height,
+    parameters::RecoveryRoot,
+    recovery_tree::{RecoveryPool, RecoveryTree},
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
 };
 
@@ -121,6 +123,120 @@ impl Default for GetTreestateResponse {
             sapling: Default::default(),
             orchard: Default::default(),
             ironwood: Default::default(),
+        }
+    }
+}
+
+/// Response to a `z_getrecoverytreestate` RPC request.
+///
+/// Contains the post-quantum recovery trees at the end of a block. A pool is left out if this node
+/// does not have its tree at this block.
+#[derive(
+    Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters, new,
+)]
+pub struct GetRecoveryTreestateResponse {
+    /// The block hash, hex-encoded.
+    #[serde(with = "hex")]
+    #[getset(get_copy = "pub")]
+    hash: Hash,
+
+    /// The block height, numeric.
+    #[getset(get_copy = "pub")]
+    height: Height,
+
+    /// The final root and size of the Sapling tree, from its last block on, once that block is final and
+    /// if the node has values that it can use. There is no frontier, because nodes do not store this
+    /// tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[getset(get = "pub")]
+    sapling: Option<RecoveryTreestate>,
+
+    /// The complete Orchard tree, from the end of the block before recovery activates on, also when that
+    /// block is not final.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[getset(get = "pub")]
+    orchard: Option<RecoveryTreestate>,
+
+    /// The Ironwood tree at the end of this block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[getset(get = "pub")]
+    ironwood: Option<RecoveryTreestate>,
+}
+
+impl GetRecoveryTreestateResponse {
+    /// Returns the response for `trees`, or `None` if the node has none of them.
+    pub(crate) fn from_state(trees: &zakura_state::RecoveryTreeState) -> Option<Self> {
+        if trees.sapling.is_none() && trees.orchard.is_none() && trees.ironwood.is_none() {
+            return None;
+        }
+        Some(Self {
+            hash: trees.hash,
+            height: trees.height,
+            sapling: trees.sapling.as_ref().map(RecoveryTreestate::from_root),
+            orchard: trees.orchard.as_ref().map(RecoveryTreestate::from_tree),
+            ironwood: trees.ironwood.as_ref().map(RecoveryTreestate::from_tree),
+        })
+    }
+}
+
+impl Default for GetRecoveryTreestateResponse {
+    fn default() -> Self {
+        Self {
+            hash: Hash([0; 32]),
+            height: Height::MIN,
+            sapling: None,
+            orchard: None,
+            ironwood: None,
+        }
+    }
+}
+
+/// The recovery tree of one pool in the `z_getrecoverytreestate` RPC response.
+#[derive(
+    Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters, new,
+)]
+pub struct RecoveryTreestate {
+    /// The root, hex-encoded in the byte order of the hash. A tree without notes has none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "super::hex_serde::serialize_option",
+        deserialize_with = "super::hex_serde::deserialize_option"
+    )]
+    #[getset(get = "pub")]
+    root: Option<Vec<u8>>,
+
+    /// The number of notes in the tree, numeric.
+    #[getset(get_copy = "pub")]
+    size: u64,
+
+    /// What is needed to append more notes, hex-encoded. This is the format that
+    /// `docs/design/pq-recovery-trees.md` specifies, not the one that `z_gettreestate` uses. The
+    /// Sapling pool has none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "super::hex_serde::serialize_option",
+        deserialize_with = "super::hex_serde::deserialize_option"
+    )]
+    #[getset(get = "pub")]
+    frontier: Option<Vec<u8>>,
+}
+
+impl RecoveryTreestate {
+    fn from_tree<P: RecoveryPool, const DEPTH: u8>(tree: &RecoveryTree<P, DEPTH>) -> Self {
+        Self {
+            root: tree.root().map(|root| root.to_bytes().to_vec()),
+            size: tree.size(),
+            frontier: Some(tree.to_bytes()),
+        }
+    }
+
+    fn from_root(end: &RecoveryRoot) -> Self {
+        Self {
+            root: end.root.map(|root| root.to_vec()),
+            size: end.notes,
+            frontier: None,
         }
     }
 }

@@ -22,19 +22,19 @@ fn digest(hex: &str) -> [u8; HASH_LEN] {
         .expect("the vector is one hash")
 }
 
-/// Hashes with the personalization written out: the pool, the layer, and the position of the leftmost
-/// leaf below the node.
-fn reference_hash(tag: &[u8; 3], layer: u8, leftmost: usize, input: &[u8]) -> [u8; HASH_LEN] {
+/// Hashes with the salt written out: the layer, and the position of the leftmost leaf below the node.
+fn reference_hash(tag: &[u8; 8], layer: u8, leftmost: usize, input: &[u8]) -> [u8; HASH_LEN] {
     let leftmost = u32::try_from(leftmost).expect("a position fits in 32 bits");
     *blake2s_simd::Params::new()
-        .personal(&[&tag[..], &[layer], &leftmost.to_le_bytes()].concat())
+        .personal(tag)
+        .salt(&[[layer, 0, 0, 0], leftmost.to_le_bytes()].concat())
         .hash(input)
         .as_array()
 }
 
 /// Computes every node of a tree that has leaves, by level. The last level only has the root.
 fn reference_levels(
-    tag: &[u8; 3],
+    tag: &[u8; 8],
     depth: u8,
     leaves: &[impl AsRef<[u8]>],
 ) -> Vec<Vec<[u8; HASH_LEN]>> {
@@ -59,7 +59,7 @@ fn reference_levels(
 }
 
 /// Computes a root by hashing every level of the tree. An empty tree has none.
-fn reference_root(tag: &[u8; 3], depth: u8, leaves: &[impl AsRef<[u8]>]) -> Option<[u8; HASH_LEN]> {
+fn reference_root(tag: &[u8; 8], depth: u8, leaves: &[impl AsRef<[u8]>]) -> Option<[u8; HASH_LEN]> {
     reference_levels(tag, depth, leaves)
         .last()
         .and_then(|root| root.first().copied())
@@ -72,9 +72,16 @@ fn root_bytes<P: RecoveryPool, const DEPTH: u8>(
     tree.root().map(Node::to_bytes)
 }
 
-/// The five leaves of the specification's vectors. Every byte of leaf `i` is `i`.
-fn five_leaves<const LEN: usize>() -> [[u8; LEN]; 5] {
-    [1, 2, 3, 4, 5].map(|byte| [byte; LEN])
+/// The five leaves of the specification's vectors. Each of the `fields` has a length, and a number that is
+/// added to `i` for the byte that it repeats in leaf `i`.
+fn five_leaves<const LEN: usize>(fields: &[(usize, u8)]) -> [[u8; LEN]; 5] {
+    [1, 2, 3, 4, 5].map(|leaf| {
+        let bytes: Vec<_> = fields
+            .iter()
+            .flat_map(|&(length, added)| vec![leaf + added; length])
+            .collect();
+        bytes.try_into().expect("the fields fill the leaf")
+    })
 }
 
 /// Returns leaves that differ from each other. Each one repeats the 4 bytes of its position.
@@ -128,39 +135,39 @@ fn check_vectors<P: RecoveryPool<Leaf = [u8; LEN]>, const DEPTH: u8, const LEN: 
 #[test]
 fn sapling_matches_specification_vectors() {
     check_vectors::<Sapling, CLOSED_POOL_DEPTH, _>(
-        five_leaves(),
-        "d77de3d6b1e7758929463f7815afbd44287453caf26320d418f17cc86704373c",
+        five_leaves(&[(32, 0), (32, 2), (52, 3)]),
+        "506fad05f10acbec9e45d43bf286d7f7c6cbaba4a63f4ebe3bbd85651c9d3961",
         [
             (
                 1,
-                "4377275f12d0bd99c0d7664712b8be483ad1b84df858cd18b91bae7e3855d285",
+                "af4b21ed9e276a89f4ec2034104ca0acb26a5ab949ae8212553c972d7828c128",
             ),
             (
                 2,
-                "db0500696605c3e077346660213bf5ae67b68c5a651ad6a44d3160d748b31bec",
+                "894dd7025a14072aad225fc31f3569029fa39ee3fbedd4df3f394aa300275e78",
             ),
             (
                 3,
-                "608f5e4c7c4ecea98e684bd41d57176ff06c937f4211edc77559cfbb0463dddc",
+                "6a7763c9390e31131db60f6cb63d172f15c4abc0c41a980544fe2b762294b3c8",
             ),
             (
                 5,
-                "201f88c51a91033b46f5c16c8690e6b93d9186577fc466d5e7c426fb064670b2",
+                "b96cb6389213991b796ec9da97f87f961c7bc849e868c0dc9657605aa71faf6d",
             ),
             (
                 8,
-                "3f99a10b86ad6d3ca8c6acfe5f734dff669a9939141ea4b1322530201f22ec7e",
+                "6c55490f8133e4f7152f587b78b75efae1ee4ea2df1092cbedaeaa460687b7a2",
             ),
             (
                 13,
-                "0e78ee4ecdbf798aaf848a7c735fde1c1601ba4dd37cef1aca37e6adf9344f6d",
+                "b16f3f8fe1fafe2ab55730cb7c3a670f78e2682da55bd51642d2ec4180b17625",
             ),
         ],
         [
-            "f8c5a26c4d2613849f5f70ea79ddb5ce15a79174e862f0323c2228f4122e6fc6",
-            "e23e1f41360a6f6827b66440828060584d3790135efd5b4e4e295a66600c4018",
-            "24448ea4a79834e3074e61d245ef56a9e3da47bf0380d5c6ea6cc3d97d94a8a4",
-            "324689c83f6dbb2d74daa2c0c57de533da50e8af39fd73cfe1e46bdc5143a738",
+            "467c497661dd20e453d9c621bbc097e9c4d7afc3f5fe4011d1616d2aa82e9ba1",
+            "8a6c3cc291cb967222d9e9289851662b0d5a093a6501ae5851778c79f907821a",
+            "baf297ae36496549f6d6e6234b2bcc373cbecff1221abe6ee4f650dd2d29fcae",
+            "4d33ea8dbd8cd9c0bca49b88f634e15d138ed0feb4764b4b8cb6fee9cceb8dc6",
         ],
     );
 }
@@ -168,39 +175,39 @@ fn sapling_matches_specification_vectors() {
 #[test]
 fn orchard_matches_specification_vectors() {
     check_vectors::<Orchard, CLOSED_POOL_DEPTH, _>(
-        five_leaves(),
-        "926108b892d76e16af4a275b9f88b619b5f2e4353ff0810395f6c537aea7ef06",
+        five_leaves(&[(32, 0), (32, 1), (32, 2), (52, 3)]),
+        "c5ad5947fcf94b4968fbf3d31b98be3e770653696ef99dbeb00789dda7b4058d",
         [
             (
                 1,
-                "2fdf2bb3a62c1ae9e593684c736c1fdd61224af26bdf6af3c9ce105dfdd6fbcc",
+                "18a0aba6fe6cb738a40ce2d2a209444ff0016078f637436d270f6e3cd9b82895",
             ),
             (
                 2,
-                "8844c4e2aa2ca35bbcc0c3094ea0df75ad24b9e257c233911c16f440d1c4de42",
+                "a55b6eabf26e364b002fed30b251e00a586f9531767e3befa181a7158b2c4a3c",
             ),
             (
                 3,
-                "5d89fb24faa175cf8e3ee6e0c7c1a2583428edc2f3363b2c0a57cdf83c21ef95",
+                "810fe8be48226e5321e4d1686e98d829d5f6911a507e85e0d201ba935517cb69",
             ),
             (
                 5,
-                "c02571f4ddefd8a7d0781fa4d2cacb7b345178e968e8481a05d1cfc1ae7af8f3",
+                "2da5ee690f53ca5dc1995c7d28abd0a49c792acdd5c532ec821d500881d3bda5",
             ),
             (
                 8,
-                "8c2ca6edcf613e187870b3a3994c924a66d4289fc8f5ea5887fb96288d02b804",
+                "de2602ac58cef2d4c3952d1ef50324eb3ecae0c010de233c3b41563717066eaa",
             ),
             (
                 13,
-                "ada3903b061e2c5f068776748a29c323f6182005253ee0b8ceba493a7fe01f0e",
+                "444466b072986106297845910519b487446ac67c8109ef4d1cb499c3501923f6",
             ),
         ],
         [
-            "f15f9db8d1b9ce61ce5e6cbb6d18fa2c81c7299708f7daa581e2763101f5a720",
-            "8adef0456b719faf684ef02cb70d74a2a3e25624cbcd00df8a17b9c8092c996a",
-            "b7543825d9cca064877a08fd4edd008aad2ac625fb11684434ebacb07ead00fb",
-            "5a5532441919d69a961306ec7930e749fdc4a30575ccdca88a46a3db7546edfb",
+            "011833dc15feb71ae711394c162b0d33e5e03b745a9f76dc083cc0df0b597a6a",
+            "0cb14112b80c7b10bac3bce38542f003783bf99ba91ed8cf71e8c175a89e2b5f",
+            "7e78eb93b57de9d3c4b895221882f92da397eeb4a4b6784f52e793cf9be522d0",
+            "bd475f4bfb0e55ecc32c620eb14699701a9071a45674687541aef79806648c85",
         ],
     );
 }
@@ -208,39 +215,39 @@ fn orchard_matches_specification_vectors() {
 #[test]
 fn ironwood_matches_specification_vectors() {
     check_vectors::<Ironwood, IRONWOOD_DEPTH, _>(
-        five_leaves(),
-        "2c854a9ca9c163d34de2bbccff15f856c94268c28aa0d6d5b37327476ab8b7c0",
+        five_leaves(&[(32, 0), (32, 1)]),
+        "07995cb335b79d227f2a824345d098fa7d0504373058a5f97e6e75e8636ae76f",
         [
             (
                 1,
-                "84ff9c378b2a0340c67b93225a2333139ea4c07b74a25e4a155b32363beda504",
+                "8045ab19549263ba9a2222be924de4271d57e00eedec4069572437acbe621bcb",
             ),
             (
                 2,
-                "db0968fc1aeb90acfaac8c2354bb0cceedfa7470c707abc36984c7f7e55b23db",
+                "318ca55889b163aafb6d8cc1824fa08cc2096e388d9b96d06c615d47443b34b0",
             ),
             (
                 3,
-                "82e18b7a6f70276dc03454d80a2c152372bf109bb57b26fe543748223a815e82",
+                "ebe002825faa7a6a3855474722fa169c245490175cab1380e4bb5503edd66607",
             ),
             (
                 5,
-                "ea6c0e05452d82bbb2511208bc20de1df1161d806a726c55d58cec67e8a9a29e",
+                "3c3cc9c908e1d9609c6342ef2b62c803c8b788dd38dba506634147291b743e98",
             ),
             (
                 8,
-                "3bf7c3a616ca9d01ea8af04b75408b301f51213ad3810c5751a45e48ceea050e",
+                "bf662f940a9b67649eefb3c94d880f82b871c73abeb0c41992701ad71b0d261b",
             ),
             (
                 13,
-                "d7b4ecf47efa4ac71d888832bf0462f097b74b6e34cf04b290c94522b7085268",
+                "83f856791d4ea6a8bc4a71c39a7b57feb8f4bdfc928eccda7150e6752c197653",
             ),
         ],
         [
-            "3d5efbbd0371adbf4d99f949a77c7e9d760e508c79eda205e7197613c9faf901",
-            "1a6e225f13bc67830462a2654ee4b7e2b6ad0a008c4e8463e58946ae2d26c5ec",
-            "f085229aa0ea3e211e6c65094648bc4ec31c94f8b9a6620673c11903ac4f40d6",
-            "b14e9829ea1d93ff9453e0734ab0ab6032f06805e36c46647b4a1235e5e047ab",
+            "6cd45457e7ed7aed0e6fd3ccc48e2f7a3af6c72447e5f80e5c5697581d8b7004",
+            "ac662ee46b9441b8ed1ef7186e360e44cbdaa2956747c72d24d90456716c019b",
+            "022d1ca27bee349552686f783375fd0dbf9a178d3b66902434d4ce72cd891aa6",
+            "fd35ba3f8d7be38ba71d130afaa5d8a42cc14953551f0902b9567299ecd54c8d",
         ],
     );
 }
@@ -254,13 +261,13 @@ fn check_leaf_hash<P: RecoveryPool<Leaf = [u8; LEN]>, const LEN: usize>(expected
 #[test]
 fn leaf_hashes_match_specification_vectors() {
     check_leaf_hash::<Sapling, 116>(
-        "1133eee8f8781d1ed34a929c13046c44f0bcac9aa0194ea12aeebd7287a93403",
+        "a0d26b3df33c766144b87d2a00f327d23aadec0bcc2ee1c02d9815dff0424368",
     );
     check_leaf_hash::<Orchard, 148>(
-        "cf23b49edc4051b9ca433bdbd662865c171e92747432e13721eea5961141f3ac",
+        "395f74fd0a2730cb911e278577bf4de9b907cad28258c2230e1e6d2765e6f08d",
     );
     check_leaf_hash::<Ironwood, 64>(
-        "e43c373ebdde30108d6affb20aa6c8506b95cffc5910038a6bc4bfc4e46acc01",
+        "4264a9f7475f85445e1118741e598934c07968ae260787edad918aaaf6731f9f",
     );
 }
 
@@ -272,7 +279,7 @@ fn ironwood_matches_circuit_vectors() {
     let high = Node::<Ironwood>::leaf(0x8123_4567, &leaf);
     assert_eq!(
         high.to_bytes(),
-        digest("8d0d497995654d74bc832d62c38c6101af3aa7f5dc918f4468c592dc64379635"),
+        digest("d6ec819be28e172447557fa3650dec9da22857147fe6bc8ec8134d65b10d2c2d"),
     );
     // A leaf at an odd position is the right child of its parent.
     let parent = Node::parent(
@@ -283,7 +290,7 @@ fn ironwood_matches_circuit_vectors() {
     );
     assert_eq!(
         parent.to_bytes(),
-        digest("a655ddc70a0b4d848960bd4e2b618af3c3c2297450df153d37f443d7b5fa19d0"),
+        digest("95711ad8159565d79663a5ad75aca7478a5a3ff43199e6fd23eb5168a041d7ec"),
     );
 
     let mut tree = IronwoodRecoveryTree::default();
@@ -291,7 +298,7 @@ fn ironwood_matches_circuit_vectors() {
     assert_eq!(
         root_bytes(&tree),
         Some(digest(
-            "f58016d850100e6615093218a04665b03ad44d835de1d1c48bf52dab22254be2"
+            "74e1cbf6dcdb41fae8043b29f7e0a32a6fb4901bfe114e2ce8cce810bb749d32"
         )),
     );
 }
@@ -500,7 +507,7 @@ fn first_mainnet_ironwood_notes_match_the_recovery_root() {
     assert_eq!(
         root_bytes(&tree),
         Some(digest(
-            "f7f5ba349f1b45aa55092766f4241971c9973d59a1f4b6f1ddcd0708c7bfaa72"
+            "2fc4909f4ad19efc4374a67f1ecdd7bacb63d5a4313f10eb53b320a61ccb46c8"
         ))
     );
 }
@@ -552,7 +559,7 @@ fn ironwood_leaves_match_serialized_actions() {
     );
     assert_eq!(
         root_bytes(&ironwood_tree),
-        reference_root(b"IRW", IRONWOOD_DEPTH, &ironwood_leaves)
+        reference_root(b"ZcashIRW", IRONWOOD_DEPTH, &ironwood_leaves)
     );
 
     let mut orchard_tree = OrchardRecoveryTree::default();
@@ -562,7 +569,7 @@ fn ironwood_leaves_match_serialized_actions() {
     );
     assert_eq!(
         root_bytes(&orchard_tree),
-        reference_root(b"STO", CLOSED_POOL_DEPTH, &orchard_leaves)
+        reference_root(b"ZcashORC", CLOSED_POOL_DEPTH, &orchard_leaves)
     );
 }
 
@@ -673,7 +680,7 @@ fn full_tree_rejects_notes_and_stays_unchanged() {
     tree.append(&[leaf(3)]).expect("the fourth leaf fits");
     assert_eq!(
         root_bytes(&tree),
-        reference_root(b"IRW", 2, &[leaf(0), leaf(1), leaf(2), leaf(3)])
+        reference_root(b"ZcashIRW", 2, &[leaf(0), leaf(1), leaf(2), leaf(3)])
     );
     assert_eq!(
         tree.append(&[leaf(4)]),
@@ -806,7 +813,7 @@ proptest! {
 
             prop_assert_eq!(
                 root_bytes(&tree),
-                reference_root(b"STS", CLOSED_POOL_DEPTH, &all_leaves)
+                reference_root(b"ZcashSAP", CLOSED_POOL_DEPTH, &all_leaves)
             );
         }
     }

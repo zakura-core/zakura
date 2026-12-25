@@ -22,9 +22,9 @@ mod tests;
 /// name, and does not use a tree that has another name.
 ///
 /// Change it whenever the same notes give another root or another encoded tree in any pool: when the
-/// hash, its personalization, the contents or order of the leaves, the depth or shape of a tree, or
-/// its encoding changes. It ends with a digest of some trees, and a test fails until that fits.
-pub const RECOVERY_TREE_CONSTRUCTION: &str = "position_06306d64";
+/// hash, its personalization or salt, the contents or order of the leaves, the depth or shape of a tree,
+/// or its encoding changes. It ends with a digest of some trees, and a test fails until that fits.
+pub const RECOVERY_TREE_CONSTRUCTION: &str = "salt_f57767e1";
 
 /// The length of a node, and of an encoded note commitment, ephemeral key or `rho`.
 const HASH_LEN: usize = 32;
@@ -42,8 +42,8 @@ const ORCHARD_LEAF_LEN: usize = 3 * HASH_LEN + COMPACT_CIPHERTEXT_LEN;
 /// The length of an Ironwood leaf before it is hashed.
 const IRONWOOD_LEAF_LEN: usize = 2 * HASH_LEN;
 
-/// The layer in the personalization of a leaf hash. The layer of a node is its level, from 0 for the
-/// parents of the leaves, and is always less than this.
+/// The layer in the salt of a leaf hash. The layer of a node is its level, from 0 for the parents of the
+/// leaves, and is always less than this.
 const LEAF_LAYER: u8 = 0xff;
 
 /// The depth of the recovery trees of the Sapling and Orchard pools.
@@ -63,8 +63,8 @@ pub type IronwoodRecoveryTree = RecoveryTree<Ironwood, IRONWOOD_DEPTH>;
 
 /// A shielded pool that has a recovery tree.
 pub trait RecoveryPool: Copy + Debug + Eq + Send + Sync + 'static {
-    /// The bytes that start every hash personalization in this pool's tree.
-    const TAG: [u8; 3];
+    /// The personalization of every hash in this pool's tree.
+    const TAG: [u8; 8];
 
     /// The contents of a leaf, before it is hashed.
     type Leaf: AsRef<[u8]> + Copy + Debug + Eq;
@@ -87,7 +87,7 @@ pub struct Orchard;
 pub struct Ironwood;
 
 impl RecoveryPool for Sapling {
-    const TAG: [u8; 3] = *b"STS";
+    const TAG: [u8; 8] = *b"ZcashSAP";
 
     type Leaf = [u8; SAPLING_LEAF_LEN];
 
@@ -103,7 +103,7 @@ impl RecoveryPool for Sapling {
 }
 
 impl RecoveryPool for Orchard {
-    const TAG: [u8; 3] = *b"STO";
+    const TAG: [u8; 8] = *b"ZcashORC";
 
     type Leaf = [u8; ORCHARD_LEAF_LEN];
 
@@ -121,7 +121,7 @@ impl RecoveryPool for Orchard {
 }
 
 impl RecoveryPool for Ironwood {
-    const TAG: [u8; 3] = *b"IRW";
+    const TAG: [u8; 8] = *b"ZcashIRW";
 
     type Leaf = [u8; IRONWOOD_LEAF_LEN];
 
@@ -186,14 +186,14 @@ impl<P: RecoveryPool> Node<P> {
 
     /// Hashes `input` for the node in this `layer` whose leftmost leaf is at `position`.
     fn hash(layer: u8, position: u32, input: &[u8]) -> Self {
-        let mut personalization = [0; blake2s_simd::PERSONALBYTES];
-        personalization[..3].copy_from_slice(&P::TAG);
-        personalization[3] = layer;
-        personalization[4..].copy_from_slice(&position.to_le_bytes());
+        let mut salt = [0; blake2s_simd::SALTBYTES];
+        salt[..4].copy_from_slice(&u32::from(layer).to_le_bytes());
+        salt[4..].copy_from_slice(&position.to_le_bytes());
 
         let digest = blake2s_simd::Params::new()
             .hash_length(HASH_LEN)
-            .personal(&personalization)
+            .personal(&P::TAG)
+            .salt(&salt)
             .hash(input);
 
         Self::from_bytes(*digest.as_array())

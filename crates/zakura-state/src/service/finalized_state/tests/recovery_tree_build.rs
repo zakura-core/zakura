@@ -28,6 +28,7 @@ use crate::{
         vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
         DiskWriteBatch, FinalizedState, RecoveryPathReport, RecoveryTreeBuildError,
         RecoveryTreeBuilder, RecoveryTreeReport, RecoveryTreeSnapshot, ZakuraDb,
+        MAX_ON_DISK_HEIGHT,
     },
     Config, TransactionLocation,
 };
@@ -579,6 +580,40 @@ fn stored_blocks_returns_every_block_in_the_range() {
         stored_blocks(&db, Height(100)..Height(101)).next(),
         Some(Err(RecoveryTreeBuildError::MissingBlockBody(Height(100))))
     ));
+}
+
+#[test]
+fn stored_blocks_includes_the_last_height_that_fits_on_disk() {
+    let _init_guard = zakura_test::init();
+    let network = all_pools_network();
+    let state = FinalizedState::new(&Config::ephemeral(), &network).expect("the database opens");
+    let db = &state.db;
+    let height = MAX_ON_DISK_HEIGHT;
+    let coinbase = coinbase_tx(
+        height,
+        Amount::zero(),
+        &Address::from_script_hash(network.kind(), [0; 20]),
+    );
+    let tx_by_loc = db
+        .db()
+        .cf_handle("tx_by_loc")
+        .expect("the column family exists");
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(
+        &tx_by_loc,
+        TransactionLocation::min_for_height(height),
+        &coinbase,
+    );
+    db.write_batch(batch).expect("the transaction is stored");
+
+    let mut blocks = stored_blocks(db, height..Height(height.0 + 1));
+    let (found, transactions) = blocks
+        .next()
+        .expect("one height")
+        .expect("the block is stored");
+    assert_eq!(found, height);
+    assert_eq!(transactions, std::slice::from_ref(coinbase.as_ref()));
+    assert!(blocks.next().is_none());
 }
 
 /// A read-only database next to a running node can lose a file that the node replaced. If it then

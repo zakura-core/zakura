@@ -7,7 +7,7 @@
 use std::{
     iter,
     num::NonZeroU32,
-    ops::Range,
+    ops::{Bound, Range},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,10 @@ use zakura_chain::{
     transaction::Transaction,
 };
 
-use crate::{service::finalized_state::ZakuraDb, TransactionLocation};
+use crate::{
+    service::finalized_state::{ZakuraDb, MAX_ON_DISK_HEIGHT},
+    TransactionLocation,
+};
 
 /// An error from building recovery trees.
 #[derive(Debug, Error)]
@@ -758,10 +761,15 @@ pub(super) fn stored_blocks(
     // An empty or inverted range has no blocks, and no valid range of locations.
     let mut stored = (heights.start < heights.end)
         .then(|| {
-            db.stored_transactions_by_location_range(
-                TransactionLocation::min_for_height(heights.start)
-                    ..TransactionLocation::min_for_height(heights.end),
-            )
+            let start = Bound::Included(TransactionLocation::min_for_height(heights.start));
+            // Encoding the height after the last on-disk height would clamp it
+            // back to that block and exclude every transaction in it.
+            let end = if heights.end > MAX_ON_DISK_HEIGHT {
+                Bound::Unbounded
+            } else {
+                Bound::Excluded(TransactionLocation::min_for_height(heights.end))
+            };
+            db.stored_transactions_by_location_range((start, end))
         })
         .into_iter()
         .flatten()

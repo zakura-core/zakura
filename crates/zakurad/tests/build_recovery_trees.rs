@@ -497,6 +497,124 @@ fn interrupted_witness_resumes_from_a_save_after_the_note() {
     );
 }
 
+/// Returns the part of a section roots file for a pool whose notes all fit in one section.
+fn section_roots_of_pool<P: RecoveryPool>(
+    chain: &VctFastSyncedChain,
+    pool: u8,
+    last: Height,
+) -> Vec<u8> {
+    let tree = tree_from_blocks::<P>(chain, last);
+    let hash = |level| {
+        let node = tree.last_subtree_root(level).expect("the pool has notes");
+        node.to_bytes()
+    };
+
+    [
+        &[pool][..],
+        &last.0.to_le_bytes(),
+        &chain.block(last).hash().0,
+        &tree.size().to_le_bytes(),
+        &hash(CLOSED_POOL_DEPTH),
+        &1_u32.to_le_bytes(),
+        &hash(16),
+        &last.0.to_le_bytes(),
+    ]
+    .concat()
+}
+
+/// The section roots file has the specified bytes, also when the build was interrupted, and nothing else
+/// that the command does depends on it.
+#[test]
+fn writes_the_section_roots() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::with_chain(VctFastSyncedChain::generate_past_nu5(12), None);
+    let tip = fixture.chain.handoff_height();
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+    let (roots, snapshot) = (in_dir("sections.bin"), in_dir("trees.json"));
+
+    let network = fixture.chain.network().to_string();
+    let name_length = u8::try_from(network.len()).expect("the name is short");
+    let expected = [
+        &b"ZRSR\x01"[..],
+        &[name_length],
+        network.as_bytes(),
+        // The section level, and the number of pools. Ironwood is not active yet.
+        &[16, 2],
+        &section_roots_of_pool::<Sapling>(&fixture.chain, b'S', tip),
+        &section_roots_of_pool::<Orchard>(&fixture.chain, b'O', tip),
+    ]
+    .concat();
+
+    std::fs::write(&roots, "an older file").expect("the directory is writable");
+    let with = fixture.build(&["--section-roots", path_text(&roots)]);
+    let without = fixture.build(&[]);
+    assert_eq!(trees(&with), trees(&without));
+    assert_eq!(read(&roots), expected);
+
+    // The first run ends early, and the second one continues from its snapshot.
+    std::fs::remove_file(&roots).expect("the file exists");
+    let args = [
+        "--section-roots",
+        path_text(&roots),
+        "--snapshot",
+        path_text(&snapshot),
+    ];
+    fixture.build(&[&args[..], &["--to", "34"]].concat());
+    assert_ne!(read(&roots), expected, "the first run has fewer blocks");
+    let rest = fixture.build(&args);
+    assert_eq!(rest["blocks_added"], tip.0 - 34);
+    assert_eq!(read(&roots), expected);
+
+    // Without the option, the snapshot is as before, and can't be continued with the option.
+    let plain = in_dir("plain.json");
+    fixture.build(&["--to", "34", "--snapshot", path_text(&plain)]);
+    let saved = read(&plain);
+    assert!(!String::from_utf8_lossy(&saved).contains("section"));
+    let error = fixture.fail(&[
+        "--section-roots",
+        path_text(&roots),
+        "--snapshot",
+        path_text(&plain),
+    ]);
+    assert!(
+        error.contains("section roots were not recorded: start again without the snapshot"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(read(&plain), saved, "the snapshot is left alone");
+
+    for (args, message) in [
+        (
+            &["--section-roots", path_text(fixture.dir.path())][..],
+            "needs a file",
+        ),
+        (
+            &[
+                "--section-roots",
+                path_text(&plain),
+                "--snapshot",
+                path_text(&plain),
+            ],
+            "different files",
+        ),
+        (
+            &["--section-roots", path_text(&roots), "--to", "1000"],
+            "the finalized tip is",
+        ),
+    ] {
+        let error = fixture.fail(args);
+        assert!(error.contains(message), "unexpected error: {error}");
+    }
+    assert_eq!(
+        read(&roots),
+        expected,
+        "a refused build leaves the file alone"
+    );
+}
+
+fn read(path: &Path) -> Vec<u8> {
+    std::fs::read(path).expect("the command wrote the file")
+}
+
 #[test]
 fn refuses_requests_that_it_cannot_answer() {
     let _init_guard = zakura_test::init();

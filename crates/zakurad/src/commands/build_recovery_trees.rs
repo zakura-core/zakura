@@ -2,7 +2,8 @@
 //!
 //! See `docs/design/pq-recovery-trees.md` for what the trees are for. The command opens the state
 //! database read-only, so it can run next to a node. It prints its results as JSON, and then the
-//! values that a release can hardcode, as Rust constants on stderr.
+//! values that a release can hardcode, as Rust constants on stderr. It can also write the section roots
+//! file that wallets read.
 
 use std::{
     fs, io,
@@ -22,8 +23,8 @@ use zakura_chain::{
     shielded_pool::ShieldedPool,
 };
 use zakura_state::{
-    PruningConfig, RecoveryPathReport, RecoveryTreeBuildError, RecoveryTreeBuilder,
-    RecoveryTreeReport, StorageMode, ZakuraDb,
+    PruningConfig, RecoveryPathReport, RecoverySectionLevel, RecoveryTreeBuildError,
+    RecoveryTreeBuilder, RecoveryTreeReport, StorageMode, ZakuraDb,
 };
 
 use crate::config::ZakuradConfig;
@@ -73,6 +74,15 @@ pub struct BuildRecoveryTreesCmd {
         help = "number of blocks between progress reports and saves"
     )]
     save_every: NonZeroU32,
+
+    /// The file to write the root of every section of 65,536 notes to, for wallets. A snapshot that was
+    /// made without this option can't be continued with it.
+    #[clap(
+        long,
+        value_name = "FILE",
+        help = "also write the root of every 65,536-note section to this file"
+    )]
+    section_roots: Option<PathBuf>,
 
     /// The note whose leaf and Merkle path to print.
     #[clap(
@@ -184,12 +194,19 @@ impl BuildRecoveryTreesCmd {
             .finalized_tip_height()
             .ok_or(RecoveryTreeBuildError::EmptyDatabase)?;
         let to = self.to.map_or(tip, Height);
+        // A build can take hours, so refuse a bad path before it.
+        let section_roots = self.section_roots_path()?;
 
         let network = db.network();
         let mut builder = self.start(db, sapling_freeze)?;
         let first = builder.next_height();
         if let Some((pool, position)) = self.witness {
             builder.follow_note(pool, position)?;
+        }
+        if section_roots.is_some() {
+            builder
+                .record_section_roots(RecoverySectionLevel::PRODUCTION)
+                .wrap_err("can't write section roots for this build")?;
         }
 
         let builder = builder.build_with_saves(to, self.save_every, |builder| {
@@ -213,6 +230,9 @@ impl BuildRecoveryTreesCmd {
         let snapshot = builder
             .snapshot()?
             .ok_or_else(|| eyre!("the block at height {} is not in the database", to.0))?;
+        if let (Some(path), Some(file)) = (section_roots, builder.section_roots_file()?) {
+            replace_file(path, &file).wrap_err("can't write the section roots")?;
+        }
 
         let output = Output {
             network: snapshot.network,
@@ -290,11 +310,31 @@ impl BuildRecoveryTreesCmd {
         };
         // A bare file name has an empty parent, which can't be created as a directory.
         let path = std::path::absolute(path).wrap_err("the snapshot path is invalid")?;
-        atomic_write(path, &serde_json::to_vec_pretty(&snapshot)?)
-            .and_then(|moved| moved)
-            .wrap_err("can't save the snapshot")?;
-        Ok(())
+        replace_file(path, &serde_json::to_vec_pretty(&snapshot)?)
+            .wrap_err("can't save the snapshot")
     }
+
+    /// Returns the absolute path of the section roots file, if one was asked for.
+    fn section_roots_path(&self) -> Result<Option<PathBuf>> {
+        let Some(path) = &self.section_roots else {
+            return Ok(None);
+        };
+        let path = std::path::absolute(path).wrap_err("the --section-roots path is invalid")?;
+        if path.is_dir() || path.file_name().is_none() {
+            return Err(eyre!("--section-roots needs a file, not a directory"));
+        }
+        let snapshot = self.snapshot.as_ref().map(std::path::absolute);
+        if snapshot.is_some_and(|snapshot| snapshot.is_ok_and(|snapshot| snapshot == path)) {
+            return Err(eyre!("--section-roots and --snapshot need different files"));
+        }
+        Ok(Some(path))
+    }
+}
+
+/// Writes `contents` to the file at this absolute path. An interrupted write leaves the old file.
+fn replace_file(path: PathBuf, contents: &[u8]) -> Result<()> {
+    atomic_write(path, contents).and_then(|moved| moved)?;
+    Ok(())
 }
 
 /// Returns the height at which the Sapling pool is frozen on `network`, if there is one.

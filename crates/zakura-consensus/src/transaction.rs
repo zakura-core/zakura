@@ -676,7 +676,9 @@ where
             // value it leaves, so it runs before any fee is read.
             zip248::check_spent_outputs(&tx, &spent_outputs, &spent_pq_outputs)?;
 
-            let offload_pq = has_pq_inputs(tx.as_ref(), &spent_pq_outputs);
+            // One task polls every transaction of a block, so inline work on them runs one
+            // transaction at a time while the Rayon workers wait for script checks.
+            let offload = !req.is_mempool() || has_pq_inputs(tx.as_ref(), &spent_pq_outputs);
             let spent_outputs = Arc::new(spent_outputs);
             let spent_pq_outputs = Arc::new(spent_pq_outputs);
 
@@ -689,7 +691,7 @@ where
                     let spent_outputs = spent_outputs.clone();
                     let spent_pq_outputs = spent_pq_outputs.clone();
                     let unmined_tx = unmined_tx.clone();
-                    run_transaction_work(offload_pq, move || {
+                    run_transaction_work(offload, move || {
                         prepare_mempool_prechecks(
                             &unmined_tx,
                             &spent_utxos,
@@ -721,7 +723,7 @@ where
                 let tx = tx.clone();
                 let network = network.clone();
                 let height = req.height();
-                run_transaction_work(offload_pq, move || {
+                run_transaction_work(offload, move || {
                     let version = tx.version();
                     CachedFfiTransaction::new_for_network(
                         tx,
@@ -811,7 +813,7 @@ where
                     // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
                     // sigops. See
                     // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
-                    let sigops = run_transaction_work(offload_pq, move || {
+                    let sigops = run_transaction_work(offload, move || {
                         Ok(tx.sigops().saturating_add(cached_ffi_transaction.p2sh_sigops()))
                     })
                     .await?;
@@ -1939,13 +1941,16 @@ fn prepare_mempool_prechecks(
     Ok((fee, sigops, p2sh_sigops))
 }
 
-/// Runs PQ work on Rayon and keeps transactions without PQ inputs on the calling thread.
-async fn run_transaction_work<T, F>(offload_pq: bool, f: F) -> Result<T, TransactionError>
+/// Runs `f` on Rayon if `offload` is set, and on the calling thread otherwise.
+///
+/// Block transactions and transactions with PQ inputs are offloaded. A mempool transaction
+/// without PQ inputs has its own task and little to hash, so it stays on the calling thread.
+async fn run_transaction_work<T, F>(offload: bool, f: F) -> Result<T, TransactionError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, TransactionError> + Send + 'static,
 {
-    if !offload_pq {
+    if !offload {
         return f();
     }
 

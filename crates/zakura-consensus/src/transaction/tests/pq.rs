@@ -4094,7 +4094,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     assert_eq!(oversized_err, TransactionError::NonStandardInputs);
     assert_eq!(oversized_err.mempool_misbehavior_score(), 0);
 
-    // Only the legacy input script needs a Rayon job when funding a PQ output.
+    // A mempool transaction without PQ inputs is prepared on the calling thread.
     let funding_coin = Output {
         value: 200_000u64.try_into().unwrap(),
         lock_script: Script::new(&[OP_1]),
@@ -4142,5 +4142,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
         DateTime::<Utc>::MAX_UTC,
     ));
     non_pq_block.expect("valid V7 PQ-funding transaction with no PQ inputs passes block check");
-    assert_eq!(non_pq_block_jobs, [1]);
+    // A block transaction without PQ inputs prepares sighashes, checks its input, then counts
+    // sigops, as one with PQ inputs does.
+    assert_eq!(non_pq_block_jobs, [1, 1, 1]);
 }

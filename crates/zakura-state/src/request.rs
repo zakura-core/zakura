@@ -41,6 +41,7 @@ use zakura_chain::{
 #[allow(unused_imports)]
 use crate::{
     constants::{MAX_FIND_BLOCK_HASHES_RESULTS, MAX_FIND_BLOCK_HEADERS_RESULTS},
+    service::check::recovery::RecoverySpend,
     ReadResponse, Response,
 };
 
@@ -2327,6 +2328,12 @@ pub enum ReadRequest {
     /// * [`ReadResponse::IronwoodTree(None)`](crate::ReadResponse::IronwoodTree) otherwise.
     IronwoodTree(HashOrHeight),
 
+    /// Looks up the recovery trees at the end of a best chain block by its hash or height.
+    ///
+    /// Returns [`ReadResponse::RecoveryTreeState`](crate::ReadResponse::RecoveryTreeState), with
+    /// `None` if the block is not in the best chain.
+    RecoveryTreeState(HashOrHeight),
+
     /// Returns a list of Sapling note commitment subtrees by their indexes, starting at
     /// `start_index`, and returning up to `limit` subtrees.
     ///
@@ -2435,6 +2442,19 @@ pub enum ReadRequest {
     ///
     /// Returns [`ReadResponse::ValidBestChainTipNullifiersAndAnchors`].
     CheckBestChainTipNullifiersAndAnchors(UnminedTx),
+
+    /// Checks that a recovery proof could spend its notes in the next block of the best chain: its
+    /// anchor is a root of the recovery tree that it can use, and its notes are unspent.
+    ///
+    /// This is not enough to accept a proof. The caller also has to verify it for a digest that it
+    /// computes from the transaction, check that nothing else in the same block spends the same notes,
+    /// charge the value balance, and add the nullifiers to the set of the pool. The answer is for the
+    /// best chain, which can be another one than that of a block that is being checked. Section 5.1 of
+    /// `docs/design/pq-recovery-trees.md` has the whole list.
+    ///
+    /// Returns [`ReadResponse::ValidRecoverySpend`], or a
+    /// [`RecoverySpendError`](crate::RecoverySpendError).
+    CheckRecoverySpend(RecoverySpend),
 
     /// Checks the expected work, body commitment, parent history, and selected tip.
     CheckPreparedMinedRelayEligibility(BlockCommitmentData),
@@ -2565,6 +2585,7 @@ impl ReadRequest {
             ReadRequest::SaplingTree { .. } => "sapling_tree",
             ReadRequest::OrchardTree { .. } => "orchard_tree",
             ReadRequest::IronwoodTree { .. } => "ironwood_tree",
+            ReadRequest::RecoveryTreeState { .. } => "recovery_tree_state",
             ReadRequest::SaplingSubtrees { .. } => "sapling_subtrees",
             ReadRequest::OrchardSubtrees { .. } => "orchard_subtrees",
             ReadRequest::IronwoodSubtrees { .. } => "ironwood_subtrees",
@@ -2574,6 +2595,7 @@ impl ReadRequest {
             ReadRequest::UtxosByPqKeys(_) => "utxos_by_pq_keys",
             ReadRequest::PqKeyBalance(_) => "pq_key_balance",
             ReadRequest::TransactionIdsByPqKeys { .. } => "transaction_ids_by_pq_keys",
+            ReadRequest::CheckRecoverySpend(_) => "check_recovery_spend",
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
                 "best_chain_tip_nullifiers_anchors"
             }

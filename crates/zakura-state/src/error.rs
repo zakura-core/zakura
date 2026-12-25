@@ -10,7 +10,9 @@ use zakura_chain::{
     amount::{self, NegativeAllowed, NonNegative},
     block,
     history_tree::HistoryTreeError,
-    ironwood, orchard, sapling, sprout,
+    ironwood, orchard, sapling,
+    shielded_pool::ShieldedPool,
+    sprout,
     subtree::NoteCommitmentSubtreeIndex,
     transaction, transparent,
     value_balance::{ValueBalance, ValueBalanceError},
@@ -106,6 +108,44 @@ pub struct HistoricalTreeUnavailable {
 
     /// The last checkpoint height `H`: the exclusive upper bound of the absent band.
     pub last_checkpoint: block::Height,
+}
+
+/// The notes of a recovery proof can't be spent in the next block of the best chain.
+#[derive(Clone, Debug, Error, PartialEq)]
+#[non_exhaustive]
+pub enum RecoverySpendError {
+    /// Recovery never activates on this network, or only after the next block. Until then no proof has
+    /// a valid anchor, and the Orchard pool can still get new notes.
+    #[error("recovery is not active in the next block")]
+    NotActive,
+
+    /// This node can't check the proof, which can be valid. It lacks a root that the proof could
+    /// refer to.
+    ///
+    /// The final Sapling root is hardcoded. This node has none, has not finalized its block, or
+    /// found that it is wrong. For the other pools, the node does not build the recovery trees, is
+    /// still building this one, could not continue it, or started it after the first valid anchor.
+    /// There is also no Orchard tree if recovery activates before Orchard or together with it.
+    #[error("this node does not have every {pool} recovery root that a proof can use")]
+    TreeUnavailable {
+        /// The pool.
+        pool: ShieldedPool,
+    },
+
+    /// The anchor is not a root that a recovery proof can use on this chain.
+    #[error("the anchor is not a valid root of the {pool} recovery tree")]
+    UnknownAnchor {
+        /// The pool.
+        pool: ShieldedPool,
+    },
+
+    /// The proof spends the same note twice.
+    #[error("the recovery proof spends a note twice")]
+    RepeatedNullifier,
+
+    /// A note is already spent.
+    #[error("the recovery proof spends a note that is already spent: {0}")]
+    AlreadySpent(#[from] ValidateContextError),
 }
 
 /// A completed note commitment subtree root was never recorded, because this database was built

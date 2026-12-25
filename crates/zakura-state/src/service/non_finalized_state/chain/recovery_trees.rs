@@ -1,6 +1,12 @@
 //! The recovery trees of a chain that is not final, see `docs/design/pq-recovery-trees.md`.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::{
+        Bound::{Excluded, Unbounded},
+        Range,
+    },
+    sync::Arc,
+};
 
 use zakura_chain::{
     block::{BlockRef, Height},
@@ -142,6 +148,17 @@ impl<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8> ChainRecoveryTrees<P, DEPTH>
     /// Returns the tree after the block at `height`, if this has it.
     pub(in crate::service) fn tree(&self, height: Height) -> Option<&Arc<RecoveryTree<P, DEPTH>>> {
         self.by_height.get(&height)
+    }
+
+    /// Returns the trees after the blocks above `height`. Blocks without notes share the tree of the block
+    /// before them.
+    pub(in crate::service) fn trees_after(
+        &self,
+        height: Height,
+    ) -> impl Iterator<Item = &Arc<RecoveryTree<P, DEPTH>>> {
+        self.by_height
+            .range((Excluded(height), Unbounded))
+            .map(|(_height, tree)| tree)
     }
 
     /// Returns the heights that this has a tree for, even if the node can't use them any more.

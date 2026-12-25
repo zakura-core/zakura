@@ -48,6 +48,10 @@ pub use pq_key::{
     utxo::{pq_key_utxos, PqKeyUtxos},
 };
 
+pub use recovery_tree::{recovery_tree_state, RecoveryTreeState};
+
+pub(in crate::service) use recovery_tree::{final_orchard_recovery_tree, recovery_tree};
+
 #[cfg(feature = "indexer")]
 pub use block::spending_transaction_hash;
 

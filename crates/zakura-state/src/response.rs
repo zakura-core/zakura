@@ -30,7 +30,7 @@ use zakura_chain::work::difficulty::{CompactDifficulty, U256};
 use crate::{ReadRequest, Request};
 
 use crate::{
-    service::read::{AddressUtxos, ChainTipInfo, PqKeyUtxos},
+    service::read::{AddressUtxos, ChainTipInfo, PqKeyUtxos, RecoveryTreeState},
     ContextuallyVerifiedBlock, NonFinalizedState, TransactionLocation, WatchReceiver,
     MAX_BLOCK_REORG_HEIGHT,
 };
@@ -732,6 +732,10 @@ pub enum ReadResponse {
     /// Response to [`ReadRequest::IronwoodTree`] with the specified Ironwood note commitment tree.
     IronwoodTree(Option<Arc<ironwood::tree::NoteCommitmentTree>>),
 
+    /// Response to [`ReadRequest::RecoveryTreeState`] with the recovery trees at the end of the
+    /// specified block.
+    RecoveryTreeState(Option<RecoveryTreeState>),
+
     /// Response to [`ReadRequest::SaplingSubtrees`] with the specified Sapling note commitment
     /// subtrees.
     SaplingSubtrees(
@@ -787,6 +791,9 @@ pub enum ReadResponse {
     ///
     /// Does not check transparent UTXO inputs
     ValidBestChainTipNullifiersAndAnchors,
+
+    /// Response to [`ReadRequest::CheckRecoverySpend`].
+    ValidRecoverySpend,
 
     /// Response to [`ReadRequest::CheckPreparedMinedRelayEligibility`].
     PreparedMinedRelayEligibility(PreparedMinedRelayEligibility),
@@ -937,6 +944,8 @@ impl TryFrom<ReadResponse> for Response {
             | ReadResponse::SaplingTree(_)
             | ReadResponse::OrchardTree(_)
             | ReadResponse::IronwoodTree(_)
+            | ReadResponse::RecoveryTreeState(_)
+            | ReadResponse::ValidRecoverySpend
             | ReadResponse::SaplingSubtrees(_)
             | ReadResponse::OrchardSubtrees(_)
             | ReadResponse::IronwoodSubtrees(_)

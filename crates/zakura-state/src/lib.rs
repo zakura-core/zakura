@@ -53,8 +53,8 @@ pub use error::{
     AwaitBlockInfoError, BlockHeaderNotFound, BoxError, CloneError, CommitBlockError,
     CommitCheckpointVerifiedError, CommitSemanticallyVerifiedError, DuplicateNullifierError,
     HistoricalSubtreeUnavailable, HistoricalSubtreeUnavailableReason, HistoricalTreeUnavailable,
-    MissingSproutTipTree, PreciousError, StateInitError, TransparentIndexesUnavailable,
-    ValidateContextError,
+    MissingSproutTipTree, PreciousError, RecoverySpendError, StateInitError,
+    TransparentIndexesUnavailable, ValidateContextError,
 };
 pub use header_chain::*;
 pub use request::{
@@ -72,6 +72,7 @@ pub use response::{
     MinedTx, NonFinalizedBlock, NonFinalizedBlocksListener, ParentInputs, ParentUtxos,
     PreparedMinedRelayEligibility, ReadResponse, Response,
 };
+pub use service::check::recovery::RecoverySpend;
 pub use service::finalized_state::StoredChainFreezeError;
 #[cfg(any(test, feature = "header-fuzz"))]
 pub use service::finalized_state::{replay_recovery_rows_bytes, RecoveryRowsReplaySummary};
@@ -136,7 +137,7 @@ pub use service::non_finalized_state::{
 };
 pub use service::read::{
     derive_historical_frontiers, AddressUtxos, ChainTipInfo, ChainTipStatus, DerivedFrontiers,
-    HistoricalTreeCache, PqKeyUtxos, MAX_CACHED_FRONTIERS,
+    HistoricalTreeCache, PqKeyUtxos, RecoveryTreeState, MAX_CACHED_FRONTIERS,
 };
 pub use service::{
     finalized_state::{DiskWriteBatch, FallibleDiskValue, FromDisk, IntoDisk, WriteDisk, ZakuraDb},

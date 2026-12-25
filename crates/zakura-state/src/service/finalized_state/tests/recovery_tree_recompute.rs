@@ -113,14 +113,14 @@ fn with_sapling(
     }
 }
 
-fn right_values(blocks: &[Arc<Block>]) -> HardcodedRecoveryTrees {
+pub(super) fn right_values(blocks: &[Arc<Block>]) -> HardcodedRecoveryTrees {
     let trees = frontiers(blocks, ORCHARD_FRONTIER, IRONWOOD_FRONTIER);
     let sapling = tree_from_blocks(blocks, LAST_SAPLING);
     with_sapling(trees, blocks, LAST_SAPLING, &sapling)
 }
 
 /// Returns values with as many notes as the right ones, but other roots.
-fn wrong_values(blocks: &[Arc<Block>]) -> HardcodedRecoveryTrees {
+pub(super) fn wrong_values(blocks: &[Arc<Block>]) -> HardcodedRecoveryTrees {
     let mut sapling = SaplingRecoveryTree::default();
     for block in blocks[..=index(LAST_SAPLING)].iter().rev() {
         sapling.append_block(block).expect("the notes fit");
@@ -639,7 +639,9 @@ fn a_recompute_compares_values_without_notes() {
 }
 
 /// Returns the last block before the first note of the pool `P`.
-fn last_without_notes<P: RecoveryPool, const DEPTH: u8>(blocks: &[Arc<Block>]) -> Height {
+pub(super) fn last_without_notes<P: RecoveryPool, const DEPTH: u8>(
+    blocks: &[Arc<Block>],
+) -> Height {
     (0_u32..)
         .map(Height)
         .take(blocks.len())

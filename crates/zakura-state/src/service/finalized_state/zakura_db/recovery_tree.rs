@@ -29,7 +29,7 @@ use zakura_chain::{
     block::{self, BlockRef, Height},
     parameters::RecoveryRoot,
     recovery_tree::{
-        Ironwood, IronwoodRecoveryTree, Node, Orchard, RecoveryPool, RecoveryTree,
+        Ironwood, IronwoodRecoveryTree, Node, Orchard, RecoveryPool, RecoveryTree, Sapling,
         CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
     },
     shielded_pool::ShieldedPool,
@@ -38,8 +38,9 @@ use zakura_chain::{
 use crate::service::finalized_state::{
     disk_db::DiskWriteBatch,
     disk_format::{
-        block::MAX_ON_DISK_HEIGHT,
+        block::{HEIGHT_DISK_BYTES, MAX_ON_DISK_HEIGHT},
         shielded::{RecoveryTreeTip, RecoveryTreeWithTip},
+        FromDisk,
     },
     recovery_tree_blocks::stored_recovery_tree_blocks,
     recovery_tree_stored_blocks::{append_stored_blocks, RecoveryTreeBlockError},
@@ -398,6 +399,55 @@ impl ZakuraDb {
         }
         let trees = trees.expect("column family was created when database was created");
         Ok(self.db.zs_try_get(&trees, key)?)
+    }
+
+    /// Returns the first block that ended with the Ironwood recovery root `anchor`, or `None` if no
+    /// block of the finalized chain did, as far as the tree holds it. It is an error if the database can't
+    /// tell.
+    #[allow(clippy::unwrap_in_result)]
+    pub(crate) fn ironwood_recovery_anchor_height(
+        &self,
+        anchor: &Node<Ironwood>,
+    ) -> Result<Option<Height>, StoredRowError> {
+        let Some(RecoveryTreeWithTip { tip, .. }) = Ironwood::usable(self)? else {
+            return Ok(None);
+        };
+
+        let anchors = self.db.cf_handle(IRONWOOD_RECOVERY_ANCHORS).unwrap();
+        let row: Option<RawBytes> = self.db.zs_try_get(&anchors, anchor)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if row.raw_bytes().len() != HEIGHT_DISK_BYTES {
+            return Err(StoredRowError::Damaged(IRONWOOD_RECOVERY_ANCHORS));
+        }
+        let height = Height::from_bytes(row.raw_bytes());
+        Ok(Some(height).filter(|height| *height <= tip.height))
+    }
+
+    /// Returns the final root of the Sapling recovery tree, or `None` if this release has none, if its
+    /// block is not final yet, or if this node found out that it is wrong, or can't check it.
+    ///
+    /// The first time that it can't be used, this logs the reason.
+    pub(crate) fn sapling_recovery_root(&self) -> Option<RecoveryRoot> {
+        let pool = ShieldedPool::Sapling;
+        let root = *self.network().recovery_trees().root(pool)?;
+        // Until then, the node can't tell whether the root belongs to its chain.
+        if self.finalized_tip_height()? < root.height {
+            return None;
+        }
+
+        let checked = self
+            .check_hardcoded_recovery_root(pool, &root)
+            .and_then(|()| {
+                self.check_recomputed_recovery_root::<Sapling, CLOSED_POOL_DEPTH>(&root)
+            });
+        if let Err(error) = &checked {
+            if !self.is_recovery_tree_stopped(pool) {
+                self.stop_recovery_tree(pool, error);
+            }
+        }
+        checked.is_ok().then_some(root)
     }
 
     /// Returns the stored tree of the pool `P`, even if the node can't use it, see

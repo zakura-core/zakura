@@ -57,6 +57,19 @@ pub enum RecoverySpend {
     },
 }
 
+/// Retry once with the latest best chain if finalization overtook the first read.
+pub(crate) fn best_chain_recovery_spend(
+    db: &ZakuraDb,
+    mut latest: impl FnMut() -> Option<Arc<Chain>>,
+    spend: &RecoverySpend,
+) -> Result<(), RecoverySpendError> {
+    let mut check = || recovery_spend(db, latest().as_ref(), spend);
+    match check() {
+        Err(RecoverySpendError::ChainChanged) => check(),
+        result => result,
+    }
+}
+
 /// Checks that `spend` could be in the next block of `chain`, or of the finalized chain if that is `None`.
 ///
 /// A consensus rule must pass the chain that ends with the parent of the block, which can be another one
@@ -145,6 +158,14 @@ fn orchard_anchor(
     anchor: &Node<Orchard>,
 ) -> Result<(), RecoverySpendError> {
     let pool = ShieldedPool::Orchard;
+    // A pool that never opened before recovery cannot have a valid anchor on any node.
+    if db
+        .network()
+        .recovery_tree_blocks(pool)
+        .is_none_or(|blocks| blocks.is_empty())
+    {
+        return Err(RecoverySpendError::UnknownAnchor { pool });
+    }
     let tree = final_orchard_recovery_tree(chain, db, tip)
         .ok_or(RecoverySpendError::TreeUnavailable { pool })?;
     if tree.root() != Some(*anchor) {

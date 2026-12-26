@@ -3697,9 +3697,9 @@ impl Service<ReadRequest> for ReadStateService {
             }
 
             ReadRequest::CheckRecoverySpend(spend) => {
-                check::recovery::recovery_spend(
+                check::recovery::best_chain_recovery_spend(
                     &state.db,
-                    state.latest_best_chain().as_ref(),
+                    || state.latest_best_chain(),
                     &spend,
                 )?;
 

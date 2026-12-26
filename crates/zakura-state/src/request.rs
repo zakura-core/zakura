@@ -2453,8 +2453,9 @@ pub enum ReadRequest {
     /// `docs/design/pq-recovery-trees.md` has the whole list.
     ///
     /// Returns [`ReadResponse::ValidRecoverySpend`], or a
-    /// [`RecoverySpendError`](crate::RecoverySpendError). Retry with a fresh chain on
-    /// [`ChainChanged`](crate::RecoverySpendError::ChainChanged).
+    /// [`RecoverySpendError`](crate::RecoverySpendError). The service retries once if finalization
+    /// overtakes the chain. Use [`is_rejection`](crate::RecoverySpendError::is_rejection) to
+    /// distinguish invalid spends from checks that could not finish.
     CheckRecoverySpend(RecoverySpend),
 
     /// Checks the expected work, body commitment, parent history, and selected tip.

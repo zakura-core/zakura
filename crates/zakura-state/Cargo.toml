@@ -87,6 +87,9 @@ proptest-derive = { workspace = true, optional = true }
 getset.workspace = true
 derive-new.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

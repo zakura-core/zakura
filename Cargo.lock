@@ -4164,6 +4164,7 @@ dependencies = [
  "proptest-derive",
  "rand 0.10.2",
  "rayon",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

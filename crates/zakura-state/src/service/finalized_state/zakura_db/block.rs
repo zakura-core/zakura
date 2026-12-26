@@ -2179,3 +2179,51 @@ impl DiskWriteBatch {
         self.zs_delete(&block_header_by_height, height);
     }
 }
+
+impl ZakuraDb {
+    /// Fetch a bounded window as bytes so a damaged header or failed database
+    /// read can be reported by the recovery scan. Drop the iterator before
+    /// waiting for transaction data.
+    pub(in crate::service::finalized_state) fn recovery_headers(
+        &self,
+        range: std::ops::Range<Height>,
+    ) -> Result<Vec<RawBytes>, StoredRowError> {
+        use crate::service::finalized_state::MAX_ON_DISK_HEIGHT;
+        let table = "block_header_by_height";
+        let cf = self
+            .db
+            .cf_handle(table)
+            .ok_or(StoredRowError::Missing(table))?;
+        let key = |height: Height| RawBytes::new_raw_bytes(height.as_bytes().to_vec());
+        // The height after the largest disk key would encode as that same key.
+        let end = if range.end > MAX_ON_DISK_HEIGHT {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(key(range.end))
+        };
+        let bounds = (Bound::Included(key(range.start)), end);
+        let mut expected = (range.start.0..range.end.0).map(Height);
+        let mut headers = Vec::new();
+        // Decode neither key nor value infallibly. Stop at the first missing,
+        // malformed or additional key, before collecting an oversized window.
+        for row in self
+            .db
+            .zs_try_forward_range_iter::<_, RawBytes, RawBytes, _>(
+                &cf,
+                bounds,
+                Some(BLOCK_TRANSACTIONS_READ_AHEAD_BYTES),
+            )
+        {
+            let (key, header) = row?;
+            let height = expected.next().ok_or(StoredRowError::Damaged(table))?;
+            if key.raw_bytes().as_slice() != height.as_bytes() {
+                return Err(StoredRowError::Damaged(table));
+            }
+            headers.push(header);
+        }
+        if expected.next().is_some() {
+            return Err(StoredRowError::Missing(table));
+        }
+        Ok(headers)
+    }
+}

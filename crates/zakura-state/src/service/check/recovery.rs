@@ -21,7 +21,9 @@ use crate::{
     service::{
         finalized_state::ZakuraDb,
         non_finalized_state::{Chain, ChainRecoveryPool},
-        read::{final_orchard_recovery_tree, recovery_tree, tip_height},
+        read::{
+            chain_extending_finalized_tip, final_orchard_recovery_tree, recovery_tree, tip_height,
+        },
     },
 };
 
@@ -77,6 +79,28 @@ pub(crate) fn recovery_spend(
         return Err(RecoverySpendError::NotActive);
     }
 
+    let result = check_anchor_and_notes(db, chain, spend, tip, activation);
+    // Check after the last database read, even on error. A competing fork can become final
+    // between the anchor and nullifier lookups. Its spends say nothing about this chain.
+    let finalized = db.tip();
+    let consistent = match chain {
+        Some(chain) => chain_extending_finalized_tip(Some(chain), finalized).is_some(),
+        None => finalized.map(|(height, _)| height) == Some(tip),
+    };
+    if !consistent {
+        return Err(RecoverySpendError::ChainChanged);
+    }
+    result
+}
+
+/// Checks one pool against the captured chain and the live finalized database.
+fn check_anchor_and_notes(
+    db: &ZakuraDb,
+    chain: Option<&Arc<Chain>>,
+    spend: &RecoverySpend,
+    tip: Height,
+    activation: Height,
+) -> Result<(), RecoverySpendError> {
     match spend {
         RecoverySpend::Sapling { anchor, nullifiers } => {
             sapling_anchor(db, anchor)?;

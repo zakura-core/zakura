@@ -153,6 +153,8 @@ fn pruning_config(
     tx_retention: u32,
 ) -> Result<Config, PruneFinalizedStateError> {
     config.storage_mode = StorageMode::Pruned(PruningConfig { tx_retention });
+    // Only a running node recomputes the trees, and only an archive node can.
+    config.recompute_recovery_trees = false;
     config
         .validate_storage_mode(network)
         .map_err(PruneFinalizedStateError::InvalidConfig)?;
@@ -337,6 +339,8 @@ fn raw_transaction_height_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::constants::MIN_PRUNING_RETENTION;
 
     use std::sync::Arc;
 
@@ -588,5 +592,19 @@ mod tests {
             .expect_err("retention below MIN_PRUNING_RETENTION is invalid");
 
         assert!(matches!(error, PruneFinalizedStateError::InvalidConfig(_)));
+    }
+
+    /// The config of an archive node can have an option that a pruned node refuses.
+    #[test]
+    fn pruning_config_ignores_the_recompute_of_recovery_trees() {
+        let config = Config {
+            recompute_recovery_trees: true,
+            ..Config::ephemeral()
+        };
+
+        let config = pruning_config(config, &Mainnet, MIN_PRUNING_RETENTION)
+            .expect("the command prunes the archive");
+
+        assert!(!config.recompute_recovery_trees);
     }
 }

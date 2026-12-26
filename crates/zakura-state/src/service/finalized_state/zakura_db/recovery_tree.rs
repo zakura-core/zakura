@@ -16,6 +16,7 @@
 //! The Ironwood tree is also stored for every block that changed it, because each of its roots can
 //! be an anchor. The only Orchard anchor is the root at the end of the last block in the tree, so
 //! nothing earlier is stored. The Sapling tree is not stored, because its final root is hardcoded.
+//! Only a recompute of it is, see [`hardcoded`].
 
 use std::ops::{
     Bound::{Excluded, Unbounded},
@@ -46,12 +47,13 @@ use crate::service::finalized_state::{
     RawBytes, TypedColumnFamily,
 };
 
-mod hardcoded;
+pub(in crate::service::finalized_state) mod hardcoded;
 
 use hardcoded::HardcodedRecoveryTreeError;
 
 /// The name of the column family with each recovery tree at the end of the last block that it holds.
-/// The key is the tag of the pool.
+/// The key is the tag of the pool. A tree that the node computed again to check a hardcoded value has a
+/// longer key, see [`hardcoded`].
 ///
 /// A stored tree is only its frontier: the last note, the hashes on its path and the number of notes, not
 /// every note.
@@ -124,9 +126,12 @@ pub(in crate::service) trait StoredRecoveryTree<const DEPTH: u8>:
 
     /// Returns the tree that [`Self::insert_block`] stored for the end of the block at `height`.
     /// It is `None` if the tree starts after that, if the node keeps no earlier trees, or if the row is
-    /// damaged.
-    fn earlier_tree(_zakura_db: &ZakuraDb, _height: Height) -> Option<RecoveryTree<Self, DEPTH>> {
-        None
+    /// damaged. It is an error if the database can't be read.
+    fn earlier_tree(
+        _zakura_db: &ZakuraDb,
+        _height: Height,
+    ) -> Result<Option<RecoveryTree<Self, DEPTH>>, StoredRowError> {
+        Ok(None)
     }
 
     /// Returns the blocks that this node adds to the tree, or `None` if it does not store the tree.
@@ -142,8 +147,9 @@ pub(in crate::service) trait StoredRecoveryTree<const DEPTH: u8>:
     ///
     /// A stored tree only counts if this version builds trees in the same way, if its last block is in
     /// this chain and belongs in the tree, and if it started where this release says: from the same
-    /// hardcoded frontier, or at the first block of the pool if there is none. The node replaces any
-    /// other tree.
+    /// hardcoded frontier, or at the first block of the pool if there is none. It does not count if a
+    /// recompute showed that the frontier is wrong. The node replaces any other tree, but not before it has
+    /// checked the frontier again.
     ///
     /// If the database can't tell, this is an error, and the node must not replace the tree.
     fn usable(
@@ -161,7 +167,8 @@ pub(in crate::service) trait StoredRecoveryTree<const DEPTH: u8>:
         let belongs_in_tree = stored.tip.height < blocks.end;
         let start = network.recovery_trees().root(Self::POOL);
         let is_usable = is_in_chain && belongs_in_tree && stored.tip.frontier.as_ref() == start;
-        Ok(is_usable.then_some(stored))
+        let is_refuted = zakura_db.is_recovery_frontier_refuted::<Self, DEPTH>()?;
+        Ok((is_usable && !is_refuted).then_some(stored))
     }
 
     /// Returns the height of the last block that the tree holds, see [`Self::usable`]. It is `None` if
@@ -174,13 +181,19 @@ pub(in crate::service) trait StoredRecoveryTree<const DEPTH: u8>:
     /// Returns the tree at the end of the block at `height`, or `None` if the node has none that it can
     /// use or read.
     fn tree(zakura_db: &ZakuraDb, height: Height) -> Option<RecoveryTree<Self, DEPTH>> {
-        let last = Self::usable(zakura_db).ok().flatten()?;
-        if height == last.tip.height {
-            return Some(last.tree);
+        Self::try_tree(zakura_db, height).ok().flatten()
+    }
+
+    /// Returns the same tree as [`Self::tree`], but an error if the database can't be read.
+    fn try_tree(
+        zakura_db: &ZakuraDb,
+        height: Height,
+    ) -> Result<Option<RecoveryTree<Self, DEPTH>>, StoredRowError> {
+        match Self::usable(zakura_db)? {
+            Some(last) if height == last.tip.height => Ok(Some(last.tree)),
+            Some(last) if height < last.tip.height => Self::earlier_tree(zakura_db, height),
+            _ => Ok(None),
         }
-        (height < last.tip.height)
-            .then(|| Self::earlier_tree(zakura_db, height))
-            .flatten()
     }
 }
 
@@ -245,14 +258,18 @@ impl StoredRecoveryTree<IRONWOOD_DEPTH> for Ironwood {
         }
     }
 
-    fn earlier_tree(zakura_db: &ZakuraDb, height: Height) -> Option<IronwoodRecoveryTree> {
-        let trees = zakura_db.db.cf_handle(IRONWOOD_RECOVERY_TREE)?;
+    fn earlier_tree(
+        zakura_db: &ZakuraDb,
+        height: Height,
+    ) -> Result<Option<IronwoodRecoveryTree>, StoredRowError> {
+        let Some(trees) = zakura_db.db.cf_handle(IRONWOOD_RECOVERY_TREE) else {
+            return Ok(None);
+        };
         // The first block of the tree always has a row, so there is no row only below it.
         let row: Option<(Height, RawBytes)> = zakura_db
             .db
-            .zs_try_prev_key_value_back_from(&trees, &height)
-            .ok()?;
-        row.and_then(|(_changed_at, tree)| RecoveryTree::from_bytes(tree.raw_bytes()).ok())
+            .zs_try_prev_key_value_back_from(&trees, &height)?;
+        Ok(row.and_then(|(_changed_at, tree)| RecoveryTree::from_bytes(tree.raw_bytes()).ok()))
     }
 }
 
@@ -376,6 +393,18 @@ impl ZakuraDb {
 
     // Read methods
 
+    /// Returns the row of [`LATEST_RECOVERY_TREE`] with this `key`.
+    fn latest_recovery_tree_row(&self, key: &RawBytes) -> Result<Option<RawBytes>, StoredRowError> {
+        // A read-only database keeps the column families that it was written with, and versions that
+        // don't know the recovery trees didn't create any for them.
+        let trees = self.db.cf_handle(LATEST_RECOVERY_TREE);
+        if self.db.is_read_only_secondary() && trees.is_none() {
+            return Ok(None);
+        }
+        let trees = trees.expect("column family was created when database was created");
+        Ok(self.db.zs_try_get(&trees, key)?)
+    }
+
     /// Returns the stored tree of the pool `P`, even if the node can't use it, see
     /// [`StoredRecoveryTree::usable`]. A damaged tree, or one with another
     /// [`RECOVERY_TREE_CONSTRUCTION`](zakura_chain::recovery_tree::RECOVERY_TREE_CONSTRUCTION), counts as
@@ -386,15 +415,7 @@ impl ZakuraDb {
     >(
         &self,
     ) -> Result<Option<RecoveryTreeWithTip<P, DEPTH>>, StoredRowError> {
-        // A read-only database keeps the column families that it was written with, and versions that
-        // don't know the recovery trees didn't create any for them.
-        let trees = self.db.cf_handle(LATEST_RECOVERY_TREE);
-        if self.db.is_read_only_secondary() && trees.is_none() {
-            return Ok(None);
-        }
-        let trees = trees.expect("column family was created when database was created");
-        let stored: Option<RawBytes> = self.db.zs_try_get(&trees, &recovery_tree_key::<P>())?;
-        let Some(stored) = stored else {
+        let Some(stored) = self.latest_recovery_tree_row(&recovery_tree_key::<P>())? else {
             return Ok(None);
         };
         let tree = RecoveryTreeWithTip::from_bytes(stored.raw_bytes());
@@ -535,7 +556,8 @@ impl DiskWriteBatch {
         else {
             return Ok(());
         };
-        let remaining = P::tree(zakura_db, target).zip(zakura_db.hash(target));
+        // If the node can't read whether it has a tree that it can use, this must not delete the tree.
+        let remaining = P::try_tree(zakura_db, target)?.zip(zakura_db.hash(target));
         let Some((tree, hash)) = remaining else {
             P::clear_blocks(self, zakura_db);
             let _ = zakura_db

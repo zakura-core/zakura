@@ -274,7 +274,8 @@ hash of the block that it follows and the hardcoded frontier that the tree start
 Orchard root is the only one that can be an anchor, so nothing else is stored for Orchard. Every Ironwood root
 can be one. So the node also stores the Ironwood frontier of the first block in its tree and of every later block
 that changes it. The frontier at any other height is the one before it. A frontier takes at most 1,064 bytes.
-The node stores no Sapling tree, because a release has its final root in its source code (section 5.2).
+The node stores no Sapling tree, because a release has its final root in its source code (section 5.2). Only a
+node that checks this root stores the tree that it computes for that (section 5.5).
 
 **The block writer adds the blocks.** It writes the trees in the same database transaction as the block,
 during checkpoint sync too. If a tree lacks earlier blocks, each commit also adds up to 100 stored ones, so
@@ -300,7 +301,10 @@ chain by then.
 deletes the Ironwood frontiers above `H`, and the tree continues from the last one that is left. A tree without
 one is deleted and starts over. That is also the case for an Orchard tree that ends above `H`, because the node
 has no earlier frontier of it. A pruned node can lack the blocks for that. A tree that ends at or
-below `H` does not change.
+below `H` does not change. If the database can't be read to find out which of these cases it is, the rollback fails
+and changes nothing, because it could delete a good tree. Then the operator has to restore the state database from
+a copy, or delete it and sync again. `--dry-run` makes the same check, but it can miss a file that is too damaged
+to open.
 
 **Pruning.** The node does not prune a block that a tree still needs. That includes an archive node that is
 switched to pruned storage during checkpoint sync: it keeps its old bodies, and stores new ones, until the
@@ -418,8 +422,9 @@ only if it also has an activation height for recovery, because without that ther
 One rule says whether the node can use a stored tree:
 
 1. it carries the name of the tree construction in the source (section 2),
-2. its last block is in the node's chain, and belongs in the tree, and
-3. the tree started where this release says: from exactly the same frontier, or empty if there is none.
+2. its last block is in the node's chain, and belongs in the tree,
+3. the tree started where this release says: from exactly the same frontier, or empty if there is none, and
+4. the node did not find out that this frontier is wrong when it computed the tree again (section 5.5).
 
 With each block, the node does one of three things:
 
@@ -454,6 +459,38 @@ up without new blocks.
 
 For the same reason, `state.recovery_trees` is off by default only in the prototype. A release that activates
 recovery must turn it on for every node, early enough that the trees have caught up by then.
+
+### 5.5 Checking the hardcoded values
+
+The checks in section 5.2 can't find a wrong root with the right number of notes. For Orchard and Ironwood, a
+mistyped hash would no longer fit the hardcoded root. For Sapling there is nothing to compare the root with,
+so **a mistyped Sapling root is only caught by computing the tree again**. That is required before a release
+that has new values.
+
+An archive node does this with `state.recompute_recovery_trees`, which is off by default. A pruned node
+refuses to start with it. For each pool that has a hardcoded value, a background thread adds every block from
+the activation of the pool to the block of that value. Then it compares the root and the number of notes. For
+Orchard and Ironwood, it also checks that the hashes of the frontier have that root. It keeps its own progress in
+the database, continues after a restart, and never touches the trees that the node uses. The recompute ends at the
+block of the hardcoded value, so the freeze heights in the configuration don't affect it. Where a network has no
+hardcoded value, there is nothing to compare.
+
+The recompute only starts when the node has the block of the hardcoded value. So a node that is still syncing
+computes nothing until then. After a rollback below that block, a finished tree stays, and counts again
+when the block is back.
+
+If the results differ, the node logs an error with both values. From then on it uses neither the hardcoded
+value nor a tree that started from it, also after a restart and with the option off. The trees of
+non-finalized chains that continue it are not used either. The computed tree stays in the database, and the
+node compares it with the values of the release that is running. So a release with the right values works
+without any other step.
+
+If the computed tree can't be read, the node can't tell whether the value is right. Then it does not use the
+trees that started from it, but it does not delete them either, and a rollback fails.
+
+A computed tree that can be read but not decoded counts as missing. So **the node uses a wrong value again** if
+it is hardcoded, until a recompute finds the difference again. The node logs a warning when it starts with such a
+tree.
 
 ## 6. Test vectors
 

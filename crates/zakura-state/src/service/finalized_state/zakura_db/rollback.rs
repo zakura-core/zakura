@@ -241,8 +241,11 @@ pub enum RollbackFinalizedStateError {
         height: block::Height,
     },
 
-    /// A stored recovery tree could not be read.
-    #[error("failed to read a recovery tree")]
+    /// A stored recovery tree could not be read, and the rollback would delete it.
+    #[error(
+        "failed to read a recovery tree, so nothing was rolled back: {0}. Restore the state database from \
+         a copy, or delete it and sync again"
+    )]
     RecoveryTree(#[from] StoredRowError),
 
     /// Address balance arithmetic failed while reversing transparent indexes.
@@ -288,6 +291,8 @@ pub fn preview_rollback_finalized_state(
     // A dry run only reports the plan, so it deliberately skips the genesis-to-target treestate
     // rebuild and batch construction that `rollback_finalized_state` performs. The real run
     // recomputes those; doing them here would make the preview as slow as the rollback itself.
+    // The recovery trees are quick to check, and a rollback fails if it can't read them.
+    DiskWriteBatch::new().rollback_recovery_trees(&db, options.target_height)?;
     Ok(bounds.summary(None))
 }
 

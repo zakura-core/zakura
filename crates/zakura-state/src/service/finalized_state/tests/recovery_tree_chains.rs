@@ -15,7 +15,7 @@ use zakura_chain::{
     history_tree::HistoryTree,
     ironwood,
     parameters::{HardcodedRecoveryTrees, Network, NetworkUpgrade},
-    recovery_tree::{Ironwood, Orchard, RecoveryTree},
+    recovery_tree::{Ironwood, Orchard, RecoveryTree, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH},
     shielded_pool::ShieldedPool,
     transaction::{LockTime, Transaction},
     transparent::Address,
@@ -25,17 +25,19 @@ use super::{
     issuance_accounting::child_block_with_history_commitment,
     recovery_tree::{
         assert_trees, commit, create_db_without_the_trees, frontiers, long_chain, open,
-        open_read_only, reopen_with_trees, stored_rows, with_recovery_trees,
+        open_read_only, reopen_with_trees, replace_row, stored_rows, with_recovery_trees,
+        wrong_frontiers, IRONWOOD_FRONTIER, ORCHARD_FRONTIER,
     },
     recovery_tree_build::{
         chain_past_recovery_activation, index, network_with, tree_from_blocks, RECOVERY_ACTIVATION,
     },
+    recovery_tree_recompute::{wait, with_recompute},
     rollback::{coinbase_tx, config_at, ironwood_v6_tx},
 };
 use crate::{
     request::SemanticallyVerifiedBlock,
     service::{
-        finalized_state::{FinalizedState, StoredRecoveryTree},
+        finalized_state::{FinalizedState, StoredRecoveryTree, ZakuraDb},
         non_finalized_state::{Chain, ChainRecoveryPool, NonFinalizedState},
         write::finalize_best_chain_root,
     },
@@ -601,6 +603,65 @@ fn chains_have_no_trees_unless_the_node_is_configured_to() {
     forks.finalize();
     forks.assert_no_chain_has_trees();
     assert_eq!(stored_rows(&forks.state.db), rows);
+}
+
+/// Both the writer and the follower learn that the cached trees started from wrong frontiers.
+#[test]
+fn recompute_refutes_the_frontiers_of_cached_trees() {
+    let _init_guard = zakura_test::init();
+    let blocks = chain_past_recovery_activation().blocks;
+    // Without an activation height, the Orchard tree does not end.
+    let network = network_with(None, wrong_frontiers(&blocks));
+    let mut forks = Forks::on_network(&network, &blocks);
+    forks.grow();
+    let config = with_recompute(with_recovery_trees(config_at(forks.dir.path())));
+    let follower = open_read_only(&config, &network);
+    let best = forks
+        .non_finalized
+        .best_chain()
+        .expect("there is a chain")
+        .clone();
+    let tip = best.non_finalized_tip_height();
+    assert!(Orchard::chain_trees(&best).tree(tip).is_some());
+    assert!(Ironwood::chain_trees(&best).tree(tip).is_some());
+    let refuted = |db: &ZakuraDb| {
+        [
+            db.is_recovery_frontier_refuted::<Orchard, CLOSED_POOL_DEPTH>()
+                .expect("the Orchard result is readable"),
+            db.is_recovery_frontier_refuted::<Ironwood, IRONWOOD_DEPTH>()
+                .expect("the Ironwood result is readable"),
+        ]
+    };
+    assert_eq!(refuted(&forks.state.db), [false; 2]);
+    assert_eq!(refuted(&follower), [false; 2]);
+
+    forks.reopen(&config);
+    wait(&forks.state);
+    follower
+        .try_catch_up_with_primary()
+        .expect("the follower reads the new rows");
+
+    assert_eq!(refuted(&forks.state.db), [true; 2]);
+    assert_eq!(refuted(&follower), [true; 2]);
+
+    let table = "hash_by_height";
+    for height in [ORCHARD_FRONTIER, IRONWOOD_FRONTIER] {
+        let hash = replace_row(&forks.state.db, table, height, Some(vec![1; 31]));
+        if height == ORCHARD_FRONTIER {
+            assert!(forks
+                .state
+                .db
+                .is_recovery_frontier_refuted::<Orchard, CLOSED_POOL_DEPTH>()
+                .is_err());
+        } else {
+            assert!(forks
+                .state
+                .db
+                .is_recovery_frontier_refuted::<Ironwood, IRONWOOD_DEPTH>()
+                .is_err());
+        }
+        replace_row(&forks.state.db, table, height, hash);
+    }
 }
 
 /// A read-only node can follow a node of a version that doesn't know the trees.

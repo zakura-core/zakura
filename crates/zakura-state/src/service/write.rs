@@ -3560,7 +3560,7 @@ impl WriteBlockWorkerTask {
 
         // We're finished receiving non-finalized blocks from the state, and
         // done writing to the finalized state, so we can force it to shut down.
-        finalized_state.db.shutdown(true);
+        finalized_state.shutdown();
         std::mem::drop(self.finalized_state);
         BlockWriteTaskExit::Completed
     }

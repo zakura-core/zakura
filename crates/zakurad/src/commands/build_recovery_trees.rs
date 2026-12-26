@@ -161,6 +161,8 @@ impl BuildRecoveryTreesCmd {
             // Read-only pruned mode opens both archive and pruned databases, and never prunes.
             if matches!(state_config.storage_mode, StorageMode::Archive) {
                 state_config.storage_mode = StorageMode::Pruned(PruningConfig::default());
+                // A read-only database recomputes nothing.
+                state_config.recompute_recovery_trees = false;
             }
         }
         state_config

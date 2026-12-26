@@ -11,7 +11,14 @@ use std::{fmt::Debug, iter, marker::PhantomData, slice};
 use halo2::pasta::group::ff::PrimeField;
 use thiserror::Error;
 
-use crate::{block::Block, shielded_pool::ShieldedPool, transaction::Transaction};
+use crate::{
+    block::Block,
+    shielded_pool::ShieldedPool,
+    transaction::{
+        zip244::{compact_note, COMPACT_CIPHERTEXT_LEN},
+        Transaction,
+    },
+};
 
 #[cfg(test)]
 mod tests;
@@ -60,10 +67,6 @@ pub const RECOVERY_TREE_CONSTRUCTION: &str = "salt_f57767e1";
 
 /// The length of a node, and of an encoded note commitment, ephemeral key or `rho`.
 const HASH_LEN: usize = 32;
-
-/// The length of the start of a note ciphertext that a Sapling or Orchard leaf holds. It covers the
-/// encrypted lead byte, diversifier, value and note seed, and leaves out the memo.
-const COMPACT_CIPHERTEXT_LEN: usize = 52;
 
 /// The length of a Sapling leaf before it is hashed.
 const SAPLING_LEAF_LEN: usize = 2 * HASH_LEN + COMPACT_CIPHERTEXT_LEN;
@@ -141,11 +144,11 @@ impl RecoveryPool for Sapling {
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
         transaction.sapling_outputs().map(|output| {
-            let mut leaf = [0; SAPLING_LEAF_LEN];
-            leaf[..32].copy_from_slice(&output.cm_u.to_bytes());
-            leaf[32..64].copy_from_slice(&<[u8; HASH_LEN]>::from(&output.ephemeral_key));
-            leaf[64..].copy_from_slice(&output.enc_ciphertext.0[..COMPACT_CIPHERTEXT_LEN]);
-            leaf
+            compact_note(
+                &output.cm_u.to_bytes(),
+                &(&output.ephemeral_key).into(),
+                &output.enc_ciphertext.0,
+            )
         })
     }
 }
@@ -163,7 +166,7 @@ impl RecoveryPool for Orchard {
                 &action.cm_x.to_repr(),
                 &<[u8; HASH_LEN]>::from(action.nullifier),
                 &<[u8; HASH_LEN]>::from(&action.ephemeral_key),
-                &action.enc_ciphertext.0[..COMPACT_CIPHERTEXT_LEN],
+                &action.enc_ciphertext.0,
             )
         })
     }
@@ -176,13 +179,13 @@ impl Orchard {
         commitment: &[u8; HASH_LEN],
         rho: &[u8; HASH_LEN],
         key: &[u8; HASH_LEN],
-        ciphertext: &[u8],
+        ciphertext: &[u8; 580],
     ) -> [u8; ORCHARD_LEAF_LEN] {
         let mut leaf = [0; ORCHARD_LEAF_LEN];
         leaf[..32].copy_from_slice(commitment);
         leaf[32..64].copy_from_slice(rho);
         leaf[64..96].copy_from_slice(key);
-        leaf[96..].copy_from_slice(ciphertext);
+        leaf[96..].copy_from_slice(&ciphertext[..COMPACT_CIPHERTEXT_LEN]);
         leaf
     }
 }
@@ -195,14 +198,21 @@ impl RecoveryPool for Ironwood {
     type Leaf = [u8; IRONWOOD_LEAF_LEN];
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
-        transaction.ironwood_actions().map(|action| {
-            let mut leaf = [0; IRONWOOD_LEAF_LEN];
-            let (commitment, rho) = leaf.split_at_mut(HASH_LEN);
-            commitment.copy_from_slice(&action.cm_x.to_repr());
-            // The `rho` of the note that an Action creates is the nullifier that it reveals.
-            rho.copy_from_slice(&<[u8; HASH_LEN]>::from(action.nullifier));
-            leaf
-        })
+        transaction
+            .ironwood_actions()
+            .map(|action| Self::leaf_bytes(&action.cm_x.to_repr(), &action.nullifier.into()))
+    }
+}
+
+impl Ironwood {
+    pub(crate) fn leaf_bytes(
+        commitment: &[u8; HASH_LEN],
+        rho: &[u8; HASH_LEN],
+    ) -> [u8; IRONWOOD_LEAF_LEN] {
+        let mut leaf = [0; IRONWOOD_LEAF_LEN];
+        leaf[..32].copy_from_slice(commitment);
+        leaf[32..].copy_from_slice(rho);
+        leaf
     }
 }
 

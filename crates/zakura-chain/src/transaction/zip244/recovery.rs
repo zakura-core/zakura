@@ -42,18 +42,29 @@ impl<'a> Cursor<'a> {
         Ok(count.into())
     }
 
-    // The three routines below feed serialized fields into the same ZIP-244
-    // personalizations and final combiner as the typed transaction path.
-    // Hash the exact bytes from which the recovery leaves are taken.
+    fn word(&mut self) -> Result<u32, SerializationError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
+    }
+
     fn transparent(&mut self) -> Result<[u8; 32], SerializationError> {
+        // Two canonical zero counts mean no transparent bundle. Avoid
+        // initializing the input hashers for fully shielded transactions.
+        if self.data[self.at..].starts_with(&[0, 0]) {
+            self.at += 2;
+            return Ok(*EMPTY_TRANSPARENT_TXID_HASH);
+        }
         let input_count = self.count()?;
-        let mut prevouts = hasher(ZCASH_PREVOUTS_HASH_PERSONALIZATION);
-        let mut sequence = hasher(ZCASH_SEQUENCE_HASH_PERSONALIZATION);
+        let mut inputs = TransparentInputs::new();
         for _ in 0..input_count {
-            prevouts.update(self.take(36)?);
+            let prevout = self.take(36)?;
             let size = self.count()?;
             self.take(size)?;
-            sequence.update(self.take(4)?);
+            inputs.input(
+                |h| {
+                    h.update(prevout);
+                },
+                self.word()?,
+            );
         }
         let output_count = self.count()?;
         let start = self.at;
@@ -62,17 +73,12 @@ impl<'a> Cursor<'a> {
             let size = self.count()?;
             self.take(size)?;
         }
-        if input_count + output_count == 0 {
-            return Ok(*EMPTY_TRANSPARENT_TXID_HASH);
-        }
-        let outputs = hasher(ZCASH_OUTPUTS_HASH_PERSONALIZATION)
+        let outputs = output_hasher()
             .update(&self.data[start..self.at])
             .finalize();
+        let [prevouts, sequence, outputs] = inputs.finish(outputs);
         Ok(hash_transparent_txid_from_digests(
-            true,
-            &prevouts.finalize(),
-            &sequence.finalize(),
-            &outputs,
+            true, &prevouts, &sequence, &outputs,
         ))
     }
 
@@ -88,55 +94,36 @@ impl<'a> Cursor<'a> {
         if spend_count + output_count == 0 {
             return Ok(*EMPTY_SAPLING_TXID_HASH);
         }
-        let balance = self.take(8)?;
-        let mut digest = hasher(ZCASH_SAPLING_HASH_PERSONALIZATION);
-        if spend_count > 0 {
-            let anchor = self.take(32)?;
-            let mut compact = hasher(ZCASH_SAPLING_SPENDS_COMPACT_HASH_PERSONALIZATION);
-            let mut noncompact = hasher(version.sapling_spends_noncompact_personalization());
-            for spend in spends {
-                compact.update(&spend[32..64]);
-                noncompact.update(&spend[..32]);
-                if version.sapling_spends_txid_includes_anchor() {
-                    noncompact.update(anchor);
-                }
-                noncompact.update(&spend[64..]);
-            }
-            digest.update(
-                hasher(ZCASH_SAPLING_SPENDS_HASH_PERSONALIZATION)
-                    .update(compact.finalize().as_bytes())
-                    .update(noncompact.finalize().as_bytes())
-                    .finalize()
-                    .as_bytes(),
-            );
+        let balance = self.take(8)?.try_into()?;
+        let spends = if spends.is_empty() {
+            None
         } else {
-            digest.update(EMPTY_SAPLING_SPENDS_HASH);
-        }
-        if output_count > 0 {
-            let mut compact = hasher(ZCASH_SAPLING_OUTPUTS_COMPACT_HASH_PERSONALIZATION);
-            let mut memos = hasher(ZCASH_SAPLING_OUTPUTS_MEMOS_HASH_PERSONALIZATION);
-            let mut noncompact = hasher(ZCASH_SAPLING_OUTPUTS_NONCOMPACT_HASH_PERSONALIZATION);
-            leaves.sapling.reserve(output_count);
-            for output in outputs {
-                leaves.sapling.push(output[32..148].try_into()?);
-                compact.update(&output[32..148]);
-                memos.update(&output[148..660]);
-                noncompact.update(&output[..32]).update(&output[660..]);
-            }
-            digest.update(
-                hasher(ZCASH_SAPLING_OUTPUTS_HASH_PERSONALIZATION)
-                    .update(compact.finalize().as_bytes())
-                    .update(memos.finalize().as_bytes())
-                    .update(noncompact.finalize().as_bytes())
-                    .finalize()
-                    .as_bytes(),
-            );
-        } else {
-            digest.update(EMPTY_SAPLING_OUTPUTS_HASH);
-        }
-        digest.update(balance);
+            let anchor = self.take(32)?.try_into()?;
+            Some(spend_digest(
+                version,
+                anchor,
+                spends.iter().map(|bytes| {
+                    let mut fields = bytes.as_slice();
+                    SpendFields {
+                        cv: *field(&mut fields),
+                        nullifier: *field(&mut fields),
+                        rk: *field(&mut fields),
+                    }
+                }),
+            ))
+        };
+        leaves.sapling.reserve(output_count);
+        let outputs = (!outputs.is_empty()).then(|| {
+            output_digest(outputs.iter().map(|bytes| {
+                let note = NoteFields::from_output(bytes);
+                leaves
+                    .sapling
+                    .push(compact_note(&note.commitment, &note.key, note.ciphertext));
+                note
+            }))
+        });
         self.take(layout::sapling_authorization(spend_count, output_count))?;
-        Ok(finalize_node_hash(digest))
+        Ok(sapling_digest(spends, outputs, balance))
     }
 
     fn actions(
@@ -149,55 +136,83 @@ impl<'a> Cursor<'a> {
             return Ok(*format.empty_txid_hash());
         }
         let actions = self.records::<{ layout::ACTION }>(count)?;
-        let personalizations = format.personalizations();
-        let mut compact = hasher(personalizations.actions_compact);
-        let mut memos = hasher(personalizations.actions_memos);
-        let mut noncompact = hasher(personalizations.actions_noncompact);
         let is_ironwood = matches!(format, BundleCommitmentFormat::IronwoodV6);
         if is_ironwood {
             leaves.ironwood.reserve(count);
         } else {
             leaves.orchard.reserve(count);
         }
-        for action in actions {
-            if is_ironwood {
-                // Ironwood uses the commitment and rho (the action nullifier).
-                let mut leaf = [0; 64];
-                leaf[..32].copy_from_slice(&action[96..128]);
-                leaf[32..].copy_from_slice(&action[32..64]);
-                leaves.ironwood.push(leaf);
-            } else {
-                leaves
-                    .orchard
-                    .push(crate::recovery_tree::Orchard::leaf_bytes(
-                        action[96..128].try_into()?,
-                        action[32..64].try_into()?,
-                        action[128..160].try_into()?,
-                        &action[160..212],
+        let digests = action_digests(
+            format,
+            actions.iter().map(|bytes| {
+                let action = ActionFields::from_action(bytes);
+                let note = &action.note;
+                if is_ironwood {
+                    leaves
+                        .ironwood
+                        .push(Ironwood::leaf_bytes(&note.commitment, &action.nullifier));
+                } else {
+                    leaves.orchard.push(Orchard::leaf_bytes(
+                        &note.commitment,
+                        &action.nullifier,
+                        &note.key,
+                        note.ciphertext,
                     ));
-            }
-            compact.update(&action[32..64]).update(&action[96..212]);
-            memos.update(&action[212..724]);
-            noncompact
-                .update(&action[..32])
-                .update(&action[64..96])
-                .update(&action[724..]);
-        }
-        let mut digest = hasher(personalizations.bundle);
-        digest
-            .update(compact.finalize().as_bytes())
-            .update(memos.finalize().as_bytes())
-            .update(noncompact.finalize().as_bytes());
-        // Flags and value balance precede the shared anchor.
-        let tail = self.take(layout::ACTION_TAIL)?;
-        digest.update(if format.includes_anchor_in_txid_digest() {
-            tail
-        } else {
-            &tail[..9]
-        });
+                }
+                action
+            }),
+        );
+        let flags = self.take(1)?[0];
+        let balance = self.take(8)?.try_into()?;
+        let anchor = self.take(32)?.try_into()?;
         let proof = self.count()?;
         self.take(layout::action_authorization(count, proof))?;
-        Ok(finalize_node_hash(digest))
+        Ok(bundle_digest(format, digests, flags, balance, anchor))
+    }
+}
+
+// The cursor bounds-checks whole records before exposing them. Pin the
+// widths here so a change to the wire layout cannot silently drop a field.
+const _: () = {
+    assert!(layout::SPEND == 3 * 32);
+    assert!(layout::OUTPUT == 3 * 32 + 580 + 80);
+    assert!(layout::ACTION == layout::OUTPUT + 2 * 32);
+};
+
+fn field<'a, const N: usize>(bytes: &mut &'a [u8]) -> &'a [u8; N] {
+    let (value, rest) = bytes
+        .split_first_chunk()
+        .expect("field fits the fixed-size record");
+    *bytes = rest;
+    value
+}
+
+impl<'a> NoteFields<'a> {
+    fn from_output(bytes: &'a [u8; layout::OUTPUT]) -> Self {
+        let mut fields = bytes.as_slice();
+        Self::from_parts(*field(&mut fields), fields)
+    }
+
+    fn from_parts(cv: [u8; 32], mut fields: &'a [u8]) -> Self {
+        Self {
+            cv,
+            commitment: *field(&mut fields),
+            key: *field(&mut fields),
+            ciphertext: field(&mut fields),
+            outgoing: field(&mut fields),
+        }
+    }
+}
+
+impl<'a> ActionFields<'a> {
+    fn from_action(bytes: &'a [u8; layout::ACTION]) -> Self {
+        let mut fields = bytes.as_slice();
+        let cv = *field(&mut fields);
+        Self {
+            nullifier: *field(&mut fields),
+            rk: *field(&mut fields),
+            note: NoteFields::from_parts(cv, fields),
+        }
     }
 }
 
@@ -283,11 +298,8 @@ impl RecoveryLeaves {
         if row.take(4)? != version.version_group_id().to_le_bytes() {
             return Err(INVALID);
         }
-        let branch = u32::from_le_bytes(row.take(4)?.try_into()?);
-        row.take(layout::HEADER - row.at)?;
-        let header = hasher(ZCASH_HEADERS_HASH_PERSONALIZATION)
-            .update(&bytes[..row.at])
-            .finalize();
+        let branch = row.word()?;
+        let header = header_digest(version, branch, row.word()?, row.word()?);
         let transparent = row.transparent()?;
         let sapling = row.sapling(version, self)?;
         let orchard = row.actions(version.orchard_format(), self)?;

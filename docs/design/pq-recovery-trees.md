@@ -375,6 +375,14 @@ with the latest best chain. A second conflict returns `ChainChanged`. Callers ca
 `RecoverySpendError::is_rejection` to tell a rejected spend from an inconclusive check
 (`ChainChanged` or `TreeUnavailable`).
 
+The [Regtest integration test](../../crates/zakurad/tests/recovery_proof.rs) checks real Ironwood proofs
+and the node’s decision about their roots and nullifiers. Run it with optimizations so proof generation
+finishes within the timeout.
+
+```sh
+cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof
+```
+
 A consensus rule needs more than that. These parts wait for the transaction format:
 
 - **Chain.** The rule must check a proof against the chain that ends with the parent of its block. The state

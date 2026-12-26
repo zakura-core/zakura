@@ -338,10 +338,20 @@ version = "0.9.1"
 criteria = "safe-to-deploy"
 notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
+[[exemptions.proptest]]
+version = "1.6.0"
+criteria = "safe-to-deploy"
+notes = "Common 8.0.0-alpha.6 requires proptest below 1.7 for recovery proof tests. This version is absent from the default node build. The 1.11.0 audit does not cover this downgrade. Direct review is pending."
+
 [[exemptions.r-efi]]
 version = "5.2.0"
 criteria = "safe-to-deploy"
 notes = "Audit hold: the UEFI protocol tables expose firmware operations that accept and dereference raw pointers as safe extern function pointers. Safe Rust can therefore invoke them with invalid pointers; version 6.0.0 corrected this by making every firmware callback unsafe. Retain the 5.2.0 exemption until its dependents upgrade."
+
+[[exemptions.rand]]
+version = "0.8.8"
+criteria = "safe-to-deploy"
+notes = "Test dependency of proptest 1.6.0 and incrementalmerkletree. The default node build does not use this rand version. Direct review of the changes since 0.8.6 is pending."
 
 [[exemptions.rand_chacha]]
 version = "0.10.0"
@@ -548,7 +558,7 @@ notes = "Common 8.0.0-alpha.6 release. Carries forward the existing exact-versio
 [[exemptions.zakura-hinoki]]
 version = "0.2.1"
 criteria = "safe-to-deploy"
-notes = "Optional dependency of Orchard in Common 8.0.0-alpha.6. Zakura does not enable the experimental recovery circuit. Direct review is pending."
+notes = "Common 8.0.0-alpha.6 uses Hinoki for the Regtest recovery proof. This exact-version exemption is pending direct review."
 
 [[exemptions.zakura-jubjub]]
 version = "8.0.0-alpha.6"

@@ -778,3 +778,23 @@ fn archive_read_failure_resumes_at_the_first_unapplied_window() {
     .unwrap();
     assert_eq!(applied, (3..ARCHIVE_TIP.0).collect::<Vec<_>>());
 }
+
+#[test]
+fn recovery_headers_reject_oversized_rows_before_collecting_a_window() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let cf = db.db().cf_handle("block_header_by_height").unwrap();
+    let size = zakura_chain::block::MAX_SERIALIZED_HEADER_BYTES;
+    for len in [size, size + 1] {
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_insert(&cf, DAMAGED, RawBytes::new_raw_bytes(vec![0; len]));
+        db.write_batch(batch).unwrap();
+        let result = db.recovery_headers(Height(21)..Height(27));
+        if len == size {
+            assert_eq!(result.unwrap().len(), 6);
+        } else {
+            assert_eq!(result.unwrap_err().0, DAMAGED);
+        }
+    }
+}

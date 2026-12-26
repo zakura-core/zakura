@@ -35,7 +35,7 @@ fn roots(db: &ZakuraDb, range: Range<Height>) -> Result<Roots, Error> {
     let mut roots = Vec::new();
     let headers = db
         .recovery_headers(range)
-        .map_err(|source| unreadable(first, source))?;
+        .map_err(|(height, source)| unreadable(height, source))?;
     for raw in headers {
         let expected = Height(first.0 + roots.len() as u32);
         let mut bytes = raw.raw_bytes().as_slice();

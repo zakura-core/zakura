@@ -14,8 +14,8 @@ mod codec;
 mod deltas;
 mod digest;
 mod fields;
-#[cfg(feature = "recovery-transaction")]
-pub mod recovery;
+#[cfg(feature = "ironwood-joinsplit")]
+pub mod ironwood_joinsplit;
 mod registry;
 mod rules;
 mod sighash;

@@ -17,8 +17,8 @@ categories = ["asynchronous", "cryptography::cryptocurrencies", "encoding"]
 [features]
 default = []
 
-# Standalone Regtest verification only. Does not enable wallet construction or admission.
-recovery-transaction = ["zcash_primitives/recovery-verification"]
+# Standalone Ironwood JoinSplit verification on Regtest. Does not enable wallet construction or admission.
+ironwood-joinsplit = ["zcash_primitives/recovery-verification"]
 
 # Production features that activate extra functionality
 

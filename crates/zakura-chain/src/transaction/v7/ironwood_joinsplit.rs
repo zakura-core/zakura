@@ -1,5 +1,7 @@
-//! Candidate standalone recovery transactions. The ordinary decoder does not
-//! dispatch here. Only an explicitly configured regtest may validate a proof.
+//! Standalone 2x2 and 5x5 Ironwood JoinSplit proofs on Regtest.
+//!
+//! This verifier checks spending-key authorization. Bonsai-authorized payments
+//! use a separate proof. The ordinary transaction decoder never dispatches here.
 use crate::{
     block::{check_max_block_bytes, Height},
     ironwood::Nullifier,
@@ -32,15 +34,15 @@ pub struct VerifiedEffects {
 impl Candidate {
     /// Decode exactly one bounded transaction with the shared candidate codec.
     pub fn decode(mut bytes: &[u8]) -> Result<Self, SerializationError> {
-        check_max_block_bytes(bytes.len(), "oversized recovery transaction")?;
-        let envelope =
-            Envelope::read(&mut bytes).map_err(|_| Parse("malformed recovery envelope"))?;
+        check_max_block_bytes(bytes.len(), "oversized Ironwood JoinSplit transaction")?;
+        let envelope = Envelope::read(&mut bytes)
+            .map_err(|_| Parse("malformed Ironwood JoinSplit envelope"))?;
         if !bytes.is_empty() {
-            return Err(Parse("trailing recovery transaction data"));
+            return Err(Parse("trailing Ironwood JoinSplit transaction data"));
         }
         Transaction::parse(envelope)
             .map(Self)
-            .map_err(|_| Parse("invalid recovery maps or pairs"))
+            .map_err(|_| Parse("invalid Ironwood JoinSplit maps or pairs"))
     }
 
     /// ID committed by the block's transaction root.
@@ -66,15 +68,15 @@ impl Candidate {
         if nu != NetworkUpgrade::Nu9
             || nu.branch_id().map(u32::from) != Some(header.consensus_branch_id)
         {
-            return Err(Parse("wrong recovery branch"));
+            return Err(Parse("wrong Ironwood JoinSplit branch"));
         }
         if header.expiry_height != 0 && height.0 > header.expiry_height {
-            return Err(Parse("expired recovery transaction"));
+            return Err(Parse("expired Ironwood JoinSplit transaction"));
         }
         Ok(())
     }
 
-    /// Validate the proof and transaction context. State checks against the
+    /// Validate spending-key authorization and transaction context. State checks against the
     /// parent chain and the other transactions in this block are still required,
     /// as is any applicable fee policy. This does not admit a transaction.
     pub fn verify(
@@ -97,12 +99,14 @@ impl Candidate {
             _ => false,
         };
         if !valid {
-            return Err(Parse("invalid recovery authorization"));
+            return Err(Parse(
+                "invalid Ironwood JoinSplit spending-key authorization",
+            ));
         }
         // Common checks that the only deltas are a withdrawal and an equal fee.
         let envelope = self.0.envelope();
         let fee = u64::try_from(envelope.value_pool_delta(BundleType::IRONWOOD))
-            .map_err(|_| Parse("negative recovery withdrawal"))?;
+            .map_err(|_| Parse("negative Ironwood withdrawal"))?;
         let mut nullifiers = Vec::new();
         let mut commitments = Vec::new();
         for pair in self.0.pairs() {
@@ -126,11 +130,11 @@ mod tests {
         serialization::ZcashDeserialize,
     };
 
-    // Common 8.0.0-alpha.7, v7 recovery authorization round_trip, through
-    // Transaction::prove. Serialize the signed envelope for N=2 with an OVK
-    // and N=5 without one. Each spends one synthetic note, with dummy padding.
-    const TWO: &[u8] = include_bytes!("tests/recovery-2.bin");
-    const FIVE: &[u8] = include_bytes!("tests/recovery-5.bin");
+    // Common 8.0.0-alpha.7, v7 recovery::authorization::tests::round_trip, through
+    // Transaction::prove. Serialize the signed envelope for 2x2 with an OVK
+    // and 5x5 without one. Each spends one synthetic note, with dummy padding.
+    const TWO: &[u8] = include_bytes!("tests/ironwood-joinsplit-2x2.bin");
+    const FIVE: &[u8] = include_bytes!("tests/ironwood-joinsplit-5x5.bin");
 
     fn regtest(activation: Option<Height>) -> Network {
         let mut params = Parameters::new_regtest(RegtestParameters {

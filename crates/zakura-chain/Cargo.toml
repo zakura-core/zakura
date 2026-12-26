@@ -17,6 +17,9 @@ categories = ["asynchronous", "cryptography::cryptocurrencies", "encoding"]
 [features]
 default = []
 
+# Standalone Ironwood JoinSplit verification on Regtest. Does not enable wallet construction or admission.
+ironwood-joinsplit = ["zcash_primitives/recovery-verification"]
+
 # Production features that activate extra functionality
 
 # Consensus-critical conversion from JSON to Zcash types

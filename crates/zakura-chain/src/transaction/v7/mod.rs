@@ -14,6 +14,8 @@ mod codec;
 mod deltas;
 mod digest;
 mod fields;
+#[cfg(feature = "ironwood-joinsplit")]
+pub mod ironwood_joinsplit;
 mod registry;
 mod rules;
 mod sighash;

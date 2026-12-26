@@ -19,10 +19,10 @@ pub(super) struct SectionRootsTarget {
 }
 
 impl SectionRootsTarget {
-    /// Checks that a file can be created at `path`, and that it is not the `snapshot` file.
+    /// Checks that a file can be created at `path`, that nothing but an ordinary file is there now,
+    /// and that it is not the `snapshot` file.
     ///
-    /// This creates the directory if there is none, like the write at the end does. It leaves nothing
-    /// else behind.
+    /// This creates both parent directories if needed. It leaves nothing else behind.
     pub(super) fn check(path: &Path, snapshot: Option<&Path>) -> Result<Self> {
         let ends_with_separator = path.to_string_lossy().ends_with(std::path::is_separator);
         if path.file_name().is_none() || ends_with_separator {
@@ -33,14 +33,25 @@ impl SectionRootsTarget {
 
         // Saving a snapshot creates its parent. Until then, a path like missing/../trees.json
         // can look absent even when it names the section roots file.
-        if let Some(snapshot) = snapshot {
-            let snapshot = std::path::absolute(snapshot)?;
-            if let Some(parent) = snapshot.parent() {
-                fs::create_dir_all(parent).wrap_err("can't create the snapshot directory")?;
+        for output in [Some(path.as_path()), snapshot].into_iter().flatten() {
+            if let Some(parent) = output.parent() {
+                fs::create_dir_all(parent)
+                    .wrap_err("can't create the --section-roots or snapshot directory")?;
             }
         }
-        if path.is_dir() {
-            return Err(eyre!("--section-roots needs a file, not a directory"));
+        // Publishing replaces the link itself, even if it points to an ordinary file.
+        match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_dir() => {
+                return Err(eyre!("--section-roots needs a file, not a directory"))
+            }
+            Ok(found) if !found.is_file() => {
+                return Err(eyre!(
+                    "--section-roots needs an ordinary file, not a link, a pipe or a device"
+                ))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).wrap_err("can't check the --section-roots file"),
         }
 
         let (permissions, is_snapshot) =
@@ -81,7 +92,6 @@ fn publish(path: &Path, contents: &[u8], permissions: fs::Permissions) -> io::Re
 fn probe(path: &Path, snapshot: Option<&Path>) -> io::Result<(fs::Permissions, bool)> {
     // The section roots replace an old file, so the directory has to allow a new one in any case.
     if let Some(directory) = path.parent() {
-        fs::create_dir_all(directory)?;
         TempFile::new_in(directory, ".tmp.")?;
     }
 

@@ -86,6 +86,31 @@ deny = [
 #
 # Certain crates/versions that will be skipped when doing duplicate detection.
 skip = [
+    # The Regtest transaction verifier and its wallet need the unreleased
+    # Common wire format alongside the node's published Common crates.
+    # Remove these exact versions when that format ships.
+    { name = "zakura-address", version = "=8.0.0-alpha.6" },
+    { name = "zakura-bellman", version = "=8.0.0-alpha.6" },
+    { name = "zakura-bls12-381", version = "=8.0.0-alpha.6" },
+    { name = "zakura-equihash", version = "=8.0.0-alpha.6" },
+    { name = "zakura-halo2-gadgets", version = "=8.0.0-alpha.6" },
+    { name = "zakura-halo2-poseidon", version = "=8.0.0-alpha.6" },
+    { name = "zakura-halo2-proofs", version = "=8.0.0-alpha.6" },
+    { name = "zakura-hinoki", version = "=0.2.1" },
+    { name = "zakura-jubjub", version = "=8.0.0-alpha.6" },
+    { name = "zakura-note-encryption", version = "=8.0.0-alpha.6" },
+    { name = "zakura-orchard", version = "=8.0.0-alpha.6" },
+    { name = "zakura-orchard-legacy", version = "=8.0.0-alpha.6" },
+    { name = "zakura-pairing", version = "=8.0.0-alpha.6" },
+    { name = "zakura-pasta-curves", version = "=8.0.0-alpha.6" },
+    { name = "zakura-primitives", version = "=8.0.0-alpha.6" },
+    { name = "zakura-protocol", version = "=8.0.0-alpha.6" },
+    { name = "zakura-reddsa", version = "=8.0.0-alpha.6" },
+    { name = "zakura-redjubjub", version = "=8.0.0-alpha.6" },
+    { name = "zakura-sapling-crypto", version = "=8.0.0-alpha.6" },
+    { name = "zakura-sinsemilla", version = "=8.0.0-alpha.6" },
+    { name = "zakura-transparent", version = "=8.0.0-alpha.6" },
+    { name = "zakura-zcash-script", version = "=0.0.5" },
     # The Zakura Common libraries use Rand 0.10, while the remaining ecosystem
     # still resolves Rand 0.9. Remove these when the workspace converges.
     { name = "rand", version = "=0.9.4" },
@@ -189,7 +214,13 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # List of URLs for allowed Git repositories
-allow-git = []
+# The Regtest wallet uses unpublished libraries pinned to a commit.
+required-git-spec = "rev"
+allow-git = [
+    "https://github.com/zakura-core/common",
+    "https://github.com/zakura-core/wallet-libraries",
+    "https://github.com/valargroup/ipir-sp",
+]
 
 [sources.allow-org]
 github = [

@@ -133,6 +133,23 @@ max_level_info = ["tracing/max_level_info"]
 max_level_debug = ["tracing/max_level_debug"]
 
 # Testing features that activate extra dependencies
+# Opt in to the expensive Regtest proof. Use --release for proof generation.
+# The standalone transaction format still needs unreleased Common.
+recovery-transaction-test = [
+    "recovery-proof-test",
+    "zakura-chain/recovery-transaction",
+    "wire_orchard/recovery-circuit",
+    "wire_sapling_crypto/test-dependencies",
+    "wire_zcash_primitives/recovery-transaction",
+    "wire_zcash_protocol/local-consensus",
+]
+
+recovery-proof-test = [
+    "orchard/recovery-circuit",
+    "sapling-crypto/test-dependencies",
+    "zcash_protocol/local-consensus",
+]
+
 proptest-impl = [
     "proptest",
     "proptest-derive",
@@ -218,6 +235,16 @@ derive-new.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+wire_orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["backend-halo2", "circuit", "multicore", "std"] }
+wire_sapling_crypto = { package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["circuit", "multicore"] }
+wire_zcash_address = { package = "zakura-address", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std"] }
+wire_zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std", "circuits", "multicore", "backend-halo2", "transparent-inputs", "wallet"] }
+wire_zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std"] }
+wire_zcash_transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std", "transparent-inputs"] }
+zakura-recovery-tree = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9" }
+zakura-pir-client = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9", features = ["recovery-witness"] }
+zakura-pir-publisher = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9", features = ["recovery-witness"] }
+zakura-pir-query-server = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9", features = ["recovery-witness"] }
 base64 = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true, features = ["display"] }
@@ -323,3 +350,7 @@ required-features = ["mempool-bench"]
 [[test]]
 name = "build_recovery_trees"
 required-features = ["debug-commands"]
+
+[[test]]
+name = "recovery_proof"
+required-features = ["recovery-proof-test"]

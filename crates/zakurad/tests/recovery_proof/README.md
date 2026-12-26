@@ -1,16 +1,15 @@
 # Recovery proof on Regtest
 
 These tests recover Ironwood notes that a Regtest node mined, with real recovery proofs. They check that the
-trees in [`docs/design/pq-recovery-trees.md`](../../docs/design/pq-recovery-trees.md) fit the proof in
+trees in [`docs/design/pq-recovery-trees.md`](../../../../docs/design/pq-recovery-trees.md) fit the proof in
 [Zakura Common](https://github.com/zakura-core/common/pull/1042).
 
 ```console
-cd qa/recovery-proof
-cargo test
+cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof
 ```
 
 The first test starts a node and a wallet. The wallet gets a frontier from the `z_getrecoverytreestate` RPC, and
-builds the paths of its notes from that and the blocks. There is no recovery transaction yet, so the test
+builds the paths of its notes from that and the blocks. The basic test
 gives the root and the nullifiers of each proof to the state of the node, and verifies the proof itself.
 
 The tests in `section_roots.rs` rebuild the paths as a real wallet would, without the tree code of the node.
@@ -44,9 +43,10 @@ The old note needs no new query for that. The test does not check that the queri
 wants. What the server can learn from them is in the
 [description of the lookup](https://github.com/zakura-core/wallet-libraries/blob/6990c5114e4914486aa2fb13f5ad780eeef41a2b/docs/recovery-witness-pir.md).
 
-This package is not a member of the workspace, because the proof code and the wallet library are not
-released. So the dependencies of the node stay as they are, and continuous integration does not run these
-tests. To use another commit of Common, change the `rev` of all its crates in `Cargo.toml`.
+### Standalone transactions
 
-Nothing keeps `Cargo.lock` current when the node's dependencies change, so it can lag behind. `--locked` then
-fails. Run `cargo test` without it to update what changed, and commit the new `Cargo.lock`.
+Use `recovery-transaction-test` in place of `recovery-proof-test` to also
+exercise the experimental transaction format with both JoinSplit sizes.
+This selects a pinned Common revision for the test wallet. The verifier
+checks the encoded transaction on Regtest and returns the effects for a
+separate state check. Ordinary node transaction admission stays unchanged.

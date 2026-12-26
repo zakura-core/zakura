@@ -8,6 +8,13 @@
 //! The node side verifies the proof with Common, and checks the anchor and the nullifiers against the
 //! state that the node leaves behind.
 
+#[cfg(feature = "recovery-transaction-test")]
+use {
+    wire_orchard as orchard, wire_sapling_crypto as sapling_crypto,
+    wire_zcash_address as zcash_address, wire_zcash_primitives as zcash_primitives,
+    wire_zcash_protocol as zcash_protocol, wire_zcash_transparent as zcash_transparent,
+};
+
 use std::{
     fs::File,
     net::TcpListener,
@@ -30,7 +37,7 @@ use orchard::{
     value::NoteValue,
     Note,
 };
-use sapling::prover::mock::{MockOutputProver, MockSpendProver};
+use sapling_crypto::prover::mock::{MockOutputProver, MockSpendProver};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use zcash_address::unified::{self, Encoding};
@@ -70,9 +77,9 @@ use zakura_node_services::rpc_client::RpcRequestClient;
 use zakura_state::{ReadRequest, ReadStateService, RecoverySpend, RecoverySpendError};
 use zakurad::config::ZakuradConfig;
 
-#[path = "regtest/recovery_witness.rs"]
+#[path = "recovery_proof/recovery_witness.rs"]
 mod recovery_witness;
-#[path = "regtest/section_roots.rs"]
+#[path = "recovery_proof/section_roots.rs"]
 mod section_roots;
 
 /// The digest of the transaction that the proofs are part of. There is no transaction format yet.
@@ -434,7 +441,7 @@ impl Wallet {
                 &TransparentSigningSet::new(),
                 &[],
                 &[SpendAuthorizingKey::from(&self.key)],
-                rand::rng(),
+                rand_10::rng(),
                 &MockSpendProver,
                 &MockOutputProver,
                 &FeeRule::standard(),
@@ -467,7 +474,7 @@ impl Wallet {
             root,
             inputs.map(|(_, input)| input),
             outputs,
-            rand::rng(),
+            rand_10::rng(),
         )
         .expect("the wallet owns the notes, and their paths lead to the root of the node");
         assert_eq!(witness.statement().value_balance, 2);
@@ -747,5 +754,6 @@ impl Drop for RunningNode {
     }
 }
 
-#[path = "regtest/transaction.rs"]
+#[cfg(feature = "recovery-transaction-test")]
+#[path = "recovery_proof/transaction.rs"]
 mod transaction;

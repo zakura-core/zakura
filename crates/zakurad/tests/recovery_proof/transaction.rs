@@ -41,7 +41,7 @@ fn authorize<const N: usize>(
     (note, input): (Note, JoinSplitRecoveryInput),
     anchor: RecoveryAnchor,
 ) -> VerifiedEffects {
-    let mut rng = rand::rng();
+    let mut rng = rand_10::rng();
     let fvk = FullViewingKey::from(&wallet.key);
     let mut real = Some(input);
     let inputs = std::array::from_fn(|_| {

@@ -185,11 +185,18 @@ pub(super) fn decode_batch<T: Default + Send>(
         Some(output)
     };
 
+    decode_heights(pool, batch.first()..batch.end(), decode_block)
+}
+
+/// Both readers return blocks in height order and stay off the global pool.
+fn decode_heights<T: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    heights: Range<Height>,
+    decode: impl Fn(Height) -> T + Send + Sync,
+) -> Vec<T> {
+    let range = heights.start.0..heights.end.0;
     match pool {
-        Some(pool) => pool.install(|| {
-            let heights: Vec<_> = batch.heights().collect();
-            heights.into_par_iter().map(decode_block).collect()
-        }),
-        None => batch.heights().map(decode_block).collect(),
+        Some(pool) => pool.install(|| range.into_par_iter().map(Height).map(decode).collect()),
+        None => range.map(Height).map(decode).collect(),
     }
 }

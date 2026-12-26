@@ -109,8 +109,11 @@ pub(in super::super) struct BlockBatch {
 }
 
 impl BlockBatch {
+    pub(in super::super) fn first(&self) -> Height {
+        self.plan.first
+    }
     pub(in super::super) fn heights(&self) -> impl Iterator<Item = Height> {
-        (self.plan.first.0..self.end().0).map(Height)
+        (self.first().0..self.end().0).map(Height)
     }
     pub(in super::super) fn end(&self) -> Height {
         self.plan.end()

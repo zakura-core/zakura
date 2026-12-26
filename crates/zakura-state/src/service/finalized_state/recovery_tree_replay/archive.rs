@@ -3,8 +3,7 @@
 
 use super::super::static_file::{BatchPlan, EffectBatch};
 use super::super::zakura_db::block::StoredRowError;
-use super::{Height, RecoveryTreeBlockError, ZakuraDb, DECODE_POOL};
-use rayon::prelude::*;
+use super::{decode_heights, Height, RecoveryTreeBlockError, ZakuraDb, DECODE_POOL};
 use std::{
     collections::VecDeque,
     ops::Range,
@@ -171,19 +170,10 @@ pub(in super::super) fn replay(
                 if batch.first() != next || batch.end() <= next || batch.end() > stop {
                     return Err(Error::MissingBlockBody(next));
                 }
-                let decode = || {
-                    (next.0..batch.end().0)
-                        .into_par_iter()
-                        .map(|height| {
-                            let root = roots[(height - first.0) as usize];
-                            batch.verified_leaves(Height(height), root)
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let blocks = match DECODE_POOL.as_ref() {
-                    Some(pool) => pool.install(decode),
-                    None => decode(),
-                };
+                let blocks = decode_heights(DECODE_POOL.as_ref(), next..batch.end(), |height| {
+                    let root = roots[(height.0 - first.0) as usize];
+                    batch.verified_leaves(height, root)
+                });
                 for leaves in blocks {
                     let leaves = leaves.map_err(|source| Error::Undecodable {
                         height: next,

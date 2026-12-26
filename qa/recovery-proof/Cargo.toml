@@ -38,12 +38,12 @@ zakura-pir-query-server = { git = "https://github.com/zakura-core/wallet-librari
 
 # The node uses the published crates of Common, and the wallet in the test uses this commit. They only
 # exchange bytes. All of these must have the same `rev`.
-orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", features = ["recovery-circuit"] }
-sapling = { package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", features = ["test-dependencies"] }
-zcash_address = { package = "zakura-address", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2" }
-zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", features = ["recovery-transaction"] }
-zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", features = ["local-consensus"] }
-zcash_transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2" }
+orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", features = ["recovery-circuit"] }
+sapling = { package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", features = ["test-dependencies"] }
+zcash_address = { package = "zakura-address", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da" }
+zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", features = ["recovery-transaction"] }
+zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", features = ["local-consensus"] }
+zcash_transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da" }
 incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
 
 # The node that the test starts. Cargo only gives a test the path of a binary in its own package.

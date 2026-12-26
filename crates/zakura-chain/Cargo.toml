@@ -49,8 +49,8 @@ proptest-impl = [
 bench = ["zakura-test"]
 
 [dependencies]
-recovery_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", optional = true, default-features = false, features = ["std", "multicore", "recovery-transaction"] }
-recovery_orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", optional = true, default-features = false, features = ["recovery-circuit"] }
+recovery_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", optional = true, default-features = false, features = ["std", "multicore", "recovery-transaction"] }
+recovery_orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", optional = true, default-features = false, features = ["recovery-proofs"] }
 
 getset = { workspace = true }
 bitflags = { workspace = true }

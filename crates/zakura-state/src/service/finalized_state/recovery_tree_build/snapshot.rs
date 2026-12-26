@@ -8,8 +8,8 @@ use zakura_chain::{
 };
 
 use super::{
-    last_block, Network, PoolBuild, RecoveryTreeBuildError, RecoveryTreeBuilder, WitnessState,
-    ZakuraDb,
+    last_block, Network, PoolBuild, RecoverySectionLevel, RecoverySectionRoot,
+    RecoveryTreeBuildError, RecoveryTreeBuilder, WitnessState, ZakuraDb,
 };
 
 /// The recovery trees at the end of one block.
@@ -28,6 +28,9 @@ pub struct RecoveryTreeSnapshot {
     /// The hash of that block, in the byte order that block explorers show.
     #[serde(with = "hex_hash")]
     pub hash: block::Hash,
+    /// The size of the sections whose roots the trees have, if they were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_level: Option<RecoverySectionLevel>,
     /// The Sapling tree, if it was built.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sapling: Option<SavedRecoveryTree>,
@@ -58,6 +61,9 @@ pub struct SavedRecoveryTree {
     /// The encoded tree.
     #[serde(serialize_with = "serialize_hex", deserialize_with = "deserialize_hex")]
     pub tree: Vec<u8>,
+    /// The roots of the full sections of the tree, if they were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_roots: Vec<RecoverySectionRoot>,
 }
 
 /// Writes a block hash as hex, in display order.
@@ -114,7 +120,7 @@ fn deserialize_path<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Writes bytes as hex.
-fn serialize_hex<S: serde::Serializer>(
+pub(super) fn serialize_hex<S: serde::Serializer>(
     bytes: &impl AsRef<[u8]>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -130,11 +136,11 @@ fn serialize_path<S: serde::Serializer>(
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
-    /// Continues from the `saved` tree of a snapshot at `height`.
+    /// Continues from the `saved` tree of a `snapshot`.
     fn resume(
         network: &Network,
         sapling_freeze: Option<Height>,
-        height: Height,
+        snapshot: &RecoveryTreeSnapshot,
         saved: &SavedRecoveryTree,
     ) -> Result<Self, RecoveryTreeBuildError> {
         let tree = RecoveryTree::from_bytes(&saved.tree).map_err(|source| {
@@ -143,14 +149,18 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
                 source,
             }
         })?;
-        let build = Self::new(network, sapling_freeze, tree);
-        let expected = last_block(&build.blocks, height);
+        let mut build = Self::new(network, sapling_freeze, tree);
+        let expected = last_block(&build.blocks, snapshot.height);
         if saved.last_height != expected {
             return Err(RecoveryTreeBuildError::SnapshotLastBlock {
                 pool: P::POOL,
                 snapshot: saved.last_height,
                 expected,
             });
+        }
+        build.full_sections = saved.section_roots.clone();
+        if !build.has_valid_sections(snapshot.section_level, expected) {
+            return Err(RecoveryTreeBuildError::SnapshotSectionRoots(P::POOL));
         }
         Ok(build)
     }
@@ -160,6 +170,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         SavedRecoveryTree {
             last_height: last_block(&self.blocks, height),
             tree: self.tree.to_bytes(),
+            section_roots: self.full_sections.clone(),
         }
     }
 
@@ -211,20 +222,21 @@ impl RecoveryTreeBuilder {
         let mut builder = Self {
             db,
             next_height: Height(snapshot.height.0 + 1),
+            section_level: snapshot.section_level,
             sapling: snapshot
                 .sapling
                 .as_ref()
-                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot, saved))
                 .transpose()?,
             orchard: snapshot
                 .orchard
                 .as_ref()
-                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot, saved))
                 .transpose()?,
             ironwood: snapshot
                 .ironwood
                 .as_ref()
-                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot.height, saved))
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot, saved))
                 .transpose()?,
         };
         if builder.pools().is_empty() {
@@ -267,6 +279,7 @@ impl RecoveryTreeBuilder {
         let witness = self.path();
         Ok(Some(RecoveryTreeSnapshot {
             construction: RECOVERY_TREE_CONSTRUCTION.to_owned(),
+            section_level: self.section_level,
             network: self.db.network().to_string(),
             height,
             hash,

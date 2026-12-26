@@ -52,7 +52,7 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    fn generate() -> Self {
+    pub(super) fn generate() -> Self {
         Self::generate_in(&Config::ephemeral())
     }
 
@@ -60,7 +60,11 @@ impl Fixture {
         Self::generate_chain(config, 11, &[2, 3, 0, 1])
     }
 
-    fn generate_chain(config: &Config, blocks_without_notes: usize, note_counts: &[usize]) -> Self {
+    pub(super) fn generate_chain(
+        config: &Config,
+        blocks_without_notes: usize,
+        note_counts: &[usize],
+    ) -> Self {
         Self::generate_chain_on(
             &all_pools_network(),
             config,
@@ -1299,6 +1303,7 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
         orchard: Some(SavedRecoveryTree {
             last_height: Some(tip),
             tree: vec![1; 8],
+            section_roots: Vec::new(),
         }),
         ..snapshot.clone()
     };
@@ -1315,6 +1320,7 @@ fn refuses_heights_and_snapshots_that_do_not_fit_the_database() {
         orchard: Some(SavedRecoveryTree {
             last_height: Some(tip),
             tree: OrchardRecoveryTree::default().to_bytes(),
+            section_roots: Vec::new(),
         }),
         ..snapshot
     };

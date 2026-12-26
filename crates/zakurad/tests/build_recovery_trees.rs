@@ -511,6 +511,314 @@ fn interrupted_witness_resumes_from_a_save_after_the_note() {
     );
 }
 
+/// Returns the part of a section roots file for a pool whose notes all fit in one section.
+fn section_roots_of_pool<P: RecoveryPool>(
+    chain: &VctFastSyncedChain,
+    pool: u8,
+    last: Height,
+) -> Vec<u8> {
+    let tree = tree_from_blocks::<P>(chain, last);
+    let hash = |level| {
+        let node = tree.last_subtree_root(level).expect("the pool has notes");
+        node.to_bytes()
+    };
+
+    [
+        &[pool][..],
+        &last.0.to_le_bytes(),
+        &chain.block(last).hash().0,
+        &tree.size().to_le_bytes(),
+        &hash(CLOSED_POOL_DEPTH),
+        &1_u32.to_le_bytes(),
+        &hash(16),
+        &last.0.to_le_bytes(),
+    ]
+    .concat()
+}
+
+/// The section roots file has the specified bytes, also when the build was interrupted, and nothing else
+/// that the command does depends on it.
+#[test]
+fn writes_the_section_roots() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::with_chain(VctFastSyncedChain::generate_past_nu5(12), None);
+    let tip = fixture.chain.handoff_height();
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+    let (roots, snapshot) = (in_dir("sections.bin"), in_dir("trees.json"));
+
+    let network = fixture.chain.network().to_string();
+    let name_length = u8::try_from(network.len()).expect("the name is short");
+    let expected = [
+        &b"ZRSR\x01"[..],
+        &[name_length],
+        network.as_bytes(),
+        // The section level, and the number of pools. Ironwood is not active yet.
+        &[16, 2],
+        &section_roots_of_pool::<Sapling>(&fixture.chain, b'S', tip),
+        &section_roots_of_pool::<Orchard>(&fixture.chain, b'O', tip),
+    ]
+    .concat();
+
+    std::fs::write(&roots, "an older file").expect("the directory is writable");
+    let with = fixture.build(&["--section-roots", path_text(&roots)]);
+    let without = fixture.build(&[]);
+    assert_eq!(trees(&with), trees(&without));
+    assert_eq!(read(&roots), expected);
+
+    // The first run ends early, and the second one continues from its snapshot.
+    std::fs::remove_file(&roots).expect("the file exists");
+    let args = [
+        "--section-roots",
+        path_text(&roots),
+        "--snapshot",
+        path_text(&snapshot),
+    ];
+    fixture.build(&[&args[..], &["--to", "34"]].concat());
+    assert_ne!(read(&roots), expected, "the first run has fewer blocks");
+    let partial = read(&roots);
+    let rest = fixture.build(&["--snapshot", path_text(&snapshot)]);
+    assert_eq!(rest["blocks_added"], tip.0 - 34);
+    assert_eq!(read(&roots), partial, "no export was requested");
+    fixture.build(&args);
+    assert_eq!(read(&roots), expected);
+
+    // Without the option, the snapshot is as before, and can't be continued with the option.
+    let plain = in_dir("plain.json");
+    fixture.build(&["--to", "34", "--snapshot", path_text(&plain)]);
+    let saved = read(&plain);
+    assert!(!String::from_utf8_lossy(&saved).contains("section"));
+    let error = fixture.fail(&[
+        "--section-roots",
+        path_text(&roots),
+        "--snapshot",
+        path_text(&plain),
+    ]);
+    assert!(
+        error.contains("section roots were not recorded: start again without the snapshot"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(read(&plain), saved, "the snapshot is left alone");
+
+    for (args, message) in [
+        (
+            &["--section-roots", path_text(fixture.dir.path())][..],
+            "needs a file",
+        ),
+        (
+            &[
+                "--section-roots",
+                path_text(&plain),
+                "--snapshot",
+                path_text(&plain),
+            ],
+            "different files",
+        ),
+        (
+            &["--section-roots", path_text(&roots), "--to", "1000"],
+            "the finalized tip is",
+        ),
+    ] {
+        let error = fixture.fail(args);
+        assert!(error.contains(message), "unexpected error: {error}");
+    }
+    assert_eq!(
+        read(&roots),
+        expected,
+        "a refused build leaves the file alone"
+    );
+}
+
+fn read(path: &Path) -> Vec<u8> {
+    std::fs::read(path).expect("the command wrote the file")
+}
+
+/// A build can take hours, so a path that the section roots can't be written to is refused before it.
+#[test]
+fn refuses_a_bad_section_roots_path_before_the_build() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+    std::fs::write(in_dir("file"), "a file").expect("the directory is writable");
+
+    let refuse = |name: &str| {
+        let error = fixture.fail(&["--section-roots", path_text(&in_dir(name))]);
+        assert!(error.contains("--section-roots"), "{name}: {error}");
+        assert!(!error.contains("added blocks"), "{name}: {error}");
+    };
+    refuse("missing/");
+    refuse("file/");
+    refuse("file/roots.bin");
+    assert_eq!(read(&in_dir("file")), b"a file");
+
+    #[cfg(unix)]
+    {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let read_only = in_dir("read-only");
+        std::fs::create_dir(&read_only).expect("the directory is writable");
+        std::fs::write(read_only.join("old.bin"), "old roots").expect("the directory is writable");
+        std::fs::set_permissions(&read_only, Permissions::from_mode(0o555))
+            .expect("the owner can change the permissions");
+        // Root can write to it anyway.
+        if std::fs::write(read_only.join("probe"), "").is_err() {
+            refuse("read-only/new.bin");
+            // The command replaces a file, so it is not enough that the old one is writable.
+            refuse("read-only/old.bin");
+        }
+        std::fs::set_permissions(&read_only, Permissions::from_mode(0o755))
+            .expect("the owner can change the permissions");
+    }
+
+    // The command replaces what is at the path, so anything but an ordinary file there would be lost.
+    #[cfg(unix)]
+    {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        symlink(in_dir("file"), in_dir("link")).expect("the directory is writable");
+        symlink(in_dir("nowhere"), in_dir("dangling")).expect("the directory is writable");
+        let _socket = UnixListener::bind(in_dir("socket")).expect("the directory is writable");
+        for name in ["link", "dangling", "socket", "new/../link"] {
+            let error = fixture.fail(&["--section-roots", path_text(&in_dir(name))]);
+            assert!(error.contains("needs an ordinary file"), "{name}: {error}");
+            assert!(!error.contains("added blocks"), "{name}: {error}");
+            let found = std::fs::symlink_metadata(in_dir(name)).expect("the path is left alone");
+            assert!(!found.is_file(), "{name} was replaced by a file");
+        }
+        assert_eq!(read(&in_dir("file")), b"a file");
+        assert!(!in_dir("nowhere").exists());
+    }
+
+    // The check leaves nothing behind when the build is refused for another reason.
+    let roots = in_dir("roots.bin");
+    fixture.fail(&["--section-roots", path_text(&roots), "--to", "1000"]);
+    assert!(!roots.exists());
+}
+
+/// A name without a directory means the current one, and a missing directory is created.
+#[test]
+fn accepts_any_path_for_a_new_section_roots_file() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    // The command runs in this directory.
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+
+    fixture.build(&["--section-roots", "roots.bin"]);
+    fixture.build(&["--section-roots", "new/directory/roots.bin"]);
+    // A file name can have 255 bytes on most disks, so there is little room for a longer temporary one.
+    let long_name = "r".repeat(250);
+    fixture.build(&["--section-roots", &long_name]);
+
+    let roots = read(&in_dir("roots.bin"));
+    assert!(roots.starts_with(b"ZRSR"));
+    assert_eq!(read(&in_dir("new/directory/roots.bin")), roots);
+    assert_eq!(read(&in_dir(&long_name)), roots);
+}
+
+/// The snapshot directory cannot also be the section roots file.
+#[test]
+fn refuses_to_use_the_snapshot_directory_for_section_roots() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let roots = fixture.dir.path().join("roots");
+    let snapshot = roots.join("trees.json");
+    let error = fixture.fail(&[
+        "--section-roots",
+        path_text(&roots),
+        "--snapshot",
+        path_text(&snapshot),
+    ]);
+    assert!(error.contains("needs a file"), "{error}");
+    assert!(!snapshot.exists());
+}
+
+/// The section roots never replace the saved progress, however the two paths are written.
+#[test]
+fn refuses_to_write_the_section_roots_over_the_snapshot() {
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+    std::fs::create_dir(in_dir("sub")).expect("the directory is writable");
+    let mut other_names = vec!["sub/../trees.json"];
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(fixture.dir.path(), in_dir("link"))
+            .expect("the directory is writable");
+        other_names.push("link/trees.json");
+    }
+    // Some disks ignore case.
+    std::fs::write(in_dir("probe"), "").expect("the directory is writable");
+    if in_dir("PROBE").exists() {
+        other_names.push("TREES.json");
+    }
+
+    let snapshot = in_dir("trees.json");
+    // The snapshot path only resolves once the command creates its parent directory.
+    let error = fixture.fail(&[
+        "--snapshot",
+        path_text(&in_dir("missing/../trees.json")),
+        "--section-roots",
+        path_text(&snapshot),
+    ]);
+    assert!(error.contains("different files"), "{error}");
+    assert!(!snapshot.exists());
+
+    let refuse = |roots: &str| {
+        let error = fixture.fail(&[
+            "--snapshot",
+            path_text(&snapshot),
+            "--section-roots",
+            path_text(&in_dir(roots)),
+        ]);
+        assert!(error.contains("different files"), "{roots}: {error}");
+    };
+    for roots in &other_names {
+        refuse(roots);
+        assert!(!snapshot.exists(), "the check leaves no file behind");
+    }
+
+    fixture.build(&["--snapshot", path_text(&snapshot)]);
+    let saved = read(&snapshot);
+    for roots in &other_names {
+        refuse(roots);
+        assert_eq!(read(&snapshot), saved, "the progress is left alone");
+    }
+}
+
+/// The section roots file is for publishing, so others can read it if they can read other new files.
+#[cfg(unix)]
+#[test]
+fn section_roots_have_ordinary_permissions() {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    let _init_guard = zakura_test::init();
+    let fixture = Fixture::new();
+    let in_dir = |name: &str| fixture.dir.path().join(name);
+    let mode = |path: &Path| {
+        let metadata = std::fs::metadata(path).expect("the file exists");
+        metadata.permissions().mode() & 0o777
+    };
+    let (roots, snapshot) = (in_dir("roots.bin"), in_dir("trees.json"));
+    let args = [
+        "--section-roots",
+        path_text(&roots),
+        "--snapshot",
+        path_text(&snapshot),
+    ];
+
+    let ordinary = in_dir("ordinary");
+    std::fs::write(&ordinary, "").expect("the directory is writable");
+    fixture.build(&args);
+    assert_eq!(mode(&roots), mode(&ordinary));
+    assert_eq!(mode(&snapshot), 0o600, "the snapshot stays private");
+
+    // A file that is replaced keeps its permissions.
+    std::fs::set_permissions(&roots, Permissions::from_mode(0o644))
+        .expect("the owner can change the permissions");
+    fixture.build(&args);
+    assert_eq!(mode(&roots), 0o644);
+}
+
 #[test]
 fn refuses_requests_that_it_cannot_answer() {
     let _init_guard = zakura_test::init();

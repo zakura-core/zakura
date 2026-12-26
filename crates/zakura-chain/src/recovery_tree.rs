@@ -382,9 +382,20 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 
     /// Computes the root of the tree. A tree without notes has none.
     pub fn root(&self) -> Option<Node<P>> {
+        self.last_subtree_root(DEPTH)
+    }
+
+    /// Computes the root of the subtree with room for `2^level` notes that holds the last note, if
+    /// there is one. At level `DEPTH` that is the root of the tree.
+    ///
+    /// # Panics
+    ///
+    /// If `level` is more than `DEPTH`.
+    pub fn last_subtree_root(&self, level: u8) -> Option<Node<P>> {
+        assert!(level <= DEPTH, "a subtree is not larger than its tree");
         self.frontier
             .as_ref()
-            .map(|frontier| frontier.subtree(DEPTH))
+            .map(|frontier| frontier.subtree(level))
     }
 
     /// Starts to follow the Merkle path of the last note in the tree.

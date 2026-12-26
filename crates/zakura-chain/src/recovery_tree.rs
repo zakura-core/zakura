@@ -70,7 +70,7 @@ pub trait RecoveryPool: Copy + Debug + Eq + Send + Sync + 'static {
     const TAG: [u8; 8];
 
     /// The contents of a leaf, before it is hashed.
-    type Leaf: AsRef<[u8]> + Copy + Debug + Eq + Send;
+    type Leaf: AsRef<[u8]> + Copy + Debug + Eq;
 
     /// Returns the leaves of the notes that `transaction` creates in this pool, in the order that
     /// the pool's note commitment tree appends them. Dummy and zero-valued notes are included.

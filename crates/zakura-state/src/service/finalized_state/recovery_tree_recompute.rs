@@ -73,7 +73,10 @@ impl RecomputeThreads {
     }
 
     /// Starts the thread for one tree, if there is a value to check.
-    fn start_tree<P: RecoveryPool, const DEPTH: u8>(&mut self, db: &ZakuraDb) {
+    fn start_tree<P: RecoveryPool, const DEPTH: u8>(&mut self, db: &ZakuraDb)
+    where
+        P::Leaf: Send,
+    {
         let Some(recompute) = Recompute::<P, DEPTH>::new(db) else {
             tracing::info!(
                 pool = %P::POOL,
@@ -129,7 +132,10 @@ pub(super) struct Recompute<P, const DEPTH: u8> {
     pool: PhantomData<P>,
 }
 
-impl<P: RecoveryPool, const DEPTH: u8> Recompute<P, DEPTH> {
+impl<P: RecoveryPool, const DEPTH: u8> Recompute<P, DEPTH>
+where
+    P::Leaf: Send,
+{
     /// Returns the work for `db`, or `None` if its network has no hardcoded value for the pool.
     pub(super) fn new(db: &ZakuraDb) -> Option<Self> {
         let network = db.network();
@@ -244,10 +250,9 @@ impl<P: RecoveryPool, const DEPTH: u8> Recompute<P, DEPTH> {
         let end = Height(start.0.saturating_add(BLOCKS_PER_WRITE)).min(self.blocks.end);
 
         let mut tip = None;
-        let leaves = |transaction: &Transaction| P::leaves(transaction).collect::<Vec<_>>();
-        let result = replay_blocks(&self.db, start..end, leaves, |height, transactions| {
-            let (hash, _is_changed) =
-                append_block(&self.db, &mut tree, height, &transactions.concat())?;
+        let leaves = |block: &mut Vec<P::Leaf>, tx: &Transaction| block.extend(P::leaves(tx));
+        let result = replay_blocks(&self.db, start..end, leaves, |height, leaves| {
+            let (hash, _is_changed) = append_block(&self.db, &mut tree, height, &leaves)?;
             tip = Some(RecoveryTreeTip {
                 height,
                 hash,

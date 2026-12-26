@@ -155,6 +155,17 @@ pub(super) fn stored_blocks(
     })
 }
 
+/// Each stored row must contain exactly one transaction.
+pub(super) fn decode_transaction(mut bytes: &[u8]) -> Result<Transaction, SerializationError> {
+    let transaction = Transaction::zcash_deserialize_from_slice(&mut bytes)?;
+    if !bytes.is_empty() {
+        return Err(SerializationError::Parse(
+            "trailing bytes after a stored transaction",
+        ));
+    }
+    Ok(transaction)
+}
+
 /// Returns every transaction of the block at `height`. They are the next ones in `stored`.
 fn block_transactions(
     db: &ZakuraDb,
@@ -171,15 +182,8 @@ fn block_transactions(
         let Some(Ok((_, raw))) = stored.next_if(is_next) else {
             break;
         };
-        let mut bytes = raw.raw_bytes().as_slice();
-        let transaction = Transaction::zcash_deserialize_from_slice(&mut bytes)
+        let transaction = decode_transaction(raw.raw_bytes())
             .map_err(|source| RecoveryTreeBlockError::Undecodable { height, source })?;
-        if !bytes.is_empty() {
-            return Err(RecoveryTreeBlockError::Undecodable {
-                height,
-                source: SerializationError::Parse("trailing bytes after a stored transaction"),
-            });
-        }
         transactions.push(transaction);
     }
 

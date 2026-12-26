@@ -138,6 +138,12 @@ max_level_debug = ["tracing/max_level_debug"]
 recovery-transaction-test = [
     "recovery-proof-test",
     "zakura-chain/recovery-transaction",
+    "dep:wire_orchard",
+    "dep:wire_sapling_crypto",
+    "dep:wire_zcash_address",
+    "dep:wire_zcash_primitives",
+    "dep:wire_zcash_protocol",
+    "dep:wire_zcash_transparent",
     "wire_orchard/recovery-circuit",
     "wire_sapling_crypto/test-dependencies",
     "wire_zcash_primitives/recovery-transaction",
@@ -169,6 +175,12 @@ zakura-checkpoints = [
 ]
 
 [dependencies]
+wire_orchard = { optional = true, package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["backend-halo2", "circuit", "multicore", "std"] }
+wire_sapling_crypto = { optional = true, package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["circuit", "multicore"] }
+wire_zcash_address = { optional = true, package = "zakura-address", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std"] }
+wire_zcash_primitives = { optional = true, package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std", "circuits", "multicore", "backend-halo2", "transparent-inputs", "wallet"] }
+wire_zcash_protocol = { optional = true, package = "zakura-protocol", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std"] }
+wire_zcash_transparent = { optional = true, package = "zakura-transparent", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std", "transparent-inputs"] }
 zakura-chain = { path = "../zakura-chain", version = "19.0.0" }
 zakura-consensus = { path = "../zakura-consensus", version = "23.0.0" }
 zakura-header-chain = { path = "../zakura-header-chain", version = "8.0.0" }
@@ -235,12 +247,6 @@ derive-new.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
-wire_orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["backend-halo2", "circuit", "multicore", "std"] }
-wire_sapling_crypto = { package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["circuit", "multicore"] }
-wire_zcash_address = { package = "zakura-address", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std"] }
-wire_zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std", "circuits", "multicore", "backend-halo2", "transparent-inputs", "wallet"] }
-wire_zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std"] }
-wire_zcash_transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common", rev = "2e213c5a6551c5bf1ed994aeb1f65e25000e41da", default-features = false, features = ["std", "transparent-inputs"] }
 zakura-recovery-tree = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9" }
 zakura-pir-client = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9", features = ["recovery-witness"] }
 zakura-pir-publisher = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9", features = ["recovery-witness"] }

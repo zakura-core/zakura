@@ -13,6 +13,7 @@ use zakura_recovery_tree::{
     SectionRoot, TreeState,
 };
 use zakura_state::{Config, FinalizedState, RecoverySectionLevel, RecoveryTreeBuilder};
+use zakura_test::vectors::{MAINNET_BLOCKS, TESTNET_BLOCKS};
 
 use super::*;
 
@@ -342,11 +343,11 @@ fn compact_output(
 #[test]
 fn sapling_paths_match_the_node() {
     let blocks = [
-        "main-0-419-201",
-        "main-0-419-202",
-        "main-0-653-601",
-        "main-0-975-066",
-        "main-1-687-106",
+        MAINNET_BLOCKS[&419_201],
+        MAINNET_BLOCKS[&419_202],
+        MAINNET_BLOCKS[&653_601],
+        MAINNET_BLOCKS[&975_066],
+        MAINNET_BLOCKS[&1_687_106],
     ];
     check_stored_blocks::<Sapling>(Pool::Sapling, &blocks);
 }
@@ -354,20 +355,23 @@ fn sapling_paths_match_the_node() {
 #[test]
 fn orchard_paths_match_the_node() {
     let blocks = [
-        "main-1-687-107",
-        "main-1-687-118",
-        "main-1-687-121",
-        "test-1-842-421",
-        "test-1-842-462",
-        "test-1-842-467",
-        "test-1-842-468",
+        MAINNET_BLOCKS[&1_687_107],
+        MAINNET_BLOCKS[&1_687_118],
+        MAINNET_BLOCKS[&1_687_121],
+        TESTNET_BLOCKS[&1_842_421],
+        TESTNET_BLOCKS[&1_842_462],
+        TESTNET_BLOCKS[&1_842_467],
+        TESTNET_BLOCKS[&1_842_468],
     ];
     check_stored_blocks::<Orchard>(Pool::Orchard, &blocks);
 }
 
-/// Compares the root and the path of every note in `pool`, on a chain that only has the named blocks.
-fn check_stored_blocks<P: RecoveryPool>(pool: Pool, names: &[&str]) {
-    let blocks: Vec<Block> = names.iter().map(|name| stored_block(name)).collect();
+/// Compares the root and the path of every note in `pool`, on a chain that only has the supplied blocks.
+fn check_stored_blocks<P: RecoveryPool>(pool: Pool, vectors: &[&[u8]]) {
+    let blocks: Vec<Block> = vectors
+        .iter()
+        .map(|&bytes| bytes.zcash_deserialize_into().expect("the block is valid"))
+        .collect();
     let count = |notes: usize| u64::try_from(notes).expect("a block has few notes");
     let mut tree_sizes = TreeSizes::default();
     let chain: Vec<CompactBlock> = blocks
@@ -414,8 +418,16 @@ fn check_all_paths<P: RecoveryPool>(
     let notes = u64::try_from(expected.witnesses.len()).expect("the chain is short");
     assert_eq!(tree.notes(), notes);
 
-    let leaves = chain.iter().flat_map(|block| block.leaves(sections.pool()));
-    for (leaf, witness) in leaves.zip(&expected.witnesses) {
+    let leaves: Vec<_> = chain
+        .iter()
+        .flat_map(|block| block.leaves(sections.pool()))
+        .collect();
+    assert_eq!(
+        leaves.len(),
+        expected.witnesses.len(),
+        "one path per compact note"
+    );
+    for (leaf, witness) in leaves.into_iter().zip(&expected.witnesses) {
         let expected = witness.path();
         let position = expected.position();
         // The tail has the other notes, if there is a tail.
@@ -505,20 +517,4 @@ impl<P: RecoveryPool> NodeTree<P> {
             root: self.tree.root().expect("the tree has notes").to_bytes(),
         }
     }
-}
-
-/// Reads a block from the test vectors of the node.
-fn stored_block(name: &str) -> Block {
-    let path = format!(
-        "{}/../zakura-test/src/vectors/block-{name}.txt",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    hex::decode(
-        std::fs::read_to_string(path)
-            .expect("the block is readable")
-            .trim(),
-    )
-    .expect("the block is hex")
-    .zcash_deserialize_into()
-    .expect("the block is valid")
 }

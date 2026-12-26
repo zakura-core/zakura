@@ -189,7 +189,12 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # List of URLs for allowed Git repositories
-allow-git = []
+# The Regtest wallet uses unpublished libraries pinned to a commit.
+required-git-spec = "rev"
+allow-git = [
+    "https://github.com/zakura-core/wallet-libraries",
+    "https://github.com/valargroup/ipir-sp",
+]
 
 [sources.allow-org]
 github = [

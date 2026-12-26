@@ -134,7 +134,7 @@ impl AuditHistoricalTreestatesCmd {
 
     /// Runs the audit using `state_config` as the base state configuration.
     #[allow(clippy::print_stdout)]
-    pub fn run_with_config(&self, mut state_config: zakura_state::Config) -> Result<()> {
+    pub fn run_with_config(&self, state_config: zakura_state::Config) -> Result<()> {
         if self.step == 0 {
             return Err(eyre!("--step must be at least 1"));
         }
@@ -148,15 +148,7 @@ impl AuditHistoricalTreestatesCmd {
             return Err(eyre!("--scan-block-bodies conflicts with --no-scan"));
         }
 
-        if let Some(cache_dir) = self.cache_dir.clone() {
-            state_config.cache_dir = cache_dir;
-            // Read-only pruned mode can inspect both archive and pruned databases, and never
-            // performs pruning. This makes a standalone path override sufficient for either.
-            if matches!(state_config.storage_mode, StorageMode::Archive) {
-                state_config.storage_mode = StorageMode::Pruned(PruningConfig::default());
-            }
-        }
-
+        let state_config = self.with_cache_dir(state_config);
         state_config
             .validate_storage_mode(&self.network)
             .map_err(|error| eyre!("{error}"))?;
@@ -255,6 +247,21 @@ impl AuditHistoricalTreestatesCmd {
         );
 
         self.walk_band(&db, from, to)
+    }
+
+    /// Returns `state_config` for the database that `--cache-dir` names, if it is given.
+    fn with_cache_dir(&self, mut state_config: zakura_state::Config) -> zakura_state::Config {
+        if let Some(cache_dir) = self.cache_dir.clone() {
+            state_config.cache_dir = cache_dir;
+            // Read-only pruned mode can inspect both archive and pruned databases, and never
+            // performs pruning. This makes a standalone path override sufficient for either.
+            if matches!(state_config.storage_mode, StorageMode::Archive) {
+                state_config.storage_mode = StorageMode::Pruned(PruningConfig::default());
+                // A read-only database recomputes nothing.
+                state_config.recompute_recovery_trees = false;
+            }
+        }
+        state_config
     }
 
     /// Derives every sampled height in `[from, to]`, printing progress and a summary.
@@ -608,10 +615,28 @@ fn format_duration(duration: Duration) -> String {
 mod tests {
     use super::{
         sample_count, sampled_heights, validate_subtree_range, validate_subtree_verification,
-        validated_walk_range,
+        validated_walk_range, AuditHistoricalTreestatesCmd,
     };
     use zakura_chain::{block::Height, subtree::NoteCommitmentSubtreeIndex};
-    use zakura_state::SubtreeVerification;
+    use zakura_state::{Config, SubtreeVerification};
+
+    /// The config of an archive node can have an option that a pruned node refuses. The command opens
+    /// another database like a pruned node, but only reads it.
+    #[test]
+    fn cache_dir_ignores_the_recompute_of_the_config() {
+        let command = AuditHistoricalTreestatesCmd {
+            cache_dir: Some("another-database".into()),
+            ..Default::default()
+        };
+        let config = command.with_cache_dir(Config {
+            recompute_recovery_trees: true,
+            ..Config::default()
+        });
+
+        config
+            .validate_storage_mode(&command.network)
+            .expect("the command can open the database");
+    }
 
     #[test]
     fn sampled_heights_always_include_to() {

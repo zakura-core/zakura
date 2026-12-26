@@ -22,6 +22,7 @@ use std::{
     },
 };
 
+use recovery_tree_recompute::RecomputeThreads;
 use zakura_chain::{
     block, ironwood, orchard,
     parallel::tree::NoteCommitmentTrees,
@@ -85,6 +86,7 @@ mod disk_format;
 pub(super) mod header_chain;
 mod recovery_tree_blocks;
 mod recovery_tree_build;
+mod recovery_tree_recompute;
 mod recovery_tree_stored_blocks;
 mod shielded_pool_freeze;
 pub(crate) mod static_file;
@@ -353,6 +355,11 @@ pub struct FinalizedState {
     /// this clone's database handle closes.
     static_file_mover: Arc<StaticFileMover>,
 
+    /// Computes the hardcoded recovery trees again, if the node is configured to.
+    ///
+    /// Declared before `db` for the same reason.
+    recovery_tree_recompute: Arc<RecomputeThreads>,
+
     /// The underlying database.
     ///
     /// `rocksdb` allows reads and writes via a shared reference,
@@ -464,11 +471,12 @@ impl FinalizedState {
             .zip(db.finalized_tip_height())
             .is_some_and(|(last_checkpoint_height, tip)| tip < last_checkpoint_height);
 
-        let new_state = Self {
+        let mut new_state = Self {
             debug_stop_at_height: config.debug_stop_at_height.map(block::Height),
             checkpoint_raw_tx_retention_start: None,
             checkpoint_raw_tx_archive_backlog: Arc::new(AtomicBool::new(false)),
             static_file_mover: Arc::default(),
+            recovery_tree_recompute: Arc::default(),
             db,
             vct: VctCommitState::new(vct, is_vct_sync_below_last_checkpoint),
         };
@@ -545,9 +553,22 @@ impl FinalizedState {
         if !read_only {
             new_state.static_file_mover.notify(&new_state.db);
             new_state.db.report_recovery_trees();
+            new_state.db.report_unusable_recomputed_recovery_trees();
+            new_state.recovery_tree_recompute = Arc::new(RecomputeThreads::start(&new_state.db));
         }
 
         Ok(new_state)
+    }
+
+    /// Stops the recompute of the recovery trees, and then shuts down the database, even if there are
+    /// other references to it.
+    ///
+    /// The block writer calls this after its last commit. It has the only copy of this state once the
+    /// node has started, so this waits until the threads have ended.
+    pub(in crate::service) fn shutdown(&mut self) {
+        // The threads write to the database, so it must not close, or lose its files, before they end.
+        self.recovery_tree_recompute = Arc::default();
+        self.db.shutdown(true);
     }
 
     /// Configure checkpoint raw transaction retention for pruned checkpoint sync.
@@ -1462,7 +1483,7 @@ impl FinalizedState {
                 self.vct_log_equivalence_digest();
 
                 // We're just about to do a forced exit, so it's ok to do a forced db shutdown
-                self.db.shutdown(true);
+                self.shutdown();
 
                 // Drops tracing log output that's hasn't already been written to stdout
                 // since this exits before calling drop on the WorkerGuard for the logger thread.

@@ -1,5 +1,9 @@
 //! Reads many stored blocks quickly, to compute a recovery tree from all of them.
 //!
+//! The ordinary reader below is used for independent pool checks and for
+//! full-row fallback. The all-pool builder can first read verified effects
+//! from finalized files with [`archive`], which has its own memory bound.
+//!
 //! One thread reads batches of adjacent blocks from the static files. While it reads the next batch,
 //! other threads check and decode the blocks of the current one, and keep only what the caller needs of
 //! each transaction. The caller gets the blocks one at a time, in chain order.
@@ -12,6 +16,8 @@
 //! those are genesis and the latest blocks. The batches end at the first block that they can't start with,
 //! so a scan that starts at genesis, or meets a static file that can't be read, is slow from there on. The
 //! next scan tries batches again.
+
+pub(super) mod archive;
 
 use std::{
     ops::Range,

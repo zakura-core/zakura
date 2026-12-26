@@ -3,13 +3,15 @@
 use std::ops::RangeInclusive;
 
 use zakura_chain::{
-    block::{Height, MAX_BLOCK_BYTES},
-    serialization::TrustedPreallocate,
+    block::{merkle, Height, MAX_BLOCK_BYTES},
+    recovery_tree::RecoveryLeaves,
+    serialization::{SerializationError, TrustedPreallocate},
     transaction::Transaction,
 };
 
-use super::{corrupt, io_error, read_entries, read_exact_at, row_checksum};
-use super::{Jar, StaticFileError, StaticFiles};
+use super::{
+    corrupt, io_error, read_entries, read_exact_at, row_checksum, Jar, StaticFileError, StaticFiles,
+};
 
 /// How much one [`BlockBatch`] holds. It always holds at least one block.
 #[derive(Clone, Copy, Debug)]
@@ -34,52 +36,121 @@ impl BatchLimits {
     };
 }
 
-/// The transactions of adjacent whole blocks from one static file.
+/// The validated positions of complete blocks in a single open jar.
+/// Separating the indexes from the read keeps both readers on the same bounds.
+#[derive(Debug)]
+pub(in super::super) struct BatchPlan {
+    jar: Jar,
+    first: Height,
+    first_row: u64,
+    block_starts: Vec<usize>,
+    // Absolute file offsets, including the end of the last transaction.
+    offsets: Vec<u64>,
+}
+
+impl BatchPlan {
+    pub(in super::super) fn end(&self) -> Height {
+        Height(self.first.0 + (self.block_starts.len() - 1) as u32)
+    }
+
+    fn byte_len(&self) -> usize {
+        (self.offsets[self.offsets.len() - 1] - self.offsets[0]) as usize
+    }
+
+    fn rows<'a>(
+        &'a self,
+        height: Height,
+        data: &'a [u8],
+    ) -> Option<(usize, impl ExactSizeIterator<Item = &'a [u8]> + 'a)> {
+        let block = usize::try_from(height.0.checked_sub(self.first.0)?).ok()?;
+        let start = *self.block_starts.get(block)?;
+        let end = *self.block_starts.get(block + 1)?;
+        let base = self.offsets[0];
+        let rows = self.offsets[start..=end]
+            .windows(2)
+            .map(move |pair| &data[(pair[0] - base) as usize..(pair[1] - base) as usize]);
+        Some((start, rows))
+    }
+
+    fn read(self) -> Result<BlockBatch, StaticFileError> {
+        let mut data = vec![0; self.byte_len()];
+        let jar = &self.jar;
+        read_exact_at(&jar.files.data, &mut data, self.offsets[0])
+            .map_err(io_error(&jar.files.base))?;
+        let checksums = read_entries(
+            &jar.files.sum,
+            &jar.sum_path(),
+            self.first_row,
+            (self.offsets.len() - 1) as u64,
+        )?;
+        Ok(BlockBatch {
+            plan: self,
+            checksums,
+            data,
+        })
+    }
+
+    /// An independent file description keeps advice for sparse reads private.
+    pub(in super::super) fn read_effects(self) -> Result<EffectBatch, StaticFileError> {
+        let path = &self.jar.files.base;
+        let file = super::open_regular_file(path, false).map_err(io_error(path))?;
+        let mut data = vec![0; self.byte_len()];
+        super::effects::read(&file, &self.offsets, &mut data).map_err(io_error(path))?;
+        Ok(EffectBatch { plan: self, data })
+    }
+}
+
+/// Full transaction bytes. Each row must match its checksum.
 #[derive(Debug)]
 pub(in super::super) struct BlockBatch {
-    first: Height,
-    /// The index in `offsets` where each block starts, and where the last one ends.
-    block_starts: Vec<usize>,
-    /// Where each transaction starts in `data`, and where the last one ends.
-    offsets: Vec<usize>,
-    /// The stored checksum of each transaction.
+    plan: BatchPlan,
     checksums: Vec<u64>,
     data: Vec<u8>,
 }
 
 impl BlockBatch {
-    /// Returns the first block, and then every later one.
     pub(in super::super) fn heights(&self) -> impl Iterator<Item = Height> {
-        (self.first.0..self.end().0).map(Height)
+        (self.plan.first.0..self.end().0).map(Height)
     }
-
-    /// Returns the height after the last block.
     pub(in super::super) fn end(&self) -> Height {
-        // A batch has at most `BatchLimits::blocks` blocks, and that is a `u32`.
-        Height(self.first.0 + (self.block_starts.len() - 1) as u32)
+        self.plan.end()
     }
 
-    /// Returns the transactions of the block at `height`, or `None` if the block is not in this batch,
-    /// or if one of its transactions does not have its stored checksum.
     pub(in super::super) fn transactions(&self, height: Height) -> Option<Vec<&[u8]>> {
-        let block = usize::try_from(height.0.checked_sub(self.first.0)?).ok()?;
-        let (start, end) = (
-            *self.block_starts.get(block)?,
-            *self.block_starts.get(block + 1)?,
-        );
-        // A `usize` has at most 64 bits on every supported target, so these casts keep the value.
-        let count = (end - start) as u64;
-
-        self.offsets[start..=end]
-            .windows(2)
-            .zip(&self.checksums[start..end])
-            .zip(0..)
-            .map(|((pair, checksum), index)| {
-                let transaction = &self.data[pair[0]..pair[1]];
-                (row_checksum(height.0, index, count, transaction) == *checksum)
-                    .then_some(transaction)
+        let (start, rows) = self.plan.rows(height, &self.data)?;
+        let count = rows.len() as u64;
+        rows.enumerate()
+            .map(|(index, bytes)| {
+                (row_checksum(height.0, index as u64, count, bytes)
+                    == self.checksums[start + index])
+                    .then_some(bytes)
             })
             .collect()
+    }
+}
+
+/// Skipped authorization ranges leave holes. Only release verified recovery leaves.
+pub(in super::super) struct EffectBatch {
+    plan: BatchPlan,
+    data: Vec<u8>,
+}
+impl EffectBatch {
+    pub(in super::super) fn first(&self) -> Height {
+        self.plan.first
+    }
+    pub(in super::super) fn end(&self) -> Height {
+        self.plan.end()
+    }
+    pub(in super::super) fn verified_leaves(
+        &self,
+        height: Height,
+        root: merkle::Root,
+    ) -> Result<RecoveryLeaves, SerializationError> {
+        let (_, rows) = self
+            .plan
+            .rows(height, &self.data)
+            .ok_or(SerializationError::Parse("block outside recovery batch"))?;
+        RecoveryLeaves::from_finalized_block(root, rows)
     }
 }
 
@@ -94,6 +165,16 @@ impl StaticFiles {
         heights: RangeInclusive<Height>,
         limits: BatchLimits,
     ) -> Result<Option<BlockBatch>, StaticFileError> {
+        self.plan_batch(heights, limits)?
+            .map(BatchPlan::read)
+            .transpose()
+    }
+
+    pub(in super::super) fn plan_batch(
+        &self,
+        heights: RangeInclusive<Height>,
+        limits: BatchLimits,
+    ) -> Result<Option<BatchPlan>, StaticFileError> {
         if heights.is_empty() {
             return Ok(None);
         }
@@ -104,18 +185,18 @@ impl StaticFiles {
         let last = jar.config.last_block().map_or(first, |end| end.min(last));
         // The jar has `first`, so `last` is not below it.
         let blocks = (last - first).saturating_add(1).min(limits.blocks.max(1));
-        jar.read_batch(first, blocks, limits).map(Some)
+        jar.plan_batch(first, blocks, limits).map(Some)
     }
 }
 
 impl Jar {
-    /// Reads up to `blocks` committed blocks from `first`, as many as fit in `limits`.
-    fn read_batch(
-        &self,
+    /// Plans up to `blocks` committed blocks from `first`, as many as fit in `limits`.
+    fn plan_batch(
+        self,
         first: u32,
         blocks: u32,
         limits: BatchLimits,
-    ) -> Result<BlockBatch, StaticFileError> {
+    ) -> Result<BatchPlan, StaticFileError> {
         // The first transaction row of each block, and the end of the last one.
         let index = u64::from(first - self.config.first_block);
         let mut rows = read_entries(
@@ -155,21 +236,12 @@ impl Jar {
         let transactions = block_starts[block_starts.len() - 1];
         offsets.truncate(transactions + 1);
 
-        let first_offset = offsets[0];
-        let offsets = relative_to_first(&offsets);
-        let mut data = vec![0; offsets[transactions]];
-        read_exact_at(&self.files.data, &mut data, first_offset)
-            .map_err(io_error(&self.files.base))?;
-        // A `usize` has at most 64 bits on every supported target, so this cast keeps the value.
-        let transactions = transactions as u64;
-        let checksums = read_entries(&self.files.sum, &self.sum_path(), first_row, transactions)?;
-
-        Ok(BlockBatch {
+        Ok(BatchPlan {
+            jar: self,
             first: Height(first),
+            first_row,
             block_starts,
             offsets,
-            checksums,
-            data,
         })
     }
 }

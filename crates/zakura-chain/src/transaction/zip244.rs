@@ -27,6 +27,8 @@
 //! [ZIP-244]: https://zips.z.cash/zip-0244
 //! [ZIP-225]: https://zips.z.cash/zip-0225
 
+mod recovery;
+
 use std::io;
 
 use blake2b_simd::{Hash as Blake2bHash, Params, State};

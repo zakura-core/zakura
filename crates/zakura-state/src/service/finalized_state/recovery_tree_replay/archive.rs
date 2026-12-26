@@ -18,6 +18,18 @@ const WINDOW: u32 = if cfg!(test) { 8 } else { 4096 };
 const MAX_READS: usize = 8;
 type Error = RecoveryTreeBlockError;
 
+/// Clip the inclusive archive tip to the requested exclusive end.
+fn archive_end(tip: Height, end: Height) -> Height {
+    end.min(Height(tip.0.saturating_add(1)))
+}
+
+#[test]
+fn an_extreme_archive_tip_cannot_shorten_the_verified_range() {
+    assert_eq!(archive_end(Height(8), Height(12)), Height(9));
+    assert_eq!(archive_end(Height(12), Height(12)), Height(12));
+    assert_eq!(archive_end(Height(u32::MAX), Height(12)), Height(12));
+}
+
 fn window_end(start: Height, end: Height) -> Height {
     Height(start.0.saturating_add(WINDOW).min(end.0))
 }
@@ -92,7 +104,7 @@ pub(in super::super) fn replay(
     let next = match recorded {
         // Genesis never moves to an archive file and has no preceding header.
         Some(tip) if range.start.0 > 0 && tip >= range.start => {
-            let end = range.end.min(Height(tip.0 + 1));
+            let end = archive_end(tip, range.end);
             replay_batches(db, range.start..end, apply)?
         }
         _ => range.start,
@@ -111,7 +123,7 @@ pub(in super::super) fn replay(
                 .max(db.archive_tip_on_disk())
                 .filter(|&tip| tip >= height)
             {
-                let end = window_end(height, range.end.min(Height(tip.0 + 1)));
+                let end = window_end(height, archive_end(tip, range.end));
                 roots = db.recovery_transaction_roots(height..end)?.into();
             }
         }

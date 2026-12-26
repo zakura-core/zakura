@@ -677,7 +677,7 @@ fn refuses_a_bad_section_roots_path_before_the_build() {
         symlink(in_dir("file"), in_dir("link")).expect("the directory is writable");
         symlink(in_dir("nowhere"), in_dir("dangling")).expect("the directory is writable");
         let _socket = UnixListener::bind(in_dir("socket")).expect("the directory is writable");
-        for name in ["link", "dangling", "socket"] {
+        for name in ["link", "dangling", "socket", "new/../link"] {
             let error = fixture.fail(&["--section-roots", path_text(&in_dir(name))]);
             assert!(error.contains("needs an ordinary file"), "{name}: {error}");
             assert!(!error.contains("added blocks"), "{name}: {error}");

@@ -42,21 +42,35 @@ impl BatchLimits {
 pub(in super::super) struct BatchPlan {
     jar: Jar,
     first: Height,
+    /// The row of the first transaction in the checksum file.
     first_row: u64,
+    /// The index in `offsets` where each block starts, and where the last one ends.
     block_starts: Vec<usize>,
-    // Absolute file offsets, including the end of the last transaction.
+    /// Where each transaction starts in the data file, and where the last one ends.
     offsets: Vec<u64>,
 }
 
 impl BatchPlan {
+    /// Returns the height after the last block.
     pub(in super::super) fn end(&self) -> Height {
+        // A batch has at most `BatchLimits::blocks` blocks, and that is a `u32`.
         Height(self.first.0 + (self.block_starts.len() - 1) as u32)
     }
 
+    /// Returns how many bytes the transactions take in the data file.
     fn byte_len(&self) -> usize {
-        (self.offsets[self.offsets.len() - 1] - self.offsets[0]) as usize
+        self.buffer_index(self.offsets[self.offsets.len() - 1])
     }
 
+    /// Returns where the file `offset` is in a buffer that holds the batch.
+    fn buffer_index(&self, offset: u64) -> usize {
+        // The plan holds at most `BatchLimits::bytes`, or one block, and its offsets increase.
+        // Both limits are far below `u32::MAX`, so this cast keeps the value.
+        (offset - self.offsets[0]) as usize
+    }
+
+    /// Returns the index in `offsets` of the first transaction of the block at `height`, and the
+    /// bytes of each of its transactions in `data`, or `None` if the block is not in this batch.
     fn rows<'a>(
         &'a self,
         height: Height,
@@ -65,13 +79,13 @@ impl BatchPlan {
         let block = usize::try_from(height.0.checked_sub(self.first.0)?).ok()?;
         let start = *self.block_starts.get(block)?;
         let end = *self.block_starts.get(block + 1)?;
-        let base = self.offsets[0];
         let rows = self.offsets[start..=end]
             .windows(2)
-            .map(move |pair| &data[(pair[0] - base) as usize..(pair[1] - base) as usize]);
+            .map(move |pair| &data[self.buffer_index(pair[0])..self.buffer_index(pair[1])]);
         Some((start, rows))
     }
 
+    /// Reads every byte of the batch, and the checksum of each transaction.
     fn read(self) -> Result<BlockBatch, StaticFileError> {
         let mut data = vec![0; self.byte_len()];
         let jar = &self.jar;
@@ -81,6 +95,7 @@ impl BatchPlan {
             &jar.files.sum,
             &jar.sum_path(),
             self.first_row,
+            // A `usize` has at most 64 bits on every supported target, so this cast keeps the value.
             (self.offsets.len() - 1) as u64,
         )?;
         Ok(BlockBatch {
@@ -90,6 +105,8 @@ impl BatchPlan {
         })
     }
 
+    /// Reads the batch without its large proofs and signatures, which stay zero.
+    ///
     /// An independent file description keeps advice for sparse reads private.
     pub(in super::super) fn read_effects(self) -> Result<EffectBatch, StaticFileError> {
         let path = &self.jar.files.base;
@@ -109,18 +126,26 @@ pub(in super::super) struct BlockBatch {
 }
 
 impl BlockBatch {
+    /// Returns the height of the first block.
     pub(in super::super) fn first(&self) -> Height {
         self.plan.first
     }
+
+    /// Returns the first block, and then every later one.
     pub(in super::super) fn heights(&self) -> impl Iterator<Item = Height> {
         (self.first().0..self.end().0).map(Height)
     }
+
+    /// Returns the height after the last block.
     pub(in super::super) fn end(&self) -> Height {
         self.plan.end()
     }
 
+    /// Returns the transactions of the block at `height`, or `None` if the block is not in this batch,
+    /// or if one of its transactions does not have its stored checksum.
     pub(in super::super) fn transactions(&self, height: Height) -> Option<Vec<&[u8]>> {
         let (start, rows) = self.plan.rows(height, &self.data)?;
+        // A `usize` has at most 64 bits on every supported target, so these casts keep the value.
         let count = rows.len() as u64;
         rows.enumerate()
             .map(|(index, bytes)| {
@@ -138,12 +163,18 @@ pub(in super::super) struct EffectBatch {
     data: Vec<u8>,
 }
 impl EffectBatch {
+    /// Returns the height of the first block.
     pub(in super::super) fn first(&self) -> Height {
         self.plan.first
     }
+
+    /// Returns the height after the last block.
     pub(in super::super) fn end(&self) -> Height {
         self.plan.end()
     }
+
+    /// Returns the notes of the block at `height`, after checking its transactions against `root`,
+    /// the transaction root of its header.
     pub(in super::super) fn verified_leaves(
         &self,
         height: Height,

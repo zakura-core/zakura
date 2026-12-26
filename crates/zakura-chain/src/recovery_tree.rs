@@ -31,6 +31,8 @@ pub mod layout {
         sapling::{output, spend},
     };
 
+    // The casts below are of sizes of a few hundred bytes, which a `usize` holds on every target.
+
     /// Fields preceding the transparent inputs.
     pub const HEADER: usize = 20;
     /// A Sapling spend without its proof or signature.

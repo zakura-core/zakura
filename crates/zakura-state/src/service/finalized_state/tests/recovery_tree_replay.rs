@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    num::NonZeroU32,
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -13,8 +14,9 @@ use zakura_chain::{
     block::{Block, Height},
     parameters::{HardcodedRecoveryTrees, RecoveryFrontier, RecoveryRoot},
     recovery_tree::{
-        Ironwood, IronwoodRecoveryTree, Orchard, OrchardRecoveryTree, RecoveryPool, Sapling,
-        SaplingRecoveryTree, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH, RECOVERY_TREE_CONSTRUCTION,
+        Ironwood, IronwoodRecoveryTree, Orchard, OrchardRecoveryTree, RecoveryLeaves, RecoveryPool,
+        Sapling, SaplingRecoveryTree, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
+        RECOVERY_TREE_CONSTRUCTION,
     },
     shielded_pool::ShieldedPool,
     transaction::Transaction,
@@ -44,6 +46,9 @@ const ARCHIVE_TIP: Height = Height(STATIC_FILE_MOVE_THRESHOLD);
 
 /// A block in the static files, with several transactions and with notes.
 const DAMAGED: Height = Height(23);
+
+/// Header windows short enough that several of them end inside the static files.
+const SHORT_WINDOW: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// A chain with notes in every pool. It goes on after [`ARCHIVE_TIP`].
 static BLOCKS: LazyLock<Vec<Arc<Block>>> = LazyLock::new(|| {
@@ -639,9 +644,10 @@ fn a_valid_transaction_from_another_block_fails_the_header_check() {
         );
     });
     let mut seen = Vec::new();
-    let result = super::super::recovery_tree_replay::archive::replay(
+    let result = super::super::recovery_tree_replay::archive::replay_in_windows(
         &db,
         Height(3)..ARCHIVE_TIP,
+        SHORT_WINDOW,
         &mut |height, _| {
             seen.push(height.0);
             Ok(())
@@ -658,6 +664,39 @@ fn a_valid_transaction_from_another_block_fails_the_header_check() {
         "{result:?}"
     );
     assert_eq!(seen, (3..DAMAGED.0).collect::<Vec<_>>());
+}
+
+#[test]
+fn header_windows_of_any_size_return_the_same_notes() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    // The range goes on after the static files, into the blocks that the database still has.
+    let heights = Height(1)..tip_end();
+    let expected: Vec<(Height, RecoveryLeaves)> = stored_blocks(&db, heights.clone())
+        .map(|block| {
+            let (height, transactions) = block.expect("the chain is whole");
+            (height, transactions.iter().collect())
+        })
+        .collect();
+    assert!(expected
+        .iter()
+        .any(|(_, leaves)| !leaves.ironwood.is_empty()));
+
+    for window in [1, 2, 7, 8, 4096] {
+        let mut actual = Vec::new();
+        super::super::recovery_tree_replay::archive::replay_in_windows(
+            &db,
+            heights.clone(),
+            NonZeroU32::new(window).unwrap(),
+            &mut |height, leaves| {
+                actual.push((height, leaves));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(actual, expected, "header windows of {window} blocks");
+    }
 }
 
 #[test]
@@ -756,9 +795,10 @@ fn malformed_header_keys_stop_replay_without_panicking() {
     let mut batch = DiskWriteBatch::new();
     batch.zs_insert(&cf, RawBytes::new_raw_bytes(key), *BLOCKS[1].header);
     db.write_batch(batch).unwrap();
-    let result = super::super::recovery_tree_replay::archive::replay(
+    let result = super::super::recovery_tree_replay::archive::replay_in_windows(
         &db,
         DAMAGED..Height(DAMAGED.0 + 2),
+        SHORT_WINDOW,
         &mut |_, _| panic!("invalid window released leaves"),
     );
     assert!(matches!(
@@ -775,9 +815,10 @@ fn a_damaged_index_stops_both_readers_at_the_first_unreadable_block() {
     let index = archive_file(&db, Some("blk"));
     set_first_row(&index, DAMAGED, u64::MAX);
     let mut applied = Vec::new();
-    let result = super::super::recovery_tree_replay::archive::replay(
+    let result = super::super::recovery_tree_replay::archive::replay_in_windows(
         &db,
         Height(3)..ARCHIVE_TIP,
+        SHORT_WINDOW,
         &mut |height, _| {
             applied.push(height.0);
             Ok(())
@@ -898,9 +939,10 @@ fn the_first_invalid_header_stops_the_window_before_a_later_bad_row() {
             RawBytes::new_raw_bytes(oversized),
         );
         db.write_batch(batch).unwrap();
-        let result = super::super::recovery_tree_replay::archive::replay(
+        let result = super::super::recovery_tree_replay::archive::replay_in_windows(
             &db,
             Height(21)..Height(27),
+            SHORT_WINDOW,
             &mut |_, _| panic!("invalid window released leaves"),
         );
         assert!(

@@ -11,6 +11,10 @@ use zakura_chain::serialization::{CompactSizeMessage, ZcashDeserialize};
 const SPLIT_ROW: u64 = 96 * 1024;
 const MIN_GAP: usize = 64 * 1024;
 const READ_AHEAD: usize = 4096;
+// A row of many transparent inputs or outputs has a length every few hundred
+// bytes. Reading further ahead for each one keeps such a row to a few requests.
+// Stopping at the smallest skipped gap bounds how much of a proof this loads.
+const MAX_READ_AHEAD: usize = MIN_GAP;
 const PARTITION_BYTES: usize = 2 * 1024 * 1024;
 
 // Share the sparse I/O workers across all in-flight batches. Splitting at
@@ -20,18 +24,42 @@ static READERS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
         .num_threads(16)
         .thread_name(|i| format!("recovery-io-{i}"))
         .build()
+        .inspect_err(|error| {
+            tracing::warn!(?error, "can't start threads to read archived transactions")
+        })
         .ok()
 });
 
+/// What a sparse read asked the file for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Requested {
+    /// The bytes requested. Skipped proofs and signatures make this less than the batch.
+    pub(super) bytes: usize,
+    /// The separate requests.
+    pub(super) reads: usize,
+}
+
+impl Requested {
+    fn and(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            reads: self.reads + other.reads,
+        }
+    }
+}
+
 /// The cost of reading each short row separately exceeds the bytes saved.
 /// Keep them in one contiguous read, even between two large transactions.
-pub(super) fn read(file: &File, offsets: &[u64], bytes: &mut [u8]) -> io::Result<usize> {
+pub(super) fn read(file: &File, offsets: &[u64], bytes: &mut [u8]) -> io::Result<Requested> {
     if !offsets
         .windows(2)
         .any(|pair| pair[1] - pair[0] >= SPLIT_ROW)
     {
         read_exact_at(file, bytes, offsets[0])?;
-        return Ok(bytes.len());
+        return Ok(Requested {
+            bytes: bytes.len(),
+            reads: 1,
+        });
     }
     // This handle is private to this batch. Do not change the node's readahead.
     #[cfg(target_os = "linux")]
@@ -42,23 +70,31 @@ pub(super) fn read(file: &File, offsets: &[u64], bytes: &mut [u8]) -> io::Result
     }
 }
 
-fn partition(file: &File, offsets: &[u64], bytes: &mut [u8]) -> io::Result<usize> {
+/// Where `offset` is in a buffer that starts at the file offset `base`.
+fn buffer_index(base: u64, offset: u64) -> usize {
+    // The plan checked that the offsets increase and end where the buffer does,
+    // and the length of a buffer is a `usize`, so this cast keeps the value.
+    (offset - base) as usize
+}
+
+fn partition(file: &File, offsets: &[u64], bytes: &mut [u8]) -> io::Result<Requested> {
     if bytes.len() <= PARTITION_BYTES || offsets.len() <= 2 {
         return read_rows(file, offsets, bytes);
     }
+    // A `usize` has at most 64 bits on every supported target, so this cast keeps the value.
     let halfway = offsets[0] + (bytes.len() / 2) as u64;
     let mid = offsets
         .partition_point(|&offset| offset < halfway)
         .min(offsets.len() - 2);
-    let (left, right) = bytes.split_at_mut((offsets[mid] - offsets[0]) as usize);
+    let (left, right) = bytes.split_at_mut(buffer_index(offsets[0], offsets[mid]));
     let (a, b) = rayon::join(
         || partition(file, &offsets[..=mid], left),
         || partition(file, &offsets[mid..], right),
     );
-    Ok(a? + b?)
+    Ok(a?.and(b?))
 }
 
-fn read_rows(file: &File, offsets: &[u64], bytes: &mut [u8]) -> io::Result<usize> {
+fn read_rows(file: &File, offsets: &[u64], bytes: &mut [u8]) -> io::Result<Requested> {
     let base = offsets[0];
     let mut reader = Reader {
         file,
@@ -67,12 +103,13 @@ fn read_rows(file: &File, offsets: &[u64], bytes: &mut [u8]) -> io::Result<usize
         next_read: 0,
         pos: 0,
         end: 0,
-        requested: 0,
+        ahead: READ_AHEAD,
+        requested: Requested::default(),
     };
     for pair in offsets.windows(2) {
         if pair[1] - pair[0] >= SPLIT_ROW {
-            reader.pos = (pair[0] - base) as usize;
-            reader.end = (pair[1] - base) as usize;
+            reader.pos = buffer_index(base, pair[0]);
+            reader.end = buffer_index(base, pair[1]);
             reader.transaction()?;
         }
     }
@@ -96,18 +133,22 @@ struct Reader<'a> {
     next_read: usize,
     pos: usize,
     end: usize,
-    requested: usize,
+    /// How far past the bytes it needs the next request reads.
+    ahead: usize,
+    requested: Requested,
 }
 impl Reader<'_> {
     fn fill_to(&mut self, end: usize) -> io::Result<()> {
         if self.next_read < end {
-            let stop = (end + READ_AHEAD).min(self.bytes.len());
+            let stop = (end + self.ahead).min(self.bytes.len());
             read_exact_at(
                 self.file,
                 &mut self.bytes[self.next_read..stop],
+                // A `usize` has at most 64 bits on every supported target, so this cast keeps the value.
                 self.base + self.next_read as u64,
             )?;
-            self.requested += stop - self.next_read;
+            self.requested.bytes += stop - self.next_read;
+            self.requested.reads += 1;
             self.next_read = stop;
         }
         Ok(())
@@ -123,7 +164,12 @@ impl Reader<'_> {
 
     fn count(&mut self) -> io::Result<usize> {
         // A valid CompactSizeMessage is at most five bytes.
-        self.fill_to((self.pos + 5).min(self.end))?;
+        let needed = (self.pos + 5).min(self.end);
+        if self.next_read < needed {
+            self.fill_to(needed)?;
+            // Only a run of lengths asks for bytes here again and again.
+            self.ahead = (self.ahead * 2).min(MAX_READ_AHEAD);
+        }
         let stop = self.next_read.min(self.end);
         let mut input = &self.bytes[self.pos..stop];
         let count = CompactSizeMessage::zcash_deserialize_from_slice(&mut input)
@@ -138,6 +184,8 @@ impl Reader<'_> {
         if len >= MIN_GAP {
             self.fill_to(start)?;
             self.next_read = self.next_read.max(self.pos);
+            // Another gap can follow, so read little of it.
+            self.ahead = READ_AHEAD;
         }
         Ok(())
     }
@@ -147,6 +195,7 @@ impl Reader<'_> {
         // Large action bundles typically fit their effects and proof length
         // in the first 27% of a row. This is only a read hint. Counts below
         // determine which bytes to retain even when the estimate is wrong.
+        self.ahead = READ_AHEAD;
         let prefix = (self.end - self.pos) * 27 / 100;
         self.fill_to(self.pos + prefix.saturating_sub(READ_AHEAD).max(layout::HEADER))?;
         let bundles = match &self.bytes[self.pos..self.pos + 4] {
@@ -313,7 +362,7 @@ mod tests {
         file.write_all(&bytes).unwrap();
         let mut buf = vec![0; bytes.len()];
         let loaded = read(&file, &[0, bytes.len() as u64], &mut buf).unwrap();
-        assert!(loaded < bytes.len());
+        assert!(loaded.bytes < bytes.len());
         assert_ne!(&buf[bytes.len() - 64..], &bytes[bytes.len() - 64..]);
 
         let root = std::iter::once(tx.hash()).collect();
@@ -346,7 +395,31 @@ mod tests {
         file.write_all(&bytes).unwrap();
         let mut copy = vec![0; bytes.len() - 17];
         let offsets = [17, 18, 19, PARTITION_BYTES as u64, bytes.len() as u64];
-        assert_eq!(read(&file, &offsets, &mut copy).unwrap(), copy.len());
+        assert_eq!(read(&file, &offsets, &mut copy).unwrap().bytes, copy.len());
         assert_eq!(copy, &bytes[17..]);
+    }
+
+    #[test]
+    fn a_row_of_many_transparent_inputs_takes_few_reads() {
+        // 13,000 inputs put a script length every 152 bytes of a 1.9 MiB row.
+        let mut tx = vec![0; 20];
+        tx[..4].copy_from_slice(&0x80000005u32.to_le_bytes());
+        tx.push(253);
+        tx.extend(13_000u16.to_le_bytes());
+        for _ in 0..13_000 {
+            tx.extend([1; 36]);
+            tx.push(107);
+            tx.extend([2; 107 + 4]);
+        }
+        // No outputs, Sapling spends, Sapling outputs or actions.
+        tx.extend([0; 4]);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&tx).unwrap();
+        let mut buf = vec![0; tx.len()];
+        let loaded = read(&file, &[0, tx.len() as u64], &mut buf).unwrap();
+        assert_eq!(buf, tx);
+        assert_eq!(loaded.bytes, tx.len());
+        // A fixed read-ahead of 4 KiB took 340 requests.
+        assert!(loaded.reads <= 40, "{} requests", loaded.reads);
     }
 }

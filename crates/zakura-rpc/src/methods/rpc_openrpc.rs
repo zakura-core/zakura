@@ -100,6 +100,14 @@ pub(crate) static METHODS: &[(&str, openrpc::RpcMethod)] = &[
     result: |g| g.result("z_gettreestate_result"),
     deprecated: false,
 }),
+("z_getrecoverytreestate", openrpc::RpcMethod {
+    description: "Returns the post-quantum recovery trees at the end of the given block.\n\nzcashd reference: none\nmethod: post\ntags: blockchain\n\n# Parameters\n\n- `hash | height`: (string, required, example=\"3428143\") The block hash or height.\n\n# Notes\n\nThe response omits a pool if the node has no recovery data for it at this block.\n\n- Ironwood: the tree at the end of this block. It needs `state.recovery_trees`, and a node\n  that starts from a hardcoded tree has none for older blocks.\n- Orchard: the final tree, from the end of the block before recovery activates on. A reorg that\n  replaces that block can change it. It also needs `state.recovery_trees`.\n- Sapling: the final root and size without a frontier, from the last block of the tree on, once\n  that block is final. They are hardcoded in the release. A node leaves them out if its release\n  has none, or if it found that they are wrong.\n\n`root` is in the byte order of the hash, while `z_gettreestate` reverses the Sapling root. It\nis left out if the tree has no notes. `size` is the number of notes. `frontier` is what a\nwallet needs to append later notes. It is not in the format of `z_gettreestate`, but in the\none of `docs/design/pq-recovery-trees.md`, section 5.1.\n",
+    params: |_g| vec![
+        _g.param::<String>("hash_or_height", crate::methods::PARAM_HASH_OR_HEIGHT_DESC, true),
+    ],
+    result: |g| g.result("z_getrecoverytreestate_result"),
+    deprecated: false,
+}),
 ("z_getsubtreesbyindex", openrpc::RpcMethod {
     description: "Returns information about a range of shielded subtrees.\n\nzcashd reference: [`z_getsubtreesbyindex`](https://zcash.github.io/rpc/z_getsubtreesbyindex.html) - TODO: fix link\nmethod: post\ntags: blockchain\n\n# Parameters\n\n- `pool`: (string, required) The pool from which subtrees should be returned.\n  Either \"sapling\", \"orchard\", or \"ironwood\".\n- `start_index`: (number, required) The index of the first 2^16-leaf subtree to return.\n- `limit`: (number, optional) The maximum number of subtree values to return.\n\n# Notes\n\nWhile Zebra is doing its initial subtree index rebuild, subtrees will become available\nstarting at the chain tip. This RPC will return an empty list if the `start_index` subtree\nexists, but has not been rebuilt yet. This matches `zcashd`'s behaviour when subtrees aren't\navailable yet. (But `zcashd` does its rebuild before syncing any blocks.)\n",
     params: |_g| vec![

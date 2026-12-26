@@ -12,7 +12,8 @@ pub use zakura_chain;
 pub use crate::methods::{
     hex_data::HexData,
     trees::{
-        Commitments, GetSubtreesByIndexResponse, GetTreestateResponse, SubtreeRpcData, Treestate,
+        Commitments, GetRecoveryTreestateResponse, GetSubtreesByIndexResponse,
+        GetTreestateResponse, RecoveryTreestate, SubtreeRpcData, Treestate,
     },
     types::{
         default_roots::DefaultRoots,

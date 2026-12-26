@@ -603,6 +603,30 @@
       }
     },
     {
+      "name": "z_getrecoverytreestate",
+      "summary": "Returns the post-quantum recovery trees at the end of the given block.",
+      "description": "Returns the post-quantum recovery trees at the end of the given block.\n\nzcashd reference: none\nmethod: post\ntags: blockchain\n\n# Parameters\n\n- `hash | height`: (string, required, example=\"3428143\") The block hash or height.\n\n# Notes\n\nThe response omits a pool if the node has no recovery data for it at this block.\n\n- Ironwood: the tree at the end of this block. It needs `state.recovery_trees`, and a node\n  that starts from a hardcoded tree has none for older blocks.\n- Orchard: the final tree, from the end of the block before recovery activates on. A reorg that\n  replaces that block can change it. It also needs `state.recovery_trees`.\n- Sapling: the final root and size without a frontier, from the last block of the tree on, once\n  that block is final. They are hardcoded in the release. A node leaves them out if its release\n  has none, or if it found that they are wrong.\n\n`root` is in the byte order of the hash, while `z_gettreestate` reverses the Sapling root. It\nis left out if the tree has no notes. `size` is the number of notes. `frontier` is what a\nwallet needs to append later notes. It is not in the format of `z_gettreestate`, but in the\none of `docs/design/pq-recovery-trees.md`, section 5.1.",
+      "params": [
+        {
+          "name": "hash_or_height",
+          "summary": "The block hash or height to return.",
+          "description": "The block hash or height to return.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "z_getrecoverytreestate_result",
+        "summary": "An OpenRPC document.",
+        "description": "An OpenRPC document.",
+        "schema": {
+          "$ref": "#/components/schemas/OpenRPC%20Schema"
+        }
+      }
+    },
+    {
       "name": "getblocktemplate",
       "summary": "Returns a block template for mining new Zcash blocks.",
       "description": "Returns a block template for mining new Zcash blocks.\n\n# Parameters\n\n- `jsonrequestobject`: (string, optional) A JSON object containing arguments.\n\nzcashd reference: [`getblocktemplate`](https://zcash-rpc.github.io/getblocktemplate.html)\nmethod: post\ntags: mining\n\n# Notes\n\nServer lists are not supported. Long polling, block proposals, and work IDs are supported.\n\nMiners can make arbitrary changes to blocks, as long as:\n- the data sent to `submitblock` is a valid Zcash block, and\n- the parent block is a valid block that Zebra already has, or will receive soon.\n\nZebra verifies blocks in parallel, and keeps recent chains in parallel,\nso moving between chains and forking chains is very cheap.",

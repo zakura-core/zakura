@@ -394,6 +394,23 @@ A consensus rule needs more than that. These parts wait for the transaction form
   to the Ironwood recovery tree, in the same order. Otherwise nobody could spend or recover them, and every later
   position in the two trees would differ.
 
+A wallet needs the path from its note to a valid anchor. The `z_getrecoverytreestate` RPC returns what the
+node has for each pool at the end of a block: the root and the number of notes, and for Orchard and Ironwood
+also the frontier. A tree without notes has no root, so the RPC leaves it out. The root is in the byte order
+of the hash. The frontier is encoded as the number of notes in 8 little-endian bytes. If there are any, the
+32-byte hash of the last leaf follows, and then the hashes of the completed subtrees to its left, from the
+smallest to the largest.
+
+- **Ironwood:** a wallet that starts from the frontier before its own note, and appends every later leaf, has
+  the path to every later root. A node that started from a hardcoded frontier has none for older blocks.
+- **Orchard:** the RPC returns the final tree for the block before activation and every later one, also when
+  that block is not final yet. A reorg can then still change the tree.
+- **Sapling:** the RPC returns the final root for the last block of the tree and every later one, but only once
+  that block is final, and only if the node has a hardcoded root that it can use. No release has one yet.
+
+A wallet with a Sapling or Orchard note must append every leaf from the start of the pool. It can compare the
+root that it gets with the final one.
+
 ### 5.2 Hardcoded values
 
 No block header commits to a recovery root, so the chain cannot authenticate one. A pruned node does not

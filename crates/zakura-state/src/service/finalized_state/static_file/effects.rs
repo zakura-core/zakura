@@ -243,6 +243,7 @@ mod tests {
     fn sparse_replay_with_all_three_pools() {
         let mut sapling = None;
         let mut orchard = None;
+        let mut actions = Vec::new();
         for bytes in MAINNET_BLOCKS.values().chain(TESTNET_BLOCKS.values()) {
             let block = bytes.zcash_deserialize_into::<Block>().unwrap();
             for tx in block.transactions {
@@ -255,22 +256,39 @@ mod tests {
                     if tx.sapling_outputs().count() > 0 {
                         sapling = sapling_shielded_data.clone();
                     }
-                    if tx.orchard_actions().count() >= 2 {
-                        orchard = orchard_shielded_data.clone();
+                    if let Some(bundle) = orchard_shielded_data {
+                        orchard = Some(bundle.clone());
+                        for action in bundle.actions.iter() {
+                            if actions.len() == 4 {
+                                break;
+                            }
+                            if !actions.contains(action) {
+                                actions.push(action.clone());
+                            }
+                        }
                     }
                 }
             }
-            if sapling.is_some() && orchard.is_some() {
+            if sapling.is_some() && actions.len() >= 4 {
                 break;
             }
         }
+        // Give each pool a different pair of alternating actions so a swap
+        // or reversal changes the expected leaves. Both proofs span a hole.
         let mut bundle = *orchard.expect("vector containing an Orchard bundle");
-        // Make both action bundles large enough to exercise a real hole. The
-        // fixture only needs a correctly sized proof, never a valid signature.
-        bundle.actions = vec![bundle.actions.first().clone(); 100]
-            .try_into()
-            .unwrap();
         bundle.proof.0 = vec![3; orchard::Proof::expected_proof_size(100)];
+        let large_bundle = |pair: &[zakura_chain::orchard::AuthorizedAction]| {
+            let mut data = bundle.clone();
+            data.actions = pair
+                .iter()
+                .cycle()
+                .take(100)
+                .cloned()
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            data
+        };
         let tx = Transaction::V6 {
             network_upgrade: Nu6_3,
             lock_time: LockTime::unlocked(),
@@ -278,8 +296,8 @@ mod tests {
             inputs: vec![],
             outputs: vec![],
             sapling_shielded_data: Some(sapling.expect("vector containing a Sapling output")),
-            orchard_shielded_data: Some(Box::new(bundle.clone())),
-            ironwood_shielded_data: Some(bundle),
+            orchard_shielded_data: Some(Box::new(large_bundle(&actions[..2]))),
+            ironwood_shielded_data: Some(large_bundle(&actions[2..4])),
         };
         let bytes = tx.zcash_serialize_to_vec().unwrap();
         let original = RecoveryLeaves {
@@ -287,11 +305,10 @@ mod tests {
             orchard: Orchard::leaves(&tx).collect(),
             ironwood: Ironwood::leaves(&tx).collect(),
         };
-        assert!(
-            !original.sapling.is_empty()
-                && !original.orchard.is_empty()
-                && !original.ironwood.is_empty()
-        );
+        assert!(!original.sapling.is_empty());
+        assert_ne!(original.orchard.first(), original.orchard.last());
+        assert_ne!(original.ironwood.first(), original.ironwood.last());
+        assert_ne!(&original.orchard[0][..64], &original.ironwood[0]);
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&bytes).unwrap();
         let mut buf = vec![0; bytes.len()];

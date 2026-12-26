@@ -275,7 +275,7 @@ impl ZakuraDb {
         Ok(is_in_chain.then_some(stored))
     }
 
-    /// Logs a warning for each recomputed tree that is damaged or from another version.
+    /// Warns about damaged or incompatible recomputed trees for pools with a hardcoded value.
     ///
     /// This is only for the start of the node: every block looks at these trees, and a damaged one stays
     /// until the next recompute.
@@ -286,6 +286,9 @@ impl ZakuraDb {
     }
 
     fn report_unusable_recomputed_recovery_tree<P: RecoveryPool, const DEPTH: u8>(&self) {
+        if self.network().recovery_trees().root(P::POOL).is_none() {
+            return;
+        }
         // Whoever needs the tree reports a read error.
         let Ok(Some(row)) = self.latest_recovery_tree_row(&recomputed_key::<P>()) else {
             return;

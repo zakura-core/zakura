@@ -219,16 +219,9 @@ impl<P: RecoveryPool, const DEPTH: u8> Recompute<P, DEPTH> {
     /// Checks the value like a node that uses it. Returns whether that included the comparison with the
     /// computed tree, which must be finished for that.
     fn check(&self) -> Result<bool, HardcodedRecoveryTreeError> {
-        let network = self.db.network();
-        match network.recovery_trees().frontier(P::POOL) {
-            // This also checks the hashes of the frontier, which are not in `self.hardcoded`.
-            Some(frontier) => {
-                self.db.hardcoded_recovery_tree::<P, DEPTH>(frontier)?;
-            }
-            None => self
-                .db
-                .check_hardcoded_recovery_root(P::POOL, &self.hardcoded)?,
-        }
+        // The frontier hashes were checked once before waiting for the block.
+        self.db
+            .check_hardcoded_recovery_root(P::POOL, &self.hardcoded)?;
         self.db
             .check_recomputed_recovery_root::<P, DEPTH>(&self.hardcoded)
     }

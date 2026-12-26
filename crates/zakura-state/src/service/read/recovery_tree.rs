@@ -16,7 +16,7 @@ use crate::{
     HashOrHeight,
 };
 
-use super::{hash_by_height, height_by_hash};
+use super::{chain_extending_finalized_tip, hash_by_height, height_by_hash};
 
 /// The recovery trees that a wallet can use at the end of a block, as far as this node has them.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,7 +46,16 @@ pub fn recovery_tree_state(
     hash_or_height: HashOrHeight,
 ) -> Option<RecoveryTreeState> {
     let height = hash_or_height.height_or_else(|hash| height_by_hash(chain, db, hash))?;
+    // The hash lookup may have found a newly finalized block on a competing fork.
+    // Discard the losing chain before looking up both the block and its trees.
+    let chain = chain_extending_finalized_tip(chain, db.tip());
     let hash = hash_by_height(chain, db, height)?;
+    if hash_or_height
+        .hash()
+        .is_some_and(|requested| requested != hash)
+    {
+        return None;
+    }
 
     Some(RecoveryTreeState {
         hash,

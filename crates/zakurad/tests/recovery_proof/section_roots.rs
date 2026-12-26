@@ -510,7 +510,7 @@ impl<P: RecoveryPool> NodeTree<P> {
 /// Reads a block from the test vectors of the node.
 fn stored_block(name: &str) -> Block {
     let path = format!(
-        "{}/../../crates/zakura-test/src/vectors/block-{name}.txt",
+        "{}/../zakura-test/src/vectors/block-{name}.txt",
         env!("CARGO_MANIFEST_DIR")
     );
     hex::decode(

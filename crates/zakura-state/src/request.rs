@@ -2453,7 +2453,8 @@ pub enum ReadRequest {
     /// `docs/design/pq-recovery-trees.md` has the whole list.
     ///
     /// Returns [`ReadResponse::ValidRecoverySpend`], or a
-    /// [`RecoverySpendError`](crate::RecoverySpendError).
+    /// [`RecoverySpendError`](crate::RecoverySpendError). Retry with a fresh chain on
+    /// [`ChainChanged`](crate::RecoverySpendError::ChainChanged).
     CheckRecoverySpend(RecoverySpend),
 
     /// Checks the expected work, body commitment, parent history, and selected tip.

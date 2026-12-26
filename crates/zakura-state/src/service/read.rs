@@ -25,6 +25,7 @@ pub mod difficulty;
 pub mod find;
 pub mod historical_tree;
 pub mod pq_key;
+pub mod recovery_tree;
 pub mod tree;
 
 #[cfg(test)]
@@ -46,6 +47,10 @@ pub use pq_key::{
     tx_id::pq_key_tx_ids,
     utxo::{pq_key_utxos, PqKeyUtxos},
 };
+
+pub use recovery_tree::{recovery_tree_state, RecoveryTreeState};
+
+pub(in crate::service) use recovery_tree::{final_orchard_recovery_tree, recovery_tree};
 
 #[cfg(feature = "indexer")]
 pub use block::spending_transaction_hash;

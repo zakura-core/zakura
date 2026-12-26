@@ -3480,6 +3480,14 @@ impl Service<ReadRequest> for ReadStateService {
                 Ok(ReadResponse::IronwoodTree(tree))
             }
 
+            ReadRequest::RecoveryTreeState(hash_or_height) => {
+                Ok(ReadResponse::RecoveryTreeState(read::recovery_tree_state(
+                    state.latest_best_chain().as_ref(),
+                    &state.db,
+                    hash_or_height,
+                )))
+            }
+
             ReadRequest::SaplingSubtrees { start_index, limit } => {
                 let end_index = limit
                     .and_then(|limit| start_index.0.checked_add(limit.0))
@@ -3686,6 +3694,16 @@ impl Service<ReadRequest> for ReadStateService {
                 )?;
 
                 Ok(ReadResponse::ValidBestChainTipNullifiersAndAnchors)
+            }
+
+            ReadRequest::CheckRecoverySpend(spend) => {
+                check::recovery::recovery_spend(
+                    &state.db,
+                    state.latest_best_chain().as_ref(),
+                    &spend,
+                )?;
+
+                Ok(ReadResponse::ValidRecoverySpend)
             }
 
             ReadRequest::CheckPreparedMinedRelayEligibility(commitment) => {

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use tracing::trace;
-use zakura_chain::{ironwood, transaction::Transaction};
+use zakura_chain::{ironwood, orchard, sapling, transaction::Transaction};
 
 use crate::{
     error::DuplicateNullifierError,
@@ -157,29 +157,65 @@ pub(crate) fn tx_no_duplicates_in_chain(
             .map(|chain| |nullifier| chain.sprout_nullifiers.contains_key(nullifier)),
     )?;
 
-    find_duplicate_nullifier(
+    sapling_notes_are_unspent(
+        finalized_chain,
+        non_finalized_chain,
         transaction.sapling_nullifiers(),
+    )?;
+    orchard_notes_are_unspent(
+        finalized_chain,
+        non_finalized_chain,
+        transaction.orchard_nullifiers(),
+    )?;
+    ironwood_notes_are_unspent(
+        finalized_chain,
+        non_finalized_chain,
+        transaction.ironwood_nullifiers(),
+    )
+}
+
+/// Rejects Sapling `nullifiers` that are already in the finalized chain or in `non_finalized_chain`.
+pub(crate) fn sapling_notes_are_unspent<'a>(
+    finalized_chain: &ZakuraDb,
+    non_finalized_chain: Option<&Arc<Chain>>,
+    nullifiers: impl IntoIterator<Item = &'a sapling::Nullifier>,
+) -> Result<(), ValidateContextError> {
+    find_duplicate_nullifier(
+        nullifiers,
         |nullifier| finalized_chain.contains_sapling_nullifier(nullifier),
         non_finalized_chain
             .map(|chain| |nullifier| chain.sapling_nullifiers.contains_key(nullifier)),
-    )?;
+    )
+}
 
+/// Rejects Orchard `nullifiers` that are already in the finalized chain or in `non_finalized_chain`.
+pub(crate) fn orchard_notes_are_unspent<'a>(
+    finalized_chain: &ZakuraDb,
+    non_finalized_chain: Option<&Arc<Chain>>,
+    nullifiers: impl IntoIterator<Item = &'a orchard::Nullifier>,
+) -> Result<(), ValidateContextError> {
     find_duplicate_nullifier(
-        transaction.orchard_nullifiers(),
+        nullifiers,
         |nullifier| finalized_chain.contains_orchard_nullifier(nullifier),
         non_finalized_chain
             .map(|chain| |nullifier| chain.orchard_nullifiers.contains_key(nullifier)),
-    )?;
+    )
+}
 
+/// Rejects Ironwood `nullifiers` that are already in the finalized chain or in
+/// `non_finalized_chain`.
+pub(crate) fn ironwood_notes_are_unspent<'a>(
+    finalized_chain: &ZakuraDb,
+    non_finalized_chain: Option<&Arc<Chain>>,
+    nullifiers: impl IntoIterator<Item = &'a ironwood::Nullifier>,
+) -> Result<(), ValidateContextError> {
     find_duplicate_nullifier_with(
-        transaction.ironwood_nullifiers(),
+        nullifiers,
         |nullifier| finalized_chain.contains_ironwood_nullifier(nullifier),
         non_finalized_chain
             .map(|chain| |nullifier| chain.ironwood_nullifiers.contains_key(nullifier)),
         duplicate_ironwood_nullifier_error,
-    )?;
-
-    Ok(())
+    )
 }
 
 fn add_to_non_finalized_chain_unique_with<'block, NullifierT, DuplicateNullifierErrorFn>(

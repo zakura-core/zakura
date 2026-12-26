@@ -1,7 +1,7 @@
 //! Cross the wallet/node wire boundary with actual mined notes.
 use super::*;
+use wire_zcash_primitives::transaction::v7::{recovery::Transaction as Recovery, Header};
 use zakura_chain::transaction::v7::recovery::{Candidate, VerifiedEffects};
-use zcash_primitives::transaction::v7::{recovery::Transaction as Recovery, Header};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mined_notes_authorize_both_recovery_sizes() {

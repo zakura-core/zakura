@@ -10,11 +10,13 @@
 //! each time the database format (column, serialization, etc) changes.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
+    mem::Discriminant,
     path::Path,
     sync::{Arc, Mutex},
 };
 
+use self::recovery_tree::hardcoded::HardcodedRecoveryTreeError;
 use crate::service::finalized_state::disk_format::upgrade::cancel_channel;
 use semver::Version;
 
@@ -168,6 +170,9 @@ pub struct ZakuraDb {
 
     /// The pools whose recovery tree can't follow the chain, until the node restarts.
     stopped_recovery_trees: Arc<Mutex<BTreeSet<ShieldedPool>>>,
+
+    /// Log each kind of Sapling root failure once across all readers of this database.
+    logged_sapling_errors: Arc<Mutex<HashSet<Discriminant<HardcodedRecoveryTreeError>>>>,
 }
 
 impl ZakuraDb {
@@ -292,6 +297,7 @@ impl ZakuraDb {
             db: disk_db,
             static_files: Arc::new(static_files),
             stopped_recovery_trees: Arc::default(),
+            logged_sapling_errors: Arc::default(),
         };
 
         // Like reth, check the static files against the database before anything

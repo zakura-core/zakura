@@ -17,6 +17,9 @@ categories = ["asynchronous", "cryptography::cryptocurrencies", "encoding"]
 [features]
 default = []
 
+# Standalone Regtest verification only. Does not enable wallet construction or admission.
+recovery-transaction = ["zcash_primitives/recovery-verification"]
+
 # Production features that activate extra functionality
 
 # Consensus-critical conversion from JSON to Zcash types

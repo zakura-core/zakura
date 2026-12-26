@@ -14,6 +14,8 @@ mod codec;
 mod deltas;
 mod digest;
 mod fields;
+#[cfg(feature = "recovery-transaction")]
+pub mod recovery;
 mod registry;
 mod rules;
 mod sighash;

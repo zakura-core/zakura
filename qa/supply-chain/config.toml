@@ -83,23 +83,23 @@ audit-as-crates-io = false
 [policy.zakura-node-services]
 audit-as-crates-io = false
 
-[policy."zakura-pir-client:0.2.0-rc.14@git:696ef2addb0427f78cd430cadf46f34bba813af9"]
+[policy."zakura-pir-client:0.2.0-rc.14@git:a97ebae6e0aa008e24388d8720f7c2b13145bffd"]
 audit-as-crates-io = false
 notes = "First-party source pinned by Git revision. A registry audit of the same version number does not cover this revision."
 
-[policy."zakura-pir-protocol:0.2.0-rc.7@git:696ef2addb0427f78cd430cadf46f34bba813af9"]
+[policy."zakura-pir-protocol:0.2.0-rc.7@git:a97ebae6e0aa008e24388d8720f7c2b13145bffd"]
 audit-as-crates-io = false
 notes = "First-party source pinned by Git revision. A registry audit of the same version number does not cover this revision."
 
-[policy."zakura-pir-publisher:0.2.0-rc.7@git:696ef2addb0427f78cd430cadf46f34bba813af9"]
+[policy."zakura-pir-publisher:0.2.0-rc.7@git:a97ebae6e0aa008e24388d8720f7c2b13145bffd"]
 audit-as-crates-io = false
 notes = "First-party source pinned by Git revision. A registry audit of the same version number does not cover this revision."
 
-[policy."zakura-pir-query-server:0.2.0-rc.7@git:696ef2addb0427f78cd430cadf46f34bba813af9"]
+[policy."zakura-pir-query-server:0.2.0-rc.7@git:a97ebae6e0aa008e24388d8720f7c2b13145bffd"]
 audit-as-crates-io = false
 notes = "First-party source pinned by Git revision. A registry audit of the same version number does not cover this revision."
 
-[policy."zakura-pir-server-core:0.2.0-rc.7@git:696ef2addb0427f78cd430cadf46f34bba813af9"]
+[policy."zakura-pir-server-core:0.2.0-rc.7@git:a97ebae6e0aa008e24388d8720f7c2b13145bffd"]
 audit-as-crates-io = false
 notes = "First-party source pinned by Git revision. A registry audit of the same version number does not cover this revision."
 

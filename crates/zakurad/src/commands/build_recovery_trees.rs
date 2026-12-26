@@ -239,7 +239,10 @@ impl BuildRecoveryTreesCmd {
                 to.0
             ));
         }
-        let section_roots = section_roots.zip(builder.section_roots_file()?);
+        let section_roots = match section_roots {
+            Some(target) => builder.section_roots_file()?.map(|file| (target, file)),
+            None => None,
+        };
 
         let (values, omissions) = builder.hardcoded_values()?;
         let output = Output {

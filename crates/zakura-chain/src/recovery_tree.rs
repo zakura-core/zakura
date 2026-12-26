@@ -382,9 +382,7 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 
     /// Computes the root of the tree. A tree without notes has none.
     pub fn root(&self) -> Option<Node<P>> {
-        self.frontier
-            .as_ref()
-            .map(|frontier| frontier.subtree(DEPTH))
+        self.last_subtree_root(DEPTH)
     }
 
     /// Computes the root of the subtree with room for `2^level` notes that holds the last note, if

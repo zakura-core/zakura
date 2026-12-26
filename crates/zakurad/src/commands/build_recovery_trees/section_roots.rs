@@ -25,11 +25,23 @@ impl SectionRootsTarget {
     /// else behind.
     pub(super) fn check(path: &Path, snapshot: Option<&Path>) -> Result<Self> {
         let ends_with_separator = path.to_string_lossy().ends_with(std::path::is_separator);
-        if path.is_dir() || path.file_name().is_none() || ends_with_separator {
+        if path.file_name().is_none() || ends_with_separator {
             return Err(eyre!("--section-roots needs a file, not a directory"));
         }
         // A bare file name has an empty parent, which can't be created as a directory.
         let path = std::path::absolute(path).wrap_err("the --section-roots path is invalid")?;
+
+        // Saving a snapshot creates its parent. Until then, a path like missing/../trees.json
+        // can look absent even when it names the section roots file.
+        if let Some(snapshot) = snapshot {
+            let snapshot = std::path::absolute(snapshot)?;
+            if let Some(parent) = snapshot.parent() {
+                fs::create_dir_all(parent).wrap_err("can't create the snapshot directory")?;
+            }
+        }
+        if path.is_dir() {
+            return Err(eyre!("--section-roots needs a file, not a directory"));
+        }
 
         let (permissions, is_snapshot) =
             probe(&path, snapshot).wrap_err("can't create the --section-roots file")?;
@@ -78,10 +90,14 @@ fn probe(path: &Path, snapshot: Option<&Path>) -> io::Result<(fs::Permissions, b
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
         Err(error) => return Err(error),
     };
-    let found = fs::metadata(path).map(|metadata| {
+    let found = fs::metadata(path).and_then(|metadata| {
         // There is a file at `path` now, so a snapshot path without a file is another one.
-        let is_snapshot = snapshot.is_some_and(|other| is_same_file(path, other).unwrap_or(false));
-        (metadata.permissions(), is_snapshot)
+        let is_snapshot = match snapshot.map(|other| is_same_file(path, other)).transpose() {
+            Ok(same) => same.unwrap_or(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        Ok((metadata.permissions(), is_snapshot))
     });
     if is_new {
         fs::remove_file(path)?;

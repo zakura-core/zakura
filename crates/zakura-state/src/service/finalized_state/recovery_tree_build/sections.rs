@@ -104,10 +104,10 @@ pub(super) struct PoolSections {
 /// The caller checks that this many sections fit in a tree of this depth.
 pub(super) fn root_of_sections<P: RecoveryPool, const DEPTH: u8>(
     level: RecoverySectionLevel,
-    sections: &[RecoverySectionRoot],
+    sections: impl IntoIterator<Item = RecoverySectionRoot>,
 ) -> Option<[u8; 32]> {
     let mut nodes: Vec<_> = sections
-        .iter()
+        .into_iter()
         .map(|section| Node::<P>::from_bytes(section.root))
         .collect();
 

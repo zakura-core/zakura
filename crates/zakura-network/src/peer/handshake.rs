@@ -1025,7 +1025,7 @@ where
         // user-agent: the Prometheus exporter never prunes series.
         metrics::counter!(
             "zcash.net.peers.obsolete",
-            "remote_version" => remote.version.to_string(),
+            "remote_version" => remote_version_metric_label(remote.version),
             "min_version" => min_version.to_string(),
         )
         .increment(1);
@@ -1060,7 +1060,7 @@ where
     // user-agent: the Prometheus exporter never prunes series.
     metrics::counter!(
         "zcash.net.peers.connected",
-        "remote_version" => connection_info.remote.version.to_string(),
+        "remote_version" => remote_version_metric_label(connection_info.remote.version),
         "negotiated_version" => negotiated_version.to_string(),
         "min_version" => min_version.to_string(),
     )
@@ -2079,6 +2079,22 @@ where
                 },
             )
             .boxed()
+    }
+}
+
+/// Returns a bounded `remote_version` label for a peer-supplied protocol version.
+///
+/// A peer can send any `u32` as its protocol version, so labelling a metric with the raw
+/// number lets remote peers create an unbounded number of series, which the Prometheus
+/// exporter never removes. Bucketing the version relative to
+/// [`constants::CURRENT_NETWORK_PROTOCOL_VERSION`] limits the label to three values.
+/// The raw number is still recorded by the unlabelled
+/// `zcash.net.peers.version.{obsolete,connected}` gauges.
+fn remote_version_metric_label(remote_version: Version) -> &'static str {
+    match remote_version.cmp(&constants::CURRENT_NETWORK_PROTOCOL_VERSION) {
+        std::cmp::Ordering::Less => "older",
+        std::cmp::Ordering::Equal => "current",
+        std::cmp::Ordering::Greater => "newer",
     }
 }
 

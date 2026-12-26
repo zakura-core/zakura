@@ -1728,3 +1728,405 @@ async fn dropping_handshake_future_releases_stream_and_tracker() {
     assert_eq!(counter.update_count(), 0);
     assert_eq!(Instant::now(), started_at);
 }
+
+// ---------------------------------------------------------------------------
+// #1612: peer-supplied protocol versions must not create unbounded metric series.
+// ---------------------------------------------------------------------------
+
+/// Records every counter key (never removing one, like the Prometheus exporter) and the
+/// latest value of every gauge, keyed by the full metric key including labels.
+#[derive(Default)]
+struct HandshakeMetricsRecorder {
+    counters: std::sync::Mutex<Vec<(metrics::Key, Arc<std::sync::atomic::AtomicU64>)>>,
+    gauges: std::sync::Mutex<Vec<(metrics::Key, Arc<std::sync::Mutex<f64>>)>>,
+}
+
+struct RecordedGauge(Arc<std::sync::Mutex<f64>>);
+
+impl metrics::GaugeFn for RecordedGauge {
+    fn increment(&self, value: f64) {
+        *self.0.lock().expect("the test recorder is never poisoned") += value;
+    }
+
+    fn decrement(&self, value: f64) {
+        *self.0.lock().expect("the test recorder is never poisoned") -= value;
+    }
+
+    fn set(&self, value: f64) {
+        *self.0.lock().expect("the test recorder is never poisoned") = value;
+    }
+}
+
+impl metrics::Recorder for HandshakeMetricsRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let mut counters = self
+            .counters
+            .lock()
+            .expect("the test recorder is never poisoned");
+        let total = match counters.iter().find(|(registered, _)| registered == key) {
+            Some((_, total)) => total.clone(),
+            None => {
+                let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                counters.push((key.clone(), total.clone()));
+                total
+            }
+        };
+        metrics::Counter::from_arc(total)
+    }
+
+    fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        let mut gauges = self
+            .gauges
+            .lock()
+            .expect("the test recorder is never poisoned");
+        let value = match gauges.iter().find(|(registered, _)| registered == key) {
+            Some((_, value)) => value.clone(),
+            None => {
+                let value = Arc::new(std::sync::Mutex::new(0.0));
+                gauges.push((key.clone(), value.clone()));
+                value
+            }
+        };
+        metrics::Gauge::from_arc(Arc::new(RecordedGauge(value)))
+    }
+
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+impl HandshakeMetricsRecorder {
+    /// Returns the label sets and totals of every recorded counter series named [name].
+    fn counter_series(&self, name: &str) -> Vec<(Vec<(String, String)>, u64)> {
+        self.counters
+            .lock()
+            .expect("the test recorder is never poisoned")
+            .iter()
+            .filter(|(key, _)| key.name() == name)
+            .map(|(key, total)| {
+                let labels = key
+                    .labels()
+                    .map(|label| (label.key().to_string(), label.value().to_string()))
+                    .collect();
+                (labels, total.load(Ordering::Relaxed))
+            })
+            .collect()
+    }
+
+    /// Returns the latest value of the gauge named [name], if it was written.
+    fn gauge_value(&self, name: &str) -> Option<f64> {
+        self.gauges
+            .lock()
+            .expect("the test recorder is never poisoned")
+            .iter()
+            .find(|(key, _)| key.name() == name)
+            .map(|(_, value)| *value.lock().expect("the test recorder is never poisoned"))
+    }
+}
+
+/// Returns the value of [label] in a recorded label set.
+fn label_value<'a>(labels: &'a [(String, String)], label: &str) -> Option<&'a str> {
+    labels
+        .iter()
+        .find(|(key, _)| key == label)
+        .map(|(_, value)| value.as_str())
+}
+
+/// Runs [negotiate_version] against a fake peer on a [duplex] stream that offers
+/// [remote_version]. When [send_verack] is false, the fake peer closes the stream after
+/// sending its version, so the handshake never completes.
+async fn negotiate_with_offered_version(
+    remote_version: Version,
+    send_verack: bool,
+) -> Result<Arc<ConnectionInfo>, HandshakeError> {
+    let config = test_config(P2pStack::Legacy);
+    let (local_stream, remote_stream) = duplex(16 * 1024);
+    let mut local_conn = Framed::new(
+        local_stream,
+        Codec::builder().for_network(&config.network).finish(),
+    );
+    let mut remote_conn = Framed::new(
+        remote_stream,
+        Codec::builder().for_network(&config.network).finish(),
+    );
+
+    let remote_addr = peer_addr(28233);
+    // Keeps the fake peer's end open until the local handshake has finished, so the
+    // local side can still send its verack after the fake peer has written its messages.
+    let (finished_tx, finished_rx) = futures::channel::oneshot::channel::<()>();
+    let fake_peer = async move {
+        // Wait for our version message.
+        loop {
+            match remote_conn.next().await {
+                Some(Ok(Message::Version(_))) => break,
+                Some(Ok(_)) => continue,
+                Some(Err(_)) | None => return,
+            }
+        }
+
+        let offered = VersionMessage {
+            version: remote_version,
+            services: PeerServices::NODE_NETWORK,
+            timestamp: Utc::now(),
+            address_recv: AddrInVersion::new(remote_addr, PeerServices::NODE_NETWORK),
+            address_from: AddrInVersion::new(remote_addr, PeerServices::NODE_NETWORK),
+            nonce: Nonce(0x1612_1612_1612_1612),
+            user_agent: TEST_REMOTE_USER_AGENT.to_string(),
+            start_height: block::Height(0),
+            relay: true,
+        };
+        if remote_conn.send(offered.into()).await.is_err() {
+            return;
+        }
+
+        if send_verack {
+            let _ = remote_conn.send(Message::Verack).await;
+            let _ = finished_rx.await;
+        }
+        // Dropping the fake peer's connection closes its end of the stream.
+    };
+
+    let local_addr = ConnectedAddr::new_outbound_direct(peer_addr(18233));
+    let nonces = Arc::new(futures::lock::Mutex::new(IndexSet::new()));
+    let minimum_peer_version = MinimumPeerVersion::new(NoChainTip, &config.network);
+    let services = config.handshake_services(PeerServices::NODE_NETWORK);
+
+    let local = negotiate_version(
+        &mut local_conn,
+        &local_addr,
+        config,
+        nonces,
+        TEST_LOCAL_USER_AGENT.to_string(),
+        services,
+        true,
+        minimum_peer_version,
+        false,
+    );
+
+    let local = async move {
+        let result = local.await;
+        // Release the fake peer once the local handshake has finished.
+        drop(finished_tx);
+        result
+    };
+    let (result, ()) = tokio::join!(local, fake_peer);
+    result
+}
+
+/// The minimum peer protocol version used by the handshake tests (no chain tip).
+fn test_minimum_peer_version() -> Version {
+    let config = test_config(P2pStack::Legacy);
+    MinimumPeerVersion::new(NoChainTip, &config.network).current()
+}
+
+/// Connected-path handshakes with many different peer-supplied versions at or above the
+/// minimum must not create one connected-peer series per offered version.
+#[tokio::test]
+async fn connected_peer_series_are_bounded_across_offered_versions() {
+    let _init_guard = zakura_test::init();
+    let current = constants::CURRENT_NETWORK_PROTOCOL_VERSION;
+    let min = test_minimum_peer_version();
+    assert!(min < current, "test needs versions between min and current");
+
+    let offered = [
+        min,
+        Version(min.0 + 1),
+        Version(current.0 - 1),
+        current,
+        Version(current.0 + 1),
+        Version(current.0 + 2),
+        Version(999_999),
+        Version(u32::MAX),
+    ];
+
+    let recorder = HandshakeMetricsRecorder::default();
+    {
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        for version in offered {
+            negotiate_with_offered_version(version, true)
+                .await
+                .unwrap_or_else(|error| panic!("handshake with {version:?} failed: {error:?}"));
+        }
+    }
+
+    let series = recorder.counter_series("zcash.net.peers.connected");
+    let remote_labels: Vec<&str> = series
+        .iter()
+        .filter_map(|(labels, _)| label_value(labels, "remote_version"))
+        .collect();
+
+    for version in offered {
+        let raw = version.to_string();
+        assert!(
+            !remote_labels.contains(&raw.as_str()) || version == current,
+            "peer-supplied version {raw} must not appear as a raw remote_version label: {remote_labels:?}",
+        );
+    }
+    for label in &remote_labels {
+        assert!(
+            matches!(*label, "older" | "current" | "newer"),
+            "remote_version label must be a bounded bucket, got {label:?}",
+        );
+    }
+
+    let negotiated: HashSet<&str> = series
+        .iter()
+        .filter_map(|(labels, _)| label_value(labels, "negotiated_version"))
+        .collect();
+    assert!(
+        series.len() <= 3 * negotiated.len(),
+        "connected series must be bounded by 3 buckets times the negotiated versions, got {} series: {series:?}",
+        series.len(),
+    );
+    let total: u64 = series.iter().map(|(_, total)| total).sum();
+    assert_eq!(
+        total,
+        offered.len() as u64,
+        "every handshake is counted once"
+    );
+
+    assert_eq!(
+        recorder.gauge_value("zcash.net.peers.version.connected"),
+        Some(f64::from(u32::MAX)),
+        "the raw-number gauge still records the last offered version",
+    );
+}
+
+/// Obsolete-path handshakes with different peer-supplied versions below the minimum must
+/// share bounded obsolete-peer series.
+#[tokio::test]
+async fn obsolete_peer_series_are_bounded_across_offered_versions() {
+    let _init_guard = zakura_test::init();
+    let min = test_minimum_peer_version();
+
+    let offered = [Version(0), Version(1), Version(min.0 - 1)];
+
+    let recorder = HandshakeMetricsRecorder::default();
+    let mut results = Vec::new();
+    {
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        for version in offered {
+            results.push(negotiate_with_offered_version(version, true).await);
+        }
+    }
+
+    for (version, result) in offered.iter().zip(&results) {
+        assert!(
+            matches!(result, Err(HandshakeError::ObsoleteVersion(rejected)) if rejected == version),
+            "obsolete peer {version:?} must be rejected, got {result:?}",
+        );
+    }
+
+    let series = recorder.counter_series("zcash.net.peers.obsolete");
+    assert_eq!(
+        series.len(),
+        1,
+        "obsolete peers below the minimum must share one series, got {series:?}",
+    );
+    let (labels, total) = &series[0];
+    assert_eq!(label_value(labels, "remote_version"), Some("older"));
+    assert_eq!(
+        label_value(labels, "min_version"),
+        Some(min.to_string().as_str())
+    );
+    assert_eq!(*total, offered.len() as u64);
+    assert_eq!(
+        recorder.gauge_value("zcash.net.peers.version.obsolete"),
+        Some(f64::from(min.0 - 1)),
+        "the raw-number gauge still records the last offered version",
+    );
+}
+
+/// Records the current behavior for a peer that sends version but never verack:
+/// the connected counter is recorded before verack, so a series is still created.
+/// #1612 does not ask to change this.
+#[tokio::test]
+async fn unfinished_handshake_still_records_bounded_connected_series() {
+    let _init_guard = zakura_test::init();
+
+    let recorder = HandshakeMetricsRecorder::default();
+    let result;
+    {
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            negotiate_with_offered_version(Version(u32::MAX), false),
+        )
+        .await
+        .expect("handshake ends when the fake peer closes the stream");
+    }
+
+    assert!(
+        result.is_err(),
+        "handshake without verack must fail: {result:?}"
+    );
+    let series = recorder.counter_series("zcash.net.peers.connected");
+    assert_eq!(
+        series.len(),
+        1,
+        "current behavior records the connected series before verack"
+    );
+    let label = label_value(&series[0].0, "remote_version");
+    assert_eq!(
+        label,
+        Some("newer"),
+        "u32::MAX is newer than the current protocol version"
+    );
+}
+
+/// The pure bucket mapping covers every boundary of the peer-supplied version range.
+#[test]
+fn remote_version_metric_labels_bucket_offered_versions() {
+    let current = constants::CURRENT_NETWORK_PROTOCOL_VERSION;
+    let min = test_minimum_peer_version();
+
+    for older in [
+        Version(0),
+        Version(1),
+        Version(min.0 - 1),
+        min,
+        Version(current.0 - 1),
+    ] {
+        assert_eq!(
+            remote_version_metric_label(older),
+            "older",
+            "{older:?} is older than the current protocol version",
+        );
+    }
+    assert_eq!(remote_version_metric_label(current), "current");
+    for newer in [Version(current.0 + 1), Version(999_999), Version(u32::MAX)] {
+        assert_eq!(
+            remote_version_metric_label(newer),
+            "newer",
+            "{newer:?} is newer than the current protocol version",
+        );
+    }
+}

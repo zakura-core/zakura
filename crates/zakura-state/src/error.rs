@@ -110,7 +110,7 @@ pub struct HistoricalTreeUnavailable {
     pub last_checkpoint: block::Height,
 }
 
-/// The notes of a recovery proof can't be spent in the next block of the best chain.
+/// Why the state rejected a recovery spend or could not check it.
 #[derive(Clone, Debug, Error, PartialEq)]
 #[non_exhaustive]
 pub enum RecoverySpendError {
@@ -129,7 +129,6 @@ pub enum RecoverySpendError {
     /// The final Sapling root is hardcoded. This node has none, has not finalized its block, or
     /// found that it is wrong. For the other pools, the node does not build the recovery trees, is
     /// still building this one, could not continue it, or started it after the first valid anchor.
-    /// There is also no Orchard tree if recovery activates before Orchard or together with it.
     #[error("this node does not have every {pool} recovery root that a proof can use")]
     TreeUnavailable {
         /// The pool.
@@ -150,6 +149,20 @@ pub enum RecoverySpendError {
     /// A note is already spent.
     #[error("the recovery proof spends a note that is already spent: {0}")]
     AlreadySpent(#[from] ValidateContextError),
+}
+
+impl RecoverySpendError {
+    /// Returns whether the spend is invalid for the next block of the checked chain.
+    /// A changed chain or missing tree leaves the spend undecided.
+    pub fn is_rejection(&self) -> bool {
+        match self {
+            Self::ChainChanged | Self::TreeUnavailable { .. } => false,
+            Self::NotActive
+            | Self::UnknownAnchor { .. }
+            | Self::RepeatedNullifier
+            | Self::AlreadySpent(_) => true,
+        }
+    }
 }
 
 /// A completed note commitment subtree root was never recorded, because this database was built

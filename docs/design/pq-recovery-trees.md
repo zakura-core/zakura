@@ -358,13 +358,22 @@ parameter `recovery_activation_height` alone says whether recovery is active in 
 recovery is never active. The state refuses an anchor that is not valid, a note that was already spent, and a
 proof that spends the same note twice. If the node lacks a root that the anchor could be, it says so and does
 not call the anchor wrong. For Sapling, that is the case while the node has no hardcoded root that it can use
-(section 5.2). A tree without notes has no root, so no anchor is right for it. Verifying the proof itself is
-up to the caller.
+(section 5.2). A tree without notes has no root, so no anchor is right for it. This includes Orchard when
+recovery starts at or before Orchard activation. Verifying the proof itself is up to the caller.
+
+Choose the Sapling freeze and recovery heights so the block with the hardcoded root is already final
+when checking the first recovery block. The parent of the first recovery block must be at least
+`MAX_BLOCK_REORG_HEIGHT` blocks above the root block. Otherwise the node reports `TreeUnavailable`
+until the root block becomes final.
+This is a constraint on scheduling recovery. The height check for a hardcoded root also runs on
+networks without a recovery date, where the node can still check the root against stored blocks.
 
 If a competing fork becomes final during a read, the tree lookup discards the losing fork and checks
 that the returned block matches the requested hash. The spend check verifies after reading the nullifiers
-that the captured chain still agrees with the finalized tip. Otherwise it returns `ChainChanged` so the
-caller can retry without treating a spend on another fork as a double spend.
+that the captured chain still agrees with the finalized tip. If they disagree, the service retries once
+with the latest best chain. A second conflict returns `ChainChanged`. Callers can use
+`RecoverySpendError::is_rejection` to tell a rejected spend from an inconclusive check
+(`ChainChanged` or `TreeUnavailable`).
 
 A consensus rule needs more than that. These parts wait for the transaction format:
 

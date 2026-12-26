@@ -651,7 +651,7 @@ pub trait RpcServer {
     ///
     /// # Notes
     ///
-    /// This is experimental. A pool is left out if this node has nothing for it at this block:
+    /// The response omits a pool if the node has no recovery data for it at this block.
     ///
     /// - Ironwood: the tree at the end of this block. It needs `state.recovery_trees`, and a node
     ///   that starts from a hardcoded tree has none for older blocks.

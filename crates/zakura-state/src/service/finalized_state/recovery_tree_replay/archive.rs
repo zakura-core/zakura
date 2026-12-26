@@ -1,6 +1,7 @@
 //! Verified replay for all three trees. Headers and transaction bytes can
 //! arrive independently, but only the owner of the trees may append leaves.
 
+use super::super::recovery_tree_stored_blocks::stored_blocks;
 use super::super::static_file::{BatchPlan, EffectBatch};
 use super::super::zakura_db::block::StoredRowError;
 use super::{decode_heights, Height, RecoveryTreeBlockError, ZakuraDb, DECODE_POOL};
@@ -113,8 +114,8 @@ fn produce(db: &ZakuraDb, range: Range<Height>, out: SyncSender<EffectBatch>) {
     });
 }
 
-/// The caller advances its cursor only after applying a block. Read failures
-/// leave the remaining blocks for ordinary replay. Authentication errors stop the build.
+/// Verify every archived block, even if a reader cannot start or a file read fails.
+/// The caller handles the recent blocks beyond the archive tip.
 pub(in super::super) fn replay(
     db: &ZakuraDb,
     range: Range<Height>,
@@ -131,6 +132,30 @@ pub(in super::super) fn replay(
         return Ok(());
     };
     let range = range.start..range.end.min(Height(tip.0 + 1));
+    let mut next = replay_batches(db, range.clone(), apply)?;
+
+    // Full rows have checksums, but a valid checksum alone does not bind
+    // a transaction to its finalized header.
+    while next < range.end {
+        let end = window_end(next, range.end);
+        let expected = roots(db, next..end)?;
+        for (block, root) in stored_blocks(db, next..end).zip(expected) {
+            let (height, transactions) = block?;
+            let leaves = RecoveryLeaves::from_finalized_transactions(root, &transactions)
+                .map_err(|source| Error::Undecodable { height, source })?;
+            apply(height, leaves)?;
+        }
+        next = end;
+    }
+    Ok(())
+}
+
+/// Stop at the first unread batch. Authentication and application errors propagate.
+fn replay_batches(
+    db: &ZakuraDb,
+    range: Range<Height>,
+    apply: &mut impl FnMut(Height, RecoveryLeaves) -> Result<(), Error>,
+) -> Result<Height, Error> {
     thread::scope(|scope| {
         let (headers, windows) = sync_channel(2);
         let (batches, body) = sync_channel(1);
@@ -151,13 +176,13 @@ pub(in super::super) fn replay(
                 }
             });
         if header_worker.is_err() {
-            return Ok(());
+            return Ok(next);
         }
         let reader = thread::Builder::new()
             .name("recovery-prefetch".into())
             .spawn_scoped(scope, move || produce(db, next..end, batches));
         if reader.is_err() {
-            return Ok(());
+            return Ok(next);
         }
         for roots in windows {
             let roots = roots?;
@@ -165,7 +190,7 @@ pub(in super::super) fn replay(
             let stop = Height(first.0 + roots.len() as u32);
             while next < stop {
                 let Ok(batch) = body.recv() else {
-                    return Ok(());
+                    return Ok(next);
                 };
                 if batch.first() != next || batch.end() <= next || batch.end() > stop {
                     return Err(Error::MissingBlockBody(next));
@@ -184,6 +209,6 @@ pub(in super::super) fn replay(
                 }
             }
         }
-        Ok(())
+        Ok(next)
     })
 }

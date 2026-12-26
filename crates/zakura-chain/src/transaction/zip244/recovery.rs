@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     block::merkle,
-    recovery_tree::{layout, RecoveryLeaves},
+    recovery_tree::{layout, Ironwood, Orchard, RecoveryLeaves, RecoveryPool, Sapling},
     serialization::{CompactSizeMessage, SerializationError, ZcashDeserialize},
 };
 
@@ -215,6 +215,31 @@ impl RecoveryLeaves {
         for row in rows {
             ids.push(leaves.read_effects(row)?);
         }
+        Self::check_ids(root, ids)?;
+        Ok(leaves)
+    }
+
+    /// Check complete transactions against the authenticated header before
+    /// returning their leaves, including when selective archive reads fail.
+    pub fn from_finalized_transactions(
+        root: merkle::Root,
+        transactions: &[Transaction],
+    ) -> Result<Self, SerializationError> {
+        Self::check_ids(root, transactions.iter().map(Transaction::hash).collect())?;
+        let mut leaves = Self::default();
+        for tx in transactions {
+            leaves.append_transaction(tx);
+        }
+        Ok(leaves)
+    }
+
+    fn append_transaction(&mut self, tx: &Transaction) {
+        self.sapling.extend(Sapling::leaves(tx));
+        self.orchard.extend(Orchard::leaves(tx));
+        self.ironwood.extend(Ironwood::leaves(tx));
+    }
+
+    fn check_ids(root: merkle::Root, ids: Vec<Hash>) -> Result<(), SerializationError> {
         // Merkle padding repeats the last ID at an odd level. A repeated
         // transaction must not turn that padding into another set of leaves.
         if ids.is_empty()
@@ -230,7 +255,7 @@ impl RecoveryLeaves {
                 "finalized transaction Merkle root mismatch",
             ));
         }
-        Ok(leaves)
+        Ok(())
     }
 
     fn read_effects(&mut self, bytes: &[u8]) -> Result<Hash, SerializationError> {
@@ -240,15 +265,12 @@ impl RecoveryLeaves {
             0x80000006 => Zip244Version::V6,
             _ => {
                 // Other formats have no holes. Use the ordinary decoder.
-                use crate::recovery_tree::{Ironwood, Orchard, RecoveryPool, Sapling};
                 let mut rest = bytes;
                 let tx = Transaction::zcash_deserialize_from_slice(&mut rest)?;
                 if !rest.is_empty() {
                     return Err(INVALID);
                 }
-                self.sapling.extend(Sapling::leaves(&tx));
-                self.orchard.extend(Orchard::leaves(&tx));
-                self.ironwood.extend(Ironwood::leaves(&tx));
+                self.append_transaction(&tx);
                 return Ok(tx.hash());
             }
         };

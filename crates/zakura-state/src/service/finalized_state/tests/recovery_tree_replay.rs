@@ -33,7 +33,8 @@ use crate::{
         recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
         static_file::{BatchLimits, STATIC_FILE_DIR},
         zakura_db::static_file::STATIC_FILE_MOVE_THRESHOLD,
-        DiskWriteBatch, FinalizedState, IntoDisk, RawBytes, RecoveryTreeBuilder, ZakuraDb,
+        DiskWriteBatch, FinalizedState, IntoDisk, RawBytes, RecoveryTreeBuildError,
+        RecoveryTreeBuilder, RecoveryTreeSnapshot, ZakuraDb,
     },
     Config, TransactionLocation,
 };
@@ -751,32 +752,65 @@ fn malformed_header_keys_stop_replay_without_panicking() {
 }
 
 #[test]
-fn archive_read_failure_resumes_at_the_first_unapplied_window() {
+fn a_damaged_index_stops_both_readers_at_the_first_unreadable_block() {
     let _init_guard = zakura_test::init();
     let dir = temp_dir();
     let db = archive_in(&dir, |_| ());
     let index = archive_file(&db, Some("blk"));
-    let original = first_row(&index, DAMAGED);
     set_first_row(&index, DAMAGED, u64::MAX);
     let mut applied = Vec::new();
-    super::super::recovery_tree_replay::archive::replay(
+    let result = super::super::recovery_tree_replay::archive::replay(
         &db,
         Height(3)..ARCHIVE_TIP,
         &mut |height, _| {
             applied.push(height.0);
             Ok(())
         },
-    )
-    .unwrap();
-    // Two complete eight-block windows precede the damaged index.
-    assert_eq!(applied, (3..19).collect::<Vec<_>>());
-    set_first_row(&index, DAMAGED, original);
-    replay_blocks(&db, Height(19)..ARCHIVE_TIP, collect_leaves, |height, _| {
-        applied.push(height.0);
+    );
+    assert!(result.is_err());
+    // The damaged start is also the end of the previous block. The full
+    // reader must apply the good prefix of the failed batch exactly once.
+    assert_eq!(applied, (3..DAMAGED.0 - 1).collect::<Vec<_>>());
+}
+
+/// The selective reader reopens the file, but the complete reader keeps its
+/// open handle. Rename it after the first save to force a real read failure.
+fn build_with_snapshots(
+    db: &ZakuraDb,
+    force_fallback: bool,
+) -> (
+    Vec<RecoveryTreeSnapshot>,
+    Result<(), RecoveryTreeBuildError>,
+) {
+    let file = archive_file(db, None);
+    let moved = file.with_extension("away");
+    let mut saved = Vec::new();
+    let builder = RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL, None).unwrap();
+    let interval = std::num::NonZeroU32::new(16).unwrap();
+    let result = builder.build_with_saves(ARCHIVE_TIP, interval, |snapshot| {
+        if force_fallback && saved.is_empty() {
+            fs::rename(&file, &moved).unwrap();
+        }
+        saved.push(snapshot.clone());
         Ok(())
-    })
-    .unwrap();
-    assert_eq!(applied, (3..ARCHIVE_TIP.0).collect::<Vec<_>>());
+    });
+    if force_fallback && !saved.is_empty() {
+        fs::rename(&moved, &file).unwrap();
+    }
+    (saved, result.map(|_| ()))
+}
+
+#[test]
+fn archive_fallback_saves_the_same_trees_as_selective_reads() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let (expected, normal) = build_with_snapshots(&db, false);
+    normal.unwrap();
+    let (actual, fallback) = build_with_snapshots(&db, true);
+    fallback.unwrap();
+    assert!(actual.len() > 1);
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -797,4 +831,31 @@ fn recovery_headers_reject_oversized_rows_before_collecting_a_window() {
             assert_eq!(result.unwrap_err().0, DAMAGED);
         }
     }
+}
+
+#[test]
+fn archive_fallback_checks_the_header_before_saving() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |db| {
+        // Preserve the note count and give the replacement a valid archive checksum.
+        let other = BLOCKS[DAMAGED.0 as usize - 1].transactions[1].as_bytes();
+        plant_tx_by_loc_row(
+            db,
+            TransactionLocation::from_usize(DAMAGED, 1),
+            RawBytes::new_raw_bytes(other),
+        );
+    });
+    let (saved, result) = build_with_snapshots(&db, true);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].height, Height(18));
+    assert!(matches!(
+        result,
+        Err(RecoveryTreeBuildError::Block(
+            RecoveryTreeBlockError::Undecodable {
+                height: DAMAGED,
+                ..
+            }
+        ))
+    ));
 }

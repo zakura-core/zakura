@@ -13,7 +13,7 @@ use zakura_chain::{
     at_least_one,
     block::{Block, Hash, Height},
     history_tree::HistoryTree,
-    ironwood,
+    ironwood, orchard,
     parameters::{HardcodedRecoveryTrees, Network, NetworkUpgrade},
     recovery_tree::{Ironwood, Orchard, RecoveryTree, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH},
     shielded_pool::ShieldedPool,
@@ -39,6 +39,7 @@ use crate::{
     service::{
         finalized_state::{FinalizedState, StoredRecoveryTree, ZakuraDb},
         non_finalized_state::{Chain, ChainRecoveryPool, NonFinalizedState},
+        read::recovery_tree::recovery_tree,
         write::finalize_best_chain_root,
     },
     Config,
@@ -83,16 +84,14 @@ fn child(
             };
             data.shared_anchor = ironwood::tree::NoteCommitmentTree::default().root();
             let mut action = data.actions.first().clone();
-            let mut nullifier = [0; 32];
-            nullifier[0] = *note;
-            action.action.nullifier = nullifier
-                .try_into()
-                .expect("a small number is a valid field element");
-            // Orchard leaves have no nullifier.
             action.action.cm_x = u64::from(*note).into();
-            data.actions = at_least_one![action];
-            // Both pools have the same kind of bundle.
-            *orchard_shielded_data = Some(Box::new(data.clone()));
+            action.action.nullifier = ironwood_nullifier(*note);
+            data.actions = at_least_one![action.clone()];
+            // Both pools have the same kind of bundle, but they spend different notes.
+            let mut orchard_data = data.clone();
+            action.action.nullifier = orchard_nullifier(*note);
+            orchard_data.actions = at_least_one![action];
+            *orchard_shielded_data = Some(Box::new(orchard_data));
             transaction
         }))
         .collect();
@@ -100,27 +99,45 @@ fn child(
     child_block_with_history_commitment(parent, transactions, network, history_tree)
 }
 
+/// The nullifier of the Ironwood note that [`child`] spends to make the note `number`.
+pub(super) fn ironwood_nullifier(number: u8) -> ironwood::Nullifier {
+    nullifier([number, 0])
+}
+
+/// The nullifier of the Orchard note that [`child`] spends to make the note `number`.
+pub(super) fn orchard_nullifier(number: u8) -> orchard::Nullifier {
+    nullifier([number, 1])
+}
+
+fn nullifier(start: [u8; 2]) -> orchard::Nullifier {
+    let mut nullifier = [0; 32];
+    nullifier[..2].copy_from_slice(&start);
+    nullifier
+        .try_into()
+        .expect("a small number is a valid field element")
+}
+
 /// Two competing chains on top of a finalized chain.
-struct Forks {
-    dir: TempDir,
-    finalized: Vec<Arc<Block>>,
+pub(super) struct Forks {
+    pub(super) dir: TempDir,
+    pub(super) finalized: Vec<Arc<Block>>,
     /// Every block that was committed to the non-finalized state.
     extended: Vec<Arc<Block>>,
-    state: FinalizedState,
-    non_finalized: NonFinalizedState,
+    pub(super) state: FinalizedState,
+    pub(super) non_finalized: NonFinalizedState,
 }
 
 impl Forks {
     /// Returns a finalized chain that ends before recovery activates, without other chains, on a
     /// network with these hardcoded `trees`.
-    fn new(trees: HardcodedRecoveryTrees) -> Self {
+    pub(super) fn new(trees: HardcodedRecoveryTrees) -> Self {
         // The two chains of `grow` share two blocks, so they have different last Orchard blocks.
         let blocks = &chain_past_recovery_activation().blocks[..index(RECOVERY_ACTIVATION) - 3];
         Self::on_network(&network_with(Some(RECOVERY_ACTIVATION), trees), blocks)
     }
 
     /// Finalizes `blocks` on a `network` that they are valid on.
-    fn on_network(network: &Network, blocks: &[Arc<Block>]) -> Self {
+    pub(super) fn on_network(network: &Network, blocks: &[Arc<Block>]) -> Self {
         let dir = TempDir::new().expect("a temporary directory is created");
         let mut state = open(&with_recovery_trees(config_at(dir.path())), network);
         commit(&mut state, blocks);
@@ -128,7 +145,7 @@ impl Forks {
     }
 
     /// Like [`Self::on_network`], but the finalized trees lack every one of the `blocks`.
-    fn on_blocks_without_trees(network: &Network, blocks: &[Arc<Block>]) -> Self {
+    pub(super) fn on_blocks_without_trees(network: &Network, blocks: &[Arc<Block>]) -> Self {
         let dir = TempDir::new().expect("a temporary directory is created");
         let state = reopen_with_trees(&dir, network, blocks);
         Self::with_state(dir, state, blocks)
@@ -149,7 +166,7 @@ impl Forks {
     }
 
     /// Opens the finalized state again with `config`.
-    fn reopen(&mut self, config: &Config) {
+    pub(super) fn reopen(&mut self, config: &Config) {
         let network = self.state.network();
         // Close the database before opening it again.
         self.state = open(&Config::ephemeral(), &network);
@@ -157,7 +174,7 @@ impl Forks {
     }
 
     /// Commits a child of `parent` with these notes to the non-finalized state.
-    fn extend(&mut self, parent: &Arc<Block>, notes: &[u8]) -> Arc<Block> {
+    pub(super) fn extend(&mut self, parent: &Arc<Block>, notes: &[u8]) -> Arc<Block> {
         let network = self.state.network();
         let is_first = parent.hash() == self.state.db.finalized_tip_hash();
         let history_tree = if is_first {
@@ -204,7 +221,7 @@ impl Forks {
         assert_eq!(lengths, [5, 4]);
     }
 
-    fn finalize(&mut self) {
+    pub(super) fn finalize(&mut self) {
         let root = self
             .non_finalized
             .best_chain()
@@ -273,12 +290,17 @@ impl Forks {
         chain: &Arc<Chain>,
     ) {
         let blocks = self.expected_blocks(P::POOL);
+        let network = self.state.network();
+        let starts_empty =
+            !blocks.is_empty() && network.recovery_trees().frontier(P::POOL).is_none();
         // The notes after the end of the tree are only in blocks that have no tree.
         let mut expected: RecoveryTree<P, DEPTH> =
             tree_from_blocks(&self.finalized, self.finalized_tip());
         let mut heights = HashSet::new();
         for (height, block) in chain.blocks.range(..) {
             let belongs = blocks.contains(height);
+            // Before the first block of a tree that starts empty, readers get the empty tree.
+            let is_before = starts_empty && *height < blocks.start;
             if belongs {
                 expected
                     .append_block(&to_block(&self.extended, block.hash))
@@ -288,6 +310,10 @@ impl Forks {
             assert_eq!(
                 P::chain_trees(chain).tree(*height).map(Arc::as_ref),
                 belongs.then_some(&expected),
+            );
+            assert_eq!(
+                recovery_tree(Some(chain), &self.state.db, *height).as_ref(),
+                (belongs || is_before).then_some(&expected),
                 "wrong {} tree at {height:?}",
                 P::POOL
             );
@@ -478,6 +504,8 @@ fn finalizing_the_best_chain_leaves_the_side_chain_without_trees() {
     assert!(Ironwood::tree(db, last).is_some());
     assert_eq!(Orchard::chain_trees(&side).tree(last), None);
     assert_eq!(Ironwood::chain_trees(&side).tree(last), None);
+    assert_eq!(recovery_tree::<Orchard, _>(Some(&side), db, last), None);
+    assert_eq!(recovery_tree::<Ironwood, _>(Some(&side), db, last), None);
 }
 
 /// A chain that was created before the pool activated starts the tree itself.
@@ -660,6 +688,50 @@ fn recompute_refutes_the_frontiers_of_cached_trees() {
                 .is_recovery_frontier_refuted::<Ironwood, IRONWOOD_DEPTH>()
                 .is_err());
         }
+        replace_row(&forks.state.db, table, height, hash);
+    }
+}
+
+/// Nobody can read a tree of a block that is not final if it continues a frontier that a recompute found to
+/// be wrong. The chains themselves keep it, and a node that only follows the database never changes them.
+#[test]
+fn chains_do_not_show_trees_from_a_wrong_frontier() {
+    let _init_guard = zakura_test::init();
+    let blocks = chain_past_recovery_activation().blocks;
+    // Without an activation height, the Orchard tree does not end.
+    let network = network_with(None, wrong_frontiers(&blocks));
+    let mut forks = Forks::on_network(&network, &blocks);
+    forks.grow();
+    let config = with_recompute(with_recovery_trees(config_at(forks.dir.path())));
+    let follower = open_read_only(&config, &network);
+    let best = forks
+        .non_finalized
+        .best_chain()
+        .expect("there is a chain")
+        .clone();
+    let tip = best.non_finalized_tip_height();
+    let has_trees = |db: &ZakuraDb| {
+        let orchard = recovery_tree::<Orchard, _>(Some(&best), db, tip).is_some();
+        let ironwood = recovery_tree::<Ironwood, _>(Some(&best), db, tip).is_some();
+        [orchard, ironwood]
+    };
+    assert_eq!(has_trees(&forks.state.db), [true; 2]);
+    assert_eq!(has_trees(&follower), [true; 2]);
+
+    forks.reopen(&config);
+    wait(&forks.state);
+    follower
+        .try_catch_up_with_primary()
+        .expect("the follower reads the new rows");
+
+    assert_eq!(has_trees(&forks.state.db), [false; 2]);
+    assert_eq!(has_trees(&follower), [false; 2]);
+
+    // It is the same if the node can't read whether the frontier is wrong.
+    let table = "hash_by_height";
+    for height in [ORCHARD_FRONTIER, IRONWOOD_FRONTIER] {
+        let hash = replace_row(&forks.state.db, table, height, Some(vec![1; 31]));
+        assert_eq!(has_trees(&forks.state.db), [false; 2]);
         replace_row(&forks.state.db, table, height, hash);
     }
 }

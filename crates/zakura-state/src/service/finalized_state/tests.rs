@@ -19,6 +19,7 @@ mod pq_coins;
 mod pq_key_index;
 mod prop;
 mod recovery_section_roots;
+mod recovery_spend;
 mod recovery_tree;
 mod recovery_tree_build;
 mod recovery_tree_chains;

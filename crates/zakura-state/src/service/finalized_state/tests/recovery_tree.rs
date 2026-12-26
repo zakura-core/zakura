@@ -177,7 +177,7 @@ pub(super) fn stored_rows(db: &ZakuraDb) -> [usize; 3] {
 }
 
 /// Stores `tree` in place of the last one of its pool.
-fn store_tree<P: RecoveryPool, const DEPTH: u8>(
+pub(super) fn store_tree<P: RecoveryPool, const DEPTH: u8>(
     db: &ZakuraDb,
     tip: RecoveryTreeTip,
     tree: RecoveryTree<P, DEPTH>,

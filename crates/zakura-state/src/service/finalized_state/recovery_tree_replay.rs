@@ -24,10 +24,12 @@ use std::{
 
 use rayon::prelude::*;
 
-use zakura_chain::{block::Height, serialization::ZcashDeserialize, transaction::Transaction};
+use zakura_chain::{block::Height, transaction::Transaction};
 
 use crate::service::finalized_state::{
-    recovery_tree_stored_blocks::{is_whole_block, stored_blocks, RecoveryTreeBlockError},
+    recovery_tree_stored_blocks::{
+        decode_transaction, is_whole_block, stored_blocks, RecoveryTreeBlockError,
+    },
     static_file::{BatchLimits, BlockBatch},
     ZakuraDb,
 };
@@ -55,66 +57,70 @@ fn decode_threads() -> usize {
     thread::available_parallelism().map_or(1, |cpus| cpus.get().min(MAX_DECODE_THREADS))
 }
 
-/// Calls `apply` with each block in `heights`, in chain order: its height, and what `extract` returns for
-/// each of its transactions.
+/// Calls `apply` with each block in `heights`, in chain order: its height and the result of
+/// accumulating its transactions into one value with `extract`.
 ///
 /// This ends with the first error, from `apply` or because the database does not have every transaction of
 /// a block, or can't read or decode one. A block is never skipped.
 ///
 /// Memory is bounded. One batch is being decoded while at most one other is being read or waits, so with
 /// [`BatchLimits::DEFAULT`] a scan holds about 34 MiB of encoded transactions and their positions. In
-/// addition, each decoding thread holds one decoded block, and the scan holds what `extract` returned for
+/// addition, each decoding thread holds one decoded block, and the scan holds the extracted values for
 /// one batch.
-pub(super) fn replay_blocks<T: Send>(
+pub(super) fn replay_blocks<T: Default + Send>(
     db: &ZakuraDb,
     heights: Range<Height>,
-    extract: impl Fn(&Transaction) -> T + Sync,
-    apply: impl FnMut(Height, Vec<T>) -> Result<(), RecoveryTreeBlockError>,
+    extract: impl Fn(&mut T, &Transaction) + Sync,
+    apply: impl FnMut(Height, T) -> Result<(), RecoveryTreeBlockError>,
 ) -> Result<(), RecoveryTreeBlockError> {
     replay_blocks_in_batches(db, heights, BatchLimits::DEFAULT, extract, apply)
 }
 
 /// Does the work of [`replay_blocks`], with batches of any size.
-pub(super) fn replay_blocks_in_batches<T: Send>(
+pub(super) fn replay_blocks_in_batches<T: Default + Send>(
     db: &ZakuraDb,
     heights: Range<Height>,
     limits: BatchLimits,
-    extract: impl Fn(&Transaction) -> T + Sync,
-    mut apply: impl FnMut(Height, Vec<T>) -> Result<(), RecoveryTreeBlockError>,
+    extract: impl Fn(&mut T, &Transaction) + Sync,
+    mut apply: impl FnMut(Height, T) -> Result<(), RecoveryTreeBlockError>,
 ) -> Result<(), RecoveryTreeBlockError> {
     let mut next = heights.start;
     let one_by_one = |heights| {
         stored_blocks(db, heights).map(|block| {
             block.map(|(height, transactions)| {
-                (
-                    height,
-                    transactions.iter().map(&extract).collect::<Vec<_>>(),
-                )
+                let mut output = T::default();
+                for transaction in &transactions {
+                    extract(&mut output, transaction);
+                }
+                (height, output)
             })
         })
     };
 
-    thread::scope(|scope| {
-        // An error drops this receiver. Then the reading thread ends after its current batch, and the
-        // scope waits for that.
-        for batch in read_batches(scope, db, heights.clone(), limits) {
-            for (height, block) in batch.heights().zip(decode_batch(db, &batch, &extract)) {
-                // The range goes on after this block, because the error of a block can depend on that.
-                let transactions = match block {
-                    Some(transactions) => transactions,
-                    None => {
-                        one_by_one(height..heights.end)
-                            .next()
-                            .expect("the range starts with this block")?
-                            .1
-                    }
-                };
-                apply(height, transactions)?;
+    if let Some(first) = db.static_file_batch(heights.clone(), limits) {
+        thread::scope(|scope| {
+            // Most recompute writes fit in one batch and need no reader thread.
+            let rest = first.end()..heights.end;
+            let ahead = (!rest.is_empty()).then(|| read_batches(scope, db, rest, limits));
+            for batch in std::iter::once(first).chain(ahead.into_iter().flatten()) {
+                for (height, block) in batch.heights().zip(decode_batch(db, &batch, &extract)) {
+                    // The range goes on after this block, because the error of a block can depend on that.
+                    let transactions = match block {
+                        Some(transactions) => transactions,
+                        None => {
+                            one_by_one(height..heights.end)
+                                .next()
+                                .expect("the range starts with this block")?
+                                .1
+                        }
+                    };
+                    apply(height, transactions)?;
+                }
+                next = batch.end();
             }
-            next = batch.end();
-        }
-        Ok::<_, RecoveryTreeBlockError>(())
-    })?;
+            Ok::<_, RecoveryTreeBlockError>(())
+        })?;
+    }
 
     for block in one_by_one(next..heights.end) {
         let (height, transactions) = block?;
@@ -152,25 +158,23 @@ fn read_batches<'scope>(
     batches
 }
 
-/// Returns what `extract` returns for the transactions of each block in `batch`, or `None` for a block that
+/// Returns the accumulated value for each block in `batch`, or `None` for a block that
 /// is damaged or not whole.
-fn decode_batch<T: Send>(
+fn decode_batch<T: Default + Send>(
     db: &ZakuraDb,
     batch: &BlockBatch,
-    extract: &(impl Fn(&Transaction) -> T + Sync),
-) -> Vec<Option<Vec<T>>> {
+    extract: &(impl Fn(&mut T, &Transaction) + Sync),
+) -> Vec<Option<T>> {
     let decode_block = |height| {
         let encoded = batch.transactions(height)?;
-        let transactions = encoded
-            .iter()
-            .map(|bytes| {
-                let transaction = Transaction::zcash_deserialize_from_slice(&mut &**bytes).ok()?;
-                Some(extract(&transaction))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        is_whole_block(db, height, encoded.len())
-            .is_ok_and(|is_whole| is_whole)
-            .then_some(transactions)
+        if !is_whole_block(db, height, encoded.len()).ok()? {
+            return None;
+        }
+        let mut output = T::default();
+        for bytes in encoded {
+            extract(&mut output, &decode_transaction(bytes).ok()?);
+        }
+        Some(output)
     };
     let decode = || {
         let heights: Vec<_> = batch.heights().collect();

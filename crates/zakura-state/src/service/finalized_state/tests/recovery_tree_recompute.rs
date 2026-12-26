@@ -153,7 +153,10 @@ fn roots(values: &HardcodedRecoveryTrees) -> [Option<RecoveryRoot>; 3] {
 
 /// Computes each tree on this thread, and compares it with the hardcoded value.
 fn compare_all(db: &ZakuraDb) -> [Result<bool, BoxError>; 3] {
-    fn compare<P: RecoveryPool, const DEPTH: u8>(db: &ZakuraDb) -> Result<bool, BoxError> {
+    fn compare<P: RecoveryPool, const DEPTH: u8>(db: &ZakuraDb) -> Result<bool, BoxError>
+    where
+        P::Leaf: Send,
+    {
         Recompute::<P, DEPTH>::new(db)
             .expect("the pool has a value")
             .compare(&AtomicBool::new(false))
@@ -184,7 +187,10 @@ fn assert_all_differ(db: &ZakuraDb) {
 
 /// Does the work of each thread on this one. It must not have to wait, unless it is `stopping`.
 fn run_all(db: &ZakuraDb, stopping: bool) {
-    fn run<P: RecoveryPool, const DEPTH: u8>(db: &ZakuraDb, stopping: bool) {
+    fn run<P: RecoveryPool, const DEPTH: u8>(db: &ZakuraDb, stopping: bool)
+    where
+        P::Leaf: Send,
+    {
         Recompute::<P, DEPTH>::new(db)
             .expect("the pool has a value")
             .run(&AtomicBool::new(stopping));

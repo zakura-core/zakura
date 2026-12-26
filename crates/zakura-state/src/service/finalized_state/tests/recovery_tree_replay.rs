@@ -59,6 +59,10 @@ type Leaves = (
 /// The blocks that a scan returned, and the error that it ended with.
 type Scan = (Vec<(Height, Vec<Leaves>)>, Option<String>);
 
+fn collect_leaves(block: &mut Vec<Leaves>, tx: &Transaction) {
+    block.push(leaves(tx));
+}
+
 fn leaves(transaction: &Transaction) -> Leaves {
     (
         Sapling::leaves(transaction).collect(),
@@ -89,11 +93,17 @@ fn in_batches(
     mut on_block: impl FnMut(Height),
 ) -> Scan {
     let mut blocks = Vec::new();
-    let result = replay_blocks_in_batches(db, heights, limits, leaves, |height, transactions| {
-        on_block(height);
-        blocks.push((height, transactions));
-        Ok(())
-    });
+    let result = replay_blocks_in_batches(
+        db,
+        heights,
+        limits,
+        collect_leaves,
+        |height, transactions| {
+            on_block(height);
+            blocks.push((height, transactions));
+            Ok(())
+        },
+    );
     (blocks, result.err().map(|error| format!("{error:?}")))
 }
 
@@ -341,7 +351,10 @@ fn the_trees_match_across_the_end_of_the_static_files() {
     state.static_file_mover.wait();
     assert!(state.db.static_file_transactions_tip().is_some());
 
-    fn recompute<P: RecoveryPool, const DEPTH: u8>(db: &ZakuraDb) -> (u64, Option<[u8; 32]>) {
+    fn recompute<P: RecoveryPool, const DEPTH: u8>(db: &ZakuraDb) -> (u64, Option<[u8; 32]>)
+    where
+        P::Leaf: Send,
+    {
         let recompute = Recompute::<P, DEPTH>::new(db).expect("there is a value");
         recompute.add_blocks().expect("every block is stored");
         let stored = db
@@ -480,6 +493,7 @@ fn wrong_blocks_with_valid_checksums_stop_the_replay() {
         encoded[..encoded.len() - 1].to_vec(),
         encoded[..100].to_vec(),
         wrong_version_group,
+        [encoded.as_slice(), &[0]].concat(),
     ] {
         let dir = temp_dir();
         let db = archive_in(&dir, |db| {
@@ -495,14 +509,6 @@ fn wrong_blocks_with_valid_checksums_stop_the_replay() {
         let error = assert_stops_at(&db, DAMAGED);
         assert_eq!(error, format!("MissingBlockBody({DAMAGED:?})"));
     }
-
-    // The database has never refused bytes after a transaction, so neither reader does.
-    let dir = temp_dir();
-    let db = archive_in(&dir, |db| {
-        let extended = [encoded.as_slice(), &[0]].concat();
-        plant_tx_by_loc_row(db, last, RawBytes::new_raw_bytes(extended));
-    });
-    assert_eq!(assert_same(&db, Height(1)..tip_end()).1, None);
 }
 
 /// The error of a block with missing transactions depends on whether the next block can be read.
@@ -551,10 +557,11 @@ fn an_error_from_the_caller_ends_the_replay() {
 
     for limits in all_limits() {
         let mut calls = 0;
-        let result = replay_blocks_in_batches(&db, Height(1)..tip_end(), limits, leaves, |_, _| {
-            calls += 1;
-            Err(RecoveryTreeBlockError::MissingHash(Height(1)))
-        });
+        let result =
+            replay_blocks_in_batches(&db, Height(1)..tip_end(), limits, collect_leaves, |_, _| {
+                calls += 1;
+                Err(RecoveryTreeBlockError::MissingHash(Height(1)))
+            });
         assert!(matches!(
             result,
             Err(RecoveryTreeBlockError::MissingHash(Height(1)))
@@ -562,6 +569,6 @@ fn an_error_from_the_caller_ends_the_replay() {
         assert_eq!(calls, 1);
     }
 
-    let result = replay_blocks(&db, Height(1)..tip_end(), leaves, |_, _| Ok(()));
+    let result = replay_blocks(&db, Height(1)..tip_end(), collect_leaves, |_, _| Ok(()));
     assert!(result.is_ok());
 }

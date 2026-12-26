@@ -7,6 +7,11 @@ use super::*;
 pub(super) enum RetainedAncestry {
     /// Target-first path ending at the nearest retained locator or the finalized root.
     Path(Vec<Frontier>),
+    /// No locator hash is on the target's retained ancestry, and none is finalized.
+    NoLocator {
+        /// Parents the walk read before it passed the lowest locator it holds.
+        walked: u32,
+    },
     /// Required retained history is missing.
     Pruned {
         /// Parents the walk read before it found the gap.
@@ -25,6 +30,11 @@ pub(super) fn walked(path: &[Frontier]) -> u32 {
 impl audit_snapshot::HeaderChainAuditSnapshot<'_> {
     /// Read target-first ancestry down to the nearest retained locator or the finalized root.
     ///
+    /// The walk reads no parent below the lowest height where this node holds a locator
+    /// hash, because no ancestor below it can be a locator. Every retained header descends
+    /// from the finalized root, so a walk past that height could only end without an
+    /// intersection. A locator this node holds none of costs one lookup per hash and no walk.
+    ///
     /// `max_depth` bounds the walk for reserved capacity. The caller resolves finalized
     /// locators only when the walk ends at the finalized root.
     pub(super) fn retained_ancestry_to_nearest_locator(
@@ -35,9 +45,10 @@ impl audit_snapshot::HeaderChainAuditSnapshot<'_> {
         max_depth: Option<u32>,
     ) -> Result<RetainedAncestry, HeaderChainStoreError> {
         let target_height = target.height;
+        let floor = self.lowest_locator_height(target_height, finalized, locators)?;
         let mut path = vec![Frontier::new(target.height, target.hash)];
         let mut current = target;
-        while current.height > finalized.height && !locators.contains(&current.hash) {
+        while current.height > floor && !locators.contains(&current.hash) {
             if max_depth.is_some_and(|max| target_height.0.saturating_sub(current.height.0) >= max)
             {
                 return Ok(RetainedAncestry::BeyondReserve);
@@ -56,12 +67,55 @@ impl audit_snapshot::HeaderChainAuditSnapshot<'_> {
             path.push(Frontier::new(parent.height, parent.hash));
             current = parent;
         }
-        if !locators.contains(&current.hash) && path.last().copied() != Some(finalized) {
-            return Ok(RetainedAncestry::Pruned {
+        if locators.contains(&current.hash) || path.last().copied() == Some(finalized) {
+            return Ok(RetainedAncestry::Path(path));
+        }
+        // The walk stopped at `floor` above the root. A walk to the root would meet no
+        // locator below `floor`, and it would pass the reserve if the root is deeper.
+        if current.height > finalized.height {
+            if max_depth.is_some_and(|max| target_height.0.saturating_sub(finalized.height.0) > max)
+            {
+                return Ok(RetainedAncestry::BeyondReserve);
+            }
+            return Ok(RetainedAncestry::NoLocator {
                 walked: walked(&path),
             });
         }
-        Ok(RetainedAncestry::Path(path))
+        Ok(RetainedAncestry::Pruned {
+            walked: walked(&path),
+        })
+    }
+
+    /// The lowest height from the finalized root through `target_height` where a locator
+    /// hash can lie on the target's ancestry, or `target_height` if none can.
+    ///
+    /// A retained locator gives its own height. A finalized locator gives the root's height,
+    /// because the caller resolves it only after the walk reaches the root.
+    fn lowest_locator_height(
+        &self,
+        target_height: block::Height,
+        finalized: Frontier,
+        locators: &HashSet<block::Hash>,
+    ) -> Result<block::Height, HeaderChainStoreError> {
+        let mut floor = target_height;
+        for hash in locators {
+            let retained = self
+                .retained_path_node(*hash)?
+                .map(|node| node.height)
+                .filter(|height| *height >= finalized.height);
+            let height = match retained {
+                Some(height) => height,
+                None if self
+                    .finalized_frontier(*hash)?
+                    .is_some_and(|frontier| frontier.height <= finalized.height) =>
+                {
+                    finalized.height
+                }
+                None => continue,
+            };
+            floor = floor.min(height);
+        }
+        Ok(floor)
     }
 }
 

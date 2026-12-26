@@ -1622,3 +1622,28 @@ fn regtest_rejects_checkpoints_from_another_genesis() {
         Err(ParametersBuilderError::CheckpointGenesisMismatch)
     ));
 }
+
+/// Only the default public Testnet matches the cached default parameters, and
+/// `Debug` names it without printing its parameters.
+#[test]
+fn only_the_default_testnet_is_the_default_testnet() {
+    let default = Network::new_default_testnet();
+    assert!(default.is_default_testnet());
+    assert_eq!(format!("{default:?}"), "Testnet");
+
+    let custom = testnet::Parameters::build()
+        .to_network()
+        .expect("the default custom-network builder is valid");
+    assert!(!custom.is_default_testnet());
+
+    let named = testnet::Parameters::build()
+        .with_network_name("NamedPublicCompatible")
+        .expect("the custom network name is valid")
+        .to_network()
+        .expect("a named public-compatible Testnet is valid");
+    assert!(!named.is_default_testnet());
+    assert!(format!("{named:?}").starts_with("ConfiguredTestnet"));
+
+    assert!(!Network::Mainnet.is_default_testnet());
+    assert!(!Network::new_regtest(Default::default()).is_default_testnet());
+}

@@ -286,7 +286,7 @@ fn an_anchor_of_a_competing_chain_is_unknown() {
         .expect("there are two chains")
         .clone();
     forks.finalize();
-    forks.finalize();
+    // Finalizing the shared parent still lets a reader check either fork.
     for (tree, expected) in [
         (&tree, Ok(())),
         (&side_tree, Ok(())),
@@ -297,6 +297,29 @@ fn an_anchor_of_a_competing_chain_is_unknown() {
             expected
         );
     }
+
+    let spend = ironwood_spend(&side_tree, &[3]);
+    let db = &forks.state.db;
+    assert_eq!(recovery_spend(db, Some(&lost), &spend), Ok(()));
+    forks.finalize();
+    let db = &forks.state.db;
+
+    // Only the winner spent note 3. Its nullifier must not count against the losing root.
+    assert_eq!(
+        recovery_spend(db, Some(&lost), &spend),
+        Err(RecoverySpendError::ChainChanged)
+    );
+    assert_eq!(check(&forks, &spend), UNKNOWN_IRONWOOD_ANCHOR);
+
+    // Looking up the winner by hash must never return the loser's tree at the same height.
+    let read = |id| recovery_tree_state(Some(&lost), db, id);
+    assert_eq!(read(side.hash().into()), None);
+    let state = recovery_tree_state(forks.non_finalized.best_chain(), db, best.hash().into())
+        .expect("the winning block is final");
+    assert_eq!(state.hash, best.hash());
+    assert_eq!(state.ironwood, Some(best_tree));
+    assert_eq!(read(best.hash().into()), Some(state.clone()));
+    assert_eq!(read(state.height.into()), Some(state));
 }
 
 #[test]

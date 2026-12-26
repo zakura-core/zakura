@@ -362,6 +362,11 @@ not call the anchor wrong. For Sapling, that is the case while the node has no h
 up to the caller. An [end-to-end test](../../qa/recovery-proof/README.md) does both with real Ironwood
 proofs.
 
+If a competing fork becomes final during a read, the tree lookup discards the losing fork and checks
+that the returned block matches the requested hash. The spend check verifies after reading the nullifiers
+that the captured chain still agrees with the finalized tip. Otherwise it returns `ChainChanged` so the
+caller can retry without treating a spend on another fork as a double spend.
+
 A consensus rule needs more than that. These parts wait for the transaction format:
 
 - **Chain.** The rule must check a proof against the chain that ends with the parent of its block. The state

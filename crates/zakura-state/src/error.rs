@@ -114,6 +114,10 @@ pub struct HistoricalTreeUnavailable {
 #[derive(Clone, Debug, Error, PartialEq)]
 #[non_exhaustive]
 pub enum RecoverySpendError {
+    /// Finalization overtook the chain used for this check. Retry with a fresh chain.
+    #[error("the chain changed while checking the recovery spend")]
+    ChainChanged,
+
     /// Recovery never activates on this network, or only after the next block. Until then no proof has
     /// a valid anchor, and the Orchard pool can still get new notes.
     #[error("recovery is not active in the next block")]

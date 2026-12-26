@@ -171,7 +171,10 @@ impl VctFastSyncedChain {
 
         let block_count = usize::try_from(nu5_height.0 + blocks_past_nu5)
             .expect("the fixture activation height fits in usize");
-        let blocks = generate_valid_commitment_chain(&network, block_count);
+        let blocks = valid_commitment_chain_strategy(&network, block_count)
+            .new_tree(&mut TestRunner::deterministic())
+            .expect("the fixture chain strategy draws a value")
+            .current();
 
         Self::from_blocks(network, blocks)
     }
@@ -448,28 +451,21 @@ impl VctFastSyncedChain {
     }
 }
 
-/// Draws a deterministic chain of blocks whose note commitments are internally consistent, so
-/// the legacy commit path produces the trees a fast-synced node must reproduce.
-pub(super) fn generate_valid_commitment_chain(
+/// Generates chains whose note commitments agree with the trees built by the legacy commit path.
+pub(super) fn valid_commitment_chain_strategy(
     network: &Network,
     block_count: usize,
-) -> Vec<Arc<Block>> {
-    let strategy =
-        LedgerState::genesis_strategy(Some(network.clone()), None::<NetworkUpgrade>, None, false)
-            .prop_flat_map(move |ledger| {
-                Block::partial_chain_strategy(
-                    ledger,
-                    block_count,
-                    check::utxo::transparent_coinbase_spend,
-                    true,
-                )
-            });
-
-    strategy
-        .new_tree(&mut TestRunner::deterministic())
-        .expect("the fixture chain strategy draws a value")
-        .current()
-        .0
+) -> impl Strategy<Value = Vec<Arc<Block>>> {
+    LedgerState::genesis_strategy(Some(network.clone()), None::<NetworkUpgrade>, None, false)
+        .prop_flat_map(move |ledger| {
+            Block::partial_chain_strategy(
+                ledger,
+                block_count,
+                check::utxo::transparent_coinbase_spend,
+                true,
+            )
+        })
+        .prop_map(|blocks| blocks.0)
 }
 
 fn successor_witness(block: Arc<Block>) -> VctSuccessorWitness {

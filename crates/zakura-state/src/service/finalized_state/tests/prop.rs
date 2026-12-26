@@ -2165,24 +2165,42 @@ fn vct_mode_switches_continue_from_safe_boundaries() -> Result<()> {
 ///   cannot replay a stale cached successor hash onto a different block.
 #[test]
 fn vct_dedup_skips_redundant_check_and_guards_stale_cache() -> Result<()> {
-    let _init_guard = zakura_test::init();
+    use super::super::vct_fast_sync_fixture::valid_commitment_chain_strategy;
+    use crate::arbitrary::Prepare;
 
+    let _init_guard = zakura_test::init();
     let network = vct_test_network();
-    let ledger_strategy =
-        LedgerState::genesis_strategy(Some(network), None::<NetworkUpgrade>, None, false);
+    let nu5 = NetworkUpgrade::Nu5.activation_height(&network).unwrap();
+    let seed = usize::try_from(nu5.0).expect("NU5 height fits") - 2;
+    let last = seed + 5;
+    // PreparedChain caches its blocks. Draw a fresh chain when the NU5 block
+    // has only legacy transactions or no transparent spend.
+    let chains = valid_commitment_chain_strategy(&network, last + 2);
 
     proptest!(ProptestConfig::with_cases(1),
-        |((chain, _count, network, _history_tree) in PreparedChain::default().with_ledger_strategy(ledger_strategy.clone()).with_valid_commitments().no_shrink())| {
+        |(chain in chains.no_shrink())| {
+            let honest_block = chain[seed + 3].clone();
+            let Some((transaction_index, input_index)) = honest_block
+                .transactions
+                .iter()
+                .enumerate()
+                .filter(|(_, transaction)| transaction.version() == 5)
+                .find_map(|(transaction_index, transaction)| {
+                    transaction
+                        .inputs()
+                        .iter()
+                        .position(|input| {
+                            matches!(input, zakura_chain::transparent::Input::PrevOut { .. })
+                        })
+                        .map(|input_index| (transaction_index, input_index))
+                })
+            else {
+                return Err(proptest::test_runner::TestCaseError::reject(
+                    "the generated NU5 block needs a v5 transparent spend",
+                ));
+            };
 
-            let blocks: Vec<_> = chain.iter().collect();
-            let nu5 = NetworkUpgrade::Nu5.activation_height(&network).unwrap().0 as usize;
-
-            // Seed just before NU5, then operate on five consecutive fast blocks so
-            // the auth-data and forged-wrapper regressions exercise
-            // `hashBlockCommitments`.
-            let seed = nu5 - 2;
-            let last = seed + 5;
-            prop_assert!(blocks.len() > last + 1, "generated chain unexpectedly short");
+            let blocks: Vec<_> = chain.into_iter().map(Prepare::prepare).collect();
 
             // Legacy pass to record the correct per-block roots as the fixture.
             let mut legacy = FinalizedState::new(&Config::ephemeral(), &network).expect("opening an ephemeral database should succeed");
@@ -2231,22 +2249,7 @@ fn vct_dedup_skips_redundant_check_and_guards_stale_cache() -> Result<()> {
             // a body with the expected header hash and transaction ID but a
             // different auth-data root. (Coinbase scripts are a special case:
             // they are bound by the mined transaction ID.)
-            let honest_block = crate::tests::copy_block_fixture(&blocks[seed + 3].block);
             let mut hostile_block = (*honest_block).clone();
-            let (transaction_index, input_index) = honest_block
-                .transactions
-                .iter()
-                .enumerate()
-                .find_map(|(transaction_index, transaction)| {
-                    transaction
-                        .inputs()
-                        .iter()
-                        .position(|input| {
-                            matches!(input, zakura_chain::transparent::Input::PrevOut { .. })
-                        })
-                        .map(|input_index| (transaction_index, input_index))
-                })
-                .expect("the generated NU5 block must contain a transparent spend");
             let hostile_transaction =
                 Arc::make_mut(&mut hostile_block.transactions[transaction_index]);
             let zakura_chain::transparent::Input::PrevOut { unlock_script, .. } =
@@ -2254,7 +2257,9 @@ fn vct_dedup_skips_redundant_check_and_guards_stale_cache() -> Result<()> {
             else {
                 unreachable!("the selected input is a transparent spend");
             };
-            *unlock_script = zakura_chain::transparent::Script::new(&[0x42]);
+            let mut script = unlock_script.as_raw_bytes().to_vec();
+            script.push(0x42);
+            *unlock_script = zakura_chain::transparent::Script::new(&script);
             let hostile_block = Arc::new(hostile_block);
 
             prop_assert_eq!(

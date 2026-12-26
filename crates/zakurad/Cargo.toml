@@ -133,6 +133,14 @@ max_level_info = ["tracing/max_level_info"]
 max_level_debug = ["tracing/max_level_debug"]
 
 # Testing features that activate extra dependencies
+# Opt in to the expensive Regtest proof. Use --release for proof generation.
+live-services = ["recovery-proof-test", "hyper-util/client-legacy"]
+recovery-proof-test = [
+    "orchard/recovery-circuit",
+    "sapling-crypto/test-dependencies",
+    "zcash_protocol/local-consensus",
+]
+
 proptest-impl = [
     "proptest",
     "proptest-derive",
@@ -218,6 +226,10 @@ derive-new.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+zakura-recovery-tree = { git = "https://github.com/zakura-core/wallet-libraries", rev = "a97ebae6e0aa008e24388d8720f7c2b13145bffd" }
+zakura-pir-client = { git = "https://github.com/zakura-core/wallet-libraries", rev = "a97ebae6e0aa008e24388d8720f7c2b13145bffd", features = ["recovery-witness"] }
+zakura-pir-publisher = { git = "https://github.com/zakura-core/wallet-libraries", rev = "a97ebae6e0aa008e24388d8720f7c2b13145bffd", features = ["recovery-witness"] }
+zakura-pir-query-server = { git = "https://github.com/zakura-core/wallet-libraries", rev = "a97ebae6e0aa008e24388d8720f7c2b13145bffd", features = ["recovery-witness"] }
 base64 = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true, features = ["display"] }
@@ -323,3 +335,7 @@ required-features = ["mempool-bench"]
 [[test]]
 name = "build_recovery_trees"
 required-features = ["debug-commands"]
+
+[[test]]
+name = "recovery_proof"
+required-features = ["recovery-proof-test"]

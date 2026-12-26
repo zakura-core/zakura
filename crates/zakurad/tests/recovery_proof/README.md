@@ -1,12 +1,11 @@
 # Recovery proof on Regtest
 
 These tests recover Ironwood notes that a Regtest node mined, with real recovery proofs. They check that the
-trees in [`docs/design/pq-recovery-trees.md`](../../docs/design/pq-recovery-trees.md) fit the proof in
+trees in [`docs/design/pq-recovery-trees.md`](../../../../docs/design/pq-recovery-trees.md) fit the proof in
 [Zakura Common](https://github.com/zakura-core/common/pull/1042).
 
 ```console
-cd qa/recovery-proof
-cargo test
+cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof
 ```
 
 The first test starts a node and a wallet. The wallet gets a frontier from the `z_getrecoverytreestate` RPC, and
@@ -43,17 +42,9 @@ After 256 more blocks the second group is full, and the wallet updates both path
 The old note needs no new query for that. The test does not check that the queries hide which row the wallet
 wants. What the server can learn from them is in the
 [description of the lookup](https://github.com/zakura-core/wallet-libraries/blob/6990c5114e4914486aa2fb13f5ad780eeef41a2b/docs/recovery-witness-pir.md).
-
-This package is not a member of the workspace, because the proof code and the wallet library are not
-released. So the dependencies of the node stay as they are, and continuous integration does not run these
-tests. To use another commit of Common, change the `rev` of all its crates in `Cargo.toml`.
-
-Nothing keeps `Cargo.lock` current when the node's dependencies change, so it can lag behind. `--locked` then
-fails. Run `cargo test` without it to update what changed, and commit the new `Cargo.lock`.
-
 ### Check the live compact and private services
 
-Run this from the standalone QA workspace. Build the two service repositories
+Build the two service repositories
 separately. Set `ZTREAMER_REPO` to the Ztreamer checkout and `ZTREAMERD`
 to its executable. Set `WALLET_PIR_REPO` to the wallet-pir checkout and
 `WALLET_PIR_BIN` to the directory containing both `pir-publisher` and
@@ -70,10 +61,10 @@ cargo build --locked -p zakura-pir-client --example recovery_wallet --features r
 export RECOVERY_SCAN="$PWD/target/debug/examples/recovery_wallet"
 ```
 
-In the standalone QA workspace, run the live test.
+In the Zakura workspace, run the live test.
 
 ```sh
-cargo test --locked --features live-services --test regtest -- --exact live::live_services_agree
+cargo test --locked --release -p zakura --features live-services --test recovery_proof -- --ignored --exact live::live_services_agree
 ```
 
 The test mines a private Regtest chain, compares the hashes and Ironwood

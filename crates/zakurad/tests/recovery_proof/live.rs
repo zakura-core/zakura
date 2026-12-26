@@ -3,36 +3,56 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use zakura_pir_client::recovery_witness::{transport, Error, Pool};
 
-struct Http(reqwest::Client);
-fn transport_error(error: reqwest::Error) -> Error {
-    Error::Transport(error.without_url().to_string())
-}
-async fn read(request: reqwest::RequestBuilder, limit: usize) -> Result<Vec<u8>, Error> {
-    let mut response = request.send().await.map_err(transport_error)?;
-    match response.status().as_u16() {
-        200 => {}
-        410 => return Err(Error::Revision),
-        status => return Err(Error::Transport(status.to_string())),
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Bytes, Request, StatusCode};
+use hyper_util::{
+    client::legacy::{connect::HttpConnector, Client},
+    rt::TokioExecutor,
+};
+
+struct Http(Client<HttpConnector, Full<Bytes>>);
+
+impl Http {
+    async fn read(&self, request: Request<Full<Bytes>>, limit: usize) -> Result<Vec<u8>, Error> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let response = self
+                .0
+                .request(request)
+                .await
+                .map_err(|_| Error::Transport("loopback request failed".into()))?;
+            match response.status() {
+                StatusCode::OK => (),
+                StatusCode::GONE => return Err(Error::Revision),
+                status => return Err(Error::Transport(status.to_string())),
+            }
+            let bytes = Limited::new(response.into_body(), limit)
+                .collect()
+                .await
+                .map_err(|_| Error::Malformed)?;
+            Ok(bytes.to_bytes().to_vec())
+        })
+        .await
+        .map_err(|_| Error::Transport("loopback request timed out".into()))?
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        if chunk.len() > limit - body.len() {
-            return Err(Error::Malformed);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
+
 impl transport::Transport for Http {
     async fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
-        read(self.0.get(url), limit).await
+        let request = Request::get(url)
+            .body(Full::default())
+            .map_err(|_| Error::Malformed)?;
+        self.read(request, limit).await
     }
     async fn post(&self, url: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, Error> {
-        read(self.0.post(url).body(body), limit).await
+        let request = Request::post(url)
+            .body(Full::new(body.into()))
+            .map_err(|_| Error::Malformed)?;
+        self.read(request, limit).await
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires local recovery services and the wallet scanner"]
 async fn live_services_agree() {
     let net = network(Some(Height(259)));
     let wallet = Wallet {
@@ -47,7 +67,7 @@ async fn live_services_agree() {
     let tip = Height(258);
     let trusted = trusted_tree(&node, tip).await;
     let mut services = Command::new("python3")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("services.py"))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recovery_proof/services.py"))
         .arg(format!("http://{}", config.rpc.listen_addr.unwrap()))
         .arg(hex::encode(node.block(0).await.hash().0))
         .arg(tip.0.to_string())
@@ -92,14 +112,7 @@ async fn live_services_agree() {
             block.height
         );
     }
-    let http = Http(
-        reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap(),
-    );
+    let http = Http(Client::builder(TokioExecutor::new()).build_http());
     let published = transport::head(origin, &http, "Regtest", Pool::Ironwood)
         .await
         .unwrap();

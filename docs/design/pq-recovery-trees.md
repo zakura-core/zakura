@@ -359,8 +359,12 @@ recovery is never active. The state refuses an anchor that is not valid, a note 
 proof that spends the same note twice. If the node lacks a root that the anchor could be, it says so and does
 not call the anchor wrong. For Sapling, that is the case while the node has no hardcoded root that it can use
 (section 5.2). A tree without notes has no root, so no anchor is right for it. Verifying the proof itself is
-up to the caller. An [end-to-end test](../../qa/recovery-proof/README.md) does both with real Ironwood
-proofs.
+up to the caller. The [Regtest integration test](../../crates/zakurad/tests/recovery_proof.rs) checks both
+with real Ironwood proofs. Run it with optimizations so proof generation finishes within the timeout.
+
+```sh
+cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof
+```
 
 If a competing fork becomes final during a read, the tree lookup discards the losing fork and checks
 that the returned block matches the requested hash. The spend check verifies after reading the nullifiers
@@ -400,9 +404,8 @@ smallest to the largest.
 - **Sapling:** the RPC returns the final root for the last block of the tree and every later one, but only once
   that block is final, and only if the node has a hardcoded root that it can use. No release has one yet.
 
-From this RPC alone, a wallet with a Sapling or Orchard note must append every leaf from the start of the pool.
-It can compare the root that it gets with the final one. With the section roots of the pool (section 5.6), the
-leaves of one section are enough.
+A wallet with a Sapling or Orchard note must append every leaf from the start of the pool. It can compare the
+root that it gets with the final one.
 
 ### 5.2 Hardcoded values
 

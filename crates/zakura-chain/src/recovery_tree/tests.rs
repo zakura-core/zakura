@@ -937,3 +937,96 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn finalized_recovery_matches_the_current_leaf_layout_for_both_networks() {
+    let mut orchard_notes = 0;
+    for block in test_blocks() {
+        let rows: Vec<_> = block
+            .transactions
+            .iter()
+            .map(|tx| tx.zcash_serialize_to_vec().unwrap())
+            .collect();
+        let leaves = RecoveryLeaves::from_finalized_block(
+            block.header.merkle_root,
+            rows.iter().map(Vec::as_slice),
+        )
+        .unwrap();
+        assert_eq!(
+            leaves.sapling,
+            block
+                .transactions
+                .iter()
+                .flat_map(|tx| Sapling::leaves(tx))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            leaves.orchard,
+            block
+                .transactions
+                .iter()
+                .flat_map(|tx| Orchard::leaves(tx))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            leaves.ironwood,
+            block
+                .transactions
+                .iter()
+                .flat_map(|tx| Ironwood::leaves(tx))
+                .collect::<Vec<_>>()
+        );
+        orchard_notes += leaves.orchard.len();
+    }
+    assert!(orchard_notes > 0);
+}
+
+#[test]
+fn finalized_recovery_rejects_wrong_roots_changed_effects_and_repeated_ids() {
+    let block = test_blocks().find(|b| b.transactions.len() >= 3).unwrap();
+    let rows: Vec<_> = block
+        .transactions
+        .iter()
+        .take(3)
+        .map(|tx| tx.zcash_serialize_to_vec().unwrap())
+        .collect();
+    let root = block
+        .transactions
+        .iter()
+        .take(3)
+        .map(|tx| tx.hash())
+        .collect();
+    let mut slices: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+    assert!(RecoveryLeaves::from_finalized_block(root, slices.iter().copied()).is_ok());
+    slices.swap(0, 1);
+    assert!(RecoveryLeaves::from_finalized_block(root, slices.iter().copied()).is_err());
+    slices.swap(0, 1);
+    slices.push(&rows[2]);
+    assert!(RecoveryLeaves::from_finalized_block(root, slices.into_iter()).is_err());
+    assert!(RecoveryLeaves::from_finalized_block(root, std::iter::empty()).is_err());
+}
+
+#[test]
+fn finalized_recovery_rejects_malformed_lengths_and_truncated_rows() {
+    let tx = Network::iter()
+        .flat_map(|n| v5_transactions(n.block_iter()))
+        .find(|tx| tx.orchard_shielded_data().is_some())
+        .unwrap();
+    let root = std::iter::once(tx.hash()).collect();
+    let mut bytes = tx.zcash_serialize_to_vec().unwrap();
+    let decode = |row: &[u8]| RecoveryLeaves::from_finalized_block(root, std::iter::once(row));
+    assert!(decode(&bytes).is_ok());
+    for len in [0, 1, 3, 4, 8, 19, 20, 21, bytes.len() / 2, bytes.len() - 1] {
+        assert!(decode(&bytes[..len]).is_err());
+    }
+    bytes.push(0);
+    assert!(decode(&bytes).is_err());
+    bytes.pop();
+    bytes[12] ^= 1;
+    assert!(decode(&bytes).is_err());
+    bytes[12] ^= 1;
+    for count in [&[253, 1, 0][..], &[254, 255, 255, 255, 255], &[255; 9]] {
+        bytes[20..20 + count.len()].copy_from_slice(count);
+        assert!(decode(&bytes).is_err());
+    }
+}

@@ -22,7 +22,9 @@
 //!   transaction, see [`row_checksum`]. RocksDB checks its table blocks when it
 //!   reads them, and this keeps that for bodies, so a changed byte inside a
 //!   transaction, or a block index entry that points a block at the wrong rows,
-//!   reads as corrupt instead of as different bytes.
+//!   reads as corrupt instead of as different bytes. The combined recovery
+//!   scan can skip authorization bytes. It checks transaction effects against
+//!   finalized headers because a partial row cannot be checked with `.sum`.
 //! - `.conf` holds the committed [`JarConfig`]. It is written last, atomically,
 //!   so it is the commit marker.
 //!
@@ -78,7 +80,8 @@ use zakura_chain::{
 use super::disk_format::RawBytes;
 
 mod batch;
-pub(super) use batch::{BatchLimits, BlockBatch};
+mod effects;
+pub(super) use batch::{BatchLimits, BatchPlan, BlockBatch, EffectBatch};
 
 #[cfg(test)]
 mod tests;

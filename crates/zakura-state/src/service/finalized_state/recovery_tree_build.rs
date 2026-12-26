@@ -17,8 +17,8 @@ use zakura_chain::{
     block::{self, Height},
     parameters::{Network, RecoveryFrontier},
     recovery_tree::{
-        Ironwood, Orchard, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError, RecoveryWitness,
-        Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH, RECOVERY_TREE_CONSTRUCTION,
+        Ironwood, Orchard, RecoveryLeaves, RecoveryPool, RecoveryTree, RecoveryTreeDecodeError,
+        RecoveryWitness, Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH, RECOVERY_TREE_CONSTRUCTION,
     },
     shielded_pool::ShieldedPool,
     transaction::Transaction,
@@ -26,7 +26,7 @@ use zakura_chain::{
 
 use crate::service::finalized_state::{
     recovery_tree_blocks::{last_block, recovery_tree_blocks_until_freeze},
-    recovery_tree_replay::replay_blocks,
+    recovery_tree_replay::{archive, replay_blocks},
     recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
     zakura_db::block::StoredRowError,
     ZakuraDb,
@@ -734,6 +734,14 @@ impl RecoveryTreeBuilder {
         let db = self.db.clone();
         let end = Height(height.0 + 1);
         let pools = self.pools();
+        if pools.len() == ShieldedPool::ALL.len() {
+            archive::replay(&db, self.next_height..end, &mut |height, leaves| {
+                self.append_block(height, leaves)
+            })?;
+            if self.next_height == end {
+                return Ok(self);
+            }
+        }
         let extract = |leaves: &mut RecoveryLeaves, tx: &Transaction| {
             if pools.contains(&ShieldedPool::Sapling) {
                 leaves.sapling.extend(Sapling::leaves(tx));
@@ -869,14 +877,6 @@ impl RecoveryTreeBuilder {
             .or_else(|| self.orchard.as_ref().and_then(PoolBuild::path_report))
             .or_else(|| self.ironwood.as_ref().and_then(PoolBuild::path_report))
     }
-}
-
-/// Notes created by one block, in transaction order within each pool.
-#[derive(Default)]
-struct RecoveryLeaves {
-    sapling: Vec<<Sapling as RecoveryPool>::Leaf>,
-    orchard: Vec<<Orchard as RecoveryPool>::Leaf>,
-    ironwood: Vec<<Ironwood as RecoveryPool>::Leaf>,
 }
 
 /// Returns the first height at which one of `pools` can have a note, or `None` if none of them

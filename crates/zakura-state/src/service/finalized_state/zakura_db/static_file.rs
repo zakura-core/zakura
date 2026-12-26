@@ -35,7 +35,7 @@ use crate::{
     service::finalized_state::{
         disk_db::{DiskWriteBatch, ReadDisk, WriteDisk},
         disk_format::block::TransactionLocation,
-        static_file::{BatchLimits, BlockBatch, StaticFileError},
+        static_file::{BatchLimits, BatchPlan, BlockBatch, StaticFileError},
         zakura_db::ZakuraDb,
         FromDisk, IntoDisk, RawBytes, PRUNING_METADATA,
     },
@@ -436,16 +436,29 @@ impl ZakuraDb {
         heights: Range<Height>,
         limits: BatchLimits,
     ) -> Option<BlockBatch> {
-        if heights.is_empty() || self.is_pruned_height(heights.start) {
-            return None;
-        }
-        // The range is not empty, so its end is above 0.
-        let last = Height(heights.end.0 - 1);
-        let heights = self.readable_static_file_heights(heights.start..=last)?;
+        let heights = self.visible_batch_range(heights)?;
         self.static_files
             .read_batch(heights, limits)
             .inspect_err(|error| tracing::debug!(?error, "can't read a batch of blocks"))
             .ok()?
+    }
+
+    pub(in super::super) fn plan_recovery_batch(
+        &self,
+        heights: Range<Height>,
+    ) -> Option<BatchPlan> {
+        let heights = self.visible_batch_range(heights)?;
+        self.static_files
+            .plan_batch(heights, BatchLimits::DEFAULT)
+            .inspect_err(|error| tracing::debug!(?error, "can't plan a batch of blocks"))
+            .ok()?
+    }
+
+    fn visible_batch_range(&self, heights: Range<Height>) -> Option<RangeInclusive<Height>> {
+        if heights.is_empty() || self.is_pruned_height(heights.start) {
+            return None;
+        }
+        self.readable_static_file_heights(heights.start..=Height(heights.end.0 - 1))
     }
 
     /// Returns the raw transaction at `location` from static files.

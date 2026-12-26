@@ -719,13 +719,29 @@ fn recovery_headers_include_the_maximum_disk_height() {
     let dir = temp_dir();
     let db = archive_in(&dir, |_| ());
     let cf = db.db().cf_handle("block_header_by_height").unwrap();
+    let hashes = db.db().cf_handle("hash_by_height").unwrap();
     let last = super::super::MAX_ON_DISK_HEIGHT;
+    let block = zakura_chain::block::genesis::bundled_genesis_block(
+        &zakura_chain::parameters::Network::Mainnet,
+    )
+    .unwrap();
+    assert_eq!(
+        block.header.as_bytes().len(),
+        zakura_chain::block::MAX_SERIALIZED_HEADER_BYTES
+    );
     let mut batch = DiskWriteBatch::new();
-    batch.zs_insert(&cf, last, *BLOCKS[1].header);
+    batch.zs_insert(
+        &hashes,
+        last.previous().unwrap(),
+        block.header.previous_block_hash,
+    );
+    batch.zs_insert(&hashes, last, block.hash());
+    batch.zs_insert(&cf, last, *block.header);
     db.write_batch(batch).unwrap();
-    let headers = db.recovery_headers(last..Height(last.0 + 1)).unwrap();
-    assert_eq!(headers.len(), 1);
-    assert_eq!(headers[0].raw_bytes(), &BLOCKS[1].header.as_bytes());
+    let roots = db
+        .recovery_transaction_roots(last..Height(last.0 + 1))
+        .unwrap();
+    assert_eq!(roots, [block.header.merkle_root]);
 }
 
 #[test]
@@ -819,18 +835,18 @@ fn recovery_headers_reject_oversized_rows_before_collecting_a_window() {
     let dir = temp_dir();
     let db = archive_in(&dir, |_| ());
     let cf = db.db().cf_handle("block_header_by_height").unwrap();
-    let size = zakura_chain::block::MAX_SERIALIZED_HEADER_BYTES;
-    for len in [size, size + 1] {
-        let mut batch = DiskWriteBatch::new();
-        batch.zs_insert(&cf, DAMAGED, RawBytes::new_raw_bytes(vec![0; len]));
-        db.write_batch(batch).unwrap();
-        let result = db.recovery_headers(Height(21)..Height(27));
-        if len == size {
-            assert_eq!(result.unwrap().len(), 6);
-        } else {
-            assert_eq!(result.unwrap_err().0, DAMAGED);
-        }
-    }
+    let oversized = vec![0; zakura_chain::block::MAX_SERIALIZED_HEADER_BYTES + 1];
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(&cf, DAMAGED, RawBytes::new_raw_bytes(oversized));
+    db.write_batch(batch).unwrap();
+    let result = db.recovery_transaction_roots(Height(21)..Height(27));
+    assert!(matches!(
+        result,
+        Err(RecoveryTreeBlockError::UnreadableHash {
+            height: DAMAGED,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -858,4 +874,44 @@ fn archive_fallback_checks_the_header_before_saving() {
             }
         ))
     ));
+}
+
+#[test]
+fn the_first_invalid_header_stops_the_window_before_a_later_bad_row() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let cf = db.db().cf_handle("block_header_by_height").unwrap();
+    let mut truncated = BLOCKS[DAMAGED.0 as usize].header.as_bytes().to_vec();
+    truncated.pop();
+    let mut trailing = BLOCKS[DAMAGED.0 as usize].header.as_bytes().to_vec();
+    trailing.push(0);
+    let mut unlinked = *BLOCKS[DAMAGED.0 as usize].header;
+    unlinked.previous_block_hash = BLOCKS[1].hash();
+    for bytes in [truncated, trailing, unlinked.as_bytes().to_vec()] {
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_insert(&cf, DAMAGED, RawBytes::new_raw_bytes(bytes));
+        let oversized = vec![0; zakura_chain::block::MAX_SERIALIZED_HEADER_BYTES + 1];
+        batch.zs_insert(
+            &cf,
+            Height(DAMAGED.0 + 1),
+            RawBytes::new_raw_bytes(oversized),
+        );
+        db.write_batch(batch).unwrap();
+        let result = super::super::recovery_tree_replay::archive::replay(
+            &db,
+            Height(21)..Height(27),
+            &mut |_, _| panic!("invalid window released leaves"),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(RecoveryTreeBlockError::UnreadableHash {
+                    height: DAMAGED,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
 }

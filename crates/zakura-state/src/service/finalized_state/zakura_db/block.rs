@@ -11,7 +11,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ops::{Bound, RangeBounds},
+    ops::{Bound, Range, RangeBounds},
     sync::Arc,
 };
 
@@ -30,7 +30,9 @@ use zakura_chain::{
     parallel::{commitment_aux::BlockCommitmentRoots, tree::NoteCommitmentTrees},
     parameters::{Network, GENESIS_PREVIOUS_BLOCK_HASH},
     sapling,
-    serialization::{CompactSizeMessage, TrustedPreallocate, ZcashSerialize as _},
+    serialization::{
+        CompactSizeMessage, TrustedPreallocate, ZcashDeserialize as _, ZcashSerialize as _,
+    },
     transaction::{self, Transaction},
     transparent,
     value_balance::ValueBalance,
@@ -50,7 +52,8 @@ use crate::{
         static_file::StaticFileError,
         vct::VctWriteData,
         zakura_db::{metrics::block_precommit_metrics, ZakuraDb},
-        FromDisk, IntoDisk, RawBytes, PRUNING_METADATA, VCT_SYNC_METADATA, VCT_UPGRADE_METADATA,
+        FromDisk, IntoDisk, RawBytes, RecoveryTreeBlockError, MAX_ON_DISK_HEIGHT, PRUNING_METADATA,
+        VCT_SYNC_METADATA, VCT_UPGRADE_METADATA,
     },
     CommitBlockError, HashOrHeight,
 };
@@ -2181,19 +2184,38 @@ impl DiskWriteBatch {
 }
 
 impl ZakuraDb {
-    /// Fetch a bounded window as bytes so a damaged header or failed database
-    /// read can be reported by the recovery scan. Drop the iterator before
-    /// waiting for transaction data.
-    pub(in crate::service::finalized_state) fn recovery_headers(
+    /// Check one archive window against the finalized hashes at both ends.
+    /// Decode each row before reading the next and retain only the transaction roots.
+    pub(in crate::service::finalized_state) fn recovery_transaction_roots(
         &self,
-        range: std::ops::Range<Height>,
-    ) -> Result<Vec<RawBytes>, (Height, StoredRowError)> {
-        use crate::service::finalized_state::MAX_ON_DISK_HEIGHT;
+        range: Range<Height>,
+    ) -> Result<Vec<block::merkle::Root>, RecoveryTreeBlockError> {
+        use RecoveryTreeBlockError::{MissingHash, UnreadableHash};
+
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
         let table = "block_header_by_height";
+        let damaged = |height| UnreadableHash {
+            height,
+            source: StoredRowError::Damaged(table),
+        };
+        let missing = |height| UnreadableHash {
+            height,
+            source: StoredRowError::Missing(table),
+        };
+        let indexed = |height| {
+            self.try_hash(height)
+                .map_err(|source| UnreadableHash { height, source })?
+                .ok_or(MissingHash(height))
+        };
+        // Genesis is never archived, so every window has a predecessor.
+        let parent = range.start.previous().map_err(|_| damaged(range.start))?;
+        let mut previous = indexed(parent)?;
         let cf = self
             .db
             .cf_handle(table)
-            .ok_or((range.start, StoredRowError::Missing(table)))?;
+            .ok_or_else(|| missing(range.start))?;
         let key = |height: Height| RawBytes::new_raw_bytes(height.as_bytes().to_vec());
         // The height after the largest disk key would encode as that same key.
         let end = if range.end > MAX_ON_DISK_HEIGHT {
@@ -2202,32 +2224,40 @@ impl ZakuraDb {
             Bound::Excluded(key(range.end))
         };
         let bounds = (Bound::Included(key(range.start)), end);
-        let mut expected = (range.start.0..range.end.0).map(Height);
-        let mut headers = Vec::new();
-        // Decode neither key nor value infallibly. Stop at the first missing,
-        // malformed or additional key, before collecting an oversized window.
-        for row in self
+        let mut rows = self
             .db
             .zs_try_forward_range_iter::<_, RawBytes, RawBytes, _>(
                 &cf,
                 bounds,
                 Some(BLOCK_TRANSACTIONS_READ_AHEAD_BYTES),
-            )
-        {
-            let height = expected
+            );
+        let mut roots = Vec::new();
+        for height in (range.start.0..range.end.0).map(Height) {
+            let (key, raw) = rows
                 .next()
-                .ok_or((range.end, StoredRowError::Damaged(table)))?;
-            let (key, header) = row.map_err(|error| (height, StoredRowError::from(error)))?;
+                .ok_or_else(|| missing(height))?
+                .map_err(|error| UnreadableHash {
+                    height,
+                    source: StoredRowError::from(error),
+                })?;
+            let mut bytes = raw.raw_bytes().as_slice();
             if key.raw_bytes().as_slice() != height.as_bytes()
-                || header.raw_bytes().len() > block::MAX_SERIALIZED_HEADER_BYTES
+                || bytes.len() > block::MAX_SERIALIZED_HEADER_BYTES
             {
-                return Err((height, StoredRowError::Damaged(table)));
+                return Err(damaged(height));
             }
-            headers.push(header);
+            let header = block::Header::zcash_deserialize_from_slice(&mut bytes)
+                .map_err(|_| damaged(height))?;
+            if !bytes.is_empty() || header.previous_block_hash != previous {
+                return Err(damaged(height));
+            }
+            previous = header.hash();
+            roots.push(header.merkle_root);
         }
-        if let Some(height) = expected.next() {
-            return Err((height, StoredRowError::Missing(table)));
+        let last = Height(range.end.0 - 1);
+        if rows.next().is_some() || indexed(last)? != previous {
+            return Err(damaged(last));
         }
-        Ok(headers)
+        Ok(roots)
     }
 }

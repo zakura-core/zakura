@@ -23,7 +23,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 toml = { version = "1", default-features = false, features = ["display", "serde", "std"] }
 tower = { version = "0.5", features = ["util"] }
 
-zakura-chain = { path = "../../crates/zakura-chain" }
+zakura-chain = { path = "../../crates/zakura-chain", features = ["recovery-transaction"] }
 zakura-network = { path = "../../crates/zakura-network" }
 zakura-node-services = { path = "../../crates/zakura-node-services", features = ["rpc-client"] }
 zakura-state = { path = "../../crates/zakura-state" }
@@ -38,12 +38,12 @@ zakura-pir-query-server = { git = "https://github.com/zakura-core/wallet-librari
 
 # The node uses the published crates of Common, and the wallet in the test uses this commit. They only
 # exchange bytes. All of these must have the same `rev`.
-orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "1a28440299d6902c7ed17b1aabe25f52f5d0ab68", features = ["recovery-circuit"] }
-sapling = { package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common", rev = "1a28440299d6902c7ed17b1aabe25f52f5d0ab68", features = ["test-dependencies"] }
-zcash_address = { package = "zakura-address", git = "https://github.com/zakura-core/common", rev = "1a28440299d6902c7ed17b1aabe25f52f5d0ab68" }
-zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "1a28440299d6902c7ed17b1aabe25f52f5d0ab68" }
-zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common", rev = "1a28440299d6902c7ed17b1aabe25f52f5d0ab68", features = ["local-consensus"] }
-zcash_transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common", rev = "1a28440299d6902c7ed17b1aabe25f52f5d0ab68" }
+orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", features = ["recovery-circuit"] }
+sapling = { package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", features = ["test-dependencies"] }
+zcash_address = { package = "zakura-address", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2" }
+zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", features = ["recovery-transaction"] }
+zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", features = ["local-consensus"] }
+zcash_transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2" }
 incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
 
 # The node that the test starts. Cargo only gives a test the path of a binary in its own package.

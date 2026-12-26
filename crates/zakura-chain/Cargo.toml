@@ -15,6 +15,7 @@ keywords.workspace = true
 categories = ["asynchronous", "cryptography::cryptocurrencies", "encoding"]
 
 [features]
+recovery-transaction = ["dep:recovery_primitives", "dep:recovery_orchard"]
 default = []
 
 # Production features that activate extra functionality
@@ -48,6 +49,8 @@ proptest-impl = [
 bench = ["zakura-test"]
 
 [dependencies]
+recovery_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", optional = true, default-features = false, features = ["std", "multicore", "recovery-transaction"] }
+recovery_orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common", rev = "303d210f79e78433431736eb9611d6d8810dafa2", optional = true, default-features = false, features = ["recovery-circuit"] }
 
 getset = { workspace = true }
 bitflags = { workspace = true }

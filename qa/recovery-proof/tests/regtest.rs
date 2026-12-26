@@ -564,9 +564,16 @@ async fn node_path(
 /// A Regtest network that has the Ironwood pool from the first block on, and where recovery activates at
 /// `activation`.
 fn network(activation: Option<Height>) -> Network {
+    network_with_upgrade(activation, None)
+}
+
+fn network_with_upgrade(activation: Option<Height>, upgrade: Option<u32>) -> Network {
     let mut parameters = testnet::Parameters::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
+            nu7: upgrade,
+            nu8: upgrade,
+            nu9: upgrade,
             ..Default::default()
         },
         // The first block also activates NU6.1, so it must pay out a part of the lockbox. This
@@ -739,3 +746,6 @@ impl Drop for RunningNode {
         let _ = self.process.wait();
     }
 }
+
+#[path = "regtest/transaction.rs"]
+mod transaction;

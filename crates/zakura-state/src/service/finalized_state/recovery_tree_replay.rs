@@ -42,7 +42,7 @@ const MAX_DECODE_THREADS: usize = 8;
 /// the same time, next to a running node. A separate pool keeps that work out of the way of block
 /// verification, which uses the global one.
 ///
-/// This is `None` if the OS can't start the threads. Scans then use the global pool.
+/// This is `None` if the OS can't start the threads. Each scan then decodes on its own thread.
 static DECODE_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
     rayon::ThreadPoolBuilder::new()
         .num_threads(decode_threads())
@@ -103,7 +103,8 @@ pub(super) fn replay_blocks_in_batches<T: Default + Send>(
             let rest = first.end()..heights.end;
             let ahead = (!rest.is_empty()).then(|| read_batches(scope, db, rest, limits));
             for batch in std::iter::once(first).chain(ahead.into_iter().flatten()) {
-                for (height, block) in batch.heights().zip(decode_batch(db, &batch, &extract)) {
+                let blocks = decode_batch(db, &batch, &extract, DECODE_POOL.as_ref());
+                for (height, block) in batch.heights().zip(blocks) {
                     // The range goes on after this block, because the error of a block can depend on that.
                     let transactions = match block {
                         Some(transactions) => transactions,
@@ -160,10 +161,11 @@ fn read_batches<'scope>(
 
 /// Returns the accumulated value for each block in `batch`, or `None` for a block that
 /// is damaged or not whole.
-fn decode_batch<T: Default + Send>(
+pub(super) fn decode_batch<T: Default + Send>(
     db: &ZakuraDb,
     batch: &BlockBatch,
     extract: &(impl Fn(&mut T, &Transaction) + Sync),
+    pool: Option<&rayon::ThreadPool>,
 ) -> Vec<Option<T>> {
     let decode_block = |height| {
         let encoded = batch.transactions(height)?;
@@ -176,13 +178,12 @@ fn decode_batch<T: Default + Send>(
         }
         Some(output)
     };
-    let decode = || {
-        let heights: Vec<_> = batch.heights().collect();
-        heights.into_par_iter().map(decode_block).collect()
-    };
 
-    match &*DECODE_POOL {
-        Some(pool) => pool.install(decode),
-        None => decode(),
+    match pool {
+        Some(pool) => pool.install(|| {
+            let heights: Vec<_> = batch.heights().collect();
+            heights.into_par_iter().map(decode_block).collect()
+        }),
+        None => batch.heights().map(decode_block).collect(),
     }
 }

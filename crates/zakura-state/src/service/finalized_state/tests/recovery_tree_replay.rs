@@ -29,7 +29,7 @@ use crate::{
     service::finalized_state::{
         disk_db::WriteDisk,
         recovery_tree_recompute::Recompute,
-        recovery_tree_replay::{replay_blocks, replay_blocks_in_batches},
+        recovery_tree_replay::{decode_batch, replay_blocks, replay_blocks_in_batches},
         recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
         static_file::{BatchLimits, STATIC_FILE_DIR},
         zakura_db::static_file::STATIC_FILE_MOVE_THRESHOLD,
@@ -237,6 +237,32 @@ fn first_row(path: &Path, height: Height) -> u64 {
     let bytes = fs::read(path).expect("the file is readable");
     let entry = 1 + 8 * (height.0 as usize - 1);
     u64::from_le_bytes(bytes[entry..entry + 8].try_into().expect("8 bytes"))
+}
+
+#[test]
+fn without_a_decoder_pool_blocks_are_decoded_on_the_calling_thread() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let batch = db
+        .static_file_batch(Height(1)..Height(4), BatchLimits::DEFAULT)
+        .expect("the first three non-genesis blocks are archived");
+    let caller = std::thread::current().id();
+    let blocks = decode_batch(
+        &db,
+        &batch,
+        &|block, tx| {
+            assert_eq!(std::thread::current().id(), caller);
+            collect_leaves(block, tx);
+        },
+        None,
+    );
+
+    let (expected, error) = one_by_one(&db, Height(1)..Height(4));
+    assert_eq!(error, None);
+    assert!(blocks
+        .into_iter()
+        .eq(expected.into_iter().map(|(_, leaves)| Some(leaves))));
 }
 
 /// Both readers return every block, wherever a scan starts and ends around the last block in a static file,

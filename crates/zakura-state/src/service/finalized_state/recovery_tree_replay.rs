@@ -1,8 +1,8 @@
 //! Reads many stored blocks quickly, to compute a recovery tree from all of them.
 //!
-//! The ordinary reader below is used for independent pool checks and for
-//! full-row fallback. The all-pool builder can first read verified effects
-//! from finalized files with [`archive`], which has its own memory bound.
+//! Independent pool checks and partial builds use the ordinary reader below.
+//! The all-pool builder uses [`archive`] for both selective and complete reads
+//! so that archived blocks are checked against their headers on either path.
 //!
 //! One thread reads batches of adjacent blocks from the static files. While it reads the next batch,
 //! other threads check and decode the blocks of the current one, and keep only what the caller needs of

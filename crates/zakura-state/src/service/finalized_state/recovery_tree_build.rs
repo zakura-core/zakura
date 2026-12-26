@@ -738,9 +738,7 @@ impl RecoveryTreeBuilder {
             archive::replay(&db, self.next_height..end, &mut |height, leaves| {
                 self.append_block(height, leaves)
             })?;
-            if self.next_height == end {
-                return Ok(self);
-            }
+            return Ok(self);
         }
         let extract = |leaves: &mut RecoveryLeaves, tx: &Transaction| {
             if pools.contains(&ShieldedPool::Sapling) {

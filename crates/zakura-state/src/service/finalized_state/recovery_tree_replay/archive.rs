@@ -79,37 +79,48 @@ fn produce(db: &ZakuraDb, range: Range<Height>, out: SyncSender<EffectBatch>) {
 }
 
 /// Verify every archived block, even if a reader cannot start or a file read fails.
-/// The caller handles the recent blocks beyond the archive tip.
+/// Recent blocks still in the database use complete transactions.
 pub(in super::super) fn replay(
     db: &ZakuraDb,
     range: Range<Height>,
     apply: &mut impl FnMut(Height, RecoveryLeaves) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    // Genesis has no preceding hash and never moves to an archive file.
-    if range.start.0 == 0 || range.is_empty() {
+    if range.is_empty() {
         return Ok(());
     }
-    let Some(tip) = db
-        .static_file_transactions_tip()
-        .filter(|&tip| tip >= range.start)
-    else {
-        return Ok(());
-    };
-    let range = range.start..range.end.min(Height(tip.0 + 1));
-    let mut next = replay_batches(db, range.clone(), apply)?;
-
-    // Full rows have checksums, but a valid checksum alone does not bind
-    // a transaction to its finalized header.
-    while next < range.end {
-        let end = window_end(next, range.end);
-        let expected = db.recovery_transaction_roots(next..end)?;
-        for (block, root) in stored_blocks(db, next..end).zip(expected) {
-            let (height, transactions) = block?;
-            let leaves = RecoveryLeaves::from_finalized_transactions(root, &transactions)
-                .map_err(|source| Error::Undecodable { height, source })?;
-            apply(height, leaves)?;
+    let recorded = db.static_file_transactions_tip();
+    let next = match recorded {
+        // Genesis never moves to an archive file and has no preceding header.
+        Some(tip) if range.start.0 > 0 && tip >= range.start => {
+            let end = range.end.min(Height(tip.0 + 1));
+            replay_batches(db, range.start..end, apply)?
         }
-        next = end;
+        _ => range.start,
+    };
+    if next == range.end {
+        return Ok(());
+    }
+
+    let mut roots = VecDeque::new();
+    for block in stored_blocks(db, next..range.end) {
+        let (height, transactions) = block?;
+        // A read-only node can discover newly archived rows while retrying
+        // this very read. Check the file tip after fetching the block.
+        if height.0 > 0 && roots.is_empty() {
+            if let Some(tip) = recorded
+                .max(db.archive_tip_on_disk())
+                .filter(|&tip| tip >= height)
+            {
+                let end = window_end(height, range.end.min(Height(tip.0 + 1)));
+                roots = db.recovery_transaction_roots(height..end)?.into();
+            }
+        }
+        let leaves = match roots.pop_front() {
+            Some(root) => RecoveryLeaves::from_finalized_transactions(root, &transactions)
+                .map_err(|source| Error::Undecodable { height, source })?,
+            None => transactions.iter().collect(),
+        };
+        apply(height, leaves)?;
     }
     Ok(())
 }

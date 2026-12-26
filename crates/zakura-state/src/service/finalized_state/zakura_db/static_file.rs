@@ -443,6 +443,11 @@ impl ZakuraDb {
             .ok()?
     }
 
+    /// Includes files discovered when a secondary retried a failed database read.
+    pub(in super::super) fn archive_tip_on_disk(&self) -> Option<Height> {
+        self.static_files.tip()
+    }
+
     pub(in super::super) fn plan_recovery_batch(
         &self,
         heights: Range<Height>,

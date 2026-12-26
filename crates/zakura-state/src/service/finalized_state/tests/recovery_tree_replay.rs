@@ -915,3 +915,99 @@ fn the_first_invalid_header_stops_the_window_before_a_later_bad_row() {
         );
     }
 }
+
+/// The primary can archive a block after the read-only builder took its database snapshot.
+#[test]
+fn a_lagging_builder_checks_blocks_discovered_on_retry() {
+    use super::super::zakura_db::static_file::StaticFileMover;
+
+    let _init_guard = zakura_test::init();
+    for replace in [false, true] {
+        let dir = temp_dir();
+        let config = config_at(dir.path());
+        let network = all_pools_network();
+        let mut state = FinalizedState::new_with_debug(&config, &network, true, false).unwrap();
+        // Keep the old transaction table so we can make its reads fail after the move.
+        state.static_file_mover = Arc::new(StaticFileMover::with_file_delete_delay(
+            std::time::Duration::from_secs(3600),
+        ));
+        let mut chain = Fixture {
+            state,
+            blocks: Vec::new(),
+        };
+        let (before, after) = BLOCKS.split_at(ARCHIVE_TIP.0 as usize);
+        for block in before {
+            chain.commit(block.clone());
+        }
+        let target = chain.tip();
+        let builder =
+            |db: &ZakuraDb| RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL, None).unwrap();
+        let expected = builder(&chain.state.db)
+            .build_to(target)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .unwrap();
+        chain
+            .state
+            .db
+            .compact_raw_transaction_range(Height(0), ARCHIVE_TIP);
+        let files = chain.state.db.live_sst_paths_for_test("tx_by_loc");
+        assert!(!files.is_empty());
+        let (_state, secondary, _nonfinal) = crate::init_read_only(config, &network).unwrap();
+        if replace {
+            plant_tx_by_loc_row(
+                &chain.state.db,
+                TransactionLocation::from_usize(DAMAGED, 1),
+                RawBytes::new_raw_bytes(BLOCKS[DAMAGED.0 as usize - 1].transactions[1].as_bytes()),
+            );
+        }
+        for block in after {
+            chain.commit(block.clone());
+        }
+        assert_eq!(secondary.static_file_transactions_tip(), None);
+        assert_eq!(
+            chain.state.db.static_file_transactions_tip(),
+            Some(ARCHIVE_TIP)
+        );
+        for path in files {
+            let mut bytes = fs::read(&path).unwrap();
+            let n = bytes.len() / 2;
+            for byte in &mut bytes[..n] {
+                *byte ^= 0xff;
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        let cf = secondary.db().cf_handle("tx_by_loc").unwrap();
+        let start = TransactionLocation::min_for_height(Height(3));
+        assert!(secondary
+            .db()
+            .zs_try_get::<_, _, RawBytes>(&cf, &start)
+            .is_err());
+
+        let mut saved = None;
+        let result = builder(&secondary).build_with_saves::<RecoveryTreeBuildError>(
+            target,
+            std::num::NonZeroU32::new(100).unwrap(),
+            |snapshot| {
+                saved = Some(snapshot.clone());
+                Ok(())
+            },
+        );
+        if replace {
+            assert!(saved.is_none());
+            assert!(matches!(
+                result,
+                Err(RecoveryTreeBuildError::Block(
+                    RecoveryTreeBlockError::Undecodable {
+                        height: DAMAGED,
+                        ..
+                    }
+                ))
+            ));
+        } else {
+            result.unwrap();
+            assert_eq!(saved, Some(expected));
+        }
+    }
+}

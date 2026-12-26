@@ -201,6 +201,16 @@ impl<'a> Cursor<'a> {
     }
 }
 
+impl<'a> FromIterator<&'a Transaction> for RecoveryLeaves {
+    fn from_iter<I: IntoIterator<Item = &'a Transaction>>(transactions: I) -> Self {
+        let mut leaves = Self::default();
+        for tx in transactions {
+            leaves.append_transaction(tx);
+        }
+        leaves
+    }
+}
+
 impl RecoveryLeaves {
     /// Extract all three pools from exactly one finalized block. The caller must
     /// supply the Merkle root from an independently authenticated header.
@@ -226,11 +236,7 @@ impl RecoveryLeaves {
         transactions: &[Transaction],
     ) -> Result<Self, SerializationError> {
         Self::check_ids(root, transactions.iter().map(Transaction::hash).collect())?;
-        let mut leaves = Self::default();
-        for tx in transactions {
-            leaves.append_transaction(tx);
-        }
-        Ok(leaves)
+        Ok(transactions.iter().collect())
     }
 
     fn append_transaction(&mut self, tx: &Transaction) {

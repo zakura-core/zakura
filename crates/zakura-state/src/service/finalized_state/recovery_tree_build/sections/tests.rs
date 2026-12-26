@@ -51,13 +51,13 @@ where
                     },
                 })
                 .collect();
-            let sections = build.sections(level, last);
+            let sections: Vec<_> = build.sections(level, last).collect();
             assert_eq!(
                 sections, expected,
                 "{notes} notes, {split} in the first block"
             );
 
-            let sections_root = root_of_sections::<P, DEPTH>(level, &sections);
+            let sections_root = root_of_sections::<P, DEPTH>(level, sections);
             assert_eq!(sections_root.map(hex::encode).as_deref(), Some(*root));
         }
     }
@@ -218,14 +218,14 @@ fn production_section_has_65536_notes() {
         assert_eq!(build.full_sections.len(), full_sections);
     }
 
-    let sections = build.sections(level, Height(4));
+    let sections: Vec<_> = build.sections(level, Height(4)).collect();
     let ends: Vec<_> = sections
         .iter()
         .map(|section| section.end_height.0)
         .collect();
     assert_eq!(ends, [2, 3, 4]);
     assert_eq!(
-        root_of_sections::<Ironwood, IRONWOOD_DEPTH>(level, &sections),
+        root_of_sections::<Ironwood, IRONWOOD_DEPTH>(level, sections),
         build.tree.root().map(|root| root.to_bytes())
     );
 }
@@ -245,7 +245,6 @@ fn production_sections_match_specification_vectors() {
 
     let roots: Vec<_> = build
         .sections(level, Height(1))
-        .iter()
         .map(|section| hex::encode(section.root))
         .collect();
     assert_eq!(

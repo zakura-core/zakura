@@ -575,8 +575,11 @@ fn writes_the_section_roots() {
     ];
     fixture.build(&[&args[..], &["--to", "34"]].concat());
     assert_ne!(read(&roots), expected, "the first run has fewer blocks");
-    let rest = fixture.build(&args);
+    let partial = read(&roots);
+    let rest = fixture.build(&["--snapshot", path_text(&snapshot)]);
     assert_eq!(rest["blocks_added"], tip.0 - 34);
+    assert_eq!(read(&roots), partial, "no export was requested");
+    fixture.build(&args);
     assert_eq!(read(&roots), expected);
 
     // Without the option, the snapshot is as before, and can't be continued with the option.
@@ -692,27 +695,21 @@ fn accepts_any_path_for_a_new_section_roots_file() {
     assert_eq!(read(&in_dir(&long_name)), roots);
 }
 
-/// Only the last write fails, so the trees are printed, but the command does not succeed.
+/// The snapshot directory cannot also be the section roots file.
 #[test]
-fn prints_the_trees_if_the_section_roots_cannot_be_written() {
+fn refuses_to_use_the_snapshot_directory_for_section_roots() {
     let _init_guard = zakura_test::init();
     let fixture = Fixture::new();
-    // Saving the snapshot makes a directory where the section roots should go.
     let roots = fixture.dir.path().join("roots");
     let snapshot = roots.join("trees.json");
-
-    let output = fixture.run(&[
+    let error = fixture.fail(&[
         "--section-roots",
         path_text(&roots),
         "--snapshot",
         path_text(&snapshot),
     ]);
-
-    assert_eq!(output.status.code(), Some(1));
-    let error = String::from_utf8(output.stderr).expect("the error is text");
-    assert!(error.contains("can't write the section roots"), "{error}");
-    let printed: Value = serde_json::from_slice(&output.stdout).expect("the command prints JSON");
-    assert_eq!(trees(&printed), trees(&fixture.build(&[])));
+    assert!(error.contains("needs a file"), "{error}");
+    assert!(!snapshot.exists());
 }
 
 /// The section roots never replace the saved progress, however the two paths are written.
@@ -737,6 +734,16 @@ fn refuses_to_write_the_section_roots_over_the_snapshot() {
     }
 
     let snapshot = in_dir("trees.json");
+    // The snapshot path only resolves once the command creates its parent directory.
+    let error = fixture.fail(&[
+        "--snapshot",
+        path_text(&in_dir("missing/../trees.json")),
+        "--section-roots",
+        path_text(&snapshot),
+    ]);
+    assert!(error.contains("different files"), "{error}");
+    assert!(!snapshot.exists());
+
     let refuse = |roots: &str| {
         let error = fixture.fail(&[
             "--snapshot",

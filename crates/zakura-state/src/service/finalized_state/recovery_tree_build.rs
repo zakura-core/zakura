@@ -334,29 +334,28 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             return self.full_sections.is_empty();
         };
         let count = u64::try_from(self.full_sections.len());
-        let ends: Vec<_> = self
-            .full_sections
-            .iter()
-            .map(|end| end.end_height)
-            .collect();
+        let mut ends = self.full_sections.iter().map(|section| section.end_height);
 
         count == Ok(self.tree.size() / level.notes())
-            && ends.is_sorted()
-            && ends
-                .iter()
-                .all(|end| self.blocks.contains(end) && *end <= last)
-            && root_of_sections::<P, DEPTH>(level, &self.sections(level, last))
+            && ends.clone().is_sorted()
+            && ends.all(|end| self.blocks.contains(&end) && end <= last)
+            && root_of_sections::<P, DEPTH>(level, self.sections(level, last))
                 == self.tree.root().map(|root| root.to_bytes())
     }
 
     /// Returns every section of the tree, which ends with the block at `last`. The last section can
     /// have room for more notes.
-    fn sections(&self, level: RecoverySectionLevel, last: Height) -> Vec<RecoverySectionRoot> {
-        let mut sections = self.full_sections.clone();
-        if !self.tree.size().is_multiple_of(level.notes()) {
-            sections.extend(self.last_section(level, last));
-        }
-        sections
+    fn sections(
+        &self,
+        level: RecoverySectionLevel,
+        last: Height,
+    ) -> impl Iterator<Item = RecoverySectionRoot> + '_ {
+        let partial = if self.tree.size().is_multiple_of(level.notes()) {
+            None
+        } else {
+            self.last_section(level, last)
+        };
+        self.full_sections.iter().copied().chain(partial)
     }
 
     /// Returns the section that holds the last note, if there is one, with this `end_height`.
@@ -388,7 +387,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             hash,
             notes: self.tree.size(),
             root: root.to_bytes(),
-            sections: self.sections(level, last),
+            sections: self.sections(level, last).collect(),
         }))
     }
 

@@ -136,12 +136,11 @@ fn serialize_path<S: serde::Serializer>(
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
-    /// Continues from the `saved` tree of a snapshot at `height`.
+    /// Continues from the `saved` tree of a `snapshot`.
     fn resume(
         network: &Network,
         sapling_freeze: Option<Height>,
-        height: Height,
-        section_level: Option<RecoverySectionLevel>,
+        snapshot: &RecoveryTreeSnapshot,
         saved: &SavedRecoveryTree,
     ) -> Result<Self, RecoveryTreeBuildError> {
         let tree = RecoveryTree::from_bytes(&saved.tree).map_err(|source| {
@@ -151,7 +150,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             }
         })?;
         let mut build = Self::new(network, sapling_freeze, tree);
-        let expected = last_block(&build.blocks, height);
+        let expected = last_block(&build.blocks, snapshot.height);
         if saved.last_height != expected {
             return Err(RecoveryTreeBuildError::SnapshotLastBlock {
                 pool: P::POOL,
@@ -160,7 +159,7 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
             });
         }
         build.full_sections = saved.section_roots.clone();
-        if !build.has_valid_sections(section_level, expected) {
+        if !build.has_valid_sections(snapshot.section_level, expected) {
             return Err(RecoveryTreeBuildError::SnapshotSectionRoots(P::POOL));
         }
         Ok(build)
@@ -227,41 +226,17 @@ impl RecoveryTreeBuilder {
             sapling: snapshot
                 .sapling
                 .as_ref()
-                .map(|saved| {
-                    PoolBuild::resume(
-                        &network,
-                        sapling_freeze,
-                        snapshot.height,
-                        snapshot.section_level,
-                        saved,
-                    )
-                })
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot, saved))
                 .transpose()?,
             orchard: snapshot
                 .orchard
                 .as_ref()
-                .map(|saved| {
-                    PoolBuild::resume(
-                        &network,
-                        sapling_freeze,
-                        snapshot.height,
-                        snapshot.section_level,
-                        saved,
-                    )
-                })
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot, saved))
                 .transpose()?,
             ironwood: snapshot
                 .ironwood
                 .as_ref()
-                .map(|saved| {
-                    PoolBuild::resume(
-                        &network,
-                        sapling_freeze,
-                        snapshot.height,
-                        snapshot.section_level,
-                        saved,
-                    )
-                })
+                .map(|saved| PoolBuild::resume(&network, sapling_freeze, snapshot, saved))
                 .transpose()?,
         };
         if builder.pools().is_empty() {

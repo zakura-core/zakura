@@ -42,6 +42,7 @@ After 256 more blocks the second group is full, and the wallet updates both path
 The old note needs no new query for that. The test does not check that the queries hide which row the wallet
 wants. What the server can learn from them is in the
 [description of the lookup](https://github.com/zakura-core/wallet-libraries/blob/6990c5114e4914486aa2fb13f5ad780eeef41a2b/docs/recovery-witness-pir.md).
+
 ### Check the live compact and private services
 
 Build the two service repositories

@@ -147,7 +147,7 @@ impl Fixture {
         copy
     }
 
-    fn commit(&mut self, block: Arc<Block>) {
+    pub(super) fn commit(&mut self, block: Arc<Block>) {
         self.state
             .commit_finalized_direct(
                 CheckpointVerifiedBlock::from(block.clone()).into(),
@@ -156,6 +156,8 @@ impl Fixture {
                 "recovery tree test",
             )
             .expect("the block is a valid child of the tip");
+        // Without this, the heights that are in static files would depend on the timing.
+        self.state.static_file_mover.wait();
         self.blocks.push(block);
     }
 
@@ -258,7 +260,7 @@ pub(super) fn all_pools_activation_heights() -> ConfiguredActivationHeights {
     }
 }
 
-fn all_pools_network() -> Network {
+pub(super) fn all_pools_network() -> Network {
     ParametersBuilder::default()
         .with_activation_heights(all_pools_activation_heights())
         .expect("the activation heights are ordered")

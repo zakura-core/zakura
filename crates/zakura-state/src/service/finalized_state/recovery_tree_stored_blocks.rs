@@ -92,22 +92,34 @@ pub(super) fn append_stored_blocks<P: RecoveryPool, const DEPTH: u8>(
 
     for block in stored_blocks(db, heights) {
         let (height, transactions) = block?;
-        // Look this up first, because an error must not leave the notes of this block in the tree.
-        let hash = db
-            .try_hash(height)
-            .map_err(|source| RecoveryTreeBlockError::UnreadableHash { height, source })?
-            .ok_or(RecoveryTreeBlockError::MissingHash(height))?;
         let leaves: Vec<_> = transactions.iter().flat_map(P::leaves).collect();
-        let added = tree
-            .append(&leaves)
-            .map_err(|source| RecoveryTreeBlockError::Append {
-                pool: P::POOL,
-                height,
-                source,
-            })?;
-        on_added(height, hash, tree, added > 0);
+        let (hash, is_changed) = append_block(db, tree, height, &leaves)?;
+        on_added(height, hash, tree, is_changed);
     }
     Ok(())
+}
+
+/// Adds the `leaves` of the stored block at `height` to `tree`. Returns the hash of the block, and whether
+/// it added a note. After an error, the tree is unchanged.
+pub(super) fn append_block<P: RecoveryPool, const DEPTH: u8>(
+    db: &ZakuraDb,
+    tree: &mut RecoveryTree<P, DEPTH>,
+    height: Height,
+    leaves: &[P::Leaf],
+) -> Result<(block::Hash, bool), RecoveryTreeBlockError> {
+    // Look this up first, because an error must not leave the notes of this block in the tree.
+    let hash = db
+        .try_hash(height)
+        .map_err(|source| RecoveryTreeBlockError::UnreadableHash { height, source })?
+        .ok_or(RecoveryTreeBlockError::MissingHash(height))?;
+    let added = tree
+        .append(leaves)
+        .map_err(|source| RecoveryTreeBlockError::Append {
+            pool: P::POOL,
+            height,
+            source,
+        })?;
+    Ok((hash, added > 0))
 }
 
 /// Returns the transactions of each block in `heights`, in chain order.
@@ -143,6 +155,17 @@ pub(super) fn stored_blocks(
     })
 }
 
+/// Each stored row must contain exactly one transaction.
+pub(super) fn decode_transaction(mut bytes: &[u8]) -> Result<Transaction, SerializationError> {
+    let transaction = Transaction::zcash_deserialize_from_slice(&mut bytes)?;
+    if !bytes.is_empty() {
+        return Err(SerializationError::Parse(
+            "trailing bytes after a stored transaction",
+        ));
+    }
+    Ok(transaction)
+}
+
 /// Returns every transaction of the block at `height`. They are the next ones in `stored`.
 fn block_transactions(
     db: &ZakuraDb,
@@ -159,15 +182,8 @@ fn block_transactions(
         let Some(Ok((_, raw))) = stored.next_if(is_next) else {
             break;
         };
-        let mut bytes = raw.raw_bytes().as_slice();
-        let transaction = Transaction::zcash_deserialize_from_slice(&mut bytes)
+        let transaction = decode_transaction(raw.raw_bytes())
             .map_err(|source| RecoveryTreeBlockError::Undecodable { height, source })?;
-        if !bytes.is_empty() {
-            return Err(RecoveryTreeBlockError::Undecodable {
-                height,
-                source: SerializationError::Parse("trailing bytes after a stored transaction"),
-            });
-        }
         transactions.push(transaction);
     }
 
@@ -184,7 +200,7 @@ fn block_transactions(
 ///
 /// The database keeps the hash of every transaction when it prunes the transaction or moves it to
 /// a static file. So one lookup, for the hash after the last transaction that was read, is enough.
-fn is_whole_block(
+pub(super) fn is_whole_block(
     db: &ZakuraDb,
     height: Height,
     read: usize,

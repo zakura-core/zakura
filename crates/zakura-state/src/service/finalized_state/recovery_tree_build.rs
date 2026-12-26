@@ -26,6 +26,7 @@ use zakura_chain::{
 
 use crate::service::finalized_state::{
     recovery_tree_blocks::{last_block, recovery_tree_blocks_until_freeze},
+    recovery_tree_replay::replay_blocks,
     recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
     zakura_db::block::StoredRowError,
     ZakuraDb,
@@ -268,7 +269,7 @@ pub struct RecoveryTreeReport {
     pub notes_checked: bool,
     /// The number of notes that this run added.
     pub notes_added: u64,
-    /// The time that this run spent reading and hashing the notes of already decoded blocks.
+    /// The time that this run spent adding the notes of already decoded blocks to the tree.
     pub hashing_time: Duration,
 }
 
@@ -412,20 +413,18 @@ impl<P: RecoveryPool, const DEPTH: u8> PoolBuild<P, DEPTH> {
         Ok(())
     }
 
-    /// Adds the notes that `transaction`, in the block at `height`, creates in this pool, unless the
-    /// block does not belong in the tree. Records the roots of the sections that they fill, if there
-    /// is a `section_level`.
+    /// Adds `leaves` from the block at `height`, unless it does not belong
+    /// in the tree. Records completed section roots when a section level is set.
     fn append(
         &mut self,
         height: Height,
-        transaction: &Transaction,
+        leaves: &[P::Leaf],
         section_level: Option<RecoverySectionLevel>,
     ) -> Result<(), RecoveryTreeBlockError> {
         if !self.blocks.contains(&height) {
             return Ok(());
         }
         let start = Instant::now();
-        let leaves: Vec<_> = P::leaves(transaction).collect();
 
         // Split after the followed note, so that the tree ends with it when its path starts.
         let followed = match self.witness {
@@ -731,25 +730,43 @@ impl RecoveryTreeBuilder {
     pub fn build_to(mut self, height: Height) -> Result<Self, RecoveryTreeBuildError> {
         self.check_target(height)?;
 
-        // The iterator borrows the database while the trees change.
+        // The replay borrows the database while the trees change.
         let db = self.db.clone();
-        for block in stored_blocks(&db, self.next_height..Height(height.0 + 1)) {
-            let (height, transactions) = block?;
-            for transaction in &transactions {
-                if let Some(sapling) = &mut self.sapling {
-                    sapling.append(height, transaction, self.section_level)?;
-                }
-                if let Some(orchard) = &mut self.orchard {
-                    orchard.append(height, transaction, self.section_level)?;
-                }
-                if let Some(ironwood) = &mut self.ironwood {
-                    ironwood.append(height, transaction, self.section_level)?;
-                }
+        let end = Height(height.0 + 1);
+        let pools = self.pools();
+        let extract = |leaves: &mut RecoveryLeaves, tx: &Transaction| {
+            if pools.contains(&ShieldedPool::Sapling) {
+                leaves.sapling.extend(Sapling::leaves(tx));
             }
-            self.next_height = Height(height.0 + 1);
-        }
-
+            if pools.contains(&ShieldedPool::Orchard) {
+                leaves.orchard.extend(Orchard::leaves(tx));
+            }
+            if pools.contains(&ShieldedPool::Ironwood) {
+                leaves.ironwood.extend(Ironwood::leaves(tx));
+            }
+        };
+        replay_blocks(&db, self.next_height..end, extract, |height, leaves| {
+            self.append_block(height, leaves)
+        })?;
         Ok(self)
+    }
+
+    fn append_block(
+        &mut self,
+        height: Height,
+        leaves: RecoveryLeaves,
+    ) -> Result<(), RecoveryTreeBlockError> {
+        if let Some(sapling) = &mut self.sapling {
+            sapling.append(height, &leaves.sapling, self.section_level)?;
+        }
+        if let Some(orchard) = &mut self.orchard {
+            orchard.append(height, &leaves.orchard, self.section_level)?;
+        }
+        if let Some(ironwood) = &mut self.ironwood {
+            ironwood.append(height, &leaves.ironwood, self.section_level)?;
+        }
+        self.next_height = Height(height.0 + 1);
+        Ok(())
     }
 
     /// Adds every block up to and including `height`, and calls `save` after every `interval`
@@ -852,6 +869,14 @@ impl RecoveryTreeBuilder {
             .or_else(|| self.orchard.as_ref().and_then(PoolBuild::path_report))
             .or_else(|| self.ironwood.as_ref().and_then(PoolBuild::path_report))
     }
+}
+
+/// Notes created by one block, in transaction order within each pool.
+#[derive(Default)]
+struct RecoveryLeaves {
+    sapling: Vec<<Sapling as RecoveryPool>::Leaf>,
+    orchard: Vec<<Orchard as RecoveryPool>::Leaf>,
+    ironwood: Vec<<Ironwood as RecoveryPool>::Leaf>,
 }
 
 /// Returns the first height at which one of `pools` can have a note, or `None` if none of them

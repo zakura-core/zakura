@@ -2,8 +2,9 @@
 //!
 //! This only runs with [`Config::recompute_recovery_trees`](crate::Config). Each tree has its own
 //! thread, which waits until the node has the block of the hardcoded value. Then it adds every block from
-//! the first one of the pool to that one. It never touches the tree that the node stores for its own
-//! use. Every write adds whole blocks and records the last of them, so a restart continues from there.
+//! the first one of the pool to that one. Other threads read and decode the blocks for it. It never
+//! touches the tree that the node stores for its own use. Every write adds whole blocks and records the
+//! last of them, so a restart continues from there.
 //!
 //! The finished tree stays in the database. Whoever uses a hardcoded value compares it with that
 //! tree first, see [`ZakuraDb::check_recomputed_recovery_root`]. So a wrong value stays unused after
@@ -26,13 +27,15 @@ use zakura_chain::{
     recovery_tree::{
         Ironwood, Orchard, RecoveryPool, RecoveryTree, Sapling, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
     },
+    transaction::Transaction,
 };
 
 use crate::{
     service::finalized_state::{
         disk_db::DiskWriteBatch,
         disk_format::shielded::{RecoveryTreeTip, RecoveryTreeWithTip},
-        recovery_tree_stored_blocks::append_stored_blocks,
+        recovery_tree_replay::replay_blocks,
+        recovery_tree_stored_blocks::append_block,
         zakura_db::recovery_tree::hardcoded::{decode_frontier, HardcodedRecoveryTreeError},
         ZakuraDb,
     },
@@ -70,7 +73,10 @@ impl RecomputeThreads {
     }
 
     /// Starts the thread for one tree, if there is a value to check.
-    fn start_tree<P: RecoveryPool, const DEPTH: u8>(&mut self, db: &ZakuraDb) {
+    fn start_tree<P: RecoveryPool, const DEPTH: u8>(&mut self, db: &ZakuraDb)
+    where
+        P::Leaf: Send,
+    {
         let Some(recompute) = Recompute::<P, DEPTH>::new(db) else {
             tracing::info!(
                 pool = %P::POOL,
@@ -126,7 +132,10 @@ pub(super) struct Recompute<P, const DEPTH: u8> {
     pool: PhantomData<P>,
 }
 
-impl<P: RecoveryPool, const DEPTH: u8> Recompute<P, DEPTH> {
+impl<P: RecoveryPool, const DEPTH: u8> Recompute<P, DEPTH>
+where
+    P::Leaf: Send,
+{
     /// Returns the work for `db`, or `None` if its network has no hardcoded value for the pool.
     pub(super) fn new(db: &ZakuraDb) -> Option<Self> {
         let network = db.network();
@@ -241,18 +250,16 @@ impl<P: RecoveryPool, const DEPTH: u8> Recompute<P, DEPTH> {
         let end = Height(start.0.saturating_add(BLOCKS_PER_WRITE)).min(self.blocks.end);
 
         let mut tip = None;
-        let result = append_stored_blocks(
-            &self.db,
-            &mut tree,
-            start..end,
-            |height, hash, _tree, _is_changed| {
-                tip = Some(RecoveryTreeTip {
-                    height,
-                    hash,
-                    frontier: None,
-                });
-            },
-        );
+        let leaves = |block: &mut Vec<P::Leaf>, tx: &Transaction| block.extend(P::leaves(tx));
+        let result = replay_blocks(&self.db, start..end, leaves, |height, leaves| {
+            let (hash, _is_changed) = append_block(&self.db, &mut tree, height, &leaves)?;
+            tip = Some(RecoveryTreeTip {
+                height,
+                hash,
+                frontier: None,
+            });
+            Ok(())
+        });
 
         // If a block can't be added, keep the blocks before it.
         let mut next = start;

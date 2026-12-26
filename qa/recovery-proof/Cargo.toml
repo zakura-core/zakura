@@ -7,7 +7,11 @@ version = "0.0.0"
 publish = false
 edition = "2021"
 
+[features]
+live-services = ["dep:reqwest"]
+
 [dependencies]
+reqwest = { version = "0.12", optional = true, default-features = false }
 zakura = { path = "../../crates/zakurad" }
 
 # The node uses this on Linux.
@@ -31,10 +35,10 @@ zakura-state = { path = "../../crates/zakura-state" }
 # What a wallet uses to rebuild the paths of its notes, or to get them with private queries, and what a
 # server uses to publish them for that. They share no tree code with the node or with Common. All of these
 # must have the same `rev`.
-zakura-recovery-tree = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9" }
-zakura-pir-client = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9", features = ["recovery-witness"] }
-zakura-pir-publisher = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9", features = ["recovery-witness"] }
-zakura-pir-query-server = { git = "https://github.com/zakura-core/wallet-libraries", rev = "696ef2addb0427f78cd430cadf46f34bba813af9", features = ["recovery-witness"] }
+zakura-recovery-tree = { git = "https://github.com/zakura-core/wallet-libraries", rev = "a97ebae6e0aa008e24388d8720f7c2b13145bffd" }
+zakura-pir-client = { git = "https://github.com/zakura-core/wallet-libraries", rev = "a97ebae6e0aa008e24388d8720f7c2b13145bffd", features = ["recovery-witness"] }
+zakura-pir-publisher = { git = "https://github.com/zakura-core/wallet-libraries", rev = "a97ebae6e0aa008e24388d8720f7c2b13145bffd", features = ["recovery-witness"] }
+zakura-pir-query-server = { git = "https://github.com/zakura-core/wallet-libraries", rev = "a97ebae6e0aa008e24388d8720f7c2b13145bffd", features = ["recovery-witness"] }
 
 # The node uses the published crates of Common, and the wallet in the test uses this commit. They only
 # exchange bytes. All of these must have the same `rev`.

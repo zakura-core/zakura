@@ -739,3 +739,7 @@ impl Drop for RunningNode {
         let _ = self.process.wait();
     }
 }
+
+#[cfg(feature = "live-services")]
+#[path = "regtest/live.rs"]
+mod live;

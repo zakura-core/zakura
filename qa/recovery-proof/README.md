@@ -50,3 +50,38 @@ tests. To use another commit of Common, change the `rev` of all its crates in `C
 
 Nothing keeps `Cargo.lock` current when the node's dependencies change, so it can lag behind. `--locked` then
 fails. Run `cargo test` without it to update what changed, and commit the new `Cargo.lock`.
+
+### Check the live compact and private services
+
+Run this from the standalone QA workspace. Build the two service repositories
+separately. Set `ZTREAMER_REPO` to the Ztreamer checkout and `ZTREAMERD`
+to its executable. Set `WALLET_PIR_REPO` to the wallet-pir checkout and
+`WALLET_PIR_BIN` to the directory containing both `pir-publisher` and
+`pir-query-server` built with the `recovery-witness` feature. All four
+paths and the path in `RECOVERY_SCAN` (the wallet-libraries SQLite
+driver built from the wallet-libraries workspace as shown below)
+must be absolute. Install Python 3, grpcurl and OpenSSL with support
+for the req command's -addext option.
+
+In wallet-libraries, build the scanner and set its path in the test environment.
+
+```sh
+cargo build --locked -p zakura-pir-client --example recovery_wallet --features recovery-witness-wallet,sqlite,testing,lightwalletd
+export RECOVERY_SCAN="$PWD/target/debug/examples/recovery_wallet"
+```
+
+In the standalone QA workspace, run the live test.
+
+```sh
+cargo test --locked --features live-services --test regtest -- --exact live::live_services_agree
+```
+
+The test mines a private Regtest chain, compares the hashes and Ironwood
+actions returned over gRPC with each block, and retrieves an old note's
+group through the query server. The publisher and query server exchange
+data over a local TLS fixture. The node supplies the independent root.
+The wallet scans all 258 rewards, switches from compact recovery to PIR and
+then repeats in reverse order with fresh databases. It reopens SQLite after
+each update and compares every path with a separate restore from the same
+public seed. Missing services fail the test. This is a check of the data sources and
+does not establish that a recovery spend can be mined.

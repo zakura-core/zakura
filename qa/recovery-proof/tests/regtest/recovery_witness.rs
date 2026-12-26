@@ -6,7 +6,7 @@
 //! queries hide which row the wallet wants. What the server can learn from them is in
 //! `docs/recovery-witness-pir.md` of wallet-libraries, at the commit in `Cargo.toml`.
 
-use zakura_pir_client::recovery_witness::{Client, Head, Plan, LAYOUT};
+use zakura_pir_client::recovery_witness::{CheckedHead, Client, Head, LAYOUT};
 use zakura_pir_publisher::recovery_witness::NoteTree;
 use zakura_pir_query_server::recovery_witness::server::Server;
 use zakura_recovery_tree::{LowerSiblings, MerklePath, Pool};
@@ -36,7 +36,11 @@ async fn privately_fetched_paths_recover_notes() {
     let server = server.expect("a group is full");
 
     // The wallet only uses a head that fits the tree of a block it scanned.
-    let head = checked_head(&node, &head_bytes, first_anchor).await;
+    let published =
+        Head::parse(&head_bytes, NETWORK, Pool::Ironwood, LAYOUT).expect("the head is readable");
+    let head = published
+        .check(&trusted_tree(&node, first_anchor).await)
+        .expect("the head matches the node");
     let notes = wallet.notes(&node).await;
     let old = LocatedNote::find(&notes, &chain, Height(100));
     let new = LocatedNote::find(&notes, &chain, first_anchor);
@@ -66,7 +70,11 @@ async fn privately_fetched_paths_recover_notes() {
     let chain = compact_blocks(&node).await;
     let (head_bytes, server) = publish(&chain);
     let server = server.expect("two groups are full");
-    let head = checked_head(&node, &head_bytes, second_anchor).await;
+    let published =
+        Head::parse(&head_bytes, NETWORK, Pool::Ironwood, LAYOUT).expect("the head is readable");
+    let head = published
+        .check(&trusted_tree(&node, second_anchor).await)
+        .expect("the head matches the node");
     assert_eq!(head.table_groups(), 2);
     assert_eq!(
         head.needs_row(old.position, &old.leaf, Some(&old_stored)),
@@ -121,19 +129,18 @@ async fn mine(node: &RunningNode, blocks: u32) {
 
 /// Fetches the row of the group of `note` from `server` with encrypted queries, as a wallet does, and
 /// returns the lower siblings of the note in it.
-fn fetch_row(head: &Head, server: &Server, note: &LocatedNote) -> LowerSiblings {
+fn fetch_row(head: &CheckedHead<'_>, server: &Server, note: &LocatedNote) -> LowerSiblings {
     let client = Client::open(head, NETWORK, &server.session_file())
         .expect("the table is the one the head names");
     let group = LAYOUT.group_of(note.position);
-    let batch = Plan::new(&client, [group])
-        .and_then(|plan| plan.prepare(&client))
-        .expect("the table has the group");
+    let batch = client.prepare([group]).expect("the table has the group");
     let responses: Vec<Vec<u8>> = batch
         .bodies()
         .map(|query| server.respond(query).expect("the query is for this table"))
         .collect();
     let rows = batch.finish(&responses).expect("the server answered");
-    head.check_row(note.position, &note.leaf, &rows[&group])
+    rows[&group]
+        .siblings(note.position, &note.leaf)
         .expect("the row has the note, and fits the head")
 }
 
@@ -162,17 +169,13 @@ fn publish(chain: &[CompactBlock]) -> (Vec<u8>, Option<Server>) {
     (head, server)
 }
 
-/// Reads the head that the server published, and checks it against the tree of the node at `height`.
-async fn checked_head(node: &RunningNode, bytes: &[u8], height: Height) -> Head {
-    let head = Head::parse(bytes, NETWORK, Pool::Ironwood, LAYOUT).expect("the head is readable");
-    head.check(&trusted_tree(node, height).await)
-        .expect("the head has the tree of the node");
-    head
-}
-
 /// Returns the path of `note` under `head`, and checks that it leads from the note's leaf to the root of
 /// the head. A note in a full group needs the `stored` siblings from its row.
-fn head_path(head: &Head, note: &LocatedNote, stored: Option<&LowerSiblings>) -> MerklePath {
+fn head_path(
+    head: &CheckedHead<'_>,
+    note: &LocatedNote,
+    stored: Option<&LowerSiblings>,
+) -> MerklePath {
     let path = head
         .path(note.position, &note.leaf, stored)
         .expect("the head and the stored siblings give the path");

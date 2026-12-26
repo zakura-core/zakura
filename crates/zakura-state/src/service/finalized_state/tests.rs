@@ -18,6 +18,7 @@ mod nsm_value_balance;
 mod pq_coins;
 mod pq_key_index;
 mod prop;
+mod recovery_spend;
 mod recovery_tree;
 mod recovery_tree_build;
 mod recovery_tree_chains;

@@ -31,6 +31,7 @@ use crate::service::non_finalized_state::Chain;
 pub(crate) mod anchors;
 pub(crate) mod difficulty;
 pub(crate) mod nullifier;
+pub(crate) mod recovery;
 pub(crate) mod utxo;
 
 #[cfg(feature = "internal-bench")]

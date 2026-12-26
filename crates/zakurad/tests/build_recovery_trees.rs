@@ -666,6 +666,25 @@ fn refuses_a_bad_section_roots_path_before_the_build() {
             .expect("the owner can change the permissions");
     }
 
+    // The command replaces what is at the path, so anything but an ordinary file there would be lost.
+    #[cfg(unix)]
+    {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        symlink(in_dir("file"), in_dir("link")).expect("the directory is writable");
+        symlink(in_dir("nowhere"), in_dir("dangling")).expect("the directory is writable");
+        let _socket = UnixListener::bind(in_dir("socket")).expect("the directory is writable");
+        for name in ["link", "dangling", "socket"] {
+            let error = fixture.fail(&["--section-roots", path_text(&in_dir(name))]);
+            assert!(error.contains("needs an ordinary file"), "{name}: {error}");
+            assert!(!error.contains("added blocks"), "{name}: {error}");
+            let found = std::fs::symlink_metadata(in_dir(name)).expect("the path is left alone");
+            assert!(!found.is_file(), "{name} was replaced by a file");
+        }
+        assert_eq!(read(&in_dir("file")), b"a file");
+        assert!(!in_dir("nowhere").exists());
+    }
+
     // The check leaves nothing behind when the build is refused for another reason.
     let roots = in_dir("roots.bin");
     fixture.fail(&["--section-roots", path_text(&roots), "--to", "1000"]);

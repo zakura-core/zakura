@@ -19,7 +19,8 @@ pub(super) struct SectionRootsTarget {
 }
 
 impl SectionRootsTarget {
-    /// Checks that a file can be created at `path`, and that it is not the `snapshot` file.
+    /// Checks that a file can be created at `path`, that nothing but an ordinary file is there now,
+    /// and that it is not the `snapshot` file.
     ///
     /// This creates the directory if there is none, like the write at the end does. It leaves nothing
     /// else behind.
@@ -30,6 +31,12 @@ impl SectionRootsTarget {
         }
         // A bare file name has an empty parent, which can't be created as a directory.
         let path = std::path::absolute(path).wrap_err("the --section-roots path is invalid")?;
+        // The write replaces what is at the path, and not what a link there leads to.
+        if fs::symlink_metadata(&path).is_ok_and(|found| !found.is_file()) {
+            return Err(eyre!(
+                "--section-roots needs an ordinary file, not a link, a pipe or a device"
+            ));
+        }
 
         let (permissions, is_snapshot) =
             probe(&path, snapshot).wrap_err("can't create the --section-roots file")?;

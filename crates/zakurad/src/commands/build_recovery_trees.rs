@@ -78,7 +78,8 @@ pub struct BuildRecoveryTreesCmd {
     )]
     save_every: NonZeroU32,
 
-    /// The file to write the root of every section of 65,536 notes to, for wallets. A snapshot that was
+    /// The file to write the root of every section of 65,536 notes to, for wallets. It replaces an
+    /// ordinary file at that path, and refuses a link, a pipe or a device there. A snapshot that was
     /// made without this option can't be continued with it.
     #[clap(
         long,

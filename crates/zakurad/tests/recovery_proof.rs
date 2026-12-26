@@ -74,6 +74,8 @@ use zakurad::config::ZakuradConfig;
 mod recovery_witness;
 #[path = "recovery_proof/section_roots.rs"]
 mod section_roots;
+#[path = "recovery_proof/snapshot.rs"]
+mod snapshot;
 
 /// The digest of the transaction that the proofs are part of. There is no transaction format yet.
 const SIGHASH: [u8; 32] = [0x5a; 32];

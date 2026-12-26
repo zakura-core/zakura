@@ -2,6 +2,10 @@
 
 use std::{error::Error, iter, num::NonZeroU32, sync::Arc};
 
+use proptest::{
+    strategy::{Strategy, ValueTree},
+    test_runner::TestRunner,
+};
 use tempfile::TempDir;
 
 use zakura_chain::{
@@ -36,7 +40,7 @@ use crate::{
     service::finalized_state::{
         disk_db::WriteDisk,
         recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
-        vct_fast_sync_fixture::{generate_valid_commitment_chain, VctFastSyncedChain},
+        vct_fast_sync_fixture::{valid_commitment_chain_strategy, VctFastSyncedChain},
         zakura_db::block::{StoredRowError, StoredTransactionsError},
         DiskWriteBatch, FinalizedState, RawBytes, RecoveryPathReport, RecoveryTreeBuildError,
         RecoveryTreeBuilder, RecoveryTreeOmission, RecoveryTreeReport, RecoveryTreeSnapshot,
@@ -89,7 +93,20 @@ impl Fixture {
             blocks: Vec::new(),
         };
 
-        for block in generate_valid_commitment_chain(network, blocks_without_notes) {
+        // The empty-tree tests need an active Orchard block before the first note.
+        let activation = all_pools_activation_heights()
+            .nu5
+            .expect("Orchard activates");
+        let blocks = valid_commitment_chain_strategy(network, blocks_without_notes)
+            .prop_filter("Orchard starts without notes", move |blocks| {
+                blocks
+                    .get(index(Height(activation)))
+                    .is_none_or(|block| block.orchard_note_commitments().next().is_none())
+            })
+            .new_tree(&mut TestRunner::deterministic())
+            .expect("the fixture chain starts with an empty Orchard tree")
+            .current();
+        for block in blocks {
             fixture.commit(block);
         }
         // The generated transactions have no Ironwood notes, so add blocks that do. They all have an
@@ -967,17 +984,22 @@ fn unreadable_transactions_stop_the_build() {
     let dir = TempDir::new().expect("a temporary directory can be created");
     let (config, primary) = unchecked_db_in(&dir);
     write_files_of(&primary, "tx_by_loc");
+    // Reopen after compaction so reads cannot use blocks cached before the damage.
+    drop(primary);
+    let primary = open_unchecked_db(&config, &all_pools_network());
     let (_read_state, secondary, _non_finalized) =
         crate::init_read_only(config, &all_pools_network())
             .expect("a secondary opens next to the node");
     damage_files_of(&primary, "tx_by_loc");
 
+    // The damaged prefix contains the first transaction. Later heights can fall
+    // outside that prefix depending on the generated transaction sizes.
     for db in [primary, secondary] {
-        let mut blocks = stored_blocks(&db, Height(3)..Height(6));
+        let mut blocks = stored_blocks(&db, Height(0)..Height(6));
         let Some(Err(RecoveryTreeBlockError::Unreadable { height, source })) = blocks.next() else {
             panic!("the first block can't be read");
         };
-        assert_eq!(height, Height(3));
+        assert_eq!(height, Height(0));
         assert!(matches!(source, StoredTransactionsError::Database(_)));
         assert!(blocks.next().is_none());
     }

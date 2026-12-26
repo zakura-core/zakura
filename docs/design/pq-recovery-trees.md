@@ -359,7 +359,12 @@ recovery is never active. The state refuses an anchor that is not valid, a note 
 proof that spends the same note twice. If the node lacks a root that the anchor could be, it says so and does
 not call the anchor wrong. For Sapling, that is the case while the node has no hardcoded root that it can use
 (section 5.2). A tree without notes has no root, so no anchor is right for it. Verifying the proof itself is
-up to the caller.
+up to the caller. The [Regtest integration test](../../crates/zakurad/tests/recovery_proof.rs) checks both
+with real Ironwood proofs. Run it with optimizations so proof generation finishes within the timeout.
+
+```sh
+cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof
+```
 
 If a competing fork becomes final during a read, the tree lookup discards the losing fork and checks
 that the returned block matches the requested hash. The spend check verifies after reading the nullifiers

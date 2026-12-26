@@ -133,6 +133,13 @@ max_level_info = ["tracing/max_level_info"]
 max_level_debug = ["tracing/max_level_debug"]
 
 # Testing features that activate extra dependencies
+# Opt in to the expensive Regtest proof. Use --release for proof generation.
+recovery-proof-test = [
+    "orchard/recovery-circuit",
+    "sapling-crypto/test-dependencies",
+    "zcash_protocol/local-consensus",
+]
+
 proptest-impl = [
     "proptest",
     "proptest-derive",
@@ -323,3 +330,7 @@ required-features = ["mempool-bench"]
 [[test]]
 name = "build_recovery_trees"
 required-features = ["debug-commands"]
+
+[[test]]
+name = "recovery_proof"
+required-features = ["recovery-proof-test"]

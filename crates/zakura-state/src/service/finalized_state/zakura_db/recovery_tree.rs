@@ -418,7 +418,10 @@ impl ZakuraDb {
             return Ok(None);
         };
 
-        let anchors = self.db.cf_handle(IRONWOOD_RECOVERY_ANCHORS).unwrap();
+        let anchors = self
+            .db
+            .cf_handle(IRONWOOD_RECOVERY_ANCHORS)
+            .expect("the anchors column family was created with the Ironwood recovery tree");
         let row: Option<RawBytes> = self.db.zs_try_get(&anchors, anchor)?;
         let Some(row) = row else {
             return Ok(None);
@@ -433,7 +436,7 @@ impl ZakuraDb {
     /// Returns the final root of the Sapling recovery tree, or `None` if this release has none, if its
     /// block is not final yet, or if this node found out that it is wrong, or can't check it.
     ///
-    /// The first time that it can't be used, this logs the reason.
+    /// Each kind of failure is logged once, but every read checks the root again.
     pub(crate) fn sapling_recovery_root(&self) -> Option<RecoveryRoot> {
         let pool = ShieldedPool::Sapling;
         let root = *self.network().recovery_trees().root(pool)?;
@@ -448,8 +451,13 @@ impl ZakuraDb {
                 self.check_recomputed_recovery_root::<Sapling, CLOSED_POOL_DEPTH>(&root)
             });
         if let Err(error) = &checked {
-            if !self.is_recovery_tree_stopped(pool) {
-                self.stop_recovery_tree(pool, error);
+            let first = self
+                .logged_sapling_errors
+                .lock()
+                .expect("only error kinds are inserted while holding the lock")
+                .insert(std::mem::discriminant(error));
+            if first {
+                tracing::error!(%error, "the hardcoded Sapling recovery root is unavailable");
             }
         }
         checked.is_ok().then_some(root)

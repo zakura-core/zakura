@@ -690,23 +690,24 @@ fn a_damaged_recompute_starts_again() {
 fn a_node_warns_about_a_damaged_recompute() {
     let _init_guard = zakura_test::init();
     let blocks = chain_past_recovery_activation().blocks;
-    let network = network(&wrong_values(&blocks));
+    let values = wrong_values(&blocks);
+    let all = network(&values);
     let dir = TempDir::new().expect("a temporary directory is created");
     let config = config_at(dir.path());
-    let warnings = || {
-        let (state, warnings) = logged(Level::WARN, || open(&config, &network));
+    let warnings = |network: &Network| {
+        let (state, warnings) = logged(Level::WARN, || open(&config, network));
         let count = warnings
             .iter()
             .filter(|warning| warning.contains("the recomputed recovery tree is damaged"))
             .count();
         (state, count)
     };
-    let mut state = open(&config, &network);
+    let mut state = open(&config, &all);
     commit(&mut state, &blocks);
     assert_all_differ(&state.db);
     drop(state);
 
-    let (state, count) = warnings();
+    let (state, count) = warnings(&all);
     assert_eq!(count, 0);
     for (key, _tree) in state
         .db
@@ -717,7 +718,15 @@ fn a_node_warns_about_a_damaged_recompute() {
     }
     drop(state);
 
-    let (_state, count) = warnings();
+    // A release only needs the results for the values it ships.
+    assert_eq!(warnings(&network(&HardcodedRecoveryTrees::NONE)).1, 0);
+    let sapling_only = HardcodedRecoveryTrees {
+        sapling: values.sapling,
+        ..HardcodedRecoveryTrees::NONE
+    };
+    assert_eq!(warnings(&network(&sapling_only)).1, 1);
+
+    let (_state, count) = warnings(&all);
     assert_eq!(count, 3, "one for each pool");
 }
 

@@ -20,8 +20,9 @@ use zakura_chain::{
     parameters::{
         testnet::{self, Parameters},
         Network::*,
-        NetworkKind,
+        NetworkKind, RecoveryRoot,
     },
+    recovery_tree::{IronwoodRecoveryTree, OrchardRecoveryTree},
     serialization::{DateTime32, ZcashDeserializeInto, ZcashSerialize},
     transaction::{zip317, VerifiedUnminedTx},
     work::difficulty::{CompactDifficulty, ExpandedDifficulty, ParameterDifficulty, U256},
@@ -2107,6 +2108,246 @@ async fn assert_pruned_node_serves_archive_treestates(
     assert!(pruned_rpc_tx_queue.now_or_never().is_none());
 
     treestates
+}
+
+/// Calls `z_getrecoverytreestate` for the block at height 7, on a node whose state answers with
+/// `trees`.
+async fn recovery_treestate(
+    trees: Option<zakura_state::RecoveryTreeState>,
+) -> Result<GetRecoveryTreestateResponse> {
+    recovery_treestate_of("7", Some((Height(7), trees))).await
+}
+
+/// Calls `z_getrecoverytreestate` on a node whose best block is at height 9.
+///
+/// `read` is the height that the RPC has to ask the state for, and what the state answers. It is
+/// `None` if the RPC must not ask the state.
+async fn recovery_treestate_of(
+    hash_or_height: &str,
+    read: Option<(Height, Option<zakura_state::RecoveryTreeState>)>,
+) -> Result<GetRecoveryTreestateResponse> {
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let (tip, tip_sender) = MockChainTip::new();
+    tip_sender.send_best_tip_height(Height(9));
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool, 1),
+        Buffer::new(state, 1),
+        Buffer::new(read_state.clone(), 1),
+        tip,
+        rx,
+    );
+
+    let hash_or_height = hash_or_height.to_string();
+    let response = tokio::spawn(async move { rpc.z_get_recovery_treestate(hash_or_height).await });
+    if let Some((height, trees)) = read {
+        read_state
+            .expect_request(ReadRequest::RecoveryTreeState(height.into()))
+            .await
+            .respond(ReadResponse::RecoveryTreeState(trees));
+    } else {
+        read_state.expect_no_requests().await;
+    }
+    response.await.expect("the request does not panic")
+}
+
+/// A final Sapling root whose bytes are different in reverse order.
+fn sapling_recovery_root() -> RecoveryRoot {
+    let mut root = [6; 32];
+    root[0] = 1;
+    RecoveryRoot {
+        height: Height(5),
+        hash: block::Hash([5; 32]),
+        notes: 2,
+        root: Some(root),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_z_get_recovery_treestate_returns_the_trees_that_the_node_has() {
+    let _init_guard = zakura_test::init();
+
+    let mut orchard = OrchardRecoveryTree::default();
+    orchard.append(&[[1; 148]]).expect("the tree has room");
+    let mut ironwood = IronwoodRecoveryTree::default();
+    ironwood
+        .append(&[[1; 64], [2; 64], [3; 64]])
+        .expect("the tree has room");
+    // Block hashes are shown with their bytes in reverse order.
+    let mut hash = [7; 32];
+    hash[0] = 1;
+    let trees = zakura_state::RecoveryTreeState {
+        hash: block::Hash(hash),
+        height: Height(7),
+        sapling: Some(sapling_recovery_root()),
+        orchard: Some(orchard.clone()),
+        ironwood: Some(ironwood.clone()),
+    };
+
+    let response = recovery_treestate(Some(trees))
+        .await
+        .expect("there are trees");
+    let root = |root: Option<[u8; 32]>| hex::encode(root.expect("the tree has notes"));
+    assert_eq!(
+        serde_json::to_value(response).expect("the response is valid JSON"),
+        serde_json::json!({
+            "hash": "07".repeat(31) + "01",
+            "height": 7,
+            "sapling": {
+                "root": "01".to_string() + &"06".repeat(31),
+                "size": 2,
+            },
+            "orchard": {
+                "root": root(orchard.root().map(|root| root.to_bytes())),
+                "size": 1,
+                "frontier": hex::encode(orchard.to_bytes()),
+            },
+            "ironwood": {
+                "root": root(ironwood.root().map(|root| root.to_bytes())),
+                "size": 3,
+                "frontier": hex::encode(ironwood.to_bytes()),
+            },
+        })
+    );
+}
+
+/// A tree without notes has no root, but a wallet can still start from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_z_get_recovery_treestate_leaves_out_the_root_of_an_empty_tree() {
+    let _init_guard = zakura_test::init();
+
+    let response = recovery_treestate(Some(zakura_state::RecoveryTreeState {
+        hash: block::Hash([7; 32]),
+        height: Height(7),
+        sapling: Some(RecoveryRoot {
+            notes: 0,
+            root: None,
+            ..sapling_recovery_root()
+        }),
+        orchard: None,
+        ironwood: Some(IronwoodRecoveryTree::default()),
+    }))
+    .await
+    .expect("there are trees");
+    assert_eq!(
+        serde_json::to_value(response).expect("the response is valid JSON"),
+        serde_json::json!({
+            "hash": "07".repeat(32),
+            "height": 7,
+            "sapling": { "size": 0 },
+            "ironwood": { "size": 0, "frontier": "00".repeat(8) },
+        })
+    );
+}
+
+/// A pool that the node has nothing for is left out. Without a hardcoded Sapling root and before recovery
+/// activates, a node only has the Ironwood tree. With such a root and without `state.recovery_trees`, it
+/// only has that root.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_z_get_recovery_treestate_leaves_out_missing_pools() {
+    let _init_guard = zakura_test::init();
+
+    let none = zakura_state::RecoveryTreeState {
+        hash: block::Hash([7; 32]),
+        height: Height(7),
+        sapling: None,
+        orchard: None,
+        ironwood: None,
+    };
+    let mut ironwood = IronwoodRecoveryTree::default();
+    ironwood.append(&[[1; 64]]).expect("the tree has room");
+    let ironwood_root = ironwood.root().expect("the tree has a note").to_bytes();
+    let only_ironwood = zakura_state::RecoveryTreeState {
+        ironwood: Some(ironwood.clone()),
+        ..none.clone()
+    };
+    let only_sapling = zakura_state::RecoveryTreeState {
+        sapling: Some(sapling_recovery_root()),
+        ..none
+    };
+
+    for (trees, pool, expected) in [
+        (
+            only_ironwood,
+            "ironwood",
+            serde_json::json!({
+                "root": hex::encode(ironwood_root),
+                "size": 1,
+                "frontier": hex::encode(ironwood.to_bytes()),
+            }),
+        ),
+        (
+            only_sapling,
+            "sapling",
+            serde_json::json!({
+                "root": "01".to_string() + &"06".repeat(31),
+                "size": 2,
+            }),
+        ),
+    ] {
+        let response = recovery_treestate(Some(trees))
+            .await
+            .expect("one pool is enough");
+        assert_eq!(
+            serde_json::to_value(response).expect("the response is valid JSON"),
+            serde_json::json!({
+                "hash": "07".repeat(32),
+                "height": 7,
+                pool: expected,
+            })
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_z_get_recovery_treestate_reads_its_argument() {
+    let _init_guard = zakura_test::init();
+
+    // A negative height counts back from the best block, which is -1.
+    for (argument, height) in [("7", Height(7)), ("-1", Height(9)), ("-3", Height(7))] {
+        recovery_treestate_of(argument, Some((height, None)))
+            .await
+            .expect_err("the state does not have the block");
+    }
+
+    for argument in ["", "tip", "-11"] {
+        let error = recovery_treestate_of(argument, None)
+            .await
+            .expect_err("this is not a block");
+        assert_eq!(error.code(), ErrorCode::ServerError(-8).code());
+        assert!(error.message().contains("parse error"), "{argument}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_z_get_recovery_treestate_says_why_there_are_no_trees() {
+    let _init_guard = zakura_test::init();
+
+    let error = recovery_treestate(None)
+        .await
+        .expect_err("the block is not in the best chain");
+    assert_eq!(error.code(), ErrorCode::ServerError(-8).code());
+    assert_eq!(
+        error.message(),
+        "the requested block is not in the main chain"
+    );
+
+    let error = recovery_treestate(Some(zakura_state::RecoveryTreeState {
+        hash: block::Hash([7; 32]),
+        height: Height(7),
+        sapling: None,
+        orchard: None,
+        ironwood: None,
+    }))
+    .await
+    .expect_err("the node does not build the trees");
+    assert_eq!(error.code(), ErrorCode::ServerError(-1).code());
+    assert!(error.message().contains("`state.recovery_trees`"));
+    assert!(error.message().contains("the log of the node says so"));
+    assert!(error.message().contains("hardcoded"));
 }
 
 /// A `z_gettreestate` for a block that is not in the best chain must return `-8`.

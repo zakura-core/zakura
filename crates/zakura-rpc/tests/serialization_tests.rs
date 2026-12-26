@@ -32,11 +32,12 @@ use zakura_rpc::client::{
     GetBlockTemplateResponse, GetBlockTransaction, GetBlockTrees, GetBlockchainInfoBalance,
     GetBlockchainInfoResponse, GetDeprecationInfoResponse, GetInfoResponse, GetMiningInfoResponse,
     GetNetworkInfoResponse, GetPeerInfoResponse, GetRawMempoolResponse, GetRawTransactionResponse,
-    GetSubtreesByIndexResponse, GetTreestateResponse, Hash, Input, JoinSplit, MempoolObject,
-    Orchard, OrchardAction, OrchardFlags, Output, PeerInfo, ScriptPubKey, ScriptSig,
-    SendRawTransactionResponse, ShieldedOutput, ShieldedSpend, SubmitBlockErrorResponse,
-    SubmitBlockResponse, SubtreeRpcData, TransactionObject, TransactionTemplate, Treestate, Utxo,
-    ValidateAddressResponse, ZListUnifiedReceiversResponse, ZValidateAddressResponse,
+    GetRecoveryTreestateResponse, GetSubtreesByIndexResponse, GetTreestateResponse, Hash, Input,
+    JoinSplit, MempoolObject, Orchard, OrchardAction, OrchardFlags, Output, PeerInfo,
+    RecoveryTreestate, ScriptPubKey, ScriptSig, SendRawTransactionResponse, ShieldedOutput,
+    ShieldedSpend, SubmitBlockErrorResponse, SubmitBlockResponse, SubtreeRpcData,
+    TransactionObject, TransactionTemplate, Treestate, Utxo, ValidateAddressResponse,
+    ZListUnifiedReceiversResponse, ZValidateAddressResponse,
 };
 
 /// Removes the value pools with the given `ids`, as a server without those pools would.
@@ -788,6 +789,63 @@ fn test_z_get_treestate() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     assert_eq!(obj, new_obj);
+
+    Ok(())
+}
+
+#[test]
+fn test_z_get_recovery_treestate() -> Result<(), Box<dyn std::error::Error>> {
+    let json = r#"
+{
+  "hash": "000000000154f210e2451c45a192c69d12c0db18a427be13be3913e0feecd6f6",
+  "height": 2931720,
+  "sapling": {
+    "root": "0106060606060606060606060606060606060606060606060606060606060606",
+    "size": 2
+  },
+  "ironwood": {
+    "root": "270f7c6306ab34782291e66d20bac3cf6b10bb4a70cab1e7f765e728ed85b5a1",
+    "size": 1,
+    "frontier": "0100000000000000270f7c6306ab34782291e66d20bac3cf6b10bb4a70cab1e7f765e728ed85b5a1"
+  }
+}
+"#;
+    let obj: GetRecoveryTreestateResponse = serde_json::from_str(json)?;
+    let sapling = obj.sapling().as_ref().expect("the JSON has this pool");
+    let ironwood = obj.ironwood().as_ref().expect("the JSON has this pool");
+    // The bytes are in the same order as in the JSON.
+    let sapling_root = sapling.root().as_ref().expect("the JSON has a root");
+    assert_eq!(sapling_root[..2], [1, 6]);
+
+    let new_obj = GetRecoveryTreestateResponse::new(
+        obj.hash(),
+        obj.height(),
+        Some(RecoveryTreestate::new(
+            sapling.root().clone(),
+            sapling.size(),
+            None,
+        )),
+        None,
+        Some(RecoveryTreestate::new(
+            ironwood.root().clone(),
+            ironwood.size(),
+            ironwood.frontier().clone(),
+        )),
+    );
+    assert_eq!(obj, new_obj);
+    assert_eq!(
+        serde_json::to_value(&new_obj)?,
+        serde_json::from_str::<serde_json::Value>(json)?
+    );
+
+    // A pool that the node has nothing for is left out, also Sapling.
+    let mut json: serde_json::Value = serde_json::from_str(json)?;
+    json.as_object_mut()
+        .expect("the response is an object")
+        .remove("sapling");
+    let obj: GetRecoveryTreestateResponse = serde_json::from_value(json.clone())?;
+    assert_eq!(obj.sapling(), &None);
+    assert_eq!(serde_json::to_value(&obj)?, json);
 
     Ok(())
 }

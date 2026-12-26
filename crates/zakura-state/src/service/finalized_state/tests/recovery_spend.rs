@@ -34,7 +34,7 @@ use crate::{
     error::RecoverySpendError,
     init_read_only,
     service::{
-        check::recovery::{recovery_spend, RecoverySpend},
+        check::recovery::{best_chain_recovery_spend, recovery_spend, RecoverySpend},
         finalized_state::{
             FinalizedState, StoredRecoveryTree, ZakuraDb, IRONWOOD_RECOVERY_ANCHORS,
         },
@@ -247,10 +247,51 @@ async fn the_read_service_checks_a_recovery_proof() {
     let response = request(&[100]).await.expect("the proof fits the chain");
     assert!(matches!(response, ReadResponse::ValidRecoverySpend));
     let error = request(&[4]).await.expect_err("the note is spent");
-    assert!(matches!(
-        error.downcast_ref(),
-        Some(RecoverySpendError::AlreadySpent(_))
-    ));
+    let error = error
+        .downcast_ref::<RecoverySpendError>()
+        .expect("a recovery spend error");
+    assert!(matches!(error, RecoverySpendError::AlreadySpent(_)));
+    assert!(error.is_rejection());
+}
+
+#[test]
+fn only_definitive_spend_errors_are_rejections() {
+    let pool = ShieldedPool::Orchard;
+    assert!(!RecoverySpendError::ChainChanged.is_rejection());
+    assert!(!RecoverySpendError::TreeUnavailable { pool }.is_rejection());
+    assert!(RecoverySpendError::NotActive.is_rejection());
+    assert!(RecoverySpendError::UnknownAnchor { pool }.is_rejection());
+    assert!(RecoverySpendError::RepeatedNullifier.is_rejection());
+}
+
+#[tokio::test]
+async fn the_read_service_returns_recovery_trees_across_finalization() {
+    let _init_guard = zakura_test::init();
+    let mut chain = IronwoodChain::new(after_base(6));
+    chain.finalize();
+    let config = with_recovery_trees(config_at(chain.forks.dir.path()));
+    let (service, _db, non_finalized) = init_read_only(config, &chain.forks.state.network())
+        .expect("the database opens a second time");
+    non_finalized.send_replace(chain.forks.non_finalized.clone());
+
+    for block in [1, 5, 6] {
+        let height = chain.height(block);
+        let response = service
+            .clone()
+            .oneshot(ReadRequest::RecoveryTreeState(height.into()))
+            .await
+            .expect("the read succeeds");
+        let ReadResponse::RecoveryTreeState(state) = response else {
+            panic!("expected a recovery tree response");
+        };
+        if block == 6 {
+            assert_eq!(state, None);
+        } else {
+            let state = state.expect("the block is on the best chain");
+            assert_eq!(state.height, height);
+            assert_eq!(state.ironwood.as_ref(), chain.trees.get(block as usize));
+        }
+    }
 }
 
 #[test]
@@ -310,6 +351,18 @@ fn an_anchor_of_a_competing_chain_is_unknown() {
         Err(RecoverySpendError::ChainChanged)
     );
     assert_eq!(check(&forks, &spend), UNKNOWN_IRONWOOD_ANCHOR);
+
+    // A fresh snapshot can settle the check. Two stale snapshots exhaust the retry.
+    let winner = forks.non_finalized.best_chain().cloned();
+    for (second, expected) in [
+        (winner, UNKNOWN_IRONWOOD_ANCHOR),
+        (Some(lost.clone()), Err(RecoverySpendError::ChainChanged)),
+    ] {
+        let mut snapshots = [Some(lost.clone()), second].into_iter();
+        let latest = || snapshots.next().expect("at most two attempts");
+        assert_eq!(best_chain_recovery_spend(db, latest, &spend), expected);
+        assert_eq!(snapshots.len(), 0);
+    }
 
     // Looking up the winner by hash must never return the loser's tree at the same height.
     let read = |id| recovery_tree_state(Some(&lost), db, id);
@@ -806,8 +859,15 @@ fn a_sapling_root_that_can_not_be_checked_is_not_used() {
         });
 
         assert_eq!(errors.len(), 1, "{errors:?}");
-        // The node checks the format when it closes the database.
+        assert!(!state.db.is_recovery_tree_stopped(ShieldedPool::Sapling));
+        replace_row(&state.db, "hash_by_height", root.height, Some(vec![1; 32]));
+        let ((), errors) = logged_errors(|| {
+            assert_eq!(state.db.sapling_recovery_root(), None);
+            assert_eq!(state.db.sapling_recovery_root(), None);
+        });
+        assert_eq!(errors.len(), 1, "{errors:?}");
         replace_row(&state.db, "hash_by_height", root.height, original);
+        assert_eq!(state.db.sapling_recovery_root(), Some(root));
     }
 }
 
@@ -945,12 +1005,11 @@ fn a_node_without_a_right_sapling_root_does_not_judge_an_anchor() {
         let network = network_with_sapling_root(Some(root));
         let mut state = open(&Config::ephemeral(), &network);
         commit(&mut state, &chain.blocks);
-        assert_eq!(
-            check_finalized(&state.db, &sapling_spend(&root)),
-            NO_SAPLING_ROOT
-        );
-        // The log says why.
-        assert!(state.db.is_recovery_tree_stopped(ShieldedPool::Sapling));
+        let (result, errors) = logged_errors(|| check_finalized(&state.db, &sapling_spend(&root)));
+        assert_eq!(result, NO_SAPLING_ROOT);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("the hardcoded Sapling recovery root is unavailable"));
+        assert!(!state.db.is_recovery_tree_stopped(ShieldedPool::Sapling));
     }
 
     // The node computes the root again from its blocks, and finds that the hardcoded one is wrong.
@@ -1053,6 +1112,29 @@ fn orchard_needs_an_activation_height_and_a_tree() {
     let mut state = open(&Config::ephemeral(), &chain.state.network());
     commit(&mut state, &chain.blocks);
     assert_eq!(check_finalized(&state.db, &spend), NO_ORCHARD_TREE);
+}
+
+#[test]
+fn orchard_cannot_have_an_anchor_if_recovery_closes_it_before_its_first_block() {
+    let _init_guard = zakura_test::init();
+    let chain = chain_past_recovery_activation();
+    let spend = orchard_spend(&chain.blocks, LAST_ORCHARD, &[100]);
+    let pool = ShieldedPool::Orchard;
+    let first = chain
+        .state
+        .network()
+        .recovery_tree_blocks(pool)
+        .expect("Orchard activates")
+        .start;
+    for activation in [first.previous().expect("after genesis"), first] {
+        let network = network_with(Some(activation), HardcodedRecoveryTrees::NONE);
+        let mut state = open(&Config::ephemeral(), &network);
+        commit(&mut state, &chain.blocks[..index(activation)]);
+        assert_eq!(
+            check_finalized(&state.db, &spend),
+            Err(RecoverySpendError::UnknownAnchor { pool })
+        );
+    }
 }
 
 /// Only the final tree can be used, not one that a node has built halfway.

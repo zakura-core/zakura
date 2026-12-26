@@ -1424,15 +1424,24 @@ impl Transaction {
     /// Iterate over the sapling [`Output`](sapling::Output)s for this
     /// transaction
     pub fn sapling_outputs(&self) -> Box<dyn Iterator<Item = &sapling::Output> + '_> {
+        self.map_sapling_outputs(std::convert::identity)
+    }
+
+    /// Keep recovery leaves and note commitments in the same output order across versions.
+    /// Map before boxing so each caller needs only one iterator allocation.
+    fn map_sapling_outputs<'a, T: 'a>(
+        &'a self,
+        map: impl FnMut(&'a sapling::Output) -> T + 'a,
+    ) -> Box<dyn Iterator<Item = T> + 'a> {
         match self {
             Transaction::V4 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
-            } => Box::new(sapling_shielded_data.outputs()),
+            } => Box::new(sapling_shielded_data.outputs().map(map)),
             Transaction::V5 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
-            } => Box::new(sapling_shielded_data.outputs()),
+            } => Box::new(sapling_shielded_data.outputs().map(map)),
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
@@ -1440,7 +1449,7 @@ impl Transaction {
             | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
-            } => Box::new(sapling_shielded_data.outputs()),
+            } => Box::new(sapling_shielded_data.outputs().map(map)),
 
             // No Outputs
             Transaction::V1 { .. }
@@ -1515,48 +1524,7 @@ impl Transaction {
     pub fn sapling_note_commitments(
         &self,
     ) -> Box<dyn Iterator<Item = &sapling_crypto::note::ExtractedNoteCommitment> + '_> {
-        // This function returns a boxed iterator because the different
-        // transaction variants end up having different iterator types
-        match self {
-            // Spends with Groth16 Proofs
-            Transaction::V4 {
-                sapling_shielded_data: Some(sapling_shielded_data),
-                ..
-            } => Box::new(sapling_shielded_data.note_commitments()),
-            Transaction::V5 {
-                sapling_shielded_data: Some(sapling_shielded_data),
-                ..
-            } => Box::new(sapling_shielded_data.note_commitments()),
-            Transaction::V6 {
-                sapling_shielded_data: Some(sapling_shielded_data),
-                ..
-            }
-            | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
-                ..
-            } => Box::new(sapling_shielded_data.note_commitments()),
-
-            // No Spends
-            Transaction::V1 { .. }
-            | Transaction::V2 { .. }
-            | Transaction::V3 { .. }
-            | Transaction::V4 {
-                sapling_shielded_data: None,
-                ..
-            }
-            | Transaction::V5 {
-                sapling_shielded_data: None,
-                ..
-            } => Box::new(std::iter::empty()),
-            Transaction::V6 {
-                sapling_shielded_data: None,
-                ..
-            }
-            | Transaction::V7 {
-                sapling_shielded_data: None,
-                ..
-            } => Box::new(std::iter::empty()),
-        }
+        self.map_sapling_outputs(|output| &output.cm_u)
     }
 
     /// Returns `true` if the transaction has any Sapling shielded data.

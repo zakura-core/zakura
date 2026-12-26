@@ -337,10 +337,23 @@ fn test_blocks() -> impl Iterator<Item = Block> {
     })
 }
 
+/// Each recovery leaf starts with the commitment at the same position in the pool.
+fn assert_commitment_order(
+    leaves: &[Vec<u8>],
+    commitments: impl IntoIterator<Item = [u8; HASH_LEN]>,
+) {
+    assert!(
+        commitments
+            .into_iter()
+            .eq(leaves.iter().map(|leaf| &leaf[..HASH_LEN])),
+        "notes must have the same position in both trees"
+    );
+}
+
 /// Checks that a tree holds the notes of the test blocks, given how to read a transaction's
 /// leaves from its serialized outputs.
 fn check_test_blocks<P, const DEPTH: u8>(
-    commitment_count: impl Fn(&Block) -> usize,
+    commitments: impl Fn(&Block) -> Vec<[u8; HASH_LEN]>,
     serialized_leaves: impl Fn(&Transaction) -> Vec<Vec<u8>>,
 ) where
     P: RecoveryPool,
@@ -349,18 +362,21 @@ fn check_test_blocks<P, const DEPTH: u8>(
     let mut expected = Vec::new();
 
     for block in test_blocks() {
+        let commitments = commitments(&block);
         let added = tree.append_block(&block).expect("the notes fit");
         assert_eq!(
             usize::try_from(added).expect("the count is small"),
-            commitment_count(&block),
+            commitments.len(),
             "the recovery tree and the note commitment tree grow by the same amount"
         );
+        let start = expected.len();
         expected.extend(
             block
                 .transactions
                 .iter()
                 .flat_map(|tx| serialized_leaves(tx)),
         );
+        assert_commitment_order(&expected[start..], commitments);
     }
 
     assert!(expected.len() > 1, "the test blocks create several notes");
@@ -373,7 +389,12 @@ fn sapling_leaves_match_serialized_outputs() {
     let _init_guard = zakura_test::init();
 
     check_test_blocks::<Sapling, CLOSED_POOL_DEPTH>(
-        |block| block.sapling_note_commitments().count(),
+        |block| {
+            block
+                .sapling_note_commitments()
+                .map(|cm| cm.to_bytes())
+                .collect()
+        },
         |transaction| {
             transaction
                 .sapling_outputs()
@@ -431,7 +452,12 @@ fn orchard_leaves_match_serialized_actions() {
     let _init_guard = zakura_test::init();
 
     check_test_blocks::<Orchard, CLOSED_POOL_DEPTH>(
-        |block| block.orchard_note_commitments().count(),
+        |block| {
+            block
+                .orchard_note_commitments()
+                .map(|cm| cm.to_repr())
+                .collect()
+        },
         |transaction| {
             transaction
                 .orchard_actions()
@@ -571,6 +597,15 @@ fn ironwood_leaves_match_serialized_actions() {
         .iter()
         .map(|bytes| orchard_leaf(bytes))
         .collect();
+
+    assert_commitment_order(
+        &ironwood_leaves,
+        block.ironwood_note_commitments().map(|cm| cm.to_repr()),
+    );
+    assert_commitment_order(
+        &orchard_leaves,
+        block.orchard_note_commitments().map(|cm| cm.to_repr()),
+    );
 
     let mut ironwood_tree = IronwoodRecoveryTree::default();
     assert_eq!(

@@ -235,7 +235,7 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     );
 }
 
-mod with_pq {
+pub(super) mod with_pq {
     use std::collections::HashMap;
 
     use proptest::{collection::vec, prelude::*};
@@ -951,7 +951,7 @@ mod with_pq {
 
     /// Independent ZIP 248 + protocol ZIP PQ signature digest computation from raw fields,
     /// without calling Common's or Zakura's sighasher.
-    fn independent_zip_pq_sighash(
+    pub(in super::super) fn independent_zip_pq_sighash(
         tx: &Transaction,
         prev_legacy: &[transparent::Output],
         prev_pq: &[transparent::PqOutput],

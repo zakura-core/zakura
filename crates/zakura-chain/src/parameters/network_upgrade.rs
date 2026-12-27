@@ -73,8 +73,7 @@ pub enum NetworkUpgrade {
     Nu8,
     /// The Zcash protocol after the NU9 upgrade.
     ///
-    /// NU9 lets v7 post-quantum inputs share an authorization and Ironwood actions
-    /// carry opaque payloads. Only configured Testnets and Regtest can activate it.
+    /// NU9 lets v7 post-quantum inputs share an authorization. Only configured Testnets and Regtest can activate it.
     /// Mainnet and Testnet have no NU9 activation height.
     #[serde(rename = "NU9")]
     Nu9,

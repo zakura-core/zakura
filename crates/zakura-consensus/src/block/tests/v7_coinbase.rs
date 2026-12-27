@@ -781,22 +781,15 @@ async fn v7_null_prevout_fails_the_block_quick_checks() {
     );
 }
 
-/// Both variants must pass ordinary coinbase output recovery, even for payloads
-/// outside the standard relay set.
+/// Standard Ironwood coinbase outputs still require recovery after NU9.
 #[tokio::test]
-async fn v7_coinbase_payloads_do_not_bypass_output_recovery() {
+async fn v7_ironwood_coinbase_requires_output_recovery() {
     let _init_guard = zakura_test::init();
     let mut bundle = v5_transactions(Network::new_default_testnet().block_iter())
         .find_map(|transaction| transaction.orchard_shielded_data().cloned())
         .expect("the test vectors have an Orchard bundle");
     // A coinbase transaction must not enable spends, which is checked first.
     bundle.flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
-    let entries = ironwood::OpaquePayloads::from_payloads(vec![[0xd1; 1600]; bundle.actions.len()])
-        .expect("an Orchard bundle has an action");
-    let with_fields = bundle
-        .clone()
-        .with_opaque_payloads(entries)
-        .expect("there is one entry per action");
     let block_with = |network: &Network, ironwood: ironwood::ShieldedData| {
         let mut block = mixed_block(network, 6_000);
         // The mixed-block fixture defaults to NU8. All four transactions must
@@ -839,20 +832,18 @@ async fn v7_coinbase_payloads_do_not_bypass_output_recovery() {
         test_nsm_reissuance_height: Some(Height(1_000)),
         ..Default::default()
     });
-    for data in [bundle, with_fields] {
-        let block = block_with(&after_nu9, data);
-        check::coinbase_is_first(&block).expect("spends disabled");
-        let result = check_proposal(&after_nu9, block).await;
-        assert!(
-            matches!(
-                result,
-                Err(VerifyBlockError::Transaction(
-                    TransactionError::CoinbaseOutputsNotDecryptable
-                ))
-            ),
-            "{result:?}"
-        );
-    }
+    let block = block_with(&after_nu9, bundle);
+    check::coinbase_is_first(&block).expect("spends disabled");
+    let result = check_proposal(&after_nu9, block).await;
+    assert!(
+        matches!(
+            result,
+            Err(VerifyBlockError::Transaction(
+                TransactionError::CoinbaseOutputsNotDecryptable
+            ))
+        ),
+        "{result:?}"
+    );
 }
 
 fn one_zatoshi() -> Amount<NonNegative> {

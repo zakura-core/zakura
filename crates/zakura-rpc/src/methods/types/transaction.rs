@@ -1736,18 +1736,6 @@ pub struct OrchardAction {
     )]
     #[getset(get_copy = "pub")]
     out_ciphertext: [u8; 80],
-    /// The opaque payload of this action, present only in the opaque payload variant of the
-    /// v7 Ironwood bundle. Every entry is 1,600 bytes, which is 3,200 hex digits. The base
-    /// variant omits this field.
-    #[serde(
-        rename = "opaquePayload",
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::methods::hex_serde::serialize_option",
-        deserialize_with = "crate::methods::hex_serde::deserialize_option"
-    )]
-    #[new(default)]
-    opaque_payload: Option<Vec<u8>>,
 }
 
 impl Orchard {
@@ -1755,42 +1743,30 @@ impl Orchard {
         shielded_data: Option<&orchard::ShieldedData>,
         value_balance: Amount<NegativeAllowed>,
     ) -> Self {
-        Self::from_shielded_data(shielded_data, value_balance, false, None)
+        Self::from_shielded_data(shielded_data, value_balance, false)
     }
 
     fn from_ironwood_shielded_data(
         shielded_data: &orchard::ShieldedData,
         value_balance: Amount<NegativeAllowed>,
     ) -> Self {
-        Self::from_shielded_data(
-            Some(shielded_data),
-            value_balance,
-            true,
-            shielded_data.opaque_payloads(),
-        )
+        Self::from_shielded_data(Some(shielded_data), value_balance, true)
     }
 
     fn from_shielded_data(
         shielded_data: Option<&orchard::ShieldedData>,
         value_balance: Amount<NegativeAllowed>,
         include_cross_address_flag: bool,
-        payloads: Option<&orchard::OpaquePayloads>,
     ) -> Self {
         Self {
             actions: shielded_data.map_or_else(Vec::new, |data| {
-                let mut opaque_payloads = payloads.map(orchard::OpaquePayloads::payloads);
                 data.actions
                     .iter()
                     .map(|authorized_action| {
-                        let action = OrchardAction::from_authorized_action(
+                        OrchardAction::from_authorized_action(
                             &authorized_action.action,
                             authorized_action.spend_auth_sig.into(),
-                        );
-                        // A decoded bundle has one opaque payload per action, or none.
-                        match opaque_payloads.as_mut().and_then(Iterator::next) {
-                            Some(entry) => action.with_opaque_payload(entry.to_vec()),
-                            None => action,
-                        }
+                        )
                     })
                     .collect()
             }),
@@ -1836,21 +1812,7 @@ impl OrchardAction {
             enc_ciphertext,
             spend_auth_sig,
             out_ciphertext,
-            opaque_payload: None,
         }
-    }
-
-    /// Returns the opaque payload of this action, if its bundle is the opaque payload variant
-    /// of the v7 Ironwood bundle.
-    pub fn opaque_payload(&self) -> Option<&[u8]> {
-        self.opaque_payload.as_deref()
-    }
-
-    /// Returns this action with the opaque payload it carries in the opaque payload variant of
-    /// the v7 Ironwood bundle.
-    pub fn with_opaque_payload(mut self, opaque_payload: Vec<u8>) -> Self {
-        self.opaque_payload = Some(opaque_payload);
-        self
     }
 }
 

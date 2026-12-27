@@ -57,8 +57,7 @@ fn vector_transaction(bytes: &[u8]) -> Transaction {
 /// - a ZIP 248 bundle-local rule: a transparent or coinbase delta without its bundle, or
 ///   a coinbase transaction that spends from a pool. A coinbase transaction's Sapling
 ///   spends are the exception: both decoders reject them;
-/// - the ZIP 203 expiry height range;
-/// - the Ironwood opaque payload variant before NU9.
+/// - the ZIP 203 expiry height range.
 fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
     let fields = tx.v7_fields().expect("the transaction is v7");
     let has_transparent = !tx.inputs().is_empty()
@@ -73,11 +72,7 @@ fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
         || tx
             .ironwood_flags()
             .is_some_and(|flags| flags.contains(crate::orchard::Flags::ENABLE_SPENDS));
-    let opaque_payloads = tx.v7_bundles().contains(&super::BundleKind::Ironwood(
-        super::IronwoodVariant::OpaquePayloads,
-    ));
-    (opaque_payloads && tx.network_upgrade() < Some(crate::parameters::NetworkUpgrade::Nu9))
-        || (!fields.value_deltas.transparent.is_zero() && !has_transparent)
+    (!fields.value_deltas.transparent.is_zero() && !has_transparent)
         || (!fields.value_deltas.coinbase.is_zero() && fields.coinbase.is_none())
         || (fields.coinbase.is_some() && spends)
         || (fields.coinbase.is_none()

@@ -2251,25 +2251,7 @@ impl Chain {
                 ))?;
                 self.update_chain_tip_with(&(orchard_shielded_data, &transaction_hash))?;
                 self.update_chain_tip_with(&(ironwood_shielded_data, &transaction_hash))?;
-
-                // A recovery reveals its nullifiers without any of the shielded data above.
-                if transaction.recovery().is_some() {
-                    check::nullifier::add_to_non_finalized_chain_unique(
-                        &mut self.sapling_nullifiers,
-                        transaction.sapling_nullifiers(),
-                        transaction_hash,
-                    )?;
-                    check::nullifier::add_to_non_finalized_chain_unique(
-                        &mut self.orchard_nullifiers,
-                        transaction.orchard_nullifiers(),
-                        transaction_hash,
-                    )?;
-                    check::nullifier::add_ironwood_to_non_finalized_chain_unique(
-                        &mut self.ironwood_nullifiers,
-                        transaction.ironwood_nullifiers(),
-                        transaction_hash,
-                    )?;
-                }
+                self.update_chain_tip_with(&(transaction.recovery(), &transaction_hash))?;
             }
 
             // add key `transaction.hash` and value `(height, tx_index)` to `tx_loc_by_hash`
@@ -2530,21 +2512,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
             );
             self.revert_chain_with(&(orchard_shielded_data, transaction_hash), position);
             self.revert_chain_with(&(ironwood_shielded_data, transaction_hash), position);
-
-            if transaction.recovery().is_some() {
-                check::nullifier::remove_from_non_finalized_chain(
-                    &mut self.sapling_nullifiers,
-                    transaction.sapling_nullifiers(),
-                );
-                check::nullifier::remove_from_non_finalized_chain(
-                    &mut self.orchard_nullifiers,
-                    transaction.orchard_nullifiers(),
-                );
-                check::nullifier::remove_from_non_finalized_chain(
-                    &mut self.ironwood_nullifiers,
-                    transaction.ironwood_nullifiers(),
-                );
-            }
+            self.revert_chain_with(&(transaction.recovery(), transaction_hash), position);
         }
 
         // TODO: move these to the shielded UpdateWith.revert...()?
@@ -2842,6 +2810,54 @@ impl UpdateWith<(Option<&ironwood::ShieldedData>, &SpendingTransactionId)> for C
             check::nullifier::remove_from_non_finalized_chain(
                 &mut self.ironwood_nullifiers,
                 ironwood_shielded_data.nullifiers(),
+            );
+        }
+    }
+}
+
+// Recovery spends are outside the ordinary shielded bundles.
+impl UpdateWith<(Option<&transaction::v7::Recovery>, &SpendingTransactionId)> for Chain {
+    fn update_chain_tip_with(
+        &mut self,
+        &(recovery, id): &(Option<&transaction::v7::Recovery>, &SpendingTransactionId),
+    ) -> Result<(), ValidateContextError> {
+        if let Some(r) = recovery {
+            check::nullifier::add_to_non_finalized_chain_unique(
+                &mut self.sapling_nullifiers,
+                r.sapling_nullifiers().iter(),
+                *id,
+            )?;
+            check::nullifier::add_to_non_finalized_chain_unique(
+                &mut self.orchard_nullifiers,
+                r.orchard_nullifiers().iter(),
+                *id,
+            )?;
+            check::nullifier::add_ironwood_to_non_finalized_chain_unique(
+                &mut self.ironwood_nullifiers,
+                r.ironwood_nullifiers(),
+                *id,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn revert_chain_with(
+        &mut self,
+        &(recovery, _): &(Option<&transaction::v7::Recovery>, &SpendingTransactionId),
+        _: RevertPosition,
+    ) {
+        if let Some(r) = recovery {
+            check::nullifier::remove_from_non_finalized_chain(
+                &mut self.sapling_nullifiers,
+                r.sapling_nullifiers().iter(),
+            );
+            check::nullifier::remove_from_non_finalized_chain(
+                &mut self.orchard_nullifiers,
+                r.orchard_nullifiers().iter(),
+            );
+            check::nullifier::remove_from_non_finalized_chain(
+                &mut self.ironwood_nullifiers,
+                r.ironwood_nullifiers(),
             );
         }
     }

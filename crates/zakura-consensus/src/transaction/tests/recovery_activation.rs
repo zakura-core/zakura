@@ -466,3 +466,17 @@ fn recovery_payments_are_rejected_where_recovery_is_not_active() {
         }
     });
 }
+
+#[test]
+fn recovery_requires_nu9_even_when_orchard_is_closed() {
+    let earlier = recovering_regtest();
+    assert!(earlier.orchard_closed_by_recovery(ACTIVATION));
+    assert!(!earlier.recovery_active(ACTIVATION));
+
+    let network = nu9_regtest(Some(ACTIVATION));
+    assert!(!network.recovery_active(ACTIVATION.previous().unwrap()));
+    assert!(network.recovery_active(ACTIVATION));
+    assert!(network.recovery_active(ACTIVATION.next().unwrap()));
+    assert!(!nu9_regtest(None).recovery_active(ACTIVATION));
+    assert!(!nu9_testnet().recovery_active(ACTIVATION));
+}

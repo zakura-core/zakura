@@ -17,7 +17,7 @@ mod fields;
 #[cfg(feature = "ironwood-joinsplit")]
 pub mod ironwood_joinsplit;
 mod recovery;
-pub use recovery::Recovery;
+pub use recovery::{Recovery, RecoverySource};
 mod registry;
 mod rules;
 mod sighash;

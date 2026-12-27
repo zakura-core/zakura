@@ -258,17 +258,17 @@ pub(crate) fn transaction(
         return Ok(());
     };
     let chain = chain.filter(|c| !c.is_empty());
-    if let Some(root) = r.source_anchor() {
-        let source = if tx.sapling_nullifiers().next().is_some() {
-            RecoverySpend::Sapling {
-                anchor: Node::from_bytes(root),
-                nullifiers: tx.sapling_nullifiers().copied().collect(),
-            }
-        } else {
-            RecoverySpend::Orchard {
-                anchor: Node::from_bytes(root),
-                nullifiers: tx.orchard_nullifiers().copied().collect(),
-            }
+    if let Some(source) = r.source() {
+        use zakura_chain::transaction::v7::RecoverySource;
+        let source = match source {
+            RecoverySource::Sapling { anchor, nullifiers } => RecoverySpend::Sapling {
+                anchor: Node::from_bytes(*anchor),
+                nullifiers: nullifiers.to_vec(),
+            },
+            RecoverySource::Orchard { anchor, nullifiers } => RecoverySpend::Orchard {
+                anchor: Node::from_bytes(*anchor),
+                nullifiers: nullifiers.to_vec(),
+            },
         };
         recovery_spend(db, chain, &source)?;
     }
@@ -277,7 +277,7 @@ pub(crate) fn transaction(
         chain,
         &RecoverySpend::Ironwood {
             anchor: Node::from_bytes(r.anchor()),
-            nullifiers: tx.ironwood_nullifiers().copied().collect(),
+            nullifiers: r.ironwood_nullifiers().copied().collect(),
         },
     )
 }

@@ -267,6 +267,15 @@ proptest! {
         prop_assert_eq!(native_txid, ref_txid, "native txid must match librustzcash");
         prop_assert_eq!(native_auth, ref_auth, "native auth digest must match librustzcash");
 
+        // Check archive parsing against an independent transaction ID. The
+        // typed and archive readers share the ZIP-244 digest implementation.
+        let row = tx.zcash_serialize_to_vec().unwrap();
+        let root = std::iter::once(ref_txid).collect();
+        let recovered = crate::recovery_tree::RecoveryLeaves::from_finalized_block(
+            root, std::iter::once(row.as_slice()),
+        ).unwrap();
+        prop_assert_eq!(recovered, std::iter::once(&tx).collect::<crate::recovery_tree::RecoveryLeaves>());
+
         // The separate native entry points must agree with the combined one.
         prop_assert_eq!(crate::transaction::zip244::txid(&tx).expect("v5/v6"), native_txid);
         prop_assert_eq!(

@@ -1,5 +1,9 @@
 //! Reads many stored blocks quickly, to compute a recovery tree from all of them.
 //!
+//! Independent pool checks and partial builds use the ordinary reader below.
+//! The all-pool builder uses [`archive`] for both selective and complete reads
+//! so that archived blocks are checked against their headers on either path.
+//!
 //! One thread reads batches of adjacent blocks from the static files. While it reads the next batch,
 //! other threads check and decode the blocks of the current one, and keep only what the caller needs of
 //! each transaction. The caller gets the blocks one at a time, in chain order.
@@ -12,6 +16,8 @@
 //! those are genesis and the latest blocks. The batches end at the first block that they can't start with,
 //! so a scan that starts at genesis, or meets a static file that can't be read, is slow from there on. The
 //! next scan tries batches again.
+
+pub(super) mod archive;
 
 use std::{
     ops::Range,
@@ -179,11 +185,18 @@ pub(super) fn decode_batch<T: Default + Send>(
         Some(output)
     };
 
+    decode_heights(pool, batch.first()..batch.end(), decode_block)
+}
+
+/// Both readers return blocks in height order and stay off the global pool.
+fn decode_heights<T: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    heights: Range<Height>,
+    decode: impl Fn(Height) -> T + Send + Sync,
+) -> Vec<T> {
+    let range = heights.start.0..heights.end.0;
     match pool {
-        Some(pool) => pool.install(|| {
-            let heights: Vec<_> = batch.heights().collect();
-            heights.into_par_iter().map(decode_block).collect()
-        }),
-        None => batch.heights().map(decode_block).collect(),
+        Some(pool) => pool.install(|| range.into_par_iter().map(Height).map(decode).collect()),
+        None => range.map(Height).map(decode).collect(),
     }
 }

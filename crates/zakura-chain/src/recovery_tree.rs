@@ -11,10 +11,51 @@ use std::{fmt::Debug, iter, marker::PhantomData, slice};
 use halo2::pasta::group::ff::PrimeField;
 use thiserror::Error;
 
-use crate::{block::Block, shielded_pool::ShieldedPool, transaction::Transaction};
+use crate::{
+    block::Block,
+    shielded_pool::ShieldedPool,
+    transaction::{
+        zip244::{compact_note, COMPACT_CIPHERTEXT_LEN},
+        Transaction,
+    },
+};
 
 #[cfg(test)]
 mod tests;
+
+/// Serialized v5 and v6 fields shared by selective archive reads and transaction ID checks.
+/// Counts passed here must already fit in a bounded transaction row.
+pub mod layout {
+    use crate::{
+        orchard::shielded_data,
+        sapling::{output, spend},
+    };
+
+    // The casts below are of sizes of a few hundred bytes, which a `usize` holds on every target.
+
+    /// Fields preceding the transparent inputs.
+    pub const HEADER: usize = 20;
+    /// A Sapling spend without its proof or signature.
+    pub const SPEND: usize = spend::SHARED_ANCHOR_SPEND_PREFIX_SIZE as usize;
+    /// A Sapling output without its proof.
+    pub const OUTPUT: usize = output::OUTPUT_PREFIX_SIZE as usize;
+    /// An Orchard or Ironwood action without its signature.
+    pub const ACTION: usize = shielded_data::ACTION_SIZE as usize;
+    /// Flags, value balance and shared anchor.
+    pub const ACTION_TAIL: usize = 1 + 8 + 32;
+
+    /// Proofs and signatures following a nonempty Sapling bundle.
+    pub fn sapling_authorization(spends: usize, outputs: usize) -> usize {
+        spends * (spend::SHARED_ANCHOR_SPEND_SIZE as usize - SPEND)
+            + outputs * (output::OUTPUT_SIZE as usize - OUTPUT)
+            + 64
+    }
+
+    /// Proof, action signatures and binding signature following a nonempty action bundle.
+    pub fn action_authorization(actions: usize, proof: usize) -> usize {
+        proof + (actions + 1) * shielded_data::SPEND_AUTH_SIG_SIZE as usize
+    }
+}
 
 /// The name of the rules that turn the notes of a chain into recovery trees.
 ///
@@ -28,10 +69,6 @@ pub const RECOVERY_TREE_CONSTRUCTION: &str = "salt_f57767e1";
 
 /// The length of a node, and of an encoded note commitment, ephemeral key or `rho`.
 const HASH_LEN: usize = 32;
-
-/// The length of the start of a note ciphertext that a Sapling or Orchard leaf holds. It covers the
-/// encrypted lead byte, diversifier, value and note seed, and leaves out the memo.
-const COMPACT_CIPHERTEXT_LEN: usize = 52;
 
 /// The length of a Sapling leaf before it is hashed.
 const SAPLING_LEAF_LEN: usize = 2 * HASH_LEN + COMPACT_CIPHERTEXT_LEN;
@@ -89,6 +126,17 @@ pub struct Orchard;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Ironwood;
 
+/// Ordered leaves extracted from stored transactions for one or more recovery trees.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RecoveryLeaves {
+    /// Sapling outputs in transaction order.
+    pub sapling: Vec<<Sapling as RecoveryPool>::Leaf>,
+    /// Orchard actions in transaction order.
+    pub orchard: Vec<<Orchard as RecoveryPool>::Leaf>,
+    /// Ironwood actions in transaction order.
+    pub ironwood: Vec<<Ironwood as RecoveryPool>::Leaf>,
+}
+
 impl RecoveryPool for Sapling {
     const POOL: ShieldedPool = ShieldedPool::Sapling;
 
@@ -98,11 +146,11 @@ impl RecoveryPool for Sapling {
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
         transaction.sapling_outputs().map(|output| {
-            let mut leaf = [0; SAPLING_LEAF_LEN];
-            leaf[..32].copy_from_slice(&output.cm_u.to_bytes());
-            leaf[32..64].copy_from_slice(&<[u8; HASH_LEN]>::from(&output.ephemeral_key));
-            leaf[64..].copy_from_slice(&output.enc_ciphertext.0[..COMPACT_CIPHERTEXT_LEN]);
-            leaf
+            compact_note(
+                &output.cm_u.to_bytes(),
+                &(&output.ephemeral_key).into(),
+                &output.enc_ciphertext.0,
+            )
         })
     }
 }
@@ -116,14 +164,31 @@ impl RecoveryPool for Orchard {
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
         transaction.orchard_actions().map(|action| {
-            let mut leaf = [0; ORCHARD_LEAF_LEN];
-            leaf[..32].copy_from_slice(&action.cm_x.to_repr());
-            // The `rho` of the note that an Action creates is the nullifier that it reveals.
-            leaf[32..64].copy_from_slice(&<[u8; HASH_LEN]>::from(action.nullifier));
-            leaf[64..96].copy_from_slice(&<[u8; HASH_LEN]>::from(&action.ephemeral_key));
-            leaf[96..].copy_from_slice(&action.enc_ciphertext.0[..COMPACT_CIPHERTEXT_LEN]);
-            leaf
+            Self::leaf_bytes(
+                &action.cm_x.to_repr(),
+                &<[u8; HASH_LEN]>::from(action.nullifier),
+                &<[u8; HASH_LEN]>::from(&action.ephemeral_key),
+                &action.enc_ciphertext.0,
+            )
         })
+    }
+}
+
+impl Orchard {
+    // The note's rho is the action nullifier. Both the typed decoder and
+    // finalized replay must include it between the commitment and key.
+    pub(crate) fn leaf_bytes(
+        commitment: &[u8; HASH_LEN],
+        rho: &[u8; HASH_LEN],
+        key: &[u8; HASH_LEN],
+        ciphertext: &[u8; 580],
+    ) -> [u8; ORCHARD_LEAF_LEN] {
+        let mut leaf = [0; ORCHARD_LEAF_LEN];
+        leaf[..32].copy_from_slice(commitment);
+        leaf[32..64].copy_from_slice(rho);
+        leaf[64..96].copy_from_slice(key);
+        leaf[96..].copy_from_slice(&ciphertext[..COMPACT_CIPHERTEXT_LEN]);
+        leaf
     }
 }
 
@@ -135,14 +200,21 @@ impl RecoveryPool for Ironwood {
     type Leaf = [u8; IRONWOOD_LEAF_LEN];
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
-        transaction.ironwood_actions().map(|action| {
-            let mut leaf = [0; IRONWOOD_LEAF_LEN];
-            let (commitment, rho) = leaf.split_at_mut(HASH_LEN);
-            commitment.copy_from_slice(&action.cm_x.to_repr());
-            // The `rho` of the note that an Action creates is the nullifier that it reveals.
-            rho.copy_from_slice(&<[u8; HASH_LEN]>::from(action.nullifier));
-            leaf
-        })
+        transaction
+            .ironwood_actions()
+            .map(|action| Self::leaf_bytes(&action.cm_x.to_repr(), &action.nullifier.into()))
+    }
+}
+
+impl Ironwood {
+    pub(crate) fn leaf_bytes(
+        commitment: &[u8; HASH_LEN],
+        rho: &[u8; HASH_LEN],
+    ) -> [u8; IRONWOOD_LEAF_LEN] {
+        let mut leaf = [0; IRONWOOD_LEAF_LEN];
+        leaf[..32].copy_from_slice(commitment);
+        leaf[32..].copy_from_slice(rho);
+        leaf
     }
 }
 

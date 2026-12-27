@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    num::NonZeroU32,
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -13,8 +14,9 @@ use zakura_chain::{
     block::{Block, Height},
     parameters::{HardcodedRecoveryTrees, RecoveryFrontier, RecoveryRoot},
     recovery_tree::{
-        Ironwood, IronwoodRecoveryTree, Orchard, OrchardRecoveryTree, RecoveryPool, Sapling,
-        SaplingRecoveryTree, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH, RECOVERY_TREE_CONSTRUCTION,
+        Ironwood, IronwoodRecoveryTree, Orchard, OrchardRecoveryTree, RecoveryLeaves, RecoveryPool,
+        Sapling, SaplingRecoveryTree, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH,
+        RECOVERY_TREE_CONSTRUCTION,
     },
     shielded_pool::ShieldedPool,
     transaction::Transaction,
@@ -33,7 +35,8 @@ use crate::{
         recovery_tree_stored_blocks::{stored_blocks, RecoveryTreeBlockError},
         static_file::{BatchLimits, STATIC_FILE_DIR},
         zakura_db::static_file::STATIC_FILE_MOVE_THRESHOLD,
-        DiskWriteBatch, FinalizedState, IntoDisk, RawBytes, RecoveryTreeBuilder, ZakuraDb,
+        DiskWriteBatch, FinalizedState, IntoDisk, RawBytes, RecoveryTreeBuildError,
+        RecoveryTreeBuilder, RecoveryTreeSnapshot, ZakuraDb,
     },
     Config, TransactionLocation,
 };
@@ -44,9 +47,38 @@ const ARCHIVE_TIP: Height = Height(STATIC_FILE_MOVE_THRESHOLD);
 /// A block in the static files, with several transactions and with notes.
 const DAMAGED: Height = Height(23);
 
+/// Header windows short enough that several of them end inside the static files.
+const SHORT_WINDOW: NonZeroU32 = NonZeroU32::new(8).unwrap();
+
 /// A chain with notes in every pool. It goes on after [`ARCHIVE_TIP`].
 static BLOCKS: LazyLock<Vec<Arc<Block>>> = LazyLock::new(|| {
-    Fixture::generate_chain(&Config::ephemeral(), 11, &[2, 0, 1, 3].repeat(13)).blocks
+    let chain = Fixture::generate_chain(&Config::ephemeral(), 11, &[2, 0, 1, 3].repeat(13));
+    let mut fixture = Fixture {
+        state: FinalizedState::new(&Config::ephemeral(), &all_pools_network())
+            .expect("opening a new database succeeds"),
+        blocks: Vec::new(),
+    };
+    // The checkpoint fixture normally leaves the transaction root arbitrary.
+    // Bind each header to its transactions and relink its child to the new hash.
+    for mut block in chain.blocks {
+        if let Some(parent) = fixture.blocks.last() {
+            if fixture.state.db.history_tree().hash().is_some() {
+                block = super::rollback::child_block_with_history_commitment(
+                    parent,
+                    block.transactions.clone(),
+                    &all_pools_network(),
+                    &fixture.state.db.history_tree(),
+                );
+            } else {
+                Arc::make_mut(&mut Arc::make_mut(&mut block).header).previous_block_hash =
+                    parent.hash();
+            }
+        }
+        let root = block.transactions.iter().map(|tx| tx.hash()).collect();
+        Arc::make_mut(&mut Arc::make_mut(&mut block).header).merkle_root = root;
+        fixture.commit(block);
+    }
+    fixture.blocks
 });
 
 /// The leaves of one transaction in each pool.
@@ -211,17 +243,33 @@ fn archive_file(db: &ZakuraDb, extension: Option<&str>) -> PathBuf {
         .expect("the static file exists")
 }
 
-/// Changes a byte of the last transaction of the block at `height`. Doing it again repairs the block.
-fn flip_byte_of(db: &ZakuraDb, height: Height) {
-    let end: usize = BLOCKS[1..=height.0 as usize]
+/// Returns how many bytes of the transaction file the blocks up to and including `height` take.
+fn archived_bytes_to(height: Height) -> usize {
+    BLOCKS[1..=height.0 as usize]
         .iter()
         .flat_map(|block| &block.transactions)
         .map(|transaction| transaction.as_bytes().len())
-        .sum();
+        .sum()
+}
+
+/// Changes the byte at `index` of the transaction file. Doing it again repairs the file.
+fn flip_archived_byte(db: &ZakuraDb, index: usize) {
     let data = archive_file(db, None);
     let mut bytes = fs::read(&data).expect("the file is readable");
-    bytes[end - 1] ^= 1;
+    bytes[index] ^= 1;
     fs::write(data, bytes).expect("the file is writable");
+}
+
+/// Changes a byte of the last transaction of the block at `height`. Doing it again repairs the block.
+fn flip_byte_of(db: &ZakuraDb, height: Height) {
+    flip_archived_byte(db, archived_bytes_to(height) - 1);
+}
+
+/// Changes the lock time of the first transaction of the block at `height`, and so the ID of that
+/// transaction. Doing it again repairs the block.
+fn flip_lock_time_of(db: &ZakuraDb, height: Height) {
+    // The version, its group and the branch take four bytes each before the lock time.
+    flip_archived_byte(db, archived_bytes_to(Height(height.0 - 1)) + 12);
 }
 
 /// Writes `row` as the first transaction row of the block at `height` to the block index at `path`.
@@ -597,4 +645,490 @@ fn an_error_from_the_caller_ends_the_replay() {
 
     let result = replay_blocks(&db, Height(1)..tip_end(), collect_leaves, |_, _| Ok(()));
     assert!(result.is_ok());
+}
+
+#[test]
+fn a_valid_transaction_from_another_block_fails_the_header_check() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |db| {
+        let other = BLOCKS[DAMAGED.0 as usize - 1].transactions[0].as_bytes();
+        plant_tx_by_loc_row(
+            db,
+            TransactionLocation::from_usize(DAMAGED, 0),
+            RawBytes::new_raw_bytes(other),
+        );
+    });
+    let mut seen = Vec::new();
+    let result = super::super::recovery_tree_replay::archive::replay_in_windows(
+        &db,
+        Height(3)..ARCHIVE_TIP,
+        SHORT_WINDOW,
+        &mut |height, _| {
+            seen.push(height.0);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(
+            result,
+            Err(RecoveryTreeBlockError::Undecodable {
+                height: DAMAGED,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(seen, (3..DAMAGED.0).collect::<Vec<_>>());
+}
+
+#[test]
+fn header_windows_of_any_size_return_the_same_notes() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    // The range starts at genesis, which is never in a static file, and goes on after the static
+    // files, into the blocks that the database still has.
+    let heights = Height(0)..tip_end();
+    let expected: Vec<(Height, RecoveryLeaves)> = stored_blocks(&db, heights.clone())
+        .map(|block| {
+            let (height, transactions) = block.expect("the chain is whole");
+            (height, transactions.iter().collect())
+        })
+        .collect();
+    assert!(expected
+        .iter()
+        .any(|(_, leaves)| !leaves.ironwood.is_empty()));
+
+    for window in [1, 2, 7, 8, 4096] {
+        let mut actual = Vec::new();
+        super::super::recovery_tree_replay::archive::replay_in_windows(
+            &db,
+            heights.clone(),
+            NonZeroU32::new(window).unwrap(),
+            &mut |height, leaves| {
+                actual.push((height, leaves));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(actual, expected, "header windows of {window} blocks");
+    }
+}
+
+/// Returns the notes of each block in `heights`, read in batches with short header windows.
+fn notes_in_batches(
+    db: &ZakuraDb,
+    heights: Range<Height>,
+) -> Result<Vec<(Height, RecoveryLeaves)>, RecoveryTreeBlockError> {
+    let mut notes = Vec::new();
+    super::super::recovery_tree_replay::archive::replay_in_windows(
+        db,
+        heights,
+        SHORT_WINDOW,
+        &mut |height, leaves| {
+            notes.push((height, leaves));
+            Ok(())
+        },
+    )?;
+    Ok(notes)
+}
+
+/// The batches check a block against its header. The complete rows check their checksums first,
+/// and report damage as an unreadable block. So the error tells which of them read the block.
+#[test]
+fn a_scan_from_genesis_reads_archived_blocks_in_batches() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    flip_lock_time_of(&db, DAMAGED);
+
+    for start in [Height(0), Height(1)] {
+        let result = notes_in_batches(&db, start..ARCHIVE_TIP);
+        assert!(
+            matches!(
+                result,
+                Err(RecoveryTreeBlockError::Undecodable {
+                    height: DAMAGED,
+                    ..
+                })
+            ),
+            "from {start:?}: {result:?}"
+        );
+    }
+}
+
+/// The database keeps the planned file open, so the complete rows still come from it.
+#[cfg(unix)]
+#[test]
+fn a_file_that_takes_the_place_of_the_archive_is_not_read() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let heights = Height(1)..ARCHIVE_TIP;
+    let expected = notes_in_batches(&db, heights.clone()).unwrap();
+
+    // A copy takes the path of the transaction file, and then one of its blocks changes.
+    let data = archive_file(&db, None);
+    let copy = data.with_extension("copy");
+    fs::copy(&data, &copy).unwrap();
+    fs::rename(&copy, &data).unwrap();
+    flip_lock_time_of(&db, DAMAGED);
+
+    assert_eq!(notes_in_batches(&db, heights).unwrap(), expected);
+}
+
+#[test]
+fn the_combined_build_checks_the_last_header_against_the_finalized_hash() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let cf = db.db().cf_handle("block_header_by_height").unwrap();
+    let mut header = *BLOCKS[ARCHIVE_TIP.0 as usize].header;
+    header.merkle_root.0[0] ^= 1;
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(&cf, ARCHIVE_TIP, header);
+    db.write_batch(batch).unwrap();
+    let result = RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL, None)
+        .unwrap()
+        .build_to(ARCHIVE_TIP);
+    assert!(matches!(
+        result,
+        Err(
+            super::super::recovery_tree_build::RecoveryTreeBuildError::Block(
+                RecoveryTreeBlockError::UnreadableHash {
+                    height: ARCHIVE_TIP,
+                    ..
+                }
+            )
+        )
+    ));
+}
+
+#[test]
+fn a_saved_path_survives_resuming_inside_the_archive() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let last = Height(tip_end().0 - 1);
+    let start = |pools: &[ShieldedPool]| {
+        let mut builder = RecoveryTreeBuilder::new(db.clone(), pools, None).unwrap();
+        builder.follow_note(ShieldedPool::Ironwood, 1).unwrap();
+        builder
+    };
+    let reference = start(&[ShieldedPool::Ironwood]).build_to(last).unwrap();
+    let saved = start(&ShieldedPool::ALL)
+        .build_to(Height(23))
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .unwrap();
+    let resumed = RecoveryTreeBuilder::resume(db.clone(), &saved, None)
+        .unwrap()
+        .build_to(last)
+        .unwrap();
+    assert!(reference.path().is_some());
+    assert_eq!(resumed.path(), reference.path());
+}
+
+#[test]
+fn recovery_headers_include_the_maximum_disk_height() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let cf = db.db().cf_handle("block_header_by_height").unwrap();
+    let hashes = db.db().cf_handle("hash_by_height").unwrap();
+    let last = super::super::MAX_ON_DISK_HEIGHT;
+    let block = zakura_chain::block::genesis::bundled_genesis_block(
+        &zakura_chain::parameters::Network::Mainnet,
+    )
+    .unwrap();
+    assert_eq!(
+        block.header.as_bytes().len(),
+        zakura_chain::block::MAX_SERIALIZED_HEADER_BYTES
+    );
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(
+        &hashes,
+        last.previous().unwrap(),
+        block.header.previous_block_hash,
+    );
+    batch.zs_insert(&hashes, last, block.hash());
+    batch.zs_insert(&cf, last, *block.header);
+    db.write_batch(batch).unwrap();
+    let roots = db
+        .recovery_transaction_roots(last..Height(last.0 + 1))
+        .unwrap();
+    assert_eq!(roots, [block.header.merkle_root]);
+}
+
+#[test]
+fn malformed_header_keys_stop_replay_without_panicking() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let cf = db.db().cf_handle("block_header_by_height").unwrap();
+    // This key sorts between two consecutive heights but cannot be a height.
+    let mut key = DAMAGED.as_bytes().to_vec();
+    key.extend([0, 0]);
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(&cf, RawBytes::new_raw_bytes(key), *BLOCKS[1].header);
+    db.write_batch(batch).unwrap();
+    let result = super::super::recovery_tree_replay::archive::replay_in_windows(
+        &db,
+        DAMAGED..Height(DAMAGED.0 + 2),
+        SHORT_WINDOW,
+        &mut |_, _| panic!("invalid window released leaves"),
+    );
+    assert!(matches!(
+        result,
+        Err(RecoveryTreeBlockError::UnreadableHash { .. })
+    ));
+}
+
+#[test]
+fn a_damaged_index_stops_both_readers_at_the_first_unreadable_block() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let index = archive_file(&db, Some("blk"));
+    set_first_row(&index, DAMAGED, u64::MAX);
+    let mut applied = Vec::new();
+    let result = super::super::recovery_tree_replay::archive::replay_in_windows(
+        &db,
+        Height(3)..ARCHIVE_TIP,
+        SHORT_WINDOW,
+        &mut |height, _| {
+            applied.push(height.0);
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    // The damaged start is also the end of the previous block. The full
+    // reader must apply the good prefix of the failed batch exactly once.
+    assert_eq!(applied, (3..DAMAGED.0 - 1).collect::<Vec<_>>());
+}
+
+/// The selective reader reopens the file, but the complete reader keeps its
+/// open handle. Rename it after the first save to force a real read failure.
+fn build_with_snapshots(
+    db: &ZakuraDb,
+    force_fallback: bool,
+) -> (
+    Vec<RecoveryTreeSnapshot>,
+    Result<(), RecoveryTreeBuildError>,
+) {
+    let file = archive_file(db, None);
+    let moved = file.with_extension("away");
+    let mut saved = Vec::new();
+    let builder = RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL, None).unwrap();
+    let interval = std::num::NonZeroU32::new(16).unwrap();
+    let result = builder.build_with_saves(ARCHIVE_TIP, interval, |snapshot| {
+        if force_fallback && saved.is_empty() {
+            fs::rename(&file, &moved).unwrap();
+        }
+        saved.push(snapshot.clone());
+        Ok(())
+    });
+    if force_fallback && !saved.is_empty() {
+        fs::rename(&moved, &file).unwrap();
+    }
+    (saved, result.map(|_| ()))
+}
+
+#[test]
+fn archive_fallback_saves_the_same_trees_as_selective_reads() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let (expected, normal) = build_with_snapshots(&db, false);
+    normal.unwrap();
+    let (actual, fallback) = build_with_snapshots(&db, true);
+    fallback.unwrap();
+    assert!(actual.len() > 1);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn recovery_headers_reject_oversized_rows_before_collecting_a_window() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let cf = db.db().cf_handle("block_header_by_height").unwrap();
+    let oversized = vec![0; zakura_chain::block::MAX_SERIALIZED_HEADER_BYTES + 1];
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(&cf, DAMAGED, RawBytes::new_raw_bytes(oversized));
+    db.write_batch(batch).unwrap();
+    let result = db.recovery_transaction_roots(Height(21)..Height(27));
+    assert!(matches!(
+        result,
+        Err(RecoveryTreeBlockError::UnreadableHash {
+            height: DAMAGED,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn archive_fallback_checks_the_header_before_saving() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |db| {
+        // Preserve the note count and give the replacement a valid archive checksum.
+        let other = BLOCKS[DAMAGED.0 as usize - 1].transactions[1].as_bytes();
+        plant_tx_by_loc_row(
+            db,
+            TransactionLocation::from_usize(DAMAGED, 1),
+            RawBytes::new_raw_bytes(other),
+        );
+    });
+    let (saved, result) = build_with_snapshots(&db, true);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].height, Height(18));
+    assert!(matches!(
+        result,
+        Err(RecoveryTreeBuildError::Block(
+            RecoveryTreeBlockError::Undecodable {
+                height: DAMAGED,
+                ..
+            }
+        ))
+    ));
+}
+
+#[test]
+fn the_first_invalid_header_stops_the_window_before_a_later_bad_row() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let cf = db.db().cf_handle("block_header_by_height").unwrap();
+    let mut truncated = BLOCKS[DAMAGED.0 as usize].header.as_bytes().to_vec();
+    truncated.pop();
+    let mut trailing = BLOCKS[DAMAGED.0 as usize].header.as_bytes().to_vec();
+    trailing.push(0);
+    let mut unlinked = *BLOCKS[DAMAGED.0 as usize].header;
+    unlinked.previous_block_hash = BLOCKS[1].hash();
+    for bytes in [truncated, trailing, unlinked.as_bytes().to_vec()] {
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_insert(&cf, DAMAGED, RawBytes::new_raw_bytes(bytes));
+        let oversized = vec![0; zakura_chain::block::MAX_SERIALIZED_HEADER_BYTES + 1];
+        batch.zs_insert(
+            &cf,
+            Height(DAMAGED.0 + 1),
+            RawBytes::new_raw_bytes(oversized),
+        );
+        db.write_batch(batch).unwrap();
+        let result = super::super::recovery_tree_replay::archive::replay_in_windows(
+            &db,
+            Height(21)..Height(27),
+            SHORT_WINDOW,
+            &mut |_, _| panic!("invalid window released leaves"),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(RecoveryTreeBlockError::UnreadableHash {
+                    height: DAMAGED,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+/// The primary can archive a block after the read-only builder took its database snapshot.
+#[test]
+fn a_lagging_builder_checks_blocks_discovered_on_retry() {
+    use super::super::zakura_db::static_file::StaticFileMover;
+
+    let _init_guard = zakura_test::init();
+    for replace in [false, true] {
+        let dir = temp_dir();
+        let config = config_at(dir.path());
+        let network = all_pools_network();
+        let mut state = FinalizedState::new_with_debug(&config, &network, true, false).unwrap();
+        // Keep the old transaction table so we can make its reads fail after the move.
+        state.static_file_mover = Arc::new(StaticFileMover::with_file_delete_delay(
+            std::time::Duration::from_secs(3600),
+        ));
+        let mut chain = Fixture {
+            state,
+            blocks: Vec::new(),
+        };
+        let (before, after) = BLOCKS.split_at(ARCHIVE_TIP.0 as usize);
+        for block in before {
+            chain.commit(block.clone());
+        }
+        let target = chain.tip();
+        let builder =
+            |db: &ZakuraDb| RecoveryTreeBuilder::new(db.clone(), &ShieldedPool::ALL, None).unwrap();
+        let expected = builder(&chain.state.db)
+            .build_to(target)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .unwrap();
+        chain
+            .state
+            .db
+            .compact_raw_transaction_range(Height(0), ARCHIVE_TIP);
+        let files = chain.state.db.live_sst_paths_for_test("tx_by_loc");
+        assert!(!files.is_empty());
+        let (_state, secondary, _nonfinal) = crate::init_read_only(config, &network).unwrap();
+        if replace {
+            plant_tx_by_loc_row(
+                &chain.state.db,
+                TransactionLocation::from_usize(DAMAGED, 1),
+                RawBytes::new_raw_bytes(BLOCKS[DAMAGED.0 as usize - 1].transactions[1].as_bytes()),
+            );
+        }
+        for block in after {
+            chain.commit(block.clone());
+        }
+        assert_eq!(secondary.static_file_transactions_tip(), None);
+        assert_eq!(
+            chain.state.db.static_file_transactions_tip(),
+            Some(ARCHIVE_TIP)
+        );
+        for path in files {
+            let mut bytes = fs::read(&path).unwrap();
+            let n = bytes.len() / 2;
+            for byte in &mut bytes[..n] {
+                *byte ^= 0xff;
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        let cf = secondary.db().cf_handle("tx_by_loc").unwrap();
+        let start = TransactionLocation::min_for_height(Height(3));
+        assert!(secondary
+            .db()
+            .zs_try_get::<_, _, RawBytes>(&cf, &start)
+            .is_err());
+
+        let mut saved = None;
+        let result = builder(&secondary).build_with_saves::<RecoveryTreeBuildError>(
+            target,
+            std::num::NonZeroU32::new(100).unwrap(),
+            |snapshot| {
+                saved = Some(snapshot.clone());
+                Ok(())
+            },
+        );
+        if replace {
+            assert!(saved.is_none());
+            assert!(matches!(
+                result,
+                Err(RecoveryTreeBuildError::Block(
+                    RecoveryTreeBlockError::Undecodable {
+                        height: DAMAGED,
+                        ..
+                    }
+                ))
+            ));
+        } else {
+            result.unwrap();
+            assert_eq!(saved, Some(expected));
+        }
+    }
 }

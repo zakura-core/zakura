@@ -136,9 +136,9 @@ impl V7Ref<'_> {
             // inputs and outputs, then the digest of the PQ ones, which it always
             // includes, even for two zero counts.
             let mut h = hasher(TRANSPARENT_EFFECTS_PERSONALIZATION);
-            h.update(zip244::hash_prevouts(self.inputs).as_bytes());
-            h.update(zip244::hash_sequence(self.inputs).as_bytes());
-            h.update(zip244::hash_outputs(self.outputs).as_bytes());
+            for digest in zip244::transparent_digests(self.inputs, self.outputs) {
+                h.update(digest.as_bytes());
+            }
             h.update(&self.pq_effects_digest());
             if self.has_transparent_auth() {
                 self.lock_time

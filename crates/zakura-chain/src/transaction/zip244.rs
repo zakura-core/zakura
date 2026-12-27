@@ -27,6 +27,12 @@
 //! [ZIP-244]: https://zips.z.cash/zip-0244
 //! [ZIP-225]: https://zips.z.cash/zip-0225
 
+mod effects;
+mod recovery;
+
+pub(crate) use effects::compact_note;
+use effects::*;
+
 use std::io;
 
 use blake2b_simd::{Hash as Blake2bHash, Params, State};
@@ -39,6 +45,9 @@ use crate::{
     transaction::{sighash::CanonicalHashType, AuthDigest, Hash, SigHash, Transaction},
     transparent,
 };
+
+/// Encrypted lead byte, diversifier, value and note seed, before the memo.
+pub(crate) const COMPACT_CIPHERTEXT_LEN: usize = 52;
 
 // Reference implementation for the ZIP-244 txid/auth personalizations:
 // https://github.com/zcash/librustzcash/blob/4367ba26ed57624544e2350f055a5df89079474a/zcash_primitives/src/transaction/txid.rs#L33-L68
@@ -147,16 +156,24 @@ const EMPTY_IRONWOOD_AUTH_HASH: &[u8; 32] = &[
     0x3d, 0x0e, 0x92, 0xb6, 0x70, 0x3e, 0xaf, 0xff, 0x17, 0x2e, 0x21, 0x34, 0x5b, 0x58, 0x61, 0x33,
 ];
 
+fn node_params(personal: &[u8; 16]) -> Params {
+    let mut params = Params::new();
+    params.hash_length(32).personal(personal);
+    params
+}
+
 /// A new BLAKE2b-256 state with the given 16-byte personalization.
 pub(super) fn hasher(personal: &[u8; 16]) -> State {
-    Params::new().hash_length(32).personal(personal).to_state()
+    node_params(personal).to_state()
 }
 
 /// Finalizes a ZIP-244 node digest as its fixed-width byte representation.
 pub(super) fn finalize_node_hash(state: State) -> [u8; 32] {
-    state
-        .finalize()
-        .as_bytes()
+    node_bytes(state.finalize())
+}
+
+fn node_bytes(hash: Blake2bHash) -> [u8; 32] {
+    hash.as_bytes()
         .try_into()
         .expect("ZIP-244 node hashers have 32-byte outputs")
 }
@@ -390,53 +407,36 @@ fn consensus_branch_id(parts: &Zip244Parts) -> u32 {
 /// Reference implementation:
 /// <https://github.com/zcash/librustzcash/blob/4367ba26ed57624544e2350f055a5df89079474a/zcash_primitives/src/transaction/txid.rs#L170>
 fn hash_header(parts: &Zip244Parts) -> Blake2bHash {
-    let mut h = hasher(ZCASH_HEADERS_HASH_PERSONALIZATION);
-    h.update(&parts.version.header().to_le_bytes());
-    h.update(&parts.version.version_group_id().to_le_bytes());
-    h.update(&consensus_branch_id(parts).to_le_bytes());
-    // lock_time and expiry_height are each a single LE u32.
-    h.update(&parts.lock_time.to_le_bytes());
-    h.update(&parts.expiry_height.0.to_le_bytes());
-    h.finalize()
+    header_digest(
+        parts.version,
+        consensus_branch_id(parts),
+        parts.lock_time,
+        parts.expiry_height.0,
+    )
 }
 
-/// ZIP-244 §T.2a prevouts digest.
-///
-/// Reference implementation:
-/// <https://github.com/zcash/librustzcash/blob/4367ba26ed57624544e2350f055a5df89079474a/zcash_primitives/src/transaction/txid.rs#L85>
-pub(super) fn hash_prevouts(inputs: &[transparent::Input]) -> Blake2bHash {
-    let mut h = hasher(ZCASH_PREVOUTS_HASH_PERSONALIZATION);
+/// ZIP-244 §T.2a–c. Feed both input digests in transaction order.
+pub(super) fn transparent_digests(
+    inputs: &[transparent::Input],
+    outputs: &[transparent::Output],
+) -> [Blake2bHash; 3] {
+    let mut digests = TransparentInputs::new();
     for input in inputs {
-        match input {
-            transparent::Input::PrevOut { outpoint, .. } => update_serialized(&mut h, outpoint),
-            // A coinbase input commits to the null prevout, exactly as Zebra's
-            // `Input` serialization writes it.
-            transparent::Input::Coinbase { .. } => {
-                update_serialized(&mut h, &transparent::OutPoint::NULL)
-            }
-        }
+        let outpoint = match input {
+            transparent::Input::PrevOut { outpoint, .. } => outpoint,
+            transparent::Input::Coinbase { .. } => &transparent::OutPoint::NULL,
+        };
+        digests.input(|h| update_serialized(h, outpoint), input.sequence());
     }
-    h.finalize()
-}
-
-/// ZIP-244 §T.2b sequence digest.
-///
-/// Reference implementation:
-/// <https://github.com/zcash/librustzcash/blob/4367ba26ed57624544e2350f055a5df89079474a/zcash_primitives/src/transaction/txid.rs#L71>
-pub(super) fn hash_sequence(inputs: &[transparent::Input]) -> Blake2bHash {
-    let mut h = hasher(ZCASH_SEQUENCE_HASH_PERSONALIZATION);
-    for input in inputs {
-        h.update(&input.sequence().to_le_bytes());
-    }
-    h.finalize()
+    digests.finish(hash_outputs(outputs))
 }
 
 /// ZIP-244 §T.2c outputs digest.
 ///
 /// Reference implementation:
 /// <https://github.com/zcash/librustzcash/blob/4367ba26ed57624544e2350f055a5df89079474a/zcash_primitives/src/transaction/txid.rs#L85>
-pub(super) fn hash_outputs(outputs: &[transparent::Output]) -> Blake2bHash {
-    let mut h = hasher(ZCASH_OUTPUTS_HASH_PERSONALIZATION);
+fn hash_outputs(outputs: &[transparent::Output]) -> Blake2bHash {
+    let mut h = output_hasher();
     for output in outputs {
         update_serialized(&mut h, output);
     }
@@ -491,11 +491,11 @@ fn hash_transparent_txid_from_digests(
         return *EMPTY_TRANSPARENT_TXID_HASH;
     }
 
-    let mut h = hasher(ZCASH_TRANSPARENT_HASH_PERSONALIZATION);
-    h.update(prevouts.as_bytes());
-    h.update(sequence.as_bytes());
-    h.update(outputs.as_bytes());
-    finalize_node_hash(h)
+    let parts = [*prevouts, *sequence, *outputs];
+    node_bytes(
+        node_params(ZCASH_TRANSPARENT_HASH_PERSONALIZATION)
+            .hash(parts.map(node_bytes).as_flattened()),
+    )
 }
 
 /// ZIP-244 §T.2 transparent digest.
@@ -510,12 +510,8 @@ fn hash_transparent_txid(
         return *EMPTY_TRANSPARENT_TXID_HASH;
     }
 
-    hash_transparent_txid_from_digests(
-        true,
-        &hash_prevouts(inputs),
-        &hash_sequence(inputs),
-        &hash_outputs(outputs),
-    )
+    let [prevouts, sequence, outputs] = transparent_digests(inputs, outputs);
+    hash_transparent_txid_from_digests(true, &prevouts, &sequence, &outputs)
 }
 
 /// ZIP-244 §T.3a sapling spends digest.
@@ -526,30 +522,18 @@ pub(super) fn hash_sapling_spends(
     sapling: &sapling::ShieldedData<sapling::SharedAnchor>,
     version: Zip244Version,
 ) -> Blake2bHash {
-    let mut h = hasher(ZCASH_SAPLING_SPENDS_HASH_PERSONALIZATION);
-    if sapling.spends().next().is_some() {
-        let mut ch = hasher(ZCASH_SAPLING_SPENDS_COMPACT_HASH_PERSONALIZATION);
-        let mut nh = hasher(version.sapling_spends_noncompact_personalization());
-        let anchor = version.sapling_spends_txid_includes_anchor().then(|| {
-            <[u8; 32]>::from(
-                sapling
-                    .shared_anchor()
-                    .expect("sapling spends share an anchor when present"),
-            )
-        });
-        for spend in sapling.spends() {
-            ch.update(&<[u8; 32]>::from(spend.nullifier));
-
-            update_serialized(&mut nh, &spend.cv);
-            if let Some(anchor) = &anchor {
-                nh.update(anchor);
-            }
-            nh.update(&<[u8; 32]>::from(spend.rk.clone()));
-        }
-        h.update(ch.finalize().as_bytes());
-        h.update(nh.finalize().as_bytes());
-    }
-    h.finalize()
+    let Some(anchor) = sapling.shared_anchor() else {
+        return hasher(ZCASH_SAPLING_SPENDS_HASH_PERSONALIZATION).finalize();
+    };
+    spend_digest(
+        version,
+        anchor.into(),
+        sapling.spends().map(|spend| SpendFields {
+            cv: spend.cv.to_bytes(),
+            nullifier: spend.nullifier.into(),
+            rk: spend.rk.clone().into(),
+        }),
+    )
 }
 
 /// ZIP-244 §T.3b sapling outputs digest.
@@ -559,27 +543,16 @@ pub(super) fn hash_sapling_spends(
 pub(super) fn hash_sapling_outputs(
     sapling: &sapling::ShieldedData<sapling::SharedAnchor>,
 ) -> Blake2bHash {
-    let mut h = hasher(ZCASH_SAPLING_OUTPUTS_HASH_PERSONALIZATION);
-    if sapling.outputs().next().is_some() {
-        let mut ch = hasher(ZCASH_SAPLING_OUTPUTS_COMPACT_HASH_PERSONALIZATION);
-        let mut mh = hasher(ZCASH_SAPLING_OUTPUTS_MEMOS_HASH_PERSONALIZATION);
-        let mut nh = hasher(ZCASH_SAPLING_OUTPUTS_NONCOMPACT_HASH_PERSONALIZATION);
-        for output in sapling.outputs() {
-            ch.update(&output.cm_u.to_bytes());
-            ch.update(&<[u8; 32]>::from(&output.ephemeral_key));
-            ch.update(&output.enc_ciphertext.0[..52]);
-
-            mh.update(&output.enc_ciphertext.0[52..564]);
-
-            update_serialized(&mut nh, &output.cv);
-            nh.update(&output.enc_ciphertext.0[564..]);
-            nh.update(&output.out_ciphertext.0[..]);
-        }
-        h.update(ch.finalize().as_bytes());
-        h.update(mh.finalize().as_bytes());
-        h.update(nh.finalize().as_bytes());
+    if sapling.outputs().next().is_none() {
+        return hasher(ZCASH_SAPLING_OUTPUTS_HASH_PERSONALIZATION).finalize();
     }
-    h.finalize()
+    output_digest(sapling.outputs().map(|output| NoteFields {
+        cv: output.cv.to_bytes(),
+        commitment: output.cm_u.to_bytes(),
+        key: (&output.ephemeral_key).into(),
+        ciphertext: &output.enc_ciphertext.0,
+        outgoing: &output.out_ciphertext.0,
+    }))
 }
 
 /// ZIP-244 §T.3 sapling digest.
@@ -594,21 +567,17 @@ fn hash_sapling_txid(
         return *EMPTY_SAPLING_TXID_HASH;
     };
 
-    let mut h = hasher(ZCASH_SAPLING_HASH_PERSONALIZATION);
-    // `ShieldedData` only exists with at least one spend or output, so this
-    // matches librustzcash's "non-empty bundle" branch.
-    if sapling.spends().next().is_some() {
-        h.update(hash_sapling_spends(sapling, version).as_bytes());
-    } else {
-        h.update(EMPTY_SAPLING_SPENDS_HASH);
-    }
-    if sapling.outputs().next().is_some() {
-        h.update(hash_sapling_outputs(sapling).as_bytes());
-    } else {
-        h.update(EMPTY_SAPLING_OUTPUTS_HASH);
-    }
-    h.update(&sapling.value_balance.zatoshis().to_le_bytes());
-    finalize_node_hash(h)
+    sapling_digest(
+        sapling
+            .spends()
+            .next()
+            .map(|_| hash_sapling_spends(sapling, version)),
+        sapling
+            .outputs()
+            .next()
+            .map(|_| hash_sapling_outputs(sapling)),
+        &sapling.value_balance.zatoshis().to_le_bytes(),
+    )
 }
 
 /// ZIP-244 §T.4 Orchard-style bundle digest.
@@ -622,16 +591,13 @@ fn hash_bundle_txid(
         return *format.empty_txid_hash();
     };
 
-    let mut h = hasher(format.personalizations().bundle);
-    for digest in hash_bundle_actions(bundle, format) {
-        h.update(digest.as_bytes());
-    }
-    h.update(&[bundle.flags.bits()]);
-    h.update(&bundle.value_balance.zatoshis().to_le_bytes());
-    if format.includes_anchor_in_txid_digest() {
-        h.update(&<[u8; 32]>::from(bundle.shared_anchor));
-    }
-    finalize_node_hash(h)
+    bundle_digest(
+        format,
+        hash_bundle_actions(bundle, format),
+        bundle.flags.bits(),
+        &bundle.value_balance.zatoshis().to_le_bytes(),
+        &bundle.shared_anchor.into(),
+    )
 }
 
 /// The compact, memos, and non-compact digests of an Orchard-style bundle's actions,
@@ -640,24 +606,20 @@ pub(super) fn hash_bundle_actions(
     bundle: &orchard::ShieldedData,
     format: BundleCommitmentFormat,
 ) -> [Blake2bHash; 3] {
-    let personalizations = format.personalizations();
-    let mut ch = hasher(personalizations.actions_compact);
-    let mut mh = hasher(personalizations.actions_memos);
-    let mut nh = hasher(personalizations.actions_noncompact);
-    for action in bundle.actions() {
-        ch.update(&<[u8; 32]>::from(action.nullifier));
-        ch.update(&<[u8; 32]>::from(action.cm_x));
-        update_serialized(&mut ch, &action.ephemeral_key);
-        ch.update(&action.enc_ciphertext.0[..52]);
-
-        mh.update(&action.enc_ciphertext.0[52..564]);
-
-        update_serialized(&mut nh, &action.cv);
-        nh.update(&<[u8; 32]>::from(action.rk));
-        nh.update(&action.enc_ciphertext.0[564..]);
-        nh.update(&action.out_ciphertext.0[..]);
-    }
-    [ch.finalize(), mh.finalize(), nh.finalize()]
+    action_digests(
+        format,
+        bundle.actions().map(|action| ActionFields {
+            nullifier: action.nullifier.into(),
+            rk: action.rk.into(),
+            note: NoteFields {
+                cv: action.cv.into(),
+                commitment: action.cm_x.into(),
+                key: (&action.ephemeral_key).into(),
+                ciphertext: &action.enc_ciphertext.0,
+                outgoing: &action.out_ciphertext.0,
+            },
+        }),
+    )
 }
 
 /// Combine the level-1 digests into the txid (ZIP-244 txid digest).
@@ -676,17 +638,16 @@ fn combine_txid_digests(
     personal[..12].copy_from_slice(ZCASH_TX_PERSONALIZATION_PREFIX);
     personal[12..].copy_from_slice(&consensus_branch_id.to_le_bytes());
 
-    // Commit the level-1 nodes in their ZIP-244 order.
-    let mut h = hasher(&personal);
-    h.update(header.as_bytes());
-    h.update(transparent);
-    h.update(sapling);
-    h.update(orchard);
-    if let Some(ironwood) = ironwood {
-        h.update(ironwood);
+    // Hash the four v5 or five v6 nodes together without streaming
+    // individual updates for each fixed-width digest.
+    let header = node_bytes(*header);
+    let params = node_params(&personal);
+    match ironwood {
+        Some(ironwood) => {
+            params.hash([header, *transparent, *sapling, *orchard, *ironwood].as_flattened())
+        }
+        None => params.hash([header, *transparent, *sapling, *orchard].as_flattened()),
     }
-
-    h.finalize()
 }
 
 fn txid_inner(parts: &Zip244Parts) -> Hash {
@@ -870,9 +831,7 @@ impl Zip244SighashCache {
     /// transparent input. Coinbase transactions may pass an empty slice.
     pub(super) fn new(tx: &Transaction, previous_outputs: &[transparent::Output]) -> Option<Self> {
         let parts = zip244_parts(tx)?;
-        let prevouts = hash_prevouts(parts.inputs);
-        let sequence = hash_sequence(parts.inputs);
-        let outputs = hash_outputs(parts.outputs);
+        let [prevouts, sequence, outputs] = transparent_digests(parts.inputs, parts.outputs);
         let transparent_bundle_present = !parts.inputs.is_empty() || !parts.outputs.is_empty();
 
         Some(Self {
@@ -965,7 +924,7 @@ impl Zip244SighashCache {
         let none = hash_type.is_none();
 
         let prevouts = if anyone_can_pay {
-            hash_prevouts(&[])
+            hasher(ZCASH_PREVOUTS_HASH_PERSONALIZATION).finalize()
         } else {
             self.prevouts
         };
@@ -980,7 +939,7 @@ impl Zip244SighashCache {
             self.scriptpubkeys
         };
         let sequence = if anyone_can_pay {
-            hash_sequence(&[])
+            hasher(ZCASH_SEQUENCE_HASH_PERSONALIZATION).finalize()
         } else {
             self.sequence
         };

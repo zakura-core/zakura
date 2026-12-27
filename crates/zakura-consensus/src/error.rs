@@ -264,6 +264,21 @@ pub enum TransactionError {
     #[error("transaction has Orchard actions, but only recovery can spend Orchard notes now")]
     OrchardAfterRecoveryActivation,
 
+    /// A transaction has Sapling spends or outputs, but post-quantum recovery is active at its
+    /// height.
+    #[error(
+        "transaction has Sapling spends or outputs, but only recovery can spend Sapling notes now"
+    )]
+    SaplingAfterRecoveryActivation,
+
+    /// A transaction is a recovery payment, but post-quantum recovery is not active at its height.
+    #[error("transaction is a recovery payment, but recovery is not active at its height")]
+    RecoveryNotActive,
+
+    /// A recovery payment has a proof that does not verify.
+    #[error("recovery payment has an invalid proof")]
+    InvalidRecoveryPayment,
+
     #[error("could not calculate the transaction fee")]
     IncorrectFee,
 
@@ -611,6 +626,11 @@ impl TransactionError {
             Self::OrchardAfterRecoveryActivation => {
                 consensus("transaction.orchard_after_recovery_activation")
             }
+            Self::SaplingAfterRecoveryActivation => {
+                consensus("transaction.sapling_after_recovery_activation")
+            }
+            Self::RecoveryNotActive => consensus("transaction.recovery_not_active"),
+            Self::InvalidRecoveryPayment => consensus("transaction.invalid_recovery_payment"),
             Self::IncorrectFee => consensus("transaction.incorrect_fee"),
             Self::DuplicateTransparentSpend(_) => {
                 consensus("transaction.duplicate_transparent_spend")
@@ -738,6 +758,9 @@ impl TransactionError {
             | DisabledAddToOrchardPool
             | DisabledAddToSaplingPool
             | OrchardAfterRecoveryActivation
+            | SaplingAfterRecoveryActivation
+            | RecoveryNotActive
+            | InvalidRecoveryPayment
             | NotEnoughFlags
             | NotEnoughIronwoodFlags
             | OrchardHasEnableCrossAddress

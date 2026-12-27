@@ -203,6 +203,21 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_verifiers_can_share_the_same_payment_key() {
+        let net = regtest(Some(Height(10)));
+        let tx = Candidate::decode(TWO).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    tx.verify(&net, Height(10)).unwrap();
+                });
+            }
+        });
+    }
+
+    #[test]
     fn common_and_node_decode_the_same_payment() {
         for bytes in [TWO, FIVE] {
             use crate::serialization::ZcashSerialize;

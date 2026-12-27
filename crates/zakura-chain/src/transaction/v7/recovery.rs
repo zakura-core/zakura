@@ -318,24 +318,6 @@ impl Recovery<'_> {
         if !network.recovery_active(height) {
             return false;
         }
-        // Debug builds of the closed-pool circuits require more stack than
-        // the default Rayon worker provides during key synthesis.
-        #[cfg(debug_assertions)]
-        {
-            static WORKERS: OnceLock<rayon::ThreadPool> = OnceLock::new();
-            let pool = WORKERS.get_or_init(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(2)
-                    .stack_size(16 * 1024 * 1024)
-                    .build()
-                    .expect("create recovery verifier workers")
-            });
-            pool.install(|| self.verify_proofs(height))
-        }
-        #[cfg(not(debug_assertions))]
-        self.verify_proofs(height)
-    }
-    fn verify_proofs(&self, height: Height) -> bool {
         let Ok(parsed) = self.view.checked_recovery() else {
             return false;
         };
@@ -346,33 +328,52 @@ impl Recovery<'_> {
         static FIVE: OnceLock<Result<SpendingKeyJoinSplitKey<5>, String>> = OnceLock::new();
         static SAP: OnceLock<Result<SaplingRecoveryKey, String>> = OnceLock::new();
         static ORC: OnceLock<Result<OrchardRecoveryKey, String>> = OnceLock::new();
-        let tx = &parsed.tx;
-        if self.source().is_none() && self.pairs() == 5 {
-            return FIVE
-                .get_or_init(SpendingKeyJoinSplitKey::new)
+        // Acquire each key on the caller. A Rayon worker that waits on a
+        // OnceLock while helping build that same key can deadlock the pool.
+        let keys = match (self.source(), self.pairs()) {
+            (None, 5) => FIVE
+                .get_or_init(|| build_key(SpendingKeyJoinSplitKey::new))
                 .as_ref()
-                .is_ok_and(|key| tx.verify_recovery(RecoveryVerifier::Five(key)));
-        }
-        let Ok(iw) = TWO.get_or_init(SpendingKeyJoinSplitKey::new) else {
-            return false;
+                .map(RecoveryVerifier::Five),
+            (source, 2) => {
+                let Ok(iw) = TWO.get_or_init(|| build_key(SpendingKeyJoinSplitKey::new)) else {
+                    return false;
+                };
+                match source {
+                    None => Ok(RecoveryVerifier::Two(iw)),
+                    Some(RecoverySource::Sapling { .. }) => SAP
+                        .get_or_init(|| build_key(SaplingRecoveryKey::compile))
+                        .as_ref()
+                        .map(|k| RecoveryVerifier::Withdrawal(Verifier::Sapling(k), iw)),
+                    Some(RecoverySource::Orchard { .. }) => ORC
+                        .get_or_init(|| build_key(OrchardRecoveryKey::compile))
+                        .as_ref()
+                        .map(|k| RecoveryVerifier::Withdrawal(Verifier::Orchard(k), iw)),
+                }
+            }
+            _ => return false,
         };
-        match self.source() {
-            None => tx.verify_recovery(RecoveryVerifier::Two(iw)),
-            Some(RecoverySource::Sapling { .. }) => SAP
-                .get_or_init(SaplingRecoveryKey::compile)
-                .as_ref()
-                .is_ok_and(|k| {
-                    tx.verify_recovery(RecoveryVerifier::Withdrawal(Verifier::Sapling(k), iw))
-                }),
-            Some(RecoverySource::Orchard { .. }) => ORC
-                .get_or_init(OrchardRecoveryKey::compile)
-                .as_ref()
-                .is_ok_and(|k| {
-                    tx.verify_recovery(RecoveryVerifier::Withdrawal(Verifier::Orchard(k), iw))
-                }),
-        }
+        keys.is_ok_and(|keys| parsed.tx.verify_recovery(keys))
     }
 }
+
+/// Key synthesis uses nested Rayon joins and needs extra stack in debug builds.
+/// Keep it independent of the callers waiting for the same cached key.
+fn build_key<K: Send>(compile: impl FnOnce() -> Result<K, String> + Send) -> Result<K, String> {
+    static WORKERS: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let workers = WORKERS
+        .get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .stack_size(16 * 1024 * 1024)
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    workers.install(compile)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

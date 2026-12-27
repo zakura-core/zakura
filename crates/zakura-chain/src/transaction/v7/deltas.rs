@@ -27,9 +27,9 @@ impl PoolDeltas {
             BundleKind::Orchard | BundleKind::OrchardRecovery | BundleKind::OrchardKeySwitch => {
                 &mut self.orchard
             }
-            BundleKind::Ironwood(_)
-            | BundleKind::IronwoodJoinSplit
-            | BundleKind::BonsaiJoinSplit => &mut self.ironwood,
+            BundleKind::Ironwood | BundleKind::IronwoodJoinSplit | BundleKind::BonsaiJoinSplit => {
+                &mut self.ironwood
+            }
             BundleKind::Fee => &mut self.unbundled.fee,
             BundleKind::Nsm => &mut self.unbundled.nsm,
         }

@@ -1,7 +1,5 @@
 //! The v7 bundle type registry of ZIP 248, for the pairs this node represents.
 
-use crate::orchard;
-
 /// A `(bundleType, bundleVariant)` pair, as a v7 transaction encodes it.
 pub(super) type BundleId = (u32, u32);
 
@@ -26,13 +24,13 @@ pub enum BundleKind {
     Sapling,
     /// The Orchard bundle, acting on the Orchard pool.
     Orchard,
-    /// The Ironwood bundle, acting on the Ironwood pool, in one of its variants.
-    Ironwood(IronwoodVariant),
-    /// Sapling withdrawal (variant 3).
+    /// Standard Ironwood actions.
+    Ironwood,
+    /// Sapling withdrawal (variant 1).
     SaplingRecovery,
-    /// Orchard withdrawal (variant 3).
+    /// Orchard withdrawal (variant 1).
     OrchardRecovery,
-    /// Ironwood JoinSplit (variant 3).
+    /// Ironwood JoinSplit (variant 1).
     IronwoodJoinSplit,
     /// The Orchard spends of a key switch (variant 4).
     OrchardKeySwitch,
@@ -43,36 +41,6 @@ pub enum BundleKind {
     Fee,
     /// The NSM field of ZIP 233.
     Nsm,
-}
-
-/// The variants of the Ironwood bundle type, which share its value pool delta and
-/// authorizing data, and differ in their effecting data.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    any(test, feature = "proptest-impl"),
-    derive(proptest_derive::Arbitrary)
-)]
-pub enum IronwoodVariant {
-    /// Variant 0: the actions and flags.
-    #[default]
-    Base,
-    /// Variant 2 appends one 1,600-byte payload per Action in Action order.
-    ///
-    /// The number 2 is a prototype placeholder: variant 1 is provisionally ZIP 231's, and
-    /// neither is assigned in ZIP 248 yet.
-    OpaquePayloads,
-}
-
-impl IronwoodVariant {
-    /// Returns the variant that encodes `bundle`: the opaque payload variant exactly when the
-    /// bundle carries opaque payloads.
-    pub(super) fn of(bundle: &orchard::ShieldedData) -> Self {
-        if bundle.opaque_payloads().is_some() {
-            Self::OpaquePayloads
-        } else {
-            Self::Base
-        }
-    }
 }
 
 /// Which maps of a v7 transaction may contain an entry for a registered pair.
@@ -109,10 +77,7 @@ impl std::fmt::Display for BundleKind {
             BundleKind::Coinbase => "Coinbase",
             BundleKind::Sapling => "Sapling",
             BundleKind::Orchard => "Orchard",
-            BundleKind::Ironwood(IronwoodVariant::Base) => "Ironwood",
-            BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => {
-                "Ironwood with opaque payloads"
-            }
+            BundleKind::Ironwood => "Ironwood",
             BundleKind::SaplingRecovery => "Sapling recovery",
             BundleKind::OrchardRecovery => "Orchard recovery",
             BundleKind::IronwoodJoinSplit => "Ironwood JoinSplit",
@@ -135,15 +100,14 @@ impl BundleKind {
         BundleKind::Coinbase,
         BundleKind::Sapling,
         BundleKind::Orchard,
-        BundleKind::Ironwood(IronwoodVariant::Base),
+        BundleKind::Ironwood,
         BundleKind::Fee,
         BundleKind::Nsm,
     ];
 
     /// Every registered pair that is not in [`Self::ALL`]: the other variants of its
     /// bundle types.
-    pub(super) const OTHER_VARIANTS: [BundleKind; 6] = [
-        BundleKind::Ironwood(IronwoodVariant::OpaquePayloads),
+    pub(super) const OTHER_VARIANTS: [BundleKind; 5] = [
         Self::SaplingRecovery,
         Self::OrchardRecovery,
         Self::IronwoodJoinSplit,
@@ -170,11 +134,10 @@ impl BundleKind {
             BundleKind::Coinbase => (1, 0),
             BundleKind::Sapling => (2, 0),
             BundleKind::Orchard => (3, 0),
-            BundleKind::Ironwood(IronwoodVariant::Base) => (4, 0),
-            BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => (4, 2),
-            BundleKind::SaplingRecovery => (2, 3),
-            BundleKind::OrchardRecovery => (3, 3),
-            BundleKind::IronwoodJoinSplit => (4, 3),
+            BundleKind::Ironwood => (4, 0),
+            BundleKind::SaplingRecovery => (2, 1),
+            BundleKind::OrchardRecovery => (3, 1),
+            BundleKind::IronwoodJoinSplit => (4, 1),
             BundleKind::OrchardKeySwitch => (3, 4),
             BundleKind::BonsaiJoinSplit => (4, 4),
             BundleKind::Fee => (5, 0),
@@ -202,7 +165,7 @@ impl BundleKind {
             | BundleKind::IronwoodJoinSplit
             | BundleKind::OrchardKeySwitch
             | BundleKind::BonsaiJoinSplit
-            | BundleKind::Ironwood(_) => ALL_MAPS,
+            | BundleKind::Ironwood => ALL_MAPS,
             BundleKind::Coinbase => DELTA_AND_EFFECTS,
             BundleKind::Fee | BundleKind::Nsm => DELTA_ONLY,
         }

@@ -13,10 +13,7 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     parameters::{subsidy::SubsidyError, NetworkUpgrade},
     transaction::{
-        v7::{
-            BundleKind, IronwoodVariant, RuleCheckError, TransactionRuleError, V7Fields,
-            ValueDeltas,
-        },
+        v7::{BundleKind, RuleCheckError, TransactionRuleError, V7Fields, ValueDeltas},
         Transaction,
     },
     transparent,
@@ -43,11 +40,7 @@ use crate::error::TransactionError;
 /// > verify that the pair is registered for v7 and activated for the consensus epoch of
 /// > the block containing the transaction.
 ///
-/// NU9 activates the opaque payload variant `(4, 2)` of the Ironwood bundle; variant 0 stays
-/// active from NU8, in NU9 too. Like every rule here, this reads only the network upgrade
-/// of the block that holds the transaction, which its height and the network's schedule
-/// fix, so a reorg across the NU9 activation height re-runs it with the new block's
-/// height and cannot carry a verdict across.
+/// Apply the activation rules at the candidate block height, including after a reorg.
 ///
 /// <https://zips.z.cash/zip-0248#bundle-availability>
 pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
@@ -56,15 +49,14 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Coinbase
         | BundleKind::Sapling
         | BundleKind::Orchard
-        | BundleKind::Ironwood(IronwoodVariant::Base)
+        | BundleKind::Ironwood
         | BundleKind::Fee
         | BundleKind::Nsm => Some(NetworkUpgrade::Nu8),
         BundleKind::SaplingRecovery
         | BundleKind::OrchardRecovery
         | BundleKind::IronwoodJoinSplit
         | BundleKind::OrchardKeySwitch
-        | BundleKind::BonsaiJoinSplit
-        | BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => Some(NetworkUpgrade::Nu9),
+        | BundleKind::BonsaiJoinSplit => Some(NetworkUpgrade::Nu9),
     }
 }
 

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bonsai_reference::lite::{KeyMode, SigningKey};
+use bonsai_reference::{KeyMode, SigningKey};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
     circuit::{

@@ -1,5 +1,4 @@
 //! A pool has one variant across the value, effect and authorization maps.
-use super::BundleKind;
 use crate::{
     amount::{Amount, NegativeAllowed},
     ironwood,
@@ -16,7 +15,7 @@ use halo2::pasta::pallas;
     serde(untagged)
 )]
 pub enum PoolBundle<S, R> {
-    /// The ordinary spend and output data, including any opaque payloads.
+    /// The ordinary spend and output data.
     Standard(Box<S>),
     /// The statements and proofs of a recovery variant for this pool.
     Recovery(Box<R>),
@@ -27,7 +26,7 @@ pub type SaplingBundle =
     PoolBundle<sapling::ShieldedData<sapling::SharedAnchor>, Withdrawal<sapling::Nullifier>>;
 /// Orchard actions or a withdrawal to Ironwood.
 pub type OrchardBundle = PoolBundle<orchard::ShieldedData, Withdrawal<orchard::Nullifier>>;
-/// Ironwood actions (base or opaque payloads) or a JoinSplit.
+/// Standard Ironwood actions or a JoinSplit with one inline payload per pair.
 pub type IronwoodBundle = PoolBundle<ironwood::ShieldedData, JoinSplit>;
 
 impl<S, R> PoolBundle<S, R> {
@@ -82,23 +81,15 @@ impl<S: AttributedMemorySize, R: AttributedMemorySize> AttributedMemorySize for 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(serde::Serialize))]
 pub struct Withdrawal<N> {
-    #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
-    pub(super) kind: BundleKind,
     pub(super) anchor: [u8; 32],
     /// Every spend, including padding: two, or ten for each proof of a key switch.
     pub(crate) nullifiers: Vec<N>,
     pub(crate) balance: Amount<NegativeAllowed>,
-    /// The effecting payload.
-    pub(super) effects: Vec<u8>,
-    /// The authorizing payload.
-    pub(super) proof: Vec<u8>,
 }
 
 impl<N> AttributedMemorySize for Withdrawal<N> {
     fn attributed_memory_size_bytes(&self) -> u64 {
         vec_capacity_bytes(&self.nullifiers)
-            .saturating_add(vec_capacity_bytes(&self.effects))
-            .saturating_add(vec_capacity_bytes(&self.proof))
     }
 }
 
@@ -108,21 +99,16 @@ impl<N> AttributedMemorySize for Withdrawal<N> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(serde::Serialize))]
 pub struct JoinSplit {
-    #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
-    pub(super) kind: BundleKind,
     pub(super) anchor: [u8; 32],
-    /// The effecting payload.
-    pub(super) effects: Vec<u8>,
-    /// The authorizing payload.
-    pub(super) proof: Vec<u8>,
+    #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
+    pub(super) signed: std::sync::Arc<super::recovery::SignedRecovery>,
     pub(crate) balance: Amount<NegativeAllowed>,
-    /// The relay cost of every proof in the transaction.
     #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
-    pub(super) logical_actions: u32,
-    /// Each input, and the output at its position. A key switch has more inputs than outputs.
-    #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
-    pub(super) pairs: Vec<(Option<pallas::Base>, ironwood::Nullifier)>,
+    pub(super) pairs: Vec<Pair>,
 }
+
+/// An input, and the output at its position. A key switch has more inputs than outputs.
+pub(super) type Pair = (Option<pallas::Base>, ironwood::Nullifier);
 
 impl JoinSplit {
     /// Each new note and its `rho`, in wire order.
@@ -140,8 +126,8 @@ impl JoinSplit {
 
 impl AttributedMemorySize for JoinSplit {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        vec_capacity_bytes(&self.effects)
-            .saturating_add(vec_capacity_bytes(&self.proof))
+        self.signed
+            .heap_bytes
             .saturating_add(vec_capacity_bytes(&self.pairs))
     }
 }

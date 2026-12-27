@@ -1,11 +1,10 @@
-//! Encodings that the v7 decoder rejects, each of which `zcash_primitives` also rejects.
+//! Malformed encodings rejected by the v7 decoder.
 
 use crate::{serialization::ZcashSerialize, transaction::Transaction};
 
 use super::{
-    common_read, compact_size, decode, drop_input, encode,
-    opaque_payload_vectors::TEST_VECTORS as OPAQUE_PAYLOAD_VECTORS, transparent_auth,
-    transparent_envelope, vectors::TEST_VECTORS, Envelope, OUTPOINT,
+    common_read, compact_size, decode, drop_input, encode, transparent_auth, transparent_envelope,
+    vectors::TEST_VECTORS, Envelope, OUTPOINT,
 };
 
 #[track_caller]
@@ -470,107 +469,53 @@ fn rejects_coinbase_sapling_spends_early() {
     )));
 }
 
-/// The first Ironwood opaque payload variant vector, with its opaque payloads replaced by
-/// fixed-width entries, and its number of Ironwood actions.
-fn opaque_payload_vector() -> (Envelope, usize) {
-    let mut envelope = Envelope::parse(&hex::decode(OPAQUE_PAYLOAD_VECTORS[0].tx).expect("hex"));
-    let ironwood = decode(&envelope.encode())
-        .expect("the vector decodes")
-        .ironwood_shielded_data()
-        .expect("the vector has an Ironwood bundle")
-        .clone();
-    let opaque_payload_len = ironwood
-        .opaque_payloads()
-        .expect("the vector has opaque payloads")
-        .zcash_serialized_size();
-    let actions = ironwood.actions.len();
-    let effect = envelope.effect_mut(4);
-    effect.truncate(effect.len() - opaque_payload_len);
-    effect.extend(fixed_entries(actions));
-    (envelope, actions)
-}
-
-/// The opaque payloads of `actions` entries, 1,600 zero bytes each.
-fn fixed_entries(actions: usize) -> Vec<u8> {
-    vec![0; 1600 * actions]
-}
-
-/// The opaque payloads vector with its opaque payloads replaced by `opaque_payloads`.
-fn with_opaque_payloads(base: &Envelope, actions: usize, opaque_payloads: &[u8]) -> Vec<u8> {
-    let mut envelope = base.clone();
-    let effect = envelope.effect_mut(4);
-    effect.truncate(effect.len() - fixed_entries(actions).len());
-    effect.extend_from_slice(opaque_payloads);
-    envelope.encode()
+#[test]
+fn rejects_retired_ironwood_id_in_each_map() {
+    let base = full_vector();
+    for map in 0..3 {
+        let mut malformed = base.clone();
+        let variant = match map {
+            0 => &mut malformed.deltas.iter_mut().find(|e| e.0 == 4).unwrap().1,
+            1 => &mut malformed.effects.iter_mut().find(|e| e.0 == 4).unwrap().1,
+            _ => &mut malformed.auths.iter_mut().find(|e| e.0 == 4).unwrap().1,
+        };
+        *variant = 2;
+        assert_rejected(&malformed.encode(), "retired Ironwood identifier");
+    }
 }
 
 #[test]
-fn rejects_malformed_opaque_payloads() {
-    let _init_guard = zakura_test::init();
-    let (base, actions) = opaque_payload_vector();
-    assert_accepted(&base.encode(), "fixed entries");
-    let bytes = fixed_entries(actions);
-    for size in [
-        0,
-        1,
-        actions * 1599,
-        bytes.len() - 1,
-        bytes.len() + 1,
-        actions * 1601,
-    ] {
-        assert_rejected(
-            &with_opaque_payloads(&base, actions, &vec![7; size]),
-            "incorrect payload size",
-        );
-    }
-    let mut prefixed = compact_size(1600);
-    prefixed.extend_from_slice(&bytes);
-    assert_rejected(
-        &with_opaque_payloads(&base, actions, &prefixed),
-        "length prefix",
+fn standard_ironwood_serde_rejects_trailing_payloads() {
+    let tx = decode(&full_vector().encode()).unwrap();
+    let bundle = tx.ironwood_shielded_data().unwrap();
+    let mut json = serde_json::to_value(bundle).unwrap();
+    assert_eq!(
+        &serde_json::from_value::<crate::ironwood::ShieldedData>(json.clone()).unwrap(),
+        bundle
     );
+    json["opaque_payloads"] = serde_json::json!(vec![vec![0; 1600]; bundle.actions.len()]);
+    assert!(serde_json::from_value::<crate::ironwood::ShieldedData>(json).is_err());
 }
-#[test]
-fn rejects_mismatched_and_unregistered_ironwood_variants() {
-    let _init_guard = zakura_test::init();
 
-    let (base, _) = opaque_payload_vector();
-    let set_variant = |envelope: &mut Envelope, maps: [bool; 3], variant: u64| {
-        for (t, v, _) in envelope.deltas.iter_mut().filter(|_| maps[0]) {
-            if *t == 4 {
-                *v = variant;
-            }
-        }
-        for (t, v, _) in envelope.effects.iter_mut().filter(|_| maps[1]) {
-            if *t == 4 {
-                *v = variant;
-            }
-        }
-        for (t, v, _) in envelope.auths.iter_mut().filter(|_| maps[2]) {
-            if *t == 4 {
-                *v = variant;
-            }
-        }
-    };
-    for maps in [
-        [true, false, false],
-        [false, true, false],
-        [false, false, true],
+#[test]
+fn joinsplit_requires_and_commits_to_the_inline_payload() {
+    for bytes in [
+        include_bytes!("ironwood-joinsplit-2x2.bin").as_slice(),
+        include_bytes!("ironwood-joinsplit-5x5.bin").as_slice(),
+        include_bytes!("sapling-recovery.bin").as_slice(),
+        include_bytes!("orchard-recovery.bin").as_slice(),
     ] {
-        let mut mismatched = base.clone();
-        set_variant(&mut mismatched, maps, 0);
-        assert_rejected(&mismatched.encode(), &format!("variant 0 in maps {maps:?}"));
-    }
-    let mut base_variant = base.clone();
-    set_variant(&mut base_variant, [true; 3], 0);
-    assert_rejected(
-        &base_variant.encode(),
-        "variant 0 followed by opaque payloads",
-    );
-    for variant in [1, 5] {
-        let mut unregistered = base.clone();
-        set_variant(&mut unregistered, [true; 3], variant);
-        assert_rejected(&unregistered.encode(), &format!("variant {variant}"));
+        let original = decode(bytes).unwrap();
+        let mut envelope = Envelope::parse(bytes);
+        // The final pair ends with its fixed-width payload. Changing its last
+        // byte changes the transaction ID without changing the proof bytes.
+        *envelope.effect_mut(4).last_mut().unwrap() ^= 1;
+        let changed = decode(&envelope.encode()).unwrap();
+        assert_ne!(changed.hash(), original.hash());
+        assert_eq!(changed.auth_digest(), original.auth_digest());
+
+        envelope.effect_mut(4).pop();
+        assert!(decode(&envelope.encode()).is_err());
     }
 }
 
@@ -636,6 +581,16 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         *orchard_shielded_data = source;
         reject(&mixed);
     }
+    let mut missing_source = sapling.clone();
+    let Transaction::V7 {
+        sapling_shielded_data,
+        ..
+    } = &mut missing_source
+    else {
+        unreachable!()
+    };
+    *sapling_shielded_data = None;
+    reject(&missing_source);
     let mut lone = sapling.clone();
     let Transaction::V7 {
         ironwood_shielded_data,
@@ -651,9 +606,8 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         unreachable!()
     };
     expiry_height.0 += 1;
-    assert_ne!(edited.hash(), sapling.hash());
-    let bytes = edited.zcash_serialize_to_vec().unwrap();
-    assert_eq!(edited.hash(), decode(&bytes).unwrap().hash());
+    reject(&edited);
+    let mut edited = sapling.clone();
     let Transaction::V7 { v7_fields, .. } = &mut edited else {
         unreachable!()
     };

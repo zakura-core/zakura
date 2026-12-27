@@ -227,3 +227,9 @@ pub struct Config {
 - Use `#[serde(default)]` for backward compatibility
 - All fields must have documentation
 - Defaults must be sensible for production
+
+## Frozen transaction vectors
+
+- Before changing, removing or regenerating a frozen vector or expected result, post **WARNING: Frozen consensus vector change** in chat and repeat it in the PR description.
+- For each case and network upgrade, compare old and new results (lengths and hashes for binary data), explain wallet and transaction compatibility, and cite independent verification or say it’s missing.
+- Never change expectations just to pass a test. Trace the first mismatch, preserve the original for replay, and check both Zakura and Common. For new cases, flag any changed expectations.

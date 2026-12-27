@@ -37,7 +37,7 @@ pub use fields::{
     CoinbaseBundle, CoinbaseError, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
     ValueDeltas, MAX_COINBASE_DATA_LEN,
 };
-pub use registry::{BundleKind, IronwoodVariant};
+pub use registry::BundleKind;
 pub use rules::{RuleCheckError, TransactionRuleError};
 pub use sighash::{ShieldedBundle, ShieldedSighashes};
 
@@ -129,7 +129,7 @@ impl<'a> V7Ref<'a> {
     /// Returns the transaction identifier.
     pub(crate) fn txid(&self) -> Option<Hash> {
         if self.has_recovery() {
-            return Some(self.checked_recovery().ok()?.digests().0);
+            return Some(self.checked_recovery().ok()?.id());
         }
         Some(Hash(self.txid_digest()))
     }
@@ -166,12 +166,6 @@ impl<'a> V7Ref<'a> {
         self.pool_deltas().nonzero(self.bundles())
     }
 
-    /// Returns the variant of the Ironwood bundle, or variant 0 without one.
-    fn ironwood_variant(&self) -> IronwoodVariant {
-        self.ironwood
-            .map_or(IronwoodVariant::Base, IronwoodVariant::of)
-    }
-
     /// Returns the bundles that have an entry in any of the transaction's maps, in bundle
     /// type order.
     pub(crate) fn bundles(&self) -> Vec<BundleKind> {
@@ -186,20 +180,31 @@ impl<'a> V7Ref<'a> {
                 self.fields.coinbase.is_some() || !deltas.coinbase.is_zero(),
             ),
             (
-                self.sapling_withdrawal
-                    .map_or(BundleKind::Sapling, |withdrawal| withdrawal.kind),
+                if self.sapling_withdrawal.is_some() {
+                    BundleKind::SaplingRecovery
+                } else {
+                    BundleKind::Sapling
+                },
                 self.sapling.is_some() || self.sapling_withdrawal.is_some(),
             ),
             (
-                self.orchard_withdrawal
-                    .map_or(BundleKind::Orchard, |withdrawal| withdrawal.kind),
+                if self.orchard_withdrawal.is_none() {
+                    BundleKind::Orchard
+                } else if self.is_bonsai() {
+                    BundleKind::OrchardKeySwitch
+                } else {
+                    BundleKind::OrchardRecovery
+                },
                 self.orchard.is_some() || self.orchard_withdrawal.is_some(),
             ),
             (
-                self.join_split.map_or(
-                    BundleKind::Ironwood(self.ironwood_variant()),
-                    |join_split| join_split.kind,
-                ),
+                if self.join_split.is_none() {
+                    BundleKind::Ironwood
+                } else if self.is_bonsai() {
+                    BundleKind::BonsaiJoinSplit
+                } else {
+                    BundleKind::IronwoodJoinSplit
+                },
                 self.ironwood.is_some() || self.join_split.is_some(),
             ),
             (BundleKind::Fee, !deltas.fee.is_zero()),

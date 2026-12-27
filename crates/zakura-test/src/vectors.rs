@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use hex::FromHex;
 
 mod block;
+pub mod nu8;
 mod orchard_note_encryption;
 
 pub use block::*;

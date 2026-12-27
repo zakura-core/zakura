@@ -119,17 +119,6 @@ pub fn select_mempool_transactions(
     let freezes = miner_params.shielded_pool_freezes();
     let mut mempool_txs = mempool_txs;
 
-    // A snapshot taken before a rollback can still contain NU9 transactions.
-    // Leave out the opaque payload variant when the block we are building is below NU9.
-    if NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu9 {
-        mempool_txs.retain(|tx| {
-            tx.transaction
-                .transaction()
-                .ironwood_shielded_data()
-                .is_none_or(|bundle| bundle.opaque_payloads().is_none())
-        });
-    }
-
     if freezes.iter().any(|(_, freeze)| height >= freeze.height) {
         mempool_txs.retain(|tx| {
             freezes

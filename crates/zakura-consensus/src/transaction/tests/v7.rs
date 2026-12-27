@@ -40,7 +40,20 @@ use crate::{
 
 use super::{mock_transparent_transfer, TestVerifier};
 
-mod opaque_payloads;
+mod nu8;
+
+#[test]
+fn ironwood_join_split_does_not_change_standard_activation() {
+    use zakura_chain::transaction::v7::BundleKind;
+    assert_eq!(
+        zip248::activation(BundleKind::Ironwood),
+        Some(NetworkUpgrade::Nu8)
+    );
+    assert_eq!(
+        zip248::activation(BundleKind::IronwoodJoinSplit),
+        Some(NetworkUpgrade::Nu9)
+    );
+}
 
 /// The height at which [`network`] activates NU8.
 pub(super) const NU8_HEIGHT: Height = Height(13);

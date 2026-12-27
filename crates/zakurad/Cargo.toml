@@ -267,7 +267,7 @@ zcash_protocol = { workspace = true }
 zcash_address = { workspace = true }
 orchard = { workspace = true }
 # The wallet side of the key switch test signs its payment with this release of Bonsai, like Common's tests.
-bonsai-reference = { package = "zpq-blake2-160", version = "=0.5.0-alpha.1", default-features = false, features = ["lite", "sign"] }
+bonsai-reference = { package = "zpq-blake2-144", version = "=0.1.0-alpha.1", default-features = false, features = ["sign"] }
 sapling-crypto = { workspace = true }
 incrementalmerkletree = { workspace = true }
 secp256k1 = { workspace = true }

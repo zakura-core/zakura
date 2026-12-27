@@ -1,8 +1,9 @@
 //! Common validates the combination of recovery bundles and binds their
 //! proofs to the same V7 effects. State checks the roots and spent notes.
 use super::{
-    bonsai_joinsplit, AuthDigest, BundleKind, Hash, JoinSplit, LockTime, NetworkUpgrade,
-    PoolBundle, Transaction, V7Fields, V7Ref, ValueDeltas, Withdrawal,
+    bonsai_joinsplit, bundles::Pair, AuthDigest, Hash, JoinSplit, LockTime, NetworkUpgrade,
+    OrchardBundle, PoolBundle, SaplingBundle, Transaction, V7Fields, V7Ref, ValueDeltas,
+    Withdrawal,
 };
 use crate::{
     amount::{Amount, NegativeAllowed},
@@ -17,13 +18,16 @@ use ::orchard::circuit::{
 };
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::OnceLock;
-use zcash_primitives::transaction::v7::{
-    bonsai_joinsplit::{Transaction as Bonsai, BONSAI_JOINSPLIT},
-    ironwood_joinsplit::{
-        closed::{self, Transfer, Verifier},
-        logical_actions, Transaction as Payment,
+use zcash_primitives::transaction::{
+    v7::{
+        bonsai_joinsplit::{Transaction as Bonsai, BONSAI_JOINSPLIT},
+        ironwood_joinsplit::{
+            closed::{self, Verifier},
+            RecoveryVerifier,
+        },
+        Envelope,
     },
-    BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
+    Transaction as CommonTransaction,
 };
 
 /// The frozen tree and the spend identifiers from one closed pool.
@@ -45,164 +49,173 @@ pub enum RecoverySource<'a> {
     },
 }
 
-/// A temporary Common transaction. Neither the signed bytes nor the digests
-/// are stored alongside mutable V7 fields.
-pub(super) enum Parsed {
-    Payment(Payment),
-    Transfer(Transfer),
-    /// A key switch or a payment with a Bonsai signature, and the envelope it was read from.
-    Bonsai(Box<Bonsai>, Envelope),
+/// The immutable transaction owns the signed buffers. The node only indexes
+/// the fields it needs for tree, nullifier and balance checks.
+#[derive(Debug)]
+pub(super) struct SignedRecovery {
+    pub(super) tx: Signed,
+    pub(super) heap_bytes: u64,
 }
 
-impl Parsed {
-    fn parse(envelope: Envelope) -> Result<Self, SerializationError> {
-        match envelope.effect_bundles() {
-            [.., last] if last.bundle == BONSAI_JOINSPLIT => Bonsai::parse(&envelope)
-                .map(|tx| Self::Bonsai(Box::new(tx), envelope))
-                .map_err(|_| Parse("invalid key switch or Bonsai payment")),
-            [_] => Payment::parse(envelope)
-                .map(Self::Payment)
-                .map_err(|_| Parse("invalid Ironwood payment")),
-            _ => Transfer::parse(envelope)
-                .map(Self::Transfer)
-                .map_err(|_| Parse("invalid closed pool transfer")),
+/// Common's type for each way to authorize a recovery transaction.
+// It is always in an `Arc`, and its proofs are far larger than the difference.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub(super) enum Signed {
+    /// A payment or a withdrawal that spending keys authorize.
+    SpendingKey(CommonTransaction),
+    /// A key switch, or a payment with a Bonsai signature.
+    Bonsai(Bonsai),
+}
+
+impl PartialEq for SignedRecovery {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.tx, &other.tx) {
+            // Common transaction equality alone compares only the effects.
+            (Signed::SpendingKey(tx), Signed::SpendingKey(other)) => {
+                tx == other && tx.auth_commitment() == other.auth_commitment()
+            }
+            (Signed::Bonsai(tx), Signed::Bonsai(other)) => tx == other,
+            _ => false,
         }
     }
+}
 
-    fn envelope(&self) -> &Envelope {
-        match self {
-            Self::Payment(tx) => tx.envelope(),
-            Self::Transfer(tx) => tx.envelope(),
-            Self::Bonsai(_, envelope) => envelope,
-        }
+impl Eq for SignedRecovery {}
+
+impl SignedRecovery {
+    pub(super) fn id(&self) -> Hash {
+        Hash(match &self.tx {
+            Signed::SpendingKey(tx) => *tx.txid().as_ref(),
+            Signed::Bonsai(tx) => *tx.effects().txid().as_ref(),
+        })
     }
 
     pub(super) fn digests(&self) -> (Hash, AuthDigest) {
-        let (id, auth) = match self {
-            Self::Payment(tx) => (tx.txid(), tx.auth_digest()),
-            Self::Transfer(tx) => (tx.txid(), tx.auth_digest()),
-            Self::Bonsai(tx, _) => (tx.effects().txid(), tx.auth_digest()),
-        };
-        (Hash(*id.as_ref()), AuthDigest(auth))
+        (
+            self.id(),
+            AuthDigest(match &self.tx {
+                Signed::SpendingKey(tx) => tx
+                    .auth_commitment()
+                    .as_bytes()
+                    .try_into()
+                    .expect("V7 authorizing commitments are 32 bytes"),
+                Signed::Bonsai(tx) => tx.auth_digest(),
+            }),
+        )
     }
 
     pub(super) fn bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        self.envelope()
-            .write(&mut bytes)
-            .expect("writing a checked envelope to a Vec cannot fail");
+        match &self.tx {
+            Signed::SpendingKey(tx) => tx.write(&mut bytes),
+            Signed::Bonsai(tx) => tx.envelope().write(&mut bytes),
+        }
+        .expect("writing a checked transaction to a Vec cannot fail");
         bytes
     }
 }
 
-/// The identifier of `kind` in Common.
-fn bundle_id(kind: BundleKind) -> BundleId {
-    let (pool, variant) = kind.id();
-    BundleId::new(BundleType::new(pool), BundleVariant::new(variant))
-}
-
-/// Reads the bundles of a recovery transaction, after Common has checked how they combine.
 pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationError> {
-    let parsed = Parsed::parse(envelope)?;
-    let envelope = parsed.envelope();
-    let amount = |pool| Amount::<NegativeAllowed>::try_from(envelope.value_pool_delta(pool));
+    let heap_bytes = envelope
+        .effect_bundles()
+        .iter()
+        .chain(envelope.auth_bundles())
+        .fold(
+            crate::memory::inline_size_bytes::<SignedRecovery>(),
+            |size, b| size.saturating_add(crate::memory::vec_capacity_bytes(&b.data)),
+        );
+    if let [.., last] = envelope.effect_bundles() {
+        if last.bundle == BONSAI_JOINSPLIT {
+            return bonsai_joinsplit::decode(&envelope, heap_bytes);
+        }
+    }
+    let tx = CommonTransaction::from_v7_envelope_with_recovery(envelope)
+        .map_err(|_| Parse("invalid recovery transaction"))?;
+    let bundles = tx
+        .recovery_bundles()
+        .ok_or(Parse("missing recovery bundles"))?;
+    let fee = i64::from(
+        tx.v7_fields()
+            .ok_or(Parse("missing V7 fields"))?
+            .value_deltas
+            .fee,
+    );
+    let expiry_height = Height(tx.expiry_height().into());
     let mut sapling = None;
     let mut orchard = None;
-    // Each input nullifier, and the commitment of the output at its position.
-    type Pairs = Vec<([u8; 32], Option<[u8; 32]>)>;
-    let (kind, anchor, logical_actions, pairs): (_, _, _, Pairs) = match &parsed {
-        Parsed::Payment(tx) => (
-            BundleKind::IronwoodJoinSplit,
-            tx.anchor(),
-            logical_actions(tx.pairs().len()),
-            tx.pairs().map(|p| (p.nullifier, Some(p.cmx))).collect(),
-        ),
-        Parsed::Transfer(tx) => {
-            let source = tx.source();
-            match tx.pool() {
-                closed::SAPLING => {
-                    sapling = Some(PoolBundle::Recovery(Box::new(Withdrawal::new(
-                        BundleKind::SaplingRecovery,
-                        envelope,
-                        source.root,
-                        source.nullifiers.map(sapling::Nullifier::from).to_vec(),
-                        amount(BundleType::SAPLING)?,
-                    ))))
-                }
-                closed::ORCHARD => {
-                    let [first, second] = source.nullifiers;
-                    orchard = Some(PoolBundle::Recovery(Box::new(Withdrawal::new(
-                        BundleKind::OrchardRecovery,
-                        envelope,
-                        source.root,
-                        vec![first.try_into()?, second.try_into()?],
-                        amount(BundleType::ORCHARD)?,
-                    ))));
-                }
-                _ => return Err(Parse("unknown recovery source pool")),
+    if let Some(withdrawal) = bundles.withdrawal() {
+        let source = withdrawal.statement();
+        let balance = Amount::<NegativeAllowed>::try_from(source.balance)?;
+        match withdrawal.bundle() {
+            closed::SAPLING => {
+                sapling = Some(PoolBundle::Recovery(Box::new(Withdrawal {
+                    anchor: source.root,
+                    nullifiers: source.nullifiers.map(sapling::Nullifier::from).to_vec(),
+                    balance,
+                })))
             }
-            (
-                BundleKind::IronwoodJoinSplit,
-                tx.anchor(),
-                // A withdrawal proves a second two-input spend.
-                logical_actions(tx.pairs().len()).map(|actions| actions * 2),
-                tx.pairs().map(|p| (p.nullifier, Some(p.cmx))).collect(),
-            )
-        }
-        Parsed::Bonsai(tx, _) => {
-            if let Some((anchor, nullifiers)) = bonsai_joinsplit::orchard_spends(tx)? {
-                orchard = Some(PoolBundle::Recovery(Box::new(Withdrawal::new(
-                    BundleKind::OrchardKeySwitch,
-                    envelope,
-                    anchor,
-                    nullifiers,
-                    amount(BundleType::ORCHARD)?,
-                ))));
+            closed::ORCHARD => {
+                let [first, second] = source.nullifiers;
+                orchard = Some(PoolBundle::Recovery(Box::new(Withdrawal {
+                    anchor: source.root,
+                    nullifiers: vec![first.try_into()?, second.try_into()?],
+                    balance,
+                })));
             }
-            (
-                BundleKind::BonsaiJoinSplit,
-                tx.authorization().anchor,
-                bonsai_joinsplit::logical_actions(tx),
-                bonsai_joinsplit::pairs(tx).collect(),
-            )
+            _ => return Err(Parse("unknown recovery source pool")),
         }
-    };
-    let pairs = pairs
-        .into_iter()
-        .map(|(nullifier, cmx)| {
-            let cm = cmx
-                .map(|cmx| {
-                    pallas::Base::from_repr(cmx)
-                        .into_option()
-                        .ok_or(Parse("invalid recovery commitment"))
-                })
-                .transpose()?;
-            Ok((cm, ironwood::Nullifier::try_from(nullifier)?))
-        })
+    }
+    let join = bundles.joinsplit();
+    let pairs = join
+        .pairs()
+        .map(|pair| index_pair(pair.nullifier, Some(pair.cmx)))
         .collect::<Result<_, SerializationError>>()?;
     let ironwood = JoinSplit {
-        kind,
-        anchor,
-        effects: envelope
-            .effect_bundles()
-            .last()
-            .ok_or(Parse("missing Ironwood effects"))?
-            .data
-            .clone(),
-        proof: envelope
-            .auth_bundles()
-            .last()
-            .ok_or(Parse("missing Ironwood proof"))?
-            .data
-            .clone(),
-        balance: amount(BundleType::IRONWOOD)?,
-        logical_actions: logical_actions.ok_or(Parse("invalid pair count"))?,
+        anchor: join.anchor(),
+        balance: join.value_balance().try_into()?,
+        signed: std::sync::Arc::new(SignedRecovery {
+            tx: Signed::SpendingKey(tx),
+            heap_bytes,
+        }),
         pairs,
     };
-    Ok(Transaction::V7 {
+    Ok(transaction(
+        expiry_height,
+        fee.try_into()?,
+        sapling,
+        orchard,
+        ironwood,
+    ))
+}
+
+/// Indexes an input and the commitment of the output at its position, if it has one.
+pub(super) fn index_pair(
+    nullifier: [u8; 32],
+    cmx: Option<[u8; 32]>,
+) -> Result<Pair, SerializationError> {
+    let cm = cmx
+        .map(|cmx| {
+            pallas::Base::from_repr(cmx)
+                .into_option()
+                .ok_or(Parse("invalid recovery commitment"))
+        })
+        .transpose()?;
+    Ok((cm, ironwood::Nullifier::try_from(nullifier)?))
+}
+
+/// The V7 transaction around a signed recovery, which has no other bundles.
+pub(super) fn transaction(
+    expiry_height: Height,
+    fee: Amount<NegativeAllowed>,
+    sapling: Option<SaplingBundle>,
+    orchard: Option<OrchardBundle>,
+    ironwood: JoinSplit,
+) -> Transaction {
+    Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,
         lock_time: LockTime::unlocked(),
-        expiry_height: Height(envelope.header().expiry_height),
+        expiry_height,
         inputs: vec![],
         outputs: vec![],
         sapling_shielded_data: sapling,
@@ -210,45 +223,24 @@ pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationErr
         ironwood_shielded_data: Some(PoolBundle::Recovery(Box::new(ironwood))),
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas {
-                fee: amount(BundleType::FEE)?,
+                fee,
                 ..Default::default()
             },
             ..Default::default()
         }),
-    })
+    }
 }
 
-impl<N> Withdrawal<N> {
-    /// The withdrawal of `envelope`, whose closed pool comes before Ironwood in both maps.
-    fn new(
-        kind: BundleKind,
-        envelope: &Envelope,
-        anchor: [u8; 32],
-        nullifiers: Vec<N>,
-        balance: Amount<NegativeAllowed>,
-    ) -> Self {
-        Self {
-            kind,
-            anchor,
-            nullifiers,
-            balance,
-            effects: envelope.effect_bundles()[0].data.clone(),
-            proof: envelope.auth_bundles()[0].data.clone(),
-        }
-    }
-
-    fn payloads(&self) -> (BundleData, BundleData) {
-        let bundle = bundle_id(self.kind);
-        (
-            BundleData {
-                bundle,
-                data: self.effects.clone(),
-            },
-            BundleData {
-                bundle,
-                data: self.proof.clone(),
-            },
-        )
+impl<N: Copy + Into<[u8; 32]>> Withdrawal<N> {
+    fn matches(&self, source: ::orchard::ClosedPoolStatement) -> bool {
+        self.anchor == source.root
+            && self
+                .nullifiers
+                .iter()
+                .copied()
+                .map(Into::into)
+                .eq(source.nullifiers)
+            && self.balance.zatoshis() == source.balance
     }
 }
 
@@ -259,9 +251,15 @@ impl V7Ref<'_> {
             || self.join_split.is_some()
     }
 
-    /// Apply the same parser as the wire path to locally assembled transactions.
-    /// Never drop an ordinary field when constructing the signed envelope.
-    pub(super) fn checked_recovery(&self) -> Result<Parsed, SerializationError> {
+    /// Whether the transaction is a key switch, or a payment with a Bonsai signature.
+    pub(super) fn is_bonsai(&self) -> bool {
+        self.join_split
+            .is_some_and(|join_split| matches!(join_split.signed.tx, Signed::Bonsai(_)))
+    }
+
+    /// A caller can change the outer V7 fields or swap whole pool bundles.
+    /// Check them against the transaction that owns the proofs before use.
+    pub(super) fn checked_recovery(&self) -> Result<&SignedRecovery, SerializationError> {
         let iw = self
             .join_split
             .ok_or(Parse("a withdrawal requires an Ironwood JoinSplit"))?;
@@ -279,47 +277,49 @@ impl V7Ref<'_> {
         {
             return Err(Parse("incompatible fields in a recovery transaction"));
         }
-        let mut effects = Vec::new();
-        let mut auths = Vec::new();
-        let source = match (self.sapling_withdrawal, self.orchard_withdrawal) {
-            (None, None) => None,
-            (Some(s), None) => Some(s.payloads()),
-            (None, Some(o)) => Some(o.payloads()),
-            (Some(_), Some(_)) => return Err(Parse("a withdrawal has only one source")),
+        let matches = match &iw.signed.tx {
+            Signed::SpendingKey(tx) => self.matches_spending_key(tx, iw)?,
+            Signed::Bonsai(tx) => {
+                let outer = bonsai_joinsplit::Outer::of(tx)?;
+                self.sapling_withdrawal.is_none()
+                    && self.orchard_withdrawal == outer.orchard.as_ref()
+                    && self.expiry_height == outer.expiry_height
+                    && deltas.fee == outer.fee
+                    && iw.balance == outer.ironwood
+            }
         };
-        if let Some((effect, auth)) = source {
-            effects.push(effect);
-            auths.push(auth);
+        if !matches {
+            return Err(Parse(
+                "V7 fields differ from the signed recovery transaction",
+            ));
         }
-        effects.push(BundleData {
-            bundle: bundle_id(iw.kind),
-            data: iw.effects.clone(),
-        });
-        auths.push(BundleData {
-            bundle: bundle_id(iw.kind),
-            data: iw.proof.clone(),
-        });
-        let deltas = self
-            .value_pool_deltas()
-            .into_iter()
-            .map(|(kind, amount)| ValuePoolDelta {
-                bundle: bundle_id(kind),
-                value: std::num::NonZeroI64::new(amount.zatoshis())
-                    .expect("zero deltas are omitted"),
-            })
-            .collect();
-        let header = Header {
-            consensus_branch_id: u32::from(
-                NetworkUpgrade::Nu9
-                    .branch_id()
-                    .expect("NU9 has a branch ID"),
-            ),
-            expiry_height: self.expiry_height.0,
+        Ok(&iw.signed)
+    }
+
+    /// Whether the outer V7 fields are those of `tx`, which `iw` holds.
+    fn matches_spending_key(
+        &self,
+        tx: &CommonTransaction,
+        iw: &JoinSplit,
+    ) -> Result<bool, SerializationError> {
+        let bundles = tx
+            .recovery_bundles()
+            .ok_or(Parse("missing recovery bundles"))?;
+        let source_matches = match (
+            self.sapling_withdrawal,
+            self.orchard_withdrawal,
+            bundles.withdrawal(),
+        ) {
+            (None, None, None) => true,
+            (Some(s), None, Some(w)) => w.bundle() == closed::SAPLING && s.matches(w.statement()),
+            (None, Some(o), Some(w)) => w.bundle() == closed::ORCHARD && o.matches(w.statement()),
+            _ => false,
         };
-        Parsed::parse(
-            Envelope::new(header, deltas, effects, auths)
-                .map_err(|_| Parse("invalid recovery envelope"))?,
-        )
+        let fee = self.fields.value_deltas.fee.zatoshis();
+        Ok(source_matches
+            && u32::from(tx.expiry_height()) == self.expiry_height.0
+            && tx.v7_fields().map(|f| i64::from(f.value_deltas.fee)) == Some(fee)
+            && bundles.joinsplit().value_balance() == iw.balance.zatoshis())
     }
 
     pub(crate) fn check_recovery_rules(&self) -> Result<(), super::RuleCheckError> {
@@ -381,9 +381,19 @@ impl Recovery<'_> {
         self.ironwood.nullifiers()
     }
 
-    /// Conventional relay cost, which covers every proof.
+    /// Conventional relay cost. A withdrawal proves a second two-input spend.
     pub(crate) fn logical_actions(&self) -> u32 {
-        self.ironwood.logical_actions
+        if let Signed::Bonsai(tx) = &self.ironwood.signed.tx {
+            return bonsai_joinsplit::logical_actions(tx).expect("decoding checked the relay cost");
+        }
+        let actions =
+            zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(self.pairs())
+                .expect("validated pair count");
+        if self.source().is_some() {
+            actions * 2
+        } else {
+            actions
+        }
     }
 
     /// Root of the Ironwood input tree.
@@ -400,67 +410,68 @@ impl Recovery<'_> {
         if !network.recovery_active(height) {
             return false;
         }
-        // Debug builds of the closed-pool circuits require more stack than
-        // the default Rayon worker provides during key synthesis.
-        #[cfg(debug_assertions)]
-        {
-            static WORKERS: OnceLock<rayon::ThreadPool> = OnceLock::new();
-            let pool = WORKERS.get_or_init(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(2)
-                    .stack_size(16 * 1024 * 1024)
-                    .build()
-                    .expect("create recovery verifier workers")
-            });
-            pool.install(|| self.verify_proofs(height))
-        }
-        #[cfg(not(debug_assertions))]
-        self.verify_proofs(height)
-    }
-    fn verify_proofs(&self, height: Height) -> bool {
         let Ok(parsed) = self.view.checked_recovery() else {
             return false;
         };
         if self.view.expiry_height.0 != 0 && height > self.view.expiry_height {
             return false;
         }
+        let tx = match &parsed.tx {
+            Signed::SpendingKey(tx) => tx,
+            Signed::Bonsai(tx) => return bonsai_joinsplit::verify(tx),
+        };
         static TWO: OnceLock<Result<SpendingKeyJoinSplitKey<2>, String>> = OnceLock::new();
         static FIVE: OnceLock<Result<SpendingKeyJoinSplitKey<5>, String>> = OnceLock::new();
         static SAP: OnceLock<Result<SaplingRecoveryKey, String>> = OnceLock::new();
         static ORC: OnceLock<Result<OrchardRecoveryKey, String>> = OnceLock::new();
-        let tx = match parsed {
-            Parsed::Bonsai(tx, _) => return bonsai_joinsplit::verify(&tx),
-            Parsed::Transfer(tx) => tx,
-            Parsed::Payment(tx) => {
-                return match self.pairs() {
-                    2 => TWO
-                        .get_or_init(SpendingKeyJoinSplitKey::new)
-                        .as_ref()
-                        .is_ok_and(|k| tx.verify(k)),
-                    5 => FIVE
-                        .get_or_init(SpendingKeyJoinSplitKey::new)
-                        .as_ref()
-                        .is_ok_and(|k| tx.verify(k)),
-                    _ => false,
+        // Acquire each key on the caller. A Rayon worker that waits on a
+        // OnceLock while helping build that same key can deadlock the pool.
+        let keys = match (self.source(), self.pairs()) {
+            (None, 5) => FIVE
+                .get_or_init(|| build_key(SpendingKeyJoinSplitKey::new))
+                .as_ref()
+                .map(RecoveryVerifier::Five),
+            (source, 2) => {
+                let Ok(iw) = TWO.get_or_init(|| build_key(SpendingKeyJoinSplitKey::new)) else {
+                    return false;
                 };
+                match source {
+                    None => Ok(RecoveryVerifier::Two(iw)),
+                    Some(RecoverySource::Sapling { .. }) => SAP
+                        .get_or_init(|| build_key(SaplingRecoveryKey::compile))
+                        .as_ref()
+                        .map(|k| RecoveryVerifier::Withdrawal(Verifier::Sapling(k), iw)),
+                    Some(RecoverySource::Orchard { .. }) => ORC
+                        .get_or_init(|| build_key(OrchardRecoveryKey::compile))
+                        .as_ref()
+                        .map(|k| RecoveryVerifier::Withdrawal(Verifier::Orchard(k), iw)),
+                }
             }
+            _ => return false,
         };
-        let Ok(iw) = TWO.get_or_init(SpendingKeyJoinSplitKey::new) else {
-            return false;
-        };
-        match tx.pool() {
-            closed::SAPLING => SAP
-                .get_or_init(SaplingRecoveryKey::compile)
-                .as_ref()
-                .is_ok_and(|k| tx.verify(Verifier::Sapling(k), iw)),
-            closed::ORCHARD => ORC
-                .get_or_init(OrchardRecoveryKey::compile)
-                .as_ref()
-                .is_ok_and(|k| tx.verify(Verifier::Orchard(k), iw)),
-            _ => false,
-        }
+        keys.is_ok_and(|keys| tx.verify_recovery(keys))
     }
 }
+
+/// Key synthesis uses nested Rayon joins and needs extra stack in debug builds.
+/// Keep it independent of the callers waiting for the same cached key.
+pub(super) fn build_key<K: Send>(
+    compile: impl FnOnce() -> Result<K, String> + Send,
+) -> Result<K, String> {
+    static WORKERS: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let workers = WORKERS
+        .get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .stack_size(16 * 1024 * 1024)
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    workers.install(compile)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +479,10 @@ mod tests {
         recovery_tree::{Ironwood, RecoveryPool},
         serialization::ZcashDeserialize,
         transaction::zip317,
+    };
+    use zcash_primitives::transaction::v7::{
+        ironwood_joinsplit::{closed::Transfer, Transaction as Payment},
+        BundleType,
     };
 
     #[test]

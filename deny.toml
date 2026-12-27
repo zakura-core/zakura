@@ -189,9 +189,8 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # List of URLs for allowed Git repositories
-# Key switches use Common APIs that no release has yet.
-allow-git = ["https://github.com/zakura-core/common.git"]
-required-git-spec = "rev"
+# Common provides typed NU9 recovery until the next published release.
+allow-git = ["https://github.com/zakura-core/common"]
 
 [sources.allow-org]
 github = [

@@ -56,7 +56,6 @@ use super::{
     regtest::MiningRpcMethods,
 };
 
-pub(crate) mod opaque_payloads;
 pub(crate) mod recovery_activation;
 pub(crate) mod shared;
 pub(crate) mod threshold;
@@ -284,11 +283,11 @@ fn orchard_and_pq_address(lock: PqLock) -> Result<String> {
 
 /// Shields a mature v7 coinbase output into Ironwood and spends the note back to a
 /// transparent output, with v7 transactions that the `zcash_primitives` builder proves.
-pub(crate) async fn v7_ironwood_round_trip_test() -> Result<()> {
+pub(crate) async fn v7_ironwood_round_trip_test(nu9: Option<u32>) -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         let key = TestKey::new();
-        let net = nu8_regtest(1);
+        let net = regtest_activating(1, nu9);
         let mut config = node_config(&net)?;
         config.mining.miner_address = Some(key.address().to_string().parse()?);
         let node = Node::start(testdir()?, config).await?;

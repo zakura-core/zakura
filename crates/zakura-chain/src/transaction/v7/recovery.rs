@@ -134,6 +134,11 @@ impl Recovery {
                 + self.ironwood.capacity()
                 + self.commitments.capacity())
     }
+    /// The serialized recovery transaction, including its encrypted Ironwood outputs.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Frozen source root, for a transfer from Sapling or Orchard.
     pub fn source_anchor(&self) -> Option<[u8; 32]> {
         self.source

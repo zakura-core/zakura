@@ -1238,6 +1238,7 @@ fn v7(
                 ..ValueDeltas::default()
             },
             coinbase: None,
+            recovery: None,
             pq_inputs,
             pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs,

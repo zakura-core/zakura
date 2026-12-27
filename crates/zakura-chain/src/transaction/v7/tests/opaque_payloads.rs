@@ -1,11 +1,14 @@
 //! Historical NU9 action payloads. Their original digest values remain available for replay.
-use super::{decode, opaque_payload_vectors::TEST_VECTORS, Envelope};
+use super::{decode, opaque_payload_vectors::TEST_VECTORS, Envelope, SerializationError};
 
 #[test]
 fn retired_ironwood_actions_are_rejected() {
     for vector in TEST_VECTORS {
         let bytes = hex::decode(vector.tx).expect("frozen transaction");
-        assert!(decode(&bytes).is_err());
+        assert!(matches!(
+            decode(&bytes),
+            Err(SerializationError::Parse("the v7 bundle is not registered"))
+        ));
         // A different identifier cannot turn a trailing array into standard actions or a JoinSplit.
         for variant in [0, 1, 3] {
             let mut envelope = Envelope::parse(&bytes);

@@ -1520,14 +1520,39 @@ fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
 
 #[test]
 fn sapling_includes_every_block_before_both_activations() {
+    use zakura_chain::parameters::{testnet, Magic};
+
     let _guard = zakura_test::init();
     let last = Height(23);
-    for (recovery, nu9) in [(21, 24), (24, 21), (24, 24)] {
-        let network = super::recovery_tree_build::network_with_nu9(
+    let regtest = |recovery, nu9| {
+        super::recovery_tree_build::network_with_nu9(
             Some(Height(recovery)),
             HardcodedRecoveryTrees::NONE,
             Some(Height(nu9)),
-        );
+        )
+    };
+    let private = testnet::Parameters::build()
+        .with_network_magic(Magic(*b"test"))
+        .unwrap()
+        .with_activation_heights(testnet::ConfiguredActivationHeights {
+            nu9: Some(21),
+            ..super::recovery_tree_build::all_pools_activation_heights()
+        })
+        .unwrap()
+        // The synthetic chain has no scheduled funding or lockbox payments.
+        .with_initial_nsm_value_balance(zakura_chain::amount::Amount::zero())
+        .with_lockbox_disbursements(Vec::new())
+        .clear_funding_streams()
+        .to_network()
+        .unwrap();
+    let private = Network::new_configured_testnet(
+        (*private.parameters().unwrap())
+            .clone()
+            .with_recovery_activation_height(Height(24))
+            .unwrap(),
+    );
+    for network in [regtest(21, 24), regtest(24, 21), regtest(24, 24), private] {
+        let recovery = network.recovery_activation_height().unwrap().0;
         let fixture = super::recovery_tree_build::Fixture::generate_chain_on(
             &network,
             &with_recovery_trees(Config::ephemeral()),

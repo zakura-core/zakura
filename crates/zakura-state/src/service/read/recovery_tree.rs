@@ -110,8 +110,7 @@ pub(in crate::service) fn recovery_tree<P: ChainRecoveryPool<DEPTH>, const DEPTH
     }
 }
 
-/// Regtest has no published Sapling checkpoint. Replay its short prefix on
-/// the selected fork. Other networks continue to require the pinned root.
+/// Without a pinned Sapling root, replay the selected fork up to Sapling closure.
 pub(in crate::service) fn final_sapling_root(
     chain: Option<&Arc<Chain>>,
     db: &ZakuraDb,
@@ -120,12 +119,11 @@ pub(in crate::service) fn final_sapling_root(
     if let Some(root) = db.sapling_recovery_root() {
         return (root.height <= tip).then_some(root);
     }
-    if !db.network().is_regtest()
-        || db
-            .network()
-            .recovery_trees()
-            .root(zakura_chain::shielded_pool::ShieldedPool::Sapling)
-            .is_some()
+    if db
+        .network()
+        .recovery_trees()
+        .root(zakura_chain::shielded_pool::ShieldedPool::Sapling)
+        .is_some()
     {
         return None;
     }

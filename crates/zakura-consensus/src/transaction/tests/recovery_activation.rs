@@ -14,7 +14,7 @@ use zakura_chain::{
     orchard::Flags,
     parameters::{
         testnet::{self, ConfiguredActivationHeights},
-        Network, NetworkUpgrade,
+        Magic, Network, NetworkUpgrade,
     },
     transaction::{
         arbitrary::test_transactions,
@@ -251,9 +251,10 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
     use zakura_state::{Request as StateRequest, Response as StateResponse};
     let _init = zakura_test::init();
     let network = nu9_regtest(Some(ACTIVATION));
-    let verifier = || {
+    let private = nu9_testnet(Some(ACTIVATION));
+    let verifier = |network: &Network| {
         Verifier::new_for_tests(
-            &network,
+            network,
             service_fn(|req| async move {
                 match req {
                     StateRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
@@ -284,9 +285,11 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
         for (payment, bytes) in RECOVERY_PAYMENTS {
             let tx = Arc::new(Transaction::zcash_deserialize(bytes).unwrap());
-            for request in requests(tx.clone()) {
-                let accepted = verifier().oneshot(request).await.unwrap();
-                assert_eq!(accepted.tx_id(), tx.unmined_id(), "{payment}");
+            for active in [&network, &private] {
+                for request in requests(tx.clone()) {
+                    let accepted = verifier(active).oneshot(request).await.unwrap();
+                    assert_eq!(accepted.tx_id(), tx.unmined_id(), "{payment}");
+                }
             }
 
             use zakura_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool::*};
@@ -341,7 +344,7 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
             assert_eq!(bad.hash(), tx.hash());
             assert_ne!(bad.unmined_id(), tx.unmined_id());
             for request in requests(bad) {
-                let err = verifier().oneshot(request).await.unwrap_err();
+                let err = verifier(&network).oneshot(request).await.unwrap_err();
                 assert_eq!(err, TransactionError::InvalidRecoveryPayment, "{payment}");
                 // A block with such a payment is invalid for good, and a peer that relays one
                 // is penalized, as for any other proof that fails.
@@ -355,7 +358,7 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
     });
 }
 
-/// The recovery payments that the verifier accepts on a Regtest network where recovery is active.
+/// The payments that the verifier accepts when recovery is active.
 const RECOVERY_PAYMENTS: [(&str, &[u8]); 4] = [
     (
         "a withdrawal from Sapling",
@@ -396,10 +399,11 @@ fn nu9_regtest(recovery: Option<Height>) -> Network {
     Network::new_configured_testnet(parameters)
 }
 
-/// Returns a Testnet with its own parameters that is on NU9. It is not Regtest, so recovery can't
-/// activate on it.
-fn nu9_testnet() -> Network {
-    testnet::Parameters::build()
+/// A private Testnet on NU9 with an optional recovery height.
+fn nu9_testnet(recovery: Option<Height>) -> Network {
+    let network = testnet::Parameters::build()
+        .with_network_magic(Magic(*b"test"))
+        .unwrap()
         .with_activation_heights(ConfiguredActivationHeights {
             nu9: Some(1),
             ..Default::default()
@@ -407,7 +411,17 @@ fn nu9_testnet() -> Network {
         .expect("one activation height is ordered")
         .clear_funding_streams()
         .to_network()
-        .expect("the Testnet parameters are valid")
+        .expect("the Testnet parameters are valid");
+    let Some(height) = recovery else {
+        return network;
+    };
+    let params = network.parameters().unwrap();
+    Network::new_configured_testnet(
+        (*params)
+            .clone()
+            .with_recovery_activation_height(height)
+            .unwrap(),
+    )
 }
 
 /// Returns the height at which the last network upgrade of `network` activates.
@@ -417,9 +431,7 @@ fn last_upgrade_height(network: &Network) -> Height {
         .expect("the upgrade at the last height has activated")
 }
 
-/// Recovery is a prototype for Regtest. The block and the mempool transaction verifiers reject a
-/// recovery payment on every other network, and on Regtest until recovery activates, although its
-/// proofs are valid.
+/// Both verification paths reject valid proofs until NU9 and the configured recovery height.
 #[test]
 fn recovery_payments_are_rejected_where_recovery_is_not_active() {
     use zakura_chain::serialization::ZcashDeserialize;
@@ -427,10 +439,9 @@ fn recovery_payments_are_rejected_where_recovery_is_not_active() {
 
     let _init_guard = zakura_test::init();
 
-    // A payment names NU9. Mainnet and the default Testnet are not on it, and a network that is
-    // must also be Regtest.
+    // A payment names NU9. Mainnet and the default Testnet are not on it.
     let wrong_branch = TransactionError::WrongConsensusBranchId;
-    // On Regtest a payment is refused until recovery activates, before the state is asked.
+    // On NU9 a payment is refused until recovery activates, before the state is asked.
     let inactive = TransactionError::RecoveryNotActive;
     assert!(matches!(
         inactive.body_verification_class(),
@@ -469,7 +480,18 @@ fn recovery_payments_are_rejected_where_recovery_is_not_active() {
             default_testnet,
             &wrong_branch,
         ),
-        ("a Testnet on NU9", ACTIVATION, nu9_testnet(), &wrong_branch),
+        (
+            "Testnet without recovery",
+            ACTIVATION,
+            nu9_testnet(None),
+            &inactive,
+        ),
+        (
+            "Testnet in the block before recovery",
+            ACTIVATION,
+            nu9_testnet(Some(ACTIVATION.next().unwrap())),
+            &inactive,
+        ),
         (
             "Regtest without recovery",
             ACTIVATION,
@@ -545,10 +567,16 @@ fn recovery_requires_nu9_even_when_orchard_is_closed() {
     assert!(network.recovery_active(ACTIVATION));
     assert!(network.recovery_active(ACTIVATION.next().unwrap()));
     assert!(!nu9_regtest(None).recovery_active(ACTIVATION));
-    assert!(!nu9_testnet().recovery_active(ACTIVATION));
+    assert!(!nu9_testnet(None).recovery_active(ACTIVATION));
+    let private = nu9_testnet(Some(ACTIVATION));
+    assert!(!private.is_regtest());
+    assert!(private.recovery_can_activate());
+    assert!(!private.recovery_active(ACTIVATION.previous().unwrap()));
+    assert!(private.recovery_active(ACTIVATION));
+    assert!(private.recovery_active(ACTIVATION.next().unwrap()));
 }
 
-/// Ordinary Sapling transactions end when recovery activates on NU9 Regtest. A block that has one
+/// Ordinary Sapling transactions end when recovery activates on NU9. A block that has one
 /// is invalid, like a block with Orchard Actions.
 #[test]
 fn verifier_closes_sapling_when_recovery_is_active() {
@@ -596,6 +624,10 @@ fn verifier_closes_sapling_when_recovery_is_active() {
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
         assert_eq!(
             verify(nu9_regtest(Some(ACTIVATION)), ACTIVATION).await,
+            Err(expected.clone())
+        );
+        assert_eq!(
+            verify(nu9_testnet(Some(ACTIVATION)), ACTIVATION).await,
             Err(expected.clone())
         );
         // The rule starts with recovery, not with NU9.

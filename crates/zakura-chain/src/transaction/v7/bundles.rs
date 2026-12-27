@@ -17,7 +17,7 @@ use halo2::pasta::pallas;
 pub enum PoolBundle<S, R> {
     /// The ordinary spend and output data.
     Standard(Box<S>),
-    /// The variant 3 statement and proof for this pool.
+    /// The variant 1 statement and proof for this pool.
     Recovery(Box<R>),
 }
 
@@ -59,7 +59,7 @@ impl<S, R> PoolBundle<S, R> {
         };
     }
 
-    /// Returns the recovery data only for variant 3.
+    /// Returns the recovery data only for variant 1.
     pub fn recovery(&self) -> Option<&R> {
         match self {
             Self::Standard(_) => None,
@@ -84,12 +84,11 @@ pub struct Withdrawal<N> {
     pub(super) anchor: [u8; 32],
     pub(crate) nullifiers: [N; 2],
     pub(crate) balance: Amount<NegativeAllowed>,
-    pub(super) proof: Vec<u8>,
 }
 
 impl<N> AttributedMemorySize for Withdrawal<N> {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        vec_capacity_bytes(&self.proof)
+        0
     }
 }
 
@@ -99,8 +98,8 @@ impl<N> AttributedMemorySize for Withdrawal<N> {
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(serde::Serialize))]
 pub struct JoinSplit {
     pub(super) anchor: [u8; 32],
-    pub(super) effects: Vec<u8>,
-    pub(super) proof: Vec<u8>,
+    #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
+    pub(super) signed: std::sync::Arc<super::recovery::SignedRecovery>,
     pub(crate) balance: Amount<NegativeAllowed>,
     #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
     pub(super) pairs: Vec<(pallas::Base, ironwood::Nullifier)>,
@@ -114,8 +113,8 @@ impl JoinSplit {
 
 impl AttributedMemorySize for JoinSplit {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        vec_capacity_bytes(&self.effects)
-            .saturating_add(vec_capacity_bytes(&self.proof))
+        self.signed
+            .heap_bytes
             .saturating_add(vec_capacity_bytes(&self.pairs))
     }
 }

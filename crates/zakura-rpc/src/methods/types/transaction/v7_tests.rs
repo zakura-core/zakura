@@ -437,28 +437,28 @@ fn recovery_deltas_identify_the_selected_variants() {
                 "../../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"
             )
             .as_slice(),
-            vec![(2, 3), (4, 3), (5, 0)],
+            vec![(2, 1), (4, 1), (5, 0)],
         ),
         (
             include_bytes!(
                 "../../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"
             )
             .as_slice(),
-            vec![(3, 3), (4, 3), (5, 0)],
+            vec![(3, 1), (4, 1), (5, 0)],
         ),
         (
             include_bytes!(
                 "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
             )
             .as_slice(),
-            vec![(4, 3), (5, 0)],
+            vec![(4, 1), (5, 0)],
         ),
         (
             include_bytes!(
                 "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
             )
             .as_slice(),
-            vec![(4, 3), (5, 0)],
+            vec![(4, 1), (5, 0)],
         ),
     ] {
         let tx = Transaction::zcash_deserialize(bytes).unwrap();

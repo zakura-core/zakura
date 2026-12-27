@@ -581,6 +581,16 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         *orchard_shielded_data = source;
         reject(&mixed);
     }
+    let mut missing_source = sapling.clone();
+    let Transaction::V7 {
+        sapling_shielded_data,
+        ..
+    } = &mut missing_source
+    else {
+        unreachable!()
+    };
+    *sapling_shielded_data = None;
+    reject(&missing_source);
     let mut lone = sapling.clone();
     let Transaction::V7 {
         ironwood_shielded_data,
@@ -596,9 +606,8 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         unreachable!()
     };
     expiry_height.0 += 1;
-    assert_ne!(edited.hash(), sapling.hash());
-    let bytes = edited.zcash_serialize_to_vec().unwrap();
-    assert_eq!(edited.hash(), decode(&bytes).unwrap().hash());
+    reject(&edited);
+    let mut edited = sapling.clone();
     let Transaction::V7 { v7_fields, .. } = &mut edited else {
         unreachable!()
     };

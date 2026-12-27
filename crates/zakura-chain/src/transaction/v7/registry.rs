@@ -26,11 +26,11 @@ pub enum BundleKind {
     Orchard,
     /// Standard Ironwood actions.
     Ironwood,
-    /// Sapling withdrawal (variant 3).
+    /// Sapling withdrawal (variant 1).
     SaplingRecovery,
-    /// Orchard withdrawal (variant 3).
+    /// Orchard withdrawal (variant 1).
     OrchardRecovery,
-    /// Ironwood JoinSplit (variant 3).
+    /// Ironwood JoinSplit (variant 1).
     IronwoodJoinSplit,
     /// The transaction fee bundle of ZIP 2002.
     Fee,
@@ -122,9 +122,9 @@ impl BundleKind {
             BundleKind::Sapling => (2, 0),
             BundleKind::Orchard => (3, 0),
             BundleKind::Ironwood => (4, 0),
-            BundleKind::SaplingRecovery => (2, 3),
-            BundleKind::OrchardRecovery => (3, 3),
-            BundleKind::IronwoodJoinSplit => (4, 3),
+            BundleKind::SaplingRecovery => (2, 1),
+            BundleKind::OrchardRecovery => (3, 1),
+            BundleKind::IronwoodJoinSplit => (4, 1),
             BundleKind::Fee => (5, 0),
             BundleKind::Nsm => (6, 0),
         }

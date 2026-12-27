@@ -156,8 +156,8 @@ them, because no recovery proof reads it.
 The ciphertext is not needed: Ironwood derives the commitment randomness from the whole note, so the
 commitment still fixes the value and recipient.
 
-A V7 Ironwood JoinSplit (4, 3) pairs each output commitment with the input nullifier at the same
-position, including padding. A withdrawal from Sapling (2, 3) or Orchard (3, 3) creates notes only
+A V7 Ironwood JoinSplit (4, 1) pairs each output commitment with the input nullifier at the same
+position, including padding. A withdrawal from Sapling (2, 1) or Orchard (3, 1) creates notes only
 in its two-pair Ironwood JoinSplit. A standalone JoinSplit can have two or five pairs. Each pool
 selects a single variant across the value, effect and authorization maps.
 

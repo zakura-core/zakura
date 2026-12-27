@@ -22,8 +22,8 @@ impl Network {
         }
     }
 
-    /// Ordinary Sapling transactions stop when both NU9 and recovery are active on Regtest.
-    pub fn sapling_closed_by_recovery(&self, height: Height) -> bool {
+    /// Whether Regtest accepts recovery payments and closes ordinary Sapling at this height.
+    pub fn recovery_active(&self, height: Height) -> bool {
         self.is_regtest()
             && self
                 .recovery_activation_height()

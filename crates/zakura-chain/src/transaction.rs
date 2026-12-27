@@ -1479,7 +1479,7 @@ impl Transaction {
     /// Access the sapling::Nullifiers in this transaction, regardless of version.
     pub fn sapling_nullifiers(&self) -> Box<dyn Iterator<Item = &sapling::Nullifier> + '_> {
         if let Some(r) = self.recovery() {
-            return Box::new(r.sapling.iter());
+            return Box::new(r.sapling_nullifiers().iter());
         }
         // This function returns a boxed iterator because the different
         // transaction variants end up having different iterator types
@@ -1641,7 +1641,11 @@ impl Transaction {
         self.orchard_shielded_data()
             .into_iter()
             .flat_map(orchard::ShieldedData::nullifiers)
-            .chain(self.recovery().into_iter().flat_map(|r| &r.orchard))
+            .chain(
+                self.recovery()
+                    .into_iter()
+                    .flat_map(v7::Recovery::orchard_nullifiers),
+            )
     }
 
     /// Access the note commitments in this transaction, if there are any,
@@ -1721,7 +1725,11 @@ impl Transaction {
         self.ironwood_shielded_data()
             .into_iter()
             .flat_map(ironwood::ShieldedData::nullifiers)
-            .chain(self.recovery().into_iter().flat_map(|r| &r.ironwood))
+            .chain(
+                self.recovery()
+                    .into_iter()
+                    .flat_map(v7::Recovery::ironwood_nullifiers),
+            )
     }
 
     /// Access the Ironwood note commitments in this transaction, if there are
@@ -1730,7 +1738,12 @@ impl Transaction {
         self.ironwood_shielded_data()
             .into_iter()
             .flat_map(ironwood::ShieldedData::note_commitments)
-            .chain(self.recovery().into_iter().flat_map(|r| &r.commitments))
+            .chain(
+                self.recovery()
+                    .into_iter()
+                    .flat_map(v7::Recovery::ironwood_pairs)
+                    .map(|(cmx, _)| cmx),
+            )
     }
 
     /// Access the [`ironwood::Flags`] in this transaction, if there is any,

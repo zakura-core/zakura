@@ -56,18 +56,11 @@ impl Candidate {
     }
 
     fn check_context(&self, network: &Network, height: Height) -> Result<(), SerializationError> {
-        if !network.is_regtest()
-            || network
-                .recovery_activation_height()
-                .is_none_or(|h| height < h)
-        {
+        if !network.recovery_active(height) {
             return Err(Parse("recovery is inactive"));
         }
         let header = self.0.envelope().header();
-        let nu = NetworkUpgrade::current(network, height);
-        if nu != NetworkUpgrade::Nu9
-            || nu.branch_id().map(u32::from) != Some(header.consensus_branch_id)
-        {
+        if NetworkUpgrade::Nu9.branch_id().map(u32::from) != Some(header.consensus_branch_id) {
             return Err(Parse("wrong Ironwood JoinSplit branch"));
         }
         if header.expiry_height != 0 && height.0 > header.expiry_height {

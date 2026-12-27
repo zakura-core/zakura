@@ -118,11 +118,17 @@ fn orchard_recovery_stays_spent_until_rollback() {
 
 #[test]
 fn ironwood_recovery_stays_spent_until_rollback() {
-    assert_recovery_rollback(
+    for bytes in [
         include_bytes!(
             "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
-        ),
-        |error| {
+        )
+        .as_slice(),
+        include_bytes!(
+            "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
+        )
+        .as_slice(),
+    ] {
+        assert_recovery_rollback(bytes, |error| {
             matches!(
                 error,
                 ValidateContextError::DuplicateIronwoodNullifier {
@@ -130,8 +136,8 @@ fn ironwood_recovery_stays_spent_until_rollback() {
                     ..
                 }
             )
-        },
-    );
+        });
+    }
 }
 
 fn assert_recovery_rollback(bytes: &[u8], is_duplicate: fn(&ValidateContextError) -> bool) {

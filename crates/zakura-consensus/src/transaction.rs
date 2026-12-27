@@ -632,7 +632,7 @@ where
                 }
             } else {
                 zip248::check_bundles_and_deltas(&tx, nu)?;
-                if network.sapling_closed_by_recovery(req.height())
+                if network.recovery_active(req.height())
                     && tx.has_sapling_shielded_data()
                 {
                     return Err(TransactionError::Other("Sapling is closed for recovery".into()));

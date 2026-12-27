@@ -130,8 +130,7 @@ pub(in crate::service) fn final_sapling_root(
         return None;
     }
     let activation = db.network().recovery_activation_height()?;
-    use zakura_chain::parameters::NetworkUpgrade;
-    if NetworkUpgrade::current(&db.network(), activation) != NetworkUpgrade::Nu9 {
+    if !db.network().recovery_active(activation) {
         return None;
     }
     let end = activation.previous().ok()?;

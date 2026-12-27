@@ -10,9 +10,9 @@ use crate::{
     serialization::SerializationError,
     transaction::{AuthDigest, Hash},
 };
-use orchard::circuit::JoinSplitRecoveryKey;
+use orchard::circuit::ironwood_joinsplit::SpendingKeyJoinSplitKey;
 use std::sync::OnceLock;
-use zcash_primitives::transaction::v7::{recovery::Transaction, BundleType, Envelope};
+use zcash_primitives::transaction::v7::{ironwood_joinsplit::Transaction, BundleType, Envelope};
 use SerializationError::Parse;
 
 /// Structurally checked wire data. It makes no claim about spendability.
@@ -85,15 +85,15 @@ impl Candidate {
         height: Height,
     ) -> Result<VerifiedEffects, SerializationError> {
         self.check_context(network, height)?;
-        static TWO: OnceLock<Result<JoinSplitRecoveryKey<2>, String>> = OnceLock::new();
-        static FIVE: OnceLock<Result<JoinSplitRecoveryKey<5>, String>> = OnceLock::new();
+        static TWO: OnceLock<Result<SpendingKeyJoinSplitKey<2>, String>> = OnceLock::new();
+        static FIVE: OnceLock<Result<SpendingKeyJoinSplitKey<5>, String>> = OnceLock::new();
         let valid = match self.0.pairs().len() {
             2 => TWO
-                .get_or_init(JoinSplitRecoveryKey::new)
+                .get_or_init(SpendingKeyJoinSplitKey::new)
                 .as_ref()
                 .is_ok_and(|key| self.0.verify(key)),
             5 => FIVE
-                .get_or_init(JoinSplitRecoveryKey::new)
+                .get_or_init(SpendingKeyJoinSplitKey::new)
                 .as_ref()
                 .is_ok_and(|key| self.0.verify(key)),
             _ => false,
@@ -130,7 +130,7 @@ mod tests {
         serialization::ZcashDeserialize,
     };
 
-    // Common 8.0.0-alpha.7, v7 recovery::authorization::tests::round_trip, through
+    // Common 8.0.0-alpha.8, v7 ironwood_joinsplit::authorization::tests::round_trip, through
     // Transaction::prove. Serialize the signed envelope for 2x2 with an OVK
     // and 5x5 without one. Each spends one synthetic note, with dummy padding.
     const TWO: &[u8] = include_bytes!("tests/ironwood-joinsplit-2x2.bin");
@@ -160,14 +160,14 @@ mod tests {
                 2,
                 64_000,
                 "2043b8cb45cb90b4615b3684b90e75f25b72266df93c93a41057cb2d34846a96",
-                "07d915bc1ab2e2f84b27f6190e23af2075da053dd4516c4b3c812e07207b8cd8",
+                "02aed5d9027bcb57268965a405da772a53afc03eb6800c460b0490fbcb51b459",
             ),
             (
                 FIVE,
                 5,
                 80_000,
                 "e2532123afbe8cca336f14b483b9fd5d193c1d25cc460db8d04529d0d03e0a91",
-                "c87fdcce9cc5ba9bd67baf49bebcb9d6eabcf1e91f23cd03b311772cf88ba5cf",
+                "e9d16877c11a665500f83cfb0fc52857f7c0d41568055bab3939dd31b1f1b2a3",
             ),
         ] {
             let candidate = Candidate::decode(bytes).unwrap();

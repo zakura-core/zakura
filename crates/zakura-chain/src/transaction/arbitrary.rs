@@ -266,9 +266,15 @@ impl Transaction {
                         expiry_height,
                         inputs,
                         outputs,
-                        sapling_shielded_data: sapling_shielded_data.map(Box::new),
-                        orchard_shielded_data: orchard_shielded_data.map(Box::new),
-                        ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
+                        sapling_shielded_data: sapling_shielded_data
+                            .map(Box::new)
+                            .map(crate::transaction::v7::PoolBundle::Standard),
+                        orchard_shielded_data: orchard_shielded_data
+                            .map(Box::new)
+                            .map(crate::transaction::v7::PoolBundle::Standard),
+                        ironwood_shielded_data: ironwood_shielded_data
+                            .map(Box::new)
+                            .map(crate::transaction::v7::PoolBundle::Standard),
                         v7_fields: Box::new(v7_fields),
                     }
                 },

@@ -5,8 +5,7 @@
 //! Action, because the signatures and proofs of the pool can't be trusted any more. That also
 //! keeps notes out of the pool that the tree would miss.
 //!
-//! No activation height is chosen for Mainnet or Testnet, so this is a prototype that only Regtest
-//! can turn on.
+//! Mainnet and public Testnet have no recovery activation height.
 
 use crate::block::Height;
 
@@ -22,20 +21,17 @@ impl Network {
         }
     }
 
-    /// Whether Regtest accepts recovery payments and closes ordinary Sapling at this height.
+    /// Recovery payments and ordinary Sapling closure require both the configured height and NU9.
     pub fn recovery_active(&self, height: Height) -> bool {
-        self.is_regtest()
-            && self
-                .recovery_activation_height()
-                .is_some_and(|activation| height >= activation)
+        self.recovery_activation_height()
+            .is_some_and(|activation| height >= activation)
             && NetworkUpgrade::current(self, height) == NetworkUpgrade::Nu9
     }
 
     /// Returns whether recovery payments become valid at some height of this network: it has a
     /// recovery activation height and activates NU9.
     pub fn recovery_can_activate(&self) -> bool {
-        self.is_regtest()
-            && self.recovery_activation_height().is_some()
+        self.recovery_activation_height().is_some()
             && NetworkUpgrade::Nu9.activation_height(self).is_some()
     }
 

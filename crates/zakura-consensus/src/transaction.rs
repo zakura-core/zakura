@@ -620,14 +620,14 @@ where
             check::disabled_add_to_orchard_pool(&tx, req.height(), &network)?;
             // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
             check::disabled_add_to_sapling_pool(&tx, req.height(), &network)?;
-            // [Regtest only]: no Orchard Actions from the activation of post-quantum recovery.
+            // Orchard closes at the configured recovery height, even if NU9 activates later.
             check::no_orchard_actions_after_recovery_activation(&tx, req.height(), &network)?;
 
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
             if tx.recovery().is_some() {
-                if !network.is_regtest() || nu != NetworkUpgrade::Nu9 {
+                if nu != NetworkUpgrade::Nu9 {
                     return Err(TransactionError::WrongConsensusBranchId);
                 }
                 // Refuse a payment before recovery activates here, ahead of the state lookups

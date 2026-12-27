@@ -1,7 +1,7 @@
-//! Standalone 2x2 and 5x5 Ironwood JoinSplit proofs on Regtest.
+//! Standalone 2x2 and 5x5 Ironwood JoinSplit proofs on NU9 with recovery active.
 //!
 //! This verifier checks spending-key authorization. Bonsai-authorized payments
-//! use a separate proof. Regtest admission separately checks the parent chain.
+//! use a separate proof. Admission separately checks the parent chain.
 use crate::{
     block::{check_max_block_bytes, Height},
     ironwood::Nullifier,
@@ -189,7 +189,7 @@ mod tests {
 
     // Common's closed_pool_transfers_bind_both_proofs_to_the_encrypted_outputs.
     #[test]
-    fn withdrawals_are_bound_to_both_pools_and_regtest() {
+    fn withdrawals_are_bound_to_both_pools_and_require_activation() {
         use crate::serialization::ZcashSerialize;
         for (bytes, sapling) in [
             (
@@ -214,7 +214,7 @@ mod tests {
         }
     }
     #[test]
-    fn only_explicit_regtest_during_the_valid_height_range() {
+    fn requires_recovery_activation_and_a_valid_height() {
         let tx = Candidate::decode(TWO).unwrap();
         for network in [
             Network::Mainnet,

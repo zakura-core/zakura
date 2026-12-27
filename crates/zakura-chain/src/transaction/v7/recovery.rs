@@ -367,8 +367,31 @@ mod tests {
             assert_eq!(u64::from(zip317::conventional_fee(&tx)), fee);
 
             let envelope = Envelope::read(bytes).unwrap();
+            assert_eq!(
+                tx.expiry_height(),
+                Some(Height(envelope.header().expiry_height))
+            );
+            assert_eq!(recovery.as_bytes(), bytes);
+            for (pool, actual) in [
+                (
+                    BundleType::SAPLING,
+                    tx.sapling_value_balance().sapling_amount(),
+                ),
+                (
+                    BundleType::ORCHARD,
+                    tx.orchard_value_balance().orchard_amount(),
+                ),
+                (
+                    BundleType::IRONWOOD,
+                    tx.ironwood_value_balance().ironwood_amount(),
+                ),
+            ] {
+                assert_eq!(actual.zatoshis(), envelope.value_pool_delta(pool));
+            }
             let pairs = if let Some(pool) = pool {
                 let transfer = Transfer::parse(envelope).unwrap();
+                assert_eq!(tx.hash().0, *transfer.txid().as_ref());
+                assert_eq!(tx.auth_digest().unwrap().0, transfer.auth_digest());
                 let source = transfer.source();
                 match recovery.source().unwrap() {
                     RecoverySource::Sapling { anchor, nullifiers } => {
@@ -387,7 +410,10 @@ mod tests {
                 transfer.pairs().collect::<Vec<_>>()
             } else {
                 assert!(recovery.source().is_none());
-                Payment::parse(envelope).unwrap().pairs().collect()
+                let payment = Payment::parse(envelope).unwrap();
+                assert_eq!(tx.hash().0, *payment.txid().as_ref());
+                assert_eq!(tx.auth_digest().unwrap().0, payment.auth_digest());
+                payment.pairs().collect()
             };
             assert!(Ironwood::leaves(&tx).eq(pairs
                 .iter()

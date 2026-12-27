@@ -17,11 +17,9 @@ use super::snapshot::serialize_hex;
 #[cfg(test)]
 mod tests;
 
-/// The bytes that start a section roots file.
-const MAGIC: [u8; 4] = *b"ZRSR";
-
-/// The version of the file format.
-const VERSION: u8 = 1;
+use zakura_recovery_primitives::{
+    encode_section_roots, FileError, Pool, PoolSectionRoots, SectionLevel, SectionRoot, TreeState,
+};
 
 /// The size of the sections of a recovery tree: a section at level `L` has room for `2^L` notes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -34,6 +32,9 @@ pub struct RecoverySectionLevel(u8);
 pub struct RecoverySectionLevelError(u8);
 
 impl RecoverySectionLevel {
+    fn shared(self) -> SectionLevel {
+        SectionLevel::new(self.get()).expect("section levels are validated on construction")
+    }
     /// The level that wallets expect: 65,536 notes in a section. Smaller sections are for tests.
     pub const PRODUCTION: Self = Self(16);
 
@@ -131,34 +132,31 @@ pub(super) fn encode_file(
     network_name: &str,
     level: RecoverySectionLevel,
     pools: &[PoolSections],
-) -> Vec<u8> {
-    let name_length = u8::try_from(network_name.len())
-        .expect("a network name has at most MAX_NETWORK_NAME_LENGTH bytes, which is 30");
-    let pool_count = u8::try_from(pools.len()).expect("there are three pools");
-
-    let mut file = MAGIC.to_vec();
-    file.extend([VERSION, name_length]);
-    file.extend(network_name.as_bytes());
-    file.extend([level.get(), pool_count]);
-
-    for pool in pools {
-        let section_count = u32::try_from(pool.sections.len())
-            .expect("a tree has at most 2^32 notes, and a section has room for at least two");
-
-        file.push(match pool.pool {
-            ShieldedPool::Sapling => b'S',
-            ShieldedPool::Orchard => b'O',
-            ShieldedPool::Ironwood => b'I',
-        });
-        file.extend(pool.height.0.to_le_bytes());
-        file.extend(pool.hash.0);
-        file.extend(pool.notes.to_le_bytes());
-        file.extend(pool.root);
-        file.extend(section_count.to_le_bytes());
-        for section in &pool.sections {
-            file.extend(section.root);
-            file.extend(section.end_height.0.to_le_bytes());
-        }
-    }
-    file
+) -> Result<Vec<u8>, FileError> {
+    let level = level.shared();
+    let pools = pools
+        .iter()
+        .map(|p| PoolSectionRoots {
+            pool: match p.pool {
+                ShieldedPool::Sapling => Pool::Sapling,
+                ShieldedPool::Orchard => Pool::Orchard,
+                ShieldedPool::Ironwood => Pool::Ironwood,
+            },
+            tree: TreeState {
+                height: p.height.0,
+                block_hash: p.hash.0,
+                notes: p.notes,
+                root: p.root,
+            },
+            sections: p
+                .sections
+                .iter()
+                .map(|s| SectionRoot {
+                    root: s.root,
+                    end_height: s.end_height.0,
+                })
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    encode_section_roots(network_name, level, &pools)
 }

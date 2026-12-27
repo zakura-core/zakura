@@ -2153,6 +2153,7 @@ dependencies = [
  "zakura-orchard",
  "zakura-primitives",
  "zakura-protocol",
+ "zakura-recovery-primitives",
  "zakura-reddsa",
  "zakura-redjubjub",
  "zakura-sapling-crypto",
@@ -2476,6 +2477,15 @@ dependencies = [
  "tracing",
  "zakura-rt",
  "zeroize",
+]
+
+[[package]]
+name = "zakura-recovery-primitives"
+version = "8.0.0-alpha.9"
+source = "git+https://github.com/zakura-core/common.git?rev=797ac95595adf0aac9353f146a2a7053f5f610c6#797ac95595adf0aac9353f146a2a7053f5f610c6"
+dependencies = [
+ "blake2s_simd",
+ "thiserror",
 ]
 
 [[package]]

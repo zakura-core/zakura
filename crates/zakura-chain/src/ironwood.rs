@@ -6,7 +6,6 @@
 #![warn(missing_docs)]
 
 pub use crate::orchard::{
-    tree, Action, AuthorizedAction, EncryptedNote, Flags, Nullifier, OpaquePayloadError,
-    OpaquePayloads, PayloadCountMismatch, ShieldedData, ValueCommitment, WrappedNoteKey,
-    OPAQUE_PAYLOAD_LEN,
+    tree, Action, AuthorizedAction, EncryptedNote, Flags, Nullifier, ShieldedData, ValueCommitment,
+    WrappedNoteKey,
 };

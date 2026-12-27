@@ -98,8 +98,11 @@ fn produce(db: &ZakuraDb, range: Range<Height>, window: NonZeroU32, out: SyncSen
     });
 }
 
-/// Verify every archived block, even if a reader cannot start or a file read fails.
-/// Recent blocks still in the database use complete transactions.
+/// Checks every archived block against its header, even if a reader cannot start or a file read
+/// fails.
+///
+/// Genesis and the recent blocks that are still in the database are not checked against their
+/// headers. They are decoded in full from the database, which holds the headers as well.
 pub(in super::super) fn replay(
     db: &ZakuraDb,
     range: Range<Height>,
@@ -166,6 +169,7 @@ pub(in super::super) fn replay_in_windows(
         let leaves = match roots.pop_front() {
             Some(root) => RecoveryLeaves::from_finalized_transactions(root, &transactions)
                 .map_err(|source| Error::Undecodable { height, source })?,
+            // This block is not archived yet, so there is no header check for it.
             None => transactions.iter().collect(),
         };
         apply(height, leaves)?;

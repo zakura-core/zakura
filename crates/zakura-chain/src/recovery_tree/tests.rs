@@ -9,7 +9,10 @@ use crate::{
     parameters::{Network, NetworkUpgrade::Nu6_3},
     sapling::OutputInTransactionV4,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
-    transaction::{arbitrary::v5_transactions, LockTime},
+    transaction::{
+        arbitrary::{transaction_to_fake_v5, transactions_from_blocks, v5_transactions},
+        LockTime,
+    },
 };
 
 use super::*;
@@ -1029,4 +1032,112 @@ fn finalized_recovery_rejects_malformed_lengths_and_truncated_rows() {
         bytes[20..20 + count.len()].copy_from_slice(count);
         assert!(decode(&bytes).is_err());
     }
+}
+
+/// Returns a v5 transaction with Sapling spends and outputs, made from a v4 transaction of the
+/// test vectors.
+fn sapling_v5_transaction() -> Transaction {
+    Network::iter()
+        .flat_map(|network| {
+            transactions_from_blocks(network.block_iter())
+                .filter(|(_, tx)| {
+                    tx.sapling_spends_per_anchor().next().is_some()
+                        && tx.sapling_outputs().next().is_some()
+                })
+                .map(|(height, tx)| transaction_to_fake_v5(&tx, &network, height))
+                .collect::<Vec<_>>()
+        })
+        .next()
+        .expect("a test vector has Sapling spends and outputs")
+}
+
+/// Checks that a changed stored row never gives different notes.
+///
+/// A row that is cut short or has a byte added is refused. A row with one changed byte is refused
+/// too, unless the transaction ID leaves that byte out, and then the notes are the same. Returns
+/// how many of the changed bytes were refused.
+fn check_changed_rows(tx: &Transaction) -> usize {
+    let root = std::iter::once(tx.hash()).collect();
+    let mut row = tx
+        .zcash_serialize_to_vec()
+        .expect("serializing to a vector succeeds");
+    let decode = |row: &[u8]| RecoveryLeaves::from_finalized_block(root, std::iter::once(row));
+
+    let notes = decode(&row).expect("the unchanged row matches its transaction ID");
+    assert_eq!(notes, std::iter::once(tx).collect::<RecoveryLeaves>());
+
+    for len in 0..row.len() {
+        assert!(
+            decode(&row[..len]).is_err(),
+            "a row cut to {len} bytes is refused"
+        );
+    }
+    row.push(0);
+    assert!(decode(&row).is_err(), "a row with a byte added is refused");
+    row.pop();
+
+    let mut refused = 0;
+    for index in 0..row.len() {
+        row[index] ^= 1;
+        match decode(&row) {
+            Err(_) => refused += 1,
+            Ok(changed) => assert_eq!(changed, notes, "byte {index} is not part of a note"),
+        }
+        row[index] ^= 1;
+    }
+    assert!(refused > 0, "the transaction ID covers part of the row");
+    assert!(
+        refused < row.len(),
+        "the transaction ID leaves out proofs and signatures"
+    );
+    refused
+}
+
+#[test]
+fn a_changed_sapling_row_is_refused_or_gives_the_same_notes() {
+    let _init_guard = zakura_test::init();
+
+    let tx = sapling_v5_transaction();
+    let notes = tx.sapling_outputs().count();
+    assert!(notes > 0, "the transaction creates Sapling notes");
+
+    // Each note is 116 bytes of its output, and a change to any of them is refused.
+    assert!(check_changed_rows(&tx) >= notes * SAPLING_LEAF_LEN);
+}
+
+#[test]
+fn a_changed_v6_row_is_refused_or_gives_the_same_notes() {
+    let _init_guard = zakura_test::init();
+
+    let bundles: Vec<_> = Network::iter()
+        .flat_map(|network| v5_transactions(network.block_iter()))
+        .filter_map(|transaction| transaction.orchard_shielded_data().cloned())
+        .collect();
+    let orchard_data = bundles.first().expect("a test vector has Orchard data");
+    let ironwood_data = bundles.last().expect("a test vector has Orchard data");
+
+    let mut tx = v6_transaction(orchard_data, ironwood_data);
+    let Transaction::V5 {
+        sapling_shielded_data: sapling_data,
+        ..
+    } = sapling_v5_transaction()
+    else {
+        unreachable!("the Sapling transaction is a v5 transaction");
+    };
+    let Transaction::V6 {
+        sapling_shielded_data,
+        ..
+    } = &mut tx
+    else {
+        unreachable!("the helper returns a v6 transaction");
+    };
+    *sapling_shielded_data = sapling_data;
+
+    let notes = tx.sapling_outputs().count() * SAPLING_LEAF_LEN
+        + tx.orchard_actions().count() * ORCHARD_LEAF_LEN
+        + tx.ironwood_actions().count() * IRONWOOD_LEAF_LEN;
+    assert!(tx.sapling_outputs().count() > 0 && tx.ironwood_actions().count() > 0);
+
+    // The notes of all three pools are in the row, and a change to any of their bytes is refused.
+    assert!(check_changed_rows(&tx) >= notes);
 }

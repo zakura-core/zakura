@@ -1,5 +1,5 @@
 //! Parsed effects of a recovery payment. Only the Regtest verifier can authorize one.
-use super::{AuthDigest, Hash, Transaction, ValueDeltas};
+use super::{bonsai_joinsplit, AuthDigest, Hash, Transaction, ValueDeltas};
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::Height,
@@ -16,12 +16,12 @@ use std::sync::OnceLock;
 use zcash_primitives::transaction::v7::{
     ironwood_joinsplit::{
         closed::{self, Transfer, Verifier},
-        Transaction as Payment,
+        logical_actions, Transaction as Payment,
     },
     BundleType, Envelope,
 };
 
-/// The frozen tree and both spend identifiers from one closed pool.
+/// The frozen tree and the spend identifiers from one closed pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoverySource {
     /// A withdrawal from Sapling.
@@ -35,33 +35,35 @@ pub enum RecoverySource {
     Orchard {
         /// Final Orchard tree root.
         anchor: [u8; 32],
-        /// Both source spends, including padding.
-        nullifiers: [orchard::Nullifier; 2],
+        /// Every source spend, including padding. A key switch has ten for each of its proofs.
+        nullifiers: Vec<orchard::Nullifier>,
     },
 }
 
+/// An input of an Ironwood JoinSplit, and the output in the same place, whose `rho` is the
+/// nullifier. A key switch has more inputs than outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct IronwoodPair {
-    nullifier: ironwood::Nullifier,
-    commitment: pallas::Base,
+pub(super) struct IronwoodPair {
+    pub(super) nullifier: ironwood::Nullifier,
+    pub(super) commitment: Option<pallas::Base>,
 }
 
 /// Data extracted only from a structurally checked Common envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovery {
-    bytes: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
     pub(crate) id: Hash,
     pub(crate) auth: AuthDigest,
     pub(crate) expiry_height: Height,
     pub(crate) fee: Amount<NegativeAllowed>,
-    ironwood: Vec<IronwoodPair>,
+    pub(super) ironwood: Vec<IronwoodPair>,
     pub(crate) balances: [Amount<NegativeAllowed>; 3],
-    source: Option<RecoverySource>,
-    anchor: [u8; 32],
+    pub(super) source: Option<RecoverySource>,
+    pub(super) anchor: [u8; 32],
+    pub(super) logical_actions: u32,
 }
 impl Recovery {
     pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationError> {
-        let expiry_height = Height(envelope.header().expiry_height);
         let mut bytes = vec![];
         envelope
             .write(&mut bytes)
@@ -73,6 +75,21 @@ impl Recovery {
             amount(BundleType::IRONWOOD)?,
         ];
         let fee = amount(BundleType::FEE)?;
+        let recovery = if bonsai_joinsplit::is_in(&envelope) {
+            bonsai_joinsplit::decode(&envelope, bytes, balances, fee)?
+        } else {
+            Self::decode_spending_key(envelope, bytes, balances, fee)?
+        };
+        Ok(Transaction::V7Recovery(Box::new(recovery)))
+    }
+    /// Checks the structure of a transaction that a spending key authorizes.
+    fn decode_spending_key(
+        envelope: Envelope,
+        bytes: Vec<u8>,
+        balances: [Amount<NegativeAllowed>; 3],
+        fee: Amount<NegativeAllowed>,
+    ) -> Result<Self, SerializationError> {
+        let expiry_height = Height(envelope.header().expiry_height);
         let (id, auth, anchor, source, pairs) = if envelope.effect_bundles().len() == 1 {
             let tx = Payment::parse(envelope).map_err(|_| Parse("invalid Ironwood payment"))?;
             (
@@ -96,7 +113,7 @@ impl Recovery {
                     let [first, second] = source.nullifiers;
                     RecoverySource::Orchard {
                         anchor,
-                        nullifiers: [first.try_into()?, second.try_into()?],
+                        nullifiers: vec![first.try_into()?, second.try_into()?],
                     }
                 }
                 _ => return Err(Parse("unknown recovery source pool")),
@@ -113,22 +130,31 @@ impl Recovery {
         for pair in pairs {
             ironwood.push(IronwoodPair {
                 nullifier: ironwood::Nullifier::try_from(pair.nullifier)?,
-                commitment: pallas::Base::from_repr(pair.cmx)
-                    .into_option()
-                    .ok_or(Parse("invalid recovery commitment"))?,
+                commitment: Some(
+                    pallas::Base::from_repr(pair.cmx)
+                        .into_option()
+                        .ok_or(Parse("invalid recovery commitment"))?,
+                ),
             });
         }
-        Ok(Transaction::V7Recovery(Box::new(Self {
+        let actions = logical_actions(ironwood.len()).ok_or(Parse("invalid pair count"))?;
+        Ok(Self {
             bytes,
             expiry_height,
             fee,
             id: Hash(*id.as_ref()),
             auth: AuthDigest(auth),
             anchor,
+            // A closed-pool transfer proves a second two-input spend.
+            logical_actions: if source.is_some() {
+                actions * 2
+            } else {
+                actions
+            },
             source,
             ironwood,
             balances,
-        })))
+        })
     }
 
     pub(crate) fn value_pool_deltas(&self) -> Vec<(super::BundleKind, Amount<NegativeAllowed>)> {
@@ -149,6 +175,7 @@ impl Recovery {
         std::mem::size_of::<Self>()
             + self.bytes.capacity()
             + self.ironwood.capacity() * std::mem::size_of::<IronwoodPair>()
+            + std::mem::size_of_val(self.orchard_nullifiers())
     }
     /// The serialized recovery transaction, including its encrypted Ironwood outputs.
     pub fn as_bytes(&self) -> &[u8] {
@@ -181,23 +208,18 @@ impl Recovery {
         self.ironwood.iter().map(|pair| &pair.nullifier)
     }
 
+    /// Each new Ironwood note and its `rho`, in wire order.
     pub(crate) fn ironwood_pairs(
         &self,
     ) -> impl Iterator<Item = (&pallas::Base, &ironwood::Nullifier)> {
         self.ironwood
             .iter()
-            .map(|pair| (&pair.commitment, &pair.nullifier))
+            .filter_map(|pair| Some((pair.commitment.as_ref()?, &pair.nullifier)))
     }
 
-    /// Conventional relay cost. A closed-pool transfer proves a second two-input spend.
+    /// Conventional relay cost, which covers every proof.
     pub(crate) fn logical_actions(&self) -> u32 {
-        let actions =
-            zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(self.pairs())
-                .expect("validated pair count");
-        match self.source() {
-            None => actions,
-            Some(_) => actions * 2,
-        }
+        self.logical_actions
     }
 
     /// Root of the Ironwood input tree.
@@ -236,6 +258,9 @@ impl Recovery {
         };
         if e.header().expiry_height != 0 && height.0 > e.header().expiry_height {
             return false;
+        }
+        if bonsai_joinsplit::is_in(&e) {
+            return bonsai_joinsplit::verify(&e);
         }
         static TWO: OnceLock<Result<SpendingKeyJoinSplitKey<2>, String>> = OnceLock::new();
         static FIVE: OnceLock<Result<SpendingKeyJoinSplitKey<5>, String>> = OnceLock::new();
@@ -380,7 +405,11 @@ mod tests {
                     RecoverySource::Orchard { anchor, nullifiers } => {
                         assert_eq!(pool, closed::ORCHARD);
                         assert_eq!(*anchor, source.root);
-                        assert_eq!(nullifiers.map(<[u8; 32]>::from), source.nullifiers);
+                        assert!(nullifiers
+                            .iter()
+                            .copied()
+                            .map(<[u8; 32]>::from)
+                            .eq(source.nullifiers));
                         assert!(tx.sapling_nullifiers().next().is_none());
                     }
                 }

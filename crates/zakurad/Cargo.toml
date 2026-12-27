@@ -137,6 +137,7 @@ max_level_debug = ["tracing/max_level_debug"]
 recovery-proof-test = [
     "orchard/recovery-circuit",
     "sapling-crypto/test-dependencies",
+    "zcash_primitives/ironwood-joinsplit-transaction",
     "zcash_protocol/local-consensus",
 ]
 
@@ -265,6 +266,8 @@ zcash_protocol = { workspace = true }
 # Encodes the Orchard and post-quantum miner address of the PQ coinbase acceptance test.
 zcash_address = { workspace = true }
 orchard = { workspace = true }
+# The wallet side of the key switch test signs its payment with this release of Bonsai, like Common's tests.
+bonsai-reference = { package = "zpq-blake2-160", version = "=0.5.0-alpha.1", default-features = false, features = ["lite", "sign"] }
 sapling-crypto = { workspace = true }
 incrementalmerkletree = { workspace = true }
 secp256k1 = { workspace = true }

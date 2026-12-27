@@ -504,3 +504,38 @@ unwrap_in_result = "warn"
 
 # TODOs: fix this lint eventually
 result_large_err = "allow"
+
+# Key switches and Bonsai payments are only on Common's open `adam/key-switch-transaction` branch.
+# Remove this once a Common release has them.
+[patch.crates-io]
+zakura-address = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-bellman = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-bento = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-bento-core = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-bento-macros = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-bls12-381 = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-equihash = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-halo2-gadgets = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-halo2-poseidon = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-halo2-proofs = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-hinoki = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-jubjub = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-note-encryption = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-orchard = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-orchard-legacy = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-pairing = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-pasta-curves = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-primitives = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-protocol = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-recovery-primitives = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-reddsa = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-redjubjub = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-sapling-crypto = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-sensei = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-sensei-artifacts = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-sensei-macros = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-sensei-shared = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-sinsemilla = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-transparent = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-udon = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }
+zakura-zcash-script = { git = "https://github.com/zakura-core/common.git", rev = "ccfb6b7c199fe4b7dc07336fc1c9ac58bbce0f79" }

@@ -307,7 +307,7 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
 }
 
 /// The recovery payments that the verifier accepts on a Regtest network where recovery is active.
-const RECOVERY_PAYMENTS: [(&str, &[u8]); 4] = [
+const RECOVERY_PAYMENTS: [(&str, &[u8]); 6] = [
     (
         "a withdrawal from Sapling",
         include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"),
@@ -327,6 +327,14 @@ const RECOVERY_PAYMENTS: [(&str, &[u8]); 4] = [
         include_bytes!(
             "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
         ),
+    ),
+    (
+        "a key switch",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/key-switch.bin"),
+    ),
+    (
+        "a payment with a Bonsai signature",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/bonsai-payment.bin"),
     ),
 ];
 

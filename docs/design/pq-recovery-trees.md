@@ -156,9 +156,10 @@ them, because no recovery proof reads it.
 The ciphertext is not needed: Ironwood derives the commitment randomness from the whole note, so the
 commitment still fixes the value and recipient.
 
-Recovery transactions would make their new notes in an Ironwood JoinSplit, where `rho` of an output is the
-nullifier of the input with the same index. A recovery from Sapling or Orchard makes no notes itself. None
-of these has a transaction format yet, so the prototype only reads Actions.
+Recovery transactions make their new notes in an Ironwood JoinSplit, where `rho` of an output is the
+nullifier of the input with the same index in that JoinSplit. For example, a key switch with two JoinSplits
+of 10 inputs and 2 outputs has 20 Ironwood nullifiers, and its four outputs take the first, second, 11th
+and 12th. A recovery from Sapling or Orchard makes no notes itself.
 
 ## 4. When a tree stops growing
 
@@ -375,9 +376,10 @@ with the latest best chain. A second conflict returns `ChainChanged`. Callers ca
 `RecoverySpendError::is_rejection` to tell a rejected spend from an inconclusive check
 (`ChainChanged` or `TreeUnavailable`).
 
-The [Regtest integration test](../../crates/zakurad/tests/recovery_proof.rs) checks real Ironwood proofs
-and the node’s decision about their roots and nullifiers. Run it with optimizations so proof generation
-finishes within the timeout.
+The [Regtest integration tests](../../crates/zakurad/tests/recovery_proof.rs) check real Ironwood proofs
+and the node’s decision about their roots and nullifiers. One mines a key switch of old Ironwood and Orchard
+notes, and then a payment of the new notes with a Bonsai signature. Run them with optimizations so proof
+generation finishes within the timeout.
 
 ```sh
 cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof

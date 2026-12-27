@@ -350,7 +350,7 @@ pub(crate) fn read<R: io::Read>(
     let auths: Vec<RawBundle> = reader.read_value()?;
     check_parsing_rules(&deltas, &effects, &auths)?;
 
-    if effects.iter().any(|b| b.bundle == (4, 3)) {
+    if effects.iter().any(|b| matches!(b.bundle, (4, 3 | 4))) {
         if network_upgrade != NetworkUpgrade::Nu9 {
             return Err(parse("recovery requires NU9"));
         }

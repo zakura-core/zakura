@@ -13,6 +13,7 @@
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
+mod bonsai_joinsplit;
 mod codec;
 mod deltas;
 mod digest;

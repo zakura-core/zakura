@@ -573,15 +573,17 @@ fn rejects_mismatched_and_unregistered_variants() {
     set_variant(&mut missing, [true; 3], 0);
     decode(&missing.encode()).expect("the same bundle as variant 0 decodes");
 
-    let mut recovery = envelope.clone();
-    set_variant(&mut recovery, [true; 3], 3);
-    assert_rejected(
-        &recovery.encode(),
-        "Ironwood recovery before activation",
-        "recovery requires NU9",
-    );
+    for variant in [3, 4] {
+        let mut recovery = envelope.clone();
+        set_variant(&mut recovery, [true; 3], variant);
+        assert_rejected(
+            &recovery.encode(),
+            "Ironwood recovery before activation",
+            "recovery requires NU9",
+        );
+    }
 
-    for variant in [1, 4] {
+    for variant in [1, 5] {
         let mut unregistered = envelope.clone();
         set_variant(&mut unregistered, [true; 3], variant);
         assert_rejected(

@@ -294,11 +294,14 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
             assert_ne!(bad.unmined_id(), tx.unmined_id());
             for request in requests(bad) {
                 let err = verifier().oneshot(request).await.unwrap_err();
-                assert_eq!(
-                    err,
-                    TransactionError::Other("invalid or inactive recovery payment".into()),
-                    "{payment}"
-                );
+                assert_eq!(err, TransactionError::InvalidRecoveryPayment, "{payment}");
+                // A block with such a payment is invalid for good, and a peer that relays one
+                // is penalized, as for any other proof that fails.
+                assert!(matches!(
+                    err.body_verification_class(),
+                    BodyVerificationClass::ConsensusInvalid(_)
+                ));
+                assert_eq!(err.mempool_misbehavior_score(), 100);
             }
         }
     });
@@ -379,8 +382,12 @@ fn recovery_payments_are_rejected_where_recovery_is_not_active() {
     // A payment names NU9. Mainnet and the default Testnet are not on it, and a network that is
     // must also be Regtest.
     let wrong_branch = TransactionError::WrongConsensusBranchId;
-    // On Regtest a payment gets as far as its own check, which refuses it before recovery.
-    let inactive = TransactionError::Other("invalid or inactive recovery payment".into());
+    // On Regtest a payment is refused until recovery activates, before the state is asked.
+    let inactive = TransactionError::RecoveryNotActive;
+    assert!(matches!(
+        inactive.body_verification_class(),
+        BodyVerificationClass::ConsensusInvalid(_)
+    ));
 
     let mainnet = Network::Mainnet;
     let default_testnet = Network::new_default_testnet();
@@ -479,4 +486,63 @@ fn recovery_requires_nu9_even_when_orchard_is_closed() {
     assert!(network.recovery_active(ACTIVATION.next().unwrap()));
     assert!(!nu9_regtest(None).recovery_active(ACTIVATION));
     assert!(!nu9_testnet().recovery_active(ACTIVATION));
+}
+
+/// Ordinary Sapling transactions end when recovery activates on NU9 Regtest. A block that has one
+/// is invalid, like a block with Orchard Actions.
+#[test]
+fn verifier_closes_sapling_when_recovery_is_active() {
+    let _init_guard = zakura_test::init();
+
+    let mut tx = transaction(|tx| {
+        tx.version() == 5
+            && tx.has_sapling_shielded_data()
+            && !tx.has_orchard_shielded_data()
+            && !tx.has_transparent_inputs()
+    });
+    *tx.expiry_height_mut() = ACTIVATION;
+    tx.update_network_upgrade(NetworkUpgrade::Nu9)
+        .expect("a version 5 transaction has a network upgrade");
+    let tx = Arc::new(tx);
+
+    let expected = TransactionError::SaplingAfterRecoveryActivation;
+    assert!(matches!(
+        expected.body_verification_class(),
+        BodyVerificationClass::ConsensusInvalid(_)
+    ));
+    assert_eq!(expected.mempool_misbehavior_score(), 100);
+
+    let verify = |network: Network, height: Height| {
+        let tx = tx.clone();
+        async move {
+            Verifier::new_for_tests(
+                &network,
+                service_fn(|_| async { unreachable!("the state service should not be called") }),
+            )
+            .oneshot(Request::Block {
+                transaction_id: tx.unmined_id(),
+                transaction: tx.clone().into(),
+                known_utxos: Arc::default(),
+                parent_utxos: Arc::default(),
+                known_outpoint_hashes: Arc::default(),
+                height,
+                time: DateTime::<Utc>::MAX_UTC,
+            })
+            .await
+            .map(|response| response.tx_id())
+        }
+    };
+
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        assert_eq!(
+            verify(nu9_regtest(Some(ACTIVATION)), ACTIVATION).await,
+            Err(expected.clone())
+        );
+        // The rule starts with recovery, not with NU9.
+        let before = ACTIVATION.previous().expect("the height is above zero");
+        assert_ne!(
+            verify(nu9_regtest(Some(ACTIVATION)), before).await,
+            Err(expected)
+        );
+    });
 }

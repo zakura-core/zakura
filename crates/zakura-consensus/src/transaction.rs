@@ -630,12 +630,17 @@ where
                 if !network.is_regtest() || nu != NetworkUpgrade::Nu9 || !recovery.matches(&tx) {
                     return Err(TransactionError::WrongConsensusBranchId);
                 }
+                // Refuse a payment before recovery activates here, ahead of the state lookups
+                // and the proofs.
+                if !network.recovery_active(req.height()) {
+                    return Err(TransactionError::RecoveryNotActive);
+                }
             } else {
                 zip248::check_bundles_and_deltas(&tx, nu)?;
                 if network.recovery_active(req.height())
                     && tx.has_sapling_shielded_data()
                 {
-                    return Err(TransactionError::Other("Sapling is closed for recovery".into()));
+                    return Err(TransactionError::SaplingAfterRecoveryActivation);
                 }
             }
 
@@ -738,7 +743,7 @@ where
                     if payment.recovery().is_some_and(|r| r.verify(&network, height)) {
                         Ok(())
                     } else {
-                        Err(TransactionError::Other("invalid or inactive recovery payment".into()))
+                        Err(TransactionError::InvalidRecoveryPayment)
                     }
                 }).await?;
                 return Ok(match req {

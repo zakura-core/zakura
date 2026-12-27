@@ -322,3 +322,160 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
         }
     });
 }
+
+/// The recovery payments that the verifier accepts on a Regtest network where recovery is active.
+const RECOVERY_PAYMENTS: [(&str, &[u8]); 3] = [
+    (
+        "a withdrawal from Sapling",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"),
+    ),
+    (
+        "a withdrawal from Orchard",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"),
+    ),
+    (
+        "an Ironwood payment",
+        include_bytes!(
+            "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+        ),
+    ),
+];
+
+/// Returns a Regtest network on NU9 where recovery activates at `recovery`, or never.
+fn nu9_regtest(recovery: Option<Height>) -> Network {
+    let activation_heights = ConfiguredActivationHeights {
+        nu9: Some(1),
+        ..Default::default()
+    };
+    let parameters = testnet::Parameters::new_regtest(activation_heights.into())
+        .expect("the Regtest parameters are valid");
+    let parameters = match recovery {
+        Some(height) => parameters
+            .with_recovery_activation_height(height)
+            .expect("these are Regtest parameters"),
+        None => parameters,
+    };
+    Network::new_configured_testnet(parameters)
+}
+
+/// Returns a Testnet with its own parameters that is on NU9. It is not Regtest, so recovery can't
+/// activate on it.
+fn nu9_testnet() -> Network {
+    testnet::Parameters::build()
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu9: Some(1),
+            ..Default::default()
+        })
+        .expect("one activation height is ordered")
+        .clear_funding_streams()
+        .to_network()
+        .expect("the Testnet parameters are valid")
+}
+
+/// Returns the height at which the last network upgrade of `network` activates.
+fn last_upgrade_height(network: &Network) -> Height {
+    NetworkUpgrade::current(network, Height::MAX)
+        .activation_height(network)
+        .expect("the upgrade at the last height has activated")
+}
+
+/// Recovery is a prototype for Regtest. The block and the mempool transaction verifiers reject a
+/// recovery payment on every other network, and on Regtest until recovery activates, although its
+/// proofs are valid.
+#[test]
+fn recovery_payments_are_rejected_where_recovery_is_not_active() {
+    use zakura_chain::serialization::ZcashDeserialize;
+    use zakura_state::{Request as StateRequest, Response as StateResponse};
+
+    let _init_guard = zakura_test::init();
+
+    // A payment names NU9. Mainnet and the default Testnet are not on it, and a network that is
+    // must also be Regtest.
+    let wrong_branch = TransactionError::WrongConsensusBranchId;
+    // On Regtest a payment gets as far as its own check, which refuses it before recovery.
+    let inactive = TransactionError::Other("invalid or inactive recovery payment".into());
+
+    let mainnet = Network::Mainnet;
+    let default_testnet = Network::new_default_testnet();
+    let networks = [
+        (
+            "Mainnet",
+            last_upgrade_height(&mainnet),
+            mainnet,
+            &wrong_branch,
+        ),
+        (
+            "the default Testnet",
+            last_upgrade_height(&default_testnet),
+            default_testnet,
+            &wrong_branch,
+        ),
+        ("a Testnet on NU9", ACTIVATION, nu9_testnet(), &wrong_branch),
+        (
+            "Regtest without recovery",
+            ACTIVATION,
+            nu9_regtest(None),
+            &inactive,
+        ),
+        (
+            "Regtest in the block before recovery",
+            ACTIVATION,
+            nu9_regtest(Some(Height(ACTIVATION.0 + 1))),
+            &inactive,
+        ),
+    ];
+
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        for (network_name, height, network, expected) in &networks {
+            // The state has nothing against the payment, so only the verifier can refuse it.
+            let verifier = || {
+                Verifier::new_for_tests(
+                    network,
+                    service_fn(|req| async move {
+                        match req {
+                            StateRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
+                                Ok(StateResponse::ValidBestChainTipNullifiersAndAnchors)
+                            }
+                            _ => panic!("unexpected state request {req:?}"),
+                        }
+                    }),
+                )
+            };
+
+            for (payment, bytes) in RECOVERY_PAYMENTS {
+                let tx = Arc::new(
+                    Transaction::zcash_deserialize(bytes).expect("the payment is well-formed"),
+                );
+
+                let block = verifier()
+                    .oneshot(Request::Block {
+                        transaction_id: tx.unmined_id(),
+                        transaction: tx.clone().into(),
+                        known_utxos: Arc::default(),
+                        parent_utxos: Arc::default(),
+                        known_outpoint_hashes: Arc::default(),
+                        height: *height,
+                        time: DateTime::<Utc>::MAX_UTC,
+                    })
+                    .await;
+                assert_eq!(
+                    block.map(|response| response.tx_id()),
+                    Err((*expected).clone()),
+                    "{payment} in a block of {network_name}",
+                );
+
+                let mempool = verifier()
+                    .oneshot(Request::Mempool {
+                        transaction: tx.into(),
+                        height: *height,
+                    })
+                    .await;
+                assert_eq!(
+                    mempool.map(|response| response.tx_id()),
+                    Err((*expected).clone()),
+                    "{payment} in the mempool of {network_name}",
+                );
+            }
+        }
+    });
+}

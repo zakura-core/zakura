@@ -515,21 +515,6 @@ version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
 notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
 
-[[exemptions.zakura-bento]]
-version = "0.1.0"
-criteria = "safe-to-deploy"
-notes = "Introduced by Common v5.0.0-rc.2; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
-[[exemptions.zakura-bento-core]]
-version = "0.1.0"
-criteria = "safe-to-deploy"
-notes = "Introduced by Common v5.0.0-rc.2; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
-[[exemptions.zakura-bento-macros]]
-version = "0.1.0"
-criteria = "safe-to-deploy"
-notes = "Introduced by Common v5.0.0-rc.2; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
 [[exemptions.zakura-bls12-381]]
 version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
@@ -615,26 +600,6 @@ version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
 notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
 
-[[exemptions.zakura-sensei]]
-version = "0.2.0-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
-
-[[exemptions.zakura-sensei-artifacts]]
-version = "0.3.0-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
-
-[[exemptions.zakura-sensei-macros]]
-version = "0.1.2-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
-
-[[exemptions.zakura-sensei-shared]]
-version = "0.3.0-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
-
 [[exemptions.zakura-sinsemilla]]
 version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
@@ -644,11 +609,6 @@ notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-versio
 version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
 notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
-
-[[exemptions.zakura-udon]]
-version = "0.4.0-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-zcash-script]]
 version = "0.0.5"

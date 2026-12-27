@@ -130,9 +130,7 @@ mod tests {
         serialization::ZcashDeserialize,
     };
 
-    // Common PR 1188, v7 ironwood_joinsplit::authorization::tests::round_trip, through
-    // Transaction::prove. Serialize the signed envelope for 2x2 with an OVK
-    // and 5x5 without one. Each spends one synthetic note, with dummy padding.
+    // Common signed NU9 fixtures, reproduced by the spending-key prover.
     const TWO: &[u8] = include_bytes!("tests/ironwood-joinsplit-2x2.bin");
     const FIVE: &[u8] = include_bytes!("tests/ironwood-joinsplit-5x5.bin");
 
@@ -159,15 +157,15 @@ mod tests {
                 TWO,
                 2,
                 64_000,
-                "2043b8cb45cb90b4615b3684b90e75f25b72266df93c93a41057cb2d34846a96",
-                "51e82fa711541ea82e9e5a938b70731a494f543a2ebfa05dd43b921baf32d84b",
+                "d829845546c9056b85ca0cf98bee771ed38190609ead6700061e6d87076cbbcc",
+                "43dc167cbaa3a7d6cc8609be59d5906476e4cf0e3b73b61c55bf15cb99a1499a",
             ),
             (
                 FIVE,
                 5,
                 80_000,
-                "e2532123afbe8cca336f14b483b9fd5d193c1d25cc460db8d04529d0d03e0a91",
-                "4eca5b20d3e1e1873c3c7cd5c8885a130483fecbaf8d1f302fc2f106aaddb921",
+                "649d9f06b544ce72c4628b7ca570f3b11d8be740ccd2fe4f1a92914dd611cf3e",
+                "03d042fc2db2c698906f1a496083975f957171c83c973483f96da5a5062a8a9f",
             ),
         ] {
             let candidate = Candidate::decode(bytes).unwrap();
@@ -210,10 +208,7 @@ mod tests {
         assert!(tx.check_context(&net, Height(201)).is_err());
         let mut wrong_branch = TWO.to_vec();
         wrong_branch[8] ^= 1;
-        assert!(Candidate::decode(&wrong_branch)
-            .unwrap()
-            .check_context(&net, Height(10))
-            .is_err());
+        assert!(Candidate::decode(&wrong_branch).is_err());
     }
 
     #[test]

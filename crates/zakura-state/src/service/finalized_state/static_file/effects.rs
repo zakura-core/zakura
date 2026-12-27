@@ -21,7 +21,7 @@ const PARTITION_BYTES: usize = 2 * 1024 * 1024;
 // row boundaries lets independent disk requests overlap without copying.
 static READERS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
     rayon::ThreadPoolBuilder::new()
-        .num_threads(16)
+        .num_threads(4)
         .thread_name(|i| format!("recovery-io-{i}"))
         .build()
         .inspect_err(|error| {

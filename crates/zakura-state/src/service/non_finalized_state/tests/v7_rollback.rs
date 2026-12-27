@@ -84,18 +84,63 @@ fn v7_block_rollback_restores_the_prior_chain_state() {
     assert_eq!(rolled_back.chain_value_pools, before.chain_value_pools);
 }
 
-/// The notes of a mined recovery can't be spent again, until a rollback removes its block.
 #[test]
-fn recovered_notes_stay_spent_until_a_rollback() {
+fn sapling_recovery_stays_spent_until_rollback() {
+    assert_recovery_rollback(
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"),
+        |error| {
+            matches!(
+                error,
+                ValidateContextError::DuplicateSaplingNullifier {
+                    in_finalized_state: false,
+                    ..
+                }
+            )
+        },
+    );
+}
+
+#[test]
+fn orchard_recovery_stays_spent_until_rollback() {
+    assert_recovery_rollback(
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"),
+        |error| {
+            matches!(
+                error,
+                ValidateContextError::DuplicateOrchardNullifier {
+                    in_finalized_state: false,
+                    ..
+                }
+            )
+        },
+    );
+}
+
+#[test]
+fn ironwood_recovery_stays_spent_until_rollback() {
+    assert_recovery_rollback(
+        include_bytes!(
+            "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+        ),
+        |error| {
+            matches!(
+                error,
+                ValidateContextError::DuplicateIronwoodNullifier {
+                    in_finalized_state: false,
+                    ..
+                }
+            )
+        },
+    );
+}
+
+fn assert_recovery_rollback(bytes: &[u8], is_duplicate: fn(&ValidateContextError) -> bool) {
     let _guard = zakura_test::init();
 
     let (chain, template, shielded) = fixtures(false);
     let (parent, parent_contextual) = mixed_child(&template, &shielded, 0, 0);
     let before = chain.push(parent_contextual).unwrap();
-    let recovery: Arc<Transaction> =
-        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin")
-            .zcash_deserialize_into()
-            .unwrap();
+    let recovery: Arc<Transaction> = bytes.zcash_deserialize_into().unwrap();
     // Fake children only extend blocks from before v7, so they get their parent here.
     let with_recovery = |child: &Arc<Block>, parent: &Arc<Block>| {
         let mut block = Block::clone(child);
@@ -112,22 +157,31 @@ fn recovered_notes_stay_spent_until_a_rollback() {
     let after = before.clone().push(contextual.clone()).unwrap();
     assert_membership(&after, &contextual, true);
 
+    // The mempool checks the same spend against the current best chain.
+    let finalized = FinalizedState::new(&Config::ephemeral(), &Network::Mainnet).unwrap();
+    let check_spend = |chain| {
+        check::nullifier::tx_no_duplicates_in_chain(
+            &finalized.db,
+            Some(&Arc::new(chain)),
+            &recovery,
+        )
+    };
+    let error = check_spend(after.clone()).unwrap_err();
+    assert!(is_duplicate(&error), "{error}");
+
     let again = with_recovery(&child.make_fake_child(), &block).prepare();
     let error = after
         .clone()
         .push(again.test_with_zero_chain_pool_change())
         .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            ValidateContextError::DuplicateOrchardNullifier { .. }
-        ),
-        "{error}"
-    );
+    assert!(is_duplicate(&error), "{error}");
 
     let rolled_back = after.fork(parent.hash()).unwrap();
     assert!(rolled_back.eq_internal_state(&before));
     assert_membership(&rolled_back, &contextual, false);
+    check_spend(rolled_back.clone()).unwrap();
+    let reapplied = rolled_back.push(contextual).unwrap();
+    assert!(reapplied.eq_internal_state(&after));
 }
 
 fn v7_transaction(

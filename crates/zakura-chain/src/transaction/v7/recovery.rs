@@ -97,8 +97,7 @@ pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationErr
         .iter()
         .chain(envelope.auth_bundles())
         .fold(
-            u64::try_from(std::mem::size_of::<SignedRecovery>())
-                .expect("the transaction structure fits in u64"),
+            crate::memory::inline_size_bytes::<SignedRecovery>(),
             |size, b| size.saturating_add(crate::memory::vec_capacity_bytes(&b.data)),
         );
     let tx = CommonTransaction::from_v7_envelope_with_recovery(envelope)

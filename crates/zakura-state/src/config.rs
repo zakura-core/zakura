@@ -231,8 +231,8 @@ pub struct Config {
 
     /// Whether to build the post-quantum recovery trees.
     ///
-    /// Set to `false` by default. This is part of a prototype: no consensus rule uses the trees,
-    /// and their format can change. They are second Merkle trees over the notes of the shielded
+    /// Set to `false` by default. Nodes that can admit recovery payments must enable
+    /// these trees. Their prototype format can change. They are second Merkle trees over the notes of the shielded
     /// pools, which would let their owners recover them if today's note commitment trees could be
     /// forged. See `docs/design/pq-recovery-trees.md`.
     ///
@@ -240,8 +240,9 @@ pub struct Config {
     /// activates. If this release has a hardcoded frontier of a tree for the network, the node starts
     /// from it and adds every later block, so it needs no blocks before it. Otherwise the tree starts
     /// when its pool activates, and the Orchard tree is only built if recovery activates. No release
-    /// has a frontier yet, and recovery can only activate on Regtest. For Sapling the node stores no
-    /// tree, because it only needs the final root, which is also hardcoded.
+    /// has a frontier yet. For Sapling the node uses the pinned root or replays blocks through
+    /// the last height before ordinary Sapling closes.
+    /// Replay requires archive storage.
     ///
     /// If this is set late, or was turned off for a while, the node adds some of its stored blocks to
     /// the trees with each block that it finalizes, until they have caught up. That can take days.
@@ -254,6 +255,9 @@ pub struct Config {
     /// on without that tree. The metric `state.finalized.ironwood_recovery_tree.ready` is 1 when the tree
     /// has reached the finalized tip. The same metric for `orchard` stays 1 once the tree holds every
     /// block before recovery activates.
+    ///
+    /// A network that activates recovery and NU9 needs this: the node checks each recovery
+    /// payment against these trees, and does not start without them.
     pub recovery_trees: bool,
 
     /// Whether to compute the recovery trees again from every stored block, to check the values that
@@ -395,8 +399,28 @@ impl Config {
     ///
     /// Also returns an error if pruned mode is selected with
     /// [`recompute_recovery_trees`](Self::recompute_recovery_trees), which needs every block.
+    ///
+    /// Also returns an error if recovery payments can become valid on `network` and
+    /// [`recovery_trees`](Self::recovery_trees) is off. The node checks each payment against the
+    /// recovery trees, so without them it could neither accept nor reject a block that has one.
+    /// Without a pinned Sapling root the node also needs the full block history for replay.
     pub fn validate_storage_mode(&self, network: &Network) -> Result<(), BoxError> {
+        if !self.recovery_trees && network.recovery_can_activate() {
+            return Err(
+                "invalid state configuration: this network activates post-quantum recovery, so \
+                 the node needs recovery_trees = true to check recovery payments"
+                    .into(),
+            );
+        }
+
         if let Some(pruning) = self.pruning_config() {
+            if network.recovery_can_activate() && network.recovery_trees().sapling.is_none() {
+                return Err(
+                    "invalid state configuration: Sapling recovery replays historical blocks, so \
+                     it requires archive storage without a pinned Sapling root"
+                        .into(),
+                );
+            }
             let floor = min_pruning_retention(network);
             if pruning.tx_retention < floor {
                 return Err(format!(

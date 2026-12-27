@@ -283,7 +283,17 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
         ]
     };
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
-        for (payment, bytes) in RECOVERY_PAYMENTS {
+        let old_payments: [&[u8]; 4] = [
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/inline/sapling-recovery.bin"),
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/inline/orchard-recovery.bin"),
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/inline/ironwood-joinsplit-2x2.bin"),
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/inline/ironwood-joinsplit-5x5.bin"),
+        ];
+        for ((payment, bytes), old) in RECOVERY_PAYMENTS.into_iter().zip(old_payments) {
+            for request in requests(Arc::new(replay_inline_proofs(bytes, old))) {
+                let err = verifier(&network).oneshot(request).await.unwrap_err();
+                assert_eq!(err, TransactionError::InvalidRecoveryPayment, "{payment}");
+            }
             let tx = Arc::new(Transaction::zcash_deserialize(bytes).unwrap());
             for active in [&network, &private] {
                 for request in requests(tx.clone()) {
@@ -356,6 +366,33 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
             }
         }
     });
+}
+
+/// Reframe the original inline effects without replacing the proofs. This
+/// isolates authorization failures from point decoding and framing errors.
+fn replay_inline_proofs(bytes: &[u8], old: &[u8]) -> Transaction {
+    use zakura_chain::serialization::ZcashDeserialize;
+    use zcash_primitives::transaction::v7::Envelope;
+    let (header, deltas, effects, _) = Envelope::read(bytes).unwrap().into_parts();
+    let (old_header, old_deltas, mut old_effects, proofs) =
+        Envelope::read(old).unwrap().into_parts();
+    assert_eq!(header, old_header);
+    assert_eq!(deltas, old_deltas);
+    let data = &mut old_effects.last_mut().unwrap().data;
+    let inline = data.split_off(33);
+    for record in inline.as_chunks::<2356>().0 {
+        data.extend_from_slice(&record[..756]);
+    }
+    for record in inline.as_chunks::<2356>().0 {
+        data.extend_from_slice(&record[756..]);
+    }
+    assert_eq!(effects, old_effects);
+    let mut replay = Vec::new();
+    Envelope::new(header, deltas, effects, proofs)
+        .unwrap()
+        .write(&mut replay)
+        .unwrap();
+    Transaction::zcash_deserialize(&replay[..]).unwrap()
 }
 
 /// The payments that the verifier accepts when recovery is active.

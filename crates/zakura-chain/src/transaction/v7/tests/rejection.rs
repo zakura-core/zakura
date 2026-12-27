@@ -498,7 +498,7 @@ fn standard_ironwood_serde_rejects_trailing_payloads() {
 }
 
 #[test]
-fn joinsplit_requires_and_commits_to_the_inline_payload() {
+fn joinsplit_requires_and_commits_to_the_trailing_payloads() {
     for bytes in [
         include_bytes!("ironwood-joinsplit-2x2.bin").as_slice(),
         include_bytes!("ironwood-joinsplit-5x5.bin").as_slice(),
@@ -507,7 +507,17 @@ fn joinsplit_requires_and_commits_to_the_inline_payload() {
     ] {
         let original = decode(bytes).unwrap();
         let mut envelope = Envelope::parse(bytes);
-        // The final pair ends with its fixed-width payload. Changing its last
+        let effects = envelope.effect_mut(4);
+        let count = usize::from(effects[0]);
+        let (_, payloads) = effects.split_at_mut(33 + count * 756);
+        assert_eq!(payloads.len(), count * 1600);
+        payloads.rotate_left(1600);
+        let reordered = decode(&envelope.encode()).unwrap();
+        assert_ne!(reordered.hash(), original.hash());
+        assert_eq!(reordered.auth_digest(), original.auth_digest());
+
+        let mut envelope = Envelope::parse(bytes);
+        // The final payload follows all pair records. Changing its last
         // byte changes the transaction ID without changing the proof bytes.
         *envelope.effect_mut(4).last_mut().unwrap() ^= 1;
         let changed = decode(&envelope.encode()).unwrap();

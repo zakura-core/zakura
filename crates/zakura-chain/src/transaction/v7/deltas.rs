@@ -10,7 +10,7 @@ use super::{
 
 /// Every value pool delta of a v7 transaction, zero for an absent entry.
 ///
-/// A [`super::super::Transaction::V7Standard`] keeps the Sapling, Orchard, and Ironwood deltas as
+/// A [`super::super::Transaction::V7`] keeps the Sapling, Orchard, and Ironwood deltas as
 /// those bundles' value balances, and the others in [`ValueDeltas`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolDeltas {

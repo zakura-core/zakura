@@ -188,8 +188,7 @@ pub enum Transaction {
     /// - `network_upgrade` is NU8 or later.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
-    #[cfg_attr(any(test, feature = "proptest-impl"), serde(rename = "V7"))]
-    V7Standard {
+    V7 {
         /// The Network Upgrade for this transaction.
         ///
         /// Derived from the ConsensusBranchId field.
@@ -345,7 +344,7 @@ impl AttributedMemorySize for Transaction {
                     ),
             ),
             V7Recovery(r) => return r.memory_size() as u64,
-            V7Standard {
+            V7 {
                 inputs,
                 outputs,
                 sapling_shielded_data,
@@ -567,7 +566,7 @@ impl Transaction {
             | Transaction::V4 { .. } => None,
             Transaction::V5 { .. }
             | Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
+            | Transaction::V7 { .. }
             | Transaction::V7Recovery(_) => self
                 .opaque_payloads_are_encodable()
                 .then(|| AuthDigest::from(self)),
@@ -590,9 +589,7 @@ impl Transaction {
                     crate::primitives::zcash_primitives::txid_and_auth_digest(self);
                 (txid, Some(auth_digest))
             }
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => {
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
                 let (txid, auth_digest) =
                     crate::primitives::zcash_primitives::txid_and_auth_digest(self);
                 (txid, Some(auth_digest))
@@ -705,9 +702,7 @@ impl Transaction {
         match self {
             Transaction::V1 { .. } | Transaction::V2 { .. } => false,
             Transaction::V3 { .. } | Transaction::V4 { .. } | Transaction::V5 { .. } => true,
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => true,
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => true,
         }
     }
 
@@ -730,7 +725,7 @@ impl Transaction {
             Transaction::V4 { .. } => 4,
             Transaction::V5 { .. } => 5,
             Transaction::V6 { .. } => 6,
-            Transaction::V7Standard { .. } | Transaction::V7Recovery(_) => 7,
+            Transaction::V7 { .. } | Transaction::V7Recovery(_) => 7,
         }
     }
 
@@ -743,9 +738,7 @@ impl Transaction {
             | Transaction::V4 { lock_time, .. }
             | Transaction::V5 { lock_time, .. } => *lock_time,
             Transaction::V7Recovery(_) => LockTime::unlocked(),
-            Transaction::V6 { lock_time, .. } | Transaction::V7Standard { lock_time, .. } => {
-                *lock_time
-            }
+            Transaction::V6 { lock_time, .. } | Transaction::V7 { lock_time, .. } => *lock_time,
         };
 
         // `zcashd` checks that the block height is greater than the lock height.
@@ -803,13 +796,11 @@ impl Transaction {
             | Transaction::V3 { lock_time, .. }
             | Transaction::V4 { lock_time, .. }
             | Transaction::V5 { lock_time, .. } => *lock_time,
-            Transaction::V7Standard {
+            Transaction::V7 {
                 inputs, v7_fields, ..
             } if inputs.is_empty() && v7_fields.pq_inputs.is_empty() => LockTime::unlocked(),
             Transaction::V7Recovery(_) => LockTime::unlocked(),
-            Transaction::V6 { lock_time, .. } | Transaction::V7Standard { lock_time, .. } => {
-                *lock_time
-            }
+            Transaction::V6 { lock_time, .. } | Transaction::V7 { lock_time, .. } => *lock_time,
         };
         let mut lock_time_bytes = Vec::new();
         lock_time
@@ -847,8 +838,7 @@ impl Transaction {
                 block::Height(expiry_height) => Some(block::Height(*expiry_height)),
             },
             Transaction::V7Recovery(r) => (r.expiry_height.0 != 0).then_some(r.expiry_height),
-            Transaction::V6 { expiry_height, .. }
-            | Transaction::V7Standard { expiry_height, .. } => {
+            Transaction::V6 { expiry_height, .. } | Transaction::V7 { expiry_height, .. } => {
                 match expiry_height {
                     // # Consensus
                     //
@@ -878,7 +868,7 @@ impl Transaction {
             Transaction::V6 {
                 network_upgrade, ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 network_upgrade, ..
             } => Some(*network_upgrade),
         }
@@ -895,9 +885,7 @@ impl Transaction {
             Transaction::V3 { ref inputs, .. } => inputs,
             Transaction::V4 { ref inputs, .. } => inputs,
             Transaction::V5 { ref inputs, .. } => inputs,
-            Transaction::V6 { ref inputs, .. } | Transaction::V7Standard { ref inputs, .. } => {
-                inputs
-            }
+            Transaction::V6 { ref inputs, .. } | Transaction::V7 { ref inputs, .. } => inputs,
         }
     }
 
@@ -989,9 +977,7 @@ impl Transaction {
             Transaction::V3 { ref outputs, .. } => outputs,
             Transaction::V4 { ref outputs, .. } => outputs,
             Transaction::V5 { ref outputs, .. } => outputs,
-            Transaction::V6 { ref outputs, .. } | Transaction::V7Standard { ref outputs, .. } => {
-                outputs
-            }
+            Transaction::V6 { ref outputs, .. } | Transaction::V7 { ref outputs, .. } => outputs,
         }
     }
 
@@ -1083,7 +1069,7 @@ impl Transaction {
     /// Returns the standard v7 fields. Recovery transactions have a separate envelope.
     pub fn v7_fields(&self) -> Option<&v7::V7Fields> {
         match self {
-            Transaction::V7Standard { v7_fields, .. } => Some(v7_fields),
+            Transaction::V7 { v7_fields, .. } => Some(v7_fields),
             _ => None,
         }
     }
@@ -1125,9 +1111,9 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -1163,9 +1149,9 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -1201,9 +1187,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => 0,
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => 0,
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => 0,
         }
     }
 
@@ -1243,9 +1227,9 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -1283,9 +1267,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => None,
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => None,
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => None,
         }
     }
 
@@ -1294,9 +1276,7 @@ impl Transaction {
         match self {
             // No JoinSplits
             Transaction::V1 { .. } | Transaction::V5 { .. } => false,
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => false,
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => false,
 
             // JoinSplits-on-BCTV14
             Transaction::V2 { joinsplit_data, .. } | Transaction::V3 { joinsplit_data, .. } => {
@@ -1344,9 +1324,9 @@ impl Transaction {
             }
             | Transaction::V1 { .. }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -1364,7 +1344,7 @@ impl Transaction {
                 sapling_shielded_data,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data,
                 ..
             } => sapling_shielded_data.as_deref(),
@@ -1393,7 +1373,7 @@ impl Transaction {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => Box::new(sapling_shielded_data.anchors()),
@@ -1414,7 +1394,7 @@ impl Transaction {
                 sapling_shielded_data: None,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1448,7 +1428,7 @@ impl Transaction {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => Box::new(sapling_shielded_data.spends_per_anchor()),
@@ -1469,7 +1449,7 @@ impl Transaction {
                 sapling_shielded_data: None,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1502,7 +1482,7 @@ impl Transaction {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => Box::new(sapling_shielded_data.outputs().map(map)),
@@ -1523,7 +1503,7 @@ impl Transaction {
                 sapling_shielded_data: None,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1549,7 +1529,7 @@ impl Transaction {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => Box::new(sapling_shielded_data.nullifiers()),
@@ -1570,7 +1550,7 @@ impl Transaction {
                 sapling_shielded_data: None,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Box::new(std::iter::empty()),
@@ -1601,7 +1581,7 @@ impl Transaction {
                 sapling_shielded_data,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data,
                 ..
             } => sapling_shielded_data.is_some(),
@@ -1630,7 +1610,7 @@ impl Transaction {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => sapling_shielded_data.point_encodings_are_valid(),
@@ -1654,7 +1634,7 @@ impl Transaction {
                 orchard_shielded_data,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 orchard_shielded_data,
                 ..
             } => orchard_shielded_data.as_deref(),
@@ -1738,7 +1718,7 @@ impl Transaction {
         let ironwood_fits = self
             .ironwood_shielded_data()
             .is_none_or(|ironwood| match self {
-                Transaction::V7Standard { .. } => ironwood.opaque_payloads_match_actions(),
+                Transaction::V7 { .. } => ironwood.opaque_payloads_match_actions(),
                 _ => ironwood.opaque_payloads().is_none(),
             });
         orchard_has_none && ironwood_fits
@@ -1753,7 +1733,7 @@ impl Transaction {
                 ironwood_shielded_data,
                 ..
             } => ironwood_shielded_data.as_ref(),
-            Transaction::V7Standard {
+            Transaction::V7 {
                 ironwood_shielded_data,
                 ..
             } => ironwood_shielded_data.as_deref(),
@@ -1943,9 +1923,9 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -1993,9 +1973,9 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -2037,9 +2017,9 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(iter::empty())
+            }
         };
 
         joinsplit_value_balances.map(ValueBalance::from_sprout_amount)
@@ -2086,7 +2066,7 @@ impl Transaction {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => sapling_shielded_data.value_balance,
@@ -2106,7 +2086,7 @@ impl Transaction {
                 sapling_shielded_data: None,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => Amount::zero(),
@@ -2133,7 +2113,7 @@ impl Transaction {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => Some(sapling_shielded_data.binding_sig),
@@ -2398,9 +2378,7 @@ impl Transaction {
             Transaction::V4 { .. } => Some(SAPLING_VERSION_GROUP_ID),
             Transaction::V5 { .. } => Some(TX_V5_VERSION_GROUP_ID),
             Transaction::V6 { .. } => Some(TX_V6_VERSION_GROUP_ID),
-            Transaction::V7Standard { .. } | Transaction::V7Recovery(_) => {
-                Some(v7::V7_VERSION_GROUP_ID)
-            }
+            Transaction::V7 { .. } | Transaction::V7Recovery(_) => Some(v7::V7_VERSION_GROUP_ID),
         }
     }
 }
@@ -2437,10 +2415,10 @@ impl Transaction {
                 *network_upgrade = nu;
                 Ok(())
             }
-            Transaction::V7Standard { .. } if nu < NetworkUpgrade::Nu8 => {
+            Transaction::V7 { .. } if nu < NetworkUpgrade::Nu8 => {
                 Err("A V7 transaction requires NU8 or later.")
             }
-            Transaction::V7Standard {
+            Transaction::V7 {
                 ref mut network_upgrade,
                 ..
             } => {
@@ -2477,7 +2455,7 @@ impl Transaction {
                 ref mut expiry_height,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 ref mut expiry_height,
                 ..
             } => expiry_height,
@@ -2498,8 +2476,9 @@ impl Transaction {
             Transaction::V3 { ref mut inputs, .. } => inputs,
             Transaction::V4 { ref mut inputs, .. } => inputs,
             Transaction::V5 { ref mut inputs, .. } => inputs,
-            Transaction::V6 { ref mut inputs, .. }
-            | Transaction::V7Standard { ref mut inputs, .. } => inputs,
+            Transaction::V6 { ref mut inputs, .. } | Transaction::V7 { ref mut inputs, .. } => {
+                inputs
+            }
         }
     }
 
@@ -2531,7 +2510,7 @@ impl Transaction {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
             } => Some(&mut sapling_shielded_data.value_balance),
@@ -2550,7 +2529,7 @@ impl Transaction {
                 sapling_shielded_data: None,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data: None,
                 ..
             } => None,
@@ -2602,9 +2581,9 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -2653,9 +2632,9 @@ impl Transaction {
                 ..
             }
             | Transaction::V5 { .. } => Box::new(std::iter::empty()),
-            Transaction::V6 { .. }
-            | Transaction::V7Standard { .. }
-            | Transaction::V7Recovery(_) => Box::new(std::iter::empty()),
+            Transaction::V6 { .. } | Transaction::V7 { .. } | Transaction::V7Recovery(_) => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -2679,7 +2658,7 @@ impl Transaction {
                 orchard_shielded_data: Some(orchard_shielded_data),
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 orchard_shielded_data: Some(orchard_shielded_data),
                 ..
             } => Some(orchard_shielded_data),
@@ -2696,7 +2675,7 @@ impl Transaction {
                 orchard_shielded_data: None,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 orchard_shielded_data: None,
                 ..
             } => None,
@@ -2730,7 +2709,7 @@ impl Transaction {
             Transaction::V6 {
                 ref mut outputs, ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 ref mut outputs, ..
             } => outputs,
         }

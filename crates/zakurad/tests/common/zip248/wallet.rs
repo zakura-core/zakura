@@ -528,7 +528,7 @@ pub(crate) fn v7_transfer(
     outputs: Vec<Output>,
     deltas: ValueDeltas,
 ) -> Transaction {
-    Transaction::V7Standard {
+    Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -562,7 +562,7 @@ pub(crate) fn with_unlock_script(
     index: usize,
     unlock_script: Script,
 ) -> Transaction {
-    let Transaction::V7Standard { inputs, .. } = &mut tx else {
+    let Transaction::V7 { inputs, .. } = &mut tx else {
         unreachable!("the test transactions are v7")
     };
     let Input::PrevOut {

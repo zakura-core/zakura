@@ -2202,7 +2202,7 @@ impl Chain {
                     orchard_shielded_data,
                     ironwood_shielded_data.as_ref(),
                 ),
-                V7Standard {
+                V7 {
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ironwood_shielded_data,
@@ -2449,7 +2449,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
                     orchard_shielded_data,
                     ironwood_shielded_data.as_ref(),
                 ),
-                V7Standard {
+                V7 {
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ironwood_shielded_data,

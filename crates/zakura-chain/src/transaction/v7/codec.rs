@@ -443,7 +443,7 @@ pub(crate) fn read<R: io::Read>(
         |effect, auth, value_balance| read_orchard(effect, auth, value_balance, ironwood),
     )?;
 
-    Ok(Transaction::V7Standard {
+    Ok(Transaction::V7 {
         network_upgrade,
         lock_time: lock_time.unwrap_or_else(LockTime::unlocked),
         expiry_height,

@@ -1648,9 +1648,7 @@ fn distinct(count: usize) -> Vec<VerifiedUnminedTx> {
                 | Transaction::V4 { lock_time, .. }
                 | Transaction::V5 { lock_time, .. }
                 | Transaction::V6 { lock_time, .. }
-                | Transaction::V7Standard { lock_time, .. } => {
-                    *lock_time = LockTime::Height(height)
-                }
+                | Transaction::V7 { lock_time, .. } => *lock_time = LockTime::Height(height),
             }
             VerifiedUnminedTx {
                 transaction: UnminedTx::from(transaction),

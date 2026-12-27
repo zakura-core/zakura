@@ -27,7 +27,7 @@ fn pq_tx(spends: OutPoint, pq_outputs: usize, expiry: u32) -> VerifiedUnminedTx 
         .unmined_transactions_in_blocks(1..=10)
         .next()
         .expect("missing transaction");
-    verified.transaction = Transaction::V7Standard {
+    verified.transaction = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(expiry),

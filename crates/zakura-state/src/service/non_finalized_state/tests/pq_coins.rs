@@ -37,7 +37,7 @@ pub(super) fn v7_transaction(
     pq_inputs: Vec<transparent::PqInput>,
     pq_outputs: Vec<transparent::PqOutput>,
 ) -> Transaction {
-    Transaction::V7Standard {
+    Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: height,
@@ -64,7 +64,7 @@ fn v7_coinbase(height: Height) -> Transaction {
         Vec::new(),
         Vec::new(),
     );
-    let Transaction::V7Standard { v7_fields, .. } = &mut coinbase else {
+    let Transaction::V7 { v7_fields, .. } = &mut coinbase else {
         unreachable!("v7_transaction builds a V7 transaction");
     };
     v7_fields.coinbase = Some(

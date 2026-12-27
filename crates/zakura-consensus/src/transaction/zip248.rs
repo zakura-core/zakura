@@ -343,7 +343,7 @@ mod tests {
     /// A v7 transaction whose only transparent entries are `pq_outputs`, with a
     /// transparent delta of `delta`.
     fn pq_outputs_only(pq_outputs: Vec<transparent::PqOutput>, delta: i64) -> Transaction {
-        Transaction::V7Standard {
+        Transaction::V7 {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(0),
@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn the_transparent_delta_counts_spent_pq_coins() {
         let mut tx = pq_outputs_only(vec![pq_output(300)], 400);
-        let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
             unreachable!()
         };
         v7_fields.pq_inputs = vec![transparent::PqInput {
@@ -425,7 +425,7 @@ mod tests {
         };
         let spend = |legacy: bool, delta: i64| {
             let mut tx = pq_outputs_only(vec![pq_output(400)], delta);
-            let Transaction::V7Standard {
+            let Transaction::V7 {
                 inputs,
                 outputs,
                 v7_fields,

@@ -631,7 +631,7 @@ fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
         parameters: PqParameters::Bonsai,
         commitment: [0; 32],
     };
-    let transaction = Transaction::V7Standard {
+    let transaction = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -724,7 +724,7 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
 
     let make_pq_spender = |expiry: u32| {
         let mut verified = base.clone();
-        verified.transaction = Transaction::V7Standard {
+        verified.transaction = Transaction::V7 {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(expiry),
@@ -753,7 +753,7 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
     };
 
     let mut legacy_rival = base.clone();
-    legacy_rival.transaction = Transaction::V7Standard {
+    legacy_rival.transaction = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(200),
@@ -878,7 +878,7 @@ fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_lookup() {
 
     let make_variant = |unlock: Vec<u8>, pq_value: i64| {
         let mut verified = base.clone();
-        verified.transaction = Transaction::V7Standard {
+        verified.transaction = Transaction::V7 {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(100),

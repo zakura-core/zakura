@@ -666,7 +666,7 @@ fn commitment_binds_a_v7_coinbase() {
     let height = Height(10);
     let fields = build_committed_nu7_block(&Profile::TINY, 0).fields;
     let paid = Amount::try_from(1_000_000).unwrap();
-    let v7_coinbase = |coinbase: Option<CoinbaseBundle>| Transaction::V7Standard {
+    let v7_coinbase = |coinbase: Option<CoinbaseBundle>| Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: height,

@@ -178,7 +178,7 @@ pub(crate) async fn v7_coinbase_pays_ironwood_test() -> Result<()> {
 
         let template = node.template().await?;
         let block = template_block_with_coinbase(&template, &net, |coinbase| {
-            let Transaction::V7Standard {
+            let Transaction::V7 {
                 ironwood_shielded_data: Some(shielded),
                 ..
             } = coinbase
@@ -1496,7 +1496,7 @@ fn add_coinbase_fault(
     key: &TestKey,
     fault: CoinbaseFault,
 ) -> Result<()> {
-    let Transaction::V7Standard {
+    let Transaction::V7 {
         expiry_height,
         outputs,
         v7_fields,

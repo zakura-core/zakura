@@ -842,7 +842,7 @@ fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {
             )
             .expect("one entry per action");
     }
-    std::sync::Arc::new(Transaction::V7Standard {
+    std::sync::Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),

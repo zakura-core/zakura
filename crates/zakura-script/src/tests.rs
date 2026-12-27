@@ -354,7 +354,7 @@ fn build_and_verify_zip244_p2pkh(
                 sapling_shielded_data,
                 orchard_shielded_data,
             },
-        ) => Transaction::V7Standard {
+        ) => Transaction::V7 {
             network_upgrade,
             lock_time,
             expiry_height,
@@ -2062,7 +2062,7 @@ fn verify_spend(
             ironwood_shielded_data: None,
         }
     } else {
-        Transaction::V7Standard {
+        Transaction::V7 {
             network_upgrade: nu,
             lock_time: LockTime::unlocked(),
             expiry_height: block::Height(0),
@@ -2175,7 +2175,7 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
             commitment: [commitment; 32],
         },
     };
-    let spend = |unlock_script: &[u8]| Transaction::V7Standard {
+    let spend = |unlock_script: &[u8]| Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: block::Height(0),
@@ -2364,7 +2364,7 @@ mod pq_conformance {
                 commitment,
             },
         };
-        let tx = Transaction::V7Standard {
+        let tx = Transaction::V7 {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time,
             expiry_height: Height(100),
@@ -2415,7 +2415,7 @@ mod pq_conformance {
         network: &Network,
     ) -> Result<(), Error> {
         let (mut tx, coin, _) = base_tx(commitment, lock_time, sequence);
-        let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
             unreachable!()
         };
         v7_fields.pq_inputs[0].unlock_script = Script::new(unlock_script);

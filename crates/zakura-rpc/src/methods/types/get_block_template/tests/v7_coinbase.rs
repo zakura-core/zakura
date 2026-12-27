@@ -107,7 +107,7 @@ fn delta(value: i64) -> Amount<NegativeAllowed> {
 /// states the rest as its fee.
 fn v7_transfer(fee: i64) -> VerifiedUnminedTx {
     let spent = Output::new(zatoshis(fee + 10_000), Script::new(&[]));
-    let transaction = Transaction::V7Standard {
+    let transaction = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(100),

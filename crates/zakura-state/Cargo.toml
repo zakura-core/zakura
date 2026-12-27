@@ -53,6 +53,7 @@ proptest-impl = [
 ]
 
 [dependencies]
+zakura-recovery-primitives.workspace = true
 blake2b_simd = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }

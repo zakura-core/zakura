@@ -289,9 +289,9 @@ fn file_has_the_specified_bytes() {
         &[4, 3, 2, 1],
     ]
     .concat();
-    assert_eq!(encode_file("Testnet", level, &[pool]), expected);
+    assert_eq!(encode_file("Testnet", level, &[pool]).unwrap(), expected);
     assert_eq!(
-        encode_file("Testnet", level, &[]),
+        encode_file("Testnet", level, &[]).unwrap(),
         b"ZRSR\x01\x07Testnet\x02\x00"
     );
 }

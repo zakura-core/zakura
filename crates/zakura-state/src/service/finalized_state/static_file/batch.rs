@@ -107,14 +107,37 @@ impl BatchPlan {
 
     /// Reads the batch without its large proofs and signatures, which stay zero.
     ///
-    /// An independent file description keeps advice for sparse reads private.
+    /// This opens the data file again, so the advice for sparse reads stays off the handle that
+    /// the node shares. The read fails if another file has taken the path since the plan was made,
+    /// because the planned positions are only valid in the planned file.
     pub(in super::super) fn read_effects(self) -> Result<EffectBatch, StaticFileError> {
-        let path = &self.jar.files.base;
+        let files = &self.jar.files;
+        let path = &files.base;
         let file = super::open_regular_file(path, false).map_err(io_error(path))?;
+        #[cfg(unix)]
+        check_same_file(&files.data, &file).map_err(io_error(path))?;
         let mut data = vec![0; self.byte_len()];
         super::effects::read(&file, &self.offsets, &mut data).map_err(io_error(path))?;
         Ok(EffectBatch { plan: self, data })
     }
+}
+
+/// Returns an error unless `reopened` is the file that `planned` has open.
+///
+/// Other systems have no stable way to compare two open files. There the header check still
+/// rejects the rows of a file that took the place of the planned one.
+#[cfg(unix)]
+fn check_same_file(planned: &std::fs::File, reopened: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let (planned, reopened) = (planned.metadata()?, reopened.metadata()?);
+    if (planned.dev(), planned.ino()) == (reopened.dev(), reopened.ino()) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "another file took the place of the planned static file",
+    ))
 }
 
 /// Full transaction bytes. Each row must match its checksum.

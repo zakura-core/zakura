@@ -243,17 +243,33 @@ fn archive_file(db: &ZakuraDb, extension: Option<&str>) -> PathBuf {
         .expect("the static file exists")
 }
 
-/// Changes a byte of the last transaction of the block at `height`. Doing it again repairs the block.
-fn flip_byte_of(db: &ZakuraDb, height: Height) {
-    let end: usize = BLOCKS[1..=height.0 as usize]
+/// Returns how many bytes of the transaction file the blocks up to and including `height` take.
+fn archived_bytes_to(height: Height) -> usize {
+    BLOCKS[1..=height.0 as usize]
         .iter()
         .flat_map(|block| &block.transactions)
         .map(|transaction| transaction.as_bytes().len())
-        .sum();
+        .sum()
+}
+
+/// Changes the byte at `index` of the transaction file. Doing it again repairs the file.
+fn flip_archived_byte(db: &ZakuraDb, index: usize) {
     let data = archive_file(db, None);
     let mut bytes = fs::read(&data).expect("the file is readable");
-    bytes[end - 1] ^= 1;
+    bytes[index] ^= 1;
     fs::write(data, bytes).expect("the file is writable");
+}
+
+/// Changes a byte of the last transaction of the block at `height`. Doing it again repairs the block.
+fn flip_byte_of(db: &ZakuraDb, height: Height) {
+    flip_archived_byte(db, archived_bytes_to(height) - 1);
+}
+
+/// Changes the lock time of the first transaction of the block at `height`, and so the ID of that
+/// transaction. Doing it again repairs the block.
+fn flip_lock_time_of(db: &ZakuraDb, height: Height) {
+    // The version, its group and the branch take four bytes each before the lock time.
+    flip_archived_byte(db, archived_bytes_to(Height(height.0 - 1)) + 12);
 }
 
 /// Writes `row` as the first transaction row of the block at `height` to the block index at `path`.
@@ -671,8 +687,9 @@ fn header_windows_of_any_size_return_the_same_notes() {
     let _init_guard = zakura_test::init();
     let dir = temp_dir();
     let db = archive_in(&dir, |_| ());
-    // The range goes on after the static files, into the blocks that the database still has.
-    let heights = Height(1)..tip_end();
+    // The range starts at genesis, which is never in a static file, and goes on after the static
+    // files, into the blocks that the database still has.
+    let heights = Height(0)..tip_end();
     let expected: Vec<(Height, RecoveryLeaves)> = stored_blocks(&db, heights.clone())
         .map(|block| {
             let (height, transactions) = block.expect("the chain is whole");
@@ -697,6 +714,68 @@ fn header_windows_of_any_size_return_the_same_notes() {
         .unwrap();
         assert_eq!(actual, expected, "header windows of {window} blocks");
     }
+}
+
+/// Returns the notes of each block in `heights`, read in batches with short header windows.
+fn notes_in_batches(
+    db: &ZakuraDb,
+    heights: Range<Height>,
+) -> Result<Vec<(Height, RecoveryLeaves)>, RecoveryTreeBlockError> {
+    let mut notes = Vec::new();
+    super::super::recovery_tree_replay::archive::replay_in_windows(
+        db,
+        heights,
+        SHORT_WINDOW,
+        &mut |height, leaves| {
+            notes.push((height, leaves));
+            Ok(())
+        },
+    )?;
+    Ok(notes)
+}
+
+/// The batches check a block against its header. The complete rows check their checksums first,
+/// and report damage as an unreadable block. So the error tells which of them read the block.
+#[test]
+fn a_scan_from_genesis_reads_archived_blocks_in_batches() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    flip_lock_time_of(&db, DAMAGED);
+
+    for start in [Height(0), Height(1)] {
+        let result = notes_in_batches(&db, start..ARCHIVE_TIP);
+        assert!(
+            matches!(
+                result,
+                Err(RecoveryTreeBlockError::Undecodable {
+                    height: DAMAGED,
+                    ..
+                })
+            ),
+            "from {start:?}: {result:?}"
+        );
+    }
+}
+
+/// The database keeps the planned file open, so the complete rows still come from it.
+#[cfg(unix)]
+#[test]
+fn a_file_that_takes_the_place_of_the_archive_is_not_read() {
+    let _init_guard = zakura_test::init();
+    let dir = temp_dir();
+    let db = archive_in(&dir, |_| ());
+    let heights = Height(1)..ARCHIVE_TIP;
+    let expected = notes_in_batches(&db, heights.clone()).unwrap();
+
+    // A copy takes the path of the transaction file, and then one of its blocks changes.
+    let data = archive_file(&db, None);
+    let copy = data.with_extension("copy");
+    fs::copy(&data, &copy).unwrap();
+    fs::rename(&copy, &data).unwrap();
+    flip_lock_time_of(&db, DAMAGED);
+
+    assert_eq!(notes_in_batches(&db, heights).unwrap(), expected);
 }
 
 #[test]

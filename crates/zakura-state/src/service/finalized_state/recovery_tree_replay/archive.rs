@@ -118,34 +118,43 @@ pub(in super::super) fn replay_in_windows(
     if range.is_empty() {
         return Ok(());
     }
-    let recorded = db.static_file_transactions_tip();
-    let next = match recorded {
-        // Genesis never moves to an archive file and has no preceding header.
-        Some(tip) if range.start.0 > 0 && tip >= range.start => {
-            let end = archive_end(tip, range.end);
-            let next = replay_batches(db, range.start..end, window, apply)?;
-            if next < end {
-                // The rest is still checked against the headers, but far more slowly.
-                tracing::warn!(
-                    first_block = next.0,
-                    archive_end = end.0,
-                    "can't read archived blocks in batches, so the rest are read one at a time"
-                );
-            }
-            next
+    let mut next = range.start;
+    if next == Height(0) {
+        // Genesis never moves to an archive file and has no preceding header to check it
+        // against. It is read on its own, so the batches can start right after it.
+        for block in stored_blocks(db, next..Height(1)) {
+            let (height, transactions) = block?;
+            apply(height, transactions.iter().collect())?;
         }
-        _ => range.start,
-    };
+        next = Height(1);
+    }
+    if next == range.end {
+        return Ok(());
+    }
+    let recorded = db.static_file_transactions_tip();
+    if let Some(tip) = recorded.filter(|&tip| tip >= next) {
+        let end = archive_end(tip, range.end);
+        next = replay_batches(db, next..end, window, apply)?;
+        if next < end {
+            // The rest is still checked against the headers, but far more slowly.
+            tracing::warn!(
+                first_block = next.0,
+                archive_end = end.0,
+                "can't read archived blocks in batches, so the rest are read one at a time"
+            );
+        }
+    }
     if next == range.end {
         return Ok(());
     }
 
     let mut roots = VecDeque::new();
+    // Genesis is already applied, so each of these blocks has a preceding header.
     for block in stored_blocks(db, next..range.end) {
         let (height, transactions) = block?;
         // A read-only node can discover newly archived rows while retrying
         // this very read. Check the file tip after fetching the block.
-        if height.0 > 0 && roots.is_empty() {
+        if roots.is_empty() {
             if let Some(tip) = recorded
                 .max(db.archive_tip_on_disk())
                 .filter(|&tip| tip >= height)

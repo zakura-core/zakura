@@ -186,7 +186,8 @@ fn transaction_ban_peer(error: &TransactionDownloadVerifyError) -> Option<PeerSo
 pub(crate) fn is_local_failure(error: &TransactionError) -> bool {
     matches!(
         error,
-        TransactionError::StateUnavailable(_)
+        TransactionError::RecoveryVerifierUnavailable(_)
+            | TransactionError::StateUnavailable(_)
             | TransactionError::ValidateMempoolLockTimeError(_)
             | TransactionError::InternalDowncastError(_)
     )
@@ -426,10 +427,12 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // Signature hashes commit to the verifying upgrade's branch ID, and
         // Halo2 proofs use that upgrade's verifying key. The Sapling verifier
         // checks proofs and signatures together. Only v4 transactions have
-        // Sprout signatures, so Ed25519 failures never ban.
+        // Sprout signatures, so Ed25519 failures never ban. A recovery payment is a
+        // version 7 transaction whose proofs failed.
         Script(script_error) if script_error.is_script_failure() => BanV5AndLater,
         SaplingVerificationFailed
         | Halo2VerificationFailed
+        | InvalidRecoveryPayment
         | Ed25519(_)
         | RedJubjub(_)
         | RedPallas(_) => BanV5AndLater,
@@ -475,8 +478,11 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         FrozenShieldedPool { .. } => Ignore,
 
         // No branch ID changes when recovery activates, so a peer that is a block behind
-        // relays these transactions honestly.
-        OrchardAfterRecoveryActivation => Ignore,
+        // relays these transactions honestly, and one that is a block ahead relays recovery
+        // payments honestly.
+        OrchardAfterRecoveryActivation | SaplingAfterRecoveryActivation | RecoveryNotActive => {
+            Ignore
+        }
 
         // Parents can arrive late or never, and this node's own state lookup
         // can fail.
@@ -517,6 +523,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         V7ShieldedSighashesUnavailable
         | Script(_)
         | InternalDowncastError(_)
+        | RecoveryVerifierUnavailable(_)
         | StateUnavailable(_)
         | Io(_)
         | TryFromSlice(_)

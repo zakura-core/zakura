@@ -7,12 +7,12 @@ needs one for each pool whose notes can be recovered, because its proofs show th
 opening a path in such a tree.
 
 This document defines the trees that the Zakura prototype builds for the Sapling, Orchard and Ironwood
-pools, and how the node keeps them. The prototype changes no consensus rule on Mainnet or Testnet.
+pools, and how the node keeps them. The prototype changes no consensus rule on Mainnet or public Testnet.
 
 **What exists so far.** `zakurad build-recovery-trees` builds the trees from the blocks of an existing
 database. With `state.recovery_trees`, which is off by default, the node keeps the Orchard and the Ironwood
-tree as it follows the chain. Regtest can end ordinary use of Orchard (section 4.2). The node can return the
-trees and check the anchor of a recovery proof (section 5.1), but no transaction can carry such a proof yet.
+trees as it follows the chain. Networks can activate V7 withdrawals from Sapling or Orchard into Ironwood
+and standalone Ironwood JoinSplits. The node checks the proofs, roots and spent notes (section 5.1).
 
 ## 1. Why the existing trees are not enough
 
@@ -156,19 +156,20 @@ them, because no recovery proof reads it.
 The ciphertext is not needed: Ironwood derives the commitment randomness from the whole note, so the
 commitment still fixes the value and recipient.
 
-Recovery transactions would make their new notes in an Ironwood JoinSplit, where `rho` of an output is the
-nullifier of the input with the same index. A recovery from Sapling or Orchard makes no notes itself. None
-of these has a transaction format yet, so the prototype only reads Actions.
+A V7 Ironwood JoinSplit (4, 1) pairs each output commitment with the input nullifier at the same
+position, including padding. A withdrawal from Sapling (2, 1) or Orchard (3, 1) creates notes only
+in its two-pair Ironwood JoinSplit. A standalone JoinSplit can have two or five pairs. Each pool
+selects a single variant across the value, effect and authorization maps.
 
 ## 4. When a tree stops growing
 
-The Ironwood tree grows with every Ironwood Action, and has a root for the end of every block.
+The Ironwood tree grows with every Ironwood Action and every JoinSplit output.
 
 The Sapling and Orchard trees **end** at a height: the first block in which no ordinary transaction can use
 the pool any more. The recovery tree holds the notes of every block below that height and nothing after it,
 so on each chain it has exactly one final root.
 
-- The Sapling tree ends at the height that freezes the pool (section 4.1).
+- The Sapling tree ends when both NU9 and recovery are active (section 4.2).
 - The Orchard tree ends at the height that activates recovery (section 4.2).
 
 From the end of its tree on, a pool must have no ordinary spends and no ordinary outputs:
@@ -191,8 +192,9 @@ change that:
 - [The shielded pool freeze](https://github.com/zcash/zips/pull/1540) rejects every use of a pool,
   including withdrawals.
 
-The prototype relies on the freeze for Sapling. It does not implement the first draft ZIP. No height is
-chosen on Mainnet or Testnet, for the freeze or for the activation of recovery.
+The public-network proposal below assumes a Sapling freeze. The prototype uses a separate
+closure rule (section 4.2). An explicit emergency freeze still blocks withdrawals from the frozen
+pool. Freezing Ironwood blocks every recovery transaction.
 
 ### 4.1 Sapling: a freeze
 
@@ -245,14 +247,13 @@ An earlier closure needs more than a rule against new notes. Old notes would sta
 of each such spend still adds a leaf. Only the old proofs, which can be forged, show that this leaf has no
 value. So the recovery tree would also have to end at the closure height.
 
-Activation does not end ordinary Sapling or Ironwood transactions. Ordinary use of Sapling ends with its
-freeze.
+Ordinary Sapling transactions end at the later of NU9 and the configured recovery
+height. If recovery is configured at 10 and NU9 at 20, the Orchard tree includes blocks through 9
+and the Sapling tree includes blocks through 19. Recovery payments first become eligible at 20.
+Ordinary Ironwood transactions remain available. A pool freeze still applies to every variant.
 
-**What is built.** The node applies the rule for transactions, and its Orchard recovery tree ends at the last
-block before the activation height. So does the one that `zakurad build-recovery-trees` builds.
-
-The prototype activates recovery on Regtest only, with the network parameter `recovery_activation_height`.
-The node refuses that parameter on any other network. The parameter is not a network upgrade of its own, so
+Regtest and private Testnets with their own network magic can set `recovery_activation_height`.
+Mainnet and public Testnet have no recovery height. The parameter is not a network upgrade of its own, so
 the consensus branch ID does not change at that height. As with other rules for transactions, blocks up to
 the last checkpoint are not checked.
 
@@ -274,8 +275,9 @@ hash of the block that it follows and the hardcoded frontier that the tree start
 Orchard root is the only one that can be an anchor, so nothing else is stored for Orchard. Every Ironwood root
 can be one. So the node also stores the Ironwood frontier of the first block in its tree and of every later block
 that changes it. The frontier at any other height is the one before it. A frontier takes at most 1,064 bytes.
-The node stores no Sapling tree, because a release has its final root in its source code (section 5.2). Only a
-node that checks this root stores the tree that it computes for that (section 5.5).
+The node uses a pinned Sapling root when available. Otherwise, a node that can accept
+recovery payments replays the blocks of the selected chain to obtain the Sapling root. This
+requires archive storage and the node rejects pruned storage at startup for that configuration.
 
 **The block writer adds the blocks.** It writes the trees in the same database transaction as the block,
 during checkpoint sync too. If a tree lacks earlier blocks, each commit also adds up to 100 stored ones, so
@@ -334,7 +336,7 @@ The original nullifier sets are unchanged. A note that was spent before recovery
 A **stored root** is a record that the node keeps. It stores the Ironwood recovery root at the end of every
 block, starting at the first height where it has a tree with notes. A root that several blocks in a row end
 with is stored once, with the height of the first of them that the node has the tree for. The final Orchard
-root comes from the stored Orchard frontier. The final Sapling root is hardcoded.
+root comes from the stored Orchard frontier. The Sapling root comes from a pinned value or block replay.
 
 A **valid anchor** is a root that a recovery proof may refer to. The
 [book's rule](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/commitment-tree-hash.html)
@@ -352,16 +354,13 @@ Nodes may hold different older roots, because a node that started from a frontie
 But every node that will check anchors must have every Ironwood root from the block preceding activation
 on. So its Ironwood frontier must be at or below that block.
 
-There is no recovery transaction yet, so no consensus rule uses these anchors. The state service can already
-answer whether a proof with a given anchor and nullifiers fits the next block of the best chain. The network
-parameter `recovery_activation_height` alone says whether recovery is active in that block. Without it,
-recovery is never active. The state refuses an anchor that is not valid, a note that was already spent, and a
-proof that spends the same note twice. If the node lacks a root that the anchor could be, it says so and does
-not call the anchor wrong. For Sapling, that is the case while the node has no hardcoded root that it can use
-(section 5.2). A tree without notes has no root, so no anchor is right for it. This includes Orchard when
-recovery starts at or before Orchard activation. Verifying the proof itself is up to the caller.
+The transaction verifier requires NU9 and the configured recovery height. The mempool
+checks the next block of the best chain. Block validation uses the chain ending at the candidate's
+parent. The state service distinguishes an unavailable tree from a wrong anchor. A tree without
+notes has no root, so no anchor is valid for it. This includes Orchard when recovery starts at or
+before Orchard activation.
 
-Choose the Sapling freeze and recovery heights so the block with the hardcoded root is already final
+When using a pinned Sapling root, choose the Sapling freeze and recovery heights so the block with the hardcoded root is already final
 when checking the first recovery block. The parent of the first recovery block must be at least
 `MAX_BLOCK_REORG_HEIGHT` blocks above the root block. Otherwise the node reports `TreeUnavailable`
 until the root block becomes final.
@@ -383,24 +382,11 @@ finishes within the timeout.
 cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof
 ```
 
-A consensus rule needs more than that. These parts wait for the transaction format:
-
-- **Chain.** The rule must check a proof against the chain that ends with the parent of its block. The state
-  service always uses the best chain. A rule that did the same would accept or refuse a block depending on which
-  chain a node prefers at that moment, so honest nodes could disagree.
-- **Double spends.** The state compares the nullifiers of one proof with each other and with the chain. No
-  other recovery proof and no ordinary spend in the same transaction or block may spend one of these notes
-  either. The node must also add the nullifiers of an accepted proof to the nullifier set of the pool, or a
-  later block could recover the same notes again.
-- **Value.** The proof shows that its value balance is right, not that the transaction pays for it. A proof
-  can have only zero-value inputs and a large output. So the balance must count toward the value of the
-  transaction and of the pool, or anyone could create money. The node must also check that the balance is in
-  the range that the transaction format allows, because Common leaves that to the caller of the verifier.
-- **Transaction.** The node must work out the signed digest itself, from the whole transaction, including
-  the encrypted notes. Otherwise a proof could be moved to another transaction.
-- **New notes.** The node must append the Ironwood notes that a recovery makes to the note commitment tree and
-  to the Ironwood recovery tree, in the same order. Otherwise nobody could spend or recover them, and every later
-  position in the two trees would differ.
+Each recovery proof commits to the effects of the whole transaction, including the encrypted notes.
+Common checks the balances and verifies both proofs of a withdrawal. The node applies the pool
+balances and fee, rejects duplicate spends within a block and against its parent chain, and records
+each nullifier in its pool. Rollback removes the same spends. Both Ironwood trees receive each new
+output once, in wire order.
 
 A wallet needs the path from its note to a valid anchor. The `z_getrecoverytreestate` RPC returns what the
 node has for each pool at the end of a block: the root and the number of notes, and for Orchard and Ironwood
@@ -413,8 +399,8 @@ smallest to the largest.
   the path to every later root. A node that started from a hardcoded frontier has none for older blocks.
 - **Orchard:** the RPC returns the final tree for the block before activation and every later one, also when
   that block is not final yet. A reorg can then still change the tree.
-- **Sapling:** the RPC returns the final root for the last block of the tree and every later one, but only once
-  that block is final, and only if the node has a hardcoded root that it can use. No release has one yet.
+- **Sapling:** the RPC returns the root from the last block of the tree onward when it can verify a
+  pinned root or replay the required block history. A reorg can change a replayed root.
 
 A wallet with a Sapling or Orchard note must append every leaf from the start of the pool. It can compare the
 root that it gets with the final one.
@@ -698,9 +684,9 @@ The path of the leaf at position 9 in the trees with 13 leaves has these sibling
 - **Sprout.** [ZIP 2003](https://zips.z.cash/zip-2003) disabled Sprout spending at NU7 by prohibiting
   version 4 transactions. The funds were not burned, and the ZIP leaves later recovery open. The notes
   are fixed in the chain history, so a Sprout tree can be added later.
-- Ending ordinary Sapling or Ironwood transactions when recovery activates (section 4.2).
-- A transaction format for recovery, its activation on any public network, and the changes to pool freezes
-  that let recovery proofs through (section 4.1).
+- Ending ordinary Ironwood transactions, activating recovery on a public network or allowing a
+  recovery transaction to bypass an emergency freeze.
+
 - Closing Sapling or Orchard to new notes earlier, while old notes stay spendable, as the draft ZIP on
   closure proposes.
 - Serving Merkle paths to wallets.

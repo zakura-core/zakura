@@ -2453,6 +2453,7 @@ version = "8.0.0-alpha.9"
 source = "git+https://github.com/zakura-core/common.git?rev=797ac95595adf0aac9353f146a2a7053f5f610c6#797ac95595adf0aac9353f146a2a7053f5f610c6"
 dependencies = [
  "blake2b_simd",
+ "blake2s_simd",
  "corez",
  "getset",
  "hex",
@@ -2465,8 +2466,10 @@ dependencies = [
  "subtle",
  "tracing",
  "zakura-hinoki",
+ "zakura-jubjub",
  "zakura-note-encryption",
  "zakura-orchard-legacy",
+ "zakura-sapling-crypto",
  "zcash_spec",
  "zeroize",
 ]

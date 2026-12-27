@@ -10,6 +10,7 @@ use zakura_chain::{
     amount::Amount,
     block::{Block, Height},
     parameters::{Network, NetworkUpgrade},
+    serialization::ZcashDeserializeInto,
     transaction::{
         v7::{CoinbaseBundle, V7Fields, ValueDeltas},
         LockTime, Transaction,
@@ -19,7 +20,9 @@ use zakura_chain::{
 
 use crate::{
     arbitrary::Prepare,
+    error::ValidateContextError,
     service::{check, finalized_state::FinalizedState},
+    tests::FakeChainHelper,
     Config, ContextuallyVerifiedBlock,
 };
 
@@ -83,6 +86,121 @@ fn v7_block_rollback_restores_the_prior_chain_state() {
     // A sibling fork can spend the same notes after the first fork is removed.
     let replayed = rolled_back.push(contextual.clone()).unwrap();
     assert_membership(&replayed, &contextual, true);
+}
+
+#[test]
+fn sapling_recovery_stays_spent_until_rollback() {
+    assert_recovery_rollback(
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"),
+        |error| {
+            matches!(
+                error,
+                ValidateContextError::DuplicateSaplingNullifier {
+                    in_finalized_state: false,
+                    ..
+                }
+            )
+        },
+    );
+}
+
+#[test]
+fn orchard_recovery_stays_spent_until_rollback() {
+    assert_recovery_rollback(
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"),
+        |error| {
+            matches!(
+                error,
+                ValidateContextError::DuplicateOrchardNullifier {
+                    in_finalized_state: false,
+                    ..
+                }
+            )
+        },
+    );
+}
+
+#[test]
+fn ironwood_recovery_stays_spent_until_rollback() {
+    for bytes in [
+        include_bytes!(
+            "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+        )
+        .as_slice(),
+        include_bytes!(
+            "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
+        )
+        .as_slice(),
+    ] {
+        assert_recovery_rollback(bytes, |error| {
+            matches!(
+                error,
+                ValidateContextError::DuplicateIronwoodNullifier {
+                    in_finalized_state: false,
+                    ..
+                }
+            )
+        });
+    }
+}
+
+fn assert_recovery_rollback(bytes: &[u8], is_duplicate: fn(&ValidateContextError) -> bool) {
+    let _guard = zakura_test::init();
+
+    let (chain, template, shielded) = fixtures(false);
+    let (parent, parent_contextual) = mixed_child(&template, &shielded, 0, 0);
+    let before = chain.push(parent_contextual).unwrap();
+    let recovery: Arc<Transaction> = bytes.zcash_deserialize_into().unwrap();
+    // Fake children only extend blocks from before v7, so they get their parent here.
+    let with_recovery = |child: &Arc<Block>, parent: &Arc<Block>| {
+        let mut block = Block::clone(child);
+        Arc::make_mut(&mut block.header).previous_block_hash = parent.hash();
+        let coinbase = v7_coinbase(block.coinbase_height().unwrap());
+        block.transactions = vec![Arc::new(coinbase), recovery.clone()];
+        set_merkle_root(&mut block);
+        Arc::new(block)
+    };
+    let child = parent.make_fake_child();
+
+    let block = with_recovery(&child, &parent);
+    let mut duplicate = Block::clone(&block);
+    duplicate.transactions.push(recovery.clone());
+    set_merkle_root(&mut duplicate);
+    let duplicate = Arc::new(duplicate)
+        .prepare()
+        .test_with_zero_chain_pool_change();
+    let error = before.clone().push(duplicate).unwrap_err();
+    assert!(is_duplicate(&error), "{error}");
+
+    let contextual = block.clone().prepare().test_with_zero_chain_pool_change();
+    let after = before.clone().push(contextual.clone()).unwrap();
+    assert_membership(&after, &contextual, true);
+
+    // The mempool checks the same spend against the current best chain.
+    let finalized = FinalizedState::new(&Config::ephemeral(), &Network::Mainnet).unwrap();
+    let check_spend = |chain| {
+        check::nullifier::tx_no_duplicates_in_chain(
+            &finalized.db,
+            Some(&Arc::new(chain)),
+            &recovery,
+        )
+    };
+    let error = check_spend(after.clone()).unwrap_err();
+    assert!(is_duplicate(&error), "{error}");
+
+    let again = with_recovery(&child.make_fake_child(), &block).prepare();
+    let error = after
+        .clone()
+        .push(again.test_with_zero_chain_pool_change())
+        .unwrap_err();
+    assert!(is_duplicate(&error), "{error}");
+
+    let rolled_back = after.fork(parent.hash()).unwrap();
+    assert!(rolled_back.eq_internal_state(&before));
+    assert_membership(&rolled_back, &contextual, false);
+    check_spend(rolled_back.clone()).unwrap();
+    let reapplied = rolled_back.push(contextual).unwrap();
+    assert!(reapplied.eq_internal_state(&after));
 }
 
 fn v7_transaction(

@@ -7,13 +7,24 @@ use super::{
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::Height,
-    ironwood, orchard, sapling,
+    ironwood, orchard,
+    parameters::Network,
+    sapling,
     serialization::SerializationError::{self, Parse},
+};
+use ::orchard::circuit::{
+    ironwood_joinsplit::SpendingKeyJoinSplitKey, OrchardRecoveryKey, SaplingRecoveryKey,
 };
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::OnceLock;
 use zcash_primitives::transaction::{
-    v7::{ironwood_joinsplit::closed, Envelope},
+    v7::{
+        ironwood_joinsplit::{
+            closed::{self, Verifier},
+            RecoveryVerifier,
+        },
+        Envelope,
+    },
     Transaction as CommonTransaction,
 };
 
@@ -300,6 +311,44 @@ impl Recovery<'_> {
     /// Number of charged pairs, including padding.
     pub fn pairs(&self) -> usize {
         self.ironwood.pairs.len()
+    }
+    /// Check the payment and its proofs. The caller checks roots and spends.
+    ///
+    /// A local key construction failure must be retried, not attributed to the payment.
+    pub fn verify(&self, network: &Network, height: Height) -> Result<bool, String> {
+        use super::verification_key::VerificationKey;
+        if !network.recovery_active(height) {
+            return Ok(false);
+        }
+        let Ok(parsed) = self.view.checked_recovery() else {
+            return Ok(false);
+        };
+        if self.view.expiry_height.0 != 0 && height > self.view.expiry_height {
+            return Ok(false);
+        }
+        static TWO: VerificationKey<SpendingKeyJoinSplitKey<2>> = VerificationKey::new();
+        static FIVE: VerificationKey<SpendingKeyJoinSplitKey<5>> = VerificationKey::new();
+        static SAP: VerificationKey<SaplingRecoveryKey> = VerificationKey::new();
+        static ORC: VerificationKey<OrchardRecoveryKey> = VerificationKey::new();
+        let keys = match (self.source(), self.pairs()) {
+            (None, 5) => RecoveryVerifier::Five(FIVE.get(SpendingKeyJoinSplitKey::new)?),
+            (source, 2) => {
+                let iw = TWO.get(SpendingKeyJoinSplitKey::new)?;
+                match source {
+                    None => RecoveryVerifier::Two(iw),
+                    Some(RecoverySource::Sapling { .. }) => RecoveryVerifier::Withdrawal(
+                        Verifier::Sapling(SAP.get(SaplingRecoveryKey::compile)?),
+                        iw,
+                    ),
+                    Some(RecoverySource::Orchard { .. }) => RecoveryVerifier::Withdrawal(
+                        Verifier::Orchard(ORC.get(OrchardRecoveryKey::compile)?),
+                        iw,
+                    ),
+                }
+            }
+            _ => return Ok(false),
+        };
+        Ok(parsed.tx.verify_recovery(keys))
     }
 }
 

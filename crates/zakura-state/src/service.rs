@@ -3681,6 +3681,11 @@ impl Service<ReadRequest> for ReadStateService {
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(unmined_tx) => {
                 let latest_non_finalized_best_chain = state.latest_best_chain();
 
+                check::recovery::transaction(
+                    &state.db,
+                    latest_non_finalized_best_chain.as_ref(),
+                    unmined_tx.transaction(),
+                )?;
                 check::nullifier::tx_no_duplicates_in_chain(
                     &state.db,
                     latest_non_finalized_best_chain.as_ref(),

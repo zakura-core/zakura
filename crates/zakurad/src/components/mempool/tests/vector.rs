@@ -379,8 +379,11 @@ fn tip_dependent_failures_never_ban() {
         TransactionError::LockedUntilAfterBlockTime(chrono::Utc::now()),
         // An honest peer whose tip is before the upgrade can relay this.
         TransactionError::DisabledAddToSproutPool,
-        // An honest peer whose tip is before the activation of recovery can relay this.
+        // An honest peer whose tip is before the activation of recovery can relay these.
         TransactionError::OrchardAfterRecoveryActivation,
+        TransactionError::SaplingAfterRecoveryActivation,
+        // An honest peer whose tip is after the activation of recovery can relay this.
+        TransactionError::RecoveryNotActive,
         // The verifier failed to run the script, so the script is not at fault.
         TransactionError::Script(zakura_script::Error::TxIndex),
     ] {

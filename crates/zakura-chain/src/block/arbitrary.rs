@@ -574,8 +574,8 @@ where
             Transaction::V6 {
                 sapling_shielded_data,
                 ..
-            }
-            | Transaction::V7 {
+            } => *sapling_shielded_data = None,
+            Transaction::V7 {
                 sapling_shielded_data,
                 ..
             } => *sapling_shielded_data = None,

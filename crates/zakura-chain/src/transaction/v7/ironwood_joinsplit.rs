@@ -1,7 +1,7 @@
 //! Standalone 2x2 and 5x5 Ironwood JoinSplit proofs on Regtest.
 //!
 //! This verifier checks spending-key authorization. Bonsai-authorized payments
-//! use a separate proof. The ordinary transaction decoder never dispatches here.
+//! use a separate proof. The ordinary decoder also reads the signed bundles.
 use super::verification_key::VerificationKey;
 use crate::{
     block::{check_max_block_bytes, Height},
@@ -211,9 +211,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_explicit_decoder_accepts_one_complete_candidate() {
+    fn the_two_readers_agree_on_complete_payments() {
         for bytes in [TWO, FIVE] {
-            assert!(crate::transaction::Transaction::zcash_deserialize(bytes).is_err());
+            let tx = crate::transaction::Transaction::zcash_deserialize(bytes).unwrap();
+            assert_eq!(tx.hash(), Candidate::decode(bytes).unwrap().id());
             assert!(Candidate::decode(&bytes[..bytes.len() - 1]).is_err());
             let mut extra = bytes.to_vec();
             extra.push(0);

@@ -1,0 +1,445 @@
+//! Common validates the combination of variant 1 bundles and binds their
+//! proofs to the same V7 effects. State checks the roots and spent notes.
+use super::{
+    AuthDigest, Hash, JoinSplit, LockTime, NetworkUpgrade, PoolBundle, Transaction, V7Fields,
+    V7Ref, ValueDeltas, Withdrawal,
+};
+use crate::{
+    amount::{Amount, NegativeAllowed},
+    block::Height,
+    ironwood, orchard, sapling,
+    serialization::SerializationError::{self, Parse},
+};
+use halo2::pasta::{group::ff::PrimeField, pallas};
+use std::sync::OnceLock;
+use zcash_primitives::transaction::{
+    v7::{ironwood_joinsplit::closed, Envelope},
+    Transaction as CommonTransaction,
+};
+
+/// The frozen tree and both spend identifiers from one closed pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverySource {
+    /// A withdrawal from Sapling.
+    Sapling {
+        /// Final Sapling tree root.
+        anchor: [u8; 32],
+        /// Both source spends, including padding.
+        nullifiers: [sapling::Nullifier; 2],
+    },
+    /// A withdrawal from Orchard.
+    Orchard {
+        /// Final Orchard tree root.
+        anchor: [u8; 32],
+        /// Both source spends, including padding.
+        nullifiers: [orchard::Nullifier; 2],
+    },
+}
+
+/// The immutable transaction owns the signed buffers. The node only indexes
+/// the fields it needs for tree, nullifier and balance checks.
+#[derive(Debug)]
+pub(super) struct SignedRecovery {
+    tx: CommonTransaction,
+    pub(super) heap_bytes: u64,
+}
+
+impl PartialEq for SignedRecovery {
+    fn eq(&self, other: &Self) -> bool {
+        // Common transaction equality alone compares only the effects.
+        self.tx == other.tx && self.tx.auth_commitment() == other.tx.auth_commitment()
+    }
+}
+
+impl Eq for SignedRecovery {}
+
+impl SignedRecovery {
+    pub(super) fn id(&self) -> Hash {
+        Hash(*self.tx.txid().as_ref())
+    }
+
+    pub(super) fn digests(&self) -> (Hash, AuthDigest) {
+        (
+            self.id(),
+            AuthDigest(
+                self.tx
+                    .auth_commitment()
+                    .as_bytes()
+                    .try_into()
+                    .expect("V7 authorizing commitments are 32 bytes"),
+            ),
+        )
+    }
+
+    pub(super) fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.tx
+            .write(&mut bytes)
+            .expect("writing a checked transaction to a Vec cannot fail");
+        bytes
+    }
+}
+
+pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationError> {
+    let heap_bytes = envelope
+        .effect_bundles()
+        .iter()
+        .chain(envelope.auth_bundles())
+        .fold(
+            crate::memory::inline_size_bytes::<SignedRecovery>(),
+            |size, b| size.saturating_add(crate::memory::vec_capacity_bytes(&b.data)),
+        );
+    let tx = CommonTransaction::from_v7_envelope_with_recovery(envelope)
+        .map_err(|_| Parse("invalid recovery transaction"))?;
+    let bundles = tx
+        .recovery_bundles()
+        .ok_or(Parse("missing recovery bundles"))?;
+    let fee = i64::from(
+        tx.v7_fields()
+            .ok_or(Parse("missing V7 fields"))?
+            .value_deltas
+            .fee,
+    );
+    let expiry_height = Height(tx.expiry_height().into());
+    let mut sapling = None;
+    let mut orchard = None;
+    if let Some(withdrawal) = bundles.withdrawal() {
+        let source = withdrawal.statement();
+        let balance = Amount::<NegativeAllowed>::try_from(source.balance)?;
+        match withdrawal.bundle() {
+            closed::SAPLING => {
+                sapling = Some(PoolBundle::Recovery(Box::new(Withdrawal {
+                    anchor: source.root,
+                    nullifiers: source.nullifiers.map(sapling::Nullifier::from),
+                    balance,
+                })))
+            }
+            closed::ORCHARD => {
+                let [first, second] = source.nullifiers;
+                orchard = Some(PoolBundle::Recovery(Box::new(Withdrawal {
+                    anchor: source.root,
+                    nullifiers: [first.try_into()?, second.try_into()?],
+                    balance,
+                })));
+            }
+            _ => return Err(Parse("unknown recovery source pool")),
+        }
+    }
+    let join = bundles.joinsplit();
+    let pairs = join
+        .pairs()
+        .map(|pair| {
+            let cm = pallas::Base::from_repr(pair.cmx)
+                .into_option()
+                .ok_or(Parse("invalid recovery commitment"))?;
+            Ok((cm, ironwood::Nullifier::try_from(pair.nullifier)?))
+        })
+        .collect::<Result<_, SerializationError>>()?;
+    let ironwood = JoinSplit {
+        anchor: join.anchor(),
+        balance: join.value_balance().try_into()?,
+        signed: std::sync::Arc::new(SignedRecovery { tx, heap_bytes }),
+        pairs,
+    };
+    Ok(Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu9,
+        lock_time: LockTime::unlocked(),
+        expiry_height,
+        inputs: vec![],
+        outputs: vec![],
+        sapling_shielded_data: sapling,
+        orchard_shielded_data: orchard,
+        ironwood_shielded_data: Some(PoolBundle::Recovery(Box::new(ironwood))),
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                fee: fee.try_into()?,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    })
+}
+
+impl<N: Copy + Into<[u8; 32]>> Withdrawal<N> {
+    fn matches(&self, source: ::orchard::ClosedPoolStatement) -> bool {
+        self.anchor == source.root
+            && self.nullifiers.map(Into::into) == source.nullifiers
+            && self.balance.zatoshis() == source.balance
+    }
+}
+
+impl V7Ref<'_> {
+    pub(crate) fn has_recovery(&self) -> bool {
+        self.sapling_withdrawal.is_some()
+            || self.orchard_withdrawal.is_some()
+            || self.join_split.is_some()
+    }
+
+    /// A caller can change the outer V7 fields or swap whole pool bundles.
+    /// Check them against the transaction that owns the proofs before use.
+    pub(super) fn checked_recovery(&self) -> Result<&SignedRecovery, SerializationError> {
+        let iw = self
+            .join_split
+            .ok_or(Parse("a withdrawal requires an Ironwood JoinSplit"))?;
+        let deltas = self.fields.value_deltas;
+        if self.network_upgrade != NetworkUpgrade::Nu9
+            || self.lock_time != LockTime::unlocked()
+            || self.has_transparent_effects()
+            || self.fields.coinbase.is_some()
+            || self.fields.pq_sighash_variant != crate::transparent::PqSighashVariant::Individual
+            || self.sapling.is_some()
+            || self.orchard.is_some()
+            || !deltas.transparent.is_zero()
+            || !deltas.coinbase.is_zero()
+            || !deltas.nsm.is_zero()
+        {
+            return Err(Parse("incompatible fields in a recovery transaction"));
+        }
+        let tx = &iw.signed.tx;
+        let bundles = tx
+            .recovery_bundles()
+            .ok_or(Parse("missing recovery bundles"))?;
+        let source_matches = match (
+            self.sapling_withdrawal,
+            self.orchard_withdrawal,
+            bundles.withdrawal(),
+        ) {
+            (None, None, None) => true,
+            (Some(s), None, Some(w)) => w.bundle() == closed::SAPLING && s.matches(w.statement()),
+            (None, Some(o), Some(w)) => w.bundle() == closed::ORCHARD && o.matches(w.statement()),
+            _ => false,
+        };
+        if !source_matches
+            || u32::from(tx.expiry_height()) != self.expiry_height.0
+            || tx.v7_fields().map(|f| i64::from(f.value_deltas.fee)) != Some(deltas.fee.zatoshis())
+            || bundles.joinsplit().value_balance() != iw.balance.zatoshis()
+        {
+            return Err(Parse(
+                "V7 fields differ from the signed recovery transaction",
+            ));
+        }
+        Ok(&iw.signed)
+    }
+
+    pub(crate) fn check_recovery_rules(&self) -> Result<(), super::RuleCheckError> {
+        self.checked_recovery().map(|_| ()).map_err(|error| {
+            super::RuleCheckError::Unrepresentable(crate::Error::Conversion(error.to_string()))
+        })
+    }
+}
+
+/// A borrowed view for checking proofs and serving the signed bytes to an indexer.
+/// The byte cache lasts only for the immutable borrow.
+pub struct Recovery<'a> {
+    view: V7Ref<'a>,
+    ironwood: &'a JoinSplit,
+    bytes: OnceLock<Vec<u8>>,
+}
+
+impl Transaction {
+    /// Borrows a V7 JoinSplit and its optional withdrawal source.
+    pub fn recovery(&self) -> Option<Recovery<'_>> {
+        let view = V7Ref::of(self)?;
+        Some(Recovery {
+            ironwood: view.join_split?,
+            view,
+            bytes: OnceLock::new(),
+        })
+    }
+}
+
+impl Recovery<'_> {
+    /// The serialized payment, including its encrypted outputs.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.get_or_init(|| {
+            self.view
+                .checked_recovery()
+                .expect("decoded recovery bundles are compatible")
+                .bytes()
+        })
+    }
+
+    /// The closed pool spent by this transfer, or none for an Ironwood payment.
+    pub fn source(&self) -> Option<RecoverySource> {
+        if let Some(s) = self.view.sapling_withdrawal {
+            return Some(RecoverySource::Sapling {
+                anchor: s.anchor,
+                nullifiers: s.nullifiers,
+            });
+        }
+        self.view
+            .orchard_withdrawal
+            .map(|o| RecoverySource::Orchard {
+                anchor: o.anchor,
+                nullifiers: o.nullifiers,
+            })
+    }
+
+    /// Ironwood spends in wire order, including padding.
+    pub fn ironwood_nullifiers(&self) -> impl Iterator<Item = &ironwood::Nullifier> {
+        self.ironwood.pairs().map(|(_, nf)| nf)
+    }
+
+    /// Conventional relay cost. A withdrawal proves a second two-input spend.
+    pub(crate) fn logical_actions(&self) -> u32 {
+        let actions =
+            zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(self.pairs())
+                .expect("validated pair count");
+        if self.source().is_some() {
+            actions * 2
+        } else {
+            actions
+        }
+    }
+
+    /// Root of the Ironwood input tree.
+    pub fn anchor(&self) -> [u8; 32] {
+        self.ironwood.anchor
+    }
+
+    /// Number of charged pairs, including padding.
+    pub fn pairs(&self) -> usize {
+        self.ironwood.pairs.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        recovery_tree::{Ironwood, RecoveryPool},
+        serialization::ZcashDeserialize,
+        transaction::zip317,
+    };
+    use zcash_primitives::transaction::v7::{
+        ironwood_joinsplit::{closed::Transfer, Transaction as Payment},
+        BundleType,
+    };
+
+    #[test]
+    fn a_recovery_envelope_cannot_be_retagged_as_nu8() {
+        use crate::parameters::NetworkUpgrade;
+
+        let mut bytes = include_bytes!("tests/ironwood-joinsplit-2x2.bin").to_vec();
+        let mut tx = Transaction::zcash_deserialize(bytes.as_slice()).unwrap();
+        assert!(tx.update_network_upgrade(NetworkUpgrade::Nu8).is_err());
+        assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu9));
+        let nu8 = u32::from(NetworkUpgrade::Nu8.branch_id().unwrap());
+        bytes[8..12].copy_from_slice(&nu8.to_le_bytes());
+        assert!(matches!(
+            Transaction::zcash_deserialize(bytes.as_slice()),
+            Err(Parse("recovery requires NU9"))
+        ));
+    }
+
+    #[test]
+    fn payments_and_transfers_preserve_wire_pairs_and_charge_for_each_proof() {
+        for (bytes, pool, actions, fee) in [
+            (
+                include_bytes!("tests/ironwood-joinsplit-2x2.bin").as_slice(),
+                None,
+                160,
+                64_000u64,
+            ),
+            (
+                include_bytes!("tests/ironwood-joinsplit-5x5.bin").as_slice(),
+                None,
+                200,
+                80_000,
+            ),
+            (
+                include_bytes!("tests/sapling-recovery.bin").as_slice(),
+                Some(closed::SAPLING),
+                320,
+                128_000,
+            ),
+            (
+                include_bytes!("tests/orchard-recovery.bin").as_slice(),
+                Some(closed::ORCHARD),
+                320,
+                128_000,
+            ),
+        ] {
+            let tx = Transaction::zcash_deserialize(bytes).unwrap();
+            assert!(matches!(tx, Transaction::V7 { .. }));
+            assert!(tx.v7_fields().is_some());
+            assert_eq!(tx.version(), 7);
+            assert_eq!(
+                tx.network_upgrade(),
+                Some(crate::parameters::NetworkUpgrade::Nu9)
+            );
+            assert_eq!(tx.txid_and_auth_digest(), (tx.hash(), tx.auth_digest()));
+
+            assert_eq!(
+                crate::serialization::ZcashSerialize::zcash_serialize_to_vec(&tx).unwrap(),
+                bytes
+            );
+            assert_eq!(i64::from(tx.v7_fee_delta().unwrap()), -(fee as i64));
+            let recovery = tx.recovery().unwrap();
+            assert_eq!(zip317::conventional_actions(&tx), actions);
+            assert_eq!(u64::from(zip317::conventional_fee(&tx)), fee);
+
+            let envelope = Envelope::read(bytes).unwrap();
+            assert_eq!(
+                tx.expiry_height(),
+                Some(Height(envelope.header().expiry_height))
+            );
+            assert_eq!(recovery.as_bytes(), bytes);
+            for (pool, actual) in [
+                (
+                    BundleType::SAPLING,
+                    tx.sapling_value_balance().sapling_amount(),
+                ),
+                (
+                    BundleType::ORCHARD,
+                    tx.orchard_value_balance().orchard_amount(),
+                ),
+                (
+                    BundleType::IRONWOOD,
+                    tx.ironwood_value_balance().ironwood_amount(),
+                ),
+            ] {
+                assert_eq!(actual.zatoshis(), envelope.value_pool_delta(pool));
+            }
+            let pairs = if let Some(pool) = pool {
+                let transfer = Transfer::parse(envelope).unwrap();
+                assert_eq!(tx.hash().0, *transfer.txid().as_ref());
+                assert_eq!(tx.auth_digest().unwrap().0, transfer.auth_digest());
+                let source = transfer.source();
+                match recovery.source().unwrap() {
+                    RecoverySource::Sapling { anchor, nullifiers } => {
+                        assert_eq!(pool, closed::SAPLING);
+                        assert_eq!(anchor, source.root);
+                        assert_eq!(nullifiers.map(<[u8; 32]>::from), source.nullifiers);
+                        assert!(tx.orchard_nullifiers().next().is_none());
+                    }
+                    RecoverySource::Orchard { anchor, nullifiers } => {
+                        assert_eq!(pool, closed::ORCHARD);
+                        assert_eq!(anchor, source.root);
+                        assert_eq!(nullifiers.map(<[u8; 32]>::from), source.nullifiers);
+                        assert!(tx.sapling_nullifiers().next().is_none());
+                    }
+                }
+                transfer.pairs().collect::<Vec<_>>()
+            } else {
+                assert!(recovery.source().is_none());
+                let payment = Payment::parse(envelope).unwrap();
+                assert_eq!(tx.hash().0, *payment.txid().as_ref());
+                assert_eq!(tx.auth_digest().unwrap().0, payment.auth_digest());
+                payment.pairs().collect()
+            };
+            assert!(Ironwood::leaves(&tx).eq(pairs
+                .iter()
+                .map(|p| Ironwood::leaf_bytes(&p.cmx, &p.nullifier))));
+            assert!(tx
+                .ironwood_note_commitments()
+                .map(|cm| cm.to_repr())
+                .eq(pairs.iter().map(|p| p.cmx)));
+            assert!(tx
+                .ironwood_nullifiers()
+                .copied()
+                .map(<[u8; 32]>::from)
+                .eq(pairs.iter().map(|p| p.nullifier)));
+        }
+    }
+}

@@ -816,7 +816,9 @@ async fn v7_ironwood_coinbase_requires_output_recovery() {
         else {
             unreachable!("the mixed block starts with its v7 coinbase transaction");
         };
-        *ironwood_shielded_data = Some(Box::new(ironwood));
+        *ironwood_shielded_data = Some(zakura_chain::transaction::v7::PoolBundle::Standard(
+            Box::new(ironwood),
+        ));
         Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
         block
     };

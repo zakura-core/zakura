@@ -18,7 +18,7 @@ categories = ["asynchronous", "cryptography::cryptocurrencies", "encoding"]
 default = []
 
 # Standalone Ironwood JoinSplit verification on Regtest. Does not enable wallet construction or admission.
-ironwood-joinsplit = ["zcash_primitives/ironwood-joinsplit-verification"]
+ironwood-joinsplit = []
 
 # Production features that activate extra functionality
 
@@ -81,7 +81,7 @@ halo2 = { workspace = true }
 orchard.workspace = true
 zakura-mmr-tree.workspace = true
 zcash_note_encryption = { workspace = true }
-zcash_primitives = { workspace = true, features = ["closed-pool-verification"] }
+zcash_primitives = { workspace = true, features = ["recovery-verification"] }
 sapling-crypto.workspace = true
 zcash_protocol.workspace = true
 zcash_address.workspace = true

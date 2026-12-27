@@ -26,7 +26,7 @@ pub type SaplingBundle =
     PoolBundle<sapling::ShieldedData<sapling::SharedAnchor>, Withdrawal<sapling::Nullifier>>;
 /// Orchard actions or a withdrawal to Ironwood.
 pub type OrchardBundle = PoolBundle<orchard::ShieldedData, Withdrawal<orchard::Nullifier>>;
-/// Standard Ironwood actions or a JoinSplit with one inline payload per pair.
+/// Standard Ironwood actions or a JoinSplit with a trailing payload array in pair order.
 pub type IronwoodBundle = PoolBundle<ironwood::ShieldedData, JoinSplit>;
 
 impl<S, R> PoolBundle<S, R> {

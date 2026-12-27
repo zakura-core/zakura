@@ -116,7 +116,7 @@ impl V7Ref<'_> {
     /// T.2 `value_pool_deltas_digest`.
     fn value_pool_deltas_digest(&self) -> [u8; 32] {
         let mut h = hasher(VALUE_POOL_DELTAS_PERSONALIZATION);
-        for (bundle, value) in self.pool_deltas().nonzero() {
+        for (bundle, value) in self.value_pool_deltas() {
             write_bundle_id(&mut h, bundle);
             h.update(&value.zatoshis().to_le_bytes());
         }

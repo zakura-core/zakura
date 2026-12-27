@@ -685,7 +685,13 @@ pub(crate) fn auth_digest(tx: &Transaction) -> AuthDigest {
 pub(crate) fn txid_and_auth_digest(tx: &Transaction) -> (Hash, AuthDigest) {
     // V7 selects the digest algorithm from its bundle variants.
     if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
-        return (v7.txid(), v7.authorizing_digest());
+        if v7.has_recovery() {
+            return v7.recovery_digests();
+        }
+        return (
+            v7.txid().expect("ordinary v7 has a transaction ID"),
+            v7.authorizing_digest(),
+        );
     }
 
     // Compute the v5/v6 ZIP-244 txid and authorizing-data digest natively,

@@ -94,7 +94,11 @@ fn orchard_v7_transaction() -> Transaction {
         inputs: Vec::new(),
         outputs: Vec::new(),
         sapling_shielded_data: None,
-        orchard_shielded_data: orchard.orchard_shielded_data().cloned().map(Box::new),
+        orchard_shielded_data: orchard
+            .orchard_shielded_data()
+            .cloned()
+            .map(Box::new)
+            .map(zakura_chain::transaction::v7::PoolBundle::Standard),
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas::default(),

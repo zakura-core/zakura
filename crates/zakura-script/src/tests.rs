@@ -8,7 +8,7 @@ use zakura_chain::{
     serialization::{ZcashDeserialize, ZcashDeserializeInto},
     transaction::{
         self,
-        v7::{V7Fields, ValueDeltas},
+        v7::{PoolBundle, V7Fields, ValueDeltas},
         HashType, LockTime, SigHasher, Transaction,
     },
     transparent::{self, Output},
@@ -360,8 +360,8 @@ fn build_and_verify_zip244_p2pkh(
             expiry_height,
             inputs,
             outputs,
-            sapling_shielded_data,
-            orchard_shielded_data,
+            sapling_shielded_data: sapling_shielded_data.map(PoolBundle::Standard),
+            orchard_shielded_data: orchard_shielded_data.map(PoolBundle::Standard),
             ironwood_shielded_data: None,
             // The input spends 1 ZEC and the output pays 0.9 ZEC.
             v7_fields: Box::new(V7Fields {

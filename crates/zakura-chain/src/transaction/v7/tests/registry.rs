@@ -5,7 +5,10 @@ use super::super::{deltas::PoolDeltas, registry::BundleKind};
 
 #[test]
 fn registered_pairs_round_trip_in_type_order() {
-    for kind in BundleKind::ALL.into_iter() {
+    for kind in BundleKind::ALL
+        .into_iter()
+        .chain(BundleKind::OTHER_VARIANTS)
+    {
         assert_eq!(BundleKind::of(kind.id()), Some(kind), "{kind:?}");
     }
     // The map entry cap counts bundle types, so it relies on one pair per type.
@@ -24,8 +27,8 @@ fn registered_pairs_round_trip_in_type_order() {
         (0, 1),
         (4, 2),
         (5, 1),
-        (4, 1),
         (4, 3),
+        (4, 4),
         (3, 2),
         (u32::MAX, 0),
     ] {
@@ -34,15 +37,30 @@ fn registered_pairs_round_trip_in_type_order() {
 }
 
 #[test]
+fn only_recovery_adds_shielded_variants() {
+    assert_eq!(
+        BundleKind::OTHER_VARIANTS.map(BundleKind::id),
+        [(2, 1), (3, 1), (4, 1)]
+    );
+}
+
+#[test]
 fn each_bundle_has_its_own_delta_field() {
     for (index, bundle) in BundleKind::ALL.into_iter().enumerate() {
         let mut deltas = PoolDeltas::default();
         let value = i64::try_from(index + 1).expect("few bundles");
         *deltas.get_mut(bundle) = value.try_into().expect("in range");
-        let nonzero = deltas.nonzero();
+        let nonzero = deltas.nonzero(BundleKind::ALL.to_vec());
         assert_eq!(nonzero.len(), 1, "{bundle:?}");
         assert_eq!(nonzero[0].0, bundle);
         assert_eq!(i64::from(nonzero[0].1), value);
+    }
+
+    // The Ironwood delta is encoded with the variant its caller names, its bundle's.
+    let mut deltas = PoolDeltas::default();
+    *deltas.get_mut(BundleKind::Ironwood) = 1.try_into().expect("in range");
+    for kind in [BundleKind::Ironwood, BundleKind::IronwoodJoinSplit] {
+        assert_eq!(deltas.nonzero(vec![kind])[0].0, kind);
     }
 }
 

@@ -42,7 +42,7 @@ fn v7(
     ironwood_shielded_data: Option<ironwood::ShieldedData>,
     v7_fields: V7Fields,
 ) -> Arc<Transaction> {
-    Arc::new(Transaction::V7 {
+    Arc::new(Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1_000),
@@ -113,7 +113,6 @@ fn v7_transparent_transaction_object() {
         vec![output(90_000)],
         None,
         V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),
@@ -168,7 +167,6 @@ fn v7_coinbase_transaction_object() {
         vec![output(550_004_000)],
         None,
         V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(-550_004_000),
                 coinbase: amount(549_994_000),
@@ -213,7 +211,6 @@ fn v7_shielded_transaction_object() {
         Vec::new(),
         Some(ironwood),
         V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 fee: amount(-15_000),
                 ..ValueDeltas::default()
@@ -263,7 +260,6 @@ fn v7_opaque_payload_transaction_object() {
         Vec::new(),
         Some(ironwood),
         V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 fee: amount(-15_000),
                 ..ValueDeltas::default()
@@ -274,7 +270,7 @@ fn v7_opaque_payload_transaction_object() {
             pq_outputs: Vec::new(),
         },
     );
-    if let Transaction::V7 {
+    if let Transaction::V7Standard {
         network_upgrade, ..
     } = Arc::make_mut(&mut tx)
     {
@@ -363,7 +359,7 @@ fn v7_ironwood_distinguishes_zero_and_absent_opaque_payloads() {
             Some(bundle),
             V7Fields::default(),
         );
-        if let Transaction::V7 {
+        if let Transaction::V7Standard {
             network_upgrade, ..
         } = Arc::make_mut(&mut tx)
         {
@@ -406,7 +402,6 @@ fn v7_pq_transaction_object() {
         vec![output(40_000), output(30_000)],
         None,
         V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),
@@ -474,7 +469,6 @@ fn shared_pq_inputs_show_the_shared_variant() {
         Vec::new(),
         None,
         V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),

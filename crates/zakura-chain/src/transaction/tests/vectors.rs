@@ -306,7 +306,7 @@ fn decoded_transactions_stay_within_their_retained_memory_bound() {
         sapling_shielded_data: None,
         orchard_shielded_data: None,
     };
-    let v7 = |outputs| Transaction::V7 {
+    let v7 = |outputs| Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: block::Height(0),
@@ -2042,7 +2042,9 @@ fn binding_signatures() {
                                 .expect("verification passes");
                         }
                     }
-                    Transaction::V7 { .. } => unreachable!("the test vectors have no v7 blocks"),
+                    Transaction::V7Standard { .. } | Transaction::V7Recovery(_) => {
+                        unreachable!("the test vectors have no v7 blocks")
+                    }
                 }
             }
         }

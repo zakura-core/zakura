@@ -196,7 +196,7 @@ fn v7_transaction(
     outputs: Vec<transparent::Output>,
     v7_fields: V7Fields,
 ) -> Transaction {
-    Transaction::V7 {
+    Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: height,
@@ -219,7 +219,6 @@ fn v7_coinbase(height: Height) -> Transaction {
         Vec::new(),
         vec![transparent::Output::new(value, address_script(1, 9))],
         V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: -value,
                 coinbase: value.constrain().unwrap(),
@@ -261,7 +260,7 @@ fn v7_shielded(template: &Transaction, height: Height) -> Transaction {
         panic!("the mixed fixture's shielded transaction is V5");
     };
     let mut transaction = v7_transaction(height, Vec::new(), Vec::new(), V7Fields::default());
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         sapling_shielded_data: sapling,
         orchard_shielded_data: orchard,
         ..

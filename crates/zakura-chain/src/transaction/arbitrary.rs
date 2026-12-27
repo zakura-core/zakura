@@ -260,7 +260,7 @@ impl Transaction {
                     } else {
                         NetworkUpgrade::Nu8
                     };
-                    Transaction::V7 {
+                    Transaction::V7Standard {
                         network_upgrade,
                         lock_time,
                         expiry_height,
@@ -1027,7 +1027,6 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
     (any::<[Amount<NegativeAllowed>; 4]>(), option::of(coinbase))
         .prop_map(
             |([transparent, coinbase_delta, fee, nsm], coinbase)| v7::V7Fields {
-                recovery: None,
                 value_deltas: v7::ValueDeltas {
                     transparent,
                     coinbase: coinbase_delta,
@@ -1117,7 +1116,7 @@ pub fn transaction_to_fake_v5(
         },
         v5 @ V5 { .. } => v5.clone(),
         v6 @ V6 { .. } => v6.clone(),
-        v7 @ V7 { .. } => v7.clone(),
+        v7 @ (V7Standard { .. } | V7Recovery(_)) => v7.clone(),
     }
 }
 
@@ -1202,7 +1201,9 @@ pub fn v5_transactions<'b>(
         | Transaction::V3 { .. }
         | Transaction::V4 { .. } => None,
         ref tx @ Transaction::V5 { .. } => Some(tx.clone()),
-        ref tx @ Transaction::V6 { .. } | ref tx @ Transaction::V7 { .. } => Some(tx.clone()),
+        ref tx @ Transaction::V6 { .. }
+        | ref tx @ Transaction::V7Standard { .. }
+        | ref tx @ Transaction::V7Recovery(_) => Some(tx.clone()),
     })
 }
 

@@ -41,7 +41,9 @@ impl FakeChainHelper for Arc<Block> {
             Transaction::V4 { inputs, .. } => &mut inputs[0],
             Transaction::V5 { inputs, .. } => &mut inputs[0],
             Transaction::V6 { inputs, .. } => &mut inputs[0],
-            Transaction::V7 { .. } => unreachable!("test blocks are pre-v7"),
+            Transaction::V7Standard { .. } | Transaction::V7Recovery(_) => {
+                unreachable!("test blocks are pre-v7")
+            }
         };
 
         match input {

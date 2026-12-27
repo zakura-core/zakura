@@ -102,6 +102,17 @@ fn forks_with(activation: Option<Height>, trees: HardcodedRecoveryTrees) -> Fork
     Forks::on_network(&network_with(activation, trees), blocks)
 }
 
+/// The recovery trees can be configured on a chain that has not reached NU9.
+#[test]
+fn a_recovery_envelope_waits_for_nu9_even_with_an_active_tree() {
+    let _guard = zakura_test::init();
+    let forks = forks_with(Some(after_base(1)), HardcodedRecoveryTrees::NONE);
+    assert_eq!(
+        check_payment(&forks.state.db, None, &ironwood_payment()),
+        Err(RecoverySpendError::NotActive)
+    );
+}
+
 /// A chain of five blocks with Ironwood notes on top of a finalized chain that has none.
 struct IronwoodChain {
     forks: Forks,
@@ -1422,7 +1433,14 @@ fn ironwood_payment_from(root: Node<Ironwood>) -> Arc<Transaction> {
 #[test]
 fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
     let _init_guard = zakura_test::init();
-    let mut chain = IronwoodChain::new(after_base(1));
+    let blocks = &chain_past_recovery_activation().blocks[..=index(BASE)];
+    // The five blocks that fund the tree precede NU9. The next block permits payments.
+    let network = super::recovery_tree_build::network_with_nu9(
+        Some(after_base(1)),
+        HardcodedRecoveryTrees::NONE,
+        Some(after_base(6)),
+    );
+    let mut chain = IronwoodChain::on(Forks::on_network(&network, blocks));
     // The mempool asks this about the next block of the best chain.
     let check = |forks: &Forks, payment: &Transaction| {
         check_payment(&forks.state.db, forks.non_finalized.best_chain(), payment)

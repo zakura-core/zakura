@@ -32,7 +32,7 @@ pub(super) fn utxos_of(coins: &[PqOutput]) -> HashMap<OutPoint, Utxo> {
 
 /// Returns the v7 fields that a test is about to change.
 pub(super) fn v7_fields_mut(transaction: &mut Transaction) -> &mut V7Fields {
-    let Transaction::V7 { v7_fields, .. } = transaction else {
+    let Transaction::V7Standard { v7_fields, .. } = transaction else {
         unreachable!("the fixtures are v7")
     };
     v7_fields

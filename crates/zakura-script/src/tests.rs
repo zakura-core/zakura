@@ -354,7 +354,7 @@ fn build_and_verify_zip244_p2pkh(
                 sapling_shielded_data,
                 orchard_shielded_data,
             },
-        ) => Transaction::V7 {
+        ) => Transaction::V7Standard {
             network_upgrade,
             lock_time,
             expiry_height,
@@ -365,7 +365,6 @@ fn build_and_verify_zip244_p2pkh(
             ironwood_shielded_data: None,
             // The input spends 1 ZEC and the output pays 0.9 ZEC.
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 1000_0000.try_into().expect("valid amount"),
                     fee: (-1000_0000).try_into().expect("valid amount"),
@@ -2063,7 +2062,7 @@ fn verify_spend(
             ironwood_shielded_data: None,
         }
     } else {
-        Transaction::V7 {
+        Transaction::V7Standard {
             network_upgrade: nu,
             lock_time: LockTime::unlocked(),
             expiry_height: block::Height(0),
@@ -2073,7 +2072,6 @@ fn verify_spend(
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 1000_0000.try_into().expect("valid amount"),
                     fee: (-1000_0000).try_into().expect("valid amount"),
@@ -2177,7 +2175,7 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
             commitment: [commitment; 32],
         },
     };
-    let spend = |unlock_script: &[u8]| Transaction::V7 {
+    let spend = |unlock_script: &[u8]| Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: block::Height(0),
@@ -2198,7 +2196,6 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
         ironwood_shielded_data: None,
         // The inputs spend 1 ZEC and 5,000 zatoshis, and the output pays 0.9 ZEC.
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 1000_5000.try_into().expect("valid amount"),
                 fee: (-1000_5000).try_into().expect("valid amount"),
@@ -2367,7 +2364,7 @@ mod pq_conformance {
                 commitment,
             },
         };
-        let tx = Transaction::V7 {
+        let tx = Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time,
             expiry_height: Height(100),
@@ -2380,7 +2377,6 @@ mod pq_conformance {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 1_000.try_into().unwrap(),
                     fee: (-1_000).try_into().unwrap(),
@@ -2419,7 +2415,7 @@ mod pq_conformance {
         network: &Network,
     ) -> Result<(), Error> {
         let (mut tx, coin, _) = base_tx(commitment, lock_time, sequence);
-        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
             unreachable!()
         };
         v7_fields.pq_inputs[0].unlock_script = Script::new(unlock_script);

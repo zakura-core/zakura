@@ -6,7 +6,7 @@ use super::{fields::ValueDeltas, registry::BundleKind, V7Ref};
 
 /// Every value pool delta of a v7 transaction, zero for an absent entry.
 ///
-/// A [`super::super::Transaction::V7`] keeps the Sapling, Orchard, and Ironwood deltas as
+/// A [`super::super::Transaction::V7Standard`] keeps the Sapling, Orchard, and Ironwood deltas as
 /// those bundles' value balances, and the others in [`ValueDeltas`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolDeltas {
@@ -44,15 +44,6 @@ impl PoolDeltas {
 impl V7Ref<'_> {
     /// Returns every value pool delta of the transaction.
     pub(super) fn pool_deltas(&self) -> PoolDeltas {
-        if let Some(r) = &self.fields.recovery {
-            let [sapling, orchard, ironwood] = r.balances;
-            return PoolDeltas {
-                unbundled: self.fields.value_deltas,
-                sapling,
-                orchard,
-                ironwood,
-            };
-        }
         let balance = |bundle: Option<&crate::orchard::ShieldedData>| {
             bundle.map_or(Amount::zero(), |bundle| bundle.value_balance)
         };

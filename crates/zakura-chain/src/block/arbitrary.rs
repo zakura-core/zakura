@@ -563,6 +563,7 @@ where
     // vector in `zakura-chain`.
     if transaction.is_coinbase() {
         match &mut transaction {
+            Transaction::V7Recovery(_) => unreachable!("recovery cannot be coinbase"),
             Transaction::V4 {
                 sapling_shielded_data,
                 ..
@@ -575,7 +576,7 @@ where
                 sapling_shielded_data,
                 ..
             }
-            | Transaction::V7 {
+            | Transaction::V7Standard {
                 sapling_shielded_data,
                 ..
             } => *sapling_shielded_data = None,

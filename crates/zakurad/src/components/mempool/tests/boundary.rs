@@ -1639,13 +1639,18 @@ fn distinct(count: usize) -> Vec<VerifiedUnminedTx> {
             let mut transaction = Transaction::clone(template.transaction.transaction());
             let height = Height(u32::try_from(n + 1).expect("few transactions"));
             match &mut transaction {
+                Transaction::V7Recovery(_) => {
+                    unreachable!("the sample transaction has a lock time")
+                }
                 Transaction::V1 { lock_time, .. }
                 | Transaction::V2 { lock_time, .. }
                 | Transaction::V3 { lock_time, .. }
                 | Transaction::V4 { lock_time, .. }
                 | Transaction::V5 { lock_time, .. }
                 | Transaction::V6 { lock_time, .. }
-                | Transaction::V7 { lock_time, .. } => *lock_time = LockTime::Height(height),
+                | Transaction::V7Standard { lock_time, .. } => {
+                    *lock_time = LockTime::Height(height)
+                }
             }
             VerifiedUnminedTx {
                 transaction: UnminedTx::from(transaction),

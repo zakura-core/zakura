@@ -631,7 +631,7 @@ fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
         parameters: PqParameters::Bonsai,
         commitment: [0; 32],
     };
-    let transaction = Transaction::V7 {
+    let transaction = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -641,7 +641,6 @@ fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas::default(),
             coinbase: None,
             pq_inputs: vec![PqInput {
@@ -725,7 +724,7 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
 
     let make_pq_spender = |expiry: u32| {
         let mut verified = base.clone();
-        verified.transaction = Transaction::V7 {
+        verified.transaction = Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(expiry),
@@ -735,7 +734,6 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas::default(),
                 coinbase: None,
                 pq_inputs: vec![PqInput {
@@ -755,7 +753,7 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
     };
 
     let mut legacy_rival = base.clone();
-    legacy_rival.transaction = Transaction::V7 {
+    legacy_rival.transaction = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(200),
@@ -880,7 +878,7 @@ fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_lookup() {
 
     let make_variant = |unlock: Vec<u8>, pq_value: i64| {
         let mut verified = base.clone();
-        verified.transaction = Transaction::V7 {
+        verified.transaction = Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(100),
@@ -893,7 +891,6 @@ fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_lookup() {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas::default(),
                 coinbase: None,
                 pq_inputs: vec![PqInput {

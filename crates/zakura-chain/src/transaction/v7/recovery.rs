@@ -1,5 +1,5 @@
 //! Parsed effects of a recovery payment. Only the Regtest verifier can authorize one.
-use super::{AuthDigest, Hash, LockTime, NetworkUpgrade, Transaction, V7Fields, ValueDeltas};
+use super::{AuthDigest, Hash, Transaction, ValueDeltas};
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::Height,
@@ -49,23 +49,19 @@ struct IronwoodPair {
 /// Data extracted only from a structurally checked Common envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovery {
-    pub(super) bytes: Vec<u8>,
-    pub(super) id: Hash,
-    pub(super) auth: AuthDigest,
+    bytes: Vec<u8>,
+    pub(crate) id: Hash,
+    pub(crate) auth: AuthDigest,
+    pub(crate) expiry_height: Height,
+    pub(crate) fee: Amount<NegativeAllowed>,
     ironwood: Vec<IronwoodPair>,
     pub(crate) balances: [Amount<NegativeAllowed>; 3],
     source: Option<RecoverySource>,
     anchor: [u8; 32],
 }
 impl Recovery {
-    pub(super) fn decode(
-        envelope: Envelope,
-        network_upgrade: NetworkUpgrade,
-        expiry_height: Height,
-    ) -> Result<Transaction, SerializationError> {
-        if network_upgrade != NetworkUpgrade::Nu9 {
-            return Err(Parse("recovery requires NU9"));
-        }
+    pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationError> {
+        let expiry_height = Height(envelope.header().expiry_height);
         let mut bytes = vec![];
         envelope
             .write(&mut bytes)
@@ -122,35 +118,34 @@ impl Recovery {
                     .ok_or(Parse("invalid recovery commitment"))?,
             });
         }
-        let recovery = Self {
+        Ok(Transaction::V7Recovery(Box::new(Self {
             bytes,
+            expiry_height,
+            fee,
             id: Hash(*id.as_ref()),
             auth: AuthDigest(auth),
             anchor,
             source,
             ironwood,
             balances,
-        };
-        Ok(Transaction::V7 {
-            network_upgrade,
-            expiry_height,
-            lock_time: LockTime::unlocked(),
-            inputs: vec![],
-            outputs: vec![],
-            sapling_shielded_data: None,
-            orchard_shielded_data: None,
-            ironwood_shielded_data: None,
-            v7_fields: Box::new(V7Fields {
-                recovery: Some(Box::new(recovery)),
-                value_deltas: ValueDeltas {
-                    fee,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        })
+        })))
     }
-    pub(super) fn memory_size(&self) -> usize {
+
+    pub(crate) fn value_pool_deltas(&self) -> Vec<(super::BundleKind, Amount<NegativeAllowed>)> {
+        let [sapling, orchard, ironwood] = self.balances;
+        super::deltas::PoolDeltas {
+            unbundled: ValueDeltas {
+                fee: self.fee,
+                ..Default::default()
+            },
+            sapling,
+            orchard,
+            ironwood,
+        }
+        .nonzero(super::IronwoodVariant::Base)
+    }
+
+    pub(crate) fn memory_size(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.bytes.capacity()
             + self.ironwood.capacity() * std::mem::size_of::<IronwoodPair>()
@@ -212,11 +207,6 @@ impl Recovery {
     /// Number of charged pairs, including padding.
     pub fn pairs(&self) -> usize {
         self.ironwood.len()
-    }
-    /// Reject in-memory changes to any field outside the signed envelope.
-    pub fn matches(&self, tx: &Transaction) -> bool {
-        use crate::serialization::ZcashDeserialize;
-        Transaction::zcash_deserialize(self.bytes.as_slice()).is_ok_and(|decoded| &decoded == tx)
     }
     /// Verify the transaction context and all proofs. The caller separately checks chain state.
     pub fn verify(&self, network: &Network, height: Height) -> bool {
@@ -287,11 +277,18 @@ impl Recovery {
     }
 }
 
+#[cfg(any(test, feature = "proptest-impl"))]
+impl serde::Serialize for Recovery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.as_bytes())
+    }
+}
+
 impl Transaction {
     /// The recovery envelope if this is an experimental v7 payment.
     pub fn recovery(&self) -> Option<&Recovery> {
         match self {
-            Self::V7 { v7_fields, .. } => v7_fields.recovery.as_deref(),
+            Self::V7Recovery(recovery) => Some(recovery),
             _ => None,
         }
     }
@@ -305,6 +302,22 @@ mod tests {
         serialization::ZcashDeserialize,
         transaction::zip317,
     };
+
+    #[test]
+    fn a_recovery_envelope_cannot_be_retagged_as_nu8() {
+        use crate::parameters::NetworkUpgrade;
+
+        let mut bytes = include_bytes!("tests/ironwood-joinsplit-2x2.bin").to_vec();
+        let mut tx = Transaction::zcash_deserialize(bytes.as_slice()).unwrap();
+        assert!(tx.update_network_upgrade(NetworkUpgrade::Nu8).is_err());
+        assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu9));
+        let nu8 = u32::from(NetworkUpgrade::Nu8.branch_id().unwrap());
+        bytes[8..12].copy_from_slice(&nu8.to_le_bytes());
+        assert!(matches!(
+            Transaction::zcash_deserialize(bytes.as_slice()),
+            Err(Parse("recovery requires NU9"))
+        ));
+    }
 
     #[test]
     fn payments_and_transfers_preserve_wire_pairs_and_charge_for_each_proof() {
@@ -335,6 +348,20 @@ mod tests {
             ),
         ] {
             let tx = Transaction::zcash_deserialize(bytes).unwrap();
+            assert!(matches!(tx, Transaction::V7Recovery(_)));
+            assert!(tx.v7_fields().is_none());
+            assert_eq!(tx.version(), 7);
+            assert_eq!(
+                tx.network_upgrade(),
+                Some(crate::parameters::NetworkUpgrade::Nu9)
+            );
+            assert_eq!(tx.txid_and_auth_digest(), (tx.hash(), tx.auth_digest()));
+            assert_eq!(tx.auth_digest(), Some(tx.recovery().unwrap().auth));
+            assert_eq!(
+                crate::serialization::ZcashSerialize::zcash_serialize_to_vec(&tx).unwrap(),
+                bytes
+            );
+            assert_eq!(i64::from(tx.v7_fee_delta().unwrap()), -(fee as i64));
             let recovery = tx.recovery().unwrap();
             assert_eq!(zip317::conventional_actions(&tx), actions);
             assert_eq!(u64::from(zip317::conventional_fee(&tx)), fee);

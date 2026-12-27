@@ -4,7 +4,7 @@
 //! checks here are the part that depends on the chain: that the root is one that the proof can use,
 //! and that the notes are unspent. A tree without notes has no root, so no anchor matches it.
 //!
-//! No transaction can carry a recovery proof yet, so no block or transaction verifier calls this.
+//! Mempool and block validation check recovery envelopes against their selected parent.
 
 use std::{collections::HashSet, hash::Hash, sync::Arc};
 
@@ -258,6 +258,11 @@ pub(crate) fn transaction(
         return Ok(());
     };
     let chain = chain.filter(|c| !c.is_empty());
+    // The selected parent can change after mempool verification, including across NU9.
+    let next = tip_height(chain, db).and_then(|tip| tip.next().ok());
+    if !next.is_some_and(|height| db.network().recovery_active(height)) {
+        return Err(RecoverySpendError::NotActive);
+    }
     if let Some(source) = r.source() {
         use zakura_chain::transaction::v7::RecoverySource;
         let source = match source {

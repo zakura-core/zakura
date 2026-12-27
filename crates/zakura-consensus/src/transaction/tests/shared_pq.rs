@@ -64,7 +64,7 @@ impl SharedSpend {
             })
             .collect();
         pq_inputs[0].unlock_script = Script::new(&push(&body.0));
-        let transaction = Transaction::V7 {
+        let transaction = Transaction::V7Standard {
             network_upgrade,
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -74,7 +74,6 @@ impl SharedSpend {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: fee.try_into().unwrap(),
                     fee: (-fee).try_into().unwrap(),

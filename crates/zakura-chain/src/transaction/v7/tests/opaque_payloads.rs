@@ -1,5 +1,172 @@
-//! Historical NU9 action payloads. Their original digest values remain available for replay.
-use super::{decode, opaque_payload_vectors::TEST_VECTORS, Envelope};
+//! The opaque payload variant of the Ironwood bundle, `(bundleType 4, bundleVariant 2)`: its
+//! encoding, digests and signature digests, as this node computes them.
+//!
+//! Its effecting data appends one 1,600-byte payload per Action. Apart from
+//! [`common_agrees_with_the_opaque_payloads_digest_known_answers`], these tests use only this
+//! node's decoder, encoder, digests and signature digests.
+
+use std::sync::Arc;
+
+use proptest::prelude::*;
+
+use crate::{
+    orchard::{self, OpaquePayloadError, OpaquePayloads, OPAQUE_PAYLOAD_LEN},
+    parameters::NetworkUpgrade,
+    primitives::Halo2Proof,
+    serialization::{SerializationError, ZcashSerialize},
+    transaction::{
+        arbitrary::fake_v6_with_orchard_and_ironwood_actions,
+        txid::TxIdBuilder,
+        zip244::{finalize_node_hash, hash_amounts, hash_scriptpubkeys, hasher},
+        Transaction,
+    },
+    transparent,
+};
+
+use super::{
+    super::{
+        digest::{ironwood_opaque_payload_hash, ironwood_opaque_payloads_digest},
+        registry::{BundleKind, IronwoodVariant},
+        ShieldedBundle, V7Ref, V7SighashCache,
+    },
+    common_read, decode, encode, previous_output,
+    vectors::{TestVector, TEST_VECTORS},
+    Envelope,
+};
+
+/// The Ironwood bundle type.
+const IRONWOOD: u64 = 4;
+
+/// The first known-answer vector with an Ironwood bundle, which is not a coinbase
+/// transaction.
+fn ironwood_vector() -> &'static TestVector {
+    TEST_VECTORS
+        .iter()
+        .find(|vector| {
+            let envelope = Envelope::parse(&hex::decode(vector.tx).expect("vectors are hex"));
+            envelope.effects.iter().any(|(t, _, _)| *t == IRONWOOD)
+                && envelope.effects.iter().all(|(t, _, _)| *t != 1)
+        })
+        .expect("a non-coinbase vector has an Ironwood bundle")
+}
+
+/// The outputs that the transparent inputs of `vector` spend.
+fn previous_outputs(vector: &TestVector) -> Vec<transparent::Output> {
+    vector
+        .amounts
+        .iter()
+        .zip(vector.script_pubkeys)
+        .map(|(value, script)| previous_output(*value, &hex::decode(script).expect("hex")))
+        .collect()
+}
+
+fn ironwood_mut(tx: &mut Transaction) -> &mut orchard::ShieldedData {
+    match tx {
+        Transaction::V7Standard {
+            ironwood_shielded_data: Some(ironwood),
+            ..
+        } => ironwood,
+        _ => unreachable!("the test transaction has a v7 Ironwood bundle"),
+    }
+}
+
+/// `count` opaque payloads of `len` bytes each, distinct when nonempty.
+fn sample_payloads(len: usize, count: usize) -> OpaquePayloads {
+    OpaquePayloads::from_payloads((0..count).map(|seed| {
+        (0..len)
+            .map(|i| u8::try_from((i + 7 * seed) % 256).expect("reduced modulo 256"))
+            .collect::<Vec<u8>>()
+    }))
+    .expect("the tests use at least one payload of a valid length")
+}
+
+/// The Ironwood vector transaction with `actions` actions, each a copy of its first
+/// action, and a proof of the canonical size for them. With `payload_len`, each action has
+/// an opaque payload of that many bytes; without it, the bundle is variant 0.
+fn transaction(actions: usize, payload_len: Option<usize>) -> Transaction {
+    let mut tx = decode(&hex::decode(ironwood_vector().tx).expect("hex")).expect("vectors decode");
+    let ironwood = ironwood_mut(&mut tx);
+    let action = ironwood.actions.first().clone();
+    ironwood.actions = vec![action; actions]
+        .try_into()
+        .expect("the tests use at least one action");
+    let proof_size = orchard::shielded_data::expected_proof_size(actions);
+    ironwood.proof = Halo2Proof(vec![0; proof_size]);
+    if let Some(len) = payload_len {
+        set_payloads(ironwood, sample_payloads(len, actions));
+    }
+    tx
+}
+
+/// Gives `bundle` the opaque payloads `opaque_payloads`, one per action.
+fn set_payloads(bundle: &mut orchard::ShieldedData, opaque_payloads: OpaquePayloads) {
+    *bundle = bundle
+        .clone()
+        .with_opaque_payloads(opaque_payloads)
+        .expect("the tests give one payload per action");
+}
+
+/// The Ironwood entries of the three maps of `bytes`, as `(map, variant, payload)`; the
+/// delta has no payload.
+fn ironwood_entries(bytes: &[u8]) -> Vec<(&'static str, u64, Vec<u8>)> {
+    let envelope = Envelope::parse(bytes);
+    let deltas = envelope
+        .deltas
+        .iter()
+        .filter(|(t, _, _)| *t == IRONWOOD)
+        .map(|(_, v, _)| ("delta", *v, Vec::new()));
+    let effects = envelope
+        .effects
+        .iter()
+        .filter(|(t, _, _)| *t == IRONWOOD)
+        .map(|(_, v, p)| ("effect", *v, p.clone()));
+    let auths = envelope
+        .auths
+        .iter()
+        .filter(|(t, _, _)| *t == IRONWOOD)
+        .map(|(_, v, p)| ("auth", *v, p.clone()));
+    deltas.chain(effects).chain(auths).collect()
+}
+
+/// The opaque payloads part of the effecting data of `tx`'s Ironwood bundle, built by hand: the
+/// payloads follow one another directly.
+fn opaque_payload_encoding(tx: &Transaction) -> Vec<u8> {
+    let opaque_payloads = tx
+        .ironwood_shielded_data()
+        .and_then(orchard::ShieldedData::opaque_payloads)
+        .expect("the bundle has opaque payloads");
+    let mut bytes = Vec::new();
+    for payload in opaque_payloads.payloads() {
+        bytes.extend_from_slice(payload);
+    }
+    bytes
+}
+
+#[track_caller]
+fn assert_round_trips(actions: usize, payload_len: usize) {
+    let tx = transaction(actions, Some(payload_len));
+    let bytes = encode(&tx);
+    let case = format!("{actions} payloads of {payload_len} bytes");
+    assert_eq!(decode(&bytes).expect("the encoding decodes"), tx, "{case}");
+    assert_eq!(tx.zcash_serialized_size(), bytes.len(), "{case}");
+
+    // Every Ironwood entry names variant 2. The effecting data is variant 0's followed by
+    // the payloads, and the authorizing data is variant 0's.
+    let base = encode(&transaction(actions, None));
+    let base_entries = ironwood_entries(&base);
+    let entries = ironwood_entries(&bytes);
+    assert_eq!(entries.len(), base_entries.len());
+    for ((map, variant, payload), (base_map, base_variant, base_payload)) in
+        entries.iter().zip(&base_entries)
+    {
+        assert_eq!((map, *variant, *base_variant), (base_map, 2, 0));
+        let expected = match *map {
+            "effect" => [base_payload.clone(), opaque_payload_encoding(&tx)].concat(),
+            _ => base_payload.clone(),
+        };
+        assert_eq!(payload, &expected, "{map} of {case}");
+    }
+}
 
 #[test]
 fn retired_ironwood_actions_are_rejected() {
@@ -67,6 +234,36 @@ fn historical_payload_digest_known_answers() {
         "3e3aeb819e5e96c1140f1490d52aa82e04bb388ec2158af3dfe540d8c5de944e"
     );
     for (payloads, expected) in opaque_payloads_known_answers() {
+        let opaque_payloads =
+            OpaquePayloads::from_payloads(&payloads).expect("the known answers are valid");
+        let digest = ironwood_opaque_payloads_digest(&opaque_payloads);
+        assert_eq!(digest, independent_opaque_payloads_digest(&payloads));
+        assert_eq!(hex::encode(digest), expected);
+    }
+}
+
+/// `zcash_primitives` gives a NU9 transaction whose Ironwood bundle has the payloads of
+/// each known answer the specified Ironwood effects digest around that answer, and the
+/// same transaction identifier and authorizing data commitment as this node.
+#[test]
+fn common_agrees_with_the_opaque_payloads_digest_known_answers() {
+    let _init_guard = zakura_test::init();
+    for (payloads, expected) in opaque_payloads_known_answers() {
+        let mut tx = transaction(payloads.len(), None);
+        set_payloads(
+            ironwood_mut(&mut tx),
+            OpaquePayloads::from_payloads(&payloads).expect("the known answers are valid"),
+        );
+        let Transaction::V7Standard {
+            network_upgrade, ..
+        } = &mut tx
+        else {
+            unreachable!("the test transaction is v7");
+        };
+        *network_upgrade = NetworkUpgrade::Nu9;
+
+        let common = common_read(&encode(&tx)).expect("zcash_primitives decodes (4, 2) in NU9");
+        assert_eq!(*common.txid().as_ref(), tx.hash().0);
         assert_eq!(
             common.auth_commitment().as_bytes(),
             tx.auth_digest().expect("v7").0
@@ -292,7 +489,7 @@ fn assert_unencodable(tx: &Transaction, case: &str) {
             "{case}: signature digests"
         );
     }
-    if matches!(tx, Transaction::V7 { .. }) {
+    if matches!(tx, Transaction::V7Standard { .. }) {
         let previous = previous_outputs(ironwood_vector());
         assert!(
             V7SighashCache::new(tx, &previous, &[]).is_none(),
@@ -341,7 +538,7 @@ fn only_the_v7_ironwood_bundle_carries_opaque_payloads() {
 
     // A v7 Orchard bundle cannot carry them.
     let mut tx = transaction(1, None);
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         orchard_shielded_data: Some(orchard),
         ..
     } = &mut tx
@@ -405,4 +602,164 @@ fn opaque_payloads_count_toward_attributed_memory() {
             expected
         );
     }
+}
+
+/// The `Debug` output of opaque payloads shows their length, their count and the first
+/// bytes only.
+#[test]
+fn opaque_payloads_debug_output_is_short() {
+    let payload: Vec<u8> = (0..=255).cycle().take(OPAQUE_PAYLOAD_LEN).collect();
+    let opaque_payloads =
+        OpaquePayloads::from_payloads([&payload, &payload, &payload]).expect("fits");
+    assert_eq!(
+        format!("{opaque_payloads:?}"),
+        r#"OpaquePayloads { payload_len: 1600, payload_count: 3, prefix: "0001020304050607" }"#
+    );
+}
+
+/// The checked constructor and deserialization refuse no payloads, payloads
+/// above the maximum and payloads of different lengths.
+#[test]
+fn opaque_payloads_are_checked() {
+    let _init_guard = zakura_test::init();
+    let opaque_payloads = sample_payloads(OPAQUE_PAYLOAD_LEN, 2);
+    assert_eq!(opaque_payloads.payload_count(), 2);
+    for (payloads, expected) in [
+        (vec![], OpaquePayloadError::NoPayloads),
+        (
+            vec![vec![]],
+            OpaquePayloadError::WrongLength { index: 0, len: 0 },
+        ),
+        (
+            vec![vec![0; 1600], vec![0; 1599]],
+            OpaquePayloadError::WrongLength {
+                index: 1,
+                len: 1599,
+            },
+        ),
+        (
+            vec![vec![0; 1601]],
+            OpaquePayloadError::WrongLength {
+                index: 0,
+                len: 1601,
+            },
+        ),
+    ] {
+        assert_eq!(
+            OpaquePayloads::from_payloads(&payloads),
+            Err(expected),
+            "{payloads:?}"
+        );
+        let json = serde_json::to_string(&payloads).expect("a list of byte lists");
+        assert!(
+            serde_json::from_str::<OpaquePayloads>(&json).is_err(),
+            "{payloads:?}"
+        );
+    }
+    let json = serde_json::to_string(&opaque_payloads).expect("payloads serialize");
+    assert_eq!(
+        serde_json::from_str::<OpaquePayloads>(&json).expect("valid payloads deserialize"),
+        opaque_payloads
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Every generated transaction with opaque payloads round trips through this node's
+    /// encoding, its digests do not depend on how it was built, and zcash_primitives
+    /// reads the same bytes with the same transaction ID and authorizing data digest.
+    #[test]
+    fn opaque_payload_variant_round_trips(tx in Transaction::v7_ironwood_opaque_payloads_strategy()) {
+        let _init_guard = zakura_test::init();
+        let ironwood = tx.ironwood_shielded_data().expect("the strategy adds an Ironwood bundle");
+        let opaque_payloads = ironwood.opaque_payloads().expect("the strategy adds opaque payloads");
+        prop_assert_eq!(opaque_payloads.payload_count(), ironwood.actions.len());
+        prop_assert!(opaque_payloads.payloads().all(|payload| payload.len() == OPAQUE_PAYLOAD_LEN));
+        let bytes = encode(&tx);
+        let decoded = decode(&bytes).expect("generated transactions decode");
+        prop_assert_eq!(&decoded, &tx);
+        prop_assert_eq!(decoded.hash(), tx.hash());
+        prop_assert_eq!(decoded.auth_digest(), tx.auth_digest());
+        prop_assert!(ironwood_entries(&bytes).iter().all(|(_, variant, _)| *variant == 2));
+
+        let common = common_read(&bytes).expect("zcash_primitives decodes the encoding");
+        prop_assert_eq!(*common.txid().as_ref(), tx.hash().0);
+        let common_auth = <[u8; 32]>::try_from(common.auth_commitment().as_bytes())
+            .expect("the commitment is 32 bytes");
+        prop_assert_eq!(common_auth, tx.auth_digest().expect("v7 has an auth digest").0);
+    }
+}
+
+/// Deserializing a bundle checks its opaque payload count as
+/// [`orchard::ShieldedData::with_opaque_payloads`] does, so a bundle with too many or too few
+/// payloads never reaches the encoder or the digests.
+#[test]
+fn deserialized_opaque_payloads_match_the_actions() {
+    let tx = transaction(3, Some(1600));
+    let Transaction::V7Standard {
+        ironwood_shielded_data: Some(bundle),
+        ..
+    } = &tx
+    else {
+        unreachable!("the test transaction has a v7 Ironwood bundle")
+    };
+    let json = serde_json::to_value(bundle).expect("a bundle serializes to JSON");
+    let decoded: orchard::ShieldedData =
+        serde_json::from_value(json.clone()).expect("a bundle with a payload per action decodes");
+    assert_eq!(&decoded, &**bundle);
+
+    let mut base_tx = transaction(3, None);
+    let base = ironwood_mut(&mut base_tx).clone();
+    let base_json = serde_json::to_value(&base).expect("a bundle serializes to JSON");
+    assert!(base_json.get("opaque_payloads").is_none());
+    assert_eq!(
+        serde_json::from_value::<orchard::ShieldedData>(base_json).expect("variant 0 decodes"),
+        base,
+    );
+
+    for change in [-1, 1] {
+        let mut json = json.clone();
+        let payloads = json["opaque_payloads"]
+            .as_array_mut()
+            .expect("the opaque payloads serialize as a sequence");
+        if change < 0 {
+            payloads.pop();
+        } else {
+            payloads.push(payloads[0].clone());
+        }
+        let error = serde_json::from_value::<orchard::ShieldedData>(json)
+            .expect_err("a bundle with a different number of payloads is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("3 actions needs 3 opaque payloads"),
+            "{error}"
+        );
+    }
+
+    // A payload of another length is refused too.
+    let mut json = json.clone();
+    json["opaque_payloads"][1]
+        .as_array_mut()
+        .expect("a payload serializes as a sequence of bytes")
+        .pop();
+    let error = serde_json::from_value::<orchard::ShieldedData>(json)
+        .expect_err("payloads of different lengths are refused");
+    assert!(error.to_string().contains("payload 1 has 1599"), "{error}");
+}
+
+/// Common built this transaction and verified its signatures and proof in
+/// signed_opaque_payload_transaction_verifies_as_a_full_node_checks_it.
+/// The ZIP 248 Python oracle computed the expected transaction ID.
+#[test]
+fn signed_ironwood_payment_matches_common_and_wallet() {
+    let bytes = hex::decode(include_str!("signed_ironwood.hex").trim()).unwrap();
+    let tx = decode(&bytes).unwrap();
+    assert_eq!(encode(&tx), bytes);
+    assert_eq!(*common_read(&bytes).unwrap().txid().as_ref(), tx.hash().0);
+    assert_eq!(
+        hex::encode(tx.hash().0),
+        "9864a0ceb58578ebea7bfb5d8134146df3c32fb7b2b1b7a8c25dc55a5500eb73"
+    );
 }

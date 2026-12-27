@@ -512,7 +512,7 @@ pub(crate) fn v7_transfer(
     outputs: Vec<Output>,
     deltas: ValueDeltas,
 ) -> Transaction {
-    Transaction::V7 {
+    Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -529,7 +529,6 @@ pub(crate) fn v7_transfer(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(zakura_chain::transaction::v7::V7Fields {
-            recovery: None,
             value_deltas: deltas,
             coinbase: None,
             pq_inputs: Vec::new(),
@@ -547,7 +546,7 @@ pub(crate) fn with_unlock_script(
     index: usize,
     unlock_script: Script,
 ) -> Transaction {
-    let Transaction::V7 { inputs, .. } = &mut tx else {
+    let Transaction::V7Standard { inputs, .. } = &mut tx else {
         unreachable!("the test transactions are v7")
     };
     let Input::PrevOut {

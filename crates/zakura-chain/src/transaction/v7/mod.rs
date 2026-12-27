@@ -19,6 +19,8 @@ pub mod ironwood_joinsplit;
 mod registry;
 mod rules;
 mod sighash;
+#[cfg(feature = "ironwood-joinsplit")]
+mod verification_key;
 
 #[cfg(test)]
 mod tests;

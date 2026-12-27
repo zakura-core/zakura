@@ -2219,6 +2219,7 @@ dependencies = [
  "zakura-orchard",
  "zakura-primitives",
  "zakura-protocol",
+ "zakura-recovery-primitives",
  "zakura-reddsa",
  "zakura-redjubjub",
  "zakura-sapling-crypto",
@@ -2413,6 +2414,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5a15750fc8a5c391bc6e119d94845bdc6151461fb9834857192bd925c0fc20b"
 dependencies = [
  "blake2b_simd",
+ "blake2s_simd",
  "corez",
  "getset",
  "hex",
@@ -2425,8 +2427,10 @@ dependencies = [
  "subtle",
  "tracing",
  "zakura-hinoki",
+ "zakura-jubjub",
  "zakura-note-encryption",
  "zakura-orchard-legacy",
+ "zakura-sapling-crypto",
  "zakura-sensei",
  "zcash_spec",
  "zeroize",
@@ -2543,6 +2547,16 @@ dependencies = [
  "tracing",
  "zakura-rt",
  "zeroize",
+]
+
+[[package]]
+name = "zakura-recovery-primitives"
+version = "8.0.0-alpha.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f8fce2283dba1497dffa6c5de37ac3f86722925e7735de58541caeb159804c"
+dependencies = [
+ "blake2s_simd",
+ "thiserror",
 ]
 
 [[package]]

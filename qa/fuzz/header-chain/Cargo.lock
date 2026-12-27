@@ -2242,6 +2242,7 @@ dependencies = [
  "zakura-orchard",
  "zakura-primitives",
  "zakura-protocol",
+ "zakura-recovery-primitives",
  "zakura-reddsa",
  "zakura-redjubjub",
  "zakura-sapling-crypto",
@@ -2570,6 +2571,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zakura-recovery-primitives"
+version = "8.0.0-alpha.9"
+source = "git+https://github.com/zakura-core/common.git?rev=797ac95595adf0aac9353f146a2a7053f5f610c6#797ac95595adf0aac9353f146a2a7053f5f610c6"
+dependencies = [
+ "blake2s_simd",
+ "thiserror",
+]
+
+[[package]]
 name = "zakura-reddsa"
 version = "8.0.0-alpha.9"
 source = "git+https://github.com/zakura-core/common.git?rev=797ac95595adf0aac9353f146a2a7053f5f610c6#797ac95595adf0aac9353f146a2a7053f5f610c6"
@@ -2684,6 +2694,7 @@ dependencies = [
  "zakura-header-chain",
  "zakura-jsonl-trace",
  "zakura-node-services",
+ "zakura-recovery-primitives",
  "zakura-rocksdb",
  "zakura-sapling-crypto",
 ]

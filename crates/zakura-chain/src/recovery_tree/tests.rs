@@ -1176,3 +1176,34 @@ fn a_changed_v6_row_is_refused_or_gives_the_same_notes() {
     // The notes of all three pools are in the row, and a change to any of their bytes is refused.
     assert!(check_changed_rows(&tx) >= notes);
 }
+
+mod reference;
+#[test]
+fn common_and_node_frontiers_interoperate_at_every_prefix() {
+    fn compare<P: RecoveryPool<Leaf = [u8; LEN]>, const DEPTH: u8, const LEN: usize>() {
+        let mut tree = RecoveryTree::<P, DEPTH>::default();
+        let mut original: Option<reference::Frontier<P>> = None;
+        for leaf in numbered_leaves::<LEN>(258) {
+            tree.append(&[leaf]).unwrap();
+            let original = match &mut original {
+                Some(f) => {
+                    f.append(&leaf);
+                    f
+                }
+                None => original.insert(reference::Frontier::new(&leaf)),
+            };
+            let bytes = original.bytes();
+            assert_eq!(tree.to_bytes(), bytes);
+            tree = RecoveryTree::from_bytes(&bytes).unwrap();
+            for height in [0, 1, 4, 8, 16, DEPTH] {
+                assert_eq!(
+                    tree.last_subtree_root(height).map(Node::to_bytes),
+                    Some(original.subtree(height).to_bytes())
+                );
+            }
+        }
+    }
+    compare::<Sapling, CLOSED_POOL_DEPTH, SAPLING_LEAF_LEN>();
+    compare::<Orchard, CLOSED_POOL_DEPTH, ORCHARD_LEAF_LEN>();
+    compare::<Ironwood, IRONWOOD_DEPTH, IRONWOOD_LEAF_LEN>();
+}

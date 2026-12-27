@@ -51,6 +51,7 @@ proptest-impl = [
 bench = ["zakura-test"]
 
 [dependencies]
+zakura-recovery-primitives.workspace = true
 
 getset = { workspace = true }
 bitflags = { workspace = true }

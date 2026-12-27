@@ -2168,7 +2168,7 @@ impl Chain {
                 #[cfg(not(feature = "indexer"))]
                 let transaction_hash = ();
 
-                self.update_chain_tip_with(&(transaction.as_ref(), &transaction_hash))?;
+                self.update_chain_tip_with(&(transaction, &transaction_hash))?;
             }
 
             // add key `transaction.hash` and value `(height, tx_index)` to `tx_loc_by_hash`
@@ -2348,7 +2348,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
             #[cfg(not(feature = "indexer"))]
             let transaction_hash = &();
 
-            self.revert_chain_with(&(transaction.as_ref(), transaction_hash), position);
+            self.revert_chain_with(&(transaction, transaction_hash), position);
         }
 
         // TODO: move these to the shielded UpdateWith.revert...()?

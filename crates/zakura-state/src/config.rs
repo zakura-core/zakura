@@ -231,8 +231,8 @@ pub struct Config {
 
     /// Whether to build the post-quantum recovery trees.
     ///
-    /// Set to `false` by default. This is part of a prototype: no consensus rule uses the trees,
-    /// and their format can change. They are second Merkle trees over the notes of the shielded
+    /// Set to `false` by default. Regtest nodes that can admit recovery payments must enable
+    /// these trees. Their prototype format can change. They are second Merkle trees over the notes of the shielded
     /// pools, which would let their owners recover them if today's note commitment trees could be
     /// forged. See `docs/design/pq-recovery-trees.md`.
     ///
@@ -240,8 +240,9 @@ pub struct Config {
     /// activates. If this release has a hardcoded frontier of a tree for the network, the node starts
     /// from it and adds every later block, so it needs no blocks before it. Otherwise the tree starts
     /// when its pool activates, and the Orchard tree is only built if recovery activates. No release
-    /// has a frontier yet, and recovery can only activate on Regtest. For Sapling the node stores no
-    /// tree, because it only needs the final root, which is also hardcoded.
+    /// has a frontier yet, and recovery can only activate on Regtest. For Sapling the node uses the
+    /// pinned root or replays Regtest blocks through the last height before ordinary Sapling closes.
+    /// Replay requires archive storage.
     ///
     /// If this is set late, or was turned off for a while, the node adds some of its stored blocks to
     /// the trees with each block that it finalizes, until they have caught up. That can take days.

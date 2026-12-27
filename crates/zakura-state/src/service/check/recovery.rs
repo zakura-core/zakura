@@ -135,7 +135,7 @@ fn check_anchor_and_notes(
     Ok(())
 }
 
-/// Checks that `anchor` is the final root of the Sapling recovery tree, which is hardcoded.
+/// Checks that `anchor` is the pinned or replayed final root of the Sapling recovery tree.
 fn sapling_anchor(
     db: &ZakuraDb,
     chain: Option<&Arc<Chain>>,

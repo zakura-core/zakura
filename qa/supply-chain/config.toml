@@ -51,16 +51,43 @@ notes = "These dependencies are behind `cfg(hax)` or `cfg(valgrind_ct_test)`, wh
 [policy.zakura]
 audit-as-crates-io = false
 
+[policy."zakura-address:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-bellman:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-bls12-381:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
 [policy.zakura-chain]
 audit-as-crates-io = false
 
 [policy.zakura-consensus]
 audit-as-crates-io = false
 
+[policy."zakura-equihash:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-halo2-gadgets:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-halo2-poseidon:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-halo2-proofs:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
 [policy.zakura-header-chain]
 audit-as-crates-io = false
 
+[policy."zakura-hinoki:0.5.0@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
 [policy.zakura-jsonl-trace]
+audit-as-crates-io = false
+
+[policy."zakura-jubjub:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
 audit-as-crates-io = false
 
 [policy.zakura-mempool]
@@ -75,13 +102,43 @@ audit-as-crates-io = false
 [policy.zakura-node-services]
 audit-as-crates-io = false
 
+[policy."zakura-note-encryption:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-orchard-legacy:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-orchard:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-pairing:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-pasta-curves:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-primitives:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-protocol:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
 [policy.zakura-quic]
+audit-as-crates-io = false
+
+[policy."zakura-reddsa:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
+[policy."zakura-redjubjub:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
 audit-as-crates-io = false
 
 [policy.zakura-rpc]
 audit-as-crates-io = false
 
 [policy.zakura-rt]
+audit-as-crates-io = false
+
+[policy."zakura-sapling-crypto:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
 audit-as-crates-io = false
 
 [policy.zakura-scheduler]
@@ -93,13 +150,22 @@ audit-as-crates-io = false
 [policy.zakura-sim]
 criteria = "safe-to-run"
 
+[policy."zakura-sinsemilla:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
 [policy.zakura-state]
 audit-as-crates-io = false
 
 [policy.zakura-test]
 audit-as-crates-io = false
 
+[policy."zakura-transparent:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
+audit-as-crates-io = false
+
 [policy.zakura-utils]
+audit-as-crates-io = false
+
+[policy."zakura-zcash-script:0.0.5@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
 audit-as-crates-io = false
 
 [[exemptions.addchain]]
@@ -137,9 +203,9 @@ criteria = "safe-to-deploy"
 notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
 [[exemptions.blake2]]
-version = "0.10.6"
+version = "0.11.0"
 criteria = "safe-to-deploy"
-notes = "Bonsai 0.3.0 uses RustCrypto BLAKE2 for PQ transparent signatures. This version awaits a dedicated package review."
+notes = "The Bonsai core uses RustCrypto BLAKE2 for PQ transparent signatures. This version awaits a dedicated package review."
 
 [[exemptions.block-buffer]]
 version = "0.12.1"
@@ -515,21 +581,6 @@ version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
 notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
 
-[[exemptions.zakura-bento]]
-version = "0.1.0"
-criteria = "safe-to-deploy"
-notes = "Introduced by Common v5.0.0-rc.2; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
-[[exemptions.zakura-bento-core]]
-version = "0.1.0"
-criteria = "safe-to-deploy"
-notes = "Introduced by Common v5.0.0-rc.2; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
-[[exemptions.zakura-bento-macros]]
-version = "0.1.0"
-criteria = "safe-to-deploy"
-notes = "Introduced by Common v5.0.0-rc.2; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
 [[exemptions.zakura-bls12-381]]
 version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
@@ -615,26 +666,6 @@ version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
 notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
 
-[[exemptions.zakura-sensei]]
-version = "0.2.0-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
-
-[[exemptions.zakura-sensei-artifacts]]
-version = "0.3.0-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
-
-[[exemptions.zakura-sensei-macros]]
-version = "0.1.2-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
-
-[[exemptions.zakura-sensei-shared]]
-version = "0.3.0-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
-
 [[exemptions.zakura-sinsemilla]]
 version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
@@ -644,11 +675,6 @@ notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-versio
 version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
 notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
-
-[[exemptions.zakura-udon]]
-version = "0.4.0-rc.1"
-criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-zcash-script]]
 version = "0.0.5"
@@ -666,6 +692,11 @@ criteria = "safe-to-deploy"
 notes = "Audit hold: make_ule permits some nonzero-starting or gapped repr(u8) enums, but its generated byte validator treats every value between min and max as valid and new_from_u8 checks only the maximum before transmuting. Safe generated APIs can therefore transmute an invalid discriminant. Retain the exemption pending complete discriminant validation."
 
 [[exemptions.zpq-blake2-160]]
-version = "0.4.0"
+version = "0.5.0-alpha.2"
 criteria = "safe-to-deploy"
 notes = "Common uses this BLAKE2 version of Bonsai for PQ transparent signatures. This version awaits a dedicated package review."
+
+[[exemptions.zpq-blake2-core]]
+version = "0.1.0-alpha.1"
+criteria = "safe-to-deploy"
+notes = "Shared implementation used by standard Bonsai for PQ transparent signatures. Dedicated package review is pending."

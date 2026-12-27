@@ -22,7 +22,7 @@ use crate::{
 use super::{
     codec::{prevout_input, write_pq_output, SIGHASH_VARIANT_0},
     digest::write_bundle_id,
-    registry::{BundleKind, IronwoodVariant},
+    registry::BundleKind,
     V7Ref,
 };
 
@@ -104,7 +104,7 @@ impl V7SighashCache {
         previous_outputs: &[transparent::Output],
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Option<Self> {
-        let v7 = V7Ref::of(tx).filter(|_| tx.opaque_payloads_are_encodable())?;
+        let v7 = V7Ref::of(tx)?;
         let spent_outputs_match = previous_outputs.len() == v7.inputs.len()
             && previous_pq_outputs.len() == v7.fields.pq_inputs.len();
         let prefix = spent_outputs_match.then(|| {
@@ -134,10 +134,7 @@ impl V7SighashCache {
                 .sapling
                 .map(|b| (BundleKind::Sapling, b.spends().count())),
             orchard: v7.orchard.map(|b| (BundleKind::Orchard, b.actions.len())),
-            ironwood: v7.ironwood.map(|b| {
-                let variant = IronwoodVariant::of(b);
-                (BundleKind::Ironwood(variant), b.actions.len())
-            }),
+            ironwood: v7.ironwood.map(|b| (BundleKind::Ironwood, b.actions.len())),
         })
     }
 

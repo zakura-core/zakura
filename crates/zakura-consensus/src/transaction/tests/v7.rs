@@ -41,7 +41,15 @@ use crate::{
 use super::{mock_transparent_transfer, TestVerifier};
 
 mod nu8;
-mod opaque_payloads;
+
+#[test]
+fn standard_ironwood_activates_at_nu8() {
+    use zakura_chain::transaction::v7::BundleKind;
+    assert_eq!(
+        zip248::activation(BundleKind::Ironwood),
+        Some(NetworkUpgrade::Nu8)
+    );
+}
 
 /// The height at which [`network`] activates NU8.
 pub(super) const NU8_HEIGHT: Height = Height(13);

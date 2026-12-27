@@ -9,10 +9,7 @@ use reddsa::{orchard::SpendAuth, Signature, SigningKey, VerificationKey, Verific
 
 use proptest::{array, collection::vec, prelude::*};
 
-use super::{
-    keys::*, note, tree, Action, AuthorizedAction, Flags, OpaquePayloads, ValueCommitment,
-    OPAQUE_PAYLOAD_LEN,
-};
+use super::{keys::*, note, tree, Action, AuthorizedAction, Flags, ValueCommitment};
 
 impl Arbitrary for Action {
     type Parameters = ();
@@ -68,18 +65,6 @@ impl Arbitrary for AuthorizedAction {
     }
 
     type Strategy = BoxedStrategy<Self>;
-}
-
-impl OpaquePayloads {
-    /// Generates one fixed-width payload per Action.
-    pub fn arbitrary_for_actions(actions: usize) -> BoxedStrategy<Self> {
-        vec(vec(any::<u8>(), OPAQUE_PAYLOAD_LEN), actions)
-            .prop_map(|payloads| {
-                OpaquePayloads::from_payloads(payloads)
-                    .expect("there is at least one payload, and they have one length in the range")
-            })
-            .boxed()
-    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

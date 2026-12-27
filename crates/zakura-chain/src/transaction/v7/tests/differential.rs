@@ -69,7 +69,7 @@ fn fields_mut(tx: &mut Transaction) -> &mut super::super::V7Fields {
 
 /// Computes the digest that `label` names with `zcash_primitives`, whose PQ inputs spend
 /// `previous_pq_outputs`.
-fn common_sighash(
+pub(super) fn common_sighash(
     precomputed: &PrecomputedTxData,
     previous_pq_outputs: &[transparent::PqOutput],
     label: &str,

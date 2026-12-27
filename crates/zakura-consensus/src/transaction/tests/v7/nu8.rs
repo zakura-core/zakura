@@ -107,3 +107,74 @@ fn nu8_reference_transactions_verify_with_their_original_fees() {
         }
     });
 }
+
+/// Corrupt one authorization while preserving the encoding. Both readers must
+/// agree on which commitment changes, and both verifier paths must reject it.
+#[test]
+fn nu8_reference_rejects_damaged_authorizations() {
+    use zcash_protocol::consensus::BranchId;
+
+    let _init_guard = zakura_test::init();
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        for v in VECTORS.iter().filter(|v| v.fee.is_some()) {
+            let mut bytes = v.bytes.to_vec();
+            let name = v.name;
+            if v.deltas.iter().any(|&((pool, _), _)| matches!(pool, 2..=4)) {
+                // The final shielded authorization ends with the binding signature.
+                *bytes.last_mut().unwrap() ^= 1;
+            } else {
+                let original: Transaction = v.bytes.zcash_deserialize_into().unwrap();
+                let script = if let Some(input) = original.pq_inputs().first() {
+                    &input.unlock_script
+                } else {
+                    let transparent::Input::PrevOut { unlock_script, .. } = &original.inputs()[0]
+                    else {
+                        panic!("expected a legacy input");
+                    };
+                    unlock_script
+                };
+                // The first push contains a DER or Bonsai signature. Change its
+                // interior without changing the push length, key or sighash type.
+                let script = script.as_raw_bytes();
+                let start = bytes
+                    .windows(script.len())
+                    .position(|w| w == script)
+                    .unwrap();
+                bytes[start + 16] ^= 1;
+            }
+            let tx: Transaction = bytes.as_slice().zcash_deserialize_into().unwrap();
+            let common =
+                zcash_primitives::transaction::Transaction::read(bytes.as_slice(), BranchId::Nu8)
+                    .unwrap();
+            assert_eq!(hex::encode(tx.hash().0), v.txid, "{name}");
+            assert_eq!(tx.hash().0, *common.txid().as_ref(), "{name}");
+            let auth = tx.auth_digest().unwrap().0;
+            assert_ne!(hex::encode(auth), v.auth, "{name}");
+            assert_eq!(
+                auth.as_slice(),
+                common.auth_commitment().as_bytes(),
+                "{name}"
+            );
+            let block_error = verify_in_block(tx.clone(), coins(v), PAYMENT_HEIGHT)
+                .await
+                .unwrap_err();
+            let mempool_error = mempool(tx, v).await.unwrap_err();
+            for error in [block_error, mempool_error] {
+                let expected = match name {
+                    "sapling" => matches!(error, TransactionError::SaplingVerificationFailed),
+                    "orchard" | "ironwood" => {
+                        matches!(error, TransactionError::Halo2VerificationFailed)
+                    }
+                    "mixed" => {
+                        matches!(error, TransactionError::Script(zakura_script::Error::Pq(_)))
+                    }
+                    _ => matches!(
+                        error,
+                        TransactionError::Script(zakura_script::Error::ScriptInvalid)
+                    ),
+                };
+                assert!(expected, "{name}: {error:?}");
+            }
+        }
+    });
+}

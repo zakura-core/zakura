@@ -247,18 +247,7 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
     use zakura_chain::serialization::ZcashDeserialize;
     use zakura_state::{Request as StateRequest, Response as StateResponse};
     let _init = zakura_test::init();
-    let network = Network::new_configured_testnet(
-        testnet::Parameters::new_regtest(
-            ConfiguredActivationHeights {
-                nu9: Some(1),
-                ..Default::default()
-            }
-            .into(),
-        )
-        .unwrap()
-        .with_recovery_activation_height(ACTIVATION)
-        .unwrap(),
-    );
+    let network = nu9_regtest(Some(ACTIVATION));
     let verifier = || {
         Verifier::new_for_tests(
             &network,
@@ -272,59 +261,51 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
             }),
         )
     };
+    let requests = |tx: Arc<Transaction>| {
+        [
+            Request::Block {
+                transaction_id: tx.unmined_id(),
+                transaction: tx.clone().into(),
+                known_utxos: Arc::default(),
+                parent_utxos: Arc::default(),
+                known_outpoint_hashes: Arc::default(),
+                height: ACTIVATION,
+                time: DateTime::<Utc>::MAX_UTC,
+            },
+            Request::Mempool {
+                transaction: tx.into(),
+                height: ACTIVATION,
+            },
+        ]
+    };
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
-        for bytes in [
-            include_bytes!(
-                "../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"
-            )
-            .as_slice(),
-            include_bytes!(
-                "../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"
-            )
-            .as_slice(),
-            include_bytes!(
-                "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
-            )
-            .as_slice(),
-        ] {
+        for (payment, bytes) in RECOVERY_PAYMENTS {
             let tx = Arc::new(Transaction::zcash_deserialize(bytes).unwrap());
-            let block = verifier()
-                .oneshot(Request::Block {
-                    transaction_id: tx.unmined_id(),
-                    transaction: tx.clone().into(),
-                    known_utxos: Arc::default(),
-                    parent_utxos: Arc::default(),
-                    known_outpoint_hashes: Arc::default(),
-                    height: ACTIVATION,
-                    time: DateTime::<Utc>::MAX_UTC,
-                })
-                .await
-                .unwrap();
-            assert_eq!(block.tx_id(), tx.unmined_id());
-            let accepted = verifier()
-                .oneshot(Request::Mempool {
-                    transaction: tx.clone().into(),
-                    height: ACTIVATION,
-                })
-                .await
-                .unwrap();
-            assert_eq!(accepted.tx_id(), tx.unmined_id());
+            for request in requests(tx.clone()) {
+                let accepted = verifier().oneshot(request).await.unwrap();
+                assert_eq!(accepted.tx_id(), tx.unmined_id(), "{payment}");
+            }
+
+            // Change only the authorization, leaving the transaction effects intact.
             let mut damaged = bytes.to_vec();
             *damaged.last_mut().unwrap() ^= 1;
             let bad = Arc::new(Transaction::zcash_deserialize(&damaged[..]).unwrap());
-            assert!(verifier()
-                .oneshot(Request::Mempool {
-                    transaction: bad.into(),
-                    height: ACTIVATION
-                })
-                .await
-                .is_err());
+            assert_eq!(bad.hash(), tx.hash());
+            assert_ne!(bad.unmined_id(), tx.unmined_id());
+            for request in requests(bad) {
+                let err = verifier().oneshot(request).await.unwrap_err();
+                assert_eq!(
+                    err,
+                    TransactionError::Other("invalid or inactive recovery payment".into()),
+                    "{payment}"
+                );
+            }
         }
     });
 }
 
 /// The recovery payments that the verifier accepts on a Regtest network where recovery is active.
-const RECOVERY_PAYMENTS: [(&str, &[u8]); 3] = [
+const RECOVERY_PAYMENTS: [(&str, &[u8]); 4] = [
     (
         "a withdrawal from Sapling",
         include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"),
@@ -334,9 +315,15 @@ const RECOVERY_PAYMENTS: [(&str, &[u8]); 3] = [
         include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"),
     ),
     (
-        "an Ironwood payment",
+        "a 2x2 Ironwood payment",
         include_bytes!(
             "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+        ),
+    ),
+    (
+        "a 5x5 Ironwood payment",
+        include_bytes!(
+            "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
         ),
     ),
 ];

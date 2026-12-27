@@ -17,9 +17,11 @@ use std::{
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
     circuit::{
-        JoinSplitRecoveryInput, JoinSplitRecoveryKey, JoinSplitRecoveryProof,
-        JoinSplitRecoveryStatement, JoinSplitRecoveryWitness, LegacyLeaf, RecoveryAnchor,
-        RecoveryPath,
+        ironwood_joinsplit::{
+            SpendingKeyJoinSplitInput, SpendingKeyJoinSplitKey, SpendingKeyJoinSplitProof,
+            SpendingKeyJoinSplitStatement, SpendingKeyJoinSplitWitness,
+        },
+        LegacyLeaf, RecoveryAnchor, RecoveryPath,
     },
     keys::{Diversifier, FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     tree::MerkleHashOrchard,
@@ -137,7 +139,7 @@ async fn mined_notes_are_recovered_once() {
 
     let (sender, proofs) = mpsc::channel();
     thread::spawn(move || {
-        let key = JoinSplitRecoveryKey::<2>::new().expect("the statement compiles");
+        let key = SpendingKeyJoinSplitKey::<2>::new().expect("the statement compiles");
         let good = wallet.recover(&key, &tree, good);
         let too_old = wallet.recover(&key, &old_tree, too_old);
         let twice = wallet.recover(&key, &tree, twice);
@@ -196,7 +198,7 @@ async fn mined_notes_are_recovered_once() {
 
     // The proof fixes every public input, so nothing that the chain checks can be swapped.
     let other = &twice.0;
-    let changed: [(&str, JoinSplitRecoveryStatement<2>); 4] = [
+    let changed: [(&str, SpendingKeyJoinSplitStatement<2>); 4] = [
         ("an older root", {
             let mut changed = statement.clone();
             changed.anchor = too_old.0.anchor;
@@ -231,7 +233,7 @@ async fn mined_notes_are_recovered_once() {
 /// Asks the state of a node whether `statement` fits its chain.
 async fn check(
     state: &ReadStateService,
-    statement: &JoinSplitRecoveryStatement<2>,
+    statement: &SpendingKeyJoinSplitStatement<2>,
 ) -> Result<(), RecoverySpendError> {
     let spend = RecoverySpend::Ironwood {
         anchor: Node::from_bytes(statement.anchor.to_bytes()),
@@ -436,17 +438,17 @@ impl Wallet {
     /// Moves the value of `inputs` to new notes, with a recovery proof for the root of `tree`.
     fn recover(
         &self,
-        key: &JoinSplitRecoveryKey<2>,
+        key: &SpendingKeyJoinSplitKey<2>,
         tree: &IronwoodRecoveryTree,
-        inputs: [(Note, JoinSplitRecoveryInput); 2],
-    ) -> (JoinSplitRecoveryStatement<2>, JoinSplitRecoveryProof) {
+        inputs: [(Note, SpendingKeyJoinSplitInput); 2],
+    ) -> (SpendingKeyJoinSplitStatement<2>, SpendingKeyJoinSplitProof) {
         let outputs = inputs.each_ref().map(|(note, _)| {
             (
                 self.receiver(),
                 NoteValue::from_raw(note.value().inner() - 1),
             )
         });
-        let witness = JoinSplitRecoveryWitness::new(
+        let witness = SpendingKeyJoinSplitWitness::new(
             self.key,
             anchor(tree.root().expect("the tree has the notes")),
             inputs.map(|(_, input)| input),
@@ -461,7 +463,7 @@ impl Wallet {
             .expect("the statement is true");
         (
             witness.statement().clone(),
-            JoinSplitRecoveryProof::from_bytes(proof.as_bytes().to_vec()),
+            SpendingKeyJoinSplitProof::from_bytes(proof.as_bytes().to_vec()),
         )
     }
 }
@@ -477,7 +479,7 @@ async fn recovery_input(
     node: &RunningNode,
     note: &WalletNote,
     height: Height,
-) -> (Note, JoinSplitRecoveryInput) {
+) -> (Note, SpendingKeyJoinSplitInput) {
     let blocks = node.blocks().await;
     let leaves = |height: usize| -> Vec<_> {
         blocks[height - 1]
@@ -515,7 +517,7 @@ async fn recovery_input(
     let siblings = siblings.try_into().expect("the tree has 32 levels");
     let path = RecoveryPath::new(path.position(), LegacyLeaf::from(&note.note), siblings)
         .expect("the path has every sibling on the left");
-    (note.note, JoinSplitRecoveryInput::new(note.note, path))
+    (note.note, SpendingKeyJoinSplitInput::new(note.note, path))
 }
 
 /// A Regtest network that has the Ironwood pool from the first block on, and where recovery activates at

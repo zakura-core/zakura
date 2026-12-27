@@ -1369,3 +1369,54 @@ fn an_orchard_anchor_can_rest_on_a_hardcoded_frontier() {
         assert_eq!(check_finalized(&state.db, &spend), expected);
     }
 }
+
+/// The node checks each recovery payment against the recovery trees. Without them it could neither
+/// accept nor reject a block with a payment, so it does not start.
+#[test]
+fn a_node_does_not_start_without_the_trees_that_payments_need() {
+    use zakura_chain::parameters::testnet::{ConfiguredActivationHeights, Parameters};
+
+    let network = |nu9: Option<u32>, recovery: Option<Height>| {
+        let heights = ConfiguredActivationHeights {
+            nu9,
+            ..Default::default()
+        };
+        let mut parameters =
+            Parameters::new_regtest(heights.into()).expect("the Regtest parameters are valid");
+        if let Some(height) = recovery {
+            parameters = parameters
+                .with_recovery_activation_height(height)
+                .expect("these are Regtest parameters");
+        }
+        Network::new_configured_testnet(parameters)
+    };
+    let without_trees = Config::default();
+    let with_trees = with_recovery_trees(Config::default());
+
+    let recovering = network(Some(1), Some(Height(100)));
+    let error = without_trees
+        .validate_storage_mode(&recovering)
+        .expect_err("payments can be valid on this network");
+    assert!(error.to_string().contains("recovery_trees"), "{error}");
+    assert!(with_trees.validate_storage_mode(&recovering).is_ok());
+
+    let pruned = Config {
+        storage_mode: crate::StorageMode::Pruned(crate::PruningConfig::default()),
+        ..with_trees
+    };
+    let error = pruned.validate_storage_mode(&recovering).unwrap_err();
+    assert!(error.to_string().contains("Sapling recovery"), "{error}");
+
+    // Without NU9 no payment is ever valid, and without a recovery height none is either.
+    for no_payments in [
+        network(None, Some(Height(100))),
+        network(Some(1), None),
+        Network::Mainnet,
+    ] {
+        assert!(pruned.validate_storage_mode(&no_payments).is_ok());
+        assert!(
+            without_trees.validate_storage_mode(&no_payments).is_ok(),
+            "{no_payments}"
+        );
+    }
+}

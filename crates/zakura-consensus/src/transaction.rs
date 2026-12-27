@@ -822,7 +822,7 @@ where
                     wtx_id.expect("a v6 transaction has a witnessed transaction ID"),
                 ),
                 Transaction::V7Recovery(_) => unreachable!("recovery verification returns before standard authorization"),
-                Transaction::V7Standard {
+                Transaction::V7 {
                     ..
                 } => Self::verify_v7_transaction(
                     &req,

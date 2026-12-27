@@ -576,7 +576,7 @@ where
                 sapling_shielded_data,
                 ..
             }
-            | Transaction::V7Standard {
+            | Transaction::V7 {
                 sapling_shielded_data,
                 ..
             } => *sapling_shielded_data = None,

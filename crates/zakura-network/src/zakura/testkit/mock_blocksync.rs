@@ -779,7 +779,7 @@ fn synthetic_block_at_height(
         | Transaction::V4 { inputs, .. }
         | Transaction::V5 { inputs, .. } => &mut inputs[0],
         Transaction::V6 { inputs, .. } => &mut inputs[0],
-        Transaction::V7Standard { .. } | Transaction::V7Recovery(_) => unreachable!("template blocks are pre-v7"),
+        Transaction::V7 { .. } | Transaction::V7Recovery(_) => unreachable!("template blocks are pre-v7"),
     };
     match input {
         transparent::Input::Coinbase {
@@ -801,7 +801,7 @@ fn synthetic_block_at_height(
             | Transaction::V4 { lock_time, .. }
             | Transaction::V5 { lock_time, .. }
             | Transaction::V6 { lock_time, .. }
-            | Transaction::V7Standard { lock_time, .. } => lock_time,
+            | Transaction::V7 { lock_time, .. } => lock_time,
             Transaction::V7Recovery(_) => unreachable!("a recovery transaction cannot be coinbase"),
         };
         *lock_time = LockTime::Height(block::Height(

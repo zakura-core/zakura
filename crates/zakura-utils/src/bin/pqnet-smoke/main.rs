@@ -827,7 +827,7 @@ fn pq_spend(
         .ok_or_else(|| eyre!("the PQ input has no signature digest"))?;
     let signature = key.sign(&digest.0, output::SIGNING_CONTEXT)?;
     let unlock = single_key_unlock(&signature, body);
-    if let Transaction::V7Standard { v7_fields, .. } = &mut spend {
+    if let Transaction::V7 { v7_fields, .. } = &mut spend {
         v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
     }
     check_fee("spend", &spend, fee, args.fee.is_some())?;
@@ -1222,7 +1222,7 @@ fn v7(
     pq_outputs: Vec<PqOutput>,
     fee: i64,
 ) -> Result<Transaction> {
-    Ok(Transaction::V7Standard {
+    Ok(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),

@@ -715,7 +715,7 @@ impl SpendConflictTestInput {
                     sapling_shielded_data,
                     ..
                 }
-                | Transaction::V7Standard {
+                | Transaction::V7 {
                     sapling_shielded_data,
                     ..
                 } => {
@@ -800,7 +800,7 @@ impl SpendConflictTestInput {
                     orchard_shielded_data,
                     ..
                 }
-                | Transaction::V7Standard {
+                | Transaction::V7 {
                     orchard_shielded_data,
                     ..
                 } => Self::remove_orchard_actions_with_conflicts(orchard_shielded_data, &conflicts),

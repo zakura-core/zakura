@@ -64,7 +64,7 @@ impl SharedSpend {
             })
             .collect();
         pq_inputs[0].unlock_script = Script::new(&push(&body.0));
-        let transaction = Transaction::V7Standard {
+        let transaction = Transaction::V7 {
             network_upgrade,
             inputs: Vec::new(),
             outputs: Vec::new(),

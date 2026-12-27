@@ -21,7 +21,7 @@ const COIN_VALUE: u64 = 2_000_000;
 const PAYMENT_FEE: u64 = 1_400_000;
 
 fn fields(tx: &mut Transaction) -> &mut V7Fields {
-    let Transaction::V7Standard { v7_fields, .. } = tx else {
+    let Transaction::V7 { v7_fields, .. } = tx else {
         unreachable!("v7_transfer constructs a v7 transaction")
     };
     v7_fields

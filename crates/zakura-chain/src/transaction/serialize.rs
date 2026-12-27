@@ -820,7 +820,7 @@ impl ZcashSerialize for Transaction {
 
             // The version header has already been written.
             Transaction::V7Recovery(r) => writer.write_all(&r.as_bytes()[4..])?,
-            Transaction::V7Standard { .. } => v7::V7Ref::of(self)
+            Transaction::V7 { .. } => v7::V7Ref::of(self)
                 .expect("the transaction is v7")
                 .write(writer)?,
 

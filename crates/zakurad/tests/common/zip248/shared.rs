@@ -53,7 +53,7 @@ fn nu9_regtest() -> Network {
 }
 
 fn v7_fields_mut(tx: &mut Transaction) -> &mut V7Fields {
-    let Transaction::V7Standard { v7_fields, .. } = tx else {
+    let Transaction::V7 { v7_fields, .. } = tx else {
         unreachable!("the test builds v7 transactions")
     };
     v7_fields
@@ -148,7 +148,7 @@ impl Spend {
                 ..ValueDeltas::default()
             },
         );
-        let Transaction::V7Standard {
+        let Transaction::V7 {
             network_upgrade,
             v7_fields,
             ..
@@ -186,7 +186,7 @@ impl Spend {
 
 /// `tx` under the NU8 branch, which no longer matches its signature.
 fn under_nu8(mut tx: Transaction) -> Transaction {
-    let Transaction::V7Standard {
+    let Transaction::V7 {
         network_upgrade, ..
     } = &mut tx
     else {

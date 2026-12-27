@@ -87,7 +87,7 @@ fn ironwood_transaction() -> Transaction {
 /// Returns a version 7 transaction with only Orchard Actions.
 fn orchard_v7_transaction() -> Transaction {
     let orchard = orchard_transaction(Flags::ENABLE_SPENDS | Flags::ENABLE_OUTPUTS);
-    Transaction::V7Standard {
+    Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: ACTIVATION,

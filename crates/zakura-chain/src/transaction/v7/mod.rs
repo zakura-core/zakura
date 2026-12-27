@@ -1,6 +1,6 @@
 //! The v7 extensible transaction format of [ZIP 248].
 //!
-//! A [`Transaction::V7Standard`] represents the bundles ZIP 248 registers. Its transparent bundle
+//! A [`Transaction::V7`] represents the bundles ZIP 248 registers. Its transparent bundle
 //! also carries post-quantum (PQ) inputs and outputs after the legacy ones. Its Sapling, Orchard, and Ironwood bundles carry
 //! their balancing values as their value balances; its [`V7Fields`] carry the other value
 //! pool deltas, the coinbase bundle, and the PQ inputs and outputs.
@@ -48,7 +48,7 @@ use crate::{
     transparent,
 };
 
-/// A borrowed view of a [`Transaction::V7Standard`], for encoding and hashing it.
+/// A borrowed view of a [`Transaction::V7`], for encoding and hashing it.
 pub(crate) struct V7Ref<'a> {
     network_upgrade: NetworkUpgrade,
     lock_time: LockTime,
@@ -64,7 +64,7 @@ pub(crate) struct V7Ref<'a> {
 impl<'a> V7Ref<'a> {
     /// Borrows the standard v7 bundles. Recovery envelopes have their own codec.
     pub(crate) fn of(tx: &'a Transaction) -> Option<Self> {
-        let Transaction::V7Standard {
+        let Transaction::V7 {
             network_upgrade,
             lock_time,
             expiry_height,

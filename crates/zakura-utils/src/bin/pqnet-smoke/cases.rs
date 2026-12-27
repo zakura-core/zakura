@@ -921,7 +921,7 @@ impl Builder<'_> {
             Spend::LowFee => self.signed(&[1], -1),
             Spend::DeltaOffsets { transparent, fee } => {
                 let offset = move |tx: &mut Transaction| -> Result<()> {
-                    if let Transaction::V7Standard { v7_fields, .. } = tx {
+                    if let Transaction::V7 { v7_fields, .. } = tx {
                         let paid = -i64::from(v7_fields.value_deltas.fee);
                         v7_fields.value_deltas = ValueDeltas {
                             transparent: Amount::<NegativeAllowed>::try_from(paid + transparent)?,
@@ -935,7 +935,7 @@ impl Builder<'_> {
             }
             Spend::ClaimsFee(claimed) => {
                 let claim = move |tx: &mut Transaction| -> Result<()> {
-                    if let Transaction::V7Standard {
+                    if let Transaction::V7 {
                         v7_fields, outputs, ..
                     } = tx
                     {
@@ -972,7 +972,7 @@ impl Builder<'_> {
             }
             Spend::InputPrefix(prefix) => {
                 let mut tx = self.signed(&[1], 0)?;
-                if let Transaction::V7Standard { v7_fields, .. } = &mut tx {
+                if let Transaction::V7 { v7_fields, .. } = &mut tx {
                     let input = &mut v7_fields.pq_inputs[0];
                     let script = [prefix, input.unlock_script.as_raw_bytes()].concat();
                     input.unlock_script = Script::new(&script);
@@ -983,7 +983,7 @@ impl Builder<'_> {
                 // The repeat is checked before any script, so the legacy input needs no
                 // signature and the PQ one need not commit to it.
                 let mut tx = self.signed(&[1], 0)?;
-                if let Transaction::V7Standard { inputs, .. } = &mut tx {
+                if let Transaction::V7 { inputs, .. } = &mut tx {
                     inputs.push(Input::PrevOut {
                         outpoint: self.coins[0].0,
                         unlock_script: Script::new(&OP_TRUE_UNLOCK),
@@ -1005,7 +1005,7 @@ impl Builder<'_> {
             }
             Spend::SigopOutputs(count) => {
                 let add_outputs = move |tx: &mut Transaction| -> Result<()> {
-                    if let Transaction::V7Standard { outputs, .. } = tx {
+                    if let Transaction::V7 { outputs, .. } = tx {
                         let paid =
                             i64::from(outputs[0].value) - P2PKH_VALUE * i64::try_from(count)?;
                         outputs[0] = Output::new(amount(paid)?, outputs[0].lock_script.clone());
@@ -1023,7 +1023,7 @@ impl Builder<'_> {
             Spend::MixedOverMaxMoney => {
                 let lock = self.spent[0].lock;
                 let add_output = move |tx: &mut Transaction| -> Result<()> {
-                    if let Transaction::V7Standard {
+                    if let Transaction::V7 {
                         v7_fields, outputs, ..
                     } = tx
                     {
@@ -1040,7 +1040,7 @@ impl Builder<'_> {
             Spend::PqOutputValue(value) => {
                 let lock = self.spent[0].lock;
                 let add_output = move |tx: &mut Transaction| -> Result<()> {
-                    if let Transaction::V7Standard {
+                    if let Transaction::V7 {
                         v7_fields, outputs, ..
                     } = tx
                     {
@@ -1068,7 +1068,7 @@ impl Builder<'_> {
             Spend::RepeatedInput => {
                 // The repeat is checked before any script, so its copy needs no signature.
                 let mut tx = self.signed(&[1], 0)?;
-                if let Transaction::V7Standard { v7_fields, .. } = &mut tx {
+                if let Transaction::V7 { v7_fields, .. } = &mut tx {
                     let first = v7_fields.pq_inputs[0].clone();
                     v7_fields.pq_inputs.push(first);
                 }
@@ -1077,7 +1077,7 @@ impl Builder<'_> {
             Spend::OutputsOverMaxMoney => {
                 let lock = self.spent[0].lock;
                 let add_outputs = move |tx: &mut Transaction| -> Result<()> {
-                    if let Transaction::V7Standard { v7_fields, .. } = tx {
+                    if let Transaction::V7 { v7_fields, .. } = tx {
                         for _ in 0..2 {
                             v7_fields.pq_outputs.push(PqOutput {
                                 value: amount(MAX_MONEY)?,
@@ -1100,7 +1100,7 @@ impl Builder<'_> {
                     _ => unreachable!("matched above"),
                 };
                 let lock = move |tx: &mut Transaction| -> Result<()> {
-                    if let Transaction::V7Standard {
+                    if let Transaction::V7 {
                         lock_time,
                         v7_fields,
                         ..
@@ -1321,7 +1321,7 @@ impl Builder<'_> {
         let mut fee = 1;
         for pass in 0..2 {
             let mut tx = self.unsigned(fee)?;
-            if let Transaction::V7Standard {
+            if let Transaction::V7 {
                 inputs, outputs, ..
             } = &mut tx
             {
@@ -1462,7 +1462,7 @@ fn unlock(args: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
 }
 
 fn set_unlocks(tx: &mut Transaction, unlocks: Vec<Vec<u8>>) {
-    if let Transaction::V7Standard { v7_fields, .. } = tx {
+    if let Transaction::V7 { v7_fields, .. } = tx {
         for (input, unlock) in v7_fields.pq_inputs.iter_mut().zip(unlocks) {
             input.unlock_script = Script::new(&unlock);
         }

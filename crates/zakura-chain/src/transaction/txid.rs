@@ -31,7 +31,7 @@ impl<'a> TxIdBuilder<'a> {
             Transaction::V5 { .. } => self.txid_v5(),
             Transaction::V6 { .. } => self.txid_v6(),
             Transaction::V7Recovery(r) => Some(r.id),
-            Transaction::V7Standard { .. } => Some(super::v7::V7Ref::of(self.trans)?.txid()),
+            Transaction::V7 { .. } => Some(super::v7::V7Ref::of(self.trans)?.txid()),
         }
     }
 

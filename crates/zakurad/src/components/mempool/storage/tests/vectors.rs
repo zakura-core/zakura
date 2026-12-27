@@ -563,7 +563,7 @@ fn verified_v7_tx(
     } else {
         Amount::zero()
     };
-    let tx = Transaction::V7Standard {
+    let tx = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1_000),
@@ -685,7 +685,7 @@ fn v7_opaque_payload_tx(fee: i64) -> zakura_chain::transaction::UnminedTx {
             .expect("valid entries"),
     )
     .expect("one entry per action");
-    std::sync::Arc::new(Transaction::V7Standard {
+    std::sync::Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1_000),

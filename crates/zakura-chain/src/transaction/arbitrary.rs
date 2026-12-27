@@ -260,7 +260,7 @@ impl Transaction {
                     } else {
                         NetworkUpgrade::Nu8
                     };
-                    Transaction::V7Standard {
+                    Transaction::V7 {
                         network_upgrade,
                         lock_time,
                         expiry_height,
@@ -1116,7 +1116,7 @@ pub fn transaction_to_fake_v5(
         },
         v5 @ V5 { .. } => v5.clone(),
         v6 @ V6 { .. } => v6.clone(),
-        v7 @ (V7Standard { .. } | V7Recovery(_)) => v7.clone(),
+        v7 @ (V7 { .. } | V7Recovery(_)) => v7.clone(),
     }
 }
 
@@ -1202,7 +1202,7 @@ pub fn v5_transactions<'b>(
         | Transaction::V4 { .. } => None,
         ref tx @ Transaction::V5 { .. } => Some(tx.clone()),
         ref tx @ Transaction::V6 { .. }
-        | ref tx @ Transaction::V7Standard { .. }
+        | ref tx @ Transaction::V7 { .. }
         | ref tx @ Transaction::V7Recovery(_) => Some(tx.clone()),
     })
 }

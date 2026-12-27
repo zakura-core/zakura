@@ -248,10 +248,7 @@ pub fn decode_coinbase(bytes: &[u8]) -> Result<Transaction, CommitmentError> {
     }
     // Both formats commit to the coinbase through a non-malleable txid and an auth
     // digest, which check-2 and check-3 need.
-    if !matches!(
-        coinbase,
-        Transaction::V6 { .. } | Transaction::V7Standard { .. }
-    ) {
+    if !matches!(coinbase, Transaction::V6 { .. } | Transaction::V7 { .. }) {
         return Err(CommitmentError::UnsupportedCoinbaseVersion);
     }
     if !coinbase.is_coinbase() {

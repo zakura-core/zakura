@@ -20,11 +20,7 @@ fn assert_known_answers(vectors: &[TestVector]) {
         let bytes = hex::decode(vector.tx).expect("vectors are hex");
         common_read(&bytes).expect("zcash_primitives decodes the vectors");
         let tx = vector_transaction(&bytes);
-        assert!(
-            matches!(tx, Transaction::V7Standard { .. }),
-            "{}",
-            vector.bundles
-        );
+        assert!(matches!(tx, Transaction::V7 { .. }), "{}", vector.bundles);
         assert!(tx.recovery().is_none());
         assert!(tx.v7_fields().is_some());
         assert_eq!(encode(&tx), bytes, "{}", vector.bundles);

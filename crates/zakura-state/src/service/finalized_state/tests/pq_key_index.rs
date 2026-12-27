@@ -77,7 +77,7 @@ fn v7_tx(
     pq_inputs: &[OutPoint],
     pq_outputs: Vec<transparent::PqOutput>,
 ) -> Arc<Transaction> {
-    Arc::new(Transaction::V7Standard {
+    Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -112,7 +112,7 @@ fn v7_tx(
 /// refuses coinbases older than v5.
 fn v7_coinbase(height: Height, zatoshis: i64, address: &Address) -> Arc<Transaction> {
     let value = Amount::try_from(zatoshis).expect("test amounts are valid");
-    Arc::new(Transaction::V7Standard {
+    Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: height,
@@ -970,7 +970,7 @@ fn finalized_blocks_index_a_coinbase_pq_output() {
     commit_checkpoint(&mut state, &chain.blocks[..3]);
 
     let mut coinbase = v7_coinbase(Height(3), 2_000, &chain.address);
-    let Transaction::V7Standard { v7_fields, .. } = Arc::make_mut(&mut coinbase) else {
+    let Transaction::V7 { v7_fields, .. } = Arc::make_mut(&mut coinbase) else {
         unreachable!("v7_coinbase builds a v7 transaction");
     };
     v7_fields.pq_outputs.push(pq_output(4_000, d));

@@ -34,7 +34,7 @@ pub fn standardize_transaction(transaction: &mut Transaction) {
         Transaction::V1 { .. }
         | Transaction::V5 { .. }
         | Transaction::V6 { .. }
-        | Transaction::V7Standard { .. }
+        | Transaction::V7 { .. }
         | Transaction::V7Recovery(_) => {}
     }
 

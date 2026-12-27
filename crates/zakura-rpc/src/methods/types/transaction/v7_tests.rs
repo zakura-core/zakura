@@ -42,7 +42,7 @@ fn v7(
     ironwood_shielded_data: Option<ironwood::ShieldedData>,
     v7_fields: V7Fields,
 ) -> Arc<Transaction> {
-    Arc::new(Transaction::V7Standard {
+    Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1_000),
@@ -270,7 +270,7 @@ fn v7_opaque_payload_transaction_object() {
             pq_outputs: Vec::new(),
         },
     );
-    if let Transaction::V7Standard {
+    if let Transaction::V7 {
         network_upgrade, ..
     } = Arc::make_mut(&mut tx)
     {
@@ -359,7 +359,7 @@ fn v7_ironwood_distinguishes_zero_and_absent_opaque_payloads() {
             Some(bundle),
             V7Fields::default(),
         );
-        if let Transaction::V7Standard {
+        if let Transaction::V7 {
             network_upgrade, ..
         } = Arc::make_mut(&mut tx)
         {

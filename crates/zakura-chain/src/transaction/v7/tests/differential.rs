@@ -104,7 +104,7 @@ fn common_sighash(
 /// Returns every signature digest of `tx` as the node computes it: each legacy
 /// transparent and shielded digest, labelled as in [`native_sighashes`], then each PQ
 /// input's digest, labelled `p <input>`.
-fn every_native_sighash(
+pub(super) fn every_native_sighash(
     tx: &Transaction,
     previous_outputs: &[transparent::Output],
     previous_pq_outputs: &[transparent::PqOutput],

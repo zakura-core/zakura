@@ -137,7 +137,7 @@ max_level_debug = ["tracing/max_level_debug"]
 recovery-proof-test = [
     "orchard/recovery-circuit",
     "sapling-crypto/test-dependencies",
-    "zcash_primitives/ironwood-joinsplit-transaction",
+    "zcash_primitives/recovery-transaction",
     "zcash_protocol/local-consensus",
 ]
 

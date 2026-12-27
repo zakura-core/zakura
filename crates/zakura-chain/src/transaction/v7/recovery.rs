@@ -20,7 +20,6 @@ use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::OnceLock;
 use zcash_primitives::transaction::{
     v7::{
-        bonsai_joinsplit::{Transaction as Bonsai, BONSAI_JOINSPLIT},
         ironwood_joinsplit::{
             closed::{self, Verifier},
             RecoveryVerifier,
@@ -53,31 +52,14 @@ pub enum RecoverySource<'a> {
 /// the fields it needs for tree, nullifier and balance checks.
 #[derive(Debug)]
 pub(super) struct SignedRecovery {
-    pub(super) tx: Signed,
+    pub(super) tx: CommonTransaction,
     pub(super) heap_bytes: u64,
-}
-
-/// Common's type for each way to authorize a recovery transaction.
-// It is always in an `Arc`, and its proofs are far larger than the difference.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug)]
-pub(super) enum Signed {
-    /// A payment or a withdrawal that spending keys authorize.
-    SpendingKey(CommonTransaction),
-    /// A key switch, or a payment with a Bonsai signature.
-    Bonsai(Bonsai),
 }
 
 impl PartialEq for SignedRecovery {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.tx, &other.tx) {
-            // Common transaction equality alone compares only the effects.
-            (Signed::SpendingKey(tx), Signed::SpendingKey(other)) => {
-                tx == other && tx.auth_commitment() == other.auth_commitment()
-            }
-            (Signed::Bonsai(tx), Signed::Bonsai(other)) => tx == other,
-            _ => false,
-        }
+        // Common transaction equality alone compares only the effects.
+        self.tx == other.tx && self.tx.auth_commitment() == other.tx.auth_commitment()
     }
 }
 
@@ -85,33 +67,27 @@ impl Eq for SignedRecovery {}
 
 impl SignedRecovery {
     pub(super) fn id(&self) -> Hash {
-        Hash(match &self.tx {
-            Signed::SpendingKey(tx) => *tx.txid().as_ref(),
-            Signed::Bonsai(tx) => *tx.effects().txid().as_ref(),
-        })
+        Hash(*self.tx.txid().as_ref())
     }
 
     pub(super) fn digests(&self) -> (Hash, AuthDigest) {
         (
             self.id(),
-            AuthDigest(match &self.tx {
-                Signed::SpendingKey(tx) => tx
+            AuthDigest(
+                self.tx
                     .auth_commitment()
                     .as_bytes()
                     .try_into()
                     .expect("V7 authorizing commitments are 32 bytes"),
-                Signed::Bonsai(tx) => tx.auth_digest(),
-            }),
+            ),
         )
     }
 
     pub(super) fn bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        match &self.tx {
-            Signed::SpendingKey(tx) => tx.write(&mut bytes),
-            Signed::Bonsai(tx) => tx.envelope().write(&mut bytes),
-        }
-        .expect("writing a checked transaction to a Vec cannot fail");
+        self.tx
+            .write(&mut bytes)
+            .expect("writing a checked transaction to a Vec cannot fail");
         bytes
     }
 }
@@ -125,13 +101,11 @@ pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationErr
             crate::memory::inline_size_bytes::<SignedRecovery>(),
             |size, b| size.saturating_add(crate::memory::vec_capacity_bytes(&b.data)),
         );
-    if let [.., last] = envelope.effect_bundles() {
-        if last.bundle == BONSAI_JOINSPLIT {
-            return bonsai_joinsplit::decode(&envelope, heap_bytes);
-        }
-    }
     let tx = CommonTransaction::from_v7_envelope_with_recovery(envelope)
         .map_err(|_| Parse("invalid recovery transaction"))?;
+    if tx.bonsai_joinsplits().is_some() {
+        return bonsai_joinsplit::decode(tx, heap_bytes);
+    }
     let bundles = tx
         .recovery_bundles()
         .ok_or(Parse("missing recovery bundles"))?;
@@ -174,10 +148,7 @@ pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationErr
     let ironwood = JoinSplit {
         anchor: join.anchor(),
         balance: join.value_balance().try_into()?,
-        signed: std::sync::Arc::new(SignedRecovery {
-            tx: Signed::SpendingKey(tx),
-            heap_bytes,
-        }),
+        signed: std::sync::Arc::new(SignedRecovery { tx, heap_bytes }),
         pairs,
     };
     Ok(transaction(
@@ -254,7 +225,7 @@ impl V7Ref<'_> {
     /// Whether the transaction is a key switch, or a payment with a Bonsai signature.
     pub(super) fn is_bonsai(&self) -> bool {
         self.join_split
-            .is_some_and(|join_split| matches!(join_split.signed.tx, Signed::Bonsai(_)))
+            .is_some_and(|join_split| join_split.signed.tx.bonsai_joinsplits().is_some())
     }
 
     /// A caller can change the outer V7 fields or swap whole pool bundles.
@@ -277,16 +248,16 @@ impl V7Ref<'_> {
         {
             return Err(Parse("incompatible fields in a recovery transaction"));
         }
-        let matches = match &iw.signed.tx {
-            Signed::SpendingKey(tx) => self.matches_spending_key(tx, iw)?,
-            Signed::Bonsai(tx) => {
-                let outer = bonsai_joinsplit::Outer::of(tx)?;
-                self.sapling_withdrawal.is_none()
-                    && self.orchard_withdrawal == outer.orchard.as_ref()
-                    && self.expiry_height == outer.expiry_height
-                    && deltas.fee == outer.fee
-                    && iw.balance == outer.ironwood
-            }
+        let tx = &iw.signed.tx;
+        let matches = if self.is_bonsai() {
+            let outer = bonsai_joinsplit::Outer::of(tx)?;
+            self.sapling_withdrawal.is_none()
+                && self.orchard_withdrawal == outer.orchard.as_ref()
+                && self.expiry_height == outer.expiry_height
+                && deltas.fee == outer.fee
+                && iw.balance == outer.ironwood
+        } else {
+            self.matches_spending_key(tx, iw)?
         };
         if !matches {
             return Err(Parse(
@@ -383,8 +354,9 @@ impl Recovery<'_> {
 
     /// Conventional relay cost. A withdrawal proves a second two-input spend.
     pub(crate) fn logical_actions(&self) -> u32 {
-        if let Signed::Bonsai(tx) = &self.ironwood.signed.tx {
-            return bonsai_joinsplit::logical_actions(tx).expect("decoding checked the relay cost");
+        if self.view.is_bonsai() {
+            return bonsai_joinsplit::logical_actions(&self.ironwood.signed.tx)
+                .expect("decoding checked the relay cost");
         }
         let actions =
             zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(self.pairs())
@@ -416,10 +388,9 @@ impl Recovery<'_> {
         if self.view.expiry_height.0 != 0 && height > self.view.expiry_height {
             return false;
         }
-        let tx = match &parsed.tx {
-            Signed::SpendingKey(tx) => tx,
-            Signed::Bonsai(tx) => return bonsai_joinsplit::verify(tx),
-        };
+        if self.view.is_bonsai() {
+            return bonsai_joinsplit::verify(&parsed.tx);
+        }
         static TWO: OnceLock<Result<SpendingKeyJoinSplitKey<2>, String>> = OnceLock::new();
         static FIVE: OnceLock<Result<SpendingKeyJoinSplitKey<5>, String>> = OnceLock::new();
         static SAP: OnceLock<Result<SaplingRecoveryKey, String>> = OnceLock::new();
@@ -449,7 +420,7 @@ impl Recovery<'_> {
             }
             _ => return false,
         };
-        keys.is_ok_and(|keys| tx.verify_recovery(keys))
+        keys.is_ok_and(|keys| parsed.tx.verify_recovery(keys))
     }
 }
 

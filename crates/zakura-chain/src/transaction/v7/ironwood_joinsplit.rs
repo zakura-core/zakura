@@ -119,15 +119,15 @@ mod tests {
                 TWO,
                 2,
                 64_000,
-                "d829845546c9056b85ca0cf98bee771ed38190609ead6700061e6d87076cbbcc",
-                "43dc167cbaa3a7d6cc8609be59d5906476e4cf0e3b73b61c55bf15cb99a1499a",
+                "e1f2d2767779aaa64467fbb043b727225795b3e1b823e3ab155d462b7eb51621",
+                "78bfb2a384cc3ce9daf2df9ad9c2cf3b4dcb4f2cbd4e34cde636228efe592623",
             ),
             (
                 FIVE,
                 5,
                 80_000,
-                "649d9f06b544ce72c4628b7ca570f3b11d8be740ccd2fe4f1a92914dd611cf3e",
-                "03d042fc2db2c698906f1a496083975f957171c83c973483f96da5a5062a8a9f",
+                "cd8639a857e5cce2712e4dba88e7cf4c5e72e9b216e2f72048e56a8334bc1dfa",
+                "fce5abcaf7a1cefd46d682ebb39bac65f4d9e80cdb0c5a7253f8788801727c60",
             ),
         ] {
             let candidate = Candidate::decode(bytes).unwrap();

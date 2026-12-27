@@ -46,7 +46,7 @@ use zcash_primitives::transaction::{
         bonsai_joinsplit::{
             self, Authorization, Effects, JoinSplit, KeySwitchAuthorization, Kind, OrchardSpend,
         },
-        Header,
+        BundleData, Envelope, Header,
     },
     Transaction,
 };
@@ -361,25 +361,15 @@ async fn old_notes_switch_keys_and_pay() {
     });
     // It spends the same notes. The node refuses those before it checks a proof, so it can keep
     // the proofs of the first.
-    let effects = switch.effects();
-    let header = Header {
-        expiry_height: effects.header().expiry_height + 1,
-        ..*effects.header()
-    };
-    let switch_again = Effects::new(
-        header,
-        effects.fee(),
-        effects.kind().clone(),
-        effects.joinsplits().to_vec(),
-        effects.payloads().to_vec(),
-    )
-    .and_then(|effects| effects.authorize(switch.authorization().clone()))
-    .expect("only the expiry height is different");
+    let switch_again = edited(&switch, |header, _| header.expiry_height += 1);
 
-    let mut damaged = switch.authorization().clone();
-    damaged.proofs[1][1000] ^= 1;
-    let damaged = switch.effects().clone().authorize(damaged);
-    let refusal = node.refusal(&damaged.expect("no proof is missing")).await;
+    // The Ironwood proofs come last.
+    let damaged = edited(&switch, |_, proofs| {
+        let ironwood = proofs.last_mut().expect("there are proofs");
+        let middle = ironwood.data.len() / 2;
+        ironwood.data[middle] ^= 1;
+    });
+    let refusal = node.refusal(&damaged).await;
     assert!(refusal.contains("consensus validation"), "{refusal}");
     let mined = node.mine(&switch).await;
     let height = Height(5);
@@ -670,7 +660,7 @@ impl Wallet {
         inputs: [(Note, RecoveryPath); 2],
         orchard_tree: &OrchardRecoveryTree,
         orchard_position: u32,
-    ) -> (bonsai_joinsplit::Transaction, [Note; 2]) {
+    ) -> (Transaction, [Note; 2]) {
         let rng = &mut rand_10::rng();
         let old = FullViewingKey::from(&self.key);
         let (_, new) = self.bonsai_key();
@@ -727,7 +717,7 @@ impl Wallet {
         let validity = KeySwitchValidityKey::new().expect("the statement compiles");
         let proofs = witnesses.each_ref().map(|witness| {
             let proof = validity.prove(witness, &extra, &trapdoor, sighash);
-            proof.expect("the statement is true").as_ref().to_vec()
+            proof.expect("the statement is true")
         });
         let orchard = KeySwitchOrchardKey::new()
             .and_then(|key| key.prove(&orchard, &extra, &trapdoor, sighash))
@@ -737,10 +727,7 @@ impl Wallet {
             proofs: proofs.to_vec(),
             key_switch: Some(KeySwitchAuthorization {
                 proof: approval.as_bytes().to_vec(),
-                orchard: Some((
-                    orchard_tree.anchor().to_bytes(),
-                    vec![orchard.as_ref().to_vec()],
-                )),
+                orchard: Some((orchard_tree.anchor().to_bytes(), vec![orchard])),
             }),
         });
         (
@@ -752,11 +739,7 @@ impl Wallet {
     }
 
     /// Pays the value of `inputs` to the wallet itself, with a signature of its Bonsai key.
-    fn pay(
-        &self,
-        anchor: RecoveryAnchor,
-        inputs: [(Note, RecoveryPath); 2],
-    ) -> bonsai_joinsplit::Transaction {
+    fn pay(&self, anchor: RecoveryAnchor, inputs: [(Note, RecoveryPath); 2]) -> Transaction {
         let rng = &mut rand_10::rng();
         let (signer, viewing_key) = self.bonsai_key();
         let fee = bonsai_joinsplit::minimum_fee(&[2], 0).expect("this is its size");
@@ -783,7 +766,7 @@ impl Wallet {
         effects
             .authorize(Authorization {
                 anchor: anchor.to_bytes(),
-                proofs: vec![proof.as_ref().to_vec()],
+                proofs: vec![proof],
                 key_switch: None,
             })
             .expect("the proof is there")
@@ -965,13 +948,29 @@ fn node_config(net: &Network, dir: &Path, miner_address: &str) -> ZakuradConfig 
 }
 
 /// The parameters of `sendrawtransaction` for `transaction`.
-fn encode(transaction: &bonsai_joinsplit::Transaction) -> Value {
+fn encode(transaction: &Transaction) -> Value {
+    json!([hex::encode(to_bytes(transaction))])
+}
+
+/// The v7 encoding of `transaction`.
+fn to_bytes(transaction: &Transaction) -> Vec<u8> {
     let mut bytes = Vec::new();
     transaction
-        .envelope()
         .write(&mut bytes)
         .expect("writing to memory works");
-    json!([hex::encode(bytes)])
+    bytes
+}
+
+/// Returns `transaction` after `edit` changes its header or its proofs.
+fn edited(
+    transaction: &Transaction,
+    edit: impl FnOnce(&mut Header, &mut [BundleData]),
+) -> Transaction {
+    let envelope = Envelope::read(&to_bytes(transaction)[..]).expect("it is a v7 transaction");
+    let (mut header, deltas, effects, mut proofs) = envelope.into_parts();
+    edit(&mut header, &mut proofs);
+    let envelope = Envelope::new(header, deltas, effects, proofs).expect("the maps are the same");
+    Transaction::from_v7_envelope_with_recovery(envelope).expect("the edit keeps the structure")
 }
 
 /// A node in another process.
@@ -1067,9 +1066,9 @@ impl RunningNode {
     }
 
     /// Sends `transaction` to the node and has it mined in the next block.
-    async fn mine(&self, transaction: &bonsai_joinsplit::Transaction) -> Block {
+    async fn mine(&self, transaction: &Transaction) -> Block {
         let id = self.call("sendrawtransaction", encode(transaction)).await;
-        assert_eq!(id, json!(transaction.effects().txid().to_string()));
+        assert_eq!(id, json!(transaction.txid().to_string()));
         self.call("generate", json!([1])).await;
         let block = self.blocks().await.pop().expect("there is a block");
         assert_eq!(block.transactions.len(), 2, "the transaction is mined");
@@ -1078,7 +1077,7 @@ impl RunningNode {
     }
 
     /// Returns why the node refuses `transaction`.
-    async fn refusal(&self, transaction: &bonsai_joinsplit::Transaction) -> String {
+    async fn refusal(&self, transaction: &Transaction) -> String {
         self.rpc
             .json_result_from_call::<Value>("sendrawtransaction", encode(transaction).to_string())
             .await

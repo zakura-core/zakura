@@ -172,7 +172,7 @@ pub enum Transaction {
         /// The Ironwood data for this transaction, if any.
         ironwood_shielded_data: Option<ironwood::ShieldedData>,
     },
-    /// A `version = 7` transaction ([ZIP 248]), whose bundles are typed by the v7 bundle
+    /// A standard `version = 7` transaction ([ZIP 248]), whose bundles are typed by the v7 bundle
     /// registry: transparent, coinbase, Sapling, Orchard, Ironwood, fee, and ZIP 233 NSM.
     ///
     /// Its shielded bundles' value balances are their entries in `mValuePoolDeltas`. A v7
@@ -204,11 +204,11 @@ pub enum Transaction {
         /// The transparent outputs from the transaction.
         outputs: Vec<transparent::Output>,
         /// The sapling shielded data for this transaction, if any.
-        sapling_shielded_data: Option<Box<sapling::ShieldedData<sapling::SharedAnchor>>>,
+        sapling_shielded_data: Option<v7::SaplingBundle>,
         /// The orchard data for this transaction, if any.
-        orchard_shielded_data: Option<Box<orchard::ShieldedData>>,
+        orchard_shielded_data: Option<v7::OrchardBundle>,
         /// The Ironwood data for this transaction, if any.
-        ironwood_shielded_data: Option<Box<ironwood::ShieldedData>>,
+        ironwood_shielded_data: Option<v7::IronwoodBundle>,
         /// The value pool deltas that no shielded bundle carries, and the coinbase bundle.
         v7_fields: Box<v7::V7Fields>,
     },
@@ -611,7 +611,8 @@ impl Transaction {
     ///
     /// See [`Self::has_transparent_or_shielded_inputs`] for details.
     pub fn has_shielded_inputs(&self) -> bool {
-        self.joinsplit_count() > 0
+        self.recovery().is_some()
+            || self.joinsplit_count() > 0
             || self.sapling_spends_per_anchor().count() > 0
             || (self.orchard_actions().count() > 0
                 && self
@@ -629,7 +630,8 @@ impl Transaction {
     ///
     /// See [`Self::has_transparent_or_shielded_outputs`] for details.
     pub fn has_shielded_outputs(&self) -> bool {
-        self.joinsplit_count() > 0
+        self.recovery().is_some()
+            || self.joinsplit_count() > 0
             || self.sapling_outputs().count() > 0
             || (self.orchard_actions().count() > 0
                 && self
@@ -1003,8 +1005,8 @@ impl Transaction {
         self.v7_fields()?.coinbase.as_ref()
     }
 
-    /// Returns the [ZIP 248] bundles of a v7 transaction that have an entry in any of its
-    /// maps, in bundle type order, or nothing before v7.
+    /// Returns the registered [ZIP 248] bundles of a standard v7 transaction in type order.
+    /// Recovery envelopes and earlier versions have no standard v7 bundles.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_bundles(&self) -> Vec<v7::BundleKind> {
@@ -1025,8 +1027,16 @@ impl Transaction {
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn check_v7_transaction_rules(&self, nu: NetworkUpgrade) -> Result<(), v7::RuleCheckError> {
-        if self.v7_fields().is_none() {
+        let Some(view) = v7::V7Ref::of(self) else {
             return Ok(());
+        };
+        if view.has_recovery() {
+            if nu != NetworkUpgrade::Nu9 {
+                return Err(v7::RuleCheckError::Unrepresentable(
+                    crate::Error::Conversion("recovery requires NU9".into()),
+                ));
+            }
+            return view.check_recovery_rules();
         }
         self.to_librustzcash_data(nu)
             .map_err(v7::RuleCheckError::Unrepresentable)?
@@ -1040,7 +1050,12 @@ impl Transaction {
         v7::V7Ref::of(self).map(|v7| v7.value_pool_deltas())
     }
 
-    /// Returns the v7-only value pool deltas and coinbase bundle, or `None` before v7.
+    /// Returns the signed fee delta for a v7 transaction.
+    pub fn v7_fee_delta(&self) -> Option<Amount<NegativeAllowed>> {
+        self.v7_fields().map(|fields| fields.value_deltas.fee)
+    }
+
+    /// Returns the common v7 fields.
     pub fn v7_fields(&self) -> Option<&v7::V7Fields> {
         match self {
             Transaction::V7 { v7_fields, .. } => Some(v7_fields),
@@ -1309,11 +1324,13 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data,
                 ..
-            }
-            | Transaction::V7 {
+            } => sapling_shielded_data.as_deref(),
+            Transaction::V7 {
                 sapling_shielded_data,
                 ..
-            } => sapling_shielded_data.as_deref(),
+            } => sapling_shielded_data
+                .as_ref()
+                .and_then(v7::PoolBundle::standard),
             _ => None,
         }
     }
@@ -1339,7 +1356,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
+                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => Box::new(sapling_shielded_data.anchors()),
 
@@ -1360,7 +1377,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: None,
+                sapling_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
                 ..
             } => Box::new(std::iter::empty()),
         }
@@ -1393,7 +1410,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
+                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => Box::new(sapling_shielded_data.spends_per_anchor()),
 
@@ -1414,7 +1431,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: None,
+                sapling_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
                 ..
             } => Box::new(std::iter::empty()),
         }
@@ -1446,7 +1463,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
+                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => Box::new(sapling_shielded_data.outputs().map(map)),
 
@@ -1467,7 +1484,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: None,
+                sapling_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
                 ..
             } => Box::new(std::iter::empty()),
         }
@@ -1478,6 +1495,10 @@ impl Transaction {
         // This function returns a boxed iterator because the different
         // transaction variants end up having different iterator types
         match self {
+            Transaction::V7 {
+                sapling_shielded_data: Some(v7::PoolBundle::Recovery(r)),
+                ..
+            } => Box::new(r.nullifiers.iter()),
             // Spends with Groth Proofs
             Transaction::V4 {
                 sapling_shielded_data: Some(sapling_shielded_data),
@@ -1492,7 +1513,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
+                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => Box::new(sapling_shielded_data.nullifiers()),
 
@@ -1541,11 +1562,14 @@ impl Transaction {
             Transaction::V6 {
                 sapling_shielded_data,
                 ..
-            }
-            | Transaction::V7 {
+            } => sapling_shielded_data.is_some(),
+            Transaction::V7 {
                 sapling_shielded_data,
                 ..
-            } => sapling_shielded_data.is_some(),
+            } => sapling_shielded_data
+                .as_ref()
+                .and_then(v7::PoolBundle::standard)
+                .is_some(),
         }
     }
 
@@ -1572,11 +1596,19 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
+                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => sapling_shielded_data.point_encodings_are_valid(),
             _ => true,
         }
+    }
+
+    fn orchard_withdrawal(&self) -> Option<&v7::Withdrawal<orchard::Nullifier>> {
+        v7::V7Ref::of(self)?.orchard_withdrawal
+    }
+
+    pub(crate) fn ironwood_join_split(&self) -> Option<&v7::JoinSplit> {
+        v7::V7Ref::of(self)?.join_split
     }
 
     // orchard
@@ -1593,11 +1625,13 @@ impl Transaction {
             Transaction::V6 {
                 orchard_shielded_data,
                 ..
-            }
-            | Transaction::V7 {
+            } => orchard_shielded_data.as_deref(),
+            Transaction::V7 {
                 orchard_shielded_data,
                 ..
-            } => orchard_shielded_data.as_deref(),
+            } => orchard_shielded_data
+                .as_ref()
+                .and_then(v7::PoolBundle::standard),
 
             // No Orchard shielded data
             Transaction::V1 { .. }
@@ -1635,6 +1669,11 @@ impl Transaction {
         self.orchard_shielded_data()
             .into_iter()
             .flat_map(orchard::ShieldedData::nullifiers)
+            .chain(
+                self.orchard_withdrawal()
+                    .into_iter()
+                    .flat_map(|r| r.nullifiers.iter()),
+            )
     }
 
     /// Access the note commitments in this transaction, if there are any,
@@ -1671,7 +1710,9 @@ impl Transaction {
             Transaction::V7 {
                 ironwood_shielded_data,
                 ..
-            } => ironwood_shielded_data.as_deref(),
+            } => ironwood_shielded_data
+                .as_ref()
+                .and_then(v7::PoolBundle::standard),
 
             Transaction::V1 { .. }
             | Transaction::V2 { .. }
@@ -1695,6 +1736,12 @@ impl Transaction {
         self.ironwood_shielded_data()
             .into_iter()
             .flat_map(ironwood::ShieldedData::nullifiers)
+            .chain(
+                self.ironwood_join_split()
+                    .into_iter()
+                    .flat_map(v7::JoinSplit::pairs)
+                    .map(|(_, nf)| nf),
+            )
     }
 
     /// Access the Ironwood note commitments in this transaction, if there are
@@ -1703,6 +1750,12 @@ impl Transaction {
         self.ironwood_shielded_data()
             .into_iter()
             .flat_map(ironwood::ShieldedData::note_commitments)
+            .chain(
+                self.ironwood_join_split()
+                    .into_iter()
+                    .flat_map(v7::JoinSplit::pairs)
+                    .map(|(cmx, _)| cmx),
+            )
     }
 
     /// Access the [`ironwood::Flags`] in this transaction, if there is any,
@@ -1971,6 +2024,10 @@ impl Transaction {
     /// <https://zebra.zfnd.org/dev/rfcs/0012-value-pools.html#definitions>
     pub fn sapling_value_balance(&self) -> ValueBalance<NegativeAllowed> {
         let sapling_value_balance = match self {
+            Transaction::V7 {
+                sapling_shielded_data: Some(v7::PoolBundle::Recovery(r)),
+                ..
+            } => r.balance,
             Transaction::V4 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
@@ -1984,7 +2041,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
+                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => sapling_shielded_data.value_balance,
 
@@ -2031,7 +2088,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
+                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => Some(sapling_shielded_data.binding_sig),
             _ => None,
@@ -2100,6 +2157,9 @@ impl Transaction {
     ///
     /// <https://zebra.zfnd.org/dev/rfcs/0012-value-pools.html#definitions>
     pub fn orchard_value_balance(&self) -> ValueBalance<NegativeAllowed> {
+        if let Some(r) = self.orchard_withdrawal() {
+            return ValueBalance::from_orchard_amount(r.balance);
+        }
         let orchard_value_balance = self
             .orchard_shielded_data()
             .map(|shielded_data| shielded_data.value_balance)
@@ -2113,6 +2173,9 @@ impl Transaction {
     ///
     /// Returns the `valueBalanceIronwood` field in this transaction.
     pub fn ironwood_value_balance(&self) -> ValueBalance<NegativeAllowed> {
+        if let Some(r) = self.ironwood_join_split() {
+            return ValueBalance::from_ironwood_amount(r.balance);
+        }
         let ironwood_value_balance = self
             .ironwood_shielded_data()
             .map(|shielded_data| shielded_data.value_balance)
@@ -2271,6 +2334,19 @@ impl Transaction {
     pub fn uses_shielded_pool(&self, pool: crate::shielded_pool::ShieldedPool) -> bool {
         use crate::shielded_pool::ShieldedPool::*;
 
+        if let Self::V7 {
+            sapling_shielded_data,
+            orchard_shielded_data,
+            ironwood_shielded_data,
+            ..
+        } = self
+        {
+            return match pool {
+                Sapling => sapling_shielded_data.is_some(),
+                Orchard => orchard_shielded_data.is_some(),
+                Ironwood => ironwood_shielded_data.is_some(),
+            };
+        }
         match pool {
             Sapling => self.has_sapling_shielded_data(),
             Orchard => self.has_orchard_shielded_data(),
@@ -2301,8 +2377,12 @@ impl Transaction {
     /// ## Notes
     ///
     /// - Updating the network upgrade for V1, V2, V3 and V4 transactions is not possible.
-    /// - A V7 transaction cannot be moved to a network upgrade before NU8.
+    /// - A standard V7 transaction requires NU8 or later.
+    /// - A recovery envelope fixes its consensus branch and cannot be updated.
     pub fn update_network_upgrade(&mut self, nu: NetworkUpgrade) -> Result<(), &str> {
+        if self.recovery().is_some() {
+            return Err("A recovery envelope fixes its consensus branch.");
+        }
         match self {
             Transaction::V1 { .. }
             | Transaction::V2 { .. }
@@ -2370,7 +2450,7 @@ impl Transaction {
         }
     }
 
-    /// Modify the transparent inputs of this transaction, regardless of version.
+    /// Modify the transparent inputs of this transaction.
     pub fn inputs_mut(&mut self) -> &mut Vec<transparent::Input> {
         match self {
             Transaction::V1 { ref mut inputs, .. } => inputs,
@@ -2412,7 +2492,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: Some(sapling_shielded_data),
+                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => Some(&mut sapling_shielded_data.value_balance),
             Transaction::V1 { .. }
@@ -2431,7 +2511,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: None,
+                sapling_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
                 ..
             } => None,
         }
@@ -2555,7 +2635,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                orchard_shielded_data: Some(orchard_shielded_data),
+                orchard_shielded_data: Some(v7::PoolBundle::Standard(orchard_shielded_data)),
                 ..
             } => Some(orchard_shielded_data),
 
@@ -2572,13 +2652,13 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                orchard_shielded_data: None,
+                orchard_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
                 ..
             } => None,
         }
     }
 
-    /// Modify the transparent outputs of this transaction, regardless of version.
+    /// Modify the transparent outputs of this transaction.
     pub fn outputs_mut(&mut self) -> &mut Vec<transparent::Output> {
         match self {
             Transaction::V1 {

@@ -1,9 +1,8 @@
 //! The v7 encoding of [ZIP 248]: the common fields, the three maps, and the payload of
 //! each registered bundle.
 //!
-//! Decoding enforces the ZIP 248 parsing rules, accepts only the registered pairs that a
-//! [`Transaction::V7`] represents, in the maps the registry permits them in, and checks the
-//! rules on each bundle's own encoding: exact payload lengths, canonical omission of
+//! Common decodes NU9 recovery envelopes. For standard transactions this decoder checks
+//! the ZIP 248 maps against the bundle registry and enforces each bundle's encoding rules: exact payload lengths, canonical omission of
 //! empty bundles, authorizing data present exactly when required, sighash variant 0 for
 //! every signature except those of post-quantum (PQ) inputs, which all select variant 0
 //! or all select variant 1, the coinbase fields, Orchard flags per pool and the canonical
@@ -350,6 +349,46 @@ pub(crate) fn read<R: io::Read>(
     let auths: Vec<RawBundle> = reader.read_value()?;
     check_parsing_rules(&deltas, &effects, &auths)?;
 
+    let recovery = |id| BundleKind::of(id).is_some_and(BundleKind::is_recovery);
+    if effects.iter().any(|b| recovery(b.bundle)) || deltas.iter().any(|d| recovery(d.bundle)) {
+        if network_upgrade != NetworkUpgrade::Nu9 {
+            return Err(parse("recovery requires NU9"));
+        }
+        use zcash_primitives::transaction::v7::{
+            BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
+        };
+        let id =
+            |(kind, variant)| BundleId::new(BundleType::new(kind), BundleVariant::new(variant));
+        let bundles = |map: Vec<RawBundle>| {
+            map.into_iter()
+                .map(|b| BundleData {
+                    bundle: id(b.bundle),
+                    data: b.data,
+                })
+                .collect()
+        };
+        let header = Header {
+            consensus_branch_id: u32::from(
+                network_upgrade
+                    .branch_id()
+                    .ok_or_else(|| parse("missing recovery branch"))?,
+            ),
+            expiry_height: expiry_height.0,
+        };
+        let deltas = deltas
+            .into_iter()
+            .map(|d| {
+                Ok(ValuePoolDelta {
+                    bundle: id(d.bundle),
+                    value: std::num::NonZeroI64::new(d.value)
+                        .ok_or_else(|| parse("zero recovery delta"))?,
+                })
+            })
+            .collect::<Result<Vec<_>, SerializationError>>()?;
+        let envelope = Envelope::new(header, deltas, bundles(effects), bundles(auths))
+            .map_err(|_| parse("invalid recovery envelope"))?;
+        return super::recovery::decode(envelope);
+    }
     let mut pool_deltas = PoolDeltas::default();
     for delta in &deltas {
         let bundle = registered(delta.bundle, |r| r.value_pool_delta)?;
@@ -401,9 +440,15 @@ pub(crate) fn read<R: io::Read>(
         expiry_height,
         inputs,
         outputs,
-        sapling_shielded_data: sapling_shielded_data.map(Box::new),
-        orchard_shielded_data: orchard_shielded_data.map(Box::new),
-        ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
+        sapling_shielded_data: sapling_shielded_data
+            .map(Box::new)
+            .map(super::PoolBundle::Standard),
+        orchard_shielded_data: orchard_shielded_data
+            .map(Box::new)
+            .map(super::PoolBundle::Standard),
+        ironwood_shielded_data: ironwood_shielded_data
+            .map(Box::new)
+            .map(super::PoolBundle::Standard),
         v7_fields: Box::new(V7Fields {
             value_deltas: pool_deltas.unbundled,
             coinbase,
@@ -834,7 +879,7 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
     )?))?;
     writer.write_u32::<LittleEndian>(tx.expiry_height.0)?;
 
-    let deltas = tx.pool_deltas().nonzero();
+    let deltas = tx.value_pool_deltas();
     CompactSizeMessage::try_from(deltas.len())?.zcash_serialize(writer)?;
     for (bundle, value) in deltas {
         write_bundle_id(writer, bundle)?;

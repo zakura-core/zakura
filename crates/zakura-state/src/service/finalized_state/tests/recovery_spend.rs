@@ -1508,6 +1508,39 @@ fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
         .expect("the notes are unspent on a competing chain");
 }
 
+#[test]
+fn sapling_includes_every_block_before_both_activations() {
+    let _guard = zakura_test::init();
+    let last = Height(23);
+    for (recovery, nu9) in [(21, 24), (24, 21), (24, 24)] {
+        let network = super::recovery_tree_build::network_with_nu9(
+            Some(Height(recovery)),
+            HardcodedRecoveryTrees::NONE,
+            Some(Height(nu9)),
+        );
+        let fixture = super::recovery_tree_build::Fixture::generate_chain_on(
+            &network,
+            &with_recovery_trees(Config::ephemeral()),
+            20,
+            &[1, 3, 0, 2],
+        );
+        let blocks = &fixture.blocks;
+        let tree = tree_from_blocks::<Sapling, CLOSED_POOL_DEPTH>(blocks, last);
+        let root = RecoveryRoot::new(last, blocks[index(last)].hash(), &tree);
+        assert!(root.root.is_some());
+        let read =
+            |height: Height| recovery_tree_state(None, &fixture.state.db, height.into()).unwrap();
+        assert_eq!(read(Height(22)).sapling, None);
+        assert_eq!(read(last).sapling.as_ref(), Some(&root));
+        assert_eq!(
+            check_finalized(&fixture.state.db, &sapling_spend(&root)),
+            Ok(())
+        );
+        let orchard = tree_from_blocks::<Orchard, CLOSED_POOL_DEPTH>(blocks, Height(recovery - 1));
+        assert_eq!(read(last).orchard, Some(orchard));
+    }
+}
+
 /// The node checks each recovery payment against the recovery trees. Without them it could neither
 /// accept nor reject a block with a payment, so it does not start.
 #[test]

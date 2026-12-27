@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use zakura_chain::{
     block::{self, Height},
-    parameters::RecoveryRoot,
+    parameters::{NetworkUpgrade, RecoveryRoot},
     recovery_tree::{Ironwood, IronwoodRecoveryTree, Orchard, OrchardRecoveryTree, RecoveryTree},
 };
 
@@ -129,7 +129,12 @@ pub(in crate::service) fn final_sapling_root(
     {
         return None;
     }
-    let activation = db.network().recovery_activation_height()?;
+    // Sapling stays open until both recovery and NU9 have activated.
+    // Orchard has its own cutoff at the configured recovery height.
+    let activation = db
+        .network()
+        .recovery_activation_height()?
+        .max(NetworkUpgrade::Nu9.activation_height(&db.network())?);
     if !db.network().recovery_active(activation) {
         return None;
     }

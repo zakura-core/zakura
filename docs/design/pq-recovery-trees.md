@@ -7,11 +7,11 @@ needs one for each pool whose notes can be recovered, because its proofs show th
 opening a path in such a tree.
 
 This document defines the trees that the Zakura prototype builds for the Sapling, Orchard and Ironwood
-pools, and how the node keeps them. The prototype changes no consensus rule on Mainnet or Testnet.
+pools, and how the node keeps them. The prototype changes no consensus rule on Mainnet or public Testnet.
 
 **What exists so far.** `zakurad build-recovery-trees` builds the trees from the blocks of an existing
 database. With `state.recovery_trees`, which is off by default, the node keeps the Orchard and the Ironwood
-trees as it follows the chain. Regtest can activate V7 withdrawals from Sapling or Orchard into Ironwood
+trees as it follows the chain. Networks can activate V7 withdrawals from Sapling or Orchard into Ironwood
 and standalone Ironwood JoinSplits. The node checks the proofs, roots and spent notes (section 5.1).
 
 ## 1. Why the existing trees are not enough
@@ -173,7 +173,7 @@ The Sapling and Orchard trees **end** at a height: the first block in which no o
 the pool any more. The recovery tree holds the notes of every block below that height and nothing after it,
 so on each chain it has exactly one final root.
 
-- On Regtest the Sapling tree ends when both NU9 and recovery are active (section 4.2).
+- The Sapling tree ends when both NU9 and recovery are active (section 4.2).
 - The Orchard tree ends at the height that activates recovery (section 4.2).
 
 From the end of its tree on, a pool must have no ordinary spends and no ordinary outputs:
@@ -196,7 +196,7 @@ change that:
 - [The shielded pool freeze](https://github.com/zcash/zips/pull/1540) rejects every use of a pool,
   including withdrawals.
 
-The public-network proposal below assumes a Sapling freeze. The Regtest prototype uses a separate
+The public-network proposal below assumes a Sapling freeze. The prototype uses a separate
 closure rule (section 4.2). An explicit emergency freeze still blocks withdrawals from the frozen
 pool. Freezing Ironwood blocks every recovery transaction.
 
@@ -251,13 +251,13 @@ An earlier closure needs more than a rule against new notes. Old notes would sta
 of each such spend still adds a leaf. Only the old proofs, which can be forged, show that this leaf has no
 value. So the recovery tree would also have to end at the closure height.
 
-On Regtest, ordinary Sapling transactions end at the later of NU9 and the configured recovery
+Ordinary Sapling transactions end at the later of NU9 and the configured recovery
 height. If recovery is configured at 10 and NU9 at 20, the Orchard tree includes blocks through 9
 and the Sapling tree includes blocks through 19. Recovery payments first become eligible at 20.
 Ordinary Ironwood transactions remain available. A pool freeze still applies to every variant.
 
-The prototype activates recovery on Regtest only, with the network parameter `recovery_activation_height`.
-The node refuses that parameter on any other network. The parameter is not a network upgrade of its own, so
+Regtest and private Testnets with their own network magic can set `recovery_activation_height`.
+Mainnet and public Testnet have no recovery height. The parameter is not a network upgrade of its own, so
 the consensus branch ID does not change at that height. As with other rules for transactions, blocks up to
 the last checkpoint are not checked.
 
@@ -279,7 +279,7 @@ hash of the block that it follows and the hardcoded frontier that the tree start
 Orchard root is the only one that can be an anchor, so nothing else is stored for Orchard. Every Ironwood root
 can be one. So the node also stores the Ironwood frontier of the first block in its tree and of every later block
 that changes it. The frontier at any other height is the one before it. A frontier takes at most 1,064 bytes.
-The node uses a pinned Sapling root when available. Otherwise, a Regtest node that can accept
+The node uses a pinned Sapling root when available. Otherwise, a node that can accept
 recovery payments replays the blocks of the selected chain to obtain the Sapling root. This
 requires archive storage and the node rejects pruned storage at startup for that configuration.
 
@@ -340,7 +340,7 @@ The original nullifier sets are unchanged. A note that was spent before recovery
 A **stored root** is a record that the node keeps. It stores the Ironwood recovery root at the end of every
 block, starting at the first height where it has a tree with notes. A root that several blocks in a row end
 with is stored once, with the height of the first of them that the node has the tree for. The final Orchard
-root comes from the stored Orchard frontier. The Sapling root comes from a pinned value or Regtest replay.
+root comes from the stored Orchard frontier. The Sapling root comes from a pinned value or block replay.
 
 A **valid anchor** is a root that a recovery proof may refer to. The
 [book's rule](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/commitment-tree-hash.html)
@@ -358,7 +358,7 @@ Nodes may hold different older roots, because a node that started from a frontie
 But every node that will check anchors must have every Ironwood root from the block preceding activation
 on. So its Ironwood frontier must be at or below that block.
 
-On Regtest, the transaction verifier requires NU9 and the configured recovery height. The mempool
+The transaction verifier requires NU9 and the configured recovery height. The mempool
 checks the next block of the best chain. Block validation uses the chain ending at the candidate's
 parent. The state service distinguishes an unavailable tree from a wrong anchor. A tree without
 notes has no root, so no anchor is valid for it. This includes Orchard when recovery starts at or
@@ -405,7 +405,7 @@ smallest to the largest.
 - **Orchard:** the RPC returns the final tree for the block before activation and every later one, also when
   that block is not final yet. A reorg can then still change the tree.
 - **Sapling:** the RPC returns the root from the last block of the tree onward when it can verify a
-  pinned root or replay the required Regtest history. A reorg can change a replayed root.
+  pinned root or replay the required block history. A reorg can change a replayed root.
 
 A wallet with a Sapling or Orchard note must append every leaf from the start of the pool. It can compare the
 root that it gets with the final one.

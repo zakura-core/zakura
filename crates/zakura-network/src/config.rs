@@ -1528,7 +1528,7 @@ struct DTestnetParameters {
     ///
     /// From this height on, no transaction can have Orchard Actions.
     ///
-    /// Part of the post-quantum recovery prototype. Only Regtest accepts it. The height must not
+    /// Available on Regtest and Testnets with their own network magic. The height must not
     /// change on an existing chain, because the node does not check its stored blocks against a new
     /// height. Blocks up to the last checkpoint are not checked either.
     recovery_activation_height: Option<u32>,
@@ -2203,13 +2203,6 @@ where
         regtest: _,
     } = params;
 
-    if recovery_activation_height.is_some() {
-        return Err(de::Error::custom(
-            "recovery_activation_height only applies to Regtest: no activation height is chosen \
-             for another network",
-        ));
-    }
-
     let mut params_builder = testnet::Parameters::build();
 
     if let Some(network_name) = network_name.clone() {
@@ -2331,6 +2324,7 @@ where
     // An explicit zero seed must remain zero on the configured network.
     if network_name.is_none()
         && initial_nsm_value_balance.is_none()
+        && recovery_activation_height.is_none()
         && params_builder == testnet::Parameters::build()
     {
         return Ok(Network::new_default_testnet());
@@ -2346,7 +2340,19 @@ where
         ));
     };
 
-    params_builder.to_network().map_err(de::Error::custom)
+    let network = params_builder.to_network().map_err(de::Error::custom)?;
+    let Some(height) = recovery_activation_height else {
+        return Ok(network);
+    };
+    let Network::Testnet(params) = network else {
+        unreachable!("the Testnet builder always returns Testnet parameters")
+    };
+    let params = Arc::unwrap_or_clone(params)
+        .with_recovery_activation_height(height.try_into().map_err(de::Error::custom)?)
+        .ok_or_else(|| {
+            de::Error::custom("recovery_activation_height needs a network_magic of its own")
+        })?;
+    Ok(Network::new_configured_testnet(params))
 }
 
 /// Builds Regtest parameters while reporting invalid settings as configuration errors.

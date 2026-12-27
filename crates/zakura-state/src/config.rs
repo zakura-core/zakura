@@ -231,7 +231,7 @@ pub struct Config {
 
     /// Whether to build the post-quantum recovery trees.
     ///
-    /// Set to `false` by default. Regtest nodes that can admit recovery payments must enable
+    /// Set to `false` by default. Nodes that can admit recovery payments must enable
     /// these trees. Their prototype format can change. They are second Merkle trees over the notes of the shielded
     /// pools, which would let their owners recover them if today's note commitment trees could be
     /// forged. See `docs/design/pq-recovery-trees.md`.
@@ -240,8 +240,8 @@ pub struct Config {
     /// activates. If this release has a hardcoded frontier of a tree for the network, the node starts
     /// from it and adds every later block, so it needs no blocks before it. Otherwise the tree starts
     /// when its pool activates, and the Orchard tree is only built if recovery activates. No release
-    /// has a frontier yet, and recovery can only activate on Regtest. For Sapling the node uses the
-    /// pinned root or replays Regtest blocks through the last height before ordinary Sapling closes.
+    /// has a frontier yet. For Sapling the node uses the pinned root or replays blocks through
+    /// the last height before ordinary Sapling closes.
     /// Replay requires archive storage.
     ///
     /// If this is set late, or was turned off for a while, the node adds some of its stored blocks to
@@ -256,7 +256,7 @@ pub struct Config {
     /// has reached the finalized tip. The same metric for `orchard` stays 1 once the tree holds every
     /// block before recovery activates.
     ///
-    /// A Regtest network that activates recovery and NU9 needs this: the node checks each recovery
+    /// A network that activates recovery and NU9 needs this: the node checks each recovery
     /// payment against these trees, and does not start without them.
     pub recovery_trees: bool,
 
@@ -403,7 +403,7 @@ impl Config {
     /// Also returns an error if recovery payments can become valid on `network` and
     /// [`recovery_trees`](Self::recovery_trees) is off. The node checks each payment against the
     /// recovery trees, so without them it could neither accept nor reject a block that has one.
-    /// Regtest without a pinned Sapling root also needs the full block history for replay.
+    /// Without a pinned Sapling root the node also needs the full block history for replay.
     pub fn validate_storage_mode(&self, network: &Network) -> Result<(), BoxError> {
         if !self.recovery_trees && network.recovery_can_activate() {
             return Err(

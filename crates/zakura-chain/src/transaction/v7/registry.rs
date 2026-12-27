@@ -8,7 +8,7 @@ pub(super) type BundleId = (u32, u32);
 /// A bundle that ZIP 248 registers for v7 transactions, in bundle type order, with the
 /// variant that encodes it.
 ///
-/// Each shielded pool also has recovery variants for experimental NU9 Regtest.
+/// Each shielded pool also has recovery variants for networks that activate recovery on NU9.
 ///
 /// Registration alone does not activate a bundle: full validators check that each bundle
 /// a transaction contains is active in the consensus epoch of its block.

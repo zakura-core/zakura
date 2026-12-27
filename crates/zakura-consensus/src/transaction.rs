@@ -755,7 +755,7 @@ where
                             mempool_prechecks.expect("mempool requests run prechecks");
                         Response::Mempool {
                             transaction: VerifiedUnminedTx::new(
-                                transaction, fee, sigops, p2sh_sigops, spent_outputs.into(),
+                                transaction, fee, sigops, p2sh_sigops, spent_outputs,
                             )?,
                             spent_mempool_outpoints,
                         }

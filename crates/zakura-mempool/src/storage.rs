@@ -950,11 +950,10 @@ pub fn standardness(
         return Err(NonStandardTransactionError::SproutJoinSplit);
     }
 
-    if let Some(&pool) = reject_shielded_pools.iter().find(|pool| match pool {
-        ShieldedPool::Sapling => transaction.has_sapling_shielded_data(),
-        ShieldedPool::Orchard => transaction.has_orchard_shielded_data(),
-        ShieldedPool::Ironwood => transaction.has_ironwood_shielded_data(),
-    }) {
+    if let Some(&pool) = reject_shielded_pools
+        .iter()
+        .find(|&&pool| transaction.uses_shielded_pool(pool))
+    {
         return Err(NonStandardTransactionError::RejectedShieldedPool(pool));
     }
 

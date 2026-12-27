@@ -418,7 +418,7 @@ fn rules_checked_twice_keep_their_errors() {
 
     let mut no_flags = SHIELDING_TO_IRONWOOD.tx.clone();
     let Transaction::V7 {
-        ironwood_shielded_data: Some(ironwood),
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(ironwood)),
         ..
     } = &mut no_flags
     else {
@@ -454,6 +454,7 @@ fn rules_checked_twice_keep_their_errors() {
     // decodes the bundle.
     orchard_shielded_data
         .as_mut()
+        .and_then(zakura_chain::transaction::v7::PoolBundle::standard_mut)
         .expect("the fixture has an Orchard bundle")
         .flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
     assert_eq!(
@@ -471,7 +472,7 @@ fn ironwood_rk_that_is_not_a_point_is_invalid() {
     let _init_guard = zakura_test::init();
     let mut tx = SHIELDING_TO_IRONWOOD.tx.clone();
     let Transaction::V7 {
-        ironwood_shielded_data: Some(ironwood),
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(ironwood)),
         ..
     } = &mut tx
     else {

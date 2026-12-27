@@ -693,9 +693,6 @@ impl SpendConflictTestInput {
 
         for transaction in [first, second] {
             match transaction {
-                Transaction::V7Recovery(_) => {
-                    unreachable!("the generator only creates standard transactions")
-                }
                 // Spends with Groth Proofs
                 Transaction::V4 {
                     sapling_shielded_data,
@@ -714,12 +711,16 @@ impl SpendConflictTestInput {
                 Transaction::V6 {
                     sapling_shielded_data,
                     ..
-                }
-                | Transaction::V7 {
-                    sapling_shielded_data,
-                    ..
                 } => {
                     Self::remove_sapling_transfers_with_conflicts(sapling_shielded_data, &conflicts)
+                }
+                Transaction::V7 {
+                    sapling_shielded_data: slot,
+                    ..
+                } => {
+                    zakura_chain::transaction::v7::PoolBundle::edit_standard(slot, |data| {
+                        Self::remove_sapling_transfers_with_conflicts(data, &conflicts)
+                    });
                 }
 
                 // No Spends
@@ -788,9 +789,6 @@ impl SpendConflictTestInput {
 
         for transaction in [first, second] {
             match transaction {
-                Transaction::V7Recovery(_) => {
-                    unreachable!("the generator only creates standard transactions")
-                }
                 Transaction::V5 {
                     orchard_shielded_data,
                     ..
@@ -799,11 +797,15 @@ impl SpendConflictTestInput {
                 Transaction::V6 {
                     orchard_shielded_data,
                     ..
-                }
-                | Transaction::V7 {
-                    orchard_shielded_data,
-                    ..
                 } => Self::remove_orchard_actions_with_conflicts(orchard_shielded_data, &conflicts),
+                Transaction::V7 {
+                    orchard_shielded_data: slot,
+                    ..
+                } => {
+                    zakura_chain::transaction::v7::PoolBundle::edit_standard(slot, |data| {
+                        Self::remove_orchard_actions_with_conflicts(data, &conflicts)
+                    });
+                }
 
                 // No Spends
                 Transaction::V1 { .. }

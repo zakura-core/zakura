@@ -25,7 +25,7 @@ fn carrying_payloads(tx: &Transaction, network_upgrade: NetworkUpgrade, len: usi
     let mut tx = tx.clone();
     let Transaction::V7 {
         network_upgrade: upgrade,
-        ironwood_shielded_data: Some(bundle),
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(bundle)),
         ..
     } = &mut tx
     else {
@@ -257,7 +257,9 @@ fn coinbase_with_ironwood(opaque_payloads: bool) -> Transaction {
         unreachable!("coinbase_at builds a v7 transaction");
     };
     *network_upgrade = NetworkUpgrade::Nu9;
-    *ironwood_shielded_data = Some(Box::new(bundle));
+    *ironwood_shielded_data = Some(zakura_chain::transaction::v7::PoolBundle::Standard(
+        Box::new(bundle),
+    ));
     tx
 }
 

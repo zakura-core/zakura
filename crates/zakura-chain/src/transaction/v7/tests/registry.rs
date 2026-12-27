@@ -30,7 +30,7 @@ fn registered_pairs_round_trip_in_type_order() {
         (0, 1),
         (5, 1),
         (4, 1),
-        (4, 3),
+        (4, 4),
         (3, 2),
         (u32::MAX, 0),
     ] {
@@ -44,7 +44,10 @@ fn registered_pairs_round_trip_in_type_order() {
 fn ironwood_opaque_payloads_are_a_second_ironwood_variant() {
     let base = BundleKind::Ironwood(IronwoodVariant::Base);
     let opaque_payloads = BundleKind::Ironwood(IronwoodVariant::OpaquePayloads);
-    assert_eq!(BundleKind::OTHER_VARIANTS, [opaque_payloads]);
+    assert_eq!(
+        BundleKind::OTHER_VARIANTS.map(BundleKind::id),
+        [(4, 2), (2, 3), (3, 3), (4, 3)]
+    );
     assert_eq!((base.id(), opaque_payloads.id()), ((4, 0), (4, 2)));
     assert_eq!(BundleKind::of((4, 2)), Some(opaque_payloads));
     assert_eq!(opaque_payloads.registration(), base.registration());
@@ -56,7 +59,7 @@ fn each_bundle_has_its_own_delta_field() {
         let mut deltas = PoolDeltas::default();
         let value = i64::try_from(index + 1).expect("few bundles");
         *deltas.get_mut(bundle) = value.try_into().expect("in range");
-        let nonzero = deltas.nonzero(IronwoodVariant::Base);
+        let nonzero = deltas.nonzero(BundleKind::ALL.to_vec());
         assert_eq!(nonzero.len(), 1, "{bundle:?}");
         assert_eq!(nonzero[0].0, bundle);
         assert_eq!(i64::from(nonzero[0].1), value);
@@ -66,7 +69,10 @@ fn each_bundle_has_its_own_delta_field() {
     let mut deltas = PoolDeltas::default();
     *deltas.get_mut(BundleKind::Ironwood(IronwoodVariant::Base)) = 1.try_into().expect("in range");
     for variant in [IronwoodVariant::Base, IronwoodVariant::OpaquePayloads] {
-        assert_eq!(deltas.nonzero(variant)[0].0, BundleKind::Ironwood(variant));
+        assert_eq!(
+            deltas.nonzero(vec![BundleKind::Ironwood(variant)])[0].0,
+            BundleKind::Ironwood(variant)
+        );
     }
 }
 

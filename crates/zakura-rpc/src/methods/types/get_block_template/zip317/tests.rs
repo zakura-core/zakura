@@ -850,7 +850,9 @@ fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(Box::new(bundle)),
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(
+            Box::new(bundle),
+        )),
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas::default(),
             coinbase: None,

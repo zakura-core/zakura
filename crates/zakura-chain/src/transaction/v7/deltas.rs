@@ -2,11 +2,7 @@
 
 use crate::amount::{Amount, NegativeAllowed};
 
-use super::{
-    fields::ValueDeltas,
-    registry::{BundleKind, IronwoodVariant},
-    V7Ref,
-};
+use super::{fields::ValueDeltas, registry::BundleKind, V7Ref};
 
 /// Every value pool delta of a v7 transaction, zero for an absent entry.
 ///
@@ -27,27 +23,21 @@ impl PoolDeltas {
         match bundle {
             BundleKind::Transparent => &mut self.unbundled.transparent,
             BundleKind::Coinbase => &mut self.unbundled.coinbase,
-            BundleKind::Sapling => &mut self.sapling,
-            BundleKind::Orchard => &mut self.orchard,
-            BundleKind::Ironwood(_) => &mut self.ironwood,
+            BundleKind::Sapling | BundleKind::SaplingRecovery => &mut self.sapling,
+            BundleKind::Orchard | BundleKind::OrchardRecovery => &mut self.orchard,
+            BundleKind::Ironwood(_) | BundleKind::IronwoodJoinSplit => &mut self.ironwood,
             BundleKind::Fee => &mut self.unbundled.fee,
             BundleKind::Nsm => &mut self.unbundled.nsm,
         }
     }
 
-    /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas, naming the
-    /// Ironwood delta with `ironwood_variant`, its bundle's variant.
+    /// Omit zero changes while preserving the selected variant in every pool.
     pub(super) fn nonzero(
         mut self,
-        ironwood_variant: IronwoodVariant,
+        bundles: Vec<BundleKind>,
     ) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
-        let ironwood = BundleKind::Ironwood(ironwood_variant);
-        BundleKind::ALL
+        bundles
             .into_iter()
-            .map(|bundle| match bundle {
-                BundleKind::Ironwood(_) => ironwood,
-                bundle => bundle,
-            })
             .map(|bundle| (bundle, *self.get_mut(bundle)))
             .filter(|(_, delta)| *delta != Amount::<NegativeAllowed>::zero())
             .collect()
@@ -57,16 +47,23 @@ impl PoolDeltas {
 impl V7Ref<'_> {
     /// Returns every value pool delta of the transaction.
     pub(super) fn pool_deltas(&self) -> PoolDeltas {
-        let balance = |bundle: Option<&crate::orchard::ShieldedData>| {
-            bundle.map_or(Amount::zero(), |bundle| bundle.value_balance)
-        };
         PoolDeltas {
             unbundled: self.fields.value_deltas,
             sapling: self
                 .sapling
-                .map_or(Amount::zero(), |sapling| sapling.value_balance),
-            orchard: balance(self.orchard),
-            ironwood: balance(self.ironwood),
+                .map(|b| b.value_balance)
+                .or_else(|| self.sapling_withdrawal.map(|b| b.balance))
+                .unwrap_or_default(),
+            orchard: self
+                .orchard
+                .map(|b| b.value_balance)
+                .or_else(|| self.orchard_withdrawal.map(|b| b.balance))
+                .unwrap_or_default(),
+            ironwood: self
+                .ironwood
+                .map(|b| b.value_balance)
+                .or_else(|| self.join_split.map(|b| b.balance))
+                .unwrap_or_default(),
         }
     }
 }

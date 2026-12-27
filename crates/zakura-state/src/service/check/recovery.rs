@@ -267,11 +267,11 @@ pub(crate) fn transaction(
         use zakura_chain::transaction::v7::RecoverySource;
         let source = match source {
             RecoverySource::Sapling { anchor, nullifiers } => RecoverySpend::Sapling {
-                anchor: Node::from_bytes(*anchor),
+                anchor: Node::from_bytes(anchor),
                 nullifiers: nullifiers.to_vec(),
             },
             RecoverySource::Orchard { anchor, nullifiers } => RecoverySpend::Orchard {
-                anchor: Node::from_bytes(*anchor),
+                anchor: Node::from_bytes(anchor),
                 nullifiers: nullifiers.to_vec(),
             },
         };

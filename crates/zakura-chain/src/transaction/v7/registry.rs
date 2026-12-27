@@ -8,7 +8,7 @@ pub(super) type BundleId = (u32, u32);
 /// A bundle that ZIP 248 registers for v7 transactions, in bundle type order, with the
 /// variant that encodes it.
 ///
-/// Every bundle type has one variant, except Ironwood, which has two.
+/// Each shielded pool also has a recovery variant for experimental NU9 Regtest.
 ///
 /// Registration alone does not activate a bundle: full validators check that each bundle
 /// a transaction contains is active in the consensus epoch of its block.
@@ -28,6 +28,12 @@ pub enum BundleKind {
     Orchard,
     /// The Ironwood bundle, acting on the Ironwood pool, in one of its variants.
     Ironwood(IronwoodVariant),
+    /// Sapling withdrawal (variant 3).
+    SaplingRecovery,
+    /// Orchard withdrawal (variant 3).
+    OrchardRecovery,
+    /// Ironwood JoinSplit (variant 3).
+    IronwoodJoinSplit,
     /// The transaction fee bundle of ZIP 2002.
     Fee,
     /// The NSM field of ZIP 233.
@@ -102,6 +108,9 @@ impl std::fmt::Display for BundleKind {
             BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => {
                 "Ironwood with opaque payloads"
             }
+            BundleKind::SaplingRecovery => "Sapling recovery",
+            BundleKind::OrchardRecovery => "Orchard recovery",
+            BundleKind::IronwoodJoinSplit => "Ironwood JoinSplit",
             BundleKind::Fee => "Fee",
             BundleKind::Nsm => "Nsm",
         })
@@ -110,8 +119,7 @@ impl std::fmt::Display for BundleKind {
 
 impl BundleKind {
     /// Every bundle type this node represents, in bundle type order, each in its
-    /// variant 0. Encoding and hashing go through this list, and decoding through
-    /// [`Self::of`].
+    /// variant 0. Decoding also considers other registered variants of each type.
     ///
     /// Post-quantum (PQ) inputs and outputs are part of the transparent bundle, so type 7,
     /// which carried them before, is not registered and does not parse in any build.
@@ -127,8 +135,20 @@ impl BundleKind {
 
     /// Every registered pair that is not in [`Self::ALL`]: the other variants of its
     /// bundle types.
-    pub(super) const OTHER_VARIANTS: [BundleKind; 1] =
-        [BundleKind::Ironwood(IronwoodVariant::OpaquePayloads)];
+    pub(super) const OTHER_VARIANTS: [BundleKind; 4] = [
+        BundleKind::Ironwood(IronwoodVariant::OpaquePayloads),
+        Self::SaplingRecovery,
+        Self::OrchardRecovery,
+        Self::IronwoodJoinSplit,
+    ];
+
+    /// Whether this variant needs Common's recovery transaction checks.
+    pub fn is_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::SaplingRecovery | Self::OrchardRecovery | Self::IronwoodJoinSplit
+        )
+    }
 
     /// Returns the `(bundleType, bundleVariant)` pair that identifies this bundle.
     pub fn id(self) -> (u32, u32) {
@@ -139,6 +159,9 @@ impl BundleKind {
             BundleKind::Orchard => (3, 0),
             BundleKind::Ironwood(IronwoodVariant::Base) => (4, 0),
             BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => (4, 2),
+            BundleKind::SaplingRecovery => (2, 3),
+            BundleKind::OrchardRecovery => (3, 3),
+            BundleKind::IronwoodJoinSplit => (4, 3),
             BundleKind::Fee => (5, 0),
             BundleKind::Nsm => (6, 0),
         }
@@ -159,6 +182,9 @@ impl BundleKind {
             BundleKind::Transparent
             | BundleKind::Sapling
             | BundleKind::Orchard
+            | BundleKind::SaplingRecovery
+            | BundleKind::OrchardRecovery
+            | BundleKind::IronwoodJoinSplit
             | BundleKind::Ironwood(_) => ALL_MAPS,
             BundleKind::Coinbase => DELTA_AND_EFFECTS,
             BundleKind::Fee | BundleKind::Nsm => DELTA_ONLY,

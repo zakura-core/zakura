@@ -297,7 +297,7 @@ fn with_opaque_payloads_of(tx: &Transaction, with: &Transaction) -> Result<Trans
         .clone();
     let mut tx = tx.clone();
     let Transaction::V7 {
-        ironwood_shielded_data: Some(bundle),
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(bundle)),
         ..
     } = &mut tx
     else {

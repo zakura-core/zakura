@@ -63,7 +63,7 @@ fn previous_outputs(vector: &TestVector) -> Vec<transparent::Output> {
 fn ironwood_mut(tx: &mut Transaction) -> &mut orchard::ShieldedData {
     match tx {
         Transaction::V7 {
-            ironwood_shielded_data: Some(ironwood),
+            ironwood_shielded_data: Some(crate::transaction::v7::PoolBundle::Standard(ironwood)),
             ..
         } => ironwood,
         _ => unreachable!("the test transaction has a v7 Ironwood bundle"),
@@ -539,7 +539,7 @@ fn only_the_v7_ironwood_bundle_carries_opaque_payloads() {
     // A v7 Orchard bundle cannot carry them.
     let mut tx = transaction(1, None);
     let Transaction::V7 {
-        orchard_shielded_data: Some(orchard),
+        orchard_shielded_data: Some(crate::transaction::v7::PoolBundle::Standard(orchard)),
         ..
     } = &mut tx
     else {
@@ -698,7 +698,7 @@ proptest! {
 fn deserialized_opaque_payloads_match_the_actions() {
     let tx = transaction(3, Some(1600));
     let Transaction::V7 {
-        ironwood_shielded_data: Some(bundle),
+        ironwood_shielded_data: Some(crate::transaction::v7::PoolBundle::Standard(bundle)),
         ..
     } = &tx
     else {

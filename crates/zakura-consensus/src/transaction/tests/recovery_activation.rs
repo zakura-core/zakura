@@ -94,7 +94,11 @@ fn orchard_v7_transaction() -> Transaction {
         inputs: Vec::new(),
         outputs: Vec::new(),
         sapling_shielded_data: None,
-        orchard_shielded_data: orchard.orchard_shielded_data().cloned().map(Box::new),
+        orchard_shielded_data: orchard
+            .orchard_shielded_data()
+            .cloned()
+            .map(Box::new)
+            .map(zakura_chain::transaction::v7::PoolBundle::Standard),
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas::default(),
@@ -283,6 +287,51 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
             for request in requests(tx.clone()) {
                 let accepted = verifier().oneshot(request).await.unwrap();
                 assert_eq!(accepted.tx_id(), tx.unmined_id(), "{payment}");
+            }
+
+            use zakura_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool::*};
+            let freeze_height = ACTIVATION.next().unwrap();
+            for pool in [Ironwood, Sapling, Orchard] {
+                let present = match pool {
+                    Ironwood => true,
+                    Sapling => tx.sapling_nullifiers().next().is_some(),
+                    Orchard => tx.orchard_nullifiers().next().is_some(),
+                };
+                let freezes =
+                    ShieldedPoolFreezes::default().with_configured_height(pool, freeze_height);
+                assert_eq!(
+                    check::shielded_pools_not_frozen(&tx, ACTIVATION, &freezes),
+                    Ok(())
+                );
+                if !present {
+                    assert_eq!(
+                        check::shielded_pools_not_frozen(&tx, freeze_height, &freezes),
+                        Ok(())
+                    );
+                    continue;
+                }
+                for mut request in requests(tx.clone()) {
+                    match &mut request {
+                        Request::Block { height, .. } | Request::Mempool { height, .. } => {
+                            *height = freeze_height
+                        }
+                    }
+                    let frozen = Verifier::new_for_tests(
+                        &network,
+                        service_fn(|_| async {
+                            unreachable!("frozen spends need no state lookup")
+                        }),
+                    )
+                    .with_shielded_pool_freezes(freezes.clone());
+                    assert_eq!(
+                        frozen.oneshot(request).await.unwrap_err(),
+                        TransactionError::FrozenShieldedPool {
+                            pool,
+                            freeze_height
+                        },
+                        "{payment}"
+                    );
+                }
             }
 
             // Change only the authorization, leaving the transaction effects intact.

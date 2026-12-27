@@ -349,7 +349,8 @@ pub(crate) fn read<R: io::Read>(
     let auths: Vec<RawBundle> = reader.read_value()?;
     check_parsing_rules(&deltas, &effects, &auths)?;
 
-    if effects.iter().any(|b| b.bundle == (4, 3)) {
+    let recovery = |id| BundleKind::of(id).is_some_and(BundleKind::is_recovery);
+    if effects.iter().any(|b| recovery(b.bundle)) || deltas.iter().any(|d| recovery(d.bundle)) {
         if network_upgrade != NetworkUpgrade::Nu9 {
             return Err(parse("recovery requires NU9"));
         }
@@ -386,7 +387,7 @@ pub(crate) fn read<R: io::Read>(
             .collect::<Result<Vec<_>, SerializationError>>()?;
         let envelope = Envelope::new(header, deltas, bundles(effects), bundles(auths))
             .map_err(|_| parse("invalid recovery envelope"))?;
-        return super::Recovery::decode(envelope);
+        return super::recovery::decode(envelope);
     }
     let mut pool_deltas = PoolDeltas::default();
     for delta in &deltas {
@@ -439,9 +440,15 @@ pub(crate) fn read<R: io::Read>(
         expiry_height,
         inputs,
         outputs,
-        sapling_shielded_data: sapling_shielded_data.map(Box::new),
-        orchard_shielded_data: orchard_shielded_data.map(Box::new),
-        ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
+        sapling_shielded_data: sapling_shielded_data
+            .map(Box::new)
+            .map(super::PoolBundle::Standard),
+        orchard_shielded_data: orchard_shielded_data
+            .map(Box::new)
+            .map(super::PoolBundle::Standard),
+        ironwood_shielded_data: ironwood_shielded_data
+            .map(Box::new)
+            .map(super::PoolBundle::Standard),
         v7_fields: Box::new(V7Fields {
             value_deltas: pool_deltas.unbundled,
             coinbase,
@@ -872,7 +879,7 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
     )?))?;
     writer.write_u32::<LittleEndian>(tx.expiry_height.0)?;
 
-    let deltas = tx.pool_deltas().nonzero();
+    let deltas = tx.value_pool_deltas();
     CompactSizeMessage::try_from(deltas.len())?.zcash_serialize(writer)?;
     for (bundle, value) in deltas {
         write_bundle_id(writer, bundle)?;

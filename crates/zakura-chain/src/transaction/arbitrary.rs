@@ -266,9 +266,15 @@ impl Transaction {
                         expiry_height,
                         inputs,
                         outputs,
-                        sapling_shielded_data: sapling_shielded_data.map(Box::new),
-                        orchard_shielded_data: orchard_shielded_data.map(Box::new),
-                        ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
+                        sapling_shielded_data: sapling_shielded_data
+                            .map(Box::new)
+                            .map(crate::transaction::v7::PoolBundle::Standard),
+                        orchard_shielded_data: orchard_shielded_data
+                            .map(Box::new)
+                            .map(crate::transaction::v7::PoolBundle::Standard),
+                        ironwood_shielded_data: ironwood_shielded_data
+                            .map(Box::new)
+                            .map(crate::transaction::v7::PoolBundle::Standard),
                         v7_fields: Box::new(v7_fields),
                     }
                 },
@@ -1116,7 +1122,7 @@ pub fn transaction_to_fake_v5(
         },
         v5 @ V5 { .. } => v5.clone(),
         v6 @ V6 { .. } => v6.clone(),
-        v7 @ (V7 { .. } | V7Recovery(_)) => v7.clone(),
+        v7 @ V7 { .. } => v7.clone(),
     }
 }
 
@@ -1201,9 +1207,7 @@ pub fn v5_transactions<'b>(
         | Transaction::V3 { .. }
         | Transaction::V4 { .. } => None,
         ref tx @ Transaction::V5 { .. } => Some(tx.clone()),
-        ref tx @ Transaction::V6 { .. }
-        | ref tx @ Transaction::V7 { .. }
-        | ref tx @ Transaction::V7Recovery(_) => Some(tx.clone()),
+        ref tx @ Transaction::V6 { .. } | ref tx @ Transaction::V7 { .. } => Some(tx.clone()),
     })
 }
 

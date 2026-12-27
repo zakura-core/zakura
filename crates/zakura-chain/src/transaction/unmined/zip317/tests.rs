@@ -155,7 +155,9 @@ fn zip317_counts_ironwood_actions() {
     else {
         unreachable!()
     };
-    *data = Some(Box::new(ironwood_shielded_data));
+    *data = Some(crate::transaction::v7::PoolBundle::Standard(Box::new(
+        ironwood_shielded_data,
+    )));
     assert_eq!(conventional_actions(&mixed), 4);
 }
 
@@ -251,7 +253,9 @@ fn shielding_pq_rewards_pays_full_price_for_ironwood() {
     else {
         unreachable!()
     };
-    *ironwood_shielded_data = Some(Box::new(ironwood_bundle(2)));
+    *ironwood_shielded_data = Some(crate::transaction::v7::PoolBundle::Standard(Box::new(
+        ironwood_bundle(2),
+    )));
     let tx = UnminedTx::from(tx);
     assert_eq!(tx.conventional_actions, 101);
     assert!(tx.size > 158_000);
@@ -592,7 +596,9 @@ fn opaque_payload_transaction(actions: usize, payload_len: usize) -> Transaction
         unreachable!("pq_only_transaction builds a v7 transaction")
     };
     *network_upgrade = NetworkUpgrade::Nu9;
-    *ironwood_shielded_data = Some(Box::new(bundle));
+    *ironwood_shielded_data = Some(crate::transaction::v7::PoolBundle::Standard(Box::new(
+        bundle,
+    )));
     transaction
 }
 
@@ -658,7 +664,7 @@ fn zip317_counts_payload_chunks() {
     // The same bundle without opaque payloads adds nothing.
     let mut base = opaque_payload_transaction(3, 1600);
     if let Transaction::V7 {
-        ironwood_shielded_data: Some(bundle),
+        ironwood_shielded_data: Some(crate::transaction::v7::PoolBundle::Standard(bundle)),
         ..
     } = &mut base
     {

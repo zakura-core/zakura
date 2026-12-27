@@ -376,8 +376,7 @@ pub fn standardize_transaction(transaction: &mut Transaction) {
         Transaction::V1 { .. }
         | Transaction::V5 { .. }
         | Transaction::V6 { .. }
-        | Transaction::V7 { .. }
-        | Transaction::V7Recovery(_) => {}
+        | Transaction::V7 { .. } => {}
     }
 
     let lock_script = standard_lock_script();

@@ -213,9 +213,9 @@ impl RecoveryPool for Ironwood {
             .map(|action| (&action.cm_x, &action.nullifier))
             .chain(
                 transaction
-                    .recovery()
+                    .ironwood_join_split()
                     .into_iter()
-                    .flat_map(|r| r.ironwood_pairs()),
+                    .flat_map(|r| r.pairs()),
             )
             .map(|(cmx, nf)| Self::leaf_bytes(&cmx.to_repr(), &(*nf).into()))
     }

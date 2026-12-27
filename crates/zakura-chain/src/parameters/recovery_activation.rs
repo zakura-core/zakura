@@ -10,7 +10,7 @@
 
 use crate::block::Height;
 
-use super::Network;
+use super::{Network, NetworkUpgrade};
 
 impl Network {
     /// Returns the height at which post-quantum recovery activates, or `None` if it never does on
@@ -20,6 +20,15 @@ impl Network {
             Network::Mainnet => None,
             Network::Testnet(parameters) => parameters.recovery_activation_height(),
         }
+    }
+
+    /// Ordinary Sapling transactions stop when both NU9 and recovery are active on Regtest.
+    pub fn sapling_closed_by_recovery(&self, height: Height) -> bool {
+        self.is_regtest()
+            && self
+                .recovery_activation_height()
+                .is_some_and(|activation| height >= activation)
+            && NetworkUpgrade::current(self, height) == NetworkUpgrade::Nu9
     }
 
     /// Returns whether recovery has closed Orchard to ordinary transactions at `height`.

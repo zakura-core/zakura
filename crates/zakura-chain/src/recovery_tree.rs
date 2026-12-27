@@ -6,7 +6,7 @@
 //!
 //! See `docs/design/pq-recovery-trees.md` for the specification.
 
-use std::{fmt::Debug, iter, marker::PhantomData, slice};
+use std::{fmt::Debug, marker::PhantomData, slice};
 
 use halo2::pasta::group::ff::PrimeField;
 use thiserror::Error;
@@ -79,9 +79,17 @@ const ORCHARD_LEAF_LEN: usize = 3 * HASH_LEN + COMPACT_CIPHERTEXT_LEN;
 /// The length of an Ironwood leaf before it is hashed.
 const IRONWOOD_LEAF_LEN: usize = 2 * HASH_LEN;
 
-/// The layer in the salt of a leaf hash. The layer of a node is its level, from 0 for the parents of the
-/// leaves, and is always less than this.
-const LEAF_LAYER: u8 = 0xff;
+use zakura_recovery_primitives::{parent_hash, Leaf, Pool, RecoveryFrontier};
+fn pool<P: RecoveryPool>() -> Pool {
+    match P::POOL {
+        ShieldedPool::Sapling => Pool::Sapling,
+        ShieldedPool::Orchard => Pool::Orchard,
+        ShieldedPool::Ironwood => Pool::Ironwood,
+    }
+}
+fn shared_leaf<P: RecoveryPool>(leaf: &P::Leaf) -> Leaf {
+    Leaf::from_bytes(pool::<P>(), leaf.as_ref()).expect("pool leaves have fixed lengths")
+}
 
 /// The depth of the recovery trees of the Sapling and Orchard pools.
 pub const CLOSED_POOL_DEPTH: u8 = 27;
@@ -230,7 +238,7 @@ pub struct Node<P> {
 impl<P: RecoveryPool> Node<P> {
     /// Hashes the contents of the leaf at `position`.
     pub fn leaf(position: u32, leaf: &P::Leaf) -> Self {
-        Self::hash(LEAF_LAYER, position, leaf.as_ref())
+        Self::from_bytes(shared_leaf::<P>(leaf).hash(position))
     }
 
     /// Hashes the children of a node at `level`, which is 0 for the parents of leaves and at most 31.
@@ -238,18 +246,13 @@ impl<P: RecoveryPool> Node<P> {
     /// `position` is the position of any leaf below the node. `right` is `None` if the tree has no
     /// leaf below the right child yet.
     pub fn parent(level: u8, position: u32, left: &Self, right: Option<&Self>) -> Self {
-        // Clear the low `level + 1` bits. At level 31 that is every bit, which one shift can't do.
-        let leftmost = position & (u32::MAX << level << 1);
-
-        let mut children = [0; 2 * HASH_LEN];
-        children[..HASH_LEN].copy_from_slice(&left.digest);
-        match right {
-            Some(right) => {
-                children[HASH_LEN..].copy_from_slice(&right.digest);
-                Self::hash(level, leftmost, &children)
-            }
-            None => Self::hash(level, leftmost, &children[..HASH_LEN]),
-        }
+        Self::from_bytes(parent_hash(
+            pool::<P>(),
+            level,
+            position,
+            &left.digest,
+            right.map(|n| &n.digest),
+        ))
     }
 
     /// Returns the node with these bytes, without checking that they are a hash.
@@ -263,21 +266,6 @@ impl<P: RecoveryPool> Node<P> {
     /// Returns the bytes of this hash.
     pub fn to_bytes(self) -> [u8; HASH_LEN] {
         self.digest
-    }
-
-    /// Hashes `input` for the node in this `layer` whose leftmost leaf is at `position`.
-    fn hash(layer: u8, position: u32, input: &[u8]) -> Self {
-        let mut salt = [0; blake2s_simd::SALTBYTES];
-        salt[..4].copy_from_slice(&u32::from(layer).to_le_bytes());
-        salt[4..].copy_from_slice(&position.to_le_bytes());
-
-        let digest = blake2s_simd::Params::new()
-            .hash_length(HASH_LEN)
-            .personal(&P::TAG)
-            .salt(&salt)
-            .hash(input);
-
-        Self::from_bytes(*digest.as_array())
     }
 }
 
@@ -320,64 +308,6 @@ pub enum RecoveryTreeDecodeError {
     },
 }
 
-/// The right edge of a tree that has notes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Frontier<P> {
-    /// The position of the last leaf.
-    position: u32,
-    /// The hash of the last leaf.
-    leaf: Node<P>,
-    /// The completed subtrees to the left of the last leaf, from the largest to the smallest. There
-    /// is one with `2^level` leaves for every bit `level` that is set in `position`.
-    subtrees: Vec<Node<P>>,
-}
-
-impl<P: RecoveryPool> Frontier<P> {
-    /// Returns the frontier of a tree with one leaf.
-    fn new(leaf: &P::Leaf) -> Self {
-        Self {
-            position: 0,
-            leaf: Node::leaf(0, leaf),
-            subtrees: Vec::new(),
-        }
-    }
-
-    /// Adds `leaf` after the last one. The caller checks that the tree has room for it.
-    fn append(&mut self, leaf: &P::Leaf) {
-        // The old last leaf is now to the left of the last one. It completes each subtree that it is
-        // the last leaf of, and the largest of them replaces the smaller ones.
-        let mut completed = self.leaf;
-        for level in 0..self.position.trailing_ones() {
-            let left = self
-                .subtrees
-                .pop()
-                .expect("there is a subtree for every bit that is set in the position");
-            // A `u32` has at most 32 trailing ones, so the level fits in a byte.
-            completed = Node::parent(level as u8, self.position, &left, Some(&completed));
-        }
-        self.subtrees.push(completed);
-
-        self.position += 1;
-        self.leaf = Node::leaf(self.position, leaf);
-    }
-
-    /// Returns the hash of the subtree with room for `2^height` leaves that holds the last leaf.
-    fn subtree(&self, height: u8) -> Node<P> {
-        let mut smallest_first = self.subtrees.iter().rev();
-
-        (0..height).fold(self.leaf, |node, level| {
-            if is_right_child(self.position, level) {
-                let left = smallest_first
-                    .next()
-                    .expect("there is a subtree for every bit that is set in the position");
-                Node::parent(level, self.position, left, Some(&node))
-            } else {
-                Node::parent(level, self.position, &node, None)
-            }
-        })
-    }
-}
-
 /// Returns whether the node at `level` above the leaf at `position` is a right child. Level 0 is the
 /// leaf itself.
 fn is_right_child(position: u32, level: u8) -> bool {
@@ -390,13 +320,16 @@ fn is_right_child(position: u32, level: u8) -> bool {
 /// That is enough to append notes and to compute the root, but not to look up older notes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryTree<P: RecoveryPool, const DEPTH: u8> {
-    /// The frontier, or `None` if the tree has no notes.
-    frontier: Option<Frontier<P>>,
+    frontier: RecoveryFrontier,
+    pool: PhantomData<P>,
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> Default for RecoveryTree<P, DEPTH> {
     fn default() -> Self {
-        Self { frontier: None }
+        Self {
+            frontier: RecoveryFrontier::new(pool::<P>()),
+            pool: PhantomData,
+        }
     }
 }
 
@@ -436,10 +369,9 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
         }
 
         for leaf in leaves {
-            match &mut self.frontier {
-                Some(frontier) => frontier.append(leaf),
-                None => self.frontier = Some(Frontier::new(leaf)),
-            }
+            self.frontier
+                .append(&shared_leaf::<P>(leaf))
+                .expect("capacity checked before appending");
         }
 
         Ok(added)
@@ -447,9 +379,10 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
 
     /// Returns the number of notes in the tree.
     pub fn size(&self) -> u64 {
-        self.frontier
-            .as_ref()
-            .map_or(0, |frontier| u64::from(frontier.position) + 1)
+        self.frontier.notes()
+    }
+    fn last_position(&self) -> Option<u32> {
+        self.size().checked_sub(1)?.try_into().ok()
     }
 
     /// Computes the root of the tree. A tree without notes has none.
@@ -465,31 +398,29 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     /// If `level` is more than `DEPTH`.
     pub fn last_subtree_root(&self, level: u8) -> Option<Node<P>> {
         assert!(level <= DEPTH, "a subtree is not larger than its tree");
-        self.frontier
-            .as_ref()
-            .map(|frontier| frontier.subtree(level))
+        self.frontier.subtree(level).map(Node::from_bytes)
     }
 
     /// Starts to follow the Merkle path of the last note in the tree.
     ///
     /// Returns `None` for an empty tree, and for a tree of depth zero, where a note has no path.
     pub fn witness_last(&self) -> Option<RecoveryWitness<P, DEPTH>> {
-        let frontier = self.frontier.as_ref()?;
+        let position = self.last_position()?;
         if DEPTH == 0 {
             return None;
         }
 
-        let mut smallest_first = frontier.subtrees.iter().rev().copied();
+        let mut smallest_first = self.frontier.hashes().skip(1).map(Node::from_bytes);
         let siblings = (0..DEPTH)
             .map(|level| {
-                is_right_child(frontier.position, level)
+                is_right_child(position, level)
                     .then(|| smallest_first.next())
                     .flatten()
             })
             .collect();
 
         Some(RecoveryWitness {
-            position: frontier.position,
+            position,
             siblings,
             tree: self.clone(),
         })
@@ -503,7 +434,7 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
         leaf: &P::Leaf,
         siblings: &[Option<[u8; HASH_LEN]>],
     ) -> Option<RecoveryWitness<P, DEPTH>> {
-        let last = self.frontier.as_ref()?.position;
+        let last = self.last_position()?;
         let position = u32::try_from(position).ok()?;
         if DEPTH == 0 || position > last || siblings.len() != usize::from(DEPTH) {
             return None;
@@ -528,11 +459,7 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     /// Returns the hash of the last leaf, and then the hashes of the completed subtrees to its left,
     /// from the smallest to the largest. A tree without notes has none.
     pub(crate) fn frontier_hashes(&self) -> Vec<[u8; HASH_LEN]> {
-        self.frontier
-            .iter()
-            .flat_map(|frontier| iter::once(&frontier.leaf).chain(frontier.subtrees.iter().rev()))
-            .map(|node| node.to_bytes())
-            .collect()
+        self.frontier.hashes().collect()
     }
 
     /// Returns the tree with `size` notes and these [`Self::frontier_hashes`].
@@ -553,29 +480,10 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
             size,
             hashes: hashes.len(),
         };
-
-        let (last_position, leaf, subtrees) = match (size.checked_sub(1), hashes.split_first()) {
-            (None, None) => return Ok(Self::default()),
-            (Some(last_position), Some((leaf, subtrees))) => (last_position, leaf, subtrees),
-            _ => return Err(wrong_count),
-        };
-        let position = u32::try_from(last_position)
-            .expect("the last position is below the capacity, which is at most 2^32");
-        if u32::try_from(subtrees.len()) != Ok(position.count_ones()) {
-            return Err(wrong_count);
-        }
-
         Ok(Self {
-            frontier: Some(Frontier {
-                position,
-                leaf: Node::from_bytes(*leaf),
-                subtrees: subtrees
-                    .iter()
-                    .rev()
-                    .copied()
-                    .map(Node::from_bytes)
-                    .collect(),
-            }),
+            frontier: RecoveryFrontier::from_hashes(pool::<P>(), size, hashes)
+                .ok_or(wrong_count)?,
+            pool: PhantomData,
         })
     }
 
@@ -585,9 +493,7 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
     /// the last leaf follows, and then the hashes of the completed subtrees to its left, from the
     /// smallest to the largest.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = self.size().to_le_bytes().to_vec();
-        bytes.extend(self.frontier_hashes().as_flattened());
-        bytes
+        self.frontier.to_bytes()
     }
 
     /// Decodes a tree that [`Self::to_bytes`] encoded.
@@ -635,11 +541,11 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryWitness<P, DEPTH> {
 
             // The next leaf can be outside the sibling that holds this one, so keep the sibling when
             // this leaf completes it.
-            let (level, frontier) = self
+            let (level, position) = self
                 .growing_sibling()
                 .expect("the new leaf comes after the note");
-            if frontier.position.trailing_ones() >= u32::from(level) {
-                self.siblings[usize::from(level)] = Some(frontier.subtree(level));
+            if position.trailing_ones() >= u32::from(level) {
+                self.siblings[usize::from(level)] = self.tree.last_subtree_root(level);
             }
         }
     }
@@ -647,8 +553,8 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryWitness<P, DEPTH> {
     /// Returns the path from the note to the current root of the tree.
     pub fn path(&self) -> RecoveryPath<P> {
         let mut siblings = self.siblings.clone();
-        if let Some((level, frontier)) = self.growing_sibling() {
-            siblings[usize::from(level)] = Some(frontier.subtree(level));
+        if let Some((level, _)) = self.growing_sibling() {
+            siblings[usize::from(level)] = self.tree.last_subtree_root(level);
         }
 
         RecoveryPath {
@@ -657,14 +563,13 @@ impl<P: RecoveryPool, const DEPTH: u8> RecoveryWitness<P, DEPTH> {
         }
     }
 
-    /// Returns the level of the sibling that holds the last leaf of the tree, and the frontier that
-    /// ends with that leaf. Returns `None` if the note itself is the last leaf.
-    fn growing_sibling(&self) -> Option<(u8, &Frontier<P>)> {
-        let frontier = self.tree.frontier.as_ref()?;
+    /// Returns the level of the growing sibling and the position of the last leaf.
+    fn growing_sibling(&self) -> Option<(u8, u32)> {
+        let position = self.tree.last_position()?;
         // The paths of two leaves meet above the highest bit in which their positions differ.
-        let level = (self.position ^ frontier.position).checked_ilog2()?;
+        let level = (self.position ^ position).checked_ilog2()?;
         // The logarithm of a `u32` is below 32, so it fits in a byte.
-        Some((level as u8, frontier))
+        Some((level as u8, position))
     }
 }
 

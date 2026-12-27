@@ -79,7 +79,7 @@ fn hash_encoding(
 ) -> [u8; 32] {
     let mut h = hasher(personalization);
     write(&mut HashWriter(&mut h)).expect(
-        "Transaction::V7 holds only PrevOut inputs, as the decoder produces, \
+        "Transaction::V7Standard holds only PrevOut inputs, as the decoder produces, \
          and writing to a hash cannot fail",
     );
     finalize_node_hash(h)
@@ -100,11 +100,9 @@ fn branch_personalization(prefix: &[u8; 12], consensus_branch_id: u32) -> [u8; 1
 
 impl V7Ref<'_> {
     fn consensus_branch_id(&self) -> u32 {
-        u32::from(
-            self.network_upgrade
-                .branch_id()
-                .expect("Transaction::V7 requires NU8 or later, which has a consensus branch ID"),
-        )
+        u32::from(self.network_upgrade.branch_id().expect(
+            "Transaction::V7Standard requires NU8 or later, which has a consensus branch ID",
+        ))
     }
 
     /// T.1 `header_digest`.

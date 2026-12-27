@@ -2160,7 +2160,6 @@ impl Chain {
             .enumerate()
         {
             let (
-                _transparent_inputs,
                 joinsplit_data,
                 sapling_shielded_data_per_spend_anchor,
                 sapling_shielded_data_shared_anchor,
@@ -2170,12 +2169,10 @@ impl Chain {
                 // The V6 arm that gives this slot its concrete type is cfg-gated.
                 // Keep these `None`s typed so non-V6 builds can infer the tuple type.
                 V4 {
-                    inputs,
                     joinsplit_data,
                     sapling_shielded_data,
                     ..
                 } => (
-                    inputs,
                     joinsplit_data,
                     sapling_shielded_data,
                     &None,
@@ -2183,12 +2180,10 @@ impl Chain {
                     None::<&ironwood::ShieldedData>,
                 ),
                 V5 {
-                    inputs,
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ..
                 } => (
-                    inputs,
                     &None,
                     &None,
                     sapling_shielded_data,
@@ -2196,27 +2191,23 @@ impl Chain {
                     None::<&ironwood::ShieldedData>,
                 ),
                 V6 {
-                    inputs,
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ironwood_shielded_data,
                     ..
                 } => (
-                    inputs,
                     &None,
                     &None,
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ironwood_shielded_data.as_ref(),
                 ),
-                V7 {
-                    inputs,
+                V7Standard {
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ironwood_shielded_data,
                     ..
                 } => (
-                    inputs,
                     &None,
                     &None,
                     sapling_shielded_data,
@@ -2224,6 +2215,7 @@ impl Chain {
                     ironwood_shielded_data.as_deref(),
                 ),
 
+                V7Recovery(_) => (&None, &None, &None, &None, None),
                 V1 { .. } | V2 { .. } | V3 { .. } => unreachable!(
                     "older transaction versions only exist in finalized blocks, because of the mandatory canopy checkpoint",
                 ),
@@ -2415,7 +2407,6 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
         // for each transaction in block
         for (transaction, transaction_hash) in block.transactions().zip(transaction_hashes.iter()) {
             let (
-                _transparent_inputs,
                 joinsplit_data,
                 sapling_shielded_data_per_spend_anchor,
                 sapling_shielded_data_shared_anchor,
@@ -2425,12 +2416,10 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
                 // The V6 arm that gives this slot its concrete type is cfg-gated.
                 // Keep these `None`s typed so non-V6 builds can infer the tuple type.
                 V4 {
-                    inputs,
                     joinsplit_data,
                     sapling_shielded_data,
                     ..
                 } => (
-                    inputs,
                     joinsplit_data,
                     sapling_shielded_data,
                     &None,
@@ -2438,12 +2427,10 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
                     None::<&ironwood::ShieldedData>,
                 ),
                 V5 {
-                    inputs,
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ..
                 } => (
-                    inputs,
                     &None,
                     &None,
                     sapling_shielded_data,
@@ -2451,27 +2438,23 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
                     None::<&ironwood::ShieldedData>,
                 ),
                 V6 {
-                    inputs,
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ironwood_shielded_data,
                     ..
                 } => (
-                    inputs,
                     &None,
                     &None,
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ironwood_shielded_data.as_ref(),
                 ),
-                V7 {
-                    inputs,
+                V7Standard {
                     sapling_shielded_data,
                     orchard_shielded_data,
                     ironwood_shielded_data,
                     ..
                 } => (
-                    inputs,
                     &None,
                     &None,
                     sapling_shielded_data,
@@ -2479,6 +2462,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
                     ironwood_shielded_data.as_deref(),
                 ),
 
+                V7Recovery(_) => (&None, &None, &None, &None, None),
                 V1 { .. } | V2 { .. } | V3 { .. } => unreachable!(
                     "older transaction versions only exist in finalized blocks, because of the mandatory canopy checkpoint",
                 ),

@@ -656,6 +656,9 @@ pub(crate) fn auth_digest(tx: &Transaction) -> AuthDigest {
         tx.opaque_payloads_are_encodable(),
         "transactions with Ironwood opaque payloads that cannot be encoded have no digests",
     );
+    if let Transaction::V7Recovery(r) = tx {
+        return r.auth;
+    }
     // ZIP 248 v7 digests are always native.
     if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
         return v7.authorizing_digest();
@@ -693,6 +696,9 @@ pub(crate) fn txid_and_auth_digest(tx: &Transaction) -> (Hash, AuthDigest) {
         tx.opaque_payloads_are_encodable(),
         "transactions with Ironwood opaque payloads that cannot be encoded have no digests",
     );
+    if let Transaction::V7Recovery(r) = tx {
+        return (r.id, r.auth);
+    }
     // ZIP 248 v7 digests are always native.
     if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
         return (v7.txid(), v7.authorizing_digest());

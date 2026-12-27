@@ -23,7 +23,7 @@ fn carrying_opaque_payloads(tx: &Transaction, network_upgrade: NetworkUpgrade) -
 
 fn carrying_payloads(tx: &Transaction, network_upgrade: NetworkUpgrade, len: usize) -> Transaction {
     let mut tx = tx.clone();
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         network_upgrade: upgrade,
         ironwood_shielded_data: Some(bundle),
         ..
@@ -248,7 +248,7 @@ fn coinbase_with_ironwood(opaque_payloads: bool) -> Transaction {
             .with_opaque_payloads(payloads)
             .expect("there is one payload per action");
     }
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         network_upgrade,
         ironwood_shielded_data,
         ..

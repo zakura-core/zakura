@@ -87,7 +87,7 @@ fn ironwood_transaction() -> Transaction {
 /// Returns a version 7 transaction with only Orchard Actions.
 fn orchard_v7_transaction() -> Transaction {
     let orchard = orchard_transaction(Flags::ENABLE_SPENDS | Flags::ENABLE_OUTPUTS);
-    Transaction::V7 {
+    Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: ACTIVATION,
@@ -97,7 +97,6 @@ fn orchard_v7_transaction() -> Transaction {
         orchard_shielded_data: orchard.orchard_shielded_data().cloned().map(Box::new),
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas::default(),
             coinbase: None,
             pq_inputs: Vec::new(),
@@ -375,7 +374,7 @@ fn last_upgrade_height(network: &Network) -> Height {
 #[test]
 fn recovery_payments_are_rejected_where_recovery_is_not_active() {
     use zakura_chain::serialization::ZcashDeserialize;
-    use zakura_state::{Request as StateRequest, Response as StateResponse};
+    use zakura_state::Request as StateRequest;
 
     let _init_guard = zakura_test::init();
 
@@ -391,7 +390,24 @@ fn recovery_payments_are_rejected_where_recovery_is_not_active() {
 
     let mainnet = Network::Mainnet;
     let default_testnet = Network::new_default_testnet();
+    let before_nu9 = testnet::Parameters::new_regtest(
+        ConfiguredActivationHeights {
+            nu8: Some(1),
+            nu9: Some(ACTIVATION.0 + 1),
+            ..Default::default()
+        }
+        .into(),
+    )
+    .unwrap()
+    .with_recovery_activation_height(ACTIVATION)
+    .unwrap();
     let networks = [
+        (
+            "Regtest with recovery configured before NU9",
+            ACTIVATION,
+            Network::new_configured_testnet(before_nu9),
+            &wrong_branch,
+        ),
         (
             "Mainnet",
             last_upgrade_height(&mainnet),
@@ -421,17 +437,12 @@ fn recovery_payments_are_rejected_where_recovery_is_not_active() {
 
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
         for (network_name, height, network, expected) in &networks {
-            // The state has nothing against the payment, so only the verifier can refuse it.
+            // Inactive payments must fail before checking anchors or spent notes.
             let verifier = || {
                 Verifier::new_for_tests(
                     network,
-                    service_fn(|req| async move {
-                        match req {
-                            StateRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
-                                Ok(StateResponse::ValidBestChainTipNullifiersAndAnchors)
-                            }
-                            _ => panic!("unexpected state request {req:?}"),
-                        }
+                    service_fn(|req: StateRequest| async move {
+                        panic!("inactive payment reached state: {req:?}")
                     }),
                 )
             };

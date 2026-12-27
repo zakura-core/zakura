@@ -1,9 +1,8 @@
 //! The v7 encoding of [ZIP 248]: the common fields, the three maps, and the payload of
 //! each registered bundle.
 //!
-//! Decoding enforces the ZIP 248 parsing rules, accepts only the registered pairs that a
-//! [`Transaction::V7`] represents, in the maps the registry permits them in, and checks the
-//! rules on each bundle's own encoding: exact payload lengths, canonical omission of
+//! Common decodes NU9 recovery envelopes. For standard transactions this decoder checks
+//! the ZIP 248 maps against the bundle registry and enforces each bundle's encoding rules: exact payload lengths, canonical omission of
 //! empty bundles, authorizing data present exactly when required, sighash variant 0 for
 //! every signature except those of post-quantum (PQ) inputs, which all select variant 0
 //! or all select variant 1, the coinbase fields, Orchard flags per pool and the canonical
@@ -352,6 +351,9 @@ pub(crate) fn read<R: io::Read>(
     check_parsing_rules(&deltas, &effects, &auths)?;
 
     if effects.iter().any(|b| b.bundle == (4, 3)) {
+        if network_upgrade != NetworkUpgrade::Nu9 {
+            return Err(parse("recovery requires NU9"));
+        }
         use zcash_primitives::transaction::v7::{
             BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
         };
@@ -385,7 +387,7 @@ pub(crate) fn read<R: io::Read>(
             .collect::<Result<Vec<_>, SerializationError>>()?;
         let envelope = Envelope::new(header, deltas, bundles(effects), bundles(auths))
             .map_err(|_| parse("invalid recovery envelope"))?;
-        return super::Recovery::decode(envelope, network_upgrade, expiry_height);
+        return super::Recovery::decode(envelope);
     }
     let mut pool_deltas = PoolDeltas::default();
     for delta in &deltas {
@@ -441,7 +443,7 @@ pub(crate) fn read<R: io::Read>(
         |effect, auth, value_balance| read_orchard(effect, auth, value_balance, ironwood),
     )?;
 
-    Ok(Transaction::V7 {
+    Ok(Transaction::V7Standard {
         network_upgrade,
         lock_time: lock_time.unwrap_or_else(LockTime::unlocked),
         expiry_height,
@@ -451,7 +453,6 @@ pub(crate) fn read<R: io::Read>(
         orchard_shielded_data: orchard_shielded_data.map(Box::new),
         ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: pool_deltas.unbundled,
             coinbase,
             pq_inputs,

@@ -138,7 +138,7 @@ fn coinbase(network: &Network, fees: i64, edit: impl FnOnce(&mut CoinbaseFields)
 fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
     let paid = fields.coinbase_delta + fields.fee_delta + fields.nsm_delta;
     let amount = |zatoshis: i64| -> Amount<NegativeAllowed> { zatoshis.try_into().expect("valid") };
-    Transaction::V7 {
+    Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: fields.height,
@@ -151,7 +151,6 @@ fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(-paid),
                 coinbase: amount(fields.coinbase_delta),
@@ -426,7 +425,7 @@ fn v7_coinbase_with_a_transparent_input_fails_the_coinbase_check() {
     let _init_guard = zakura_test::init();
     let network = network();
     let mut coinbase = coinbase(&network, FEES, |_| {});
-    let Transaction::V7 { inputs, .. } = &mut coinbase else {
+    let Transaction::V7Standard { inputs, .. } = &mut coinbase else {
         unreachable!("the fixture is a v7 transaction");
     };
     inputs.push(transparent::Input::PrevOut {
@@ -533,7 +532,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
     };
-    let v7 = Transaction::V7 {
+    let v7 = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -543,7 +542,6 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 3_000.try_into().expect("valid"),
                 fee: (-3_000).try_into().expect("valid"),
@@ -683,7 +681,7 @@ async fn v7_coinbase_collects_the_fees_of_every_transaction_version() {
 fn with_removals(mut block: Block, removed: i64, coinbase_removed: i64) -> Block {
     let last = block.transactions.len() - 1;
     for (index, removal) in [(0, coinbase_removed), (last, removed)] {
-        let Transaction::V7 {
+        let Transaction::V7Standard {
             outputs, v7_fields, ..
         } = Arc::make_mut(&mut block.transactions[index])
         else {
@@ -756,7 +754,7 @@ async fn v7_null_prevout_fails_the_block_quick_checks() {
             .last_mut()
             .expect("the mixed block ends with its v7 transaction"),
     );
-    let Transaction::V7 { inputs, .. } = v7 else {
+    let Transaction::V7Standard { inputs, .. } = v7 else {
         unreachable!("the mixed block ends with its v7 transaction");
     };
     let transparent::Input::PrevOut { outpoint, .. } = &mut inputs[0] else {
@@ -811,14 +809,14 @@ async fn v7_coinbase_payloads_do_not_bypass_output_recovery() {
                 | Transaction::V6 {
                     network_upgrade, ..
                 }
-                | Transaction::V7 {
+                | Transaction::V7Standard {
                     network_upgrade, ..
                 } => *network_upgrade = NetworkUpgrade::Nu9,
                 _ => unreachable!("mixed block contains only v5 through v7"),
             }
         }
         let coinbase = Arc::make_mut(&mut block.transactions[0]);
-        let Transaction::V7 {
+        let Transaction::V7Standard {
             ironwood_shielded_data,
             ..
         } = coinbase
@@ -882,7 +880,7 @@ fn miner_fees_count_a_coinbase_pq_output_once() {
     let network = network();
     let with_pq_output = |legacy_payout_cut: Amount<NonNegative>| {
         let mut coinbase = coinbase(&network, FEES, |_| {});
-        let Transaction::V7 {
+        let Transaction::V7Standard {
             outputs, v7_fields, ..
         } = &mut coinbase
         else {
@@ -912,7 +910,7 @@ async fn v7_coinbase_can_pay_a_pq_output_from_the_first_nu8_block() {
     let _init_guard = zakura_test::init();
     let pay_one_zatoshi_to_a_pq_output = |network: &Network| {
         let mut block = mixed_block(network, 6_000);
-        let Transaction::V7 {
+        let Transaction::V7Standard {
             outputs, v7_fields, ..
         } = Arc::make_mut(&mut block.transactions[0])
         else {
@@ -994,7 +992,7 @@ fn v7_transaction(
     pq_outputs: Vec<transparent::PqOutput>,
     fee: i64,
 ) -> Transaction {
-    Transaction::V7 {
+    Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -1004,7 +1002,6 @@ fn v7_transaction(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: fee.try_into().expect("valid"),
                 fee: (-fee).try_into().expect("valid"),
@@ -1071,7 +1068,7 @@ fn pq_spend_block(network: &Network) -> Block {
             transparent::Script::new(&unlock_script)
         })
         .collect();
-    let Transaction::V7 { v7_fields, .. } = &mut spending else {
+    let Transaction::V7Standard { v7_fields, .. } = &mut spending else {
         unreachable!("the spending transaction is v7");
     };
     for (input, unlock_script) in v7_fields.pq_inputs.iter_mut().zip(unlock_scripts) {
@@ -1125,7 +1122,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
     let spent_outpoint = parent_outpoint(0);
 
     let build_signed_spend = |context: &[u8]| {
-        let mut tx = Transaction::V7 {
+        let mut tx = Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(100),
@@ -1138,7 +1135,6 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 10.try_into().unwrap(),
                     fee: (-10).try_into().unwrap(),
@@ -1164,7 +1160,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
         let sig = key.sign(&digest.0, context).unwrap();
         let mut unlock = push(&sig);
         unlock.extend(push(&body.0));
-        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
             unreachable!()
         };
         v7_fields.pq_inputs[0].unlock_script = transparent::Script::new(&unlock);
@@ -1264,7 +1260,7 @@ fn pq_spend_block_at(network: &Network, height: Height) -> Block {
             transparent::Script::new(&unlock_script)
         })
         .collect();
-    let Transaction::V7 { v7_fields, .. } = &mut spending else {
+    let Transaction::V7Standard { v7_fields, .. } = &mut spending else {
         unreachable!()
     };
     for (input, unlock_script) in v7_fields.pq_inputs.iter_mut().zip(unlock_scripts) {
@@ -1333,7 +1329,8 @@ async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
         ..Default::default()
     });
     let mut h1_block = pq_spend_block_at(&devnet, Height(1));
-    let Transaction::V7 { outputs, .. } = Arc::make_mut(&mut h1_block.transactions[0]) else {
+    let Transaction::V7Standard { outputs, .. } = Arc::make_mut(&mut h1_block.transactions[0])
+    else {
         unreachable!("v7 coinbase")
     };
     outputs.push(transparent::Output {
@@ -1425,7 +1422,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
                 unlock.extend(push(&vec![0x00; zcash_script::pq::MAX_ARGUMENT_BYTES]));
             }
             unlock.extend(push(&body.0));
-            let Transaction::V7 { v7_fields, .. } = &mut spend else {
+            let Transaction::V7Standard { v7_fields, .. } = &mut spend else {
                 unreachable!()
             };
             v7_fields.pq_inputs[0].unlock_script = transparent::Script::new(&unlock);
@@ -1532,7 +1529,8 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
     // 1. Non-coinbase v7 tx carrying OutPoint::NULL in pq_inputs fails quick checks before
     //    parent coin lookup, while nearest non-null neighbors pass the null-prevout check.
     let mut null_pq_block = pq_spend_block(&network);
-    let Transaction::V7 { v7_fields, .. } = Arc::make_mut(&mut null_pq_block.transactions[2])
+    let Transaction::V7Standard { v7_fields, .. } =
+        Arc::make_mut(&mut null_pq_block.transactions[2])
     else {
         unreachable!("third transaction is the PQ spend")
     };
@@ -1592,7 +1590,8 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
     // 2. Coinbase v7 tx carrying a PqInput fails coinbase_is_first and CheckProposal with
     //    CoinbaseHasTransparentInput before querying state.
     let mut cb_pq_in_block = pq_spend_block(&network);
-    let Transaction::V7 { v7_fields, .. } = Arc::make_mut(&mut cb_pq_in_block.transactions[0])
+    let Transaction::V7Standard { v7_fields, .. } =
+        Arc::make_mut(&mut cb_pq_in_block.transactions[0])
     else {
         unreachable!("first transaction is the v7 coinbase")
     };
@@ -1661,7 +1660,7 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
         fee_delta: 0,
         nsm_delta: 0,
     });
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         outputs, v7_fields, ..
     } = &mut pq_only_cb
     else {
@@ -1689,7 +1688,7 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
     );
 
     // Replacing the PQ output with the prescribed legacy P2SH output satisfies subsidy_is_valid.
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         outputs, v7_fields, ..
     } = &mut pq_only_cb
     else {

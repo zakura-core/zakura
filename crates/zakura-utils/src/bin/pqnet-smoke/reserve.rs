@@ -38,7 +38,7 @@ impl Signer {
         signature.push(1); // SIGHASH_ALL
         let mut unlock = super::push(&signature);
         unlock.extend(super::push(&self.0.public_key().serialize()));
-        let Transaction::V7 { inputs, .. } = tx else {
+        let Transaction::V7Standard { inputs, .. } = tx else {
             return Err(eyre!("expected NU8 payment"));
         };
         let [Input::PrevOut { unlock_script, .. }] = inputs.as_mut_slice() else {

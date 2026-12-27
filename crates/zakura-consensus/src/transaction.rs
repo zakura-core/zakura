@@ -626,8 +626,8 @@ where
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
-            if let Some(recovery) = tx.recovery() {
-                if !network.is_regtest() || nu != NetworkUpgrade::Nu9 || !recovery.matches(&tx) {
+            if tx.recovery().is_some() {
+                if !network.is_regtest() || nu != NetworkUpgrade::Nu9 {
                     return Err(TransactionError::WrongConsensusBranchId);
                 }
                 // Refuse a payment before recovery activates here, ahead of the state lookups
@@ -821,7 +821,8 @@ where
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v6 transaction has a witnessed transaction ID"),
                 ),
-                Transaction::V7 {
+                Transaction::V7Recovery(_) => unreachable!("recovery verification returns before standard authorization"),
+                Transaction::V7Standard {
                     ..
                 } => Self::verify_v7_transaction(
                     &req,
@@ -1944,8 +1945,8 @@ fn miner_fee_for_transaction(
     tx: &Transaction,
     spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
 ) -> Result<Amount<NonNegative>, TransactionError> {
-    if let Some(fields) = tx.v7_fields() {
-        return (-fields.value_deltas.fee)
+    if let Some(fee) = tx.v7_fee_delta() {
+        return (-fee)
             .constrain()
             .map_err(|_| TransactionError::IncorrectFee);
     }

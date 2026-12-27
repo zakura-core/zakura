@@ -255,7 +255,7 @@ mod with_pq {
     };
 
     fn fields_mut(tx: &mut Transaction) -> &mut V7Fields {
-        let Transaction::V7 { v7_fields, .. } = tx else {
+        let Transaction::V7Standard { v7_fields, .. } = tx else {
             panic!("the transaction is v7");
         };
         v7_fields
@@ -1062,7 +1062,7 @@ mod with_pq {
                 })
                 .collect();
 
-            let tx = Transaction::V7 {
+            let tx = Transaction::V7Standard {
                 network_upgrade: NetworkUpgrade::Nu8,
                 lock_time: crate::transaction::LockTime::unlocked(),
                 expiry_height: block::Height(0),
@@ -1170,7 +1170,7 @@ mod with_pq {
                 crate::transaction::LockTime::unlocked()
             };
 
-            let tx = Transaction::V7 {
+            let tx = Transaction::V7Standard {
                 network_upgrade: NetworkUpgrade::Nu8,
                 lock_time,
                 expiry_height: block::Height(expiry_val),
@@ -1180,7 +1180,6 @@ mod with_pq {
                 orchard_shielded_data: None,
                 ironwood_shielded_data: None,
                 v7_fields: Box::new(V7Fields {
-                    recovery: None,
                     value_deltas: crate::transaction::v7::ValueDeltas::default(),
                     coinbase: None,
                     pq_inputs,

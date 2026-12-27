@@ -27,7 +27,7 @@ fn pq_tx(spends: OutPoint, pq_outputs: usize, expiry: u32) -> VerifiedUnminedTx 
         .unmined_transactions_in_blocks(1..=10)
         .next()
         .expect("missing transaction");
-    verified.transaction = Transaction::V7 {
+    verified.transaction = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(expiry),
@@ -37,7 +37,6 @@ fn pq_tx(spends: OutPoint, pq_outputs: usize, expiry: u32) -> VerifiedUnminedTx 
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas::default(),
             coinbase: None,
             pq_inputs: vec![PqInput {

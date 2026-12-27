@@ -673,6 +673,9 @@ impl SpendConflictTestInput {
 
         for transaction in [first, second] {
             match transaction {
+                Transaction::V7Recovery(_) => {
+                    unreachable!("the generator only creates standard transactions")
+                }
                 // Spends with Groth Proofs
                 Transaction::V4 {
                     sapling_shielded_data,
@@ -692,7 +695,7 @@ impl SpendConflictTestInput {
                     sapling_shielded_data,
                     ..
                 }
-                | Transaction::V7 {
+                | Transaction::V7Standard {
                     sapling_shielded_data,
                     ..
                 } => {
@@ -765,6 +768,9 @@ impl SpendConflictTestInput {
 
         for transaction in [first, second] {
             match transaction {
+                Transaction::V7Recovery(_) => {
+                    unreachable!("the generator only creates standard transactions")
+                }
                 Transaction::V5 {
                     orchard_shielded_data,
                     ..
@@ -774,7 +780,7 @@ impl SpendConflictTestInput {
                     orchard_shielded_data,
                     ..
                 }
-                | Transaction::V7 {
+                | Transaction::V7Standard {
                     orchard_shielded_data,
                     ..
                 } => Self::remove_orchard_actions_with_conflicts(orchard_shielded_data, &conflicts),

@@ -61,7 +61,7 @@ fn network_upgrade(tx: &Transaction) -> NetworkUpgrade {
 }
 
 fn fields_mut(tx: &mut Transaction) -> &mut super::super::V7Fields {
-    let Transaction::V7 { v7_fields, .. } = tx else {
+    let Transaction::V7Standard { v7_fields, .. } = tx else {
         panic!("the transaction is v7");
     };
     v7_fields

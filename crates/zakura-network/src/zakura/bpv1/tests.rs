@@ -666,7 +666,7 @@ fn commitment_binds_a_v7_coinbase() {
     let height = Height(10);
     let fields = build_committed_nu7_block(&Profile::TINY, 0).fields;
     let paid = Amount::try_from(1_000_000).unwrap();
-    let v7_coinbase = |coinbase: Option<CoinbaseBundle>| Transaction::V7 {
+    let v7_coinbase = |coinbase: Option<CoinbaseBundle>| Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: height,
@@ -682,7 +682,6 @@ fn commitment_binds_a_v7_coinbase() {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: -paid,
                 coinbase: paid,

@@ -384,7 +384,7 @@ fn raw_lock_time_matches_the_encoding() {
         ("without inputs", outputs_only, 0),
     ] {
         let mut tx = decode(&envelope.encode()).expect("a valid v7 transaction");
-        let Transaction::V7 { lock_time, .. } = &mut tx else {
+        let Transaction::V7Standard { lock_time, .. } = &mut tx else {
             unreachable!("the envelope is v7");
         };
         *lock_time = LockTime::Height(block::Height(5));

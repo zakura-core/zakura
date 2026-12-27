@@ -563,7 +563,7 @@ fn verified_v7_tx(
     } else {
         Amount::zero()
     };
-    let tx = Transaction::V7 {
+    let tx = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1_000),
@@ -583,7 +583,6 @@ fn verified_v7_tx(
             [0u8; 64].into(),
         ))),
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: transparent_delta,
                 fee: -fee
@@ -686,7 +685,7 @@ fn v7_opaque_payload_tx(fee: i64) -> zakura_chain::transaction::UnminedTx {
             .expect("valid entries"),
     )
     .expect("one entry per action");
-    std::sync::Arc::new(Transaction::V7 {
+    std::sync::Arc::new(Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu9,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1_000),
@@ -696,7 +695,6 @@ fn v7_opaque_payload_tx(fee: i64) -> zakura_chain::transaction::UnminedTx {
         orchard_shielded_data: None,
         ironwood_shielded_data: Some(Box::new(bundle)),
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 fee: -fee,
                 ..ValueDeltas::default()

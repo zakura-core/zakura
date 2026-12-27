@@ -1,9 +1,12 @@
 //! The v7 extensible transaction format of [ZIP 248].
 //!
-//! A [`Transaction::V7`] represents the bundles ZIP 248 registers. Its transparent bundle
+//! A [`Transaction::V7Standard`] represents the bundles ZIP 248 registers. Its transparent bundle
 //! also carries post-quantum (PQ) inputs and outputs after the legacy ones. Its Sapling, Orchard, and Ironwood bundles carry
 //! their balancing values as their value balances; its [`V7Fields`] carry the other value
 //! pool deltas, the coinbase bundle, and the PQ inputs and outputs.
+//!
+//! A [`Transaction::V7Recovery`] owns the complete signed envelope instead. The decoder
+//! requires the NU9 branch ID. Consensus also checks activation at the candidate height.
 //!
 //! The private children hold the encoding (`codec`), the transaction identifier and
 //! authorizing data commitment (`digest`), and the signature digests (`sighash`).
@@ -45,7 +48,7 @@ use crate::{
     transparent,
 };
 
-/// A borrowed view of a [`Transaction::V7`], for encoding and hashing it.
+/// A borrowed view of a [`Transaction::V7Standard`], for encoding and hashing it.
 pub(crate) struct V7Ref<'a> {
     network_upgrade: NetworkUpgrade,
     lock_time: LockTime,
@@ -59,9 +62,9 @@ pub(crate) struct V7Ref<'a> {
 }
 
 impl<'a> V7Ref<'a> {
-    /// Borrows the parts of a v7 transaction, or returns `None` for other versions.
+    /// Borrows the standard v7 bundles. Recovery envelopes have their own codec.
     pub(crate) fn of(tx: &'a Transaction) -> Option<Self> {
-        let Transaction::V7 {
+        let Transaction::V7Standard {
             network_upgrade,
             lock_time,
             expiry_height,
@@ -90,18 +93,12 @@ impl<'a> V7Ref<'a> {
 
     /// Writes the transaction after its `header` field.
     pub(crate) fn write<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> std::io::Result<()> {
-        if let Some(r) = &self.fields.recovery {
-            return writer.write_all(&r.bytes[4..]);
-        }
         codec::write(self, writer)
     }
 
     /// Returns the transaction identifier.
     pub(crate) fn txid(&self) -> Hash {
-        self.fields
-            .recovery
-            .as_ref()
-            .map_or_else(|| Hash(self.txid_digest()), |r| r.id)
+        Hash(self.txid_digest())
     }
 
     /// Returns `true` if the transaction has a transparent effecting bundle: a v7
@@ -119,10 +116,7 @@ impl<'a> V7Ref<'a> {
 
     /// Returns the authorizing data commitment.
     pub(crate) fn authorizing_digest(&self) -> AuthDigest {
-        self.fields
-            .recovery
-            .as_ref()
-            .map_or_else(|| AuthDigest(self.auth_digest()), |r| r.auth)
+        AuthDigest(self.auth_digest())
     }
 
     /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.

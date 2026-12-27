@@ -733,7 +733,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         pq_outputs: Vec<PqOutput>,
         fee: i64,
     ) -> Result<Transaction> {
-        Ok(Transaction::V7 {
+        Ok(Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(0),
@@ -743,7 +743,6 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: Amount::<NegativeAllowed>::try_from(fee)?,
                     fee: Amount::<NegativeAllowed>::try_from(-fee)?,
@@ -958,7 +957,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     let signature = key.sign(&digest.0, output::SIGNING_CONTEXT);
     let mut unlock = push(&signature);
     unlock.extend(push(&body.0));
-    if let Transaction::V7 { v7_fields, .. } = &mut spend {
+    if let Transaction::V7Standard { v7_fields, .. } = &mut spend {
         v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
     }
     client.send_raw_transaction(&spend).await?;

@@ -119,7 +119,7 @@ impl Spend {
             lock_script: Script::new(&[0x51]),
         };
         let pq_previous = pq_coin(100_000);
-        let transaction = Transaction::V7 {
+        let transaction = Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             inputs: vec![Input::PrevOut {
                 outpoint: LEGACY_OUTPOINT,
@@ -141,7 +141,6 @@ impl Spend {
             // The legacy and PQ inputs spend 200_000 zatoshis, the legacy and PQ outputs
             // pay 180_000, and the fee is the 20_000 left.
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 20_000.try_into().unwrap(),
                     fee: (-20_000).try_into().unwrap(),
@@ -298,7 +297,7 @@ async fn a_pq_spend_beside_a_legacy_spend_verifies_once_active() {
 /// coin, pays one legacy output of 80_000 zatoshis and leaves the same 20_000 fee.
 fn without_pq_entries(spend: &Spend) -> Transaction {
     let mut transaction = spend.transaction.clone();
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         outputs, v7_fields, ..
     } = &mut transaction
     else {
@@ -458,7 +457,7 @@ async fn pq_entries_follow_each_networks_nu8_height() {
 /// A signed spend without an expiry height, valid at Testnet activation.
 fn testnet_spend() -> Spend {
     let mut spend = Spend::unsigned();
-    let Transaction::V7 { expiry_height, .. } = &mut spend.transaction else {
+    let Transaction::V7Standard { expiry_height, .. } = &mut spend.transaction else {
         unreachable!("the fixtures are v7")
     };
     *expiry_height = Height(0);
@@ -612,7 +611,7 @@ async fn a_transparent_delta_above_the_legacy_and_pq_coins_spent_is_rejected() {
 /// lock time on, signed after its sequence numbers and lock time are set.
 fn locked_spend(pq_sequence: u32, lock_time: LockTime) -> Spend {
     let mut spend = Spend::unsigned();
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         inputs,
         lock_time: spend_lock_time,
         ..
@@ -720,7 +719,7 @@ fn pq_inputs_count_their_signature_checks_and_are_standard() {
 #[test]
 fn a_transparent_delta_needs_a_legacy_or_pq_input_or_output() {
     let mut spend = Spend::unsigned();
-    let Transaction::V7 {
+    let Transaction::V7Standard {
         inputs,
         outputs,
         v7_fields,
@@ -1342,7 +1341,7 @@ async fn signed_legacy_and_pq_inputs_verify_only_in_their_signed_order() {
     // Each input spends the other coin of its kind, so the digest it was signed for
     // names the wrong coin.
     let mut legacy_swapped = spend.transaction.clone();
-    let Transaction::V7 { inputs, .. } = &mut legacy_swapped else {
+    let Transaction::V7Standard { inputs, .. } = &mut legacy_swapped else {
         unreachable!("the builder makes v7 transactions")
     };
     let outpoints = [inputs[0].outpoint().unwrap(), inputs[1].outpoint().unwrap()];
@@ -1356,7 +1355,7 @@ async fn signed_legacy_and_pq_inputs_verify_only_in_their_signed_order() {
     assert!(matches!(result, Err(TransactionError::Script(_))), "{result:?}");
 
     let mut pq_swapped = spend.transaction.clone();
-    let Transaction::V7 { v7_fields, .. } = &mut pq_swapped else {
+    let Transaction::V7Standard { v7_fields, .. } = &mut pq_swapped else {
         unreachable!("the builder makes v7 transactions")
     };
     let pq_inputs = &mut v7_fields.pq_inputs;
@@ -1407,7 +1406,7 @@ async fn every_legacy_and_pq_signature_is_checked() {
 
     for corrupted in 0..legacy_count + pq_count {
         let mut transaction = spend.transaction.clone();
-        let Transaction::V7 {
+        let Transaction::V7Standard {
             inputs, v7_fields, ..
         } = &mut transaction
         else {
@@ -1531,7 +1530,7 @@ fn sigop_mix(
 
     let spent = COIN * u64::try_from(redeem_sigops.len() + pq_checks.len()).unwrap();
     let fee = i64::try_from(FEE).unwrap();
-    let transaction = Transaction::V7 {
+    let transaction = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs,
         outputs: vec![Output {
@@ -1544,7 +1543,6 @@ fn sigop_mix(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: fee.try_into().unwrap(),
                 fee: (-fee).try_into().unwrap(),
@@ -1709,7 +1707,7 @@ fn relayed_pq_spend(body: &Code, signatures: usize) -> (Transaction, HashMap<Out
     let mut p2pkh = vec![0x76, 0xa9, 0x14];
     p2pkh.extend([0; 20]);
     p2pkh.extend([0x88, 0xac]);
-    let transaction = Transaction::V7 {
+    let transaction = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: Vec::new(),
         outputs: vec![Output {
@@ -1722,7 +1720,6 @@ fn relayed_pq_spend(body: &Code, signatures: usize) -> (Transaction, HashMap<Out
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 500_000.try_into().unwrap(),
                 fee: (-500_000).try_into().unwrap(),
@@ -1754,7 +1751,7 @@ fn relayed_pq_spend(body: &Code, signatures: usize) -> (Transaction, HashMap<Out
 /// not cover input scripts, so a signature stays valid.
 fn with_pq_script(transaction: &Transaction, script: Vec<u8>) -> Transaction {
     let mut transaction = transaction.clone();
-    let Transaction::V7 { v7_fields, .. } = &mut transaction else {
+    let Transaction::V7Standard { v7_fields, .. } = &mut transaction else {
         unreachable!("the fixtures are v7")
     };
     v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
@@ -2045,7 +2042,7 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
 
     let expected_auth = "3054eaff6d7a20730f341e66a501589a5dadf2170334649624f940a942724e80";
     let expected_wire_sha256 = "2baf94dc1c9f4045e6c4976e9f3f7ca31ac6bc5a3384c2b55a2034a96befe449";
-    let mut tx = Transaction::V7 {
+    let mut tx = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: Vec::new(),
         outputs: vec![Output {
@@ -2058,7 +2055,6 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 10.try_into().unwrap(),
                 fee: (-10).try_into().unwrap(),
@@ -2085,7 +2081,7 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
         .expect("deterministic Bonsai signing succeeds");
     let mut script = push(&sig);
     script.extend(push(&body.0));
-    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+    let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
         unreachable!()
     };
     v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
@@ -2202,7 +2198,7 @@ fn signed_pq_spend_with_fee(pq_output_value: Option<u64>, fee: i64) -> (Transact
     let pq_out_val = pq_output_value.unwrap_or(0);
     let legacy_out_val = 100_000 - (fee as u64) - pq_out_val;
     let pq_outputs = pq_output_value.map(pq_coin).into_iter().collect();
-    let mut tx = Transaction::V7 {
+    let mut tx = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: Vec::new(),
         outputs: vec![Output {
@@ -2215,7 +2211,6 @@ fn signed_pq_spend_with_fee(pq_output_value: Option<u64>, fee: i64) -> (Transact
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: fee.try_into().unwrap(),
                 fee: (-fee).try_into().unwrap(),
@@ -2237,7 +2232,7 @@ fn signed_pq_spend_with_fee(pq_output_value: Option<u64>, fee: i64) -> (Transact
     let sig = KEY.sign(&digest.0, output::SIGNING_CONTEXT).unwrap();
     let mut script = push(&sig);
     script.extend(push(&single_signer().0));
-    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+    let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
         unreachable!()
     };
     v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
@@ -2289,7 +2284,7 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
     let spend = Spend::signed();
 
     // PQ-output-only v7 funding transaction (legacy OP_1 input -> PQ output).
-    let pq_funding = Transaction::V7 {
+    let pq_funding = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: vec![Input::PrevOut {
             outpoint: LEGACY_OUTPOINT,
@@ -2303,7 +2298,6 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 10_000.try_into().unwrap(),
                 fee: (-10_000).try_into().unwrap(),
@@ -2317,7 +2311,7 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
     };
 
     // Legacy-only v7 transaction (no PQ inputs or outputs).
-    let legacy_only_v7 = Transaction::V7 {
+    let legacy_only_v7 = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: vec![Input::PrevOut {
             outpoint: LEGACY_OUTPOINT,
@@ -2334,7 +2328,6 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 10_000.try_into().unwrap(),
                 fee: (-10_000).try_into().unwrap(),
@@ -2545,7 +2538,7 @@ proptest::proptest! {
         proptest::prop_assert!(count <= budget_cap);
         proptest::prop_assert_eq!(count, expected);
 
-        let tx = Transaction::V7 {
+        let tx = Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -2625,7 +2618,7 @@ fn bonsai_block_coinbase_outputs_obey_maturity_and_shielding() {
         for keep_legacy in [false, true] {
             for keep_pq in [false, true] {
                 let mut tx = spend.transaction.clone();
-                let Transaction::V7 {
+                let Transaction::V7Standard {
                     outputs, v7_fields, ..
                 } = &mut tx
                 else {
@@ -2688,7 +2681,7 @@ async fn bonsai_mempool_coinbase_pq_output_enforces_maturity_at_99_and_100() {
     let net = network(Some(ACTIVATION));
     let (mut tx, prev) = standard_signed_pq_only_spend(None);
     // Raise expiry above height 112 so maturity (not expiry) decides the verdict.
-    let Transaction::V7 { expiry_height, .. } = &mut tx else {
+    let Transaction::V7Standard { expiry_height, .. } = &mut tx else {
         unreachable!()
     };
     *expiry_height = Height(200);
@@ -2698,7 +2691,7 @@ async fn bonsai_mempool_coinbase_pq_output_enforces_maturity_at_99_and_100() {
     let sig = KEY.sign(&digest.0, output::SIGNING_CONTEXT).unwrap();
     let mut script = push(&sig);
     script.extend(push(&single_signer().0));
-    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+    let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
         unreachable!()
     };
     v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
@@ -2762,7 +2755,7 @@ async fn duplicate_outpoints_across_and_within_legacy_and_pq_fail_before_state_l
 
     // 1. Duplicate outpoint inside pq_inputs.
     let mut dup_pq = spend.transaction.clone();
-    let Transaction::V7 { v7_fields, .. } = &mut dup_pq else {
+    let Transaction::V7Standard { v7_fields, .. } = &mut dup_pq else {
         unreachable!()
     };
     let clone_in = v7_fields.pq_inputs[0].clone();
@@ -2774,7 +2767,7 @@ async fn duplicate_outpoints_across_and_within_legacy_and_pq_fail_before_state_l
 
     // 2. Cross-kind duplicate: legacy input and PQ input naming the same outpoint.
     let mut cross_dup = spend.transaction.clone();
-    let Transaction::V7 { inputs, .. } = &mut cross_dup else {
+    let Transaction::V7Standard { inputs, .. } = &mut cross_dup else {
         unreachable!()
     };
     inputs[0].set_outpoint(PQ_OUTPOINT);
@@ -2785,7 +2778,7 @@ async fn duplicate_outpoints_across_and_within_legacy_and_pq_fail_before_state_l
 
     // 3. Duplicate legacy inputs alongside a distinct PQ input.
     let mut dup_legacy = spend.transaction.clone();
-    let Transaction::V7 { inputs, .. } = &mut dup_legacy else {
+    let Transaction::V7Standard { inputs, .. } = &mut dup_legacy else {
         unreachable!()
     };
     let legacy_clone = inputs[0].clone();
@@ -2809,7 +2802,7 @@ async fn wrong_kind_coin_isolation_across_every_coin_source() {
     let net = network(Some(ACTIVATION));
     let (pq_only_tx, pq_prev) = standard_signed_pq_only_spend(None);
 
-    let legacy_only_tx = Transaction::V7 {
+    let legacy_only_tx = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: vec![Input::PrevOut {
             outpoint: LEGACY_OUTPOINT,
@@ -3017,7 +3010,7 @@ async fn locktime_finality_mixed_sequences_and_pq_cltv() {
         spend.pq_previous.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, body)
             .unwrap()
             .commitment();
-        let Transaction::V7 {
+        let Transaction::V7Standard {
             lock_time: tx_lock,
             inputs,
             v7_fields,
@@ -3126,7 +3119,7 @@ async fn v7_transparent_value_sums_reject_overflow_wrapping_and_off_by_one_delta
             })
             .collect();
         let spent_pq = vec![pq_coin(u64::try_from(MAX_MONEY).unwrap()); count];
-        let tx = Transaction::V7 {
+        let tx = Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             inputs: Vec::new(),
             outputs: vec![Output {
@@ -3281,7 +3274,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
                 commitment,
             },
         };
-        let mut tx = Transaction::V7 {
+        let mut tx = Transaction::V7Standard {
             network_upgrade: NetworkUpgrade::Nu8,
             inputs: Vec::new(),
             outputs: vec![Output {
@@ -3294,7 +3287,6 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
-                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: fee.try_into().unwrap(),
                     fee: (-fee).try_into().unwrap(),
@@ -3333,7 +3325,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
             }
             unlock.extend_from_slice(&body_push);
         }
-        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
             unreachable!()
         };
         v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
@@ -3521,7 +3513,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     };
     let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
 
-    let mut base_tx = Transaction::V7 {
+    let mut base_tx = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: Vec::new(),
         outputs: vec![Output {
@@ -3534,7 +3526,6 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 500_000.try_into().unwrap(),
                 fee: (-500_000).try_into().unwrap(),
@@ -3557,7 +3548,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
 
     let with_script = |script: Vec<u8>| {
         let mut tx = base_tx.clone();
-        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
             unreachable!()
         };
         v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
@@ -3736,7 +3727,7 @@ async fn mempool_preverify_sigop_gate_counts_pq_checks_before_script_verificatio
     // 199 * OP_CHECKMULTISIG (3,980) + 15 * OP_CHECKSIG (15) = 3,995 legacy sigops -> total 4,010 > 4,000.
     let mut sigop_script = vec![0xae; 199];
     sigop_script.extend(std::iter::repeat_n(0xac, 15));
-    let tx = Transaction::V7 {
+    let tx = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: Vec::new(),
         outputs: vec![Output {
@@ -3749,7 +3740,6 @@ async fn mempool_preverify_sigop_gate_counts_pq_checks_before_script_verificatio
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 4_900_000.try_into().unwrap(),
                 fee: (-4_900_000).try_into().unwrap(),
@@ -3792,7 +3782,7 @@ async fn mempool_consensus_invalid_pq_input_reports_script_error_not_non_standar
 
     let with_unlock = |bytes: Vec<u8>| {
         let mut tx = base_tx.clone();
-        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
             unreachable!()
         };
         v7_fields.pq_inputs[0].unlock_script = Script::new(&bytes);
@@ -3943,7 +3933,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
 
             let total_in = u64::try_from(input_count).unwrap() * coin_value;
             let fee: u64 = 100_000_000;
-            let tx = Transaction::V7 {
+            let tx = Transaction::V7Standard {
                 network_upgrade: NetworkUpgrade::Nu8,
                 inputs: Vec::new(),
                 outputs: vec![Output {
@@ -3956,7 +3946,6 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
                 orchard_shielded_data: None,
                 ironwood_shielded_data: None,
                 v7_fields: Box::new(V7Fields {
-                    recovery: None,
                     value_deltas: ValueDeltas {
                         transparent: i64::try_from(fee).unwrap().try_into().unwrap(),
                         fee: (-i64::try_from(fee).unwrap()).try_into().unwrap(),
@@ -3992,7 +3981,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     last_body[7] = last_idx_bytes[1];
     let mut last_unlock = push(&vec![0x33; last_filler_len]);
     last_unlock.extend(push(&last_body));
-    if let Transaction::V7 { v7_fields, .. } = &mut mempool_tx {
+    if let Transaction::V7Standard { v7_fields, .. } = &mut mempool_tx {
         v7_fields.pq_inputs[mempool_input_count - 1].unlock_script = Script::new(&last_unlock);
     }
     assert_eq!(
@@ -4059,7 +4048,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
 
     // Both invalid requests stop after the mempool prechecks.
     let mut bad_commitment = mempool_tx.clone();
-    if let Transaction::V7 { v7_fields, .. } = &mut bad_commitment {
+    if let Transaction::V7Standard { v7_fields, .. } = &mut bad_commitment {
         v7_fields.pq_inputs[mempool_input_count - 1].unlock_script = Script::new(&push(&[OP_1]));
     }
     let (bad_result, bad_jobs) = rayon_jobs(|| verify_mempool_with(
@@ -4090,7 +4079,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     oversized_script.extend(push(&vec![0x33; remaining]));
     oversized_script.extend_from_slice(&body_push);
     assert_eq!(oversized_script.len(), MAX_STANDARD_PQ_SCRIPTSIG_SIZE + 1);
-    if let Transaction::V7 { v7_fields, .. } = &mut oversized_tx {
+    if let Transaction::V7Standard { v7_fields, .. } = &mut oversized_tx {
         v7_fields.pq_inputs[0].unlock_script = Script::new(&oversized_script);
     }
     let oversized_coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(oversized_coin, Height(1), false))]);
@@ -4110,7 +4099,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
         value: 200_000u64.try_into().unwrap(),
         lock_script: Script::new(&[OP_1]),
     };
-    let funding_tx = Transaction::V7 {
+    let funding_tx = Transaction::V7Standard {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: vec![Input::PrevOut {
             outpoint: LEGACY_OUTPOINT,
@@ -4124,7 +4113,6 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 10_000i64.try_into().unwrap(),
                 fee: (-10_000i64).try_into().unwrap(),

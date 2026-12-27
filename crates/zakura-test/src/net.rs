@@ -81,22 +81,18 @@ pub fn random_known_port() -> u16 {
 }
 
 #[cfg(not(windows))]
-/// Uses the "magic" port number that tells the operating system to
-/// choose a random unallocated port.
+/// Returns a port that is free now, that this process has not returned before, and that the
+/// operating system does not assign by itself.
 ///
-/// The OS chooses a different port each time it opens a connection or
-/// listener with this magic port number.
-///
-/// Creates a TcpListener to find a random unallocated port, then drops the TcpListener to close the socket.
-///
-/// Returns the unallocated port number.
+/// The port is below the Linux and macOS ephemeral port ranges. A port from inside those ranges
+/// is unsafe to reserve this way: after this function releases it, the OS can assign it to any
+/// socket that binds port 0 or opens a connection, before the caller binds it.
 ///
 /// ## Usage
 ///
 /// If you want a once-off random unallocated port, use
 /// `random_unallocated_port`. Don't use this function if you don't need
-/// to - it has a small risk of port conflicts when there is a delay
-/// between this fn call and binding the tcp listener.
+/// to - another process can still bind the port before the caller does.
 ///
 /// Use this function when you need to use the same random port multiple
 /// times. For example: setting up both ends of a connection, or reusing
@@ -104,18 +100,35 @@ pub fn random_known_port() -> u16 {
 ///
 /// ## Panics
 ///
-/// If the OS finds no available ports
-///
-/// If there is an OS error when getting the socket address
+/// If every candidate port is in use.
 pub fn random_known_port() -> u16 {
-    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+    use std::{
+        collections::hash_map::RandomState,
+        hash::BuildHasher,
+        net::{Ipv4Addr, TcpListener},
+        ops::Range,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            LazyLock,
+        },
+    };
 
-    let host_ip = Ipv4Addr::new(127, 0, 0, 1);
-    let socket = TcpListener::bind(SocketAddrV4::new(host_ip, random_unallocated_port()))
+    // Above the default zcashd and Zakura ports, and below the Linux ephemeral range, which
+    // starts at 32768. The macOS range starts at 49152.
+    const PORTS: Range<u16> = 20_000..32_768;
+
+    // Each test process starts at a random port, then counts up so that it never repeats one.
+    static NEXT: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(RandomState::new().hash_one(std::process::id())));
+
+    let count = u64::from(PORTS.end - PORTS.start);
+    (0..count)
+        .map(|_| {
+            let offset = NEXT.fetch_add(1, Ordering::Relaxed) % count;
+            PORTS.start + u16::try_from(offset).expect("offset is less than a u16 range length")
+        })
+        .find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
         .expect("needs an available port")
-        .local_addr()
-        .expect("OS error: could not get socket addr");
-    socket.port()
 }
 
 /// Returns the "magic" port number that tells the operating system to
@@ -129,4 +142,29 @@ pub fn random_known_port() -> u16 {
 /// See the usage note for `random_known_port`.
 pub fn random_unallocated_port() -> u16 {
     0
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::random_known_port;
+
+    /// The OS must not be able to assign a known port to another socket, and one test must not
+    /// get the same known port for two listeners.
+    #[test]
+    fn known_ports_are_distinct_and_never_os_assigned() {
+        let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .expect("Linux exposes the ephemeral port range");
+        let first_ephemeral: u16 = range
+            .split_whitespace()
+            .next()
+            .and_then(|port| port.parse().ok())
+            .expect("the range starts with a port number");
+
+        let ports: Vec<u16> = (0..500).map(|_| random_known_port()).collect();
+
+        assert!(ports.iter().all(|port| *port < first_ephemeral));
+        assert_eq!(ports.iter().collect::<HashSet<_>>().len(), ports.len());
+    }
 }

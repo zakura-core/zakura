@@ -305,6 +305,9 @@ pub(super) fn assert_membership(chain: &Chain, record: &ContextuallyVerifiedBloc
                 present.then(|| transaction.hash()),
             );
         }
+        for nullifier in transaction.ironwood_nullifiers() {
+            assert_eq!(chain.ironwood_nullifiers.contains_key(nullifier), present);
+        }
     }
 }
 

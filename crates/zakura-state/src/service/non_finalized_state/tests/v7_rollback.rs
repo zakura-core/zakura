@@ -10,6 +10,7 @@ use zakura_chain::{
     amount::Amount,
     block::{Block, Height},
     parameters::{Network, NetworkUpgrade},
+    serialization::ZcashDeserializeInto,
     transaction::{
         v7::{CoinbaseBundle, V7Fields, ValueDeltas},
         LockTime, Transaction,
@@ -19,7 +20,9 @@ use zakura_chain::{
 
 use crate::{
     arbitrary::Prepare,
+    error::ValidateContextError,
     service::{check, finalized_state::FinalizedState},
+    tests::FakeChainHelper,
     Config, ContextuallyVerifiedBlock,
 };
 
@@ -79,6 +82,52 @@ fn v7_block_rollback_restores_the_prior_chain_state() {
     assert_membership(&rolled_back, &contextual, false);
     assert!(rolled_back.created_utxo(&coinbase_outpoint).is_none());
     assert_eq!(rolled_back.chain_value_pools, before.chain_value_pools);
+}
+
+/// The notes of a mined recovery can't be spent again, until a rollback removes its block.
+#[test]
+fn recovered_notes_stay_spent_until_a_rollback() {
+    let _guard = zakura_test::init();
+
+    let (chain, template, shielded) = fixtures(false);
+    let (parent, parent_contextual) = mixed_child(&template, &shielded, 0, 0);
+    let before = chain.push(parent_contextual).unwrap();
+    let recovery: Arc<Transaction> =
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin")
+            .zcash_deserialize_into()
+            .unwrap();
+    // Fake children only extend blocks from before v7, so they get their parent here.
+    let with_recovery = |child: &Arc<Block>, parent: &Arc<Block>| {
+        let mut block = Block::clone(child);
+        Arc::make_mut(&mut block.header).previous_block_hash = parent.hash();
+        let coinbase = v7_coinbase(block.coinbase_height().unwrap());
+        block.transactions = vec![Arc::new(coinbase), recovery.clone()];
+        set_merkle_root(&mut block);
+        Arc::new(block)
+    };
+    let child = parent.make_fake_child();
+
+    let block = with_recovery(&child, &parent);
+    let contextual = block.clone().prepare().test_with_zero_chain_pool_change();
+    let after = before.clone().push(contextual.clone()).unwrap();
+    assert_membership(&after, &contextual, true);
+
+    let again = with_recovery(&child.make_fake_child(), &block).prepare();
+    let error = after
+        .clone()
+        .push(again.test_with_zero_chain_pool_change())
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ValidateContextError::DuplicateOrchardNullifier { .. }
+        ),
+        "{error}"
+    );
+
+    let rolled_back = after.fork(parent.hash()).unwrap();
+    assert!(rolled_back.eq_internal_state(&before));
+    assert_membership(&rolled_back, &contextual, false);
 }
 
 fn v7_transaction(

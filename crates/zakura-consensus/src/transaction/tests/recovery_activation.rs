@@ -322,7 +322,7 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
                             unreachable!("frozen spends need no state lookup")
                         }),
                     )
-                    .with_shielded_pool_freezes(freezes.clone());
+                    .with_shielded_pool_freezes(freezes);
                     assert_eq!(
                         frozen.oneshot(request).await.unwrap_err(),
                         TransactionError::FrozenShieldedPool {

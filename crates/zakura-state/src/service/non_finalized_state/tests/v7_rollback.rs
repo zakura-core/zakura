@@ -159,6 +159,15 @@ fn assert_recovery_rollback(bytes: &[u8], is_duplicate: fn(&ValidateContextError
     let child = parent.make_fake_child();
 
     let block = with_recovery(&child, &parent);
+    let mut duplicate = Block::clone(&block);
+    duplicate.transactions.push(recovery.clone());
+    set_merkle_root(&mut duplicate);
+    let duplicate = Arc::new(duplicate)
+        .prepare()
+        .test_with_zero_chain_pool_change();
+    let error = before.clone().push(duplicate).unwrap_err();
+    assert!(is_duplicate(&error), "{error}");
+
     let contextual = block.clone().prepare().test_with_zero_chain_pool_change();
     let after = before.clone().push(contextual.clone()).unwrap();
     assert_membership(&after, &contextual, true);

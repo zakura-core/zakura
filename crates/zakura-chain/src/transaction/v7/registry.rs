@@ -64,7 +64,8 @@ const DELTA_ONLY: Registration = Registration {
 };
 
 impl std::fmt::Display for BundleKind {
-    /// Names the bundle in error messages.
+    /// Names the bundle in error messages: its type, and a variant other
+    /// than the base one.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             BundleKind::Transparent => "Transparent",

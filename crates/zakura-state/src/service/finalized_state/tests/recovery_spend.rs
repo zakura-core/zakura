@@ -1504,8 +1504,18 @@ fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
     // A competing chain that leaves out the block with the payment has not spent them.
     chain
         .forks
-        .try_extend(&funded, &[9], &[payment])
+        .try_extend(&funded, &[9], std::slice::from_ref(&payment))
         .expect("the notes are unspent on a competing chain");
+
+    // Both branches spend these notes. Once the block is final the database
+    // alone must reject the payment, even without a non-finalized tip.
+    while chain.forks.state.db.finalized_tip_height() < Some(height(&paid)) {
+        chain.forks.finalize();
+    }
+    assert!(matches!(
+        check_payment(&chain.forks.state.db, None, &payment),
+        Err(RecoverySpendError::AlreadySpent(_))
+    ));
 }
 
 #[test]

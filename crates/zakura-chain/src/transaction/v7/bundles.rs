@@ -15,7 +15,7 @@ use halo2::pasta::pallas;
     serde(untagged)
 )]
 pub enum PoolBundle<S, R> {
-    /// The ordinary spend and output data, including any opaque payloads.
+    /// The ordinary spend and output data.
     Standard(Box<S>),
     /// The variant 3 statement and proof for this pool.
     Recovery(Box<R>),
@@ -26,7 +26,7 @@ pub type SaplingBundle =
     PoolBundle<sapling::ShieldedData<sapling::SharedAnchor>, Withdrawal<sapling::Nullifier>>;
 /// Orchard actions or a withdrawal to Ironwood.
 pub type OrchardBundle = PoolBundle<orchard::ShieldedData, Withdrawal<orchard::Nullifier>>;
-/// Ironwood actions (base or opaque payloads) or a JoinSplit.
+/// Standard Ironwood actions or a JoinSplit with one inline payload per pair.
 pub type IronwoodBundle = PoolBundle<ironwood::ShieldedData, JoinSplit>;
 
 impl<S, R> PoolBundle<S, R> {

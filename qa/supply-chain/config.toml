@@ -588,7 +588,7 @@ notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-versio
 [[exemptions.zakura-recovery-primitives]]
 version = "8.0.0-alpha.8"
 criteria = "safe-to-deploy"
-notes = "Common recovery trees and section files. The published source matches the prototype dependency. Direct package review is pending."
+notes = "Common recovery trees and section files. Pinned with the other Common packages. Direct package review is pending."
 
 [[exemptions.zakura-reddsa]]
 version = "8.0.0-alpha.8"

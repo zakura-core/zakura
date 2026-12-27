@@ -560,9 +560,9 @@ impl Transaction {
             | Transaction::V2 { .. }
             | Transaction::V3 { .. }
             | Transaction::V4 { .. } => None,
-            Transaction::V5 { .. } | Transaction::V6 { .. } | Transaction::V7 { .. } => self
-                .opaque_payloads_are_encodable()
-                .then(|| AuthDigest::from(self)),
+            Transaction::V5 { .. } | Transaction::V6 { .. } | Transaction::V7 { .. } => {
+                Some(AuthDigest::from(self))
+            }
         }
     }
 
@@ -1698,25 +1698,6 @@ impl Transaction {
     }
 
     // ironwood
-
-    /// Returns `false` if the transaction holds Ironwood opaque payloads that no
-    /// transaction encoding can carry: on an Orchard bundle, in a transaction before v7,
-    /// or on a v7 Ironwood bundle with a different number of actions.
-    ///
-    /// Decoded transactions always pass. A transaction that fails has no encoding, so it
-    /// has no transaction ID, authorizing data commitment or signature digests either.
-    pub(crate) fn opaque_payloads_are_encodable(&self) -> bool {
-        let orchard_has_none = self
-            .orchard_shielded_data()
-            .is_none_or(|orchard| orchard.opaque_payloads().is_none());
-        let ironwood_fits = self
-            .ironwood_shielded_data()
-            .is_none_or(|ironwood| match self {
-                Transaction::V7 { .. } => ironwood.opaque_payloads_match_actions(),
-                _ => ironwood.opaque_payloads().is_none(),
-            });
-        orchard_has_none && ironwood_fits
-    }
 
     /// Access the [`ironwood::ShieldedData`] in this transaction,
     /// regardless of version.

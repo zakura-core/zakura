@@ -165,12 +165,6 @@ impl<'a> V7Ref<'a> {
         self.pool_deltas().nonzero(self.bundles())
     }
 
-    /// Returns the variant of the Ironwood bundle, or variant 0 without one.
-    fn ironwood_variant(&self) -> IronwoodVariant {
-        self.ironwood
-            .map_or(IronwoodVariant::Base, IronwoodVariant::of)
-    }
-
     /// Returns the bundles that have an entry in any of the transaction's maps, in bundle
     /// type order.
     pub(crate) fn bundles(&self) -> Vec<BundleKind> {
@@ -204,7 +198,7 @@ impl<'a> V7Ref<'a> {
                 if self.join_split.is_some() {
                     BundleKind::IronwoodJoinSplit
                 } else {
-                    BundleKind::Ironwood(self.ironwood_variant())
+                    BundleKind::Ironwood
                 },
                 self.ironwood.is_some() || self.join_split.is_some(),
             ),

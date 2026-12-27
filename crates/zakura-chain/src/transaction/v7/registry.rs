@@ -24,8 +24,8 @@ pub enum BundleKind {
     Sapling,
     /// The Orchard bundle, acting on the Orchard pool.
     Orchard,
-    /// The Ironwood bundle, acting on the Ironwood pool, in one of its variants.
-    Ironwood(IronwoodVariant),
+    /// Standard Ironwood actions.
+    Ironwood,
     /// Sapling withdrawal (variant 3).
     SaplingRecovery,
     /// Orchard withdrawal (variant 3).
@@ -72,10 +72,7 @@ impl std::fmt::Display for BundleKind {
             BundleKind::Coinbase => "Coinbase",
             BundleKind::Sapling => "Sapling",
             BundleKind::Orchard => "Orchard",
-            BundleKind::Ironwood(IronwoodVariant::Base) => "Ironwood",
-            BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => {
-                "Ironwood with opaque payloads"
-            }
+            BundleKind::Ironwood => "Ironwood",
             BundleKind::SaplingRecovery => "Sapling recovery",
             BundleKind::OrchardRecovery => "Orchard recovery",
             BundleKind::IronwoodJoinSplit => "Ironwood JoinSplit",
@@ -103,8 +100,7 @@ impl BundleKind {
 
     /// Every registered pair that is not in [`Self::ALL`]: the other variants of its
     /// bundle types.
-    pub(super) const OTHER_VARIANTS: [BundleKind; 4] = [
-        BundleKind::Ironwood(IronwoodVariant::OpaquePayloads),
+    pub(super) const OTHER_VARIANTS: [BundleKind; 3] = [
         Self::SaplingRecovery,
         Self::OrchardRecovery,
         Self::IronwoodJoinSplit,
@@ -125,8 +121,7 @@ impl BundleKind {
             BundleKind::Coinbase => (1, 0),
             BundleKind::Sapling => (2, 0),
             BundleKind::Orchard => (3, 0),
-            BundleKind::Ironwood(IronwoodVariant::Base) => (4, 0),
-            BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => (4, 2),
+            BundleKind::Ironwood => (4, 0),
             BundleKind::SaplingRecovery => (2, 3),
             BundleKind::OrchardRecovery => (3, 3),
             BundleKind::IronwoodJoinSplit => (4, 3),
@@ -138,7 +133,10 @@ impl BundleKind {
     /// Returns the registered bundle that `id` identifies, or `None` if the pair is not
     /// registered for v7.
     pub(super) fn of(id: BundleId) -> Option<BundleKind> {
-        BundleKind::ALL.into_iter().find(|kind| kind.id() == id)
+        BundleKind::ALL
+            .into_iter()
+            .chain(BundleKind::OTHER_VARIANTS)
+            .find(|kind| kind.id() == id)
     }
 
     /// Returns the maps a v7 transaction may contain an entry for this bundle in.
@@ -150,7 +148,7 @@ impl BundleKind {
             | BundleKind::SaplingRecovery
             | BundleKind::OrchardRecovery
             | BundleKind::IronwoodJoinSplit
-            | BundleKind::Ironwood(_) => ALL_MAPS,
+            | BundleKind::Ironwood => ALL_MAPS,
             BundleKind::Coinbase => DELTA_AND_EFFECTS,
             BundleKind::Fee | BundleKind::Nsm => DELTA_ONLY,
         }

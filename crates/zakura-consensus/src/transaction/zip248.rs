@@ -54,8 +54,7 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Nsm => Some(NetworkUpgrade::Nu8),
         BundleKind::SaplingRecovery
         | BundleKind::OrchardRecovery
-        | BundleKind::IronwoodJoinSplit
-        | BundleKind::Ironwood(IronwoodVariant::OpaquePayloads) => Some(NetworkUpgrade::Nu9),
+        | BundleKind::IronwoodJoinSplit => Some(NetworkUpgrade::Nu9),
     }
 }
 

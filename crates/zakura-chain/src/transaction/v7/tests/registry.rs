@@ -5,7 +5,10 @@ use super::super::{deltas::PoolDeltas, registry::BundleKind};
 
 #[test]
 fn registered_pairs_round_trip_in_type_order() {
-    for kind in BundleKind::ALL.into_iter() {
+    for kind in BundleKind::ALL
+        .into_iter()
+        .chain(BundleKind::OTHER_VARIANTS)
+    {
         assert_eq!(BundleKind::of(kind.id()), Some(kind), "{kind:?}");
     }
     // The map entry cap counts bundle types, so it relies on one pair per type.
@@ -33,19 +36,12 @@ fn registered_pairs_round_trip_in_type_order() {
     }
 }
 
-/// The opaque payload variant of the Ironwood bundle is `(4, 2)`, another variant of the
-/// Ironwood type that every map may contain, like variant 0.
 #[test]
-fn ironwood_opaque_payloads_are_a_second_ironwood_variant() {
-    let base = BundleKind::Ironwood(IronwoodVariant::Base);
-    let opaque_payloads = BundleKind::Ironwood(IronwoodVariant::OpaquePayloads);
+fn only_recovery_adds_shielded_variants() {
     assert_eq!(
         BundleKind::OTHER_VARIANTS.map(BundleKind::id),
-        [(4, 2), (2, 3), (3, 3), (4, 3)]
+        [(2, 3), (3, 3), (4, 3)]
     );
-    assert_eq!((base.id(), opaque_payloads.id()), ((4, 0), (4, 2)));
-    assert_eq!(BundleKind::of((4, 2)), Some(opaque_payloads));
-    assert_eq!(opaque_payloads.registration(), base.registration());
 }
 
 #[test]
@@ -62,12 +58,9 @@ fn each_bundle_has_its_own_delta_field() {
 
     // The Ironwood delta is encoded with the variant its caller names, its bundle's.
     let mut deltas = PoolDeltas::default();
-    *deltas.get_mut(BundleKind::Ironwood(IronwoodVariant::Base)) = 1.try_into().expect("in range");
-    for variant in [IronwoodVariant::Base, IronwoodVariant::OpaquePayloads] {
-        assert_eq!(
-            deltas.nonzero(vec![BundleKind::Ironwood(variant)])[0].0,
-            BundleKind::Ironwood(variant)
-        );
+    *deltas.get_mut(BundleKind::Ironwood) = 1.try_into().expect("in range");
+    for kind in [BundleKind::Ironwood, BundleKind::IronwoodJoinSplit] {
+        assert_eq!(deltas.nonzero(vec![kind])[0].0, kind);
     }
 }
 

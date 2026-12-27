@@ -2753,7 +2753,6 @@ dependencies = [
  "zakura-note-encryption",
  "zakura-orchard-legacy",
  "zakura-sapling-crypto",
- "zakura-sensei",
  "zcash_spec",
  "zeroize",
 ]
@@ -2860,8 +2859,7 @@ dependencies = [
 [[package]]
 name = "zakura-recovery-primitives"
 version = "8.0.0-alpha.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7f8fce2283dba1497dffa6c5de37ac3f86722925e7735de58541caeb159804c"
+source = "git+https://github.com/zakura-core/common.git?rev=7781c77e6623b50d1bdc1d7b4d0e2f4afa1e6652#7781c77e6623b50d1bdc1d7b4d0e2f4afa1e6652"
 dependencies = [
  "blake2s_simd",
  "thiserror",

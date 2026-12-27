@@ -43,11 +43,15 @@ use super::{mock_transparent_transfer, TestVerifier};
 mod nu8;
 
 #[test]
-fn standard_ironwood_activates_at_nu8() {
+fn ironwood_join_split_does_not_change_standard_activation() {
     use zakura_chain::transaction::v7::BundleKind;
     assert_eq!(
         zip248::activation(BundleKind::Ironwood),
         Some(NetworkUpgrade::Nu8)
+    );
+    assert_eq!(
+        zip248::activation(BundleKind::IronwoodJoinSplit),
+        Some(NetworkUpgrade::Nu9)
     );
 }
 

@@ -1,6 +1,6 @@
 //! Malformed encodings rejected by the v7 decoder.
 
-use crate::transaction::Transaction;
+use crate::{serialization::ZcashSerialize, transaction::Transaction};
 
 use super::{
     common_read, compact_size, decode, drop_input, encode, transparent_auth, transparent_envelope,
@@ -493,48 +493,29 @@ fn standard_ironwood_serde_rejects_trailing_payloads() {
         &serde_json::from_value::<crate::ironwood::ShieldedData>(json.clone()).unwrap(),
         bundle
     );
+    json["opaque_payloads"] = serde_json::json!(vec![vec![0; 1600]; bundle.actions.len()]);
+    assert!(serde_json::from_value::<crate::ironwood::ShieldedData>(json).is_err());
 }
-#[test]
-fn rejects_mismatched_and_unregistered_ironwood_variants() {
-    let _init_guard = zakura_test::init();
 
-    let (base, _) = opaque_payload_vector();
-    let set_variant = |envelope: &mut Envelope, maps: [bool; 3], variant: u64| {
-        for (t, v, _) in envelope.deltas.iter_mut().filter(|_| maps[0]) {
-            if *t == 4 {
-                *v = variant;
-            }
-        }
-        for (t, v, _) in envelope.effects.iter_mut().filter(|_| maps[1]) {
-            if *t == 4 {
-                *v = variant;
-            }
-        }
-        for (t, v, _) in envelope.auths.iter_mut().filter(|_| maps[2]) {
-            if *t == 4 {
-                *v = variant;
-            }
-        }
-    };
-    for maps in [
-        [true, false, false],
-        [false, true, false],
-        [false, false, true],
+#[test]
+fn joinsplit_requires_and_commits_to_the_inline_payload() {
+    for bytes in [
+        include_bytes!("ironwood-joinsplit-2x2.bin").as_slice(),
+        include_bytes!("ironwood-joinsplit-5x5.bin").as_slice(),
+        include_bytes!("sapling-recovery.bin").as_slice(),
+        include_bytes!("orchard-recovery.bin").as_slice(),
     ] {
-        let mut mismatched = base.clone();
-        set_variant(&mut mismatched, maps, 0);
-        assert_rejected(&mismatched.encode(), &format!("variant 0 in maps {maps:?}"));
-    }
-    let mut base_variant = base.clone();
-    set_variant(&mut base_variant, [true; 3], 0);
-    assert_rejected(
-        &base_variant.encode(),
-        "variant 0 followed by opaque payloads",
-    );
-    for variant in [1, 4] {
-        let mut unregistered = base.clone();
-        set_variant(&mut unregistered, [true; 3], variant);
-        assert_rejected(&unregistered.encode(), &format!("variant {variant}"));
+        let original = decode(bytes).unwrap();
+        let mut envelope = Envelope::parse(bytes);
+        // The final pair ends with its fixed-width payload. Changing its last
+        // byte changes the transaction ID without changing the proof bytes.
+        *envelope.effect_mut(4).last_mut().unwrap() ^= 1;
+        let changed = decode(&envelope.encode()).unwrap();
+        assert_ne!(changed.hash(), original.hash());
+        assert_eq!(changed.auth_digest(), original.auth_digest());
+
+        envelope.effect_mut(4).pop();
+        assert!(decode(&envelope.encode()).is_err());
     }
 }
 

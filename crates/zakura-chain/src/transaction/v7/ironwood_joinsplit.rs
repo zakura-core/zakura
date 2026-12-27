@@ -5,14 +5,13 @@
 use crate::{
     block::{check_max_block_bytes, Height},
     ironwood::Nullifier,
-    parameters::{Network, NetworkUpgrade},
+    parameters::Network,
     recovery_tree::{Ironwood, Node},
     serialization::SerializationError,
-    transaction::{AuthDigest, Hash},
+    transaction::{AuthDigest, Hash, Transaction},
 };
-use orchard::circuit::ironwood_joinsplit::SpendingKeyJoinSplitKey;
-use std::sync::OnceLock;
-use zcash_primitives::transaction::v7::{ironwood_joinsplit::Transaction, BundleType, Envelope};
+use halo2::pasta::group::ff::PrimeField;
+use zcash_primitives::transaction::v7::Envelope;
 use SerializationError::Parse;
 
 /// Structurally checked wire data. It makes no claim about spendability.
@@ -40,33 +39,23 @@ impl Candidate {
         if !bytes.is_empty() {
             return Err(Parse("trailing Ironwood JoinSplit transaction data"));
         }
-        Transaction::parse(envelope)
-            .map(Self)
-            .map_err(|_| Parse("invalid Ironwood JoinSplit maps or pairs"))
+        let tx = super::recovery::decode(envelope)?;
+        if tx.recovery().is_none_or(|r| r.source().is_some()) {
+            return Err(Parse("expected a standalone Ironwood payment"));
+        }
+        Ok(Self(tx))
     }
 
     /// ID committed by the block's transaction root.
     pub fn id(&self) -> Hash {
-        Hash(*self.0.txid().as_ref())
+        self.0.hash()
     }
 
     /// Authorizing digest committed separately from the ID.
     pub fn auth_digest(&self) -> AuthDigest {
-        AuthDigest(self.0.auth_digest())
-    }
-
-    fn check_context(&self, network: &Network, height: Height) -> Result<(), SerializationError> {
-        if !network.recovery_active(height) {
-            return Err(Parse("recovery is inactive"));
-        }
-        let header = self.0.envelope().header();
-        if NetworkUpgrade::Nu9.branch_id().map(u32::from) != Some(header.consensus_branch_id) {
-            return Err(Parse("wrong Ironwood JoinSplit branch"));
-        }
-        if header.expiry_height != 0 && height.0 > header.expiry_height {
-            return Err(Parse("expired Ironwood JoinSplit transaction"));
-        }
-        Ok(())
+        self.0
+            .auth_digest()
+            .expect("a V7 payment has authorizing data")
     }
 
     /// Validate spending-key authorization and transaction context. State checks against the
@@ -77,40 +66,20 @@ impl Candidate {
         network: &Network,
         height: Height,
     ) -> Result<VerifiedEffects, SerializationError> {
-        self.check_context(network, height)?;
-        static TWO: OnceLock<Result<SpendingKeyJoinSplitKey<2>, String>> = OnceLock::new();
-        static FIVE: OnceLock<Result<SpendingKeyJoinSplitKey<5>, String>> = OnceLock::new();
-        let valid = match self.0.pairs().len() {
-            2 => TWO
-                .get_or_init(SpendingKeyJoinSplitKey::new)
-                .as_ref()
-                .is_ok_and(|key| self.0.verify(key)),
-            5 => FIVE
-                .get_or_init(SpendingKeyJoinSplitKey::new)
-                .as_ref()
-                .is_ok_and(|key| self.0.verify(key)),
-            _ => false,
-        };
-        if !valid {
-            return Err(Parse(
-                "invalid Ironwood JoinSplit spending-key authorization",
-            ));
+        let recovery = self.0.recovery().ok_or(Parse("missing JoinSplit"))?;
+        if !recovery.verify(network, height) {
+            return Err(Parse("inactive, expired or invalid Ironwood payment"));
         }
-        // Common checks that the only deltas are a withdrawal and an equal fee.
-        let envelope = self.0.envelope();
-        let fee = u64::try_from(envelope.value_pool_delta(BundleType::IRONWOOD))
-            .map_err(|_| Parse("negative Ironwood withdrawal"))?;
-        let mut nullifiers = Vec::new();
-        let mut commitments = Vec::new();
-        for pair in self.0.pairs() {
-            nullifiers.push(Nullifier::try_from(pair.nullifier)?);
-            commitments.push(pair.cmx);
-        }
+        let fee = self.0.v7_fee_delta().ok_or(Parse("missing payment fee"))?;
         Ok(VerifiedEffects {
-            anchor: Node::from_bytes(self.0.anchor()),
-            nullifiers,
-            commitments,
-            fee,
+            anchor: Node::from_bytes(recovery.anchor()),
+            nullifiers: recovery.ironwood_nullifiers().copied().collect(),
+            commitments: self
+                .0
+                .ironwood_note_commitments()
+                .map(|cm| cm.to_repr())
+                .collect(),
+            fee: u64::try_from(-fee.zatoshis()).map_err(|_| Parse("negative payment fee"))?,
         })
     }
 }
@@ -172,7 +141,9 @@ mod tests {
             );
             assert_eq!(effects.nullifiers.len(), count);
             assert_eq!(effects.commitments.len(), count);
-            for (i, pair) in candidate.0.pairs().enumerate() {
+            let envelope = Envelope::read(bytes).unwrap();
+            let pairs = envelope.recovery_bundles().unwrap().unwrap().joinsplit();
+            for (i, pair) in pairs.pairs().enumerate() {
                 assert_eq!(<[u8; 32]>::from(effects.nullifiers[i]), pair.nullifier);
                 assert_eq!(effects.commitments[i], pair.cmx);
             }
@@ -199,6 +170,7 @@ mod tests {
                 false,
             ),
         ] {
+            assert!(Candidate::decode(bytes).is_err());
             let tx = crate::transaction::Transaction::zcash_deserialize(bytes).unwrap();
             assert_eq!(tx.zcash_serialize_to_vec().unwrap(), bytes);
             assert_eq!(tx.sapling_nullifiers().count(), if sapling { 2 } else { 0 });
@@ -219,12 +191,12 @@ mod tests {
             Network::new_default_testnet(),
             regtest(None),
         ] {
-            assert!(tx.check_context(&network, Height(10)).is_err());
+            assert!(tx.verify(&network, Height(10)).is_err());
         }
         let net = regtest(Some(Height(10)));
-        assert!(tx.check_context(&net, Height(9)).is_err());
-        tx.check_context(&net, Height(200)).unwrap();
-        assert!(tx.check_context(&net, Height(201)).is_err());
+        assert!(tx.verify(&net, Height(9)).is_err());
+        tx.verify(&net, Height(200)).unwrap();
+        assert!(tx.verify(&net, Height(201)).is_err());
         let mut wrong_branch = TWO.to_vec();
         wrong_branch[8] ^= 1;
         assert!(Candidate::decode(&wrong_branch).is_err());
@@ -238,10 +210,13 @@ mod tests {
             assert_eq!(tx.zcash_serialize_to_vec().unwrap(), bytes);
             let candidate = Candidate::decode(bytes).unwrap();
             assert_eq!(tx.hash(), candidate.id());
-            assert_eq!(tx.ironwood_nullifiers().count(), candidate.0.pairs().len());
+            assert_eq!(
+                tx.ironwood_nullifiers().count(),
+                candidate.0.recovery().unwrap().pairs()
+            );
             assert_eq!(
                 tx.ironwood_note_commitments().count(),
-                candidate.0.pairs().len()
+                candidate.0.recovery().unwrap().pairs()
             );
             assert!(!tx.recovery().unwrap().verify(&Network::Mainnet, Height(10)));
             assert!(tx

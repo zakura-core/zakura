@@ -128,7 +128,7 @@ impl<'a> V7Ref<'a> {
     /// Returns the transaction identifier.
     pub(crate) fn txid(&self) -> Option<Hash> {
         if self.has_recovery() {
-            return Some(self.checked_recovery().ok()?.digests().0);
+            return Some(self.checked_recovery().ok()?.id());
         }
         Some(Hash(self.txid_digest()))
     }

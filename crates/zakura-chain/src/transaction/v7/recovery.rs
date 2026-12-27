@@ -65,9 +65,13 @@ impl PartialEq for SignedRecovery {
 impl Eq for SignedRecovery {}
 
 impl SignedRecovery {
+    pub(super) fn id(&self) -> Hash {
+        Hash(*self.tx.txid().as_ref())
+    }
+
     pub(super) fn digests(&self) -> (Hash, AuthDigest) {
         (
-            Hash(*self.tx.txid().as_ref()),
+            self.id(),
             AuthDigest(
                 self.tx
                     .auth_commitment()
@@ -92,9 +96,11 @@ pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationErr
         .effect_bundles()
         .iter()
         .chain(envelope.auth_bundles())
-        .fold(std::mem::size_of::<SignedRecovery>() as u64, |size, b| {
-            size.saturating_add(crate::memory::vec_capacity_bytes(&b.data))
-        });
+        .fold(
+            u64::try_from(std::mem::size_of::<SignedRecovery>())
+                .expect("the transaction structure fits in u64"),
+            |size, b| size.saturating_add(crate::memory::vec_capacity_bytes(&b.data)),
+        );
     let tx = CommonTransaction::from_v7_envelope_with_recovery(envelope)
         .map_err(|_| Parse("invalid recovery transaction"))?;
     let bundles = tx

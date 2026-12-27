@@ -113,6 +113,7 @@ fn v7_transparent_transaction_object() {
         vec![output(90_000)],
         None,
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),
@@ -167,6 +168,7 @@ fn v7_coinbase_transaction_object() {
         vec![output(550_004_000)],
         None,
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(-550_004_000),
                 coinbase: amount(549_994_000),
@@ -211,6 +213,7 @@ fn v7_shielded_transaction_object() {
         Vec::new(),
         Some(ironwood),
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 fee: amount(-15_000),
                 ..ValueDeltas::default()
@@ -261,6 +264,7 @@ fn v7_opaque_payload_transaction_object() {
         Vec::new(),
         Some(ironwood),
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 fee: amount(-15_000),
                 ..ValueDeltas::default()
@@ -421,6 +425,7 @@ fn v7_pq_transaction_object() {
         vec![output(40_000), output(30_000)],
         None,
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),
@@ -488,6 +493,7 @@ fn shared_pq_inputs_show_the_shared_variant() {
         Vec::new(),
         None,
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),

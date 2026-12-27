@@ -3883,8 +3883,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-recovery-primitives"
-version = "8.0.0-alpha.7"
-source = "git+https://github.com/zakura-core/common.git?rev=352dbbba0d1cf5be3e9881c2966b6338a15a3cb4#352dbbba0d1cf5be3e9881c2966b6338a15a3cb4"
+version = "8.0.0-alpha.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f8fce2283dba1497dffa6c5de37ac3f86722925e7735de58541caeb159804c"
 dependencies = [
  "blake2s_simd",
  "thiserror",

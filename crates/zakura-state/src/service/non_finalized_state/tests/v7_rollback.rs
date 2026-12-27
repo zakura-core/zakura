@@ -110,6 +110,7 @@ fn v7_coinbase(height: Height) -> Transaction {
         Vec::new(),
         vec![transparent::Output::new(value, address_script(1, 9))],
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: -value,
                 coinbase: value.constrain().unwrap(),

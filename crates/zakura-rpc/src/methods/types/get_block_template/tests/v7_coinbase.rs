@@ -124,6 +124,7 @@ fn v7_transfer(fee: i64) -> VerifiedUnminedTx {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: delta(fee),
                 fee: delta(-fee),

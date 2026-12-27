@@ -151,6 +151,7 @@ fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(-paid),
                 coinbase: amount(fields.coinbase_delta),
@@ -542,6 +543,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 3_000.try_into().expect("valid"),
                 fee: (-3_000).try_into().expect("valid"),
@@ -1002,6 +1004,7 @@ fn v7_transaction(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: fee.try_into().expect("valid"),
                 fee: (-fee).try_into().expect("valid"),
@@ -1135,6 +1138,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 10.try_into().unwrap(),
                     fee: (-10).try_into().unwrap(),

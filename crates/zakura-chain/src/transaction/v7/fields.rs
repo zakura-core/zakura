@@ -43,6 +43,9 @@ pub struct ValueDeltas {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Serialize))]
 pub struct V7Fields {
+    /// An experimental recovery envelope, mutually exclusive with ordinary bundles.
+    #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
+    pub recovery: Option<Box<super::Recovery>>,
     /// The value pool deltas that no bundle carries as its value balance.
     pub value_deltas: ValueDeltas,
     /// The coinbase bundle, present exactly in a coinbase transaction.
@@ -100,6 +103,7 @@ impl AttributedMemorySize for V7Fields {
                 total.saturating_add(input.unlock_script.attributed_memory_size_bytes())
             });
         coinbase
+            .saturating_add(self.recovery.as_ref().map_or(0, |r| r.memory_size() as u64))
             .saturating_add(pq_inputs)
             .saturating_add(vec_capacity_bytes(&self.pq_outputs))
     }

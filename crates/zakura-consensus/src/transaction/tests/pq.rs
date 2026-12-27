@@ -141,6 +141,7 @@ impl Spend {
             // The legacy and PQ inputs spend 200_000 zatoshis, the legacy and PQ outputs
             // pay 180_000, and the fee is the 20_000 left.
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 20_000.try_into().unwrap(),
                     fee: (-20_000).try_into().unwrap(),
@@ -1543,6 +1544,7 @@ fn sigop_mix(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: fee.try_into().unwrap(),
                 fee: (-fee).try_into().unwrap(),
@@ -1720,6 +1722,7 @@ fn relayed_pq_spend(body: &Code, signatures: usize) -> (Transaction, HashMap<Out
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 500_000.try_into().unwrap(),
                 fee: (-500_000).try_into().unwrap(),
@@ -2055,6 +2058,7 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 10.try_into().unwrap(),
                 fee: (-10).try_into().unwrap(),
@@ -2211,6 +2215,7 @@ fn signed_pq_spend_with_fee(pq_output_value: Option<u64>, fee: i64) -> (Transact
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: fee.try_into().unwrap(),
                 fee: (-fee).try_into().unwrap(),
@@ -2298,6 +2303,7 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 10_000.try_into().unwrap(),
                 fee: (-10_000).try_into().unwrap(),
@@ -2328,6 +2334,7 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 10_000.try_into().unwrap(),
                 fee: (-10_000).try_into().unwrap(),
@@ -3287,6 +3294,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: fee.try_into().unwrap(),
                     fee: (-fee).try_into().unwrap(),
@@ -3526,6 +3534,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 500_000.try_into().unwrap(),
                 fee: (-500_000).try_into().unwrap(),
@@ -3740,6 +3749,7 @@ async fn mempool_preverify_sigop_gate_counts_pq_checks_before_script_verificatio
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 4_900_000.try_into().unwrap(),
                 fee: (-4_900_000).try_into().unwrap(),
@@ -3946,6 +3956,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
                 orchard_shielded_data: None,
                 ironwood_shielded_data: None,
                 v7_fields: Box::new(V7Fields {
+                    recovery: None,
                     value_deltas: ValueDeltas {
                         transparent: i64::try_from(fee).unwrap().try_into().unwrap(),
                         fee: (-i64::try_from(fee).unwrap()).try_into().unwrap(),
@@ -4113,6 +4124,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 10_000i64.try_into().unwrap(),
                 fee: (-10_000i64).try_into().unwrap(),

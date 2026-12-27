@@ -1180,6 +1180,7 @@ mod with_pq {
                 orchard_shielded_data: None,
                 ironwood_shielded_data: None,
                 v7_fields: Box::new(V7Fields {
+                    recovery: None,
                     value_deltas: crate::transaction::v7::ValueDeltas::default(),
                     coinbase: None,
                     pq_inputs,

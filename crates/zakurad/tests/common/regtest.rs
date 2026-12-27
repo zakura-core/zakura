@@ -743,6 +743,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: Amount::<NegativeAllowed>::try_from(fee)?,
                     fee: Amount::<NegativeAllowed>::try_from(-fee)?,

@@ -209,8 +209,9 @@ impl RecoveryPool for Ironwood {
 
     fn leaves(transaction: &Transaction) -> impl Iterator<Item = Self::Leaf> + '_ {
         transaction
-            .ironwood_actions()
-            .map(|action| Self::leaf_bytes(&action.cm_x.to_repr(), &action.nullifier.into()))
+            .ironwood_note_commitments()
+            .zip(transaction.ironwood_nullifiers())
+            .map(|(cmx, nf)| Self::leaf_bytes(&cmx.to_repr(), &(*nf).into()))
     }
 }
 

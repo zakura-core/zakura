@@ -130,7 +130,7 @@ mod tests {
         serialization::ZcashDeserialize,
     };
 
-    // Common 8.0.0-alpha.8, v7 ironwood_joinsplit::authorization::tests::round_trip, through
+    // Common PR 1188, v7 ironwood_joinsplit::authorization::tests::round_trip, through
     // Transaction::prove. Serialize the signed envelope for 2x2 with an OVK
     // and 5x5 without one. Each spends one synthetic note, with dummy padding.
     const TWO: &[u8] = include_bytes!("tests/ironwood-joinsplit-2x2.bin");
@@ -160,14 +160,14 @@ mod tests {
                 2,
                 64_000,
                 "2043b8cb45cb90b4615b3684b90e75f25b72266df93c93a41057cb2d34846a96",
-                "02aed5d9027bcb57268965a405da772a53afc03eb6800c460b0490fbcb51b459",
+                "51e82fa711541ea82e9e5a938b70731a494f543a2ebfa05dd43b921baf32d84b",
             ),
             (
                 FIVE,
                 5,
                 80_000,
                 "e2532123afbe8cca336f14b483b9fd5d193c1d25cc460db8d04529d0d03e0a91",
-                "e9d16877c11a665500f83cfb0fc52857f7c0d41568055bab3939dd31b1f1b2a3",
+                "4eca5b20d3e1e1873c3c7cd5c8885a130483fecbaf8d1f302fc2f106aaddb921",
             ),
         ] {
             let candidate = Candidate::decode(bytes).unwrap();

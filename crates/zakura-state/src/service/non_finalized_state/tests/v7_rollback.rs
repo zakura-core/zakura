@@ -79,6 +79,10 @@ fn v7_block_rollback_restores_the_prior_chain_state() {
     assert_membership(&rolled_back, &contextual, false);
     assert!(rolled_back.created_utxo(&coinbase_outpoint).is_none());
     assert_eq!(rolled_back.chain_value_pools, before.chain_value_pools);
+
+    // A sibling fork can spend the same notes after the first fork is removed.
+    let replayed = rolled_back.push(contextual.clone()).unwrap();
+    assert_membership(&replayed, &contextual, true);
 }
 
 fn v7_transaction(

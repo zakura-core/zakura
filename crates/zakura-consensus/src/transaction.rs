@@ -635,13 +635,10 @@ where
                 if !network.recovery_active(req.height()) {
                     return Err(TransactionError::RecoveryNotActive);
                 }
-            } else {
-                zip248::check_bundles_and_deltas(&tx, nu)?;
-                if network.recovery_active(req.height())
-                    && tx.has_sapling_shielded_data()
-                {
-                    return Err(TransactionError::SaplingAfterRecoveryActivation);
-                }
+            }
+            zip248::check_bundles_and_deltas(&tx, nu)?;
+            if network.recovery_active(req.height()) && tx.has_sapling_shielded_data() {
+                return Err(TransactionError::SaplingAfterRecoveryActivation);
             }
 
             // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
@@ -821,8 +818,7 @@ where
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v6 transaction has a witnessed transaction ID"),
                 ),
-                Transaction::V7Recovery(_) => unreachable!("recovery verification returns before standard authorization"),
-                Transaction::V7Standard {
+                Transaction::V7 {
                     ..
                 } => Self::verify_v7_transaction(
                     &req,

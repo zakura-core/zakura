@@ -94,7 +94,7 @@ fn v7(
     value_deltas: ValueDeltas,
     coinbase: Option<CoinbaseBundle>,
 ) -> Transaction {
-    Transaction::V7Standard {
+    Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -160,7 +160,7 @@ fn coinbase_at(height: Height, value_deltas: ValueDeltas) -> Transaction {
 }
 
 fn with_expiry(mut tx: Transaction, height: Height) -> Transaction {
-    if let Transaction::V7Standard { expiry_height, .. } = &mut tx {
+    if let Transaction::V7 { expiry_height, .. } = &mut tx {
         *expiry_height = height;
     }
     tx
@@ -385,7 +385,7 @@ fn v7_coinbase_expiry_is_exempt_from_the_zip_203_limit() {
 fn transaction_needs_an_output() {
     let _init_guard = zakura_test::init();
     let (tx, spent) = transfer(balanced_transfer_deltas());
-    let Transaction::V7Standard { inputs, .. } = &tx else {
+    let Transaction::V7 { inputs, .. } = &tx else {
         unreachable!("the fixture is v7");
     };
     let no_outputs = v7(
@@ -417,8 +417,8 @@ fn rules_checked_twice_keep_their_errors() {
     );
 
     let mut no_flags = SHIELDING_TO_IRONWOOD.tx.clone();
-    let Transaction::V7Standard {
-        ironwood_shielded_data: Some(ironwood),
+    let Transaction::V7 {
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(ironwood)),
         ..
     } = &mut no_flags
     else {
@@ -435,14 +435,14 @@ fn rules_checked_twice_keep_their_errors() {
         coinbase: amount(100),
         ..ValueDeltas::default()
     });
-    let Transaction::V7Standard {
+    let Transaction::V7 {
         orchard_shielded_data,
         ..
     } = &mut orchard_coinbase
     else {
         unreachable!("the fixture is v7");
     };
-    let Transaction::V7Standard {
+    let Transaction::V7 {
         orchard_shielded_data: orchard,
         ..
     } = &SPENDING_FROM_ORCHARD.tx
@@ -454,6 +454,7 @@ fn rules_checked_twice_keep_their_errors() {
     // decodes the bundle.
     orchard_shielded_data
         .as_mut()
+        .and_then(zakura_chain::transaction::v7::PoolBundle::standard_mut)
         .expect("the fixture has an Orchard bundle")
         .flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
     assert_eq!(
@@ -470,8 +471,8 @@ fn rules_checked_twice_keep_their_errors() {
 fn ironwood_rk_that_is_not_a_point_is_invalid() {
     let _init_guard = zakura_test::init();
     let mut tx = SHIELDING_TO_IRONWOOD.tx.clone();
-    let Transaction::V7Standard {
-        ironwood_shielded_data: Some(ironwood),
+    let Transaction::V7 {
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(ironwood)),
         ..
     } = &mut tx
     else {
@@ -529,7 +530,7 @@ fn transparent_delta_must_match_spent_outputs() {
 fn earlier_versions_are_not_checked() {
     let _init_guard = zakura_test::init();
     let (
-        Transaction::V7Standard {
+        Transaction::V7 {
             inputs, outputs, ..
         },
         spent,
@@ -582,11 +583,11 @@ fn v7_coinbase_must_not_spend_transparent_outputs() {
     let (input, _, _) = mock_transparent_transfer(Height(1), true, 0, Amount::zero());
     let mut legacy = coinbase(ValueDeltas::default());
     let mut pq = legacy.clone();
-    let Transaction::V7Standard { inputs, .. } = &mut legacy else {
+    let Transaction::V7 { inputs, .. } = &mut legacy else {
         unreachable!("the fixture is a v7 transaction");
     };
     inputs.push(input);
-    let Transaction::V7Standard { v7_fields, .. } = &mut pq else {
+    let Transaction::V7 { v7_fields, .. } = &mut pq else {
         unreachable!("the fixture is a v7 transaction");
     };
     v7_fields.pq_inputs.push(transparent::PqInput {
@@ -799,7 +800,7 @@ async fn verifier_accepts_the_nu9_branch_only_once_nu9_is_active() {
         let (input, output, known_utxos) =
             mock_transparent_transfer(Height(1), true, 0, 10_000.try_into().expect("valid"));
         let mut tx = v7(vec![input], vec![output], balanced_transfer_deltas(), None);
-        let Transaction::V7Standard {
+        let Transaction::V7 {
             network_upgrade: committed,
             ..
         } = &mut tx

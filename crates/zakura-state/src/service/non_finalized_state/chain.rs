@@ -21,14 +21,12 @@ use zakura_chain::{
     ironwood, orchard,
     parallel::tree::NoteCommitmentTrees,
     parameters::{Network, NetworkUpgrade},
-    primitives::Groth16Proof,
     recovery_tree::{Ironwood, Orchard, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH},
     sapling,
     serialization::ZcashSerialize as _,
     sprout,
     subtree::{NoteCommitmentSubtree, NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
-    transaction::{self, Transaction::*},
-    transparent,
+    transaction, transparent,
     value_balance::ValueBalance,
     work::difficulty::PartialCumulativeWork,
 };
@@ -2159,68 +2157,6 @@ impl Chain {
             .zip(transaction_hashes.iter().cloned())
             .enumerate()
         {
-            let (
-                joinsplit_data,
-                sapling_shielded_data_per_spend_anchor,
-                sapling_shielded_data_shared_anchor,
-                orchard_shielded_data,
-                ironwood_shielded_data,
-            ) = match transaction {
-                // The V6 arm that gives this slot its concrete type is cfg-gated.
-                // Keep these `None`s typed so non-V6 builds can infer the tuple type.
-                V4 {
-                    joinsplit_data,
-                    sapling_shielded_data,
-                    ..
-                } => (
-                    joinsplit_data,
-                    sapling_shielded_data,
-                    &None,
-                    &None,
-                    None::<&ironwood::ShieldedData>,
-                ),
-                V5 {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ..
-                } => (
-                    &None,
-                    &None,
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    None::<&ironwood::ShieldedData>,
-                ),
-                V6 {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data,
-                    ..
-                } => (
-                    &None,
-                    &None,
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data.as_ref(),
-                ),
-                V7Standard {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data,
-                    ..
-                } => (
-                    &None,
-                    &None,
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data.as_deref(),
-                ),
-
-                V7Recovery(_) => (&None, &None, &None, &None, None),
-                V1 { .. } | V2 { .. } | V3 { .. } => unreachable!(
-                    "older transaction versions only exist in finalized blocks, because of the mandatory canopy checkpoint",
-                ),
-            };
-
             // Shielded-data updates run before the transparent updates and
             // the `tx_loc_by_hash` insert so that a duplicate transaction
             // (same hash → same nullifiers) is rejected with a clean
@@ -2232,18 +2168,7 @@ impl Chain {
                 #[cfg(not(feature = "indexer"))]
                 let transaction_hash = ();
 
-                self.update_chain_tip_with(&(joinsplit_data, &transaction_hash))?;
-                self.update_chain_tip_with(&(
-                    sapling_shielded_data_per_spend_anchor,
-                    &transaction_hash,
-                ))?;
-                self.update_chain_tip_with(&(
-                    sapling_shielded_data_shared_anchor,
-                    &transaction_hash,
-                ))?;
-                self.update_chain_tip_with(&(orchard_shielded_data, &transaction_hash))?;
-                self.update_chain_tip_with(&(ironwood_shielded_data, &transaction_hash))?;
-                self.update_chain_tip_with(&(transaction.recovery(), &transaction_hash))?;
+                self.update_chain_tip_with(&(transaction, &transaction_hash))?;
             }
 
             // add key `transaction.hash` and value `(height, tx_index)` to `tx_loc_by_hash`
@@ -2406,68 +2331,6 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
 
         // for each transaction in block
         for (transaction, transaction_hash) in block.transactions().zip(transaction_hashes.iter()) {
-            let (
-                joinsplit_data,
-                sapling_shielded_data_per_spend_anchor,
-                sapling_shielded_data_shared_anchor,
-                orchard_shielded_data,
-                ironwood_shielded_data,
-            ) = match transaction {
-                // The V6 arm that gives this slot its concrete type is cfg-gated.
-                // Keep these `None`s typed so non-V6 builds can infer the tuple type.
-                V4 {
-                    joinsplit_data,
-                    sapling_shielded_data,
-                    ..
-                } => (
-                    joinsplit_data,
-                    sapling_shielded_data,
-                    &None,
-                    &None,
-                    None::<&ironwood::ShieldedData>,
-                ),
-                V5 {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ..
-                } => (
-                    &None,
-                    &None,
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    None::<&ironwood::ShieldedData>,
-                ),
-                V6 {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data,
-                    ..
-                } => (
-                    &None,
-                    &None,
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data.as_ref(),
-                ),
-                V7Standard {
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data,
-                    ..
-                } => (
-                    &None,
-                    &None,
-                    sapling_shielded_data,
-                    orchard_shielded_data,
-                    ironwood_shielded_data.as_deref(),
-                ),
-
-                V7Recovery(_) => (&None, &None, &None, &None, None),
-                V1 { .. } | V2 { .. } | V3 { .. } => unreachable!(
-                    "older transaction versions only exist in finalized blocks, because of the mandatory canopy checkpoint",
-                ),
-            };
-
             if reverts_transparent_indexes {
                 // reset the utxos this consumed, legacy and PQ
                 self.revert_chain_with(&(transaction, transaction_hash, height), position);
@@ -2485,18 +2348,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
             #[cfg(not(feature = "indexer"))]
             let transaction_hash = &();
 
-            self.revert_chain_with(&(joinsplit_data, transaction_hash), position);
-            self.revert_chain_with(
-                &(sapling_shielded_data_per_spend_anchor, transaction_hash),
-                position,
-            );
-            self.revert_chain_with(
-                &(sapling_shielded_data_shared_anchor, transaction_hash),
-                position,
-            );
-            self.revert_chain_with(&(orchard_shielded_data, transaction_hash), position);
-            self.revert_chain_with(&(ironwood_shielded_data, transaction_hash), position);
-            self.revert_chain_with(&(transaction.recovery(), transaction_hash), position);
+            self.revert_chain_with(&(transaction, transaction_hash), position);
         }
 
         // TODO: move these to the shielded UpdateWith.revert...()?
@@ -2595,255 +2447,56 @@ impl
     }
 }
 
-impl
-    UpdateWith<(
-        &Option<Box<transaction::JoinSplitData<Groth16Proof>>>,
-        &SpendingTransactionId,
-    )> for Chain
-{
-    #[instrument(level = "trace", skip(self, joinsplit_data))]
+// Finalized storage and both directions of a fork use the same spend iterators.
+impl UpdateWith<(&transaction::Transaction, &SpendingTransactionId)> for Chain {
     fn update_chain_tip_with(
         &mut self,
-        &(joinsplit_data, revealing_tx_id): &(
-            &Option<Box<transaction::JoinSplitData<Groth16Proof>>>,
-            &SpendingTransactionId,
-        ),
+        &(tx, id): &(&transaction::Transaction, &SpendingTransactionId),
     ) -> Result<(), ValidateContextError> {
-        if let Some(joinsplit_data) = joinsplit_data {
-            // We do note commitment tree updates in parallel rayon threads.
-
-            check::nullifier::add_to_non_finalized_chain_unique(
-                &mut self.sprout_nullifiers,
-                joinsplit_data.nullifiers(),
-                *revealing_tx_id,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// # Panics
-    ///
-    /// Panics if any nullifier is missing from the chain when we try to remove it.
-    ///
-    /// See [`check::nullifier::remove_from_non_finalized_chain`] for details.
-    #[instrument(level = "trace", skip(self, joinsplit_data))]
-    fn revert_chain_with(
-        &mut self,
-        &(joinsplit_data, _revealing_tx_id): &(
-            &Option<Box<transaction::JoinSplitData<Groth16Proof>>>,
-            &SpendingTransactionId,
-        ),
-        _position: RevertPosition,
-    ) {
-        if let Some(joinsplit_data) = joinsplit_data {
-            // Note commitments are removed from the Chain during a fork,
-            // by removing trees above the fork height from the note commitment index.
-            // This happens when reverting the block itself.
-
-            check::nullifier::remove_from_non_finalized_chain(
-                &mut self.sprout_nullifiers,
-                joinsplit_data.nullifiers(),
-            );
-        }
-    }
-}
-
-impl<AnchorV>
-    UpdateWith<(
-        &Option<Box<sapling::ShieldedData<AnchorV>>>,
-        &SpendingTransactionId,
-    )> for Chain
-where
-    AnchorV: sapling::AnchorVariant + Clone,
-{
-    #[instrument(level = "trace", skip(self, sapling_shielded_data))]
-    fn update_chain_tip_with(
-        &mut self,
-        &(sapling_shielded_data, revealing_tx_id): &(
-            &Option<Box<sapling::ShieldedData<AnchorV>>>,
-            &SpendingTransactionId,
-        ),
-    ) -> Result<(), ValidateContextError> {
-        if let Some(sapling_shielded_data) = sapling_shielded_data {
-            // We do note commitment tree updates in parallel rayon threads.
-
-            check::nullifier::add_to_non_finalized_chain_unique(
-                &mut self.sapling_nullifiers,
-                sapling_shielded_data.nullifiers(),
-                *revealing_tx_id,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// # Panics
-    ///
-    /// Panics if any nullifier is missing from the chain when we try to remove it.
-    ///
-    /// See [`check::nullifier::remove_from_non_finalized_chain`] for details.
-    #[instrument(level = "trace", skip(self, sapling_shielded_data))]
-    fn revert_chain_with(
-        &mut self,
-        &(sapling_shielded_data, _revealing_tx_id): &(
-            &Option<Box<sapling::ShieldedData<AnchorV>>>,
-            &SpendingTransactionId,
-        ),
-        _position: RevertPosition,
-    ) {
-        if let Some(sapling_shielded_data) = sapling_shielded_data {
-            // Note commitments are removed from the Chain during a fork,
-            // by removing trees above the fork height from the note commitment index.
-            // This happens when reverting the block itself.
-
-            check::nullifier::remove_from_non_finalized_chain(
-                &mut self.sapling_nullifiers,
-                sapling_shielded_data.nullifiers(),
-            );
-        }
-    }
-}
-
-impl UpdateWith<(&Option<Box<orchard::ShieldedData>>, &SpendingTransactionId)> for Chain {
-    #[instrument(level = "trace", skip(self, orchard_shielded_data))]
-    fn update_chain_tip_with(
-        &mut self,
-        &(orchard_shielded_data, revealing_tx_id): &(
-            &Option<Box<orchard::ShieldedData>>,
-            &SpendingTransactionId,
-        ),
-    ) -> Result<(), ValidateContextError> {
-        if let Some(orchard_shielded_data) = orchard_shielded_data {
-            // We do note commitment tree updates in parallel rayon threads.
-
-            check::nullifier::add_to_non_finalized_chain_unique(
-                &mut self.orchard_nullifiers,
-                orchard_shielded_data.nullifiers(),
-                *revealing_tx_id,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// # Panics
-    ///
-    /// Panics if any nullifier is missing from the chain when we try to remove it.
-    ///
-    /// See [`check::nullifier::remove_from_non_finalized_chain`] for details.
-    #[instrument(level = "trace", skip(self, orchard_shielded_data))]
-    fn revert_chain_with(
-        &mut self,
-        (orchard_shielded_data, _revealing_tx_id): &(
-            &Option<Box<orchard::ShieldedData>>,
-            &SpendingTransactionId,
-        ),
-        _position: RevertPosition,
-    ) {
-        if let Some(orchard_shielded_data) = orchard_shielded_data {
-            // Note commitments are removed from the Chain during a fork,
-            // by removing trees above the fork height from the note commitment index.
-            // This happens when reverting the block itself.
-
-            check::nullifier::remove_from_non_finalized_chain(
-                &mut self.orchard_nullifiers,
-                orchard_shielded_data.nullifiers(),
-            );
-        }
-    }
-}
-
-impl UpdateWith<(Option<&ironwood::ShieldedData>, &SpendingTransactionId)> for Chain {
-    #[instrument(level = "trace", skip(self, ironwood_shielded_data))]
-    fn update_chain_tip_with(
-        &mut self,
-        &(ironwood_shielded_data, revealing_tx_id): &(
-            Option<&ironwood::ShieldedData>,
-            &SpendingTransactionId,
-        ),
-    ) -> Result<(), ValidateContextError> {
-        if let Some(ironwood_shielded_data) = ironwood_shielded_data {
-            // We do note commitment tree updates in parallel rayon threads.
-
-            check::nullifier::add_ironwood_to_non_finalized_chain_unique(
-                &mut self.ironwood_nullifiers,
-                ironwood_shielded_data.nullifiers(),
-                *revealing_tx_id,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// # Panics
-    ///
-    /// Panics if any nullifier is missing from the chain when we try to remove it.
-    ///
-    /// See [`check::nullifier::remove_from_non_finalized_chain`] for details.
-    #[instrument(level = "trace", skip(self, ironwood_shielded_data))]
-    fn revert_chain_with(
-        &mut self,
-        &(ironwood_shielded_data, _revealing_tx_id): &(
-            Option<&ironwood::ShieldedData>,
-            &SpendingTransactionId,
-        ),
-        _position: RevertPosition,
-    ) {
-        if let Some(ironwood_shielded_data) = ironwood_shielded_data {
-            // Note commitments are removed from the Chain during a fork,
-            // by removing trees above the fork height from the note commitment index.
-            // This happens when reverting the block itself.
-
-            check::nullifier::remove_from_non_finalized_chain(
-                &mut self.ironwood_nullifiers,
-                ironwood_shielded_data.nullifiers(),
-            );
-        }
-    }
-}
-
-// Recovery spends are outside the ordinary shielded bundles.
-impl UpdateWith<(Option<&transaction::v7::Recovery>, &SpendingTransactionId)> for Chain {
-    fn update_chain_tip_with(
-        &mut self,
-        &(recovery, id): &(Option<&transaction::v7::Recovery>, &SpendingTransactionId),
-    ) -> Result<(), ValidateContextError> {
-        if let Some(r) = recovery {
-            check::nullifier::add_to_non_finalized_chain_unique(
-                &mut self.sapling_nullifiers,
-                r.sapling_nullifiers().iter(),
-                *id,
-            )?;
-            check::nullifier::add_to_non_finalized_chain_unique(
-                &mut self.orchard_nullifiers,
-                r.orchard_nullifiers().iter(),
-                *id,
-            )?;
-            check::nullifier::add_ironwood_to_non_finalized_chain_unique(
-                &mut self.ironwood_nullifiers,
-                r.ironwood_nullifiers(),
-                *id,
-            )?;
-        }
+        check::nullifier::add_to_non_finalized_chain_unique(
+            &mut self.sprout_nullifiers,
+            tx.sprout_nullifiers(),
+            *id,
+        )?;
+        check::nullifier::add_to_non_finalized_chain_unique(
+            &mut self.sapling_nullifiers,
+            tx.sapling_nullifiers(),
+            *id,
+        )?;
+        check::nullifier::add_to_non_finalized_chain_unique(
+            &mut self.orchard_nullifiers,
+            tx.orchard_nullifiers(),
+            *id,
+        )?;
+        check::nullifier::add_ironwood_to_non_finalized_chain_unique(
+            &mut self.ironwood_nullifiers,
+            tx.ironwood_nullifiers(),
+            *id,
+        )?;
         Ok(())
     }
 
     fn revert_chain_with(
         &mut self,
-        &(recovery, _): &(Option<&transaction::v7::Recovery>, &SpendingTransactionId),
+        &(tx, _): &(&transaction::Transaction, &SpendingTransactionId),
         _: RevertPosition,
     ) {
-        if let Some(r) = recovery {
-            check::nullifier::remove_from_non_finalized_chain(
-                &mut self.sapling_nullifiers,
-                r.sapling_nullifiers().iter(),
-            );
-            check::nullifier::remove_from_non_finalized_chain(
-                &mut self.orchard_nullifiers,
-                r.orchard_nullifiers().iter(),
-            );
-            check::nullifier::remove_from_non_finalized_chain(
-                &mut self.ironwood_nullifiers,
-                r.ironwood_nullifiers(),
-            );
-        }
+        check::nullifier::remove_from_non_finalized_chain(
+            &mut self.sprout_nullifiers,
+            tx.sprout_nullifiers(),
+        );
+        check::nullifier::remove_from_non_finalized_chain(
+            &mut self.sapling_nullifiers,
+            tx.sapling_nullifiers(),
+        );
+        check::nullifier::remove_from_non_finalized_chain(
+            &mut self.orchard_nullifiers,
+            tx.orchard_nullifiers(),
+        );
+        check::nullifier::remove_from_non_finalized_chain(
+            &mut self.ironwood_nullifiers,
+            tx.ironwood_nullifiers(),
+        );
     }
 }
 

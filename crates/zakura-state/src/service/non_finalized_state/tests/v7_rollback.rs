@@ -159,6 +159,15 @@ fn assert_recovery_rollback(bytes: &[u8], is_duplicate: fn(&ValidateContextError
     let child = parent.make_fake_child();
 
     let block = with_recovery(&child, &parent);
+    let mut duplicate = Block::clone(&block);
+    duplicate.transactions.push(recovery.clone());
+    set_merkle_root(&mut duplicate);
+    let duplicate = Arc::new(duplicate)
+        .prepare()
+        .test_with_zero_chain_pool_change();
+    let error = before.clone().push(duplicate).unwrap_err();
+    assert!(is_duplicate(&error), "{error}");
+
     let contextual = block.clone().prepare().test_with_zero_chain_pool_change();
     let after = before.clone().push(contextual.clone()).unwrap();
     assert_membership(&after, &contextual, true);
@@ -196,7 +205,7 @@ fn v7_transaction(
     outputs: Vec<transparent::Output>,
     v7_fields: V7Fields,
 ) -> Transaction {
-    Transaction::V7Standard {
+    Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: height,
@@ -260,7 +269,7 @@ fn v7_shielded(template: &Transaction, height: Height) -> Transaction {
         panic!("the mixed fixture's shielded transaction is V5");
     };
     let mut transaction = v7_transaction(height, Vec::new(), Vec::new(), V7Fields::default());
-    let Transaction::V7Standard {
+    let Transaction::V7 {
         sapling_shielded_data: sapling,
         orchard_shielded_data: orchard,
         ..
@@ -268,7 +277,11 @@ fn v7_shielded(template: &Transaction, height: Height) -> Transaction {
     else {
         unreachable!("v7_transaction builds a V7 transaction");
     };
-    sapling.clone_from(sapling_shielded_data);
-    orchard.clone_from(orchard_shielded_data);
+    *sapling = sapling_shielded_data
+        .clone()
+        .map(zakura_chain::transaction::v7::PoolBundle::Standard);
+    *orchard = orchard_shielded_data
+        .clone()
+        .map(zakura_chain::transaction::v7::PoolBundle::Standard);
     transaction
 }

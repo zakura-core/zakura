@@ -42,7 +42,7 @@ fn v7(
     ironwood_shielded_data: Option<ironwood::ShieldedData>,
     v7_fields: V7Fields,
 ) -> Arc<Transaction> {
-    Arc::new(Transaction::V7Standard {
+    Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1_000),
@@ -50,7 +50,9 @@ fn v7(
         outputs,
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
+        ironwood_shielded_data: ironwood_shielded_data
+            .map(Box::new)
+            .map(zakura_chain::transaction::v7::PoolBundle::Standard),
         v7_fields: Box::new(v7_fields),
     })
 }
@@ -271,7 +273,7 @@ fn v7_opaque_payload_transaction_object() {
             pq_outputs: Vec::new(),
         },
     );
-    if let Transaction::V7Standard {
+    if let Transaction::V7 {
         network_upgrade, ..
     } = Arc::make_mut(&mut tx)
     {
@@ -360,7 +362,7 @@ fn v7_ironwood_distinguishes_zero_and_absent_opaque_payloads() {
             Some(bundle),
             V7Fields::default(),
         );
-        if let Transaction::V7Standard {
+        if let Transaction::V7 {
             network_upgrade, ..
         } = Arc::make_mut(&mut tx)
         {
@@ -546,4 +548,66 @@ fn transaction_without_pq_omits_pq_fields() {
     let json = transaction_json(tx);
     assert!(json.get("pqvin").is_none());
     assert!(json.get("pqvout").is_none());
+}
+
+#[test]
+fn recovery_deltas_identify_the_selected_variants() {
+    use zakura_chain::serialization::ZcashDeserialize;
+    for (bytes, expected) in [
+        (
+            include_bytes!(
+                "../../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"
+            )
+            .as_slice(),
+            vec![(2, 3), (4, 3), (5, 0)],
+        ),
+        (
+            include_bytes!(
+                "../../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"
+            )
+            .as_slice(),
+            vec![(3, 3), (4, 3), (5, 0)],
+        ),
+        (
+            include_bytes!(
+                "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+            )
+            .as_slice(),
+            vec![(4, 3), (5, 0)],
+        ),
+        (
+            include_bytes!(
+                "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
+            )
+            .as_slice(),
+            vec![(4, 3), (5, 0)],
+        ),
+        (
+            include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/key-switch.bin")
+                .as_slice(),
+            vec![(3, 4), (4, 4), (5, 0)],
+        ),
+        (
+            include_bytes!(
+                "../../../../../zakura-chain/src/transaction/v7/tests/bonsai-payment.bin"
+            )
+            .as_slice(),
+            vec![(4, 4), (5, 0)],
+        ),
+    ] {
+        let tx = Transaction::zcash_deserialize(bytes).unwrap();
+        let json = transaction_json_at(Arc::new(tx), &nu9_network(), Height(1000));
+        let actual: Vec<_> = json["valuePoolDeltas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|delta| {
+                (
+                    delta["bundleType"].as_u64().unwrap(),
+                    delta["bundleVariant"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
 }

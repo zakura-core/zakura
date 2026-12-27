@@ -71,7 +71,7 @@ fn v7_tx(
     pq_inputs: Vec<PqInput>,
     pq_outputs: Vec<PqOutput>,
 ) -> Arc<Transaction> {
-    Arc::new(Transaction::V7Standard {
+    Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -342,7 +342,7 @@ fn coinbase_pq_coins_mature_after_100_blocks() {
 
     let genesis = genesis();
     let value = amount(5_000);
-    let coinbase = Arc::new(Transaction::V7Standard {
+    let coinbase = Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1),

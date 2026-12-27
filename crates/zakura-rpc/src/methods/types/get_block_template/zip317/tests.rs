@@ -842,7 +842,7 @@ fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {
             )
             .expect("one entry per action");
     }
-    std::sync::Arc::new(Transaction::V7Standard {
+    std::sync::Arc::new(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -850,7 +850,9 @@ fn ironwood_v7_tx(opaque_payloads: bool) -> transaction::UnminedTx {
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(Box::new(bundle)),
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(
+            Box::new(bundle),
+        )),
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas::default(),
             coinbase: None,
@@ -971,44 +973,59 @@ fn template_selection_counts_payload_chunks() {
 
 #[test]
 fn recovery_snapshot_waits_for_both_nu9_and_recovery() {
-    use zakura_chain::parameters::testnet;
-    let _init_guard = zakura_test::init();
-    let tx: transaction::Transaction = include_bytes!(
-        "../../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
-    )
-    .as_slice()
-    .zcash_deserialize_into()
-    .unwrap();
-    let fee = transaction::zip317::conventional_fee(&tx);
-    let payment =
-        transaction::VerifiedUnminedTx::new(tx.into(), fee, 0, 0, Default::default()).unwrap();
-    let select = |nu9, recovery| {
-        let params = testnet::Parameters::new_regtest(
-            testnet::ConfiguredActivationHeights {
-                nu8: Some(1),
-                nu9: Some(nu9),
-                ..Default::default()
-            }
-            .into(),
-        )
-        .unwrap()
-        .with_recovery_activation_height(Height(recovery))
-        .unwrap();
-        select_mempool_transactions(
-            &Network::new_configured_testnet(params),
-            Height(100),
-            &MinerParams::from(MinerAddress::from(TransparentAddress::PublicKeyHash(
-                [0x7e; 20],
-            ))),
-            Some(Amount::zero()),
-            vec![payment.clone()],
-            TransactionDependencies::default(),
-            None,
-        )
-        .unwrap()
-        .len()
+    use zakura_chain::{
+        parameters::{testnet, ShieldedPoolFreezes},
+        shielded_pool::ShieldedPool::{Ironwood, Orchard, Sapling},
     };
-    assert_eq!(select(101, 100), 0);
-    assert_eq!(select(100, 101), 0);
-    assert_eq!(select(100, 100), 1);
+    let _init_guard = zakura_test::init();
+    let cases = [
+        (include_bytes!("../../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin").as_slice(), None),
+        (include_bytes!("../../../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin").as_slice(), Some(Sapling)),
+        (include_bytes!("../../../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin").as_slice(), Some(Orchard)),
+    ];
+    for (bytes, source) in cases {
+        let tx: transaction::Transaction = bytes.zcash_deserialize_into().unwrap();
+        let fee = transaction::zip317::conventional_fee(&tx);
+        let payment =
+            transaction::VerifiedUnminedTx::new(tx.into(), fee, 0, 0, Default::default()).unwrap();
+        let select = |nu9, recovery, freeze| {
+            let mut miner = MinerParams::from(MinerAddress::from(
+                TransparentAddress::PublicKeyHash([0x7e; 20]),
+            ));
+            if let Some(pool) = freeze {
+                miner.set_shielded_pool_freezes(
+                    ShieldedPoolFreezes::default().with_configured_height(pool, Height(100)),
+                );
+            }
+            let params = testnet::Parameters::new_regtest(
+                testnet::ConfiguredActivationHeights {
+                    nu8: Some(1),
+                    nu9: Some(nu9),
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .unwrap()
+            .with_recovery_activation_height(Height(recovery))
+            .unwrap();
+            select_mempool_transactions(
+                &Network::new_configured_testnet(params),
+                Height(100),
+                &miner,
+                Some(Amount::zero()),
+                vec![payment.clone()],
+                TransactionDependencies::default(),
+                None,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(select(101, 100, None), 0);
+        assert_eq!(select(100, 101, None), 0);
+        assert_eq!(select(100, 100, None), 1);
+        for pool in [Sapling, Orchard, Ironwood] {
+            let allowed = pool != Ironwood && source != Some(pool);
+            assert_eq!(select(99, 99, Some(pool)), usize::from(allowed));
+        }
+    }
 }

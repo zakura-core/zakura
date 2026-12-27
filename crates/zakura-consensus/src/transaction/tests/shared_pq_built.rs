@@ -281,7 +281,7 @@ async fn built_shared_spends_that_break_a_condition_are_rejected() {
     let built = &BUILT_3.transaction;
 
     let mut legacy_input = built.clone();
-    let Transaction::V7Standard { inputs, .. } = &mut legacy_input else {
+    let Transaction::V7 { inputs, .. } = &mut legacy_input else {
         unreachable!("the builder builds v7 transactions")
     };
     inputs.push(Input::PrevOut {

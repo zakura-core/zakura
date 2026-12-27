@@ -1,5 +1,5 @@
 //! Key switches and the payments that a Bonsai key signs, in the format of Common's module of
-//! the same name. The state and mempool treat them as any other [`Recovery`].
+//! the same name. The state and mempool treat them as any other recovery.
 
 use std::sync::OnceLock;
 
@@ -7,96 +7,56 @@ use ::orchard::circuit::{
     ironwood_joinsplit::{BonsaiJoinSplitKey, BonsaiJoinSplitVerifier},
     KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey,
 };
-use halo2::pasta::{group::ff::PrimeField, pallas};
-use zcash_primitives::transaction::v7::{
-    bonsai_joinsplit::{logical_actions, Kind, Transaction, BONSAI_JOINSPLIT},
-    Envelope,
-};
+use zcash_primitives::transaction::v7::bonsai_joinsplit::{self as common, Kind, Transaction};
 
-use super::{
-    recovery::{IronwoodPair, RecoverySource},
-    AuthDigest, Hash, Recovery,
-};
-use crate::{
-    amount::{Amount, NegativeAllowed},
-    block::Height,
-    ironwood, orchard,
-    serialization::SerializationError::{self, Parse},
-};
+use crate::{orchard, serialization::SerializationError};
 
 /// Why building a key can't fail.
 const FIXED_CIRCUIT: &str = "the circuit is fixed, and Common's tests build its key";
 
-/// Whether `envelope` has the effects of such a transaction.
-pub(super) fn is_in(envelope: &Envelope) -> bool {
-    let mut effects = envelope.effect_bundles().iter();
-    effects.any(|bundle| bundle.bundle == BONSAI_JOINSPLIT)
+/// The anchor and every nullifier of the Orchard notes that a key switch spends, if any.
+pub(super) fn orchard_spends(
+    tx: &Transaction,
+) -> Result<Option<([u8; 32], Vec<orchard::Nullifier>)>, SerializationError> {
+    let key_switch = tx.authorization().key_switch.as_ref();
+    let Some((anchor, _)) = key_switch.and_then(|key_switch| key_switch.orchard.as_ref()) else {
+        return Ok(None);
+    };
+    let nullifiers = (tx.effects().orchard().iter())
+        .flat_map(|spend| &spend.nullifiers)
+        .map(|nullifier| orchard::Nullifier::try_from(nullifier.to_bytes()))
+        .collect::<Result<_, _>>()?;
+    Ok(Some((*anchor, nullifiers)))
 }
 
-/// Checks the structure of `envelope`, which has the encoding `bytes`, the pool `balances` and
-/// the `fee`.
-pub(super) fn decode(
-    envelope: &Envelope,
-    bytes: Vec<u8>,
-    balances: [Amount<NegativeAllowed>; 3],
-    fee: Amount<NegativeAllowed>,
-) -> Result<Recovery, SerializationError> {
-    let tx = Transaction::parse(envelope).map_err(|_| Parse("invalid key switch or payment"))?;
-    let (effects, authorization) = (tx.effects(), tx.authorization());
-    let joinsplits = effects.joinsplits();
-    let sizes: Vec<_> = joinsplits.iter().map(|js| js.nullifiers.len()).collect();
-    let mut ironwood = Vec::with_capacity(sizes.iter().sum());
-    for joinsplit in joinsplits {
+/// Each input nullifier, and the commitment of the output at its position in the same
+/// JoinSplit, whose `rho` is that nullifier.
+pub(super) fn pairs(tx: &Transaction) -> impl Iterator<Item = ([u8; 32], Option<[u8; 32]>)> + '_ {
+    tx.effects().joinsplits().iter().flat_map(|joinsplit| {
         let mut outputs = joinsplit.outputs.iter();
-        for nullifier in &joinsplit.nullifiers {
-            ironwood.push(IronwoodPair {
-                nullifier: ironwood::Nullifier::try_from(nullifier.to_bytes())?,
-                commitment: outputs.next().map(|output| {
-                    pallas::Base::from_repr(output.cmx().to_bytes())
-                        .expect("Common only parses canonical commitments")
-                }),
-            });
-        }
-    }
-    let key_switch = authorization.key_switch.as_ref();
-    let source = match key_switch.and_then(|key_switch| key_switch.orchard.as_ref()) {
-        Some((anchor, _)) => Some(RecoverySource::Orchard {
-            anchor: *anchor,
-            nullifiers: (effects.orchard().iter())
-                .flat_map(|spend| &spend.nullifiers)
-                .map(|nullifier| orchard::Nullifier::try_from(nullifier.to_bytes()))
-                .collect::<Result<_, _>>()?,
-        }),
-        None => None,
-    };
-
-    Ok(Recovery {
-        bytes,
-        id: Hash(*tx.effects().txid().as_ref()),
-        auth: AuthDigest(tx.auth_digest()),
-        expiry_height: Height(envelope.header().expiry_height),
-        fee,
-        ironwood,
-        balances,
-        source,
-        anchor: authorization.anchor,
-        logical_actions: logical_actions(&sizes, effects.orchard().len())
-            .ok_or(Parse("too many JoinSplits"))?,
+        (joinsplit.nullifiers.iter()).map(move |nullifier| {
+            let output = outputs.next().map(|output| output.cmx().to_bytes());
+            (nullifier.to_bytes(), output)
+        })
     })
 }
 
-/// Verifies all proofs of `envelope`. The first transaction of each kind also builds its keys,
+/// The relay cost, or `None` if it overflows.
+pub(super) fn logical_actions(tx: &Transaction) -> Option<u32> {
+    let joinsplits = tx.effects().joinsplits().iter();
+    let sizes: Vec<_> = joinsplits.map(|js| js.nullifiers.len()).collect();
+    common::logical_actions(&sizes, tx.effects().orchard().len())
+}
+
+/// Verifies all proofs of `tx`. The first transaction of each kind also builds its keys,
 /// and Common has no form of the key switch keys without what only a prover needs.
-pub(super) fn verify(envelope: &Envelope) -> bool {
+pub(super) fn verify(tx: &Transaction) -> bool {
     static TWO: OnceLock<BonsaiJoinSplitVerifier<2>> = OnceLock::new();
     static FIVE: OnceLock<BonsaiJoinSplitVerifier<5>> = OnceLock::new();
     static AUTHORIZATION: OnceLock<KeySwitchAuthKey> = OnceLock::new();
     static VALIDITY: OnceLock<KeySwitchValidityKey> = OnceLock::new();
     static ORCHARD: OnceLock<KeySwitchOrchardKey> = OnceLock::new();
 
-    let Ok(tx) = Transaction::parse(envelope) else {
-        return false;
-    };
     match tx.effects().kind() {
         Kind::Payment => tx.verify_payment(
             || {
@@ -154,7 +114,11 @@ mod tests {
             assert_eq!(nullifiers.len(), ironwood);
             assert_eq!(tx.ironwood_note_commitments().count(), outputs_from.len());
             let recovery = tx.recovery().unwrap();
-            let rhos = recovery.ironwood_pairs().map(|(_, rho)| rho);
+            let rhos = tx
+                .ironwood_join_split()
+                .unwrap()
+                .pairs()
+                .map(|(_, rho)| rho);
             assert!(rhos.eq(outputs_from.iter().map(|&index| nullifiers[index])));
             assert_eq!(recovery.logical_actions(), actions);
             assert_eq!(recovery.source().is_some(), orchard > 0);

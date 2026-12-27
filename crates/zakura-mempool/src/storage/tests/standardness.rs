@@ -631,7 +631,7 @@ fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
         parameters: PqParameters::Bonsai,
         commitment: [0; 32],
     };
-    let transaction = Transaction::V7Standard {
+    let transaction = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
@@ -724,7 +724,7 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
 
     let make_pq_spender = |expiry: u32| {
         let mut verified = base.clone();
-        verified.transaction = Transaction::V7Standard {
+        verified.transaction = Transaction::V7 {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(expiry),
@@ -753,7 +753,7 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
     };
 
     let mut legacy_rival = base.clone();
-    legacy_rival.transaction = Transaction::V7Standard {
+    legacy_rival.transaction = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(200),
@@ -878,7 +878,7 @@ fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_lookup() {
 
     let make_variant = |unlock: Vec<u8>, pq_value: i64| {
         let mut verified = base.clone();
-        verified.transaction = Transaction::V7Standard {
+        verified.transaction = Transaction::V7 {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(100),
@@ -1114,4 +1114,59 @@ fn pick_transaction_with_prevout(network: &Network) -> VerifiedUnminedTx {
                     .any(|input| matches!(input, transparent::Input::PrevOut { .. }))
         })
         .expect("test vectors contain a non-Sprout transaction with a transparent input")
+}
+
+#[test]
+fn recovery_respects_local_shielded_pool_exclusions() {
+    use crate::ShieldedPool::{Ironwood, Orchard, Sapling};
+    use zakura_chain::{serialization::ZcashDeserialize, transaction::zip317};
+    for (bytes, source) in [
+        (
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"
+            )
+            .as_slice(),
+            Some(Sapling),
+        ),
+        (
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"
+            )
+            .as_slice(),
+            Some(Orchard),
+        ),
+        (
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+            )
+            .as_slice(),
+            None,
+        ),
+        (
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/key-switch.bin")
+                .as_slice(),
+            Some(Orchard),
+        ),
+        (
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/bonsai-payment.bin")
+                .as_slice(),
+            None,
+        ),
+    ] {
+        let tx = Transaction::zcash_deserialize(bytes).unwrap();
+        let fee = zip317::conventional_fee(&tx);
+        let verified = VerifiedUnminedTx::new(tx.into(), fee, 0, 0, Arc::default()).unwrap();
+        for pool in [Sapling, Orchard, Ironwood] {
+            let storage = Storage::new(&config::Config {
+                reject_shielded_pools: vec![pool],
+                ..Default::default()
+            });
+            let expected = if pool == Ironwood || Some(pool) == source {
+                Err(NonStandardTransactionError::RejectedShieldedPool(pool))
+            } else {
+                Ok(())
+            };
+            assert_eq!(storage.standardness(&verified), expected);
+        }
+    }
 }

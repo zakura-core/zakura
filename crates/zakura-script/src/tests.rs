@@ -8,7 +8,7 @@ use zakura_chain::{
     serialization::{ZcashDeserialize, ZcashDeserializeInto},
     transaction::{
         self,
-        v7::{V7Fields, ValueDeltas},
+        v7::{PoolBundle, V7Fields, ValueDeltas},
         HashType, LockTime, SigHasher, Transaction,
     },
     transparent::{self, Output},
@@ -354,14 +354,14 @@ fn build_and_verify_zip244_p2pkh(
                 sapling_shielded_data,
                 orchard_shielded_data,
             },
-        ) => Transaction::V7Standard {
+        ) => Transaction::V7 {
             network_upgrade,
             lock_time,
             expiry_height,
             inputs,
             outputs,
-            sapling_shielded_data,
-            orchard_shielded_data,
+            sapling_shielded_data: sapling_shielded_data.map(PoolBundle::Standard),
+            orchard_shielded_data: orchard_shielded_data.map(PoolBundle::Standard),
             ironwood_shielded_data: None,
             // The input spends 1 ZEC and the output pays 0.9 ZEC.
             v7_fields: Box::new(V7Fields {
@@ -2062,7 +2062,7 @@ fn verify_spend(
             ironwood_shielded_data: None,
         }
     } else {
-        Transaction::V7Standard {
+        Transaction::V7 {
             network_upgrade: nu,
             lock_time: LockTime::unlocked(),
             expiry_height: block::Height(0),
@@ -2175,7 +2175,7 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
             commitment: [commitment; 32],
         },
     };
-    let spend = |unlock_script: &[u8]| Transaction::V7Standard {
+    let spend = |unlock_script: &[u8]| Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: block::Height(0),
@@ -2364,7 +2364,7 @@ mod pq_conformance {
                 commitment,
             },
         };
-        let tx = Transaction::V7Standard {
+        let tx = Transaction::V7 {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time,
             expiry_height: Height(100),
@@ -2415,7 +2415,7 @@ mod pq_conformance {
         network: &Network,
     ) -> Result<(), Error> {
         let (mut tx, coin, _) = base_tx(commitment, lock_time, sequence);
-        let Transaction::V7Standard { v7_fields, .. } = &mut tx else {
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
             unreachable!()
         };
         v7_fields.pq_inputs[0].unlock_script = Script::new(unlock_script);

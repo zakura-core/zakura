@@ -1504,8 +1504,51 @@ fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
     // A competing chain that leaves out the block with the payment has not spent them.
     chain
         .forks
-        .try_extend(&funded, &[9], &[payment])
+        .try_extend(&funded, &[9], std::slice::from_ref(&payment))
         .expect("the notes are unspent on a competing chain");
+
+    // Both branches spend these notes. Once the block is final the database
+    // alone must reject the payment, even without a non-finalized tip.
+    while chain.forks.state.db.finalized_tip_height() < Some(height(&paid)) {
+        chain.forks.finalize();
+    }
+    assert!(matches!(
+        check_payment(&chain.forks.state.db, None, &payment),
+        Err(RecoverySpendError::AlreadySpent(_))
+    ));
+}
+
+#[test]
+fn sapling_includes_every_block_before_both_activations() {
+    let _guard = zakura_test::init();
+    let last = Height(23);
+    for (recovery, nu9) in [(21, 24), (24, 21), (24, 24)] {
+        let network = super::recovery_tree_build::network_with_nu9(
+            Some(Height(recovery)),
+            HardcodedRecoveryTrees::NONE,
+            Some(Height(nu9)),
+        );
+        let fixture = super::recovery_tree_build::Fixture::generate_chain_on(
+            &network,
+            &with_recovery_trees(Config::ephemeral()),
+            20,
+            &[1, 3, 0, 2],
+        );
+        let blocks = &fixture.blocks;
+        let tree = tree_from_blocks::<Sapling, CLOSED_POOL_DEPTH>(blocks, last);
+        let root = RecoveryRoot::new(last, blocks[index(last)].hash(), &tree);
+        assert!(root.root.is_some());
+        let read =
+            |height: Height| recovery_tree_state(None, &fixture.state.db, height.into()).unwrap();
+        assert_eq!(read(Height(22)).sapling, None);
+        assert_eq!(read(last).sapling.as_ref(), Some(&root));
+        assert_eq!(
+            check_finalized(&fixture.state.db, &sapling_spend(&root)),
+            Ok(())
+        );
+        let orchard = tree_from_blocks::<Orchard, CLOSED_POOL_DEPTH>(blocks, Height(recovery - 1));
+        assert_eq!(read(last).orchard, Some(orchard));
+    }
 }
 
 /// The node checks each recovery payment against the recovery trees. Without them it could neither
@@ -1538,12 +1581,20 @@ fn a_node_does_not_start_without_the_trees_that_payments_need() {
     assert!(error.to_string().contains("recovery_trees"), "{error}");
     assert!(with_trees.validate_storage_mode(&recovering).is_ok());
 
+    let pruned = Config {
+        storage_mode: crate::StorageMode::Pruned(crate::PruningConfig::default()),
+        ..with_trees
+    };
+    let error = pruned.validate_storage_mode(&recovering).unwrap_err();
+    assert!(error.to_string().contains("Sapling recovery"), "{error}");
+
     // Without NU9 no payment is ever valid, and without a recovery height none is either.
     for no_payments in [
         network(None, Some(Height(100))),
         network(Some(1), None),
         Network::Mainnet,
     ] {
+        assert!(pruned.validate_storage_mode(&no_payments).is_ok());
         assert!(
             without_trees.validate_storage_mode(&no_payments).is_ok(),
             "{no_payments}"

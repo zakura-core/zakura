@@ -62,8 +62,8 @@ fn previous_outputs(vector: &TestVector) -> Vec<transparent::Output> {
 
 fn ironwood_mut(tx: &mut Transaction) -> &mut orchard::ShieldedData {
     match tx {
-        Transaction::V7Standard {
-            ironwood_shielded_data: Some(ironwood),
+        Transaction::V7 {
+            ironwood_shielded_data: Some(crate::transaction::v7::PoolBundle::Standard(ironwood)),
             ..
         } => ironwood,
         _ => unreachable!("the test transaction has a v7 Ironwood bundle"),
@@ -385,7 +385,7 @@ fn common_agrees_with_the_opaque_payloads_digest_known_answers() {
             ironwood_mut(&mut tx),
             OpaquePayloads::from_payloads(&payloads).expect("the known answers are valid"),
         );
-        let Transaction::V7Standard {
+        let Transaction::V7 {
             network_upgrade, ..
         } = &mut tx
         else {
@@ -622,7 +622,7 @@ fn assert_unencodable(tx: &Transaction, case: &str) {
             "{case}: signature digests"
         );
     }
-    if matches!(tx, Transaction::V7Standard { .. }) {
+    if matches!(tx, Transaction::V7 { .. }) {
         let previous = previous_outputs(ironwood_vector());
         assert!(
             V7SighashCache::new(tx, &previous, &[]).is_none(),
@@ -671,8 +671,8 @@ fn only_the_v7_ironwood_bundle_carries_opaque_payloads() {
 
     // A v7 Orchard bundle cannot carry them.
     let mut tx = transaction(1, None);
-    let Transaction::V7Standard {
-        orchard_shielded_data: Some(orchard),
+    let Transaction::V7 {
+        orchard_shielded_data: Some(crate::transaction::v7::PoolBundle::Standard(orchard)),
         ..
     } = &mut tx
     else {
@@ -830,8 +830,8 @@ proptest! {
 #[test]
 fn deserialized_opaque_payloads_match_the_actions() {
     let tx = transaction(3, Some(1600));
-    let Transaction::V7Standard {
-        ironwood_shielded_data: Some(bundle),
+    let Transaction::V7 {
+        ironwood_shielded_data: Some(crate::transaction::v7::PoolBundle::Standard(bundle)),
         ..
     } = &tx
     else {

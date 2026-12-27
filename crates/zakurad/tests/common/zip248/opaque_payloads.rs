@@ -296,8 +296,8 @@ fn with_opaque_payloads_of(tx: &Transaction, with: &Transaction) -> Result<Trans
         .ok_or_else(|| eyre!("the donor has opaque payloads"))?
         .clone();
     let mut tx = tx.clone();
-    let Transaction::V7Standard {
-        ironwood_shielded_data: Some(bundle),
+    let Transaction::V7 {
+        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(bundle)),
         ..
     } = &mut tx
     else {
@@ -348,7 +348,7 @@ fn with_transaction(
 /// Has the v7 `coinbase` of a block without other transactions collect `fee` zatoshis of
 /// fees, burn their ZIP 235 contribution, and pay the rest to `key`.
 fn collect_fee(coinbase: &mut Transaction, key: &TestKey, fee: u64) -> Result<()> {
-    let Transaction::V7Standard {
+    let Transaction::V7 {
         outputs, v7_fields, ..
     } = coinbase
     else {

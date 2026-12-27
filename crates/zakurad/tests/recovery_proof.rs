@@ -356,12 +356,25 @@ async fn old_notes_switch_keys_and_pay() {
         (ironwood[0].note, inputs[0].clone()),
         (ironwood[2].note, inputs[1].clone()),
     ];
-    let switch_keys = || {
-        let inputs = inputs.clone();
+    let (switch, notes) = tokio::task::block_in_place(|| {
         wallet.switch_keys(anchor_at_tip, inputs, &orchard_tree, orchard_position)
+    });
+    // It spends the same notes. The node refuses those before it checks a proof, so it can keep
+    // the proofs of the first.
+    let effects = switch.effects();
+    let header = Header {
+        expiry_height: effects.header().expiry_height + 1,
+        ..*effects.header()
     };
-    let ((switch, notes), (switch_again, _)) =
-        tokio::task::block_in_place(|| (switch_keys(), switch_keys()));
+    let switch_again = Effects::new(
+        header,
+        effects.fee(),
+        effects.kind().clone(),
+        effects.joinsplits().to_vec(),
+        effects.payloads().to_vec(),
+    )
+    .and_then(|effects| effects.authorize(switch.authorization().clone()))
+    .expect("only the expiry height is different");
 
     let mut damaged = switch.authorization().clone();
     damaged.proofs[1][1000] ^= 1;

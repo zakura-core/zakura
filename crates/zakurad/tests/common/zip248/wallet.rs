@@ -529,6 +529,7 @@ pub(crate) fn v7_transfer(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(zakura_chain::transaction::v7::V7Fields {
+            recovery: None,
             value_deltas: deltas,
             coinbase: None,
             pq_inputs: Vec::new(),

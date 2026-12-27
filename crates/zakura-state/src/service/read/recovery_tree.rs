@@ -60,9 +60,7 @@ pub fn recovery_tree_state(
     Some(RecoveryTreeState {
         hash,
         height,
-        sapling: db
-            .sapling_recovery_root()
-            .filter(|end| end.height <= height),
+        sapling: final_sapling_root(chain, db, height),
         orchard: final_orchard_recovery_tree(chain, db, height),
         ironwood: recovery_tree::<Ironwood, _>(chain, db, height),
     })
@@ -110,4 +108,53 @@ pub(in crate::service) fn recovery_tree<P: ChainRecoveryPool<DEPTH>, const DEPTH
             .map(|tree| RecoveryTree::clone(tree)),
         None => P::tree(db, height),
     }
+}
+
+/// Regtest has no published Sapling checkpoint. Replay its short prefix on
+/// the selected fork. Other networks continue to require the pinned root.
+pub(in crate::service) fn final_sapling_root(
+    chain: Option<&Arc<Chain>>,
+    db: &ZakuraDb,
+    tip: Height,
+) -> Option<RecoveryRoot> {
+    if let Some(root) = db.sapling_recovery_root() {
+        return (root.height <= tip).then_some(root);
+    }
+    if !db.network().is_regtest()
+        || db
+            .network()
+            .recovery_trees()
+            .root(zakura_chain::shielded_pool::ShieldedPool::Sapling)
+            .is_some()
+    {
+        return None;
+    }
+    let activation = db.network().recovery_activation_height()?;
+    use zakura_chain::parameters::NetworkUpgrade;
+    if NetworkUpgrade::current(&db.network(), activation) != NetworkUpgrade::Nu9 {
+        return None;
+    }
+    let end = activation.previous().ok()?;
+    if end > tip {
+        return None;
+    }
+    let start = db
+        .network()
+        .recovery_tree_blocks(zakura_chain::shielded_pool::ShieldedPool::Sapling)?
+        .start;
+    let mut tree = zakura_chain::recovery_tree::SaplingRecoveryTree::default();
+    for h in start.0..=end.0 {
+        let block = super::block(chain, db, Height(h).into()).ok()??;
+        use zakura_chain::recovery_tree::{RecoveryPool, Sapling};
+        for tx in block.transactions() {
+            for leaf in Sapling::leaves(tx.as_ref()) {
+                tree.append(&[leaf]).ok()?;
+            }
+        }
+    }
+    Some(RecoveryRoot::new(
+        end,
+        hash_by_height(chain, db, end)?,
+        &tree,
+    ))
 }

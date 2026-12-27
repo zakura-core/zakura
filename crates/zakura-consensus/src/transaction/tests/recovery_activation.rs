@@ -97,6 +97,7 @@ fn orchard_v7_transaction() -> Transaction {
         orchard_shielded_data: orchard.orchard_shielded_data().cloned().map(Box::new),
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas::default(),
             coinbase: None,
             pq_inputs: Vec::new(),
@@ -236,5 +237,88 @@ fn verifier_applies_recovery_activation() {
             })
             .await;
         assert_eq!(mempool.map(|response| response.tx_id()), Err(expected));
+    });
+}
+
+/// The state service separately tests eligibility on forks. Here it reports
+/// unspent notes so the verifier must still validate every proof in both paths.
+#[test]
+fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
+    use zakura_chain::serialization::ZcashDeserialize;
+    use zakura_state::{Request as StateRequest, Response as StateResponse};
+    let _init = zakura_test::init();
+    let network = Network::new_configured_testnet(
+        testnet::Parameters::new_regtest(
+            ConfiguredActivationHeights {
+                nu9: Some(1),
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap()
+        .with_recovery_activation_height(ACTIVATION)
+        .unwrap(),
+    );
+    let verifier = || {
+        Verifier::new_for_tests(
+            &network,
+            service_fn(|req| async move {
+                match req {
+                    StateRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
+                        Ok(StateResponse::ValidBestChainTipNullifiersAndAnchors)
+                    }
+                    _ => panic!("unexpected state request {req:?}"),
+                }
+            }),
+        )
+    };
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        for bytes in [
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"
+            )
+            .as_slice(),
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"
+            )
+            .as_slice(),
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+            )
+            .as_slice(),
+        ] {
+            let tx = Arc::new(Transaction::zcash_deserialize(bytes).unwrap());
+            let block = verifier()
+                .oneshot(Request::Block {
+                    transaction_id: tx.unmined_id(),
+                    transaction: tx.clone().into(),
+                    known_utxos: Arc::default(),
+                    parent_utxos: Arc::default(),
+                    known_outpoint_hashes: Arc::default(),
+                    height: ACTIVATION,
+                    time: DateTime::<Utc>::MAX_UTC,
+                })
+                .await
+                .unwrap();
+            assert_eq!(block.tx_id(), tx.unmined_id());
+            let accepted = verifier()
+                .oneshot(Request::Mempool {
+                    transaction: tx.clone().into(),
+                    height: ACTIVATION,
+                })
+                .await
+                .unwrap();
+            assert_eq!(accepted.tx_id(), tx.unmined_id());
+            let mut damaged = bytes.to_vec();
+            *damaged.last_mut().unwrap() ^= 1;
+            let bad = Arc::new(Transaction::zcash_deserialize(&damaged[..]).unwrap());
+            assert!(verifier()
+                .oneshot(Request::Mempool {
+                    transaction: bad.into(),
+                    height: ACTIVATION
+                })
+                .await
+                .is_err());
+        }
     });
 }

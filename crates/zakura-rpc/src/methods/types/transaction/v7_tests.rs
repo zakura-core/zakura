@@ -113,6 +113,7 @@ fn v7_transparent_transaction_object() {
         vec![output(90_000)],
         None,
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),
@@ -167,6 +168,7 @@ fn v7_coinbase_transaction_object() {
         vec![output(550_004_000)],
         None,
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(-550_004_000),
                 coinbase: amount(549_994_000),
@@ -211,6 +213,7 @@ fn v7_shielded_transaction_object() {
         Vec::new(),
         Some(ironwood),
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 fee: amount(-15_000),
                 ..ValueDeltas::default()
@@ -232,7 +235,111 @@ fn v7_shielded_transaction_object() {
 
 /// Standard Ironwood actions have no payload in verbose output.
 #[test]
-fn v7_standard_ironwood_actions_have_no_payload() {
+fn v7_opaque_payload_transaction_object() {
+    let _init_guard = zakura_test::init();
+    let mut runner = TestRunner::deterministic();
+    let mut action = || ironwood::AuthorizedAction {
+        action: any::<ironwood::Action>()
+            .new_tree(&mut runner)
+            .expect("the action strategy creates a value")
+            .current(),
+        spend_auth_sig: [7u8; 64].into(),
+    };
+    let ironwood = ironwood::ShieldedData::new(
+        ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
+        amount(15_000),
+        tree::Root::default(),
+        Halo2Proof(vec![1; ::orchard::Proof::expected_proof_size(2)]),
+        at_least_one![action(), action()],
+        [9u8; 64].into(),
+    );
+    let payloads = ironwood::OpaquePayloads::from_payloads([[0xca; 1600], [0xde; 1600]])
+        .expect("the payloads have one valid length");
+    let ironwood = ironwood
+        .with_opaque_payloads(payloads)
+        .expect("there is one payload per action");
+    let mut tx = v7(
+        Vec::new(),
+        Vec::new(),
+        Some(ironwood),
+        V7Fields {
+            recovery: None,
+            value_deltas: ValueDeltas {
+                fee: amount(-15_000),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
+            pq_outputs: Vec::new(),
+        },
+    );
+    if let Transaction::V7 {
+        network_upgrade, ..
+    } = Arc::make_mut(&mut tx)
+    {
+        *network_upgrade = NetworkUpgrade::Nu9;
+    }
+
+    let network = nu9_network();
+    // A rollback or a dropped side chain can leave the RPC without a current
+    // height. The payloads still belong to the transaction it already fetched.
+    for block_hash in [None, Some(zakura_chain::block::Hash([2; 32]))] {
+        let object = TransactionObject::from_transaction(
+            tx.clone(),
+            None,
+            None,
+            &network,
+            None,
+            block_hash,
+            Some(false),
+            tx.hash(),
+        );
+        let json = serde_json::to_value(object).expect("the response serializes");
+        if block_hash.is_some() {
+            assert_eq!(json["height"], -1);
+        } else {
+            assert!(json.get("height").is_none());
+        }
+        assert_eq!(
+            json["ironwood"]["actions"][0]["opaquePayload"],
+            "ca".repeat(1600)
+        );
+        assert_eq!(
+            json["ironwood"]["actions"][1]["opaquePayload"],
+            "de".repeat(1600)
+        );
+    }
+    let before_activation = transaction_json_at(tx.clone(), &network, Height(999));
+    assert_eq!(
+        before_activation["ironwood"]["actions"][0]["opaquePayload"],
+        "ca".repeat(1600)
+    );
+    let mut json = transaction_json_at(tx, &network, Height(1_000));
+    let actions = &json["ironwood"]["actions"];
+    assert_eq!(actions[0]["opaquePayload"], "ca".repeat(1600));
+    assert_eq!(actions[1]["opaquePayload"], "de".repeat(1600));
+    let object: TransactionObject =
+        serde_json::from_value(json.clone()).expect("the transaction object deserializes");
+    let ironwood = object.ironwood().as_ref().expect("the bundle is shown");
+    assert_eq!(
+        ironwood.actions()[0].opaque_payload(),
+        Some(&[0xca; 1600][..])
+    );
+    assert_eq!(
+        ironwood.actions()[1].opaque_payload(),
+        Some(&[0xde; 1600][..])
+    );
+
+    // The txid and auth digest commit to these bulk bytes.
+    json["hex"] = "[elided]".into();
+    json["ironwood"]["proof"] = "[elided]".into();
+    insta::assert_json_snapshot!("v7_opaque_payload_transaction", json);
+}
+
+/// Verbose output distinguishes an absent opaque payload from a zero-filled payload.
+#[test]
+fn v7_ironwood_distinguishes_zero_and_absent_opaque_payloads() {
     let _init_guard = zakura_test::init();
     let action = any::<ironwood::Action>()
         .new_tree(&mut TestRunner::deterministic())
@@ -299,6 +406,7 @@ fn v7_pq_transaction_object() {
         vec![output(40_000), output(30_000)],
         None,
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),
@@ -366,6 +474,7 @@ fn shared_pq_inputs_show_the_shared_variant() {
         Vec::new(),
         None,
         V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: amount(10_000),
                 fee: amount(-10_000),

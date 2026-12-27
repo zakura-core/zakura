@@ -682,6 +682,7 @@ fn commitment_binds_a_v7_coinbase() {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: -paid,
                 coinbase: paid,

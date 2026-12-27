@@ -949,6 +949,17 @@ impl NonFinalizedState {
         cached_spends: Option<Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>>,
     ) -> Result<Arc<Chain>, ValidateContextError> {
         self.check_before_contextual_update(&mut prepared)?;
+        for tx in prepared.block.transactions() {
+            check::recovery::transaction(finalized_state, Some(&new_chain), tx.as_ref()).map_err(
+                |err| {
+                    if err.is_rejection() {
+                        ValidateContextError::InvalidRecoverySpend
+                    } else {
+                        ValidateContextError::NotReadyToBeCommitted
+                    }
+                },
+            )?;
+        }
 
         let transparent_spend_start = Instant::now();
         let spent_utxos = match cached_spends {

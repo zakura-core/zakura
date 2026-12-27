@@ -626,7 +626,19 @@ where
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
-            zip248::check_bundles_and_deltas(&tx, nu)?;
+            if let Some(recovery) = tx.recovery() {
+                if !network.is_regtest() || nu != NetworkUpgrade::Nu9 || !recovery.matches(&tx) {
+                    return Err(TransactionError::WrongConsensusBranchId);
+                }
+            } else {
+                zip248::check_bundles_and_deltas(&tx, nu)?;
+                if network.is_regtest() && nu == NetworkUpgrade::Nu9
+                    && network.recovery_activation_height().is_some_and(|h| req.height() >= h)
+                    && tx.has_sapling_shielded_data()
+                {
+                    return Err(TransactionError::Other("Sapling is closed for recovery".into()));
+                }
+            }
 
             // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
             //
@@ -717,6 +729,39 @@ where
                 (Some(spent_utxos), None)
             };
 
+            // Recovery has no transparent inputs or legacy authorization. Common
+            // checks both proofs over the exact effects after the usual prechecks.
+            if tx.recovery().is_some() {
+                let payment = tx.clone();
+                let height = req.height();
+                let network = network.clone();
+                run_transaction_work(true, move || {
+                    if payment.recovery().is_some_and(|r| r.verify(&network, height)) {
+                        Ok(())
+                    } else {
+                        Err(TransactionError::Other("invalid or inactive recovery payment".into()))
+                    }
+                }).await?;
+                return Ok(match req {
+                    Request::Block { .. } => Response::Block {
+                        tx_id,
+                        miner_fee: Some(miner_fee_for_transaction(
+                            tx.as_ref(), &block_utxos.expect("block requests retain spent UTXOs"),
+                        )?),
+                        sigops: 0,
+                    },
+                    Request::Mempool { transaction, .. } => {
+                        let (fee, sigops, p2sh_sigops) =
+                            mempool_prechecks.expect("mempool requests run prechecks");
+                        Response::Mempool {
+                            transaction: VerifiedUnminedTx::new(
+                                transaction, fee, sigops, p2sh_sigops, spent_outputs.into(),
+                            )?,
+                            spent_mempool_outpoints,
+                        }
+                    }
+                });
+            }
             let cached_ffi_transaction = {
                 let tx = tx.clone();
                 let network = network.clone();

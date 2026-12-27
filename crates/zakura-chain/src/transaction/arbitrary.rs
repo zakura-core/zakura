@@ -1027,6 +1027,7 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
     (any::<[Amount<NegativeAllowed>; 4]>(), option::of(coinbase))
         .prop_map(
             |([transparent, coinbase_delta, fee, nsm], coinbase)| v7::V7Fields {
+                recovery: None,
                 value_deltas: v7::ValueDeltas {
                     transparent,
                     coinbase: coinbase_delta,

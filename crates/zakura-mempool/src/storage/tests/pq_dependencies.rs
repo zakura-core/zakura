@@ -37,6 +37,7 @@ fn pq_tx(spends: OutPoint, pq_outputs: usize, expiry: u32) -> VerifiedUnminedTx 
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas::default(),
             coinbase: None,
             pq_inputs: vec![PqInput {

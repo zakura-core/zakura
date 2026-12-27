@@ -113,6 +113,7 @@ fn v7(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas,
             coinbase,
             pq_inputs: Vec::new(),

@@ -611,7 +611,8 @@ impl Transaction {
     ///
     /// See [`Self::has_transparent_or_shielded_inputs`] for details.
     pub fn has_shielded_inputs(&self) -> bool {
-        self.joinsplit_count() > 0
+        self.recovery().is_some()
+            || self.joinsplit_count() > 0
             || self.sapling_spends_per_anchor().count() > 0
             || (self.orchard_actions().count() > 0
                 && self
@@ -629,7 +630,8 @@ impl Transaction {
     ///
     /// See [`Self::has_transparent_or_shielded_outputs`] for details.
     pub fn has_shielded_outputs(&self) -> bool {
-        self.joinsplit_count() > 0
+        self.recovery().is_some()
+            || self.joinsplit_count() > 0
             || self.sapling_outputs().count() > 0
             || (self.orchard_actions().count() > 0
                 && self
@@ -1475,6 +1477,9 @@ impl Transaction {
 
     /// Access the sapling::Nullifiers in this transaction, regardless of version.
     pub fn sapling_nullifiers(&self) -> Box<dyn Iterator<Item = &sapling::Nullifier> + '_> {
+        if let Some(r) = self.recovery() {
+            return Box::new(r.sapling.iter());
+        }
         // This function returns a boxed iterator because the different
         // transaction variants end up having different iterator types
         match self {
@@ -1635,6 +1640,7 @@ impl Transaction {
         self.orchard_shielded_data()
             .into_iter()
             .flat_map(orchard::ShieldedData::nullifiers)
+            .chain(self.recovery().into_iter().flat_map(|r| &r.orchard))
     }
 
     /// Access the note commitments in this transaction, if there are any,
@@ -1695,6 +1701,7 @@ impl Transaction {
         self.ironwood_shielded_data()
             .into_iter()
             .flat_map(ironwood::ShieldedData::nullifiers)
+            .chain(self.recovery().into_iter().flat_map(|r| &r.ironwood))
     }
 
     /// Access the Ironwood note commitments in this transaction, if there are
@@ -1703,6 +1710,7 @@ impl Transaction {
         self.ironwood_shielded_data()
             .into_iter()
             .flat_map(ironwood::ShieldedData::note_commitments)
+            .chain(self.recovery().into_iter().flat_map(|r| &r.commitments))
     }
 
     /// Access the [`ironwood::Flags`] in this transaction, if there is any,
@@ -1970,6 +1978,9 @@ impl Transaction {
     ///
     /// <https://zebra.zfnd.org/dev/rfcs/0012-value-pools.html#definitions>
     pub fn sapling_value_balance(&self) -> ValueBalance<NegativeAllowed> {
+        if let Some(r) = self.recovery() {
+            return ValueBalance::from_sapling_amount(r.balances[0]);
+        }
         let sapling_value_balance = match self {
             Transaction::V4 {
                 sapling_shielded_data: Some(sapling_shielded_data),
@@ -2100,6 +2111,9 @@ impl Transaction {
     ///
     /// <https://zebra.zfnd.org/dev/rfcs/0012-value-pools.html#definitions>
     pub fn orchard_value_balance(&self) -> ValueBalance<NegativeAllowed> {
+        if let Some(r) = self.recovery() {
+            return ValueBalance::from_orchard_amount(r.balances[1]);
+        }
         let orchard_value_balance = self
             .orchard_shielded_data()
             .map(|shielded_data| shielded_data.value_balance)
@@ -2113,6 +2127,9 @@ impl Transaction {
     ///
     /// Returns the `valueBalanceIronwood` field in this transaction.
     pub fn ironwood_value_balance(&self) -> ValueBalance<NegativeAllowed> {
+        if let Some(r) = self.recovery() {
+            return ValueBalance::from_ironwood_amount(r.balances[2]);
+        }
         let ironwood_value_balance = self
             .ironwood_shielded_data()
             .map(|shielded_data| shielded_data.value_balance)

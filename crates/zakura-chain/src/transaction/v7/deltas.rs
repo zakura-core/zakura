@@ -44,6 +44,15 @@ impl PoolDeltas {
 impl V7Ref<'_> {
     /// Returns every value pool delta of the transaction.
     pub(super) fn pool_deltas(&self) -> PoolDeltas {
+        if let Some(r) = &self.fields.recovery {
+            let [sapling, orchard, ironwood] = r.balances;
+            return PoolDeltas {
+                unbundled: self.fields.value_deltas,
+                sapling,
+                orchard,
+                ironwood,
+            };
+        }
         let balance = |bundle: Option<&crate::orchard::ShieldedData>| {
             bundle.map_or(Amount::zero(), |bundle| bundle.value_balance)
         };

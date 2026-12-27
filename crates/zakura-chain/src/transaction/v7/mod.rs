@@ -16,6 +16,8 @@ mod digest;
 mod fields;
 #[cfg(feature = "ironwood-joinsplit")]
 pub mod ironwood_joinsplit;
+mod recovery;
+pub use recovery::Recovery;
 mod registry;
 mod rules;
 mod sighash;
@@ -88,12 +90,18 @@ impl<'a> V7Ref<'a> {
 
     /// Writes the transaction after its `header` field.
     pub(crate) fn write<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> std::io::Result<()> {
+        if let Some(r) = &self.fields.recovery {
+            return writer.write_all(&r.bytes[4..]);
+        }
         codec::write(self, writer)
     }
 
     /// Returns the transaction identifier.
     pub(crate) fn txid(&self) -> Hash {
-        Hash(self.txid_digest())
+        self.fields
+            .recovery
+            .as_ref()
+            .map_or_else(|| Hash(self.txid_digest()), |r| r.id)
     }
 
     /// Returns `true` if the transaction has a transparent effecting bundle: a v7
@@ -111,7 +119,10 @@ impl<'a> V7Ref<'a> {
 
     /// Returns the authorizing data commitment.
     pub(crate) fn authorizing_digest(&self) -> AuthDigest {
-        AuthDigest(self.auth_digest())
+        self.fields
+            .recovery
+            .as_ref()
+            .map_or_else(|| AuthDigest(self.auth_digest()), |r| r.auth)
     }
 
     /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.

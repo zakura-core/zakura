@@ -74,6 +74,7 @@ impl SharedSpend {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: fee.try_into().unwrap(),
                     fee: (-fee).try_into().unwrap(),

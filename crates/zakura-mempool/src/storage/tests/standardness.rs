@@ -641,6 +641,7 @@ fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas::default(),
             coinbase: None,
             pq_inputs: vec![PqInput {
@@ -734,6 +735,7 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas::default(),
                 coinbase: None,
                 pq_inputs: vec![PqInput {
@@ -891,6 +893,7 @@ fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_lookup() {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas::default(),
                 coinbase: None,
                 pq_inputs: vec![PqInput {

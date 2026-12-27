@@ -365,6 +365,7 @@ fn build_and_verify_zip244_p2pkh(
             ironwood_shielded_data: None,
             // The input spends 1 ZEC and the output pays 0.9 ZEC.
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 1000_0000.try_into().expect("valid amount"),
                     fee: (-1000_0000).try_into().expect("valid amount"),
@@ -2072,6 +2073,7 @@ fn verify_spend(
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 1000_0000.try_into().expect("valid amount"),
                     fee: (-1000_0000).try_into().expect("valid amount"),
@@ -2196,6 +2198,7 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
         ironwood_shielded_data: None,
         // The inputs spend 1 ZEC and 5,000 zatoshis, and the output pays 0.9 ZEC.
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: ValueDeltas {
                 transparent: 1000_5000.try_into().expect("valid amount"),
                 fee: (-1000_5000).try_into().expect("valid amount"),
@@ -2377,6 +2380,7 @@ mod pq_conformance {
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
+                recovery: None,
                 value_deltas: ValueDeltas {
                     transparent: 1_000.try_into().unwrap(),
                     fee: (-1_000).try_into().unwrap(),

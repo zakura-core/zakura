@@ -1,7 +1,7 @@
 //! Standalone 2x2 and 5x5 Ironwood JoinSplit proofs on Regtest.
 //!
 //! This verifier checks spending-key authorization. Bonsai-authorized payments
-//! use a separate proof. The ordinary transaction decoder never dispatches here.
+//! use a separate proof. Regtest admission separately checks the parent chain.
 use crate::{
     block::{check_max_block_bytes, Height},
     ironwood::Nullifier,
@@ -192,6 +192,32 @@ mod tests {
         }
     }
 
+    // Common's closed_pool_transfers_bind_both_proofs_to_the_encrypted_outputs.
+    #[test]
+    fn withdrawals_are_bound_to_both_pools_and_regtest() {
+        use crate::serialization::ZcashSerialize;
+        for (bytes, sapling) in [
+            (
+                include_bytes!("tests/sapling-recovery.bin").as_slice(),
+                true,
+            ),
+            (
+                include_bytes!("tests/orchard-recovery.bin").as_slice(),
+                false,
+            ),
+        ] {
+            let tx = crate::transaction::Transaction::zcash_deserialize(bytes).unwrap();
+            assert_eq!(tx.zcash_serialize_to_vec().unwrap(), bytes);
+            assert_eq!(tx.sapling_nullifiers().count(), if sapling { 2 } else { 0 });
+            assert_eq!(tx.orchard_nullifiers().count(), if sapling { 0 } else { 2 });
+            assert_eq!(tx.ironwood_note_commitments().count(), 2);
+            let r = tx.recovery().unwrap();
+            let network = regtest(Some(Height(10)));
+            assert!(!r.verify(&network, Height(9)));
+            assert!(!r.verify(&Network::Mainnet, Height(10)));
+            assert!(r.verify(&network, Height(10)));
+        }
+    }
     #[test]
     fn only_explicit_regtest_during_the_valid_height_range() {
         let tx = Candidate::decode(TWO).unwrap();
@@ -212,9 +238,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_explicit_decoder_accepts_one_complete_candidate() {
+    fn common_and_node_decode_the_same_payment() {
         for bytes in [TWO, FIVE] {
-            assert!(crate::transaction::Transaction::zcash_deserialize(bytes).is_err());
+            use crate::serialization::ZcashSerialize;
+            let tx = crate::transaction::Transaction::zcash_deserialize(bytes).unwrap();
+            assert_eq!(tx.zcash_serialize_to_vec().unwrap(), bytes);
+            let candidate = Candidate::decode(bytes).unwrap();
+            assert_eq!(tx.hash(), candidate.id());
+            assert_eq!(tx.ironwood_nullifiers().count(), candidate.0.pairs().len());
+            assert_eq!(
+                tx.ironwood_note_commitments().count(),
+                candidate.0.pairs().len()
+            );
+            assert!(!tx.recovery().unwrap().verify(&Network::Mainnet, Height(10)));
+            assert!(tx
+                .recovery()
+                .unwrap()
+                .verify(&regtest(Some(Height(10))), Height(10)));
             assert!(Candidate::decode(&bytes[..bytes.len() - 1]).is_err());
             let mut extra = bytes.to_vec();
             extra.push(0);

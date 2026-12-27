@@ -39,7 +39,7 @@ rust-version = "1.97"
 edition = "2021"
 
 [workspace.dependencies]
-zakura-recovery-primitives = { git = "https://github.com/zakura-core/common.git", rev = "352dbbba0d1cf5be3e9881c2966b6338a15a3cb4", version = "8.0.0-alpha.7" }
+zakura-recovery-primitives = "=8.0.0-alpha.8"
 # Zakura's published binary assets: the reviewed Mainnet historical frontier grid, which is too
 # large to carry in git history at the weekly cadence the release state advances.
 #

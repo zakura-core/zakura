@@ -151,6 +151,17 @@ fn shared_pq_bytes_after_discount(bytes: usize, inputs: usize, outputs: usize) -
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
+    if let Some(r) = transaction.recovery() {
+        let actions =
+            zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(r.pairs())
+                .expect("validated pair count");
+        // A transfer also proves the two closed-pool inputs.
+        return if r.source_anchor().is_some() {
+            actions * 2
+        } else {
+            actions
+        };
+    }
     // V7 encodes a sighash record alongside each legacy input's script.
     let legacy_sighash_size = if transaction.version() == 7 {
         crate::transaction::v7::SIGHASH_INFO_V0.len()

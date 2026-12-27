@@ -32,6 +32,9 @@ pub struct RecoverySectionLevel(u8);
 pub struct RecoverySectionLevelError(u8);
 
 impl RecoverySectionLevel {
+    fn shared(self) -> SectionLevel {
+        SectionLevel::new(self.get()).expect("section levels are validated on construction")
+    }
     /// The level that wallets expect: 65,536 notes in a section. Smaller sections are for tests.
     pub const PRODUCTION: Self = Self(16);
 
@@ -130,8 +133,7 @@ pub(super) fn encode_file(
     level: RecoverySectionLevel,
     pools: &[PoolSections],
 ) -> Result<Vec<u8>, FileError> {
-    let level =
-        SectionLevel::new(level.get()).expect("section levels are validated on construction");
+    let level = level.shared();
     let pools = pools
         .iter()
         .map(|p| PoolSectionRoots {

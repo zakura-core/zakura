@@ -350,6 +350,42 @@ pub(crate) fn read<R: io::Read>(
     let auths: Vec<RawBundle> = reader.read_value()?;
     check_parsing_rules(&deltas, &effects, &auths)?;
 
+    if effects.iter().any(|b| b.bundle == (4, 3)) {
+        use zcash_primitives::transaction::v7::{
+            BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
+        };
+        let id =
+            |(kind, variant)| BundleId::new(BundleType::new(kind), BundleVariant::new(variant));
+        let bundles = |map: Vec<RawBundle>| {
+            map.into_iter()
+                .map(|b| BundleData {
+                    bundle: id(b.bundle),
+                    data: b.data,
+                })
+                .collect()
+        };
+        let header = Header {
+            consensus_branch_id: u32::from(
+                network_upgrade
+                    .branch_id()
+                    .ok_or_else(|| parse("missing recovery branch"))?,
+            ),
+            expiry_height: expiry_height.0,
+        };
+        let deltas = deltas
+            .into_iter()
+            .map(|d| {
+                Ok(ValuePoolDelta {
+                    bundle: id(d.bundle),
+                    value: std::num::NonZeroI64::new(d.value)
+                        .ok_or_else(|| parse("zero recovery delta"))?,
+                })
+            })
+            .collect::<Result<Vec<_>, SerializationError>>()?;
+        let envelope = Envelope::new(header, deltas, bundles(effects), bundles(auths))
+            .map_err(|_| parse("invalid recovery envelope"))?;
+        return super::Recovery::decode(envelope, network_upgrade, expiry_height);
+    }
     let mut pool_deltas = PoolDeltas::default();
     for delta in &deltas {
         let bundle = registered(delta.bundle, |r| r.value_pool_delta)?;
@@ -405,6 +441,7 @@ pub(crate) fn read<R: io::Read>(
         orchard_shielded_data: orchard_shielded_data.map(Box::new),
         ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
         v7_fields: Box::new(V7Fields {
+            recovery: None,
             value_deltas: pool_deltas.unbundled,
             coinbase,
             pq_inputs,

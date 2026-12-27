@@ -40,6 +40,7 @@ use crate::{
 
 use super::{mock_transparent_transfer, TestVerifier};
 
+mod nu8;
 mod opaque_payloads;
 
 /// The height at which [`network`] activates NU8.

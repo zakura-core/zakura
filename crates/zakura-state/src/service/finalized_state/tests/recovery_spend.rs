@@ -1571,12 +1571,20 @@ fn a_node_does_not_start_without_the_trees_that_payments_need() {
     assert!(error.to_string().contains("recovery_trees"), "{error}");
     assert!(with_trees.validate_storage_mode(&recovering).is_ok());
 
+    let pruned = Config {
+        storage_mode: crate::StorageMode::Pruned(crate::PruningConfig::default()),
+        ..with_trees
+    };
+    let error = pruned.validate_storage_mode(&recovering).unwrap_err();
+    assert!(error.to_string().contains("Sapling recovery"), "{error}");
+
     // Without NU9 no payment is ever valid, and without a recovery height none is either.
     for no_payments in [
         network(None, Some(Height(100))),
         network(Some(1), None),
         Network::Mainnet,
     ] {
+        assert!(pruned.validate_storage_mode(&no_payments).is_ok());
         assert!(
             without_trees.validate_storage_mode(&no_payments).is_ok(),
             "{no_payments}"

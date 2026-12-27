@@ -402,6 +402,7 @@ impl Config {
     /// Also returns an error if recovery payments can become valid on `network` and
     /// [`recovery_trees`](Self::recovery_trees) is off. The node checks each payment against the
     /// recovery trees, so without them it could neither accept nor reject a block that has one.
+    /// Regtest without a pinned Sapling root also needs the full block history for replay.
     pub fn validate_storage_mode(&self, network: &Network) -> Result<(), BoxError> {
         if !self.recovery_trees && network.recovery_can_activate() {
             return Err(
@@ -412,6 +413,13 @@ impl Config {
         }
 
         if let Some(pruning) = self.pruning_config() {
+            if network.recovery_can_activate() && network.recovery_trees().sapling.is_none() {
+                return Err(
+                    "invalid state configuration: Sapling recovery replays historical blocks, so \
+                     it requires archive storage without a pinned Sapling root"
+                        .into(),
+                );
+            }
             let floor = min_pruning_retention(network);
             if pruning.tx_retention < floor {
                 return Err(format!(

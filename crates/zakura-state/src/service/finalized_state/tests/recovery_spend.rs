@@ -13,7 +13,9 @@ use zakura_chain::{
         RecoveryTree, Sapling, SaplingRecoveryTree, CLOSED_POOL_DEPTH,
     },
     sapling,
+    serialization::ZcashDeserialize,
     shielded_pool::ShieldedPool,
+    transaction::Transaction,
 };
 
 use super::{
@@ -24,17 +26,19 @@ use super::{
     recovery_tree_build::{
         chain_past_recovery_activation, index, network_with, tree_from_blocks, RECOVERY_ACTIVATION,
     },
-    recovery_tree_chains::{ironwood_nullifier, orchard_nullifier, Forks},
+    recovery_tree_chains::{ironwood_deposit, ironwood_nullifier, orchard_nullifier, Forks},
     recovery_tree_recompute::{
         last_without_notes, right_values, wait, with_recompute, wrong_values,
     },
     rollback::config_at,
 };
 use crate::{
-    error::RecoverySpendError,
+    error::{RecoverySpendError, ValidateContextError},
     init_read_only,
     service::{
-        check::recovery::{best_chain_recovery_spend, recovery_spend, RecoverySpend},
+        check::recovery::{
+            best_chain_recovery_spend, recovery_spend, transaction as check_payment, RecoverySpend,
+        },
         finalized_state::{
             FinalizedState, StoredRecoveryTree, ZakuraDb, IRONWOOD_RECOVERY_ANCHORS,
         },
@@ -105,6 +109,8 @@ struct IronwoodChain {
     base: u32,
     /// The Ironwood recovery tree at the end of that block, and of each block after it.
     trees: Vec<IronwoodRecoveryTree>,
+    /// The last of the five blocks.
+    tip: Arc<Block>,
 }
 
 impl IronwoodChain {
@@ -130,7 +136,12 @@ impl IronwoodChain {
             tree.append_block(&tip).expect("the notes fit");
             trees.push(tree);
         }
-        Self { forks, base, trees }
+        Self {
+            forks,
+            base,
+            trees,
+            tip,
+        }
     }
 
     /// Finalizes a block, and returns every block up to it.
@@ -1367,5 +1378,157 @@ fn an_orchard_anchor_can_rest_on_a_hardcoded_frontier() {
         let mut state = open(&config, &network(&trees));
         commit(&mut state, &chain.blocks);
         assert_eq!(check_finalized(&state.db, &spend), expected);
+    }
+}
+
+/// A recovery payment of the test vectors, which spends two Ironwood notes and creates two.
+const IRONWOOD_PAYMENT: &[u8] = include_bytes!(
+    "../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+);
+
+/// Returns [`IRONWOOD_PAYMENT`] as the node decodes it.
+fn ironwood_payment() -> Arc<Transaction> {
+    Arc::new(Transaction::zcash_deserialize(IRONWOOD_PAYMENT).expect("the test vector is valid"))
+}
+
+/// Returns [`IRONWOOD_PAYMENT`] changed to spend from the Ironwood recovery tree with this `root`.
+///
+/// Its proofs no longer verify. That is for the transaction verifier: the state only checks the
+/// root and the spent notes.
+fn ironwood_payment_from(root: Node<Ironwood>) -> Arc<Transaction> {
+    let anchor = ironwood_payment()
+        .recovery()
+        .expect("the test vector is a recovery payment")
+        .anchor();
+    let mut bytes = IRONWOOD_PAYMENT.to_vec();
+    let mut places =
+        (0..=bytes.len() - anchor.len()).filter(|&at| bytes[at..].starts_with(&anchor));
+    let at = places.next().expect("the payment has its root");
+    assert_eq!(places.next(), None, "the root is in the payment once");
+    bytes[at..at + anchor.len()].copy_from_slice(&root.to_bytes());
+
+    let payment = Transaction::zcash_deserialize(bytes.as_slice())
+        .expect("a payment with another root has the same format");
+    assert_eq!(
+        payment.recovery().map(|recovery| recovery.anchor()),
+        Some(root.to_bytes())
+    );
+    Arc::new(payment)
+}
+
+/// A recovery payment goes through the checks of the state for a block and for the mempool. The state
+/// accepts it only from a root of its own chain, records the notes that it spends, and keeps competing
+/// chains apart.
+#[test]
+fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
+    let _init_guard = zakura_test::init();
+    let mut chain = IronwoodChain::new(after_base(1));
+    // The mempool asks this about the next block of the best chain.
+    let check = |forks: &Forks, payment: &Transaction| {
+        check_payment(&forks.state.db, forks.non_finalized.best_chain(), payment)
+    };
+    let tip = chain.tip.clone();
+
+    // The payment of the test vectors spends from a tree that this chain never had.
+    let foreign = ironwood_payment();
+    assert_eq!(check(&chain.forks, &foreign), UNKNOWN_IRONWOOD_ANCHOR);
+    assert_eq!(
+        chain.forks.try_extend(&tip, &[], &[foreign]),
+        Err(ValidateContextError::InvalidRecoverySpend)
+    );
+
+    // A payment takes its fee out of the Ironwood pool, which has no value on this chain yet.
+    let payment = ironwood_payment_from(chain.trees[5].root().expect("the tree has notes"));
+    assert_eq!(check(&chain.forks, &payment), Ok(()));
+    assert!(matches!(
+        chain.forks.try_extend(&tip, &[], &[payment]),
+        Err(ValidateContextError::AddValuePool { .. })
+    ));
+
+    let funded = chain
+        .forks
+        .try_extend(&tip, &[], &[ironwood_deposit(200, 1_000_000)])
+        .expect("the state accepts a deposit");
+    let mut tree = chain.trees[5].clone();
+    tree.append_block(&funded).expect("the note fits");
+    let payment = ironwood_payment_from(tree.root().expect("the tree has notes"));
+    assert_eq!(check(&chain.forks, &payment), Ok(()));
+    let paid = chain
+        .forks
+        .try_extend(&funded, &[], std::slice::from_ref(&payment))
+        .expect("the state accepts a payment from a root of its chain");
+
+    // The block adds both notes that the payment creates to the tree.
+    let notes_before = tree.size();
+    tree.append_block(&paid).expect("the notes fit");
+    assert_eq!(tree.size(), notes_before + 2);
+    let stored = recovery_tree_state(
+        chain.forks.non_finalized.best_chain(),
+        &chain.forks.state.db,
+        height(&paid).into(),
+    )
+    .expect("the block is in the best chain")
+    .ironwood;
+    assert_eq!(stored, Some(tree));
+
+    // Its notes are spent now, for the mempool and for the next block.
+    assert!(matches!(
+        check(&chain.forks, &payment),
+        Err(RecoverySpendError::AlreadySpent(_))
+    ));
+    assert_eq!(
+        chain
+            .forks
+            .try_extend(&paid, &[], std::slice::from_ref(&payment)),
+        Err(ValidateContextError::InvalidRecoverySpend)
+    );
+
+    // A competing chain that leaves out the block with the payment has not spent them.
+    chain
+        .forks
+        .try_extend(&funded, &[9], &[payment])
+        .expect("the notes are unspent on a competing chain");
+}
+
+/// The node checks each recovery payment against the recovery trees. Without them it could neither
+/// accept nor reject a block with a payment, so it does not start.
+#[test]
+fn a_node_does_not_start_without_the_trees_that_payments_need() {
+    use zakura_chain::parameters::testnet::{ConfiguredActivationHeights, Parameters};
+
+    let network = |nu9: Option<u32>, recovery: Option<Height>| {
+        let heights = ConfiguredActivationHeights {
+            nu9,
+            ..Default::default()
+        };
+        let mut parameters =
+            Parameters::new_regtest(heights.into()).expect("the Regtest parameters are valid");
+        if let Some(height) = recovery {
+            parameters = parameters
+                .with_recovery_activation_height(height)
+                .expect("these are Regtest parameters");
+        }
+        Network::new_configured_testnet(parameters)
+    };
+    let without_trees = Config::default();
+    let with_trees = with_recovery_trees(Config::default());
+
+    let recovering = network(Some(1), Some(Height(100)));
+    let error = without_trees
+        .validate_storage_mode(&recovering)
+        .expect_err("payments can be valid on this network");
+    assert!(error.to_string().contains("recovery_trees"), "{error}");
+    assert!(with_trees.validate_storage_mode(&recovering).is_ok());
+
+    // Without NU9 no payment is ever valid, and without a recovery height none is either.
+    for no_payments in [
+        network(None, Some(Height(100))),
+        network(Some(1), None),
+        Network::Mainnet,
+    ] {
+        assert!(
+            without_trees.validate_storage_mode(&no_payments).is_ok(),
+            "{no_payments}"
+        );
     }
 }

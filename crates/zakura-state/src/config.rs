@@ -254,6 +254,9 @@ pub struct Config {
     /// on without that tree. The metric `state.finalized.ironwood_recovery_tree.ready` is 1 when the tree
     /// has reached the finalized tip. The same metric for `orchard` stays 1 once the tree holds every
     /// block before recovery activates.
+    ///
+    /// A Regtest network that activates recovery and NU9 needs this: the node checks each recovery
+    /// payment against these trees, and does not start without them.
     pub recovery_trees: bool,
 
     /// Whether to compute the recovery trees again from every stored block, to check the values that
@@ -395,7 +398,19 @@ impl Config {
     ///
     /// Also returns an error if pruned mode is selected with
     /// [`recompute_recovery_trees`](Self::recompute_recovery_trees), which needs every block.
+    ///
+    /// Also returns an error if recovery payments can become valid on `network` and
+    /// [`recovery_trees`](Self::recovery_trees) is off. The node checks each payment against the
+    /// recovery trees, so without them it could neither accept nor reject a block that has one.
     pub fn validate_storage_mode(&self, network: &Network) -> Result<(), BoxError> {
+        if !self.recovery_trees && network.recovery_can_activate() {
+            return Err(
+                "invalid state configuration: this network activates post-quantum recovery, so \
+                 the node needs recovery_trees = true to check recovery payments"
+                    .into(),
+            );
+        }
+
         if let Some(pruning) = self.pruning_config() {
             let floor = min_pruning_retention(network);
             if pruning.tx_retention < floor {

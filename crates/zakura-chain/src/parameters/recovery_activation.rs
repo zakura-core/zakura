@@ -31,6 +31,14 @@ impl Network {
             && NetworkUpgrade::current(self, height) == NetworkUpgrade::Nu9
     }
 
+    /// Returns whether recovery payments become valid at some height of this network: it has a
+    /// recovery activation height and activates NU9.
+    pub fn recovery_can_activate(&self) -> bool {
+        self.is_regtest()
+            && self.recovery_activation_height().is_some()
+            && NetworkUpgrade::Nu9.activation_height(self).is_some()
+    }
+
     /// Returns whether recovery has closed Orchard to ordinary transactions at `height`.
     pub fn orchard_closed_by_recovery(&self, height: Height) -> bool {
         self.recovery_activation_height()

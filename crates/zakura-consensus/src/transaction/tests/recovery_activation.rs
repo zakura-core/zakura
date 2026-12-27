@@ -380,10 +380,10 @@ fn replay_inline_proofs(bytes: &[u8], old: &[u8]) -> Transaction {
     assert_eq!(deltas, old_deltas);
     let data = &mut old_effects.last_mut().unwrap().data;
     let inline = data.split_off(33);
-    for record in inline.chunks_exact(2356) {
+    for record in inline.as_chunks::<2356>().0 {
         data.extend_from_slice(&record[..756]);
     }
-    for record in inline.chunks_exact(2356) {
+    for record in inline.as_chunks::<2356>().0 {
         data.extend_from_slice(&record[756..]);
     }
     assert_eq!(effects, old_effects);

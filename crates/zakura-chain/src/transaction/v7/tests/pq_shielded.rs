@@ -81,6 +81,122 @@ fn only_nu9_transactions_fund_a_second_transparent_bundle() {
     assert!(retained <= Transaction::max_pq_shielded_retained_memory_size_bytes(size));
 }
 
+/// The coins of a v7 transaction with `counts` legacy inputs, legacy outputs, PQ inputs and
+/// PQ outputs, where every script is `script`.
+fn coins([inputs, outputs, pq_inputs, pq_outputs]: [usize; 4], script: &[u8]) -> Transaction {
+    use crate::transaction::{self, v7::V7Fields, LockTime};
+    use transparent::{OutPoint, PqInput, PqLock, PqOutput, PqParameters, Script};
+
+    let outpoint = |index| OutPoint::from_usize(transaction::Hash([7; 32]), index);
+    Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs: (0..inputs)
+            .map(|index| transparent::Input::PrevOut {
+                outpoint: outpoint(index),
+                unlock_script: Script::new(script),
+                sequence: 0,
+            })
+            .collect(),
+        outputs: vec![transparent::Output::new(Amount::zero(), Script::new(script)); outputs],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            pq_inputs: (0..pq_inputs)
+                .map(|index| PqInput {
+                    outpoint: outpoint(inputs + index),
+                    sequence: 0,
+                    unlock_script: Script::new(script),
+                })
+                .collect(),
+            pq_outputs: vec![
+                PqOutput {
+                    value: Amount::zero(),
+                    lock: PqLock {
+                        parameters: PqParameters::Bonsai,
+                        commitment: [9; 32],
+                    },
+                };
+                pq_outputs
+            ],
+            ..V7Fields::default()
+        }),
+    }
+}
+
+/// A payment keeps its coins twice: in this crate's fields and in Common's signed
+/// transaction. The memory it reports covers what both copies hold, and stays within what
+/// a caller funds before decoding. Exercise short scripts and the first byte past
+/// the stream reader's chunk size.
+#[test]
+fn a_payment_reports_the_memory_that_both_copies_of_its_coins_hold() {
+    let long_script = [0x51; 4_097];
+    for (counts, script) in [
+        ([0, 131_073, 0, 0], &[][..]),
+        ([0, 150_000, 0, 0], &[0x51][..]),
+        ([0, 0, 0, 40_000], &[][..]),
+        ([20_000, 0, 20_000, 0], &[][..]),
+        ([150, 150, 150, 0], &long_script[..]),
+    ] {
+        let bytes = with_coins_of(TWO, &coins(counts, script), 1_000);
+        let shape = format!("{counts:?} coins with {}-byte scripts", script.len());
+        check_retained_memory(&bytes, &shape);
+    }
+}
+
+#[test]
+fn decoded_transactions_account_for_the_signed_proofs() {
+    check_retained_memory(SAPLING, "single-note Sapling withdrawal");
+    check_retained_memory(SAPLING_TWO, "two-note Sapling withdrawal");
+    check_retained_memory(TWO, "2x2 payment");
+    check_retained_memory(FIVE, "5x5 payment");
+    check_retained_memory(MIXED, "mixed payment");
+    check_retained_memory(SWITCH, "Ironwood key switch");
+    check_retained_memory(ORCHARD, "Orchard key switch");
+}
+
+#[test]
+fn bounded_decode_covers_proof_buffers_before_verification() {
+    for len in [1, 4_096, 4_097, 65_537] {
+        let mut envelope = super::Envelope::parse(TWO);
+        let auth = &mut envelope.auths[0].2;
+        auth.truncate(32); // Keep the anchor and replace the single proof.
+        auth.extend(super::compact_size(len));
+        auth.resize(auth.len() + len as usize, 1);
+        check_retained_memory(&envelope.encode(), &format!("{len}-byte proof"));
+    }
+}
+
+fn check_retained_memory(bytes: &[u8], shape: &str) {
+    let (tx, allocations) = zakura_test::allocations::measure(|| decode(bytes).unwrap());
+    check_charge(bytes, shape, tx, allocations.retained_bytes);
+
+    // Relay knows the message length and allocates exact-size envelope buffers.
+    let (tx, allocations) = zakura_test::allocations::measure(|| {
+        let mut remaining = bytes;
+        let tx = Transaction::zcash_deserialize_bounded(&mut remaining).unwrap();
+        assert!(remaining.is_empty());
+        tx
+    });
+    check_charge(bytes, shape, tx, allocations.retained_bytes);
+}
+
+fn check_charge(bytes: &[u8], shape: &str, tx: Transaction, retained: usize) {
+    let held = (retained + std::mem::size_of::<Transaction>()) as u64;
+    let reported = tx.retained_memory_size_bytes();
+    let bound = Transaction::max_pq_shielded_retained_memory_size_bytes(bytes.len() as u64);
+    assert_eq!(
+        reported, held,
+        "{shape}: reported and retained bytes differ"
+    );
+    assert!(
+        reported <= bound,
+        "{shape}: reports {reported}, bound {bound}"
+    );
+}
+
 #[test]
 fn only_a_payment_can_carry_coins() {
     for bytes in [SWITCH, ORCHARD, SAPLING, SAPLING_TWO] {
@@ -410,6 +526,7 @@ fn the_memory_bound_also_covers_a_short_invalid_sapling_proof() {
     let mut envelope = super::Envelope::parse(SAPLING);
     envelope.auths[0].2.truncate(1);
     let bytes = envelope.encode();
+    check_retained_memory(&bytes, "one-byte Sapling proof");
     let tx = decode(&bytes).unwrap();
     let retained = tx.retained_memory_size_bytes();
     let bound = Transaction::max_retained_memory_size_bytes(bytes.len() as u64);

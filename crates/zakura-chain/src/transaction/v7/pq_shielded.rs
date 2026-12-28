@@ -38,6 +38,9 @@ impl SaplingWithdrawal {
     }
 }
 
+/// The strong and weak reference counts stored with the signed data in an Arc.
+const ARC_COUNTS_BYTES: u64 = (2 * std::mem::size_of::<usize>()) as u64;
+
 /// Even a one-byte proof can decode before verification. Allow for Common's
 /// inline transaction and the Sapling index in addition to the wire buffers.
 pub(in super::super) fn max_withdrawal_bytes(encoded_bytes: u64) -> u64 {
@@ -54,6 +57,7 @@ pub(in super::super) fn max_withdrawal_bytes(encoded_bytes: u64) -> u64 {
 impl AttributedMemorySize for SaplingWithdrawal {
     fn attributed_memory_size_bytes(&self) -> u64 {
         crate::memory::inline_size_bytes::<SignedPqShieldedTransaction>()
+            .saturating_add(ARC_COUNTS_BYTES)
             .saturating_add(self.signed.payload_bytes)
     }
 }
@@ -176,6 +180,7 @@ impl JoinSplit {
 impl AttributedMemorySize for JoinSplit {
     fn attributed_memory_size_bytes(&self) -> u64 {
         crate::memory::inline_size_bytes::<IndexedPayment>()
+            .saturating_add(ARC_COUNTS_BYTES)
             .saturating_add(self.signed().payload_bytes)
             .saturating_add(vec_capacity_bytes(&self.0.nullifiers))
             .saturating_add(vec_capacity_bytes(&self.0.commitments))

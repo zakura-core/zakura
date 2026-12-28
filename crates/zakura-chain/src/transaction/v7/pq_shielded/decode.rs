@@ -9,9 +9,7 @@ use super::{
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::Height,
-    ironwood,
-    memory::AttributedMemorySize,
-    orchard,
+    ironwood, orchard,
     parameters::NetworkUpgrade,
     sapling,
     serialization::SerializationError::{self, Parse},
@@ -20,7 +18,7 @@ use crate::{
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::Arc;
 use zcash_primitives::transaction::{
-    v7::{orchard_key_switch, pq_shielded::Operation, BundleId, Envelope},
+    v7::{orchard_key_switch, pq_shielded::Operation, BundleData, BundleId, Envelope},
     Transaction as CommonTransaction,
 };
 
@@ -29,10 +27,10 @@ pub(in super::super) fn decode(
     maps: BundleMaps,
 ) -> Result<Transaction, SerializationError> {
     let mut transparent = maps.transparent()?;
-    // The retained memory counts this list twice, so it must have no spare capacity.
+    // Decoding leaves spare capacity here, and a payment already keeps this list twice.
     transparent.pq_outputs.shrink_to_fit();
     let envelope = common_envelope(expiry_height, maps)?;
-    let signed = decode_signed(envelope, &transparent)?;
+    let signed = decode_signed(envelope)?;
     build_transaction(signed, transparent)
 }
 
@@ -40,9 +38,7 @@ fn common_envelope(
     expiry_height: Height,
     maps: BundleMaps,
 ) -> Result<Envelope, SerializationError> {
-    use zcash_primitives::transaction::v7::{
-        BundleData, BundleType, BundleVariant, Header, ValuePoolDelta,
-    };
+    use zcash_primitives::transaction::v7::{BundleType, BundleVariant, Header, ValuePoolDelta};
     let id = |(kind, variant)| BundleId::new(BundleType::new(kind), BundleVariant::new(variant));
     let bundles = |map: Vec<RawBundle>| {
         map.into_iter()
@@ -74,21 +70,14 @@ fn common_envelope(
         .map_err(|_| Parse("invalid recovery envelope"))
 }
 
-fn decode_signed(
-    envelope: Envelope,
-    transparent: &TransparentBundle,
-) -> Result<SignedPqShieldedTransaction, SerializationError> {
-    // Common keeps its own parsed transparent bundle, which is as large as this crate's.
-    let payload_bytes = envelope
-        .effect_bundles()
-        .iter()
-        .chain(envelope.auth_bundles())
-        .filter(|b| b.bundle != BundleId::TRANSPARENT)
-        .fold(transparent.attributed_memory_size_bytes(), |size, b| {
-            size.saturating_add(crate::memory::vec_capacity_bytes(&b.data))
-        });
+fn decode_signed(envelope: Envelope) -> Result<SignedPqShieldedTransaction, SerializationError> {
     let tx = CommonTransaction::from_v7_envelope_with_pq_shielded(envelope)
         .map_err(|_| Parse("invalid recovery transaction"))?;
+    // Cache the signed transaction's heap size once. Its buffers are immutable
+    // and shared by every clone of the node's index.
+    let payload_bytes = tx
+        .pq_shielded_heap_bytes()
+        .ok_or(Parse("missing recovery operation"))? as u64;
     Ok(SignedPqShieldedTransaction { tx, payload_bytes })
 }
 

@@ -6,9 +6,9 @@ use std::time::Duration;
 use zakura_chain::{
     amount::Amount,
     block,
-    parameters::Network,
+    parameters::{Network, NetworkUpgrade},
     serialization::ZcashSerialize,
-    transaction::{UnminedTxId, VerifiedUnminedTx},
+    transaction::{LockTime, UnminedTxId, VerifiedUnminedTx},
 };
 use zakura_node_services::mempool::{
     port::{
@@ -797,14 +797,50 @@ impl crate::zakura::memory::PoolObserver for TxLeaseSizes {
 /// cap has no room for that much drops the body unread, which charges no
 /// one and marks `Consumer::Tx` waiting for nothing. The dropped body's
 /// lease returns its bytes at once.
+///
+/// A Bonsai payment keeps two copies of its transparent outputs, so it leases
+/// more than an ordinary body of its size.
 #[tokio::test]
 async fn a_body_leases_its_decoded_bytes_before_it_decodes() {
-    use crate::zakura::memory::{ConsumerSpec, PoolConfig};
+    use zakura_chain::{transaction::arbitrary::with_coins_of, transparent};
 
     let tx = transactions(1).remove(0).transaction;
+    leases_its_decoded_bytes(tx, Transaction::max_retained_memory_size_bytes).await;
+
+    let output = transparent::Output::new(Amount::zero(), transparent::Script::new(&[]));
+    let coins = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: block::Height(0),
+        inputs: Vec::new(),
+        outputs: vec![output; 40_000],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::default(),
+    };
+    let payment =
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin");
+    let payment = with_coins_of(payment, &coins, 1_000);
+    let payment = Transaction::zcash_deserialize_bounded(&mut payment.as_slice())
+        .expect("a payment can carry coins");
+    let payment = UnminedTx::from(payment);
+    let ordinary = body_lease(u32::try_from(payment.size()).expect("fits u32"));
+    assert!(payment.transaction().retained_memory_size_bytes() > ordinary);
+    leases_its_decoded_bytes(
+        payment,
+        Transaction::max_pq_shielded_retained_memory_size_bytes,
+    )
+    .await;
+}
+
+/// Checks that `tx` leases its wire bytes and the `bound` of its decode.
+async fn leases_its_decoded_bytes(tx: UnminedTx, bound: fn(u64) -> u64) {
+    use crate::zakura::memory::{ConsumerSpec, PoolConfig};
+
     let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
     let decoded = tx.transaction().retained_memory_size_bytes();
-    let bound = zakura_chain::transaction::Transaction::max_retained_memory_size_bytes(size.into());
+    let bound = bound(size.into());
     assert!(
         u64::from(size) < decoded && decoded <= bound,
         "a decoded body outgrows its wire bytes and stays within its bound"

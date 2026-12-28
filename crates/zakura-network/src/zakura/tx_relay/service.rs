@@ -39,9 +39,9 @@ use zakura_rt::{
 use super::sim::{Received, SimEffect, SimState, TxRelayEvent, TxRelayObserver};
 use super::{
     machine::{
-        body_lease, peer::Hello, CallId, CloseReason, Granted, HaveRoom, Mail, Marks, Paid,
-        PeerKey, PeerMachine, PoolView, RelayConfig, RelayEffect, SessionId, Shared, Time,
-        Unfunded, Unreserved, Verdict, Violation, WaiterId, MAX_SERVES, RANK_INTERVAL,
+        body_lease, max_body_lease, peer::Hello, CallId, CloseReason, Granted, HaveRoom, Mail,
+        Marks, Paid, PeerKey, PeerMachine, PoolView, RelayConfig, RelayEffect, SessionId, Shared,
+        Time, Unfunded, Unreserved, Verdict, Violation, WaiterId, MAX_SERVES, RANK_INTERVAL,
     },
     sessions::{LiveSession, TxRelaySessions},
     wire::{
@@ -93,7 +93,7 @@ impl PeerTxBytes {
     fn new(memory_pool: &MemoryPool) -> Self {
         let cap = memory_pool.snapshot().consumers[Consumer::Tx.index()].cap;
         Self {
-            limit: (cap / 4).max(body_lease(MAX_TX_BYTES)),
+            limit: (cap / 4).max(max_body_lease(MAX_TX_BYTES)),
             parts: Arc::default(),
         }
     }
@@ -239,10 +239,8 @@ impl TxLease {
     /// ([`body_lease`]), so this gives back the rest. The decode's transient
     /// scratch is not leased.
     ///
-    /// A body that decoded past its arrival lease, which only an unusual
-    /// Bonsai payment can (see
-    /// [`Transaction::max_retained_memory_size_bytes`](zakura_chain::transaction::Transaction::max_retained_memory_size_bytes)),
-    /// grows the lease and its charge instead, and gets `None` if the
+    /// A body that decoded past its arrival lease, which the bound rules
+    /// out, grows the lease and its charge instead, and gets `None` if the
     /// peer's part or `Consumer::Tx` has no room.
     fn settle_decoded(&mut self, body: &UnminedTx) -> Option<u64> {
         let decoded = body.transaction().retained_memory_size_bytes();
@@ -1308,10 +1306,15 @@ impl Routine {
                 // arrives, before it decodes, and holds them until the core
                 // decides it (`02 §7` item 7, `mem-7`). The machine drops a
                 // body this node has no memory for.
+                let bytes = if Transaction::may_be_pq_shielded(&body) {
+                    max_body_lease(size)
+                } else {
+                    body_lease(size)
+                };
                 let reservation = self.reserved_for(id);
                 let funding = reservation
                     .ok_or(Unfunded::OwnLimit)
-                    .and_then(|id| self.lease_body(id, size).map(|lease| (id, lease)));
+                    .and_then(|id| self.lease_body(id, bytes).map(|lease| (id, lease)));
                 let funded = funding.as_ref().map(|_| ()).map_err(|reason| *reason);
                 // The body is judged as of when it arrived, before and after
                 // it decodes. A body on time when it came is not late because
@@ -1400,14 +1403,14 @@ impl Routine {
         }
     }
 
-    /// Charge the arrival lease to the peer and watch for the core's release.
-    fn lease_body(&mut self, reservation: ReservationId, size: u32) -> Result<TxLease, Unfunded> {
+    /// Charge an arrival lease of `bytes` to the peer and watch for the core's release.
+    fn lease_body(&mut self, reservation: ReservationId, bytes: u64) -> Result<TxLease, Unfunded> {
         let Some(held) = self.reservations.get_mut(&reservation) else {
             // The machine finds the fetch late and drops the body first.
             return Err(Unfunded::OwnLimit);
         };
         let peer = self.machine.state.peer;
-        let lease = TxLease::take(&self.wiring, peer, self.io.connection.1, body_lease(size))?;
+        let lease = TxLease::take(&self.wiring, peer, self.io.connection.1, bytes)?;
         let ended = held.take_tx_lease_end();
         self.calls.push(Box::pin(async move {
             ended.ended().await;

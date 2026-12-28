@@ -47,7 +47,7 @@ use crate::{
         },
         peer_memory::min_budgeted_connections,
         tx_relay::{
-            machine::body_lease,
+            machine::max_body_lease,
             wire::{
                 MAX_TX_BYTES, SESSION_HELD_OUTPUT_BYTES, TX_RELAY_DATA_BUDGET,
                 TX_RELAY_STATE_BUDGET, ZAKURA_CAP_TX_RELAY,
@@ -1186,7 +1186,9 @@ impl PlanTerms {
         let cap_sessions = (admitted_cap as u64).saturating_mul(bases.full_connection_bytes());
 
         // A fixed Tx budget keeps block sync independent of relay retries.
-        let tx_cap = memory.mempool_tx_cost_limit.max(body_lease(MAX_TX_BYTES));
+        let tx_cap = memory
+            .mempool_tx_cost_limit
+            .max(max_body_lease(MAX_TX_BYTES));
 
         // Reserved consumers (`Priority::Reserved`, `floor == cap`, `02 §4`).
         let reserve_propagation = if config.zakura.bpv1.enabled {

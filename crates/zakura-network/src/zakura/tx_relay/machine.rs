@@ -568,11 +568,21 @@ pub(crate) enum Verdict {
 /// The bytes a body of `size` wire bytes leases at its arrival: its wire
 /// bytes and the most its decode can retain, since both exist until the
 /// decode ends. The decode then allocates nothing the lease does not fund.
-/// The IO gives back the rest once the body decodes.
+/// The IO gives back the rest once the body decodes. A body that
+/// [may be PQ shielded](transaction::Transaction::may_be_pq_shielded) leases
+/// [`max_body_lease`] instead.
 pub(crate) fn body_lease(size: u32) -> u64 {
     u64::from(size).saturating_add(transaction::Transaction::max_retained_memory_size_bytes(
         size.into(),
     ))
+}
+
+/// The most bytes any body of `size` wire bytes leases at its arrival, see
+/// [`body_lease`].
+pub(crate) fn max_body_lease(size: u32) -> u64 {
+    u64::from(size).saturating_add(
+        transaction::Transaction::max_pq_shielded_retained_memory_size_bytes(size.into()),
+    )
 }
 
 /// Why the IO could not lease an arriving body's bytes (`02 §7` item 7).

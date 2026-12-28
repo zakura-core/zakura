@@ -240,17 +240,13 @@ impl Transaction {
     }
 
     /// Returns the most bytes [`Self::retained_memory_size_bytes`] reports for a
-    /// transaction that `encoded_bytes` bytes encode, with the exception below.
+    /// transaction that `encoded_bytes` bytes encode, unless it
+    /// [may be PQ shielded](Self::may_be_pq_shielded).
     ///
     /// A caller that decodes untrusted bytes can fund this much first, so the
     /// decoded transaction holds no memory the caller has not funded. A short
     /// Sapling withdrawal can retain more than the usual per-byte bound because
     /// it owns a second, signed representation even before proof verification.
-    ///
-    /// One kind of transaction can exceed this: a Bonsai payment keeps a second copy
-    /// of its transparent bundle, so one that is mostly outputs with scripts shorter
-    /// than 14 bytes retains up to twice as much per byte. The bound leaves it out
-    /// because it would double what every other transaction has to fund.
     pub fn max_retained_memory_size_bytes(encoded_bytes: u64) -> u64 {
         inline_size_bytes::<Self>()
             .saturating_add(inline_size_bytes::<v7::V7Fields>())
@@ -259,6 +255,26 @@ impl Transaction {
                     .saturating_mul(MAX_RETAINED_BYTES_PER_ENCODED_BYTE)
                     .max(v7::max_withdrawal_bytes(encoded_bytes)),
             )
+    }
+
+    /// Returns [`Self::max_retained_memory_size_bytes`] for a transaction that
+    /// [may be PQ shielded](Self::may_be_pq_shielded). A Bonsai payment keeps a
+    /// second, signed copy of its transparent bundle.
+    pub fn max_pq_shielded_retained_memory_size_bytes(encoded_bytes: u64) -> u64 {
+        Self::max_retained_memory_size_bytes(encoded_bytes)
+            .saturating_add(encoded_bytes.saturating_mul(MAX_RETAINED_BYTES_PER_ENCODED_BYTE))
+    }
+
+    /// Returns whether `encoded` starts with the header of a v7 transaction on the
+    /// NU9 branch, the only one that decodes with PQ shielded bundles. Reads nothing
+    /// after the header, so it is cheap enough to run before decoding.
+    pub fn may_be_pq_shielded(encoded: &[u8]) -> bool {
+        let word = |start: usize| {
+            let bytes = encoded.get(start..start + 4)?;
+            Some(u32::from_le_bytes(bytes.try_into().ok()?))
+        };
+        word(4) == Some(v7::V7_VERSION_GROUP_ID)
+            && word(8) == NetworkUpgrade::Nu9.branch_id().map(u32::from)
     }
 }
 

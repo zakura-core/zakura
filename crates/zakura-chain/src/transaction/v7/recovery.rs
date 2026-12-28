@@ -235,5 +235,6 @@ use crate::{block::Height, parameters::Network};
 use ::orchard::circuit::{
     ironwood_joinsplit::SpendingKeyJoinSplitKey, OrchardRecoveryKey, SaplingRecoveryKey,
 };
+#[cfg(feature = "ironwood-joinsplit")]
 pub(super) use decode::decode_envelope;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::{closed::Verifier, RecoveryVerifier};

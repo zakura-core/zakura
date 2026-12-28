@@ -7,8 +7,7 @@
 #
 # Environment:
 #   REPOSITORY    GitHub repository (default: zakura-core/zakura)
-#   MINISIGN_KEY  Path to the Ed25519 minisign secret key
-#                 (default: ~/.minisign/minisign.key)
+#   MINISIGN_KEY  Path to the minisign secret key (default: minisign's default)
 set -euo pipefail
 
 # Must match the key published in docs/verify.md; the signature is verified against
@@ -68,9 +67,11 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
-# Select the Ed25519 key file explicitly for compatibility with minisign 2.
-minisign -Sm "${workdir}/SHA256SUMS.txt" -t "zakura ${RELEASE_TAG} SHA256SUMS.txt" \
-  -s "${MINISIGN_KEY:-$HOME/.minisign/minisign.key}"
+sign_args=(-Sm "${workdir}/SHA256SUMS.txt" -t "zakura ${RELEASE_TAG} SHA256SUMS.txt")
+if [ -n "${MINISIGN_KEY:-}" ]; then
+  sign_args+=(-s "$MINISIGN_KEY")
+fi
+minisign "${sign_args[@]}"
 
 # Refuse to upload anything the published maintainer key can't verify.
 minisign -Vm "${workdir}/SHA256SUMS.txt" -P "$MAINTAINER_PUBKEY"

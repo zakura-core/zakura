@@ -147,6 +147,40 @@ fn pq_shielded_fees_follow_the_proofs_a_transaction_carries() {
     }
 }
 
+/// The ordinary price is two actions for a transaction this small, far less
+/// than a PQ shielded proof costs to check.
+#[test]
+fn pq_shielded_data_without_its_signed_payment_gets_the_highest_relay_price() {
+    let mut tx = decode(ORCHARD).unwrap();
+    let Transaction::V7 {
+        ironwood_shielded_data,
+        ..
+    } = &mut tx
+    else {
+        unreachable!()
+    };
+    // The Orchard spends stay, without the key switch that signed them.
+    *ironwood_shielded_data = None;
+    assert!(tx.checked_pq_shielded().is_err());
+    assert_eq!(zip317::conventional_actions(&tx), u32::MAX);
+    assert_eq!(
+        u64::from(zip317::conventional_fee(&tx)),
+        u64::from(u32::MAX) * 400
+    );
+
+    // With no PQ shielded data left, it is an ordinary transaction again.
+    let Transaction::V7 {
+        orchard_shielded_data,
+        ..
+    } = &mut tx
+    else {
+        unreachable!()
+    };
+    *orchard_shielded_data = None;
+    assert_eq!(tx.checked_pq_shielded().map(|r| r.is_none()), Ok(true));
+    assert_eq!(zip317::conventional_actions(&tx), 2);
+}
+
 #[test]
 fn sapling_pays_a_single_pq_output_without_ironwood() {
     for bytes in [SAPLING, SAPLING_TWO] {

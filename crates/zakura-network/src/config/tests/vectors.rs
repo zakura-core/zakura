@@ -2024,12 +2024,16 @@ fn recovery_activation_height_requires_a_private_network() {
     assert_eq!(last.network.recovery_activation_height(), Some(Height::MAX));
     regtest(2_147_483_648).expect_err("no block can have this height");
 
-    let testnet = |magic: &str| {
+    let testnet = |settings: &str| {
         toml::from_str::<Config>(&format!(
-            "initial_testnet_peers = []\n[network]\nnetwork_name = 'Other'\ncheckpoints = true\n{activation}\n{magic}"
+            "initial_testnet_peers = []\n[network]\nnetwork_name = 'Other'\ncheckpoints = true\n{activation}\n{settings}"
         ))
     };
-    let private = testnet("network_magic = [110, 117, 57, 1]").unwrap();
+    let private = testnet(
+        "network_magic = [110, 117, 57, 1]\nallow_unshielded_coinbase_spends = true\n\
+         inherit_activation_heights = true\nactivation_heights = { NU9 = 9000000 }",
+    )
+    .unwrap();
     assert!(!private.network.is_regtest());
     assert_eq!(
         private.network.recovery_activation_height(),
@@ -2085,9 +2089,14 @@ fn recovery_under_nu9_needs_unshielded_coinbase_spends() {
     let reloaded: Config = toml::from_str(&toml::to_string(&allowed).unwrap()).unwrap();
     assert_eq!(reloaded.network, allowed.network);
 
-    // Without NU9 the height only closes Orchard. Sapling and Ironwood still take coinbase.
-    let orchard_only = testnet("").expect("ordinary shielded outputs stay open");
-    assert!(!orchard_only.network.recovery_can_activate());
+    // Without NU9 the height would close Orchard, and no payment could move its notes again.
+    for coinbase in ["", "allow_unshielded_coinbase_spends = true\n"] {
+        let error = testnet(coinbase).expect_err("Orchard notes would be frozen for good");
+        assert!(
+            error.to_string().contains("needs an NU9 activation height"),
+            "{error}"
+        );
+    }
 
     // Regtest always allows transparent coinbase spends.
     let regtest: Config = toml::from_str(

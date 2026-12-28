@@ -103,7 +103,8 @@ impl<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8> ChainRecoveryTrees<P, DEPTH>
             Ok(_) => {
                 self.by_height.insert(height, Arc::new(tree));
             }
-            // The chain goes on without the tree, which never affects whether a block is valid.
+            // The chain goes on without the tree. No block becomes valid or invalid for that,
+            // but a later payment that needs this tree stays undecided on this node.
             Err(error) => tracing::error!(
                 pool = %P::POOL,
                 ?height,

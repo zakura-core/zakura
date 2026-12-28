@@ -155,7 +155,7 @@ impl JoinSplit {
         self.signed()
             .tx
             .ironwood_joinsplits()
-            .expect("indexed Ironwood bundle")
+            .expect("a JoinSplit is only indexed from a signed transaction that has this bundle")
             .outputs()
     }
 
@@ -220,14 +220,25 @@ impl Transaction {
         view.checked_pq_shielded()
     }
 
-    /// Relay policy uses the signed operation, independent of proof and block validation.
+    /// The relay price of a PQ shielded transaction in actions, or `None` for an
+    /// ordinary one. Relay policy reads the signed operation, independent of
+    /// proof and block validation.
+    ///
+    /// Common quotes every PQ shielded transaction it decodes. One without a
+    /// quote, or without its signed payment, gets the highest price. The
+    /// ordinary price is far below what its proofs cost to check.
     pub(crate) fn pq_shielded_logical_actions(&self) -> Option<u32> {
         let view = V7Ref::of(self)?;
+        if !view.contains_pq_shielded_bundles() {
+            return None;
+        }
         let signed = match view.sapling_withdrawal() {
-            Some(withdrawal) => &*withdrawal.signed,
-            None => view.join_split()?.signed(),
+            Some(withdrawal) => Some(&*withdrawal.signed),
+            None => view.join_split().map(JoinSplit::signed),
         };
-        signed.tx.pq_shielded()?.fee_inputs()?.logical_actions()
+        let quote =
+            signed.and_then(|signed| signed.tx.pq_shielded()?.fee_inputs()?.logical_actions());
+        Some(quote.unwrap_or(u32::MAX))
     }
 }
 

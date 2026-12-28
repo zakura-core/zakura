@@ -20,7 +20,7 @@ use crate::{
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::Arc;
 use zcash_primitives::transaction::{
-    v7::{ironwood_joinsplit, Envelope},
+    v7::{ironwood_joinsplit, recovery::Recovery as CommonRecovery, Envelope},
     Transaction as CommonTransaction,
 };
 
@@ -87,11 +87,8 @@ fn decode_signed(envelope: Envelope) -> Result<SignedRecoveryTransaction, Serial
 impl SignedRecoveryTransaction {
     /// Only Sapling recovery has a destination outside the shielded pools.
     pub(super) fn pq_output(&self) -> Result<Option<transparent::PqOutput>, SerializationError> {
-        let Some(parts) = self.tx.pq_parts() else {
+        let Some(CommonRecovery::SaplingWithdrawal { output, .. }) = self.tx.recovery() else {
             return Ok(None);
-        };
-        let [output] = parts.outputs() else {
-            return Err(Parse("expected one PQ output"));
         };
         let parameters = transparent::PqParameters::from_header(output.format(), output.scheme())
             .ok_or(Parse("invalid PQ output parameters"))?;
@@ -121,24 +118,33 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
     let mut sapling = None;
     let mut orchard = None;
     let mut ironwood = None;
-    if let Some(withdrawal) = signed.tx.sapling_withdrawal() {
-        let source = withdrawal.statement();
-        sapling = Some(PoolBundle::Recovery(Box::new(SaplingWithdrawal {
-            nullifiers: source.nullifiers.map(sapling::Nullifier::from),
-            balance: source.balance.try_into()?,
-            signed: Arc::new(signed),
-        })));
-    } else {
-        let switch = signed
-            .tx
-            .orchard_key_switch()
-            .map(OrchardKeySwitch::index)
-            .transpose()?;
-        let withdrawn = switch.as_ref().map_or(Amount::zero(), |s| s.balance);
-        // Common checked that the fee is all the value leaving the two pools.
-        let payment = JoinSplit::index(signed, (-value_deltas.fee - withdrawn)?)?;
-        ironwood = Some(PoolBundle::Recovery(Box::new(payment)));
-        orchard = switch.map(|s| PoolBundle::Recovery(Box::new(s)));
+    let operation = signed
+        .tx
+        .recovery()
+        .ok_or(Parse("missing recovery operation"))?;
+    match operation {
+        CommonRecovery::SaplingWithdrawal { withdrawal, .. } => {
+            let source = withdrawal.statement();
+            sapling = Some(PoolBundle::Recovery(Box::new(SaplingWithdrawal {
+                nullifiers: source.nullifiers.map(sapling::Nullifier::from),
+                balance: source.balance.try_into()?,
+                signed: Arc::new(signed),
+            })));
+        }
+        CommonRecovery::KeySwitch {
+            orchard: source, ..
+        } => {
+            let switch = source.map(OrchardKeySwitch::index).transpose()?;
+            let withdrawn = switch.as_ref().map_or(Amount::zero(), |s| s.balance);
+            // Common checked that the fee is all the value leaving the two pools.
+            let payment = JoinSplit::index(signed, (-value_deltas.fee - withdrawn)?)?;
+            ironwood = Some(PoolBundle::Recovery(Box::new(payment)));
+            orchard = switch.map(|s| PoolBundle::Recovery(Box::new(s)));
+        }
+        CommonRecovery::BonsaiPayment { .. } => {
+            let payment = JoinSplit::index(signed, -value_deltas.fee)?;
+            ironwood = Some(PoolBundle::Recovery(Box::new(payment)));
+        }
     }
     Ok(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,

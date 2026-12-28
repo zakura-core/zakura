@@ -12,12 +12,35 @@ use crate::{
 };
 use halo2::pasta::group::ff::PrimeField;
 use zcash_primitives::transaction::{
-    v7::Envelope as CommonEnvelope, Transaction as CommonTransaction,
+    v7::{recovery::Recovery as CommonRecovery, Envelope as CommonEnvelope},
+    Transaction as CommonTransaction,
 };
 
 fn common(bytes: &[u8]) -> CommonTransaction {
     let envelope = CommonEnvelope::read(bytes).unwrap();
     CommonTransaction::from_v7_envelope_with_recovery(envelope).unwrap()
+}
+
+#[test]
+fn signed_and_indexed_operations_agree_even_without_orchard_spends() {
+    for bytes in ALL {
+        let signed = common(bytes);
+        let tx = decode(bytes).unwrap();
+        let indexed = tx.checked_recovery().unwrap().unwrap();
+        match (signed.recovery().unwrap(), indexed.kind()) {
+            (CommonRecovery::SaplingWithdrawal { .. }, RecoveryKind::SaplingWithdrawal(_))
+            | (CommonRecovery::BonsaiPayment { .. }, RecoveryKind::BonsaiPayment(_)) => (),
+            (
+                CommonRecovery::KeySwitch { orchard, .. },
+                RecoveryKind::KeySwitch {
+                    orchard: source, ..
+                },
+            ) => {
+                assert_eq!(orchard.is_some(), source.is_some());
+            }
+            _ => panic!("the node changed the signed operation"),
+        }
+    }
 }
 
 #[test]
@@ -209,50 +232,50 @@ fn recovery_digest_known_answers() {
     for (bytes, id, auth, signing, fee) in [
         (
             TWO,
-            "6c6857e8f836cd4ab5a92db2c522013526a5cc9a3fd6aef47b33161e27f8ba3b",
-            "069622329738c6838cbbaea6a1944b10dd86677d4533d060a3298ce94f21502b",
-            "910cca50be5ac5097c1dba528131b84645a50ed473dd5de038d5879ca316008a",
+            "3cda02071ddb0ee8e0628ef3bc540b5dc9d7e35fc994720b15b6a4cb9dd01116",
+            "de602aa6da9e354493a783744dab3af07c4f0e3961f2d8d2452478d6c4bda8c9",
+            "6bb002041a12db6cfd2318e737162f5303d100f8cb491418e409ae88dc4f42a4",
             64000,
         ),
         (
             FIVE,
-            "ca0e095d5000ed22e066546d15c67519a8e48b1c25737de096923cf9834f357c",
-            "6197b0856bd55c0249707e5d02d9eee3f7445d05baa6ce7a10ed6253970e36fb",
-            "faebe81b367c59099194a133da66299a4066bdab06df8f493e2f329b15795cd4",
+            "b65974b2e8579c7c09dd4434c0ea1d5fada53aa7a574ef0c53bbdad11a78aa52",
+            "4e15214a78f72fbbe921743805aa4831cc472195daca7d764817af06784816a4",
+            "2339b2f40062e7ccedb6febda96c0708e2d9d662a6b2a85da272dc99fd2d5ad2",
             80000,
         ),
         (
             MIXED,
-            "8b6314e9de2cffabf61b680e2eebd2e540f4aac8733fee18f87f8f91b1caf31d",
-            "1a3d05d9d44bbf58b01c6fcd71ba6f015e65f0d0739f7d9c485db6ff69d000cd",
-            "29def48aac6fc74203e80df4e305aa006c5f5219c57786a3bb3e1b6c3900d9ae",
+            "80e4ce36213d59ebb343cca100437c6c8f86ad2a440cfbdf5c08a897a69892ca",
+            "74611970acbac768f53253ea933a99717e18f7baa5c69278938b3b39f59dd2f3",
+            "3328de35514056634957a1042a3f9c4d9cb351cd48416a9fa5e2cc5f5a22b55b",
             144000,
         ),
         (
             SWITCH,
-            "e4969f90613f0f5adcca410ebb7397190ea67639977431f85cf67dd56580c2f4",
-            "7551f31229dffd6f3a04b7add34bd974d534b26b8ac6aeb79c088599b703f270",
-            "74c61c7a461f451f4afae546ace8b289db05e9182734bf4e37278b1b63225609",
+            "67b25a039067481193cabf44918bc7db2e9583b9dc837643778dbbe8fb08ff30",
+            "1c1b9d46276679288c4c6931980384937cb6ac4b3ca7f114c612750979322873",
+            "3e3a21d3c8038115831e605d132d12f6afdc44b7342519f1eeab74e63e209729",
             800,
         ),
         (
             ORCHARD,
-            "614ded2c420ab1ed99a93cecfb040f951bf0361c1a2a8b2f5bb1b590c76d8dd0",
-            "ada968744440bcab2f4815140ea2f475a8689f904c3cec0cdd0c54a4bb41c9b3",
-            "aacc170fa6e1f62edf463c3193a49d8f78cd1f4205017c0159b0ddd58f9bdc84",
+            "b943cab95a99a3661474f250d8997fc127647d0018e52084749a6bd92f8e8c4d",
+            "5bf0cd1e23733f7fcb39b56897b51488f659b610c38c75e7c345a0d6d923918c",
+            "eefcd054722d1c20af151f4c3ca9879795909c0b704f4cda5f0e989d89119865",
             800,
         ),
         (
             SAPLING,
             "8c200b8e9dc0d59c8ee76319a128afef79450de873c03b11d21db155670d351d",
-            "340fc19b27d697649ca518275f5c51126164ea2f78e27eb97882c633d66119da",
+            "ba4e83a9342338ec9a95d607394eead0a84eb8590dffb9e6870e492b49f547e9",
             "17bbe64ba84599bb3a17e8fa228626df8402137814179b966cd2ef96d517512f",
             10000,
         ),
         (
             SAPLING_TWO,
             "b2478877d360bed05d4e27715a1775cde81ae18593b697acb3fa3645085f70de",
-            "2d34bc4fe8ac204ed2c8295d4a6944d8496790dad01b178258f84a9291e9683b",
+            "96c945682832f33fc57ebc4e1ae8ffa0e1d72c05583145503d360d6474e1a8bf",
             "f7d36a3c24ea85d5276cabe987f9d37f088741c1da15227131e75d1feda62d93",
             10000,
         ),
@@ -283,15 +306,40 @@ fn recovery_digest_known_answers() {
     }
 }
 
+/// The first Hinoki tree used to include salts. Keep those authorizations for replay.
+#[cfg(feature = "ironwood-joinsplit")]
+#[test]
+fn retired_salted_proofs_fail_with_the_correct_root() {
+    let root = sapling_root();
+    for bytes in [
+        include_bytes!("../retired-salted-payment-2x2.bin").as_slice(),
+        include_bytes!("../retired-salted-payment-5x5.bin").as_slice(),
+        include_bytes!("../retired-salted-mixed-payment.bin").as_slice(),
+        include_bytes!("../retired-salted-ironwood-switch.bin").as_slice(),
+        include_bytes!("../retired-salted-orchard-switch.bin").as_slice(),
+        include_bytes!("../retired-salted-sapling-one.bin").as_slice(),
+        include_bytes!("../retired-salted-sapling-two.bin").as_slice(),
+        include_bytes!("../retired-salted-sapling-paid.bin").as_slice(),
+    ] {
+        let tx = decode(bytes).unwrap();
+        let payment = tx.checked_recovery().unwrap().unwrap();
+        let pin = matches!(payment.kind(), RecoveryKind::SaplingWithdrawal(_)).then_some(root);
+        assert!(!payment.verify(pin).unwrap());
+    }
+}
+
+#[cfg(feature = "ironwood-joinsplit")]
+fn sapling_root() -> [u8; 32] {
+    hex::decode("97f5175ad26a24e0a847be53efd2abe3feff78db2fa74950ed296dfd384b281b")
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
 #[cfg(feature = "ironwood-joinsplit")]
 #[test]
 fn verify_each_proof_against_the_original_effects() {
-    // Both Sapling examples use the same tree from Common's wallet tests.
-    let root: [u8; 32] =
-        hex::decode("97f5175ad26a24e0a847be53efd2abe3feff78db2fa74950ed296dfd384b281b")
-            .unwrap()
-            .try_into()
-            .unwrap();
+    let root = sapling_root();
     for bytes in ALL {
         let tx = decode(bytes).unwrap();
         let recovery = tx.checked_recovery().unwrap().unwrap();

@@ -61,7 +61,7 @@ fn v7_fields_mut(tx: &mut Transaction) -> &mut V7Fields {
 
 /// The two spending conditions exercised by the node, built with Common.
 enum Spend {
-    Single(bonsai::SigningKey),
+    Single(Box<bonsai::SigningKey>),
     TwoOfThree {
         policy: Threshold,
         signers: Box<[bonsai::SigningKey; 2]>,
@@ -246,7 +246,7 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let key = TestKey::new();
         let net = nu9_regtest();
-        let pq = Spend::Single(signing_key(7));
+        let pq = Spend::Single(Box::new(signing_key(7)));
         let threshold = Spend::two_of_three();
         let mut chain = V7Chain::start(net, &key).await?;
         chain.generate(101).await?;

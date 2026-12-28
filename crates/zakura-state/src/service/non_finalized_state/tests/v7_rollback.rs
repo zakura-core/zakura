@@ -5,6 +5,7 @@
 //! and removed through [`Chain::fork`], which pops it like a reorg does.
 
 use std::sync::Arc;
+use zakura_chain::transaction::v7::PoolBundle;
 
 use zakura_chain::{
     amount::Amount,
@@ -163,11 +164,7 @@ fn v7_shielded(template: &Transaction, height: Height) -> Transaction {
     else {
         unreachable!("v7_transaction builds a V7 transaction");
     };
-    *sapling = sapling_shielded_data
-        .clone()
-        .map(zakura_chain::transaction::v7::PoolBundle::Standard);
-    *orchard = orchard_shielded_data
-        .clone()
-        .map(zakura_chain::transaction::v7::PoolBundle::Standard);
+    *sapling = sapling_shielded_data.clone().map(PoolBundle::Standard);
+    *orchard = orchard_shielded_data.clone().map(PoolBundle::Standard);
     transaction
 }

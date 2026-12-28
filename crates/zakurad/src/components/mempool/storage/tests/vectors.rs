@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_in_result)]
 
 use std::{hint::black_box, iter, time::Instant};
+use zakura_chain::transaction::v7::PoolBundle;
 
 use eyre::Result;
 
@@ -571,19 +572,17 @@ fn verified_v7_tx(
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(
-            Box::new(ironwood::ShieldedData::new(
-                orchard::Flags::ENABLE_SPENDS,
-                ironwood_delta,
-                tree::Root::default(),
-                Halo2Proof(vec![0; 4992]),
-                at_least_one![ironwood::AuthorizedAction {
-                    action,
-                    spend_auth_sig: [0u8; 64].into(),
-                }],
-                [0u8; 64].into(),
-            )),
-        )),
+        ironwood_shielded_data: Some(PoolBundle::new_standard(ironwood::ShieldedData::new(
+            orchard::Flags::ENABLE_SPENDS,
+            ironwood_delta,
+            tree::Root::default(),
+            Halo2Proof(vec![0; 4992]),
+            at_least_one![ironwood::AuthorizedAction {
+                action,
+                spend_auth_sig: [0u8; 64].into(),
+            }],
+            [0u8; 64].into(),
+        ))),
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas {
                 transparent: transparent_delta,

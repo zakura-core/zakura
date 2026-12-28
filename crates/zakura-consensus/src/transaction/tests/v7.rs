@@ -7,6 +7,7 @@ use std::{
     convert::Infallible,
     sync::{Arc, LazyLock},
 };
+use zakura_chain::transaction::v7::PoolBundle;
 
 use chrono::{DateTime, Utc};
 use tower::{service_fn, ServiceExt};
@@ -428,7 +429,7 @@ fn rules_checked_twice_keep_their_errors() {
 
     let mut no_flags = SHIELDING_TO_IRONWOOD.tx.clone();
     let Transaction::V7 {
-        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(ironwood)),
+        ironwood_shielded_data: Some(PoolBundle::Standard(ironwood)),
         ..
     } = &mut no_flags
     else {
@@ -462,11 +463,10 @@ fn rules_checked_twice_keep_their_errors() {
     orchard_shielded_data.clone_from(orchard);
     // A coinbase transaction never enables spends, which `zcash_primitives` checks when it
     // decodes the bundle.
-    orchard_shielded_data
-        .as_mut()
-        .and_then(zakura_chain::transaction::v7::PoolBundle::standard_mut)
-        .expect("the fixture has an Orchard bundle")
-        .flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
+    let Some(PoolBundle::Standard(bundle)) = orchard_shielded_data else {
+        panic!("the fixture requires a standard Orchard bundle");
+    };
+    bundle.flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
     assert_eq!(
         zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu8),
         Err(TransactionError::CoinbaseHasOrchardShieldedData)
@@ -482,7 +482,7 @@ fn ironwood_rk_that_is_not_a_point_is_invalid() {
     let _init_guard = zakura_test::init();
     let mut tx = SHIELDING_TO_IRONWOOD.tx.clone();
     let Transaction::V7 {
-        ironwood_shielded_data: Some(zakura_chain::transaction::v7::PoolBundle::Standard(ironwood)),
+        ironwood_shielded_data: Some(PoolBundle::Standard(ironwood)),
         ..
     } = &mut tx
     else {

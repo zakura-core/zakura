@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use zakura_chain::transaction::v7::PoolBundle;
 
 use eyre::{eyre, Result};
 use serde_json::Value;
@@ -178,8 +179,7 @@ pub(crate) async fn v7_coinbase_pays_ironwood_test() -> Result<()> {
         let template = node.template().await?;
         let block = template_block_with_coinbase(&template, &net, |coinbase| {
             let Transaction::V7 {
-                ironwood_shielded_data:
-                    Some(zakura_chain::transaction::v7::PoolBundle::Standard(shielded)),
+                ironwood_shielded_data: Some(PoolBundle::Standard(shielded)),
                 ..
             } = coinbase
             else {

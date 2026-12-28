@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_in_result)]
 
 use std::{collections::HashSet, env, fmt::Debug, thread, time::Duration};
+use zakura_chain::transaction::arbitrary::edit_standard;
 
 use proptest::{collection::vec, prelude::*};
 use proptest_derive::Arbitrary;
@@ -698,7 +699,7 @@ impl SpendConflictTestInput {
                     sapling_shielded_data: slot,
                     ..
                 } => {
-                    zakura_chain::transaction::v7::PoolBundle::edit_standard(slot, |data| {
+                    edit_standard(slot, |data| {
                         Self::remove_sapling_transfers_with_conflicts(data, &conflicts)
                     });
                 }
@@ -782,7 +783,7 @@ impl SpendConflictTestInput {
                     orchard_shielded_data: slot,
                     ..
                 } => {
-                    zakura_chain::transaction::v7::PoolBundle::edit_standard(slot, |data| {
+                    edit_standard(slot, |data| {
                         Self::remove_orchard_actions_with_conflicts(data, &conflicts)
                     });
                 }

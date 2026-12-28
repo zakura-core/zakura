@@ -9,11 +9,6 @@ use halo2::pasta::pallas;
 
 /// One shielded pool's standard or recovery bundle, including its authorization.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    any(test, feature = "proptest-impl"),
-    derive(serde::Serialize),
-    serde(untagged)
-)]
 pub enum PoolBundle<S, R> {
     /// The ordinary spend and output data.
     Standard(Box<S>),
@@ -30,33 +25,17 @@ pub type OrchardBundle = PoolBundle<orchard::ShieldedData, Withdrawal<orchard::N
 pub type IronwoodBundle = PoolBundle<ironwood::ShieldedData, JoinSplit>;
 
 impl<S, R> PoolBundle<S, R> {
+    /// Wraps ordinary shielded data for a V7 transaction.
+    pub fn new_standard(data: S) -> Self {
+        Self::Standard(Box::new(data))
+    }
+
     /// Returns the ordinary data only for a standard bundle.
     pub fn standard(&self) -> Option<&S> {
         match self {
             Self::Standard(data) => Some(data),
             Self::Recovery(_) => None,
         }
-    }
-
-    /// Mutably borrows ordinary data without changing the variant.
-    pub fn standard_mut(&mut self) -> Option<&mut S> {
-        match self {
-            Self::Standard(data) => Some(data),
-            Self::Recovery(_) => None,
-        }
-    }
-
-    /// Edits or removes standard data in generated transactions, leaving recovery intact.
-    #[cfg(any(test, feature = "proptest-impl"))]
-    pub fn edit_standard(slot: &mut Option<Self>, edit: impl FnOnce(&mut Option<Box<S>>)) {
-        *slot = match slot.take() {
-            Some(Self::Standard(data)) => {
-                let mut data = Some(data);
-                edit(&mut data);
-                data.map(Self::Standard)
-            }
-            other => other,
-        };
     }
 
     /// Returns the recovery data only for variant 1.
@@ -79,7 +58,6 @@ impl<S: AttributedMemorySize, R: AttributedMemorySize> AttributedMemorySize for 
 
 /// A structurally checked closed-pool withdrawal. Its proof still needs verification.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(any(test, feature = "proptest-impl"), derive(serde::Serialize))]
 pub struct Withdrawal<N> {
     pub(super) anchor: [u8; 32],
     pub(crate) nullifiers: [N; 2],
@@ -95,13 +73,10 @@ impl<N> AttributedMemorySize for Withdrawal<N> {
 /// A structurally checked Ironwood JoinSplit. Keep the original encrypted output
 /// records and a read-only index of the pairs used by the two note trees.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(any(test, feature = "proptest-impl"), derive(serde::Serialize))]
 pub struct JoinSplit {
     pub(super) anchor: [u8; 32],
-    #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
     pub(super) signed: std::sync::Arc<super::recovery::SignedRecovery>,
     pub(crate) balance: Amount<NegativeAllowed>,
-    #[cfg_attr(any(test, feature = "proptest-impl"), serde(skip))]
     pub(super) pairs: Vec<(pallas::Base, ironwood::Nullifier)>,
 }
 

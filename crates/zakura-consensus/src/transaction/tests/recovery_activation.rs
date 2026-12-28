@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use zakura_chain::transaction::v7::PoolBundle;
 
 use chrono::{DateTime, Utc};
 use tower::{service_fn, ServiceExt};
@@ -97,8 +98,7 @@ fn orchard_v7_transaction() -> Transaction {
         orchard_shielded_data: orchard
             .orchard_shielded_data()
             .cloned()
-            .map(Box::new)
-            .map(zakura_chain::transaction::v7::PoolBundle::Standard),
+            .map(PoolBundle::new_standard),
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas::default(),

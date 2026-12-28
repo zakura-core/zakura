@@ -440,15 +440,9 @@ pub(crate) fn read<R: io::Read>(
         expiry_height,
         inputs,
         outputs,
-        sapling_shielded_data: sapling_shielded_data
-            .map(Box::new)
-            .map(super::PoolBundle::Standard),
-        orchard_shielded_data: orchard_shielded_data
-            .map(Box::new)
-            .map(super::PoolBundle::Standard),
-        ironwood_shielded_data: ironwood_shielded_data
-            .map(Box::new)
-            .map(super::PoolBundle::Standard),
+        sapling_shielded_data: sapling_shielded_data.map(super::PoolBundle::new_standard),
+        orchard_shielded_data: orchard_shielded_data.map(super::PoolBundle::new_standard),
+        ironwood_shielded_data: ironwood_shielded_data.map(super::PoolBundle::new_standard),
         v7_fields: Box::new(V7Fields {
             value_deltas: pool_deltas.unbundled,
             coinbase,

@@ -13,6 +13,9 @@
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
+#[cfg(any(test, feature = "proptest-impl"))]
+mod test_support;
+
 mod bundles;
 pub use bundles::{
     IronwoodBundle, JoinSplit, OrchardBundle, PoolBundle, SaplingBundle, Withdrawal,

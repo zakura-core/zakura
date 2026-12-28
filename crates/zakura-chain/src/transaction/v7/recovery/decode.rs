@@ -4,8 +4,7 @@ use super::super::{
     PoolBundle, V7Fields, ValueDeltas,
 };
 use super::{
-    IndexedPayment, IronwoodSpend, JoinSplit, OrchardKeySwitch, SaplingWithdrawal,
-    SignedRecoveryTransaction,
+    IndexedPayment, JoinSplit, OrchardKeySwitch, SaplingWithdrawal, SignedRecoveryTransaction,
 };
 use crate::{
     amount::{Amount, NegativeAllowed},
@@ -200,43 +199,24 @@ impl JoinSplit {
             .tx
             .ironwood_joinsplits()
             .ok_or(Parse("missing Ironwood JoinSplits"))?;
-        let sizes: Vec<_> = bundle
-            .joinsplits()
-            .iter()
-            .map(|js| js.nullifiers.len())
-            .collect();
-        let orchard_spends = signed
-            .tx
-            .orchard_key_switch()
-            .map_or(0, |s| s.spends().len());
-        let logical_actions = ironwood_joinsplit::logical_actions(&sizes, orchard_spends)
-            .ok_or(Parse("invalid JoinSplit sizes"))?;
-
-        let mut spends = Vec::with_capacity(sizes.iter().sum());
-        for js in bundle.joinsplits() {
-            // Restart at each JoinSplit. A 10-input switch has only two outputs.
-            for (index, nf) in js.nullifiers.iter().enumerate() {
-                let commitment = js
-                    .outputs
-                    .get(index)
-                    .map(|output| {
-                        pallas::Base::from_repr(output.cmx().to_bytes())
-                            .into_option()
-                            .ok_or(Parse("invalid recovery commitment"))
-                    })
-                    .transpose()?;
-                spends.push(IronwoodSpend {
-                    commitment,
-                    nullifier: ironwood::Nullifier::try_from(nf.to_bytes())?,
-                });
-            }
-        }
+        let nullifiers = bundle
+            .nullifiers()
+            .map(|nf| ironwood::Nullifier::try_from(nf.to_bytes()))
+            .collect::<Result<_, _>>()?;
+        let commitments = bundle
+            .outputs()
+            .map(|item| {
+                pallas::Base::from_repr(item.output.cmx().to_bytes())
+                    .into_option()
+                    .ok_or(Parse("invalid recovery commitment"))
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self(Arc::new(IndexedPayment {
             anchor: bundle.anchor(),
             balance,
             signed,
-            spends,
-            logical_actions,
+            nullifiers,
+            commitments,
         })))
     }
 }

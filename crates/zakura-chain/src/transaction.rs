@@ -1781,8 +1781,7 @@ impl Transaction {
             .chain(
                 self.ironwood_join_split()
                     .into_iter()
-                    .flat_map(v7::JoinSplit::outputs)
-                    .map(|(cm, _)| cm),
+                    .flat_map(v7::JoinSplit::commitments),
             )
     }
 

@@ -673,30 +673,28 @@ impl Wallet {
                 .expect("the wallet owns the notes, and their paths lead to the root of the node")
         });
         let ovk = new.to_ovk(Scope::Internal);
-        let (mut joinsplits, mut payloads) = (Vec::new(), Vec::new());
-        for witness in &witnesses {
-            let (joinsplit, output_payloads) =
+        let (joinsplits, witnesses): (Vec<_>, Vec<_>) = witnesses
+            .into_iter()
+            .map(|witness| {
                 JoinSplit::encrypt(witness, [(Some(&ovk), [0; 512]); 2], rng)
-                    .expect("the balance is an amount");
-            joinsplits.push(joinsplit);
-            payloads.extend(output_payloads);
-        }
-
-        let extra = KeyCommitmentExtra::for_key_switch(&joinsplits[0].nullifiers[0]);
+                    .expect("the outputs encrypt")
+            })
+            .unzip();
+        let extra = KeyCommitmentExtra::for_key_switch(&witnesses[0].nullifiers()[0]);
         let secrets = DeviceSecrets::derive(&self.key);
         let trapdoor = secrets.trapdoor_secret.trapdoor(&extra);
         let kind = Kind::KeySwitch {
             commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
             orchard: vec![spend],
         };
-        let effects = Effects::new(header(), fee, kind, joinsplits, payloads)
-            .expect("the transaction is balanced");
+        let effects =
+            Effects::new(header(), fee, kind, joinsplits).expect("the transaction is balanced");
         let sighash = effects.sighash();
         let approval = KeySwitchAuthKey::new()
             .and_then(|key| key.prove(&self.key, &extra, &trapdoor, &sighash))
             .expect("the statement is true");
         let validity = KeySwitchValidityKey::new().expect("the statement compiles");
-        let proofs = witnesses.each_ref().map(|witness| {
+        let proofs = witnesses.iter().map(|witness| {
             let proof = validity.prove(witness, &extra, &trapdoor, sighash);
             proof.expect("the statement is true")
         });
@@ -705,7 +703,7 @@ impl Wallet {
             .expect("the statement is true");
         let switch = effects.authorize(Authorization {
             anchor: anchor.to_bytes(),
-            proofs: proofs.to_vec(),
+            proofs: proofs.collect(),
             key_switch: Some(KeySwitchAuthorization {
                 proof: approval.as_bytes().to_vec(),
                 orchard: Some((orchard_tree.anchor().to_bytes(), vec![orchard])),
@@ -713,9 +711,7 @@ impl Wallet {
         });
         (
             switch.expect("every proof is there"),
-            witnesses
-                .each_ref()
-                .map(|witness| witness.output_notes()[0]),
+            std::array::from_fn(|i| witnesses[i].output_notes()[0]),
         )
     }
 
@@ -730,9 +726,9 @@ impl Wallet {
         let outputs = outputs.map(|value| (address, NoteValue::from_raw(value)));
         let witness = JoinSplitWitness::<2>::new(viewing_key, anchor, inputs, outputs, &mut *rng)
             .expect("the wallet owns the notes, and their paths lead to the root of the node");
-        let (joinsplit, payloads) = JoinSplit::encrypt(&witness, [(None, [0; 512]); 2], rng)
+        let (joinsplit, witness) = JoinSplit::encrypt(witness, [(None, [0; 512]); 2], rng)
             .expect("the balance is an amount");
-        let effects = Effects::new(header(), fee, Kind::Payment, vec![joinsplit], payloads)
+        let effects = Effects::new(header(), fee, Kind::Payment, vec![joinsplit])
             .expect("the transaction is balanced");
         let sighash = effects.sighash();
         let signature = BonsaiAuthorization {
@@ -778,10 +774,10 @@ impl Wallet {
             JoinSplitWitness::<10, 2>::new(old.clone(), anchor, inputs, outputs, &mut *rng)
                 .unwrap();
         let ovk = new.to_ovk(Scope::Internal);
-        let (joinsplit, payloads) =
-            JoinSplit::encrypt(&witness, [(Some(&ovk), [0; 512]); 2], rng).unwrap();
+        let (joinsplit, witness) =
+            JoinSplit::encrypt(witness, [(Some(&ovk), [0; 512]); 2], rng).unwrap();
 
-        let extra = KeyCommitmentExtra::for_key_switch(&joinsplit.nullifiers[0]);
+        let extra = KeyCommitmentExtra::for_key_switch(&witness.nullifiers()[0]);
         let trapdoor = DeviceSecrets::derive(&self.key)
             .trapdoor_secret
             .trapdoor(&extra);
@@ -789,7 +785,7 @@ impl Wallet {
             commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
             orchard: vec![],
         };
-        let effects = Effects::new(header(), fee, kind, vec![joinsplit], payloads).unwrap();
+        let effects = Effects::new(header(), fee, kind, vec![joinsplit]).unwrap();
         let sighash = effects.sighash();
         let approval = KeySwitchAuthKey::new()
             .unwrap()

@@ -12,12 +12,35 @@ use crate::{
 };
 use halo2::pasta::group::ff::PrimeField;
 use zcash_primitives::transaction::{
-    v7::Envelope as CommonEnvelope, Transaction as CommonTransaction,
+    v7::{recovery::Recovery as CommonRecovery, Envelope as CommonEnvelope},
+    Transaction as CommonTransaction,
 };
 
 fn common(bytes: &[u8]) -> CommonTransaction {
     let envelope = CommonEnvelope::read(bytes).unwrap();
     CommonTransaction::from_v7_envelope_with_recovery(envelope).unwrap()
+}
+
+#[test]
+fn signed_and_indexed_operations_agree_even_without_orchard_spends() {
+    for bytes in ALL {
+        let signed = common(bytes);
+        let tx = decode(bytes).unwrap();
+        let indexed = tx.checked_recovery().unwrap().unwrap();
+        match (signed.recovery().unwrap(), indexed.kind()) {
+            (CommonRecovery::SaplingWithdrawal { .. }, RecoveryKind::SaplingWithdrawal(_))
+            | (CommonRecovery::BonsaiPayment { .. }, RecoveryKind::BonsaiPayment(_)) => (),
+            (
+                CommonRecovery::KeySwitch { orchard, .. },
+                RecoveryKind::KeySwitch {
+                    orchard: source, ..
+                },
+            ) => {
+                assert_eq!(orchard.is_some(), source.is_some());
+            }
+            _ => panic!("the node changed the signed operation"),
+        }
+    }
 }
 
 #[test]

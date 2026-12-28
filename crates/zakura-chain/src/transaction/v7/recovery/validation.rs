@@ -2,7 +2,7 @@
 use super::super::{PoolBundle, RuleCheckError, V7Ref};
 use super::{decode::orchard_balance, OrchardKeySwitch, Recovery, RecoveryKind};
 use crate::{parameters::NetworkUpgrade, transaction::LockTime};
-use zcash_primitives::transaction::v7::ironwood_joinsplit;
+use zcash_primitives::transaction::v7::{ironwood_joinsplit, recovery::Recovery as CommonRecovery};
 
 /// Why a recovery transaction's public fields cannot represent its signed payment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -94,12 +94,11 @@ impl<'a> V7Ref<'a> {
     fn recovery_kind(&self) -> Result<RecoveryKind<'a>, RecoveryError> {
         let orchard = self.orchard_key_switch();
         if let Some(w) = self.sapling_withdrawal() {
-            let source = w
-                .signed
-                .tx
-                .sapling_withdrawal()
-                .ok_or(RecoveryError::MissingBundles)?
-                .statement();
+            let Some(CommonRecovery::SaplingWithdrawal { withdrawal, .. }) = w.signed.tx.recovery()
+            else {
+                return Err(RecoveryError::MissingBundles);
+            };
+            let source = withdrawal.statement();
             if self.join_split().is_some()
                 || orchard.is_some()
                 || w.nullifiers.map(<[u8; 32]>::from) != source.nullifiers
@@ -110,22 +109,29 @@ impl<'a> V7Ref<'a> {
             return Ok(RecoveryKind::SaplingWithdrawal(w));
         }
 
+        // The Ironwood index shares an immutable allocation with the signed transaction.
+        // Orchard spends can be replaced independently, so check them against the original.
         let ironwood = self.join_split().ok_or(RecoveryError::MissingJoinSplit)?;
-        let tx = &ironwood.signed().tx;
-        match (orchard, tx.orchard_key_switch()) {
-            (None, None) => (),
-            (Some(index), Some(bundle)) if index.matches(bundle) => (),
-            _ => return Err(RecoveryError::WithdrawalMismatch),
-        }
-        // The Ironwood balance, anchor and spends share an immutable allocation
-        // with the signed transaction. Only the other pools can be replaced.
-        let bundle = tx
-            .ironwood_joinsplits()
-            .ok_or(RecoveryError::MissingBundles)?;
-        if bundle.commitment().is_some() {
-            Ok(RecoveryKind::KeySwitch { ironwood, orchard })
-        } else {
-            Ok(RecoveryKind::BonsaiPayment(ironwood))
+        match ironwood
+            .signed()
+            .tx
+            .recovery()
+            .ok_or(RecoveryError::MissingBundles)?
+        {
+            CommonRecovery::KeySwitch {
+                orchard: source, ..
+            } => {
+                match (orchard, source) {
+                    (None, None) => (),
+                    (Some(index), Some(bundle)) if index.matches(bundle) => (),
+                    _ => return Err(RecoveryError::WithdrawalMismatch),
+                }
+                Ok(RecoveryKind::KeySwitch { ironwood, orchard })
+            }
+            CommonRecovery::BonsaiPayment { .. } if orchard.is_none() => {
+                Ok(RecoveryKind::BonsaiPayment(ironwood))
+            }
+            _ => Err(RecoveryError::WithdrawalMismatch),
         }
     }
 

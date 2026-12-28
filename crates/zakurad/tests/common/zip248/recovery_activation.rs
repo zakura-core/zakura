@@ -143,7 +143,7 @@ pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
         // and the lockbox disbursement. Recording it keeps proving parameters out of this test.
         //
         // To record it again, build that coinbase for height 1 of `recovering_regtest` and write
-        // it to `sapling_coinbase.txt` in hex. The withdrawal in `sapling-paid.bin` spends one of
+        // it to `sapling_coinbase.txt` in hex. The withdrawal in `sapling-paid.bin` spends both of
         // the two notes against the root of exactly this tree, so a coinbase with other notes
         // needs a new withdrawal too.
         let block = template_block_with_coinbase(&node.template().await?, &net, |tx| {
@@ -165,8 +165,8 @@ pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
         let (block, fees) = node.mine_with(&net, &[&withdrawal]).await?;
         assert_eq!(block.coinbase_height(), Some(ACTIVATION));
         assert_eq!(fees, 56_000);
-        assert_eq!(sapling_balance(&node).await?, 100_000);
-        assert_eq!(u64::from(withdrawal.pq_outputs()[0].value), 44_000);
+        assert_eq!(sapling_balance(&node).await?, 0);
+        assert_eq!(u64::from(withdrawal.pq_outputs()[0].value), 144_000);
 
         let RecoveryKind::SaplingWithdrawal(payment) =
             withdrawal.checked_recovery()?.unwrap().kind()
@@ -179,7 +179,7 @@ pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
         assert_eq!(trees["sapling"]["root"], hex::encode(payment.anchor()));
 
         // The withdrawal pays Common's single-key Bonsai test address with seed [8; 32].
-        let spend = super::shared::spend_first_pq_output(&withdrawal, 8)?;
+        let spend = super::shared::spend_first_pq_output(&withdrawal, 7)?;
         node.mine_with(&net, &[&spend]).await?;
         let recipient = super::Coin::of(&spend, 0)?.outpoint;
         assert!(!node.tx_out(recipient).await?.is_null());

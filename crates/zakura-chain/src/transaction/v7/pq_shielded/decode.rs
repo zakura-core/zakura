@@ -20,7 +20,7 @@ use crate::{
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::Arc;
 use zcash_primitives::transaction::{
-    v7::{orchard_key_switch, pq_shielded::Operation, BundleId, Envelope},
+    v7::{orchard_key_switch, pq_shielded::Operation, BundleData, BundleId, Envelope},
     Transaction as CommonTransaction,
 };
 use zcash_transparent::address::Script;
@@ -41,9 +41,7 @@ fn common_envelope(
     expiry_height: Height,
     maps: BundleMaps,
 ) -> Result<Envelope, SerializationError> {
-    use zcash_primitives::transaction::v7::{
-        BundleData, BundleType, BundleVariant, Header, ValuePoolDelta,
-    };
+    use zcash_primitives::transaction::v7::{BundleType, BundleVariant, Header, ValuePoolDelta};
     let id = |(kind, variant)| BundleId::new(BundleType::new(kind), BundleVariant::new(variant));
     let bundles = |map: Vec<RawBundle>| {
         map.into_iter()
@@ -76,15 +74,26 @@ fn common_envelope(
 }
 
 fn decode_signed(envelope: Envelope) -> Result<SignedPqShieldedTransaction, SerializationError> {
-    // Common parses each of these bundles into data of about its encoded size.
-    let bundle_bytes = envelope
-        .effect_bundles()
-        .iter()
-        .chain(envelope.auth_bundles())
-        .filter(|b| b.bundle != BundleId::TRANSPARENT)
-        .fold(0, |size: u64, b| {
-            size.saturating_add(vec_capacity_bytes(&b.data))
-        });
+    // Sapling keeps the original proof buffer. Common re-parses Ironwood and
+    // Orchard into private vectors. Charge twice the encoded length for their
+    // growth, regardless of the temporary envelope's capacity. Ironwood's
+    // fixed-size payloads leave room in that allowance for short buffers and
+    // list headers. Orchard has no such payloads, so allow one extra copy of
+    // its spend records for the proof list and short proofs.
+    let bundle_bytes = |bundles: &[BundleData], effects: bool| {
+        bundles.iter().fold(0u64, |size, b| {
+            let len = b.data.len() as u64;
+            let bytes = match b.bundle {
+                BundleId::TRANSPARENT => 0, // Counted on the parsed coins below.
+                BundleId::SAPLING_WITHDRAWAL => vec_capacity_bytes(&b.data),
+                BundleId::ORCHARD_KEY_SWITCH if effects => len.saturating_mul(3),
+                _ => len.saturating_mul(2),
+            };
+            size.saturating_add(bytes)
+        })
+    };
+    let bundle_bytes = bundle_bytes(envelope.effect_bundles(), true)
+        .saturating_add(bundle_bytes(envelope.auth_bundles(), false));
     let tx = CommonTransaction::from_v7_envelope_with_pq_shielded(envelope)
         .map_err(|_| Parse("invalid recovery transaction"))?;
     let payload_bytes = bundle_bytes.saturating_add(coin_bytes(&tx));

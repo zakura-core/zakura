@@ -141,20 +141,58 @@ fn a_payment_reports_the_memory_that_both_copies_of_its_coins_hold() {
         ([150, 150, 150, 0], &long_script[..]),
     ] {
         let bytes = with_coins_of(TWO, &coins(counts, script), 1_000);
-        let (tx, allocations) = zakura_test::allocations::measure(|| decode(&bytes).unwrap());
-        let held = (allocations.retained_bytes + std::mem::size_of::<Transaction>()) as u64;
-        let reported = tx.retained_memory_size_bytes();
-        let bound = Transaction::max_pq_shielded_retained_memory_size_bytes(bytes.len() as u64);
         let shape = format!("{counts:?} coins with {}-byte scripts", script.len());
-        assert!(
-            held <= reported,
-            "{shape}: holds {held}, reports {reported}"
-        );
-        assert!(
-            reported <= bound,
-            "{shape}: reports {reported}, bound {bound}"
-        );
+        check_retained_memory(&bytes, &shape);
     }
+}
+
+#[test]
+fn bounded_payment_decode_covers_signed_proofs() {
+    check_retained_memory(TWO, "2x2 payment");
+    check_retained_memory(FIVE, "5x5 payment");
+    check_retained_memory(MIXED, "mixed payment");
+    check_retained_memory(SWITCH, "Ironwood key switch");
+    check_retained_memory(ORCHARD, "Orchard key switch");
+}
+
+#[test]
+fn bounded_decode_covers_proof_buffers_before_verification() {
+    for len in [1, 4_096, 4_097, 65_537] {
+        let mut envelope = super::Envelope::parse(TWO);
+        let auth = &mut envelope.auths[0].2;
+        auth.truncate(32); // Keep the anchor and replace the single proof.
+        auth.extend(super::compact_size(len));
+        auth.resize(auth.len() + len as usize, 1);
+        check_retained_memory(&envelope.encode(), &format!("{len}-byte proof"));
+    }
+}
+
+fn check_retained_memory(bytes: &[u8], shape: &str) {
+    let (tx, allocations) = zakura_test::allocations::measure(|| decode(bytes).unwrap());
+    check_charge(bytes, shape, tx, allocations.retained_bytes);
+
+    // Relay knows the message length and allocates exact-size envelope buffers.
+    let (tx, allocations) = zakura_test::allocations::measure(|| {
+        let mut remaining = bytes;
+        let tx = Transaction::zcash_deserialize_bounded(&mut remaining).unwrap();
+        assert!(remaining.is_empty());
+        tx
+    });
+    check_charge(bytes, shape, tx, allocations.retained_bytes);
+}
+
+fn check_charge(bytes: &[u8], shape: &str, tx: Transaction, retained: usize) {
+    let held = (retained + std::mem::size_of::<Transaction>()) as u64;
+    let reported = tx.retained_memory_size_bytes();
+    let bound = Transaction::max_pq_shielded_retained_memory_size_bytes(bytes.len() as u64);
+    assert!(
+        held <= reported,
+        "{shape}: holds {held}, reports {reported}"
+    );
+    assert!(
+        reported <= bound,
+        "{shape}: reports {reported}, bound {bound}"
+    );
 }
 
 #[test]

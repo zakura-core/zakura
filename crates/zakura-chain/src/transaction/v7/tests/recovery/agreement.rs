@@ -225,8 +225,8 @@ fn payments_proved_for_the_replaced_bonsai_keys_no_longer_verify() {
     }
 }
 
-/// The three digests captured from Common's prover, cross-checked by hashing
-/// the maps and their component fields independently in wire order.
+/// Compare Common's transaction ID and authorization commitment with frozen
+/// values, then recompute the signing digest using that transaction ID.
 #[test]
 fn recovery_digest_known_answers() {
     for (bytes, id, auth, signing, fee) in [

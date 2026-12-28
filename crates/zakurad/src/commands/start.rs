@@ -1075,7 +1075,7 @@ impl StartCmd {
             node_tasks.track(&task);
         }
 
-        // Both block and mempool verification must start with all four keys ready.
+        // Both block and mempool verification must start with all six keys ready.
         if let Some(keys) = recovery_keys {
             keys.await
                 .map_err(|err| eyre!("recovery key initialization task failed: {err}"))?

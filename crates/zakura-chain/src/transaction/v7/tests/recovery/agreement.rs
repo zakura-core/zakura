@@ -144,13 +144,15 @@ fn a_bounded_reader_leaves_the_next_transaction_for_its_caller() {
 }
 
 #[test]
-fn retired_spending_key_transactions_and_the_old_bonsai_tag_are_rejected() {
+fn retired_spending_key_transactions_and_the_old_identifiers_are_rejected() {
     for bytes in [
         include_bytes!("../ironwood-joinsplit-2x2.bin").as_slice(),
         include_bytes!("../ironwood-joinsplit-5x5.bin").as_slice(),
         include_bytes!("../orchard-recovery.bin").as_slice(),
         include_bytes!("../sapling-recovery.bin").as_slice(),
         include_bytes!("../retired-bonsai-payment.bin").as_slice(),
+        // Signed when an Orchard key switch was bundle (3, 4).
+        include_bytes!("../retired-orchard-switch.bin").as_slice(),
     ] {
         assert!(decode(bytes).is_err());
         assert!(CommonTransaction::from_v7_envelope_with_recovery(
@@ -183,6 +185,23 @@ fn changing_the_bonsai_identifier_requires_new_proofs() {
         .unwrap());
 }
 
+/// Payments proved before Common replaced the Bonsai payment keys still parse,
+/// because the wire format did not change, but their proofs no longer verify.
+#[cfg(feature = "ironwood-joinsplit")]
+#[test]
+fn payments_proved_for_the_replaced_bonsai_keys_no_longer_verify() {
+    for bytes in [
+        include_bytes!("../retired-payment-2x2.bin").as_slice(),
+        include_bytes!("../retired-payment-5x5.bin").as_slice(),
+        include_bytes!("../retired-mixed-payment.bin").as_slice(),
+    ] {
+        let tx = decode(bytes).unwrap();
+        let recovery = tx.checked_recovery().unwrap().unwrap();
+        assert!(matches!(recovery.kind(), RecoveryKind::BonsaiPayment(_)));
+        assert!(!recovery.verify(None).unwrap());
+    }
+}
+
 /// The three digests captured from Common's prover, cross-checked by hashing
 /// the maps and their component fields independently in wire order.
 #[test]
@@ -190,23 +209,23 @@ fn recovery_digest_known_answers() {
     for (bytes, id, auth, signing, fee) in [
         (
             TWO,
-            "35c874f569da8ebae0e70cd91abed11dbf16f2690193aee8ca93113d412ae919",
-            "c9b9343c341564d6eedf65cc7cae5333c6e27e7dc54b2ca414e83da676fc74e4",
-            "14ece6652fa5ae27da598333acb9d08672d8c81f05b45e9c304dc342f48901be",
+            "6c6857e8f836cd4ab5a92db2c522013526a5cc9a3fd6aef47b33161e27f8ba3b",
+            "069622329738c6838cbbaea6a1944b10dd86677d4533d060a3298ce94f21502b",
+            "910cca50be5ac5097c1dba528131b84645a50ed473dd5de038d5879ca316008a",
             64000,
         ),
         (
             FIVE,
-            "8efa7b4d4c9ddcf491f3721b376167e83fc93b3f160d13d00371f868f0eb3504",
-            "1c3c72651947019452f95709f03df3b4eeca0f893f09e861cde547eaeb8f3563",
-            "e026c3829b256e08480e591f56a5924e16e2210cc040da3f4e23301d272dc88b",
+            "ca0e095d5000ed22e066546d15c67519a8e48b1c25737de096923cf9834f357c",
+            "6197b0856bd55c0249707e5d02d9eee3f7445d05baa6ce7a10ed6253970e36fb",
+            "faebe81b367c59099194a133da66299a4066bdab06df8f493e2f329b15795cd4",
             80000,
         ),
         (
             MIXED,
-            "631618731523b7141338ae2c122ea978606ea8b62698d6a593d0abc1b9798b58",
-            "d395bbd05c924dfe7304b77d610c029130854ccea79b42e63c77ea53d4480d2a",
-            "c0541399d60903961115c884b65ff9013a808022b946c6eaadc68711e1d96351",
+            "8b6314e9de2cffabf61b680e2eebd2e540f4aac8733fee18f87f8f91b1caf31d",
+            "1a3d05d9d44bbf58b01c6fcd71ba6f015e65f0d0739f7d9c485db6ff69d000cd",
+            "29def48aac6fc74203e80df4e305aa006c5f5219c57786a3bb3e1b6c3900d9ae",
             144000,
         ),
         (
@@ -218,9 +237,9 @@ fn recovery_digest_known_answers() {
         ),
         (
             ORCHARD,
-            "f73e635477a729f06ccde87b1ceda4de216a3562ba3d50632e8e4a2af334c70d",
-            "6d71622f452614b063afbf1dc068f0a712311e3c928c3a1e833de19fc3db978b",
-            "c04bd1f2151c4af7c307f78ca9b2545e22827621c119de469d73473fa801af57",
+            "614ded2c420ab1ed99a93cecfb040f951bf0361c1a2a8b2f5bb1b590c76d8dd0",
+            "ada968744440bcab2f4815140ea2f475a8689f904c3cec0cdd0c54a4bb41c9b3",
+            "aacc170fa6e1f62edf463c3193a49d8f78cd1f4205017c0159b0ddd58f9bdc84",
             800,
         ),
         (

@@ -28,7 +28,7 @@ pub enum BundleKind {
     Ironwood,
     /// Sapling withdrawal (variant 1).
     SaplingRecovery,
-    /// Orchard spends in a key switch (variant 4).
+    /// Orchard spends in a key switch (variant 1).
     OrchardKeySwitch,
     /// Ironwood JoinSplit (variant 1).
     IronwoodJoinSplit,
@@ -123,7 +123,7 @@ impl BundleKind {
             BundleKind::Orchard => (3, 0),
             BundleKind::Ironwood => (4, 0),
             BundleKind::SaplingRecovery => (2, 1),
-            BundleKind::OrchardKeySwitch => (3, 4),
+            BundleKind::OrchardKeySwitch => (3, 1),
             BundleKind::IronwoodJoinSplit => (4, 1),
             BundleKind::Fee => (5, 0),
             BundleKind::Nsm => (6, 0),

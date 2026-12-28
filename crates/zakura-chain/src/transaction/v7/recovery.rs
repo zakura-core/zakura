@@ -38,6 +38,11 @@ impl SaplingWithdrawal {
     }
 }
 
+/// The relay price of a Sapling withdrawal in ZIP 317 actions. Common charges
+/// the other recovery transactions one action per 500 bytes, rounded up from
+/// measured proofs. A withdrawal is about 69 kB and has no price in Common.
+const SAPLING_WITHDRAWAL_ACTIONS: u32 = 140;
+
 /// Even a one-byte proof can decode before verification. Allow for Common's
 /// inline transaction and the Sapling index in addition to the wire buffers.
 pub(in super::super) fn max_withdrawal_bytes(encoded_bytes: u64) -> u64 {
@@ -216,9 +221,15 @@ impl Transaction {
         view.checked_recovery()
     }
 
-    /// Common prices JoinSplits and any accompanying key switch proofs.
+    /// The relay price of a recovery transaction, which depends on its proofs
+    /// instead of its inputs and outputs. Common prices JoinSplits and any
+    /// accompanying key switch proofs.
     pub(crate) fn recovery_logical_actions(&self) -> Option<u32> {
-        Some(self.ironwood_join_split()?.0.logical_actions)
+        let view = V7Ref::of(self)?;
+        if view.sapling_withdrawal().is_some() {
+            return Some(SAPLING_WITHDRAWAL_ACTIONS);
+        }
+        Some(view.join_split()?.0.logical_actions)
     }
 }
 

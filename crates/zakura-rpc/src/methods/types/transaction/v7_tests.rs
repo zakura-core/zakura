@@ -441,7 +441,7 @@ fn recovery_deltas_identify_the_selected_variants() {
                 "../../../../../zakura-chain/src/transaction/v7/tests/orchard-switch.bin"
             )
             .as_slice(),
-            vec![(3, 4), (4, 1), (5, 0)],
+            vec![(3, 1), (4, 1), (5, 0)],
         ),
         (
             include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin")

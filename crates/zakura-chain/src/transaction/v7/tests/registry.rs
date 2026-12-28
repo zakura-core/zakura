@@ -29,7 +29,8 @@ fn registered_pairs_round_trip_in_type_order() {
         (5, 1),
         (4, 3),
         (4, 4),
-        (3, 1),
+        // The Orchard key switch identifier before Common moved it to (3, 1).
+        (3, 4),
         (3, 2),
         (u32::MAX, 0),
     ] {
@@ -41,7 +42,7 @@ fn registered_pairs_round_trip_in_type_order() {
 fn only_recovery_adds_shielded_variants() {
     assert_eq!(
         BundleKind::OTHER_VARIANTS.map(BundleKind::id),
-        [(2, 1), (3, 4), (4, 1)]
+        [(2, 1), (3, 1), (4, 1)]
     );
 }
 

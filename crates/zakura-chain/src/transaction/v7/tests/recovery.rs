@@ -68,8 +68,11 @@ fn signed_payments_round_trip_with_their_expiry_and_balances() {
 }
 
 #[test]
-fn joinsplit_fees_include_key_switch_and_orchard_proofs() {
+fn recovery_fees_follow_the_proofs_a_transaction_carries() {
     for (bytes, actions) in [
+        // A withdrawal has one PQ output and no JoinSplit, yet costs a full proof to check.
+        (SAPLING, 140),
+        (SAPLING_TWO, 140),
         (TWO, 160),
         (FIVE, 200),
         (MIXED, 360),

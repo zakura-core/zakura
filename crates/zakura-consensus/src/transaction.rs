@@ -637,8 +637,13 @@ where
                 }
             }
             zip248::check_bundles_and_deltas(&tx, nu)?;
-            if network.recovery_active(req.height()) && tx.has_standard_sapling_bundle() {
-                return Err(TransactionError::SaplingAfterRecoveryActivation);
+            if network.recovery_active(req.height()) {
+                if tx.has_standard_sapling_bundle() {
+                    return Err(TransactionError::SaplingAfterRecoveryActivation);
+                }
+                if tx.has_standard_ironwood_bundle() {
+                    return Err(TransactionError::IronwoodAfterRecoveryActivation);
+                }
             }
 
             // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.

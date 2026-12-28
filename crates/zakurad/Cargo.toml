@@ -160,7 +160,7 @@ zakura-checkpoints = [
 ]
 
 [dependencies]
-zakura-chain = { path = "../zakura-chain", version = "19.0.0" }
+zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["ironwood-joinsplit"] }
 zakura-consensus = { path = "../zakura-consensus", version = "23.0.0" }
 zakura-header-chain = { path = "../zakura-header-chain", version = "8.0.0" }
 zakura-jsonl-trace = { path = "../zakura-jsonl-trace", version = "1.2.0" }

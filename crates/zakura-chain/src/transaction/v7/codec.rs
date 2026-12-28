@@ -366,6 +366,8 @@ pub(crate) fn read<R: io::Read>(
         auths,
     };
     if recovery {
+        // Common's recovery reader also parses pairs this node does not register.
+        maps.check_registered()?;
         return super::recovery::decode(expiry_height, maps);
     }
     decode_standard(network_upgrade, expiry_height, maps)
@@ -376,6 +378,22 @@ pub(super) struct BundleMaps {
     pub(super) deltas: Vec<RawDelta>,
     pub(super) effects: Vec<RawBundle>,
     pub(super) auths: Vec<RawBundle>,
+}
+
+impl BundleMaps {
+    /// Checks that every entry is a registered pair in a map the registry permits it in.
+    fn check_registered(&self) -> Result<(), SerializationError> {
+        for delta in &self.deltas {
+            registered(delta.bundle, |r| r.value_pool_delta)?;
+        }
+        for effect in &self.effects {
+            registered(effect.bundle, |r| r.effecting)?;
+        }
+        for auth in &self.auths {
+            registered(auth.bundle, |r| r.authorizing)?;
+        }
+        Ok(())
+    }
 }
 
 fn decode_standard(

@@ -100,6 +100,7 @@ use zakura_chain::{
     block::{self, genesis::bundled_genesis_block},
     chain_tip::ChainTip,
     miner_mesh::{GatewayId, MinerMeshCommitment},
+    transaction::v7::Recovery,
 };
 use zakura_consensus::router::BackgroundTaskHandles;
 use zakura_jsonl_trace::{JsonlEventEmitter, JsonlTracer};
@@ -945,6 +946,12 @@ impl StartCmd {
             metrics::counter!("sync.block.payload.committed.bytes").increment(0);
         }
 
+        // Overlap key construction with opening the database, even before activation.
+        let recovery_keys = config.network.network.recovery_can_activate().then(|| {
+            info!("building Ironwood payment and recovery withdrawal verification keys");
+            tokio::task::spawn_blocking(Recovery::preload_verification_keys)
+        });
+
         info!("opening database, this may take a few minutes");
 
         let state_config = config.mirrored_state_config();
@@ -1066,6 +1073,13 @@ impl StartCmd {
         .await?
         {
             node_tasks.track(&task);
+        }
+
+        // Both block and mempool verification must start with all four keys ready.
+        if let Some(keys) = recovery_keys {
+            keys.await
+                .map_err(|err| eyre!("recovery key initialization task failed: {err}"))?
+                .map_err(|err| eyre!("failed to initialize recovery verification keys: {err}"))?;
         }
 
         // BPv1 takes the block verifier when it is built, before the network starts.

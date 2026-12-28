@@ -167,7 +167,8 @@ and 12th. The Orchard notes that it spends (3, 4) make no notes themselves.
 
 ## 4. When a tree stops growing
 
-The Ironwood tree grows with every Ironwood Action and every JoinSplit output.
+The Ironwood tree never ends. It grows with every Ironwood Action until those stop (section 4.2), and with
+every JoinSplit output.
 
 The Sapling and Orchard trees **end** at a height: the first block in which no ordinary transaction can use
 the pool any more. The recovery tree holds the notes of every block below that height and nothing after it,
@@ -254,7 +255,12 @@ value. So the recovery tree would also have to end at the closure height.
 Ordinary Sapling transactions end at the later of NU9 and the configured recovery
 height. If recovery is configured at 10 and NU9 at 20, the Orchard tree includes blocks through 9
 and the Sapling tree includes blocks through 19. Recovery payments first become eligible at 20.
-Ordinary Ironwood transactions remain available. A pool freeze still applies to every variant.
+
+Ordinary Ironwood transactions end at that same height, 20 in the example, because their proofs and
+signatures can be forged too. A forged Action would otherwise create notes that a JoinSplit can spend.
+From then on, only a JoinSplit can spend or create Ironwood notes. A coinbase can no longer pay an
+Ironwood address, so a miner address needs a transparent receiver. A pool freeze still applies to every
+variant.
 
 Regtest and private Testnets with their own network magic can set `recovery_activation_height`.
 Mainnet and public Testnet have no recovery height. The parameter is not a network upgrade of its own, so
@@ -689,9 +695,8 @@ The path of the leaf at position 9 in the trees with 13 leaves has these sibling
 - **Sprout.** [ZIP 2003](https://zips.z.cash/zip-2003) disabled Sprout spending at NU7 by prohibiting
   version 4 transactions. The funds were not burned, and the ZIP leaves later recovery open. The notes
   are fixed in the chain history, so a Sprout tree can be added later.
-- Ending ordinary Ironwood transactions, activating recovery on a public network or allowing a
-  recovery transaction to bypass an emergency freeze.
-
+- Activating recovery on a public network or allowing a recovery transaction to bypass an emergency
+  freeze.
 - Closing Sapling or Orchard to new notes earlier, while old notes stay spendable, as the draft ZIP on
   closure proposes.
 - Serving Merkle paths to wallets.

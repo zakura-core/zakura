@@ -271,6 +271,11 @@ pub enum TransactionError {
     )]
     SaplingAfterRecoveryActivation,
 
+    /// A transaction has ordinary Ironwood Actions, but post-quantum recovery is active at its
+    /// height.
+    #[error("transaction has Ironwood actions, but only JoinSplits can use Ironwood notes now")]
+    IronwoodAfterRecoveryActivation,
+
     /// A transaction is a recovery payment, but post-quantum recovery is not active at its height.
     #[error("transaction is a recovery payment, but recovery is not active at its height")]
     RecoveryNotActive,
@@ -634,6 +639,9 @@ impl TransactionError {
             Self::SaplingAfterRecoveryActivation => {
                 consensus("transaction.sapling_after_recovery_activation")
             }
+            Self::IronwoodAfterRecoveryActivation => {
+                consensus("transaction.ironwood_after_recovery_activation")
+            }
             Self::RecoveryNotActive => consensus("transaction.recovery_not_active"),
             Self::InvalidRecoveryPayment => consensus("transaction.invalid_recovery_payment"),
             Self::IncorrectFee => consensus("transaction.incorrect_fee"),
@@ -764,6 +772,7 @@ impl TransactionError {
             | DisabledAddToSaplingPool
             | OrchardAfterRecoveryActivation
             | SaplingAfterRecoveryActivation
+            | IronwoodAfterRecoveryActivation
             | RecoveryNotActive
             | InvalidRecoveryPayment
             | NotEnoughFlags

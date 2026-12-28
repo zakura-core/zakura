@@ -21,7 +21,8 @@ impl Network {
         }
     }
 
-    /// Recovery payments and ordinary Sapling closure require both the configured height and NU9.
+    /// Recovery payments, and the end of ordinary Sapling and Ironwood transactions, require both
+    /// the configured height and NU9.
     pub fn recovery_active(&self, height: Height) -> bool {
         self.recovery_activation_height()
             .is_some_and(|activation| height >= activation)

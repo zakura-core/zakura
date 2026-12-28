@@ -10,7 +10,7 @@ use crate::{
     amount::{Amount, NegativeAllowed},
     block::Height,
     ironwood,
-    memory::AttributedMemorySize,
+    memory::vec_capacity_bytes,
     orchard,
     parameters::NetworkUpgrade,
     sapling,
@@ -23,16 +23,17 @@ use zcash_primitives::transaction::{
     v7::{orchard_key_switch, pq_shielded::Operation, BundleId, Envelope},
     Transaction as CommonTransaction,
 };
+use zcash_transparent::address::Script;
 
 pub(in super::super) fn decode(
     expiry_height: Height,
     maps: BundleMaps,
 ) -> Result<Transaction, SerializationError> {
     let mut transparent = maps.transparent()?;
-    // The retained memory counts this list twice, so it must have no spare capacity.
+    // Decoding leaves spare capacity here, and a payment already keeps this list twice.
     transparent.pq_outputs.shrink_to_fit();
     let envelope = common_envelope(expiry_height, maps)?;
-    let signed = decode_signed(envelope, &transparent)?;
+    let signed = decode_signed(envelope)?;
     build_transaction(signed, transparent)
 }
 
@@ -74,22 +75,54 @@ fn common_envelope(
         .map_err(|_| Parse("invalid recovery envelope"))
 }
 
-fn decode_signed(
-    envelope: Envelope,
-    transparent: &TransparentBundle,
-) -> Result<SignedPqShieldedTransaction, SerializationError> {
-    // Common keeps its own parsed transparent bundle, which is as large as this crate's.
-    let payload_bytes = envelope
+fn decode_signed(envelope: Envelope) -> Result<SignedPqShieldedTransaction, SerializationError> {
+    // Common parses each of these bundles into data of about its encoded size.
+    let bundle_bytes = envelope
         .effect_bundles()
         .iter()
         .chain(envelope.auth_bundles())
         .filter(|b| b.bundle != BundleId::TRANSPARENT)
-        .fold(transparent.attributed_memory_size_bytes(), |size, b| {
-            size.saturating_add(crate::memory::vec_capacity_bytes(&b.data))
+        .fold(0, |size: u64, b| {
+            size.saturating_add(vec_capacity_bytes(&b.data))
         });
     let tx = CommonTransaction::from_v7_envelope_with_pq_shielded(envelope)
         .map_err(|_| Parse("invalid recovery transaction"))?;
+    let payload_bytes = bundle_bytes.saturating_add(coin_bytes(&tx));
     Ok(SignedPqShieldedTransaction { tx, payload_bytes })
+}
+
+/// Returns the heap bytes of the copy of the coins that Common's transaction `tx` keeps.
+///
+/// Each allocation counts at its capacity, measured on Common's own data. This crate's
+/// copy of the same coins is not a measure of it: Common keeps a script that is not empty
+/// in at least 8 bytes, and doubles the allocation of one longer than the 4,096 bytes it
+/// reads at a time.
+fn coin_bytes(tx: &CommonTransaction) -> u64 {
+    fn script(script: &Script) -> u64 {
+        vec_capacity_bytes(&script.0 .0)
+    }
+    // Common trims the PQ lists to their lengths, and exposes them only as slices.
+    fn list<T>(list: &[T]) -> u64 {
+        u64::try_from(std::mem::size_of_val(list)).unwrap_or(u64::MAX)
+    }
+    let legacy = tx.transparent_bundle().into_iter().flat_map(|bundle| {
+        let inputs = bundle.vin.iter().map(|input| script(input.script_sig()));
+        let outputs = bundle.vout.iter().map(|out| script(out.script_pubkey()));
+        [
+            vec_capacity_bytes(&bundle.vin),
+            vec_capacity_bytes(&bundle.vout),
+        ]
+        .into_iter()
+        .chain(inputs)
+        .chain(outputs)
+    });
+    let pq = tx.pq_parts().into_iter().flat_map(|pq| {
+        let inputs = pq.inputs().iter().map(|input| script(input.script_sig()));
+        [list(pq.inputs()), list(pq.outputs())]
+            .into_iter()
+            .chain(inputs)
+    });
+    legacy.chain(pq).fold(0, u64::saturating_add)
 }
 
 impl SignedPqShieldedTransaction {

@@ -127,7 +127,14 @@ pub fn select_mempool_transactions(
         });
     }
 
-    // A snapshot taken before recovery activated can still contain Orchard transactions.
+    // A snapshot taken before recovery activated can still contain ordinary
+    // transactions from a closed pool. Recovery transfers have no ordinary bundle.
+    if net.recovery_active(height) {
+        mempool_txs.retain(|tx| !tx.transaction.transaction().has_sapling_shielded_data());
+    } else {
+        // A reorg can move a snapshot of verified payments back before NU9 or recovery.
+        mempool_txs.retain(|tx| tx.transaction.transaction().recovery().is_none());
+    }
     if net.orchard_closed_by_recovery(height) {
         mempool_txs.retain(|tx| !tx.transaction.transaction().has_standard_orchard_bundle());
     }

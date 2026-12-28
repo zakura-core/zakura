@@ -50,7 +50,10 @@ fn ironwood_join_split_does_not_change_standard_activation() {
         zip248::activation(BundleKind::Ironwood),
         Some(NetworkUpgrade::Nu8)
     );
-    assert_eq!(zip248::activation(BundleKind::IronwoodJoinSplit), None);
+    assert_eq!(
+        zip248::activation(BundleKind::IronwoodJoinSplit),
+        Some(NetworkUpgrade::Nu9)
+    );
 }
 
 /// The height at which [`network`] activates NU8.
@@ -1383,32 +1386,5 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected_after_nu8() {
             })
             .await;
         assert_eq!(mempool.map(|response| response.tx_id()), expected, "{pool}");
-    }
-}
-
-#[test]
-fn decoding_a_recovery_bundle_does_not_activate_it() {
-    use zakura_chain::serialization::ZcashDeserialize;
-    for bytes in [
-        include_bytes!(
-            "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
-        )
-        .as_slice(),
-        include_bytes!(
-            "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
-        )
-        .as_slice(),
-        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin")
-            .as_slice(),
-        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin")
-            .as_slice(),
-    ] {
-        let tx = Transaction::zcash_deserialize(bytes).unwrap();
-        for upgrade in [NetworkUpgrade::Nu8, NetworkUpgrade::Nu9] {
-            assert!(matches!(
-                zip248::check_bundles_and_deltas(&tx, upgrade),
-                Err(TransactionError::V7BundleNotActive(_))
-            ));
-        }
     }
 }

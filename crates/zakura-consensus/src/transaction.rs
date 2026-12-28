@@ -620,13 +620,26 @@ where
             check::disabled_add_to_orchard_pool(&tx, req.height(), &network)?;
             // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
             check::disabled_add_to_sapling_pool(&tx, req.height(), &network)?;
-            // [Regtest only]: no Orchard Actions from the activation of post-quantum recovery.
+            // Orchard closes at the configured recovery height, even if NU9 activates later.
             check::no_orchard_actions_after_recovery_activation(&tx, req.height(), &network)?;
 
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
+            if tx.recovery().is_some() {
+                if nu != NetworkUpgrade::Nu9 {
+                    return Err(TransactionError::WrongConsensusBranchId);
+                }
+                // Refuse a payment before recovery activates here, ahead of the state lookups
+                // and the proofs.
+                if !network.recovery_active(req.height()) {
+                    return Err(TransactionError::RecoveryNotActive);
+                }
+            }
             zip248::check_bundles_and_deltas(&tx, nu)?;
+            if network.recovery_active(req.height()) && tx.has_sapling_shielded_data() {
+                return Err(TransactionError::SaplingAfterRecoveryActivation);
+            }
 
             // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
             //
@@ -717,6 +730,40 @@ where
                 (Some(spent_utxos), None)
             };
 
+            // Recovery has no transparent inputs or legacy authorization. Common
+            // checks both proofs over the exact effects after the usual prechecks.
+            if tx.recovery().is_some() {
+                let payment = tx.clone();
+                let height = req.height();
+                let network = network.clone();
+                run_transaction_work(true, move || {
+                    let recovery = payment.recovery().ok_or(TransactionError::InvalidRecoveryPayment)?;
+                    if recovery.verify(&network, height).map_err(TransactionError::RecoveryVerifierUnavailable)? {
+                        Ok(())
+                    } else {
+                        Err(TransactionError::InvalidRecoveryPayment)
+                    }
+                }).await?;
+                return Ok(match req {
+                    Request::Block { .. } => Response::Block {
+                        tx_id,
+                        miner_fee: Some(miner_fee_for_transaction(
+                            tx.as_ref(), &block_utxos.expect("block requests retain spent UTXOs"),
+                        )?),
+                        sigops: 0,
+                    },
+                    Request::Mempool { transaction, .. } => {
+                        let (fee, sigops, p2sh_sigops) =
+                            mempool_prechecks.expect("mempool requests run prechecks");
+                        Response::Mempool {
+                            transaction: VerifiedUnminedTx::new(
+                                transaction, fee, sigops, p2sh_sigops, spent_outputs,
+                            )?,
+                            spent_mempool_outpoints,
+                        }
+                    }
+                });
+            }
             let cached_ffi_transaction = {
                 let tx = tx.clone();
                 let network = network.clone();
@@ -1895,8 +1942,8 @@ fn miner_fee_for_transaction(
     tx: &Transaction,
     spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
 ) -> Result<Amount<NonNegative>, TransactionError> {
-    if let Some(fields) = tx.v7_fields() {
-        return (-fields.value_deltas.fee)
+    if let Some(fee) = tx.v7_fee_delta() {
+        return (-fee)
             .constrain()
             .map_err(|_| TransactionError::IncorrectFee);
     }

@@ -681,10 +681,18 @@ fn excludes_txs_in_frozen_pools() {
     );
 }
 
-/// Transaction selection leaves out the transactions with Orchard Actions once post-quantum recovery
-/// is active, and the ones that depend on them, and keeps the others.
 #[test]
 fn excludes_orchard_txs_after_recovery_activates() {
+    check_recovery_selection(false);
+}
+
+#[test]
+fn excludes_sapling_txs_after_nu9_recovery_activates() {
+    check_recovery_selection(true);
+}
+
+/// A stale snapshot can contain a closed-pool transaction and its descendants.
+fn check_recovery_selection(sapling: bool) {
     use zakura_chain::parameters::testnet;
 
     let _init_guard = zakura_test::init();
@@ -693,14 +701,24 @@ fn excludes_orchard_txs_after_recovery_activates() {
         .unmined_transactions_in_blocks(..)
         .filter(|tx| !tx.transaction.transaction().is_coinbase())
         .collect();
-    let uses_orchard = |tx: &&transaction::VerifiedUnminedTx| {
-        tx.transaction.transaction().has_standard_orchard_bundle()
+    let uses_pool = |tx: &&transaction::VerifiedUnminedTx| {
+        let tx = tx.transaction.transaction();
+        if sapling {
+            tx.has_sapling_shielded_data()
+                && !tx.has_orchard_shielded_data()
+                && tx.joinsplit_count() == 0
+        } else {
+            tx.has_orchard_shielded_data()
+        }
     };
-    let orchard_tx = unmined_txs
+    let pool_tx = unmined_txs
         .iter()
-        .find(uses_orchard)
-        .expect("the test blocks have an Orchard transaction");
-    let mut other_txs = unmined_txs.iter().filter(|tx| !uses_orchard(tx));
+        .find(uses_pool)
+        .expect("the test blocks have a transaction in the selected pool");
+    let mut other_txs = unmined_txs.iter().filter(|tx| {
+        let tx = tx.transaction.transaction();
+        !tx.has_shielded_data()
+    });
     let [independent_tx, child_tx, grandchild_tx] = std::array::from_fn(|_| {
         other_txs
             .next()
@@ -708,7 +726,7 @@ fn excludes_orchard_txs_after_recovery_activates() {
     });
 
     let mut mempool_tx_deps = TransactionDependencies::default();
-    for (parent, child) in [(orchard_tx, child_tx), (child_tx, grandchild_tx)] {
+    for (parent, child) in [(pool_tx, child_tx), (child_tx, grandchild_tx)] {
         mempool_tx_deps.add(
             child.transaction.id().mined_id(),
             vec![OutPoint::from_usize(parent.transaction.id().mined_id(), 0)],
@@ -723,7 +741,7 @@ fn excludes_orchard_txs_after_recovery_activates() {
         ids.sort();
         ids
     };
-    let all = [orchard_tx, independent_tx, child_tx, grandchild_tx];
+    let all = [pool_tx, independent_tx, child_tx, grandchild_tx];
     let select = |parameters| {
         let selected = select_mempool_transactions(
             &Network::new_configured_testnet(parameters),
@@ -731,7 +749,7 @@ fn excludes_orchard_txs_after_recovery_activates() {
             &MinerParams::from(MinerAddress::from(TransparentAddress::PublicKeyHash(
                 [0x7e; 20],
             ))),
-            None,
+            sapling.then(Amount::zero),
             all.map(Clone::clone).to_vec(),
             mempool_tx_deps.clone(),
             None,
@@ -742,14 +760,34 @@ fn excludes_orchard_txs_after_recovery_activates() {
     };
 
     let regtest = || {
-        testnet::Parameters::new_regtest(Default::default())
-            .expect("the default Regtest parameters are valid")
+        testnet::Parameters::new_regtest(
+            testnet::ConfiguredActivationHeights {
+                nu9: sapling.then_some(1),
+                ..Default::default()
+            }
+            .into(),
+        )
+        .expect("the default Regtest parameters are valid")
     };
     let activating_at = |activation| {
         regtest()
             .with_recovery_activation_height(activation)
             .expect("these are Regtest parameters")
     };
+    if sapling {
+        let before_nu9 = testnet::Parameters::new_regtest(
+            testnet::ConfiguredActivationHeights {
+                nu8: Some(1),
+                nu9: Some(height.0 + 1),
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap()
+        .with_recovery_activation_height(height)
+        .unwrap();
+        assert_eq!(select(before_nu9), ids(&all));
+    }
     assert_eq!(select(regtest()), ids(&all));
     assert_eq!(select(activating_at(Height(height.0 + 1))), ids(&all));
     assert_eq!(select(activating_at(height)), ids(&[independent_tx]));
@@ -757,4 +795,63 @@ fn excludes_orchard_txs_after_recovery_activates() {
         select(activating_at(Height(height.0 - 1))),
         ids(&[independent_tx])
     );
+}
+
+#[test]
+fn recovery_snapshot_waits_for_both_nu9_and_recovery() {
+    use zakura_chain::{
+        parameters::{testnet, ShieldedPoolFreezes},
+        shielded_pool::ShieldedPool::{Ironwood, Orchard, Sapling},
+    };
+    let _init_guard = zakura_test::init();
+    let cases = [
+        (include_bytes!("../../../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin").as_slice(), None),
+        (include_bytes!("../../../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin").as_slice(), Some(Sapling)),
+        (include_bytes!("../../../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin").as_slice(), Some(Orchard)),
+    ];
+    for (bytes, source) in cases {
+        let tx: transaction::Transaction = bytes.zcash_deserialize_into().unwrap();
+        let fee = transaction::zip317::conventional_fee(&tx);
+        let payment =
+            transaction::VerifiedUnminedTx::new(tx.into(), fee, 0, 0, Default::default()).unwrap();
+        let select = |nu9, recovery, freeze| {
+            let mut miner = MinerParams::from(MinerAddress::from(
+                TransparentAddress::PublicKeyHash([0x7e; 20]),
+            ));
+            if let Some(pool) = freeze {
+                miner.set_shielded_pool_freezes(
+                    ShieldedPoolFreezes::default().with_configured_height(pool, Height(100)),
+                );
+            }
+            let params = testnet::Parameters::new_regtest(
+                testnet::ConfiguredActivationHeights {
+                    nu8: Some(1),
+                    nu9: Some(nu9),
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .unwrap()
+            .with_recovery_activation_height(Height(recovery))
+            .unwrap();
+            select_mempool_transactions(
+                &Network::new_configured_testnet(params),
+                Height(100),
+                &miner,
+                Some(Amount::zero()),
+                vec![payment.clone()],
+                TransactionDependencies::default(),
+                None,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(select(101, 100, None), 0);
+        assert_eq!(select(100, 101, None), 0);
+        assert_eq!(select(100, 100, None), 1);
+        for pool in [Sapling, Orchard, Ironwood] {
+            let allowed = pool != Ironwood && source != Some(pool);
+            assert_eq!(select(99, 99, Some(pool)), usize::from(allowed));
+        }
+    }
 }

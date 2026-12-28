@@ -310,6 +310,8 @@ fn transparent_delta_matches_spent_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use zakura_chain::amount::MAX_MONEY;
     use zakura_chain::{
         block::Height,
         transaction::{v7::V7Fields, LockTime},
@@ -382,6 +384,132 @@ mod tests {
             Err(TransactionError::V7TransparentDeltaMismatch),
             "every PQ input needs its spent coin"
         );
+    }
+
+    fn legacy_output(value: u64) -> transparent::Output {
+        transparent::Output {
+            value: value.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[]),
+        }
+    }
+
+    // Keep the pre-Common calculation independent of the production iterators.
+    fn reference_delta(
+        spent: &[u64],
+        spent_pq: &[u64],
+        created: &[u64],
+        created_pq: &[u64],
+    ) -> i128 {
+        let total = |values: &[u64]| values.iter().copied().map(i128::from).sum::<i128>();
+        (total(spent) + total(spent_pq)) - (total(created) + total(created_pq))
+    }
+
+    fn coin_values() -> impl Strategy<Value = Vec<u64>> {
+        let max = u64::try_from(MAX_MONEY).unwrap();
+        proptest::collection::vec(prop_oneof![Just(0), Just(max), 0..=max / 8, 0..=max], 0..=4)
+    }
+
+    fn delta_transaction(
+        legacy_inputs: usize,
+        pq_inputs: usize,
+        created: &[u64],
+        created_pq: &[u64],
+        delta: i64,
+    ) -> Transaction {
+        let mut tx = pq_outputs_only(created_pq.iter().copied().map(pq_output).collect(), delta);
+        let Transaction::V7 {
+            inputs,
+            outputs,
+            v7_fields,
+            ..
+        } = &mut tx
+        else {
+            unreachable!()
+        };
+        let outpoint = |tag, i| {
+            transparent::OutPoint::from_usize(zakura_chain::transaction::Hash([tag; 32]), i)
+        };
+        *inputs = (0..legacy_inputs)
+            .map(|i| transparent::Input::PrevOut {
+                outpoint: outpoint(3, i),
+                unlock_script: transparent::Script::new(&[]),
+                sequence: 0,
+            })
+            .collect();
+        *outputs = created.iter().copied().map(legacy_output).collect();
+        v7_fields.pq_inputs = (0..pq_inputs)
+            .map(|i| transparent::PqInput {
+                outpoint: outpoint(2, i),
+                ..pq_input()
+            })
+            .collect();
+        tx
+    }
+
+    proptest! {
+        #[test]
+        fn transparent_delta_matches_previous_calculation(
+            spent in coin_values(),
+            spent_pq in coin_values(),
+            created in coin_values(),
+            created_pq in coin_values(),
+            arbitrary_delta in -MAX_MONEY..=MAX_MONEY,
+        ) {
+            let expected = reference_delta(&spent, &spent_pq, &created, &created_pq);
+            let coins: Vec<_> = spent.iter().copied().map(legacy_output).collect();
+            let pq_coins: Vec<_> = spent_pq.iter().copied().map(pq_output).collect();
+            for delta in [0, i128::from(arbitrary_delta), expected - 1, expected + 1, expected] {
+                // Totals can differ by more than a V7 delta can represent.
+                if delta.abs() > i128::from(MAX_MONEY) {
+                    continue;
+                }
+                let tx = delta_transaction(
+                    coins.len(), pq_coins.len(), &created, &created_pq, i64::try_from(delta).unwrap(),
+                );
+                let verdict = if delta == expected {
+                    Ok(())
+                } else {
+                    Err(TransactionError::V7TransparentDeltaMismatch)
+                };
+                prop_assert_eq!(check_spent_outputs(&tx, &coins, &pq_coins), verdict);
+            }
+        }
+
+        #[test]
+        fn transparent_delta_requires_one_coin_per_input(
+            value in 0..=u64::try_from(MAX_MONEY).unwrap(),
+        ) {
+            // The amounts balance even when one coin is missing or extra.
+            let coins = [legacy_output(value)];
+            let pq_coins = [pq_output(value)];
+            for (legacy, pq) in [(0, 1), (2, 1), (1, 0), (1, 2), (0, 2), (2, 0)] {
+                let tx = delta_transaction(legacy, pq, &[value], &[value], 0);
+                prop_assert_eq!(check_spent_outputs(&tx, &coins, &pq_coins),
+                    Err(TransactionError::V7TransparentDeltaMismatch));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+        #[test]
+        fn transparent_delta_matches_previous_calculation_above_u64(
+            value in 0..=u64::try_from(MAX_MONEY).unwrap(),
+        ) {
+            // A 64-bit sum would lose the entire repeated group on either side.
+            let large = vec![1u64 << 50; 1 << 14];
+            for (spent, created) in [(&large[..], &[][..]), (&[][..], &large[..]), (&large[..], &large[..])] {
+                let coins: Vec<_> = spent.iter().copied().map(legacy_output).collect();
+                let tx = delta_transaction(spent.len(), 1, &[], created, i64::try_from(value).unwrap());
+                let expected = reference_delta(spent, &[value], &[], created);
+                let verdict = if expected == i128::from(value) {
+                    Ok(())
+                } else {
+                    Err(TransactionError::V7TransparentDeltaMismatch)
+                };
+                prop_assert_eq!(check_spent_outputs(&tx, &coins, &[pq_output(value)]), verdict);
+            }
+        }
     }
 
     fn pq_input() -> transparent::PqInput {

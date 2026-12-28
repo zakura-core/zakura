@@ -553,6 +553,10 @@ impl Transaction {
     ///
     /// Returns None for pre-v5 transactions.
     ///
+    /// # Panics
+    ///
+    /// A modified recovery transaction must pass [`Self::checked_recovery`] first.
+    ///
     /// [ZIP-244]: https://zips.z.cash/zip-0244.
     pub fn auth_digest(&self) -> Option<AuthDigest> {
         match self {
@@ -571,6 +575,10 @@ impl Transaction {
     /// computations.
     ///
     /// Returns `None` for the auth digest of pre-v5 transactions.
+    ///
+    /// # Panics
+    ///
+    /// A modified recovery transaction must pass [`Self::checked_recovery`] first.
     pub fn txid_and_auth_digest(&self) -> (Hash, Option<AuthDigest>) {
         match self {
             Transaction::V1 { .. }
@@ -611,7 +619,7 @@ impl Transaction {
     ///
     /// See [`Self::has_transparent_or_shielded_inputs`] for details.
     pub fn has_shielded_inputs(&self) -> bool {
-        self.recovery().is_some()
+        self.ironwood_join_split().is_some()
             || self.joinsplit_count() > 0
             || self.sapling_spends_per_anchor().count() > 0
             || (self.orchard_actions().count() > 0
@@ -630,7 +638,7 @@ impl Transaction {
     ///
     /// See [`Self::has_transparent_or_shielded_outputs`] for details.
     pub fn has_shielded_outputs(&self) -> bool {
-        self.recovery().is_some()
+        self.ironwood_join_split().is_some()
             || self.joinsplit_count() > 0
             || self.sapling_outputs().count() > 0
             || (self.orchard_actions().count() > 0
@@ -1030,7 +1038,7 @@ impl Transaction {
         let Some(view) = v7::V7Ref::of(self) else {
             return Ok(());
         };
-        if view.has_recovery() {
+        if view.contains_recovery_bundles() {
             if nu != NetworkUpgrade::Nu9 {
                 return Err(v7::RuleCheckError::Unrepresentable(
                     crate::Error::Conversion("recovery requires NU9".into()),
@@ -1547,8 +1555,8 @@ impl Transaction {
         self.map_sapling_outputs(|output| &output.cm_u)
     }
 
-    /// Returns `true` if the transaction has any Sapling shielded data.
-    pub fn has_sapling_shielded_data(&self) -> bool {
+    /// Whether ordinary Sapling transfers are present. Withdrawals are excluded.
+    pub fn has_standard_sapling_bundle(&self) -> bool {
         match self {
             Transaction::V1 { .. } | Transaction::V2 { .. } | Transaction::V3 { .. } => false,
             Transaction::V4 {
@@ -1604,11 +1612,11 @@ impl Transaction {
     }
 
     fn orchard_withdrawal(&self) -> Option<&v7::Withdrawal<orchard::Nullifier>> {
-        v7::V7Ref::of(self)?.orchard_withdrawal
+        v7::V7Ref::of(self)?.orchard_withdrawal()
     }
 
     pub(crate) fn ironwood_join_split(&self) -> Option<&v7::JoinSplit> {
-        v7::V7Ref::of(self)?.join_split
+        v7::V7Ref::of(self)?.join_split()
     }
 
     // orchard
@@ -1691,9 +1699,8 @@ impl Transaction {
             .map(|orchard_shielded_data| orchard_shielded_data.flags)
     }
 
-    /// Return if the transaction has any Orchard shielded data,
-    /// regardless of version.
-    pub fn has_orchard_shielded_data(&self) -> bool {
+    /// Whether ordinary Orchard actions are present. Recovery bundles are excluded.
+    pub fn has_standard_orchard_bundle(&self) -> bool {
         self.orchard_shielded_data().is_some()
     }
 
@@ -1739,7 +1746,8 @@ impl Transaction {
             .chain(
                 self.ironwood_join_split()
                     .into_iter()
-                    .flat_map(v7::JoinSplit::nullifiers),
+                    .flat_map(v7::JoinSplit::pairs)
+                    .map(|pair| &pair.nullifier),
             )
     }
 
@@ -1753,7 +1761,7 @@ impl Transaction {
                 self.ironwood_join_split()
                     .into_iter()
                     .flat_map(v7::JoinSplit::pairs)
-                    .map(|(cmx, _)| cmx),
+                    .filter_map(|pair| pair.commitment.as_ref()),
             )
     }
 
@@ -1764,9 +1772,8 @@ impl Transaction {
             .map(|ironwood_shielded_data| ironwood_shielded_data.flags)
     }
 
-    /// Return if the transaction has any Ironwood shielded data,
-    /// regardless of version.
-    pub fn has_ironwood_shielded_data(&self) -> bool {
+    /// Whether ordinary Ironwood actions are present. Recovery bundles are excluded.
+    pub fn has_standard_ironwood_bundle(&self) -> bool {
         self.ironwood_shielded_data().is_some()
     }
 
@@ -2024,9 +2031,9 @@ impl Transaction {
     pub fn sapling_value_balance(&self) -> ValueBalance<NegativeAllowed> {
         let sapling_value_balance = match self {
             Transaction::V7 {
-                sapling_shielded_data: Some(v7::PoolBundle::Recovery(r)),
+                sapling_shielded_data: Some(bundle),
                 ..
-            } => r.balance,
+            } => bundle.value_balance(),
             Transaction::V4 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
@@ -2037,10 +2044,6 @@ impl Transaction {
             } => sapling_shielded_data.value_balance,
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
-                ..
-            }
-            | Transaction::V7 {
-                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => sapling_shielded_data.value_balance,
 
@@ -2156,15 +2159,17 @@ impl Transaction {
     ///
     /// <https://zebra.zfnd.org/dev/rfcs/0012-value-pools.html#definitions>
     pub fn orchard_value_balance(&self) -> ValueBalance<NegativeAllowed> {
-        if let Some(r) = self.orchard_withdrawal() {
-            return ValueBalance::from_orchard_amount(r.balance);
-        }
-        let orchard_value_balance = self
-            .orchard_shielded_data()
-            .map(|shielded_data| shielded_data.value_balance)
-            .unwrap_or_else(Amount::zero);
-
-        ValueBalance::from_orchard_amount(orchard_value_balance)
+        let balance = match self {
+            Transaction::V7 {
+                orchard_shielded_data: Some(bundle),
+                ..
+            } => bundle.value_balance(),
+            _ => self
+                .orchard_shielded_data()
+                .map(|data| data.value_balance)
+                .unwrap_or_default(),
+        };
+        ValueBalance::from_orchard_amount(balance)
     }
 
     /// Return the Ironwood value balance, the change in the transaction value
@@ -2172,15 +2177,17 @@ impl Transaction {
     ///
     /// Returns the `valueBalanceIronwood` field in this transaction.
     pub fn ironwood_value_balance(&self) -> ValueBalance<NegativeAllowed> {
-        if let Some(r) = self.ironwood_join_split() {
-            return ValueBalance::from_ironwood_amount(r.balance);
-        }
-        let ironwood_value_balance = self
-            .ironwood_shielded_data()
-            .map(|shielded_data| shielded_data.value_balance)
-            .unwrap_or_else(Amount::zero);
-
-        ValueBalance::from_ironwood_amount(ironwood_value_balance)
+        let balance = match self {
+            Transaction::V7 {
+                ironwood_shielded_data: Some(bundle),
+                ..
+            } => bundle.value_balance(),
+            _ => self
+                .ironwood_shielded_data()
+                .map(|data| data.value_balance)
+                .unwrap_or_default(),
+        };
+        ValueBalance::from_ironwood_amount(balance)
     }
 
     /// Returns the value balances for this transaction using the provided transparent outputs.
@@ -2347,9 +2354,9 @@ impl Transaction {
             };
         }
         match pool {
-            Sapling => self.has_sapling_shielded_data(),
-            Orchard => self.has_orchard_shielded_data(),
-            Ironwood => self.has_ironwood_shielded_data(),
+            Sapling => self.has_standard_sapling_bundle(),
+            Orchard => self.has_standard_orchard_bundle(),
+            Ironwood => self.has_standard_ironwood_bundle(),
         }
     }
 
@@ -2379,7 +2386,7 @@ impl Transaction {
     /// - A standard V7 transaction requires NU8 or later.
     /// - A recovery envelope fixes its consensus branch and cannot be updated.
     pub fn update_network_upgrade(&mut self, nu: NetworkUpgrade) -> Result<(), &str> {
-        if self.recovery().is_some() {
+        if self.ironwood_join_split().is_some() {
             return Err("A recovery envelope fixes its consensus branch.");
         }
         match self {

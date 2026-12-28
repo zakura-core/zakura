@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use zakura_chain::transaction::v7::PoolBundle;
 
 use chrono::{DateTime, Utc};
 use tower::{service_fn, ServiceExt};
@@ -57,8 +58,8 @@ fn transaction(kind: impl Fn(&Transaction) -> bool) -> Transaction {
 /// Returns a transaction for the block at [`ACTIVATION`] with only Orchard Actions, and these flags.
 fn orchard_transaction(flags: Flags) -> Transaction {
     let mut tx = transaction(|tx| {
-        tx.has_orchard_shielded_data()
-            && !tx.has_sapling_shielded_data()
+        tx.has_standard_orchard_bundle()
+            && !tx.has_standard_sapling_bundle()
             && !tx.has_transparent_inputs()
     });
     *tx.expiry_height_mut() = ACTIVATION;
@@ -97,8 +98,7 @@ fn orchard_v7_transaction() -> Transaction {
         orchard_shielded_data: orchard
             .orchard_shielded_data()
             .cloned()
-            .map(Box::new)
-            .map(zakura_chain::transaction::v7::PoolBundle::Standard),
+            .map(PoolBundle::new_standard),
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas::default(),
@@ -149,7 +149,7 @@ fn recovery_activation_only_rejects_orchard_actions() {
             transaction(|tx| {
                 tx.sapling_spends_per_anchor().next().is_some()
                     && tx.sapling_outputs().next().is_some()
-                    && !tx.has_orchard_shielded_data()
+                    && !tx.has_standard_orchard_bundle()
             }),
             false,
         ),
@@ -632,8 +632,8 @@ fn verifier_closes_sapling_when_recovery_is_active() {
 
     let mut tx = transaction(|tx| {
         tx.version() == 5
-            && tx.has_sapling_shielded_data()
-            && !tx.has_orchard_shielded_data()
+            && tx.has_standard_sapling_bundle()
+            && !tx.has_standard_orchard_bundle()
             && !tx.has_transparent_inputs()
     });
     *tx.expiry_height_mut() = ACTIVATION;

@@ -17,32 +17,33 @@ use zcash_primitives::transaction::{
 use zcash_protocol::value::Zatoshis;
 
 use super::{
-    bundles::Pair,
-    recovery::{self, SignedRecovery},
-    verification_key::VerificationKey,
-    JoinSplit, PoolBundle, Transaction, Withdrawal,
+    super::{verification_key::VerificationKey, BundleKind, PoolBundle, V7Ref, Withdrawal},
+    decode::{index_pair, v7_transaction},
+    IndexedPayment, IronwoodPair, JoinSplit, Recovery, RecoveryError, RecoverySource,
+    SignedRecoveryTransaction,
 };
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::Height,
     orchard,
     serialization::SerializationError::{self, Parse},
+    transaction::Transaction,
 };
 
 /// What the outer V7 fields repeat from the signed transaction.
-pub(super) struct Outer {
-    pub(super) expiry_height: Height,
+struct Outer {
+    expiry_height: Height,
     /// The fee's value pool delta, which is negative.
-    pub(super) fee: Amount<NegativeAllowed>,
+    fee: Amount<NegativeAllowed>,
     /// The Orchard notes that a key switch spends, if any.
-    pub(super) orchard: Option<Withdrawal<orchard::Nullifier>>,
+    orchard: Option<Withdrawal<orchard::Nullifier>>,
     /// The value that leaves the Ironwood pool.
-    pub(super) ironwood: Amount<NegativeAllowed>,
+    ironwood: Amount<NegativeAllowed>,
 }
 
 impl Outer {
     /// Reads these fields from `tx`.
-    pub(super) fn of(tx: &CommonTransaction) -> Result<Self, SerializationError> {
+    fn of(tx: &CommonTransaction) -> Result<Self, SerializationError> {
         let fields = tx.v7_fields().ok_or(Parse("missing V7 fields"))?;
         let fee = Amount::<NegativeAllowed>::try_from(i64::from(fields.value_deltas.fee))?;
         let orchard = tx
@@ -57,6 +58,7 @@ impl Outer {
                     .sum::<Option<Zatoshis>>()
                     .ok_or(Parse("Orchard value out of range"))?;
                 Ok::<_, SerializationError>(Withdrawal {
+                    bundle: BundleKind::OrchardKeySwitch,
                     anchor: bundle.anchor(),
                     nullifiers,
                     balance: u64::from(balance).try_into()?,
@@ -74,27 +76,26 @@ impl Outer {
     }
 }
 
-/// The JoinSplits of `tx`, which the callers in this module and [`recovery`] know it has.
+/// The JoinSplits of `tx`, which the callers know it has.
 fn joinsplits(tx: &CommonTransaction) -> &BonsaiJoinSplits {
     tx.bonsai_joinsplits()
         .expect("only transactions with these JoinSplits get here")
 }
 
-/// Wraps a key switch or a payment with a Bonsai signature. `heap_bytes` is the memory that
-/// its signed data takes.
-pub(super) fn decode(
-    tx: CommonTransaction,
-    heap_bytes: u64,
+/// Wraps a key switch or a payment with a Bonsai signature.
+pub(super) fn build_transaction(
+    signed: SignedRecoveryTransaction,
 ) -> Result<Transaction, SerializationError> {
-    logical_actions(&tx).ok_or(Parse("too many JoinSplits"))?;
-    let outer = Outer::of(&tx)?;
-    let ironwood = JoinSplit {
-        anchor: joinsplits(&tx).anchor(),
+    let tx = &signed.tx;
+    logical_actions(tx).ok_or(Parse("too many JoinSplits"))?;
+    let outer = Outer::of(tx)?;
+    let ironwood = JoinSplit(Arc::new(IndexedPayment {
+        anchor: joinsplits(tx).anchor(),
         balance: outer.ironwood,
-        pairs: pairs(&tx)?,
-        signed: Arc::new(SignedRecovery { tx, heap_bytes }),
-    };
-    Ok(recovery::transaction(
+        pairs: pairs(tx)?,
+        signed,
+    }));
+    Ok(v7_transaction(
         outer.expiry_height,
         outer.fee,
         None,
@@ -105,16 +106,40 @@ pub(super) fn decode(
 
 /// Indexes each input and the output at its position in the same JoinSplit, whose `rho` is
 /// that input's nullifier.
-fn pairs(tx: &CommonTransaction) -> Result<Vec<Pair>, SerializationError> {
+fn pairs(tx: &CommonTransaction) -> Result<Vec<IronwoodPair>, SerializationError> {
     (joinsplits(tx).joinsplits().iter())
         .flat_map(|joinsplit| {
             let mut outputs = joinsplit.outputs.iter();
             (joinsplit.nullifiers.iter()).map(move |nullifier| {
                 let output = outputs.next().map(|output| output.cmx().to_bytes());
-                recovery::index_pair(nullifier.to_bytes(), output)
+                index_pair(nullifier.to_bytes(), output)
             })
         })
         .collect()
+}
+
+/// Checks the outer V7 fields against the transaction that `ironwood` holds.
+pub(super) fn checked<'a>(
+    view: &V7Ref<'a>,
+    ironwood: &'a JoinSplit,
+) -> Result<Recovery<'a>, RecoveryError> {
+    let outer =
+        Outer::of(&ironwood.signed().tx).map_err(|_| RecoveryError::SignedFieldsMismatch)?;
+    let orchard = view.orchard_withdrawal();
+    if view.sapling_withdrawal().is_some() || orchard != outer.orchard.as_ref() {
+        return Err(RecoveryError::WithdrawalMismatch);
+    }
+    if view.expiry_height != outer.expiry_height
+        || view.fields.value_deltas.fee != outer.fee
+        || ironwood.balance() != outer.ironwood
+    {
+        return Err(RecoveryError::SignedFieldsMismatch);
+    }
+    let source = orchard.map(|withdrawal| RecoverySource::Orchard {
+        anchor: withdrawal.anchor,
+        nullifiers: &withdrawal.nullifiers,
+    });
+    Ok(Recovery { ironwood, source })
 }
 
 /// The relay cost, or `None` if it overflows.
@@ -155,50 +180,4 @@ pub(super) fn verify(tx: &CommonTransaction) -> Result<bool, String> {
         }
     };
     Ok(tx.verify_recovery(keys))
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        serialization::{ZcashDeserializeInto, ZcashSerialize},
-        transaction::Transaction,
-    };
-
-    /// The node reads what the wallet side of `zakurad/tests/recovery_proof.rs` made.
-    #[test]
-    fn effects_cover_every_joinsplit() {
-        // The key switch has two JoinSplits with 10 inputs and 2 outputs, and an Orchard spend.
-        for (bytes, orchard, ironwood, outputs_from, actions) in [
-            (
-                include_bytes!("tests/key-switch.bin").as_slice(),
-                10,
-                20,
-                vec![0, 1, 10, 11],
-                650,
-            ),
-            (
-                include_bytes!("tests/bonsai-payment.bin").as_slice(),
-                0,
-                2,
-                vec![0, 1],
-                160,
-            ),
-        ] {
-            let tx: Transaction = bytes.zcash_deserialize_into().unwrap();
-            assert_eq!(tx.zcash_serialize_to_vec().unwrap(), bytes);
-            assert_eq!(tx.orchard_nullifiers().count(), orchard);
-            let nullifiers: Vec<_> = tx.ironwood_nullifiers().collect();
-            assert_eq!(nullifiers.len(), ironwood);
-            assert_eq!(tx.ironwood_note_commitments().count(), outputs_from.len());
-            let recovery = tx.recovery().unwrap();
-            let rhos = tx
-                .ironwood_join_split()
-                .unwrap()
-                .pairs()
-                .map(|(_, rho)| rho);
-            assert!(rhos.eq(outputs_from.iter().map(|&index| nullifiers[index])));
-            assert_eq!(recovery.logical_actions(), actions);
-            assert_eq!(recovery.source().is_some(), orchard > 0);
-        }
-    }
 }

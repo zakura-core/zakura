@@ -114,6 +114,9 @@ pub struct HistoricalTreeUnavailable {
 #[derive(Clone, Debug, Error, PartialEq)]
 #[non_exhaustive]
 pub enum RecoverySpendError {
+    /// The signed payment and the outer transaction disagree.
+    #[error("invalid recovery payment")]
+    InvalidPayment,
     /// Finalization overtook the chain used for this check. Retry with a fresh chain.
     #[error("the chain changed while checking the recovery spend")]
     ChainChanged,
@@ -157,7 +160,8 @@ impl RecoverySpendError {
     pub fn is_rejection(&self) -> bool {
         match self {
             Self::ChainChanged | Self::TreeUnavailable { .. } => false,
-            Self::NotActive
+            Self::InvalidPayment
+            | Self::NotActive
             | Self::UnknownAnchor { .. }
             | Self::RepeatedNullifier
             | Self::AlreadySpent(_) => true,

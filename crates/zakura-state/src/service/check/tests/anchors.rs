@@ -223,7 +223,7 @@ fn check_sapling_anchors() {
     block_419201
         .transactions
         .into_iter()
-        .filter(|tx| tx.has_sapling_shielded_data())
+        .filter(|tx| tx.has_standard_sapling_bundle())
         .for_each(|tx| {
             let sapling_shielded_data = match tx.deref() {
                 Transaction::V4 {
@@ -269,7 +269,7 @@ fn check_sapling_anchors() {
     block_419202
         .transactions
         .into_iter()
-        .filter(|tx| tx.has_sapling_shielded_data())
+        .filter(|tx| tx.has_standard_sapling_bundle())
         .for_each(|tx| {
             let sapling_shielded_data = match tx.deref() {
                 Transaction::V4 {

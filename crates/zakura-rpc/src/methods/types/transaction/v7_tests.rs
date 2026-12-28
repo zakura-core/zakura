@@ -7,6 +7,7 @@ use proptest::{
     strategy::{Strategy, ValueTree},
     test_runner::TestRunner,
 };
+use zakura_chain::transaction::v7::PoolBundle;
 use zakura_chain::{
     at_least_one,
     block::Height,
@@ -50,9 +51,7 @@ fn v7(
         outputs,
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: ironwood_shielded_data
-            .map(Box::new)
-            .map(zakura_chain::transaction::v7::PoolBundle::Standard),
+        ironwood_shielded_data: ironwood_shielded_data.map(PoolBundle::new_standard),
         v7_fields: Box::new(v7_fields),
     })
 }

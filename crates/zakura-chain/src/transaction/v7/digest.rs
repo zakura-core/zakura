@@ -151,7 +151,7 @@ impl V7Ref<'_> {
                 }),
             ));
         }
-        if let Some(sapling) = self.sapling {
+        if let Some(sapling) = self.sapling.and_then(super::PoolBundle::standard) {
             // T.3.2: the ZIP 229 spends and outputs digests, without the value balance.
             let mut h = hasher(SAPLING_EFFECTS_PERSONALIZATION);
             h.update(zip244::hash_sapling_spends(sapling, Zip244Version::V6).as_bytes());
@@ -179,7 +179,7 @@ impl V7Ref<'_> {
                 }),
             ));
         }
-        if let Some(sapling) = self.sapling {
+        if let Some(sapling) = self.sapling.and_then(super::PoolBundle::standard) {
             // A.1.2 hashes the authorizing data as it is encoded.
             digests.push((
                 BundleKind::Sapling,

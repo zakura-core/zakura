@@ -3747,7 +3747,7 @@ async fn v4_with_joinsplit_is_rejected_for_modification(
     let (height, mut transaction) = test_transactions(&network)
         .rev()
         .filter(|(_, tx)| {
-            !tx.is_coinbase() && tx.inputs().is_empty() && !tx.has_sapling_shielded_data()
+            !tx.is_coinbase() && tx.inputs().is_empty() && !tx.has_standard_sapling_bundle()
         })
         .find(|(_, tx)| tx.sprout_groth16_joinsplits().next().is_some())
         .expect("There should be a tx with Groth16 JoinSplits.");
@@ -7180,7 +7180,7 @@ fn cacheable_mainnet_orchard_transaction() -> Transaction {
         .find(|tx| {
             tx.orchard_shielded_data().is_some()
                 && tx.inputs().is_empty()
-                && !tx.has_sapling_shielded_data()
+                && !tx.has_standard_sapling_bundle()
                 && tx
                     .value_balance(&HashMap::new())
                     .ok()

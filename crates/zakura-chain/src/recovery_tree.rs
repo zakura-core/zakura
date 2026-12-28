@@ -142,7 +142,7 @@ pub struct RecoveryLeaves {
     pub sapling: Vec<<Sapling as RecoveryPool>::Leaf>,
     /// Orchard actions in transaction order.
     pub orchard: Vec<<Orchard as RecoveryPool>::Leaf>,
-    /// Ironwood actions in transaction order.
+    /// Ironwood actions or JoinSplit pairs in transaction order.
     pub ironwood: Vec<<Ironwood as RecoveryPool>::Leaf>,
 }
 
@@ -216,9 +216,10 @@ impl RecoveryPool for Ironwood {
                 transaction
                     .ironwood_join_split()
                     .into_iter()
-                    .flat_map(|r| r.pairs()),
+                    .flat_map(|join_split| join_split.pairs())
+                    .filter_map(|pair| Some((pair.commitment.as_ref()?, &pair.nullifier))),
             )
-            .map(|(cmx, nf)| Self::leaf_bytes(&cmx.to_repr(), &(*nf).into()))
+            .map(|(cm, nf)| Self::leaf_bytes(&cm.to_repr(), &(*nf).into()))
     }
 }
 

@@ -55,8 +55,8 @@ fn first_v5_orchard_only_tx(block: &Block) -> Option<Arc<Transaction>> {
             tx.version() == 5
                 && !tx.has_transparent_inputs()
                 && !tx.has_transparent_outputs()
-                && !tx.has_sapling_shielded_data()
-                && tx.has_orchard_shielded_data()
+                && !tx.has_standard_sapling_bundle()
+                && tx.has_standard_orchard_bundle()
         })
         .cloned()
 }
@@ -208,9 +208,9 @@ fn bench_zip244_digests(c: &mut Criterion) {
     assert_eq!(ironwood_tx.version(), 6);
     assert!(!ironwood_tx.has_transparent_inputs());
     assert!(!ironwood_tx.has_transparent_outputs());
-    assert!(!ironwood_tx.has_sapling_shielded_data());
-    assert!(!ironwood_tx.has_orchard_shielded_data());
-    assert!(ironwood_tx.has_ironwood_shielded_data());
+    assert!(!ironwood_tx.has_standard_sapling_bundle());
+    assert!(!ironwood_tx.has_standard_orchard_bundle());
+    assert!(ironwood_tx.has_standard_ironwood_bundle());
 
     let mut group = c.benchmark_group("ZIP-244 Digests");
     group.noise_threshold(0.01);

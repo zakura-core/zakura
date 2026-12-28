@@ -125,11 +125,11 @@ fn mempool_reject_listed_shielded_pools() {
             .expect("mainnet test vectors include Sapling-only and Orchard-only transfers")
     };
     let sapling = find(|tx| {
-        tx.has_sapling_shielded_data()
-            && !tx.has_orchard_shielded_data()
+        tx.has_standard_sapling_bundle()
+            && !tx.has_standard_orchard_bundle()
             && !tx.has_sprout_joinsplit_data()
     });
-    let orchard = find(|tx| tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data());
+    let orchard = find(|tx| tx.has_standard_orchard_bundle() && !tx.has_standard_sapling_bundle());
 
     // An Ironwood bundle has an Orchard bundle's shape, so the Orchard bundle stands in.
     let Transaction::V5 {

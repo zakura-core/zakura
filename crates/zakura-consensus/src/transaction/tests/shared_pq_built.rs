@@ -559,7 +559,7 @@ fn a_shared_spend_with_an_ironwood_output_verifies() {
     let _init_guard = zakura_test::init();
     let built = built_shared_spend(2, true);
     assert_eq!(built.signatures, 1);
-    assert!(built.transaction.has_ironwood_shielded_data());
+    assert!(built.transaction.has_standard_ironwood_bundle());
 
     let response = zakura_test::MULTI_THREADED_RUNTIME
         .block_on(verify_transaction(

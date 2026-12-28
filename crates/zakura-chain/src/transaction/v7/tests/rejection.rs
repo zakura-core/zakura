@@ -559,20 +559,34 @@ fn recovery_requires_a_single_variant_and_a_proof_for_each_pool() {
 
 #[test]
 fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
-    use crate::{parameters::NetworkUpgrade::Nu9, transaction::txid::TxIdBuilder};
+    use crate::{
+        parameters::NetworkUpgrade::Nu9,
+        transaction::{
+            txid::TxIdBuilder,
+            v7::{RecoveryError, V7Ref},
+        },
+    };
     let sapling = decode(include_bytes!("sapling-recovery.bin")).unwrap();
     let orchard = decode(include_bytes!("orchard-recovery.bin")).unwrap();
     let ordinary = TEST_VECTORS
         .iter()
         .map(|v| decode(&hex::decode(v.tx).unwrap()).unwrap())
-        .find(|tx| tx.has_orchard_shielded_data())
+        .find(|tx| tx.has_standard_orchard_bundle())
         .unwrap();
-    let reject = |tx: &Transaction| {
+    let reject = |tx: &Transaction, reason: RecoveryError| {
+        assert!(tx.contains_recovery_bundles());
+        assert_eq!(tx.checked_recovery().unwrap_err(), reason);
+        let view = V7Ref::of(tx).unwrap();
+        assert_eq!(view.digests().unwrap_err(), reason);
+        assert_eq!(view.authorizing_digest().unwrap_err(), reason);
         assert!(tx.check_v7_transaction_rules(Nu9).is_err());
         assert!(tx.zcash_serialize_to_vec().is_err());
         assert_eq!(TxIdBuilder::new(tx).txid(), None);
     };
-    for extra in [orchard, ordinary] {
+    for (extra, reason) in [
+        (orchard, RecoveryError::WithdrawalMismatch),
+        (ordinary, RecoveryError::IncompatibleFields),
+    ] {
         let mut mixed = sapling.clone();
         let Transaction::V7 {
             orchard_shielded_data: source,
@@ -589,7 +603,7 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
             unreachable!()
         };
         *orchard_shielded_data = source;
-        reject(&mixed);
+        reject(&mixed, reason);
     }
     let mut missing_source = sapling.clone();
     let Transaction::V7 {
@@ -600,7 +614,7 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         unreachable!()
     };
     *sapling_shielded_data = None;
-    reject(&missing_source);
+    reject(&missing_source, RecoveryError::WithdrawalMismatch);
     let mut lone = sapling.clone();
     let Transaction::V7 {
         ironwood_shielded_data,
@@ -610,23 +624,23 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         unreachable!()
     };
     *ironwood_shielded_data = None;
-    reject(&lone);
+    reject(&lone, RecoveryError::MissingJoinSplit);
     let mut edited = sapling.clone();
     let Transaction::V7 { expiry_height, .. } = &mut edited else {
         unreachable!()
     };
     expiry_height.0 += 1;
-    reject(&edited);
+    reject(&edited, RecoveryError::SignedFieldsMismatch);
     let mut edited = sapling.clone();
     let Transaction::V7 { v7_fields, .. } = &mut edited else {
         unreachable!()
     };
     v7_fields.value_deltas.fee = Default::default();
-    reject(&edited);
+    reject(&edited, RecoveryError::SignedFieldsMismatch);
     let mut mixed = sapling;
     let Transaction::V7 { outputs, .. } = &mut mixed else {
         unreachable!()
     };
     outputs.push(super::previous_output(1, &[0x51]));
-    reject(&mixed);
+    reject(&mixed, RecoveryError::IncompatibleFields);
 }

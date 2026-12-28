@@ -1408,7 +1408,8 @@ fn ironwood_payment() -> Arc<Transaction> {
 /// root and the spent notes.
 fn ironwood_payment_from(root: Node<Ironwood>) -> Arc<Transaction> {
     let anchor = ironwood_payment()
-        .recovery()
+        .checked_recovery()
+        .unwrap()
         .expect("the test vector is a recovery payment")
         .anchor();
     let mut bytes = IRONWOOD_PAYMENT.to_vec();
@@ -1421,7 +1422,10 @@ fn ironwood_payment_from(root: Node<Ironwood>) -> Arc<Transaction> {
     let payment = Transaction::zcash_deserialize(bytes.as_slice())
         .expect("a payment with another root has the same format");
     assert_eq!(
-        payment.recovery().map(|recovery| recovery.anchor()),
+        payment
+            .checked_recovery()
+            .unwrap()
+            .map(|recovery| recovery.anchor()),
         Some(root.to_bytes())
     );
     Arc::new(payment)

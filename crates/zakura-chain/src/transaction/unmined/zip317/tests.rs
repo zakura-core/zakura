@@ -1,5 +1,6 @@
 //! ZIP-317 tests.
 
+use crate::transaction::v7::PoolBundle;
 use zcash_primitives::transaction::fees::IronwoodFeeInputs;
 
 use super::{
@@ -155,9 +156,7 @@ fn zip317_counts_ironwood_actions() {
     else {
         unreachable!()
     };
-    *data = Some(crate::transaction::v7::PoolBundle::Standard(Box::new(
-        ironwood_shielded_data,
-    )));
+    *data = Some(PoolBundle::new_standard(ironwood_shielded_data));
     assert_eq!(conventional_actions(&mixed), 4);
 }
 
@@ -253,9 +252,7 @@ fn shielding_pq_rewards_pays_full_price_for_ironwood() {
     else {
         unreachable!()
     };
-    *ironwood_shielded_data = Some(crate::transaction::v7::PoolBundle::Standard(Box::new(
-        ironwood_bundle(2),
-    )));
+    *ironwood_shielded_data = Some(PoolBundle::new_standard(ironwood_bundle(2)));
     let tx = UnminedTx::from(tx);
     assert_eq!(tx.conventional_actions, 101);
     assert!(tx.size > 158_000);

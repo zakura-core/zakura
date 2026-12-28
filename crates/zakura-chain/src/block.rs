@@ -353,7 +353,7 @@ impl BlockRef {
         self.0
             .transactions
             .iter()
-            .filter(|tx| tx.has_sapling_shielded_data())
+            .filter(|tx| tx.has_standard_sapling_bundle())
             .count()
             .try_into()
             .expect("number of transactions must fit u64")
@@ -366,7 +366,7 @@ impl BlockRef {
         self.0
             .transactions
             .iter()
-            .filter(|tx| tx.has_orchard_shielded_data())
+            .filter(|tx| tx.has_standard_orchard_bundle())
             .count()
             .try_into()
             .expect("number of transactions must fit u64")
@@ -379,7 +379,7 @@ impl BlockRef {
         self.0
             .transactions
             .iter()
-            .filter(|tx| tx.has_ironwood_shielded_data())
+            .filter(|tx| tx.has_standard_ironwood_bundle())
             .count()
             .try_into()
             .expect("number of transactions must fit u64")

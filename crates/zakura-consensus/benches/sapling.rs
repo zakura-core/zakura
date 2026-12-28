@@ -60,7 +60,7 @@ fn extract_sapling_items_from_blocks() -> Vec<SaplingItem> {
         let height = block::Height(*height);
 
         for tx in &block.transactions {
-            if !tx.has_sapling_shielded_data() {
+            if !tx.has_standard_sapling_bundle() {
                 continue;
             }
 

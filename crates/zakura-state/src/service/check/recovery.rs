@@ -254,7 +254,10 @@ pub(crate) fn transaction(
     chain: Option<&Arc<Chain>>,
     tx: &zakura_chain::transaction::Transaction,
 ) -> Result<(), RecoverySpendError> {
-    let Some(r) = tx.recovery() else {
+    let Some(r) = tx
+        .checked_recovery()
+        .map_err(|_| RecoverySpendError::InvalidPayment)?
+    else {
         return Ok(());
     };
     let chain = chain.filter(|c| !c.is_empty());

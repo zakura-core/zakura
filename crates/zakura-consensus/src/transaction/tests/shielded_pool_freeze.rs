@@ -33,7 +33,7 @@ fn mainnet_transaction(kind: impl Fn(&Transaction) -> bool) -> (Height, Arc<Tran
 /// Returns a V6 transaction with an Ironwood bundle, made from the Orchard bundle of a test
 /// vector.
 fn ironwood_transaction() -> Transaction {
-    let (_, orchard) = mainnet_transaction(|tx| tx.has_orchard_shielded_data());
+    let (_, orchard) = mainnet_transaction(|tx| tx.has_standard_orchard_bundle());
     Transaction::V6 {
         network_upgrade: NetworkUpgrade::Nu6_3,
         lock_time: LockTime::unlocked(),
@@ -61,7 +61,7 @@ fn shielded_pool_freeze_rejects_pool_components() {
         (
             "a Sapling spend",
             Sapling,
-            mainnet_transaction(|tx| has_sapling_spends(tx) && !tx.has_orchard_shielded_data()).1,
+            mainnet_transaction(|tx| has_sapling_spends(tx) && !tx.has_standard_orchard_bundle()).1,
         ),
         (
             "a Sapling output",
@@ -70,7 +70,7 @@ fn shielded_pool_freeze_rejects_pool_components() {
                 !tx.is_coinbase()
                     && !has_sapling_spends(tx)
                     && has_sapling_outputs(tx)
-                    && !tx.has_orchard_shielded_data()
+                    && !tx.has_standard_orchard_bundle()
             })
             .1,
         ),
@@ -83,7 +83,7 @@ fn shielded_pool_freeze_rejects_pool_components() {
             "Orchard actions",
             Orchard,
             mainnet_transaction(|tx| {
-                tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data()
+                tx.has_standard_orchard_bundle() && !tx.has_standard_sapling_bundle()
             })
             .1,
         ),
@@ -155,7 +155,7 @@ fn verifier_applies_shielded_pool_freezes() {
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
         let network = Network::Mainnet;
         let (height, tx) = mainnet_transaction(|tx| {
-            !tx.is_coinbase() && tx.has_sapling_shielded_data() && !tx.has_transparent_inputs()
+            !tx.is_coinbase() && tx.has_standard_sapling_bundle() && !tx.has_transparent_inputs()
         });
         let freezes = ShieldedPoolFreezes::default().with_configured_height(Sapling, height);
         let verifier = || {

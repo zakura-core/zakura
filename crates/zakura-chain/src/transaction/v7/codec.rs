@@ -65,15 +65,15 @@ fn parse(message: &'static str) -> SerializationError {
 /// An `mValuePoolDeltas` entry, with its value not yet range-checked.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RawDelta {
-    bundle: BundleId,
-    value: i64,
+    pub(super) bundle: BundleId,
+    pub(super) value: i64,
 }
 
 /// An `mEffectBundles` or `mAuthBundles` entry, with its payload not yet decoded.
 #[derive(Clone, Debug)]
 pub(super) struct RawBundle {
-    bundle: BundleId,
-    data: Vec<u8>,
+    pub(super) bundle: BundleId,
+    pub(super) data: Vec<u8>,
 }
 
 fn read_bundle_id<R: io::Read>(
@@ -344,51 +344,52 @@ pub(crate) fn read<R: io::Read>(
     }
     let expiry_height = block::Height(reader.read_u32::<LittleEndian>()?);
 
-    let deltas: Vec<RawDelta> = reader.read_value()?;
-    let effects: Vec<RawBundle> = reader.read_value()?;
-    let auths: Vec<RawBundle> = reader.read_value()?;
-    check_parsing_rules(&deltas, &effects, &auths)?;
-
-    let recovery = |id| BundleKind::of(id).is_some_and(BundleKind::is_recovery);
-    if effects.iter().any(|b| recovery(b.bundle)) || deltas.iter().any(|d| recovery(d.bundle)) {
-        if network_upgrade != NetworkUpgrade::Nu9 {
-            return Err(parse("recovery requires NU9"));
-        }
-        use zcash_primitives::transaction::v7::{
-            BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
-        };
-        let id =
-            |(kind, variant)| BundleId::new(BundleType::new(kind), BundleVariant::new(variant));
-        let bundles = |map: Vec<RawBundle>| {
-            map.into_iter()
-                .map(|b| BundleData {
-                    bundle: id(b.bundle),
-                    data: b.data,
-                })
-                .collect()
-        };
-        let header = Header {
-            consensus_branch_id: u32::from(
-                network_upgrade
-                    .branch_id()
-                    .ok_or_else(|| parse("missing recovery branch"))?,
-            ),
-            expiry_height: expiry_height.0,
-        };
-        let deltas = deltas
-            .into_iter()
-            .map(|d| {
-                Ok(ValuePoolDelta {
-                    bundle: id(d.bundle),
-                    value: std::num::NonZeroI64::new(d.value)
-                        .ok_or_else(|| parse("zero recovery delta"))?,
-                })
-            })
-            .collect::<Result<Vec<_>, SerializationError>>()?;
-        let envelope = Envelope::new(header, deltas, bundles(effects), bundles(auths))
-            .map_err(|_| parse("invalid recovery envelope"))?;
-        return super::recovery::decode(envelope);
+    let maps = BundleMaps::read(reader)?;
+    if maps.contains_recovery() {
+        return super::recovery::decode(network_upgrade, expiry_height, maps);
     }
+    decode_standard(network_upgrade, expiry_height, maps)
+}
+
+/// The three maps after checking ordering, variant consistency and authorization links.
+pub(super) struct BundleMaps {
+    pub(super) deltas: Vec<RawDelta>,
+    pub(super) effects: Vec<RawBundle>,
+    pub(super) auths: Vec<RawBundle>,
+}
+
+impl BundleMaps {
+    fn read<R: io::Read>(reader: &mut ZcashReader<R>) -> Result<Self, SerializationError> {
+        let maps = Self {
+            deltas: reader.read_value()?,
+            effects: reader.read_value()?,
+            auths: reader.read_value()?,
+        };
+        check_parsing_rules(&maps.deltas, &maps.effects, &maps.auths)?;
+        Ok(maps)
+    }
+
+    fn contains_recovery(&self) -> bool {
+        // Every authorization has a matching effect with the same variant.
+        self.effects
+            .iter()
+            .map(|b| b.bundle)
+            .chain(self.deltas.iter().map(|d| d.bundle))
+            .filter_map(BundleKind::of)
+            .any(BundleKind::is_recovery)
+    }
+}
+
+fn decode_standard(
+    network_upgrade: NetworkUpgrade,
+    expiry_height: block::Height,
+    maps: BundleMaps,
+) -> Result<Transaction, SerializationError> {
+    let BundleMaps {
+        deltas,
+        effects,
+        auths,
+    } = maps;
     let mut pool_deltas = PoolDeltas::default();
     for delta in &deltas {
         let bundle = registered(delta.bundle, |r| r.value_pool_delta)?;
@@ -440,15 +441,9 @@ pub(crate) fn read<R: io::Read>(
         expiry_height,
         inputs,
         outputs,
-        sapling_shielded_data: sapling_shielded_data
-            .map(Box::new)
-            .map(super::PoolBundle::Standard),
-        orchard_shielded_data: orchard_shielded_data
-            .map(Box::new)
-            .map(super::PoolBundle::Standard),
-        ironwood_shielded_data: ironwood_shielded_data
-            .map(Box::new)
-            .map(super::PoolBundle::Standard),
+        sapling_shielded_data: sapling_shielded_data.map(super::PoolBundle::new_standard),
+        orchard_shielded_data: orchard_shielded_data.map(super::PoolBundle::new_standard),
+        ironwood_shielded_data: ironwood_shielded_data.map(super::PoolBundle::new_standard),
         v7_fields: Box::new(V7Fields {
             value_deltas: pool_deltas.unbundled,
             coinbase,
@@ -807,8 +802,12 @@ impl<'a> V7Ref<'a> {
         &self,
     ) -> impl Iterator<Item = (Pool, &'a orchard::ShieldedData)> {
         [
-            self.orchard.map(|bundle| (Pool::Orchard, bundle)),
-            self.ironwood.map(|bundle| (Pool::Ironwood, bundle)),
+            self.orchard
+                .and_then(super::PoolBundle::standard)
+                .map(|bundle| (Pool::Orchard, bundle)),
+            self.ironwood
+                .and_then(super::PoolBundle::standard)
+                .map(|bundle| (Pool::Ironwood, bundle)),
         ]
         .into_iter()
         .flatten()
@@ -934,7 +933,7 @@ impl V7Ref<'_> {
                 payload(|w| write_coinbase(coinbase, w))?,
             ));
         }
-        if let Some(sapling) = self.sapling {
+        if let Some(sapling) = self.sapling.and_then(super::PoolBundle::standard) {
             effects.push((
                 BundleKind::Sapling,
                 payload(|w| write_sapling_effects(sapling, w))?,

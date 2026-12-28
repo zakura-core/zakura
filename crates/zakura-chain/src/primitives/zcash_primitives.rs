@@ -653,7 +653,9 @@ fn v4_signature_hash(
 pub(crate) fn auth_digest(tx: &Transaction) -> AuthDigest {
     // V7 selects the digest algorithm from its bundle variants.
     if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
-        return v7.authorizing_digest();
+        return v7
+            .authorizing_digest()
+            .expect("authorizing digests require a structurally valid transaction");
     }
 
     // Compute the v5/v6 ZIP-244 authorizing-data digest natively, avoiding the
@@ -685,13 +687,9 @@ pub(crate) fn auth_digest(tx: &Transaction) -> AuthDigest {
 pub(crate) fn txid_and_auth_digest(tx: &Transaction) -> (Hash, AuthDigest) {
     // V7 selects the digest algorithm from its bundle variants.
     if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
-        if v7.has_recovery() {
-            return v7.recovery_digests();
-        }
-        return (
-            v7.txid().expect("ordinary v7 has a transaction ID"),
-            v7.authorizing_digest(),
-        );
+        return v7
+            .digests()
+            .expect("transaction identifiers require a structurally valid transaction");
     }
 
     // Compute the v5/v6 ZIP-244 txid and authorizing-data digest natively,

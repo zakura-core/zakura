@@ -1,8 +1,13 @@
 //! Config building for the zcashd-compat integration test suite.
 
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    path::PathBuf,
+    time::Duration,
+};
 
 use eyre::Result;
+use rand_10::RngExt;
 use zakura_chain::{
     amount::Amount,
     parameters::{
@@ -11,7 +16,6 @@ use zakura_chain::{
     },
 };
 use zakura_rpc::config::mining::MinerAddressType;
-use zakura_test::net::random_known_port;
 use zakurad::{
     components::{mempool, With},
     config::ZakuradConfig,
@@ -45,8 +49,6 @@ pub struct ZcashdCompatConfig {
     pub network: Network,
     /// Zcashd datadir prepared for managed regtest mode.
     pub zcashd_datadir: PathBuf,
-    /// Zakurad's main (unauthenticated) RPC listen address.
-    pub zakura_rpc_addr: SocketAddr,
     /// Zcashd's own RPC listen address (user/pass authenticated).
     pub zcashd_own_rpc_addr: SocketAddr,
 }
@@ -109,11 +111,14 @@ pub fn build_zcashd_compat_config_for(
         }),
     };
 
-    let zakura_rpc_port = random_known_port();
-    let zcashd_own_rpc_port = random_known_port();
-
-    let zakura_rpc_addr: SocketAddr = format!("127.0.0.1:{zakura_rpc_port}").parse()?;
-    let zcashd_own_rpc_addr: SocketAddr = format!("127.0.0.1:{zcashd_own_rpc_port}").parse()?;
+    // zcashd needs a fixed port, and only binds it after zakurad has opened its own listeners
+    // on port 0. Stay below the ephemeral range (Linux starts at 32768, macOS at 49152), so the
+    // OS can't give zcashd's port to one of those listeners first.
+    let zcashd_own_rpc_port = (0..100)
+        .map(|_| rand_10::rng().random_range(20_000..32_768))
+        .find(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, *port)).is_ok())
+        .expect("a test host uses few of these ports, so one of 100 random picks is free");
+    let zcashd_own_rpc_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, zcashd_own_rpc_port));
 
     let mut config = default_test_config(&net).with(MinerAddressType::Transparent);
 
@@ -122,7 +127,7 @@ pub fn build_zcashd_compat_config_for(
     config.mining.miner_address = Some(MINER_T_ADDR.parse().expect("valid miner address"));
 
     // Main RPC: no cookie auth, single-threaded for test determinism
-    config.rpc.listen_addr = Some(zakura_rpc_addr);
+    config.rpc.listen_addr = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
     config.rpc.parallel_cpu_threads = 1;
     config.rpc.enable_cookie_auth = false;
 
@@ -191,7 +196,6 @@ pub fn build_zcashd_compat_config_for(
         zakurad_config: config,
         network: net,
         zcashd_datadir,
-        zakura_rpc_addr,
         zcashd_own_rpc_addr,
     })
 }

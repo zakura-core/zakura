@@ -153,7 +153,6 @@ pub async fn spawn_zakurad_with_zcashd_compat_profile(
     let mut zakurad_config = compat_cfg.zakurad_config;
     configure(&mut zakurad_config);
 
-    let zakura_rpc_addr = compat_cfg.zakura_rpc_addr;
     let zcashd_own_rpc_addr = compat_cfg.zcashd_own_rpc_addr;
 
     // `--unsafe-low-specs` skips the hardware preflight minimums (550 GiB disk
@@ -164,7 +163,7 @@ pub async fn spawn_zakurad_with_zcashd_compat_profile(
         "--unsafe-low-specs"
     ])?;
 
-    let _ = read_listen_addr_from_logs(&mut zakurad, OPENED_RPC_ENDPOINT_MSG)?;
+    let zakura_rpc_addr = read_listen_addr_from_logs(&mut zakurad, OPENED_RPC_ENDPOINT_MSG)?;
 
     let zakura_client = RpcRequestClient::new(zakura_rpc_addr);
     let zcashd_client = ZcashdRpcClient::new(

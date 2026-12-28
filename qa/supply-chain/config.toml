@@ -51,43 +51,16 @@ notes = "These dependencies are behind `cfg(hax)` or `cfg(valgrind_ct_test)`, wh
 [policy.zakura]
 audit-as-crates-io = false
 
-[policy."zakura-address:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-bellman:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-bls12-381:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
 [policy.zakura-chain]
 audit-as-crates-io = false
 
 [policy.zakura-consensus]
 audit-as-crates-io = false
 
-[policy."zakura-equihash:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-halo2-gadgets:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-halo2-poseidon:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-halo2-proofs:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
 [policy.zakura-header-chain]
 audit-as-crates-io = false
 
-[policy."zakura-hinoki:0.5.0@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
 [policy.zakura-jsonl-trace]
-audit-as-crates-io = false
-
-[policy."zakura-jubjub:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
 audit-as-crates-io = false
 
 [policy.zakura-mempool]
@@ -102,46 +75,13 @@ audit-as-crates-io = false
 [policy.zakura-node-services]
 audit-as-crates-io = false
 
-[policy."zakura-note-encryption:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-orchard-legacy:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-orchard:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-pairing:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-pasta-curves:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-primitives:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-protocol:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
 [policy.zakura-quic]
-audit-as-crates-io = false
-
-[policy."zakura-recovery-primitives:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-reddsa:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
-[policy."zakura-redjubjub:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
 audit-as-crates-io = false
 
 [policy.zakura-rpc]
 audit-as-crates-io = false
 
 [policy.zakura-rt]
-audit-as-crates-io = false
-
-[policy."zakura-sapling-crypto:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
 audit-as-crates-io = false
 
 [policy.zakura-scheduler]
@@ -153,22 +93,13 @@ audit-as-crates-io = false
 [policy.zakura-sim]
 criteria = "safe-to-run"
 
-[policy."zakura-sinsemilla:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
 [policy.zakura-state]
 audit-as-crates-io = false
 
 [policy.zakura-test]
 audit-as-crates-io = false
 
-[policy."zakura-transparent:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
 [policy.zakura-utils]
-audit-as-crates-io = false
-
-[policy."zakura-zcash-script:0.0.5@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
 audit-as-crates-io = false
 
 [[exemptions.addchain]]
@@ -575,114 +506,114 @@ version = "0.52.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.zakura-address]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-bellman]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-bls12-381]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-equihash]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-gadgets]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-poseidon]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-proofs]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-hinoki]]
-version = "0.4.0"
+version = "0.5.0"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 uses Hinoki for the Regtest recovery proof. This exact-version exemption is pending direct review."
+notes = "Common 8.0.0-alpha.9 uses Hinoki for the Regtest recovery proof. This exact-version exemption is pending direct review."
 
 [[exemptions.zakura-jubjub]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-note-encryption]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-orchard]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-orchard-legacy]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-pairing]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-pasta-curves]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-primitives]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-protocol]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-recovery-primitives]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common recovery trees and section files. Pinned with the other Common packages. Direct package review is pending."
+notes = "Common 8.0.0-alpha.9 release. The published source matches the Git revision used for recovery trees. Direct package audit pending."
 
 [[exemptions.zakura-reddsa]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-redjubjub]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sapling-crypto]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sinsemilla]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-transparent]]
-version = "8.0.0-alpha.8"
+version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.8 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-zcash-script]]
 version = "0.0.5"

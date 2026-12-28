@@ -80,7 +80,8 @@ const ORCHARD_LEAF_LEN: usize = 3 * HASH_LEN + COMPACT_CIPHERTEXT_LEN;
 const IRONWOOD_LEAF_LEN: usize = 2 * HASH_LEN;
 
 use zakura_recovery_primitives::{parent_hash, Leaf, Pool, RecoveryFrontier};
-fn pool<P: RecoveryPool>() -> Pool {
+
+const fn pool<P: RecoveryPool>() -> Pool {
     match P::POOL {
         ShieldedPool::Sapling => Pool::Sapling,
         ShieldedPool::Orchard => Pool::Orchard,
@@ -323,6 +324,25 @@ fn is_right_child(position: u32, level: u8) -> bool {
 
 /// The recovery tree of the pool `P`, with room for `2^DEPTH` notes.
 ///
+/// Smaller trees are supported, but the depth cannot exceed the pool's depth.
+/// For example, a Sapling tree deeper than 27 could accept a note without
+/// being able to compute its root.
+///
+/// ```compile_fail,E0080
+/// use zakura_chain::recovery_tree::{RecoveryTree, Sapling};
+/// let _tree = RecoveryTree::<Sapling, 28>::default();
+/// ```
+///
+/// Restoring a full Orchard tree at a greater depth would incorrectly
+/// leave room for more notes.
+///
+/// ```compile_fail,E0080
+/// use zakura_chain::recovery_tree::{Orchard, RecoveryTree};
+/// let mut bytes = (1_u64 << 27).to_le_bytes().to_vec();
+/// bytes.resize(8 + 28 * 32, 0);
+/// let _tree = RecoveryTree::<Orchard, 28>::from_bytes(&bytes);
+/// ```
+///
 /// This holds the frontier of the tree: the last leaf, and the complete subtrees to its left.
 /// That is enough to append notes and to compute the root, but not to look up older notes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -333,6 +353,7 @@ pub struct RecoveryTree<P: RecoveryPool, const DEPTH: u8> {
 
 impl<P: RecoveryPool, const DEPTH: u8> Default for RecoveryTree<P, DEPTH> {
     fn default() -> Self {
+        let () = Self::CHECK_DEPTH;
         Self {
             frontier: RecoveryFrontier::new(pool::<P>()),
             pool: PhantomData,
@@ -341,9 +362,14 @@ impl<P: RecoveryPool, const DEPTH: u8> Default for RecoveryTree<P, DEPTH> {
 }
 
 impl<P: RecoveryPool, const DEPTH: u8> RecoveryTree<P, DEPTH> {
+    const CHECK_DEPTH: () = assert!(
+        DEPTH <= pool::<P>().depth(),
+        "the recovery tree cannot be deeper than its pool"
+    );
+
     /// The most notes that this tree can hold.
     pub const CAPACITY: u64 = {
-        assert!(DEPTH <= 32, "a position has 32 bits");
+        let () = Self::CHECK_DEPTH;
         1 << DEPTH
     };
 

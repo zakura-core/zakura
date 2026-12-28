@@ -722,6 +722,12 @@ fn the_tree_of_each_pool_can_be_filled() {
 }
 
 #[test]
+fn smaller_closed_pool_trees_keep_their_own_depth_and_capacity() {
+    check_last_leaf::<Sapling, 2, SAPLING_LEAF_LEN>();
+    check_last_leaf::<Orchard, 2, ORCHARD_LEAF_LEN>();
+}
+
+#[test]
 fn a_zero_depth_tree_cannot_create_or_restore_a_witness() {
     let mut tree = RecoveryTree::<Ironwood, 0>::default();
     let leaf = [1; IRONWOOD_LEAF_LEN];

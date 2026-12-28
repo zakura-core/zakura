@@ -2,6 +2,7 @@
 //!
 //! This verifier checks spending-key authorization. Bonsai-authorized payments
 //! use a separate proof. The ordinary transaction decoder never dispatches here.
+use super::verification_key::VerificationKey;
 use crate::{
     block::{check_max_block_bytes, Height},
     ironwood::Nullifier,
@@ -11,7 +12,6 @@ use crate::{
     transaction::{AuthDigest, Hash},
 };
 use orchard::circuit::ironwood_joinsplit::SpendingKeyJoinSplitKey;
-use std::sync::OnceLock;
 use zcash_primitives::transaction::v7::{ironwood_joinsplit::Transaction, BundleType, Envelope};
 use SerializationError::Parse;
 
@@ -85,19 +85,18 @@ impl Candidate {
         height: Height,
     ) -> Result<VerifiedEffects, SerializationError> {
         self.check_context(network, height)?;
-        static TWO: OnceLock<Result<SpendingKeyJoinSplitKey<2>, String>> = OnceLock::new();
-        static FIVE: OnceLock<Result<SpendingKeyJoinSplitKey<5>, String>> = OnceLock::new();
+        static TWO: VerificationKey<SpendingKeyJoinSplitKey<2>> = VerificationKey::new();
+        static FIVE: VerificationKey<SpendingKeyJoinSplitKey<5>> = VerificationKey::new();
         let valid = match self.0.pairs().len() {
             2 => TWO
-                .get_or_init(SpendingKeyJoinSplitKey::new)
-                .as_ref()
-                .is_ok_and(|key| self.0.verify(key)),
+                .get(SpendingKeyJoinSplitKey::new)
+                .map(|key| self.0.verify(key)),
             5 => FIVE
-                .get_or_init(SpendingKeyJoinSplitKey::new)
-                .as_ref()
-                .is_ok_and(|key| self.0.verify(key)),
-            _ => false,
-        };
+                .get(SpendingKeyJoinSplitKey::new)
+                .map(|key| self.0.verify(key)),
+            _ => Ok(false),
+        }
+        .map_err(|e| SerializationError::Io(std::io::Error::other(e).into()))?;
         if !valid {
             return Err(Parse(
                 "invalid Ironwood JoinSplit spending-key authorization",

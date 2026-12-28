@@ -373,6 +373,8 @@ fn is_scored_but_never_bans(error: &TransactionError) -> bool {
             | MissingConsensusBranchId
             | DisabledAddToSproutPool
             | OrchardAfterRecoveryActivation
+            | SaplingAfterRecoveryActivation
+            | RecoveryNotActive
             | LockedUntilAfterBlockHeight(_)
             | LockedUntilAfterBlockTime(_)
             | ImmatureTransparentCoinbaseSpend { .. }

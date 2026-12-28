@@ -480,9 +480,10 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // No branch ID changes when recovery activates, so a peer that is a block behind
         // relays these transactions honestly, and one that is a block ahead relays recovery
         // payments honestly.
-        OrchardAfterRecoveryActivation | SaplingAfterRecoveryActivation | RecoveryNotActive => {
-            Ignore
-        }
+        OrchardAfterRecoveryActivation
+        | SaplingAfterRecoveryActivation
+        | IronwoodAfterRecoveryActivation
+        | RecoveryNotActive => Ignore,
 
         // Parents can arrive late or never, and this node's own state lookup
         // can fail.

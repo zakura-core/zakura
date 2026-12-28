@@ -72,6 +72,9 @@ const SIGHASH: [u8; 32] = [0x5a; 32];
 /// The ZIP 317 fee of a transaction with one Ironwood spend and one Ironwood output.
 const FEE: u64 = 10_000;
 
+/// A Regtest address that gets lockbox funds and mining rewards.
+const TRANSPARENT_ADDRESS: &str = "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8";
+
 /// The height at which recovery activates.
 const ACTIVATION: Height = Height(5);
 
@@ -125,7 +128,8 @@ async fn restored_funding_chain_matches_raw_replay_at_activation() {
     node.stop();
 
     let dir = tempfile::tempdir().unwrap();
-    let copy = node_config(&net, dir.path(), &address);
+    // Ordinary Ironwood closes at activation, so the coinbase there needs a transparent receiver.
+    let copy = node_config(&net, dir.path(), TRANSPARENT_ADDRESS);
     copy_dir(&config.state.cache_dir, &copy.state.cache_dir);
     let restored = RunningNode::start(&copy, dir.path()).await;
     assert_eq!(
@@ -143,7 +147,7 @@ async fn restored_funding_chain_matches_raw_replay_at_activation() {
         json!(activation.0)
     );
     check_tree(restored.recovery_tree(tip).await);
-    assert!(restored.recovery_tree(activation).await.size() > count);
+    check_tree(restored.recovery_tree(activation).await);
     restored.stop();
 }
 
@@ -610,7 +614,7 @@ fn recovery_network(activation: Option<Height>, nu9: Option<u32>) -> Network {
             }]),
         }]),
         lockbox_disbursements: Some(vec![ConfiguredLockboxDisbursement {
-            address: "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8".to_string(),
+            address: TRANSPARENT_ADDRESS.to_string(),
             amount: Amount::new(1_500_000),
         }]),
         ..Default::default()

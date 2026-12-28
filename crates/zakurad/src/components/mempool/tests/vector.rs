@@ -382,6 +382,7 @@ fn tip_dependent_failures_never_ban() {
         // An honest peer whose tip is before the activation of recovery can relay these.
         TransactionError::OrchardAfterRecoveryActivation,
         TransactionError::SaplingAfterRecoveryActivation,
+        TransactionError::IronwoodAfterRecoveryActivation,
         // An honest peer whose tip is after the activation of recovery can relay this.
         TransactionError::RecoveryNotActive,
         // The verifier failed to run the script, so the script is not at fault.

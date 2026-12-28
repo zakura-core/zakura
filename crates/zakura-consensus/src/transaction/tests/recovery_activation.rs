@@ -613,65 +613,75 @@ fn recovery_requires_nu9_even_when_orchard_is_closed() {
     assert!(private.recovery_active(ACTIVATION.next().unwrap()));
 }
 
-/// Ordinary Sapling transactions end when recovery activates on NU9. A block that has one
-/// is invalid, like a block with Orchard Actions.
+/// Ordinary Sapling and Ironwood transactions end when recovery activates on NU9. A block that
+/// has one is invalid, like a block with Orchard Actions.
 #[test]
-fn verifier_closes_sapling_when_recovery_is_active() {
+fn verifier_closes_sapling_and_ironwood_when_recovery_is_active() {
     let _init_guard = zakura_test::init();
 
-    let mut tx = transaction(|tx| {
+    let sapling = transaction(|tx| {
         tx.version() == 5
             && tx.has_standard_sapling_bundle()
             && !tx.has_standard_orchard_bundle()
             && !tx.has_transparent_inputs()
     });
-    *tx.expiry_height_mut() = ACTIVATION;
-    tx.update_network_upgrade(NetworkUpgrade::Nu9)
-        .expect("a version 5 transaction has a network upgrade");
-    let tx = Arc::new(tx);
+    let cases = [
+        (sapling, TransactionError::SaplingAfterRecoveryActivation),
+        (
+            ironwood_transaction(),
+            TransactionError::IronwoodAfterRecoveryActivation,
+        ),
+    ];
+    for (mut tx, expected) in cases {
+        *tx.expiry_height_mut() = ACTIVATION;
+        tx.update_network_upgrade(NetworkUpgrade::Nu9)
+            .expect("version 5 and later transactions have a network upgrade");
+        let tx = Arc::new(tx);
 
-    let expected = TransactionError::SaplingAfterRecoveryActivation;
-    assert!(matches!(
-        expected.body_verification_class(),
-        BodyVerificationClass::ConsensusInvalid(_)
-    ));
-    assert_eq!(expected.mempool_misbehavior_score(), 100);
+        assert!(matches!(
+            expected.body_verification_class(),
+            BodyVerificationClass::ConsensusInvalid(_)
+        ));
+        assert_eq!(expected.mempool_misbehavior_score(), 100);
 
-    let verify = |network: Network, height: Height| {
-        let tx = tx.clone();
-        async move {
-            Verifier::new_for_tests(
-                &network,
-                service_fn(|_| async { unreachable!("the state service should not be called") }),
-            )
-            .oneshot(Request::Block {
-                transaction_id: tx.unmined_id(),
-                transaction: tx.clone().into(),
-                known_utxos: Arc::default(),
-                parent_utxos: Arc::default(),
-                known_outpoint_hashes: Arc::default(),
-                height,
-                time: DateTime::<Utc>::MAX_UTC,
-            })
-            .await
-            .map(|response| response.tx_id())
-        }
-    };
+        let verify = |network: Network, height: Height| {
+            let tx = tx.clone();
+            async move {
+                Verifier::new_for_tests(
+                    &network,
+                    service_fn(|_| async {
+                        unreachable!("the state service should not be called")
+                    }),
+                )
+                .oneshot(Request::Block {
+                    transaction_id: tx.unmined_id(),
+                    transaction: tx.clone().into(),
+                    known_utxos: Arc::default(),
+                    parent_utxos: Arc::default(),
+                    known_outpoint_hashes: Arc::default(),
+                    height,
+                    time: DateTime::<Utc>::MAX_UTC,
+                })
+                .await
+                .map(|response| response.tx_id())
+            }
+        };
 
-    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
-        assert_eq!(
-            verify(nu9_regtest(Some(ACTIVATION)), ACTIVATION).await,
-            Err(expected.clone())
-        );
-        assert_eq!(
-            verify(nu9_testnet(Some(ACTIVATION)), ACTIVATION).await,
-            Err(expected.clone())
-        );
-        // The rule starts with recovery, not with NU9.
-        let before = ACTIVATION.previous().expect("the height is above zero");
-        assert_ne!(
-            verify(nu9_regtest(Some(ACTIVATION)), before).await,
-            Err(expected)
-        );
-    });
+        zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+            assert_eq!(
+                verify(nu9_regtest(Some(ACTIVATION)), ACTIVATION).await,
+                Err(expected.clone())
+            );
+            assert_eq!(
+                verify(nu9_testnet(Some(ACTIVATION)), ACTIVATION).await,
+                Err(expected.clone())
+            );
+            // The rule starts with recovery, not with NU9.
+            let before = ACTIVATION.previous().expect("the height is above zero");
+            assert_ne!(
+                verify(nu9_regtest(Some(ACTIVATION)), before).await,
+                Err(expected)
+            );
+        });
+    }
 }

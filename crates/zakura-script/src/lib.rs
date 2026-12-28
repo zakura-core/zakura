@@ -22,6 +22,10 @@ use zakura_chain::{
     transaction::{HashType, SigHasher},
     transparent,
 };
+use zcash_primitives::transaction::{
+    pq::{PqInputError, PreparedPqInputs},
+    v7::pq_shielded::PreparedPayment,
+};
 use zcash_script::{
     interpreter::{CallbackTransactionSignatureChecker, Flags},
     opcode::{Operation, PossiblyBad},
@@ -119,31 +123,19 @@ pub struct CachedFfiTransaction<T = Arc<zakura_chain::transaction::Transaction>>
     /// order.
     pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
 
-    /// What verifying the PQ inputs needs, or `None` for a transaction without PQ inputs,
-    /// or one prepared without a network.
+    /// Shared script and proof checks for a mixed payment, or the ordinary PQ verifier.
     pq: Option<PqVerification>,
 }
 
-/// What verifying the post-quantum (PQ) inputs of one transaction needs, computed once
-/// and shared by every PQ input's check.
-struct PqVerification {
-    /// The checks and digests every PQ input shares, done once for the transaction, so
-    /// each input's check takes time proportional to that input. A failure here fails
-    /// every PQ input: previous outputs that do not number one per legacy input and one per
-    /// PQ input, or a transparent value pool delta that is not the value of every legacy
-    /// and PQ coin spent less every legacy and PQ output created. Consensus checks that
-    /// delta first, so this is a second line.
-    prepared: Result<
-        zcash_primitives::transaction::pq::PreparedPqInputs,
-        zcash_primitives::transaction::pq::PqInputError,
-    >,
+/// A mixed payment keeps a single prepared context, including legacy-only spends.
+enum PqVerification {
+    Inputs(Result<Box<PreparedPqInputs>, PqInputError>),
+    Payment(Box<PreparedPayment>),
 }
 
 impl fmt::Debug for PqVerification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PqVerification")
-            .field("prepared", &self.prepared)
-            .finish_non_exhaustive()
+        f.debug_struct("PqVerification").finish_non_exhaustive()
     }
 }
 
@@ -154,36 +146,29 @@ impl PqVerification {
         pq_previous_outputs: &[transparent::PqOutput],
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
-        use zcash_protocol::value::Zatoshis;
-
-        let zatoshis = |amount: zakura_chain::amount::Amount<zakura_chain::amount::NonNegative>| {
-            Zatoshis::from_u64(u64::from(amount)).map_err(|_| Error::TxIndex)
-        };
-        let transparent_previous_outputs: Vec<_> = all_previous_outputs
+        let legacy = all_previous_outputs
             .iter()
-            .map(|output| {
-                Ok(zcash_transparent::bundle::TxOut::new(
-                    zatoshis(output.value)?,
-                    zcash_transparent::address::Script(script::Code(
-                        output.lock_script.as_raw_bytes().to_vec(),
-                    )),
-                ))
-            })
-            .collect::<Result<_, Error>>()?;
-        let pq_previous_outputs: Vec<_> = pq_previous_outputs
+            .map(zcash_transparent::bundle::TxOut::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::TxIndex)?;
+        let pq = pq_previous_outputs
             .iter()
-            .map(|output| {
-                Ok(zcash_primitives::transaction::v7::PqTxOut::new(
-                    zatoshis(output.value)?,
-                    output.lock.parameters.into(),
-                    output.lock.commitment,
-                ))
-            })
-            .collect::<Result<_, Error>>()?;
+            .map(zcash_primitives::transaction::v7::PqTxOut::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::PqIndex)?;
+        if let Some(checked) = transaction
+            .checked_pq_shielded()
+            .map_err(|e| Error::Pq(e.to_string()))?
+        {
+            let payment = checked
+                .prepare_payment(&legacy, &pq)
+                .ok_or_else(|| Error::Pq("inconsistent payment inputs".into()))?;
+            return Ok(Self::Payment(Box::new(payment)));
+        }
         let prepared = transaction
             .to_librustzcash_data(nu)?
-            .prepare_pq_inputs(&transparent_previous_outputs, &pq_previous_outputs);
-        Ok(Self { prepared })
+            .prepare_pq_inputs(&legacy, &pq);
+        Ok(Self::Inputs(prepared.map(Box::new)))
     }
 }
 
@@ -232,7 +217,9 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             return Err(Error::PqIndex);
         }
         let nu = NetworkUpgrade::current(network, height);
-        let pq = if transaction.pq_inputs().is_empty() {
+        let payment_spends =
+            transaction.contains_pq_shielded_bundles() && !transaction.inputs().is_empty();
+        let pq = if transaction.pq_inputs().is_empty() && !payment_spends {
             None
         } else {
             Some(PqVerification::new(
@@ -283,18 +270,23 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     /// input reveals the script its coin commits to, and that script succeeds against
     /// the v7 PQ signature digest.
     pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
-        use zcash_primitives::transaction::pq::PqInputError;
-
         let error = |error: &PqInputError| match error {
             PqInputError::MissingInput | PqInputError::PreviousOutputCount => Error::PqIndex,
             error => Error::Pq(error.to_string()),
         };
-        let pq = self.pq.as_ref().ok_or(Error::PqIndex)?;
-        pq.prepared
-            .as_ref()
-            .map_err(error)?
-            .verify(pq_input_index)
-            .map_err(|e| error(&e))
+        let inputs = match self.pq.as_ref().ok_or(Error::PqIndex)? {
+            PqVerification::Inputs(prepared) => prepared.as_deref().map_err(error)?,
+            PqVerification::Payment(payment) => payment.pq_inputs().ok_or(Error::PqIndex)?,
+        };
+        inputs.verify(pq_input_index).map_err(|e| error(&e))
+    }
+
+    /// The payment prepared from this transaction's resolved coins, if it spends any.
+    pub fn prepared_payment(&self) -> Option<&PreparedPayment> {
+        match self.pq.as_ref()? {
+            PqVerification::Payment(payment) => Some(payment),
+            PqVerification::Inputs(_) => None,
+        }
     }
 
     /// Returns the transparent inputs for this transaction.

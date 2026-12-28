@@ -7,7 +7,9 @@ use orchard::circuit::{
 };
 use std::sync::{Mutex, OnceLock};
 use zcash_primitives::transaction::v7::{
-    ironwood_joinsplit::JoinSplitShape, pq_shielded::Verifier, PqTxOut,
+    ironwood_joinsplit::JoinSplitShape,
+    pq_shielded::{PreparedPayment, Verifier},
+    PqTxOut,
 };
 use zcash_transparent::bundle::TxOut;
 
@@ -53,6 +55,33 @@ impl CheckedPqShielded<'_> {
         Ok(())
     }
 
+    fn payment_keys(&self) -> Result<Verifier<'static>, String> {
+        let joins = self
+            .signed()
+            .tx
+            .ironwood_joinsplits()
+            .expect("checked payment")
+            .joinsplits();
+        let has = |shape| joins.iter().any(|js| js.shape() == Some(shape));
+        Ok(Verifier::BonsaiPayment {
+            two: has(JoinSplitShape::Payment2x2)
+                .then(|| BONSAI_PAYMENT_2X2_KEY.get(payment))
+                .transpose()?,
+            five: has(JoinSplitShape::Payment5x5)
+                .then(|| BONSAI_PAYMENT_5X5_KEY.get(payment))
+                .transpose()?,
+        })
+    }
+
+    /// Verify the proofs using the same signed payment and coins as the script checks.
+    /// A separately decoded payment, even with the same effects, cannot supply its scripts.
+    pub fn verify_prepared_payment(&self, payment: &PreparedPayment) -> Result<bool, String> {
+        if !std::ptr::eq(self.signed().tx.as_ref(), payment.transaction()) {
+            return Ok(false);
+        }
+        Ok(payment.verify_proofs(self.payment_keys()?))
+    }
+
     /// Check all PQ shielded proofs. Supply the network's independently frozen Sapling
     /// root for withdrawals. A missing or different root fails the check.
     /// Errors indicate local key preparation failures. Activation, expiry,
@@ -88,21 +117,7 @@ impl CheckedPqShielded<'_> {
                 }
             }
             PqShieldedOperation::KeySwitch { .. } => key_switch()?,
-            PqShieldedOperation::Payment(_) => {
-                let joins = tx
-                    .ironwood_joinsplits()
-                    .expect("checked payment")
-                    .joinsplits();
-                let has = |shape| joins.iter().any(|js| js.shape() == Some(shape));
-                Verifier::IronwoodPayment {
-                    two: has(JoinSplitShape::Payment2x2)
-                        .then(|| BONSAI_PAYMENT_2X2_KEY.get(payment))
-                        .transpose()?,
-                    five: has(JoinSplitShape::Payment5x5)
-                        .then(|| BONSAI_PAYMENT_5X5_KEY.get(payment))
-                        .transpose()?,
-                }
-            }
+            PqShieldedOperation::Payment(_) => self.payment_keys()?,
         };
         let coins = coins
             .iter()

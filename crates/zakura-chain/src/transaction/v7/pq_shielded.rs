@@ -48,6 +48,8 @@ pub(in super::super) fn max_withdrawal_bytes(encoded_bytes: u64) -> u64 {
         .saturating_add(crate::memory::inline_size_bytes::<
             SignedPqShieldedTransaction,
         >())
+        .saturating_add(crate::memory::inline_size_bytes::<CommonTransaction>())
+        .saturating_add(2 * ARC_COUNTS_BYTES)
         .saturating_add(crate::memory::inline_size_bytes::<SaplingWithdrawal>())
         .saturating_add(crate::memory::inline_size_bytes::<
             crate::transparent::PqOutput,
@@ -87,7 +89,7 @@ impl AttributedMemorySize for OrchardKeySwitch {
 /// the fields it needs for tree, nullifier and balance checks.
 #[derive(Debug)]
 pub(super) struct SignedPqShieldedTransaction {
-    tx: CommonTransaction,
+    tx: Arc<CommonTransaction>,
     payload_bytes: u64,
 }
 
@@ -259,6 +261,20 @@ impl<'a> CheckedPqShielded<'a> {
             PqShieldedOperation::KeySwitch { ironwood, .. }
             | PqShieldedOperation::Payment(ironwood) => ironwood.signed(),
         }
+    }
+
+    /// Prepare the PQ scripts and proofs against the same coins from chain state.
+    /// Supply each kind in input order. Legacy scripts still run independently.
+    pub fn prepare_payment(
+        &self,
+        legacy: &[zcash_transparent::bundle::TxOut],
+        pq: &[zcash_primitives::transaction::v7::PqTxOut],
+    ) -> Option<zcash_primitives::transaction::v7::pq_shielded::PreparedPayment> {
+        zcash_primitives::transaction::v7::pq_shielded::PreparedPayment::new(
+            self.signed().tx.clone(),
+            legacy,
+            pq,
+        )
     }
 
     /// The transaction ID and authorizing commitment of the original signed bytes.

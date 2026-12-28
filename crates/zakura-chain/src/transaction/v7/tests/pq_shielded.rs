@@ -63,6 +63,21 @@ fn a_payment_can_spend_and_create_legacy_and_pq_coins() {
     }
 }
 
+#[cfg(feature = "pq-shielded-verification")]
+#[test]
+fn a_prepared_payment_cannot_verify_another_signed_transaction() {
+    let first = decode(TWO).unwrap();
+    let second = decode(TWO).unwrap();
+    let payment = first
+        .checked_pq_shielded()
+        .unwrap()
+        .unwrap()
+        .prepare_payment(&[], &[])
+        .unwrap();
+    let checked = second.checked_pq_shielded().unwrap().unwrap();
+    assert!(!checked.verify_prepared_payment(&payment).unwrap());
+}
+
 /// A 9-byte output retains the most per byte, and a payment keeps each one twice.
 #[test]
 fn only_nu9_transactions_fund_a_second_transparent_bundle() {

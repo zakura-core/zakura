@@ -394,19 +394,6 @@ impl BundleMaps {
         }
         Ok(())
     }
-
-    /// Decodes the transparent bundle, which is empty if the maps have none.
-    pub(super) fn transparent(&self) -> Result<TransparentBundle, SerializationError> {
-        fn payload(map: &[RawBundle]) -> Option<&[u8]> {
-            map.iter()
-                .find(|entry| entry.bundle == BundleKind::Transparent.id())
-                .map(|entry| entry.data.as_slice())
-        }
-        match payload(&self.effects) {
-            Some(effect) => read_transparent(effect, payload(&self.auths)),
-            None => Ok(TransparentBundle::default()),
-        }
-    }
 }
 
 fn decode_standard(

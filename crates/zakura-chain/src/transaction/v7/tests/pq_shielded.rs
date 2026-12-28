@@ -132,6 +132,45 @@ fn pq_shielded_data_without_its_signed_payment_gets_the_highest_relay_price() {
     assert_eq!(zip317::conventional_actions(&tx), 2);
 }
 
+/// ZIP 218 and ZIP 221 count the ordinary Sapling, Orchard and Ironwood fields. A withdrawal, a
+/// key switch and a payment have none of them, so they add nothing to a block's shielded limits
+/// or to the transaction counts its header commits to, although they spend and create notes.
+/// Both are consensus rules, so this fails as soon as either starts to count them.
+#[test]
+fn pq_shielded_operations_add_nothing_to_block_limits_or_history_counts() {
+    use crate::{
+        block::{Block, Header},
+        serialization::ZcashDeserializeInto,
+        transaction::ShieldedActionCounts,
+    };
+    use std::sync::Arc;
+
+    let transactions: Vec<_> = ALL
+        .iter()
+        .map(|bytes| Arc::new(decode(bytes).unwrap()))
+        .collect();
+    for tx in &transactions {
+        assert!(tx.has_shielded_inputs());
+        assert_eq!(tx.shielded_action_counts(), ShieldedActionCounts::default());
+    }
+
+    let header: Header = zakura_test::vectors::DUMMY_HEADER
+        .zcash_deserialize_into()
+        .unwrap();
+    let block = Block {
+        header: Arc::new(header),
+        transactions,
+    };
+    // The block spends notes of all three pools and adds Ironwood notes.
+    assert!(block.sapling_nullifiers().next().is_some());
+    assert!(block.orchard_nullifiers().next().is_some());
+    assert!(block.ironwood_nullifiers().next().is_some());
+    assert!(block.ironwood_note_commitments().next().is_some());
+    assert_eq!(block.sapling_transactions_count(), 0);
+    assert_eq!(block.orchard_transactions_count(), 0);
+    assert_eq!(block.ironwood_transactions_count(), 0);
+}
+
 #[test]
 fn sapling_pays_a_single_pq_output_without_ironwood() {
     for bytes in [SAPLING, SAPLING_TWO] {

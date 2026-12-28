@@ -349,6 +349,10 @@ impl BlockRef {
     /// Count how many Sapling transactions exist in a block,
     /// i.e. transactions "where either of vSpendsSapling or vOutputsSapling is non-empty"
     /// <https://zips.z.cash/zip-0221#tree-node-specification>.
+    ///
+    /// A Sapling withdrawal has neither field, so it is not counted, although it spends Sapling
+    /// notes. The block header commits to this count through the chain history tree, so counting
+    /// withdrawals would be a consensus change.
     pub fn sapling_transactions_count(&self) -> u64 {
         self.0
             .transactions
@@ -362,6 +366,9 @@ impl BlockRef {
     /// Count how many Orchard transactions exist in a block,
     /// i.e. transactions "where vActionsOrchard is non-empty."
     /// <https://zips.z.cash/zip-0221#tree-node-specification>.
+    ///
+    /// A key switch that spends Orchard notes has no Orchard Actions, so it is not counted. The
+    /// block header commits to this count, so counting key switches would be a consensus change.
     pub fn orchard_transactions_count(&self) -> u64 {
         self.0
             .transactions
@@ -373,8 +380,12 @@ impl BlockRef {
     }
 
     /// Count how many Ironwood transactions exist in a block,
-    /// i.e. transactions containing Ironwood shielded data.
+    /// i.e. transactions containing Ironwood Actions.
     /// <https://zips.z.cash/zip-0221#tree-node-specification>.
+    ///
+    /// A key switch or a Bonsai payment has no Ironwood Actions, so it is not counted, although it
+    /// spends and creates Ironwood notes. The block header commits to this count, so counting
+    /// them would be a consensus change.
     pub fn ironwood_transactions_count(&self) -> u64 {
         self.0
             .transactions

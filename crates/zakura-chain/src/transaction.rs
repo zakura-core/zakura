@@ -1681,6 +1681,11 @@ impl Transaction {
 
     /// Returns this transaction's [`ShieldedActionCounts`], used to enforce the
     /// ZIP 218 per-block shielded limits.
+    ///
+    /// A Sapling withdrawal, a key switch and a Bonsai payment count as zero: their spends and
+    /// outputs are in none of the fields that ZIP 218 counts. Each carries a proof of tens of
+    /// kilobytes, so the block size limit bounds how many fit in a block. Counting them here
+    /// would be a consensus change.
     pub fn shielded_action_counts(&self) -> ShieldedActionCounts {
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
 

@@ -2,7 +2,13 @@
 //!
 //! A recovery tree is a second Merkle tree over the notes of a shielded pool. Each position holds
 //! the same note as in the pool's note commitment tree, but the hash stays collision resistant
-//! when discrete logarithms are easy to find. No consensus rule uses these trees.
+//! when discrete logarithms are easy to find.
+//!
+//! On a network that activates recovery and NU9, every Sapling withdrawal, key switch and Bonsai
+//! payment has to name a root of one of these trees, so the leaves and hashes here are consensus
+//! rules there. They come from `zakura-recovery-primitives`: an update of that crate needs the
+//! known-answer roots in the tests of this module to stay the same. Mainnet and public Testnet
+//! have no recovery activation height, so no rule reads the trees on them.
 //!
 //! See `docs/design/pq-recovery-trees.md` for the specification.
 

@@ -1945,10 +1945,17 @@ fn a_block_with_a_sapling_withdrawal_whose_proof_fails_is_not_committed() {
         zakura_header_chain::BodyVerificationClass::ConsensusInvalid(_)
     ));
 
-    // The withdrawal as it was signed passes the same check, and fails a later one.
+    // The withdrawal as it was signed passes the same check, and fails a later one: this chain
+    // has no value in its Sapling pool.
     let result = chain.commit(&tip, &[decoded(SAPLING_WITHDRAWAL)]);
     assert!(
-        matches!(result, Err(ValidateContextError::AddValuePool { .. })),
+        matches!(
+            result,
+            Err(ValidateContextError::AddValuePool {
+                value_balance_error: zakura_chain::value_balance::ValueBalanceError::Sapling(_),
+                ..
+            })
+        ),
         "{result:?}"
     );
 }
@@ -2018,10 +2025,11 @@ fn a_block_with_a_key_switch_from_another_orchard_root_is_not_committed() {
         .expect("the state accepts a key switch from the roots of its chain");
 }
 
-/// A proof refers to a root of the chain that ends with the parent of its block. A note that a
-/// key switch creates can be spent from the next block on, and not in the block of the key switch.
+/// A proof refers to a root of the chain that ends with the parent of its block. So a root that
+/// includes the notes of a key switch can be used from the next block on, and not in the block of
+/// the key switch. The payment here spends other notes: only its root is the later one.
 #[test]
-fn a_payment_can_not_spend_a_note_that_a_key_switch_creates_in_the_same_block() {
+fn a_payment_can_not_use_a_root_that_a_key_switch_creates_in_the_same_block() {
     let _guard = zakura_test::init();
     let mut chain = ChainBeforeRecovery::new();
     let tip = chain.tip.clone();

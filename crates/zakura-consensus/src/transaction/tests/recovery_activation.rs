@@ -753,7 +753,7 @@ fn verifier_closes_sapling_and_ironwood_when_recovery_is_active() {
 }
 
 /// A PQ shielded transaction is refused in the block after its expiry height, both in a block and
-/// in the mempool, before the state is asked and before its proofs are checked.
+/// in the mempool, before the state is asked.
 #[test]
 fn expired_pq_shielded_transactions_are_rejected() {
     use zakura_chain::serialization::ZcashDeserialize;

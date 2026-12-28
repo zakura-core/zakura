@@ -1095,11 +1095,13 @@ impl NonFinalizedState {
     /// the prepared path exactly as on the ordinary one.
     ///
     /// Checks this does skip, because the proposal already made them and nothing they read has
-    /// changed: the transparent spend lookups, and the Sprout, Sapling, Orchard and Ironwood
-    /// anchor checks. Those read the parent chain, which pointer equality proves unchanged, and
-    /// the finalized state, which cannot have advanced while that holds: finalizing a block
-    /// replaces the chain it came from. A finalized block's own treestates never change once
-    /// written, so an anchor that referred to one still does.
+    /// changed: the transparent spend lookups, the Sprout, Sapling, Orchard and Ironwood anchor
+    /// checks, and the checks of recovery payments (their anchors, notes and Sapling withdrawal
+    /// proofs). Those read the parent chain, which pointer equality proves unchanged, and the
+    /// finalized state, which cannot have advanced while that holds: finalizing a block replaces
+    /// the chain it came from. A finalized block's own treestates never change once written, so
+    /// an anchor that referred to one still does. The proof check also reads the transaction
+    /// itself, so it relies on the caller reusing a proposal only for equal transactions.
     fn finish_prepared_chain(
         &self,
         prepared_chain: Arc<Chain>,

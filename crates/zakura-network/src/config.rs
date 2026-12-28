@@ -1528,8 +1528,10 @@ struct DTestnetParameters {
     ///
     /// From this height on, no transaction can have Orchard Actions. Once NU9 is active too, that
     /// also holds for ordinary Sapling and Ironwood data, so a miner address needs a transparent
-    /// receiver. No transaction can then spend a coinbase output to a shielded output, so a
-    /// Testnet that sets this height and activates NU9 must also set
+    /// receiver. No transaction can then spend a coinbase output to a shielded output.
+    ///
+    /// A Testnet that sets this height must also set an NU9 activation height, because only the
+    /// payments NU9 admits can move Orchard notes afterwards, and
     /// `allow_unshielded_coinbase_spends = true`. Regtest always allows those spends.
     ///
     /// Available on Regtest and Testnets with their own network magic. The height must not
@@ -2357,10 +2359,18 @@ where
             de::Error::custom("recovery_activation_height needs a network_magic of its own")
         })?;
     let network = Network::new_configured_testnet(params);
+    // The height alone closes Orchard. Only a recovery payment can move Orchard notes after
+    // that, and those need NU9.
+    if !network.recovery_can_activate() {
+        return Err(de::Error::custom(
+            "recovery_activation_height needs an NU9 activation height: without NU9 the \
+             height closes Orchard, and no recovery payment could ever spend its notes",
+        ));
+    }
     // Recovery under NU9 ends every ordinary shielded transaction, and a recovery payment has
     // no transparent inputs. A coinbase output that can only be spent to shielded outputs
     // could then never be spent.
-    if network.recovery_can_activate() && !network.should_allow_unshielded_coinbase_spends() {
+    if !network.should_allow_unshielded_coinbase_spends() {
         return Err(de::Error::custom(
             "recovery_activation_height on a network that activates NU9 needs \
              allow_unshielded_coinbase_spends = true: once recovery is active, no transaction \

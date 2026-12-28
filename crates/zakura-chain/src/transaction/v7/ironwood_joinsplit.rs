@@ -2,7 +2,7 @@
 //!
 //! This verifier checks spending-key authorization. Bonsai-authorized payments
 //! use a separate proof. The ordinary decoder also reads the signed bundles.
-use super::verification_key::VerificationKey;
+use super::verification_key::{IRONWOOD_2X2_KEY, IRONWOOD_5X5_KEY};
 use crate::{
     block::{check_max_block_bytes, Height},
     ironwood::Nullifier,
@@ -85,13 +85,11 @@ impl Candidate {
         height: Height,
     ) -> Result<VerifiedEffects, SerializationError> {
         self.check_context(network, height)?;
-        static TWO: VerificationKey<SpendingKeyJoinSplitKey<2>> = VerificationKey::new();
-        static FIVE: VerificationKey<SpendingKeyJoinSplitKey<5>> = VerificationKey::new();
         let valid = match self.0.pairs().len() {
-            2 => TWO
+            2 => IRONWOOD_2X2_KEY
                 .get(SpendingKeyJoinSplitKey::new)
                 .map(|key| self.0.verify(key)),
-            5 => FIVE
+            5 => IRONWOOD_5X5_KEY
                 .get(SpendingKeyJoinSplitKey::new)
                 .map(|key| self.0.verify(key)),
             _ => Ok(false),

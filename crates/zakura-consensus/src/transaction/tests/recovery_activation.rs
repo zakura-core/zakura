@@ -15,7 +15,7 @@ use zakura_chain::{
     orchard::Flags,
     parameters::{
         testnet::{self, ConfiguredActivationHeights},
-        Network, NetworkUpgrade,
+        Magic, Network, NetworkUpgrade,
     },
     transaction::{
         arbitrary::test_transactions,
@@ -241,4 +241,467 @@ fn verifier_applies_recovery_activation() {
             .await;
         assert_eq!(mempool.map(|response| response.tx_id()), Err(expected));
     });
+}
+
+/// The state service separately tests eligibility on forks. Here it reports
+/// unspent notes. The Regtest wallet also exercises relay with a fully paid switch.
+#[test]
+fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
+    use zakura_chain::serialization::ZcashDeserialize;
+    use zakura_state::{Request as StateRequest, Response as StateResponse};
+    let _init = zakura_test::init();
+    use zakura_chain::parameters::{HardcodedRecoveryTrees, RecoveryRoot};
+    // The final tree in Common's wallet fixtures, independent of the transaction.
+    let pinned = |root| {
+        let net = nu9_regtest(Some(ACTIVATION));
+        let params = (*net.parameters().unwrap())
+            .clone()
+            .with_recovery_trees(HardcodedRecoveryTrees {
+                sapling: Some(RecoveryRoot {
+                    height: ACTIVATION.previous().unwrap(),
+                    hash: zakura_chain::block::Hash([3; 32]),
+                    notes: 2,
+                    root: Some(root),
+                }),
+                ..HardcodedRecoveryTrees::NONE
+            })
+            .unwrap();
+        Network::new_configured_testnet(params)
+    };
+    let network = pinned(
+        hex::decode("97f5175ad26a24e0a847be53efd2abe3feff78db2fa74950ed296dfd384b281b")
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let private = nu9_testnet(Some(ACTIVATION));
+    let verifier = |network: &Network| {
+        Verifier::new_for_tests(
+            network,
+            service_fn(|req| async move {
+                match req {
+                    StateRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
+                        Ok(StateResponse::ValidBestChainTipNullifiersAndAnchors)
+                    }
+                    _ => panic!("unexpected state request {req:?}"),
+                }
+            }),
+        )
+    };
+    let requests = |tx: Arc<Transaction>| {
+        [
+            Request::Block {
+                transaction_id: tx.unmined_id(),
+                transaction: tx.clone().into(),
+                known_utxos: Arc::default(),
+                parent_utxos: Arc::default(),
+                known_outpoint_hashes: Arc::default(),
+                height: ACTIVATION,
+                time: DateTime::<Utc>::MAX_UTC,
+            },
+            Request::Mempool {
+                transaction: tx.into(),
+                height: ACTIVATION,
+            },
+        ]
+    };
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        for (payment, bytes) in RECOVERY_PAYMENTS {
+            let tx = Arc::new(Transaction::zcash_deserialize(bytes).unwrap());
+            if tx.sapling_nullifiers().next().is_some() {
+                for request in requests(tx.clone()) {
+                    let err = verifier(&pinned([0; 32]))
+                        .oneshot(request)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err, TransactionError::InvalidRecoveryPayment);
+                }
+            }
+            // Common's signed key-switch examples pay only 800 zatoshis. They
+            // are valid in blocks but fail relay policy before proof verification.
+            let underpaid = |request: &Request| {
+                matches!(request, Request::Mempool { .. })
+                    && matches!(payment, "ironwood-switch" | "orchard-switch")
+            };
+            let unpaid =
+                TransactionError::Zip317(zakura_chain::transaction::zip317::Error::UnpaidActions);
+            for active in [&network, &private] {
+                for request in requests(tx.clone()) {
+                    if underpaid(&request) {
+                        assert_eq!(verifier(active).oneshot(request).await.unwrap_err(), unpaid);
+                        continue;
+                    }
+                    let accepted = verifier(active).oneshot(request).await.unwrap();
+                    assert_eq!(accepted.tx_id(), tx.unmined_id(), "{payment}");
+                }
+            }
+
+            use zakura_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool::*};
+            let freeze_height = ACTIVATION.next().unwrap();
+            for pool in [Ironwood, Sapling, Orchard] {
+                let present = match pool {
+                    Ironwood => tx.ironwood_nullifiers().next().is_some(),
+                    Sapling => tx.sapling_nullifiers().next().is_some(),
+                    Orchard => tx.orchard_nullifiers().next().is_some(),
+                };
+                let freezes =
+                    ShieldedPoolFreezes::default().with_configured_height(pool, freeze_height);
+                assert_eq!(
+                    check::shielded_pools_not_frozen(&tx, ACTIVATION, &freezes),
+                    Ok(())
+                );
+                if !present {
+                    assert_eq!(
+                        check::shielded_pools_not_frozen(&tx, freeze_height, &freezes),
+                        Ok(())
+                    );
+                    continue;
+                }
+                for mut request in requests(tx.clone()) {
+                    match &mut request {
+                        Request::Block { height, .. } | Request::Mempool { height, .. } => {
+                            *height = freeze_height
+                        }
+                    }
+                    let frozen = Verifier::new_for_tests(
+                        &network,
+                        service_fn(|_| async {
+                            unreachable!("frozen spends need no state lookup")
+                        }),
+                    )
+                    .with_shielded_pool_freezes(freezes);
+                    assert_eq!(
+                        frozen.oneshot(request).await.unwrap_err(),
+                        TransactionError::FrozenShieldedPool {
+                            pool,
+                            freeze_height
+                        },
+                        "{payment}"
+                    );
+                }
+            }
+
+            // Change only the authorization, leaving the transaction effects intact.
+            let mut damaged = bytes.to_vec();
+            *damaged.last_mut().unwrap() ^= 1;
+            let bad = Arc::new(Transaction::zcash_deserialize(&damaged[..]).unwrap());
+            assert_eq!(bad.hash(), tx.hash());
+            assert_ne!(bad.unmined_id(), tx.unmined_id());
+            for request in requests(bad) {
+                if underpaid(&request) {
+                    assert_eq!(
+                        verifier(&network).oneshot(request).await.unwrap_err(),
+                        unpaid
+                    );
+                    continue;
+                }
+                let err = verifier(&network).oneshot(request).await.unwrap_err();
+                assert_eq!(err, TransactionError::InvalidRecoveryPayment, "{payment}");
+                // A block with such a payment is invalid for good, and a peer that relays one
+                // is penalized, as for any other proof that fails.
+                assert!(matches!(
+                    err.body_verification_class(),
+                    BodyVerificationClass::ConsensusInvalid(_)
+                ));
+                assert_eq!(err.mempool_misbehavior_score(), 100);
+            }
+        }
+    });
+}
+
+const RECOVERY_PAYMENTS: [(&str, &[u8]); 7] = [
+    (
+        "sapling-one",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin"),
+    ),
+    (
+        "sapling-two",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-two.bin"),
+    ),
+    (
+        "ironwood-switch",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/ironwood-switch.bin"),
+    ),
+    (
+        "orchard-switch",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/orchard-switch.bin"),
+    ),
+    (
+        "payment-2x2",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin"),
+    ),
+    (
+        "payment-5x5",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-5x5.bin"),
+    ),
+    (
+        "mixed-payment",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/mixed-payment.bin"),
+    ),
+];
+
+fn nu9_regtest(recovery: Option<Height>) -> Network {
+    let activation_heights = ConfiguredActivationHeights {
+        nu9: Some(1),
+        ..Default::default()
+    };
+    let parameters = testnet::Parameters::new_regtest(activation_heights.into())
+        .expect("the Regtest parameters are valid");
+    let parameters = match recovery {
+        Some(height) => parameters
+            .with_recovery_activation_height(height)
+            .expect("these are Regtest parameters"),
+        None => parameters,
+    };
+    Network::new_configured_testnet(parameters)
+}
+
+/// A private Testnet on NU9 with an optional recovery height.
+fn nu9_testnet(recovery: Option<Height>) -> Network {
+    let network = testnet::Parameters::build()
+        .with_network_magic(Magic(*b"test"))
+        .unwrap()
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu9: Some(1),
+            ..Default::default()
+        })
+        .expect("one activation height is ordered")
+        .clear_funding_streams()
+        .to_network()
+        .expect("the Testnet parameters are valid");
+    let Some(height) = recovery else {
+        return network;
+    };
+    let params = network.parameters().unwrap();
+    Network::new_configured_testnet(
+        (*params)
+            .clone()
+            .with_recovery_activation_height(height)
+            .unwrap(),
+    )
+}
+
+/// Returns the height at which the last network upgrade of `network` activates.
+fn last_upgrade_height(network: &Network) -> Height {
+    NetworkUpgrade::current(network, Height::MAX)
+        .activation_height(network)
+        .expect("the upgrade at the last height has activated")
+}
+
+/// Both verification paths reject valid proofs until NU9 and the configured recovery height.
+#[test]
+fn recovery_payments_are_rejected_where_recovery_is_not_active() {
+    use zakura_chain::serialization::ZcashDeserialize;
+    use zakura_state::Request as StateRequest;
+
+    let _init_guard = zakura_test::init();
+
+    // A payment names NU9. Mainnet and the default Testnet are not on it.
+    let wrong_branch = TransactionError::WrongConsensusBranchId;
+    // On NU9 a payment is refused until recovery activates, before the state is asked.
+    let inactive = TransactionError::RecoveryNotActive;
+    assert!(matches!(
+        inactive.body_verification_class(),
+        BodyVerificationClass::ConsensusInvalid(_)
+    ));
+
+    let mainnet = Network::Mainnet;
+    let default_testnet = Network::new_default_testnet();
+    let before_nu9 = testnet::Parameters::new_regtest(
+        ConfiguredActivationHeights {
+            nu8: Some(1),
+            nu9: Some(ACTIVATION.0 + 1),
+            ..Default::default()
+        }
+        .into(),
+    )
+    .unwrap()
+    .with_recovery_activation_height(ACTIVATION)
+    .unwrap();
+    let networks = [
+        (
+            "Regtest with recovery configured before NU9",
+            ACTIVATION,
+            Network::new_configured_testnet(before_nu9),
+            &wrong_branch,
+        ),
+        (
+            "Mainnet",
+            last_upgrade_height(&mainnet),
+            mainnet,
+            &wrong_branch,
+        ),
+        (
+            "the default Testnet",
+            last_upgrade_height(&default_testnet),
+            default_testnet,
+            &wrong_branch,
+        ),
+        (
+            "Testnet without recovery",
+            ACTIVATION,
+            nu9_testnet(None),
+            &inactive,
+        ),
+        (
+            "Testnet in the block before recovery",
+            ACTIVATION,
+            nu9_testnet(Some(ACTIVATION.next().unwrap())),
+            &inactive,
+        ),
+        (
+            "Regtest without recovery",
+            ACTIVATION,
+            nu9_regtest(None),
+            &inactive,
+        ),
+        (
+            "Regtest in the block before recovery",
+            ACTIVATION,
+            nu9_regtest(Some(Height(ACTIVATION.0 + 1))),
+            &inactive,
+        ),
+    ];
+
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        for (network_name, height, network, expected) in &networks {
+            // Inactive payments must fail before checking anchors or spent notes.
+            let verifier = || {
+                Verifier::new_for_tests(
+                    network,
+                    service_fn(|req: StateRequest| async move {
+                        panic!("inactive payment reached state: {req:?}")
+                    }),
+                )
+            };
+
+            for (payment, bytes) in RECOVERY_PAYMENTS {
+                let tx = Arc::new(
+                    Transaction::zcash_deserialize(bytes).expect("the payment is well-formed"),
+                );
+
+                let block = verifier()
+                    .oneshot(Request::Block {
+                        transaction_id: tx.unmined_id(),
+                        transaction: tx.clone().into(),
+                        known_utxos: Arc::default(),
+                        parent_utxos: Arc::default(),
+                        known_outpoint_hashes: Arc::default(),
+                        height: *height,
+                        time: DateTime::<Utc>::MAX_UTC,
+                    })
+                    .await;
+                assert_eq!(
+                    block.map(|response| response.tx_id()),
+                    Err((*expected).clone()),
+                    "{payment} in a block of {network_name}",
+                );
+
+                let mempool = verifier()
+                    .oneshot(Request::Mempool {
+                        transaction: tx.into(),
+                        height: *height,
+                    })
+                    .await;
+                assert_eq!(
+                    mempool.map(|response| response.tx_id()),
+                    Err((*expected).clone()),
+                    "{payment} in the mempool of {network_name}",
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn recovery_requires_nu9_even_when_orchard_is_closed() {
+    let earlier = recovering_regtest();
+    assert!(earlier.orchard_closed_by_recovery(ACTIVATION));
+    assert!(!earlier.recovery_active(ACTIVATION));
+
+    let network = nu9_regtest(Some(ACTIVATION));
+    assert!(!network.recovery_active(ACTIVATION.previous().unwrap()));
+    assert!(network.recovery_active(ACTIVATION));
+    assert!(network.recovery_active(ACTIVATION.next().unwrap()));
+    assert!(!nu9_regtest(None).recovery_active(ACTIVATION));
+    assert!(!nu9_testnet(None).recovery_active(ACTIVATION));
+    let private = nu9_testnet(Some(ACTIVATION));
+    assert!(!private.is_regtest());
+    assert!(private.recovery_can_activate());
+    assert!(!private.recovery_active(ACTIVATION.previous().unwrap()));
+    assert!(private.recovery_active(ACTIVATION));
+    assert!(private.recovery_active(ACTIVATION.next().unwrap()));
+}
+
+/// Ordinary Sapling and Ironwood transactions end when recovery activates on NU9. A block that
+/// has one is invalid, like a block with Orchard Actions.
+#[test]
+fn verifier_closes_sapling_and_ironwood_when_recovery_is_active() {
+    let _init_guard = zakura_test::init();
+
+    let sapling = transaction(|tx| {
+        tx.version() == 5
+            && tx.has_standard_sapling_bundle()
+            && !tx.has_standard_orchard_bundle()
+            && !tx.has_transparent_inputs()
+    });
+    let cases = [
+        (sapling, TransactionError::SaplingAfterRecoveryActivation),
+        (
+            ironwood_transaction(),
+            TransactionError::IronwoodAfterRecoveryActivation,
+        ),
+    ];
+    for (mut tx, expected) in cases {
+        *tx.expiry_height_mut() = ACTIVATION;
+        tx.update_network_upgrade(NetworkUpgrade::Nu9)
+            .expect("version 5 and later transactions have a network upgrade");
+        let tx = Arc::new(tx);
+
+        assert!(matches!(
+            expected.body_verification_class(),
+            BodyVerificationClass::ConsensusInvalid(_)
+        ));
+        assert_eq!(expected.mempool_misbehavior_score(), 100);
+
+        let verify = |network: Network, height: Height| {
+            let tx = tx.clone();
+            async move {
+                Verifier::new_for_tests(
+                    &network,
+                    service_fn(|_| async {
+                        unreachable!("the state service should not be called")
+                    }),
+                )
+                .oneshot(Request::Block {
+                    transaction_id: tx.unmined_id(),
+                    transaction: tx.clone().into(),
+                    known_utxos: Arc::default(),
+                    parent_utxos: Arc::default(),
+                    known_outpoint_hashes: Arc::default(),
+                    height,
+                    time: DateTime::<Utc>::MAX_UTC,
+                })
+                .await
+                .map(|response| response.tx_id())
+            }
+        };
+
+        zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+            assert_eq!(
+                verify(nu9_regtest(Some(ACTIVATION)), ACTIVATION).await,
+                Err(expected.clone())
+            );
+            assert_eq!(
+                verify(nu9_testnet(Some(ACTIVATION)), ACTIVATION).await,
+                Err(expected.clone())
+            );
+            // The rule starts with recovery, not with NU9.
+            let before = ACTIVATION.previous().expect("the height is above zero");
+            assert_ne!(
+                verify(nu9_regtest(Some(ACTIVATION)), before).await,
+                Err(expected)
+            );
+        });
+    }
 }

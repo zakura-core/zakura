@@ -1526,7 +1526,9 @@ struct DTestnetParameters {
     initial_nsm_value_balance: Option<u64>,
     /// The height at which post-quantum recovery activates.
     ///
-    /// From this height on, no transaction can have Orchard Actions.
+    /// From this height on, no transaction can have Orchard Actions. Once NU9 is active too, that
+    /// also holds for ordinary Sapling and Ironwood data, so a miner address needs a transparent
+    /// receiver.
     ///
     /// Available on Regtest and Testnets with their own network magic. The height must not
     /// change on an existing chain, because the node does not check its stored blocks against a new

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use zakura_chain::{
     block::{self, Height},
-    parameters::RecoveryRoot,
+    parameters::{NetworkUpgrade, RecoveryRoot},
     recovery_tree::{Ironwood, IronwoodRecoveryTree, Orchard, OrchardRecoveryTree, RecoveryTree},
 };
 
@@ -60,9 +60,7 @@ pub fn recovery_tree_state(
     Some(RecoveryTreeState {
         hash,
         height,
-        sapling: db
-            .sapling_recovery_root()
-            .filter(|end| end.height <= height),
+        sapling: final_sapling_root(chain, db, height),
         orchard: final_orchard_recovery_tree(chain, db, height),
         ironwood: recovery_tree::<Ironwood, _>(chain, db, height),
     })
@@ -110,4 +108,64 @@ pub(in crate::service) fn recovery_tree<P: ChainRecoveryPool<DEPTH>, const DEPTH
             .map(|tree| RecoveryTree::clone(tree)),
         None => P::tree(db, height),
     }
+}
+
+/// Without a pinned Sapling root, replay the selected fork up to Sapling closure.
+pub(in crate::service) fn final_sapling_root(
+    chain: Option<&Arc<Chain>>,
+    db: &ZakuraDb,
+    tip: Height,
+) -> Option<RecoveryRoot> {
+    if let Some(root) = db.sapling_recovery_root() {
+        return (root.height <= tip).then_some(root);
+    }
+    if db
+        .network()
+        .recovery_trees()
+        .root(zakura_chain::shielded_pool::ShieldedPool::Sapling)
+        .is_some()
+    {
+        return None;
+    }
+    // Sapling stays open until both recovery and NU9 have activated.
+    // Orchard has its own cutoff at the configured recovery height.
+    let activation = db
+        .network()
+        .recovery_activation_height()?
+        .max(NetworkUpgrade::Nu9.activation_height(&db.network())?);
+    if !db.network().recovery_active(activation) {
+        return None;
+    }
+    let end = activation.previous().ok()?;
+    if end > tip {
+        return None;
+    }
+    let hash = hash_by_height(chain, db, end)?;
+    let mut cached = db
+        .replayed_sapling
+        .lock()
+        .expect("Sapling root cache is not poisoned");
+    if let Some(root) = cached.filter(|root| root.hash == hash) {
+        return Some(root);
+    }
+    let start = db
+        .network()
+        .recovery_tree_blocks(zakura_chain::shielded_pool::ShieldedPool::Sapling)?
+        .start;
+    let mut tree = zakura_chain::recovery_tree::SaplingRecoveryTree::default();
+    for h in start.0..=end.0 {
+        let block = super::block(chain, db, Height(h).into()).ok()??;
+        use zakura_chain::recovery_tree::{RecoveryPool, Sapling};
+        for tx in block.transactions() {
+            for leaf in Sapling::leaves(tx.as_ref()) {
+                tree.append(&[leaf]).ok()?;
+            }
+        }
+    }
+    // Do not cache a mixed view if finalization overtook the replay.
+    if hash_by_height(chain, db, end)? != hash {
+        return None;
+    }
+    *cached = Some(RecoveryRoot::new(end, hash, &tree));
+    *cached
 }

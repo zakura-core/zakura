@@ -114,6 +114,13 @@ pub struct HistoricalTreeUnavailable {
 #[derive(Clone, Debug, Error, PartialEq)]
 #[non_exhaustive]
 pub enum RecoverySpendError {
+    /// The node could not prepare a verification key.
+    #[error("recovery verifier unavailable: {0}")]
+    VerifierUnavailable(String),
+
+    /// The payment is malformed or its proof is invalid.
+    #[error("invalid recovery payment")]
+    InvalidPayment,
     /// Finalization overtook the chain used for this check. Retry with a fresh chain.
     #[error("the chain changed while checking the recovery spend")]
     ChainChanged,
@@ -126,7 +133,7 @@ pub enum RecoverySpendError {
     /// This node can't check the proof, which can be valid. It lacks a root that the proof could
     /// refer to.
     ///
-    /// The final Sapling root is hardcoded. This node has none, has not finalized its block, or
+    /// The node could not replay the Sapling tree, has not finalized a pinned root, or
     /// found that it is wrong. For the other pools, the node does not build the recovery trees, is
     /// still building this one, could not continue it, or started it after the first valid anchor.
     #[error("this node does not have every {pool} recovery root that a proof can use")]
@@ -156,8 +163,11 @@ impl RecoverySpendError {
     /// A changed chain or missing tree leaves the spend undecided.
     pub fn is_rejection(&self) -> bool {
         match self {
-            Self::ChainChanged | Self::TreeUnavailable { .. } => false,
-            Self::NotActive
+            Self::VerifierUnavailable(_) | Self::ChainChanged | Self::TreeUnavailable { .. } => {
+                false
+            }
+            Self::InvalidPayment
+            | Self::NotActive
             | Self::UnknownAnchor { .. }
             | Self::RepeatedNullifier
             | Self::AlreadySpent(_) => true,
@@ -791,6 +801,8 @@ pub enum PreciousError {
 #[non_exhaustive]
 #[allow(missing_docs)]
 pub enum ValidateContextError {
+    #[error("invalid recovery spend on the parent chain")]
+    InvalidRecoverySpend,
     #[error(transparent)]
     MissingSproutTipTree(#[from] MissingSproutTipTree),
 
@@ -1246,6 +1258,7 @@ impl ValidateContextError {
             Self::UnknownSproutAnchor { .. } => consensus("context.unknown_sprout_anchor"),
             Self::UnknownSaplingAnchor { .. } => consensus("context.unknown_sapling_anchor"),
             Self::UnknownOrchardAnchor { .. } => consensus("context.unknown_orchard_anchor"),
+            Self::InvalidRecoverySpend => consensus("context.invalid_recovery_spend"),
             Self::UnknownIronwoodAnchor { .. } => consensus("context.unknown_ironwood_anchor"),
         }
     }
@@ -1277,7 +1290,7 @@ impl ValidateContextError {
             | ValidateContextError::UnknownSproutAnchor { .. }
             | ValidateContextError::UnknownSaplingAnchor { .. }
             | ValidateContextError::UnknownOrchardAnchor { .. }
-            | ValidateContextError::UnknownIronwoodAnchor { .. } => 100,
+            | ValidateContextError::InvalidRecoverySpend | ValidateContextError::UnknownIronwoodAnchor { .. } => 100,
 
             // Residual arithmetic failures in our own value summation, not
             // consensus violations. `remaining_transaction_value()` and

@@ -55,20 +55,20 @@ bench = false
 
 # This separate workspace must match the root Common pin until the next release.
 [patch.crates-io]
-zakura-address = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-bellman = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-bls12-381 = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-equihash = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-halo2-proofs = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-jubjub = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-note-encryption = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-orchard = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-primitives = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-protocol = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-recovery-primitives = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-reddsa = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-redjubjub = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-sapling-crypto = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-sinsemilla = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-transparent = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
-zakura-zcash-script = { git = "https://github.com/zakura-core/common", rev = "cbd332f7881782b52921f32d42ab89c9f80acc1f" }
+zakura-address = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-bellman = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-bls12-381 = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-equihash = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-halo2-proofs = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-jubjub = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-note-encryption = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-orchard = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-primitives = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-protocol = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-recovery-primitives = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-reddsa = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-redjubjub = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-sapling-crypto = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-sinsemilla = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-transparent = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }
+zakura-zcash-script = { git = "https://github.com/zakura-core/common", rev = "724140aacb90bfb288144d4d1b53ad2a54e76b52" }

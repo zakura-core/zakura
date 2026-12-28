@@ -260,8 +260,7 @@ impl Transaction {
     /// Returns [`Self::max_retained_memory_size_bytes`] for a transaction that
     /// [may be PQ shielded](Self::may_be_pq_shielded). A Bonsai payment keeps a
     /// second, signed copy of its transparent bundle. The same four bytes per encoded
-    /// byte cover the signed copy. An output with a one-byte script retains 40 bytes
-    /// for 10 encoded bytes.
+    /// byte cover the signed copy because both decoders allocate scripts to length.
     pub fn max_pq_shielded_retained_memory_size_bytes(encoded_bytes: u64) -> u64 {
         Self::max_retained_memory_size_bytes(encoded_bytes)
             .saturating_add(encoded_bytes.saturating_mul(MAX_RETAINED_BYTES_PER_ENCODED_BYTE))

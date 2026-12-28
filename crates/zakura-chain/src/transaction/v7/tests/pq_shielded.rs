@@ -3,10 +3,12 @@ mod agreement;
 
 use super::{decode, Transaction, ZcashSerialize};
 use crate::{
+    amount::Amount,
     block::Height,
     parameters::NetworkUpgrade,
     serialization::SerializationError::Parse,
-    transaction::{v7::PqShieldedOperation, zip317},
+    transaction::{arbitrary::with_coins_of, v7::PqShieldedOperation, zip317},
+    transparent,
 };
 use zcash_primitives::transaction::v7::{BundleType, Envelope};
 
@@ -18,6 +20,73 @@ const SWITCH: &[u8] = include_bytes!("ironwood-switch.bin");
 const MIXED: &[u8] = include_bytes!("mixed-payment.bin");
 const SAPLING_TWO: &[u8] = include_bytes!("sapling-two.bin");
 const ALL: [&[u8]; 7] = [TWO, FIVE, SAPLING, SAPLING_TWO, ORCHARD, SWITCH, MIXED];
+
+/// `bytes` with the coins of [`super::pq::pq_envelope`], see [`with_coins_of`].
+pub(super) fn with_coins(bytes: &[u8], value: i64) -> Vec<u8> {
+    let coins = decode(&super::pq::pq_envelope().encode()).unwrap();
+    with_coins_of(bytes, &coins, value)
+}
+
+#[test]
+fn a_payment_can_spend_and_create_legacy_and_pq_coins() {
+    let coins = decode(&super::pq::pq_envelope().encode()).unwrap();
+    for payment in [TWO, FIVE, MIXED] {
+        let plain = decode(payment).unwrap();
+        for value in [1_000, -1_000] {
+            let bytes = with_coins(payment, value);
+            let tx = decode(&bytes).unwrap();
+            assert_eq!(tx.zcash_serialize_to_vec().unwrap(), bytes);
+            assert_eq!(tx.txid_and_auth_digest(), (tx.hash(), tx.auth_digest()));
+            assert_eq!(tx.raw_lock_time(), coins.raw_lock_time());
+            assert_eq!(tx.inputs(), coins.inputs());
+            assert_eq!(tx.outputs(), coins.outputs());
+            assert_eq!(tx.pq_inputs(), coins.pq_inputs());
+            assert_eq!(tx.pq_outputs(), coins.pq_outputs());
+
+            // The coins pay the added fee, so the notes pay what they did before.
+            assert_eq!(tx.ironwood_value_balance(), plain.ironwood_value_balance());
+            let fee = |tx: &Transaction| -tx.v7_fee_delta().unwrap().zatoshis();
+            assert_eq!(fee(&tx), fee(&plain) + value);
+            assert_eq!(
+                zip317::conventional_actions(&tx),
+                zip317::conventional_actions(&plain) + zip317::conventional_actions(&coins),
+            );
+
+            let retained = tx.retained_memory_size_bytes();
+            assert!(retained <= Transaction::max_retained_memory_size_bytes(bytes.len() as u64));
+            let checked = tx.checked_pq_shielded().unwrap().unwrap();
+            assert!(matches!(
+                checked.operation(),
+                PqShieldedOperation::Payment(_)
+            ));
+        }
+    }
+}
+
+/// A 9-byte output retains the most per byte, and a payment keeps each one twice.
+#[test]
+fn only_nu9_transactions_fund_a_second_transparent_bundle() {
+    let mut coins = decode(&super::pq::pq_envelope().encode()).unwrap();
+    let ordinary = coins.zcash_serialize_to_vec().unwrap();
+    assert!(!Transaction::may_be_pq_shielded(&ordinary));
+    assert!(!Transaction::may_be_pq_shielded(&TWO[..11]));
+    assert!(ALL.into_iter().all(Transaction::may_be_pq_shielded));
+
+    let output = transparent::Output::new(Amount::zero(), transparent::Script::new(&[]));
+    *coins.outputs_mut() = vec![output; 40_000];
+    let bytes = with_coins_of(TWO, &coins, 1_000);
+    let size = bytes.len() as u64;
+    let retained = decode(&bytes).unwrap().retained_memory_size_bytes();
+    assert!(retained > Transaction::max_retained_memory_size_bytes(size));
+    assert!(retained <= Transaction::max_pq_shielded_retained_memory_size_bytes(size));
+}
+
+#[test]
+fn only_a_payment_can_carry_coins() {
+    for bytes in [SWITCH, ORCHARD, SAPLING, SAPLING_TWO] {
+        assert!(decode(&with_coins(bytes, 1_000)).is_err());
+    }
+}
 
 #[test]
 fn a_pq_shielded_envelope_cannot_be_retagged_as_nu8() {

@@ -308,6 +308,12 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         &self.all_previous_outputs
     }
 
+    /// Returns the PQ coins that this transaction's post-quantum (PQ) inputs spend, in PQ
+    /// input order.
+    pub fn pq_previous_outputs(&self) -> &[transparent::PqOutput] {
+        &self.pq_previous_outputs
+    }
+
     /// Return the sighasher being used for this transaction.
     pub fn sighasher(&self) -> &SigHasher {
         &self.sighasher

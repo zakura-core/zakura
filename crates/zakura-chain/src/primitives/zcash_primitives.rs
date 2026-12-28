@@ -174,6 +174,23 @@ impl TryFrom<transparent::Output> for zcash_transparent::bundle::TxOut {
     }
 }
 
+/// Convert a PQ coin into a librustzcash one.
+impl TryFrom<&transparent::PqOutput> for zp_tx::v7::PqTxOut {
+    type Error = BalanceError;
+
+    fn try_from(output: &transparent::PqOutput) -> Result<Self, Self::Error> {
+        let transparent::PqLock {
+            parameters,
+            commitment,
+        } = output.lock;
+        Ok(Self::new(
+            output.value.try_into()?,
+            parameters.into(),
+            commitment,
+        ))
+    }
+}
+
 /// Convert a Zebra non-negative Amount into a librustzcash one.
 impl TryFrom<Amount<NonNegative>> for zcash_protocol::value::Zatoshis {
     type Error = BalanceError;
@@ -301,13 +318,7 @@ impl PrecomputedTxData {
     ) -> Option<zp_tx::sighash::V7SignatureHashes<'_, PrecomputedAuth>> {
         let spent = previous_pq_outputs
             .iter()
-            .map(|output| {
-                Some(zp_tx::v7::PqTxOut::new(
-                    output.value.try_into().ok()?,
-                    output.lock.parameters.into(),
-                    output.lock.commitment,
-                ))
-            })
+            .map(|output| output.try_into().ok())
             .collect::<Option<Vec<_>>>()?;
         zp_tx::sighash::V7SignatureHashes::new(&self.tx_data, &spent).ok()
     }

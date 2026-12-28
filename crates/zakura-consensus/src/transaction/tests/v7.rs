@@ -1416,3 +1416,31 @@ fn pq_shielded_bundle_registration_starts_at_nu9() {
         zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu9).unwrap();
     }
 }
+
+/// The coins of a payment get the checks of any other coins, and its proof is still checked
+/// when they pass. This proof does not sign the coins, so no block can have the payment.
+#[tokio::test]
+async fn verifier_checks_the_coins_of_a_recovery_payment() {
+    use super::recovery_activation::{nu9_regtest, ACTIVATION};
+    use zakura_chain::transaction::arbitrary::with_coins_of;
+    let _init_guard = zakura_test::init();
+
+    let (input, output, known_utxos) =
+        mock_transparent_transfer(Height(1), true, 0, 10_000.try_into().expect("valid"));
+    let transfer = v7(vec![input], vec![output], balanced_transfer_deltas(), None);
+    let payment =
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin");
+    let network = nu9_regtest(Some(ACTIVATION));
+
+    for (delta, expected) in [
+        (10_000, TransactionError::V7TransparentDeltaMismatch),
+        (9_999, TransactionError::InvalidRecoveryPayment),
+    ] {
+        let bytes = with_coins_of(payment, &transfer, delta);
+        let tx = bytes
+            .zcash_deserialize_into()
+            .expect("the payment has coins");
+        let result = verify_in_block_on(&network, tx, known_utxos.clone(), ACTIVATION).await;
+        assert_eq!(result, Err(expected));
+    }
+}

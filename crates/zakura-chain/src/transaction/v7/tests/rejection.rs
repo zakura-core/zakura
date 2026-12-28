@@ -558,11 +558,14 @@ fn pq_shielded_requires_a_single_variant_and_a_proof_for_each_pool() {
 #[test]
 fn pq_shielded_rechecks_in_memory_fields_before_signing_or_writing() {
     use crate::{
+        block::Height,
         parameters::NetworkUpgrade::Nu9,
         transaction::{
             txid::TxIdBuilder,
             v7::{PqShieldedError, V7Ref},
+            Hash, LockTime,
         },
+        transparent::{OutPoint, PqSighashVariant, Script},
     };
     let sapling = decode(include_bytes!("sapling-one.bin")).unwrap();
     let orchard = decode(include_bytes!("orchard-switch.bin")).unwrap();
@@ -640,7 +643,39 @@ fn pq_shielded_rechecks_in_memory_fields_before_signing_or_writing() {
         unreachable!()
     };
     outputs.push(super::previous_output(1, &[0x51]));
-    reject(&mixed, PqShieldedError::IncompatibleFields);
+    reject(&mixed, PqShieldedError::SignedFieldsMismatch);
+
+    // A payment signs every field of the coins it spends and creates.
+    let payment = decode(&super::pq_shielded::with_coins(
+        include_bytes!("payment-2x2.bin"),
+        1_000,
+    ))
+    .unwrap();
+    assert!(payment.checked_pq_shielded().is_ok());
+    for edit in 0..8 {
+        let mut edited = payment.clone();
+        let Transaction::V7 {
+            lock_time,
+            inputs,
+            outputs,
+            v7_fields,
+            ..
+        } = &mut edited
+        else {
+            unreachable!()
+        };
+        match edit {
+            0 => *lock_time = LockTime::Height(Height(5)),
+            1 => inputs.clear(),
+            2 => inputs[0].set_outpoint(OutPoint::from_usize(Hash([1; 32]), 0)),
+            3 => outputs[0].lock_script = Script::new(&[0x52]),
+            4 => v7_fields.pq_inputs[0].sequence ^= 1,
+            5 => v7_fields.pq_inputs[0].unlock_script = Script::new(&[0x52]),
+            6 => v7_fields.pq_sighash_variant = PqSighashVariant::Shared,
+            _ => v7_fields.pq_outputs[0].lock.commitment[0] ^= 1,
+        }
+        reject(&edited, PqShieldedError::SignedFieldsMismatch);
+    }
 }
 
 #[test]

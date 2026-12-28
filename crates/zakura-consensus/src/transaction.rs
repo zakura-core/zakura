@@ -736,31 +736,6 @@ where
                 (Some(spent_utxos), None, PqShieldedContext::Block)
             };
 
-            // PQ shielded operations have no transparent inputs or legacy authorizations.
-            if tx.contains_pq_shielded_bundles() {
-                let payment = tx.clone();
-                let pin = network.recovery_trees().sapling;
-                run_transaction_work(true, move || verify_pq_shielded(&payment, pin, context)).await?;
-                return Ok(match req {
-                    Request::Block { .. } => Response::Block {
-                        tx_id,
-                        miner_fee: Some(miner_fee_for_transaction(
-                            tx.as_ref(), &block_utxos.expect("block requests retain spent UTXOs"),
-                        )?),
-                        sigops: 0,
-                    },
-                    Request::Mempool { transaction, .. } => {
-                        let (fee, sigops, p2sh_sigops) =
-                            mempool_prechecks.expect("mempool requests run prechecks");
-                        Response::Mempool {
-                            transaction: VerifiedUnminedTx::new(
-                                transaction, fee, sigops, p2sh_sigops, spent_outputs,
-                            )?,
-                            spent_mempool_outpoints,
-                        }
-                    }
-                });
-            }
             let cached_ffi_transaction = {
                 let tx = tx.clone();
                 let network = network.clone();
@@ -824,6 +799,7 @@ where
                     script_verifier,
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v7 transaction has a witnessed transaction ID"),
+                    context,
                 ),
             };
             let async_checks = match queueing.as_ref() {
@@ -1562,6 +1538,7 @@ where
     ///
     /// Its transparent and shielded signatures each sign their own digest, so each
     /// shielded bundle is verified against the per-signature digests of that bundle.
+    /// PQ shielded proofs are verified against the coins its transparent inputs spend.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     fn verify_v7_transaction(
@@ -1570,6 +1547,7 @@ where
         script_verifier: script::Verifier,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         wtx_id: transaction::WtxId,
+        context: PqShieldedContext,
     ) -> Result<AsyncChecks, TransactionError> {
         let transaction = request.transaction();
         let nu = request.upgrade(network);
@@ -1620,6 +1598,16 @@ where
                 })
                 .collect(),
         );
+        if transaction.contains_pq_shielded_bundles() {
+            let pin = network.recovery_trees().sapling;
+            checks.push(async move {
+                run_transaction_work(true, move || {
+                    verify_pq_shielded(&transaction, &cached_ffi_transaction, pin, context)
+                })
+                .await
+                .map_err(BoxError::from)
+            });
+        }
         if let Some((bundle, sighashes)) = sapling_bundle.zip(sapling_sighashes) {
             checks = checks.and(Self::verify_sapling_bundle(
                 Some(bundle),
@@ -1989,10 +1977,11 @@ enum PqShieldedContext {
     Mempool { replayed_root: Option<[u8; 32]> },
 }
 
-/// Verify PQ shielded proofs on the transaction worker. Only an unpinned block
-/// withdrawal must wait for the block's actual parent to select its root.
+/// Verify PQ shielded proofs over the spent coins on the transaction worker. Only an unpinned
+/// block withdrawal must wait for the block's actual parent to select its root.
 fn verify_pq_shielded(
     tx: &Transaction,
+    coins: &CachedFfiTransaction<TransactionHandle>,
     pin: Option<zakura_chain::parameters::RecoveryRoot>,
     context: PqShieldedContext,
 ) -> Result<(), TransactionError> {
@@ -2014,7 +2003,11 @@ fn verify_pq_shielded(
         _ => pin.and_then(|tree| tree.root),
     };
     checked
-        .verify(sapling_root)
+        .verify_with_coins(
+            sapling_root,
+            coins.all_previous_outputs(),
+            coins.pq_previous_outputs(),
+        )
         .map_err(TransactionError::RecoveryVerifierUnavailable)?
         .then_some(())
         .ok_or(TransactionError::InvalidRecoveryPayment)

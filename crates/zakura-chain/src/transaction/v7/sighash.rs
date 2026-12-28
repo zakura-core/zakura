@@ -104,13 +104,14 @@ impl V7SighashCache {
         previous_outputs: &[transparent::Output],
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Option<Self> {
-        let v7 = V7Ref::of(tx).filter(|v7| !v7.contains_pq_shielded_bundles())?;
+        let v7 = V7Ref::of(tx)?;
+        let txid = v7.txid()?;
         let spent_outputs_match = previous_outputs.len() == v7.inputs.len()
             && previous_pq_outputs.len() == v7.fields.pq_inputs.len();
         let prefix = spent_outputs_match.then(|| {
             let mut h = hasher(SIGHASH_V7_PERSONALIZATION);
             h.update(&[SIGHASH_VARIANT_0]);
-            h.update(&v7.txid_digest());
+            h.update(&txid.0);
             h.update(zip244::hash_amounts(previous_outputs).as_bytes());
             h.update(zip244::hash_scriptpubkeys(previous_outputs).as_bytes());
             // Every signature, legacy, PQ or shielded, commits to the PQ coins spent, so a

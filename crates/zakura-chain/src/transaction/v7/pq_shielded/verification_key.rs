@@ -1,13 +1,15 @@
 //! Lazy verification keys shared by node startup and PQ shielded proof checks.
 use super::{CheckedPqShielded, PqShieldedOperation};
+use crate::transparent;
 use orchard::circuit::{
     ironwood_joinsplit::{BonsaiJoinSplitKey, BonsaiJoinSplitVerifier},
     KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
 };
 use std::sync::{Mutex, OnceLock};
 use zcash_primitives::transaction::v7::{
-    ironwood_joinsplit::JoinSplitShape, pq_shielded::Verifier,
+    ironwood_joinsplit::JoinSplitShape, pq_shielded::Verifier, PqTxOut,
 };
+use zcash_transparent::bundle::TxOut;
 
 static BONSAI_PAYMENT_2X2_KEY: VerificationKey<BonsaiJoinSplitVerifier<2>> = VerificationKey::new();
 static BONSAI_PAYMENT_5X5_KEY: VerificationKey<BonsaiJoinSplitVerifier<5>> = VerificationKey::new();
@@ -55,7 +57,22 @@ impl CheckedPqShielded<'_> {
     /// root for withdrawals. A missing or different root fails the check.
     /// Errors indicate local key preparation failures. Activation, expiry,
     /// Orchard and Ironwood roots and spent notes still require chain state.
+    ///
+    /// Returns false for a payment with transparent inputs. Use
+    /// [`Self::verify_with_coins`] for it.
     pub fn verify(&self, frozen_sapling_root: Option<[u8; 32]>) -> Result<bool, String> {
+        self.verify_with_coins(frozen_sapling_root, &[], &[])
+    }
+
+    /// Check the proofs as [`Self::verify`] does, for a payment that can have transparent
+    /// inputs. Its proofs commit to the legacy and PQ coins that these inputs spend, in
+    /// input order. The caller checks the inputs' scripts and the transparent value pool delta.
+    pub fn verify_with_coins(
+        &self,
+        frozen_sapling_root: Option<[u8; 32]>,
+        coins: &[transparent::Output],
+        pq_coins: &[transparent::PqOutput],
+    ) -> Result<bool, String> {
         let tx = &self.signed().tx;
         let keys = match self.operation() {
             PqShieldedOperation::SaplingWithdrawal(_) => {
@@ -84,7 +101,17 @@ impl CheckedPqShielded<'_> {
                 }
             }
         };
-        Ok(tx.verify_pq_shielded(keys))
+        let coins = coins
+            .iter()
+            .map(TxOut::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("spent coin: {e}"))?;
+        let pq_coins = pq_coins
+            .iter()
+            .map(PqTxOut::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("spent PQ coin: {e}"))?;
+        Ok(tx.verify_pq_shielded_with_coins(keys, &coins, &pq_coins))
     }
 }
 

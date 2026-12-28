@@ -10,7 +10,9 @@ use zakura_chain::{
     amount::Amount,
     block::{Block, Height},
     parameters::{Network, NetworkUpgrade},
+    serialization::ZcashDeserializeInto,
     transaction::{
+        arbitrary::with_coins_of,
         v7::{CoinbaseBundle, V7Fields, ValueDeltas},
         LockTime, Transaction,
     },
@@ -286,6 +288,97 @@ fn pq_coins_are_created_spent_and_reorged_by_kind() {
     let rolled_back = after_b.fork(parent.hash()).unwrap();
     assert!(rolled_back.eq_internal_state(&before));
     assert!(rolled_back.created_utxo(&pq_coin).is_none());
+}
+
+/// Bonsai payments with different notes can spend the legacy and the PQ coin that another one made,
+/// also in its block, but only one of them until a rollback.
+#[test]
+fn bonsai_payments_spend_their_coins_once_until_rollback() {
+    let _guard = zakura_test::init();
+
+    let finalized = FinalizedState::new(&Config::ephemeral(), &Network::Mainnet).unwrap();
+    let (chain, template, shielded) = fixtures(false);
+    let (parent, parent_contextual) = mixed_child(&template, &shielded, 0, 0);
+    let before = chain.push(parent_contextual).unwrap();
+    let height = parent.coinbase_height().unwrap().next().unwrap();
+    let payment = |bytes: &[u8], coins: &Transaction| -> Transaction {
+        let bytes = with_coins_of(bytes, coins, 0);
+        bytes.zcash_deserialize_into().unwrap()
+    };
+
+    let value = Amount::try_from(TRANSFER_VALUE).unwrap();
+    let outputs = vec![transparent::Output::new(value, address_script(2, 10))];
+    let create = payment(
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin"),
+        &v7_transaction(height, Vec::new(), outputs, Vec::new(), vec![pq_output()]),
+    );
+    let coin = |index| transparent::OutPoint {
+        hash: create.hash(),
+        index,
+    };
+    let (legacy_coin, pq_coin) = (coin(0), coin(1));
+    let spends = v7_transaction(
+        height,
+        vec![legacy_input(legacy_coin)],
+        Vec::new(),
+        vec![pq_input(pq_coin)],
+        Vec::new(),
+    );
+    let [first, second] = [
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/payment-5x5.bin")
+            .as_slice(),
+        include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/mixed-payment.bin")
+            .as_slice(),
+    ]
+    .map(|bytes| payment(bytes, &spends));
+
+    // The same block can have the coins and one spend after them.
+    let with_more = |transaction: &Transaction, more: &[&Transaction]| {
+        let mut block = Block::clone(&child_with(&parent, &parent, transaction.clone()));
+        let more = more
+            .iter()
+            .map(|&transaction| Arc::new(transaction.clone()));
+        block.transactions.extend(more);
+        set_merkle_root(&mut block);
+        contextual(Arc::new(block), &before, &finalized)
+    };
+    let together = with_more(&create, &[&first]).unwrap();
+    let together = before.clone().push(together).unwrap();
+    assert!([legacy_coin, pq_coin]
+        .iter()
+        .all(|coin| together.spent_utxos.contains_key(coin)));
+    assert!(matches!(
+        with_more(&first, &[&create]),
+        Err(ValidateContextError::EarlyTransparentSpend { .. })
+    ));
+    assert!(matches!(
+        with_more(&create, &[&first, &second]),
+        Err(ValidateContextError::DuplicateTransparentSpend { .. })
+    ));
+
+    // So can the next blocks.
+    let block_a = child_with(&parent, &parent, create.clone());
+    let contextual_a = contextual(block_a.clone(), &before, &finalized).unwrap();
+    let after_a = before.clone().push(contextual_a).unwrap();
+    assert!(!after_a.created_utxo(&legacy_coin).unwrap().is_pq());
+    assert!(after_a.created_utxo(&pq_coin).unwrap().is_pq());
+    let shape_a = parent.make_fake_child();
+    let block_b = child_with(&shape_a, &block_a, first);
+    let contextual_b = contextual(block_b.clone(), &after_a, &finalized).unwrap();
+    let after_b = after_a.clone().push(contextual_b).unwrap();
+    let again = child_with(&shape_a.make_fake_child(), &block_b, second.clone());
+    assert!(matches!(
+        contextual(again, &after_b, &finalized),
+        Err(ValidateContextError::DuplicateTransparentSpend { .. })
+    ));
+
+    // A rollback makes the coins spendable again, and then removes them.
+    let rolled_back = after_b.fork(block_a.hash()).unwrap();
+    assert!(rolled_back.eq_internal_state(&after_a));
+    let replacement = child_with(&shape_a, &block_a, second);
+    contextual(replacement, &rolled_back, &finalized).unwrap();
+    let rolled_back = after_b.fork(parent.hash()).unwrap();
+    assert!(rolled_back.eq_internal_state(&before));
 }
 
 /// Checks contextual PQ and cross-kind double-spend rejection within the same block, across

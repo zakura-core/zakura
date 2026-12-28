@@ -14,7 +14,7 @@ use crate::{
     parameters::{Network, NetworkUpgrade},
     primitives::{Bctv14Proof, Groth16Proof, Halo2Proof, ZkSnarkProof},
     sapling::{self, AnchorVariant, PerSpendAnchor, SharedAnchor},
-    serialization::{self, ZcashDeserializeInto},
+    serialization::{self, ZcashDeserializeInto, ZcashSerialize},
     sprout, transparent,
     value_balance::{ValueBalance, ValueBalanceError},
     LedgerState,
@@ -41,6 +41,44 @@ pub fn edit_standard<S, R>(
         }
         other => other,
     };
+}
+
+/// Gives a serialized PQ shielded transaction the transparent bundle of the v7 transaction `coins`,
+/// and adds the value `delta` that the bundle leaves over to the fee.
+///
+/// Only a Bonsai payment still decodes after that. Its proofs do not sign the coins, so they no
+/// longer verify.
+pub fn with_coins_of(pq_shielded: &[u8], coins: &Transaction, delta: i64) -> Vec<u8> {
+    use zcash_primitives::transaction::v7::{BundleId, Envelope, ValuePoolDelta};
+
+    let parts = |bytes: &[u8]| Envelope::read(bytes).expect("it is v7").into_parts();
+    let coins = coins.zcash_serialize_to_vec().expect("it is valid");
+    let (_, _, coin_effects, coin_scripts) = parts(&coins);
+    let (header, mut deltas, mut effects, mut scripts) = parts(pq_shielded);
+
+    deltas.retain(|entry| entry.bundle != BundleId::TRANSPARENT);
+    let fee = deltas.last_mut().expect("the fee is the last delta");
+    assert_eq!(fee.bundle, BundleId::FEE);
+    fee.value = (fee.value.get() - delta).try_into().expect("it has a fee");
+    if let Ok(value) = delta.try_into() {
+        let bundle = BundleId::TRANSPARENT;
+        deltas.insert(0, ValuePoolDelta { bundle, value });
+    }
+    for (map, coins) in [(&mut effects, coin_effects), (&mut scripts, coin_scripts)] {
+        map.retain(|entry| entry.bundle != BundleId::TRANSPARENT);
+        let coins = coins.into_iter();
+        map.splice(
+            0..0,
+            coins.filter(|entry| entry.bundle == BundleId::TRANSPARENT),
+        );
+    }
+
+    let mut bytes = Vec::new();
+    Envelope::new(header, deltas, effects, scripts)
+        .expect("the maps are in order")
+        .write(&mut bytes)
+        .expect("writing to memory works");
+    bytes
 }
 
 /// The maximum number of arbitrary transactions, inputs, or outputs.

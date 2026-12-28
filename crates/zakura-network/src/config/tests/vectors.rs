@@ -2055,10 +2055,9 @@ fn recovery_activation_height_requires_a_private_network() {
     );
 }
 
-/// Once recovery is active under NU9, every ordinary shielded transaction is closed and a
-/// recovery payment takes no transparent input. A private Testnet that can reach that point
-/// must let coinbase outputs be spent to transparent outputs, or its mining rewards could
-/// never be spent.
+/// Once recovery is active under NU9, every ordinary shielded transaction is closed. A private
+/// Testnet that can reach that point must let coinbase outputs be spent to transparent outputs,
+/// or a miner without a Bonsai key could never spend its rewards.
 #[test]
 fn recovery_under_nu9_needs_unshielded_coinbase_spends() {
     let _init_guard = zakura_test::init();

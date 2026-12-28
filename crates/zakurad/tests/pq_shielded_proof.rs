@@ -37,13 +37,16 @@ use zcash_address::unified::{self, Encoding};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
+    pq::single_key_script_sig,
+    sighash::SignableInput,
     v7::{
         ironwood_joinsplit::{
             Authorization, Effects, JoinSplit, JoinSplitKind, KeySwitchAuthorization,
+            UnsignedTransparent,
         },
         orchard_key_switch::OrchardSpend,
         pq_shielded::{FeeInputs, Operation},
-        BundleData, Envelope, Header,
+        BundleData, Envelope, Header, PqParts, PqTxIn, PqTxOut,
     },
     Transaction,
 };
@@ -52,8 +55,18 @@ use zcash_protocol::{
     local_consensus::LocalNetwork,
     memo::MemoBytes,
     value::Zatoshis,
+    TxId,
 };
-use zcash_transparent::builder::TransparentSigningSet;
+use zcash_transparent::{
+    address::{Script, TransparentAddress},
+    builder::{TransparentBuilder, TransparentSigningSet, Unauthorized},
+    bundle::{OutPoint, TxOut},
+    pq::{
+        bonsai as vault,
+        output::{PqOutput, SIGNING_CONTEXT},
+        single_key, ParameterSet,
+    },
+};
 
 use zakura_chain::{
     amount::Amount,
@@ -82,6 +95,9 @@ use zakurad::config::ZakuradConfig;
 
 /// The ZIP 317 fee of a transaction with one Ironwood spend and one Ironwood output.
 const FEE: u64 = 10_000;
+
+/// The value of the [`Wallet::coins`] together.
+const COIN_VALUE: i64 = 3_000_000;
 
 /// A Regtest address that gets lockbox funds and mining rewards.
 const TRANSPARENT_ADDRESS: &str = "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8";
@@ -222,16 +238,15 @@ async fn old_notes_switch_keys_and_pay() {
         refusal.contains("invalid recovery spend on the parent chain"),
         "{refusal}"
     );
-    let info = node.call("getblockchaininfo", json!([])).await;
-    let pools = info["valuePools"].as_array().expect("there are pools");
-    let orchard = pools.iter().find(|pool| pool["id"] == "orchard");
-    let orchard = orchard.expect("Orchard is a pool");
-    assert_eq!(orchard["chainValueZat"], 0, "its only note left the pool");
+    let orchard = node.pool("orchard").await;
+    assert_eq!(orchard, 0, "its only note left the pool");
 
     // The first outputs of the two switches are at positions zero and two.
     let (root, inputs) = payment_inputs(&node, &mined, notes, [0, 2]).await;
-    let (payment, _) = tokio::task::block_in_place(|| wallet.pay::<2>(root, inputs, None));
-    node.mine(&payment).await;
+    let (payment, notes) = tokio::task::block_in_place(|| wallet.pay::<2>(root, inputs, None));
+    let mined = node.mine(&payment).await;
+    let (root, [input, _]) = payment_inputs(&node, &mined, notes, [0, 1]).await;
+    pay_coins_and_shield_them(&node, &wallet, root, input).await;
     node.stop();
 }
 
@@ -293,6 +308,102 @@ async fn payment_inputs<const N: usize>(
         anchor(root),
         inputs.try_into().expect("one path for each mined note"),
     )
+}
+
+/// Pays from `input` to a transparent address and to a vault, and shields both coins again.
+///
+/// Before that, the node refuses a transaction that spends the coins with a damaged signature, with
+/// a wrong value or twice. After a rollback it mines both transactions in one block.
+async fn pay_coins_and_shield_them(
+    node: &RunningNode,
+    wallet: &Wallet,
+    anchor: RecoveryAnchor,
+    input: (Note, RecoveryPath),
+) {
+    let coins = wallet.coins();
+    let payment = tokio::task::block_in_place(|| wallet.pay_coins(anchor, input, &coins));
+    let before = node.pool("transparent").await;
+    node.send(&payment).await;
+    let paid = node.generate_block().await;
+    // The coinbase pays the miner in this pool as well.
+    let reward = |block: &Block| -> i64 {
+        let outputs = block.transactions[0].outputs().iter();
+        outputs.map(|output| i64::from(output.value)).sum()
+    };
+    let with_coins = before + reward(&paid) + COIN_VALUE;
+    assert_eq!(node.pool("transparent").await, with_coins);
+
+    // These have different dummy notes, so they only share the coins.
+    let shield = |coins: &(TxOut, PqTxOut)| {
+        tokio::task::block_in_place(|| wallet.shield(anchor, payment.txid(), coins))
+    };
+    let (first, scripts) = shield(&coins);
+    let (second, _) = shield(&coins);
+    for script in scripts.map(|script| script.0 .0) {
+        // The start of each script is its signature.
+        let damaged = edited(&first, |_, auth| {
+            let data = &mut auth[0].data;
+            let start = data.windows(script.len()).position(|bytes| bytes == script);
+            data[start.expect("the bundle has the script") + 20] ^= 1;
+        });
+        let refusal = node.refusal(&damaged).await;
+        assert!(refusal.contains("script"), "{refusal}");
+    }
+    let (coin, vault_coin) = coins;
+    let more = (coin.value() + Zatoshis::const_from_u64(1)).expect("this is an amount");
+    let too_much = (TxOut::new(more, coin.script_pubkey().clone()), vault_coin);
+    let refusal = node.refusal(&shield(&too_much).0).await;
+    assert!(refusal.contains("transparent"), "{refusal}");
+
+    // The proof signs the coins too, so it does not fit any others.
+    let made = &paid.transactions[1];
+    let spend = decode(&to_bytes(&first));
+    let proof_fits = |outputs: &[_], pq_outputs: &[_]| {
+        let checked = spend.checked_pq_shielded().expect("the fields are signed");
+        checked
+            .expect("it is a payment")
+            .verify_with_coins(None, outputs, pq_outputs)
+            .expect("the verifier has its keys")
+    };
+    assert!(proof_fits(made.outputs(), made.pq_outputs()));
+    assert!(!proof_fits(&[], &[]));
+    let mut other = made.pq_outputs().to_vec();
+    other[0].value = Amount::try_from(1).expect("this is an amount");
+    assert!(!proof_fits(made.outputs(), &other));
+
+    // The mempool only takes one spend of the coins.
+    node.send(&first).await;
+    let refusal = node.refusal(&second).await;
+    assert!(
+        refusal.contains("in the mempool has already spent"),
+        "{refusal}"
+    );
+    let shielded = node.generate_block().await;
+    assert_eq!(
+        node.pool("transparent").await,
+        with_coins + reward(&shielded) - COIN_VALUE
+    );
+
+    // Without those blocks, neither the coins nor their spend exist.
+    node.call("invalidateblock", json!([paid.hash().to_string()]))
+        .await;
+    assert_eq!(node.pool("transparent").await, before);
+    node.send(&payment).await;
+    node.send(&second).await;
+    let block = node.generate_block().await;
+    let mined = block.transactions[1..]
+        .iter()
+        .map(|tx| tx.hash().to_string());
+    let sent = [&payment, &second].map(|transaction| transaction.txid().to_string());
+    assert!(
+        mined.eq(sent),
+        "the block has the coins and then their spend"
+    );
+    assert_eq!(
+        node.pool("transparent").await,
+        before + reward(&block),
+        "both coins are spent again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -769,6 +880,36 @@ impl Wallet {
         )
     }
 
+    /// The keys of the wallet's transparent address and of its vault.
+    fn coin_keys(&self) -> (secp256k1::SecretKey, vault::SigningKey) {
+        let key = secp256k1::SecretKey::from_secret_bytes([5; 32]).expect("this is a valid key");
+        let seed = [6; vault::SEED_BYTES];
+        (
+            key,
+            vault::SigningKey::from_seed(vault::KeyMode::Regular, &seed),
+        )
+    }
+
+    /// A coin of each of them.
+    fn coins(&self) -> (TxOut, PqTxOut) {
+        let (key, vault_key) = self.coin_keys();
+        let address = TransparentAddress::from_pubkey(&key.public_key());
+        let body = single_key::body(ParameterSet::Bonsai, &vault_key.public_key())
+            .expect("this key has the length of its scheme");
+        let vault =
+            PqOutput::committing_to(ParameterSet::Bonsai, &body).expect("the body is short");
+        let value = Zatoshis::const_from_u64;
+        (
+            TxOut::new(value(1_000_000), address.script().into()),
+            PqTxOut::new(value(2_000_000), vault.parameters(), *vault.commitment()),
+        )
+    }
+
+    /// An input of [`Self::prove_payment`] without value.
+    fn dummy_input(&self) -> (Note, RecoveryPath) {
+        JoinSplitWitness::<2>::dummy_input(&self.bonsai_key().1, &mut rand_10::rng())
+    }
+
     /// Pay two notes back to the wallet, optionally adding a 2×2 JoinSplit
     /// that spends a third note under the same signature.
     fn pay<const N: usize>(
@@ -777,15 +918,36 @@ impl Wallet {
         inputs: [(Note, RecoveryPath); 2],
         extra: Option<(Note, RecoveryPath)>,
     ) -> (Transaction, [Note; N]) {
+        let (effects, authorization, notes) = self.prove_payment(anchor, inputs, extra, None);
+        let payment = effects.authorize(authorization);
+        (payment.expect("each JoinSplit has a proof"), notes)
+    }
+
+    /// Prove what [`Self::pay`] pays. `transparent` comes with the value of the coins it spends
+    /// less that of the ones it makes, and the first JoinSplit makes up the difference.
+    fn prove_payment<const N: usize>(
+        &self,
+        anchor: RecoveryAnchor,
+        inputs: [(Note, RecoveryPath); 2],
+        extra: Option<(Note, RecoveryPath)>,
+        transparent: Option<(UnsignedTransparent, i64)>,
+    ) -> (Effects, Authorization, [Note; N]) {
         let rng = &mut rand_10::rng();
         let (signer, viewing_key) = self.bonsai_key();
-        let fee = FeeInputs::Payment {
+        let mut fee = FeeInputs::Payment {
             two: usize::from(N == 2) + usize::from(extra.is_some()),
             five: usize::from(N == 5),
         }
         .minimum_fee()
         .unwrap();
-        let total: u64 = inputs.iter().map(|(note, _)| note.value().inner()).sum();
+        let mut total: u64 = inputs.iter().map(|(note, _)| note.value().inner()).sum();
+        if let Some((_, value)) = &transparent {
+            // The coins need at most 20 logical actions.
+            fee = (fee + Zatoshis::const_from_u64(20 * 400)).expect("this is an amount");
+            total = total
+                .checked_add_signed(*value)
+                .expect("the notes pay for the coins");
+        }
         let address = viewing_key.address(Diversifier::from_bytes([1; 11]), Scope::External);
         let remaining = total - u64::from(fee);
         let share = remaining / N as u64;
@@ -823,8 +985,13 @@ impl Wallet {
             joinsplits.push(part);
             two
         });
-        let effects = Effects::new(header(), fee, JoinSplitKind::Payment, joinsplits)
-            .expect("the transaction is balanced");
+        let effects = match transparent {
+            None => Effects::new(header(), fee, JoinSplitKind::Payment, joinsplits),
+            Some((transparent, _)) => {
+                Effects::with_transparent(header(), fee, joinsplits, transparent)
+            }
+        };
+        let effects = effects.expect("the transaction is balanced");
         let sighash = effects.sighash();
         let signature = BonsaiAuthorization {
             public_key: signer.public_key(),
@@ -842,14 +1009,86 @@ impl Wallet {
                     .unwrap(),
             );
         }
-        let payment = effects
-            .authorize(Authorization {
-                anchor: anchor.to_bytes(),
-                proofs,
-                key_switch: None,
-            })
-            .expect("each JoinSplit has a proof");
-        (payment, *witness.output_notes())
+        let authorization = Authorization {
+            anchor: anchor.to_bytes(),
+            proofs,
+            key_switch: None,
+        };
+        (effects, authorization, *witness.output_notes())
+    }
+
+    /// Makes the coins, with the value of `input`.
+    fn pay_coins(
+        &self,
+        anchor: RecoveryAnchor,
+        input: (Note, RecoveryPath),
+        (coin, vault_coin): &(TxOut, PqTxOut),
+    ) -> Transaction {
+        let address = coin.recipient_address().expect("it is a P2PKH coin");
+        let mut builder = TransparentBuilder::empty();
+        builder
+            .add_output(&address, coin.value())
+            .expect("the address is supported");
+        let pq = PqParts::from_parts(vec![], vec![*vault_coin]);
+        let transparent = UnsignedTransparent::new::<Unauthorized>(builder.build(), Some(pq), &[])
+            .expect("there are no inputs");
+        let inputs = [input, self.dummy_input()];
+        let (effects, authorization, _) =
+            self.prove_payment::<2>(anchor, inputs, None, Some((transparent, -COIN_VALUE)));
+        effects
+            .authorize(authorization)
+            .expect("the proof is there")
+    }
+
+    /// Spends the coins that the transaction `id` made, and no note. Also returns the scripts that
+    /// sign for them.
+    fn shield(
+        &self,
+        anchor: RecoveryAnchor,
+        id: TxId,
+        (coin, vault_coin): &(TxOut, PqTxOut),
+    ) -> (Transaction, [Script; 2]) {
+        let (key, vault_key) = self.coin_keys();
+        let outpoint = |index| OutPoint::new(*id.as_ref(), index);
+        let mut keys = TransparentSigningSet::new();
+        let public_key = keys.add_key(key);
+        let mut builder = TransparentBuilder::empty();
+        builder
+            .add_p2pkh_input(public_key, outpoint(0), coin.clone())
+            .expect("the key is the coin's");
+        let bundle = builder.build().expect("it has an input");
+        // Post-quantum outputs have their own positions after the legacy ones.
+        let input = PqTxIn::from_parts(outpoint(1), (), u32::MAX);
+        let pq = PqParts::from_parts(vec![input], vec![]);
+        let transparent = UnsignedTransparent::new(Some(bundle.clone()), Some(pq), &[*vault_coin])
+            .expect("every input has its coin");
+        let value = (coin.value() + vault_coin.value()).expect("this is an amount");
+        let value = i64::try_from(u64::from(value)).expect("amounts fit");
+
+        let inputs = [self.dummy_input(), self.dummy_input()];
+        let (effects, authorization, _) =
+            self.prove_payment::<2>(anchor, inputs, None, Some((transparent, value)));
+        let digests = effects.signature_hashes().expect("it is a payment");
+        let signed = bundle.apply_signatures(
+            |input| {
+                let digest = digests.signature_hash(&SignableInput::Transparent(input));
+                *digest.expect("the input exists").as_ref()
+            },
+            &keys,
+        );
+        let signed = signed.expect("the wallet has the key");
+        let digest = digests.pq_signature_hash(0).expect("the input exists");
+        let signature = vault_key
+            .sign(digest.as_ref(), SIGNING_CONTEXT)
+            .expect("the context is short");
+        let body = single_key::body(ParameterSet::Bonsai, &vault_key.public_key())
+            .expect("this key has the length of its scheme");
+        let scripts = [
+            signed.vin[0].script_sig().clone(),
+            single_key_script_sig(&signature, &body.0),
+        ];
+        let shield = effects.authorize_with_transparent(authorization, scripts.to_vec());
+        (shield.expect("every proof and script is there"), scripts)
     }
 
     /// Switch two mined notes to the wallet's Bonsai address, padding the other eight inputs.
@@ -1169,6 +1408,13 @@ impl RunningNode {
         assert_eq!(response, Value::Null, "the node accepts the block");
     }
 
+    /// Sends `transaction` to the mempool of the node, and returns its ID.
+    async fn send(&self, transaction: &Transaction) -> Value {
+        let id = self.call("sendrawtransaction", encode(transaction)).await;
+        assert_eq!(id, json!(transaction.txid().to_string()));
+        id
+    }
+
     /// Sends `transaction` to the node and has it mined in the next block.
     async fn mine(&self, transaction: &Transaction) -> Block {
         let quote = transaction
@@ -1185,13 +1431,17 @@ impl RunningNode {
             decoded.v7_fee_delta().unwrap().zatoshis(),
             -(u64::from(quote) as i64)
         );
-        let id = self.call("sendrawtransaction", encode(transaction)).await;
-        assert_eq!(id, json!(transaction.txid().to_string()));
-        self.call("generate", json!([1])).await;
-        let block = self.blocks().await.pop().expect("there is a block");
+        let id = self.send(transaction).await;
+        let block = self.generate_block().await;
         assert_eq!(block.transactions.len(), 2, "the transaction is mined");
         assert_eq!(json!(block.transactions[1].hash().to_string()), id);
         block
+    }
+
+    /// Mines the next block and returns it.
+    async fn generate_block(&self) -> Block {
+        self.call("generate", json!([1])).await;
+        self.blocks().await.pop().expect("there is a block")
     }
 
     /// Returns why the node refuses `transaction`.
@@ -1201,6 +1451,15 @@ impl RunningNode {
             .await
             .expect_err("the node refuses the transaction")
             .to_string()
+    }
+
+    /// Returns the value of the pool with this name.
+    async fn pool(&self, id: &str) -> i64 {
+        let info = self.call("getblockchaininfo", json!([])).await;
+        let pools = info["valuePools"].as_array().expect("there are pools");
+        let pool = pools.iter().find(|pool| pool["id"] == id);
+        let pool = pool.expect("the node has this pool");
+        pool["chainValueZat"].as_i64().expect("it is an amount")
     }
 
     /// Returns every block after genesis.

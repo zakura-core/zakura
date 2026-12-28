@@ -1428,6 +1428,44 @@ fn ironwood_payment_from(root: Node<Ironwood>) -> Arc<Transaction> {
     Arc::new(payment)
 }
 
+/// The first payment after a restart can commit without another block finalizing first.
+#[test]
+fn startup_repairs_a_lagging_ironwood_tree_before_the_first_payment() {
+    let _guard = zakura_test::init();
+    let blocks = &chain_past_recovery_activation().blocks[..=index(BASE)];
+    let activation = after_base(7);
+    let network = super::recovery_tree_build::network_with_nu9(
+        Some(activation),
+        HardcodedRecoveryTrees::NONE,
+        Some(activation),
+    );
+    let mut forks = Forks::on_network(&network, blocks);
+
+    // Leave the tree one block behind the archive. Both blocks precede the first note.
+    let db = &forks.state.db;
+    let mut tip = Ironwood::usable(db).unwrap().unwrap().tip;
+    tip.height = BASE.previous().unwrap();
+    tip.hash = db.hash(tip.height).unwrap();
+    store_tree(db, tip, IronwoodRecoveryTree::default());
+    assert_eq!(Ironwood::tip(db), BASE.previous().ok());
+
+    let config = with_recovery_trees(config_at(forks.dir.path()));
+    forks.reopen(&config);
+    let mut chain = IronwoodChain::on(forks);
+    let funded = chain
+        .forks
+        .try_extend(&chain.tip, &[], &[ironwood_deposit(200, 1_000_000)])
+        .unwrap();
+    let mut tree = chain.trees[5].clone();
+    tree.append_block(&funded).unwrap();
+    let payment = ironwood_payment_from(tree.root().unwrap());
+    chain
+        .forks
+        .try_extend(&funded, &[], &[payment])
+        .expect("the restored tree covers the payment's anchor");
+    assert_eq!(chain.forks.state.db.finalized_tip_height(), Some(BASE));
+}
+
 /// A recovery payment goes through the checks of the state for a block and for the mempool. The state
 /// accepts it only from a root of its own chain, records the notes that it spends, and keeps competing
 /// chains apart.

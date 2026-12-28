@@ -318,14 +318,14 @@ first block on, also while the node deletes nothing yet. After that it is final 
 The offline command `zakurad prune-state` does not check what the trees need. So let them catch up before you
 run it.
 
-**A recovery tree never affects whether a block is valid.** A tree is either being built or stopped. If
+**Missing data leaves a recovery payment undecided.** During finalization, if
 something prevents the next block from being added, the tree stops at the previous block, and the node logs an
 error. That is the case if a stored block is missing or can't be read or decoded, if a block does not fit in
 the tree, if the database can't be read to check the stored tree, or if the hardcoded frontier is refused. The
 node tries again only when it restarts, so pruning goes on. The other tree is not affected.
 
-The node still commits the block. It never continues a tree past a block that it
-left out, because every later root would be wrong.
+This does not undo the block being finalized. A later payment that needs a missing root must wait
+for the writer to catch up (section 5.4). Skipping a block would give every later root the wrong history.
 
 Metrics show the last block that each finalized tree holds, how many finalized blocks it is behind, and
 whether it is ready, which means that it holds the last finalized block that belongs in it. While a tree
@@ -485,7 +485,8 @@ blocks in the table above.
 
 ### 5.3 Where a tree starts, and when it starts over
 
-A tree starts from the hardcoded frontier. The node takes it together with the first block after it. A network
+A tree starts from the hardcoded frontier. The block writer takes it together with the first block after
+it. Startup can also restore the frontier alone if it ends at the finalized tip (section 5.4). A network
 without a frontier for the pool starts an empty tree at the activation of the pool. It has an Orchard tree
 only if it also has an activation height for recovery, because without that there is no final root to build.
 
@@ -519,16 +520,14 @@ a snapshot must take it from a node that has the trees.**
 
 ### 5.4 Activation
 
-A node that follows the chain without a tree is only acceptable while no consensus rule uses the trees. **From
-the activation of recovery on, a node without complete trees must refuse to continue**, because it cannot tell
-whether a recovery proof is valid. This has no code yet, because no public network has an activation height.
+Networks that schedule both NU9 and recovery require `state.recovery_trees`. A writable node catches
+up before accepting blocks. Otherwise a payment that needs a missing root could prevent the next
+block from finalizing and leave the tree permanently behind.
 
-Today a tree only catches up while blocks commit (at most 100 stored blocks with each). A node that refuses to
-continue commits none, so it would never catch up. The work on activation must therefore also add a way to catch
-up without new blocks.
-
-For the same reason, `state.recovery_trees` is off by default only in the prototype. A release that activates
-recovery must turn it on for every node, early enough that the trees have caught up by then.
+Startup replays at most 100 stored blocks per batch and saves each completed batch. Ironwood runs
+through the finalized tip. Orchard stops at the earlier of that tip and the last block before recovery.
+The node can resume after an interruption. If a required block is missing, startup reports the pool
+and block so the operator can restore the archive. Read-only nodes leave repairs to the writer.
 
 ### 5.5 Checking the hardcoded values
 

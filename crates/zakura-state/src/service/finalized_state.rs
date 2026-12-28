@@ -552,6 +552,9 @@ impl FinalizedState {
         // Resume moves an earlier run left waiting, such as an upgraded
         // database's history, without waiting for the next block commit.
         if !read_only {
+            if network.recovery_can_activate() {
+                new_state.db.catch_up_recovery_trees()?;
+            }
             new_state.static_file_mover.notify(&new_state.db);
             new_state.db.report_recovery_trees();
             new_state.db.report_unusable_recomputed_recovery_trees();

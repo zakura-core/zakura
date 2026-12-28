@@ -244,7 +244,10 @@ pub struct Config {
     /// the last height before ordinary Sapling closes.
     /// Replay requires archive storage.
     ///
-    /// If this is set late, or was turned off for a while, the node adds some of its stored blocks to
+    /// On networks that schedule both NU9 and recovery, a writable node restores both trees from
+    /// stored blocks at startup. If it cannot read a required block, startup fails.
+    ///
+    /// On other networks, if this is set late, the node adds some of its stored blocks to
     /// the trees with each block that it finalizes, until they have caught up. That can take days.
     /// Until then a node with pruned storage does not delete the blocks that a tree still needs, so its
     /// disk use grows. An archive node that is switched to pruned storage during checkpoint sync can't

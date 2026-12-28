@@ -231,6 +231,15 @@ pub enum HistoricalSubtreeUnavailableReason {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StateInitError {
+    /// The node cannot check recovery payments until the tree covers the finalized chain.
+    #[error("cannot catch up the {pool} recovery tree: {source}. Check the recovery parameters and restore any missing blocks from an archive before restarting")]
+    RecoveryTree {
+        /// Pool whose tree could not be restored.
+        pool: ShieldedPool,
+        /// Failed read, tree update or database write.
+        source: BoxError,
+    },
+
     /// Disk block decoding or retention exhausted its admission pool.
     #[error("disk block admission failed: {0}")]
     BlockAdmission(#[from] zakura_node_services::block_memory::AdmissionFailure),

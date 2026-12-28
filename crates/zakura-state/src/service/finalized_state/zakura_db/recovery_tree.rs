@@ -9,6 +9,7 @@
 //!
 //! The block writer adds each block in the same write as the block. If the tree lacks earlier
 //! blocks, each block also adds a limited number of stored ones, until the tree has caught up.
+//! On networks that schedule recovery payments the writer first catches up at startup.
 //!
 //! A tree starts from the frontier that is hardcoded for the network, see [`hardcoded`]. Without
 //! one, it starts at the first block of its pool.
@@ -360,6 +361,51 @@ impl ZakuraDb {
         next < height.min(first_missing).min(blocks.end)
     }
 
+    /// Restore the trees before accepting blocks. A payment can otherwise block the very
+    /// finalization that would let its tree catch up. Each completed batch survives a restart.
+    pub(in crate::service::finalized_state) fn catch_up_recovery_trees(
+        &self,
+    ) -> Result<(), crate::StateInitError> {
+        let Some(tip) = self.finalized_tip_height() else {
+            return Ok(());
+        };
+        self.catch_up_recovery_tree::<Orchard, _>(tip)?;
+        self.catch_up_recovery_tree::<Ironwood, _>(tip)
+    }
+
+    fn catch_up_recovery_tree<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8>(
+        &self,
+        tip: Height,
+    ) -> Result<(), crate::StateInitError> {
+        let Some(blocks) = P::blocks(self) else {
+            return Ok(());
+        };
+        let end = blocks.end.min(Height(tip.0 + 1));
+        // A hardcoded frontier can itself be the last required block.
+        let first = self
+            .network()
+            .recovery_trees()
+            .frontier(P::POOL)
+            .map_or(blocks.start, |frontier| frontier.end.height);
+        if first >= end {
+            return Ok(());
+        }
+        let failed = |source| crate::StateInitError::RecoveryTree {
+            pool: P::POOL,
+            source,
+        };
+        let mut next = next_recovery_height(first, P::tip(self));
+        while next < end {
+            let mut batch = DiskWriteBatch::new();
+            next = batch
+                .extend_recovery_tree::<P, DEPTH>(self, blocks.clone(), end, None)
+                .map_err(|error| failed(Box::new(error)))?;
+            self.write_batch(batch)
+                .map_err(|error| failed(Box::new(error)))?;
+        }
+        Ok(())
+    }
+
     /// Updates the metrics for how far each stored recovery tree that this node builds has followed
     /// the finalized chain.
     ///
@@ -520,14 +566,14 @@ impl DiskWriteBatch {
         }
 
         if let Err(error) =
-            self.extend_recovery_tree::<P, DEPTH>(zakura_db, blocks, height, hash, block)
+            self.extend_recovery_tree::<P, DEPTH>(zakura_db, blocks, height, Some((hash, block)))
         {
             zakura_db.stop_recovery_tree(P::POOL, &error);
         }
     }
 
-    /// Continues the stored tree of the pool `P` if the node can use it, or else starts over. Then
-    /// adds the next of `blocks`, up to the finalized `block`.
+    /// Replay up to one batch of stored blocks below `height`. During finalization, also add
+    /// the incoming block at that height if caught up. Return the next height to process.
     ///
     /// This keeps the blocks that were added before an error.
     fn extend_recovery_tree<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8>(
@@ -535,9 +581,8 @@ impl DiskWriteBatch {
         zakura_db: &ZakuraDb,
         blocks: Range<Height>,
         height: Height,
-        hash: block::Hash,
-        block: &BlockRef,
-    ) -> Result<(), RecoveryTreeUpdateError> {
+        incoming: Option<(block::Hash, &BlockRef)>,
+    ) -> Result<Height, RecoveryTreeUpdateError> {
         let network = zakura_db.network();
         let frontier = network.recovery_trees().frontier(P::POOL);
         let stored = P::usable(zakura_db)?;
@@ -569,11 +614,15 @@ impl DiskWriteBatch {
                 next = Height(height.0 + 1);
             },
         );
-        if next == height && blocks.contains(&height) {
+        if let Some((hash, block)) = incoming.filter(|_| next == height && blocks.contains(&height))
+        {
             let leaves: Vec<_> = block.transactions().flat_map(P::leaves).collect();
             result = tree
                 .append(&leaves)
-                .map(|added| rows.add_block(height, hash, &tree, added > 0))
+                .map(|added| {
+                    rows.add_block(height, hash, &tree, added > 0);
+                    next = Height(height.0 + 1);
+                })
                 .map_err(|source| RecoveryTreeBlockError::Append {
                     pool: P::POOL,
                     height,
@@ -586,7 +635,8 @@ impl DiskWriteBatch {
         }
         rows.finish(tree);
 
-        Ok(result?)
+        result?;
+        Ok(next)
     }
 
     /// Removes the blocks above `target` from each recovery tree, when the chain is rolled back to

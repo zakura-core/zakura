@@ -201,7 +201,7 @@ impl Forks {
     pub(super) fn reopen(&mut self, config: &Config) {
         let network = self.state.network();
         // Close the database before opening it again.
-        self.state = open(&Config::ephemeral(), &network);
+        self.state = open(&with_recovery_trees(Config::ephemeral()), &network);
         self.state = open(config, &network);
     }
 

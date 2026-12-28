@@ -709,6 +709,74 @@ fn the_next_block_adds_the_blocks_that_the_trees_missed() {
     }
 }
 
+/// On a network with recovery payments the writer must catch up even without new commits.
+#[test]
+fn startup_restores_both_trees_in_batches_or_reports_the_missing_block() {
+    let _guard = zakura_test::init();
+    let (chain, original) = long_chain();
+    let activation = original.recovery_activation_height();
+    let network = super::recovery_tree_build::network_with_nu9(
+        activation,
+        HardcodedRecoveryTrees::NONE,
+        Some(chain.tip().next().unwrap()),
+    );
+    let dir = TempDir::new().unwrap();
+    let config = config_at(dir.path());
+    // Model an archive from before the node required recovery trees.
+    let mut archive =
+        FinalizedState::new_with_debug_without_storage_validation(&config, &network, false, false)
+            .unwrap();
+    commit(&mut archive, &chain.blocks);
+    drop(archive);
+    let config = with_recovery_trees(config);
+
+    // Lose the last transaction of a recent block after the database's own integrity checks.
+    let db = open_unchecked_db(&config, &network);
+    let missing = chain.tip();
+    let (location, original) = replace_last_transaction(&db, missing, None);
+    let error = db.catch_up_recovery_trees().unwrap_err();
+    let crate::StateInitError::RecoveryTree { pool, source } = error else {
+        panic!("expected the missing block, got {error}");
+    };
+    assert_eq!(pool, ShieldedPool::Ironwood);
+    assert!(
+        source.to_string().contains(&format!("block {}", missing.0)),
+        "{source}"
+    );
+    // The closed Orchard tree and the first two Ironwood batches survive.
+    assert_eq!(Orchard::tip(&db), activation.unwrap().previous().ok());
+    assert_eq!(
+        Ironwood::tip(&db),
+        Some(Height(11 + 2 * STORED_BLOCKS_PER_COMMIT - 1))
+    );
+    plant_tx_by_loc_row(&db, location, original);
+    drop(db);
+    for _ in 0..2 {
+        let state = open(&config, &network);
+        assert_trees(&state.db, &chain.blocks, chain.tip());
+    }
+}
+
+/// There is no block to replay when the hardcoded frontier itself ends at the tip.
+#[test]
+fn startup_stores_the_frontiers_at_the_finalized_tip() {
+    let _guard = zakura_test::init();
+    let chain = chain_past_recovery_activation();
+    let tip = RECOVERY_ACTIVATION.previous().unwrap();
+    let trees = frontiers(&chain.blocks, tip, tip);
+    let network = super::recovery_tree_build::network_with_nu9(
+        Some(RECOVERY_ACTIVATION),
+        trees,
+        Some(RECOVERY_ACTIVATION),
+    );
+    let dir = TempDir::new().unwrap();
+    let config = with_recovery_trees(config_at(dir.path()));
+    commit(&mut open(&config, &network), &chain.blocks[..=index(tip)]);
+    let state = open(&config, &network);
+    assert_eq!(Orchard::tip(&state.db), Some(tip));
+    assert_eq!(Ironwood::tip(&state.db), Some(tip));
+}
+
 /// However many blocks are left, one commit only adds a limited number of them. The next one
 /// continues there, also after a restart.
 #[test]

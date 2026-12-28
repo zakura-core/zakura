@@ -476,9 +476,9 @@ impl StateService {
                 // guidance each `StateInitError` carries in its `Display` message.
                 let finalized_state = FinalizedState::new(&config, &network)
                     .unwrap_or_else(|error| match error {
-                        // This database cannot be repaired, and the generic hint below would
-                        // send the operator looking at permissions and disk space instead.
-                        error @ (StateInitError::VctSproutHistoryUnrepairable
+                        // These errors already explain which data or configuration to restore.
+                        error @ (StateInitError::RecoveryTree { .. }
+                        | StateInitError::VctSproutHistoryUnrepairable
                         | StateInitError::SproutTreeNotMaintained { .. }
                         | StateInitError::TransparentIndexesMissingInArchiveMode {
                             ..

@@ -1,9 +1,8 @@
 //! The v7 encoding of [ZIP 248]: the common fields, the three maps, and the payload of
 //! each registered bundle.
 //!
-//! Decoding enforces the ZIP 248 parsing rules, accepts only the registered pairs that a
-//! [`Transaction::V7`] represents, in the maps the registry permits them in, and checks the
-//! rules on each bundle's own encoding: exact payload lengths, canonical omission of
+//! Common decodes NU9 recovery envelopes. For standard transactions this decoder checks
+//! the ZIP 248 maps against the bundle registry and enforces each bundle's encoding rules: exact payload lengths, canonical omission of
 //! empty bundles, authorizing data present exactly when required, sighash variant 0 for
 //! every signature except those of post-quantum (PQ) inputs, which all select variant 0
 //! or all select variant 1, the coinbase fields, Orchard flags per pool and the canonical
@@ -66,15 +65,15 @@ fn parse(message: &'static str) -> SerializationError {
 /// An `mValuePoolDeltas` entry, with its value not yet range-checked.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RawDelta {
-    bundle: BundleId,
-    value: i64,
+    pub(super) bundle: BundleId,
+    pub(super) value: i64,
 }
 
 /// An `mEffectBundles` or `mAuthBundles` entry, with its payload not yet decoded.
 #[derive(Clone, Debug)]
 pub(super) struct RawBundle {
-    bundle: BundleId,
-    data: Vec<u8>,
+    pub(super) bundle: BundleId,
+    pub(super) data: Vec<u8>,
 }
 
 fn read_bundle_id<R: io::Read>(
@@ -347,9 +346,66 @@ pub(crate) fn read<R: io::Read>(
 
     let deltas: Vec<RawDelta> = reader.read_value()?;
     let effects: Vec<RawBundle> = reader.read_value()?;
+    // Every authorization must match an effect. Reject recovery on the wrong
+    // branch before reading or allocating its potentially large proofs.
+    let recovery = effects
+        .iter()
+        .map(|b| b.bundle)
+        .chain(deltas.iter().map(|d| d.bundle))
+        .filter_map(BundleKind::of)
+        .any(BundleKind::is_recovery);
+    if recovery && network_upgrade != NetworkUpgrade::Nu9 {
+        return Err(parse("recovery requires NU9"));
+    }
+
     let auths: Vec<RawBundle> = reader.read_value()?;
     check_parsing_rules(&deltas, &effects, &auths)?;
+    let maps = BundleMaps {
+        deltas,
+        effects,
+        auths,
+    };
+    if recovery {
+        // Common's recovery reader also parses pairs this node does not register.
+        maps.check_registered()?;
+        return super::recovery::decode(expiry_height, maps);
+    }
+    decode_standard(network_upgrade, expiry_height, maps)
+}
 
+/// The three maps after checking ordering, variant consistency and authorization links.
+pub(super) struct BundleMaps {
+    pub(super) deltas: Vec<RawDelta>,
+    pub(super) effects: Vec<RawBundle>,
+    pub(super) auths: Vec<RawBundle>,
+}
+
+impl BundleMaps {
+    /// Checks that every entry is a registered pair in a map the registry permits it in.
+    fn check_registered(&self) -> Result<(), SerializationError> {
+        for delta in &self.deltas {
+            registered(delta.bundle, |r| r.value_pool_delta)?;
+        }
+        for effect in &self.effects {
+            registered(effect.bundle, |r| r.effecting)?;
+        }
+        for auth in &self.auths {
+            registered(auth.bundle, |r| r.authorizing)?;
+        }
+        Ok(())
+    }
+}
+
+fn decode_standard(
+    network_upgrade: NetworkUpgrade,
+    expiry_height: block::Height,
+    maps: BundleMaps,
+) -> Result<Transaction, SerializationError> {
+    let BundleMaps {
+        deltas,
+        effects,
+        auths,
+    } = maps;
     let mut pool_deltas = PoolDeltas::default();
     for delta in &deltas {
         let bundle = registered(delta.bundle, |r| r.value_pool_delta)?;
@@ -401,9 +457,9 @@ pub(crate) fn read<R: io::Read>(
         expiry_height,
         inputs,
         outputs,
-        sapling_shielded_data: sapling_shielded_data.map(Box::new),
-        orchard_shielded_data: orchard_shielded_data.map(Box::new),
-        ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
+        sapling_shielded_data: sapling_shielded_data.map(super::PoolBundle::new_standard),
+        orchard_shielded_data: orchard_shielded_data.map(super::PoolBundle::new_standard),
+        ironwood_shielded_data: ironwood_shielded_data.map(super::PoolBundle::new_standard),
         v7_fields: Box::new(V7Fields {
             value_deltas: pool_deltas.unbundled,
             coinbase,
@@ -762,8 +818,12 @@ impl<'a> V7Ref<'a> {
         &self,
     ) -> impl Iterator<Item = (Pool, &'a orchard::ShieldedData)> {
         [
-            self.orchard.map(|bundle| (Pool::Orchard, bundle)),
-            self.ironwood.map(|bundle| (Pool::Ironwood, bundle)),
+            self.orchard
+                .and_then(super::PoolBundle::standard)
+                .map(|bundle| (Pool::Orchard, bundle)),
+            self.ironwood
+                .and_then(super::PoolBundle::standard)
+                .map(|bundle| (Pool::Ironwood, bundle)),
         ]
         .into_iter()
         .flatten()
@@ -834,7 +894,7 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
     )?))?;
     writer.write_u32::<LittleEndian>(tx.expiry_height.0)?;
 
-    let deltas = tx.pool_deltas().nonzero();
+    let deltas = tx.value_pool_deltas();
     CompactSizeMessage::try_from(deltas.len())?.zcash_serialize(writer)?;
     for (bundle, value) in deltas {
         write_bundle_id(writer, bundle)?;
@@ -889,7 +949,7 @@ impl V7Ref<'_> {
                 payload(|w| write_coinbase(coinbase, w))?,
             ));
         }
-        if let Some(sapling) = self.sapling {
+        if let Some(sapling) = self.sapling.and_then(super::PoolBundle::standard) {
             effects.push((
                 BundleKind::Sapling,
                 payload(|w| write_sapling_effects(sapling, w))?,

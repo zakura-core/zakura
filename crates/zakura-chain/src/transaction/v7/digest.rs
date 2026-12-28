@@ -116,7 +116,7 @@ impl V7Ref<'_> {
     /// T.2 `value_pool_deltas_digest`.
     fn value_pool_deltas_digest(&self) -> [u8; 32] {
         let mut h = hasher(VALUE_POOL_DELTAS_PERSONALIZATION);
-        for (bundle, value) in self.pool_deltas().nonzero() {
+        for (bundle, value) in self.value_pool_deltas() {
             write_bundle_id(&mut h, bundle);
             h.update(&value.zatoshis().to_le_bytes());
         }
@@ -151,7 +151,7 @@ impl V7Ref<'_> {
                 }),
             ));
         }
-        if let Some(sapling) = self.sapling {
+        if let Some(sapling) = self.sapling.and_then(super::PoolBundle::standard) {
             // T.3.2: the ZIP 229 spends and outputs digests, without the value balance.
             let mut h = hasher(SAPLING_EFFECTS_PERSONALIZATION);
             h.update(zip244::hash_sapling_spends(sapling, Zip244Version::V6).as_bytes());
@@ -179,7 +179,7 @@ impl V7Ref<'_> {
                 }),
             ));
         }
-        if let Some(sapling) = self.sapling {
+        if let Some(sapling) = self.sapling.and_then(super::PoolBundle::standard) {
             // A.1.2 hashes the authorizing data as it is encoded.
             digests.push((
                 BundleKind::Sapling,

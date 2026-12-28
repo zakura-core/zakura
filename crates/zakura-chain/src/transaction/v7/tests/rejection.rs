@@ -1,6 +1,6 @@
 //! Malformed encodings rejected by the v7 decoder.
 
-use crate::transaction::Transaction;
+use crate::{serialization::ZcashSerialize, transaction::Transaction};
 
 use super::{
     common_read, compact_size, decode, drop_input, encode, transparent_auth, transparent_envelope,
@@ -495,4 +495,189 @@ fn standard_ironwood_serde_rejects_trailing_payloads() {
     );
     json["opaque_payloads"] = serde_json::json!(vec![vec![0; 1600]; bundle.actions.len()]);
     assert!(serde_json::from_value::<crate::ironwood::ShieldedData>(json).is_err());
+}
+
+#[test]
+fn joinsplit_requires_and_commits_to_the_trailing_payloads() {
+    for bytes in [
+        include_bytes!("ironwood-joinsplit-2x2.bin").as_slice(),
+        include_bytes!("ironwood-joinsplit-5x5.bin").as_slice(),
+        include_bytes!("sapling-recovery.bin").as_slice(),
+        include_bytes!("orchard-recovery.bin").as_slice(),
+    ] {
+        let original = decode(bytes).unwrap();
+        let mut envelope = Envelope::parse(bytes);
+        let effects = envelope.effect_mut(4);
+        let count = usize::from(effects[0]);
+        let (_, payloads) = effects.split_at_mut(33 + count * 756);
+        assert_eq!(payloads.len(), count * 1600);
+        payloads.rotate_left(1600);
+        let reordered = decode(&envelope.encode()).unwrap();
+        assert_ne!(reordered.hash(), original.hash());
+        assert_eq!(reordered.auth_digest(), original.auth_digest());
+
+        let mut envelope = Envelope::parse(bytes);
+        // The final payload follows all pair records. Changing its last
+        // byte changes the transaction ID without changing the proof bytes.
+        *envelope.effect_mut(4).last_mut().unwrap() ^= 1;
+        let changed = decode(&envelope.encode()).unwrap();
+        assert_ne!(changed.hash(), original.hash());
+        assert_eq!(changed.auth_digest(), original.auth_digest());
+
+        envelope.effect_mut(4).pop();
+        assert!(decode(&envelope.encode()).is_err());
+    }
+}
+
+#[test]
+fn recovery_requires_a_single_variant_and_a_proof_for_each_pool() {
+    let withdrawal = Envelope::parse(include_bytes!("sapling-recovery.bin"));
+    assert!(decode(&withdrawal.encode()).is_ok());
+    for index in 0..2 {
+        let mut mixed = withdrawal.clone();
+        mixed.deltas[index].1 = 0;
+        assert!(decode(&mixed.encode()).is_err());
+        let mut mixed = withdrawal.clone();
+        mixed.auths[index].1 = 0;
+        assert!(decode(&mixed.encode()).is_err());
+        for map in [0, 1, 2] {
+            let mut duplicate = withdrawal.clone();
+            let pool = duplicate.effects[index].0;
+            match map {
+                0 => duplicate.deltas.insert(index, (pool, 0, 1)),
+                1 => duplicate.effects.insert(index, (pool, 0, vec![1])),
+                _ => duplicate.auths.insert(index, (pool, 0, vec![1])),
+            }
+            assert!(decode(&duplicate.encode()).is_err());
+        }
+        let mut missing = withdrawal.clone();
+        missing.auths.remove(index);
+        assert!(decode(&missing.encode()).is_err());
+    }
+    assert!(decode(&withdrawal.without_bundle(4).encode()).is_err());
+}
+
+#[test]
+fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
+    use crate::{
+        parameters::NetworkUpgrade::Nu9,
+        transaction::{
+            txid::TxIdBuilder,
+            v7::{RecoveryError, V7Ref},
+        },
+    };
+    let sapling = decode(include_bytes!("sapling-recovery.bin")).unwrap();
+    let orchard = decode(include_bytes!("orchard-recovery.bin")).unwrap();
+    let ordinary = TEST_VECTORS
+        .iter()
+        .map(|v| decode(&hex::decode(v.tx).unwrap()).unwrap())
+        .find(|tx| tx.has_standard_orchard_bundle())
+        .unwrap();
+    let reject = |tx: &Transaction, reason: RecoveryError| {
+        assert!(tx.contains_recovery_bundles());
+        assert_eq!(tx.checked_recovery().unwrap_err(), reason);
+        let view = V7Ref::of(tx).unwrap();
+        assert_eq!(view.digests().unwrap_err(), reason);
+        assert_eq!(view.authorizing_digest().unwrap_err(), reason);
+        assert!(tx.check_v7_transaction_rules(Nu9).is_err());
+        assert!(tx.zcash_serialize_to_vec().is_err());
+        assert_eq!(TxIdBuilder::new(tx).txid(), None);
+    };
+    for (extra, reason) in [
+        (orchard, RecoveryError::WithdrawalMismatch),
+        (ordinary, RecoveryError::IncompatibleFields),
+    ] {
+        let mut mixed = sapling.clone();
+        let Transaction::V7 {
+            orchard_shielded_data: source,
+            ..
+        } = extra
+        else {
+            unreachable!()
+        };
+        let Transaction::V7 {
+            orchard_shielded_data,
+            ..
+        } = &mut mixed
+        else {
+            unreachable!()
+        };
+        *orchard_shielded_data = source;
+        reject(&mixed, reason);
+    }
+    let mut missing_source = sapling.clone();
+    let Transaction::V7 {
+        sapling_shielded_data,
+        ..
+    } = &mut missing_source
+    else {
+        unreachable!()
+    };
+    *sapling_shielded_data = None;
+    reject(&missing_source, RecoveryError::WithdrawalMismatch);
+    let mut lone = sapling.clone();
+    let Transaction::V7 {
+        ironwood_shielded_data,
+        ..
+    } = &mut lone
+    else {
+        unreachable!()
+    };
+    *ironwood_shielded_data = None;
+    reject(&lone, RecoveryError::MissingJoinSplit);
+    let mut edited = sapling.clone();
+    let Transaction::V7 { expiry_height, .. } = &mut edited else {
+        unreachable!()
+    };
+    expiry_height.0 += 1;
+    reject(&edited, RecoveryError::SignedFieldsMismatch);
+    let mut edited = sapling.clone();
+    let Transaction::V7 { v7_fields, .. } = &mut edited else {
+        unreachable!()
+    };
+    v7_fields.value_deltas.fee = Default::default();
+    reject(&edited, RecoveryError::SignedFieldsMismatch);
+    let mut mixed = sapling;
+    let Transaction::V7 { outputs, .. } = &mut mixed else {
+        unreachable!()
+    };
+    outputs.push(super::previous_output(1, &[0x51]));
+    reject(&mixed, RecoveryError::IncompatibleFields);
+}
+
+#[test]
+fn recovery_entries_do_not_admit_pairs_outside_the_registry() {
+    use crate::serialization::SerializationError::Parse;
+    const UNREGISTERED: &str = "the v7 bundle is not registered";
+    const WRONG_MAP: &str = "the v7 bundle registry does not permit this map entry";
+    let payment = Envelope::parse(include_bytes!("ironwood-joinsplit-2x2.bin"));
+    assert!(decode(&payment.encode()).is_ok());
+
+    // Common's recovery reader also parses variant 4 of the Orchard and Ironwood types.
+    // A Sapling recovery delta beside them must not hand them over to it.
+    let unregistered = |types: &[u64]| -> Vec<(u64, u64, Vec<u8>)> {
+        types.iter().map(|&kind| (kind, 4, vec![0; 10])).collect()
+    };
+    let mut cases = Vec::new();
+    for types in [&[4][..], &[3, 4]] {
+        let mut envelope = payment.clone();
+        envelope.deltas = vec![(2, 1, 5)];
+        envelope.effects = unregistered(types);
+        envelope.auths = unregistered(types);
+        cases.push((envelope, UNREGISTERED));
+    }
+    let mut unknown_delta = payment.clone();
+    unknown_delta.deltas.push((7, 0, 1));
+    cases.push((unknown_delta, UNREGISTERED));
+    // The fee bundle has a value pool delta and no effecting data.
+    let mut fee_effects = payment;
+    fee_effects.effects.push((5, 0, Vec::new()));
+    cases.push((fee_effects, WRONG_MAP));
+
+    for (envelope, expected) in cases {
+        match decode(&envelope.encode()) {
+            Err(Parse(message)) => assert_eq!(message, expected),
+            other => panic!("expected a registry rejection, got {other:?}"),
+        }
+    }
 }

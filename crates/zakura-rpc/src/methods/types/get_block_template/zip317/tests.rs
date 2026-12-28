@@ -694,7 +694,7 @@ fn excludes_orchard_txs_after_recovery_activates() {
         .filter(|tx| !tx.transaction.transaction().is_coinbase())
         .collect();
     let uses_orchard = |tx: &&transaction::VerifiedUnminedTx| {
-        tx.transaction.transaction().has_orchard_shielded_data()
+        tx.transaction.transaction().has_standard_orchard_bundle()
     };
     let orchard_tx = unmined_txs
         .iter()

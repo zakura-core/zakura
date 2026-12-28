@@ -129,7 +129,7 @@ pub fn select_mempool_transactions(
 
     // A snapshot taken before recovery activated can still contain Orchard transactions.
     if net.orchard_closed_by_recovery(height) {
-        mempool_txs.retain(|tx| !tx.transaction.transaction().has_orchard_shielded_data());
+        mempool_txs.retain(|tx| !tx.transaction.transaction().has_standard_orchard_bundle());
     }
 
     Ok(IndexedSelector::new(mempool_txs, mempool_tx_deps, limits).select())

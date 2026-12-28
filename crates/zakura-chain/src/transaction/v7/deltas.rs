@@ -23,37 +23,42 @@ impl PoolDeltas {
         match bundle {
             BundleKind::Transparent => &mut self.unbundled.transparent,
             BundleKind::Coinbase => &mut self.unbundled.coinbase,
-            BundleKind::Sapling => &mut self.sapling,
-            BundleKind::Orchard => &mut self.orchard,
-            BundleKind::Ironwood => &mut self.ironwood,
+            BundleKind::Sapling | BundleKind::SaplingRecovery => &mut self.sapling,
+            BundleKind::Orchard | BundleKind::OrchardRecovery => &mut self.orchard,
+            BundleKind::Ironwood | BundleKind::IronwoodJoinSplit => &mut self.ironwood,
             BundleKind::Fee => &mut self.unbundled.fee,
             BundleKind::Nsm => &mut self.unbundled.nsm,
         }
     }
-
-    /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
-    pub(super) fn nonzero(mut self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
-        BundleKind::ALL
-            .into_iter()
-            .map(|bundle| (bundle, *self.get_mut(bundle)))
-            .filter(|(_, delta)| *delta != Amount::<NegativeAllowed>::zero())
-            .collect()
-    }
 }
 
 impl V7Ref<'_> {
-    /// Returns every value pool delta of the transaction.
-    pub(super) fn pool_deltas(&self) -> PoolDeltas {
-        let balance = |bundle: Option<&crate::orchard::ShieldedData>| {
-            bundle.map_or(Amount::zero(), |bundle| bundle.value_balance)
-        };
-        PoolDeltas {
-            unbundled: self.fields.value_deltas,
-            sapling: self
-                .sapling
-                .map_or(Amount::zero(), |sapling| sapling.value_balance),
-            orchard: balance(self.orchard),
-            ironwood: balance(self.ironwood),
-        }
+    /// Visit every present bundle once in wire order. A zero balance can
+    /// still have effects and authorizations, so only the delta map skips it.
+    fn entries(&self) -> impl Iterator<Item = (BundleKind, Amount<NegativeAllowed>)> {
+        let deltas = self.fields.value_deltas;
+        [
+            (self.has_transparent_effects() || !deltas.transparent.is_zero())
+                .then_some((BundleKind::Transparent, deltas.transparent)),
+            (self.fields.coinbase.is_some() || !deltas.coinbase.is_zero())
+                .then_some((BundleKind::Coinbase, deltas.coinbase)),
+            self.sapling.map(|bundle| bundle.entry()),
+            self.orchard.map(|bundle| bundle.entry()),
+            self.ironwood.map(|bundle| bundle.entry()),
+            (!deltas.fee.is_zero()).then_some((BundleKind::Fee, deltas.fee)),
+            (!deltas.nsm.is_zero()).then_some((BundleKind::Nsm, deltas.nsm)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn bundles(&self) -> Vec<BundleKind> {
+        self.entries().map(|(kind, _)| kind).collect()
+    }
+
+    pub(crate) fn value_pool_deltas(&self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
+        self.entries()
+            .filter(|(_, value)| !value.is_zero())
+            .collect()
     }
 }

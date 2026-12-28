@@ -10,6 +10,7 @@ mod opaque_payload_vectors;
 mod opaque_payloads;
 mod pq;
 mod preallocate;
+mod recovery;
 mod registry;
 mod rejection;
 mod shared_pq;

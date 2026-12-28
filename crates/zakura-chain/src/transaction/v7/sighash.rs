@@ -104,7 +104,7 @@ impl V7SighashCache {
         previous_outputs: &[transparent::Output],
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Option<Self> {
-        let v7 = V7Ref::of(tx)?;
+        let v7 = V7Ref::of(tx).filter(|v7| !v7.contains_recovery_bundles())?;
         let spent_outputs_match = previous_outputs.len() == v7.inputs.len()
             && previous_pq_outputs.len() == v7.fields.pq_inputs.len();
         let prefix = spent_outputs_match.then(|| {
@@ -132,9 +132,16 @@ impl V7SighashCache {
             transparent_contexts,
             sapling: v7
                 .sapling
+                .and_then(super::PoolBundle::standard)
                 .map(|b| (BundleKind::Sapling, b.spends().count())),
-            orchard: v7.orchard.map(|b| (BundleKind::Orchard, b.actions.len())),
-            ironwood: v7.ironwood.map(|b| (BundleKind::Ironwood, b.actions.len())),
+            orchard: v7
+                .orchard
+                .and_then(super::PoolBundle::standard)
+                .map(|b| (BundleKind::Orchard, b.actions.len())),
+            ironwood: v7
+                .ironwood
+                .and_then(super::PoolBundle::standard)
+                .map(|b| (BundleKind::Ironwood, b.actions.len())),
         })
     }
 

@@ -5,17 +5,27 @@
 //! their balancing values as their value balances; its [`V7Fields`] carry the other value
 //! pool deltas, the coinbase bundle, and the PQ inputs and outputs.
 //!
+//! Each shielded pool selects one variant across all three maps. Common checks
+//! recovery bundle combinations. Consensus checks activation at the candidate height.
+//!
 //! The private children hold the encoding (`codec`), the transaction identifier and
 //! authorizing data commitment (`digest`), and the signature digests (`sighash`).
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
+#[cfg(any(test, feature = "proptest-impl"))]
+mod test_support;
+
+mod bundles;
+pub use bundles::{IronwoodBundle, OrchardBundle, PoolBundle, SaplingBundle, Withdrawal};
 mod codec;
 mod deltas;
 mod digest;
 mod fields;
 #[cfg(feature = "ironwood-joinsplit")]
 pub mod ironwood_joinsplit;
+mod recovery;
+pub use recovery::{JoinSplit, Recovery, RecoveryError, RecoverySource};
 mod registry;
 mod rules;
 mod sighash;
@@ -37,7 +47,6 @@ pub(crate) use codec::{read, SIGHASH_INFO_V0, V7_VERSION_GROUP_ID};
 pub(crate) use sighash::V7SighashCache;
 
 use crate::{
-    amount::{Amount, NegativeAllowed},
     block, orchard,
     parameters::NetworkUpgrade,
     sapling,
@@ -52,14 +61,14 @@ pub(crate) struct V7Ref<'a> {
     expiry_height: block::Height,
     inputs: &'a [transparent::Input],
     outputs: &'a [transparent::Output],
-    sapling: Option<&'a sapling::ShieldedData<sapling::SharedAnchor>>,
-    orchard: Option<&'a orchard::ShieldedData>,
-    ironwood: Option<&'a orchard::ShieldedData>,
+    sapling: Option<&'a SaplingBundle>,
+    orchard: Option<&'a OrchardBundle>,
+    ironwood: Option<&'a IronwoodBundle>,
     fields: &'a V7Fields,
 }
 
 impl<'a> V7Ref<'a> {
-    /// Borrows the parts of a v7 transaction, or returns `None` for other versions.
+    /// Borrows the selected variants without copying their payloads.
     pub(crate) fn of(tx: &'a Transaction) -> Option<Self> {
         let Transaction::V7 {
             network_upgrade,
@@ -81,21 +90,43 @@ impl<'a> V7Ref<'a> {
             expiry_height: *expiry_height,
             inputs,
             outputs,
-            sapling: sapling_shielded_data.as_deref(),
-            orchard: orchard_shielded_data.as_deref(),
-            ironwood: ironwood_shielded_data.as_deref(),
+            sapling: sapling_shielded_data.as_ref(),
+            orchard: orchard_shielded_data.as_ref(),
+            ironwood: ironwood_shielded_data.as_ref(),
             fields: v7_fields,
         })
     }
 
+    fn sapling_withdrawal(&self) -> Option<&'a Withdrawal<sapling::Nullifier>> {
+        self.sapling.and_then(PoolBundle::recovery)
+    }
+
+    pub(super) fn orchard_withdrawal(&self) -> Option<&'a Withdrawal<orchard::Nullifier>> {
+        self.orchard.and_then(PoolBundle::recovery)
+    }
+
+    pub(super) fn join_split(&self) -> Option<&'a JoinSplit> {
+        self.ironwood.and_then(PoolBundle::recovery)
+    }
+
     /// Writes the transaction after its `header` field.
     pub(crate) fn write<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> std::io::Result<()> {
-        codec::write(self, writer)
+        match self
+            .checked_recovery()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        {
+            // The outer transaction writer already wrote the four-byte version.
+            Some(payment) => writer.write_all(&payment.signed().bytes()[4..]),
+            None => codec::write(self, writer),
+        }
     }
 
     /// Returns the transaction identifier.
-    pub(crate) fn txid(&self) -> Hash {
-        Hash(self.txid_digest())
+    pub(crate) fn txid(&self) -> Option<Hash> {
+        Some(match self.checked_recovery().ok()? {
+            Some(payment) => payment.signed().id(),
+            None => Hash(self.txid_digest()),
+        })
     }
 
     /// Returns `true` if the transaction has a transparent effecting bundle: a v7
@@ -111,37 +142,18 @@ impl<'a> V7Ref<'a> {
         !(self.inputs.is_empty() && self.fields.pq_inputs.is_empty())
     }
 
-    /// Returns the authorizing data commitment.
-    pub(crate) fn authorizing_digest(&self) -> AuthDigest {
-        AuthDigest(self.auth_digest())
+    /// Check the signed fields once for both identifiers.
+    pub(crate) fn digests(&self) -> Result<(Hash, AuthDigest), RecoveryError> {
+        Ok(match self.checked_recovery()? {
+            Some(payment) => payment.digests(),
+            None => (Hash(self.txid_digest()), AuthDigest(self.auth_digest())),
+        })
     }
 
-    /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
-    pub(crate) fn value_pool_deltas(&self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
-        self.pool_deltas().nonzero()
-    }
-
-    /// Returns the bundles that have an entry in any of the transaction's maps, in bundle
-    /// type order.
-    pub(crate) fn bundles(&self) -> Vec<BundleKind> {
-        let deltas = &self.fields.value_deltas;
-        [
-            (
-                BundleKind::Transparent,
-                self.has_transparent_effects() || !deltas.transparent.is_zero(),
-            ),
-            (
-                BundleKind::Coinbase,
-                self.fields.coinbase.is_some() || !deltas.coinbase.is_zero(),
-            ),
-            (BundleKind::Sapling, self.sapling.is_some()),
-            (BundleKind::Orchard, self.orchard.is_some()),
-            (BundleKind::Ironwood, self.ironwood.is_some()),
-            (BundleKind::Fee, !deltas.fee.is_zero()),
-            (BundleKind::Nsm, !deltas.nsm.is_zero()),
-        ]
-        .into_iter()
-        .filter_map(|(bundle, present)| present.then_some(bundle))
-        .collect()
+    pub(crate) fn authorizing_digest(&self) -> Result<AuthDigest, RecoveryError> {
+        Ok(match self.checked_recovery()? {
+            Some(payment) => payment.digests().1,
+            None => AuthDigest(self.auth_digest()),
+        })
     }
 }

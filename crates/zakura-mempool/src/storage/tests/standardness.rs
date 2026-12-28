@@ -125,11 +125,11 @@ fn mempool_reject_listed_shielded_pools() {
             .expect("mainnet test vectors include Sapling-only and Orchard-only transfers")
     };
     let sapling = find(|tx| {
-        tx.has_sapling_shielded_data()
-            && !tx.has_orchard_shielded_data()
+        tx.has_standard_sapling_bundle()
+            && !tx.has_standard_orchard_bundle()
             && !tx.has_sprout_joinsplit_data()
     });
-    let orchard = find(|tx| tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data());
+    let orchard = find(|tx| tx.has_standard_orchard_bundle() && !tx.has_standard_sapling_bundle());
 
     // An Ironwood bundle has an Orchard bundle's shape, so the Orchard bundle stands in.
     let Transaction::V5 {
@@ -1114,4 +1114,49 @@ fn pick_transaction_with_prevout(network: &Network) -> VerifiedUnminedTx {
                     .any(|input| matches!(input, transparent::Input::PrevOut { .. }))
         })
         .expect("test vectors contain a non-Sprout transaction with a transparent input")
+}
+
+#[test]
+fn recovery_respects_local_shielded_pool_exclusions() {
+    use crate::ShieldedPool::{Ironwood, Orchard, Sapling};
+    use zakura_chain::{serialization::ZcashDeserialize, transaction::zip317};
+    for (bytes, source) in [
+        (
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"
+            )
+            .as_slice(),
+            Some(Sapling),
+        ),
+        (
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"
+            )
+            .as_slice(),
+            Some(Orchard),
+        ),
+        (
+            include_bytes!(
+                "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+            )
+            .as_slice(),
+            None,
+        ),
+    ] {
+        let tx = Transaction::zcash_deserialize(bytes).unwrap();
+        let fee = zip317::conventional_fee(&tx);
+        let verified = VerifiedUnminedTx::new(tx.into(), fee, 0, 0, Arc::default()).unwrap();
+        for pool in [Sapling, Orchard, Ironwood] {
+            let storage = Storage::new(&config::Config {
+                reject_shielded_pools: vec![pool],
+                ..Default::default()
+            });
+            let expected = if pool == Ironwood || Some(pool) == source {
+                Err(NonStandardTransactionError::RejectedShieldedPool(pool))
+            } else {
+                Ok(())
+            };
+            assert_eq!(storage.standardness(&verified), expected);
+        }
+    }
 }

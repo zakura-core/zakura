@@ -7,6 +7,7 @@ use std::{
     convert::Infallible,
     sync::{Arc, LazyLock},
 };
+use zakura_chain::transaction::v7::PoolBundle;
 
 use chrono::{DateTime, Utc};
 use tower::{service_fn, ServiceExt};
@@ -43,12 +44,13 @@ use super::{mock_transparent_transfer, TestVerifier};
 mod nu8;
 
 #[test]
-fn standard_ironwood_activates_at_nu8() {
+fn ironwood_join_split_does_not_change_standard_activation() {
     use zakura_chain::transaction::v7::BundleKind;
     assert_eq!(
         zip248::activation(BundleKind::Ironwood),
         Some(NetworkUpgrade::Nu8)
     );
+    assert_eq!(zip248::activation(BundleKind::IronwoodJoinSplit), None);
 }
 
 /// The height at which [`network`] activates NU8.
@@ -427,7 +429,7 @@ fn rules_checked_twice_keep_their_errors() {
 
     let mut no_flags = SHIELDING_TO_IRONWOOD.tx.clone();
     let Transaction::V7 {
-        ironwood_shielded_data: Some(ironwood),
+        ironwood_shielded_data: Some(PoolBundle::Standard(ironwood)),
         ..
     } = &mut no_flags
     else {
@@ -461,10 +463,10 @@ fn rules_checked_twice_keep_their_errors() {
     orchard_shielded_data.clone_from(orchard);
     // A coinbase transaction never enables spends, which `zcash_primitives` checks when it
     // decodes the bundle.
-    orchard_shielded_data
-        .as_mut()
-        .expect("the fixture has an Orchard bundle")
-        .flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
+    let Some(PoolBundle::Standard(bundle)) = orchard_shielded_data else {
+        panic!("the fixture requires a standard Orchard bundle");
+    };
+    bundle.flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
     assert_eq!(
         zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu8),
         Err(TransactionError::CoinbaseHasOrchardShieldedData)
@@ -480,7 +482,7 @@ fn ironwood_rk_that_is_not_a_point_is_invalid() {
     let _init_guard = zakura_test::init();
     let mut tx = SHIELDING_TO_IRONWOOD.tx.clone();
     let Transaction::V7 {
-        ironwood_shielded_data: Some(ironwood),
+        ironwood_shielded_data: Some(PoolBundle::Standard(ironwood)),
         ..
     } = &mut tx
     else {
@@ -1381,5 +1383,32 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected_after_nu8() {
             })
             .await;
         assert_eq!(mempool.map(|response| response.tx_id()), expected, "{pool}");
+    }
+}
+
+#[test]
+fn decoding_a_recovery_bundle_does_not_activate_it() {
+    use zakura_chain::serialization::ZcashDeserialize;
+    for bytes in [
+        include_bytes!(
+            "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
+        )
+        .as_slice(),
+        include_bytes!(
+            "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
+        )
+        .as_slice(),
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin")
+            .as_slice(),
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin")
+            .as_slice(),
+    ] {
+        let tx = Transaction::zcash_deserialize(bytes).unwrap();
+        for upgrade in [NetworkUpgrade::Nu8, NetworkUpgrade::Nu9] {
+            assert!(matches!(
+                zip248::check_bundles_and_deltas(&tx, upgrade),
+                Err(TransactionError::V7BundleNotActive(_))
+            ));
+        }
     }
 }

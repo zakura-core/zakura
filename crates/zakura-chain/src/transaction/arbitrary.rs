@@ -27,6 +27,22 @@ use super::{
     UnminedTx, VerifiedUnminedTx,
 };
 
+/// Edits or removes ordinary shielded data in a generated transaction.
+/// Missing bundles and signed recovery bundles are left untouched.
+pub fn edit_standard<S, R>(
+    slot: &mut Option<v7::PoolBundle<S, R>>,
+    edit: impl FnOnce(&mut Option<Box<S>>),
+) {
+    *slot = match slot.take() {
+        Some(v7::PoolBundle::Standard(data)) => {
+            let mut ordinary = Some(data);
+            edit(&mut ordinary);
+            ordinary.map(v7::PoolBundle::Standard)
+        }
+        other => other,
+    };
+}
+
 /// The maximum number of arbitrary transactions, inputs, or outputs.
 ///
 /// This size is chosen to provide interesting behaviour, but not be too large
@@ -266,9 +282,12 @@ impl Transaction {
                         expiry_height,
                         inputs,
                         outputs,
-                        sapling_shielded_data: sapling_shielded_data.map(Box::new),
-                        orchard_shielded_data: orchard_shielded_data.map(Box::new),
-                        ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
+                        sapling_shielded_data: sapling_shielded_data
+                            .map(v7::PoolBundle::new_standard),
+                        orchard_shielded_data: orchard_shielded_data
+                            .map(v7::PoolBundle::new_standard),
+                        ironwood_shielded_data: ironwood_shielded_data
+                            .map(v7::PoolBundle::new_standard),
                         v7_fields: Box::new(v7_fields),
                     }
                 },

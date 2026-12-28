@@ -91,7 +91,7 @@ async fn unknown_anchor_error(tx: &Transaction) -> ValidateContextError {
 
 /// Count submissions for one bundle, isolating the measurement from other transactions.
 fn proof_calls(tx: &Transaction, upgrade: NetworkUpgrade) -> usize {
-    if tx.has_sapling_shielded_data() {
+    if tx.has_standard_sapling_bundle() {
         primitives::sapling::inner_calls_for(&sapling_item(tx, upgrade))
     } else {
         primitives::halo2::inner_calls_for(upgrade, &orchard_item(tx, upgrade))
@@ -116,7 +116,7 @@ pub(super) async fn check_chain_gate(
         ValidateContextError::UnknownSaplingAnchor { .. }
             | ValidateContextError::UnknownOrchardAnchor { .. }
     ));
-    let duplicate_error = if tx.has_sapling_shielded_data() {
+    let duplicate_error = if tx.has_standard_sapling_bundle() {
         tx.sapling_nullifiers()
             .next()
             .unwrap()
@@ -293,10 +293,10 @@ fn rejected_anchor_verification_load() {
                     tx.inputs().is_empty()
                         && tx.hash() != rejected.hash()
                         && NetworkUpgrade::current(&Network::Mainnet, *height) == upgrade
-                        && if rejected.has_sapling_shielded_data() {
-                            tx.has_sapling_shielded_data() && tx.orchard_shielded_data().is_none()
+                        && if rejected.has_standard_sapling_bundle() {
+                            tx.has_standard_sapling_bundle() && tx.orchard_shielded_data().is_none()
                         } else {
-                            tx.orchard_shielded_data().is_some() && !tx.has_sapling_shielded_data()
+                            tx.orchard_shielded_data().is_some() && !tx.has_standard_sapling_bundle()
                         }
                 })
                 .expect("the vectors contain a separate shielded-only block probe");
@@ -341,7 +341,7 @@ fn rejected_anchor_verification_load() {
                         assert_eq!(submissions, 0, "rejected requests must not reach proof verification");
                     }
                     println!("anchor_bench pool={} burst={burst} warmup={} seconds={elapsed:.6} probe_seconds={probe_seconds:.6} cpu_ticks={} proof_submissions={submissions}",
-                        if rejected.has_sapling_shielded_data() { "sapling" } else { "orchard" },
+                        if rejected.has_standard_sapling_bundle() { "sapling" } else { "orchard" },
                         trial == 0, process_cpu_ticks() - cpu_before);
                 }
             }

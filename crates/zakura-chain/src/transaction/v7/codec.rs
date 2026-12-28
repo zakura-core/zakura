@@ -366,7 +366,7 @@ pub(crate) fn read<R: io::Read>(
         auths,
     };
     if recovery {
-        // Common's recovery reader also parses pairs this node does not register.
+        // Check all three maps before handing the signed envelope to Common.
         maps.check_registered()?;
         return super::recovery::decode(expiry_height, maps);
     }

@@ -24,7 +24,7 @@ impl PoolDeltas {
             BundleKind::Transparent => &mut self.unbundled.transparent,
             BundleKind::Coinbase => &mut self.unbundled.coinbase,
             BundleKind::Sapling | BundleKind::SaplingRecovery => &mut self.sapling,
-            BundleKind::Orchard | BundleKind::OrchardRecovery => &mut self.orchard,
+            BundleKind::Orchard | BundleKind::OrchardKeySwitch => &mut self.orchard,
             BundleKind::Ironwood | BundleKind::IronwoodJoinSplit => &mut self.ironwood,
             BundleKind::Fee => &mut self.unbundled.fee,
             BundleKind::Nsm => &mut self.unbundled.nsm,

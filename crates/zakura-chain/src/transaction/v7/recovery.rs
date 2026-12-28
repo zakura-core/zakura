@@ -1,7 +1,9 @@
-//! Common validates the combination of variant 1 bundles and binds their
+//! Common validates the combination of recovery bundles and binds their
 //! proofs to the same V7 effects. State checks the roots and spent notes.
 mod decode;
 mod validation;
+#[cfg(feature = "ironwood-joinsplit")]
+mod verification_key;
 pub(super) use decode::decode;
 pub use validation::RecoveryError;
 
@@ -16,23 +18,63 @@ use halo2::pasta::pallas;
 use std::sync::Arc;
 use zcash_primitives::transaction::Transaction as CommonTransaction;
 
-/// The frozen tree and both spend identifiers from one closed pool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoverySource {
-    /// A withdrawal from Sapling.
-    Sapling {
-        /// Final Sapling tree root.
-        anchor: [u8; 32],
-        /// Both source spends, including padding.
-        nullifiers: [sapling::Nullifier; 2],
-    },
-    /// A withdrawal from Orchard.
-    Orchard {
-        /// Final Orchard tree root.
-        anchor: [u8; 32],
-        /// Both source spends, including padding.
-        nullifiers: [orchard::Nullifier; 2],
-    },
+/// A Sapling proof paying one PQ transparent output. It has no Ironwood bundle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SaplingWithdrawal {
+    signed: Arc<SignedRecoveryTransaction>,
+    pub(crate) nullifiers: [sapling::Nullifier; 2],
+    pub(super) balance: Amount<NegativeAllowed>,
+}
+
+impl SaplingWithdrawal {
+    /// Root named by the proof. The verifier must receive the network root independently.
+    pub fn anchor(&self) -> [u8; 32] {
+        self.signed
+            .tx
+            .sapling_withdrawal()
+            .expect("checked Sapling withdrawal")
+            .statement()
+            .root
+    }
+}
+
+/// Even a one-byte proof can decode before verification. Allow for Common's
+/// inline transaction and the Sapling index in addition to the wire buffers.
+pub(in super::super) fn max_withdrawal_bytes(encoded_bytes: u64) -> u64 {
+    encoded_bytes
+        .saturating_add(crate::memory::inline_size_bytes::<SignedRecoveryTransaction>())
+        .saturating_add(crate::memory::inline_size_bytes::<SaplingWithdrawal>())
+        .saturating_add(crate::memory::inline_size_bytes::<
+            crate::transparent::PqOutput,
+        >())
+}
+
+impl AttributedMemorySize for SaplingWithdrawal {
+    fn attributed_memory_size_bytes(&self) -> u64 {
+        crate::memory::inline_size_bytes::<SignedRecoveryTransaction>()
+            .saturating_add(self.signed.payload_bytes)
+    }
+}
+
+/// The optional Orchard inputs of a key switch. The Ironwood bundle owns the signed bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrchardKeySwitch {
+    anchor: [u8; 32],
+    pub(crate) nullifiers: Box<[orchard::Nullifier]>,
+    pub(super) balance: Amount<NegativeAllowed>,
+}
+
+impl OrchardKeySwitch {
+    /// Orchard recovery root named by these spends.
+    pub fn anchor(&self) -> [u8; 32] {
+        self.anchor
+    }
+}
+
+impl AttributedMemorySize for OrchardKeySwitch {
+    fn attributed_memory_size_bytes(&self) -> u64 {
+        std::mem::size_of_val(self.nullifiers.as_ref()) as u64
+    }
 }
 
 /// The immutable transaction owns the signed buffers. The node only indexes
@@ -79,7 +121,7 @@ impl SignedRecoveryTransaction {
     }
 }
 
-/// An Ironwood payment or the Ironwood side of a withdrawal. Clones share
+/// An Ironwood payment or a key switch. Clones share
 /// the original signed transaction and its immutable, wire-ordered index.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinSplit(Arc<IndexedPayment>);
@@ -90,6 +132,7 @@ struct IndexedPayment {
     anchor: [u8; 32],
     balance: Amount<NegativeAllowed>,
     spends: Vec<IronwoodSpend>,
+    logical_actions: u32,
 }
 
 /// An input and the output at the same position within its JoinSplit, if any.
@@ -117,16 +160,9 @@ impl JoinSplit {
         self.0.balance
     }
 
-    pub(super) fn anchor(&self) -> [u8; 32] {
+    /// Root of the Ironwood recovery tree used by the JoinSplits.
+    pub fn anchor(&self) -> [u8; 32] {
         self.0.anchor
-    }
-
-    /// Common only decodes JoinSplits with a supported pair count.
-    fn logical_actions(&self) -> u32 {
-        zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(
-            self.nullifiers().len(),
-        )
-        .expect("the decoder checks the pair count")
     }
 
     fn signed(&self) -> &SignedRecoveryTransaction {
@@ -142,12 +178,27 @@ impl AttributedMemorySize for JoinSplit {
     }
 }
 
-/// A structurally checked payment. Proof verification and chain state checks
-/// are separate steps.
+/// A recovery transaction whose exposed fields agree with the signed bytes.
+/// Proof verification and chain state checks are separate steps.
 #[derive(Debug)]
 pub struct Recovery<'a> {
-    ironwood: &'a JoinSplit,
-    source: Option<RecoverySource>,
+    kind: RecoveryKind<'a>,
+}
+
+/// The pools involved in a checked recovery transaction.
+#[derive(Clone, Copy, Debug)]
+pub enum RecoveryKind<'a> {
+    /// A withdrawal into one PQ transparent output.
+    SaplingWithdrawal(&'a SaplingWithdrawal),
+    /// A migration into Ironwood, optionally funded by Orchard notes.
+    KeySwitch {
+        /// Ironwood inputs and outputs.
+        ironwood: &'a JoinSplit,
+        /// Orchard spends, when present.
+        orchard: Option<&'a OrchardKeySwitch>,
+    },
+    /// One or more JoinSplits authorized by a Bonsai signature.
+    BonsaiPayment(&'a JoinSplit),
 }
 
 impl Transaction {
@@ -165,42 +216,29 @@ impl Transaction {
         view.checked_recovery()
     }
 
-    /// Fee accounting only needs the pair count and whether a second proof is present.
+    /// Common prices JoinSplits and any accompanying key switch proofs.
     pub(crate) fn recovery_logical_actions(&self) -> Option<u32> {
-        let view = V7Ref::of(self)?;
-        let actions = view.join_split()?.logical_actions();
-        let withdrawal = view.sapling_withdrawal().is_some() || view.orchard_withdrawal().is_some();
-        Some(if withdrawal { actions * 2 } else { actions })
+        Some(self.ironwood_join_split()?.0.logical_actions)
     }
 }
 
-impl Recovery<'_> {
-    pub(super) fn signed(&self) -> &SignedRecoveryTransaction {
-        self.ironwood.signed()
+impl<'a> Recovery<'a> {
+    /// The checked transaction shape and its pool data.
+    pub fn kind(&self) -> RecoveryKind<'a> {
+        self.kind
     }
 
-    /// The transaction ID and authorizing commitment of this checked payment.
+    pub(super) fn signed(&self) -> &'a SignedRecoveryTransaction {
+        match self.kind {
+            RecoveryKind::SaplingWithdrawal(w) => &w.signed,
+            RecoveryKind::KeySwitch { ironwood, .. } | RecoveryKind::BonsaiPayment(ironwood) => {
+                ironwood.signed()
+            }
+        }
+    }
+
+    /// The transaction ID and authorizing commitment of the original signed bytes.
     pub fn digests(&self) -> (Hash, AuthDigest) {
         self.signed().digests()
-    }
-
-    /// The closed pool spent by this transfer, or none for an Ironwood payment.
-    pub fn source(&self) -> Option<RecoverySource> {
-        self.source
-    }
-
-    /// Ironwood spends in wire order, including padding.
-    pub fn ironwood_nullifiers(&self) -> impl Iterator<Item = &ironwood::Nullifier> {
-        self.ironwood.nullifiers()
-    }
-
-    /// Root of the Ironwood input tree.
-    pub fn anchor(&self) -> [u8; 32] {
-        self.ironwood.anchor()
-    }
-
-    /// Number of charged pairs, including padding.
-    pub fn pairs(&self) -> usize {
-        self.ironwood.nullifiers().len()
     }
 }

@@ -12,7 +12,8 @@ pools, and how the node keeps them. The prototype changes no consensus rule on M
 **What exists so far.** `zakurad build-recovery-trees` builds the trees from the blocks of an existing
 database. With `state.recovery_trees`, which is off by default, the node keeps the Orchard and the Ironwood
 tree as it follows the chain. Regtest can end ordinary use of Orchard (section 4.2). The node can return the
-trees and check the anchor of a recovery proof (section 5.1), but no transaction can carry such a proof yet.
+trees and check the anchor of a recovery proof (section 5.1). The V7 decoder recognizes recovery
+transactions and the node can verify their proofs. Block and mempool admission still reject them.
 
 ## 1. Why the existing trees are not enough
 
@@ -156,9 +157,11 @@ them, because no recovery proof reads it.
 The ciphertext is not needed: Ironwood derives the commitment randomness from the whole note, so the
 commitment still fixes the value and recipient.
 
-Recovery transactions would make their new notes in an Ironwood JoinSplit, where `rho` of an output is the
-nullifier of the input with the same index. A recovery from Sapling or Orchard makes no notes itself. None
-of these has a transaction format yet, so the prototype only reads Actions.
+Key switches and Bonsai payments create Ironwood notes. Each output takes its `rho` from the input
+at the same position within its own JoinSplit. A key switch has ten inputs and two outputs per
+JoinSplit. Two such JoinSplits append four leaves, using nullifiers 1, 2, 11 and 12. All twenty
+nullifiers count as spends, including padding. Sapling withdrawals pay a single PQ transparent output
+and append no Ironwood leaves.
 
 ## 4. When a tree stops growing
 
@@ -215,8 +218,8 @@ activates recovery must therefore amend the freeze, **for recovery proofs only**
 and outputs must stay banned. If the upgrade simply ended the freeze, new Sapling notes would be missing
 from the recovery tree, and old proofs would be valid again.
 
-If Ironwood is frozen too, the same upgrade must amend that freeze, because the recovered value goes to
-Ironwood. If Orchard is frozen, the upgrade must amend that freeze for Orchard recovery proofs.
+Sapling withdrawals do not touch Ironwood. A key switch that moves Orchard notes to Ironwood needs
+permission to spend from Orchard and create notes in Ironwood if either pool is frozen.
 
 **What is built.** The node enforces a freeze, but keeps no Sapling recovery tree. `zakurad
 build-recovery-trees` ends its Sapling tree at the last block before the freeze height in the consensus
@@ -352,7 +355,7 @@ Nodes may hold different older roots, because a node that started from a frontie
 But every node that will check anchors must have every Ironwood root from the block preceding activation
 on. So its Ironwood frontier must be at or below that block.
 
-There is no recovery transaction yet, so no consensus rule uses these anchors. The state service can already
+Consensus does not yet admit recovery transactions. The state service can
 answer whether a proof with a given anchor and nullifiers fits the next block of the best chain. The network
 parameter `recovery_activation_height` alone says whether recovery is active in that block. Without it,
 recovery is never active. The state refuses an anchor that is not valid, a note that was already spent, and a
@@ -383,7 +386,11 @@ finishes within the timeout.
 cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof
 ```
 
-A consensus rule needs more than that. These parts wait for the transaction format:
+The node derives the signing digest from the full transaction, including the encrypted outputs. For a
+Sapling withdrawal, the caller must also supply the network's frozen root independently. A proof for a
+different root fails even if it is valid for the tree chosen by the sender.
+
+Admission still needs the following checks:
 
 - **Chain.** The rule must check a proof against the chain that ends with the parent of its block. The state
   service always uses the best chain. A rule that did the same would accept or refuse a block depending on which
@@ -392,12 +399,8 @@ A consensus rule needs more than that. These parts wait for the transaction form
   other recovery proof and no ordinary spend in the same transaction or block may spend one of these notes
   either. The node must also add the nullifiers of an accepted proof to the nullifier set of the pool, or a
   later block could recover the same notes again.
-- **Value.** The proof shows that its value balance is right, not that the transaction pays for it. A proof
-  can have only zero-value inputs and a large output. So the balance must count toward the value of the
-  transaction and of the pool, or anyone could create money. The node must also check that the balance is in
-  the range that the transaction format allows, because Common leaves that to the caller of the verifier.
-- **Transaction.** The node must work out the signed digest itself, from the whole transaction, including
-  the encrypted notes. Otherwise a proof could be moved to another transaction.
+- **Value.** Common checks the signed balances and fee. Admission must apply those changes to the correct
+  pools and account for the new transparent coin of a Sapling withdrawal.
 - **New notes.** The node must append the Ironwood notes that a recovery makes to the note commitment tree and
   to the Ironwood recovery tree, in the same order. Otherwise nobody could spend or recover them, and every later
   position in the two trees would differ.
@@ -699,7 +702,7 @@ The path of the leaf at position 9 in the trees with 13 leaves has these sibling
   version 4 transactions. The funds were not burned, and the ZIP leaves later recovery open. The notes
   are fixed in the chain history, so a Sprout tree can be added later.
 - Ending ordinary Sapling or Ironwood transactions when recovery activates (section 4.2).
-- A transaction format for recovery, its activation on any public network, and the changes to pool freezes
+- Recovery admission, its activation on any public network, and the changes to pool freezes
   that let recovery proofs through (section 4.1).
 - Closing Sapling or Orchard to new notes earlier, while old notes stay spendable, as the draft ZIP on
   closure proposes.

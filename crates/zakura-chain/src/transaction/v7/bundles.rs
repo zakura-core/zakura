@@ -1,5 +1,5 @@
 //! A pool has one variant across the value, effect and authorization maps.
-use super::{BundleKind, JoinSplit};
+use super::{BundleKind, JoinSplit, OrchardKeySwitch, SaplingWithdrawal};
 use crate::{
     amount::{Amount, NegativeAllowed},
     ironwood,
@@ -12,16 +12,16 @@ use crate::{
 pub enum PoolBundle<S, R> {
     /// The ordinary spend and output data.
     Standard(Box<S>),
-    /// The variant 1 statement and proof for this pool.
+    /// The recovery data for this pool.
     Recovery(Box<R>),
 }
 
-/// Sapling spends and outputs or a withdrawal to Ironwood.
+/// Sapling spends and outputs or a withdrawal to a PQ transparent output.
 pub type SaplingBundle =
-    PoolBundle<sapling::ShieldedData<sapling::SharedAnchor>, Withdrawal<sapling::Nullifier>>;
-/// Orchard actions or a withdrawal to Ironwood.
-pub type OrchardBundle = PoolBundle<orchard::ShieldedData, Withdrawal<orchard::Nullifier>>;
-/// Standard Ironwood actions or a JoinSplit with a trailing payload array in pair order.
+    PoolBundle<sapling::ShieldedData<sapling::SharedAnchor>, SaplingWithdrawal>;
+/// Orchard actions or the Orchard spends of a key switch.
+pub type OrchardBundle = PoolBundle<orchard::ShieldedData, OrchardKeySwitch>;
+/// Standard Ironwood actions or JoinSplits with one trailing payload per output.
 pub type IronwoodBundle = PoolBundle<ironwood::ShieldedData, JoinSplit>;
 
 impl SaplingBundle {
@@ -43,7 +43,7 @@ impl OrchardBundle {
     pub(super) fn entry(&self) -> (BundleKind, Amount<NegativeAllowed>) {
         match self {
             Self::Standard(data) => (BundleKind::Orchard, data.value_balance),
-            Self::Recovery(data) => (BundleKind::OrchardRecovery, data.balance),
+            Self::Recovery(data) => (BundleKind::OrchardKeySwitch, data.balance),
         }
     }
 
@@ -80,7 +80,7 @@ impl<S, R> PoolBundle<S, R> {
         }
     }
 
-    /// Returns the recovery data only for variant 1.
+    /// Returns the recovery data for a recovery bundle.
     pub fn recovery(&self) -> Option<&R> {
         match self {
             Self::Standard(_) => None,
@@ -95,20 +95,5 @@ impl<S: AttributedMemorySize, R: AttributedMemorySize> AttributedMemorySize for 
             Self::Standard(data) => data.attributed_memory_size_bytes(),
             Self::Recovery(data) => data.attributed_memory_size_bytes(),
         }
-    }
-}
-
-/// A structurally checked closed-pool withdrawal. Its proof still needs verification.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Withdrawal<N> {
-    pub(super) anchor: [u8; 32],
-    pub(crate) nullifiers: [N; 2],
-    pub(crate) balance: Amount<NegativeAllowed>,
-}
-
-impl<N> AttributedMemorySize for Withdrawal<N> {
-    fn attributed_memory_size_bytes(&self) -> u64 {
-        // The enclosing box counts both fixed-size nullifiers, the root and the balance.
-        0
     }
 }

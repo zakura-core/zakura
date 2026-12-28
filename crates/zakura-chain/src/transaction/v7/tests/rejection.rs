@@ -499,18 +499,16 @@ fn standard_ironwood_serde_rejects_trailing_payloads() {
 
 #[test]
 fn joinsplit_requires_and_commits_to_the_trailing_payloads() {
-    for bytes in [
-        include_bytes!("ironwood-joinsplit-2x2.bin").as_slice(),
-        include_bytes!("ironwood-joinsplit-5x5.bin").as_slice(),
-        include_bytes!("sapling-recovery.bin").as_slice(),
-        include_bytes!("orchard-recovery.bin").as_slice(),
+    for (bytes, count) in [
+        (include_bytes!("payment-2x2.bin").as_slice(), 2),
+        (include_bytes!("payment-5x5.bin").as_slice(), 5),
+        (include_bytes!("orchard-switch.bin").as_slice(), 4),
     ] {
         let original = decode(bytes).unwrap();
         let mut envelope = Envelope::parse(bytes);
         let effects = envelope.effect_mut(4);
-        let count = usize::from(effects[0]);
-        let (_, payloads) = effects.split_at_mut(33 + count * 756);
-        assert_eq!(payloads.len(), count * 1600);
+        let start = effects.len() - count * 1600;
+        let payloads = &mut effects[start..];
         payloads.rotate_left(1600);
         let reordered = decode(&envelope.encode()).unwrap();
         assert_ne!(reordered.hash(), original.hash());
@@ -531,7 +529,7 @@ fn joinsplit_requires_and_commits_to_the_trailing_payloads() {
 
 #[test]
 fn recovery_requires_a_single_variant_and_a_proof_for_each_pool() {
-    let withdrawal = Envelope::parse(include_bytes!("sapling-recovery.bin"));
+    let withdrawal = Envelope::parse(include_bytes!("orchard-switch.bin"));
     assert!(decode(&withdrawal.encode()).is_ok());
     for index in 0..2 {
         let mut mixed = withdrawal.clone();
@@ -566,8 +564,8 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
             v7::{RecoveryError, V7Ref},
         },
     };
-    let sapling = decode(include_bytes!("sapling-recovery.bin")).unwrap();
-    let orchard = decode(include_bytes!("orchard-recovery.bin")).unwrap();
+    let sapling = decode(include_bytes!("sapling-one.bin")).unwrap();
+    let orchard = decode(include_bytes!("orchard-switch.bin")).unwrap();
     let ordinary = TEST_VECTORS
         .iter()
         .map(|v| decode(&hex::decode(v.tx).unwrap()).unwrap())
@@ -584,7 +582,7 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         assert_eq!(TxIdBuilder::new(tx).txid(), None);
     };
     for (extra, reason) in [
-        (orchard, RecoveryError::WithdrawalMismatch),
+        (orchard.clone(), RecoveryError::WithdrawalMismatch),
         (ordinary, RecoveryError::IncompatibleFields),
     ] {
         let mut mixed = sapling.clone();
@@ -605,17 +603,17 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         *orchard_shielded_data = source;
         reject(&mixed, reason);
     }
-    let mut missing_source = sapling.clone();
+    let mut missing_source = orchard.clone();
     let Transaction::V7 {
-        sapling_shielded_data,
+        orchard_shielded_data,
         ..
     } = &mut missing_source
     else {
         unreachable!()
     };
-    *sapling_shielded_data = None;
+    *orchard_shielded_data = None;
     reject(&missing_source, RecoveryError::WithdrawalMismatch);
-    let mut lone = sapling.clone();
+    let mut lone = orchard;
     let Transaction::V7 {
         ironwood_shielded_data,
         ..
@@ -650,11 +648,10 @@ fn recovery_entries_do_not_admit_pairs_outside_the_registry() {
     use crate::serialization::SerializationError::Parse;
     const UNREGISTERED: &str = "the v7 bundle is not registered";
     const WRONG_MAP: &str = "the v7 bundle registry does not permit this map entry";
-    let payment = Envelope::parse(include_bytes!("ironwood-joinsplit-2x2.bin"));
+    let payment = Envelope::parse(include_bytes!("payment-2x2.bin"));
     assert!(decode(&payment.encode()).is_ok());
 
-    // Common's recovery reader also parses variant 4 of the Orchard and Ironwood types.
-    // A Sapling recovery delta beside them must not hand them over to it.
+    // A Sapling delta must not let the retired Ironwood variant through.
     let unregistered = |types: &[u64]| -> Vec<(u64, u64, Vec<u8>)> {
         types.iter().map(|&kind| (kind, 4, vec![0; 10])).collect()
     };

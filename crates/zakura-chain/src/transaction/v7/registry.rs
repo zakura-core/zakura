@@ -28,8 +28,8 @@ pub enum BundleKind {
     Ironwood,
     /// Sapling withdrawal (variant 1).
     SaplingRecovery,
-    /// Orchard withdrawal (variant 1).
-    OrchardRecovery,
+    /// Orchard spends in a key switch (variant 4).
+    OrchardKeySwitch,
     /// Ironwood JoinSplit (variant 1).
     IronwoodJoinSplit,
     /// The transaction fee bundle of ZIP 2002.
@@ -74,7 +74,7 @@ impl std::fmt::Display for BundleKind {
             BundleKind::Orchard => "Orchard",
             BundleKind::Ironwood => "Ironwood",
             BundleKind::SaplingRecovery => "Sapling recovery",
-            BundleKind::OrchardRecovery => "Orchard recovery",
+            BundleKind::OrchardKeySwitch => "Orchard key switch",
             BundleKind::IronwoodJoinSplit => "Ironwood JoinSplit",
             BundleKind::Fee => "Fee",
             BundleKind::Nsm => "Nsm",
@@ -102,7 +102,7 @@ impl BundleKind {
     /// bundle types.
     pub(super) const OTHER_VARIANTS: [BundleKind; 3] = [
         Self::SaplingRecovery,
-        Self::OrchardRecovery,
+        Self::OrchardKeySwitch,
         Self::IronwoodJoinSplit,
     ];
 
@@ -110,7 +110,7 @@ impl BundleKind {
     pub fn is_recovery(self) -> bool {
         matches!(
             self,
-            Self::SaplingRecovery | Self::OrchardRecovery | Self::IronwoodJoinSplit
+            Self::SaplingRecovery | Self::OrchardKeySwitch | Self::IronwoodJoinSplit
         )
     }
 
@@ -123,7 +123,7 @@ impl BundleKind {
             BundleKind::Orchard => (3, 0),
             BundleKind::Ironwood => (4, 0),
             BundleKind::SaplingRecovery => (2, 1),
-            BundleKind::OrchardRecovery => (3, 1),
+            BundleKind::OrchardKeySwitch => (3, 4),
             BundleKind::IronwoodJoinSplit => (4, 1),
             BundleKind::Fee => (5, 0),
             BundleKind::Nsm => (6, 0),
@@ -146,7 +146,7 @@ impl BundleKind {
             | BundleKind::Sapling
             | BundleKind::Orchard
             | BundleKind::SaplingRecovery
-            | BundleKind::OrchardRecovery
+            | BundleKind::OrchardKeySwitch
             | BundleKind::IronwoodJoinSplit
             | BundleKind::Ironwood => ALL_MAPS,
             BundleKind::Coinbase => DELTA_AND_EFFECTS,

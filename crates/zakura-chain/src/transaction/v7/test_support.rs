@@ -3,7 +3,7 @@
 
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 
-use super::{JoinSplit, PoolBundle, Withdrawal};
+use super::{JoinSplit, OrchardKeySwitch, PoolBundle, SaplingWithdrawal};
 
 impl<S: Serialize, R: Serialize> Serialize for PoolBundle<S, R> {
     fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
@@ -14,10 +14,20 @@ impl<S: Serialize, R: Serialize> Serialize for PoolBundle<S, R> {
     }
 }
 
-impl<N: Serialize> Serialize for Withdrawal<N> {
+impl Serialize for SaplingWithdrawal {
     fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
-        let mut fields = serializer.serialize_struct("Withdrawal", 3)?;
-        fields.serialize_field("anchor", &self.anchor)?;
+        let mut fields = serializer.serialize_struct("SaplingWithdrawal", 3)?;
+        fields.serialize_field("anchor", &self.anchor())?;
+        fields.serialize_field("nullifiers", &self.nullifiers)?;
+        fields.serialize_field("balance", &self.balance)?;
+        fields.end()
+    }
+}
+
+impl Serialize for OrchardKeySwitch {
+    fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+        let mut fields = serializer.serialize_struct("OrchardKeySwitch", 3)?;
+        fields.serialize_field("anchor", &self.anchor())?;
         fields.serialize_field("nullifiers", &self.nullifiers)?;
         fields.serialize_field("balance", &self.balance)?;
         fields.end()

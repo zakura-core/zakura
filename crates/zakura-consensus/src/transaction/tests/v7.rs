@@ -1390,20 +1390,19 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected_after_nu8() {
 fn decoding_a_recovery_bundle_does_not_activate_it() {
     use zakura_chain::serialization::ZcashDeserialize;
     for bytes in [
-        include_bytes!(
-            "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
-        )
-        .as_slice(),
-        include_bytes!(
-            "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-5x5.bin"
-        )
-        .as_slice(),
-        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin")
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin")
             .as_slice(),
-        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin")
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-5x5.bin")
+            .as_slice(),
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin")
+            .as_slice(),
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/orchard-switch.bin")
             .as_slice(),
     ] {
         let tx = Transaction::zcash_deserialize(bytes).unwrap();
+        let expiry = tx.expiry_height().unwrap();
+        assert!(check::non_coinbase_expiry_height(&expiry, &tx).is_ok());
+        assert!(check::non_coinbase_expiry_height(&Height(expiry.0 + 1), &tx).is_err());
         for upgrade in [NetworkUpgrade::Nu8, NetworkUpgrade::Nu9] {
             assert!(matches!(
                 zip248::check_bundles_and_deltas(&tx, upgrade),

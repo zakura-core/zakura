@@ -63,6 +63,32 @@ fn a_payment_can_spend_and_create_legacy_and_pq_coins() {
     }
 }
 
+#[test]
+fn changing_either_unlocking_script_invalidates_the_signed_view() {
+    let bytes = with_coins(TWO, 1_000);
+    for legacy in [true, false] {
+        let mut tx = decode(&bytes).unwrap();
+        let Transaction::V7 {
+            inputs, v7_fields, ..
+        } = &mut tx
+        else {
+            unreachable!()
+        };
+        let transparent::Input::PrevOut { unlock_script, .. } = &mut inputs[0] else {
+            unreachable!()
+        };
+        let script = if legacy {
+            unlock_script
+        } else {
+            &mut v7_fields.pq_inputs[0].unlock_script
+        };
+        let mut changed = script.as_raw_bytes().to_vec();
+        changed.push(0);
+        *script = transparent::Script::new(&changed);
+        assert!(tx.checked_pq_shielded().is_err());
+    }
+}
+
 #[cfg(feature = "pq-shielded-verification")]
 #[test]
 fn a_prepared_payment_cannot_verify_another_signed_transaction() {

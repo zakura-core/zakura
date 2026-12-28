@@ -33,8 +33,9 @@ pub enum PqShieldedError {
 }
 
 impl OrchardKeySwitch {
-    fn matches(&self, bundle: &orchard_key_switch::OrchardKeySwitch) -> bool {
-        self.anchor == bundle.anchor()
+    fn matches(&self, bundle: &orchard_key_switch::OrchardKeySwitch, balance: i64) -> bool {
+        self.balance.zatoshis() == balance
+            && self.anchor == bundle.anchor()
             && self
                 .nullifiers
                 .iter()
@@ -175,24 +176,18 @@ impl<'a> V7Ref<'a> {
         // The Ironwood index shares an immutable allocation with the signed transaction.
         // Orchard spends can be replaced independently, so check them against the original.
         let ironwood = self.join_split().ok_or(PqShieldedError::MissingJoinSplit)?;
-        match ironwood
-            .signed()
-            .tx
+        let signed = &ironwood.signed().tx;
+        match signed
             .pq_shielded()
             .ok_or(PqShieldedError::MissingBundles)?
         {
             Operation::KeySwitch {
                 orchard: source, ..
             } => {
+                let balance = i64::from(signed.orchard_value_balance());
                 match (orchard, source) {
                     (None, None) => (),
-                    (Some(index), Some(bundle))
-                        if index.matches(bundle)
-                            && index.balance.zatoshis()
-                                == i64::from(ironwood.signed().tx.orchard_value_balance()) =>
-                    {
-                        ()
-                    }
+                    (Some(index), Some(bundle)) if index.matches(bundle, balance) => (),
                     _ => return Err(PqShieldedError::WithdrawalMismatch),
                 }
                 Ok(PqShieldedOperation::KeySwitch { ironwood, orchard })

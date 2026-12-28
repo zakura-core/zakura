@@ -5,7 +5,7 @@ use orchard::circuit::{
     KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
 };
 use std::sync::{Mutex, OnceLock};
-use zcash_primitives::transaction::v7::ironwood_joinsplit::RecoveryVerifier;
+use zcash_primitives::transaction::v7::ironwood_joinsplit::{JoinSplitShape, RecoveryVerifier};
 
 static BONSAI_PAYMENT_2X2_KEY: VerificationKey<BonsaiJoinSplitVerifier<2>> = VerificationKey::new();
 static BONSAI_PAYMENT_5X5_KEY: VerificationKey<BonsaiJoinSplitVerifier<5>> = VerificationKey::new();
@@ -71,12 +71,12 @@ impl Recovery<'_> {
                     .ironwood_joinsplits()
                     .expect("checked payment")
                     .joinsplits();
-                let has = |inputs| joins.iter().any(|js| js.nullifiers.len() == inputs);
+                let has = |shape| joins.iter().any(|js| js.shape() == Some(shape));
                 RecoveryVerifier::BonsaiPayment {
-                    two: has(2)
+                    two: has(JoinSplitShape::Payment2x2)
                         .then(|| BONSAI_PAYMENT_2X2_KEY.get(payment))
                         .transpose()?,
-                    five: has(5)
+                    five: has(JoinSplitShape::Payment5x5)
                         .then(|| BONSAI_PAYMENT_5X5_KEY.get(payment))
                         .transpose()?,
                 }

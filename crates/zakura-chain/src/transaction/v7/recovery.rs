@@ -38,11 +38,6 @@ impl SaplingWithdrawal {
     }
 }
 
-/// The relay price of a Sapling withdrawal in ZIP 317 actions. Common charges
-/// the other recovery transactions one action per 500 bytes, rounded up from
-/// measured proofs. A withdrawal is about 69 kB and has no price in Common.
-const SAPLING_WITHDRAWAL_ACTIONS: u32 = 140;
-
 /// Even a one-byte proof can decode before verification. Allow for Common's
 /// inline transaction and the Sapling index in addition to the wire buffers.
 pub(in super::super) fn max_withdrawal_bytes(encoded_bytes: u64) -> u64 {
@@ -136,29 +131,30 @@ struct IndexedPayment {
     signed: SignedRecoveryTransaction,
     anchor: [u8; 32],
     balance: Amount<NegativeAllowed>,
-    spends: Vec<IronwoodSpend>,
-    logical_actions: u32,
-}
-
-/// An input and the output at the same position within its JoinSplit, if any.
-#[derive(Debug, Eq, PartialEq)]
-struct IronwoodSpend {
-    commitment: Option<pallas::Base>,
-    nullifier: ironwood::Nullifier,
+    nullifiers: Vec<ironwood::Nullifier>,
+    commitments: Vec<pallas::Base>,
 }
 
 impl JoinSplit {
-    /// Every spend, including those without a corresponding output.
+    /// Every spend, including padding and inputs without an output.
     pub(crate) fn nullifiers(&self) -> impl ExactSizeIterator<Item = &ironwood::Nullifier> {
-        self.0.spends.iter().map(|spend| &spend.nullifier)
+        self.0.nullifiers.iter()
     }
 
-    /// Output commitments and the nullifiers that supply their rho, in tree order.
-    pub(crate) fn outputs(&self) -> impl Iterator<Item = (&pallas::Base, &ironwood::Nullifier)> {
-        self.0
-            .spends
-            .iter()
-            .filter_map(|spend| spend.commitment.as_ref().map(|cm| (cm, &spend.nullifier)))
+    pub(crate) fn commitments(&self) -> impl Iterator<Item = &pallas::Base> {
+        self.0.commitments.iter()
+    }
+
+    /// Common pairs each output with the input that supplies its note randomness.
+    pub(crate) fn outputs(
+        &self,
+    ) -> impl Iterator<Item = zcash_primitives::transaction::v7::ironwood_joinsplit::OutputRef<'_>>
+    {
+        self.signed()
+            .tx
+            .ironwood_joinsplits()
+            .expect("indexed Ironwood bundle")
+            .outputs()
     }
 
     pub(super) fn balance(&self) -> Amount<NegativeAllowed> {
@@ -179,7 +175,8 @@ impl AttributedMemorySize for JoinSplit {
     fn attributed_memory_size_bytes(&self) -> u64 {
         crate::memory::inline_size_bytes::<IndexedPayment>()
             .saturating_add(self.signed().payload_bytes)
-            .saturating_add(vec_capacity_bytes(&self.0.spends))
+            .saturating_add(vec_capacity_bytes(&self.0.nullifiers))
+            .saturating_add(vec_capacity_bytes(&self.0.commitments))
     }
 }
 
@@ -221,15 +218,14 @@ impl Transaction {
         view.checked_recovery()
     }
 
-    /// The relay price of a recovery transaction, which depends on its proofs
-    /// instead of its inputs and outputs. Common prices JoinSplits and any
-    /// accompanying key switch proofs.
+    /// Relay policy uses the signed operation, independent of proof and block validation.
     pub(crate) fn recovery_logical_actions(&self) -> Option<u32> {
         let view = V7Ref::of(self)?;
-        if view.sapling_withdrawal().is_some() {
-            return Some(SAPLING_WITHDRAWAL_ACTIONS);
-        }
-        Some(view.join_split()?.0.logical_actions)
+        let signed = match view.sapling_withdrawal() {
+            Some(withdrawal) => &*withdrawal.signed,
+            None => view.join_split()?.signed(),
+        };
+        signed.tx.recovery()?.fee_inputs()?.logical_actions()
     }
 }
 

@@ -1491,7 +1491,11 @@ fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
     assert_eq!(check(&chain.forks, &foreign), UNKNOWN_IRONWOOD_ANCHOR);
     assert_eq!(
         chain.forks.try_extend(&tip, &[], &[foreign]),
-        Err(ValidateContextError::InvalidRecoverySpend)
+        Err(ValidateContextError::InvalidRecoverySpend(Box::new(
+            RecoverySpendError::UnknownAnchor {
+                pool: ShieldedPool::Ironwood
+            }
+        )))
     );
 
     // A payment takes its fee out of the Ironwood pool, which has no value on this chain yet.
@@ -1533,12 +1537,13 @@ fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
         check(&chain.forks, &payment),
         Err(RecoverySpendError::AlreadySpent(_))
     ));
-    assert_eq!(
+    assert!(matches!(
         chain
             .forks
             .try_extend(&paid, &[], std::slice::from_ref(&payment)),
-        Err(ValidateContextError::InvalidRecoverySpend)
-    );
+        Err(ValidateContextError::InvalidRecoverySpend(reason))
+            if matches!(*reason, RecoverySpendError::AlreadySpent(_))
+    ));
 
     // A competing chain that leaves out the block with the payment has not spent them.
     chain
@@ -1555,6 +1560,66 @@ fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
         check_payment(&chain.forks.state.db, None, &payment),
         Err(RecoverySpendError::AlreadySpent(_))
     ));
+}
+
+/// A block with a payment that the node can't check is neither accepted nor rejected. The error
+/// says what the node lacks, and the block is retried instead of blamed on a peer.
+#[test]
+fn a_block_with_a_payment_stays_undecided_without_a_usable_root() {
+    let _init_guard = zakura_test::init();
+    let blocks = &chain_past_recovery_activation().blocks[..=index(BASE)];
+    // The block of the pinned root is not final yet, so the node can't tell whether the root
+    // belongs to its chain.
+    let pin = RecoveryRoot {
+        height: after_base(5),
+        hash: block::Hash([7; 32]),
+        notes: 2,
+        root: Some([1; 32]),
+    };
+    let network = super::recovery_tree_build::network_with_nu9(
+        Some(after_base(1)),
+        HardcodedRecoveryTrees {
+            sapling: Some(pin),
+            ..HardcodedRecoveryTrees::NONE
+        },
+        Some(after_base(6)),
+    );
+    let mut chain = IronwoodChain::on(Forks::on_network(&network, blocks));
+    let tip = chain.tip.clone();
+
+    let withdrawal = Arc::new(
+        Transaction::zcash_deserialize(
+            include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin")
+                .as_slice(),
+        )
+        .expect("the test vector is a transaction"),
+    );
+    assert_eq!(
+        check_payment(
+            &chain.forks.state.db,
+            chain.forks.non_finalized.best_chain(),
+            &withdrawal
+        ),
+        NO_SAPLING_ROOT
+    );
+    let undecided = chain
+        .forks
+        .try_extend(&tip, &[], &[withdrawal])
+        .expect_err("the state can't check the payment");
+    assert_eq!(
+        undecided,
+        ValidateContextError::UndecidedRecoverySpend(Box::new(
+            RecoverySpendError::TreeUnavailable {
+                pool: ShieldedPool::Sapling
+            }
+        ))
+    );
+    assert!(matches!(
+        undecided.body_verification_class(),
+        zakura_header_chain::BodyVerificationClass::Retryable(_)
+    ));
+    let commit_error = crate::error::CommitBlockError::ValidateContextError(Box::new(undecided));
+    assert_eq!(commit_error.misbehavior_score(), 0);
 }
 
 /// The mempool read only supplies the root. The block check verifies the proof

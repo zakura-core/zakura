@@ -951,11 +951,17 @@ impl NonFinalizedState {
         self.check_before_contextual_update(&mut prepared)?;
         for tx in prepared.block.transactions() {
             check::recovery::transaction(finalized_state, Some(&new_chain), tx.as_ref()).map_err(
-                |err| {
-                    if err.is_rejection() {
-                        ValidateContextError::InvalidRecoverySpend
+                |error| {
+                    if error.is_rejection() {
+                        ValidateContextError::InvalidRecoverySpend(Box::new(error))
                     } else {
-                        ValidateContextError::NotReadyToBeCommitted
+                        // The node retries this block, so say why it can't be checked.
+                        tracing::warn!(
+                            %error,
+                            transaction = %tx.hash(),
+                            "can't check a recovery payment of this block yet"
+                        );
+                        ValidateContextError::UndecidedRecoverySpend(Box::new(error))
                     }
                 },
             )?;

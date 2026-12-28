@@ -111,7 +111,7 @@ pub struct HistoricalTreeUnavailable {
 }
 
 /// Why the state rejected a recovery spend or could not check it.
-#[derive(Clone, Debug, Error, PartialEq)]
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RecoverySpendError {
     /// The node could not prepare a verification key.
@@ -810,8 +810,15 @@ pub enum PreciousError {
 #[non_exhaustive]
 #[allow(missing_docs)]
 pub enum ValidateContextError {
-    #[error("invalid recovery spend on the parent chain")]
-    InvalidRecoverySpend,
+    /// A recovery payment of the block is invalid on the block's parent chain.
+    #[error("invalid recovery spend on the parent chain: {0}")]
+    InvalidRecoverySpend(Box<RecoverySpendError>),
+
+    /// The node can't decide yet whether a recovery payment of the block is valid, for example
+    /// because it lacks a recovery tree. The block may be valid, so the node retries it.
+    #[error("can't check a recovery spend on the parent chain yet: {0}")]
+    UndecidedRecoverySpend(Box<RecoverySpendError>),
+
     #[error(transparent)]
     MissingSproutTipTree(#[from] MissingSproutTipTree),
 
@@ -1153,7 +1160,9 @@ impl ValidateContextError {
 
         let consensus = |rule| BodyVerificationClass::ConsensusInvalid(BodyRuleId::new(rule));
         match self {
-            Self::MissingSproutTipTree(_) | Self::NotReadyToBeCommitted => {
+            Self::MissingSproutTipTree(_)
+            | Self::NotReadyToBeCommitted
+            | Self::UndecidedRecoverySpend(_) => {
                 BodyVerificationClass::Retryable(TransientBodyFailureKind::MissingContext)
             }
             Self::BlockPreviouslyInvalidated { .. }
@@ -1267,7 +1276,7 @@ impl ValidateContextError {
             Self::UnknownSproutAnchor { .. } => consensus("context.unknown_sprout_anchor"),
             Self::UnknownSaplingAnchor { .. } => consensus("context.unknown_sapling_anchor"),
             Self::UnknownOrchardAnchor { .. } => consensus("context.unknown_orchard_anchor"),
-            Self::InvalidRecoverySpend => consensus("context.invalid_recovery_spend"),
+            Self::InvalidRecoverySpend(_) => consensus("context.invalid_recovery_spend"),
             Self::UnknownIronwoodAnchor { .. } => consensus("context.unknown_ironwood_anchor"),
         }
     }
@@ -1299,7 +1308,8 @@ impl ValidateContextError {
             | ValidateContextError::UnknownSproutAnchor { .. }
             | ValidateContextError::UnknownSaplingAnchor { .. }
             | ValidateContextError::UnknownOrchardAnchor { .. }
-            | ValidateContextError::InvalidRecoverySpend | ValidateContextError::UnknownIronwoodAnchor { .. } => 100,
+            | ValidateContextError::InvalidRecoverySpend(_)
+            | ValidateContextError::UnknownIronwoodAnchor { .. } => 100,
 
             // Residual arithmetic failures in our own value summation, not
             // consensus violations. `remaining_transaction_value()` and
@@ -1321,6 +1331,7 @@ impl ValidateContextError {
             | ValidateContextError::MissingSproutTipTree(_)
             | ValidateContextError::BlockPreviouslyInvalidated { .. }
             | ValidateContextError::NotReadyToBeCommitted
+            | ValidateContextError::UndecidedRecoverySpend(_)
             | ValidateContextError::InvalidAncestorBlock(_)
             | ValidateContextError::AncestorBodyRejected(_)
             | ValidateContextError::VctSuppliedRootUnavailable { .. }

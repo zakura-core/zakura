@@ -193,8 +193,8 @@ change that:
 - [The shielded pool freeze](https://github.com/zcash/zips/pull/1540) rejects every use of a pool,
   including withdrawals.
 
-The prototype ends ordinary Sapling transactions at recovery under NU9. A separate pool freeze
-also blocks withdrawals. Mainnet and public Testnet have no recovery activation height.
+The prototype ends ordinary Sapling transactions at recovery under NU9, and a later network
+upgrade does not reopen them. A separate pool freeze also blocks withdrawals. Mainnet and public Testnet have no recovery activation height.
 
 ### 4.1 Sapling: a freeze
 
@@ -362,9 +362,13 @@ The separate state query for an anchor and nullifiers checks the recovery height
 establish that the whole transaction is valid.
 
 A tree without notes has no usable anchor. Missing tree data leaves the spend undecided.
+A block with a payment that the node rejects fails with the reason for it. A block with a payment
+that the node can't check yet is retried, and the node logs what it lacks.
 On a network without a pinned Sapling root the node replays archived blocks through the block before
 ordinary Sapling closes. It caches the result under that block's hash. A different fork at that
-height requires a new replay. For the mempool, the state read checks the anchor and unspent notes
+height requires a new replay. The replay reads every block since Sapling activated, and a node
+does it again after a restart, because the result is only kept in memory. That suits Regtest and
+short private Testnets. A network with a long history needs a pin. For the mempool, the state read checks the anchor and unspent notes
 and returns the replayed root. The transaction worker verifies the proof after the read releases its
 slot. For a block, the node verifies the proof during the state check against that block's actual
 parent. With a pinned root the transaction worker verifies the proof in both cases and the state

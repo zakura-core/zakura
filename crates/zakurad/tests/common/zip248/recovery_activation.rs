@@ -141,6 +141,11 @@ pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
         // in order. Both pay 100,000 zatoshis to the default address of hardened child 1 of
         // [9; 32], with ZIP 212 seeds [1; 32] and [2; 32]. The rest pays the Regtest miner
         // and the lockbox disbursement. Recording it keeps proving parameters out of this test.
+        //
+        // To record it again, build that coinbase for height 1 of `recovering_regtest` and write
+        // it to `sapling_coinbase.txt` in hex. The withdrawal in `sapling-paid.bin` spends one of
+        // the two notes against the root of exactly this tree, so a coinbase with other notes
+        // needs a new withdrawal too.
         let block = template_block_with_coinbase(&node.template().await?, &net, |tx| {
             *tx = hex::decode(include_str!("sapling_coinbase.txt").trim())?
                 .as_slice()
@@ -200,7 +205,10 @@ pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
         );
         let reason = node.send_rejected(&withdrawal).await?;
         assert!(
-            reason.contains("invalid recovery spend on the parent chain"),
+            reason.contains(
+                "invalid recovery spend on the parent chain: \
+                 the anchor is not a valid root of the sapling recovery tree"
+            ),
             "{reason}"
         );
 

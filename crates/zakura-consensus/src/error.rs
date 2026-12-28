@@ -511,8 +511,8 @@ impl From<BoxError> for TransactionError {
                     zakura_state::RecoverySpendError::VerifierUnavailable(reason) => {
                         Self::RecoveryVerifierUnavailable(reason)
                     }
-                    ref error if error.is_rejection() => {
-                        ValidateContextError::InvalidRecoverySpend.into()
+                    error if error.is_rejection() => {
+                        ValidateContextError::InvalidRecoverySpend(Box::new(error)).into()
                     }
                     error => Self::StateUnavailable(error.to_string()),
                 }

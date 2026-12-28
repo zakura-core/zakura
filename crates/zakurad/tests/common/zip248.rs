@@ -523,7 +523,8 @@ fn regtest_activating(nu8: u32, nu9: Option<u32>) -> Network {
 /// coinbases state a nonzero lockbox value. Height 1 is the NU6.1 activation block, whose
 /// coinbase pays a ZIP 271 disbursement that fits in its own lockbox deposit.
 ///
-/// The recorded coinbase of [`wallet::orchard_coinbase`] pays exactly these amounts, so record it
+/// The recorded coinbases of [`wallet::orchard_coinbase`] and of
+/// [`recovery_activation::sapling_withdrawal_test`] pay exactly these amounts, so record them
 /// again after changing the subsidy, the lockbox percentage or the disbursement.
 fn regtest_parameters(activation_heights: ConfiguredActivationHeights) -> RegtestParameters {
     RegtestParameters {

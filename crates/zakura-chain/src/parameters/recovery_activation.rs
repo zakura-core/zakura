@@ -22,11 +22,12 @@ impl Network {
     }
 
     /// Recovery payments, and the end of ordinary Sapling and Ironwood transactions, require both
-    /// the configured height and NU9.
+    /// the configured height and NU9. A later network upgrade keeps both in force, so that the
+    /// closed pools never reopen.
     pub fn recovery_active(&self, height: Height) -> bool {
         self.recovery_activation_height()
             .is_some_and(|activation| height >= activation)
-            && NetworkUpgrade::current(self, height) == NetworkUpgrade::Nu9
+            && NetworkUpgrade::current(self, height) >= NetworkUpgrade::Nu9
     }
 
     /// Returns whether recovery payments become valid at some height of this network: it has a

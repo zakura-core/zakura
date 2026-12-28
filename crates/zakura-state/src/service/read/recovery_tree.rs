@@ -111,6 +111,12 @@ pub(in crate::service) fn recovery_tree<P: ChainRecoveryPool<DEPTH>, const DEPTH
 }
 
 /// Without a pinned Sapling root, replay the selected fork up to Sapling closure.
+///
+/// The replay reads every block since Sapling activated. Its result is kept in memory for the
+/// last Sapling block that it ended with, so a node replays once per run, and again if another
+/// fork replaces that block. Callers wait on one lock, so that those that arrive during a replay
+/// share its result instead of reading the history again. That suits Regtest and short private
+/// Testnets. A network with a long history needs a pinned root.
 pub(in crate::service) fn final_sapling_root(
     chain: Option<&Arc<Chain>>,
     db: &ZakuraDb,
@@ -152,6 +158,7 @@ pub(in crate::service) fn final_sapling_root(
         .network()
         .recovery_tree_blocks(zakura_chain::shielded_pool::ShieldedPool::Sapling)?
         .start;
+    let replay_start = std::time::Instant::now();
     let mut tree = zakura_chain::recovery_tree::SaplingRecoveryTree::default();
     for h in start.0..=end.0 {
         let block = super::block(chain, db, Height(h).into()).ok()??;
@@ -166,6 +173,13 @@ pub(in crate::service) fn final_sapling_root(
     if hash_by_height(chain, db, end)? != hash {
         return None;
     }
+    tracing::info!(
+        from = ?start,
+        to = ?end,
+        notes = tree.size(),
+        elapsed = ?replay_start.elapsed(),
+        "replayed the Sapling recovery tree, because this network has no pinned root"
+    );
     *cached = Some(RecoveryRoot::new(end, hash, &tree));
     *cached
 }

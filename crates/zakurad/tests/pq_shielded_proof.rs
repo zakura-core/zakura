@@ -1370,7 +1370,10 @@ impl RunningNode {
         .expect("the directory is writable");
         let log_path = dir.join("node.log");
         let log = File::create(&log_path).expect("the directory is writable");
-        let process = Command::new(env!("CARGO_BIN_EXE_zakurad"))
+        // Nextest supplies the relocated binary path when running tests from an archive.
+        let executable = std::env::var("CARGO_BIN_EXE_zakurad")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_zakurad").to_owned());
+        let process = Command::new(executable)
             .arg("--config")
             .arg(config_path)
             .arg("start")

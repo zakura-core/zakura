@@ -44,14 +44,14 @@ use super::{mock_transparent_transfer, TestVerifier};
 mod nu8;
 
 #[test]
-fn recovery_does_not_change_standard_activation() {
+fn pq_shielded_does_not_change_standard_activation() {
     use zakura_chain::transaction::v7::BundleKind;
     assert_eq!(
         zip248::activation(BundleKind::Ironwood),
         Some(NetworkUpgrade::Nu8)
     );
     for kind in [
-        BundleKind::SaplingRecovery,
+        BundleKind::SaplingWithdrawal,
         BundleKind::OrchardKeySwitch,
         BundleKind::IronwoodJoinSplit,
     ] {
@@ -1393,7 +1393,7 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected_after_nu8() {
 }
 
 #[test]
-fn recovery_bundle_registration_starts_at_nu9() {
+fn pq_shielded_bundle_registration_starts_at_nu9() {
     use zakura_chain::serialization::ZcashDeserialize;
     for bytes in [
         include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin")

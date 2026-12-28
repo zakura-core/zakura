@@ -9,7 +9,7 @@ impl<S: Serialize, R: Serialize> Serialize for PoolBundle<S, R> {
     fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
         match self {
             Self::Standard(data) => data.serialize(serializer),
-            Self::Recovery(data) => data.serialize(serializer),
+            Self::PqShielded(data) => data.serialize(serializer),
         }
     }
 }

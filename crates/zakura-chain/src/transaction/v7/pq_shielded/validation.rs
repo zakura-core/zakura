@@ -1,19 +1,19 @@
 //! Check mutable V7 fields against the immutable signed payment before use.
 use super::super::{PoolBundle, RuleCheckError, V7Ref};
-use super::{decode::orchard_balance, OrchardKeySwitch, Recovery, RecoveryKind};
+use super::{decode::orchard_balance, CheckedPqShielded, OrchardKeySwitch, PqShieldedOperation};
 use crate::{parameters::NetworkUpgrade, transaction::LockTime};
 use zcash_primitives::transaction::v7::{orchard_key_switch, pq_shielded::Operation};
 
-/// Why a recovery transaction's public fields cannot represent its signed payment.
+/// Why a PQ shielded transaction's public fields cannot represent its signed payment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum RecoveryError {
+pub enum PqShieldedError {
     /// Orchard spends have no accompanying key switch.
     #[error("parse error: Orchard spends require an Ironwood key switch")]
     MissingJoinSplit,
-    /// A recovery payment was retagged with a different upgrade.
+    /// A PQ shielded transaction was retagged with a different upgrade.
     #[error("parse error: incompatible fields in a recovery transaction")]
     WrongNetworkUpgrade,
-    /// An ordinary bundle or incompatible header field accompanies recovery.
+    /// An ordinary bundle or incompatible header field accompanies a PQ shielded bundle.
     #[error("parse error: incompatible fields in a recovery transaction")]
     IncompatibleFields,
     /// Common has no signed bundle for this payment.
@@ -45,36 +45,38 @@ impl OrchardKeySwitch {
 }
 
 impl<'a> V7Ref<'a> {
-    pub(crate) fn contains_recovery_bundles(&self) -> bool {
+    pub(crate) fn contains_pq_shielded_bundles(&self) -> bool {
         self.sapling_withdrawal().is_some()
             || self.orchard_key_switch().is_some()
             || self.join_split().is_some()
     }
 
-    pub(in super::super) fn checked_recovery(&self) -> Result<Option<Recovery<'a>>, RecoveryError> {
-        if !self.contains_recovery_bundles() {
+    pub(in super::super) fn checked_pq_shielded(
+        &self,
+    ) -> Result<Option<CheckedPqShielded<'a>>, PqShieldedError> {
+        if !self.contains_pq_shielded_bundles() {
             return Ok(None);
         }
-        self.check_recovery_fields()?;
-        let recovery = Recovery {
-            kind: self.recovery_kind()?,
+        self.check_pq_shielded_fields()?;
+        let checked = CheckedPqShielded {
+            operation: self.pq_shielded_operation()?,
         };
-        let signed = recovery.signed();
+        let signed = checked.signed();
         let output = signed
             .pq_output()
-            .map_err(|_| RecoveryError::SignedFieldsMismatch)?;
+            .map_err(|_| PqShieldedError::SignedFieldsMismatch)?;
         if u32::from(signed.tx.expiry_height()) != self.expiry_height.0
             || signed.deltas().ok() != Some(self.fields.value_deltas)
             || output.as_slice() != self.fields.pq_outputs
         {
-            return Err(RecoveryError::SignedFieldsMismatch);
+            return Err(PqShieldedError::SignedFieldsMismatch);
         }
-        Ok(Some(recovery))
+        Ok(Some(checked))
     }
 
-    fn check_recovery_fields(&self) -> Result<(), RecoveryError> {
+    fn check_pq_shielded_fields(&self) -> Result<(), PqShieldedError> {
         if self.network_upgrade != NetworkUpgrade::Nu9 {
-            return Err(RecoveryError::WrongNetworkUpgrade);
+            return Err(PqShieldedError::WrongNetworkUpgrade);
         }
         if self.lock_time != LockTime::unlocked()
             || !self.inputs.is_empty()
@@ -86,17 +88,17 @@ impl<'a> V7Ref<'a> {
             || self.orchard.and_then(PoolBundle::standard).is_some()
             || self.ironwood.and_then(PoolBundle::standard).is_some()
         {
-            return Err(RecoveryError::IncompatibleFields);
+            return Err(PqShieldedError::IncompatibleFields);
         }
         Ok(())
     }
 
-    fn recovery_kind(&self) -> Result<RecoveryKind<'a>, RecoveryError> {
+    fn pq_shielded_operation(&self) -> Result<PqShieldedOperation<'a>, PqShieldedError> {
         let orchard = self.orchard_key_switch();
         if let Some(w) = self.sapling_withdrawal() {
             let Some(Operation::SaplingWithdrawal { withdrawal, .. }) = w.signed.tx.pq_shielded()
             else {
-                return Err(RecoveryError::MissingBundles);
+                return Err(PqShieldedError::MissingBundles);
             };
             let source = withdrawal.statement();
             if self.join_split().is_some()
@@ -104,19 +106,19 @@ impl<'a> V7Ref<'a> {
                 || w.nullifiers.map(<[u8; 32]>::from) != source.nullifiers
                 || w.balance.zatoshis() != source.balance
             {
-                return Err(RecoveryError::WithdrawalMismatch);
+                return Err(PqShieldedError::WithdrawalMismatch);
             }
-            return Ok(RecoveryKind::SaplingWithdrawal(w));
+            return Ok(PqShieldedOperation::SaplingWithdrawal(w));
         }
 
         // The Ironwood index shares an immutable allocation with the signed transaction.
         // Orchard spends can be replaced independently, so check them against the original.
-        let ironwood = self.join_split().ok_or(RecoveryError::MissingJoinSplit)?;
+        let ironwood = self.join_split().ok_or(PqShieldedError::MissingJoinSplit)?;
         match ironwood
             .signed()
             .tx
             .pq_shielded()
-            .ok_or(RecoveryError::MissingBundles)?
+            .ok_or(PqShieldedError::MissingBundles)?
         {
             Operation::KeySwitch {
                 orchard: source, ..
@@ -124,19 +126,19 @@ impl<'a> V7Ref<'a> {
                 match (orchard, source) {
                     (None, None) => (),
                     (Some(index), Some(bundle)) if index.matches(bundle) => (),
-                    _ => return Err(RecoveryError::WithdrawalMismatch),
+                    _ => return Err(PqShieldedError::WithdrawalMismatch),
                 }
-                Ok(RecoveryKind::KeySwitch { ironwood, orchard })
+                Ok(PqShieldedOperation::KeySwitch { ironwood, orchard })
             }
             Operation::Payment { .. } if orchard.is_none() => {
-                Ok(RecoveryKind::BonsaiPayment(ironwood))
+                Ok(PqShieldedOperation::Payment(ironwood))
             }
-            _ => Err(RecoveryError::WithdrawalMismatch),
+            _ => Err(PqShieldedError::WithdrawalMismatch),
         }
     }
 
-    pub(crate) fn check_recovery_rules(&self) -> Result<(), RuleCheckError> {
-        self.checked_recovery().map(|_| ()).map_err(|error| {
+    pub(crate) fn check_pq_shielded_rules(&self) -> Result<(), RuleCheckError> {
+        self.checked_pq_shielded().map(|_| ()).map_err(|error| {
             RuleCheckError::Unrepresentable(crate::Error::Conversion(error.to_string()))
         })
     }

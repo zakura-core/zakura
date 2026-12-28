@@ -6,7 +6,7 @@ pub(super) type BundleId = (u32, u32);
 /// A bundle that ZIP 248 registers for v7 transactions, in bundle type order, with the
 /// variant that encodes it.
 ///
-/// Each shielded pool also has a recovery variant for networks that activate recovery on NU9.
+/// Each shielded pool also has a PQ variant for networks that activate it on NU9.
 ///
 /// Registration alone does not activate a bundle: full validators check that each bundle
 /// a transaction contains is active in the consensus epoch of its block.
@@ -27,7 +27,7 @@ pub enum BundleKind {
     /// Standard Ironwood actions.
     Ironwood,
     /// Sapling withdrawal (variant 1).
-    SaplingRecovery,
+    SaplingWithdrawal,
     /// Orchard spends in a key switch (variant 1).
     OrchardKeySwitch,
     /// Ironwood JoinSplit (variant 1).
@@ -73,7 +73,7 @@ impl std::fmt::Display for BundleKind {
             BundleKind::Sapling => "Sapling",
             BundleKind::Orchard => "Orchard",
             BundleKind::Ironwood => "Ironwood",
-            BundleKind::SaplingRecovery => "Sapling recovery",
+            BundleKind::SaplingWithdrawal => "Sapling withdrawal",
             BundleKind::OrchardKeySwitch => "Orchard key switch",
             BundleKind::IronwoodJoinSplit => "Ironwood JoinSplit",
             BundleKind::Fee => "Fee",
@@ -101,16 +101,16 @@ impl BundleKind {
     /// Every registered pair that is not in [`Self::ALL`]: the other variants of its
     /// bundle types.
     pub(super) const OTHER_VARIANTS: [BundleKind; 3] = [
-        Self::SaplingRecovery,
+        Self::SaplingWithdrawal,
         Self::OrchardKeySwitch,
         Self::IronwoodJoinSplit,
     ];
 
-    /// Whether this variant needs Common's recovery transaction checks.
-    pub fn is_recovery(self) -> bool {
+    /// Whether this variant needs Common's PQ shielded transaction checks.
+    pub fn is_pq_shielded(self) -> bool {
         matches!(
             self,
-            Self::SaplingRecovery | Self::OrchardKeySwitch | Self::IronwoodJoinSplit
+            Self::SaplingWithdrawal | Self::OrchardKeySwitch | Self::IronwoodJoinSplit
         )
     }
 
@@ -122,7 +122,7 @@ impl BundleKind {
             BundleKind::Sapling => (2, 0),
             BundleKind::Orchard => (3, 0),
             BundleKind::Ironwood => (4, 0),
-            BundleKind::SaplingRecovery => (2, 1),
+            BundleKind::SaplingWithdrawal => (2, 1),
             BundleKind::OrchardKeySwitch => (3, 1),
             BundleKind::IronwoodJoinSplit => (4, 1),
             BundleKind::Fee => (5, 0),
@@ -145,7 +145,7 @@ impl BundleKind {
             BundleKind::Transparent
             | BundleKind::Sapling
             | BundleKind::Orchard
-            | BundleKind::SaplingRecovery
+            | BundleKind::SaplingWithdrawal
             | BundleKind::OrchardKeySwitch
             | BundleKind::IronwoodJoinSplit
             | BundleKind::Ironwood => ALL_MAPS,

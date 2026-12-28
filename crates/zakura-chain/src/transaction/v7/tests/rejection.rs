@@ -528,7 +528,7 @@ fn joinsplit_requires_and_commits_to_the_trailing_payloads() {
 }
 
 #[test]
-fn recovery_requires_a_single_variant_and_a_proof_for_each_pool() {
+fn pq_shielded_requires_a_single_variant_and_a_proof_for_each_pool() {
     let withdrawal = Envelope::parse(include_bytes!("orchard-switch.bin"));
     assert!(decode(&withdrawal.encode()).is_ok());
     for index in 0..2 {
@@ -556,12 +556,12 @@ fn recovery_requires_a_single_variant_and_a_proof_for_each_pool() {
 }
 
 #[test]
-fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
+fn pq_shielded_rechecks_in_memory_fields_before_signing_or_writing() {
     use crate::{
         parameters::NetworkUpgrade::Nu9,
         transaction::{
             txid::TxIdBuilder,
-            v7::{RecoveryError, V7Ref},
+            v7::{PqShieldedError, V7Ref},
         },
     };
     let sapling = decode(include_bytes!("sapling-one.bin")).unwrap();
@@ -571,9 +571,9 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         .map(|v| decode(&hex::decode(v.tx).unwrap()).unwrap())
         .find(|tx| tx.has_standard_orchard_bundle())
         .unwrap();
-    let reject = |tx: &Transaction, reason: RecoveryError| {
-        assert!(tx.contains_recovery_bundles());
-        assert_eq!(tx.checked_recovery().unwrap_err(), reason);
+    let reject = |tx: &Transaction, reason: PqShieldedError| {
+        assert!(tx.contains_pq_shielded_bundles());
+        assert_eq!(tx.checked_pq_shielded().unwrap_err(), reason);
         let view = V7Ref::of(tx).unwrap();
         assert_eq!(view.digests().unwrap_err(), reason);
         assert_eq!(view.authorizing_digest().unwrap_err(), reason);
@@ -582,8 +582,8 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         assert_eq!(TxIdBuilder::new(tx).txid(), None);
     };
     for (extra, reason) in [
-        (orchard.clone(), RecoveryError::WithdrawalMismatch),
-        (ordinary, RecoveryError::IncompatibleFields),
+        (orchard.clone(), PqShieldedError::WithdrawalMismatch),
+        (ordinary, PqShieldedError::IncompatibleFields),
     ] {
         let mut mixed = sapling.clone();
         let Transaction::V7 {
@@ -612,7 +612,7 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         unreachable!()
     };
     *orchard_shielded_data = None;
-    reject(&missing_source, RecoveryError::WithdrawalMismatch);
+    reject(&missing_source, PqShieldedError::WithdrawalMismatch);
     let mut lone = orchard;
     let Transaction::V7 {
         ironwood_shielded_data,
@@ -622,29 +622,29 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
         unreachable!()
     };
     *ironwood_shielded_data = None;
-    reject(&lone, RecoveryError::MissingJoinSplit);
+    reject(&lone, PqShieldedError::MissingJoinSplit);
     let mut edited = sapling.clone();
     let Transaction::V7 { expiry_height, .. } = &mut edited else {
         unreachable!()
     };
     expiry_height.0 += 1;
-    reject(&edited, RecoveryError::SignedFieldsMismatch);
+    reject(&edited, PqShieldedError::SignedFieldsMismatch);
     let mut edited = sapling.clone();
     let Transaction::V7 { v7_fields, .. } = &mut edited else {
         unreachable!()
     };
     v7_fields.value_deltas.fee = Default::default();
-    reject(&edited, RecoveryError::SignedFieldsMismatch);
+    reject(&edited, PqShieldedError::SignedFieldsMismatch);
     let mut mixed = sapling;
     let Transaction::V7 { outputs, .. } = &mut mixed else {
         unreachable!()
     };
     outputs.push(super::previous_output(1, &[0x51]));
-    reject(&mixed, RecoveryError::IncompatibleFields);
+    reject(&mixed, PqShieldedError::IncompatibleFields);
 }
 
 #[test]
-fn recovery_entries_do_not_admit_pairs_outside_the_registry() {
+fn pq_shielded_entries_do_not_admit_pairs_outside_the_registry() {
     use crate::serialization::SerializationError::Parse;
     const UNREGISTERED: &str = "the v7 bundle is not registered";
     const WRONG_MAP: &str = "the v7 bundle registry does not permit this map entry";

@@ -1,4 +1,4 @@
-//! Tests for reading the recovery trees of the best chain, and for the checks of a recovery proof
+//! Tests for reading the recovery trees of the best chain, and for the checks of a PQ shielded proof
 //! that depend on the chain.
 
 use std::sync::Arc;
@@ -1392,7 +1392,7 @@ fn an_orchard_anchor_can_rest_on_a_hardcoded_frontier() {
     }
 }
 
-/// A recovery payment of the test vectors, which spends two Ironwood notes and creates two.
+/// A PQ shielded transaction of the test vectors, which spends two Ironwood notes and creates two.
 const IRONWOOD_PAYMENT: &[u8] =
     include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin");
 
@@ -1407,8 +1407,9 @@ fn ironwood_payment() -> Arc<Transaction> {
 /// root and the spent notes.
 fn ironwood_payment_from(root: Node<Ironwood>) -> Arc<Transaction> {
     let payment_anchor = |tx: &Transaction| {
-        let recovery = tx.checked_recovery().unwrap().unwrap();
-        let zakura_chain::transaction::v7::RecoveryKind::BonsaiPayment(payment) = recovery.kind()
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
+        let zakura_chain::transaction::v7::PqShieldedOperation::Payment(payment) =
+            checked.operation()
         else {
             panic!("the test vector is a Bonsai payment")
         };
@@ -1466,7 +1467,7 @@ fn startup_repairs_a_lagging_ironwood_tree_before_the_first_payment() {
     assert_eq!(chain.forks.state.db.finalized_tip_height(), Some(BASE));
 }
 
-/// A recovery payment goes through the checks of the state for a block and for the mempool. The state
+/// A PQ shielded transaction goes through the checks of the state for a block and for the mempool. The state
 /// accepts it only from a root of its own chain, records the notes that it spends, and keeps competing
 /// chains apart.
 #[test]

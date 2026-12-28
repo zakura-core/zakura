@@ -1,11 +1,11 @@
-//! Common validates the combination of recovery bundles and binds their
+//! Common validates the combination of PQ shielded bundles and binds their
 //! proofs to the same V7 effects. State checks the roots and spent notes.
 mod decode;
 mod validation;
-#[cfg(feature = "ironwood-joinsplit")]
+#[cfg(feature = "pq-shielded-verification")]
 mod verification_key;
 pub(super) use decode::decode;
-pub use validation::RecoveryError;
+pub use validation::PqShieldedError;
 
 use super::{AuthDigest, Hash, Transaction, V7Ref};
 use crate::{
@@ -21,7 +21,7 @@ use zcash_primitives::transaction::Transaction as CommonTransaction;
 /// A Sapling proof paying one PQ transparent output. It has no Ironwood bundle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SaplingWithdrawal {
-    signed: Arc<SignedRecoveryTransaction>,
+    signed: Arc<SignedPqShieldedTransaction>,
     pub(crate) nullifiers: [sapling::Nullifier; 2],
     pub(super) balance: Amount<NegativeAllowed>,
 }
@@ -42,7 +42,9 @@ impl SaplingWithdrawal {
 /// inline transaction and the Sapling index in addition to the wire buffers.
 pub(in super::super) fn max_withdrawal_bytes(encoded_bytes: u64) -> u64 {
     encoded_bytes
-        .saturating_add(crate::memory::inline_size_bytes::<SignedRecoveryTransaction>())
+        .saturating_add(crate::memory::inline_size_bytes::<
+            SignedPqShieldedTransaction,
+        >())
         .saturating_add(crate::memory::inline_size_bytes::<SaplingWithdrawal>())
         .saturating_add(crate::memory::inline_size_bytes::<
             crate::transparent::PqOutput,
@@ -51,7 +53,7 @@ pub(in super::super) fn max_withdrawal_bytes(encoded_bytes: u64) -> u64 {
 
 impl AttributedMemorySize for SaplingWithdrawal {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        crate::memory::inline_size_bytes::<SignedRecoveryTransaction>()
+        crate::memory::inline_size_bytes::<SignedPqShieldedTransaction>()
             .saturating_add(self.signed.payload_bytes)
     }
 }
@@ -80,21 +82,21 @@ impl AttributedMemorySize for OrchardKeySwitch {
 /// The immutable transaction owns the signed buffers. The node only indexes
 /// the fields it needs for tree, nullifier and balance checks.
 #[derive(Debug)]
-pub(super) struct SignedRecoveryTransaction {
+pub(super) struct SignedPqShieldedTransaction {
     tx: CommonTransaction,
     payload_bytes: u64,
 }
 
-impl PartialEq for SignedRecoveryTransaction {
+impl PartialEq for SignedPqShieldedTransaction {
     fn eq(&self, other: &Self) -> bool {
         // Common transaction equality alone compares only the effects.
         self.tx == other.tx && self.tx.auth_commitment() == other.tx.auth_commitment()
     }
 }
 
-impl Eq for SignedRecoveryTransaction {}
+impl Eq for SignedPqShieldedTransaction {}
 
-impl SignedRecoveryTransaction {
+impl SignedPqShieldedTransaction {
     pub(super) fn id(&self) -> Hash {
         Hash(*self.tx.txid().as_ref())
     }
@@ -128,7 +130,7 @@ pub struct JoinSplit(Arc<IndexedPayment>);
 
 #[derive(Debug, Eq, PartialEq)]
 struct IndexedPayment {
-    signed: SignedRecoveryTransaction,
+    signed: SignedPqShieldedTransaction,
     anchor: [u8; 32],
     balance: Amount<NegativeAllowed>,
     nullifiers: Vec<ironwood::Nullifier>,
@@ -166,7 +168,7 @@ impl JoinSplit {
         self.0.anchor
     }
 
-    fn signed(&self) -> &SignedRecoveryTransaction {
+    fn signed(&self) -> &SignedPqShieldedTransaction {
         &self.0.signed
     }
 }
@@ -180,16 +182,16 @@ impl AttributedMemorySize for JoinSplit {
     }
 }
 
-/// A recovery transaction whose exposed fields agree with the signed bytes.
+/// A PQ shielded transaction whose exposed fields agree with the signed bytes.
 /// Proof verification and chain state checks are separate steps.
 #[derive(Debug)]
-pub struct Recovery<'a> {
-    kind: RecoveryKind<'a>,
+pub struct CheckedPqShielded<'a> {
+    operation: PqShieldedOperation<'a>,
 }
 
-/// The pools involved in a checked recovery transaction.
+/// The pools involved in a checked PQ shielded transaction.
 #[derive(Clone, Copy, Debug)]
-pub enum RecoveryKind<'a> {
+pub enum PqShieldedOperation<'a> {
     /// A withdrawal into one PQ transparent output.
     SaplingWithdrawal(&'a SaplingWithdrawal),
     /// A migration into Ironwood, optionally funded by Orchard notes.
@@ -200,26 +202,26 @@ pub enum RecoveryKind<'a> {
         orchard: Option<&'a OrchardKeySwitch>,
     },
     /// One or more JoinSplits authorized by a Bonsai signature.
-    BonsaiPayment(&'a JoinSplit),
+    Payment(&'a JoinSplit),
 }
 
 impl Transaction {
-    /// Whether any pool selects recovery, including an incomplete withdrawal.
-    pub fn contains_recovery_bundles(&self) -> bool {
-        V7Ref::of(self).is_some_and(|view| view.contains_recovery_bundles())
+    /// Whether any pool uses a PQ shielded variant, including an incomplete withdrawal.
+    pub fn contains_pq_shielded_bundles(&self) -> bool {
+        V7Ref::of(self).is_some_and(|view| view.contains_pq_shielded_bundles())
     }
 
     /// Returns `Ok(None)` for ordinary transactions. An incomplete or modified
-    /// recovery payment returns an error before its signed data can be used.
-    pub fn checked_recovery(&self) -> Result<Option<Recovery<'_>>, RecoveryError> {
+    /// PQ shielded transaction returns an error before its signed data can be used.
+    pub fn checked_pq_shielded(&self) -> Result<Option<CheckedPqShielded<'_>>, PqShieldedError> {
         let Some(view) = V7Ref::of(self) else {
             return Ok(None);
         };
-        view.checked_recovery()
+        view.checked_pq_shielded()
     }
 
     /// Relay policy uses the signed operation, independent of proof and block validation.
-    pub(crate) fn recovery_logical_actions(&self) -> Option<u32> {
+    pub(crate) fn pq_shielded_logical_actions(&self) -> Option<u32> {
         let view = V7Ref::of(self)?;
         let signed = match view.sapling_withdrawal() {
             Some(withdrawal) => &*withdrawal.signed,
@@ -229,18 +231,17 @@ impl Transaction {
     }
 }
 
-impl<'a> Recovery<'a> {
+impl<'a> CheckedPqShielded<'a> {
     /// The checked transaction shape and its pool data.
-    pub fn kind(&self) -> RecoveryKind<'a> {
-        self.kind
+    pub fn operation(&self) -> PqShieldedOperation<'a> {
+        self.operation
     }
 
-    pub(super) fn signed(&self) -> &'a SignedRecoveryTransaction {
-        match self.kind {
-            RecoveryKind::SaplingWithdrawal(w) => &w.signed,
-            RecoveryKind::KeySwitch { ironwood, .. } | RecoveryKind::BonsaiPayment(ironwood) => {
-                ironwood.signed()
-            }
+    pub(super) fn signed(&self) -> &'a SignedPqShieldedTransaction {
+        match self.operation {
+            PqShieldedOperation::SaplingWithdrawal(w) => &w.signed,
+            PqShieldedOperation::KeySwitch { ironwood, .. }
+            | PqShieldedOperation::Payment(ironwood) => ironwood.signed(),
         }
     }
 

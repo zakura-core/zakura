@@ -4,7 +4,7 @@ use super::super::{
     PoolBundle, V7Fields, ValueDeltas,
 };
 use super::{
-    IndexedPayment, JoinSplit, OrchardKeySwitch, SaplingWithdrawal, SignedRecoveryTransaction,
+    IndexedPayment, JoinSplit, OrchardKeySwitch, SaplingWithdrawal, SignedPqShieldedTransaction,
 };
 use crate::{
     amount::{Amount, NegativeAllowed},
@@ -70,7 +70,7 @@ fn common_envelope(
         .map_err(|_| Parse("invalid recovery envelope"))
 }
 
-fn decode_signed(envelope: Envelope) -> Result<SignedRecoveryTransaction, SerializationError> {
+fn decode_signed(envelope: Envelope) -> Result<SignedPqShieldedTransaction, SerializationError> {
     let payload_bytes = envelope
         .effect_bundles()
         .iter()
@@ -80,11 +80,11 @@ fn decode_signed(envelope: Envelope) -> Result<SignedRecoveryTransaction, Serial
         });
     let tx = CommonTransaction::from_v7_envelope_with_pq_shielded(envelope)
         .map_err(|_| Parse("invalid recovery transaction"))?;
-    Ok(SignedRecoveryTransaction { tx, payload_bytes })
+    Ok(SignedPqShieldedTransaction { tx, payload_bytes })
 }
 
-impl SignedRecoveryTransaction {
-    /// Only Sapling recovery has a destination outside the shielded pools.
+impl SignedPqShieldedTransaction {
+    /// Only a Sapling withdrawal has a destination outside the shielded pools.
     pub(super) fn pq_output(&self) -> Result<Option<transparent::PqOutput>, SerializationError> {
         let Some(Operation::SaplingWithdrawal { output, .. }) = self.tx.pq_shielded() else {
             return Ok(None);
@@ -110,7 +110,9 @@ impl SignedRecoveryTransaction {
     }
 }
 
-fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, SerializationError> {
+fn build_transaction(
+    signed: SignedPqShieldedTransaction,
+) -> Result<Transaction, SerializationError> {
     let expiry_height = Height(signed.tx.expiry_height().into());
     let value_deltas = signed.deltas()?;
     let pq_outputs = signed.pq_output()?.into_iter().collect();
@@ -124,7 +126,7 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
     match operation {
         Operation::SaplingWithdrawal { withdrawal, .. } => {
             let source = withdrawal.statement();
-            sapling = Some(PoolBundle::Recovery(Box::new(SaplingWithdrawal {
+            sapling = Some(PoolBundle::PqShielded(Box::new(SaplingWithdrawal {
                 nullifiers: source.nullifiers.map(sapling::Nullifier::from),
                 balance: source.balance.try_into()?,
                 signed: Arc::new(signed),
@@ -137,12 +139,12 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
             let withdrawn = switch.as_ref().map_or(Amount::zero(), |s| s.balance);
             // Common checked that the fee is all the value leaving the two pools.
             let payment = JoinSplit::index(signed, (-value_deltas.fee - withdrawn)?)?;
-            ironwood = Some(PoolBundle::Recovery(Box::new(payment)));
-            orchard = switch.map(|s| PoolBundle::Recovery(Box::new(s)));
+            ironwood = Some(PoolBundle::PqShielded(Box::new(payment)));
+            orchard = switch.map(|s| PoolBundle::PqShielded(Box::new(s)));
         }
         Operation::Payment { .. } => {
             let payment = JoinSplit::index(signed, -value_deltas.fee)?;
-            ironwood = Some(PoolBundle::Recovery(Box::new(payment)));
+            ironwood = Some(PoolBundle::PqShielded(Box::new(payment)));
         }
     }
     Ok(Transaction::V7 {
@@ -192,7 +194,7 @@ pub(super) fn orchard_balance(
 
 impl JoinSplit {
     fn index(
-        signed: SignedRecoveryTransaction,
+        signed: SignedPqShieldedTransaction,
         balance: Amount<NegativeAllowed>,
     ) -> Result<Self, SerializationError> {
         let bundle = signed

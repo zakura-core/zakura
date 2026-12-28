@@ -134,7 +134,7 @@ max_level_debug = ["tracing/max_level_debug"]
 
 # Testing features that activate extra dependencies
 # Opt in to the expensive Regtest proof. Use --release for proof generation.
-recovery-proof-test = [
+pq-shielded-proof-test = [
     "orchard/recovery-circuit",
     "zcash_primitives/pq-shielded-transaction",
     "sapling-crypto/test-dependencies",
@@ -160,7 +160,7 @@ zakura-checkpoints = [
 ]
 
 [dependencies]
-zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["ironwood-joinsplit"] }
+zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["pq-shielded-verification"] }
 zakura-consensus = { path = "../zakura-consensus", version = "23.0.0" }
 zakura-header-chain = { path = "../zakura-header-chain", version = "8.0.0" }
 zakura-jsonl-trace = { path = "../zakura-jsonl-trace", version = "1.2.0" }
@@ -335,5 +335,5 @@ name = "build_recovery_trees"
 required-features = ["debug-commands"]
 
 [[test]]
-name = "recovery_proof"
-required-features = ["recovery-proof-test"]
+name = "pq_shielded_proof"
+required-features = ["pq-shielded-proof-test"]

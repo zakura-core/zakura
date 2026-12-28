@@ -1,7 +1,7 @@
 //! The v7 encoding of [ZIP 248]: the common fields, the three maps, and the payload of
 //! each registered bundle.
 //!
-//! Common decodes NU9 recovery envelopes. For standard transactions this decoder checks
+//! Common decodes NU9 PQ shielded envelopes. For standard transactions this decoder checks
 //! the ZIP 248 maps against the bundle registry and enforces each bundle's encoding rules: exact payload lengths, canonical omission of
 //! empty bundles, authorizing data present exactly when required, sighash variant 0 for
 //! every signature except those of post-quantum (PQ) inputs, which all select variant 0
@@ -346,15 +346,15 @@ pub(crate) fn read<R: io::Read>(
 
     let deltas: Vec<RawDelta> = reader.read_value()?;
     let effects: Vec<RawBundle> = reader.read_value()?;
-    // Every authorization must match an effect. Reject recovery on the wrong
+    // Every authorization must match an effect. Reject PQ shielded bundles on the wrong
     // branch before reading or allocating its potentially large proofs.
-    let recovery = effects
+    let pq_shielded = effects
         .iter()
         .map(|b| b.bundle)
         .chain(deltas.iter().map(|d| d.bundle))
         .filter_map(BundleKind::of)
-        .any(BundleKind::is_recovery);
-    if recovery && network_upgrade != NetworkUpgrade::Nu9 {
+        .any(BundleKind::is_pq_shielded);
+    if pq_shielded && network_upgrade != NetworkUpgrade::Nu9 {
         return Err(parse("recovery requires NU9"));
     }
 
@@ -365,10 +365,10 @@ pub(crate) fn read<R: io::Read>(
         effects,
         auths,
     };
-    if recovery {
+    if pq_shielded {
         // Check all three maps before handing the signed envelope to Common.
         maps.check_registered()?;
-        return super::recovery::decode(expiry_height, maps);
+        return super::pq_shielded::decode(expiry_height, maps);
     }
     decode_standard(network_upgrade, expiry_height, maps)
 }

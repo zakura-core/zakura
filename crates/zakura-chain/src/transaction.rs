@@ -485,8 +485,8 @@ impl Transaction {
     ///
     /// # Panics
     ///
-    /// Panics if a recovery transaction no longer matches its signed payment.
-    /// After editing a transaction, call [`Self::checked_recovery`] first to
+    /// Panics if a PQ shielded transaction no longer matches its signed payment.
+    /// After editing a transaction, call [`Self::checked_pq_shielded`] first to
     /// handle inconsistent fields as an error.
     pub fn hash(&self) -> Hash {
         Hash::from(self)
@@ -499,8 +499,8 @@ impl Transaction {
     ///
     /// # Panics
     ///
-    /// Panics if a recovery transaction no longer matches its signed payment.
-    /// After editing a transaction, call [`Self::checked_recovery`] first to
+    /// Panics if a PQ shielded transaction no longer matches its signed payment.
+    /// After editing a transaction, call [`Self::checked_pq_shielded`] first to
     /// handle inconsistent fields as an error.
     pub fn unmined_id(&self) -> UnminedTxId {
         UnminedTxId::from(self)
@@ -570,8 +570,8 @@ impl Transaction {
     ///
     /// # Panics
     ///
-    /// Panics if a recovery transaction no longer matches its signed payment.
-    /// After editing a transaction, call [`Self::checked_recovery`] first to
+    /// Panics if a PQ shielded transaction no longer matches its signed payment.
+    /// After editing a transaction, call [`Self::checked_pq_shielded`] first to
     /// handle inconsistent fields as an error.
     ///
     /// [ZIP-244]: https://zips.z.cash/zip-0244.
@@ -595,8 +595,8 @@ impl Transaction {
     ///
     /// # Panics
     ///
-    /// Panics if a recovery transaction no longer matches its signed payment.
-    /// After editing a transaction, call [`Self::checked_recovery`] first to
+    /// Panics if a PQ shielded transaction no longer matches its signed payment.
+    /// After editing a transaction, call [`Self::checked_pq_shielded`] first to
     /// handle inconsistent fields as an error.
     pub fn txid_and_auth_digest(&self) -> (Hash, Option<AuthDigest>) {
         match self {
@@ -1035,7 +1035,7 @@ impl Transaction {
         self.v7_fields()?.coinbase.as_ref()
     }
 
-    /// Returns every [ZIP 248] bundle present in a v7 transaction, including recovery
+    /// Returns every [ZIP 248] bundle present in a v7 transaction, including PQ shielded
     /// variants, in bundle type order. Earlier versions return an empty list.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
@@ -1060,13 +1060,13 @@ impl Transaction {
         let Some(view) = v7::V7Ref::of(self) else {
             return Ok(());
         };
-        if view.contains_recovery_bundles() {
+        if view.contains_pq_shielded_bundles() {
             if nu != NetworkUpgrade::Nu9 {
                 return Err(v7::RuleCheckError::Unrepresentable(
                     crate::Error::Conversion("recovery requires NU9".into()),
                 ));
             }
-            return view.check_recovery_rules();
+            return view.check_pq_shielded_rules();
         }
         self.to_librustzcash_data(nu)
             .map_err(v7::RuleCheckError::Unrepresentable)?
@@ -1407,7 +1407,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
+                sapling_shielded_data: None | Some(v7::PoolBundle::PqShielded(_)),
                 ..
             } => Box::new(std::iter::empty()),
         }
@@ -1461,7 +1461,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
+                sapling_shielded_data: None | Some(v7::PoolBundle::PqShielded(_)),
                 ..
             } => Box::new(std::iter::empty()),
         }
@@ -1514,7 +1514,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
+                sapling_shielded_data: None | Some(v7::PoolBundle::PqShielded(_)),
                 ..
             } => Box::new(std::iter::empty()),
         }
@@ -1526,7 +1526,7 @@ impl Transaction {
         // transaction variants end up having different iterator types
         match self {
             Transaction::V7 {
-                sapling_shielded_data: Some(v7::PoolBundle::Recovery(r)),
+                sapling_shielded_data: Some(v7::PoolBundle::PqShielded(r)),
                 ..
             } => Box::new(r.nullifiers.iter()),
             // Spends with Groth Proofs
@@ -1721,7 +1721,7 @@ impl Transaction {
             .map(|orchard_shielded_data| orchard_shielded_data.flags)
     }
 
-    /// Whether ordinary Orchard actions are present. Recovery bundles are excluded.
+    /// Whether ordinary Orchard actions are present. PQ shielded bundles are excluded.
     pub fn has_standard_orchard_bundle(&self) -> bool {
         self.orchard_shielded_data().is_some()
     }
@@ -1792,7 +1792,7 @@ impl Transaction {
             .map(|ironwood_shielded_data| ironwood_shielded_data.flags)
     }
 
-    /// Whether ordinary Ironwood actions are present. Recovery bundles are excluded.
+    /// Whether ordinary Ironwood actions are present. PQ shielded bundles are excluded.
     pub fn has_standard_ironwood_bundle(&self) -> bool {
         self.ironwood_shielded_data().is_some()
     }
@@ -2404,9 +2404,9 @@ impl Transaction {
     ///
     /// - Updating the network upgrade for V1, V2, V3 and V4 transactions is not possible.
     /// - A standard V7 transaction requires NU8 or later.
-    /// - A recovery envelope fixes its consensus branch and cannot be updated.
+    /// - A PQ shielded envelope fixes its consensus branch and cannot be updated.
     pub fn update_network_upgrade(&mut self, nu: NetworkUpgrade) -> Result<(), &str> {
-        if self.contains_recovery_bundles() {
+        if self.contains_pq_shielded_bundles() {
             return Err("A recovery envelope fixes its consensus branch.");
         }
         match self {
@@ -2537,7 +2537,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                sapling_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
+                sapling_shielded_data: None | Some(v7::PoolBundle::PqShielded(_)),
                 ..
             } => None,
         }
@@ -2678,7 +2678,7 @@ impl Transaction {
                 ..
             }
             | Transaction::V7 {
-                orchard_shielded_data: None | Some(v7::PoolBundle::Recovery(_)),
+                orchard_shielded_data: None | Some(v7::PoolBundle::PqShielded(_)),
                 ..
             } => None,
         }

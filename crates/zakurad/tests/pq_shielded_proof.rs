@@ -1,4 +1,4 @@
-//! Recovers Ironwood notes that a Regtest node mined, with a real recovery proof.
+//! Recovers Ironwood notes that a Regtest node mined, with a real PQ shielded proof.
 //!
 //! The wallet side uses Zakura Common, and gets everything about the chain from the RPCs of the node.
 //! The node side verifies the proof with Common, and checks the anchor and the nullifiers against the
@@ -69,7 +69,7 @@ use zakura_chain::{
     recovery_tree::{Ironwood, IronwoodRecoveryTree, Node, RecoveryPool},
     serialization::{BytesInDisplayOrder, ZcashDeserializeInto, ZcashSerialize},
     shielded_pool::ShieldedPool,
-    transaction::{v7::RecoveryKind, Transaction as NodeTransaction},
+    transaction::{v7::PqShieldedOperation, Transaction as NodeTransaction},
 };
 use zakura_network::config::CacheDir;
 use zakura_node_services::rpc_client::RpcRequestClient;
@@ -408,8 +408,8 @@ async fn mined_notes_are_recovered_once() {
         .write(&mut bytes)
         .unwrap();
     let altered = decode(&bytes);
-    let recovery = altered.checked_recovery().unwrap().unwrap();
-    assert!(!recovery.verify(None).unwrap());
+    let checked = altered.checked_pq_shielded().unwrap().unwrap();
+    assert!(!checked.verify(None).unwrap());
     let wrong_root = RecoverySpend::Ironwood {
         anchor: Node::from_bytes([7; 32]),
         nullifiers: altered.ironwood_nullifiers().copied().collect(),
@@ -430,12 +430,12 @@ fn decode(mut bytes: &[u8]) -> NodeTransaction {
 
 fn verified_spend(bytes: &[u8]) -> RecoverySpend {
     let tx = decode(bytes);
-    let recovery = tx.checked_recovery().unwrap().unwrap();
-    assert!(recovery.verify(None).unwrap());
-    let RecoveryKind::KeySwitch {
+    let checked = tx.checked_pq_shielded().unwrap().unwrap();
+    assert!(checked.verify(None).unwrap());
+    let PqShieldedOperation::KeySwitch {
         ironwood,
         orchard: None,
-    } = recovery.kind()
+    } = checked.operation()
     else {
         panic!("expected a switch funded only by Ironwood")
     };

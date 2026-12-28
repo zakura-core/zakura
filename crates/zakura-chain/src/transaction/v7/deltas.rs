@@ -23,7 +23,7 @@ impl PoolDeltas {
         match bundle {
             BundleKind::Transparent => &mut self.unbundled.transparent,
             BundleKind::Coinbase => &mut self.unbundled.coinbase,
-            BundleKind::Sapling | BundleKind::SaplingRecovery => &mut self.sapling,
+            BundleKind::Sapling | BundleKind::SaplingWithdrawal => &mut self.sapling,
             BundleKind::Orchard | BundleKind::OrchardKeySwitch => &mut self.orchard,
             BundleKind::Ironwood | BundleKind::IronwoodJoinSplit => &mut self.ironwood,
             BundleKind::Fee => &mut self.unbundled.fee,

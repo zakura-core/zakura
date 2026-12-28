@@ -142,7 +142,7 @@ fn build_transaction(
             ironwood = Some(PoolBundle::PqShielded(Box::new(payment)));
         }
     }
-    Ok(Transaction::V7 {
+    let transaction = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,
         lock_time: transparent.lock_time.unwrap_or_else(LockTime::unlocked),
         expiry_height,
@@ -158,7 +158,13 @@ fn build_transaction(
             pq_outputs: transparent.pq_outputs,
             coinbase: None,
         }),
-    })
+    };
+    // Common read the coins that the identifiers and proofs sign, and this crate read
+    // the coins in the fields above. A transaction where the two differ cannot be hashed.
+    transaction
+        .checked_pq_shielded()
+        .map_err(|_| Parse("V7 fields differ from the signed recovery transaction"))?;
+    Ok(transaction)
 }
 
 impl OrchardKeySwitch {
@@ -217,5 +223,56 @@ impl JoinSplit {
             nullifiers,
             commitments,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        serialization::ZcashDeserializeInto, transaction::arbitrary::with_coins_of, transparent,
+    };
+
+    /// No known bytes make this crate and Common read different coins, so this pairs the
+    /// signed transaction of a payment that has an output with fields that have none.
+    #[test]
+    fn fields_that_differ_from_the_signed_coins_do_not_decode() {
+        let coins = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(0),
+            inputs: Vec::new(),
+            outputs: vec![transparent::Output::new(
+                Amount::zero(),
+                transparent::Script::new(&[]),
+            )],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::default(),
+        };
+        let payment = include_bytes!("../tests/payment-2x2.bin");
+        let decoded: Transaction = with_coins_of(payment, &coins, 1_000)
+            .zcash_deserialize_into()
+            .expect("the signed coins and the fields agree");
+        let Transaction::V7 {
+            outputs,
+            ironwood_shielded_data: Some(PoolBundle::PqShielded(payment)),
+            ..
+        } = decoded
+        else {
+            unreachable!("a payment has an Ironwood bundle")
+        };
+        assert_eq!(outputs.len(), 1);
+
+        let signed = Arc::try_unwrap(payment.0)
+            .expect("the decoded transaction was the only owner")
+            .signed;
+        assert!(matches!(
+            build_transaction(signed, TransparentBundle::default()),
+            Err(Parse(
+                "V7 fields differ from the signed recovery transaction"
+            ))
+        ));
     }
 }

@@ -2228,6 +2228,7 @@ dependencies = [
  "zakura-orchard",
  "zakura-primitives",
  "zakura-protocol",
+ "zakura-recovery-primitives",
  "zakura-reddsa",
  "zakura-redjubjub",
  "zakura-sapling-crypto",
@@ -2542,6 +2543,16 @@ dependencies = [
  "tracing",
  "zakura-rt",
  "zeroize",
+]
+
+[[package]]
+name = "zakura-recovery-primitives"
+version = "8.0.0-alpha.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4ee55f23bf898d16cc04f5496571fcccd85d66682a6a97a663f48ec8aefbfad"
+dependencies = [
+ "blake2s_simd",
+ "thiserror",
 ]
 
 [[package]]

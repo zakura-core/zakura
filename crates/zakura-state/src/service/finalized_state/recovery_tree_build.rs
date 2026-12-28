@@ -45,6 +45,10 @@ pub use sections::{RecoverySectionLevel, RecoverySectionLevelError, RecoverySect
 /// An error from building recovery trees.
 #[derive(Debug, Error)]
 pub enum RecoveryTreeBuildError {
+    /// Section data could not be encoded for wallets.
+    #[error(transparent)]
+    SectionFile(#[from] zakura_recovery_primitives::FileError),
+
     /// The hash of a block, or the number of notes at its end, can't be read.
     #[error(transparent)]
     Unreadable(#[from] StoredRowError),
@@ -864,7 +868,7 @@ impl RecoveryTreeBuilder {
             .flatten()
             .filter_map(Result::transpose)
             .collect::<Result<_, _>>()?;
-        Ok(Some(encode_file(&db.network().to_string(), level, &pools)))
+        Ok(Some(encode_file(&db.network().to_string(), level, &pools)?))
     }
 
     /// Returns the path of the followed note, or `None` if no block so far created that note.

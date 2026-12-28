@@ -690,9 +690,8 @@ The path of the leaf at position 9 in the trees with 13 leaves has these sibling
 - **Sprout.** [ZIP 2003](https://zips.z.cash/zip-2003) disabled Sprout spending at NU7 by prohibiting
   version 4 transactions. The funds were not burned, and the ZIP leaves later recovery open. The notes
   are fixed in the chain history, so a Sprout tree can be added later.
-- Ending ordinary Ironwood transactions, activating recovery on a public network or allowing a
-  recovery transaction to bypass an emergency freeze.
-
+- Activating recovery on a public network or allowing a recovery transaction to bypass an emergency
+  freeze.
 - Closing Sapling or Orchard to new notes earlier, while old notes stay spendable, as the draft ZIP on
   closure proposes.
 - Serving Merkle paths to wallets.

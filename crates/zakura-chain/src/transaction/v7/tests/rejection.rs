@@ -644,3 +644,40 @@ fn recovery_rechecks_in_memory_fields_before_signing_or_writing() {
     outputs.push(super::previous_output(1, &[0x51]));
     reject(&mixed, RecoveryError::IncompatibleFields);
 }
+
+#[test]
+fn recovery_entries_do_not_admit_pairs_outside_the_registry() {
+    use crate::serialization::SerializationError::Parse;
+    const UNREGISTERED: &str = "the v7 bundle is not registered";
+    const WRONG_MAP: &str = "the v7 bundle registry does not permit this map entry";
+    let payment = Envelope::parse(include_bytes!("ironwood-joinsplit-2x2.bin"));
+    assert!(decode(&payment.encode()).is_ok());
+
+    // Common's recovery reader also parses variant 4 of the Orchard and Ironwood types.
+    // A Sapling recovery delta beside them must not hand them over to it.
+    let unregistered = |types: &[u64]| -> Vec<(u64, u64, Vec<u8>)> {
+        types.iter().map(|&kind| (kind, 4, vec![0; 10])).collect()
+    };
+    let mut cases = Vec::new();
+    for types in [&[4][..], &[3, 4]] {
+        let mut envelope = payment.clone();
+        envelope.deltas = vec![(2, 1, 5)];
+        envelope.effects = unregistered(types);
+        envelope.auths = unregistered(types);
+        cases.push((envelope, UNREGISTERED));
+    }
+    let mut unknown_delta = payment.clone();
+    unknown_delta.deltas.push((7, 0, 1));
+    cases.push((unknown_delta, UNREGISTERED));
+    // The fee bundle has a value pool delta and no effecting data.
+    let mut fee_effects = payment;
+    fee_effects.effects.push((5, 0, Vec::new()));
+    cases.push((fee_effects, WRONG_MAP));
+
+    for (envelope, expected) in cases {
+        match decode(&envelope.encode()) {
+            Err(Parse(message)) => assert_eq!(message, expected),
+            other => panic!("expected a registry rejection, got {other:?}"),
+        }
+    }
+}

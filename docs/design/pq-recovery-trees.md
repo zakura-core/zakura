@@ -194,7 +194,8 @@ change that:
   including withdrawals.
 
 The prototype ends ordinary Sapling transactions at recovery under NU9, and a later network
-upgrade does not reopen them. A separate pool freeze also blocks withdrawals. Mainnet and public Testnet have no recovery activation height.
+upgrade does not reopen them. Recovery payments are only defined for NU9, so an upgrade after it
+has to admit them again. A separate pool freeze also blocks withdrawals. Mainnet and public Testnet have no recovery activation height.
 
 ### 4.1 Sapling: a freeze
 
@@ -248,7 +249,9 @@ of each such spend still adds a leaf. Only the old proofs, which can be forged, 
 value. So the recovery tree would also have to end at the closure height.
 
 **What is built.** Regtest and private Testnets with their own network magic support
-`recovery_activation_height`. Orchard Actions end at that height. When both NU9 and the configured
+`recovery_activation_height`. Orchard Actions end at that height. A private Testnet that sets the
+height must also set an NU9 activation height: without NU9 no recovery payment exists, so nothing
+could move the Orchard notes again. When both NU9 and the configured
 height have arrived, ordinary Sapling and Ironwood transactions end too, including Ironwood mining
 rewards. Miners then need a transparent receiver. No shielded output is left that a coinbase output
 could be spent to, so a private Testnet that can reach this point must set

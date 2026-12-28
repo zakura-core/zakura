@@ -941,6 +941,19 @@ fn sapling_has_one_anchor() {
         check(vec![sapling::Nullifier::from([9; 32]); 2]),
         Err(RecoverySpendError::RepeatedNullifier)
     );
+
+    // The notes are looked up before the anchor, which can need a replay of the Sapling history.
+    // So a spent or repeated note is refused whatever the anchor is.
+    let check = |nullifiers| check_finalized(&state.db, &sapling_spend_of(&earlier, nullifiers));
+    let result = check(vec![spent]);
+    assert!(
+        matches!(result, Err(RecoverySpendError::AlreadySpent(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        check(vec![sapling::Nullifier::from([9; 32]); 2]),
+        Err(RecoverySpendError::RepeatedNullifier)
+    );
 }
 
 /// The block of the root can be in the best chain before it is final.

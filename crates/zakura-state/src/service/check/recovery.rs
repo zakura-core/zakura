@@ -127,9 +127,11 @@ fn check_anchor_and_notes(
 ) -> Result<Option<[u8; 32]>, RecoverySpendError> {
     match spend {
         RecoverySpend::Sapling { anchor, nullifiers } => {
-            let root = sapling_anchor(db, chain, tip, anchor)?;
+            // Without a pinned root the anchor check can replay the whole Sapling history, so
+            // the lookups that can reject the spend cheaply come first.
             no_repeated_nullifiers(nullifiers)?;
             nullifier::sapling_notes_are_unspent(db, chain, nullifiers)?;
+            let root = sapling_anchor(db, chain, tip, anchor)?;
             return Ok(Some(root));
         }
         RecoverySpend::Orchard { anchor, nullifiers } => {

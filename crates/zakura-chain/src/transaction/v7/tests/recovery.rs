@@ -80,11 +80,11 @@ fn recovery_fees_follow_the_proofs_a_transaction_carries() {
         (ORCHARD, 650),
     ] {
         let tx = decode(bytes).unwrap();
-        let signed = zcash_primitives::transaction::Transaction::from_v7_envelope_with_recovery(
+        let signed = zcash_primitives::transaction::Transaction::from_v7_envelope_with_pq_shielded(
             Envelope::read(bytes).unwrap(),
         )
         .unwrap();
-        let quote = signed.recovery().unwrap().fee_inputs().unwrap();
+        let quote = signed.pq_shielded().unwrap().fee_inputs().unwrap();
         assert_eq!(quote.logical_actions(), Some(actions));
         assert_eq!(
             quote.minimum_fee().map(u64::from),

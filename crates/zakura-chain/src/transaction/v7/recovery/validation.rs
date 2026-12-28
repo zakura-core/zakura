@@ -2,7 +2,7 @@
 use super::super::{PoolBundle, RuleCheckError, V7Ref};
 use super::{decode::orchard_balance, OrchardKeySwitch, Recovery, RecoveryKind};
 use crate::{parameters::NetworkUpgrade, transaction::LockTime};
-use zcash_primitives::transaction::v7::{ironwood_joinsplit, recovery::Recovery as CommonRecovery};
+use zcash_primitives::transaction::v7::{orchard_key_switch, pq_shielded::Operation};
 
 /// Why a recovery transaction's public fields cannot represent its signed payment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -28,7 +28,7 @@ pub enum RecoveryError {
 }
 
 impl OrchardKeySwitch {
-    fn matches(&self, bundle: &ironwood_joinsplit::OrchardKeySwitch) -> bool {
+    fn matches(&self, bundle: &orchard_key_switch::OrchardKeySwitch) -> bool {
         self.anchor == bundle.anchor()
             && orchard_balance(bundle).ok() == Some(self.balance)
             && self
@@ -94,7 +94,7 @@ impl<'a> V7Ref<'a> {
     fn recovery_kind(&self) -> Result<RecoveryKind<'a>, RecoveryError> {
         let orchard = self.orchard_key_switch();
         if let Some(w) = self.sapling_withdrawal() {
-            let Some(CommonRecovery::SaplingWithdrawal { withdrawal, .. }) = w.signed.tx.recovery()
+            let Some(Operation::SaplingWithdrawal { withdrawal, .. }) = w.signed.tx.pq_shielded()
             else {
                 return Err(RecoveryError::MissingBundles);
             };
@@ -115,10 +115,10 @@ impl<'a> V7Ref<'a> {
         match ironwood
             .signed()
             .tx
-            .recovery()
+            .pq_shielded()
             .ok_or(RecoveryError::MissingBundles)?
         {
-            CommonRecovery::KeySwitch {
+            Operation::KeySwitch {
                 orchard: source, ..
             } => {
                 match (orchard, source) {
@@ -128,7 +128,7 @@ impl<'a> V7Ref<'a> {
                 }
                 Ok(RecoveryKind::KeySwitch { ironwood, orchard })
             }
-            CommonRecovery::BonsaiPayment { .. } if orchard.is_none() => {
+            Operation::Payment { .. } if orchard.is_none() => {
                 Ok(RecoveryKind::BonsaiPayment(ironwood))
             }
             _ => Err(RecoveryError::WithdrawalMismatch),

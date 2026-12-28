@@ -225,7 +225,7 @@ impl Transaction {
             Some(withdrawal) => &*withdrawal.signed,
             None => view.join_split()?.signed(),
         };
-        signed.tx.recovery()?.fee_inputs()?.logical_actions()
+        signed.tx.pq_shielded()?.fee_inputs()?.logical_actions()
     }
 }
 

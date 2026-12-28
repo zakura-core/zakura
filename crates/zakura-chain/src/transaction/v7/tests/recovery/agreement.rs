@@ -12,13 +12,13 @@ use crate::{
 };
 use halo2::pasta::group::ff::PrimeField;
 use zcash_primitives::transaction::{
-    v7::{recovery::Recovery as CommonRecovery, Envelope as CommonEnvelope},
+    v7::{pq_shielded::Operation, Envelope as CommonEnvelope},
     Transaction as CommonTransaction,
 };
 
 fn common(bytes: &[u8]) -> CommonTransaction {
     let envelope = CommonEnvelope::read(bytes).unwrap();
-    CommonTransaction::from_v7_envelope_with_recovery(envelope).unwrap()
+    CommonTransaction::from_v7_envelope_with_pq_shielded(envelope).unwrap()
 }
 
 #[test]
@@ -27,11 +27,11 @@ fn signed_and_indexed_operations_agree_even_without_orchard_spends() {
         let signed = common(bytes);
         let tx = decode(bytes).unwrap();
         let indexed = tx.checked_recovery().unwrap().unwrap();
-        match (signed.recovery().unwrap(), indexed.kind()) {
-            (CommonRecovery::SaplingWithdrawal { .. }, RecoveryKind::SaplingWithdrawal(_))
-            | (CommonRecovery::BonsaiPayment { .. }, RecoveryKind::BonsaiPayment(_)) => (),
+        match (signed.pq_shielded().unwrap(), indexed.kind()) {
+            (Operation::SaplingWithdrawal { .. }, RecoveryKind::SaplingWithdrawal(_))
+            | (Operation::Payment { .. }, RecoveryKind::BonsaiPayment(_)) => (),
             (
-                CommonRecovery::KeySwitch { orchard, .. },
+                Operation::KeySwitch { orchard, .. },
                 RecoveryKind::KeySwitch {
                     orchard: source, ..
                 },
@@ -178,7 +178,7 @@ fn retired_spending_key_transactions_and_the_old_identifiers_are_rejected() {
         include_bytes!("../retired-orchard-switch.bin").as_slice(),
     ] {
         assert!(decode(bytes).is_err());
-        assert!(CommonTransaction::from_v7_envelope_with_recovery(
+        assert!(CommonTransaction::from_v7_envelope_with_pq_shielded(
             CommonEnvelope::read(bytes).unwrap()
         )
         .is_err());

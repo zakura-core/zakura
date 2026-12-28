@@ -39,9 +39,10 @@ use zcash_primitives::transaction::{
     fees::zip317::FeeRule,
     v7::{
         ironwood_joinsplit::{
-            self, Authorization, Effects, JoinSplit, KeySwitchAuthorization, Kind, OrchardSpend,
+            Authorization, Effects, JoinSplit, JoinSplitKind, KeySwitchAuthorization,
         },
-        recovery::RecoveryFeeInputs,
+        orchard_key_switch::OrchardSpend,
+        pq_shielded::{FeeInputs, Operation},
         BundleData, Envelope, Header,
     },
     Transaction,
@@ -253,10 +254,8 @@ async fn ironwood_switch_funds_five_and_mixed_payments() {
     ];
     let (switch, notes) = tokio::task::block_in_place(|| wallet.switch_keys(&tree, inputs));
     assert!(matches!(
-        switch.recovery(),
-        Some(
-            zcash_primitives::transaction::v7::recovery::Recovery::KeySwitch { orchard: None, .. }
-        )
+        switch.pq_shielded(),
+        Some(Operation::KeySwitch { orchard: None, .. })
     ));
     let mined = node.mine(&switch).await;
     let (root, inputs) = payment_inputs(&node, &mined, notes, [0, 1]).await;
@@ -702,7 +701,12 @@ impl Wallet {
             KeySwitchOrchardWitness::new(old.clone(), orchard_tree.anchor(), &paths, &mut *rng)
                 .expect("the wallet owns the note");
         let spend = OrchardSpend::new(&orchard).expect("the balance is an amount");
-        let fee = ironwood_joinsplit::minimum_fee(&[10, 10], 1).expect("these are its sizes");
+        let fee = FeeInputs::KeySwitch {
+            joinsplits: 2,
+            orchard_spends: 1,
+        }
+        .minimum_fee()
+        .expect("these are its sizes");
 
         // The first JoinSplit takes the value from Orchard and pays the fee.
         let [first, second] = inputs.each_ref().map(|(note, _)| note.value().inner());
@@ -733,7 +737,7 @@ impl Wallet {
         let extra = KeyCommitmentExtra::for_key_switch(&witnesses[0].nullifiers()[0]);
         let secrets = DeviceSecrets::derive(&self.key);
         let trapdoor = secrets.trapdoor_secret.trapdoor(&extra);
-        let kind = Kind::KeySwitch {
+        let kind = JoinSplitKind::KeySwitch {
             commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
             orchard: vec![spend],
         };
@@ -775,7 +779,7 @@ impl Wallet {
     ) -> (Transaction, [Note; N]) {
         let rng = &mut rand_10::rng();
         let (signer, viewing_key) = self.bonsai_key();
-        let fee = RecoveryFeeInputs::BonsaiPayment {
+        let fee = FeeInputs::Payment {
             two: usize::from(N == 2) + usize::from(extra.is_some()),
             five: usize::from(N == 5),
         }
@@ -819,7 +823,7 @@ impl Wallet {
             joinsplits.push(part);
             two
         });
-        let effects = Effects::new(header(), fee, Kind::Payment, joinsplits)
+        let effects = Effects::new(header(), fee, JoinSplitKind::Payment, joinsplits)
             .expect("the transaction is balanced");
         let sighash = effects.sighash();
         let signature = BonsaiAuthorization {
@@ -857,7 +861,12 @@ impl Wallet {
         let rng = &mut rand_10::rng();
         let old = FullViewingKey::from(&self.key);
         let (_, new) = self.bonsai_key();
-        let fee = ironwood_joinsplit::minimum_fee(&[10], 0).unwrap();
+        let fee = FeeInputs::KeySwitch {
+            joinsplits: 1,
+            orchard_spends: 0,
+        }
+        .minimum_fee()
+        .unwrap();
         let recipient = new.address(Diversifier::from_bytes([0; 11]), Scope::Internal);
         let [first, second] = notes.each_ref().map(|(note, _)| note.value().inner());
         let outputs =
@@ -880,7 +889,7 @@ impl Wallet {
         let trapdoor = DeviceSecrets::derive(&self.key)
             .trapdoor_secret
             .trapdoor(&extra);
-        let kind = Kind::KeySwitch {
+        let kind = JoinSplitKind::KeySwitch {
             commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
             orchard: vec![],
         };
@@ -1065,7 +1074,7 @@ fn edited(
     let (mut header, deltas, effects, mut proofs) = envelope.into_parts();
     edit(&mut header, &mut proofs);
     let envelope = Envelope::new(header, deltas, effects, proofs).expect("the maps are the same");
-    Transaction::from_v7_envelope_with_recovery(envelope).expect("the edit keeps the structure")
+    Transaction::from_v7_envelope_with_pq_shielded(envelope).expect("the edit keeps the structure")
 }
 
 /// A node in another process.
@@ -1163,7 +1172,7 @@ impl RunningNode {
     /// Sends `transaction` to the node and has it mined in the next block.
     async fn mine(&self, transaction: &Transaction) -> Block {
         let quote = transaction
-            .recovery()
+            .pq_shielded()
             .unwrap()
             .fee_inputs()
             .unwrap()

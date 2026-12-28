@@ -151,10 +151,7 @@ fn shared_pq_bytes_after_discount(bytes: usize, inputs: usize, outputs: usize) -
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
-    // The price of a Sapling withdrawal covers its PQ output. A Bonsai payment pays for its
-    // transparent inputs and outputs on top of its proofs.
-    let proof_actions = transaction.pq_shielded_logical_actions();
-    if let (Some(actions), None) = (proof_actions, transaction.ironwood_join_split()) {
+    if let Some(actions) = transaction.pq_shielded_logical_actions() {
         return actions;
     }
     // V7 encodes a sighash record alongside each legacy input's script.
@@ -222,7 +219,6 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     let logical_actions: u32 = logical_actions
         .try_into()
         .expect("transaction items are limited by serialized size limit");
-    let logical_actions = logical_actions.saturating_add(proof_actions.unwrap_or(0));
 
     max(GRACE_ACTIONS, logical_actions)
 }

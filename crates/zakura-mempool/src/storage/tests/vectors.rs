@@ -425,6 +425,94 @@ fn mempool_rejects_ironwood_conflict_on_insert() {
     );
 }
 
+/// Two PQ shielded transactions that reveal the same nullifier can't both be in the mempool. The
+/// first one stays, like for the spends of an ordinary shielded transaction.
+#[test]
+fn mempool_rejects_a_pq_shielded_transaction_that_reveals_a_pooled_nullifier() {
+    use zakura_chain::{
+        serialization::ZcashDeserialize,
+        transaction::{zip317, Transaction, VerifiedUnminedTx},
+    };
+
+    let _init_guard = zakura_test::init();
+
+    // Each pair of test vectors spends a note in common, from the same wallet.
+    for (name, first, second) in [
+        (
+            "two Sapling withdrawals",
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin")
+                .as_slice(),
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-two.bin")
+                .as_slice(),
+        ),
+        (
+            "two Bonsai payments",
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin")
+                .as_slice(),
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/mixed-payment.bin")
+                .as_slice(),
+        ),
+    ] {
+        let [first, second] = [first, second]
+            .map(|bytes| Transaction::zcash_deserialize(bytes).expect("the test vector is valid"));
+        assert_ne!(first.hash(), second.hash(), "{name}");
+        let shared_nullifiers = first
+            .sapling_nullifiers()
+            .filter(|nullifier| second.sapling_nullifiers().any(|other| other == *nullifier))
+            .count()
+            + first
+                .ironwood_nullifiers()
+                .filter(|nullifier| {
+                    second
+                        .ironwood_nullifiers()
+                        .any(|other| other == *nullifier)
+                })
+                .count();
+        assert!(shared_nullifiers > 0, "{name}");
+        // Nothing else can make the two conflict.
+        for tx in [&first, &second] {
+            assert!(tx.spent_outpoints().next().is_none(), "{name}");
+        }
+
+        let verified = |tx: Transaction| {
+            let fee = zip317::conventional_fee(&tx);
+            VerifiedUnminedTx::new(tx.into(), fee, 0, 0, std::sync::Arc::default())
+                .expect("the conventional fee is a valid mempool fee")
+        };
+        let (first, second) = (verified(first), verified(second));
+        let (first_id, second_id) = (first.transaction.id(), second.transaction.id());
+
+        let mut storage: Storage = Storage::new(&config::Config {
+            tx_cost_limit: 160_000_000,
+            eviction_memory_time: EVICTION_MEMORY_TIME,
+            ..Default::default()
+        });
+        let mut insert = |tx| {
+            storage.insert(
+                tx,
+                Vec::new(),
+                None,
+                crate::Instant::now(),
+                chrono::Utc::now(),
+            )
+        };
+        assert_eq!(insert(first), Ok(first_id), "{name}");
+        assert_eq!(
+            insert(second),
+            Err(SameEffectsTipRejectionError::SpendConflict.into()),
+            "{name}"
+        );
+
+        assert!(storage.contains(&first_id.mined_id()), "{name}");
+        assert!(!storage.contains(&second_id.mined_id()), "{name}");
+        assert_eq!(
+            storage.rejection(&second_id, crate::Instant::now()),
+            Some(SameEffectsTipRejectionError::SpendConflict.into()),
+            "{name}"
+        );
+    }
+}
+
 /// A block transaction that was never pooled removes the pooled transaction
 /// sharing its Ironwood nullifier.
 #[test]

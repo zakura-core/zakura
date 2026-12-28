@@ -67,7 +67,10 @@ impl Candidate {
         height: Height,
     ) -> Result<VerifiedEffects, SerializationError> {
         let recovery = self.0.recovery().ok_or(Parse("missing JoinSplit"))?;
-        if !recovery.verify(network, height) {
+        if !recovery
+            .verify(network, height)
+            .map_err(|e| SerializationError::Io(std::io::Error::other(e).into()))?
+        {
             return Err(Parse("inactive, expired or invalid Ironwood payment"));
         }
         let fee = self.0.v7_fee_delta().ok_or(Parse("missing payment fee"))?;
@@ -178,9 +181,9 @@ mod tests {
             assert_eq!(tx.ironwood_note_commitments().count(), 2);
             let r = tx.recovery().unwrap();
             let network = regtest(Some(Height(10)));
-            assert!(!r.verify(&network, Height(9)));
-            assert!(!r.verify(&Network::Mainnet, Height(10)));
-            assert!(r.verify(&network, Height(10)));
+            assert!(!r.verify(&network, Height(9)).unwrap());
+            assert!(!r.verify(&Network::Mainnet, Height(10)).unwrap());
+            assert!(r.verify(&network, Height(10)).unwrap());
         }
     }
     #[test]
@@ -203,18 +206,32 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_verifiers_can_share_the_same_payment_key() {
-        let net = regtest(Some(Height(10)));
-        let tx = Candidate::decode(TWO).unwrap();
-        let start = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
+    fn one_rayon_worker_verifies_two_queued_payments() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(16 * 1024 * 1024)
+            .build()
+            .unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        pool.install(move || {
             for _ in 0..2 {
-                scope.spawn(|| {
-                    start.wait();
-                    tx.verify(&net, Height(10)).unwrap();
+                let send = send.clone();
+                rayon::spawn_fifo(move || {
+                    let tx = Candidate::decode(TWO).unwrap();
+                    let net = regtest(Some(Height(10)));
+                    send.send(tx.verify(&net, Height(10)).map(|effects| effects.fee))
+                        .unwrap();
                 });
             }
         });
+        for _ in 0..2 {
+            assert_eq!(
+                recv.recv_timeout(std::time::Duration::from_secs(90))
+                    .unwrap()
+                    .unwrap(),
+                64_000
+            );
+        }
     }
 
     #[test]
@@ -233,11 +250,16 @@ mod tests {
                 tx.ironwood_note_commitments().count(),
                 candidate.0.recovery().unwrap().pairs()
             );
-            assert!(!tx.recovery().unwrap().verify(&Network::Mainnet, Height(10)));
+            assert!(!tx
+                .recovery()
+                .unwrap()
+                .verify(&Network::Mainnet, Height(10))
+                .unwrap());
             assert!(tx
                 .recovery()
                 .unwrap()
-                .verify(&regtest(Some(Height(10))), Height(10)));
+                .verify(&regtest(Some(Height(10))), Height(10))
+                .unwrap());
             assert!(Candidate::decode(&bytes[..bytes.len() - 1]).is_err());
             let mut extra = bytes.to_vec();
             extra.push(0);

@@ -275,6 +275,10 @@ pub enum TransactionError {
     #[error("transaction is a recovery payment, but recovery is not active at its height")]
     RecoveryNotActive,
 
+    /// This node could not initialize its verifier. The payment may be valid.
+    #[error("recovery verifier unavailable: {0}")]
+    RecoveryVerifierUnavailable(String),
+
     /// A recovery payment has a proof that does not verify.
     #[error("recovery payment has an invalid proof")]
     InvalidRecoveryPayment,
@@ -609,6 +613,7 @@ impl TransactionError {
             // Missing v7 shielded digests mean this node broke an invariant, not that the
             // block is invalid, so they must not mark the block invalid permanently.
             Self::InternalDowncastError(_)
+            | Self::RecoveryVerifierUnavailable(_)
             | Self::StateUnavailable(_)
             | Self::V7ShieldedSighashesUnavailable => {
                 BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
@@ -809,6 +814,18 @@ impl TransactionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_key_failure_is_retryable() {
+        use zakura_header_chain::{BodyVerificationClass, TransientBodyFailureKind};
+
+        let error = TransactionError::RecoveryVerifierUnavailable("worker unavailable".into());
+        assert!(matches!(
+            error.body_verification_class(),
+            BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
+        ));
+        assert_eq!(error.mempool_misbehavior_score(), 0);
+    }
 
     #[test]
     fn boxed_signature_errors_are_preserved() {

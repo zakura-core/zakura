@@ -1,7 +1,7 @@
 //! Key switches and the payments that a Bonsai key signs, in the format of Common's module of
 //! the same name. The state and mempool treat them as any other recovery.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use ::orchard::circuit::{
     ironwood_joinsplit::{BonsaiJoinSplitKey, BonsaiJoinSplitVerifier},
@@ -18,7 +18,8 @@ use zcash_protocol::value::Zatoshis;
 
 use super::{
     bundles::Pair,
-    recovery::{self, build_key, SignedRecovery},
+    recovery::{self, SignedRecovery},
+    verification_key::VerificationKey,
     JoinSplit, PoolBundle, Transaction, Withdrawal,
 };
 use crate::{
@@ -27,9 +28,6 @@ use crate::{
     orchard,
     serialization::SerializationError::{self, Parse},
 };
-
-/// Why building a key can't fail.
-const FIXED_CIRCUIT: &str = "the circuit is fixed, and Common's tests build its key";
 
 /// What the outer V7 fields repeat from the signed transaction.
 pub(super) struct Outer {
@@ -128,33 +126,35 @@ pub(super) fn logical_actions(tx: &CommonTransaction) -> Option<u32> {
     common::logical_actions(&sizes, orchard)
 }
 
-/// Verifies all proofs of `tx`. The first transaction of each kind also builds its keys,
-/// and Common has no form of the key switch keys without what only a prover needs.
-pub(super) fn verify(tx: &CommonTransaction) -> bool {
-    static TWO: OnceLock<BonsaiJoinSplitVerifier<2>> = OnceLock::new();
-    static FIVE: OnceLock<BonsaiJoinSplitVerifier<5>> = OnceLock::new();
-    static AUTHORIZATION: OnceLock<KeySwitchAuthKey> = OnceLock::new();
-    static VALIDITY: OnceLock<KeySwitchValidityKey> = OnceLock::new();
-    static ORCHARD: OnceLock<KeySwitchOrchardKey> = OnceLock::new();
+/// Verifies all proofs of `tx`, or says why it couldn't build a key. The first transaction of
+/// each kind builds its keys, and Common has no form of the key switch keys without what only
+/// a prover needs.
+pub(super) fn verify(tx: &CommonTransaction) -> Result<bool, String> {
+    static TWO: VerificationKey<BonsaiJoinSplitVerifier<2>> = VerificationKey::new();
+    static FIVE: VerificationKey<BonsaiJoinSplitVerifier<5>> = VerificationKey::new();
+    static AUTHORIZATION: VerificationKey<KeySwitchAuthKey> = VerificationKey::new();
+    static VALIDITY: VerificationKey<KeySwitchValidityKey> = VerificationKey::new();
+    static ORCHARD: VerificationKey<KeySwitchOrchardKey> = VerificationKey::new();
 
-    /// See [`build_key`] for why this doesn't build on the caller's thread.
-    fn key<K: Send>(new: fn() -> Result<K, String>) -> K {
-        build_key(new).expect(FIXED_CIRCUIT)
+    /// The part of a payment's key that a verifier needs.
+    fn payment<const N: usize>() -> Result<BonsaiJoinSplitVerifier<N>, String> {
+        Ok(BonsaiJoinSplitKey::new()?.into_verifier())
     }
     let bundle = joinsplits(tx);
     let has = |inputs| (bundle.joinsplits().iter()).any(|js| js.nullifiers.len() == inputs);
-    tx.verify_recovery(if bundle.commitment().is_some() {
+    let keys = if bundle.commitment().is_some() {
         RecoveryVerifier::KeySwitch {
-            authorization: AUTHORIZATION.get_or_init(|| key(KeySwitchAuthKey::new)),
-            validity: VALIDITY.get_or_init(|| key(KeySwitchValidityKey::new)),
-            orchard: ORCHARD.get_or_init(|| key(KeySwitchOrchardKey::new)),
+            authorization: AUTHORIZATION.get(KeySwitchAuthKey::new)?,
+            validity: VALIDITY.get(KeySwitchValidityKey::new)?,
+            orchard: ORCHARD.get(KeySwitchOrchardKey::new)?,
         }
     } else {
         RecoveryVerifier::BonsaiPayment {
-            two: has(2).then(|| TWO.get_or_init(|| key(BonsaiJoinSplitKey::new).into_verifier())),
-            five: has(5).then(|| FIVE.get_or_init(|| key(BonsaiJoinSplitKey::new).into_verifier())),
+            two: has(2).then(|| TWO.get(payment)).transpose()?,
+            five: has(5).then(|| FIVE.get(payment)).transpose()?,
         }
-    })
+    };
+    Ok(tx.verify_recovery(keys))
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ pub use recovery::{Recovery, RecoverySource};
 mod registry;
 mod rules;
 mod sighash;
+mod verification_key;
 
 #[cfg(test)]
 mod tests;

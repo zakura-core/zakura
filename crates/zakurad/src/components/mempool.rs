@@ -186,7 +186,8 @@ fn transaction_ban_peer(error: &TransactionDownloadVerifyError) -> Option<PeerSo
 pub(crate) fn is_local_failure(error: &TransactionError) -> bool {
     matches!(
         error,
-        TransactionError::StateUnavailable(_)
+        TransactionError::RecoveryVerifierUnavailable(_)
+            | TransactionError::StateUnavailable(_)
             | TransactionError::ValidateMempoolLockTimeError(_)
             | TransactionError::InternalDowncastError(_)
     )
@@ -522,6 +523,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         V7ShieldedSighashesUnavailable
         | Script(_)
         | InternalDowncastError(_)
+        | RecoveryVerifierUnavailable(_)
         | StateUnavailable(_)
         | Io(_)
         | TryFromSlice(_)

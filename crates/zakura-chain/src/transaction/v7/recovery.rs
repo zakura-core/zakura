@@ -377,70 +377,47 @@ impl Recovery<'_> {
     pub fn pairs(&self) -> usize {
         self.ironwood.pairs.len()
     }
-    /// Verify the transaction context and all proofs. The caller separately checks chain state.
-    pub fn verify(&self, network: &Network, height: Height) -> bool {
+    /// Check the payment and its proofs. The caller checks roots and spends.
+    ///
+    /// A local key construction failure must be retried, not attributed to the payment.
+    pub fn verify(&self, network: &Network, height: Height) -> Result<bool, String> {
+        use super::verification_key::VerificationKey;
         if !network.recovery_active(height) {
-            return false;
+            return Ok(false);
         }
         let Ok(parsed) = self.view.checked_recovery() else {
-            return false;
+            return Ok(false);
         };
         if self.view.expiry_height.0 != 0 && height > self.view.expiry_height {
-            return false;
+            return Ok(false);
         }
         if self.view.is_bonsai() {
             return bonsai_joinsplit::verify(&parsed.tx);
         }
-        static TWO: OnceLock<Result<SpendingKeyJoinSplitKey<2>, String>> = OnceLock::new();
-        static FIVE: OnceLock<Result<SpendingKeyJoinSplitKey<5>, String>> = OnceLock::new();
-        static SAP: OnceLock<Result<SaplingRecoveryKey, String>> = OnceLock::new();
-        static ORC: OnceLock<Result<OrchardRecoveryKey, String>> = OnceLock::new();
-        // Acquire each key on the caller. A Rayon worker that waits on a
-        // OnceLock while helping build that same key can deadlock the pool.
+        static TWO: VerificationKey<SpendingKeyJoinSplitKey<2>> = VerificationKey::new();
+        static FIVE: VerificationKey<SpendingKeyJoinSplitKey<5>> = VerificationKey::new();
+        static SAP: VerificationKey<SaplingRecoveryKey> = VerificationKey::new();
+        static ORC: VerificationKey<OrchardRecoveryKey> = VerificationKey::new();
         let keys = match (self.source(), self.pairs()) {
-            (None, 5) => FIVE
-                .get_or_init(|| build_key(SpendingKeyJoinSplitKey::new))
-                .as_ref()
-                .map(RecoveryVerifier::Five),
+            (None, 5) => RecoveryVerifier::Five(FIVE.get(SpendingKeyJoinSplitKey::new)?),
             (source, 2) => {
-                let Ok(iw) = TWO.get_or_init(|| build_key(SpendingKeyJoinSplitKey::new)) else {
-                    return false;
-                };
+                let iw = TWO.get(SpendingKeyJoinSplitKey::new)?;
                 match source {
-                    None => Ok(RecoveryVerifier::Two(iw)),
-                    Some(RecoverySource::Sapling { .. }) => SAP
-                        .get_or_init(|| build_key(SaplingRecoveryKey::compile))
-                        .as_ref()
-                        .map(|k| RecoveryVerifier::Withdrawal(Verifier::Sapling(k), iw)),
-                    Some(RecoverySource::Orchard { .. }) => ORC
-                        .get_or_init(|| build_key(OrchardRecoveryKey::compile))
-                        .as_ref()
-                        .map(|k| RecoveryVerifier::Withdrawal(Verifier::Orchard(k), iw)),
+                    None => RecoveryVerifier::Two(iw),
+                    Some(RecoverySource::Sapling { .. }) => RecoveryVerifier::Withdrawal(
+                        Verifier::Sapling(SAP.get(SaplingRecoveryKey::compile)?),
+                        iw,
+                    ),
+                    Some(RecoverySource::Orchard { .. }) => RecoveryVerifier::Withdrawal(
+                        Verifier::Orchard(ORC.get(OrchardRecoveryKey::compile)?),
+                        iw,
+                    ),
                 }
             }
-            _ => return false,
+            _ => return Ok(false),
         };
-        keys.is_ok_and(|keys| parsed.tx.verify_recovery(keys))
+        Ok(parsed.tx.verify_recovery(keys))
     }
-}
-
-/// Key synthesis uses nested Rayon joins and needs extra stack in debug builds.
-/// Keep it independent of the callers waiting for the same cached key.
-pub(super) fn build_key<K: Send>(
-    compile: impl FnOnce() -> Result<K, String> + Send,
-) -> Result<K, String> {
-    static WORKERS: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
-    let workers = WORKERS
-        .get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .stack_size(16 * 1024 * 1024)
-                .build()
-                .map_err(|error| error.to_string())
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
-    workers.install(compile)
 }
 
 #[cfg(test)]

@@ -470,7 +470,7 @@ fn rejects_coinbase_sapling_spends_early() {
 }
 
 #[test]
-fn rejects_retired_ironwood_id_in_each_map() {
+fn rejects_inconsistent_ironwood_variants_across_maps() {
     let base = full_vector();
     for map in 0..3 {
         let mut malformed = base.clone();
@@ -480,7 +480,7 @@ fn rejects_retired_ironwood_id_in_each_map() {
             _ => &mut malformed.auths.iter_mut().find(|e| e.0 == 4).unwrap().1,
         };
         *variant = 2;
-        assert_rejected(&malformed.encode(), "retired Ironwood identifier");
+        assert_rejected(&malformed.encode(), "inconsistent Ironwood variants");
     }
 }
 

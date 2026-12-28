@@ -353,7 +353,8 @@ impl RouterError {
             | VerifyBlockError::Block {
                 source: BlockError::Transaction(error),
             } => match error {
-                TransactionError::StateUnavailable(_)
+                TransactionError::RecoveryVerifierUnavailable(_)
+                | TransactionError::StateUnavailable(_)
                 | TransactionError::InternalDowncastError(_)
                 | TransactionError::SproutVerifierNotBuilt
                 | TransactionError::TransparentInputNotFound => true,

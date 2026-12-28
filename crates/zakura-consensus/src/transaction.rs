@@ -737,7 +737,8 @@ where
                 let height = req.height();
                 let network = network.clone();
                 run_transaction_work(true, move || {
-                    if payment.recovery().is_some_and(|r| r.verify(&network, height)) {
+                    let recovery = payment.recovery().ok_or(TransactionError::InvalidRecoveryPayment)?;
+                    if recovery.verify(&network, height).map_err(TransactionError::RecoveryVerifierUnavailable)? {
                         Ok(())
                     } else {
                         Err(TransactionError::InvalidRecoveryPayment)

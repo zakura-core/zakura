@@ -63,7 +63,7 @@ impl CheckedPqShielded<'_> {
             .expect("checked payment")
             .joinsplits();
         let has = |shape| joins.iter().any(|js| js.shape() == Some(shape));
-        Ok(Verifier::BonsaiPayment {
+        Ok(Verifier::IronwoodPayment {
             two: has(JoinSplitShape::Payment2x2)
                 .then(|| BONSAI_PAYMENT_2X2_KEY.get(payment))
                 .transpose()?,

@@ -261,10 +261,14 @@ jobs:
           # `zakura-sim` is empty without `--cfg zakura_sim`, so its 120-odd test
           # binaries hold no tests here. sim-build runs them, and lint.yml still
           # checks that the crate compiles without the flag.
+          # The optimized archives add `pq-shielded-proof-test`, so the shards also
+          # mine a key switch and payments with real proofs
+          # (`crates/zakurad/tests/pq_shielded_proof.rs`). Pull request archives leave
+          # it out: an unoptimized build of that test overflows its stack.
           if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
-            cargo nextest archive --locked --workspace --exclude zakura-sim --release --features default-release-binaries,sync-metrics --archive-file "${RUNNER_TEMP}/nextest-archive.tar.zst"
+            cargo nextest archive --locked --workspace --exclude zakura-sim --release --features default-release-binaries,sync-metrics,pq-shielded-proof-test --archive-file "${RUNNER_TEMP}/nextest-archive.tar.zst"
           elif [[ "${FULL_COVERAGE}" == "true" ]]; then
-            cargo nextest archive --locked --workspace --exclude zakura-sim --cargo-profile ci-tests --features default-release-binaries,sync-metrics --archive-file "${RUNNER_TEMP}/nextest-archive.tar.zst"
+            cargo nextest archive --locked --workspace --exclude zakura-sim --cargo-profile ci-tests --features default-release-binaries,sync-metrics,pq-shielded-proof-test --archive-file "${RUNNER_TEMP}/nextest-archive.tar.zst"
           else
             cargo nextest archive --locked --workspace --exclude zakura-sim --features default-release-binaries,sync-metrics --archive-file "${RUNNER_TEMP}/nextest-archive.tar.zst"
           fi

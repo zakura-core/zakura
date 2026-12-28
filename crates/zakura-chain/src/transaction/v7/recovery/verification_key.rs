@@ -5,7 +5,9 @@ use orchard::circuit::{
     KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
 };
 use std::sync::{Mutex, OnceLock};
-use zcash_primitives::transaction::v7::ironwood_joinsplit::{JoinSplitShape, RecoveryVerifier};
+use zcash_primitives::transaction::v7::{
+    ironwood_joinsplit::JoinSplitShape, pq_shielded::Verifier,
+};
 
 static BONSAI_PAYMENT_2X2_KEY: VerificationKey<BonsaiJoinSplitVerifier<2>> = VerificationKey::new();
 static BONSAI_PAYMENT_5X5_KEY: VerificationKey<BonsaiJoinSplitVerifier<5>> = VerificationKey::new();
@@ -18,8 +20,8 @@ fn payment<const N: usize>() -> Result<BonsaiJoinSplitVerifier<N>, String> {
     Ok(BonsaiJoinSplitKey::new()?.into_verifier())
 }
 
-fn key_switch() -> Result<RecoveryVerifier<'static>, String> {
-    Ok(RecoveryVerifier::KeySwitch {
+fn key_switch() -> Result<Verifier<'static>, String> {
+    Ok(Verifier::KeySwitch {
         authorization: KEY_SWITCH_AUTHORIZATION_KEY
             .get(KeySwitchAuthKey::new)
             .map_err(|e| format!("key switch authorization: {e}"))?,
@@ -60,7 +62,7 @@ impl Recovery<'_> {
                 let Some(frozen_root) = frozen_sapling_root else {
                     return Ok(false);
                 };
-                RecoveryVerifier::SaplingWithdrawal {
+                Verifier::SaplingWithdrawal {
                     sapling: SAPLING_WITHDRAWAL_KEY.get(SaplingRecoveryKey::compile)?,
                     frozen_root,
                 }
@@ -72,7 +74,7 @@ impl Recovery<'_> {
                     .expect("checked payment")
                     .joinsplits();
                 let has = |shape| joins.iter().any(|js| js.shape() == Some(shape));
-                RecoveryVerifier::BonsaiPayment {
+                Verifier::BonsaiPayment {
                     two: has(JoinSplitShape::Payment2x2)
                         .then(|| BONSAI_PAYMENT_2X2_KEY.get(payment))
                         .transpose()?,
@@ -82,7 +84,7 @@ impl Recovery<'_> {
                 }
             }
         };
-        Ok(tx.verify_recovery(keys))
+        Ok(tx.verify_pq_shielded(keys))
     }
 }
 

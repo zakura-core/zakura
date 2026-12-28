@@ -19,7 +19,7 @@ use crate::{
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::Arc;
 use zcash_primitives::transaction::{
-    v7::{ironwood_joinsplit, recovery::Recovery as CommonRecovery, Envelope},
+    v7::{orchard_key_switch, pq_shielded::Operation, Envelope},
     Transaction as CommonTransaction,
 };
 
@@ -78,7 +78,7 @@ fn decode_signed(envelope: Envelope) -> Result<SignedRecoveryTransaction, Serial
         .fold(0u64, |size, b| {
             size.saturating_add(crate::memory::vec_capacity_bytes(&b.data))
         });
-    let tx = CommonTransaction::from_v7_envelope_with_recovery(envelope)
+    let tx = CommonTransaction::from_v7_envelope_with_pq_shielded(envelope)
         .map_err(|_| Parse("invalid recovery transaction"))?;
     Ok(SignedRecoveryTransaction { tx, payload_bytes })
 }
@@ -86,7 +86,7 @@ fn decode_signed(envelope: Envelope) -> Result<SignedRecoveryTransaction, Serial
 impl SignedRecoveryTransaction {
     /// Only Sapling recovery has a destination outside the shielded pools.
     pub(super) fn pq_output(&self) -> Result<Option<transparent::PqOutput>, SerializationError> {
-        let Some(CommonRecovery::SaplingWithdrawal { output, .. }) = self.tx.recovery() else {
+        let Some(Operation::SaplingWithdrawal { output, .. }) = self.tx.pq_shielded() else {
             return Ok(None);
         };
         let parameters = transparent::PqParameters::from_header(output.format(), output.scheme())
@@ -119,10 +119,10 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
     let mut ironwood = None;
     let operation = signed
         .tx
-        .recovery()
+        .pq_shielded()
         .ok_or(Parse("missing recovery operation"))?;
     match operation {
-        CommonRecovery::SaplingWithdrawal { withdrawal, .. } => {
+        Operation::SaplingWithdrawal { withdrawal, .. } => {
             let source = withdrawal.statement();
             sapling = Some(PoolBundle::Recovery(Box::new(SaplingWithdrawal {
                 nullifiers: source.nullifiers.map(sapling::Nullifier::from),
@@ -130,7 +130,7 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
                 signed: Arc::new(signed),
             })));
         }
-        CommonRecovery::KeySwitch {
+        Operation::KeySwitch {
             orchard: source, ..
         } => {
             let switch = source.map(OrchardKeySwitch::index).transpose()?;
@@ -140,7 +140,7 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
             ironwood = Some(PoolBundle::Recovery(Box::new(payment)));
             orchard = switch.map(|s| PoolBundle::Recovery(Box::new(s)));
         }
-        CommonRecovery::BonsaiPayment { .. } => {
+        Operation::Payment { .. } => {
             let payment = JoinSplit::index(signed, -value_deltas.fee)?;
             ironwood = Some(PoolBundle::Recovery(Box::new(payment)));
         }
@@ -163,7 +163,7 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
 }
 
 impl OrchardKeySwitch {
-    fn index(bundle: &ironwood_joinsplit::OrchardKeySwitch) -> Result<Self, SerializationError> {
+    fn index(bundle: &orchard_key_switch::OrchardKeySwitch) -> Result<Self, SerializationError> {
         let nullifiers = bundle
             .spends()
             .iter()
@@ -179,7 +179,7 @@ impl OrchardKeySwitch {
 }
 
 pub(super) fn orchard_balance(
-    bundle: &ironwood_joinsplit::OrchardKeySwitch,
+    bundle: &orchard_key_switch::OrchardKeySwitch,
 ) -> Result<Amount<NegativeAllowed>, SerializationError> {
     let balance = bundle
         .spends()

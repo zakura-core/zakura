@@ -310,6 +310,54 @@ fn pq_shielded_digest_known_answers() {
     }
 }
 
+/// Dropping the salts changed the proofs, not what they sign. The retired
+/// transactions still have the identifiers recorded while they were current.
+#[test]
+fn retired_salted_transactions_keep_their_identifiers() {
+    for (bytes, id, auth) in [
+        (
+            include_bytes!("../retired-salted-payment-2x2.bin").as_slice(),
+            "6c6857e8f836cd4ab5a92db2c522013526a5cc9a3fd6aef47b33161e27f8ba3b",
+            "069622329738c6838cbbaea6a1944b10dd86677d4533d060a3298ce94f21502b",
+        ),
+        (
+            include_bytes!("../retired-salted-payment-5x5.bin").as_slice(),
+            "ca0e095d5000ed22e066546d15c67519a8e48b1c25737de096923cf9834f357c",
+            "6197b0856bd55c0249707e5d02d9eee3f7445d05baa6ce7a10ed6253970e36fb",
+        ),
+        (
+            include_bytes!("../retired-salted-mixed-payment.bin").as_slice(),
+            "8b6314e9de2cffabf61b680e2eebd2e540f4aac8733fee18f87f8f91b1caf31d",
+            "1a3d05d9d44bbf58b01c6fcd71ba6f015e65f0d0739f7d9c485db6ff69d000cd",
+        ),
+        (
+            include_bytes!("../retired-salted-ironwood-switch.bin").as_slice(),
+            "e4969f90613f0f5adcca410ebb7397190ea67639977431f85cf67dd56580c2f4",
+            "7551f31229dffd6f3a04b7add34bd974d534b26b8ac6aeb79c088599b703f270",
+        ),
+        (
+            include_bytes!("../retired-salted-orchard-switch.bin").as_slice(),
+            "614ded2c420ab1ed99a93cecfb040f951bf0361c1a2a8b2f5bb1b590c76d8dd0",
+            "ada968744440bcab2f4815140ea2f475a8689f904c3cec0cdd0c54a4bb41c9b3",
+        ),
+        (
+            include_bytes!("../retired-salted-sapling-one.bin").as_slice(),
+            "8c200b8e9dc0d59c8ee76319a128afef79450de873c03b11d21db155670d351d",
+            "340fc19b27d697649ca518275f5c51126164ea2f78e27eb97882c633d66119da",
+        ),
+        (
+            include_bytes!("../retired-salted-sapling-two.bin").as_slice(),
+            "b2478877d360bed05d4e27715a1775cde81ae18593b697acb3fa3645085f70de",
+            "2d34bc4fe8ac204ed2c8295d4a6944d8496790dad01b178258f84a9291e9683b",
+        ),
+    ] {
+        let tx = decode(bytes).unwrap();
+        let (txid, authorization) = tx.checked_pq_shielded().unwrap().unwrap().digests();
+        assert_eq!(hex::encode(txid.0), id);
+        assert_eq!(hex::encode(authorization.0), auth);
+    }
+}
+
 /// The first Hinoki tree used to include salts. Keep those authorizations for replay.
 #[cfg(feature = "pq-shielded-verification")]
 #[test]
@@ -429,6 +477,109 @@ fn altered_source_data_cannot_reuse_the_signed_transaction() {
     };
     source.balance = Default::default();
     assert!(tx.checked_pq_shielded().is_err());
+}
+
+/// Whether the node refuses `bytes` once `edit` has changed its decoded fields.
+fn refused_after(bytes: &[u8], edit: impl FnOnce(&mut Transaction)) -> bool {
+    let mut tx = decode(bytes).unwrap();
+    edit(&mut tx);
+    tx.checked_pq_shielded().is_err()
+}
+
+/// The Orchard spends, the Sapling withdrawal and the destination sit beside the
+/// signed transaction and can each be replaced. Every one of them has to be the
+/// one that transaction signed.
+#[test]
+fn pool_data_moved_between_signed_transactions_is_refused() {
+    let Transaction::V7 {
+        orchard_shielded_data: orchard_spends,
+        ..
+    } = decode(ORCHARD).unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(orchard_spends.is_some());
+    // Orchard spends beside a payment, and beside a switch signed without them.
+    for bytes in [TWO, FIVE, MIXED, SWITCH] {
+        assert!(refused_after(bytes, |tx| {
+            let Transaction::V7 {
+                orchard_shielded_data,
+                ..
+            } = tx
+            else {
+                unreachable!()
+            };
+            *orchard_shielded_data = orchard_spends.clone();
+        }));
+    }
+    // Orchard spends removed from the switch that signed them.
+    assert!(refused_after(ORCHARD, |tx| {
+        let Transaction::V7 {
+            orchard_shielded_data,
+            ..
+        } = tx
+        else {
+            unreachable!()
+        };
+        *orchard_shielded_data = None;
+    }));
+    // The same Orchard spends beside the JoinSplits of another switch.
+    let Transaction::V7 {
+        ironwood_shielded_data: other_switch,
+        ..
+    } = decode(SWITCH).unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(refused_after(ORCHARD, |tx| {
+        let Transaction::V7 {
+            ironwood_shielded_data,
+            ..
+        } = tx
+        else {
+            unreachable!()
+        };
+        *ironwood_shielded_data = other_switch;
+    }));
+
+    let Transaction::V7 {
+        sapling_shielded_data: withdrawal,
+        v7_fields: withdrawal_fields,
+        ..
+    } = decode(SAPLING).unwrap()
+    else {
+        unreachable!()
+    };
+    // A withdrawal beside a payment.
+    assert!(refused_after(TWO, |tx| {
+        let Transaction::V7 {
+            sapling_shielded_data,
+            ..
+        } = tx
+        else {
+            unreachable!()
+        };
+        *sapling_shielded_data = withdrawal;
+    }));
+    // A withdrawal's destination on a payment, then removed and redirected.
+    assert!(refused_after(TWO, |tx| {
+        let Transaction::V7 { v7_fields, .. } = tx else {
+            unreachable!()
+        };
+        v7_fields.pq_outputs = withdrawal_fields.pq_outputs;
+    }));
+    assert!(refused_after(SAPLING, |tx| {
+        let Transaction::V7 { v7_fields, .. } = tx else {
+            unreachable!()
+        };
+        v7_fields.pq_outputs.clear();
+    }));
+    assert!(refused_after(SAPLING, |tx| {
+        let Transaction::V7 { v7_fields, .. } = tx else {
+            unreachable!()
+        };
+        v7_fields.pq_outputs[0].lock.commitment[0] ^= 1;
+    }));
 }
 
 #[cfg(feature = "pq-shielded-verification")]

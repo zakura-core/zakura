@@ -216,7 +216,8 @@ impl RecoveryPool for Ironwood {
                 transaction
                     .ironwood_join_split()
                     .into_iter()
-                    .flat_map(|join_split| join_split.pairs()),
+                    .flat_map(|join_split| join_split.pairs())
+                    .map(|pair| (&pair.commitment, &pair.nullifier)),
             )
             .map(|(cm, nf)| Self::leaf_bytes(&cm.to_repr(), &(*nf).into()))
     }

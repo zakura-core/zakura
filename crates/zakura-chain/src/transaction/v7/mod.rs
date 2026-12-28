@@ -17,9 +17,7 @@
 mod test_support;
 
 mod bundles;
-pub use bundles::{
-    IronwoodBundle, JoinSplit, OrchardBundle, PoolBundle, SaplingBundle, Withdrawal,
-};
+pub use bundles::{IronwoodBundle, OrchardBundle, PoolBundle, SaplingBundle, Withdrawal};
 mod codec;
 mod deltas;
 mod digest;
@@ -27,7 +25,7 @@ mod fields;
 #[cfg(feature = "ironwood-joinsplit")]
 pub mod ironwood_joinsplit;
 mod recovery;
-pub use recovery::{Recovery, RecoverySource};
+pub use recovery::{JoinSplit, Recovery, RecoverySource};
 mod registry;
 mod rules;
 mod sighash;

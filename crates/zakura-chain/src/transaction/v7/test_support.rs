@@ -27,8 +27,8 @@ impl<N: Serialize> Serialize for Withdrawal<N> {
 impl Serialize for JoinSplit {
     fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
         let mut fields = serializer.serialize_struct("JoinSplit", 2)?;
-        fields.serialize_field("anchor", &self.anchor)?;
-        fields.serialize_field("balance", &self.balance)?;
+        fields.serialize_field("anchor", &self.anchor())?;
+        fields.serialize_field("balance", &self.balance())?;
         fields.end()
     }
 }

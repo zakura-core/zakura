@@ -1740,7 +1740,7 @@ impl Transaction {
                 self.ironwood_join_split()
                     .into_iter()
                     .flat_map(v7::JoinSplit::pairs)
-                    .map(|(_, nf)| nf),
+                    .map(|pair| &pair.nullifier),
             )
     }
 
@@ -1754,7 +1754,7 @@ impl Transaction {
                 self.ironwood_join_split()
                     .into_iter()
                     .flat_map(v7::JoinSplit::pairs)
-                    .map(|(cmx, _)| cmx),
+                    .map(|pair| &pair.commitment),
             )
     }
 

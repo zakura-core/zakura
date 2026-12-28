@@ -1,21 +1,22 @@
 //! Common validates the combination of variant 1 bundles and binds their
 //! proofs to the same V7 effects. State checks the roots and spent notes.
+mod decode;
+pub(super) use decode::decode;
+
 use super::{
-    AuthDigest, Hash, JoinSplit, LockTime, NetworkUpgrade, PoolBundle, Transaction, V7Fields,
-    V7Ref, ValueDeltas, Withdrawal,
+    AuthDigest, Hash, LockTime, NetworkUpgrade, PoolBundle, Transaction, V7Ref, Withdrawal,
 };
 use crate::{
     amount::{Amount, NegativeAllowed},
-    block::Height,
-    ironwood, orchard, sapling,
+    ironwood,
+    memory::{vec_capacity_bytes, AttributedMemorySize},
+    orchard, sapling,
     serialization::SerializationError::{self, Parse},
 };
-use halo2::pasta::{group::ff::PrimeField, pallas};
+use halo2::pasta::pallas;
+use std::sync::Arc;
 use zcash_primitives::transaction::{
-    v7::{
-        ironwood_joinsplit::{closed, RecoveryBundles},
-        Envelope,
-    },
+    v7::ironwood_joinsplit::{closed, RecoveryBundles},
     Transaction as CommonTransaction,
 };
 
@@ -41,21 +42,21 @@ pub enum RecoverySource {
 /// The immutable transaction owns the signed buffers. The node only indexes
 /// the fields it needs for tree, nullifier and balance checks.
 #[derive(Debug)]
-pub(super) struct SignedRecovery {
+pub(super) struct SignedRecoveryTransaction {
     tx: CommonTransaction,
-    pub(super) heap_bytes: u64,
+    payload_bytes: u64,
 }
 
-impl PartialEq for SignedRecovery {
+impl PartialEq for SignedRecoveryTransaction {
     fn eq(&self, other: &Self) -> bool {
         // Common transaction equality alone compares only the effects.
         self.tx == other.tx && self.tx.auth_commitment() == other.tx.auth_commitment()
     }
 }
 
-impl Eq for SignedRecovery {}
+impl Eq for SignedRecoveryTransaction {}
 
-impl SignedRecovery {
+impl SignedRecoveryTransaction {
     pub(super) fn id(&self) -> Hash {
         Hash(*self.tx.txid().as_ref())
     }
@@ -82,84 +83,50 @@ impl SignedRecovery {
     }
 }
 
-pub(super) fn decode(envelope: Envelope) -> Result<Transaction, SerializationError> {
-    let heap_bytes = envelope
-        .effect_bundles()
-        .iter()
-        .chain(envelope.auth_bundles())
-        .fold(
-            crate::memory::inline_size_bytes::<SignedRecovery>(),
-            |size, b| size.saturating_add(crate::memory::vec_capacity_bytes(&b.data)),
-        );
-    let tx = CommonTransaction::from_v7_envelope_with_recovery(envelope)
-        .map_err(|_| Parse("invalid recovery transaction"))?;
-    let bundles = tx
-        .recovery_bundles()
-        .ok_or(Parse("missing recovery bundles"))?;
-    let fee = i64::from(
-        tx.v7_fields()
-            .ok_or(Parse("missing V7 fields"))?
-            .value_deltas
-            .fee,
-    );
-    let expiry_height = Height(tx.expiry_height().into());
-    let mut sapling = None;
-    let mut orchard = None;
-    if let Some(withdrawal) = bundles.withdrawal() {
-        let source = withdrawal.statement();
-        let balance = Amount::<NegativeAllowed>::try_from(source.balance)?;
-        match withdrawal.bundle() {
-            closed::SAPLING => {
-                sapling = Some(PoolBundle::Recovery(Box::new(Withdrawal {
-                    anchor: source.root,
-                    nullifiers: source.nullifiers.map(sapling::Nullifier::from),
-                    balance,
-                })))
-            }
-            closed::ORCHARD => {
-                let [first, second] = source.nullifiers;
-                orchard = Some(PoolBundle::Recovery(Box::new(Withdrawal {
-                    anchor: source.root,
-                    nullifiers: [first.try_into()?, second.try_into()?],
-                    balance,
-                })));
-            }
-            _ => return Err(Parse("unknown recovery source pool")),
-        }
+/// An Ironwood payment or the Ironwood side of a withdrawal. Clones share
+/// the original signed transaction and its immutable, wire-ordered index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JoinSplit(Arc<IndexedPayment>);
+
+#[derive(Debug, Eq, PartialEq)]
+struct IndexedPayment {
+    signed: SignedRecoveryTransaction,
+    anchor: [u8; 32],
+    balance: Amount<NegativeAllowed>,
+    pairs: Vec<IronwoodPair>,
+}
+
+/// One output commitment and the spend identifier that supplies its rho.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct IronwoodPair {
+    pub(crate) commitment: pallas::Base,
+    pub(crate) nullifier: ironwood::Nullifier,
+}
+
+impl JoinSplit {
+    pub(crate) fn pairs(&self) -> impl ExactSizeIterator<Item = &IronwoodPair> {
+        self.0.pairs.iter()
     }
-    let join = bundles.joinsplit();
-    let pairs = join
-        .pairs()
-        .map(|pair| {
-            let cm = pallas::Base::from_repr(pair.cmx)
-                .into_option()
-                .ok_or(Parse("invalid recovery commitment"))?;
-            Ok((cm, ironwood::Nullifier::try_from(pair.nullifier)?))
-        })
-        .collect::<Result<_, SerializationError>>()?;
-    let ironwood = JoinSplit {
-        anchor: join.anchor(),
-        balance: join.value_balance().try_into()?,
-        signed: std::sync::Arc::new(SignedRecovery { tx, heap_bytes }),
-        pairs,
-    };
-    Ok(Transaction::V7 {
-        network_upgrade: NetworkUpgrade::Nu9,
-        lock_time: LockTime::unlocked(),
-        expiry_height,
-        inputs: vec![],
-        outputs: vec![],
-        sapling_shielded_data: sapling,
-        orchard_shielded_data: orchard,
-        ironwood_shielded_data: Some(PoolBundle::Recovery(Box::new(ironwood))),
-        v7_fields: Box::new(V7Fields {
-            value_deltas: ValueDeltas {
-                fee: fee.try_into()?,
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-    })
+
+    pub(super) fn balance(&self) -> Amount<NegativeAllowed> {
+        self.0.balance
+    }
+
+    pub(super) fn anchor(&self) -> [u8; 32] {
+        self.0.anchor
+    }
+
+    fn signed(&self) -> &SignedRecoveryTransaction {
+        &self.0.signed
+    }
+}
+
+impl AttributedMemorySize for JoinSplit {
+    fn attributed_memory_size_bytes(&self) -> u64 {
+        crate::memory::inline_size_bytes::<IndexedPayment>()
+            .saturating_add(self.signed().payload_bytes)
+            .saturating_add(vec_capacity_bytes(&self.0.pairs))
+    }
 }
 
 impl<N: Copy + Into<[u8; 32]>> Withdrawal<N> {
@@ -179,12 +146,14 @@ impl V7Ref<'_> {
 
     /// A caller can change the outer V7 fields or swap whole pool bundles.
     /// Check them against the transaction that owns the proofs before use.
-    pub(super) fn checked_recovery(&self) -> Result<&SignedRecovery, SerializationError> {
+    pub(super) fn checked_recovery(
+        &self,
+    ) -> Result<&SignedRecoveryTransaction, SerializationError> {
         let iw = self
             .join_split()
             .ok_or(Parse("a withdrawal requires an Ironwood JoinSplit"))?;
         self.check_recovery_fields()?;
-        let tx = &iw.signed.tx;
+        let tx = &iw.signed().tx;
         let bundles = tx
             .recovery_bundles()
             .ok_or(Parse("missing recovery bundles"))?;
@@ -193,7 +162,7 @@ impl V7Ref<'_> {
                 "V7 fields differ from the signed recovery transaction",
             ));
         }
-        Ok(&iw.signed)
+        Ok(iw.signed())
     }
 
     fn check_recovery_fields(&self) -> Result<(), SerializationError> {
@@ -228,11 +197,11 @@ impl V7Ref<'_> {
     }
 
     fn signed_fields_match(&self, iw: &JoinSplit, bundles: &RecoveryBundles<'_>) -> bool {
-        let tx = &iw.signed.tx;
+        let tx = &iw.signed().tx;
         u32::from(tx.expiry_height()) == self.expiry_height.0
             && tx.v7_fields().map(|f| i64::from(f.value_deltas.fee))
                 == Some(self.fields.value_deltas.fee.zatoshis())
-            && bundles.joinsplit().value_balance() == iw.balance.zatoshis()
+            && bundles.joinsplit().value_balance() == iw.balance().zatoshis()
     }
 
     pub(crate) fn check_recovery_rules(&self) -> Result<(), super::RuleCheckError> {
@@ -278,7 +247,7 @@ impl Recovery<'_> {
 
     /// Ironwood spends in wire order, including padding.
     pub fn ironwood_nullifiers(&self) -> impl Iterator<Item = &ironwood::Nullifier> {
-        self.ironwood.pairs().map(|(_, nf)| nf)
+        self.ironwood.pairs().map(|pair| &pair.nullifier)
     }
 
     /// Conventional relay cost. A withdrawal proves a second two-input spend.
@@ -295,11 +264,11 @@ impl Recovery<'_> {
 
     /// Root of the Ironwood input tree.
     pub fn anchor(&self) -> [u8; 32] {
-        self.ironwood.anchor
+        self.ironwood.anchor()
     }
 
     /// Number of charged pairs, including padding.
     pub fn pairs(&self) -> usize {
-        self.ironwood.pairs.len()
+        self.ironwood.pairs().len()
     }
 }

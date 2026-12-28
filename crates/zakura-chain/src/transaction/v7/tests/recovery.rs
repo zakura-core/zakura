@@ -178,3 +178,14 @@ fn recovery_diagnostics_omit_the_signed_buffers_and_pair_index() {
     assert!(payment.get("anchor").is_some() && payment.get("balance").is_some());
     assert!(payment.get("signed").is_none() && payment.get("pairs").is_none());
 }
+
+#[test]
+fn each_clone_accounts_for_the_shared_payment_and_its_index() {
+    for bytes in ALL {
+        let tx = decode(bytes).unwrap();
+        let charged = tx.retained_memory_size_bytes();
+        assert_eq!(tx.clone().retained_memory_size_bytes(), charged);
+        assert!(charged >= bytes.len() as u64);
+        assert!(charged <= Transaction::max_retained_memory_size_bytes(bytes.len() as u64));
+    }
+}

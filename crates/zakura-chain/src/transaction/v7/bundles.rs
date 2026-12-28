@@ -1,12 +1,11 @@
 //! A pool has one variant across the value, effect and authorization maps.
-use super::BundleKind;
+use super::{BundleKind, JoinSplit};
 use crate::{
     amount::{Amount, NegativeAllowed},
     ironwood,
-    memory::{vec_capacity_bytes, AttributedMemorySize},
+    memory::AttributedMemorySize,
     orchard, sapling,
 };
-use halo2::pasta::pallas;
 
 /// One shielded pool's standard or recovery bundle, including its authorization.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,7 +57,7 @@ impl IronwoodBundle {
     pub(super) fn entry(&self) -> (BundleKind, Amount<NegativeAllowed>) {
         match self {
             Self::Standard(data) => (BundleKind::Ironwood, data.value_balance),
-            Self::Recovery(data) => (BundleKind::IronwoodJoinSplit, data.balance),
+            Self::Recovery(data) => (BundleKind::IronwoodJoinSplit, data.balance()),
         }
     }
 
@@ -109,30 +108,7 @@ pub struct Withdrawal<N> {
 
 impl<N> AttributedMemorySize for Withdrawal<N> {
     fn attributed_memory_size_bytes(&self) -> u64 {
+        // The enclosing box counts both fixed-size nullifiers, the root and the balance.
         0
-    }
-}
-
-/// A structurally checked Ironwood JoinSplit. Keep the original encrypted output
-/// records and a read-only index of the pairs used by the two note trees.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JoinSplit {
-    pub(super) anchor: [u8; 32],
-    pub(super) signed: std::sync::Arc<super::recovery::SignedRecovery>,
-    pub(crate) balance: Amount<NegativeAllowed>,
-    pub(super) pairs: Vec<(pallas::Base, ironwood::Nullifier)>,
-}
-
-impl JoinSplit {
-    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&pallas::Base, &ironwood::Nullifier)> {
-        self.pairs.iter().map(|(cm, nf)| (cm, nf))
-    }
-}
-
-impl AttributedMemorySize for JoinSplit {
-    fn attributed_memory_size_bytes(&self) -> u64 {
-        self.signed
-            .heap_bytes
-            .saturating_add(vec_capacity_bytes(&self.pairs))
     }
 }

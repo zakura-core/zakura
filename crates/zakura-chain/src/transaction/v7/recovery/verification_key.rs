@@ -7,12 +7,12 @@ use orchard::circuit::{
 use std::sync::{Mutex, OnceLock};
 use zcash_primitives::transaction::v7::ironwood_joinsplit::RecoveryVerifier;
 
-static TWO: VerificationKey<BonsaiJoinSplitVerifier<2>> = VerificationKey::new();
-static FIVE: VerificationKey<BonsaiJoinSplitVerifier<5>> = VerificationKey::new();
-static SAPLING: VerificationKey<SaplingRecoveryKey> = VerificationKey::new();
-static AUTHORIZATION: VerificationKey<KeySwitchAuthKey> = VerificationKey::new();
-static VALIDITY: VerificationKey<KeySwitchValidityKey> = VerificationKey::new();
-static ORCHARD: VerificationKey<KeySwitchOrchardKey> = VerificationKey::new();
+static BONSAI_PAYMENT_2X2_KEY: VerificationKey<BonsaiJoinSplitVerifier<2>> = VerificationKey::new();
+static BONSAI_PAYMENT_5X5_KEY: VerificationKey<BonsaiJoinSplitVerifier<5>> = VerificationKey::new();
+static SAPLING_WITHDRAWAL_KEY: VerificationKey<SaplingRecoveryKey> = VerificationKey::new();
+static KEY_SWITCH_AUTHORIZATION_KEY: VerificationKey<KeySwitchAuthKey> = VerificationKey::new();
+static KEY_SWITCH_VALIDITY_KEY: VerificationKey<KeySwitchValidityKey> = VerificationKey::new();
+static ORCHARD_KEY_SWITCH_SPEND_KEY: VerificationKey<KeySwitchOrchardKey> = VerificationKey::new();
 
 fn payment<const N: usize>() -> Result<BonsaiJoinSplitVerifier<N>, String> {
     Ok(BonsaiJoinSplitKey::new()?.into_verifier())
@@ -20,13 +20,13 @@ fn payment<const N: usize>() -> Result<BonsaiJoinSplitVerifier<N>, String> {
 
 fn key_switch() -> Result<RecoveryVerifier<'static>, String> {
     Ok(RecoveryVerifier::KeySwitch {
-        authorization: AUTHORIZATION
+        authorization: KEY_SWITCH_AUTHORIZATION_KEY
             .get(KeySwitchAuthKey::new)
             .map_err(|e| format!("key switch authorization: {e}"))?,
-        validity: VALIDITY
+        validity: KEY_SWITCH_VALIDITY_KEY
             .get(KeySwitchValidityKey::new)
             .map_err(|e| format!("key switch validity: {e}"))?,
-        orchard: ORCHARD
+        orchard: ORCHARD_KEY_SWITCH_SPEND_KEY
             .get(KeySwitchOrchardKey::new)
             .map_err(|e| format!("Orchard key switch: {e}"))?,
     })
@@ -36,9 +36,13 @@ impl Recovery<'_> {
     /// Prepare the six recovery keys. This blocks the calling thread.
     /// A failed key can be retried on the next call.
     pub fn preload_verification_keys() -> Result<(), String> {
-        TWO.get(payment).map_err(|e| format!("Bonsai 2x2: {e}"))?;
-        FIVE.get(payment).map_err(|e| format!("Bonsai 5x5: {e}"))?;
-        SAPLING
+        BONSAI_PAYMENT_2X2_KEY
+            .get(payment)
+            .map_err(|e| format!("Bonsai 2x2: {e}"))?;
+        BONSAI_PAYMENT_5X5_KEY
+            .get(payment)
+            .map_err(|e| format!("Bonsai 5x5: {e}"))?;
+        SAPLING_WITHDRAWAL_KEY
             .get(SaplingRecoveryKey::compile)
             .map_err(|e| format!("Sapling withdrawal: {e}"))?;
         key_switch()?;
@@ -57,7 +61,7 @@ impl Recovery<'_> {
                     return Ok(false);
                 };
                 RecoveryVerifier::SaplingWithdrawal {
-                    sapling: SAPLING.get(SaplingRecoveryKey::compile)?,
+                    sapling: SAPLING_WITHDRAWAL_KEY.get(SaplingRecoveryKey::compile)?,
                     frozen_root,
                 }
             }
@@ -69,8 +73,12 @@ impl Recovery<'_> {
                     .joinsplits();
                 let has = |inputs| joins.iter().any(|js| js.nullifiers.len() == inputs);
                 RecoveryVerifier::BonsaiPayment {
-                    two: has(2).then(|| TWO.get(payment)).transpose()?,
-                    five: has(5).then(|| FIVE.get(payment)).transpose()?,
+                    two: has(2)
+                        .then(|| BONSAI_PAYMENT_2X2_KEY.get(payment))
+                        .transpose()?,
+                    five: has(5)
+                        .then(|| BONSAI_PAYMENT_5X5_KEY.get(payment))
+                        .transpose()?,
                 }
             }
         };
@@ -130,12 +138,12 @@ mod tests {
     fn preload_leaves_all_payment_and_withdrawal_keys_ready() {
         Recovery::preload_verification_keys().unwrap();
 
-        assert!(TWO.value.get().is_some());
-        assert!(FIVE.value.get().is_some());
-        assert!(SAPLING.value.get().is_some());
-        assert!(ORCHARD.value.get().is_some());
-        assert!(AUTHORIZATION.value.get().is_some());
-        assert!(VALIDITY.value.get().is_some());
+        assert!(BONSAI_PAYMENT_2X2_KEY.value.get().is_some());
+        assert!(BONSAI_PAYMENT_5X5_KEY.value.get().is_some());
+        assert!(SAPLING_WITHDRAWAL_KEY.value.get().is_some());
+        assert!(ORCHARD_KEY_SWITCH_SPEND_KEY.value.get().is_some());
+        assert!(KEY_SWITCH_AUTHORIZATION_KEY.value.get().is_some());
+        assert!(KEY_SWITCH_VALIDITY_KEY.value.get().is_some());
     }
 
     #[test]

@@ -275,8 +275,8 @@ hash of the block that it follows and the hardcoded frontier that the tree start
 Orchard root is the only one that can be an anchor, so nothing else is stored for Orchard. Every Ironwood root
 can be one. So the node also stores the Ironwood frontier of the first block in its tree and of every later block
 that changes it. The frontier at any other height is the one before it. A frontier takes at most 1,064 bytes.
-The node stores no Sapling tree, because a release has its final root in its source code (section 5.2). Only a
-node that checks this root stores the tree that it computes for that (section 5.5).
+For Sapling the node uses a pinned root (section 5.2) or keeps the root it replayed in memory, keyed by
+the last block's hash. Only an explicit recompute stores the Sapling tree (section 5.5).
 
 **The block writer adds the blocks.** It writes the trees in the same database transaction as the block,
 during checkpoint sync too. If a tree lacks earlier blocks, each commit also adds up to 100 stored ones, so
@@ -335,7 +335,7 @@ The original nullifier sets are unchanged. A note that was spent before recovery
 A **stored root** is a record that the node keeps. It stores the Ironwood recovery root at the end of every
 block, starting at the first height where it has a tree with notes. A root that several blocks in a row end
 with is stored once, with the height of the first of them that the node has the tree for. The final Orchard
-root comes from the stored Orchard frontier. The final Sapling root is hardcoded.
+root comes from the stored Orchard frontier. The final Sapling root comes from a pin or a replay of the selected chain.
 
 A **valid anchor** is a root that a recovery proof may refer to. The
 [book's rule](https://zcash.github.io/pqzcash/interim-pq-protocol/shielded/commitment-tree-hash.html)
@@ -379,6 +379,8 @@ with the latest best chain. A second conflict returns `ChainChanged`. Callers ca
 `RecoverySpendError::is_rejection` to tell a rejected spend from an inconclusive check
 (`ChainChanged`, `TreeUnavailable` or `VerifierUnavailable`).
 
+The [Sapling withdrawal test](../../crates/zakurad/tests/common/zip248/recovery_activation.rs) mines two
+notes, withdraws one against the replayed root, and spends the resulting transparent output.
 The [Regtest integration test](../../crates/zakurad/tests/recovery_proof.rs) checks real Ironwood proofs
 and the node’s decision about their roots and nullifiers. Run it with optimizations so proof generation
 finishes within the timeout.
@@ -440,7 +442,7 @@ valid for that Sapling tree.
 
 The two kinds of values differ in what they mean:
 
-- **The final Sapling root is a protocol constant.** A Sapling recovery proof is valid only for this root,
+- **A pinned Sapling root is a protocol constant.** A Sapling recovery proof is valid only for this root,
   so every implementation must have the same one, and it belongs in the ZIP. It is certain only when the
   freeze is final (section 4.1).
 - **The Orchard and Ironwood frontiers are starting points.** They are not part of the protocol. An

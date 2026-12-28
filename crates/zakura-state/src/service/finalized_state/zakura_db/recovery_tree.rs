@@ -4,8 +4,8 @@
 //! logarithms are easy to find, see `docs/design/pq-recovery-trees.md`. A node only builds them
 //! when [`Config::recovery_trees`](crate::Config::recovery_trees) is set.
 //!
-//! The trees are never needed to commit a block. If a tree can't follow the chain it stops at the
-//! last block that it holds, and blocks keep committing without it.
+//! If a tree falls behind, ordinary blocks can still commit. Checking a recovery spend requires
+//! the corresponding anchor to be available.
 //!
 //! The block writer adds each block in the same write as the block. If the tree lacks earlier
 //! blocks, each block also adds a limited number of stored ones, until the tree has caught up.
@@ -15,8 +15,8 @@
 //!
 //! The Ironwood tree is also stored for every block that changed it, because each of its roots can
 //! be an anchor. The only Orchard anchor is the root at the end of the last block in the tree, so
-//! nothing earlier is stored. The Sapling tree is not stored, because its final root is hardcoded.
-//! Only a recompute of it is, see [`hardcoded`].
+//! nothing earlier is stored. Sapling uses a pinned root or replays archived blocks. Only an
+//! explicit recompute stores its tree, see [`hardcoded`].
 
 use std::ops::{
     Bound::{Excluded, Unbounded},

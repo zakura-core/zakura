@@ -1,4 +1,4 @@
-//! Regtest coverage of the end of ordinary Orchard transactions when post-quantum recovery activates.
+//! Regtest coverage of ordinary spends and withdrawals across recovery activation.
 
 use std::sync::Arc;
 
@@ -10,6 +10,8 @@ use zakura_chain::{
         testnet::{self, ConfiguredActivationHeights},
         Network,
     },
+    serialization::ZcashDeserializeInto,
+    transaction::{v7::RecoveryKind, Transaction},
 };
 use zakura_rpc::client::{BlockProposalResponse, SubmitBlockErrorResponse, SubmitBlockResponse};
 use zakurad::components::mempool::MempoolError;
@@ -28,7 +30,7 @@ const ACTIVATION: Height = Height(4);
 pub(crate) async fn recovery_activation_ends_orchard_spends_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let net = recovering_regtest()?;
+        let net = recovering_regtest(None)?;
         let node = Node::start(testdir()?, node_config(&net)?).await?;
 
         let (coinbase, note) = wallet::orchard_coinbase()?;
@@ -117,11 +119,85 @@ pub(crate) async fn recovery_activation_ends_orchard_spends_test() -> Result<()>
     .await?
 }
 
+async fn sapling_balance(node: &Node) -> Result<u64> {
+    let info = node.call("getblockchaininfo", "[]".to_owned()).await?;
+    info["valuePools"]
+        .as_array()
+        .and_then(|pools| pools.iter().find(|pool| pool["id"] == "sapling"))
+        .and_then(|pool| pool["chainValueZat"].as_u64())
+        .ok_or_else(|| eyre!("missing Sapling pool balance"))
+}
+
+/// Exercise unpinned Sapling recovery through the mempool, block template and block verifier.
+pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let net = recovering_regtest(Some(ACTIVATION.0))?;
+        let mut config = node_config(&net)?;
+        config.state.recovery_trees = true;
+        let node = Node::start(testdir()?, config).await?;
+
+        // Common's NU6.2 coinbase builder pays the two notes from its v7/tests/sapling_recovery.rs
+        // in order. Both pay 100,000 zatoshis to the default address of hardened child 1 of
+        // [9; 32], with ZIP 212 seeds [1; 32] and [2; 32]. The rest pays the Regtest miner
+        // and the lockbox disbursement. Recording it keeps proving parameters out of this test.
+        let block = template_block_with_coinbase(&node.template().await?, &net, |tx| {
+            *tx = hex::decode(include_str!("sapling_coinbase.txt").trim())?
+                .as_slice()
+                .zcash_deserialize_into()?;
+            Ok(())
+        })?;
+        let funding_hash = block.hash();
+        node.rpc.submit_block(block).await?;
+        node.rpc.generate(ACTIVATION.0 - 2).await?;
+        assert_eq!(sapling_balance(&node).await?, 200_000);
+
+        // Let admission reconstruct the root before any RPC can populate the cache.
+        let withdrawal: Transaction =
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin")
+                .as_slice()
+                .zcash_deserialize_into()?;
+        let (block, fees) = node.mine_with(&net, &[&withdrawal]).await?;
+        assert_eq!(block.coinbase_height(), Some(ACTIVATION));
+        assert_eq!(fees, 10_000);
+        assert_eq!(sapling_balance(&node).await?, 100_000);
+        assert_eq!(u64::from(withdrawal.pq_outputs()[0].value), 90_000);
+
+        let RecoveryKind::SaplingWithdrawal(payment) =
+            withdrawal.checked_recovery()?.unwrap().kind()
+        else {
+            panic!("expected a Sapling withdrawal")
+        };
+        let params = format!(r#"["{}"]"#, ACTIVATION.0 - 1);
+        let trees = node.call("z_getrecoverytreestate", params.clone()).await?;
+        assert_eq!(trees["sapling"]["size"], 2);
+        assert_eq!(trees["sapling"]["root"], hex::encode(payment.anchor()));
+
+        // The withdrawal pays Common's single-key Bonsai test address with seed [8; 32].
+        let spend = super::shared::spend_first_pq_output(&withdrawal, 8)?;
+        node.mine_with(&net, &[&spend]).await?;
+
+        // Replace the funding block and its descendants with a chain without Sapling notes.
+        node.call("invalidateblock", format!(r#"["{funding_hash}"]"#))
+            .await?;
+        node.rpc.generate(ACTIVATION.0 - 1).await?;
+        let replacement = node.call("z_getrecoverytreestate", params).await?;
+        assert_ne!(replacement["hash"], trees["hash"]);
+        assert_eq!(replacement["sapling"]["size"], 0);
+        assert!(replacement["sapling"].get("root").is_none());
+
+        node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
 /// Regtest with Orchard from height 1, Ironwood from height 2, and recovery from [`ACTIVATION`].
-fn recovering_regtest() -> Result<Network> {
+fn recovering_regtest(nu9: Option<u32>) -> Result<Network> {
     testnet::Parameters::new_regtest(regtest_parameters(ConfiguredActivationHeights {
         nu6_2: Some(1),
         nu6_3: Some(2),
+        nu9,
         ..Default::default()
     }))?
     .with_recovery_activation_height(ACTIVATION)

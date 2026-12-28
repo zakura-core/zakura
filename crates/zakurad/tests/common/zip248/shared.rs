@@ -128,9 +128,9 @@ impl Spend {
         }
     }
 
-    /// Spend a range of PQ outputs after the legacy change output. Only the first
-    /// input carries a script. The other inputs commit to the same authorization.
-    fn shared_spend(
+    /// Spend one or more PQ outputs with a single authorization. When several inputs
+    /// share it, only the first carries a script.
+    fn spend_pq_outputs(
         &self,
         funding: &Transaction,
         coins: std::ops::Range<usize>,
@@ -138,7 +138,7 @@ impl Spend {
         recipient: &TestKey,
     ) -> Result<Transaction> {
         let spent = &funding.pq_outputs()[coins.clone()];
-        let value = COIN_VALUE * u64::try_from(coins.len())? - fee;
+        let value = spent.iter().map(|coin| u64::from(coin.value)).sum::<u64>() - fee;
         let mut tx = v7_transfer(
             &[],
             vec![output(value, recipient.address().script())?],
@@ -157,7 +157,11 @@ impl Spend {
             unreachable!("the test builds v7 transactions")
         };
         *network_upgrade = NetworkUpgrade::Nu9;
-        v7_fields.pq_sighash_variant = PqSighashVariant::Shared;
+        v7_fields.pq_sighash_variant = if spent.len() == 1 {
+            PqSighashVariant::Individual
+        } else {
+            PqSighashVariant::Shared
+        };
         let hash = funding.hash();
         for index in coins {
             v7_fields.pq_inputs.push(PqInput {
@@ -171,7 +175,7 @@ impl Spend {
         }
         let digest = tx
             .v7_pq_input_sighash(&[], spent, HashType::ALL, 0)
-            .ok_or_else(|| eyre!("missing shared signature digest"))?;
+            .ok_or_else(|| eyre!("missing PQ signature digest"))?;
         v7_fields_mut(&mut tx).pq_inputs[0].unlock_script = self.unlock(&digest.0)?;
         let bytes = tx.zcash_serialize_to_vec()?;
         let decoded: Transaction = bytes.as_slice().zcash_deserialize_into()?;
@@ -182,6 +186,16 @@ impl Spend {
         );
         Ok(decoded)
     }
+}
+
+/// Spend the first PQ output with the single Bonsai key derived from `seed`.
+pub(super) fn spend_first_pq_output(funding: &Transaction, seed: u8) -> Result<Transaction> {
+    Spend::Single(Box::new(signing_key(seed))).spend_pq_outputs(
+        funding,
+        0..1,
+        10 * MARGINAL_FEE.into_u64(),
+        &TestKey::new(),
+    )
 }
 
 /// `tx` under the NU8 branch, which no longer matches its signature.
@@ -279,9 +293,9 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         let [small_fee, threshold_fee, single_fee] =
             [7, 79, 74].map(|actions| actions * MARGINAL_FEE.into_u64());
         let split = 3 + LARGE_SPEND_INPUTS;
-        let small = pq.shared_spend(&funding, 0..3, small_fee, &key)?;
-        let waiting = threshold.shared_spend(&funding, 3..split, threshold_fee, &key)?;
-        let large = pq.shared_spend(&funding, split..COINS, single_fee, &key)?;
+        let small = pq.spend_pq_outputs(&funding, 0..3, small_fee, &key)?;
+        let waiting = threshold.spend_pq_outputs(&funding, 3..split, threshold_fee, &key)?;
+        let large = pq.spend_pq_outputs(&funding, split..COINS, single_fee, &key)?;
         let not_active = "MUST NOT share one authorization before NU9";
         let wrong_branch = "incorrect consensus branch id";
 

@@ -10,7 +10,6 @@
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
 use zakura_chain::{
-    amount::{Amount, NonNegative},
     parameters::{subsidy::SubsidyError, NetworkUpgrade},
     transaction::{
         v7::{BundleKind, RuleCheckError, TransactionRuleError, V7Fields, ValueDeltas},
@@ -291,30 +290,21 @@ fn transparent_delta_matches_spent_outputs(
     if spent_outputs.len() != tx.inputs().len() || spent_pq_outputs.len() != tx.pq_inputs().len() {
         return Err(TransactionError::V7TransparentDeltaMismatch);
     }
-    let delta = deltas.transparent;
-    // Each value is within MAX_MONEY and a block bounds their count, so the sums fit
-    // in an i128.
-    let total = |values: &mut dyn Iterator<Item = Amount<NonNegative>>| -> i128 {
-        values.map(|value| i128::from(i64::from(value))).sum()
-    };
-    let spent = total(
-        &mut spent_outputs
-            .iter()
-            .map(transparent::Output::value)
-            .chain(spent_pq_outputs.iter().map(transparent::PqOutput::value)),
-    );
-    let created = total(
-        &mut tx
-            .outputs()
-            .iter()
-            .map(transparent::Output::value)
-            .chain(tx.pq_outputs().iter().map(transparent::PqOutput::value)),
-    );
-    if i128::from(i64::from(delta)) == spent - created {
-        Ok(())
-    } else {
-        Err(TransactionError::V7TransparentDeltaMismatch)
-    }
+    let spent = spent_outputs
+        .iter()
+        .map(transparent::Output::value)
+        .chain(spent_pq_outputs.iter().map(transparent::PqOutput::value));
+    let created = tx
+        .outputs()
+        .iter()
+        .map(transparent::Output::value)
+        .chain(tx.pq_outputs().iter().map(transparent::PqOutput::value));
+    zcash_primitives::transaction::pq::check_transparent_delta(
+        i64::from(deltas.transparent),
+        spent.map(u64::from),
+        created.map(u64::from),
+    )
+    .map_err(|_| TransactionError::V7TransparentDeltaMismatch)
 }
 
 #[cfg(test)]

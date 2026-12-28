@@ -3681,7 +3681,7 @@ impl Service<ReadRequest> for ReadStateService {
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(unmined_tx) => {
                 let latest_non_finalized_best_chain = state.latest_best_chain();
 
-                check::recovery::transaction(
+                let withdrawal = check::recovery::transaction_context(
                     &state.db,
                     latest_non_finalized_best_chain.as_ref(),
                     unmined_tx.transaction(),
@@ -3698,7 +3698,10 @@ impl Service<ReadRequest> for ReadStateService {
                     &unmined_tx,
                 )?;
 
-                Ok(ReadResponse::ValidBestChainTipNullifiersAndAnchors)
+                Ok(match withdrawal {
+                    Some((_, root)) => ReadResponse::SaplingWithdrawalRoot(root),
+                    None => ReadResponse::ValidBestChainTipNullifiersAndAnchors,
+                })
             }
 
             ReadRequest::CheckRecoverySpend(spend) => {

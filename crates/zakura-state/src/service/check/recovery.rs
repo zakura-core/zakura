@@ -14,7 +14,7 @@ use zakura_chain::{
     recovery_tree::{Ironwood, Node, Orchard, Sapling},
     sapling,
     shielded_pool::ShieldedPool,
-    transaction::v7::RecoveryKind,
+    transaction::v7::{Recovery, RecoveryKind},
 };
 
 use crate::{
@@ -259,17 +259,37 @@ fn no_repeated_nullifiers<N: Eq + Hash>(nullifiers: &[N]) -> Result<(), Recovery
         .ok_or(RecoverySpendError::RepeatedNullifier)
 }
 
-/// Apply the same checks to mempool transactions and to each block's actual parent.
+/// Check a block transaction against its actual parent. Without a pin the block
+/// verifier could not know which fork's Sapling root to use until now.
 pub(crate) fn transaction(
     db: &ZakuraDb,
     chain: Option<&Arc<Chain>>,
     tx: &zakura_chain::transaction::Transaction,
 ) -> Result<(), RecoverySpendError> {
+    if let Some((withdrawal, root)) = transaction_context(db, chain, tx)? {
+        if !withdrawal
+            .verify(Some(root))
+            .map_err(RecoverySpendError::VerifierUnavailable)?
+        {
+            return Err(RecoverySpendError::InvalidPayment);
+        }
+    }
+    Ok(())
+}
+
+/// Check anchors and unspent notes without doing proof verification on a read worker.
+/// Return an unpinned withdrawal and its independently replayed root for the caller to verify.
+/// The transaction verifier already has the public inputs for every other proof.
+pub(crate) fn transaction_context<'a>(
+    db: &ZakuraDb,
+    chain: Option<&Arc<Chain>>,
+    tx: &'a zakura_chain::transaction::Transaction,
+) -> Result<Option<(Recovery<'a>, [u8; 32])>, RecoverySpendError> {
     let Some(r) = tx
         .checked_recovery()
         .map_err(|_| RecoverySpendError::InvalidPayment)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let chain = chain.filter(|c| !c.is_empty());
     // The selected parent can change after mempool verification, including across NU9.
@@ -288,16 +308,13 @@ pub(crate) fn transaction(
                 },
             )?;
 
-            // A pinned root was already supplied to the transaction verifier.
-            // Otherwise this is the first point where the correct fork is known.
-            if db.network().recovery_trees().sapling.is_none()
-                && !r
-                    .verify(root)
-                    .map_err(RecoverySpendError::VerifierUnavailable)?
-            {
-                return Err(RecoverySpendError::InvalidPayment);
+            if db.network().recovery_trees().sapling.is_some() {
+                return Ok(None);
             }
-            return Ok(());
+            let root = root.ok_or(RecoverySpendError::TreeUnavailable {
+                pool: ShieldedPool::Sapling,
+            })?;
+            return Ok(Some((r, root)));
         }
         RecoveryKind::KeySwitch { ironwood, orchard } => {
             if let Some(orchard) = orchard {
@@ -321,5 +338,6 @@ pub(crate) fn transaction(
             anchor: Node::from_bytes(ironwood.anchor()),
             nullifiers: tx.ironwood_nullifiers().copied().collect(),
         },
-    )
+    )?;
+    Ok(None)
 }

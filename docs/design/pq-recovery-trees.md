@@ -364,9 +364,11 @@ establish that the whole transaction is valid.
 A tree without notes has no usable anchor. Missing tree data leaves the spend undecided.
 On a network without a pinned Sapling root the node replays archived blocks through the block before
 ordinary Sapling closes. It caches the result under that block's hash. A different fork at that
-height requires a new replay. This path verifies the proof during the state check, when the parent
-is known. A network with a pinned root verifies the proof on the transaction worker and requires
-the state to confirm the pin. A missing or refuted pin never falls back to replay.
+height requires a new replay. For the mempool, the state read checks the anchor and unspent notes
+and returns the replayed root. The transaction worker verifies the proof after the read releases its
+slot. For a block, the node verifies the proof during the state check against that block's actual
+parent. With a pinned root the transaction worker verifies the proof in both cases and the state
+confirms the pin. A missing or refuted pin never falls back to replay.
 
 For a network that uses a pin, choose the Sapling freeze and recovery heights so the block with the hardcoded root is already final
 when checking the first recovery block. The parent of the first recovery block must be at least

@@ -268,25 +268,33 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
             .unwrap();
         Network::new_configured_testnet(params)
     };
-    let network = pinned(
-        hex::decode("97f5175ad26a24e0a847be53efd2abe3feff78db2fa74950ed296dfd384b281b")
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    );
+    let root = hex::decode("97f5175ad26a24e0a847be53efd2abe3feff78db2fa74950ed296dfd384b281b")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let network = pinned(root);
     let private = nu9_testnet(Some(ACTIVATION));
-    let verifier = |network: &Network| {
+    let with_replayed_root = |network: &Network, replayed: Option<[u8; 32]>| {
         Verifier::new_for_tests(
             network,
-            service_fn(|req| async move {
+            service_fn(move |req| async move {
                 match req {
-                    StateRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    StateRequest::CheckBestChainTipNullifiersAndAnchors(tx) => {
+                        if tx.transaction().sapling_nullifiers().next().is_some() {
+                            if let Some(root) = replayed {
+                                return Ok(StateResponse::SaplingWithdrawalRoot(root));
+                            }
+                        }
                         Ok(StateResponse::ValidBestChainTipNullifiersAndAnchors)
                     }
                     _ => panic!("unexpected state request {req:?}"),
                 }
             }),
         )
+    };
+    let verifier = |network: &Network| {
+        let replayed = network.recovery_trees().sapling.is_none().then_some(root);
+        with_replayed_root(network, replayed)
     };
     let requests = |tx: Arc<Transaction>| {
         [
@@ -387,6 +395,34 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
             let bad = Arc::new(Transaction::zcash_deserialize(&damaged[..]).unwrap());
             assert_eq!(bad.hash(), tx.hash());
             assert_ne!(bad.unmined_id(), tx.unmined_id());
+            if tx.sapling_nullifiers().next().is_some() {
+                // The unpinned mempool must use the root from state, even if the
+                // transaction names a different one. A missing root is a local error.
+                let mempool = |tx: Arc<Transaction>| Request::Mempool {
+                    transaction: tx.into(),
+                    height: ACTIVATION,
+                };
+                assert_eq!(
+                    verifier(&private)
+                        .oneshot(mempool(bad.clone()))
+                        .await
+                        .unwrap_err(),
+                    TransactionError::InvalidRecoveryPayment,
+                );
+                assert_eq!(
+                    with_replayed_root(&private, Some([0; 32]))
+                        .oneshot(mempool(tx.clone()))
+                        .await
+                        .unwrap_err(),
+                    TransactionError::InvalidRecoveryPayment,
+                );
+                assert!(matches!(
+                    with_replayed_root(&private, None)
+                        .oneshot(mempool(tx.clone()))
+                        .await,
+                    Err(TransactionError::StateUnavailable(_))
+                ));
+            }
             for request in requests(bad) {
                 if underpaid(&request) {
                     assert_eq!(

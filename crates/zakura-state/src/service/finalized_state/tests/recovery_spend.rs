@@ -1519,10 +1519,10 @@ fn a_recovery_payment_is_checked_and_recorded_with_its_block() {
     ));
 }
 
-/// The transaction verifier cannot choose a fork for a withdrawal without a pin.
-/// The state must still verify the authorization after matching the parent root.
-#[test]
-fn sapling_withdrawals_require_the_selected_forks_root_and_proof() {
+/// The mempool read only supplies the root. The block check verifies the proof
+/// itself because it must use the root of the selected parent.
+#[tokio::test]
+async fn sapling_withdrawals_require_the_selected_forks_root_and_proof() {
     let _guard = zakura_test::init();
     let activation = Height(24);
     let network = super::recovery_tree_build::network_with_nu9(
@@ -1530,13 +1530,15 @@ fn sapling_withdrawals_require_the_selected_forks_root_and_proof() {
         HardcodedRecoveryTrees::NONE,
         Some(activation),
     );
+    let dir = TempDir::new().unwrap();
+    let config = with_recovery_trees(config_at(dir.path()));
     let fixture = super::recovery_tree_build::Fixture::generate_chain_on(
         &network,
-        &with_recovery_trees(Config::ephemeral()),
+        &config,
         20,
         &[1, 3, 0, 2],
     );
-    let db = &fixture.state.db;
+    let (service, db, _sender) = init_read_only(config, &network).unwrap();
     let height = activation.previous().unwrap();
     let mut root = RecoveryRoot {
         height,
@@ -1555,12 +1557,27 @@ fn sapling_withdrawals_require_the_selected_forks_root_and_proof() {
     let tx = Transaction::zcash_deserialize(bytes.as_slice()).unwrap();
     // Stand in for the wallet fixture's replay at this parent.
     *db.replayed_sapling.lock().unwrap() = Some(root);
-    assert_eq!(check_payment(db, None, &tx), Ok(()));
+    assert_eq!(check_payment(&db, None, &tx), Ok(()));
     let mut damaged = bytes.to_vec();
     *damaged.last_mut().unwrap() ^= 1;
     let damaged = Transaction::zcash_deserialize(damaged.as_slice()).unwrap();
+    // A best-chain read returns the same root for either authorization. Only the
+    // caller verifies the proof, including the block check against its own parent.
+    for payment in [&tx, &damaged] {
+        let response = service
+            .clone()
+            .oneshot(ReadRequest::CheckBestChainTipNullifiersAndAnchors(
+                payment.into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            ReadResponse::SaplingWithdrawalRoot(root.root.unwrap())
+        );
+    }
     assert_eq!(
-        check_payment(db, None, &damaged),
+        check_payment(&db, None, &damaged),
         Err(RecoverySpendError::InvalidPayment)
     );
 
@@ -1568,7 +1585,7 @@ fn sapling_withdrawals_require_the_selected_forks_root_and_proof() {
     root.hash = block::Hash([7; 32]);
     *db.replayed_sapling.lock().unwrap() = Some(root);
     assert_eq!(
-        check_payment(db, None, &tx),
+        check_payment(&db, None, &tx),
         Err(RecoverySpendError::UnknownAnchor {
             pool: ShieldedPool::Sapling
         })

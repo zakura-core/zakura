@@ -698,7 +698,7 @@ where
             let spent_outputs = Arc::new(spent_outputs);
             let spent_pq_outputs = Arc::new(spent_pq_outputs);
 
-            let (block_utxos, mempool_prechecks) = if let Some(unmined_tx) = req.mempool_transaction() {
+            let (block_utxos, mempool_prechecks, context) = if let Some(unmined_tx) = req.mempool_transaction() {
                 Self::check_maturity_height(&network, &req, &spent_utxos)?;
 
                 // Share the spent outputs with the sighash cache. Only block requests
@@ -726,20 +726,21 @@ where
                         unmined_tx,
                     ))
                     .await?;
-                assert!(
-                    response == zs::Response::ValidBestChainTipNullifiersAndAnchors,
-                    "unexpected response to CheckBestChainTipNullifiersAndAnchors request"
-                );
-                (None, Some(prechecks))
+                let root = match response {
+                    zs::Response::ValidBestChainTipNullifiersAndAnchors => None,
+                    zs::Response::SaplingWithdrawalRoot(root) => Some(root),
+                    _ => unreachable!("unexpected response to CheckBestChainTipNullifiersAndAnchors"),
+                };
+                (None, Some(prechecks), RecoveryContext::Mempool { replayed_root: root })
             } else {
-                (Some(spent_utxos), None)
+                (Some(spent_utxos), None, RecoveryContext::Block)
             };
 
             // Recovery has no transparent inputs or legacy authorizations.
             if tx.contains_recovery_bundles() {
                 let payment = tx.clone();
-                let sapling = network.recovery_trees().sapling;
-                run_transaction_work(true, move || verify_recovery(&payment, sapling)).await?;
+                let pin = network.recovery_trees().sapling;
+                run_transaction_work(true, move || verify_recovery(&payment, pin, context)).await?;
                 return Ok(match req {
                     Request::Block { .. } => Response::Block {
                         tx_id,
@@ -1982,27 +1983,34 @@ fn prepare_mempool_prechecks(
     Ok((fee, sigops, p2sh_sigops))
 }
 
-/// Verify proofs on the transaction worker whenever the public inputs are known.
-/// On networks without a pinned Sapling root only the contextual check can do
-/// this, because two candidate parents can disagree about the last Sapling block.
+/// Only a mempool request has already checked the best chain. A block may extend a different fork.
+enum RecoveryContext {
+    Block,
+    Mempool { replayed_root: Option<[u8; 32]> },
+}
+
+/// Verify recovery proofs on the transaction worker. Only an unpinned block
+/// withdrawal must wait for the block's actual parent to select its root.
 fn verify_recovery(
     tx: &Transaction,
-    sapling: Option<zakura_chain::parameters::RecoveryRoot>,
+    pin: Option<zakura_chain::parameters::RecoveryRoot>,
+    context: RecoveryContext,
 ) -> Result<(), TransactionError> {
     let recovery = tx
         .checked_recovery()
         .map_err(|_| TransactionError::InvalidRecoveryPayment)?
         .ok_or(TransactionError::InvalidRecoveryPayment)?;
-    if matches!(
-        recovery.kind(),
-        transaction::v7::RecoveryKind::SaplingWithdrawal(_)
-    ) && sapling.is_none()
-    {
-        // Both the block and mempool state checks verify against the replayed root.
-        return Ok(());
-    }
+    let sapling_root = match (recovery.kind(), pin, context) {
+        (transaction::v7::RecoveryKind::SaplingWithdrawal(_), None, context) => match context {
+            RecoveryContext::Block => return Ok(()),
+            RecoveryContext::Mempool { replayed_root } => Some(replayed_root.ok_or_else(|| {
+                TransactionError::StateUnavailable("missing Sapling withdrawal root".into())
+            })?),
+        },
+        _ => pin.and_then(|tree| tree.root),
+    };
     recovery
-        .verify(sapling.and_then(|tree| tree.root))
+        .verify(sapling_root)
         .map_err(TransactionError::RecoveryVerifierUnavailable)?
         .then_some(())
         .ok_or(TransactionError::InvalidRecoveryPayment)

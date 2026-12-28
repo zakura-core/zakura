@@ -265,6 +265,15 @@ mod tests {
     /// verified again is tried later instead of removed and rejected.
     #[test]
     fn state_failures_are_local_and_invalid_transactions_are_not() {
+        let unavailable =
+            TransactionError::RecoveryVerifierUnavailable("worker unavailable".into());
+        assert!(is_local_failure(&unavailable));
+        assert!(!crate::components::mempool::failure_bans(&unavailable, 7));
+        assert!(!is_local_failure(&TransactionError::InvalidRecoveryPayment));
+        assert!(crate::components::mempool::failure_bans(
+            &TransactionError::InvalidRecoveryPayment,
+            7
+        ));
         assert!(is_local_failure(&TransactionError::StateUnavailable(
             "read capacity".into()
         )));

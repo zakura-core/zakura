@@ -657,9 +657,10 @@ pub trait RpcServer {
     ///   that starts from a hardcoded tree has none for older blocks.
     /// - Orchard: the final tree, from the end of the block before recovery activates on. A reorg that
     ///   replaces that block can change it. It also needs `state.recovery_trees`.
-    /// - Sapling: the final root and size without a frontier, from the last block of the tree on, once
-    ///   that block is final. They are hardcoded in the release. A node leaves them out if its release
-    ///   has none, or if it found that they are wrong.
+    /// - Sapling: the root and size without a frontier, from the last block of the tree on.
+    ///   A pinned root is available only after the node verifies it against the finalized chain.
+    ///   Without a pin, the node replays archived blocks. A reorg that replaces the last block
+    ///   of the tree can change this root. Query it again after such a reorg.
     ///
     /// `root` is in the byte order of the hash, while `z_gettreestate` reverses the Sapling root. It
     /// is left out if the tree has no notes. `size` is the number of notes. `frontier` is what a

@@ -476,9 +476,9 @@ impl StateService {
                 // guidance each `StateInitError` carries in its `Display` message.
                 let finalized_state = FinalizedState::new(&config, &network)
                     .unwrap_or_else(|error| match error {
-                        // This database cannot be repaired, and the generic hint below would
-                        // send the operator looking at permissions and disk space instead.
-                        error @ (StateInitError::VctSproutHistoryUnrepairable
+                        // These errors already explain which data or configuration to restore.
+                        error @ (StateInitError::RecoveryTree { .. }
+                        | StateInitError::VctSproutHistoryUnrepairable
                         | StateInitError::SproutTreeNotMaintained { .. }
                         | StateInitError::TransparentIndexesMissingInArchiveMode {
                             ..
@@ -3681,6 +3681,11 @@ impl Service<ReadRequest> for ReadStateService {
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(unmined_tx) => {
                 let latest_non_finalized_best_chain = state.latest_best_chain();
 
+                let withdrawal = check::recovery::transaction_context(
+                    &state.db,
+                    latest_non_finalized_best_chain.as_ref(),
+                    unmined_tx.transaction(),
+                )?;
                 check::nullifier::tx_no_duplicates_in_chain(
                     &state.db,
                     latest_non_finalized_best_chain.as_ref(),
@@ -3693,7 +3698,10 @@ impl Service<ReadRequest> for ReadStateService {
                     &unmined_tx,
                 )?;
 
-                Ok(ReadResponse::ValidBestChainTipNullifiersAndAnchors)
+                Ok(match withdrawal {
+                    Some((_, root)) => ReadResponse::SaplingWithdrawalRoot(root),
+                    None => ReadResponse::ValidBestChainTipNullifiersAndAnchors,
+                })
             }
 
             ReadRequest::CheckRecoverySpend(spend) => {

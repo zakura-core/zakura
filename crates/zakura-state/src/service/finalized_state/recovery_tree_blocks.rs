@@ -24,8 +24,8 @@ pub(super) fn recovery_tree_blocks_until_freeze(
 /// not store that tree.
 ///
 /// They come after the hardcoded frontier, if `network` has one. If it does not, nodes build the
-/// Orchard tree only if recovery activates, because it has no final root before that. Nodes never
-/// store a Sapling tree, because its final root is hardcoded.
+/// Orchard tree only if recovery activates, because it has no final root before that. For Sapling,
+/// nodes use a pinned root or replay the blocks instead of storing a frontier.
 pub(super) fn stored_recovery_tree_blocks(
     network: &Network,
     pool: ShieldedPool,

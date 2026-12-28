@@ -928,6 +928,72 @@ fn frozen_ironwood_pool_pays_the_transparent_receiver() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Once recovery is active, a coinbase pays the unified address's transparent receiver without a
+/// proof, and an address without one fails. One block earlier, it still pays Ironwood.
+#[test]
+fn active_recovery_pays_the_transparent_receiver() -> anyhow::Result<()> {
+    let activation = Height(100);
+    let net = Network::new_configured_testnet(
+        testnet::Parameters::new_regtest(
+            ConfiguredActivationHeights {
+                nu9: Some(1),
+                ..Default::default()
+            }
+            .into(),
+        )?
+        .with_recovery_activation_height(activation)
+        .expect("these are Regtest parameters"),
+    );
+    let address = MinerAddress::decode(
+        &net,
+        default_miner_address(net.kind(), &MinerAddressType::Unified),
+    )
+    .expect("hard-coded unified miner address is valid");
+    let MinerAddress::Unified { orchard, .. } = address else {
+        unreachable!("the hard-coded unified address decodes as unified");
+    };
+    let params = MinerParams::from(address);
+    let before = Height(activation.0 - 1);
+    assert!(super::coinbase_needs_proof(&net, before, &params));
+    assert!(!super::coinbase_needs_proof(&net, activation, &params));
+
+    let coinbase = |params: &MinerParams| {
+        TransactionTemplate::new_coinbase(
+            &net,
+            activation,
+            params,
+            Amount::zero(),
+            Some(Amount::zero()),
+            None,
+        )
+    };
+    let tx = coinbase(&params)?
+        .data()
+        .as_ref()
+        .zcash_deserialize_into::<Transaction>()?;
+    assert!(!tx.has_standard_ironwood_bundle());
+    let script = params
+        .addr()
+        .transparent_receiver()
+        .expect("the hard-coded unified address has a transparent receiver")
+        .script()
+        .to_bytes();
+    assert!(tx
+        .outputs()
+        .iter()
+        .any(|output| output.lock_script.as_raw_bytes() == script));
+
+    let orchard_only = MinerParams::from(MinerAddress::Unified {
+        orchard,
+        sapling: None,
+        transparent: None,
+        pq_transparent: None,
+    });
+    let error = coinbase(&orchard_only).expect_err("the address only has a closed receiver");
+    assert!(error.to_string().contains("recovery is active"), "{error}");
+    Ok(())
+}
+
 /// Tests Ironwood coinbase construction with a real proof.
 ///
 /// Run with `--release` because it generates a shielded proof.

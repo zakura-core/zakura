@@ -9,19 +9,23 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
 
+use bonsai_reference::{KeyMode, SigningKey};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
     circuit::{
-        ironwood_joinsplit::JoinSplitWitness, KeyCommitment, KeyCommitmentExtra, KeySwitchAuthKey,
-        KeySwitchValidityKey, LegacyLeaf, RecoveryAnchor, RecoveryPath,
+        ironwood_joinsplit::{BonsaiAuthorization, BonsaiJoinSplitKey, JoinSplitWitness},
+        KeyCommitment, KeyCommitmentExtra, KeySwitchAuthKey, KeySwitchOrchardKey,
+        KeySwitchOrchardWitness, KeySwitchValidityKey, LegacyLeaf, OrchardRecoveryTree,
+        RecoveryAnchor, RecoveryPath,
     },
-    hardware_wallet::{bonsai_viewing_key, TrapdoorSecret},
+    hardware_wallet::{bonsai_viewing_key, DeviceSecrets, BONSAI_V2},
     keys::{Diversifier, FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
+    note_encryption::CompactAction,
     tree::MerkleHashOrchard,
     value::NoteValue,
     Note,
@@ -35,9 +39,9 @@ use zcash_primitives::transaction::{
     fees::zip317::FeeRule,
     v7::{
         ironwood_joinsplit::{
-            self, Authorization, Effects, JoinSplit, KeySwitchAuthorization, Kind,
+            self, Authorization, Effects, JoinSplit, KeySwitchAuthorization, Kind, OrchardSpend,
         },
-        Envelope, Header,
+        BundleData, Envelope, Header,
     },
     Transaction,
 };
@@ -51,7 +55,7 @@ use zcash_transparent::builder::TransparentSigningSet;
 
 use zakura_chain::{
     amount::Amount,
-    block::{Block, Height},
+    block::{Block, ChainHistoryBlockTxAuthCommitmentHash, Height},
     parameters::{
         subsidy::FundingStreamReceiver,
         testnet::{
@@ -61,17 +65,24 @@ use zakura_chain::{
         Network, NetworkUpgrade,
     },
     recovery_tree::{Ironwood, IronwoodRecoveryTree, Node, RecoveryPool},
-    serialization::{ZcashDeserializeInto, ZcashSerialize},
+    serialization::{BytesInDisplayOrder, ZcashDeserializeInto, ZcashSerialize},
     shielded_pool::ShieldedPool,
     transaction::{v7::RecoveryKind, Transaction as NodeTransaction},
 };
 use zakura_network::config::CacheDir;
 use zakura_node_services::rpc_client::RpcRequestClient;
+use zakura_rpc::{
+    client::{BlockTemplateResponse, BlockTemplateTimeSource},
+    proposal_block_from_template,
+};
 use zakura_state::{ReadRequest, ReadStateService, RecoverySpend, RecoverySpendError};
 use zakurad::config::ZakuradConfig;
 
 /// The ZIP 317 fee of a transaction with one Ironwood spend and one Ironwood output.
 const FEE: u64 = 10_000;
+
+/// A Regtest address that gets lockbox funds and mining rewards.
+const TRANSPARENT_ADDRESS: &str = "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8";
 
 /// The height at which recovery activates.
 const ACTIVATION: Height = Height(5);
@@ -81,6 +92,159 @@ const NODE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long all proofs may take together.
 const PROOF_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The restored node must agree with a wallet replaying the pre-activation chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_funding_chain_matches_raw_replay_at_activation() {
+    use orchard::{circuit::RecoveryTree, note::Rho};
+
+    let tip = Height(258);
+    let activation = tip.next().unwrap();
+    let net = recovery_network(Some(activation), Some(activation.0));
+    let address = Wallet::new().address();
+    let source = tempfile::tempdir().unwrap();
+    let config = node_config(&net, source.path(), &address);
+    let node = RunningNode::start(&config, source.path()).await;
+    for count in [50, 50, 50, 50, 50, 8] {
+        node.call("generate", json!([count])).await;
+    }
+
+    // Read the serialized transactions with Common, independently of the node's frontier.
+    let blocks = node.blocks().await;
+    assert_eq!(blocks.len(), tip.0 as usize);
+    let tip_hash = blocks.last().unwrap().hash();
+    let mut leaves = Vec::new();
+    for block in &blocks {
+        for tx in &block.transactions {
+            let bytes = tx.zcash_serialize_to_vec().unwrap();
+            let parsed = Transaction::read(bytes.as_slice(), BranchId::Nu6_3).unwrap();
+            if let Some(bundle) = parsed.ironwood_bundle() {
+                for action in bundle.actions().iter() {
+                    let rho = Rho::from_bytes(&action.nullifier().to_bytes()).unwrap();
+                    leaves.push(LegacyLeaf::from_parts(*action.cmx(), rho));
+                }
+            }
+        }
+    }
+    let count = leaves.len() as u64;
+    assert!(count >= 256);
+    let root = RecoveryTree::build(leaves).unwrap().anchor().to_bytes();
+    let check_tree = |tree: IronwoodRecoveryTree| {
+        assert_eq!(tree.size(), count);
+        assert_eq!(tree.root().unwrap().to_bytes(), root);
+    };
+    check_tree(node.recovery_tree(tip).await);
+    node.stop();
+
+    let dir = tempfile::tempdir().unwrap();
+    // Ordinary Ironwood closes at activation, so the coinbase there needs a transparent receiver.
+    let copy = node_config(&net, dir.path(), TRANSPARENT_ADDRESS);
+    copy_dir(&config.state.cache_dir, &copy.state.cache_dir);
+    let restored = RunningNode::start(&copy, dir.path()).await;
+    assert_eq!(
+        restored.call("getblockcount", json!([])).await,
+        json!(tip.0)
+    );
+    assert_eq!(
+        restored.call("getbestblockhash", json!([])).await,
+        json!(tip_hash.to_string())
+    );
+    check_tree(restored.recovery_tree(tip).await);
+    restored.call("generate", json!([1])).await;
+    assert_eq!(
+        restored.call("getblockcount", json!([])).await,
+        json!(activation.0)
+    );
+    check_tree(restored.recovery_tree(tip).await);
+    check_tree(restored.recovery_tree(activation).await);
+    restored.stop();
+}
+
+/// A wallet moves its old Ironwood and Orchard notes to addresses that commit to its Bonsai key, and
+/// then pays with them. It sends both transactions to a node that mines them.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_notes_switch_keys_and_pay() {
+    // Orchard notes can only be mined before Ironwood opens.
+    let net = network_with(
+        ConfiguredActivationHeights {
+            nu6_2: Some(1),
+            nu6_3: Some(2),
+            nu9: Some(ACTIVATION.0),
+            ..Default::default()
+        },
+        Some(ACTIVATION),
+    );
+    let wallet = Wallet::new();
+    let dir = tempfile::tempdir().expect("a temporary directory is created");
+    let config = node_config(&net, dir.path(), &wallet.address());
+    let node = RunningNode::start(&config, dir.path()).await;
+    node.mine_orchard_note(&net).await;
+    node.call("generate", json!([3])).await;
+
+    // The key switch has one Ironwood note in each of its two JoinSplits, and one Orchard note.
+    let tip = Height(4);
+    let ironwood = wallet.notes(&node).await;
+    assert_eq!(
+        ironwood[0].height,
+        Height(2),
+        "Ironwood opens after Orchard"
+    );
+    let (orchard_tree, orchard_position) = wallet.orchard_note(&node).await;
+    let trees = node.recovery_trees(tip).await;
+    let orchard_root = hex::encode(orchard_tree.anchor().to_bytes());
+    assert_eq!(trees["orchard"]["root"].as_str(), Some(&*orchard_root));
+    let root = node.recovery_tree(tip).await.root();
+    let anchor_at_tip = anchor(root.expect("the tree has the notes"));
+    let inputs = [
+        recovery_input(&node, &ironwood[0], tip).await,
+        recovery_input(&node, &ironwood[2], tip).await,
+    ];
+    let (switch, notes) = tokio::task::block_in_place(|| {
+        wallet.switch_with_orchard(anchor_at_tip, inputs, &orchard_tree, orchard_position)
+    });
+    // It spends the same notes. The node refuses those before it checks a proof, so it can keep
+    // the proofs of the first.
+    let switch_again = edited(&switch, |header, _| header.expiry_height += 1);
+
+    // The Ironwood proofs come last.
+    let damaged = edited(&switch, |_, proofs| {
+        let ironwood = proofs.last_mut().expect("there are proofs");
+        let middle = ironwood.data.len() / 2;
+        ironwood.data[middle] ^= 1;
+    });
+    let refusal = node.refusal(&damaged).await;
+    assert!(refusal.contains("consensus validation"), "{refusal}");
+    let mined = node.mine(&switch).await;
+    let height = Height(5);
+    let refusal = node.refusal(&switch_again).await;
+    assert!(
+        refusal.contains("invalid recovery spend on the parent chain"),
+        "{refusal}"
+    );
+    let info = node.call("getblockchaininfo", json!([])).await;
+    let pools = info["valuePools"].as_array().expect("there are pools");
+    let orchard = pools.iter().find(|pool| pool["id"] == "orchard");
+    let orchard = orchard.expect("Orchard is a pool");
+    assert_eq!(orchard["chainValueZat"], 0, "its only note left the pool");
+
+    // The payment spends the first output of each JoinSplit. The node put them in its tree.
+    let coinbase_notes = mined.transactions[0].ironwood_note_commitments().count();
+    let mut inputs = Vec::new();
+    for (note, index) in notes.into_iter().zip([0, 2]) {
+        let new_note = WalletNote {
+            note,
+            height,
+            index_in_block: coinbase_notes + index,
+        };
+        inputs.push(recovery_input(&node, &new_note, height).await);
+    }
+    let root = node.recovery_tree(height).await.root();
+    let anchor_after = anchor(root.expect("the tree has the notes"));
+    let inputs = inputs.try_into().expect("there are two notes");
+    let payment = tokio::task::block_in_place(|| wallet.pay(anchor_after, inputs));
+    node.mine(&payment).await;
+    node.stop();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mined_notes_are_recovered_once() {
@@ -296,14 +460,17 @@ impl Wallet {
         FullViewingKey::from(&self.key).address(Diversifier::from_bytes([0; 11]), Scope::External)
     }
 
-    /// The address that the node mines to.
+    /// The address that the node mines to. It uses the transparent receiver before Ironwood opens.
     fn address(&self) -> String {
-        let receiver = unified::Receiver::Orchard(self.receiver().to_raw_address_bytes());
+        let receivers = [
+            unified::Receiver::Orchard(self.receiver().to_raw_address_bytes()),
+            unified::Receiver::P2pkh([7; 20]),
+        ];
         unified::Address::try_from_items(
             unified::Revision::R0,
-            vec![unified::Uitem::Data(receiver)],
+            receivers.map(unified::Uitem::Data).to_vec(),
         )
-        .expect("one receiver makes an address")
+        .expect("these receivers make an address")
         .encode(&NetworkType::Regtest)
     }
 
@@ -422,6 +589,170 @@ impl Wallet {
         bytes
     }
 
+    /// Returns the recovery tree of the Orchard notes on the chain, and the position of the wallet's
+    /// only one.
+    async fn orchard_note(&self, node: &RunningNode) -> (OrchardRecoveryTree, u32) {
+        let viewing_key = FullViewingKey::from(&self.key).to_ivk(Scope::External);
+        let mut actions: Vec<CompactAction> = Vec::new();
+        let mut position = None;
+        for block in node.blocks().await {
+            for transaction in &block.transactions {
+                let bytes = transaction
+                    .zcash_serialize_to_vec()
+                    .expect("a decoded transaction can be written");
+                let transaction = Transaction::read(bytes.as_slice(), BranchId::Nu6_2)
+                    .expect("Common reads the transactions of the node");
+                let Some(bundle) = transaction.orchard_bundle() else {
+                    continue;
+                };
+                for (index, ..) in
+                    bundle.decrypt_outputs_with_keys(std::slice::from_ref(&viewing_key))
+                {
+                    assert_eq!(position.replace(actions.len() + index), None);
+                }
+                actions.extend(bundle.actions().iter().map(CompactAction::from));
+            }
+        }
+        let position = position.expect("the first block pays the wallet in Orchard");
+        (
+            OrchardRecoveryTree::build(&actions).expect("the pool has notes"),
+            u32::try_from(position).expect("the chain is short"),
+        )
+    }
+
+    /// The Bonsai key of the wallet, and the viewing key of the addresses that commit to it.
+    fn bonsai_key(&self) -> (SigningKey, FullViewingKey) {
+        let mut secrets = DeviceSecrets::derive(&self.key);
+        let signer = SigningKey::from_seed(
+            KeyMode::Regular,
+            &mut secrets.bonsai_secret,
+            secrets.bonsai_public_seed,
+        );
+        let viewing_key =
+            bonsai_viewing_key(&FullViewingKey::from(&self.key), &signer.public_key())
+                .expect("this key has an address");
+        (signer, viewing_key)
+    }
+
+    /// Moves two Ironwood notes and an Orchard note to the new key. Returns the notes with their value.
+    fn switch_with_orchard(
+        &self,
+        anchor: RecoveryAnchor,
+        inputs: [(Note, RecoveryPath); 2],
+        orchard_tree: &OrchardRecoveryTree,
+        orchard_position: u32,
+    ) -> (Transaction, [Note; 2]) {
+        let rng = &mut rand_10::rng();
+        let old = FullViewingKey::from(&self.key);
+        let (_, new) = self.bonsai_key();
+        let paths = [orchard_tree
+            .path(orchard_position)
+            .expect("the tree has the note")];
+        let orchard =
+            KeySwitchOrchardWitness::new(old.clone(), orchard_tree.anchor(), &paths, &mut *rng)
+                .expect("the wallet owns the note");
+        let spend = OrchardSpend::new(&orchard).expect("the balance is an amount");
+        let fee = ironwood_joinsplit::minimum_fee(&[10, 10], 1).expect("these are its sizes");
+
+        // The first JoinSplit takes the value from Orchard and pays the fee.
+        let [first, second] = inputs.each_ref().map(|(note, _)| note.value().inner());
+        let values = [
+            first + u64::from(spend.value_balance) - u64::from(fee),
+            second,
+        ];
+        let witnesses = [0, 1].map(|index| {
+            let inputs = std::array::from_fn(|i| match i {
+                0 => inputs[index].clone(),
+                _ => JoinSplitWitness::<10, 2>::dummy_input(&old, rng),
+            });
+            let outputs = [values[index], 0].map(|value| {
+                let address = new.address(Diversifier::from_bytes([0; 11]), Scope::Internal);
+                (address, NoteValue::from_raw(value))
+            });
+            JoinSplitWitness::<10, 2>::new(old.clone(), anchor, inputs, outputs, &mut *rng)
+                .expect("the wallet owns the notes, and their paths lead to the root of the node")
+        });
+        let ovk = new.to_ovk(Scope::Internal);
+        let (mut joinsplits, mut payloads) = (Vec::new(), Vec::new());
+        for witness in &witnesses {
+            let (joinsplit, output_payloads) =
+                JoinSplit::encrypt(witness, [(Some(&ovk), [0; 512]); 2], rng)
+                    .expect("the balance is an amount");
+            joinsplits.push(joinsplit);
+            payloads.extend(output_payloads);
+        }
+
+        let extra = KeyCommitmentExtra::for_key_switch(&joinsplits[0].nullifiers[0]);
+        let secrets = DeviceSecrets::derive(&self.key);
+        let trapdoor = secrets.trapdoor_secret.trapdoor(&extra);
+        let kind = Kind::KeySwitch {
+            commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
+            orchard: vec![spend],
+        };
+        let effects = Effects::new(header(), fee, kind, joinsplits, payloads)
+            .expect("the transaction is balanced");
+        let sighash = effects.sighash();
+        let approval = KeySwitchAuthKey::new()
+            .and_then(|key| key.prove(&self.key, &extra, &trapdoor, &sighash))
+            .expect("the statement is true");
+        let validity = KeySwitchValidityKey::new().expect("the statement compiles");
+        let proofs = witnesses.each_ref().map(|witness| {
+            let proof = validity.prove(witness, &extra, &trapdoor, sighash);
+            proof.expect("the statement is true")
+        });
+        let orchard = KeySwitchOrchardKey::new()
+            .and_then(|key| key.prove(&orchard, &extra, &trapdoor, sighash))
+            .expect("the statement is true");
+        let switch = effects.authorize(Authorization {
+            anchor: anchor.to_bytes(),
+            proofs: proofs.to_vec(),
+            key_switch: Some(KeySwitchAuthorization {
+                proof: approval.as_bytes().to_vec(),
+                orchard: Some((orchard_tree.anchor().to_bytes(), vec![orchard])),
+            }),
+        });
+        (
+            switch.expect("every proof is there"),
+            witnesses
+                .each_ref()
+                .map(|witness| witness.output_notes()[0]),
+        )
+    }
+
+    /// Pays the value of `inputs` to the wallet itself, with a signature of its Bonsai key.
+    fn pay(&self, anchor: RecoveryAnchor, inputs: [(Note, RecoveryPath); 2]) -> Transaction {
+        let rng = &mut rand_10::rng();
+        let (signer, viewing_key) = self.bonsai_key();
+        let fee = ironwood_joinsplit::minimum_fee(&[2], 0).expect("this is its size");
+        let total: u64 = inputs.iter().map(|(note, _)| note.value().inner()).sum();
+        let address = viewing_key.address(Diversifier::from_bytes([1; 11]), Scope::External);
+        let outputs = [total - u64::from(fee) - 1, 1];
+        let outputs = outputs.map(|value| (address, NoteValue::from_raw(value)));
+        let witness = JoinSplitWitness::<2>::new(viewing_key, anchor, inputs, outputs, &mut *rng)
+            .expect("the wallet owns the notes, and their paths lead to the root of the node");
+        let (joinsplit, payloads) = JoinSplit::encrypt(&witness, [(None, [0; 512]); 2], rng)
+            .expect("the balance is an amount");
+        let effects = Effects::new(header(), fee, Kind::Payment, vec![joinsplit], payloads)
+            .expect("the transaction is balanced");
+        let sighash = effects.sighash();
+        let signature = BonsaiAuthorization {
+            public_key: signer.public_key(),
+            signature: signer
+                .sign(&sighash, BONSAI_V2.context)
+                .expect("the context is short"),
+        };
+        let proof = BonsaiJoinSplitKey::<2>::new()
+            .and_then(|key| key.prove(&signature, &witness, sighash))
+            .expect("the statement is true");
+        effects
+            .authorize(Authorization {
+                anchor: anchor.to_bytes(),
+                proofs: vec![proof],
+                key_switch: None,
+            })
+            .expect("the proof is there")
+    }
+
     /// Switch two mined notes to the wallet's Bonsai address, padding the other eight inputs.
     fn switch_keys(
         &self,
@@ -430,14 +761,7 @@ impl Wallet {
     ) -> Vec<u8> {
         let rng = &mut rand_10::rng();
         let old = FullViewingKey::from(&self.key);
-        // Common's regular Bonsai public key for Wallet::new(). Switching
-        // proves ownership of the old notes and needs only the destination key.
-        let public_key =
-            hex::decode("bc8428a48e27018c5ad669893b9f26db4af37a3efd27ea30b223e03e7ad717cd4dc3838f")
-                .unwrap()
-                .try_into()
-                .unwrap();
-        let new = bonsai_viewing_key(&old, &public_key).unwrap();
+        let (_, new) = self.bonsai_key();
         let fee = ironwood_joinsplit::minimum_fee(&[10], 0).unwrap();
         let recipient = new.address(Diversifier::from_bytes([0; 11]), Scope::Internal);
         let [first, second] = notes.each_ref().map(|(note, _)| note.value().inner());
@@ -458,16 +782,14 @@ impl Wallet {
             JoinSplit::encrypt(&witness, [(Some(&ovk), [0; 512]); 2], rng).unwrap();
 
         let extra = KeyCommitmentExtra::for_key_switch(&joinsplit.nullifiers[0]);
-        let trapdoor = TrapdoorSecret::from_spending_key(&self.key).trapdoor(&extra);
+        let trapdoor = DeviceSecrets::derive(&self.key)
+            .trapdoor_secret
+            .trapdoor(&extra);
         let kind = Kind::KeySwitch {
             commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
             orchard: vec![],
         };
-        let header = Header {
-            consensus_branch_id: NetworkUpgrade::Nu9.branch_id().unwrap().into(),
-            expiry_height: 200,
-        };
-        let effects = Effects::new(header, fee, kind, vec![joinsplit], payloads).unwrap();
+        let effects = Effects::new(header(), fee, kind, vec![joinsplit], payloads).unwrap();
         let sighash = effects.sighash();
         let approval = KeySwitchAuthKey::new()
             .unwrap()
@@ -490,6 +812,19 @@ impl Wallet {
         let mut bytes = Vec::new();
         switch.write(&mut bytes).unwrap();
         bytes
+    }
+}
+
+fn anchor(root: Node<Ironwood>) -> RecoveryAnchor {
+    RecoveryAnchor::from_bytes(root.to_bytes())
+}
+
+/// The header of the transactions that switch keys and pay.
+fn header() -> Header {
+    let branch = NetworkUpgrade::Nu9.branch_id();
+    Header {
+        consensus_branch_id: branch.expect("NU9 has a branch ID").into(),
+        expiry_height: 200,
     }
 }
 
@@ -544,11 +879,25 @@ async fn recovery_input(
 /// A Regtest network that has the Ironwood pool from the first block on, and where recovery activates at
 /// `activation`.
 fn network(activation: Option<Height>) -> Network {
+    recovery_network(activation, None)
+}
+
+fn recovery_network(activation: Option<Height>, nu9: Option<u32>) -> Network {
+    let activation_heights = ConfiguredActivationHeights {
+        nu6_3: Some(1),
+        nu9,
+        ..Default::default()
+    };
+    network_with(activation_heights, activation)
+}
+
+/// A Regtest network with these network upgrades, and where recovery activates at `activation`.
+fn network_with(
+    activation_heights: ConfiguredActivationHeights,
+    activation: Option<Height>,
+) -> Network {
     let mut parameters = testnet::Parameters::new_regtest(RegtestParameters {
-        activation_heights: ConfiguredActivationHeights {
-            nu6_3: Some(1),
-            ..Default::default()
-        },
+        activation_heights,
         // The first block also activates NU6.1, so it must pay out a part of the lockbox. This
         // funding stream puts enough into the lockbox in the same block.
         funding_streams: Some(vec![ConfiguredFundingStreams {
@@ -598,6 +947,32 @@ fn node_config(net: &Network, dir: &Path, miner_address: &str) -> ZakuradConfig 
     // Keeps every block that is not final when the node stops.
     config.state.debug_skip_non_finalized_state_backup_task = true;
     config
+}
+
+/// The parameters of `sendrawtransaction` for `transaction`.
+fn encode(transaction: &Transaction) -> Value {
+    json!([hex::encode(to_bytes(transaction))])
+}
+
+/// The v7 encoding of `transaction`.
+fn to_bytes(transaction: &Transaction) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    transaction
+        .write(&mut bytes)
+        .expect("writing to memory works");
+    bytes
+}
+
+/// Returns `transaction` after `edit` changes its header or its proofs.
+fn edited(
+    transaction: &Transaction,
+    edit: impl FnOnce(&mut Header, &mut [BundleData]),
+) -> Transaction {
+    let envelope = Envelope::read(&to_bytes(transaction)[..]).expect("it is a v7 transaction");
+    let (mut header, deltas, effects, mut proofs) = envelope.into_parts();
+    edit(&mut header, &mut proofs);
+    let envelope = Envelope::new(header, deltas, effects, proofs).expect("the maps are the same");
+    Transaction::from_v7_envelope_with_recovery(envelope).expect("the edit keeps the structure")
 }
 
 /// A node in another process.
@@ -660,6 +1035,56 @@ impl RunningNode {
             .json_result_from_call(method, params.to_string())
             .await
             .unwrap_or_else(|error| panic!("{method}: {error}\n{}", self.log()))
+    }
+
+    /// Mines the first block, whose coinbase pays the [`Wallet`] in Orchard.
+    ///
+    /// Common only proves Orchard bundles from Ironwood on, so this is the recorded coinbase of the
+    /// ZIP 248 tests. It fits the subsidy and the lockbox of [`network_with`].
+    async fn mine_orchard_note(&self, net: &Network) {
+        let template = self.call("getblocktemplate", json!([])).await;
+        let template: BlockTemplateResponse =
+            serde_json::from_value(template).expect("this is a template");
+        let mut block =
+            proposal_block_from_template(&template, BlockTemplateTimeSource::default(), net)
+                .expect("the template makes a block");
+        let coinbase = include_str!("common/zip248/orchard_coinbase.txt").trim();
+        block.transactions[0] = hex::decode(coinbase)
+            .expect("the coinbase is hex")
+            .zcash_deserialize_into()
+            .expect("the coinbase is valid");
+        let commitment = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+            &template.default_roots().chain_history_root(),
+            &block.auth_data_root(),
+        );
+        let header = Arc::make_mut(&mut block.header);
+        header.merkle_root = block.transactions.iter().collect();
+        header.commitment_bytes = commitment.bytes_in_serialized_order().into();
+        let bytes = block
+            .zcash_serialize_to_vec()
+            .expect("a block can be written");
+        let response = self.call("submitblock", json!([hex::encode(bytes)])).await;
+        assert_eq!(response, Value::Null, "the node accepts the block");
+    }
+
+    /// Sends `transaction` to the node and has it mined in the next block.
+    async fn mine(&self, transaction: &Transaction) -> Block {
+        let id = self.call("sendrawtransaction", encode(transaction)).await;
+        assert_eq!(id, json!(transaction.txid().to_string()));
+        self.call("generate", json!([1])).await;
+        let block = self.blocks().await.pop().expect("there is a block");
+        assert_eq!(block.transactions.len(), 2, "the transaction is mined");
+        assert_eq!(json!(block.transactions[1].hash().to_string()), id);
+        block
+    }
+
+    /// Returns why the node refuses `transaction`.
+    async fn refusal(&self, transaction: &Transaction) -> String {
+        self.rpc
+            .json_result_from_call::<Value>("sendrawtransaction", encode(transaction).to_string())
+            .await
+            .expect_err("the node refuses the transaction")
+            .to_string()
     }
 
     /// Returns every block after genesis.

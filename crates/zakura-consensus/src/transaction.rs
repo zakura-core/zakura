@@ -620,13 +620,31 @@ where
             check::disabled_add_to_orchard_pool(&tx, req.height(), &network)?;
             // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
             check::disabled_add_to_sapling_pool(&tx, req.height(), &network)?;
-            // [Regtest only]: no Orchard Actions from the activation of post-quantum recovery.
+            // Orchard closes at the configured recovery height, even if NU9 activates later.
             check::no_orchard_actions_after_recovery_activation(&tx, req.height(), &network)?;
 
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
+            if tx.contains_recovery_bundles() {
+                if nu != NetworkUpgrade::Nu9 {
+                    return Err(TransactionError::WrongConsensusBranchId);
+                }
+                // Refuse a payment before recovery activates here, ahead of the state lookups
+                // and the proofs.
+                if !network.recovery_active(req.height()) {
+                    return Err(TransactionError::RecoveryNotActive);
+                }
+            }
             zip248::check_bundles_and_deltas(&tx, nu)?;
+            if network.recovery_active(req.height()) {
+                if tx.has_standard_sapling_bundle() {
+                    return Err(TransactionError::SaplingAfterRecoveryActivation);
+                }
+                if tx.has_standard_ironwood_bundle() {
+                    return Err(TransactionError::IronwoodAfterRecoveryActivation);
+                }
+            }
 
             // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
             //
@@ -680,7 +698,7 @@ where
             let spent_outputs = Arc::new(spent_outputs);
             let spent_pq_outputs = Arc::new(spent_pq_outputs);
 
-            let (block_utxos, mempool_prechecks) = if let Some(unmined_tx) = req.mempool_transaction() {
+            let (block_utxos, mempool_prechecks, context) = if let Some(unmined_tx) = req.mempool_transaction() {
                 Self::check_maturity_height(&network, &req, &spent_utxos)?;
 
                 // Share the spent outputs with the sighash cache. Only block requests
@@ -708,15 +726,41 @@ where
                         unmined_tx,
                     ))
                     .await?;
-                assert!(
-                    response == zs::Response::ValidBestChainTipNullifiersAndAnchors,
-                    "unexpected response to CheckBestChainTipNullifiersAndAnchors request"
-                );
-                (None, Some(prechecks))
+                let root = match response {
+                    zs::Response::ValidBestChainTipNullifiersAndAnchors => None,
+                    zs::Response::SaplingWithdrawalRoot(root) => Some(root),
+                    _ => unreachable!("unexpected response to CheckBestChainTipNullifiersAndAnchors"),
+                };
+                (None, Some(prechecks), RecoveryContext::Mempool { replayed_root: root })
             } else {
-                (Some(spent_utxos), None)
+                (Some(spent_utxos), None, RecoveryContext::Block)
             };
 
+            // Recovery has no transparent inputs or legacy authorizations.
+            if tx.contains_recovery_bundles() {
+                let payment = tx.clone();
+                let pin = network.recovery_trees().sapling;
+                run_transaction_work(true, move || verify_recovery(&payment, pin, context)).await?;
+                return Ok(match req {
+                    Request::Block { .. } => Response::Block {
+                        tx_id,
+                        miner_fee: Some(miner_fee_for_transaction(
+                            tx.as_ref(), &block_utxos.expect("block requests retain spent UTXOs"),
+                        )?),
+                        sigops: 0,
+                    },
+                    Request::Mempool { transaction, .. } => {
+                        let (fee, sigops, p2sh_sigops) =
+                            mempool_prechecks.expect("mempool requests run prechecks");
+                        Response::Mempool {
+                            transaction: VerifiedUnminedTx::new(
+                                transaction, fee, sigops, p2sh_sigops, spent_outputs,
+                            )?,
+                            spent_mempool_outpoints,
+                        }
+                    }
+                });
+            }
             let cached_ffi_transaction = {
                 let tx = tx.clone();
                 let network = network.clone();
@@ -1895,8 +1939,8 @@ fn miner_fee_for_transaction(
     tx: &Transaction,
     spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
 ) -> Result<Amount<NonNegative>, TransactionError> {
-    if let Some(fields) = tx.v7_fields() {
-        return (-fields.value_deltas.fee)
+    if let Some(fee) = tx.v7_fee_delta() {
+        return (-fee)
             .constrain()
             .map_err(|_| TransactionError::IncorrectFee);
     }
@@ -1937,6 +1981,39 @@ fn prepare_mempool_prechecks(
     transaction::zip317::mempool_checks(unpaid_actions, fee, unmined_tx.size())?;
 
     Ok((fee, sigops, p2sh_sigops))
+}
+
+/// Only a mempool request has already checked the best chain. A block may extend a different fork.
+enum RecoveryContext {
+    Block,
+    Mempool { replayed_root: Option<[u8; 32]> },
+}
+
+/// Verify recovery proofs on the transaction worker. Only an unpinned block
+/// withdrawal must wait for the block's actual parent to select its root.
+fn verify_recovery(
+    tx: &Transaction,
+    pin: Option<zakura_chain::parameters::RecoveryRoot>,
+    context: RecoveryContext,
+) -> Result<(), TransactionError> {
+    let recovery = tx
+        .checked_recovery()
+        .map_err(|_| TransactionError::InvalidRecoveryPayment)?
+        .ok_or(TransactionError::InvalidRecoveryPayment)?;
+    let sapling_root = match (recovery.kind(), pin, context) {
+        (transaction::v7::RecoveryKind::SaplingWithdrawal(_), None, context) => match context {
+            RecoveryContext::Block => return Ok(()),
+            RecoveryContext::Mempool { replayed_root } => Some(replayed_root.ok_or_else(|| {
+                TransactionError::StateUnavailable("missing Sapling withdrawal root".into())
+            })?),
+        },
+        _ => pin.and_then(|tree| tree.root),
+    };
+    recovery
+        .verify(sapling_root)
+        .map_err(TransactionError::RecoveryVerifierUnavailable)?
+        .then_some(())
+        .ok_or(TransactionError::InvalidRecoveryPayment)
 }
 
 /// Runs PQ work on Rayon and keeps transactions without PQ inputs on the calling thread.

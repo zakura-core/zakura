@@ -35,6 +35,7 @@ use super::{
     rollback::{coinbase_tx, config_at, ironwood_v6_tx},
 };
 use crate::{
+    error::ValidateContextError,
     request::SemanticallyVerifiedBlock,
     service::{
         finalized_state::{FinalizedState, StoredRecoveryTree, ZakuraDb},
@@ -50,12 +51,14 @@ use crate::{
 static NOTE: LazyLock<Arc<Transaction>> = LazyLock::new(|| ironwood_v6_tx(Height(0)).0);
 
 /// Returns a child of `parent` with one Orchard and one Ironwood note for each of `notes`, which must be
-/// unique in a chain. The state does not check that Orchard notes are still allowed.
+/// unique in a chain, followed by `transactions`. The state does not check that Orchard notes are
+/// still allowed.
 fn child(
     network: &Network,
     parent: &Arc<Block>,
     history_tree: &HistoryTree,
     notes: &[u8],
+    transactions: &[Arc<Transaction>],
 ) -> Arc<Block> {
     let height = Height(parent.coinbase_height().expect("the block has a height").0 + 1);
     let address = Address::from_script_hash(network.kind(), [0; 20]);
@@ -94,9 +97,38 @@ fn child(
             *orchard_shielded_data = Some(Box::new(orchard_data));
             transaction
         }))
+        .chain(transactions.iter().cloned())
         .collect();
 
     child_block_with_history_commitment(parent, transactions, network, history_tree)
+}
+
+/// Returns a transaction that moves `zatoshis` from the Orchard pool into the Ironwood pool and
+/// creates the note `number` in each, which must be unique in a chain. The state does not check
+/// that Orchard notes are still allowed.
+pub(super) fn ironwood_deposit(number: u8, zatoshis: i64) -> Arc<Transaction> {
+    let mut transaction = NOTE.clone();
+    let Transaction::V6 {
+        orchard_shielded_data,
+        ironwood_shielded_data: Some(data),
+        ..
+    } = Arc::make_mut(&mut transaction)
+    else {
+        unreachable!("the helper returns a transaction with an Ironwood note");
+    };
+    data.shared_anchor = ironwood::tree::NoteCommitmentTree::default().root();
+    let mut action = data.actions.first().clone();
+    action.action.cm_x = u64::from(number).into();
+    action.action.nullifier = ironwood_nullifier(number);
+    data.actions = at_least_one![action.clone()];
+    // A positive balance takes value out of a pool, and a negative one puts it in.
+    let mut orchard_data = data.clone();
+    action.action.nullifier = orchard_nullifier(number);
+    orchard_data.actions = at_least_one![action];
+    orchard_data.value_balance = Amount::try_from(zatoshis).expect("the value is an amount");
+    data.value_balance = Amount::try_from(-zatoshis).expect("the value is an amount");
+    *orchard_shielded_data = Some(Box::new(orchard_data));
+    transaction
 }
 
 /// The nullifier of the Ironwood note that [`child`] spends to make the note `number`.
@@ -169,12 +201,25 @@ impl Forks {
     pub(super) fn reopen(&mut self, config: &Config) {
         let network = self.state.network();
         // Close the database before opening it again.
-        self.state = open(&Config::ephemeral(), &network);
+        self.state = open(&with_recovery_trees(Config::ephemeral()), &network);
         self.state = open(config, &network);
     }
 
     /// Commits a child of `parent` with these notes to the non-finalized state.
     pub(super) fn extend(&mut self, parent: &Arc<Block>, notes: &[u8]) -> Arc<Block> {
+        self.try_extend(parent, notes, &[])
+            .expect("the block extends a chain")
+    }
+
+    /// Commits a child of `parent` with these notes and these other transactions to the
+    /// non-finalized state, the way the node commits a block that the verifiers accepted. Returns
+    /// the error if the state refuses the block.
+    pub(super) fn try_extend(
+        &mut self,
+        parent: &Arc<Block>,
+        notes: &[u8],
+        transactions: &[Arc<Transaction>],
+    ) -> Result<Arc<Block>, ValidateContextError> {
         let network = self.state.network();
         let is_first = parent.hash() == self.state.db.finalized_tip_hash();
         let history_tree = if is_first {
@@ -185,17 +230,16 @@ impl Forks {
                 .find_map(|chain| chain.history_tree(parent.hash().into()))
                 .expect("a chain has the parent")
         };
-        let block = child(&network, parent, &history_tree, notes);
+        let block = child(&network, parent, &history_tree, notes, transactions);
         let prepared = SemanticallyVerifiedBlock::from(block.clone());
         if is_first {
             self.non_finalized
                 .commit_new_chain(prepared, &self.state.db)
         } else {
             self.non_finalized.commit_block(prepared, &self.state.db)
-        }
-        .expect("the block extends a chain");
+        }?;
         self.extended.push(block.clone());
-        block
+        Ok(block)
     }
 
     /// Grows two chains that share their first two blocks. The second one becomes the best chain.

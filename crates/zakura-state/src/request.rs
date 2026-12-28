@@ -1778,7 +1778,9 @@ pub enum Request {
 
     /// Contextually validates anchors and nullifiers of a transaction on the best chain
     ///
-    /// Returns [`Response::ValidBestChainTipNullifiersAndAnchors`]
+    /// Returns [`Response::SaplingWithdrawalRoot`] for an unpinned Sapling withdrawal
+    /// or [`Response::ValidBestChainTipNullifiersAndAnchors`] otherwise.
+    /// The caller still verifies the proofs.
     CheckBestChainTipNullifiersAndAnchors(UnminedTx),
 
     /// Checks the expected work, body commitment, parent history, and selected tip.
@@ -2440,7 +2442,9 @@ pub enum ReadRequest {
 
     /// Contextually validates anchors and nullifiers of a transaction on the best chain
     ///
-    /// Returns [`ReadResponse::ValidBestChainTipNullifiersAndAnchors`].
+    /// Returns [`ReadResponse::SaplingWithdrawalRoot`] for an unpinned Sapling withdrawal
+    /// or [`ReadResponse::ValidBestChainTipNullifiersAndAnchors`] otherwise.
+    /// The caller still verifies the proofs.
     CheckBestChainTipNullifiersAndAnchors(UnminedTx),
 
     /// Checks that a recovery proof could spend its notes in the next block of the best chain: its

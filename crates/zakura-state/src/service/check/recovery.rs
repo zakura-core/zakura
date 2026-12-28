@@ -4,7 +4,7 @@
 //! checks here are the part that depends on the chain: that the root is one that the proof can use,
 //! and that the notes are unspent. A tree without notes has no root, so no anchor matches it.
 //!
-//! No transaction can carry a recovery proof yet, so no block or transaction verifier calls this.
+//! Mempool and block validation check recovery envelopes against their selected parent.
 
 use std::{collections::HashSet, hash::Hash, sync::Arc};
 
@@ -14,6 +14,7 @@ use zakura_chain::{
     recovery_tree::{Ironwood, Node, Orchard, Sapling},
     sapling,
     shielded_pool::ShieldedPool,
+    transaction::v7::{Recovery, RecoveryKind},
 };
 
 use crate::{
@@ -84,6 +85,16 @@ pub(crate) fn recovery_spend(
     chain: Option<&Arc<Chain>>,
     spend: &RecoverySpend,
 ) -> Result<(), RecoverySpendError> {
+    checked_spend(db, chain, spend).map(|_| ())
+}
+
+/// Return the independently frozen root for Sapling withdrawals. Check the
+/// captured parent after the last read, including when a note was spent.
+fn checked_spend(
+    db: &ZakuraDb,
+    chain: Option<&Arc<Chain>>,
+    spend: &RecoverySpend,
+) -> Result<Option<[u8; 32]>, RecoverySpendError> {
     let activation = db.network().recovery_activation_height();
     let (Some(tip), Some(activation)) = (tip_height(chain, db), activation) else {
         return Err(RecoverySpendError::NotActive);
@@ -113,12 +124,13 @@ fn check_anchor_and_notes(
     spend: &RecoverySpend,
     tip: Height,
     activation: Height,
-) -> Result<(), RecoverySpendError> {
+) -> Result<Option<[u8; 32]>, RecoverySpendError> {
     match spend {
         RecoverySpend::Sapling { anchor, nullifiers } => {
-            sapling_anchor(db, anchor)?;
+            let root = sapling_anchor(db, chain, tip, anchor)?;
             no_repeated_nullifiers(nullifiers)?;
             nullifier::sapling_notes_are_unspent(db, chain, nullifiers)?;
+            return Ok(Some(root));
         }
         RecoverySpend::Orchard { anchor, nullifiers } => {
             orchard_anchor(db, chain, tip, anchor)?;
@@ -132,21 +144,23 @@ fn check_anchor_and_notes(
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
-/// Checks that `anchor` is the final root of the Sapling recovery tree, which is hardcoded.
-fn sapling_anchor(db: &ZakuraDb, anchor: &Node<Sapling>) -> Result<(), RecoverySpendError> {
+/// Checks that `anchor` is the pinned or replayed final root of the Sapling recovery tree.
+fn sapling_anchor(
+    db: &ZakuraDb,
+    chain: Option<&Arc<Chain>>,
+    tip: Height,
+    anchor: &Node<Sapling>,
+) -> Result<[u8; 32], RecoverySpendError> {
     let pool = ShieldedPool::Sapling;
 
-    // The block of the root is final, so it comes before the next block.
-    let end = db
-        .sapling_recovery_root()
+    let end = crate::service::read::recovery_tree::final_sapling_root(chain, db, tip)
         .ok_or(RecoverySpendError::TreeUnavailable { pool })?;
-    if end.root != Some(anchor.to_bytes()) {
-        return Err(RecoverySpendError::UnknownAnchor { pool });
-    }
-    Ok(())
+    end.root
+        .filter(|root| *root == anchor.to_bytes())
+        .ok_or(RecoverySpendError::UnknownAnchor { pool })
 }
 
 /// Checks that `anchor` is the root of the Orchard recovery tree at the end of the block before
@@ -175,7 +189,7 @@ fn orchard_anchor(
 }
 
 /// Checks that `anchor` is the root of the Ironwood recovery tree at the end of the block preceding
-/// `activation`, or of a later block of the best chain.
+/// `activation`, or of a later block of the selected chain.
 fn ironwood_anchor(
     db: &ZakuraDb,
     chain: Option<&Arc<Chain>>,
@@ -243,4 +257,87 @@ fn no_repeated_nullifiers<N: Eq + Hash>(nullifiers: &[N]) -> Result<(), Recovery
         .all(|nullifier| seen.insert(nullifier))
         .then_some(())
         .ok_or(RecoverySpendError::RepeatedNullifier)
+}
+
+/// Check a block transaction against its actual parent. Without a pin the block
+/// verifier could not know which fork's Sapling root to use until now.
+pub(crate) fn transaction(
+    db: &ZakuraDb,
+    chain: Option<&Arc<Chain>>,
+    tx: &zakura_chain::transaction::Transaction,
+) -> Result<(), RecoverySpendError> {
+    if let Some((withdrawal, root)) = transaction_context(db, chain, tx)? {
+        if !withdrawal
+            .verify(Some(root))
+            .map_err(RecoverySpendError::VerifierUnavailable)?
+        {
+            return Err(RecoverySpendError::InvalidPayment);
+        }
+    }
+    Ok(())
+}
+
+/// Check anchors and unspent notes without doing proof verification on a read worker.
+/// Return an unpinned withdrawal and its independently replayed root for the caller to verify.
+/// The transaction verifier already has the public inputs for every other proof.
+pub(crate) fn transaction_context<'a>(
+    db: &ZakuraDb,
+    chain: Option<&Arc<Chain>>,
+    tx: &'a zakura_chain::transaction::Transaction,
+) -> Result<Option<(Recovery<'a>, [u8; 32])>, RecoverySpendError> {
+    let Some(r) = tx
+        .checked_recovery()
+        .map_err(|_| RecoverySpendError::InvalidPayment)?
+    else {
+        return Ok(None);
+    };
+    let chain = chain.filter(|c| !c.is_empty());
+    // The selected parent can change after mempool verification, including across NU9.
+    let next = tip_height(chain, db).and_then(|tip| tip.next().ok());
+    if !next.is_some_and(|height| db.network().recovery_active(height)) {
+        return Err(RecoverySpendError::NotActive);
+    }
+    let ironwood = match r.kind() {
+        RecoveryKind::SaplingWithdrawal(withdrawal) => {
+            let root = checked_spend(
+                db,
+                chain,
+                &RecoverySpend::Sapling {
+                    anchor: Node::from_bytes(withdrawal.anchor()),
+                    nullifiers: tx.sapling_nullifiers().copied().collect(),
+                },
+            )?;
+
+            if db.network().recovery_trees().sapling.is_some() {
+                return Ok(None);
+            }
+            let root = root.ok_or(RecoverySpendError::TreeUnavailable {
+                pool: ShieldedPool::Sapling,
+            })?;
+            return Ok(Some((r, root)));
+        }
+        RecoveryKind::KeySwitch { ironwood, orchard } => {
+            if let Some(orchard) = orchard {
+                recovery_spend(
+                    db,
+                    chain,
+                    &RecoverySpend::Orchard {
+                        anchor: Node::from_bytes(orchard.anchor()),
+                        nullifiers: tx.orchard_nullifiers().copied().collect(),
+                    },
+                )?;
+            }
+            ironwood
+        }
+        RecoveryKind::BonsaiPayment(ironwood) => ironwood,
+    };
+    recovery_spend(
+        db,
+        chain,
+        &RecoverySpend::Ironwood {
+            anchor: Node::from_bytes(ironwood.anchor()),
+            nullifiers: tx.ironwood_nullifiers().copied().collect(),
+        },
+    )?;
+    Ok(None)
 }

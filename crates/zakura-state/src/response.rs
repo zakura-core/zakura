@@ -152,6 +152,11 @@ pub enum Response {
     /// Does not check transparent UTXO inputs
     ValidBestChainTipNullifiersAndAnchors,
 
+    /// Response to [`Request::CheckBestChainTipNullifiersAndAnchors`] for an unpinned
+    /// Sapling withdrawal. The anchor and nullifiers passed. The transaction worker
+    /// must verify the proof against this root from the same best-chain snapshot.
+    SaplingWithdrawalRoot([u8; 32]),
+
     /// Response to [`Request::CheckPreparedMinedRelayEligibility`].
     PreparedMinedRelayEligibility(PreparedMinedRelayEligibility),
 
@@ -792,6 +797,11 @@ pub enum ReadResponse {
     /// Does not check transparent UTXO inputs
     ValidBestChainTipNullifiersAndAnchors,
 
+    /// Response to [`ReadRequest::CheckBestChainTipNullifiersAndAnchors`] for an unpinned
+    /// Sapling withdrawal. The anchor and nullifiers passed. The transaction worker
+    /// must verify the proof against this root from the same best-chain snapshot.
+    SaplingWithdrawalRoot([u8; 32]),
+
     /// Response to [`ReadRequest::CheckRecoverySpend`].
     ValidRecoverySpend,
 
@@ -920,6 +930,7 @@ impl TryFrom<ReadResponse> for Response {
             ReadResponse::BlockHeaders(headers) => Ok(Response::BlockHeaders(headers)),
 
             ReadResponse::ValidBestChainTipNullifiersAndAnchors => Ok(Response::ValidBestChainTipNullifiersAndAnchors),
+            ReadResponse::SaplingWithdrawalRoot(root) => Ok(Response::SaplingWithdrawalRoot(root)),
             ReadResponse::PreparedMinedRelayEligibility(eligibility) => {
                 Ok(Response::PreparedMinedRelayEligibility(eligibility))
             }

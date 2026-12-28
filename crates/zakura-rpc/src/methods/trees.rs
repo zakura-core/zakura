@@ -144,9 +144,9 @@ pub struct GetRecoveryTreestateResponse {
     #[getset(get_copy = "pub")]
     height: Height,
 
-    /// The final root and size of the Sapling tree, from its last block on, once that block is final and
-    /// if the node has values that it can use. There is no frontier, because nodes do not store this
-    /// tree.
+    /// The Sapling root and size from the tree's last block on, without a frontier. A pinned root
+    /// requires a finalized block. Without a pin, the node replays the selected chain, so a reorg
+    /// can change the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[getset(get = "pub")]
     sapling: Option<RecoveryTreestate>,

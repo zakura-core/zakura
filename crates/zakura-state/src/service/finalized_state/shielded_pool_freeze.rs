@@ -61,11 +61,11 @@ pub enum StoredChainFreezeError {
     },
 
     /// The check needs a finalized block whose transactions pruning deleted, and the state has
-    /// no shielded transaction counts for it.
+    /// no counts that cover all permitted bundle types.
     #[error(
         "the shielded pool freeze check must read the finalized block at height {}, but this \
          pruned state only keeps the transactions of the blocks from height {}, and has no \
-         shielded transaction counts for it. Delete the state cache directory, and let Zakura \
+         counts covering all permitted bundle types. Delete the state cache directory, and let Zakura \
          sync again",
         from.0,
         lowest_retained.0
@@ -261,9 +261,8 @@ impl ReadStateService {
     /// Below the lowest height whose transactions a pruned state keeps, the check reads each
     /// block's stored count of transactions in each pool instead. The counts cover a pool's
     /// standard bundle only, while [`Transaction::uses_shielded_pool`] also covers its recovery
-    /// bundle. The two agree on every stored block, because no network activates recovery
-    /// bundles. Activating them needs a count that includes them, or this check misses a
-    /// withdrawal from a frozen pool in a pruned block.
+    /// bundle. If recovery was active the counts cannot rule out a frozen spend.
+    /// Require an archive for that part of the check.
     ///
     /// # Errors
     ///
@@ -371,6 +370,12 @@ fn check_finalized_blocks(
         let retained_from = first.max(lowest_retained);
         for height in first.0..retained_from.0.min(tip_height.0.saturating_add(1)) {
             let height = Height(height);
+            if db.network().recovery_active(height) {
+                return Err(StoredChainFreezeError::PrunedBlocks {
+                    from: height,
+                    lowest_retained,
+                });
+            }
             let counts =
                 db.commitment_roots(height)
                     .ok_or(StoredChainFreezeError::PrunedBlocks {

@@ -277,6 +277,15 @@ const SAPLING_FREEZE: Height = Height(17);
 
 /// Returns a Regtest network with [`all_pools_activation_heights`].
 pub(super) fn network_with(activation: Option<Height>, trees: HardcodedRecoveryTrees) -> Network {
+    network_with_nu9(activation, trees, None)
+}
+
+/// Schedule NU9 independently of the recovery tree cutoff for payment checks.
+pub(super) fn network_with_nu9(
+    activation: Option<Height>,
+    trees: HardcodedRecoveryTrees,
+    nu9: Option<Height>,
+) -> Network {
     // A network that activates Canopy after genesis must have a checkpoint before it. These tests
     // commit blocks without the verifiers that would use it.
     let checkpoints = ConfiguredCheckpoints::HeightsAndHashes(vec![
@@ -287,7 +296,12 @@ pub(super) fn network_with(activation: Option<Height>, trees: HardcodedRecoveryT
         (Height(5), block::Hash([5; 32])),
     ]);
     let mut parameters = testnet::Parameters::new_regtest(RegtestParameters {
-        activation_heights: all_pools_activation_heights(),
+        activation_heights: ConfiguredActivationHeights {
+            nu9: nu9.map(|height| height.0),
+            ..all_pools_activation_heights()
+        },
+        // The synthetic funding blocks do not follow the issuance schedule.
+        initial_nsm_value_balance: nu9.map(|_| zakura_chain::amount::Amount::zero()),
         checkpoints: Some(checkpoints),
         ..Default::default()
     })

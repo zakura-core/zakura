@@ -111,9 +111,16 @@ pub struct HistoricalTreeUnavailable {
 }
 
 /// Why the state rejected a recovery spend or could not check it.
-#[derive(Clone, Debug, Error, PartialEq)]
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RecoverySpendError {
+    /// The node could not prepare a verification key.
+    #[error("recovery verifier unavailable: {0}")]
+    VerifierUnavailable(String),
+
+    /// The payment is malformed or its proof is invalid.
+    #[error("invalid recovery payment")]
+    InvalidPayment,
     /// Finalization overtook the chain used for this check. Retry with a fresh chain.
     #[error("the chain changed while checking the recovery spend")]
     ChainChanged,
@@ -126,7 +133,7 @@ pub enum RecoverySpendError {
     /// This node can't check the proof, which can be valid. It lacks a root that the proof could
     /// refer to.
     ///
-    /// The final Sapling root is hardcoded. This node has none, has not finalized its block, or
+    /// The node could not replay the Sapling tree, has not finalized a pinned root, or
     /// found that it is wrong. For the other pools, the node does not build the recovery trees, is
     /// still building this one, could not continue it, or started it after the first valid anchor.
     #[error("this node does not have every {pool} recovery root that a proof can use")]
@@ -156,8 +163,11 @@ impl RecoverySpendError {
     /// A changed chain or missing tree leaves the spend undecided.
     pub fn is_rejection(&self) -> bool {
         match self {
-            Self::ChainChanged | Self::TreeUnavailable { .. } => false,
-            Self::NotActive
+            Self::VerifierUnavailable(_) | Self::ChainChanged | Self::TreeUnavailable { .. } => {
+                false
+            }
+            Self::InvalidPayment
+            | Self::NotActive
             | Self::UnknownAnchor { .. }
             | Self::RepeatedNullifier
             | Self::AlreadySpent(_) => true,
@@ -221,6 +231,15 @@ pub enum HistoricalSubtreeUnavailableReason {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StateInitError {
+    /// The node cannot check recovery payments until the tree covers the finalized chain.
+    #[error("cannot catch up the {pool} recovery tree: {source}. Check the recovery parameters and restore any missing blocks from an archive before restarting")]
+    RecoveryTree {
+        /// Pool whose tree could not be restored.
+        pool: ShieldedPool,
+        /// Failed read, tree update or database write.
+        source: BoxError,
+    },
+
     /// Disk block decoding or retention exhausted its admission pool.
     #[error("disk block admission failed: {0}")]
     BlockAdmission(#[from] zakura_node_services::block_memory::AdmissionFailure),
@@ -791,6 +810,15 @@ pub enum PreciousError {
 #[non_exhaustive]
 #[allow(missing_docs)]
 pub enum ValidateContextError {
+    /// A recovery payment of the block is invalid on the block's parent chain.
+    #[error("invalid recovery spend on the parent chain: {0}")]
+    InvalidRecoverySpend(Box<RecoverySpendError>),
+
+    /// The node can't decide yet whether a recovery payment of the block is valid, for example
+    /// because it lacks a recovery tree. The block may be valid, so the node retries it.
+    #[error("can't check a recovery spend on the parent chain yet: {0}")]
+    UndecidedRecoverySpend(Box<RecoverySpendError>),
+
     #[error(transparent)]
     MissingSproutTipTree(#[from] MissingSproutTipTree),
 
@@ -1132,7 +1160,9 @@ impl ValidateContextError {
 
         let consensus = |rule| BodyVerificationClass::ConsensusInvalid(BodyRuleId::new(rule));
         match self {
-            Self::MissingSproutTipTree(_) | Self::NotReadyToBeCommitted => {
+            Self::MissingSproutTipTree(_)
+            | Self::NotReadyToBeCommitted
+            | Self::UndecidedRecoverySpend(_) => {
                 BodyVerificationClass::Retryable(TransientBodyFailureKind::MissingContext)
             }
             Self::BlockPreviouslyInvalidated { .. }
@@ -1246,6 +1276,7 @@ impl ValidateContextError {
             Self::UnknownSproutAnchor { .. } => consensus("context.unknown_sprout_anchor"),
             Self::UnknownSaplingAnchor { .. } => consensus("context.unknown_sapling_anchor"),
             Self::UnknownOrchardAnchor { .. } => consensus("context.unknown_orchard_anchor"),
+            Self::InvalidRecoverySpend(_) => consensus("context.invalid_recovery_spend"),
             Self::UnknownIronwoodAnchor { .. } => consensus("context.unknown_ironwood_anchor"),
         }
     }
@@ -1277,6 +1308,7 @@ impl ValidateContextError {
             | ValidateContextError::UnknownSproutAnchor { .. }
             | ValidateContextError::UnknownSaplingAnchor { .. }
             | ValidateContextError::UnknownOrchardAnchor { .. }
+            | ValidateContextError::InvalidRecoverySpend(_)
             | ValidateContextError::UnknownIronwoodAnchor { .. } => 100,
 
             // Residual arithmetic failures in our own value summation, not
@@ -1299,6 +1331,7 @@ impl ValidateContextError {
             | ValidateContextError::MissingSproutTipTree(_)
             | ValidateContextError::BlockPreviouslyInvalidated { .. }
             | ValidateContextError::NotReadyToBeCommitted
+            | ValidateContextError::UndecidedRecoverySpend(_)
             | ValidateContextError::InvalidAncestorBlock(_)
             | ValidateContextError::AncestorBodyRejected(_)
             | ValidateContextError::VctSuppliedRootUnavailable { .. }

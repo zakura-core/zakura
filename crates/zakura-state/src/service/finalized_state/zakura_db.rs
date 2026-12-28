@@ -171,6 +171,10 @@ pub struct ZakuraDb {
     /// The pools whose recovery tree can't follow the chain, until the node restarts.
     stopped_recovery_trees: Arc<Mutex<BTreeSet<ShieldedPool>>>,
 
+    /// The last replayed Sapling tree, keyed by the hash of its closing block.
+    pub(in crate::service) replayed_sapling:
+        Arc<Mutex<Option<zakura_chain::parameters::RecoveryRoot>>>,
+
     /// Log each kind of Sapling root failure once across all readers of this database.
     logged_sapling_errors: Arc<Mutex<HashSet<Discriminant<HardcodedRecoveryTreeError>>>>,
 }
@@ -297,6 +301,7 @@ impl ZakuraDb {
             db: disk_db,
             static_files: Arc::new(static_files),
             stopped_recovery_trees: Arc::default(),
+            replayed_sapling: Arc::default(),
             logged_sapling_errors: Arc::default(),
         };
 

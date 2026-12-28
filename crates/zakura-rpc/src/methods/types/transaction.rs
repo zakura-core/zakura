@@ -187,14 +187,17 @@ impl MinerRewardAddress {
                 let fallback = || Self::transparent(net, height, *transparent, *pq_transparent);
                 // Orchard receivers are payable through Ironwood after NU6.3.
                 // Earlier templates, miners whose Ironwood rewards are disabled, and
-                // templates from an Ironwood freeze height use the next receiver, if present.
+                // templates from an Ironwood freeze height or the activation of recovery use
+                // the next receiver, if present.
                 let ironwood_frozen_from = miner_params
                     .shielded_pool_freezes()
                     .get(ShieldedPool::Ironwood)
                     .map(|freeze| freeze.height)
                     .filter(|freeze_height| height >= *freeze_height);
+                let recovery_active = net.recovery_active(height);
                 let reward_address = if miner_params.ironwood_rewards()
                     && ironwood_frozen_from.is_none()
+                    && !recovery_active
                     && NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu6_3
                 {
                     orchard.map(Self::Ironwood).or_else(fallback)
@@ -213,6 +216,13 @@ impl MinerRewardAddress {
                              a unified address with a transparent receiver",
                             freeze_height.0, height.0
                         )
+                        } else if recovery_active && orchard.is_some() {
+                            format!(
+                                "recovery is active, so a coinbase can't pay the Ironwood pool, \
+                             and the miner address has no transparent receiver the coinbase at \
+                             height {} can pay. Use a unified address with a transparent receiver",
+                                height.0
+                            )
                         } else if pq_transparent.is_some() {
                             format!(
                                 "Miner address has no receiver the coinbase at height {} can pay: \
@@ -256,7 +266,7 @@ impl MinerRewardAddress {
 
 impl MinerAddress {
     /// Returns whether the coinbase at `height` can pay this address through a transparent
-    /// receiver, which it pays when the Ironwood pool is frozen.
+    /// receiver, which it pays when the Ironwood pool is frozen or recovery is active.
     pub fn has_transparent_coinbase_receiver_at(&self, net: &Network, height: Height) -> bool {
         match self {
             MinerAddress::Transparent(_) => true,

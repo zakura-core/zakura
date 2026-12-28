@@ -2051,6 +2051,55 @@ fn recovery_activation_height_requires_a_private_network() {
     );
 }
 
+/// Once recovery is active under NU9, every ordinary shielded transaction is closed and a
+/// recovery payment takes no transparent input. A private Testnet that can reach that point
+/// must let coinbase outputs be spent to transparent outputs, or its mining rewards could
+/// never be spent.
+#[test]
+fn recovery_under_nu9_needs_unshielded_coinbase_spends() {
+    let _init_guard = zakura_test::init();
+
+    let testnet = |settings: &str| {
+        toml::from_str::<Config>(&format!(
+            "initial_testnet_peers = []\n[network]\nnetwork_name = 'Other'\n\
+             network_magic = [110, 117, 57, 1]\ncheckpoints = true\n\
+             recovery_activation_height = 9\n{settings}"
+        ))
+    };
+    let nu9 = "inherit_activation_heights = true\nactivation_heights = { NU9 = 9000000 }\n";
+
+    for coinbase in ["", "allow_unshielded_coinbase_spends = false\n"] {
+        let error = testnet(&format!("{nu9}{coinbase}"))
+            .expect_err("coinbase outputs would have no output left to pay");
+        assert!(
+            error
+                .to_string()
+                .contains("needs allow_unshielded_coinbase_spends = true"),
+            "{error}"
+        );
+    }
+
+    let allowed = testnet(&format!("{nu9}allow_unshielded_coinbase_spends = true\n"))
+        .expect("transparent coinbase spends keep mining rewards spendable");
+    assert!(allowed.network.recovery_can_activate());
+    assert!(allowed.network.should_allow_unshielded_coinbase_spends());
+    let reloaded: Config = toml::from_str(&toml::to_string(&allowed).unwrap()).unwrap();
+    assert_eq!(reloaded.network, allowed.network);
+
+    // Without NU9 the height only closes Orchard. Sapling and Ironwood still take coinbase.
+    let orchard_only = testnet("").expect("ordinary shielded outputs stay open");
+    assert!(!orchard_only.network.recovery_can_activate());
+
+    // Regtest always allows transparent coinbase spends.
+    let regtest: Config = toml::from_str(
+        "[network]\nregtest = true\n[network.params]\nrecovery_activation_height = 9\n\
+         activation_heights = { NU9 = 5 }",
+    )
+    .expect("Regtest accepts recovery under NU9");
+    assert!(regtest.network.recovery_can_activate());
+    assert!(regtest.network.should_allow_unshielded_coinbase_spends());
+}
+
 /// The hardcoded recovery trees are part of the source, so no config can set them.
 #[test]
 fn no_config_sets_the_recovery_trees() {

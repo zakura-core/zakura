@@ -266,6 +266,8 @@ zcash_protocol = { workspace = true }
 # Encodes the Orchard and post-quantum miner address of the PQ coinbase acceptance test.
 zcash_address = { workspace = true }
 orchard = { workspace = true }
+# The Regtest wallet signs Bonsai payments with the same signer as Common's tests.
+bonsai-reference = { package = "zpq-blake2-144", version = "=0.1.0-alpha.1", default-features = false, features = ["sign"] }
 sapling-crypto = { workspace = true }
 incrementalmerkletree = { workspace = true }
 secp256k1 = { workspace = true }

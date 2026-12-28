@@ -949,6 +949,23 @@ impl NonFinalizedState {
         cached_spends: Option<Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>>,
     ) -> Result<Arc<Chain>, ValidateContextError> {
         self.check_before_contextual_update(&mut prepared)?;
+        for tx in prepared.block.transactions() {
+            check::recovery::transaction(finalized_state, Some(&new_chain), tx.as_ref()).map_err(
+                |error| {
+                    if error.is_rejection() {
+                        ValidateContextError::InvalidRecoverySpend(Box::new(error))
+                    } else {
+                        // The node retries this block, so say why it can't be checked.
+                        tracing::warn!(
+                            %error,
+                            transaction = %tx.hash(),
+                            "can't check a recovery payment of this block yet"
+                        );
+                        ValidateContextError::UndecidedRecoverySpend(Box::new(error))
+                    }
+                },
+            )?;
+        }
 
         let transparent_spend_start = Instant::now();
         let spent_utxos = match cached_spends {

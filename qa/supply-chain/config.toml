@@ -78,9 +78,6 @@ audit-as-crates-io = false
 [policy.zakura-quic]
 audit-as-crates-io = false
 
-[policy."zakura-recovery-primitives:8.0.0-alpha.9@git:797ac95595adf0aac9353f146a2a7053f5f610c6"]
-audit-as-crates-io = false
-
 [policy.zakura-rpc]
 audit-as-crates-io = false
 
@@ -587,6 +584,11 @@ notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-versio
 version = "8.0.0-alpha.9"
 criteria = "safe-to-deploy"
 notes = "Common 8.0.0-alpha.9 release. Carries forward the existing exact-version exemption pending direct package review."
+
+[[exemptions.zakura-recovery-primitives]]
+version = "8.0.0-alpha.9"
+criteria = "safe-to-deploy"
+notes = "Common 8.0.0-alpha.9 release. The published source matches the Git revision used for recovery trees. Direct package audit pending."
 
 [[exemptions.zakura-reddsa]]
 version = "8.0.0-alpha.9"

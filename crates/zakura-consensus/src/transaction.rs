@@ -626,7 +626,7 @@ where
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
-            if tx.contains_recovery_bundles() {
+            if tx.contains_pq_shielded_bundles() {
                 if nu != NetworkUpgrade::Nu9 {
                     return Err(TransactionError::WrongConsensusBranchId);
                 }
@@ -731,16 +731,16 @@ where
                     zs::Response::SaplingWithdrawalRoot(root) => Some(root),
                     _ => unreachable!("unexpected response to CheckBestChainTipNullifiersAndAnchors"),
                 };
-                (None, Some(prechecks), RecoveryContext::Mempool { replayed_root: root })
+                (None, Some(prechecks), PqShieldedContext::Mempool { replayed_root: root })
             } else {
-                (Some(spent_utxos), None, RecoveryContext::Block)
+                (Some(spent_utxos), None, PqShieldedContext::Block)
             };
 
-            // Recovery has no transparent inputs or legacy authorizations.
-            if tx.contains_recovery_bundles() {
+            // PQ shielded operations have no transparent inputs or legacy authorizations.
+            if tx.contains_pq_shielded_bundles() {
                 let payment = tx.clone();
                 let pin = network.recovery_trees().sapling;
-                run_transaction_work(true, move || verify_recovery(&payment, pin, context)).await?;
+                run_transaction_work(true, move || verify_pq_shielded(&payment, pin, context)).await?;
                 return Ok(match req {
                     Request::Block { .. } => Response::Block {
                         tx_id,
@@ -1984,32 +1984,36 @@ fn prepare_mempool_prechecks(
 }
 
 /// Only a mempool request has already checked the best chain. A block may extend a different fork.
-enum RecoveryContext {
+enum PqShieldedContext {
     Block,
     Mempool { replayed_root: Option<[u8; 32]> },
 }
 
-/// Verify recovery proofs on the transaction worker. Only an unpinned block
+/// Verify PQ shielded proofs on the transaction worker. Only an unpinned block
 /// withdrawal must wait for the block's actual parent to select its root.
-fn verify_recovery(
+fn verify_pq_shielded(
     tx: &Transaction,
     pin: Option<zakura_chain::parameters::RecoveryRoot>,
-    context: RecoveryContext,
+    context: PqShieldedContext,
 ) -> Result<(), TransactionError> {
-    let recovery = tx
-        .checked_recovery()
+    let checked = tx
+        .checked_pq_shielded()
         .map_err(|_| TransactionError::InvalidRecoveryPayment)?
         .ok_or(TransactionError::InvalidRecoveryPayment)?;
-    let sapling_root = match (recovery.kind(), pin, context) {
-        (transaction::v7::RecoveryKind::SaplingWithdrawal(_), None, context) => match context {
-            RecoveryContext::Block => return Ok(()),
-            RecoveryContext::Mempool { replayed_root } => Some(replayed_root.ok_or_else(|| {
-                TransactionError::StateUnavailable("missing Sapling withdrawal root".into())
-            })?),
-        },
+    let sapling_root = match (checked.operation(), pin, context) {
+        (transaction::v7::PqShieldedOperation::SaplingWithdrawal(_), None, context) => {
+            match context {
+                PqShieldedContext::Block => return Ok(()),
+                PqShieldedContext::Mempool { replayed_root } => {
+                    Some(replayed_root.ok_or_else(|| {
+                        TransactionError::StateUnavailable("missing Sapling withdrawal root".into())
+                    })?)
+                }
+            }
+        }
         _ => pin.and_then(|tree| tree.root),
     };
-    recovery
+    checked
         .verify(sapling_root)
         .map_err(TransactionError::RecoveryVerifierUnavailable)?
         .then_some(())

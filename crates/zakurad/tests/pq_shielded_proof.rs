@@ -1,4 +1,4 @@
-//! Recovers Ironwood notes that a Regtest node mined, with a real recovery proof.
+//! Recovers Ironwood notes that a Regtest node mined, with a real PQ shielded proof.
 //!
 //! The wallet side uses Zakura Common, and gets everything about the chain from the RPCs of the node.
 //! The node side verifies the proof with Common, and checks the anchor and the nullifiers against the
@@ -39,8 +39,10 @@ use zcash_primitives::transaction::{
     fees::zip317::FeeRule,
     v7::{
         ironwood_joinsplit::{
-            self, Authorization, Effects, JoinSplit, KeySwitchAuthorization, Kind, OrchardSpend,
+            Authorization, Effects, JoinSplit, JoinSplitKind, KeySwitchAuthorization,
         },
+        orchard_key_switch::OrchardSpend,
+        pq_shielded::{FeeInputs, Operation},
         BundleData, Envelope, Header,
     },
     Transaction,
@@ -67,7 +69,7 @@ use zakura_chain::{
     recovery_tree::{Ironwood, IronwoodRecoveryTree, Node, RecoveryPool},
     serialization::{BytesInDisplayOrder, ZcashDeserializeInto, ZcashSerialize},
     shielded_pool::ShieldedPool,
-    transaction::{v7::RecoveryKind, Transaction as NodeTransaction},
+    transaction::{v7::PqShieldedOperation, Transaction as NodeTransaction},
 };
 use zakura_network::config::CacheDir;
 use zakura_node_services::rpc_client::RpcRequestClient;
@@ -215,7 +217,6 @@ async fn old_notes_switch_keys_and_pay() {
     let refusal = node.refusal(&damaged).await;
     assert!(refusal.contains("consensus validation"), "{refusal}");
     let mined = node.mine(&switch).await;
-    let height = Height(5);
     let refusal = node.refusal(&switch_again).await;
     assert!(
         refusal.contains("invalid recovery spend on the parent chain"),
@@ -227,23 +228,71 @@ async fn old_notes_switch_keys_and_pay() {
     let orchard = orchard.expect("Orchard is a pool");
     assert_eq!(orchard["chainValueZat"], 0, "its only note left the pool");
 
-    // The payment spends the first output of each JoinSplit. The node put them in its tree.
-    let coinbase_notes = mined.transactions[0].ironwood_note_commitments().count();
+    // The first outputs of the two switches are at positions zero and two.
+    let (root, inputs) = payment_inputs(&node, &mined, notes, [0, 2]).await;
+    let (payment, _) = tokio::task::block_in_place(|| wallet.pay::<2>(root, inputs, None));
+    node.mine(&payment).await;
+    node.stop();
+}
+
+/// Spend the new notes from an Ironwood-only switch, then spend three of the five
+/// payment outputs in a single transaction that needs both payment keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ironwood_switch_funds_five_and_mixed_payments() {
+    let net = recovery_network(Some(ACTIVATION), Some(ACTIVATION.0));
+    let wallet = Wallet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = node_config(&net, dir.path(), &wallet.address());
+    let node = RunningNode::start(&config, dir.path()).await;
+    let tip = ACTIVATION.previous().unwrap();
+    node.call("generate", json!([tip.0])).await;
+    let notes = wallet.notes(&node).await;
+    let tree = node.recovery_tree(tip).await;
+    let inputs = [
+        recovery_input(&node, &notes[1], tip).await,
+        recovery_input(&node, &notes[2], tip).await,
+    ];
+    let (switch, notes) = tokio::task::block_in_place(|| wallet.switch_keys(&tree, inputs));
+    assert!(matches!(
+        switch.pq_shielded(),
+        Some(Operation::KeySwitch { orchard: None, .. })
+    ));
+    let mined = node.mine(&switch).await;
+    let (root, inputs) = payment_inputs(&node, &mined, notes, [0, 1]).await;
+    let (five, notes) = tokio::task::block_in_place(|| wallet.pay::<5>(root, inputs, None));
+    let mined = node.mine(&five).await;
+    let (root, [first, second, third]) =
+        payment_inputs(&node, &mined, [notes[0], notes[1], notes[2]], [0, 1, 2]).await;
+    let (mixed, _) =
+        tokio::task::block_in_place(|| wallet.pay::<5>(root, [first, second], Some(third)));
+    let mined = node.mine(&mixed).await;
+    assert_eq!(mined.transactions[1].ironwood_note_commitments().count(), 7);
+    node.stop();
+}
+
+/// Resolve paths from the mined block, including any coinbase commitments.
+async fn payment_inputs<const N: usize>(
+    node: &RunningNode,
+    mined: &Block,
+    notes: [Note; N],
+    indices: [usize; N],
+) -> (RecoveryAnchor, [(Note, RecoveryPath); N]) {
+    let height = mined.coinbase_height().unwrap();
+    let offset = mined.transactions[0].ironwood_note_commitments().count();
     let mut inputs = Vec::new();
-    for (note, index) in notes.into_iter().zip([0, 2]) {
+    for (note, index) in notes.into_iter().zip(indices) {
         let new_note = WalletNote {
             note,
             height,
-            index_in_block: coinbase_notes + index,
+            index_in_block: offset + index,
         };
-        inputs.push(recovery_input(&node, &new_note, height).await);
+        inputs.push(recovery_input(node, &new_note, height).await);
     }
-    let root = node.recovery_tree(height).await.root();
-    let anchor_after = anchor(root.expect("the tree has the notes"));
-    let inputs = inputs.try_into().expect("there are two notes");
-    let payment = tokio::task::block_in_place(|| wallet.pay(anchor_after, inputs));
-    node.mine(&payment).await;
-    node.stop();
+    let root = node.recovery_tree(height).await.root().unwrap();
+    (
+        anchor(root),
+        inputs.try_into().expect("one path for each mined note"),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -304,9 +353,9 @@ async fn mined_notes_are_recovered_once() {
 
     let (sender, proofs) = mpsc::channel();
     thread::spawn(move || {
-        let good = wallet.switch_keys(&tree, good);
-        let too_old = wallet.switch_keys(&old_tree, too_old);
-        let twice = wallet.switch_keys(&tree, twice);
+        let good = to_bytes(&wallet.switch_keys(&tree, good).0);
+        let too_old = to_bytes(&wallet.switch_keys(&old_tree, too_old).0);
+        let twice = to_bytes(&wallet.switch_keys(&tree, twice).0);
         sender.send((good, too_old, twice))
     });
     let (good, too_old, twice) = proofs
@@ -359,8 +408,8 @@ async fn mined_notes_are_recovered_once() {
         .write(&mut bytes)
         .unwrap();
     let altered = decode(&bytes);
-    let recovery = altered.checked_recovery().unwrap().unwrap();
-    assert!(!recovery.verify(None).unwrap());
+    let checked = altered.checked_pq_shielded().unwrap().unwrap();
+    assert!(!checked.verify(None).unwrap());
     let wrong_root = RecoverySpend::Ironwood {
         anchor: Node::from_bytes([7; 32]),
         nullifiers: altered.ironwood_nullifiers().copied().collect(),
@@ -381,12 +430,12 @@ fn decode(mut bytes: &[u8]) -> NodeTransaction {
 
 fn verified_spend(bytes: &[u8]) -> RecoverySpend {
     let tx = decode(bytes);
-    let recovery = tx.checked_recovery().unwrap().unwrap();
-    assert!(recovery.verify(None).unwrap());
-    let RecoveryKind::KeySwitch {
+    let checked = tx.checked_pq_shielded().unwrap().unwrap();
+    assert!(checked.verify(None).unwrap());
+    let PqShieldedOperation::KeySwitch {
         ironwood,
         orchard: None,
-    } = recovery.kind()
+    } = checked.operation()
     else {
         panic!("expected a switch funded only by Ironwood")
     };
@@ -652,7 +701,12 @@ impl Wallet {
             KeySwitchOrchardWitness::new(old.clone(), orchard_tree.anchor(), &paths, &mut *rng)
                 .expect("the wallet owns the note");
         let spend = OrchardSpend::new(&orchard).expect("the balance is an amount");
-        let fee = ironwood_joinsplit::minimum_fee(&[10, 10], 1).expect("these are its sizes");
+        let fee = FeeInputs::KeySwitch {
+            joinsplits: 2,
+            orchard_spends: 1,
+        }
+        .minimum_fee()
+        .expect("these are its sizes");
 
         // The first JoinSplit takes the value from Orchard and pays the fee.
         let [first, second] = inputs.each_ref().map(|(note, _)| note.value().inner());
@@ -683,7 +737,7 @@ impl Wallet {
         let extra = KeyCommitmentExtra::for_key_switch(&witnesses[0].nullifiers()[0]);
         let secrets = DeviceSecrets::derive(&self.key);
         let trapdoor = secrets.trapdoor_secret.trapdoor(&extra);
-        let kind = Kind::KeySwitch {
+        let kind = JoinSplitKind::KeySwitch {
             commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
             orchard: vec![spend],
         };
@@ -715,20 +769,61 @@ impl Wallet {
         )
     }
 
-    /// Pays the value of `inputs` to the wallet itself, with a signature of its Bonsai key.
-    fn pay(&self, anchor: RecoveryAnchor, inputs: [(Note, RecoveryPath); 2]) -> Transaction {
+    /// Pay two notes back to the wallet, optionally adding a 2×2 JoinSplit
+    /// that spends a third note under the same signature.
+    fn pay<const N: usize>(
+        &self,
+        anchor: RecoveryAnchor,
+        inputs: [(Note, RecoveryPath); 2],
+        extra: Option<(Note, RecoveryPath)>,
+    ) -> (Transaction, [Note; N]) {
         let rng = &mut rand_10::rng();
         let (signer, viewing_key) = self.bonsai_key();
-        let fee = ironwood_joinsplit::minimum_fee(&[2], 0).expect("this is its size");
+        let fee = FeeInputs::Payment {
+            two: usize::from(N == 2) + usize::from(extra.is_some()),
+            five: usize::from(N == 5),
+        }
+        .minimum_fee()
+        .unwrap();
         let total: u64 = inputs.iter().map(|(note, _)| note.value().inner()).sum();
         let address = viewing_key.address(Diversifier::from_bytes([1; 11]), Scope::External);
-        let outputs = [total - u64::from(fee) - 1, 1];
-        let outputs = outputs.map(|value| (address, NoteValue::from_raw(value)));
-        let witness = JoinSplitWitness::<2>::new(viewing_key, anchor, inputs, outputs, &mut *rng)
-            .expect("the wallet owns the notes, and their paths lead to the root of the node");
-        let (joinsplit, witness) = JoinSplit::encrypt(witness, [(None, [0; 512]); 2], rng)
-            .expect("the balance is an amount");
-        let effects = Effects::new(header(), fee, Kind::Payment, vec![joinsplit])
+        let remaining = total - u64::from(fee);
+        let share = remaining / N as u64;
+        let outputs = std::array::from_fn(|i| {
+            let value = if i == 0 {
+                share + remaining % N as u64
+            } else {
+                share
+            };
+            (address, NoteValue::from_raw(value))
+        });
+        let inputs = std::array::from_fn(|i| {
+            inputs
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| JoinSplitWitness::<N>::dummy_input(&viewing_key, rng))
+        });
+        let witness =
+            JoinSplitWitness::<N>::new(viewing_key.clone(), anchor, inputs, outputs, &mut *rng)
+                .unwrap();
+        let (joinsplit, witness) = JoinSplit::encrypt(witness, [(None, [0; 512]); N], rng).unwrap();
+        let mut joinsplits = vec![joinsplit];
+        let extra = extra.map(|input| {
+            let value = input.0.value();
+            let dummy = JoinSplitWitness::<2>::dummy_input(&viewing_key, rng);
+            let two = JoinSplitWitness::<2>::new(
+                viewing_key,
+                anchor,
+                [input, dummy],
+                [(address, value), (address, NoteValue::ZERO)],
+                &mut *rng,
+            )
+            .unwrap();
+            let (part, two) = JoinSplit::encrypt(two, [(None, [0; 512]); 2], rng).unwrap();
+            joinsplits.push(part);
+            two
+        });
+        let effects = Effects::new(header(), fee, JoinSplitKind::Payment, joinsplits)
             .expect("the transaction is balanced");
         let sighash = effects.sighash();
         let signature = BonsaiAuthorization {
@@ -737,16 +832,24 @@ impl Wallet {
                 .sign(&sighash, BONSAI_V2.context)
                 .expect("the context is short"),
         };
-        let proof = BonsaiJoinSplitKey::<2>::new()
+        let mut proofs = vec![BonsaiJoinSplitKey::<N>::new()
             .and_then(|key| key.prove(&signature, &witness, sighash))
-            .expect("the statement is true");
-        effects
+            .unwrap()];
+        if let Some(two) = extra {
+            proofs.push(
+                BonsaiJoinSplitKey::<2>::new()
+                    .and_then(|key| key.prove(&signature, &two, sighash))
+                    .unwrap(),
+            );
+        }
+        let payment = effects
             .authorize(Authorization {
                 anchor: anchor.to_bytes(),
-                proofs: vec![proof],
+                proofs,
                 key_switch: None,
             })
-            .expect("the proof is there")
+            .expect("each JoinSplit has a proof");
+        (payment, *witness.output_notes())
     }
 
     /// Switch two mined notes to the wallet's Bonsai address, padding the other eight inputs.
@@ -754,11 +857,16 @@ impl Wallet {
         &self,
         tree: &IronwoodRecoveryTree,
         notes: [(Note, RecoveryPath); 2],
-    ) -> Vec<u8> {
+    ) -> (Transaction, [Note; 2]) {
         let rng = &mut rand_10::rng();
         let old = FullViewingKey::from(&self.key);
         let (_, new) = self.bonsai_key();
-        let fee = ironwood_joinsplit::minimum_fee(&[10], 0).unwrap();
+        let fee = FeeInputs::KeySwitch {
+            joinsplits: 1,
+            orchard_spends: 0,
+        }
+        .minimum_fee()
+        .unwrap();
         let recipient = new.address(Diversifier::from_bytes([0; 11]), Scope::Internal);
         let [first, second] = notes.each_ref().map(|(note, _)| note.value().inner());
         let outputs =
@@ -781,7 +889,7 @@ impl Wallet {
         let trapdoor = DeviceSecrets::derive(&self.key)
             .trapdoor_secret
             .trapdoor(&extra);
-        let kind = Kind::KeySwitch {
+        let kind = JoinSplitKind::KeySwitch {
             commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
             orchard: vec![],
         };
@@ -805,9 +913,7 @@ impl Wallet {
                 }),
             })
             .unwrap();
-        let mut bytes = Vec::new();
-        switch.write(&mut bytes).unwrap();
-        bytes
+        (switch, *witness.output_notes())
     }
 }
 
@@ -968,7 +1074,7 @@ fn edited(
     let (mut header, deltas, effects, mut proofs) = envelope.into_parts();
     edit(&mut header, &mut proofs);
     let envelope = Envelope::new(header, deltas, effects, proofs).expect("the maps are the same");
-    Transaction::from_v7_envelope_with_recovery(envelope).expect("the edit keeps the structure")
+    Transaction::from_v7_envelope_with_pq_shielded(envelope).expect("the edit keeps the structure")
 }
 
 /// A node in another process.
@@ -1065,6 +1171,20 @@ impl RunningNode {
 
     /// Sends `transaction` to the node and has it mined in the next block.
     async fn mine(&self, transaction: &Transaction) -> Block {
+        let quote = transaction
+            .pq_shielded()
+            .unwrap()
+            .fee_inputs()
+            .unwrap()
+            .minimum_fee()
+            .unwrap();
+        let decoded = decode(&to_bytes(transaction));
+        let relay_fee = zakura_chain::transaction::zip317::conventional_fee(&decoded);
+        assert_eq!(u64::from(quote), u64::from(relay_fee));
+        assert_eq!(
+            decoded.v7_fee_delta().unwrap().zatoshis(),
+            -(u64::from(quote) as i64)
+        );
         let id = self.call("sendrawtransaction", encode(transaction)).await;
         assert_eq!(id, json!(transaction.txid().to_string()));
         self.call("generate", json!([1])).await;

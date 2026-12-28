@@ -1,24 +1,24 @@
-//! Signed examples from Common's NU9 recovery tests. The signing digest includes
+//! Signed examples from Common's NU9 PQ shielded tests. The signing digest includes
 //! the bundle identifier even when the transaction has no transparent inputs.
 use super::super::blake;
-#[cfg(feature = "ironwood-joinsplit")]
+#[cfg(feature = "pq-shielded-verification")]
 use super::super::Envelope as WireEnvelope;
 use super::{decode, Transaction};
 use super::{ALL, FIVE, MIXED, ORCHARD, SAPLING, SAPLING_TWO, SWITCH, TWO};
 
 use crate::{
     recovery_tree::{Ironwood, RecoveryPool},
-    transaction::v7::RecoveryKind,
+    transaction::v7::PqShieldedOperation,
 };
 use halo2::pasta::group::ff::PrimeField;
 use zcash_primitives::transaction::{
-    v7::{recovery::Recovery as CommonRecovery, Envelope as CommonEnvelope},
+    v7::{pq_shielded::Operation, Envelope as CommonEnvelope},
     Transaction as CommonTransaction,
 };
 
 fn common(bytes: &[u8]) -> CommonTransaction {
     let envelope = CommonEnvelope::read(bytes).unwrap();
-    CommonTransaction::from_v7_envelope_with_recovery(envelope).unwrap()
+    CommonTransaction::from_v7_envelope_with_pq_shielded(envelope).unwrap()
 }
 
 #[test]
@@ -26,13 +26,13 @@ fn signed_and_indexed_operations_agree_even_without_orchard_spends() {
     for bytes in ALL {
         let signed = common(bytes);
         let tx = decode(bytes).unwrap();
-        let indexed = tx.checked_recovery().unwrap().unwrap();
-        match (signed.recovery().unwrap(), indexed.kind()) {
-            (CommonRecovery::SaplingWithdrawal { .. }, RecoveryKind::SaplingWithdrawal(_))
-            | (CommonRecovery::BonsaiPayment { .. }, RecoveryKind::BonsaiPayment(_)) => (),
+        let indexed = tx.checked_pq_shielded().unwrap().unwrap();
+        match (signed.pq_shielded().unwrap(), indexed.operation()) {
+            (Operation::SaplingWithdrawal { .. }, PqShieldedOperation::SaplingWithdrawal(_))
+            | (Operation::Payment { .. }, PqShieldedOperation::Payment(_)) => (),
             (
-                CommonRecovery::KeySwitch { orchard, .. },
-                RecoveryKind::KeySwitch {
+                Operation::KeySwitch { orchard, .. },
+                PqShieldedOperation::KeySwitch {
                     orchard: source, ..
                 },
             ) => {
@@ -72,9 +72,9 @@ fn spends_and_tree_leaves_follow_each_joinsplit_in_wire_order() {
             .map(|(output, nf)| Ironwood::leaf_bytes(&output.cmx().to_bytes(), &nf.to_bytes()));
         assert!(Ironwood::leaves(&tx).eq(leaves));
 
-        let recovery = tx.checked_recovery().unwrap().unwrap();
-        let ironwood = match recovery.kind() {
-            RecoveryKind::KeySwitch { ironwood, orchard } => {
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
+        let ironwood = match checked.operation() {
+            PqShieldedOperation::KeySwitch { ironwood, orchard } => {
                 let source = signed.orchard_key_switch();
                 assert_eq!(orchard.map(|o| o.anchor()), source.map(|o| o.anchor()));
                 let spends = source
@@ -88,7 +88,7 @@ fn spends_and_tree_leaves_follow_each_joinsplit_in_wire_order() {
                     .eq(spends.map(|nf| nf.to_bytes())));
                 ironwood
             }
-            RecoveryKind::BonsaiPayment(ironwood) => {
+            PqShieldedOperation::Payment(ironwood) => {
                 assert!(bundle.commitment().is_none());
                 ironwood
             }
@@ -126,7 +126,8 @@ fn sapling_keeps_the_filler_and_binds_the_destination() {
             .copied()
             .map(<[u8; 32]>::from)
             .eq(statement.nullifiers));
-        let RecoveryKind::SaplingWithdrawal(w) = tx.checked_recovery().unwrap().unwrap().kind()
+        let PqShieldedOperation::SaplingWithdrawal(w) =
+            tx.checked_pq_shielded().unwrap().unwrap().operation()
         else {
             panic!("expected a Sapling withdrawal")
         };
@@ -141,12 +142,12 @@ fn sapling_keeps_the_filler_and_binds_the_destination() {
             unreachable!()
         };
         v7_fields.pq_outputs[0].lock.commitment[0] ^= 1;
-        assert!(edited.checked_recovery().is_err());
+        assert!(edited.checked_pq_shielded().is_err());
         let Transaction::V7 { v7_fields, .. } = &mut edited else {
             unreachable!()
         };
         v7_fields.pq_outputs.clear();
-        assert!(edited.checked_recovery().is_err());
+        assert!(edited.checked_pq_shielded().is_err());
     }
 }
 
@@ -178,14 +179,14 @@ fn retired_spending_key_transactions_and_the_old_identifiers_are_rejected() {
         include_bytes!("../retired-orchard-switch.bin").as_slice(),
     ] {
         assert!(decode(bytes).is_err());
-        assert!(CommonTransaction::from_v7_envelope_with_recovery(
+        assert!(CommonTransaction::from_v7_envelope_with_pq_shielded(
             CommonEnvelope::read(bytes).unwrap()
         )
         .is_err());
     }
 }
 
-#[cfg(feature = "ironwood-joinsplit")]
+#[cfg(feature = "pq-shielded-verification")]
 #[test]
 fn changing_the_bonsai_identifier_requires_new_proofs() {
     let mut envelope = WireEnvelope::parse(include_bytes!("../retired-bonsai-payment.bin"));
@@ -201,7 +202,7 @@ fn changing_the_bonsai_identifier_requires_new_proofs() {
     }
     let tx = decode(&envelope.encode()).unwrap();
     assert!(!tx
-        .checked_recovery()
+        .checked_pq_shielded()
         .unwrap()
         .unwrap()
         .verify(None)
@@ -210,7 +211,7 @@ fn changing_the_bonsai_identifier_requires_new_proofs() {
 
 /// Payments proved before Common replaced the Bonsai payment keys still parse,
 /// because the wire format did not change, but their proofs no longer verify.
-#[cfg(feature = "ironwood-joinsplit")]
+#[cfg(feature = "pq-shielded-verification")]
 #[test]
 fn payments_proved_for_the_replaced_bonsai_keys_no_longer_verify() {
     for bytes in [
@@ -219,16 +220,19 @@ fn payments_proved_for_the_replaced_bonsai_keys_no_longer_verify() {
         include_bytes!("../retired-mixed-payment.bin").as_slice(),
     ] {
         let tx = decode(bytes).unwrap();
-        let recovery = tx.checked_recovery().unwrap().unwrap();
-        assert!(matches!(recovery.kind(), RecoveryKind::BonsaiPayment(_)));
-        assert!(!recovery.verify(None).unwrap());
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
+        assert!(matches!(
+            checked.operation(),
+            PqShieldedOperation::Payment(_)
+        ));
+        assert!(!checked.verify(None).unwrap());
     }
 }
 
 /// The three digests captured from Common's prover, cross-checked by hashing
 /// the maps and their component fields independently in wire order.
 #[test]
-fn recovery_digest_known_answers() {
+fn pq_shielded_digest_known_answers() {
     for (bytes, id, auth, signing, fee) in [
         (
             TWO,
@@ -281,13 +285,13 @@ fn recovery_digest_known_answers() {
         ),
     ] {
         let tx = decode(bytes).unwrap();
-        let checked = tx.checked_recovery().unwrap().unwrap();
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
         let (txid, authorization) = checked.digests();
         assert_eq!(hex::encode(txid.0), id);
         assert_eq!(hex::encode(authorization.0), auth);
         assert_eq!(tx.v7_fee_delta().unwrap().zatoshis(), -i64::from(fee));
-        let bundle = match checked.kind() {
-            RecoveryKind::SaplingWithdrawal(_) => [2, 1],
+        let bundle = match checked.operation() {
+            PqShieldedOperation::SaplingWithdrawal(_) => [2, 1],
             _ => [4, 1],
         };
         // Variant zero with no transparent inputs or additional context.
@@ -307,7 +311,7 @@ fn recovery_digest_known_answers() {
 }
 
 /// The first Hinoki tree used to include salts. Keep those authorizations for replay.
-#[cfg(feature = "ironwood-joinsplit")]
+#[cfg(feature = "pq-shielded-verification")]
 #[test]
 fn retired_salted_proofs_fail_with_the_correct_root() {
     let root = sapling_root();
@@ -322,13 +326,17 @@ fn retired_salted_proofs_fail_with_the_correct_root() {
         include_bytes!("../retired-salted-sapling-paid.bin").as_slice(),
     ] {
         let tx = decode(bytes).unwrap();
-        let payment = tx.checked_recovery().unwrap().unwrap();
-        let pin = matches!(payment.kind(), RecoveryKind::SaplingWithdrawal(_)).then_some(root);
+        let payment = tx.checked_pq_shielded().unwrap().unwrap();
+        let pin = matches!(
+            payment.operation(),
+            PqShieldedOperation::SaplingWithdrawal(_)
+        )
+        .then_some(root);
         assert!(!payment.verify(pin).unwrap());
     }
 }
 
-#[cfg(feature = "ironwood-joinsplit")]
+#[cfg(feature = "pq-shielded-verification")]
 fn sapling_root() -> [u8; 32] {
     hex::decode("97f5175ad26a24e0a847be53efd2abe3feff78db2fa74950ed296dfd384b281b")
         .unwrap()
@@ -336,22 +344,22 @@ fn sapling_root() -> [u8; 32] {
         .unwrap()
 }
 
-#[cfg(feature = "ironwood-joinsplit")]
+#[cfg(feature = "pq-shielded-verification")]
 #[test]
 fn verify_each_proof_against_the_original_effects() {
     let root = sapling_root();
     for bytes in ALL {
         let tx = decode(bytes).unwrap();
-        let recovery = tx.checked_recovery().unwrap().unwrap();
-        let expected_root = match recovery.kind() {
-            RecoveryKind::SaplingWithdrawal(_) => {
-                assert!(!recovery.verify(None).unwrap());
-                assert!(!recovery.verify(Some([0; 32])).unwrap());
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
+        let expected_root = match checked.operation() {
+            PqShieldedOperation::SaplingWithdrawal(_) => {
+                assert!(!checked.verify(None).unwrap());
+                assert!(!checked.verify(Some([0; 32])).unwrap());
                 Some(root)
             }
             _ => None,
         };
-        assert!(recovery.verify(expected_root).unwrap());
+        assert!(checked.verify(expected_root).unwrap());
         let original = WireEnvelope::parse(bytes);
         for index in 0..original.auths.len() {
             let mut damaged = original.clone();
@@ -360,7 +368,7 @@ fn verify_each_proof_against_the_original_effects() {
             assert_eq!(tx.hash(), changed.hash());
             assert_ne!(tx.auth_digest(), changed.auth_digest());
             assert!(!changed
-                .checked_recovery()
+                .checked_pq_shielded()
                 .unwrap()
                 .unwrap()
                 .verify(expected_root)
@@ -370,7 +378,7 @@ fn verify_each_proof_against_the_original_effects() {
 }
 
 #[test]
-fn recovery_keys_are_needed_only_on_networks_configured_for_both_upgrades() {
+fn pq_shielded_keys_are_needed_only_on_networks_configured_for_both_upgrades() {
     use crate::{
         block::Height,
         parameters::{
@@ -403,27 +411,27 @@ fn altered_source_data_cannot_reuse_the_signed_transaction() {
     use crate::transaction::v7::PoolBundle;
     let mut tx = decode(ORCHARD).unwrap();
     let Transaction::V7 {
-        orchard_shielded_data: Some(PoolBundle::Recovery(source)),
+        orchard_shielded_data: Some(PoolBundle::PqShielded(source)),
         ..
     } = &mut tx
     else {
         unreachable!()
     };
     source.nullifiers.swap(0, 1);
-    assert!(tx.checked_recovery().is_err());
+    assert!(tx.checked_pq_shielded().is_err());
     let mut tx = decode(SAPLING).unwrap();
     let Transaction::V7 {
-        sapling_shielded_data: Some(PoolBundle::Recovery(source)),
+        sapling_shielded_data: Some(PoolBundle::PqShielded(source)),
         ..
     } = &mut tx
     else {
         unreachable!()
     };
     source.balance = Default::default();
-    assert!(tx.checked_recovery().is_err());
+    assert!(tx.checked_pq_shielded().is_err());
 }
 
-#[cfg(feature = "ironwood-joinsplit")]
+#[cfg(feature = "pq-shielded-verification")]
 #[test]
 fn changing_the_signed_expiry_or_an_encrypted_output_invalidates_the_proof() {
     let mut expiry = WireEnvelope::parse(TWO);
@@ -432,7 +440,7 @@ fn changing_the_signed_expiry_or_an_encrypted_output_invalidates_the_proof() {
     *ciphertext.effect_mut(4).last_mut().unwrap() ^= 1;
     for edited in [expiry, ciphertext] {
         let tx = decode(&edited.encode()).unwrap();
-        let recovery = tx.checked_recovery().unwrap().unwrap();
-        assert!(!recovery.verify(None).unwrap());
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
+        assert!(!checked.verify(None).unwrap());
     }
 }

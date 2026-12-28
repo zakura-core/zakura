@@ -390,12 +390,12 @@ with the latest best chain. A second conflict returns `ChainChanged`. Callers ca
 
 The [Sapling withdrawal test](../../crates/zakurad/tests/common/zip248/recovery_activation.rs) mines two
 notes, withdraws one against the replayed root, and spends the resulting transparent output.
-The [Regtest integration test](../../crates/zakurad/tests/recovery_proof.rs) checks real Ironwood proofs
+The [Regtest integration test](../../crates/zakurad/tests/pq_shielded_proof.rs) checks real Ironwood proofs
 and the node’s decision about their roots and nullifiers. Run it with optimizations so proof generation
 finishes within the timeout.
 
 ```sh
-cargo test --locked --release -p zakura --features recovery-proof-test --test recovery_proof
+cargo test --locked --release -p zakura --features pq-shielded-proof-test --test pq_shielded_proof
 ```
 
 The node derives the signing digest from the full transaction, including the encrypted outputs. For a

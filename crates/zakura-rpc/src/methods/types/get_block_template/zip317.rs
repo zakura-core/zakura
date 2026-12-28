@@ -136,7 +136,7 @@ pub fn select_mempool_transactions(
         });
     } else {
         // A reorg can move a snapshot of verified payments back before NU9 or recovery.
-        mempool_txs.retain(|tx| !tx.transaction.transaction().contains_recovery_bundles());
+        mempool_txs.retain(|tx| !tx.transaction.transaction().contains_pq_shielded_bundles());
     }
     if net.orchard_closed_by_recovery(height) {
         mempool_txs.retain(|tx| !tx.transaction.transaction().has_standard_orchard_bundle());

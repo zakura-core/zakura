@@ -73,7 +73,7 @@ fn recovery_deltas_keep_the_selected_variant() {
             include_bytes!("sapling-one.bin").as_slice(),
             [
                 BundleKind::Transparent,
-                BundleKind::SaplingRecovery,
+                BundleKind::SaplingWithdrawal,
                 BundleKind::Fee,
             ],
         ),

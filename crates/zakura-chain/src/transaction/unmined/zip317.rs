@@ -151,7 +151,7 @@ fn shared_pq_bytes_after_discount(bytes: usize, inputs: usize, outputs: usize) -
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
-    if let Some(actions) = transaction.recovery_logical_actions() {
+    if let Some(actions) = transaction.pq_shielded_logical_actions() {
         return actions;
     }
     // V7 encodes a sighash record alongside each legacy input's script.

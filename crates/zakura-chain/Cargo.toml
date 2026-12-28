@@ -18,7 +18,7 @@ categories = ["asynchronous", "cryptography::cryptocurrencies", "encoding"]
 default = []
 
 # Verify Sapling withdrawals, key switches and Bonsai payments without enabling wallet construction or admission.
-ironwood-joinsplit = ["zcash_primitives/recovery-verification"]
+pq-shielded-verification = ["zcash_primitives/pq-shielded-verification"]
 
 # Production features that activate extra functionality
 

@@ -1,10 +1,10 @@
-//! Checks for the spends of recovery proofs, see `docs/design/pq-recovery-trees.md`.
+//! Checks for the spends of PQ shielded proofs, see `docs/design/pq-recovery-trees.md`.
 //!
-//! A recovery proof shows that the notes it spends are in a recovery tree with a given root. The
+//! A PQ shielded proof shows that the notes it spends are in a recovery tree with a given root. The
 //! checks here are the part that depends on the chain: that the root is one that the proof can use,
 //! and that the notes are unspent. A tree without notes has no root, so no anchor matches it.
 //!
-//! Mempool and block validation check recovery envelopes against their selected parent.
+//! Mempool and block validation check PQ shielded envelopes against their selected parent.
 
 use std::{collections::HashSet, hash::Hash, sync::Arc};
 
@@ -14,7 +14,7 @@ use zakura_chain::{
     recovery_tree::{Ironwood, Node, Orchard, Sapling},
     sapling,
     shielded_pool::ShieldedPool,
-    transaction::v7::{Recovery, RecoveryKind},
+    transaction::v7::{CheckedPqShielded, PqShieldedOperation},
 };
 
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
 
 use super::nullifier;
 
-/// The notes that a recovery proof spends, and the root of the recovery tree that holds them.
+/// The notes that a PQ shielded proof spends, and the root of the recovery tree that holds them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecoverySpend {
     /// Notes of the Sapling pool.
@@ -284,9 +284,9 @@ pub(crate) fn transaction_context<'a>(
     db: &ZakuraDb,
     chain: Option<&Arc<Chain>>,
     tx: &'a zakura_chain::transaction::Transaction,
-) -> Result<Option<(Recovery<'a>, [u8; 32])>, RecoverySpendError> {
+) -> Result<Option<(CheckedPqShielded<'a>, [u8; 32])>, RecoverySpendError> {
     let Some(r) = tx
-        .checked_recovery()
+        .checked_pq_shielded()
         .map_err(|_| RecoverySpendError::InvalidPayment)?
     else {
         return Ok(None);
@@ -297,8 +297,8 @@ pub(crate) fn transaction_context<'a>(
     if !next.is_some_and(|height| db.network().recovery_active(height)) {
         return Err(RecoverySpendError::NotActive);
     }
-    let ironwood = match r.kind() {
-        RecoveryKind::SaplingWithdrawal(withdrawal) => {
+    let ironwood = match r.operation() {
+        PqShieldedOperation::SaplingWithdrawal(withdrawal) => {
             let root = checked_spend(
                 db,
                 chain,
@@ -316,7 +316,7 @@ pub(crate) fn transaction_context<'a>(
             })?;
             return Ok(Some((r, root)));
         }
-        RecoveryKind::KeySwitch { ironwood, orchard } => {
+        PqShieldedOperation::KeySwitch { ironwood, orchard } => {
             if let Some(orchard) = orchard {
                 recovery_spend(
                     db,
@@ -329,7 +329,7 @@ pub(crate) fn transaction_context<'a>(
             }
             ironwood
         }
-        RecoveryKind::BonsaiPayment(ironwood) => ironwood,
+        PqShieldedOperation::Payment(ironwood) => ironwood,
     };
     recovery_spend(
         db,

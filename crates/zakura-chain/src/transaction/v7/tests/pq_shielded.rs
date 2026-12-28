@@ -6,7 +6,7 @@ use crate::{
     block::Height,
     parameters::NetworkUpgrade,
     serialization::SerializationError::Parse,
-    transaction::{v7::RecoveryKind, zip317},
+    transaction::{v7::PqShieldedOperation, zip317},
 };
 use zcash_primitives::transaction::v7::{BundleType, Envelope};
 
@@ -20,7 +20,7 @@ const SAPLING_TWO: &[u8] = include_bytes!("sapling-two.bin");
 const ALL: [&[u8]; 7] = [TWO, FIVE, SAPLING, SAPLING_TWO, ORCHARD, SWITCH, MIXED];
 
 #[test]
-fn a_recovery_envelope_cannot_be_retagged_as_nu8() {
+fn a_pq_shielded_envelope_cannot_be_retagged_as_nu8() {
     let mut bytes = TWO.to_vec();
     let mut tx = decode(bytes.as_slice()).unwrap();
     assert!(tx.update_network_upgrade(NetworkUpgrade::Nu8).is_err());
@@ -68,7 +68,7 @@ fn signed_payments_round_trip_with_their_expiry_and_balances() {
 }
 
 #[test]
-fn recovery_fees_follow_the_proofs_a_transaction_carries() {
+fn pq_shielded_fees_follow_the_proofs_a_transaction_carries() {
     for (bytes, actions) in [
         // A withdrawal has one PQ output and no JoinSplit, yet costs a full proof to check.
         (SAPLING, 140),
@@ -80,11 +80,11 @@ fn recovery_fees_follow_the_proofs_a_transaction_carries() {
         (ORCHARD, 650),
     ] {
         let tx = decode(bytes).unwrap();
-        let signed = zcash_primitives::transaction::Transaction::from_v7_envelope_with_recovery(
+        let signed = zcash_primitives::transaction::Transaction::from_v7_envelope_with_pq_shielded(
             Envelope::read(bytes).unwrap(),
         )
         .unwrap();
-        let quote = signed.recovery().unwrap().fee_inputs().unwrap();
+        let quote = signed.pq_shielded().unwrap().fee_inputs().unwrap();
         assert_eq!(quote.logical_actions(), Some(actions));
         assert_eq!(
             quote.minimum_fee().map(u64::from),
@@ -102,10 +102,10 @@ fn recovery_fees_follow_the_proofs_a_transaction_carries() {
 fn sapling_pays_a_single_pq_output_without_ironwood() {
     for bytes in [SAPLING, SAPLING_TWO] {
         let tx = decode(bytes).unwrap();
-        let recovery = tx.checked_recovery().unwrap().unwrap();
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
         assert!(matches!(
-            recovery.kind(),
-            RecoveryKind::SaplingWithdrawal(_)
+            checked.operation(),
+            PqShieldedOperation::SaplingWithdrawal(_)
         ));
         assert_eq!(tx.sapling_nullifiers().count(), 2);
         assert!(tx.has_shielded_inputs());
@@ -120,8 +120,8 @@ fn sapling_pays_a_single_pq_output_without_ironwood() {
 fn a_key_switch_can_be_funded_by_ironwood_alone() {
     for (bytes, has_orchard) in [(SWITCH, false), (ORCHARD, true)] {
         let tx = decode(bytes).unwrap();
-        let recovery = tx.checked_recovery().unwrap().unwrap();
-        let RecoveryKind::KeySwitch { orchard, .. } = recovery.kind() else {
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
+        let PqShieldedOperation::KeySwitch { orchard, .. } = checked.operation() else {
             panic!("expected key switch")
         };
         assert_eq!(orchard.is_some(), has_orchard);
@@ -133,7 +133,7 @@ fn a_key_switch_can_be_funded_by_ironwood_alone() {
 }
 
 #[test]
-fn generated_transactions_keep_ordinary_data_untagged_and_recovery_data_intact() {
+fn generated_transactions_keep_ordinary_data_untagged_and_pq_shielded_data_intact() {
     use crate::transaction::{arbitrary::edit_standard, v7::PoolBundle};
     let mut slot: Option<PoolBundle<u8, u8>> = Some(PoolBundle::new_standard(7));
     assert_eq!(serde_json::to_value(&slot).unwrap(), 7);
@@ -156,7 +156,7 @@ fn generated_transactions_keep_ordinary_data_untagged_and_recovery_data_intact()
 }
 
 #[test]
-fn recovery_diagnostics_omit_the_signed_buffers_and_pair_index() {
+fn pq_shielded_diagnostics_omit_the_signed_buffers_and_pair_index() {
     let Transaction::V7 {
         sapling_shielded_data,
         ..
@@ -195,7 +195,7 @@ fn closing_standard_transfers_and_freezing_a_pool_use_different_checks() {
     use crate::shielded_pool::ShieldedPool::{Ironwood, Orchard, Sapling};
     for (bytes, source) in [(SAPLING, Sapling), (ORCHARD, Orchard)] {
         let tx = decode(bytes).unwrap();
-        assert!(tx.contains_recovery_bundles());
+        assert!(tx.contains_pq_shielded_bundles());
         assert!(tx.uses_shielded_pool(source));
         assert_eq!(tx.uses_shielded_pool(Ironwood), source == Orchard);
         assert!(!tx.has_standard_sapling_bundle());
@@ -205,8 +205,8 @@ fn closing_standard_transfers_and_freezing_a_pool_use_different_checks() {
 }
 
 #[test]
-fn changing_the_recovery_branch_invalidates_the_signed_view() {
-    use crate::transaction::v7::RecoveryError;
+fn changing_the_pq_shielded_branch_invalidates_the_signed_view() {
+    use crate::transaction::v7::PqShieldedError;
     let mut tx = decode(TWO).unwrap();
     let Transaction::V7 {
         network_upgrade, ..
@@ -216,8 +216,8 @@ fn changing_the_recovery_branch_invalidates_the_signed_view() {
     };
     *network_upgrade = NetworkUpgrade::Nu8;
     assert_eq!(
-        tx.checked_recovery().err(),
-        Some(RecoveryError::WrongNetworkUpgrade)
+        tx.checked_pq_shielded().err(),
+        Some(PqShieldedError::WrongNetworkUpgrade)
     );
     assert!(tx.zcash_serialize_to_vec().is_err());
 }

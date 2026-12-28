@@ -1,11 +1,13 @@
-//! Lazy verification keys shared by node startup and recovery proof checks.
-use super::{Recovery, RecoveryKind};
+//! Lazy verification keys shared by node startup and PQ shielded proof checks.
+use super::{CheckedPqShielded, PqShieldedOperation};
 use orchard::circuit::{
     ironwood_joinsplit::{BonsaiJoinSplitKey, BonsaiJoinSplitVerifier},
     KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
 };
 use std::sync::{Mutex, OnceLock};
-use zcash_primitives::transaction::v7::ironwood_joinsplit::{JoinSplitShape, RecoveryVerifier};
+use zcash_primitives::transaction::v7::{
+    ironwood_joinsplit::JoinSplitShape, pq_shielded::Verifier,
+};
 
 static BONSAI_PAYMENT_2X2_KEY: VerificationKey<BonsaiJoinSplitVerifier<2>> = VerificationKey::new();
 static BONSAI_PAYMENT_5X5_KEY: VerificationKey<BonsaiJoinSplitVerifier<5>> = VerificationKey::new();
@@ -18,8 +20,8 @@ fn payment<const N: usize>() -> Result<BonsaiJoinSplitVerifier<N>, String> {
     Ok(BonsaiJoinSplitKey::new()?.into_verifier())
 }
 
-fn key_switch() -> Result<RecoveryVerifier<'static>, String> {
-    Ok(RecoveryVerifier::KeySwitch {
+fn key_switch() -> Result<Verifier<'static>, String> {
+    Ok(Verifier::KeySwitch {
         authorization: KEY_SWITCH_AUTHORIZATION_KEY
             .get(KeySwitchAuthKey::new)
             .map_err(|e| format!("key switch authorization: {e}"))?,
@@ -32,8 +34,8 @@ fn key_switch() -> Result<RecoveryVerifier<'static>, String> {
     })
 }
 
-impl Recovery<'_> {
-    /// Prepare the six recovery keys. This blocks the calling thread.
+impl CheckedPqShielded<'_> {
+    /// Prepare the six PQ shielded keys. This blocks the calling thread.
     /// A failed key can be retried on the next call.
     pub fn preload_verification_keys() -> Result<(), String> {
         BONSAI_PAYMENT_2X2_KEY
@@ -49,30 +51,30 @@ impl Recovery<'_> {
         Ok(())
     }
 
-    /// Check all recovery proofs. Supply the network's independently frozen Sapling
+    /// Check all PQ shielded proofs. Supply the network's independently frozen Sapling
     /// root for withdrawals. A missing or different root fails the check.
     /// Errors indicate local key preparation failures. Activation, expiry,
     /// Orchard and Ironwood roots and spent notes still require chain state.
     pub fn verify(&self, frozen_sapling_root: Option<[u8; 32]>) -> Result<bool, String> {
         let tx = &self.signed().tx;
-        let keys = match self.kind() {
-            RecoveryKind::SaplingWithdrawal(_) => {
+        let keys = match self.operation() {
+            PqShieldedOperation::SaplingWithdrawal(_) => {
                 let Some(frozen_root) = frozen_sapling_root else {
                     return Ok(false);
                 };
-                RecoveryVerifier::SaplingWithdrawal {
+                Verifier::SaplingWithdrawal {
                     sapling: SAPLING_WITHDRAWAL_KEY.get(SaplingRecoveryKey::compile)?,
                     frozen_root,
                 }
             }
-            RecoveryKind::KeySwitch { .. } => key_switch()?,
-            RecoveryKind::BonsaiPayment(_) => {
+            PqShieldedOperation::KeySwitch { .. } => key_switch()?,
+            PqShieldedOperation::Payment(_) => {
                 let joins = tx
                     .ironwood_joinsplits()
                     .expect("checked payment")
                     .joinsplits();
                 let has = |shape| joins.iter().any(|js| js.shape() == Some(shape));
-                RecoveryVerifier::BonsaiPayment {
+                Verifier::BonsaiPayment {
                     two: has(JoinSplitShape::Payment2x2)
                         .then(|| BONSAI_PAYMENT_2X2_KEY.get(payment))
                         .transpose()?,
@@ -82,7 +84,7 @@ impl Recovery<'_> {
                 }
             }
         };
-        Ok(tx.verify_recovery(keys))
+        Ok(tx.verify_pq_shielded(keys))
     }
 }
 
@@ -136,7 +138,7 @@ mod tests {
 
     #[test]
     fn preload_leaves_all_payment_and_withdrawal_keys_ready() {
-        Recovery::preload_verification_keys().unwrap();
+        CheckedPqShielded::preload_verification_keys().unwrap();
 
         assert!(BONSAI_PAYMENT_2X2_KEY.value.get().is_some());
         assert!(BONSAI_PAYMENT_5X5_KEY.value.get().is_some());

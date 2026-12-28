@@ -100,7 +100,7 @@ use zakura_chain::{
     block::{self, genesis::bundled_genesis_block},
     chain_tip::ChainTip,
     miner_mesh::{GatewayId, MinerMeshCommitment},
-    transaction::v7::Recovery,
+    transaction::v7::CheckedPqShielded,
 };
 use zakura_consensus::router::BackgroundTaskHandles;
 use zakura_jsonl_trace::{JsonlEventEmitter, JsonlTracer};
@@ -947,9 +947,9 @@ impl StartCmd {
         }
 
         // Overlap key construction with opening the database, even before activation.
-        let recovery_keys = config.network.network.recovery_can_activate().then(|| {
+        let pq_shielded_keys = config.network.network.recovery_can_activate().then(|| {
             info!("building Sapling withdrawal, key switch and Bonsai payment verification keys");
-            tokio::task::spawn_blocking(Recovery::preload_verification_keys)
+            tokio::task::spawn_blocking(CheckedPqShielded::preload_verification_keys)
         });
 
         info!("opening database, this may take a few minutes");
@@ -1076,10 +1076,12 @@ impl StartCmd {
         }
 
         // Both block and mempool verification must start with all six keys ready.
-        if let Some(keys) = recovery_keys {
+        if let Some(keys) = pq_shielded_keys {
             keys.await
-                .map_err(|err| eyre!("recovery key initialization task failed: {err}"))?
-                .map_err(|err| eyre!("failed to initialize recovery verification keys: {err}"))?;
+                .map_err(|err| eyre!("PQ shielded key initialization task failed: {err}"))?
+                .map_err(|err| {
+                    eyre!("failed to initialize PQ shielded verification keys: {err}")
+                })?;
         }
 
         // BPv1 takes the block verifier when it is built, before the network starts.

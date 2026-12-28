@@ -77,7 +77,7 @@ sapling-crypto = { workspace = true }
 
 zakura-assets = { workspace = true }
 zakura-node-services = { path = "../zakura-node-services", version = "9.0.0" }
-zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["async-error", "ironwood-joinsplit"] }
+zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["async-error", "pq-shielded-verification"] }
 zakura-header-chain = { path = "../zakura-header-chain", version = "8.0.0" }
 zakura-jsonl-trace = { path = "../zakura-jsonl-trace", version = "1.2.0" }
 

@@ -11,7 +11,7 @@ use zakura_chain::{
         Network,
     },
     serialization::ZcashDeserializeInto,
-    transaction::{v7::RecoveryKind, Transaction},
+    transaction::{v7::PqShieldedOperation, Transaction},
 };
 use zakura_rpc::client::{BlockProposalResponse, SubmitBlockErrorResponse, SubmitBlockResponse};
 use zakurad::components::mempool::MempoolError;
@@ -168,8 +168,8 @@ pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
         assert_eq!(sapling_balance(&node).await?, 0);
         assert_eq!(u64::from(withdrawal.pq_outputs()[0].value), 144_000);
 
-        let RecoveryKind::SaplingWithdrawal(payment) =
-            withdrawal.checked_recovery()?.unwrap().kind()
+        let PqShieldedOperation::SaplingWithdrawal(payment) =
+            withdrawal.checked_pq_shielded()?.unwrap().operation()
         else {
             panic!("expected a Sapling withdrawal")
         };

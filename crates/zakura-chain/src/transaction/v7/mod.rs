@@ -6,7 +6,7 @@
 //! pool deltas, the coinbase bundle, and the PQ inputs and outputs.
 //!
 //! Each shielded pool selects one variant across all three maps. Common checks
-//! recovery bundle combinations. Consensus checks activation at the candidate height.
+//! PQ shielded bundle combinations. Consensus checks activation at the candidate height.
 //!
 //! The private children hold the encoding (`codec`), the transaction identifier and
 //! authorizing data commitment (`digest`), and the signature digests (`sighash`).
@@ -22,10 +22,11 @@ mod codec;
 mod deltas;
 mod digest;
 mod fields;
-mod recovery;
-pub(super) use recovery::max_withdrawal_bytes;
-pub use recovery::{
-    JoinSplit, OrchardKeySwitch, Recovery, RecoveryError, RecoveryKind, SaplingWithdrawal,
+mod pq_shielded;
+pub(super) use pq_shielded::max_withdrawal_bytes;
+pub use pq_shielded::{
+    CheckedPqShielded, JoinSplit, OrchardKeySwitch, PqShieldedError, PqShieldedOperation,
+    SaplingWithdrawal,
 };
 mod registry;
 mod rules;
@@ -96,21 +97,21 @@ impl<'a> V7Ref<'a> {
     }
 
     pub(super) fn sapling_withdrawal(&self) -> Option<&'a SaplingWithdrawal> {
-        self.sapling.and_then(PoolBundle::recovery)
+        self.sapling.and_then(PoolBundle::pq_shielded)
     }
 
     pub(super) fn orchard_key_switch(&self) -> Option<&'a OrchardKeySwitch> {
-        self.orchard.and_then(PoolBundle::recovery)
+        self.orchard.and_then(PoolBundle::pq_shielded)
     }
 
     pub(super) fn join_split(&self) -> Option<&'a JoinSplit> {
-        self.ironwood.and_then(PoolBundle::recovery)
+        self.ironwood.and_then(PoolBundle::pq_shielded)
     }
 
     /// Writes the transaction after its `header` field.
     pub(crate) fn write<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> std::io::Result<()> {
         match self
-            .checked_recovery()
+            .checked_pq_shielded()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
         {
             // The outer transaction writer already wrote the four-byte version.
@@ -121,7 +122,7 @@ impl<'a> V7Ref<'a> {
 
     /// Returns the transaction identifier.
     pub(crate) fn txid(&self) -> Option<Hash> {
-        Some(match self.checked_recovery().ok()? {
+        Some(match self.checked_pq_shielded().ok()? {
             Some(payment) => payment.signed().id(),
             None => Hash(self.txid_digest()),
         })
@@ -141,15 +142,15 @@ impl<'a> V7Ref<'a> {
     }
 
     /// Check the signed fields once for both identifiers.
-    pub(crate) fn digests(&self) -> Result<(Hash, AuthDigest), RecoveryError> {
-        Ok(match self.checked_recovery()? {
+    pub(crate) fn digests(&self) -> Result<(Hash, AuthDigest), PqShieldedError> {
+        Ok(match self.checked_pq_shielded()? {
             Some(payment) => payment.digests(),
             None => (Hash(self.txid_digest()), AuthDigest(self.auth_digest())),
         })
     }
 
-    pub(crate) fn authorizing_digest(&self) -> Result<AuthDigest, RecoveryError> {
-        Ok(match self.checked_recovery()? {
+    pub(crate) fn authorizing_digest(&self) -> Result<AuthDigest, PqShieldedError> {
+        Ok(match self.checked_pq_shielded()? {
             Some(payment) => payment.digests().1,
             None => AuthDigest(self.auth_digest()),
         })

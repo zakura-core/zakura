@@ -21,7 +21,9 @@ use crate::{
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::Arc;
 use zcash_primitives::transaction::{
-    v7::{orchard_key_switch, pq_shielded::Operation, BundleData, BundleId, Envelope, TransparentView},
+    v7::{
+        orchard_key_switch, pq_shielded::Operation, BundleData, BundleId, Envelope, TransparentView,
+    },
     Transaction as CommonTransaction,
 };
 
@@ -217,8 +219,7 @@ fn build_transaction(
             coinbase: None,
         }),
     };
-    // Common read the coins that the identifiers and proofs sign, and this crate read
-    // the coins in the fields above. A transaction where the two differ cannot be hashed.
+    // Hashing requires the node's fields to match the signed transaction from Common.
     transaction
         .checked_pq_shielded()
         .map_err(|_| Parse("V7 fields differ from the signed recovery transaction"))?;
@@ -277,11 +278,11 @@ impl JoinSplit {
 mod tests {
     use super::*;
     use crate::{
-        serialization::ZcashDeserializeInto, transaction::arbitrary::with_coins_of, transparent,
+        amount::Amount, serialization::ZcashDeserializeInto, transaction::arbitrary::with_coins_of,
+        transparent,
     };
 
-    /// No known bytes make this crate and Common read different coins, so this pairs the
-    /// signed transaction of a payment that has an output with fields that have none.
+    /// Simulate losing an output while copying the signed fields into the node's index.
     #[test]
     fn fields_that_differ_from_the_signed_coins_do_not_decode() {
         let coins = Transaction::V7 {

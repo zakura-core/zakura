@@ -1528,7 +1528,9 @@ struct DTestnetParameters {
     ///
     /// From this height on, no transaction can have Orchard Actions. Once NU9 is active too, that
     /// also holds for ordinary Sapling and Ironwood data, so a miner address needs a transparent
-    /// receiver.
+    /// receiver. No transaction can then spend a coinbase output to a shielded output, so a
+    /// Testnet that sets this height and activates NU9 must also set
+    /// `allow_unshielded_coinbase_spends = true`. Regtest always allows those spends.
     ///
     /// Available on Regtest and Testnets with their own network magic. The height must not
     /// change on an existing chain, because the node does not check its stored blocks against a new
@@ -2354,7 +2356,18 @@ where
         .ok_or_else(|| {
             de::Error::custom("recovery_activation_height needs a network_magic of its own")
         })?;
-    Ok(Network::new_configured_testnet(params))
+    let network = Network::new_configured_testnet(params);
+    // Recovery under NU9 ends every ordinary shielded transaction, and a recovery payment has
+    // no transparent inputs. A coinbase output that can only be spent to shielded outputs
+    // could then never be spent.
+    if network.recovery_can_activate() && !network.should_allow_unshielded_coinbase_spends() {
+        return Err(de::Error::custom(
+            "recovery_activation_height on a network that activates NU9 needs \
+             allow_unshielded_coinbase_spends = true: once recovery is active, no transaction \
+             can spend a coinbase output to a shielded output",
+        ));
+    }
+    Ok(network)
 }
 
 /// Builds Regtest parameters while reporting invalid settings as configuration errors.

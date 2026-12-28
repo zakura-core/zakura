@@ -250,7 +250,10 @@ value. So the recovery tree would also have to end at the closure height.
 **What is built.** Regtest and private Testnets with their own network magic support
 `recovery_activation_height`. Orchard Actions end at that height. When both NU9 and the configured
 height have arrived, ordinary Sapling and Ironwood transactions end too, including Ironwood mining
-rewards. Miners then need a transparent receiver. The configured height does not change the branch ID.
+rewards. Miners then need a transparent receiver. No shielded output is left that a coinbase output
+could be spent to, so a private Testnet that can reach this point must set
+`allow_unshielded_coinbase_spends = true`, as Regtest always does. The node refuses the configuration
+otherwise. The configured height does not change the branch ID.
 As with other transaction rules, blocks up to the last checkpoint are trusted.
 
 Pool freezes still apply to every bundle that touches the frozen pool. The transaction counts in a

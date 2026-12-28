@@ -344,9 +344,29 @@ pub(crate) fn read<R: io::Read>(
     }
     let expiry_height = block::Height(reader.read_u32::<LittleEndian>()?);
 
-    let maps = BundleMaps::read(reader)?;
-    if maps.contains_recovery() {
-        return super::recovery::decode(network_upgrade, expiry_height, maps);
+    let deltas: Vec<RawDelta> = reader.read_value()?;
+    let effects: Vec<RawBundle> = reader.read_value()?;
+    // Every authorization must match an effect. Reject recovery on the wrong
+    // branch before reading or allocating its potentially large proofs.
+    let recovery = effects
+        .iter()
+        .map(|b| b.bundle)
+        .chain(deltas.iter().map(|d| d.bundle))
+        .filter_map(BundleKind::of)
+        .any(BundleKind::is_recovery);
+    if recovery && network_upgrade != NetworkUpgrade::Nu9 {
+        return Err(parse("recovery requires NU9"));
+    }
+
+    let auths: Vec<RawBundle> = reader.read_value()?;
+    check_parsing_rules(&deltas, &effects, &auths)?;
+    let maps = BundleMaps {
+        deltas,
+        effects,
+        auths,
+    };
+    if recovery {
+        return super::recovery::decode(expiry_height, maps);
     }
     decode_standard(network_upgrade, expiry_height, maps)
 }
@@ -356,28 +376,6 @@ pub(super) struct BundleMaps {
     pub(super) deltas: Vec<RawDelta>,
     pub(super) effects: Vec<RawBundle>,
     pub(super) auths: Vec<RawBundle>,
-}
-
-impl BundleMaps {
-    fn read<R: io::Read>(reader: &mut ZcashReader<R>) -> Result<Self, SerializationError> {
-        let maps = Self {
-            deltas: reader.read_value()?,
-            effects: reader.read_value()?,
-            auths: reader.read_value()?,
-        };
-        check_parsing_rules(&maps.deltas, &maps.effects, &maps.auths)?;
-        Ok(maps)
-    }
-
-    fn contains_recovery(&self) -> bool {
-        // Every authorization has a matching effect with the same variant.
-        self.effects
-            .iter()
-            .map(|b| b.bundle)
-            .chain(self.deltas.iter().map(|d| d.bundle))
-            .filter_map(BundleKind::of)
-            .any(BundleKind::is_recovery)
-    }
 }
 
 fn decode_standard(

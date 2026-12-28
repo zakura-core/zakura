@@ -1013,8 +1013,8 @@ impl Transaction {
         self.v7_fields()?.coinbase.as_ref()
     }
 
-    /// Returns the registered [ZIP 248] bundles of a standard v7 transaction in type order.
-    /// Recovery envelopes and earlier versions have no standard v7 bundles.
+    /// Returns every [ZIP 248] bundle present in a v7 transaction, including recovery
+    /// variants, in bundle type order. Earlier versions return an empty list.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_bundles(&self) -> Vec<v7::BundleKind> {

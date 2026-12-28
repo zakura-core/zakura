@@ -3,7 +3,7 @@
 //! This verifier checks spending-key authorization. Bonsai-authorized payments
 //! use a separate proof. Admission separately checks the parent chain.
 use crate::{
-    block::{check_max_block_bytes, Height},
+    block::Height,
     ironwood::Nullifier,
     parameters::Network,
     recovery_tree::{Ironwood, Node},
@@ -11,7 +11,6 @@ use crate::{
     transaction::{AuthDigest, Hash, Transaction},
 };
 use halo2::pasta::group::ff::PrimeField;
-use zcash_primitives::transaction::v7::Envelope;
 use SerializationError::Parse;
 
 /// Structurally checked wire data. It makes no claim about spendability.
@@ -31,15 +30,12 @@ pub struct VerifiedEffects {
 }
 
 impl Candidate {
-    /// Decode exactly one bounded transaction with the shared candidate codec.
+    /// Decode exactly one bounded transaction through the shared transaction decoder.
     pub fn decode(mut bytes: &[u8]) -> Result<Self, SerializationError> {
-        check_max_block_bytes(bytes.len(), "oversized Ironwood JoinSplit transaction")?;
-        let envelope = Envelope::read(&mut bytes)
-            .map_err(|_| Parse("malformed Ironwood JoinSplit envelope"))?;
+        let tx = Transaction::zcash_deserialize_bounded(&mut bytes)?;
         if !bytes.is_empty() {
             return Err(Parse("trailing Ironwood JoinSplit transaction data"));
         }
-        let tx = super::recovery::decode_envelope(envelope)?;
         if tx
             .checked_recovery()
             .map_err(|_| Parse("invalid payment"))?
@@ -102,6 +98,7 @@ mod tests {
         parameters::testnet::{ConfiguredActivationHeights, Parameters, RegtestParameters},
         serialization::ZcashDeserialize,
     };
+    use zcash_primitives::transaction::v7::Envelope;
 
     // Common signed NU9 fixtures, reproduced by the spending-key prover.
     const TWO: &[u8] = include_bytes!("tests/ironwood-joinsplit-2x2.bin");
@@ -120,6 +117,21 @@ mod tests {
             params = params.with_recovery_activation_height(height).unwrap();
         }
         Network::new_configured_testnet(params)
+    }
+
+    #[test]
+    fn standalone_reader_rejects_nu8_before_reading_proofs() {
+        use crate::parameters::NetworkUpgrade;
+        let nu8 = u32::from(NetworkUpgrade::Nu8.branch_id().unwrap());
+        for bytes in [TWO, FIVE] {
+            // A truncated authorization would fail if the reader reached it.
+            let mut truncated = bytes[..bytes.len() - 1].to_vec();
+            truncated[8..12].copy_from_slice(&nu8.to_le_bytes());
+            assert!(matches!(
+                Candidate::decode(&truncated),
+                Err(Parse("recovery requires NU9"))
+            ));
+        }
     }
 
     #[test]

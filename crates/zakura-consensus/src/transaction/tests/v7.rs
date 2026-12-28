@@ -1417,6 +1417,47 @@ fn pq_shielded_bundle_registration_starts_at_nu9() {
     }
 }
 
+#[test]
+fn a_payment_without_transparent_inputs_still_uses_its_prepared_proof() {
+    use crate::transaction::{verify_pq_shielded, PqShieldedContext, TransactionHandle};
+    use zakura_chain::serialization::ZcashDeserialize;
+    use zakura_script::CachedFfiTransaction;
+
+    let bytes = include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin");
+    let tx = Arc::new(Transaction::zcash_deserialize(bytes.as_slice()).unwrap());
+    let handle: TransactionHandle = tx.clone().into();
+    let cache = CachedFfiTransaction::new_for_network(
+        handle,
+        Arc::default(),
+        Arc::default(),
+        &network_with_nu9(),
+        NU9_HEIGHT,
+    )
+    .unwrap();
+    assert!(cache.prepared_payment().unwrap().pq_inputs().is_none());
+    verify_pq_shielded(&tx, &cache, None, PqShieldedContext::Block).unwrap();
+
+    // The legacy script cache has no prepared payment, even for the same valid proof.
+    let unprepared =
+        CachedFfiTransaction::new(tx.clone().into(), Arc::default(), NetworkUpgrade::Nu9).unwrap();
+    assert!(unprepared.prepared_payment().is_none());
+    assert_eq!(
+        verify_pq_shielded(&tx, &unprepared, None, PqShieldedContext::Block),
+        Err(TransactionError::InvalidRecoveryPayment)
+    );
+
+    // The transaction ID alone cannot identify the authorization that was prepared.
+    let mut changed = bytes.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    let other = Transaction::zcash_deserialize(changed.as_slice()).unwrap();
+    assert_eq!(tx.hash(), other.hash());
+    assert_ne!(tx.auth_digest(), other.auth_digest());
+    assert_eq!(
+        verify_pq_shielded(&other, &cache, None, PqShieldedContext::Block),
+        Err(TransactionError::InvalidRecoveryPayment)
+    );
+}
+
 /// The coins of a payment get the checks of any other coins, and its proof is still checked
 /// when they pass. This proof does not sign the coins, so no block can have the payment.
 #[tokio::test]

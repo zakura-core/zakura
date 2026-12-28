@@ -19,7 +19,7 @@ use thiserror::Error;
 use zakura_chain::{
     block::Height,
     parameters::{Network, NetworkUpgrade},
-    transaction::{HashType, SigHasher},
+    transaction::{v7::PqShieldedOperation, HashType, SigHasher},
     transparent,
 };
 use zcash_primitives::transaction::{
@@ -123,11 +123,11 @@ pub struct CachedFfiTransaction<T = Arc<zakura_chain::transaction::Transaction>>
     /// order.
     pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
 
-    /// Shared script and proof checks for a mixed payment, or the ordinary PQ verifier.
+    /// Shared script and proof checks for an Ironwood payment, or the ordinary PQ verifier.
     pq: Option<PqVerification>,
 }
 
-/// A mixed payment keeps a single prepared context, including legacy-only spends.
+/// A payment needs the proof digest even when it spends no transparent coins.
 enum PqVerification {
     Inputs(Result<Box<PreparedPqInputs>, PqInputError>),
     Payment(Box<PreparedPayment>),
@@ -145,7 +145,14 @@ impl PqVerification {
         all_previous_outputs: &[transparent::Output],
         pq_previous_outputs: &[transparent::PqOutput],
         nu: NetworkUpgrade,
-    ) -> Result<Self, Error> {
+    ) -> Result<Option<Self>, Error> {
+        let payment = transaction
+            .checked_pq_shielded()
+            .map_err(|e| Error::Pq(e.to_string()))?
+            .filter(|checked| matches!(checked.operation(), PqShieldedOperation::Payment(_)));
+        if payment.is_none() && transaction.pq_inputs().is_empty() {
+            return Ok(None);
+        }
         let legacy = all_previous_outputs
             .iter()
             .map(zcash_transparent::bundle::TxOut::try_from)
@@ -156,19 +163,16 @@ impl PqVerification {
             .map(zcash_primitives::transaction::v7::PqTxOut::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Error::PqIndex)?;
-        if let Some(checked) = transaction
-            .checked_pq_shielded()
-            .map_err(|e| Error::Pq(e.to_string()))?
-        {
+        if let Some(checked) = payment {
             let payment = checked
                 .prepare_payment(&legacy, &pq)
                 .ok_or_else(|| Error::Pq("inconsistent payment inputs".into()))?;
-            return Ok(Self::Payment(Box::new(payment)));
+            return Ok(Some(Self::Payment(Box::new(payment))));
         }
         let prepared = transaction
             .to_librustzcash_data(nu)?
             .prepare_pq_inputs(&legacy, &pq);
-        Ok(Self::Inputs(prepared.map(Box::new)))
+        Ok(Some(Self::Inputs(prepared.map(Box::new))))
     }
 }
 
@@ -176,7 +180,8 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     /// Prepares a transaction from its legacy previous outputs.
     ///
     /// Returns [`Error::PqIndex`] if the transaction spends a post-quantum coin.
-    /// Use [`Self::new_for_network`] to supply the coins spent by its PQ inputs.
+    /// Use [`Self::new_for_network`] for PQ inputs or to prepare an Ironwood payment,
+    /// even when the payment spends no transparent coins.
     pub fn new(
         transaction: T,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
@@ -217,18 +222,12 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             return Err(Error::PqIndex);
         }
         let nu = NetworkUpgrade::current(network, height);
-        let payment_spends =
-            transaction.contains_pq_shielded_bundles() && !transaction.inputs().is_empty();
-        let pq = if transaction.pq_inputs().is_empty() && !payment_spends {
-            None
-        } else {
-            Some(PqVerification::new(
-                &transaction,
-                &all_previous_outputs,
-                &pq_previous_outputs,
-                nu,
-            )?)
-        };
+        let pq = PqVerification::new(
+            &transaction,
+            &all_previous_outputs,
+            &pq_previous_outputs,
+            nu,
+        )?;
         Self::from_previous_outputs(
             transaction,
             all_previous_outputs,
@@ -281,7 +280,8 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         inputs.verify(pq_input_index).map_err(|e| error(&e))
     }
 
-    /// The payment prepared from this transaction's resolved coins, if it spends any.
+    /// The Ironwood payment prepared by [`Self::new_for_network`], even without
+    /// transparent inputs. [`Self::new`] always leaves this empty.
     pub fn prepared_payment(&self) -> Option<&PreparedPayment> {
         match self.pq.as_ref()? {
             PqVerification::Payment(payment) => Some(payment),

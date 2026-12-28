@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tomllib
@@ -11,7 +12,7 @@ import tomllib
 
 # The Cargo.lock source of Common crates that the root `[patch.crates-io]`
 # takes from git.
-COMMON_GIT_SOURCE = "git+https://github.com/zakura-core/common.git"
+COMMON_GIT_SOURCE = re.compile(r"git\+https://github\.com/zakura-core/common(?:\.git)?(?:[?#]|$)")
 
 # `zakura` is the node binary package, rather than a supported Rust library API.
 # Its command and configuration types can change without library SemVer bumps.
@@ -203,7 +204,7 @@ def git_common_dependents(metadata, lock):
     pending = [
         lock_key(entry)
         for entry in entries
-        if entry.get("source", "").startswith(COMMON_GIT_SOURCE)
+        if COMMON_GIT_SOURCE.match(entry.get("source", ""))
     ]
     reached = set(pending)
     while pending:

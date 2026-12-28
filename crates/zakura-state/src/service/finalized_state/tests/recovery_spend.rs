@@ -1817,3 +1817,252 @@ fn a_node_does_not_start_without_the_trees_that_payments_need() {
         );
     }
 }
+
+/// A Sapling withdrawal of the test vectors, which takes one note out of the Sapling pool.
+const SAPLING_WITHDRAWAL: &[u8] =
+    include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin");
+
+/// A key switch of the test vectors that spends Orchard notes.
+const ORCHARD_KEY_SWITCH: &[u8] =
+    include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/orchard-switch.bin");
+
+/// A key switch of the test vectors that only spends Ironwood notes.
+const IRONWOOD_KEY_SWITCH: &[u8] =
+    include_bytes!("../../../../../zakura-chain/src/transaction/v7/tests/ironwood-switch.bin");
+
+/// Returns a transaction of the test vectors as the node decodes it.
+fn decoded(bytes: &[u8]) -> Arc<Transaction> {
+    Arc::new(Transaction::zcash_deserialize(bytes).expect("the test vector is a transaction"))
+}
+
+/// Returns the bytes of a transaction with the recovery root `from` changed to `to`.
+///
+/// Its proofs no longer verify. That is for the transaction verifier: the state only checks the
+/// proof of a Sapling withdrawal.
+fn with_root(bytes: &[u8], from: [u8; 32], to: [u8; 32]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    let mut places = (0..=bytes.len() - from.len()).filter(|&at| bytes[at..].starts_with(&from));
+    let at = places.next().expect("the transaction has the root");
+    assert_eq!(places.next(), None, "the root is in the transaction once");
+    bytes[at..at + from.len()].copy_from_slice(&to);
+    bytes
+}
+
+/// Returns the Ironwood root of a key switch, and its Orchard root if it spends Orchard notes.
+fn key_switch_roots(key_switch: &Transaction) -> ([u8; 32], Option<[u8; 32]>) {
+    let checked = key_switch.checked_pq_shielded().unwrap().unwrap();
+    let zakura_chain::transaction::v7::PqShieldedOperation::KeySwitch { ironwood, orchard } =
+        checked.operation()
+    else {
+        panic!("the test vector is a key switch")
+    };
+    (ironwood.anchor(), orchard.map(|orchard| orchard.anchor()))
+}
+
+/// A finalized chain whose next block is the first with recovery and NU9 active, on a network
+/// without hardcoded roots. Its Orchard and Ironwood recovery trees have notes. Its Orchard pool
+/// has value, and its Sapling and Ironwood pools have none.
+struct ChainBeforeRecovery {
+    forks: Forks,
+    /// The last block of the chain, which is also the last one of the Sapling and Orchard
+    /// recovery trees.
+    tip: Arc<Block>,
+    /// The root of the Orchard recovery tree, which is final.
+    orchard_root: [u8; 32],
+    /// The root of the Ironwood recovery tree at the end of `tip`.
+    ironwood_root: [u8; 32],
+}
+
+impl ChainBeforeRecovery {
+    fn new() -> Self {
+        let blocks = &chain_past_recovery_activation().blocks[..index(RECOVERY_ACTIVATION)];
+        let network = super::recovery_tree_build::network_with_nu9(
+            Some(RECOVERY_ACTIVATION),
+            HardcodedRecoveryTrees::NONE,
+            Some(RECOVERY_ACTIVATION),
+        );
+        let orchard: OrchardRecoveryTree = tree_from_blocks(blocks, LAST_ORCHARD);
+        let ironwood: IronwoodRecoveryTree = tree_from_blocks(blocks, LAST_ORCHARD);
+        Self {
+            forks: Forks::on_network(&network, blocks),
+            tip: blocks.last().expect("there are blocks").clone(),
+            orchard_root: orchard.root().expect("the tree has notes").to_bytes(),
+            ironwood_root: ironwood.root().expect("the tree has notes").to_bytes(),
+        }
+    }
+
+    /// Makes the root of [`SAPLING_WITHDRAWAL`] the final Sapling root of this chain. The
+    /// withdrawal spends from the tree of a wallet, which this synthetic chain does not have, so
+    /// this stands in for the replay of the Sapling history.
+    fn use_the_sapling_root_of_the_withdrawal(&self) {
+        let withdrawal = decoded(SAPLING_WITHDRAWAL);
+        let checked = withdrawal.checked_pq_shielded().unwrap().unwrap();
+        let zakura_chain::transaction::v7::PqShieldedOperation::SaplingWithdrawal(statement) =
+            checked.operation()
+        else {
+            panic!("the test vector is a Sapling withdrawal")
+        };
+        *self.forks.state.db.replayed_sapling.lock().unwrap() = Some(RecoveryRoot {
+            height: height(&self.tip),
+            hash: self.tip.hash(),
+            notes: 2,
+            root: Some(statement.anchor()),
+        });
+    }
+
+    /// Commits a block with these transactions on top of `parent`, the way the node commits a
+    /// block that the verifiers accepted.
+    fn commit(
+        &mut self,
+        parent: &Arc<Block>,
+        transactions: &[Arc<Transaction>],
+    ) -> Result<Arc<Block>, ValidateContextError> {
+        self.forks.try_extend(parent, &[], transactions)
+    }
+}
+
+/// On a network without a hardcoded Sapling root, only the state knows the root of the parent of
+/// a block. So committing the block is what checks the proof of a Sapling withdrawal.
+#[test]
+fn a_block_with_a_sapling_withdrawal_whose_proof_fails_is_not_committed() {
+    let _guard = zakura_test::init();
+    let mut chain = ChainBeforeRecovery::new();
+    chain.use_the_sapling_root_of_the_withdrawal();
+    let tip = chain.tip.clone();
+
+    // Change only the authorization, leaving the root and the spent notes intact.
+    let mut damaged = SAPLING_WITHDRAWAL.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    let rejected = chain
+        .commit(&tip, &[decoded(&damaged)])
+        .expect_err("the proof fails");
+    assert_eq!(
+        rejected,
+        ValidateContextError::InvalidRecoverySpend(Box::new(RecoverySpendError::InvalidPayment))
+    );
+    assert!(matches!(
+        rejected.body_verification_class(),
+        zakura_header_chain::BodyVerificationClass::ConsensusInvalid(_)
+    ));
+
+    // The withdrawal as it was signed passes the same check, and fails a later one.
+    let result = chain.commit(&tip, &[decoded(SAPLING_WITHDRAWAL)]);
+    assert!(
+        matches!(result, Err(ValidateContextError::AddValuePool { .. })),
+        "{result:?}"
+    );
+}
+
+/// A withdrawal can't take more out of the Sapling pool than the chain put into it.
+#[test]
+fn a_block_that_withdraws_more_than_the_sapling_pool_holds_is_not_committed() {
+    use zakura_chain::{
+        amount::{Amount, NonNegative},
+        value_balance::ValueBalanceError,
+    };
+
+    let _guard = zakura_test::init();
+    let mut chain = ChainBeforeRecovery::new();
+    chain.use_the_sapling_root_of_the_withdrawal();
+    let tip = chain.tip.clone();
+    assert_eq!(
+        chain.forks.state.db.finalized_value_pool().sapling_amount(),
+        Amount::<NonNegative>::zero()
+    );
+
+    // The root, the spent notes and the proof of the withdrawal are all valid.
+    let withdrawal = decoded(SAPLING_WITHDRAWAL);
+    assert_eq!(
+        check_payment(&chain.forks.state.db, None, &withdrawal),
+        Ok(())
+    );
+    let result = chain.commit(&tip, &[withdrawal]);
+    assert!(
+        matches!(
+            result,
+            Err(ValidateContextError::AddValuePool {
+                value_balance_error: ValueBalanceError::Sapling(_),
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+/// A key switch spends Orchard notes from the final Orchard recovery tree of its chain, and from
+/// no other tree.
+#[test]
+fn a_block_with_a_key_switch_from_another_orchard_root_is_not_committed() {
+    let _guard = zakura_test::init();
+    let mut chain = ChainBeforeRecovery::new();
+    let tip = chain.tip.clone();
+
+    // The key switch of the test vectors spends from the trees of a wallet. Give it the Ironwood
+    // root of this chain, so that only its Orchard root is foreign.
+    let (ironwood_root, orchard_root) = key_switch_roots(&decoded(ORCHARD_KEY_SWITCH));
+    let orchard_root = orchard_root.expect("the key switch spends Orchard notes");
+    let foreign = with_root(ORCHARD_KEY_SWITCH, ironwood_root, chain.ironwood_root);
+    assert_eq!(
+        chain.commit(&tip, &[decoded(&foreign)]),
+        Err(ValidateContextError::InvalidRecoverySpend(Box::new(
+            RecoverySpendError::UnknownAnchor {
+                pool: ShieldedPool::Orchard
+            }
+        )))
+    );
+
+    // The same key switch from the Orchard root of this chain is committed.
+    let own = with_root(&foreign, orchard_root, chain.orchard_root);
+    chain
+        .commit(&tip, &[decoded(&own)])
+        .expect("the state accepts a key switch from the roots of its chain");
+}
+
+/// A proof refers to a root of the chain that ends with the parent of its block. A note that a
+/// key switch creates can be spent from the next block on, and not in the block of the key switch.
+#[test]
+fn a_payment_can_not_spend_a_note_that_a_key_switch_creates_in_the_same_block() {
+    let _guard = zakura_test::init();
+    let mut chain = ChainBeforeRecovery::new();
+    let tip = chain.tip.clone();
+
+    // A key switch and a payment both take their fee out of the Ironwood pool.
+    let funded = chain
+        .commit(&tip, &[ironwood_deposit(200, 1_000_000)])
+        .expect("the state accepts a deposit");
+    let (ironwood_root, orchard_root) = key_switch_roots(&decoded(IRONWOOD_KEY_SWITCH));
+    assert_eq!(orchard_root, None);
+    let key_switch = decoded(&with_root(
+        IRONWOOD_KEY_SWITCH,
+        ironwood_root,
+        chain.ironwood_root,
+    ));
+
+    // The root that includes the notes of the key switch is the same wherever the payment is,
+    // because the payment comes after the key switch.
+    let switched = chain
+        .commit(&funded, std::slice::from_ref(&key_switch))
+        .expect("the state accepts a key switch from a root of its chain");
+    let mut tree: IronwoodRecoveryTree = tree_from_blocks(&chain.forks.finalized, height(&tip));
+    let notes_before = tree.size();
+    for block in [&funded, &switched] {
+        tree.append_block(block).expect("the notes fit");
+    }
+    assert!(
+        tree.size() > notes_before + 1,
+        "the key switch creates notes"
+    );
+    let payment = ironwood_payment_from(tree.root().expect("the tree has notes"));
+
+    assert_eq!(
+        chain.commit(&funded, &[key_switch, payment.clone()]),
+        Err(ValidateContextError::InvalidRecoverySpend(Box::new(
+            RecoverySpendError::UnknownAnchor {
+                pool: ShieldedPool::Ironwood
+            }
+        )))
+    );
+    chain
+        .commit(&switched, &[payment])
+        .expect("the state accepts the payment in the block after the key switch");
+}

@@ -751,3 +751,71 @@ fn verifier_closes_sapling_and_ironwood_when_recovery_is_active() {
         });
     }
 }
+
+/// A PQ shielded transaction is refused in the block after its expiry height, both in a block and
+/// in the mempool, before the state is asked and before its proofs are checked.
+#[test]
+fn expired_pq_shielded_transactions_are_rejected() {
+    use zakura_chain::serialization::ZcashDeserialize;
+
+    let _init_guard = zakura_test::init();
+
+    let network = nu9_regtest(Some(ACTIVATION));
+    let verifier = || {
+        Verifier::new_for_tests(
+            &network,
+            service_fn(|_| async { unreachable!("an expired transaction needs no state lookup") }),
+        )
+    };
+
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        for (payment, bytes) in RECOVERY_PAYMENTS {
+            let tx = Arc::new(
+                Transaction::zcash_deserialize(bytes).expect("the payment is well-formed"),
+            );
+            let expiry_height = tx.expiry_height().expect("the payment expires");
+            let height = expiry_height
+                .next()
+                .expect("the height is below the maximum");
+            assert!(network.recovery_active(expiry_height));
+            let expected = TransactionError::ExpiredTransaction {
+                expiry_height,
+                block_height: height,
+                transaction_hash: tx.hash(),
+            };
+            assert!(matches!(
+                expected.body_verification_class(),
+                BodyVerificationClass::ConsensusInvalid(_)
+            ));
+
+            let block = verifier()
+                .oneshot(Request::Block {
+                    transaction_id: tx.unmined_id(),
+                    transaction: tx.clone().into(),
+                    known_utxos: Arc::default(),
+                    parent_utxos: Arc::default(),
+                    known_outpoint_hashes: Arc::default(),
+                    height,
+                    time: DateTime::<Utc>::MAX_UTC,
+                })
+                .await;
+            assert_eq!(
+                block.map(|response| response.tx_id()),
+                Err(expected.clone()),
+                "{payment} in a block",
+            );
+
+            let mempool = verifier()
+                .oneshot(Request::Mempool {
+                    transaction: tx.into(),
+                    height,
+                })
+                .await;
+            assert_eq!(
+                mempool.map(|response| response.tx_id()),
+                Err(expected),
+                "{payment} in the mempool",
+            );
+        }
+    });
+}

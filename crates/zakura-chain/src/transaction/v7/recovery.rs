@@ -89,19 +89,28 @@ struct IndexedPayment {
     signed: SignedRecoveryTransaction,
     anchor: [u8; 32],
     balance: Amount<NegativeAllowed>,
-    pairs: Vec<IronwoodPair>,
+    spends: Vec<IronwoodSpend>,
 }
 
-/// One output commitment and the spend identifier that supplies its rho.
+/// An input and the output at the same position within its JoinSplit, if any.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct IronwoodPair {
-    pub(crate) commitment: pallas::Base,
-    pub(crate) nullifier: ironwood::Nullifier,
+struct IronwoodSpend {
+    commitment: Option<pallas::Base>,
+    nullifier: ironwood::Nullifier,
 }
 
 impl JoinSplit {
-    pub(crate) fn pairs(&self) -> impl ExactSizeIterator<Item = &IronwoodPair> {
-        self.0.pairs.iter()
+    /// Every spend, including those without a corresponding output.
+    pub(crate) fn nullifiers(&self) -> impl ExactSizeIterator<Item = &ironwood::Nullifier> {
+        self.0.spends.iter().map(|spend| &spend.nullifier)
+    }
+
+    /// Output commitments and the nullifiers that supply their rho, in tree order.
+    pub(crate) fn outputs(&self) -> impl Iterator<Item = (&pallas::Base, &ironwood::Nullifier)> {
+        self.0
+            .spends
+            .iter()
+            .filter_map(|spend| spend.commitment.as_ref().map(|cm| (cm, &spend.nullifier)))
     }
 
     pub(super) fn balance(&self) -> Amount<NegativeAllowed> {
@@ -114,8 +123,10 @@ impl JoinSplit {
 
     /// Common only decodes JoinSplits with a supported pair count.
     fn logical_actions(&self) -> u32 {
-        zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(self.pairs().len())
-            .expect("the decoder checks the pair count")
+        zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(
+            self.nullifiers().len(),
+        )
+        .expect("the decoder checks the pair count")
     }
 
     fn signed(&self) -> &SignedRecoveryTransaction {
@@ -127,7 +138,7 @@ impl AttributedMemorySize for JoinSplit {
     fn attributed_memory_size_bytes(&self) -> u64 {
         crate::memory::inline_size_bytes::<IndexedPayment>()
             .saturating_add(self.signed().payload_bytes)
-            .saturating_add(vec_capacity_bytes(&self.0.pairs))
+            .saturating_add(vec_capacity_bytes(&self.0.spends))
     }
 }
 
@@ -180,7 +191,7 @@ impl Recovery<'_> {
 
     /// Ironwood spends in wire order, including padding.
     pub fn ironwood_nullifiers(&self) -> impl Iterator<Item = &ironwood::Nullifier> {
-        self.ironwood.pairs().map(|pair| &pair.nullifier)
+        self.ironwood.nullifiers()
     }
 
     /// Root of the Ironwood input tree.
@@ -190,6 +201,6 @@ impl Recovery<'_> {
 
     /// Number of charged pairs, including padding.
     pub fn pairs(&self) -> usize {
-        self.ironwood.pairs().len()
+        self.ironwood.nullifiers().len()
     }
 }

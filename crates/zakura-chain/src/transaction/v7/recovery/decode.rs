@@ -3,7 +3,7 @@ use super::super::{
     codec::{BundleMaps, RawBundle},
     PoolBundle, V7Fields, ValueDeltas, Withdrawal,
 };
-use super::{IndexedPayment, IronwoodPair, JoinSplit, SignedRecoveryTransaction};
+use super::{IndexedPayment, IronwoodSpend, JoinSplit, SignedRecoveryTransaction};
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::Height,
@@ -117,14 +117,14 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
         }
     }
     let join = bundles.joinsplit();
-    let pairs = join
+    let spends = join
         .pairs()
         .map(|pair| {
             let cm = pallas::Base::from_repr(pair.cmx)
                 .into_option()
                 .ok_or(Parse("invalid recovery commitment"))?;
-            Ok(IronwoodPair {
-                commitment: cm,
+            Ok(IronwoodSpend {
+                commitment: Some(cm),
                 nullifier: ironwood::Nullifier::try_from(pair.nullifier)?,
             })
         })
@@ -133,7 +133,7 @@ fn build_transaction(signed: SignedRecoveryTransaction) -> Result<Transaction, S
         anchor: join.anchor(),
         balance: join.value_balance().try_into()?,
         signed,
-        pairs,
+        spends,
     }));
     Ok(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,

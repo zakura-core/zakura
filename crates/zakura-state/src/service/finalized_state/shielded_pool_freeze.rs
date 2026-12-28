@@ -259,8 +259,11 @@ impl ReadStateService {
     /// in a frozen pool from its backup.
     ///
     /// Below the lowest height whose transactions a pruned state keeps, the check reads each
-    /// block's stored count of transactions in each pool instead. A transaction is counted in a
-    /// pool exactly when [`Transaction::uses_shielded_pool`] says that it uses the pool.
+    /// block's stored count of transactions in each pool instead. The counts cover a pool's
+    /// standard bundle only, while [`Transaction::uses_shielded_pool`] also covers its recovery
+    /// bundle. The two agree on every stored block, because no network activates recovery
+    /// bundles. Activating them needs a count that includes them, or this check misses a
+    /// withdrawal from a frozen pool in a pruned block.
     ///
     /// # Errors
     ///

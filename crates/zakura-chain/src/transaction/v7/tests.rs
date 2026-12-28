@@ -391,3 +391,15 @@ fn raw_lock_time_matches_the_encoding() {
         assert_eq!(round_trip.raw_lock_time(), expected, "{case}");
     }
 }
+
+/// A BLAKE2b-256 hash of `parts` with `personal`.
+fn blake(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; 32] {
+    let mut state = blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(personal)
+        .to_state();
+    for part in parts {
+        state.update(part);
+    }
+    state.finalize().as_bytes().try_into().expect("32 bytes")
+}

@@ -44,13 +44,19 @@ use super::{mock_transparent_transfer, TestVerifier};
 mod nu8;
 
 #[test]
-fn ironwood_join_split_does_not_change_standard_activation() {
+fn recovery_does_not_change_standard_activation() {
     use zakura_chain::transaction::v7::BundleKind;
     assert_eq!(
         zip248::activation(BundleKind::Ironwood),
         Some(NetworkUpgrade::Nu8)
     );
-    assert_eq!(zip248::activation(BundleKind::IronwoodJoinSplit), None);
+    for kind in [
+        BundleKind::SaplingRecovery,
+        BundleKind::OrchardKeySwitch,
+        BundleKind::IronwoodJoinSplit,
+    ] {
+        assert_eq!(zip248::activation(kind), None);
+    }
 }
 
 /// The height at which [`network`] activates NU8.

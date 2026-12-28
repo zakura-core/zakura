@@ -1,4 +1,6 @@
 //! Signed NU9 payments and closed-pool withdrawals.
+mod agreement;
+
 use super::{decode, Transaction, ZcashSerialize};
 use crate::{
     block::Height,

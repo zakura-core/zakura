@@ -1998,7 +1998,7 @@ fn configured_nsm_seed_roundtrip_distinguishes_derived_and_explicit_zero() {
 }
 
 #[test]
-fn only_regtest_accepts_a_recovery_activation_height() {
+fn recovery_activation_height_requires_a_private_network() {
     let activation = "recovery_activation_height = 9";
     for regtest in [
         format!("network = 'Regtest'\n[testnet_parameters]\n{activation}"),
@@ -2024,11 +2024,26 @@ fn only_regtest_accepts_a_recovery_activation_height() {
     assert_eq!(last.network.recovery_activation_height(), Some(Height::MAX));
     regtest(2_147_483_648).expect_err("no block can have this height");
 
-    let testnet = format!("[network]\nnetwork_name = 'Other'\n{activation}");
-    let error = toml::from_str::<Config>(&testnet)
-        .expect_err("a configured Testnet can't activate recovery")
-        .to_string();
-    assert!(error.contains("only applies to Regtest"), "{error}");
+    let testnet = |magic: &str| {
+        toml::from_str::<Config>(&format!(
+            "initial_testnet_peers = []\n[network]\nnetwork_name = 'Other'\ncheckpoints = true\n{activation}\n{magic}"
+        ))
+    };
+    let private = testnet("network_magic = [110, 117, 57, 1]").unwrap();
+    assert!(!private.network.is_regtest());
+    assert_eq!(
+        private.network.recovery_activation_height(),
+        Some(Height(9))
+    );
+    let reloaded: Config = toml::from_str(&toml::to_string(&private).unwrap()).unwrap();
+    assert_eq!(reloaded.network, private.network);
+    for magic in ["", "network_magic = [250, 26, 249, 191]"] {
+        let error = testnet(magic).expect_err("public Testnet has no recovery height");
+        assert!(
+            error.to_string().contains("network_magic of its own"),
+            "{error}"
+        );
+    }
 
     assert_eq!(
         testnet::Parameters::default().with_recovery_activation_height(Height(9)),

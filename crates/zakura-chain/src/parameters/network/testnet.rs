@@ -1755,12 +1755,10 @@ impl Parameters {
         self.initial_nsm_value_balance.unwrap_or_default()
     }
 
-    /// Returns these parameters with post-quantum recovery active from `height`, or `None` if they
-    /// are not Regtest parameters.
-    ///
-    /// Recovery is a prototype, so no other network can use it.
+    /// Sets the recovery height on a private network. Nodes sharing public Testnet's
+    /// network magic must agree on its consensus rules.
     pub fn with_recovery_activation_height(self, height: Height) -> Option<Self> {
-        self.is_regtest().then_some(Self {
+        (self.network_magic != magics::TESTNET).then_some(Self {
             recovery_activation_height: Some(height),
             ..self
         })

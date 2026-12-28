@@ -39,8 +39,12 @@ impl Candidate {
         if !bytes.is_empty() {
             return Err(Parse("trailing Ironwood JoinSplit transaction data"));
         }
-        let tx = super::recovery::decode(envelope)?;
-        if tx.recovery().is_none_or(|r| r.source().is_some()) {
+        let tx = super::recovery::decode_envelope(envelope)?;
+        if tx
+            .checked_recovery()
+            .map_err(|_| Parse("invalid payment"))?
+            .is_none_or(|r| r.source().is_some())
+        {
             return Err(Parse("expected a standalone Ironwood payment"));
         }
         Ok(Self(tx))
@@ -66,7 +70,11 @@ impl Candidate {
         network: &Network,
         height: Height,
     ) -> Result<VerifiedEffects, SerializationError> {
-        let recovery = self.0.recovery().ok_or(Parse("missing JoinSplit"))?;
+        let recovery = self
+            .0
+            .checked_recovery()
+            .map_err(|_| Parse("invalid payment"))?
+            .ok_or(Parse("missing JoinSplit"))?;
         if !recovery
             .verify(network, height)
             .map_err(|e| SerializationError::Io(std::io::Error::other(e).into()))?
@@ -179,7 +187,7 @@ mod tests {
             assert_eq!(tx.sapling_nullifiers().count(), if sapling { 2 } else { 0 });
             assert_eq!(tx.orchard_nullifiers().count(), if sapling { 0 } else { 2 });
             assert_eq!(tx.ironwood_note_commitments().count(), 2);
-            let r = tx.recovery().unwrap();
+            let r = tx.checked_recovery().unwrap().unwrap();
             let network = regtest(Some(Height(10)));
             assert!(!r.verify(&network, Height(9)).unwrap());
             assert!(!r.verify(&Network::Mainnet, Height(10)).unwrap());
@@ -244,19 +252,21 @@ mod tests {
             assert_eq!(tx.hash(), candidate.id());
             assert_eq!(
                 tx.ironwood_nullifiers().count(),
-                candidate.0.recovery().unwrap().pairs()
+                candidate.0.checked_recovery().unwrap().unwrap().pairs()
             );
             assert_eq!(
                 tx.ironwood_note_commitments().count(),
-                candidate.0.recovery().unwrap().pairs()
+                candidate.0.checked_recovery().unwrap().unwrap().pairs()
             );
             assert!(!tx
-                .recovery()
+                .checked_recovery()
+                .unwrap()
                 .unwrap()
                 .verify(&Network::Mainnet, Height(10))
                 .unwrap());
             assert!(tx
-                .recovery()
+                .checked_recovery()
+                .unwrap()
                 .unwrap()
                 .verify(&regtest(Some(Height(10))), Height(10))
                 .unwrap());

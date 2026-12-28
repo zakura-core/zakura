@@ -192,11 +192,15 @@ impl Recovery<'_> {
     pub fn pairs(&self) -> usize {
         self.ironwood.pairs().len()
     }
+
     /// Check the payment and its proofs. The caller checks roots and spends.
     ///
     /// A local key construction failure must be retried, not attributed to the payment.
     pub fn verify(&self, network: &Network, height: Height) -> Result<bool, String> {
-        use super::verification_key::VerificationKey;
+        use super::verification_key::{
+            IRONWOOD_2X2_KEY, IRONWOOD_5X5_KEY, ORCHARD_WITHDRAWAL_KEY, SAPLING_WITHDRAWAL_KEY,
+        };
+
         if !network.recovery_active(height) {
             return Ok(false);
         }
@@ -205,23 +209,21 @@ impl Recovery<'_> {
         if expiry.0 != 0 && height > expiry {
             return Ok(false);
         }
-        static TWO: VerificationKey<SpendingKeyJoinSplitKey<2>> = VerificationKey::new();
-        static FIVE: VerificationKey<SpendingKeyJoinSplitKey<5>> = VerificationKey::new();
-        static SAP: VerificationKey<SaplingRecoveryKey> = VerificationKey::new();
-        static ORC: VerificationKey<OrchardRecoveryKey> = VerificationKey::new();
         let keys = match (self.source(), self.pairs()) {
-            (None, 5) => RecoveryVerifier::Five(FIVE.get(SpendingKeyJoinSplitKey::new)?),
+            (None, 5) => {
+                RecoveryVerifier::Five(IRONWOOD_5X5_KEY.get(SpendingKeyJoinSplitKey::new)?)
+            }
             (source, 2) => {
-                let iw = TWO.get(SpendingKeyJoinSplitKey::new)?;
+                let ironwood_key = IRONWOOD_2X2_KEY.get(SpendingKeyJoinSplitKey::new)?;
                 match source {
-                    None => RecoveryVerifier::Two(iw),
+                    None => RecoveryVerifier::Two(ironwood_key),
                     Some(RecoverySource::Sapling { .. }) => RecoveryVerifier::Withdrawal(
-                        Verifier::Sapling(SAP.get(SaplingRecoveryKey::compile)?),
-                        iw,
+                        Verifier::Sapling(SAPLING_WITHDRAWAL_KEY.get(SaplingRecoveryKey::compile)?),
+                        ironwood_key,
                     ),
                     Some(RecoverySource::Orchard { .. }) => RecoveryVerifier::Withdrawal(
-                        Verifier::Orchard(ORC.get(OrchardRecoveryKey::compile)?),
-                        iw,
+                        Verifier::Orchard(ORCHARD_WITHDRAWAL_KEY.get(OrchardRecoveryKey::compile)?),
+                        ironwood_key,
                     ),
                 }
             }
@@ -235,4 +237,5 @@ use crate::{block::Height, parameters::Network};
 use ::orchard::circuit::{
     ironwood_joinsplit::SpendingKeyJoinSplitKey, OrchardRecoveryKey, SaplingRecoveryKey,
 };
+pub(super) use decode::decode_envelope;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::{closed::Verifier, RecoveryVerifier};

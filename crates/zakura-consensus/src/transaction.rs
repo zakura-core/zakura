@@ -626,7 +626,7 @@ where
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
-            if tx.recovery().is_some() {
+            if tx.contains_recovery_bundles() {
                 if nu != NetworkUpgrade::Nu9 {
                     return Err(TransactionError::WrongConsensusBranchId);
                 }
@@ -637,7 +637,7 @@ where
                 }
             }
             zip248::check_bundles_and_deltas(&tx, nu)?;
-            if network.recovery_active(req.height()) && tx.has_sapling_shielded_data() {
+            if network.recovery_active(req.height()) && tx.has_standard_sapling_bundle() {
                 return Err(TransactionError::SaplingAfterRecoveryActivation);
             }
 
@@ -732,12 +732,12 @@ where
 
             // Recovery has no transparent inputs or legacy authorization. Common
             // checks both proofs over the exact effects after the usual prechecks.
-            if tx.recovery().is_some() {
+            if tx.contains_recovery_bundles() {
                 let payment = tx.clone();
                 let height = req.height();
                 let network = network.clone();
                 run_transaction_work(true, move || {
-                    let recovery = payment.recovery().ok_or(TransactionError::InvalidRecoveryPayment)?;
+                    let recovery = payment.checked_recovery().map_err(|_|TransactionError::InvalidRecoveryPayment)?.ok_or(TransactionError::InvalidRecoveryPayment)?;
                     if recovery.verify(&network, height).map_err(TransactionError::RecoveryVerifierUnavailable)? {
                         Ok(())
                     } else {

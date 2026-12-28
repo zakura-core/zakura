@@ -10,8 +10,10 @@ pub(super) static IRONWOOD_2X2_KEY: VerificationKey<SpendingKeyJoinSplitKey<2>> 
     VerificationKey::new();
 pub(super) static IRONWOOD_5X5_KEY: VerificationKey<SpendingKeyJoinSplitKey<5>> =
     VerificationKey::new();
-static SAPLING_WITHDRAWAL_KEY: VerificationKey<SaplingRecoveryKey> = VerificationKey::new();
-static ORCHARD_WITHDRAWAL_KEY: VerificationKey<OrchardRecoveryKey> = VerificationKey::new();
+pub(super) static SAPLING_WITHDRAWAL_KEY: VerificationKey<SaplingRecoveryKey> =
+    VerificationKey::new();
+pub(super) static ORCHARD_WITHDRAWAL_KEY: VerificationKey<OrchardRecoveryKey> =
+    VerificationKey::new();
 
 impl Recovery<'_> {
     /// Prepare payment and withdrawal keys before the node starts verification.

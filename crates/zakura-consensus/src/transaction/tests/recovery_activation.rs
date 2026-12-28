@@ -621,8 +621,8 @@ fn verifier_closes_sapling_when_recovery_is_active() {
 
     let mut tx = transaction(|tx| {
         tx.version() == 5
-            && tx.has_sapling_shielded_data()
-            && !tx.has_orchard_shielded_data()
+            && tx.has_standard_sapling_bundle()
+            && !tx.has_standard_orchard_bundle()
             && !tx.has_transparent_inputs()
     });
     *tx.expiry_height_mut() = ACTIVATION;

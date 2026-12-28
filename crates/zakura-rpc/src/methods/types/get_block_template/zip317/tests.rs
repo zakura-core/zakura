@@ -704,11 +704,11 @@ fn check_recovery_selection(sapling: bool) {
     let uses_pool = |tx: &&transaction::VerifiedUnminedTx| {
         let tx = tx.transaction.transaction();
         if sapling {
-            tx.has_sapling_shielded_data()
-                && !tx.has_orchard_shielded_data()
+            tx.has_standard_sapling_bundle()
+                && !tx.has_standard_orchard_bundle()
                 && tx.joinsplit_count() == 0
         } else {
-            tx.has_orchard_shielded_data()
+            tx.has_standard_orchard_bundle()
         }
     };
     let pool_tx = unmined_txs

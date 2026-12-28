@@ -479,6 +479,12 @@ impl Transaction {
     ///
     /// The hash uniquely identifies mined v5 transactions,
     /// and all v1-v4 transactions, whether mined or unmined.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a recovery transaction no longer matches its signed payment.
+    /// After editing a transaction, call [`Self::checked_recovery`] first to
+    /// handle inconsistent fields as an error.
     pub fn hash(&self) -> Hash {
         Hash::from(self)
     }
@@ -487,6 +493,12 @@ impl Transaction {
     ///
     /// This ID uniquely identifies unmined transactions,
     /// regardless of version.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a recovery transaction no longer matches its signed payment.
+    /// After editing a transaction, call [`Self::checked_recovery`] first to
+    /// handle inconsistent fields as an error.
     pub fn unmined_id(&self) -> UnminedTxId {
         UnminedTxId::from(self)
     }
@@ -555,7 +567,9 @@ impl Transaction {
     ///
     /// # Panics
     ///
-    /// A modified recovery transaction must pass [`Self::checked_recovery`] first.
+    /// Panics if a recovery transaction no longer matches its signed payment.
+    /// After editing a transaction, call [`Self::checked_recovery`] first to
+    /// handle inconsistent fields as an error.
     ///
     /// [ZIP-244]: https://zips.z.cash/zip-0244.
     pub fn auth_digest(&self) -> Option<AuthDigest> {
@@ -578,7 +592,9 @@ impl Transaction {
     ///
     /// # Panics
     ///
-    /// A modified recovery transaction must pass [`Self::checked_recovery`] first.
+    /// Panics if a recovery transaction no longer matches its signed payment.
+    /// After editing a transaction, call [`Self::checked_recovery`] first to
+    /// handle inconsistent fields as an error.
     pub fn txid_and_auth_digest(&self) -> (Hash, Option<AuthDigest>) {
         match self {
             Transaction::V1 { .. }
@@ -1013,8 +1029,8 @@ impl Transaction {
         self.v7_fields()?.coinbase.as_ref()
     }
 
-    /// Returns the registered [ZIP 248] bundles of a standard v7 transaction in type order.
-    /// Recovery envelopes and earlier versions have no standard v7 bundles.
+    /// Returns every [ZIP 248] bundle present in a v7 transaction, including recovery
+    /// variants, in bundle type order. Earlier versions return an empty list.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_bundles(&self) -> Vec<v7::BundleKind> {

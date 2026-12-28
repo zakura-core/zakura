@@ -280,3 +280,44 @@ fn changing_the_recovery_branch_invalidates_the_signed_view() {
     );
     assert!(tx.zcash_serialize_to_vec().is_err());
 }
+
+#[test]
+fn nu8_rejects_recovery_before_reading_the_proof_map() {
+    for bytes in ALL {
+        let mut envelope = super::Envelope::parse(bytes);
+        envelope.header = super::Envelope::empty().header;
+        envelope.auths.clear();
+        let mut prefix = envelope.encode();
+        // Stop before even the authorization count. Reading it would fail with EOF.
+        assert_eq!(prefix.pop(), Some(0));
+        assert!(matches!(
+            decode(&prefix),
+            Err(Parse("recovery requires NU9"))
+        ));
+    }
+}
+
+#[test]
+fn nu9_rejects_oversized_and_truncated_recovery_proofs() {
+    use crate::block::MAX_BLOCK_BYTES;
+
+    for bytes in ALL {
+        let mut truncated = &bytes[..bytes.len() - 1];
+        assert!(matches!(
+            Transaction::zcash_deserialize_bounded(&mut truncated),
+            Err(Parse("Byte vector exceeds available input"))
+        ));
+    }
+
+    // A short network message cannot back the claimed proof size.
+    let mut envelope = super::Envelope::parse(FIVE);
+    envelope.auths.clear();
+    let mut bytes = envelope.encode();
+    assert_eq!(bytes.pop(), Some(0));
+    bytes.extend([1, 4, 1]); // One Ironwood JoinSplit authorization.
+    bytes.extend(super::compact_size(MAX_BLOCK_BYTES));
+    assert!(matches!(
+        Transaction::zcash_deserialize_bounded(&mut bytes.as_slice()),
+        Err(Parse("Byte vector exceeds available input"))
+    ));
+}

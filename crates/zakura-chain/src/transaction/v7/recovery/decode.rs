@@ -21,20 +21,10 @@ use zcash_primitives::transaction::{
 };
 
 pub(in super::super) fn decode(
-    network_upgrade: NetworkUpgrade,
     expiry_height: Height,
     maps: BundleMaps,
 ) -> Result<Transaction, SerializationError> {
-    if network_upgrade != NetworkUpgrade::Nu9 {
-        return Err(Parse("recovery requires NU9"));
-    }
-    let envelope = common_envelope(network_upgrade, expiry_height, maps)?;
-    decode_envelope(envelope)
-}
-
-pub(in super::super) fn decode_envelope(
-    envelope: Envelope,
-) -> Result<Transaction, SerializationError> {
+    let envelope = common_envelope(expiry_height, maps)?;
     let signed = decode_signed(envelope)?;
     if signed.is_bonsai() {
         return bonsai_joinsplit::build_transaction(signed);
@@ -43,7 +33,6 @@ pub(in super::super) fn decode_envelope(
 }
 
 fn common_envelope(
-    network_upgrade: NetworkUpgrade,
     expiry_height: Height,
     maps: BundleMaps,
 ) -> Result<Envelope, SerializationError> {
@@ -61,7 +50,7 @@ fn common_envelope(
     };
     let header = Header {
         consensus_branch_id: u32::from(
-            network_upgrade
+            NetworkUpgrade::Nu9
                 .branch_id()
                 .ok_or(Parse("missing recovery branch"))?,
         ),

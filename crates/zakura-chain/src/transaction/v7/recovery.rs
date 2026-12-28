@@ -18,6 +18,11 @@ use halo2::pasta::pallas;
 use std::sync::Arc;
 use zcash_primitives::transaction::Transaction as CommonTransaction;
 
+/// The relay cost of a Sapling withdrawal. Common only prices JoinSplits and key
+/// switches, so this follows its rule of one action per 500 bytes, rounded up
+/// from a signed withdrawal of 68,754 bytes.
+const SAPLING_WITHDRAWAL_ACTIONS: u32 = 140;
+
 /// A Sapling proof paying one PQ transparent output. It has no Ironwood bundle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SaplingWithdrawal {
@@ -216,9 +221,14 @@ impl Transaction {
         view.checked_recovery()
     }
 
-    /// Common prices JoinSplits and any accompanying key switch proofs.
+    /// The relay cost of a recovery transaction's proofs, or `None` for ordinary
+    /// transactions. Common prices JoinSplits and any accompanying key switch proofs.
     pub(crate) fn recovery_logical_actions(&self) -> Option<u32> {
-        Some(self.ironwood_join_split()?.0.logical_actions)
+        let view = V7Ref::of(self)?;
+        if view.sapling_withdrawal().is_some() {
+            return Some(SAPLING_WITHDRAWAL_ACTIONS);
+        }
+        Some(view.join_split()?.0.logical_actions)
     }
 }
 

@@ -68,13 +68,15 @@ fn signed_payments_round_trip_with_their_expiry_and_balances() {
 }
 
 #[test]
-fn joinsplit_fees_include_key_switch_and_orchard_proofs() {
+fn recovery_fees_cover_every_proof() {
     for (bytes, actions) in [
         (TWO, 160),
         (FIVE, 200),
         (MIXED, 360),
         (SWITCH, 300),
         (ORCHARD, 650),
+        (SAPLING, 140),
+        (SAPLING_TWO, 140),
     ] {
         let tx = decode(bytes).unwrap();
         assert_eq!(zip317::conventional_actions(&tx), actions);

@@ -25,12 +25,6 @@ pub(in super::super) fn decode(
     maps: BundleMaps,
 ) -> Result<Transaction, SerializationError> {
     let envelope = common_envelope(expiry_height, maps)?;
-    decode_envelope(envelope)
-}
-
-pub(in super::super) fn decode_envelope(
-    envelope: Envelope,
-) -> Result<Transaction, SerializationError> {
     let signed = decode_signed(envelope)?;
     build_transaction(signed)
 }

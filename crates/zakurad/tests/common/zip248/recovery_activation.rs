@@ -154,14 +154,14 @@ pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
 
         // Let admission reconstruct the root before any RPC can populate the cache.
         let withdrawal: Transaction =
-            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin")
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-paid.bin")
                 .as_slice()
                 .zcash_deserialize_into()?;
         let (block, fees) = node.mine_with(&net, &[&withdrawal]).await?;
         assert_eq!(block.coinbase_height(), Some(ACTIVATION));
-        assert_eq!(fees, 10_000);
+        assert_eq!(fees, 56_000);
         assert_eq!(sapling_balance(&node).await?, 100_000);
-        assert_eq!(u64::from(withdrawal.pq_outputs()[0].value), 90_000);
+        assert_eq!(u64::from(withdrawal.pq_outputs()[0].value), 44_000);
 
         let RecoveryKind::SaplingWithdrawal(payment) =
             withdrawal.checked_recovery()?.unwrap().kind()

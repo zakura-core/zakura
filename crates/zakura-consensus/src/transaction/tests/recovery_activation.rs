@@ -316,8 +316,19 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
     zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
         for (payment, bytes) in RECOVERY_PAYMENTS {
             let tx = Arc::new(Transaction::zcash_deserialize(bytes).unwrap());
+            // Relay rejects these examples before looking up the root or checking a proof.
+            // They remain valid in blocks.
+            let below_relay_fee = matches!(
+                payment,
+                "ironwood-switch" | "orchard-switch" | "sapling-one" | "sapling-two"
+            );
+            let underpaid =
+                |request: &Request| below_relay_fee && matches!(request, Request::Mempool { .. });
             if tx.sapling_nullifiers().next().is_some() {
-                for request in requests(tx.clone()) {
+                for request in requests(tx.clone())
+                    .into_iter()
+                    .filter(|req| !underpaid(req))
+                {
                     let err = verifier(&pinned([0; 32]))
                         .oneshot(request)
                         .await
@@ -325,12 +336,6 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
                     assert_eq!(err, TransactionError::InvalidRecoveryPayment);
                 }
             }
-            // Common's signed key-switch examples pay only 800 zatoshis. They
-            // are valid in blocks but fail relay policy before proof verification.
-            let underpaid = |request: &Request| {
-                matches!(request, Request::Mempool { .. })
-                    && matches!(payment, "ironwood-switch" | "orchard-switch")
-            };
             let unpaid =
                 TransactionError::Zip317(zakura_chain::transaction::zip317::Error::UnpaidActions);
             for active in [&network, &private] {
@@ -395,7 +400,7 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
             let bad = Arc::new(Transaction::zcash_deserialize(&damaged[..]).unwrap());
             assert_eq!(bad.hash(), tx.hash());
             assert_ne!(bad.unmined_id(), tx.unmined_id());
-            if tx.sapling_nullifiers().next().is_some() {
+            if payment == "sapling-paid" {
                 // The unpinned mempool must use the root from state, even if the
                 // transaction names a different one. A missing root is a local error.
                 let mempool = |tx: Arc<Transaction>| Request::Mempool {
@@ -445,7 +450,11 @@ fn recovery_proofs_are_checked_in_blocks_and_the_mempool() {
     });
 }
 
-const RECOVERY_PAYMENTS: [(&str, &[u8]); 7] = [
+const RECOVERY_PAYMENTS: [(&str, &[u8]); 8] = [
+    (
+        "sapling-paid",
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-paid.bin"),
+    ),
     (
         "sapling-one",
         include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin"),

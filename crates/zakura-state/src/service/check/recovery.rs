@@ -4,7 +4,7 @@
 //! checks here are the part that depends on the chain: that the root is one that the proof can use,
 //! and that the notes are unspent. A tree without notes has no root, so no anchor matches it.
 //!
-//! No transaction can carry a recovery proof yet, so no block or transaction verifier calls this.
+//! Mempool and block validation check recovery envelopes against their selected parent.
 
 use std::{collections::HashSet, hash::Hash, sync::Arc};
 
@@ -116,7 +116,7 @@ fn check_anchor_and_notes(
 ) -> Result<(), RecoverySpendError> {
     match spend {
         RecoverySpend::Sapling { anchor, nullifiers } => {
-            sapling_anchor(db, anchor)?;
+            sapling_anchor(db, chain, tip, anchor)?;
             no_repeated_nullifiers(nullifiers)?;
             nullifier::sapling_notes_are_unspent(db, chain, nullifiers)?;
         }
@@ -135,13 +135,16 @@ fn check_anchor_and_notes(
     Ok(())
 }
 
-/// Checks that `anchor` is the final root of the Sapling recovery tree, which is hardcoded.
-fn sapling_anchor(db: &ZakuraDb, anchor: &Node<Sapling>) -> Result<(), RecoverySpendError> {
+/// Checks that `anchor` is the pinned or replayed final root of the Sapling recovery tree.
+fn sapling_anchor(
+    db: &ZakuraDb,
+    chain: Option<&Arc<Chain>>,
+    tip: Height,
+    anchor: &Node<Sapling>,
+) -> Result<(), RecoverySpendError> {
     let pool = ShieldedPool::Sapling;
 
-    // The block of the root is final, so it comes before the next block.
-    let end = db
-        .sapling_recovery_root()
+    let end = crate::service::read::recovery_tree::final_sapling_root(chain, db, tip)
         .ok_or(RecoverySpendError::TreeUnavailable { pool })?;
     if end.root != Some(anchor.to_bytes()) {
         return Err(RecoverySpendError::UnknownAnchor { pool });
@@ -243,4 +246,43 @@ fn no_repeated_nullifiers<N: Eq + Hash>(nullifiers: &[N]) -> Result<(), Recovery
         .all(|nullifier| seen.insert(nullifier))
         .then_some(())
         .ok_or(RecoverySpendError::RepeatedNullifier)
+}
+
+/// Apply the same checks to mempool transactions and to each block's actual parent.
+pub(crate) fn transaction(
+    db: &ZakuraDb,
+    chain: Option<&Arc<Chain>>,
+    tx: &zakura_chain::transaction::Transaction,
+) -> Result<(), RecoverySpendError> {
+    let Some(r) = tx.recovery() else {
+        return Ok(());
+    };
+    let chain = chain.filter(|c| !c.is_empty());
+    // The selected parent can change after mempool verification, including across NU9.
+    let next = tip_height(chain, db).and_then(|tip| tip.next().ok());
+    if !next.is_some_and(|height| db.network().recovery_active(height)) {
+        return Err(RecoverySpendError::NotActive);
+    }
+    if let Some(source) = r.source() {
+        use zakura_chain::transaction::v7::RecoverySource;
+        let source = match source {
+            RecoverySource::Sapling { anchor, nullifiers } => RecoverySpend::Sapling {
+                anchor: Node::from_bytes(anchor),
+                nullifiers: nullifiers.to_vec(),
+            },
+            RecoverySource::Orchard { anchor, nullifiers } => RecoverySpend::Orchard {
+                anchor: Node::from_bytes(anchor),
+                nullifiers: nullifiers.to_vec(),
+            },
+        };
+        recovery_spend(db, chain, &source)?;
+    }
+    recovery_spend(
+        db,
+        chain,
+        &RecoverySpend::Ironwood {
+            anchor: Node::from_bytes(r.anchor()),
+            nullifiers: r.ironwood_nullifiers().copied().collect(),
+        },
+    )
 }

@@ -2423,6 +2423,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea579a3ff9e304baa983b9eea317d159029a74811b5ff5b4c84ac8fe529bfc0f"
 dependencies = [
  "blake2b_simd",
+ "blake2s_simd",
  "corez",
  "getset",
  "hex",
@@ -2435,8 +2436,10 @@ dependencies = [
  "subtle",
  "tracing",
  "zakura-hinoki",
+ "zakura-jubjub",
  "zakura-note-encryption",
  "zakura-orchard-legacy",
+ "zakura-sapling-crypto",
  "zcash_spec",
  "zeroize",
 ]

@@ -791,6 +791,8 @@ pub enum PreciousError {
 #[non_exhaustive]
 #[allow(missing_docs)]
 pub enum ValidateContextError {
+    #[error("recovery anchor or nullifier invalid on the parent chain")]
+    InvalidRecoverySpend,
     #[error(transparent)]
     MissingSproutTipTree(#[from] MissingSproutTipTree),
 
@@ -1246,6 +1248,7 @@ impl ValidateContextError {
             Self::UnknownSproutAnchor { .. } => consensus("context.unknown_sprout_anchor"),
             Self::UnknownSaplingAnchor { .. } => consensus("context.unknown_sapling_anchor"),
             Self::UnknownOrchardAnchor { .. } => consensus("context.unknown_orchard_anchor"),
+            Self::InvalidRecoverySpend => consensus("context.invalid_recovery_spend"),
             Self::UnknownIronwoodAnchor { .. } => consensus("context.unknown_ironwood_anchor"),
         }
     }
@@ -1277,7 +1280,7 @@ impl ValidateContextError {
             | ValidateContextError::UnknownSproutAnchor { .. }
             | ValidateContextError::UnknownSaplingAnchor { .. }
             | ValidateContextError::UnknownOrchardAnchor { .. }
-            | ValidateContextError::UnknownIronwoodAnchor { .. } => 100,
+            | ValidateContextError::InvalidRecoverySpend | ValidateContextError::UnknownIronwoodAnchor { .. } => 100,
 
             // Residual arithmetic failures in our own value summation, not
             // consensus violations. `remaining_transaction_value()` and

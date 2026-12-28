@@ -81,6 +81,72 @@ const NODE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long all proofs may take together.
 const PROOF_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The restored node must agree with a wallet replaying the pre-activation chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_funding_chain_matches_raw_replay_at_activation() {
+    use orchard::{circuit::RecoveryTree, note::Rho};
+
+    let tip = Height(258);
+    let activation = tip.next().unwrap();
+    let net = recovery_network(Some(activation), Some(activation.0));
+    let address = Wallet::new().address();
+    let source = tempfile::tempdir().unwrap();
+    let config = node_config(&net, source.path(), &address);
+    let node = RunningNode::start(&config, source.path()).await;
+    for count in [50, 50, 50, 50, 50, 8] {
+        node.call("generate", json!([count])).await;
+    }
+
+    // Read the serialized transactions with Common, independently of the node's frontier.
+    let blocks = node.blocks().await;
+    assert_eq!(blocks.len(), tip.0 as usize);
+    let tip_hash = blocks.last().unwrap().hash();
+    let mut leaves = Vec::new();
+    for block in &blocks {
+        for tx in &block.transactions {
+            let bytes = tx.zcash_serialize_to_vec().unwrap();
+            let parsed = Transaction::read(bytes.as_slice(), BranchId::Nu6_3).unwrap();
+            if let Some(bundle) = parsed.ironwood_bundle() {
+                for action in bundle.actions().iter() {
+                    let rho = Rho::from_bytes(&action.nullifier().to_bytes()).unwrap();
+                    leaves.push(LegacyLeaf::from_parts(*action.cmx(), rho));
+                }
+            }
+        }
+    }
+    let count = leaves.len() as u64;
+    assert!(count >= 256);
+    let root = RecoveryTree::build(leaves).unwrap().anchor().to_bytes();
+    let check_tree = |tree: IronwoodRecoveryTree| {
+        assert_eq!(tree.size(), count);
+        assert_eq!(tree.root().unwrap().to_bytes(), root);
+    };
+    check_tree(node.recovery_tree(tip).await);
+    node.stop();
+
+    let dir = tempfile::tempdir().unwrap();
+    let copy = node_config(&net, dir.path(), &address);
+    copy_dir(&config.state.cache_dir, &copy.state.cache_dir);
+    let restored = RunningNode::start(&copy, dir.path()).await;
+    assert_eq!(
+        restored.call("getblockcount", json!([])).await,
+        json!(tip.0)
+    );
+    assert_eq!(
+        restored.call("getbestblockhash", json!([])).await,
+        json!(tip_hash.to_string())
+    );
+    check_tree(restored.recovery_tree(tip).await);
+    restored.call("generate", json!([1])).await;
+    assert_eq!(
+        restored.call("getblockcount", json!([])).await,
+        json!(activation.0)
+    );
+    check_tree(restored.recovery_tree(tip).await);
+    assert!(restored.recovery_tree(activation).await.size() > count);
+    restored.stop();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mined_notes_are_recovered_once() {
     // The last block of the chain is the first one with recovery. The proofs are for the block after it.
@@ -523,9 +589,14 @@ async fn recovery_input(
 /// A Regtest network that has the Ironwood pool from the first block on, and where recovery activates at
 /// `activation`.
 fn network(activation: Option<Height>) -> Network {
+    recovery_network(activation, None)
+}
+
+fn recovery_network(activation: Option<Height>, nu9: Option<u32>) -> Network {
     let mut parameters = testnet::Parameters::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
+            nu9,
             ..Default::default()
         },
         // The first block also activates NU6.1, so it must pay out a part of the lockbox. This

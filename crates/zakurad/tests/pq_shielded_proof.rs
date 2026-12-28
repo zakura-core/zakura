@@ -37,7 +37,7 @@ use zcash_address::unified::{self, Encoding};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
-    pq::single_key_script_sig,
+    pq::{single_key_script_sig, single_key_script_sig_len},
     sighash::SignableInput,
     v7::{
         ironwood_joinsplit::{
@@ -323,8 +323,15 @@ async fn pay_coins_and_shield_them(
     let coins = wallet.coins();
     let payment = tokio::task::block_in_place(|| wallet.pay_coins(anchor, input, &coins));
     let before = node.pool("transparent").await;
-    node.send(&payment).await;
-    let paid = node.generate_block().await;
+    // One 2×2 JoinSplit and 76 output bytes cost 160 + 3 actions on Regtest.
+    assert_eq!(
+        decode(&to_bytes(&payment))
+            .v7_fee_delta()
+            .unwrap()
+            .zatoshis(),
+        -65_200
+    );
+    let paid = node.mine(&payment).await;
     // The coinbase pays the miner in this pool as well.
     let reward = |block: &Block| -> i64 {
         let outputs = block.transactions[0].outputs().iter();
@@ -372,6 +379,8 @@ async fn pay_coins_and_shield_them(
     assert!(!proof_fits(made.outputs(), &other));
 
     // The mempool only takes one spend of the coins.
+    // The legacy and vault inputs together cost eleven more actions.
+    assert_eq!(spend.v7_fee_delta().unwrap().zatoshis(), -68_400);
     node.send(&first).await;
     let refusal = node.refusal(&second).await;
     assert!(
@@ -603,6 +612,14 @@ struct WalletNote {
     height: Height,
     /// The number of Ironwood notes in the block before this one.
     index_in_block: usize,
+}
+
+/// Coins and estimated script lengths for the unsigned payment.
+struct PaymentCoins<'a> {
+    bundle: UnsignedTransparent,
+    balance: i64,
+    legacy_scripts: &'a [usize],
+    pq_scripts: &'a [usize],
 }
 
 struct Wallet {
@@ -930,24 +947,26 @@ impl Wallet {
         anchor: RecoveryAnchor,
         inputs: [(Note, RecoveryPath); 2],
         extra: Option<(Note, RecoveryPath)>,
-        transparent: Option<(UnsignedTransparent, i64)>,
+        transparent: Option<PaymentCoins<'_>>,
     ) -> (Effects, Authorization, [Note; N]) {
         let rng = &mut rand_10::rng();
         let (signer, viewing_key) = self.bonsai_key();
-        let mut fee = FeeInputs::Payment {
-            two: usize::from(N == 2) + usize::from(extra.is_some()),
-            five: usize::from(N == 5),
-        }
-        .minimum_fee()
-        .unwrap();
+        let two = usize::from(N == 2) + usize::from(extra.is_some());
+        let five = usize::from(N == 5);
         let mut total: u64 = inputs.iter().map(|(note, _)| note.value().inner()).sum();
-        if let Some((_, value)) = &transparent {
-            // The coins need at most 20 logical actions.
-            fee = (fee + Zatoshis::const_from_u64(20 * 400)).expect("this is an amount");
-            total = total
-                .checked_add_signed(*value)
-                .expect("the notes pay for the coins");
-        }
+        let quote = match &transparent {
+            Some(coins) => {
+                total = total
+                    .checked_add_signed(coins.balance)
+                    .expect("the notes pay for the coins");
+                coins
+                    .bundle
+                    .payment_fee_inputs(two, five, coins.legacy_scripts, coins.pq_scripts)
+                    .expect("one script length per coin")
+            }
+            None => FeeInputs::Payment { two, five },
+        };
+        let fee = quote.minimum_fee().expect("the fee fits");
         let address = viewing_key.address(Diversifier::from_bytes([1; 11]), Scope::External);
         let remaining = total - u64::from(fee);
         let share = remaining / N as u64;
@@ -987,9 +1006,7 @@ impl Wallet {
         });
         let effects = match transparent {
             None => Effects::new(header(), fee, JoinSplitKind::Payment, joinsplits),
-            Some((transparent, _)) => {
-                Effects::with_transparent(header(), fee, joinsplits, transparent)
-            }
+            Some(coins) => Effects::with_transparent(header(), fee, joinsplits, coins.bundle),
         };
         let effects = effects.expect("the transaction is balanced");
         let sighash = effects.sighash();
@@ -1033,8 +1050,17 @@ impl Wallet {
         let transparent = UnsignedTransparent::new::<Unauthorized>(builder.build(), Some(pq), &[])
             .expect("there are no inputs");
         let inputs = [input, self.dummy_input()];
-        let (effects, authorization, _) =
-            self.prove_payment::<2>(anchor, inputs, None, Some((transparent, -COIN_VALUE)));
+        let (effects, authorization, _) = self.prove_payment::<2>(
+            anchor,
+            inputs,
+            None,
+            Some(PaymentCoins {
+                bundle: transparent,
+                balance: -COIN_VALUE,
+                legacy_scripts: &[],
+                pq_scripts: &[],
+            }),
+        );
         effects
             .authorize(authorization)
             .expect("the proof is there")
@@ -1065,9 +1091,22 @@ impl Wallet {
         let value = (coin.value() + vault_coin.value()).expect("this is an amount");
         let value = i64::try_from(u64::from(value)).expect("amounts fit");
 
+        let body = single_key::body(ParameterSet::Bonsai, &vault_key.public_key())
+            .expect("this key has the length of its scheme");
+        let script_len = single_key_script_sig_len(ParameterSet::Bonsai, body.0.len());
         let inputs = [self.dummy_input(), self.dummy_input()];
-        let (effects, authorization, _) =
-            self.prove_payment::<2>(anchor, inputs, None, Some((transparent, value)));
+        let (effects, authorization, _) = self.prove_payment::<2>(
+            anchor,
+            inputs,
+            None,
+            Some(PaymentCoins {
+                bundle: transparent,
+                balance: value,
+                // A compressed key and a low-S signature, including pushes and sighash type.
+                legacy_scripts: &[107],
+                pq_scripts: &[script_len],
+            }),
+        );
         let digests = effects.signature_hashes().expect("it is a payment");
         let signed = bundle.apply_signatures(
             |input| {
@@ -1081,8 +1120,6 @@ impl Wallet {
         let signature = vault_key
             .sign(digest.as_ref(), SIGNING_CONTEXT)
             .expect("the context is short");
-        let body = single_key::body(ParameterSet::Bonsai, &vault_key.public_key())
-            .expect("this key has the length of its scheme");
         let scripts = [
             signed.vin[0].script_sig().clone(),
             single_key_script_sig(&signature, &body.0),
@@ -1410,13 +1447,6 @@ impl RunningNode {
 
     /// Sends `transaction` to the mempool of the node, and returns its ID.
     async fn send(&self, transaction: &Transaction) -> Value {
-        let id = self.call("sendrawtransaction", encode(transaction)).await;
-        assert_eq!(id, json!(transaction.txid().to_string()));
-        id
-    }
-
-    /// Sends `transaction` to the node and has it mined in the next block.
-    async fn mine(&self, transaction: &Transaction) -> Block {
         let quote = transaction
             .pq_shielded()
             .unwrap()
@@ -1431,6 +1461,13 @@ impl RunningNode {
             decoded.v7_fee_delta().unwrap().zatoshis(),
             -(u64::from(quote) as i64)
         );
+        let id = self.call("sendrawtransaction", encode(transaction)).await;
+        assert_eq!(id, json!(transaction.txid().to_string()));
+        id
+    }
+
+    /// Sends `transaction` to the node and has it mined in the next block.
+    async fn mine(&self, transaction: &Transaction) -> Block {
         let id = self.send(transaction).await;
         let block = self.generate_block().await;
         assert_eq!(block.transactions.len(), 2, "the transaction is mined");

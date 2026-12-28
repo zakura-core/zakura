@@ -1,14 +1,14 @@
 //! Check mutable V7 fields against the immutable signed payment before use.
-use super::super::{PoolBundle, RuleCheckError, V7Ref, Withdrawal};
-use super::{JoinSplit, Recovery, RecoverySource};
+use super::super::{PoolBundle, RuleCheckError, V7Ref};
+use super::{decode::orchard_balance, OrchardKeySwitch, Recovery, RecoveryKind};
 use crate::{parameters::NetworkUpgrade, transaction::LockTime};
-use zcash_primitives::transaction::v7::ironwood_joinsplit::{closed, RecoveryBundles};
+use zcash_primitives::transaction::v7::ironwood_joinsplit;
 
 /// Why a recovery transaction's public fields cannot represent its signed payment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RecoveryError {
-    /// A withdrawal has no destination payment.
-    #[error("parse error: a withdrawal requires an Ironwood JoinSplit")]
+    /// Orchard spends have no accompanying key switch.
+    #[error("parse error: Orchard spends require an Ironwood key switch")]
     MissingJoinSplit,
     /// A recovery payment was retagged with a different upgrade.
     #[error("parse error: incompatible fields in a recovery transaction")]
@@ -27,18 +27,27 @@ pub enum RecoveryError {
     SignedFieldsMismatch,
 }
 
-impl<N: Copy + Into<[u8; 32]>> Withdrawal<N> {
-    fn matches(&self, source: ::orchard::ClosedPoolStatement) -> bool {
-        self.anchor == source.root
-            && self.nullifiers.map(Into::into) == source.nullifiers
-            && self.balance.zatoshis() == source.balance
+impl OrchardKeySwitch {
+    fn matches(&self, bundle: &ironwood_joinsplit::OrchardKeySwitch) -> bool {
+        self.anchor == bundle.anchor()
+            && orchard_balance(bundle).ok() == Some(self.balance)
+            && self
+                .nullifiers
+                .iter()
+                .copied()
+                .map(<[u8; 32]>::from)
+                .eq(bundle
+                    .spends()
+                    .iter()
+                    .flat_map(|s| &s.nullifiers)
+                    .map(|nf| nf.to_bytes()))
     }
 }
 
 impl<'a> V7Ref<'a> {
     pub(crate) fn contains_recovery_bundles(&self) -> bool {
         self.sapling_withdrawal().is_some()
-            || self.orchard_withdrawal().is_some()
+            || self.orchard_key_switch().is_some()
             || self.join_split().is_some()
     }
 
@@ -46,76 +55,78 @@ impl<'a> V7Ref<'a> {
         if !self.contains_recovery_bundles() {
             return Ok(None);
         }
-        let ironwood = self.join_split().ok_or(RecoveryError::MissingJoinSplit)?;
         self.check_recovery_fields()?;
-        let bundles = ironwood
-            .signed()
-            .tx
-            .recovery_bundles()
-            .ok_or(RecoveryError::MissingBundles)?;
-        let source = self.checked_source(&bundles)?;
-        if !self.signed_fields_match(ironwood, &bundles) {
+        let recovery = Recovery {
+            kind: self.recovery_kind()?,
+        };
+        let signed = recovery.signed();
+        let output = signed
+            .pq_output()
+            .map_err(|_| RecoveryError::SignedFieldsMismatch)?;
+        if u32::from(signed.tx.expiry_height()) != self.expiry_height.0
+            || signed.deltas().ok() != Some(self.fields.value_deltas)
+            || output.as_slice() != self.fields.pq_outputs
+        {
             return Err(RecoveryError::SignedFieldsMismatch);
         }
-        Ok(Some(Recovery { ironwood, source }))
+        Ok(Some(recovery))
     }
 
     fn check_recovery_fields(&self) -> Result<(), RecoveryError> {
-        let deltas = self.fields.value_deltas;
         if self.network_upgrade != NetworkUpgrade::Nu9 {
             return Err(RecoveryError::WrongNetworkUpgrade);
         }
         if self.lock_time != LockTime::unlocked()
-            || self.has_transparent_effects()
+            || !self.inputs.is_empty()
+            || !self.outputs.is_empty()
+            || !self.fields.pq_inputs.is_empty()
             || self.fields.coinbase.is_some()
             || self.fields.pq_sighash_variant != crate::transparent::PqSighashVariant::Individual
             || self.sapling.and_then(PoolBundle::standard).is_some()
             || self.orchard.and_then(PoolBundle::standard).is_some()
-            || !deltas.transparent.is_zero()
-            || !deltas.coinbase.is_zero()
-            || !deltas.nsm.is_zero()
+            || self.ironwood.and_then(PoolBundle::standard).is_some()
         {
             return Err(RecoveryError::IncompatibleFields);
         }
         Ok(())
     }
 
-    fn checked_source(
-        &self,
-        bundles: &RecoveryBundles<'_>,
-    ) -> Result<Option<RecoverySource>, RecoveryError> {
-        match (
-            self.sapling_withdrawal(),
-            self.orchard_withdrawal(),
-            bundles.withdrawal(),
-        ) {
-            (None, None, None) => Ok(None),
-            (Some(s), None, Some(w))
-                if w.bundle() == closed::SAPLING && s.matches(w.statement()) =>
+    fn recovery_kind(&self) -> Result<RecoveryKind<'a>, RecoveryError> {
+        let orchard = self.orchard_key_switch();
+        if let Some(w) = self.sapling_withdrawal() {
+            let source = w
+                .signed
+                .tx
+                .sapling_withdrawal()
+                .ok_or(RecoveryError::MissingBundles)?
+                .statement();
+            if self.join_split().is_some()
+                || orchard.is_some()
+                || w.nullifiers.map(<[u8; 32]>::from) != source.nullifiers
+                || w.balance.zatoshis() != source.balance
             {
-                Ok(Some(RecoverySource::Sapling {
-                    anchor: s.anchor,
-                    nullifiers: s.nullifiers,
-                }))
+                return Err(RecoveryError::WithdrawalMismatch);
             }
-            (None, Some(o), Some(w))
-                if w.bundle() == closed::ORCHARD && o.matches(w.statement()) =>
-            {
-                Ok(Some(RecoverySource::Orchard {
-                    anchor: o.anchor,
-                    nullifiers: o.nullifiers,
-                }))
-            }
-            _ => Err(RecoveryError::WithdrawalMismatch),
+            return Ok(RecoveryKind::SaplingWithdrawal(w));
         }
-    }
 
-    fn signed_fields_match(&self, iw: &JoinSplit, bundles: &RecoveryBundles<'_>) -> bool {
-        let tx = &iw.signed().tx;
-        u32::from(tx.expiry_height()) == self.expiry_height.0
-            && tx.v7_fields().map(|f| i64::from(f.value_deltas.fee))
-                == Some(self.fields.value_deltas.fee.zatoshis())
-            && bundles.joinsplit().value_balance() == iw.balance().zatoshis()
+        let ironwood = self.join_split().ok_or(RecoveryError::MissingJoinSplit)?;
+        let tx = &ironwood.signed().tx;
+        match (orchard, tx.orchard_key_switch()) {
+            (None, None) => (),
+            (Some(index), Some(bundle)) if index.matches(bundle) => (),
+            _ => return Err(RecoveryError::WithdrawalMismatch),
+        }
+        // The Ironwood balance, anchor and spends share an immutable allocation
+        // with the signed transaction. Only the other pools can be replaced.
+        let bundle = tx
+            .ironwood_joinsplits()
+            .ok_or(RecoveryError::MissingBundles)?;
+        if bundle.commitment().is_some() {
+            Ok(RecoveryKind::KeySwitch { ironwood, orchard })
+        } else {
+            Ok(RecoveryKind::BonsaiPayment(ironwood))
+        }
     }
 
     pub(crate) fn check_recovery_rules(&self) -> Result<(), RuleCheckError> {

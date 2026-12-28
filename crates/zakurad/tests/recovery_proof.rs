@@ -17,12 +17,10 @@ use std::{
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
     circuit::{
-        ironwood_joinsplit::{
-            SpendingKeyJoinSplitInput, SpendingKeyJoinSplitKey, SpendingKeyJoinSplitProof,
-            SpendingKeyJoinSplitStatement, SpendingKeyJoinSplitWitness,
-        },
-        LegacyLeaf, RecoveryAnchor, RecoveryPath,
+        ironwood_joinsplit::JoinSplitWitness, KeyCommitment, KeyCommitmentExtra, KeySwitchAuthKey,
+        KeySwitchValidityKey, LegacyLeaf, RecoveryAnchor, RecoveryPath,
     },
+    hardware_wallet::{bonsai_viewing_key, TrapdoorSecret},
     keys::{Diversifier, FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     tree::MerkleHashOrchard,
     value::NoteValue,
@@ -35,6 +33,12 @@ use zcash_address::unified::{self, Encoding};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
+    v7::{
+        ironwood_joinsplit::{
+            self, Authorization, Effects, JoinSplit, KeySwitchAuthorization, Kind,
+        },
+        Envelope, Header,
+    },
     Transaction,
 };
 use zcash_protocol::{
@@ -48,26 +52,23 @@ use zcash_transparent::builder::TransparentSigningSet;
 use zakura_chain::{
     amount::Amount,
     block::{Block, Height},
-    ironwood,
     parameters::{
         subsidy::FundingStreamReceiver,
         testnet::{
             self, ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
             ConfiguredFundingStreams, ConfiguredLockboxDisbursement, RegtestParameters,
         },
-        Network,
+        Network, NetworkUpgrade,
     },
     recovery_tree::{Ironwood, IronwoodRecoveryTree, Node, RecoveryPool},
     serialization::{ZcashDeserializeInto, ZcashSerialize},
     shielded_pool::ShieldedPool,
+    transaction::{v7::RecoveryKind, Transaction as NodeTransaction},
 };
 use zakura_network::config::CacheDir;
 use zakura_node_services::rpc_client::RpcRequestClient;
 use zakura_state::{ReadRequest, ReadStateService, RecoverySpend, RecoverySpendError};
 use zakurad::config::ZakuradConfig;
-
-/// The digest of the transaction that the proofs are part of. There is no transaction format yet.
-const SIGHASH: [u8; 32] = [0x5a; 32];
 
 /// The ZIP 317 fee of a transaction with one Ironwood spend and one Ironwood output.
 const FEE: u64 = 10_000;
@@ -139,28 +140,28 @@ async fn mined_notes_are_recovered_once() {
 
     let (sender, proofs) = mpsc::channel();
     thread::spawn(move || {
-        let key = SpendingKeyJoinSplitKey::<2>::new().expect("the statement compiles");
-        let good = wallet.recover(&key, &tree, good);
-        let too_old = wallet.recover(&key, &old_tree, too_old);
-        let twice = wallet.recover(&key, &tree, twice);
-        sender.send((key, good, too_old, twice))
+        let good = wallet.switch_keys(&tree, good);
+        let too_old = wallet.switch_keys(&old_tree, too_old);
+        let twice = wallet.switch_keys(&tree, twice);
+        sender.send((good, too_old, twice))
     });
-    let (key, good, too_old, twice) = proofs
+    let (good, too_old, twice) = proofs
         .recv_timeout(PROOF_TIMEOUT)
         .expect("the proofs are made in time");
 
-    // All three are proofs of true statements. Only the chain can tell that two must be refused.
-    for (statement, proof) in [&good, &too_old, &twice] {
-        assert!(key.verify(statement, &SIGHASH, proof));
-    }
+    // The same verifier accepts all three proofs. State determines which notes can be spent.
+    let transaction = good;
+    let good = verified_spend(&transaction);
+    let too_old = verified_spend(&too_old);
+    let twice = verified_spend(&twice);
     // The same chain on other networks. This copies the database before anything has it open. The second
     // proof is only too old: it fits if recovery activates right after its block.
     let not_active = Err(RecoverySpendError::NotActive);
     for (activation, statement, expected) in [
-        (Some(Height(4)), &too_old.0, Ok(())),
-        (Some(Height(6)), &good.0, Ok(())),
-        (Some(Height(7)), &good.0, not_active.clone()),
-        (None, &good.0, not_active),
+        (Some(Height(4)), &too_old, Ok(())),
+        (Some(Height(6)), &good, Ok(())),
+        (Some(Height(7)), &good, not_active.clone()),
+        (None, &good, not_active),
     ] {
         let dir = tempfile::tempdir().expect("a temporary directory is created");
         let mut copy = config.clone();
@@ -172,84 +173,70 @@ async fn mined_notes_are_recovered_once() {
 
     // The first valid root is the one at the end of the block before activation.
     let state = open_state(&config, &net).await;
-    assert_eq!(check(&state, &good.0).await, Ok(()));
+    assert_eq!(check(&state, &good).await, Ok(()));
     assert_eq!(
-        check(&state, &too_old.0).await,
+        check(&state, &too_old).await,
         Err(RecoverySpendError::UnknownAnchor {
             pool: ShieldedPool::Ironwood
         })
     );
     assert!(matches!(
-        check(&state, &twice.0).await,
+        check(&state, &twice).await,
         Err(RecoverySpendError::AlreadySpent(_))
     ));
 
-    // A root that is not in the chain fails both checks.
-    let (statement, proof) = good;
-    let mut wrong_root = statement.clone();
-    wrong_root.anchor = anchor(Node::from_bytes([7; 32]));
-    assert!(!key.verify(&wrong_root, &SIGHASH, &proof));
+    // The Ironwood authorization starts with the anchor. Replace it without reproving.
+    let (header, deltas, effects, mut auth) =
+        Envelope::read(transaction.as_slice()).unwrap().into_parts();
+    auth[0].data[..32].copy_from_slice(&[7; 32]);
+    let mut bytes = Vec::new();
+    Envelope::new(header, deltas, effects, auth)
+        .unwrap()
+        .write(&mut bytes)
+        .unwrap();
+    let altered = decode(&bytes);
+    let recovery = altered.checked_recovery().unwrap().unwrap();
+    assert!(!recovery.verify(None).unwrap());
+    let wrong_root = RecoverySpend::Ironwood {
+        anchor: Node::from_bytes([7; 32]),
+        nullifiers: altered.ironwood_nullifiers().copied().collect(),
+    };
     assert_eq!(
         check(&state, &wrong_root).await,
         Err(RecoverySpendError::UnknownAnchor {
             pool: ShieldedPool::Ironwood
         })
     );
-
-    // The proof fixes every public input, so nothing that the chain checks can be swapped.
-    let other = &twice.0;
-    let changed: [(&str, SpendingKeyJoinSplitStatement<2>); 4] = [
-        ("an older root", {
-            let mut changed = statement.clone();
-            changed.anchor = too_old.0.anchor;
-            changed
-        }),
-        ("the nullifier of another note", {
-            let mut changed = statement.clone();
-            changed.nullifiers[0] = other.nullifiers[1];
-            changed
-        }),
-        ("the commitment of another output", {
-            let mut changed = statement.clone();
-            changed.commitments[1] = other.commitments[1];
-            changed
-        }),
-        ("one more zatoshi", {
-            let mut changed = statement.clone();
-            changed.value_balance = 3;
-            changed
-        }),
-    ];
-    for (change, statement) in changed {
-        assert!(!key.verify(&statement, &SIGHASH, &proof), "{change}");
-    }
-    assert!(
-        !key.verify(&statement, &[0; 32], &proof),
-        "another transaction"
-    );
-    assert!(key.verify(&statement, &SIGHASH, &proof));
 }
 
-/// Asks the state of a node whether `statement` fits its chain.
-async fn check(
-    state: &ReadStateService,
-    statement: &SpendingKeyJoinSplitStatement<2>,
-) -> Result<(), RecoverySpendError> {
-    let spend = RecoverySpend::Ironwood {
-        anchor: Node::from_bytes(statement.anchor.to_bytes()),
-        nullifiers: statement
-            .nullifiers
-            .iter()
-            .map(|nullifier| {
-                ironwood::Nullifier::try_from(nullifier.to_bytes())
-                    .expect("Common and Zakura encode nullifiers in the same way")
-            })
-            .collect(),
-    };
+fn decode(mut bytes: &[u8]) -> NodeTransaction {
+    let tx = NodeTransaction::zcash_deserialize_bounded(&mut bytes).unwrap();
+    assert!(bytes.is_empty());
+    tx
+}
 
+fn verified_spend(bytes: &[u8]) -> RecoverySpend {
+    let tx = decode(bytes);
+    let recovery = tx.checked_recovery().unwrap().unwrap();
+    assert!(recovery.verify(None).unwrap());
+    let RecoveryKind::KeySwitch {
+        ironwood,
+        orchard: None,
+    } = recovery.kind()
+    else {
+        panic!("expected a switch funded only by Ironwood")
+    };
+    RecoverySpend::Ironwood {
+        anchor: Node::from_bytes(ironwood.anchor()),
+        nullifiers: tx.ironwood_nullifiers().copied().collect(),
+    }
+}
+
+/// Ask the state of the stopped node whether these notes can be spent.
+async fn check(state: &ReadStateService, spend: &RecoverySpend) -> Result<(), RecoverySpendError> {
     state
         .clone()
-        .oneshot(ReadRequest::CheckRecoverySpend(spend))
+        .oneshot(ReadRequest::CheckRecoverySpend(spend.clone()))
         .await
         .map(|_| ())
         .map_err(|error| {
@@ -435,41 +422,75 @@ impl Wallet {
         bytes
     }
 
-    /// Moves the value of `inputs` to new notes, with a recovery proof for the root of `tree`.
-    fn recover(
+    /// Switch two mined notes to the wallet's Bonsai address, padding the other eight inputs.
+    fn switch_keys(
         &self,
-        key: &SpendingKeyJoinSplitKey<2>,
         tree: &IronwoodRecoveryTree,
-        inputs: [(Note, SpendingKeyJoinSplitInput); 2],
-    ) -> (SpendingKeyJoinSplitStatement<2>, SpendingKeyJoinSplitProof) {
-        let outputs = inputs.each_ref().map(|(note, _)| {
-            (
-                self.receiver(),
-                NoteValue::from_raw(note.value().inner() - 1),
-            )
+        notes: [(Note, RecoveryPath); 2],
+    ) -> Vec<u8> {
+        let rng = &mut rand_10::rng();
+        let old = FullViewingKey::from(&self.key);
+        // Common's regular Bonsai public key for Wallet::new(). Switching
+        // proves ownership of the old notes and needs only the destination key.
+        let public_key =
+            hex::decode("bc8428a48e27018c5ad669893b9f26db4af37a3efd27ea30b223e03e7ad717cd4dc3838f")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let new = bonsai_viewing_key(&old, &public_key).unwrap();
+        let fee = ironwood_joinsplit::minimum_fee(&[10], 0).unwrap();
+        let recipient = new.address(Diversifier::from_bytes([0; 11]), Scope::Internal);
+        let [first, second] = notes.each_ref().map(|(note, _)| note.value().inner());
+        let outputs =
+            [first - u64::from(fee), second].map(|value| (recipient, NoteValue::from_raw(value)));
+        let inputs = std::array::from_fn(|i| {
+            notes
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| JoinSplitWitness::<10, 2>::dummy_input(&old, rng))
         });
-        let witness = SpendingKeyJoinSplitWitness::new(
-            self.key,
-            anchor(tree.root().expect("the tree has the notes")),
-            inputs.map(|(_, input)| input),
-            outputs,
-            rand_10::rng(),
-        )
-        .expect("the wallet owns the notes, and their paths lead to the root of the node");
-        assert_eq!(witness.statement().value_balance, 2);
+        let anchor = RecoveryAnchor::from_bytes(tree.root().unwrap().to_bytes());
+        let witness =
+            JoinSplitWitness::<10, 2>::new(old.clone(), anchor, inputs, outputs, &mut *rng)
+                .unwrap();
+        let ovk = new.to_ovk(Scope::Internal);
+        let (joinsplit, payloads) =
+            JoinSplit::encrypt(&witness, [(Some(&ovk), [0; 512]); 2], rng).unwrap();
 
-        let proof = key
-            .prove(&witness, &SIGHASH)
-            .expect("the statement is true");
-        (
-            witness.statement().clone(),
-            SpendingKeyJoinSplitProof::from_bytes(proof.as_bytes().to_vec()),
-        )
+        let extra = KeyCommitmentExtra::for_key_switch(&joinsplit.nullifiers[0]);
+        let trapdoor = TrapdoorSecret::from_spending_key(&self.key).trapdoor(&extra);
+        let kind = Kind::KeySwitch {
+            commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
+            orchard: vec![],
+        };
+        let header = Header {
+            consensus_branch_id: NetworkUpgrade::Nu9.branch_id().unwrap().into(),
+            expiry_height: 200,
+        };
+        let effects = Effects::new(header, fee, kind, vec![joinsplit], payloads).unwrap();
+        let sighash = effects.sighash();
+        let approval = KeySwitchAuthKey::new()
+            .unwrap()
+            .prove(&self.key, &extra, &trapdoor, &sighash)
+            .unwrap();
+        let validity = KeySwitchValidityKey::new()
+            .unwrap()
+            .prove(&witness, &extra, &trapdoor, sighash)
+            .unwrap();
+        let switch = effects
+            .authorize(Authorization {
+                anchor: anchor.to_bytes(),
+                proofs: vec![validity],
+                key_switch: Some(KeySwitchAuthorization {
+                    proof: approval.as_bytes().to_vec(),
+                    orchard: None,
+                }),
+            })
+            .unwrap();
+        let mut bytes = Vec::new();
+        switch.write(&mut bytes).unwrap();
+        bytes
     }
-}
-
-fn anchor(root: Node<Ironwood>) -> RecoveryAnchor {
-    RecoveryAnchor::from_bytes(root.to_bytes())
 }
 
 /// Returns the path of `note` in the recovery tree at the end of the block at `height`.
@@ -479,7 +500,7 @@ async fn recovery_input(
     node: &RunningNode,
     note: &WalletNote,
     height: Height,
-) -> (Note, SpendingKeyJoinSplitInput) {
+) -> (Note, RecoveryPath) {
     let blocks = node.blocks().await;
     let leaves = |height: usize| -> Vec<_> {
         blocks[height - 1]
@@ -517,7 +538,7 @@ async fn recovery_input(
     let siblings = siblings.try_into().expect("the tree has 32 levels");
     let path = RecoveryPath::new(path.position(), LegacyLeaf::from(&note.note), siblings)
         .expect("the path has every sibling on the left");
-    (note.note, SpendingKeyJoinSplitInput::new(note.note, path))
+    (note.note, path)
 }
 
 /// A Regtest network that has the Ironwood pool from the first block on, and where recovery activates at

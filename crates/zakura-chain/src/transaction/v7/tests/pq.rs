@@ -4,10 +4,8 @@
 //! UTXO set after the transaction's legacy outputs. Type 7, which carried them before,
 //! does not parse in any build.
 
-use blake2b_simd::Params;
-
 use super::{
-    compact_size, decode, encode, previous_output, sighasher, transparent_auth,
+    blake, compact_size, decode, encode, previous_output, sighasher, transparent_auth,
     transparent_envelope, Envelope, OUTPOINT,
 };
 use crate::{
@@ -99,15 +97,6 @@ fn pq_only_envelope(inputs: usize, outputs: usize, auth: bool) -> Envelope {
         envelope.auths.push((TRANSPARENT, 0, pq_auth(inputs)));
     }
     envelope
-}
-
-/// A BLAKE2b-256 hash of `parts` with `personal`.
-fn blake(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; 32] {
-    let mut state = Params::new().hash_length(32).personal(personal).to_state();
-    for part in parts {
-        state.update(part);
-    }
-    state.finalize().as_bytes().try_into().expect("32 bytes")
 }
 
 /// The transparent effects and authorizing digests that the contract gives for a

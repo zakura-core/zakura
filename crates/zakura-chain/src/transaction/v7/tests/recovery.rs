@@ -1,26 +1,23 @@
 //! Signed NU9 payments and closed-pool withdrawals.
+mod agreement;
+
 use super::{decode, Transaction, ZcashSerialize};
 use crate::{
     block::Height,
     parameters::NetworkUpgrade,
-    recovery_tree::{Ironwood, RecoveryPool},
     serialization::SerializationError::Parse,
-    transaction::{v7::RecoverySource, zip317},
+    transaction::{v7::RecoveryKind, zip317},
 };
-use halo2::pasta::group::ff::PrimeField;
-use zcash_primitives::transaction::v7::{
-    ironwood_joinsplit::{
-        closed::{self, Transfer},
-        Transaction as Payment,
-    },
-    BundleType, Envelope,
-};
+use zcash_primitives::transaction::v7::{BundleType, Envelope};
 
-const TWO: &[u8] = include_bytes!("ironwood-joinsplit-2x2.bin");
-const FIVE: &[u8] = include_bytes!("ironwood-joinsplit-5x5.bin");
-const SAPLING: &[u8] = include_bytes!("sapling-recovery.bin");
-const ORCHARD: &[u8] = include_bytes!("orchard-recovery.bin");
-const ALL: [&[u8]; 4] = [TWO, FIVE, SAPLING, ORCHARD];
+const TWO: &[u8] = include_bytes!("payment-2x2.bin");
+const FIVE: &[u8] = include_bytes!("payment-5x5.bin");
+const SAPLING: &[u8] = include_bytes!("sapling-one.bin");
+const ORCHARD: &[u8] = include_bytes!("orchard-switch.bin");
+const SWITCH: &[u8] = include_bytes!("ironwood-switch.bin");
+const MIXED: &[u8] = include_bytes!("mixed-payment.bin");
+const SAPLING_TWO: &[u8] = include_bytes!("sapling-two.bin");
+const ALL: [&[u8]; 7] = [TWO, FIVE, SAPLING, SAPLING_TWO, ORCHARD, SWITCH, MIXED];
 
 #[test]
 fn a_recovery_envelope_cannot_be_retagged_as_nu8() {
@@ -71,71 +68,54 @@ fn signed_payments_round_trip_with_their_expiry_and_balances() {
 }
 
 #[test]
-fn withdrawals_pay_for_both_proofs() {
-    for (bytes, actions, fee) in [
-        (TWO, 160, 64_000u64),
-        (FIVE, 200, 80_000),
-        (SAPLING, 320, 128_000),
-        (ORCHARD, 320, 128_000),
+fn joinsplit_fees_include_key_switch_and_orchard_proofs() {
+    for (bytes, actions) in [
+        (TWO, 160),
+        (FIVE, 200),
+        (MIXED, 360),
+        (SWITCH, 300),
+        (ORCHARD, 650),
     ] {
         let tx = decode(bytes).unwrap();
-        assert_eq!(i64::from(tx.v7_fee_delta().unwrap()), -(fee as i64));
         assert_eq!(zip317::conventional_actions(&tx), actions);
-        assert_eq!(u64::from(zip317::conventional_fee(&tx)), fee);
+        assert_eq!(
+            u64::from(zip317::conventional_fee(&tx)),
+            u64::from(actions) * 400
+        );
     }
 }
 
 #[test]
-fn spend_identifiers_and_tree_leaves_follow_the_signed_pairs() {
-    for (bytes, pool) in [
-        (TWO, None),
-        (FIVE, None),
-        (SAPLING, Some(closed::SAPLING)),
-        (ORCHARD, Some(closed::ORCHARD)),
-    ] {
+fn sapling_pays_a_single_pq_output_without_ironwood() {
+    for bytes in [SAPLING, SAPLING_TWO] {
         let tx = decode(bytes).unwrap();
         let recovery = tx.checked_recovery().unwrap().unwrap();
-        assert_eq!(recovery.digests(), (tx.hash(), tx.auth_digest().unwrap()));
-        let envelope = Envelope::read(bytes).unwrap();
-        let pairs = if let Some(pool) = pool {
-            let transfer = Transfer::parse(envelope).unwrap();
-            assert_eq!(tx.hash().0, *transfer.txid().as_ref());
-            assert_eq!(tx.auth_digest().unwrap().0, transfer.auth_digest());
-            let source = transfer.source();
-            match recovery.source().unwrap() {
-                RecoverySource::Sapling { anchor, nullifiers } => {
-                    assert_eq!(pool, closed::SAPLING);
-                    assert_eq!(anchor, source.root);
-                    assert_eq!(nullifiers.map(<[u8; 32]>::from), source.nullifiers);
-                    assert!(tx.orchard_nullifiers().next().is_none());
-                }
-                RecoverySource::Orchard { anchor, nullifiers } => {
-                    assert_eq!(pool, closed::ORCHARD);
-                    assert_eq!(anchor, source.root);
-                    assert_eq!(nullifiers.map(<[u8; 32]>::from), source.nullifiers);
-                    assert!(tx.sapling_nullifiers().next().is_none());
-                }
-            }
-            transfer.pairs().collect::<Vec<_>>()
-        } else {
-            assert!(recovery.source().is_none());
-            let payment = Payment::parse(envelope).unwrap();
-            assert_eq!(tx.hash().0, *payment.txid().as_ref());
-            assert_eq!(tx.auth_digest().unwrap().0, payment.auth_digest());
-            payment.pairs().collect()
+        assert!(matches!(
+            recovery.kind(),
+            RecoveryKind::SaplingWithdrawal(_)
+        ));
+        assert_eq!(tx.sapling_nullifiers().count(), 2);
+        assert!(tx.has_shielded_inputs());
+        assert!(!tx.has_shielded_outputs());
+        assert_eq!(tx.v7_fields().unwrap().pq_outputs.len(), 1);
+        assert_eq!(tx.ironwood_nullifiers().count(), 0);
+        assert_eq!(tx.ironwood_note_commitments().count(), 0);
+    }
+}
+
+#[test]
+fn a_key_switch_can_be_funded_by_ironwood_alone() {
+    for (bytes, has_orchard) in [(SWITCH, false), (ORCHARD, true)] {
+        let tx = decode(bytes).unwrap();
+        let recovery = tx.checked_recovery().unwrap().unwrap();
+        let RecoveryKind::KeySwitch { orchard, .. } = recovery.kind() else {
+            panic!("expected key switch")
         };
-        assert!(Ironwood::leaves(&tx).eq(pairs
-            .iter()
-            .map(|p| Ironwood::leaf_bytes(&p.cmx, &p.nullifier))));
-        assert!(tx
-            .ironwood_note_commitments()
-            .map(|cm| cm.to_repr())
-            .eq(pairs.iter().map(|p| p.cmx)));
-        assert!(tx
-            .ironwood_nullifiers()
-            .copied()
-            .map(<[u8; 32]>::from)
-            .eq(pairs.iter().map(|p| p.nullifier)));
+        assert_eq!(orchard.is_some(), has_orchard);
+        assert_eq!(
+            tx.orchard_nullifiers().count(),
+            if has_orchard { 10 } else { 0 }
+        );
     }
 }
 
@@ -148,7 +128,7 @@ fn generated_transactions_keep_ordinary_data_untagged_and_recovery_data_intact()
     assert!(slot.is_none());
     edit_standard(&mut slot, |_| panic!("no data to edit"));
 
-    let mut tx = decode(SAPLING).unwrap();
+    let mut tx = decode(TWO).unwrap();
     let Transaction::V7 {
         ironwood_shielded_data,
         ..
@@ -159,14 +139,13 @@ fn generated_transactions_keep_ordinary_data_untagged_and_recovery_data_intact()
     edit_standard(ironwood_shielded_data, |_| {
         panic!("a signed bundle must not be edited")
     });
-    assert_eq!(tx.zcash_serialize_to_vec().unwrap(), SAPLING);
+    assert_eq!(tx.zcash_serialize_to_vec().unwrap(), TWO);
 }
 
 #[test]
 fn recovery_diagnostics_omit_the_signed_buffers_and_pair_index() {
     let Transaction::V7 {
         sapling_shielded_data,
-        ironwood_shielded_data,
         ..
     } = decode(SAPLING).unwrap()
     else {
@@ -175,6 +154,13 @@ fn recovery_diagnostics_omit_the_signed_buffers_and_pair_index() {
     let source = serde_json::to_value(sapling_shielded_data).unwrap();
     assert_eq!(source["nullifiers"].as_array().unwrap().len(), 2);
     assert!(source.get("anchor").is_some() && source.get("balance").is_some());
+    let Transaction::V7 {
+        ironwood_shielded_data,
+        ..
+    } = decode(TWO).unwrap()
+    else {
+        unreachable!()
+    };
     let payment = serde_json::to_value(ironwood_shielded_data).unwrap();
     assert!(payment.get("anchor").is_some() && payment.get("balance").is_some());
     assert!(payment.get("signed").is_none() && payment.get("pairs").is_none());
@@ -198,7 +184,7 @@ fn closing_standard_transfers_and_freezing_a_pool_use_different_checks() {
         let tx = decode(bytes).unwrap();
         assert!(tx.contains_recovery_bundles());
         assert!(tx.uses_shielded_pool(source));
-        assert!(tx.uses_shielded_pool(Ironwood));
+        assert_eq!(tx.uses_shielded_pool(Ironwood), source == Orchard);
         assert!(!tx.has_standard_sapling_bundle());
         assert!(!tx.has_standard_orchard_bundle());
         assert!(!tx.has_standard_ironwood_bundle());
@@ -262,4 +248,15 @@ fn nu9_rejects_oversized_and_truncated_recovery_proofs() {
         Transaction::zcash_deserialize_bounded(&mut bytes.as_slice()),
         Err(Parse("Byte vector exceeds available input"))
     ));
+}
+
+#[test]
+fn the_memory_bound_also_covers_a_short_invalid_sapling_proof() {
+    let mut envelope = super::Envelope::parse(SAPLING);
+    envelope.auths[0].2.truncate(1);
+    let bytes = envelope.encode();
+    let tx = decode(&bytes).unwrap();
+    let retained = tx.retained_memory_size_bytes();
+    let bound = Transaction::max_retained_memory_size_bytes(bytes.len() as u64);
+    assert!(retained <= bound, "retained {retained}, bound {bound}");
 }

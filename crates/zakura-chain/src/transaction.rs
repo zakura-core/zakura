@@ -244,14 +244,17 @@ impl Transaction {
     /// contents.
     ///
     /// A caller that decodes untrusted bytes can fund this much first, so the
-    /// decoded transaction holds no memory the caller has not funded. The bound
-    /// is the inline transaction and a v7 transaction's boxed fields, which even
-    /// the smallest encodings hold, plus, for each encoded byte, the most any
-    /// part of a transaction retains per encoded byte.
+    /// decoded transaction holds no memory the caller has not funded. A short
+    /// Sapling withdrawal can retain more than the usual per-byte bound because
+    /// it owns a second, signed representation even before proof verification.
     pub fn max_retained_memory_size_bytes(encoded_bytes: u64) -> u64 {
         inline_size_bytes::<Self>()
             .saturating_add(inline_size_bytes::<v7::V7Fields>())
-            .saturating_add(encoded_bytes.saturating_mul(MAX_RETAINED_BYTES_PER_ENCODED_BYTE))
+            .saturating_add(
+                encoded_bytes
+                    .saturating_mul(MAX_RETAINED_BYTES_PER_ENCODED_BYTE)
+                    .max(v7::max_withdrawal_bytes(encoded_bytes)),
+            )
     }
 }
 
@@ -636,6 +639,9 @@ impl Transaction {
     /// See [`Self::has_transparent_or_shielded_inputs`] for details.
     pub fn has_shielded_inputs(&self) -> bool {
         self.ironwood_join_split().is_some()
+            || v7::V7Ref::of(self)
+                .and_then(|view| view.sapling_withdrawal())
+                .is_some()
             || self.joinsplit_count() > 0
             || self.sapling_spends_per_anchor().count() > 0
             || (self.orchard_actions().count() > 0
@@ -1627,8 +1633,8 @@ impl Transaction {
         }
     }
 
-    fn orchard_withdrawal(&self) -> Option<&v7::Withdrawal<orchard::Nullifier>> {
-        v7::V7Ref::of(self)?.orchard_withdrawal()
+    fn orchard_key_switch(&self) -> Option<&v7::OrchardKeySwitch> {
+        v7::V7Ref::of(self)?.orchard_key_switch()
     }
 
     pub(crate) fn ironwood_join_split(&self) -> Option<&v7::JoinSplit> {
@@ -1694,7 +1700,7 @@ impl Transaction {
             .into_iter()
             .flat_map(orchard::ShieldedData::nullifiers)
             .chain(
-                self.orchard_withdrawal()
+                self.orchard_key_switch()
                     .into_iter()
                     .flat_map(|r| r.nullifiers.iter()),
             )
@@ -1762,8 +1768,7 @@ impl Transaction {
             .chain(
                 self.ironwood_join_split()
                     .into_iter()
-                    .flat_map(v7::JoinSplit::pairs)
-                    .map(|pair| &pair.nullifier),
+                    .flat_map(v7::JoinSplit::nullifiers),
             )
     }
 
@@ -1776,8 +1781,8 @@ impl Transaction {
             .chain(
                 self.ironwood_join_split()
                     .into_iter()
-                    .flat_map(v7::JoinSplit::pairs)
-                    .map(|pair| &pair.commitment),
+                    .flat_map(v7::JoinSplit::outputs)
+                    .map(|(cm, _)| cm),
             )
     }
 
@@ -2402,7 +2407,7 @@ impl Transaction {
     /// - A standard V7 transaction requires NU8 or later.
     /// - A recovery envelope fixes its consensus branch and cannot be updated.
     pub fn update_network_upgrade(&mut self, nu: NetworkUpgrade) -> Result<(), &str> {
-        if self.ironwood_join_split().is_some() {
+        if self.contains_recovery_bundles() {
             return Err("A recovery envelope fixes its consensus branch.");
         }
         match self {

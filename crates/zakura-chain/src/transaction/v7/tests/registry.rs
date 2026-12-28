@@ -29,6 +29,7 @@ fn registered_pairs_round_trip_in_type_order() {
         (5, 1),
         (4, 3),
         (4, 4),
+        (3, 1),
         (3, 2),
         (u32::MAX, 0),
     ] {
@@ -40,7 +41,7 @@ fn registered_pairs_round_trip_in_type_order() {
 fn only_recovery_adds_shielded_variants() {
     assert_eq!(
         BundleKind::OTHER_VARIANTS.map(BundleKind::id),
-        [(2, 1), (3, 1), (4, 1)]
+        [(2, 1), (3, 4), (4, 1)]
     );
 }
 
@@ -66,19 +67,28 @@ fn each_bundle_has_its_own_delta_field() {
 
 #[test]
 fn recovery_deltas_keep_the_selected_variant() {
-    for bytes in [
-        include_bytes!("sapling-recovery.bin").as_slice(),
-        include_bytes!("orchard-recovery.bin").as_slice(),
+    for (bytes, expected) in [
+        (
+            include_bytes!("sapling-one.bin").as_slice(),
+            [
+                BundleKind::Transparent,
+                BundleKind::SaplingRecovery,
+                BundleKind::Fee,
+            ],
+        ),
+        (
+            include_bytes!("orchard-switch.bin").as_slice(),
+            [
+                BundleKind::OrchardKeySwitch,
+                BundleKind::IronwoodJoinSplit,
+                BundleKind::Fee,
+            ],
+        ),
     ] {
         let tx = super::decode(bytes).unwrap();
         let view = super::super::V7Ref::of(&tx).unwrap();
         let deltas = view.value_pool_deltas();
-        assert!(deltas
-            .iter()
-            .any(|(kind, _)| *kind == BundleKind::IronwoodJoinSplit));
-        assert!(deltas
-            .iter()
-            .all(|(kind, _)| kind.is_recovery() || *kind == BundleKind::Fee));
+        assert!(deltas.iter().map(|(kind, _)| *kind).eq(expected));
     }
 }
 

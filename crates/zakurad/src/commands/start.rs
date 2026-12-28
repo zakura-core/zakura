@@ -948,7 +948,7 @@ impl StartCmd {
 
         // Overlap key construction with opening the database, even before activation.
         let recovery_keys = config.network.network.recovery_can_activate().then(|| {
-            info!("building Ironwood payment and recovery withdrawal verification keys");
+            info!("building Sapling withdrawal, key switch and Bonsai payment verification keys");
             tokio::task::spawn_blocking(Recovery::preload_verification_keys)
         });
 

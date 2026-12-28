@@ -175,19 +175,19 @@ fn nu8_reference_rejects_malformed_encodings_in_both_readers() {
     for (name, bytes) in [
         (
             "Sapling withdrawal",
-            include_bytes!("sapling-recovery.bin").as_slice(),
+            include_bytes!("sapling-one.bin").as_slice(),
         ),
         (
-            "Orchard withdrawal",
-            include_bytes!("orchard-recovery.bin").as_slice(),
+            "Orchard key switch",
+            include_bytes!("orchard-switch.bin").as_slice(),
         ),
         (
             "two-pair JoinSplit",
-            include_bytes!("ironwood-joinsplit-2x2.bin").as_slice(),
+            include_bytes!("payment-2x2.bin").as_slice(),
         ),
         (
             "five-pair JoinSplit",
-            include_bytes!("ironwood-joinsplit-5x5.bin").as_slice(),
+            include_bytes!("payment-5x5.bin").as_slice(),
         ),
     ] {
         let mut retagged = bytes.to_vec();

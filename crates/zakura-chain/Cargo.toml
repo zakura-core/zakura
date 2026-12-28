@@ -17,7 +17,7 @@ categories = ["asynchronous", "cryptography::cryptocurrencies", "encoding"]
 [features]
 default = []
 
-# Standalone Ironwood JoinSplit verification on Regtest. Does not enable wallet construction or admission.
+# Verify Sapling withdrawals, key switches and Bonsai payments without enabling wallet construction or admission.
 ironwood-joinsplit = ["zcash_primitives/recovery-verification"]
 
 # Production features that activate extra functionality

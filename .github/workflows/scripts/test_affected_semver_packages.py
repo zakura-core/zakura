@@ -197,7 +197,7 @@ class AffectedSemverPackagesTest(unittest.TestCase):
         self.assertEqual(affected, ["library"])
 
     def test_finds_library_dependents_of_git_common(self):
-        git_source = f"{affected_semver_packages.COMMON_GIT_SOURCE}?rev=abc#abc"
+        git_source = "git+https://github.com/zakura-core/common?rev=abc#abc"
         registry_source = "registry+https://github.com/rust-lang/crates.io-index"
         packages = [
             self.package("zakura-chain", dependencies=[{"name": "zakura-protocol", "kind": None}]),
@@ -219,6 +219,18 @@ class AffectedSemverPackagesTest(unittest.TestCase):
         dependents = affected_semver_packages.git_common_dependents(self.metadata(packages), lock)
 
         self.assertEqual(dependents, {"zakura-chain", "zakura-rpc"})
+
+    def test_common_git_source_matches_only_the_common_repository(self):
+        for repository, expected in [
+            ("common.git?rev=abc#abc", True),
+            ("common#abc", True),
+            ("common.git", True),
+            ("common-fork?rev=abc#abc", False),
+            ("common.git-mirror#abc", False),
+        ]:
+            with self.subTest(repository=repository):
+                source = f"git+https://github.com/zakura-core/{repository}"
+                self.assertEqual(bool(affected_semver_packages.COMMON_GIT_SOURCE.match(source)), expected)
 
 
 if __name__ == "__main__":

@@ -136,6 +136,7 @@ max_level_debug = ["tracing/max_level_debug"]
 # Opt in to the expensive Regtest proof. Use --release for proof generation.
 recovery-proof-test = [
     "orchard/recovery-circuit",
+    "zcash_primitives/recovery-transaction",
     "sapling-crypto/test-dependencies",
     "zcash_protocol/local-consensus",
 ]

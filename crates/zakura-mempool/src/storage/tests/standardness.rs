@@ -1122,24 +1122,18 @@ fn recovery_respects_local_shielded_pool_exclusions() {
     use zakura_chain::{serialization::ZcashDeserialize, transaction::zip317};
     for (bytes, source) in [
         (
-            include_bytes!(
-                "../../../../zakura-chain/src/transaction/v7/tests/sapling-recovery.bin"
-            )
-            .as_slice(),
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/sapling-one.bin")
+                .as_slice(),
             Some(Sapling),
         ),
         (
-            include_bytes!(
-                "../../../../zakura-chain/src/transaction/v7/tests/orchard-recovery.bin"
-            )
-            .as_slice(),
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/orchard-switch.bin")
+                .as_slice(),
             Some(Orchard),
         ),
         (
-            include_bytes!(
-                "../../../../zakura-chain/src/transaction/v7/tests/ironwood-joinsplit-2x2.bin"
-            )
-            .as_slice(),
+            include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin")
+                .as_slice(),
             None,
         ),
     ] {
@@ -1151,7 +1145,8 @@ fn recovery_respects_local_shielded_pool_exclusions() {
                 reject_shielded_pools: vec![pool],
                 ..Default::default()
             });
-            let expected = if pool == Ironwood || Some(pool) == source {
+            let expected = if (pool == Ironwood && source != Some(Sapling)) || Some(pool) == source
+            {
                 Err(NonStandardTransactionError::RejectedShieldedPool(pool))
             } else {
                 Ok(())

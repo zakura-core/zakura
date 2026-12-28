@@ -17,20 +17,19 @@
 mod test_support;
 
 mod bundles;
-pub use bundles::{IronwoodBundle, OrchardBundle, PoolBundle, SaplingBundle, Withdrawal};
+pub use bundles::{IronwoodBundle, OrchardBundle, PoolBundle, SaplingBundle};
 mod codec;
 mod deltas;
 mod digest;
 mod fields;
-#[cfg(feature = "ironwood-joinsplit")]
-pub mod ironwood_joinsplit;
 mod recovery;
-pub use recovery::{JoinSplit, Recovery, RecoveryError, RecoverySource};
+pub(super) use recovery::max_withdrawal_bytes;
+pub use recovery::{
+    JoinSplit, OrchardKeySwitch, Recovery, RecoveryError, RecoveryKind, SaplingWithdrawal,
+};
 mod registry;
 mod rules;
 mod sighash;
-#[cfg(feature = "ironwood-joinsplit")]
-mod verification_key;
 
 #[cfg(test)]
 mod tests;
@@ -47,9 +46,8 @@ pub(crate) use codec::{read, SIGHASH_INFO_V0, V7_VERSION_GROUP_ID};
 pub(crate) use sighash::V7SighashCache;
 
 use crate::{
-    block, orchard,
+    block,
     parameters::NetworkUpgrade,
-    sapling,
     transaction::{AuthDigest, Hash, LockTime, Transaction},
     transparent,
 };
@@ -97,11 +95,11 @@ impl<'a> V7Ref<'a> {
         })
     }
 
-    fn sapling_withdrawal(&self) -> Option<&'a Withdrawal<sapling::Nullifier>> {
+    pub(super) fn sapling_withdrawal(&self) -> Option<&'a SaplingWithdrawal> {
         self.sapling.and_then(PoolBundle::recovery)
     }
 
-    pub(super) fn orchard_withdrawal(&self) -> Option<&'a Withdrawal<orchard::Nullifier>> {
+    pub(super) fn orchard_key_switch(&self) -> Option<&'a OrchardKeySwitch> {
         self.orchard.and_then(PoolBundle::recovery)
     }
 

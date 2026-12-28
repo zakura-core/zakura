@@ -176,11 +176,34 @@ pub(crate) async fn sapling_withdrawal_test() -> Result<()> {
         // The withdrawal pays Common's single-key Bonsai test address with seed [8; 32].
         let spend = super::shared::spend_first_pq_output(&withdrawal, 8)?;
         node.mine_with(&net, &[&spend]).await?;
+        let recipient = super::Coin::of(&spend, 0)?.outpoint;
+        assert!(!node.tx_out(recipient).await?.is_null());
 
         // Replace the funding block and its descendants with a chain without Sapling notes.
         node.call("invalidateblock", format!(r#"["{funding_hash}"]"#))
             .await?;
         node.rpc.generate(ACTIVATION.0 - 1).await?;
+        assert!(node.tx_out(recipient).await?.is_null());
+        assert_eq!(sapling_balance(&node).await?, 0);
+
+        // Keep the valid coinbase and withdrawal, changing only the parent and header
+        // commitments. Check the block before an RPC can refresh the cached Sapling root.
+        let proposal = template_block_with(&node.template().await?, &net, |transactions| {
+            transactions.clone_from(&block.transactions);
+            Ok(())
+        })?;
+        let response = node.rpc.propose(&proposal).await?;
+        assert!(
+            matches!(&response, BlockProposalResponse::Rejected(reason)
+                if reason.contains("invalidrecoveryspend")),
+            "a withdrawal from the other branch must fail the parent check: {response:?}"
+        );
+        let reason = node.send_rejected(&withdrawal).await?;
+        assert!(
+            reason.contains("invalid recovery spend on the parent chain"),
+            "{reason}"
+        );
+
         let replacement = node.call("z_getrecoverytreestate", params).await?;
         assert_ne!(replacement["hash"], trees["hash"]);
         assert_eq!(replacement["sapling"]["size"], 0);

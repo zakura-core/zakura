@@ -49,7 +49,6 @@ pub(crate) use codec::{read, SIGHASH_INFO_V0, V7_VERSION_GROUP_ID};
 pub(crate) use sighash::V7SighashCache;
 
 use crate::{
-    amount::{Amount, NegativeAllowed},
     block, orchard,
     parameters::NetworkUpgrade,
     sapling,
@@ -64,12 +63,9 @@ pub(crate) struct V7Ref<'a> {
     expiry_height: block::Height,
     inputs: &'a [transparent::Input],
     outputs: &'a [transparent::Output],
-    sapling: Option<&'a sapling::ShieldedData<sapling::SharedAnchor>>,
-    orchard: Option<&'a orchard::ShieldedData>,
-    ironwood: Option<&'a orchard::ShieldedData>,
-    sapling_withdrawal: Option<&'a Withdrawal<sapling::Nullifier>>,
-    pub(super) orchard_withdrawal: Option<&'a Withdrawal<orchard::Nullifier>>,
-    pub(super) join_split: Option<&'a JoinSplit>,
+    sapling: Option<&'a SaplingBundle>,
+    orchard: Option<&'a OrchardBundle>,
+    ironwood: Option<&'a IronwoodBundle>,
     fields: &'a V7Fields,
 }
 
@@ -96,26 +92,23 @@ impl<'a> V7Ref<'a> {
             expiry_height: *expiry_height,
             inputs,
             outputs,
-            sapling: sapling_shielded_data
-                .as_ref()
-                .and_then(PoolBundle::standard),
-            sapling_withdrawal: sapling_shielded_data
-                .as_ref()
-                .and_then(PoolBundle::recovery),
-            orchard: orchard_shielded_data
-                .as_ref()
-                .and_then(PoolBundle::standard),
-            orchard_withdrawal: orchard_shielded_data
-                .as_ref()
-                .and_then(PoolBundle::recovery),
-            ironwood: ironwood_shielded_data
-                .as_ref()
-                .and_then(PoolBundle::standard),
-            join_split: ironwood_shielded_data
-                .as_ref()
-                .and_then(PoolBundle::recovery),
+            sapling: sapling_shielded_data.as_ref(),
+            orchard: orchard_shielded_data.as_ref(),
+            ironwood: ironwood_shielded_data.as_ref(),
             fields: v7_fields,
         })
+    }
+
+    fn sapling_withdrawal(&self) -> Option<&'a Withdrawal<sapling::Nullifier>> {
+        self.sapling.and_then(PoolBundle::recovery)
+    }
+
+    pub(super) fn orchard_withdrawal(&self) -> Option<&'a Withdrawal<orchard::Nullifier>> {
+        self.orchard.and_then(PoolBundle::recovery)
+    }
+
+    pub(super) fn join_split(&self) -> Option<&'a JoinSplit> {
+        self.ironwood.and_then(PoolBundle::recovery)
     }
 
     /// Writes the transaction after its `header` field.
@@ -163,55 +156,5 @@ impl<'a> V7Ref<'a> {
         self.checked_recovery()
             .expect("only structurally valid transactions have digests")
             .digests()
-    }
-
-    /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
-    pub(crate) fn value_pool_deltas(&self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
-        self.pool_deltas().nonzero(self.bundles())
-    }
-
-    /// Returns the bundles that have an entry in any of the transaction's maps, in bundle
-    /// type order.
-    pub(crate) fn bundles(&self) -> Vec<BundleKind> {
-        let deltas = &self.fields.value_deltas;
-        [
-            (
-                BundleKind::Transparent,
-                self.has_transparent_effects() || !deltas.transparent.is_zero(),
-            ),
-            (
-                BundleKind::Coinbase,
-                self.fields.coinbase.is_some() || !deltas.coinbase.is_zero(),
-            ),
-            (
-                if self.sapling_withdrawal.is_some() {
-                    BundleKind::SaplingRecovery
-                } else {
-                    BundleKind::Sapling
-                },
-                self.sapling.is_some() || self.sapling_withdrawal.is_some(),
-            ),
-            (
-                if self.orchard_withdrawal.is_some() {
-                    BundleKind::OrchardRecovery
-                } else {
-                    BundleKind::Orchard
-                },
-                self.orchard.is_some() || self.orchard_withdrawal.is_some(),
-            ),
-            (
-                if self.join_split.is_some() {
-                    BundleKind::IronwoodJoinSplit
-                } else {
-                    BundleKind::Ironwood
-                },
-                self.ironwood.is_some() || self.join_split.is_some(),
-            ),
-            (BundleKind::Fee, !deltas.fee.is_zero()),
-            (BundleKind::Nsm, !deltas.nsm.is_zero()),
-        ]
-        .into_iter()
-        .filter_map(|(bundle, present)| present.then_some(bundle))
-        .collect()
     }
 }

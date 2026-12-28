@@ -172,16 +172,16 @@ impl<N: Copy + Into<[u8; 32]>> Withdrawal<N> {
 
 impl V7Ref<'_> {
     pub(crate) fn has_recovery(&self) -> bool {
-        self.sapling_withdrawal.is_some()
-            || self.orchard_withdrawal.is_some()
-            || self.join_split.is_some()
+        self.sapling_withdrawal().is_some()
+            || self.orchard_withdrawal().is_some()
+            || self.join_split().is_some()
     }
 
     /// A caller can change the outer V7 fields or swap whole pool bundles.
     /// Check them against the transaction that owns the proofs before use.
     pub(super) fn checked_recovery(&self) -> Result<&SignedRecovery, SerializationError> {
         let iw = self
-            .join_split
+            .join_split()
             .ok_or(Parse("a withdrawal requires an Ironwood JoinSplit"))?;
         self.check_recovery_fields()?;
         let tx = &iw.signed.tx;
@@ -203,8 +203,8 @@ impl V7Ref<'_> {
             || self.has_transparent_effects()
             || self.fields.coinbase.is_some()
             || self.fields.pq_sighash_variant != crate::transparent::PqSighashVariant::Individual
-            || self.sapling.is_some()
-            || self.orchard.is_some()
+            || self.sapling.and_then(PoolBundle::standard).is_some()
+            || self.orchard.and_then(PoolBundle::standard).is_some()
             || !deltas.transparent.is_zero()
             || !deltas.coinbase.is_zero()
             || !deltas.nsm.is_zero()
@@ -216,8 +216,8 @@ impl V7Ref<'_> {
 
     fn withdrawal_matches(&self, bundles: &RecoveryBundles<'_>) -> bool {
         match (
-            self.sapling_withdrawal,
-            self.orchard_withdrawal,
+            self.sapling_withdrawal(),
+            self.orchard_withdrawal(),
             bundles.withdrawal(),
         ) {
             (None, None, None) => true,
@@ -253,7 +253,7 @@ impl Transaction {
     pub fn recovery(&self) -> Option<Recovery<'_>> {
         let view = V7Ref::of(self)?;
         Some(Recovery {
-            ironwood: view.join_split?,
+            ironwood: view.join_split()?,
             view,
         })
     }
@@ -262,14 +262,14 @@ impl Transaction {
 impl Recovery<'_> {
     /// The closed pool spent by this transfer, or none for an Ironwood payment.
     pub fn source(&self) -> Option<RecoverySource> {
-        if let Some(s) = self.view.sapling_withdrawal {
+        if let Some(s) = self.view.sapling_withdrawal() {
             return Some(RecoverySource::Sapling {
                 anchor: s.anchor,
                 nullifiers: s.nullifiers,
             });
         }
         self.view
-            .orchard_withdrawal
+            .orchard_withdrawal()
             .map(|o| RecoverySource::Orchard {
                 anchor: o.anchor,
                 nullifiers: o.nullifiers,

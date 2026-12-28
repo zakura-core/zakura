@@ -801,8 +801,12 @@ impl<'a> V7Ref<'a> {
         &self,
     ) -> impl Iterator<Item = (Pool, &'a orchard::ShieldedData)> {
         [
-            self.orchard.map(|bundle| (Pool::Orchard, bundle)),
-            self.ironwood.map(|bundle| (Pool::Ironwood, bundle)),
+            self.orchard
+                .and_then(super::PoolBundle::standard)
+                .map(|bundle| (Pool::Orchard, bundle)),
+            self.ironwood
+                .and_then(super::PoolBundle::standard)
+                .map(|bundle| (Pool::Ironwood, bundle)),
         ]
         .into_iter()
         .flatten()
@@ -928,7 +932,7 @@ impl V7Ref<'_> {
                 payload(|w| write_coinbase(coinbase, w))?,
             ));
         }
-        if let Some(sapling) = self.sapling {
+        if let Some(sapling) = self.sapling.and_then(super::PoolBundle::standard) {
             effects.push((
                 BundleKind::Sapling,
                 payload(|w| write_sapling_effects(sapling, w))?,

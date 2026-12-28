@@ -50,17 +50,35 @@ fn each_bundle_has_its_own_delta_field() {
         let mut deltas = PoolDeltas::default();
         let value = i64::try_from(index + 1).expect("few bundles");
         *deltas.get_mut(bundle) = value.try_into().expect("in range");
-        let nonzero = deltas.nonzero(BundleKind::ALL.to_vec());
-        assert_eq!(nonzero.len(), 1, "{bundle:?}");
-        assert_eq!(nonzero[0].0, bundle);
-        assert_eq!(i64::from(nonzero[0].1), value);
+        let fields = [
+            deltas.unbundled.transparent,
+            deltas.unbundled.coinbase,
+            deltas.sapling,
+            deltas.orchard,
+            deltas.ironwood,
+            deltas.unbundled.fee,
+            deltas.unbundled.nsm,
+        ];
+        assert_eq!(fields.iter().filter(|amount| !amount.is_zero()).count(), 1);
+        assert_eq!(i64::from(fields[index]), value, "{bundle:?}");
     }
+}
 
-    // The Ironwood delta is encoded with the variant its caller names, its bundle's.
-    let mut deltas = PoolDeltas::default();
-    *deltas.get_mut(BundleKind::Ironwood) = 1.try_into().expect("in range");
-    for kind in [BundleKind::Ironwood, BundleKind::IronwoodJoinSplit] {
-        assert_eq!(deltas.nonzero(vec![kind])[0].0, kind);
+#[test]
+fn recovery_deltas_keep_the_selected_variant() {
+    for bytes in [
+        include_bytes!("sapling-recovery.bin").as_slice(),
+        include_bytes!("orchard-recovery.bin").as_slice(),
+    ] {
+        let tx = super::decode(bytes).unwrap();
+        let view = super::super::V7Ref::of(&tx).unwrap();
+        let deltas = view.value_pool_deltas();
+        assert!(deltas
+            .iter()
+            .any(|(kind, _)| *kind == BundleKind::IronwoodJoinSplit));
+        assert!(deltas
+            .iter()
+            .all(|(kind, _)| kind.is_recovery() || *kind == BundleKind::Fee));
     }
 }
 

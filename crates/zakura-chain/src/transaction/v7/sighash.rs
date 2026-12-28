@@ -132,9 +132,16 @@ impl V7SighashCache {
             transparent_contexts,
             sapling: v7
                 .sapling
+                .and_then(super::PoolBundle::standard)
                 .map(|b| (BundleKind::Sapling, b.spends().count())),
-            orchard: v7.orchard.map(|b| (BundleKind::Orchard, b.actions.len())),
-            ironwood: v7.ironwood.map(|b| (BundleKind::Ironwood, b.actions.len())),
+            orchard: v7
+                .orchard
+                .and_then(super::PoolBundle::standard)
+                .map(|b| (BundleKind::Orchard, b.actions.len())),
+            ironwood: v7
+                .ironwood
+                .and_then(super::PoolBundle::standard)
+                .map(|b| (BundleKind::Ironwood, b.actions.len())),
         })
     }
 

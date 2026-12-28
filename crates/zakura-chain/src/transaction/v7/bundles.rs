@@ -1,4 +1,5 @@
 //! A pool has one variant across the value, effect and authorization maps.
+use super::BundleKind;
 use crate::{
     amount::{Amount, NegativeAllowed},
     ironwood,
@@ -23,6 +24,48 @@ pub type SaplingBundle =
 pub type OrchardBundle = PoolBundle<orchard::ShieldedData, Withdrawal<orchard::Nullifier>>;
 /// Standard Ironwood actions or a JoinSplit with a trailing payload array in pair order.
 pub type IronwoodBundle = PoolBundle<ironwood::ShieldedData, JoinSplit>;
+
+impl SaplingBundle {
+    /// The selected variant and its signed value change, including zero.
+    pub(super) fn entry(&self) -> (BundleKind, Amount<NegativeAllowed>) {
+        match self {
+            Self::Standard(data) => (BundleKind::Sapling, data.value_balance),
+            Self::Recovery(data) => (BundleKind::SaplingRecovery, data.balance),
+        }
+    }
+
+    pub(crate) fn value_balance(&self) -> Amount<NegativeAllowed> {
+        self.entry().1
+    }
+}
+
+impl OrchardBundle {
+    /// The selected variant and its signed value change, including zero.
+    pub(super) fn entry(&self) -> (BundleKind, Amount<NegativeAllowed>) {
+        match self {
+            Self::Standard(data) => (BundleKind::Orchard, data.value_balance),
+            Self::Recovery(data) => (BundleKind::OrchardRecovery, data.balance),
+        }
+    }
+
+    pub(crate) fn value_balance(&self) -> Amount<NegativeAllowed> {
+        self.entry().1
+    }
+}
+
+impl IronwoodBundle {
+    /// The selected variant and its signed value change, including zero.
+    pub(super) fn entry(&self) -> (BundleKind, Amount<NegativeAllowed>) {
+        match self {
+            Self::Standard(data) => (BundleKind::Ironwood, data.value_balance),
+            Self::Recovery(data) => (BundleKind::IronwoodJoinSplit, data.balance),
+        }
+    }
+
+    pub(crate) fn value_balance(&self) -> Amount<NegativeAllowed> {
+        self.entry().1
+    }
+}
 
 impl<S, R> PoolBundle<S, R> {
     /// Wraps ordinary shielded data for a V7 transaction.

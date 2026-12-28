@@ -1604,11 +1604,11 @@ impl Transaction {
     }
 
     fn orchard_withdrawal(&self) -> Option<&v7::Withdrawal<orchard::Nullifier>> {
-        v7::V7Ref::of(self)?.orchard_withdrawal
+        v7::V7Ref::of(self)?.orchard_withdrawal()
     }
 
     pub(crate) fn ironwood_join_split(&self) -> Option<&v7::JoinSplit> {
-        v7::V7Ref::of(self)?.join_split
+        v7::V7Ref::of(self)?.join_split()
     }
 
     // orchard
@@ -2025,9 +2025,9 @@ impl Transaction {
     pub fn sapling_value_balance(&self) -> ValueBalance<NegativeAllowed> {
         let sapling_value_balance = match self {
             Transaction::V7 {
-                sapling_shielded_data: Some(v7::PoolBundle::Recovery(r)),
+                sapling_shielded_data: Some(bundle),
                 ..
-            } => r.balance,
+            } => bundle.value_balance(),
             Transaction::V4 {
                 sapling_shielded_data: Some(sapling_shielded_data),
                 ..
@@ -2038,10 +2038,6 @@ impl Transaction {
             } => sapling_shielded_data.value_balance,
             Transaction::V6 {
                 sapling_shielded_data: Some(sapling_shielded_data),
-                ..
-            }
-            | Transaction::V7 {
-                sapling_shielded_data: Some(v7::PoolBundle::Standard(sapling_shielded_data)),
                 ..
             } => sapling_shielded_data.value_balance,
 
@@ -2157,15 +2153,17 @@ impl Transaction {
     ///
     /// <https://zebra.zfnd.org/dev/rfcs/0012-value-pools.html#definitions>
     pub fn orchard_value_balance(&self) -> ValueBalance<NegativeAllowed> {
-        if let Some(r) = self.orchard_withdrawal() {
-            return ValueBalance::from_orchard_amount(r.balance);
-        }
-        let orchard_value_balance = self
-            .orchard_shielded_data()
-            .map(|shielded_data| shielded_data.value_balance)
-            .unwrap_or_else(Amount::zero);
-
-        ValueBalance::from_orchard_amount(orchard_value_balance)
+        let balance = match self {
+            Transaction::V7 {
+                orchard_shielded_data: Some(bundle),
+                ..
+            } => bundle.value_balance(),
+            _ => self
+                .orchard_shielded_data()
+                .map(|data| data.value_balance)
+                .unwrap_or_default(),
+        };
+        ValueBalance::from_orchard_amount(balance)
     }
 
     /// Return the Ironwood value balance, the change in the transaction value
@@ -2173,15 +2171,17 @@ impl Transaction {
     ///
     /// Returns the `valueBalanceIronwood` field in this transaction.
     pub fn ironwood_value_balance(&self) -> ValueBalance<NegativeAllowed> {
-        if let Some(r) = self.ironwood_join_split() {
-            return ValueBalance::from_ironwood_amount(r.balance);
-        }
-        let ironwood_value_balance = self
-            .ironwood_shielded_data()
-            .map(|shielded_data| shielded_data.value_balance)
-            .unwrap_or_else(Amount::zero);
-
-        ValueBalance::from_ironwood_amount(ironwood_value_balance)
+        let balance = match self {
+            Transaction::V7 {
+                ironwood_shielded_data: Some(bundle),
+                ..
+            } => bundle.value_balance(),
+            _ => self
+                .ironwood_shielded_data()
+                .map(|data| data.value_balance)
+                .unwrap_or_default(),
+        };
+        ValueBalance::from_ironwood_amount(balance)
     }
 
     /// Returns the value balances for this transaction using the provided transparent outputs.

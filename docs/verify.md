@@ -7,17 +7,16 @@ unmodified by this repository's CI.
 
 ## Maintainer signature (minisign)
 
-`SHA256SUMS.txt` on every full release is signed by one of the Zakura
-maintainers' [minisign](https://jedisct1.github.io/minisign/) keys:
+Use the Zakura lead maintainer's
+[minisign](https://jedisct1.github.io/minisign/) public key to verify the
+signature on `SHA256SUMS.txt`.
 
 ```
 RWTZkHOmfhxdQf43RZJyOawUNvMSlbPH539O9Y2Sir/ZHTihqnSO1RZn
-RWQV8DgDYFYwgLsnXB8+snwKfmHnLErYoGfHDTwXLimtQUUWuv4UYIxi
 ```
 
-A signature is valid if it verifies against any key in this list.
-
-Pre-releases (tags containing a hyphen, such as `v1.0.0-rc0`) may not carry a
+Proceed with the checksum check only if the signature verifies with this key.
+Pre-releases (tags containing a hyphen, such as `v1.0.0-rc0`) may omit the
 maintainer signature.
 
 To verify an archive (example: linux-x86_64 for `v1.0.0`):
@@ -29,14 +28,9 @@ curl -fsSLO "${BASE}/zakurad-${TAG}-linux-x86_64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS.txt"
 curl -fsSLO "${BASE}/SHA256SUMS.txt.minisig"
 
-# 1. The checksums file is signed by a maintainer key. One of these prints
-#    "Signature and comment signature verified"; the others report a key ID
-#    mismatch.
-minisign -Vm SHA256SUMS.txt -P RWTZkHOmfhxdQf43RZJyOawUNvMSlbPH539O9Y2Sir/ZHTihqnSO1RZn
-minisign -Vm SHA256SUMS.txt -P RWQV8DgDYFYwgLsnXB8+snwKfmHnLErYoGfHDTwXLimtQUUWuv4UYIxi
-
-# 2. The archive matches the signed checksums.
-sha256sum -c --ignore-missing SHA256SUMS.txt
+# Verify the maintainer signature before checking the archive.
+minisign -Vm SHA256SUMS.txt -P RWTZkHOmfhxdQf43RZJyOawUNvMSlbPH539O9Y2Sir/ZHTihqnSO1RZn &&
+  sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
 `--ignore-missing` is needed because `SHA256SUMS.txt` covers every release

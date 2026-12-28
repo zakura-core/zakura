@@ -11,12 +11,9 @@
 #                 (default: ~/.minisign/minisign.key)
 set -euo pipefail
 
-# Must match the keys published in docs/verify.md; the signature is verified against
-# them before upload so a signature from an unlisted key never ships.
-MAINTAINER_PUBKEYS=(
-  "RWTZkHOmfhxdQf43RZJyOawUNvMSlbPH539O9Y2Sir/ZHTihqnSO1RZn"
-  "RWQV8DgDYFYwgLsnXB8+snwKfmHnLErYoGfHDTwXLimtQUUWuv4UYIxi"
-)
+# Must match the key published in docs/verify.md; the signature is verified against
+# this before upload so a signature from the wrong key never ships.
+MAINTAINER_PUBKEY="RWTZkHOmfhxdQf43RZJyOawUNvMSlbPH539O9Y2Sir/ZHTihqnSO1RZn"
 REPOSITORY="${REPOSITORY:-zakura-core/zakura}"
 
 if [ $# -ne 1 ]; then
@@ -71,23 +68,12 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
-# Name the key file explicitly: minisign 2 otherwise defaults to an SLH-DSA key
-# (~/.minisign/minisign2.key), and the maintainer keys are Ed25519.
+# Select the Ed25519 key file explicitly for compatibility with minisign 2.
 minisign -Sm "${workdir}/SHA256SUMS.txt" -t "zakura ${RELEASE_TAG} SHA256SUMS.txt" \
   -s "${MINISIGN_KEY:-$HOME/.minisign/minisign.key}"
 
-# Refuse to upload anything no published maintainer key can verify.
-signing_pubkey=""
-for pubkey in "${MAINTAINER_PUBKEYS[@]}"; do
-  if minisign -Vqm "${workdir}/SHA256SUMS.txt" -P "$pubkey" 2>/dev/null; then
-    signing_pubkey="$pubkey"
-    break
-  fi
-done
-if [ -z "$signing_pubkey" ]; then
-  echo "Refusing to upload: the signature verifies against no key in MAINTAINER_PUBKEYS." >&2
-  exit 1
-fi
+# Refuse to upload anything the published maintainer key can't verify.
+minisign -Vm "${workdir}/SHA256SUMS.txt" -P "$MAINTAINER_PUBKEY"
 
 gh release upload "$RELEASE_TAG" "${workdir}/SHA256SUMS.txt.minisig" \
   --repo "$REPOSITORY" --clobber
@@ -95,4 +81,4 @@ gh release upload "$RELEASE_TAG" "${workdir}/SHA256SUMS.txt.minisig" \
 echo
 echo "Uploaded SHA256SUMS.txt.minisig to ${RELEASE_TAG}."
 echo "Users verify with:"
-echo "  minisign -Vm SHA256SUMS.txt -P ${signing_pubkey}"
+echo "  minisign -Vm SHA256SUMS.txt -P ${MAINTAINER_PUBKEY}"

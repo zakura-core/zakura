@@ -94,7 +94,8 @@ fn spend_identifiers_and_tree_leaves_follow_the_signed_pairs() {
         (ORCHARD, Some(closed::ORCHARD)),
     ] {
         let tx = decode(bytes).unwrap();
-        let recovery = tx.recovery().unwrap();
+        let recovery = tx.checked_recovery().unwrap().unwrap();
+        assert_eq!(recovery.digests(), (tx.hash(), tx.auth_digest().unwrap()));
         let envelope = Envelope::read(bytes).unwrap();
         let pairs = if let Some(pool) = pool {
             let transfer = Transfer::parse(envelope).unwrap();
@@ -188,4 +189,36 @@ fn each_clone_accounts_for_the_shared_payment_and_its_index() {
         assert!(charged >= bytes.len() as u64);
         assert!(charged <= Transaction::max_retained_memory_size_bytes(bytes.len() as u64));
     }
+}
+
+#[test]
+fn closing_standard_transfers_and_freezing_a_pool_use_different_checks() {
+    use crate::shielded_pool::ShieldedPool::{Ironwood, Orchard, Sapling};
+    for (bytes, source) in [(SAPLING, Sapling), (ORCHARD, Orchard)] {
+        let tx = decode(bytes).unwrap();
+        assert!(tx.contains_recovery_bundles());
+        assert!(tx.uses_shielded_pool(source));
+        assert!(tx.uses_shielded_pool(Ironwood));
+        assert!(!tx.has_standard_sapling_bundle());
+        assert!(!tx.has_standard_orchard_bundle());
+        assert!(!tx.has_standard_ironwood_bundle());
+    }
+}
+
+#[test]
+fn changing_the_recovery_branch_invalidates_the_signed_view() {
+    use crate::transaction::v7::RecoveryError;
+    let mut tx = decode(TWO).unwrap();
+    let Transaction::V7 {
+        network_upgrade, ..
+    } = &mut tx
+    else {
+        unreachable!()
+    };
+    *network_upgrade = NetworkUpgrade::Nu8;
+    assert_eq!(
+        tx.checked_recovery().err(),
+        Some(RecoveryError::WrongNetworkUpgrade)
+    );
+    assert!(tx.zcash_serialize_to_vec().is_err());
 }

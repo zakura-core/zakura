@@ -25,7 +25,7 @@ mod fields;
 #[cfg(feature = "ironwood-joinsplit")]
 pub mod ironwood_joinsplit;
 mod recovery;
-pub use recovery::{JoinSplit, Recovery, RecoverySource};
+pub use recovery::{JoinSplit, Recovery, RecoveryError, RecoverySource};
 mod registry;
 mod rules;
 mod sighash;
@@ -111,22 +111,22 @@ impl<'a> V7Ref<'a> {
 
     /// Writes the transaction after its `header` field.
     pub(crate) fn write<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> std::io::Result<()> {
-        if self.has_recovery() {
-            let parsed = self
-                .checked_recovery()
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        match self
+            .checked_recovery()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        {
             // The outer transaction writer already wrote the four-byte version.
-            return writer.write_all(&parsed.bytes()[4..]);
+            Some(payment) => writer.write_all(&payment.signed().bytes()[4..]),
+            None => codec::write(self, writer),
         }
-        codec::write(self, writer)
     }
 
     /// Returns the transaction identifier.
     pub(crate) fn txid(&self) -> Option<Hash> {
-        if self.has_recovery() {
-            return Some(self.checked_recovery().ok()?.id());
-        }
-        Some(Hash(self.txid_digest()))
+        Some(match self.checked_recovery().ok()? {
+            Some(payment) => payment.signed().id(),
+            None => Hash(self.txid_digest()),
+        })
     }
 
     /// Returns `true` if the transaction has a transparent effecting bundle: a v7
@@ -142,17 +142,18 @@ impl<'a> V7Ref<'a> {
         !(self.inputs.is_empty() && self.fields.pq_inputs.is_empty())
     }
 
-    /// Returns the authorizing data commitment.
-    pub(crate) fn authorizing_digest(&self) -> AuthDigest {
-        if self.has_recovery() {
-            return self.recovery_digests().1;
-        }
-        AuthDigest(self.auth_digest())
+    /// Check the signed fields once for both identifiers.
+    pub(crate) fn digests(&self) -> Result<(Hash, AuthDigest), RecoveryError> {
+        Ok(match self.checked_recovery()? {
+            Some(payment) => payment.digests(),
+            None => (Hash(self.txid_digest()), AuthDigest(self.auth_digest())),
+        })
     }
 
-    pub(crate) fn recovery_digests(&self) -> (Hash, AuthDigest) {
-        self.checked_recovery()
-            .expect("only structurally valid transactions have digests")
-            .digests()
+    pub(crate) fn authorizing_digest(&self) -> Result<AuthDigest, RecoveryError> {
+        Ok(match self.checked_recovery()? {
+            Some(payment) => payment.digests().1,
+            None => AuthDigest(self.auth_digest()),
+        })
     }
 }

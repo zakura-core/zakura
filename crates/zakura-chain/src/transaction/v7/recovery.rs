@@ -1,24 +1,20 @@
 //! Common validates the combination of variant 1 bundles and binds their
 //! proofs to the same V7 effects. State checks the roots and spent notes.
 mod decode;
+mod validation;
 pub(super) use decode::decode;
+pub use validation::RecoveryError;
 
-use super::{
-    AuthDigest, Hash, LockTime, NetworkUpgrade, PoolBundle, Transaction, V7Ref, Withdrawal,
-};
+use super::{AuthDigest, Hash, Transaction, V7Ref};
 use crate::{
     amount::{Amount, NegativeAllowed},
     ironwood,
     memory::{vec_capacity_bytes, AttributedMemorySize},
     orchard, sapling,
-    serialization::SerializationError::{self, Parse},
 };
 use halo2::pasta::pallas;
 use std::sync::Arc;
-use zcash_primitives::transaction::{
-    v7::ironwood_joinsplit::{closed, RecoveryBundles},
-    Transaction as CommonTransaction,
-};
+use zcash_primitives::transaction::Transaction as CommonTransaction;
 
 /// The frozen tree and both spend identifiers from one closed pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +112,12 @@ impl JoinSplit {
         self.0.anchor
     }
 
+    /// Common only decodes JoinSplits with a supported pair count.
+    fn logical_actions(&self) -> u32 {
+        zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(self.pairs().len())
+            .expect("the decoder checks the pair count")
+    }
+
     fn signed(&self) -> &SignedRecoveryTransaction {
         &self.0.signed
     }
@@ -129,137 +131,56 @@ impl AttributedMemorySize for JoinSplit {
     }
 }
 
-impl<N: Copy + Into<[u8; 32]>> Withdrawal<N> {
-    fn matches(&self, source: ::orchard::ClosedPoolStatement) -> bool {
-        self.anchor == source.root
-            && self.nullifiers.map(Into::into) == source.nullifiers
-            && self.balance.zatoshis() == source.balance
-    }
-}
-
-impl V7Ref<'_> {
-    pub(crate) fn has_recovery(&self) -> bool {
-        self.sapling_withdrawal().is_some()
-            || self.orchard_withdrawal().is_some()
-            || self.join_split().is_some()
-    }
-
-    /// A caller can change the outer V7 fields or swap whole pool bundles.
-    /// Check them against the transaction that owns the proofs before use.
-    pub(super) fn checked_recovery(
-        &self,
-    ) -> Result<&SignedRecoveryTransaction, SerializationError> {
-        let iw = self
-            .join_split()
-            .ok_or(Parse("a withdrawal requires an Ironwood JoinSplit"))?;
-        self.check_recovery_fields()?;
-        let tx = &iw.signed().tx;
-        let bundles = tx
-            .recovery_bundles()
-            .ok_or(Parse("missing recovery bundles"))?;
-        if !self.withdrawal_matches(&bundles) || !self.signed_fields_match(iw, &bundles) {
-            return Err(Parse(
-                "V7 fields differ from the signed recovery transaction",
-            ));
-        }
-        Ok(iw.signed())
-    }
-
-    fn check_recovery_fields(&self) -> Result<(), SerializationError> {
-        let deltas = self.fields.value_deltas;
-        if self.network_upgrade != NetworkUpgrade::Nu9
-            || self.lock_time != LockTime::unlocked()
-            || self.has_transparent_effects()
-            || self.fields.coinbase.is_some()
-            || self.fields.pq_sighash_variant != crate::transparent::PqSighashVariant::Individual
-            || self.sapling.and_then(PoolBundle::standard).is_some()
-            || self.orchard.and_then(PoolBundle::standard).is_some()
-            || !deltas.transparent.is_zero()
-            || !deltas.coinbase.is_zero()
-            || !deltas.nsm.is_zero()
-        {
-            return Err(Parse("incompatible fields in a recovery transaction"));
-        }
-        Ok(())
-    }
-
-    fn withdrawal_matches(&self, bundles: &RecoveryBundles<'_>) -> bool {
-        match (
-            self.sapling_withdrawal(),
-            self.orchard_withdrawal(),
-            bundles.withdrawal(),
-        ) {
-            (None, None, None) => true,
-            (Some(s), None, Some(w)) => w.bundle() == closed::SAPLING && s.matches(w.statement()),
-            (None, Some(o), Some(w)) => w.bundle() == closed::ORCHARD && o.matches(w.statement()),
-            _ => false,
-        }
-    }
-
-    fn signed_fields_match(&self, iw: &JoinSplit, bundles: &RecoveryBundles<'_>) -> bool {
-        let tx = &iw.signed().tx;
-        u32::from(tx.expiry_height()) == self.expiry_height.0
-            && tx.v7_fields().map(|f| i64::from(f.value_deltas.fee))
-                == Some(self.fields.value_deltas.fee.zatoshis())
-            && bundles.joinsplit().value_balance() == iw.balance().zatoshis()
-    }
-
-    pub(crate) fn check_recovery_rules(&self) -> Result<(), super::RuleCheckError> {
-        self.checked_recovery().map(|_| ()).map_err(|error| {
-            super::RuleCheckError::Unrepresentable(crate::Error::Conversion(error.to_string()))
-        })
-    }
-}
-
-/// A borrowed view of an Ironwood payment and its optional withdrawal.
+/// A structurally checked payment. Proof verification and chain state checks
+/// are separate steps.
+#[derive(Debug)]
 pub struct Recovery<'a> {
-    view: V7Ref<'a>,
     ironwood: &'a JoinSplit,
+    source: Option<RecoverySource>,
 }
 
 impl Transaction {
-    /// Borrows a V7 JoinSplit and its optional withdrawal source.
-    pub fn recovery(&self) -> Option<Recovery<'_>> {
+    /// Whether any pool selects recovery, including an incomplete withdrawal.
+    pub fn contains_recovery_bundles(&self) -> bool {
+        V7Ref::of(self).is_some_and(|view| view.contains_recovery_bundles())
+    }
+
+    /// Returns `Ok(None)` for ordinary transactions. An incomplete or modified
+    /// recovery payment returns an error before its signed data can be used.
+    pub fn checked_recovery(&self) -> Result<Option<Recovery<'_>>, RecoveryError> {
+        let Some(view) = V7Ref::of(self) else {
+            return Ok(None);
+        };
+        view.checked_recovery()
+    }
+
+    /// Fee accounting only needs the pair count and whether a second proof is present.
+    pub(crate) fn recovery_logical_actions(&self) -> Option<u32> {
         let view = V7Ref::of(self)?;
-        Some(Recovery {
-            ironwood: view.join_split()?,
-            view,
-        })
+        let actions = view.join_split()?.logical_actions();
+        let withdrawal = view.sapling_withdrawal().is_some() || view.orchard_withdrawal().is_some();
+        Some(if withdrawal { actions * 2 } else { actions })
     }
 }
 
 impl Recovery<'_> {
+    pub(super) fn signed(&self) -> &SignedRecoveryTransaction {
+        self.ironwood.signed()
+    }
+
+    /// The transaction ID and authorizing commitment of this checked payment.
+    pub fn digests(&self) -> (Hash, AuthDigest) {
+        self.signed().digests()
+    }
+
     /// The closed pool spent by this transfer, or none for an Ironwood payment.
     pub fn source(&self) -> Option<RecoverySource> {
-        if let Some(s) = self.view.sapling_withdrawal() {
-            return Some(RecoverySource::Sapling {
-                anchor: s.anchor,
-                nullifiers: s.nullifiers,
-            });
-        }
-        self.view
-            .orchard_withdrawal()
-            .map(|o| RecoverySource::Orchard {
-                anchor: o.anchor,
-                nullifiers: o.nullifiers,
-            })
+        self.source
     }
 
     /// Ironwood spends in wire order, including padding.
     pub fn ironwood_nullifiers(&self) -> impl Iterator<Item = &ironwood::Nullifier> {
         self.ironwood.pairs().map(|pair| &pair.nullifier)
-    }
-
-    /// Conventional relay cost. A withdrawal proves a second two-input spend.
-    pub(crate) fn logical_actions(&self) -> u32 {
-        let actions =
-            zcash_primitives::transaction::v7::ironwood_joinsplit::logical_actions(self.pairs())
-                .expect("validated pair count");
-        if self.source().is_some() {
-            actions * 2
-        } else {
-            actions
-        }
     }
 
     /// Root of the Ironwood input tree.

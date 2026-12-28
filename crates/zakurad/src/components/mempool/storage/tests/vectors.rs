@@ -147,7 +147,7 @@ fn listed_shielded_pool_is_rejected_and_cached() {
     });
     let sapling = Network::Mainnet
         .unmined_transactions_in_blocks(..)
-        .find(|tx| tx.transaction.transaction().has_sapling_shielded_data())
+        .find(|tx| tx.transaction.transaction().has_standard_sapling_bundle())
         .expect("mainnet test vectors include Sapling transfers");
     let sapling_id = sapling.transaction.id();
     let refused =

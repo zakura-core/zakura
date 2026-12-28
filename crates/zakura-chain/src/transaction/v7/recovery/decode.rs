@@ -54,7 +54,7 @@ fn common_envelope(
         consensus_branch_id: u32::from(
             network_upgrade
                 .branch_id()
-                .ok_or_else(|| Parse("missing recovery branch"))?,
+                .ok_or(Parse("missing recovery branch"))?,
         ),
         expiry_height: expiry_height.0,
     };
@@ -64,8 +64,7 @@ fn common_envelope(
         .map(|d| {
             Ok(ValuePoolDelta {
                 bundle: id(d.bundle),
-                value: std::num::NonZeroI64::new(d.value)
-                    .ok_or_else(|| Parse("zero recovery delta"))?,
+                value: std::num::NonZeroI64::new(d.value).ok_or(Parse("zero recovery delta"))?,
             })
         })
         .collect::<Result<Vec<_>, SerializationError>>()?;

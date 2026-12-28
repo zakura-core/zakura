@@ -126,7 +126,7 @@ pub(crate) fn new_state_with_mainnet_genesis(
 /// Used to convert a coinbase transaction to a version that the non-finalized state will accept.
 pub(crate) fn transaction_v4_from_coinbase(coinbase: &Transaction) -> Transaction {
     assert!(
-        !coinbase.has_sapling_shielded_data(),
+        !coinbase.has_standard_sapling_bundle(),
         "conversion assumes sapling shielded data is None"
     );
 

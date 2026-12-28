@@ -58,8 +58,8 @@ fn transaction(kind: impl Fn(&Transaction) -> bool) -> Transaction {
 /// Returns a transaction for the block at [`ACTIVATION`] with only Orchard Actions, and these flags.
 fn orchard_transaction(flags: Flags) -> Transaction {
     let mut tx = transaction(|tx| {
-        tx.has_orchard_shielded_data()
-            && !tx.has_sapling_shielded_data()
+        tx.has_standard_orchard_bundle()
+            && !tx.has_standard_sapling_bundle()
             && !tx.has_transparent_inputs()
     });
     *tx.expiry_height_mut() = ACTIVATION;
@@ -149,7 +149,7 @@ fn recovery_activation_only_rejects_orchard_actions() {
             transaction(|tx| {
                 tx.sapling_spends_per_anchor().next().is_some()
                     && tx.sapling_outputs().next().is_some()
-                    && !tx.has_orchard_shielded_data()
+                    && !tx.has_standard_orchard_bundle()
             }),
             false,
         ),

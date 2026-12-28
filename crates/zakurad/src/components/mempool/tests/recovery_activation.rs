@@ -46,7 +46,7 @@ async fn a_reorg_across_recovery_activation_verifies_orchard_transactions_again(
     let network = Network::new_configured_testnet(parameters);
     let orchard_tx = Network::Mainnet
         .unmined_transactions_in_blocks(..)
-        .find(|tx| tx.transaction.transaction().has_orchard_shielded_data())
+        .find(|tx| tx.transaction.transaction().has_standard_orchard_bundle())
         .expect("the test blocks have an Orchard transaction")
         .transaction;
     let id = orchard_tx.id();

@@ -3671,7 +3671,7 @@ fn uses_shielded_pool_counts_spends_outputs_and_actions() {
         (
             "a V4 transaction with only JoinSplits",
             find(4, &|tx| {
-                tx.joinsplit_count() > 0 && !tx.has_sapling_shielded_data()
+                tx.joinsplit_count() > 0 && !tx.has_standard_sapling_bundle()
             }),
             vec![],
         ),
@@ -3683,14 +3683,14 @@ fn uses_shielded_pool_counts_spends_outputs_and_actions() {
         (
             "a V5 transaction with only Orchard actions",
             find(5, &|tx| {
-                tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data()
+                tx.has_standard_orchard_bundle() && !tx.has_standard_sapling_bundle()
             }),
             vec![Orchard],
         ),
         (
             "a V5 transaction with Sapling and Orchard components",
             find(5, &|tx| {
-                tx.has_orchard_shielded_data() && tx.has_sapling_shielded_data()
+                tx.has_standard_orchard_bundle() && tx.has_standard_sapling_bundle()
             }),
             vec![Sapling, Orchard],
         ),

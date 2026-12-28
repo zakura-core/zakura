@@ -21,7 +21,8 @@ fn assert_known_answers(vectors: &[TestVector]) {
         common_read(&bytes).expect("zcash_primitives decodes the vectors");
         let tx = vector_transaction(&bytes);
         assert!(matches!(tx, Transaction::V7 { .. }), "{}", vector.bundles);
-        assert!(tx.recovery().is_none());
+        assert!(!tx.contains_recovery_bundles());
+        assert!(tx.checked_recovery().unwrap().is_none());
         assert!(tx.v7_fields().is_some());
         assert_eq!(encode(&tx), bytes, "{}", vector.bundles);
         assert_eq!(tx.zcash_serialized_size(), bytes.len());

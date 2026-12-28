@@ -951,9 +951,9 @@ pub fn standardness(
     }
 
     if let Some(&pool) = reject_shielded_pools.iter().find(|pool| match pool {
-        ShieldedPool::Sapling => transaction.has_sapling_shielded_data(),
-        ShieldedPool::Orchard => transaction.has_orchard_shielded_data(),
-        ShieldedPool::Ironwood => transaction.has_ironwood_shielded_data(),
+        ShieldedPool::Sapling => transaction.has_standard_sapling_bundle(),
+        ShieldedPool::Orchard => transaction.has_standard_orchard_bundle(),
+        ShieldedPool::Ironwood => transaction.has_standard_ironwood_bundle(),
     }) {
         return Err(NonStandardTransactionError::RejectedShieldedPool(pool));
     }

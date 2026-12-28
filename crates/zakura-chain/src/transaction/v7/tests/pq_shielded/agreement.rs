@@ -186,6 +186,13 @@ fn retired_spending_key_transactions_and_the_old_identifiers_are_rejected() {
     }
 }
 
+/// A payment signed when Ironwood payloads had a bundle variant of their own, `(4, 2)`.
+#[test]
+fn a_payment_with_the_retired_ironwood_payload_variant_is_rejected() {
+    let bytes = hex::decode(include_str!("../signed_ironwood.hex").trim()).unwrap();
+    assert!(decode(&bytes).is_err());
+}
+
 #[cfg(feature = "pq-shielded-verification")]
 #[test]
 fn changing_the_bonsai_identifier_requires_new_proofs() {
@@ -593,5 +600,47 @@ fn changing_the_signed_expiry_or_an_encrypted_output_invalidates_the_proof() {
         let tx = decode(&edited.encode()).unwrap();
         let checked = tx.checked_pq_shielded().unwrap().unwrap();
         assert!(!checked.verify(None).unwrap());
+    }
+}
+
+/// One changed bit in the effects of a withdrawal, a key switch or a payment never leaves a
+/// transaction the node accepts: decoding refuses it, or its proof no longer verifies. The first
+/// byte of a bundle is a count or a tag, so the middle and the last byte are changed as well,
+/// and in every bundle at least one of the three edits gets as far as the proof.
+#[cfg(feature = "pq-shielded-verification")]
+#[test]
+fn changing_one_bit_of_any_effect_bundle_never_leaves_a_valid_proof() {
+    let root = sapling_root();
+    for bytes in ALL {
+        let original = WireEnvelope::parse(bytes);
+        for (index, (pool, variant, payload)) in original.effects.iter().enumerate() {
+            let mut reached_the_proof = false;
+            for position in [0, payload.len() / 2, payload.len() - 1] {
+                let mut edited = original.clone();
+                edited.effects[index].2[position] ^= 1;
+                let Ok(tx) = decode(&edited.encode()) else {
+                    continue;
+                };
+                let checked = match tx.checked_pq_shielded() {
+                    Ok(Some(checked)) => checked,
+                    Ok(None) => panic!("bundle ({pool}, {variant}) became an ordinary one"),
+                    Err(_) => continue,
+                };
+                let frozen_root = matches!(
+                    checked.operation(),
+                    PqShieldedOperation::SaplingWithdrawal(_)
+                )
+                .then_some(root);
+                assert!(
+                    !checked.verify(frozen_root).unwrap(),
+                    "bundle ({pool}, {variant}) still verifies with byte {position} changed"
+                );
+                reached_the_proof = true;
+            }
+            assert!(
+                reached_the_proof,
+                "no edit of bundle ({pool}, {variant}) was checked against its proof"
+            );
+        }
     }
 }

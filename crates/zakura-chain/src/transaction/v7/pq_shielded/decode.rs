@@ -1,6 +1,6 @@
 //! Convert the checked V7 maps into Common's signed transaction, then index its state data.
 use super::super::{
-    codec::{BundleMaps, RawBundle},
+    codec::{BundleMaps, RawBundle, TransparentBundle},
     PoolBundle, V7Fields, ValueDeltas,
 };
 use super::{
@@ -9,17 +9,18 @@ use super::{
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::Height,
-    ironwood, orchard,
+    ironwood,
+    memory::AttributedMemorySize,
+    orchard,
     parameters::NetworkUpgrade,
     sapling,
     serialization::SerializationError::{self, Parse},
     transaction::{LockTime, Transaction},
-    transparent,
 };
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::Arc;
 use zcash_primitives::transaction::{
-    v7::{orchard_key_switch, pq_shielded::Operation, Envelope},
+    v7::{orchard_key_switch, pq_shielded::Operation, BundleId, Envelope},
     Transaction as CommonTransaction,
 };
 
@@ -27,9 +28,12 @@ pub(in super::super) fn decode(
     expiry_height: Height,
     maps: BundleMaps,
 ) -> Result<Transaction, SerializationError> {
+    let mut transparent = maps.transparent()?;
+    // The retained memory counts this list twice, so it must have no spare capacity.
+    transparent.pq_outputs.shrink_to_fit();
     let envelope = common_envelope(expiry_height, maps)?;
-    let signed = decode_signed(envelope)?;
-    build_transaction(signed)
+    let signed = decode_signed(envelope, &transparent)?;
+    build_transaction(signed, transparent)
 }
 
 fn common_envelope(
@@ -37,7 +41,7 @@ fn common_envelope(
     maps: BundleMaps,
 ) -> Result<Envelope, SerializationError> {
     use zcash_primitives::transaction::v7::{
-        BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
+        BundleData, BundleType, BundleVariant, Header, ValuePoolDelta,
     };
     let id = |(kind, variant)| BundleId::new(BundleType::new(kind), BundleVariant::new(variant));
     let bundles = |map: Vec<RawBundle>| {
@@ -70,12 +74,17 @@ fn common_envelope(
         .map_err(|_| Parse("invalid recovery envelope"))
 }
 
-fn decode_signed(envelope: Envelope) -> Result<SignedPqShieldedTransaction, SerializationError> {
+fn decode_signed(
+    envelope: Envelope,
+    transparent: &TransparentBundle,
+) -> Result<SignedPqShieldedTransaction, SerializationError> {
+    // Common keeps its own parsed transparent bundle, which is as large as this crate's.
     let payload_bytes = envelope
         .effect_bundles()
         .iter()
         .chain(envelope.auth_bundles())
-        .fold(0u64, |size, b| {
+        .filter(|b| b.bundle != BundleId::TRANSPARENT)
+        .fold(transparent.attributed_memory_size_bytes(), |size, b| {
             size.saturating_add(crate::memory::vec_capacity_bytes(&b.data))
         });
     let tx = CommonTransaction::from_v7_envelope_with_pq_shielded(envelope)
@@ -84,22 +93,6 @@ fn decode_signed(envelope: Envelope) -> Result<SignedPqShieldedTransaction, Seri
 }
 
 impl SignedPqShieldedTransaction {
-    /// Only a Sapling withdrawal has a destination outside the shielded pools.
-    pub(super) fn pq_output(&self) -> Result<Option<transparent::PqOutput>, SerializationError> {
-        let Some(Operation::SaplingWithdrawal { output, .. }) = self.tx.pq_shielded() else {
-            return Ok(None);
-        };
-        let parameters = transparent::PqParameters::from_header(output.format(), output.scheme())
-            .ok_or(Parse("invalid PQ output parameters"))?;
-        Ok(Some(transparent::PqOutput {
-            value: u64::from(output.value()).try_into()?,
-            lock: transparent::PqLock {
-                parameters,
-                commitment: *output.commitment(),
-            },
-        }))
-    }
-
     pub(super) fn deltas(&self) -> Result<ValueDeltas, SerializationError> {
         let fields = self.tx.v7_fields().ok_or(Parse("missing V7 fields"))?;
         Ok(ValueDeltas {
@@ -112,10 +105,10 @@ impl SignedPqShieldedTransaction {
 
 fn build_transaction(
     signed: SignedPqShieldedTransaction,
+    transparent: TransparentBundle,
 ) -> Result<Transaction, SerializationError> {
     let expiry_height = Height(signed.tx.expiry_height().into());
     let value_deltas = signed.deltas()?;
-    let pq_outputs = signed.pq_output()?.into_iter().collect();
     let mut sapling = None;
     let mut orchard = None;
     let mut ironwood = None;
@@ -143,23 +136,27 @@ fn build_transaction(
             orchard = switch.map(|s| PoolBundle::PqShielded(Box::new(s)));
         }
         Operation::Payment { .. } => {
-            let payment = JoinSplit::index(signed, -value_deltas.fee)?;
+            // The coins pay the part of the fee that they leave over.
+            let balance = (-value_deltas.fee - value_deltas.transparent)?;
+            let payment = JoinSplit::index(signed, balance)?;
             ironwood = Some(PoolBundle::PqShielded(Box::new(payment)));
         }
     }
     Ok(Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu9,
-        lock_time: LockTime::unlocked(),
+        lock_time: transparent.lock_time.unwrap_or_else(LockTime::unlocked),
         expiry_height,
-        inputs: vec![],
-        outputs: vec![],
+        inputs: transparent.inputs,
+        outputs: transparent.outputs,
         sapling_shielded_data: sapling,
         orchard_shielded_data: orchard,
         ironwood_shielded_data: ironwood,
         v7_fields: Box::new(V7Fields {
             value_deltas,
-            pq_outputs,
-            ..Default::default()
+            pq_inputs: transparent.pq_inputs,
+            pq_sighash_variant: transparent.pq_sighash_variant,
+            pq_outputs: transparent.pq_outputs,
+            coinbase: None,
         }),
     })
 }

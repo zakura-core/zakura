@@ -74,7 +74,7 @@ fn with_pq(pq_effects: Vec<u8>, pq_auth: Vec<u8>) -> Envelope {
 
 /// A transaction with one legacy input and output, one PQ input, and one Bonsai PQ
 /// output, all in the transparent bundle.
-fn pq_envelope() -> Envelope {
+pub(super) fn pq_envelope() -> Envelope {
     with_pq(
         pq_effects(&[(PQ_OUTPOINT, PQ_SEQUENCE)], &[PQ_OUTPUT]),
         pq_auth(1),

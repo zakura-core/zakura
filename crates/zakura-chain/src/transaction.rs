@@ -240,13 +240,17 @@ impl Transaction {
     }
 
     /// Returns the most bytes [`Self::retained_memory_size_bytes`] reports for a
-    /// transaction that `encoded_bytes` bytes encode, whatever its version and
-    /// contents.
+    /// transaction that `encoded_bytes` bytes encode, with the exception below.
     ///
     /// A caller that decodes untrusted bytes can fund this much first, so the
     /// decoded transaction holds no memory the caller has not funded. A short
     /// Sapling withdrawal can retain more than the usual per-byte bound because
     /// it owns a second, signed representation even before proof verification.
+    ///
+    /// One kind of transaction can exceed this: a Bonsai payment keeps a second copy
+    /// of its transparent bundle, so one that is mostly outputs with scripts shorter
+    /// than 14 bytes retains up to twice as much per byte. The bound leaves it out
+    /// because it would double what every other transaction has to fund.
     pub fn max_retained_memory_size_bytes(encoded_bytes: u64) -> u64 {
         inline_size_bytes::<Self>()
             .saturating_add(inline_size_bytes::<v7::V7Fields>())
@@ -2309,6 +2313,14 @@ impl Transaction {
         crate::Error,
     > {
         let branch_id = self.librustzcash_branch_id(nu)?;
+        // Common's ordinary reader refuses PQ shielded transactions, which keep its data.
+        if let Some(data) = v7::V7Ref::of(self)
+            .map(|view| view.pq_shielded_data())
+            .transpose()?
+            .flatten()
+        {
+            return Ok(data);
+        }
         Ok(zcash_primitives::transaction::TransactionData::read(
             &self.zcash_serialize_to_vec()?[..],
             branch_id,

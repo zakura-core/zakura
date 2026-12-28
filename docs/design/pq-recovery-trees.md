@@ -250,8 +250,8 @@ value. So the recovery tree would also have to end at the closure height.
 **What is built.** Regtest and private Testnets with their own network magic support
 `recovery_activation_height`. Orchard Actions end at that height. When both NU9 and the configured
 height have arrived, ordinary Sapling and Ironwood transactions end too, including Ironwood mining
-rewards. Miners then need a transparent receiver. No shielded output is left that a coinbase output
-could be spent to, so a private Testnet that can reach this point must set
+rewards. Miners then need a transparent receiver. Only a Bonsai payment can spend a coinbase output to
+a shielded output then, so a private Testnet that can reach this point must set
 `allow_unshielded_coinbase_spends = true`, as Regtest always does. The node refuses the configuration
 otherwise. The configured height does not change the branch ID.
 As with other transaction rules, blocks up to the last checkpoint are trusted.
@@ -403,11 +403,14 @@ Sapling withdrawal, the caller must also supply the network's frozen root indepe
 different root fails even if it is valid for the tree chosen by the sender.
 
 Sapling withdrawals check only the frozen Sapling root and create a single post-quantum transparent
-coin. A key switch checks the Ironwood root and, when it spends Orchard notes, the final Orchard root.
-Bonsai payments check only Ironwood. The node checks each nullifier against earlier spends and records
-it in its own pool. This also catches duplicates within a block and lets rollback release those notes.
-The signed balances determine the pool changes and the fee. New Ironwood notes enter both trees
-in output order.
+coin. A key switch checks the Ironwood root and, when it spends Orchard notes, the final Orchard
+root. Bonsai payments check only the Ironwood root. They can also spend and create legacy and
+post-quantum transparent coins, which follow the same rules as in any other transaction. The proof
+signs the spent coins, so the node looks them up before it checks the proof. A key switch has no
+transparent coins. The node checks each nullifier against earlier spends and records it in its own
+pool. This also catches duplicates within a block and lets rollback release those notes. The signed
+balances determine the pool changes and the fee. New Ironwood notes enter both trees in output
+order.
 
 A wallet needs the path from its note to a valid anchor. The `z_getrecoverytreestate` RPC returns what the
 node has for each pool at the end of a block: the root and the number of notes, and for Orchard and Ironwood

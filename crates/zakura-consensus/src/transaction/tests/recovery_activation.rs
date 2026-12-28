@@ -32,7 +32,7 @@ use crate::{
     transaction::{check, Request, Verifier},
 };
 
-const ACTIVATION: Height = Height(100);
+pub(super) const ACTIVATION: Height = Height(100);
 
 /// Returns a Regtest network on NU5 where recovery activates at [`ACTIVATION`].
 fn recovering_regtest() -> Network {
@@ -485,7 +485,8 @@ const RECOVERY_PAYMENTS: [(&str, &[u8]); 8] = [
     ),
 ];
 
-fn nu9_regtest(recovery: Option<Height>) -> Network {
+/// A Regtest network on NU9 with an optional recovery height.
+pub(super) fn nu9_regtest(recovery: Option<Height>) -> Network {
     let activation_heights = ConfiguredActivationHeights {
         nu9: Some(1),
         ..Default::default()

@@ -239,8 +239,10 @@ impl TxLease {
     /// ([`body_lease`]), so this gives back the rest. The decode's transient
     /// scratch is not leased.
     ///
-    /// A body that decoded past its arrival lease, which the bound rules
-    /// out, grows the lease and its charge instead, and gets `None` if the
+    /// A body that decoded past its arrival lease, which only an unusual
+    /// Bonsai payment can (see
+    /// [`Transaction::max_retained_memory_size_bytes`](zakura_chain::transaction::Transaction::max_retained_memory_size_bytes)),
+    /// grows the lease and its charge instead, and gets `None` if the
     /// peer's part or `Consumer::Tx` has no room.
     fn settle_decoded(&mut self, body: &UnminedTx) -> Option<u64> {
         let decoded = body.transaction().retained_memory_size_bytes();

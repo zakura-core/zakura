@@ -19,6 +19,7 @@ use reddsa::{orchard::Binding, orchard::SpendAuth, Signature};
 use crate::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block::{self, MAX_BLOCK_BYTES},
+    memory::{vec_capacity_bytes, AttributedMemorySize},
     orchard,
     parameters::NetworkUpgrade,
     primitives::{Groth16Proof, Halo2Proof},
@@ -394,6 +395,19 @@ impl BundleMaps {
         }
         Ok(())
     }
+
+    /// Decodes the transparent bundle, which is empty if the maps have none.
+    pub(super) fn transparent(&self) -> Result<TransparentBundle, SerializationError> {
+        fn payload(map: &[RawBundle]) -> Option<&[u8]> {
+            map.iter()
+                .find(|entry| entry.bundle == BundleKind::Transparent.id())
+                .map(|entry| entry.data.as_slice())
+        }
+        match payload(&self.effects) {
+            Some(effect) => read_transparent(effect, payload(&self.auths)),
+            None => Ok(TransparentBundle::default()),
+        }
+    }
 }
 
 fn decode_standard(
@@ -520,13 +534,38 @@ impl TrustedPreallocate for InputEffects {
 
 /// The legacy and post-quantum (PQ) inputs and outputs of a v7 transparent bundle.
 #[derive(Default)]
-struct TransparentBundle {
-    lock_time: Option<LockTime>,
-    inputs: Vec<transparent::Input>,
-    outputs: Vec<transparent::Output>,
-    pq_inputs: Vec<transparent::PqInput>,
-    pq_sighash_variant: transparent::PqSighashVariant,
-    pq_outputs: Vec<transparent::PqOutput>,
+pub(super) struct TransparentBundle {
+    pub(super) lock_time: Option<LockTime>,
+    pub(super) inputs: Vec<transparent::Input>,
+    pub(super) outputs: Vec<transparent::Output>,
+    pub(super) pq_inputs: Vec<transparent::PqInput>,
+    pub(super) pq_sighash_variant: transparent::PqSighashVariant,
+    pub(super) pq_outputs: Vec<transparent::PqOutput>,
+}
+
+impl AttributedMemorySize for TransparentBundle {
+    fn attributed_memory_size_bytes(&self) -> u64 {
+        let inputs = self.inputs.iter().map(|i| i.attributed_memory_size_bytes());
+        let outputs = self
+            .outputs
+            .iter()
+            .map(|o| o.attributed_memory_size_bytes());
+        let pq_inputs = self
+            .pq_inputs
+            .iter()
+            .map(|i| i.unlock_script.attributed_memory_size_bytes());
+        [
+            vec_capacity_bytes(&self.inputs),
+            vec_capacity_bytes(&self.outputs),
+            vec_capacity_bytes(&self.pq_inputs),
+            vec_capacity_bytes(&self.pq_outputs),
+        ]
+        .into_iter()
+        .chain(inputs)
+        .chain(outputs)
+        .chain(pq_inputs)
+        .fold(0, u64::saturating_add)
+    }
 }
 
 /// Decodes the transparent bundle: its legacy inputs and outputs, then its PQ inputs and

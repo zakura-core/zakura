@@ -45,7 +45,11 @@ const MAX_REMOVED: usize = 3;
 const CHECKPOINT_SPACING: usize = 8;
 
 /// The histories that run without a seed. Together they take every [`Step`].
-const SEEDS: [u64; 2] = [1, 2];
+///
+/// They also fail if the node stops checking or saving the spent notes of any pool, takes any proof or
+/// any root, refuses an earlier root, or keeps notes spent after their block is gone. Check that again
+/// when you change what a seed does.
+const SEEDS: [u64; 4] = [1, 3, 4, 7];
 
 const STEPS: usize = 24;
 

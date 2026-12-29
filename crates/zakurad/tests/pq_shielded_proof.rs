@@ -74,8 +74,9 @@ use zakura_chain::{
     parameters::{
         subsidy::FundingStreamReceiver,
         testnet::{
-            self, ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
-            ConfiguredFundingStreams, ConfiguredLockboxDisbursement, RegtestParameters,
+            self, ConfiguredActivationHeights, ConfiguredCheckpoints,
+            ConfiguredFundingStreamRecipient, ConfiguredFundingStreams,
+            ConfiguredLockboxDisbursement, RegtestParameters,
         },
         Network, NetworkUpgrade,
     },
@@ -92,6 +93,9 @@ use zakura_rpc::{
 };
 use zakura_state::{ReadRequest, ReadStateService, RecoverySpend, RecoverySpendError};
 use zakurad::config::ZakuradConfig;
+
+#[path = "pq_shielded_proof/histories.rs"]
+mod histories;
 
 /// The ZIP 317 fee of a transaction with one Ironwood spend and one Ironwood output.
 const FEE: u64 = 10_000;
@@ -243,7 +247,7 @@ async fn old_notes_switch_keys_and_pay() {
 
     // The first outputs of the two switches are at positions zero and two.
     let (root, inputs) = payment_inputs(&node, &mined, notes, [0, 2]).await;
-    let (payment, notes) = tokio::task::block_in_place(|| wallet.pay::<2>(root, inputs, None));
+    let (payment, notes, _) = tokio::task::block_in_place(|| wallet.pay::<2>(root, inputs, None));
     let mined = node.mine(&payment).await;
     let (root, [input, _]) = payment_inputs(&node, &mined, notes, [0, 1]).await;
     pay_coins_and_shield_them(&node, &wallet, root, input).await;
@@ -267,18 +271,19 @@ async fn ironwood_switch_funds_five_and_mixed_payments() {
         recovery_input(&node, &notes[1], tip).await,
         recovery_input(&node, &notes[2], tip).await,
     ];
-    let (switch, notes) = tokio::task::block_in_place(|| wallet.switch_keys(&tree, inputs));
+    let (switch, notes) =
+        tokio::task::block_in_place(|| wallet.switch_keys(anchor(tree.root().unwrap()), inputs));
     assert!(matches!(
         switch.pq_shielded(),
         Some(Operation::KeySwitch { orchard: None, .. })
     ));
     let mined = node.mine(&switch).await;
     let (root, inputs) = payment_inputs(&node, &mined, notes, [0, 1]).await;
-    let (five, notes) = tokio::task::block_in_place(|| wallet.pay::<5>(root, inputs, None));
+    let (five, notes, _) = tokio::task::block_in_place(|| wallet.pay::<5>(root, inputs, None));
     let mined = node.mine(&five).await;
     let (root, [first, second, third]) =
         payment_inputs(&node, &mined, [notes[0], notes[1], notes[2]], [0, 1, 2]).await;
-    let (mixed, _) =
+    let (mixed, ..) =
         tokio::task::block_in_place(|| wallet.pay::<5>(root, [first, second], Some(third)));
     let mined = node.mine(&mixed).await;
     assert_eq!(mined.transactions[1].ironwood_note_commitments().count(), 7);
@@ -321,7 +326,7 @@ async fn pay_coins_and_shield_them(
     input: (Note, RecoveryPath),
 ) {
     let coins = wallet.coins();
-    let payment = tokio::task::block_in_place(|| wallet.pay_coins(anchor, input, &coins));
+    let payment = tokio::task::block_in_place(|| wallet.pay_coins(anchor, input, &coins).0);
     let before = node.pool("transparent").await;
     // One 2×2 JoinSplit and 76 output bytes cost 160 + 3 actions on Regtest.
     assert_eq!(
@@ -344,8 +349,8 @@ async fn pay_coins_and_shield_them(
     let shield = |coins: &(TxOut, PqTxOut)| {
         tokio::task::block_in_place(|| wallet.shield(anchor, payment.txid(), coins))
     };
-    let (first, scripts) = shield(&coins);
-    let (second, _) = shield(&coins);
+    let (first, scripts, _) = shield(&coins);
+    let (second, ..) = shield(&coins);
     for script in scripts.map(|script| script.0 .0) {
         // The start of each script is its signature.
         let damaged = edited(&first, |_, auth| {
@@ -473,9 +478,13 @@ async fn mined_notes_are_recovered_once() {
 
     let (sender, proofs) = mpsc::channel();
     thread::spawn(move || {
-        let good = to_bytes(&wallet.switch_keys(&tree, good).0);
-        let too_old = to_bytes(&wallet.switch_keys(&old_tree, too_old).0);
-        let twice = to_bytes(&wallet.switch_keys(&tree, twice).0);
+        let good = to_bytes(&wallet.switch_keys(anchor(tree.root().unwrap()), good).0);
+        let too_old = to_bytes(
+            &wallet
+                .switch_keys(anchor(old_tree.root().unwrap()), too_old)
+                .0,
+        );
+        let twice = to_bytes(&wallet.switch_keys(anchor(tree.root().unwrap()), twice).0);
         sender.send((good, too_old, twice))
     });
     let (good, too_old, twice) = proofs
@@ -927,16 +936,16 @@ impl Wallet {
     }
 
     /// Pay two notes back to the wallet, optionally adding a 2×2 JoinSplit
-    /// that spends a third note under the same signature.
+    /// that spends a third note under the same signature. The third note comes back last.
     fn pay<const N: usize>(
         &self,
         anchor: RecoveryAnchor,
         inputs: [(Note, RecoveryPath); 2],
         extra: Option<(Note, RecoveryPath)>,
-    ) -> (Transaction, [Note; N]) {
-        let (effects, authorization, notes) = self.prove_payment(anchor, inputs, extra, None);
+    ) -> (Transaction, [Note; N], Option<Note>) {
+        let (effects, authorization, notes, more) = self.prove_payment(anchor, inputs, extra, None);
         let payment = effects.authorize(authorization);
-        (payment.expect("each JoinSplit has a proof"), notes)
+        (payment.expect("each JoinSplit has a proof"), notes, more)
     }
 
     /// Prove what [`Self::pay`] pays. `transparent` comes with the value of the coins it spends
@@ -947,7 +956,7 @@ impl Wallet {
         inputs: [(Note, RecoveryPath); 2],
         extra: Option<(Note, RecoveryPath)>,
         transparent: Option<PaymentCoins<'_>>,
-    ) -> (Effects, Authorization, [Note; N]) {
+    ) -> (Effects, Authorization, [Note; N], Option<Note>) {
         let rng = &mut rand_10::rng();
         let (signer, viewing_key) = self.bonsai_key();
         let two = usize::from(N == 2) + usize::from(extra.is_some());
@@ -1023,6 +1032,7 @@ impl Wallet {
         let mut proofs = vec![BonsaiJoinSplitKey::<N>::new()
             .and_then(|key| key.prove(&signature, &witness, sighash, 0))
             .unwrap()];
+        let more = extra.as_ref().map(|two| two.output_notes()[0]);
         if let Some(two) = extra {
             proofs.push(
                 BonsaiJoinSplitKey::<2>::new()
@@ -1035,16 +1045,16 @@ impl Wallet {
             proofs,
             key_switch: None,
         };
-        (effects, authorization, *witness.output_notes())
+        (effects, authorization, *witness.output_notes(), more)
     }
 
-    /// Makes the coins, with the value of `input`.
+    /// Makes the coins, with the value of `input`. Also returns the notes with what is left.
     fn pay_coins(
         &self,
         anchor: RecoveryAnchor,
         input: (Note, RecoveryPath),
         (coin, vault_coin): &(TxOut, PqTxOut),
-    ) -> Transaction {
+    ) -> (Transaction, [Note; 2]) {
         let address = coin.recipient_address().expect("it is a P2PKH coin");
         let mut builder = TransparentBuilder::empty();
         builder
@@ -1054,7 +1064,7 @@ impl Wallet {
         let transparent = UnsignedTransparent::new::<Unauthorized>(builder.build(), Some(pq), &[])
             .expect("there are no inputs");
         let inputs = [input, self.dummy_input()];
-        let (effects, authorization, _) = self.prove_payment::<2>(
+        let (effects, authorization, notes, _) = self.prove_payment::<2>(
             anchor,
             inputs,
             None,
@@ -1064,19 +1074,18 @@ impl Wallet {
                 pq_scripts: &[],
             }),
         );
-        effects
-            .authorize(authorization)
-            .expect("the proof is there")
+        let payment = effects.authorize(authorization);
+        (payment.expect("the proof is there"), notes)
     }
 
     /// Spends the coins that the transaction `id` made, and no note. Also returns the scripts that
-    /// sign for them.
+    /// sign for them, and the notes that it makes.
     fn shield(
         &self,
         anchor: RecoveryAnchor,
         id: TxId,
         (coin, vault_coin): &(TxOut, PqTxOut),
-    ) -> (Transaction, [Script; 2]) {
+    ) -> (Transaction, [Script; 2], [Note; 2]) {
         let (key, vault_key) = self.coin_keys();
         let outpoint = |index| OutPoint::new(*id.as_ref(), index);
         let mut keys = TransparentSigningSet::new();
@@ -1096,7 +1105,7 @@ impl Wallet {
             .expect("this key has the length of its scheme");
         let script_len = single_key_script_sig_len(ParameterSet::Bonsai, body.0.len());
         let inputs = [self.dummy_input(), self.dummy_input()];
-        let (effects, authorization, _) = self.prove_payment::<2>(
+        let (effects, authorization, notes, _) = self.prove_payment::<2>(
             anchor,
             inputs,
             None,
@@ -1125,13 +1134,17 @@ impl Wallet {
             single_key_script_sig(&signature, &body.0),
         ];
         let shield = effects.authorize_with_transparent(authorization, scripts.to_vec());
-        (shield.expect("every proof and script is there"), scripts)
+        (
+            shield.expect("every proof and script is there"),
+            scripts,
+            notes,
+        )
     }
 
     /// Switch two mined notes to the wallet's Bonsai address, padding the other eight inputs.
     fn switch_keys(
         &self,
-        tree: &IronwoodRecoveryTree,
+        anchor: RecoveryAnchor,
         notes: [(Note, RecoveryPath); 2],
     ) -> (Transaction, [Note; 2]) {
         let rng = &mut rand_10::rng();
@@ -1153,7 +1166,6 @@ impl Wallet {
                 .cloned()
                 .unwrap_or_else(|| JoinSplitWitness::<10, 2>::dummy_input(&old, rng))
         });
-        let anchor = RecoveryAnchor::from_bytes(tree.root().unwrap().to_bytes());
         let witness =
             JoinSplitWitness::<10, 2>::new(old.clone(), anchor, inputs, outputs, &mut *rng)
                 .unwrap();
@@ -1274,8 +1286,18 @@ fn network_with(
     activation_heights: ConfiguredActivationHeights,
     activation: Option<Height>,
 ) -> Network {
+    checkpointed_network(activation_heights, activation, None)
+}
+
+/// [`network_with`], where a new node takes the blocks up to the last checkpoint by their hashes.
+fn checkpointed_network(
+    activation_heights: ConfiguredActivationHeights,
+    activation: Option<Height>,
+    checkpoints: Option<ConfiguredCheckpoints>,
+) -> Network {
     let mut parameters = testnet::Parameters::new_regtest(RegtestParameters {
         activation_heights,
+        checkpoints,
         // The first block also activates NU6.1, so it must pay out a part of the lockbox. This
         // funding stream puts enough into the lockbox in the same block.
         funding_streams: Some(vec![ConfiguredFundingStreams {
@@ -1423,17 +1445,25 @@ impl RunningNode {
     /// Common only proves Orchard bundles from Ironwood on, so this is the recorded coinbase of the
     /// ZIP 248 tests. It fits the subsidy and the lockbox of [`network_with`].
     async fn mine_orchard_note(&self, net: &Network) {
+        let coinbase = include_str!("common/zip248/orchard_coinbase.txt").trim();
+        let coinbase = hex::decode(coinbase)
+            .expect("the coinbase is hex")
+            .zcash_deserialize_into()
+            .expect("the coinbase is valid");
+        let bytes = self.next_block(net, vec![Arc::new(coinbase)]).await;
+        let response = self.call("submitblock", json!([hex::encode(bytes)])).await;
+        assert_eq!(response, Value::Null, "the node accepts the block");
+    }
+
+    /// Returns the encoding of a block with these transactions on the best block of the node.
+    async fn next_block(&self, net: &Network, transactions: Vec<Arc<NodeTransaction>>) -> Vec<u8> {
         let template = self.call("getblocktemplate", json!([])).await;
         let template: BlockTemplateResponse =
             serde_json::from_value(template).expect("this is a template");
         let mut block =
             proposal_block_from_template(&template, BlockTemplateTimeSource::default(), net)
                 .expect("the template makes a block");
-        let coinbase = include_str!("common/zip248/orchard_coinbase.txt").trim();
-        block.transactions[0] = hex::decode(coinbase)
-            .expect("the coinbase is hex")
-            .zcash_deserialize_into()
-            .expect("the coinbase is valid");
+        block.transactions = transactions;
         let commitment = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
             &template.default_roots().chain_history_root(),
             &block.auth_data_root(),
@@ -1441,11 +1471,9 @@ impl RunningNode {
         let header = Arc::make_mut(&mut block.header);
         header.merkle_root = block.transactions.iter().collect();
         header.commitment_bytes = commitment.bytes_in_serialized_order().into();
-        let bytes = block
+        block
             .zcash_serialize_to_vec()
-            .expect("a block can be written");
-        let response = self.call("submitblock", json!([hex::encode(bytes)])).await;
-        assert_eq!(response, Value::Null, "the node accepts the block");
+            .expect("a block can be written")
     }
 
     /// Sends `transaction` to the mempool of the node, and returns its ID.
@@ -1504,18 +1532,35 @@ impl RunningNode {
 
     /// Returns every block after genesis.
     async fn blocks(&self) -> Vec<Block> {
-        let tip = self.call("getblockcount", json!([])).await;
         let mut blocks = Vec::new();
-        for height in 1..=tip.as_u64().expect("the height is a number") {
-            let block = self.call("getblock", json!([height.to_string(), 0])).await;
-            blocks.push(
-                hex::decode(block.as_str().expect("the block is text"))
-                    .expect("the block is hex")
-                    .zcash_deserialize_into()
-                    .expect("the block of the node is valid"),
-            );
+        for height in 1..=self.height().await {
+            blocks.push(self.block(height).await);
         }
         blocks
+    }
+
+    /// Returns the height of the best block.
+    async fn height(&self) -> usize {
+        let height = self.call("getblockcount", json!([])).await;
+        let height = height.as_u64().expect("the height is a number");
+        usize::try_from(height).expect("the chain is short")
+    }
+
+    async fn block(&self, height: usize) -> Block {
+        let block = self.call("getblock", json!([height.to_string(), 0])).await;
+        hex::decode(block.as_str().expect("the block is text"))
+            .expect("the block is hex")
+            .zcash_deserialize_into()
+            .expect("the block of the node is valid")
+    }
+
+    /// Waits until the node has the block at `height`.
+    async fn reaches(&self, height: usize) {
+        let deadline = Instant::now() + NODE_TIMEOUT;
+        while self.height().await < height {
+            assert!(Instant::now() < deadline, "the node stops early");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Returns what the node has of the recovery trees at the end of the block at `height`.

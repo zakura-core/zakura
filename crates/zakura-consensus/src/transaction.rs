@@ -740,7 +740,7 @@ where
                 let tx = tx.clone();
                 let network = network.clone();
                 let height = req.height();
-                run_transaction_work(offload_pq, move || {
+                run_transaction_work(offload_pq || tx.contains_pq_shielded_bundles(), move || {
                     let version = tx.version();
                     CachedFfiTransaction::new_for_network(
                         tx,
@@ -1984,7 +1984,7 @@ enum PqShieldedContext {
 /// block withdrawal must wait for the block's actual parent to select its root.
 fn verify_pq_shielded(
     tx: &Transaction,
-    coins: &CachedFfiTransaction<TransactionHandle>,
+    cache: &CachedFfiTransaction<TransactionHandle>,
     pin: Option<zakura_chain::parameters::RecoveryRoot>,
     context: PqShieldedContext,
 ) -> Result<(), TransactionError> {
@@ -2005,16 +2005,21 @@ fn verify_pq_shielded(
         }
         _ => pin.and_then(|tree| tree.root),
     };
-    match coins.prepared_payment() {
-        Some(payment) => checked.verify_prepared_payment(payment),
-        None => checked.verify(sapling_root),
+    match checked.operation() {
+        transaction::v7::PqShieldedOperation::Payment(_) => {
+            let payment = cache
+                .prepared_payment()
+                .ok_or(TransactionError::InvalidRecoveryPayment)?;
+            checked.verify_prepared_payment(payment)
+        }
+        _ => checked.verify(sapling_root),
     }
     .map_err(TransactionError::RecoveryVerifierUnavailable)?
     .then_some(())
     .ok_or(TransactionError::InvalidRecoveryPayment)
 }
 
-/// Runs PQ work on Rayon and keeps transactions without PQ inputs on the calling thread.
+/// Runs the requested work on Rayon when the caller asks to offload it.
 async fn run_transaction_work<T, F>(offload_pq: bool, f: F) -> Result<T, TransactionError>
 where
     T: Send + 'static,

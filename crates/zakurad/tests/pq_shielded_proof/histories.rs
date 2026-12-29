@@ -151,9 +151,9 @@ fn sapling_path(
     siblings.try_into().expect("the path has every level")
 }
 
-/// What can happen next.
+/// Transactions the wallet can build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Step {
+enum TransactionKind {
     /// Two old Ironwood notes move to the Bonsai key.
     Switch,
     /// Two old Ironwood notes and the Orchard note move to the Bonsai key.
@@ -172,6 +172,12 @@ enum Step {
     Shield,
     /// The coin from Sapling becomes a note, together with a note of the Bonsai key.
     ShieldWithdrawn,
+}
+
+/// What can happen next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Transaction(TransactionKind),
     /// A spend of something that is already spent, with its own proof.
     SpendAgain,
     /// A spend that proves its notes against the root of an earlier block.
@@ -193,15 +199,15 @@ enum Step {
 impl Step {
     /// Every step, with how often it is taken.
     const WEIGHTS: [(Self, usize); 18] = [
-        (Self::Switch, 3),
-        (Self::SwitchWithOrchard, 3),
-        (Self::Withdraw, 3),
-        (Self::PayTwo, 2),
-        (Self::PayFive, 2),
-        (Self::PayMixed, 2),
-        (Self::MakeCoins, 3),
-        (Self::Shield, 4),
-        (Self::ShieldWithdrawn, 4),
+        (Self::Transaction(TransactionKind::Switch), 3),
+        (Self::Transaction(TransactionKind::SwitchWithOrchard), 3),
+        (Self::Transaction(TransactionKind::Withdraw), 3),
+        (Self::Transaction(TransactionKind::PayTwo), 2),
+        (Self::Transaction(TransactionKind::PayFive), 2),
+        (Self::Transaction(TransactionKind::PayMixed), 2),
+        (Self::Transaction(TransactionKind::MakeCoins), 3),
+        (Self::Transaction(TransactionKind::Shield), 4),
+        (Self::Transaction(TransactionKind::ShieldWithdrawn), 4),
         (Self::SpendAgain, 3),
         (Self::EarlierRoot, 2),
         (Self::DamageProof, 1),
@@ -331,6 +337,11 @@ fn leaves(transaction: &NodeTransaction) -> Vec<LegacyLeaf> {
         .collect()
 }
 
+struct Funds {
+    created: BTreeSet<MoneyId>,
+    spent: BTreeSet<MoneyId>,
+}
+
 struct History {
     node: Option<RunningNode>,
     wallet: Wallet,
@@ -430,24 +441,27 @@ impl History {
         self.pool.iter().map(|&id| &self.sent[id])
     }
 
-    /// What the best chain made, and what of that it spent.
-    fn made_and_spent(&self) -> [BTreeSet<MoneyId>; 2] {
-        let made = self.mined().flat_map(|sent| sent.makes.iter().copied());
-        let spent = self.mined().flat_map(|sent| sent.spends.iter().copied());
-        [
-            self.funds.iter().copied().chain(made).collect(),
-            spent.collect(),
-        ]
+    fn confirmed_funds(&self) -> Funds {
+        let mut created = self.funds.iter().copied().collect::<BTreeSet<_>>();
+        let mut spent = BTreeSet::new();
+        for sent in self.mined() {
+            created.extend(&sent.makes);
+            spent.extend(&sent.spends);
+        }
+        Funds { created, spent }
     }
 
-    /// [`Self::made_and_spent`] when the transactions that wait for the next block are in it.
-    fn made_and_spent_next(&self) -> [BTreeSet<MoneyId>; 2] {
-        let [mut made, mut spent] = self.made_and_spent();
+    /// Pending spends reserve their inputs. Only coins can be spent in the same
+    /// block that creates them, because notes need a confirmed root.
+    fn next_block_funds(&self) -> Funds {
+        let mut funds = self.confirmed_funds();
         for waiting in self.waiting() {
-            made.extend(&waiting.makes);
-            spent.extend(&waiting.spends);
+            funds
+                .created
+                .extend(waiting.makes.iter().filter(|&&id| self.is_coins(id)));
+            funds.spent.extend(&waiting.spends);
         }
-        [made, spent]
+        funds
     }
 
     /// The Ironwood notes at the end of the block at `height`.
@@ -467,17 +481,12 @@ impl History {
     /// Why the next block cannot have `sent`, after the transactions that wait for it.
     fn objection(&self, id: SentId) -> Option<&'static str> {
         let sent = &self.sent[id];
-        let [mut made, mut spent] = self.made_and_spent();
-        for waiting in self.waiting() {
-            // Notes need a root, so only coins can move on within a block.
-            made.extend(waiting.makes.iter().filter(|&&id| self.is_coins(id)));
-            spent.extend(&waiting.spends);
-        }
+        let Funds { created, spent } = self.next_block_funds();
         if !sent.proven {
             Some("a proof is damaged")
         } else if sent.spends.iter().any(|id| spent.contains(id)) {
             Some("it spends something again")
-        } else if sent.spends.iter().any(|id| !made.contains(id)) {
+        } else if sent.spends.iter().any(|id| !created.contains(id)) {
             Some("it spends something that does not exist")
         } else if sent.root.is_some_and(|root| !self.roots().contains(&root)) {
             Some("its root is not of this chain")
@@ -545,11 +554,11 @@ impl History {
         let hash = node.call("getbestblockhash", json!([])).await;
         assert_eq!(hash, json!(tip.hash()), "the best block");
 
-        let [made, spent] = self.made_and_spent();
+        let Funds { created, spent } = self.confirmed_funds();
         let mut worth = BTreeMap::from([("ironwood", 0), ("orchard", 0), ("sapling", 0)]);
         let rewards: i64 = self.chain.iter().map(|mined| mined.reward).sum();
         worth.insert("transparent", self.transparent + rewards);
-        for &id in made.difference(&spent) {
+        for &id in created.difference(&spent) {
             let (pool, value) = match &self.money[id] {
                 Money::Old(note) | Money::New(note) => ("ironwood", note.value().inner()),
                 Money::Orchard(value) => ("orchard", *value),
@@ -568,11 +577,15 @@ impl History {
         assert_eq!(root, self.tree(height).anchor().to_bytes(), "the root");
     }
 
-    /// The notes in the chain up to `height` of one key and of enough value, by whether they are
-    /// spent there or in the next block.
-    fn notes(&self, new: bool, is_spent: bool, height: usize) -> Vec<MoneyId> {
-        let [made, _] = self.made_and_spent();
-        let [_, spent] = self.made_and_spent_next();
+    /// Choose notes of one key, including exactly one spent note for a double spend.
+    fn choose_notes(
+        &mut self,
+        funds: &Funds,
+        new: bool,
+        count: usize,
+        again: bool,
+        height: usize,
+    ) -> Option<Vec<MoneyId>> {
         let blocks = &self.chain[..height];
         let leaves: Vec<_> = blocks.iter().flat_map(|mined| &mined.leaves).collect();
         let fits = |&id: &MoneyId| {
@@ -581,76 +594,75 @@ impl History {
                 Money::New(note) if new => note,
                 _ => return false,
             };
-            note.value().inner() >= ENOUGH
-                && spent.contains(&id) == is_spent
-                && leaves.contains(&&LegacyLeaf::from(note))
+            note.value().inner() >= ENOUGH && leaves.contains(&&LegacyLeaf::from(note))
         };
-        made.into_iter().filter(fits).collect()
-    }
-
-    /// Chooses notes of one key. At least one is spent already if `again` is set.
-    fn choose(
-        &mut self,
-        new: bool,
-        count: usize,
-        again: bool,
-        height: usize,
-    ) -> Option<Vec<MoneyId>> {
-        let spent = usize::from(again);
-        let mut chosen = self.choices.take(self.notes(new, true, height), spent)?;
-        let unspent = self.notes(new, false, height);
-        chosen.extend(self.choices.take(unspent, count - spent)?);
+        let (spent, unspent) = funds
+            .created
+            .iter()
+            .copied()
+            .filter(fits)
+            .partition(|id| funds.spent.contains(id));
+        let reused = usize::from(again);
+        let mut chosen = self.choices.take(spent, reused)?;
+        chosen.extend(self.choices.take(unspent, count - reused)?);
         Some(chosen)
     }
 
-    /// Makes a transaction of the kind of `step` against the root of the block at `height`. There
-    /// is none if the wallet does not have what it spends.
-    fn make(&mut self, step: Step, again: bool, height: usize) -> Option<SentId> {
-        let spends = match step {
-            Step::Switch => self.choose(false, 2, again, height)?,
-            Step::SwitchWithOrchard => {
+    fn choose_inputs(
+        &mut self,
+        kind: TransactionKind,
+        again: bool,
+        height: usize,
+    ) -> Option<Vec<MoneyId>> {
+        let funds = self.next_block_funds();
+        match kind {
+            TransactionKind::Switch => self.choose_notes(&funds, false, 2, again, height),
+            TransactionKind::SwitchWithOrchard => {
                 self.orchard.as_ref()?;
                 let orchard = self.funds[0];
-                let used = self.made_and_spent_next()[1].contains(&orchard);
+                let used = funds.spent.contains(&orchard);
                 if used && !again {
                     return None;
                 }
                 // If the Orchard note is spent again, nothing else is. Otherwise the node could refuse
                 // the transaction for its Ironwood notes alone.
-                let mut spends = self.choose(false, 2, again && !used, height)?;
+                let mut spends = self.choose_notes(&funds, false, 2, again && !used, height)?;
                 spends.push(orchard);
-                spends
+                Some(spends)
             }
-            Step::Withdraw => {
-                let [_, spent] = self.made_and_spent_next();
+            TransactionKind::Withdraw => {
                 let notes = self.funds.iter().copied();
                 let notes = notes.filter(|&id| matches!(self.money[id], Money::Sapling(_)));
-                let (spent, unspent) = notes.partition(|id| spent.contains(id));
+                let (spent, unspent) = notes.partition(|id| funds.spent.contains(id));
                 let mut spends = self.choices.take(spent, usize::from(again))?;
                 let count = 1 + self.choices.below(2);
                 spends.extend(self.choices.take(unspent, count - usize::from(again))?);
-                spends
+                Some(spends)
             }
-            Step::PayTwo | Step::PayFive => self.choose(true, 2, again, height)?,
-            Step::PayMixed => self.choose(true, 3, again, height)?,
-            Step::MakeCoins => self.choose(true, 1, again, height)?,
-            Step::Shield | Step::ShieldWithdrawn => {
-                let [made, spent] = self.made_and_spent_next();
-                let withdrawn = step == Step::ShieldWithdrawn;
-                let coins = made.into_iter().filter(|&id| {
+            TransactionKind::PayTwo | TransactionKind::PayFive => {
+                self.choose_notes(&funds, true, 2, again, height)
+            }
+            TransactionKind::PayMixed => self.choose_notes(&funds, true, 3, again, height),
+            TransactionKind::MakeCoins => self.choose_notes(&funds, true, 1, again, height),
+            TransactionKind::Shield | TransactionKind::ShieldWithdrawn => {
+                let withdrawn = kind == TransactionKind::ShieldWithdrawn;
+                let coins = funds.created.iter().copied().filter(|&id| {
                     self.is_coins(id)
                         && matches!(self.money[id], Money::Withdrawn(..)) == withdrawn
-                        && spent.contains(&id) == again
+                        && funds.spent.contains(&id) == again
                 });
                 let mut spends = self.choices.take(coins.collect(), 1)?;
                 if withdrawn {
-                    spends.extend(self.choose(true, 1, false, height)?);
+                    spends.extend(self.choose_notes(&funds, true, 1, false, height)?);
                 }
-                spends
+                Some(spends)
             }
-            _ => unreachable!("{step:?} makes no transaction"),
-        };
+        }
+    }
 
+    /// Build a transaction against the root at `height` if the wallet has the inputs.
+    fn make(&mut self, kind: TransactionKind, again: bool, height: usize) -> Option<SentId> {
+        let spends = self.choose_inputs(kind, again, height)?;
         let tree = self.tree(height);
         let anchor = tree.anchor();
         let mut inputs = Vec::new();
@@ -670,18 +682,18 @@ impl History {
         let mut input = || inputs.next().expect("the kind has these inputs");
         let coins = wallet.coins();
         let mut withdrawn = None;
-        let (transaction, notes) = tokio::task::block_in_place(|| match step {
-            Step::Switch => {
+        let (transaction, notes) = tokio::task::block_in_place(|| match kind {
+            TransactionKind::Switch => {
                 let (switch, notes) = wallet.switch_keys(anchor, [input(), input()]);
                 (switch, notes.to_vec())
             }
-            Step::SwitchWithOrchard => {
+            TransactionKind::SwitchWithOrchard => {
                 let (tree, position) = self.orchard.as_ref().expect("it has the note");
                 let inputs = [input(), input()];
                 let (switch, notes) = wallet.switch_with_orchard(anchor, inputs, tree, *position);
                 (switch, notes.to_vec())
             }
-            Step::Withdraw => {
+            TransactionKind::Withdraw => {
                 let notes = spends.iter().map(|&id| match self.money[id] {
                     Money::Sapling(index) => index,
                     _ => unreachable!("it spends Sapling notes"),
@@ -694,32 +706,32 @@ impl History {
                 withdrawn = Some(value);
                 (withdrawal, vec![])
             }
-            Step::PayTwo => {
+            TransactionKind::PayTwo => {
                 let (payment, notes, _) = wallet.pay::<2>(anchor, [input(), input()], None);
                 (payment, notes.to_vec())
             }
-            Step::PayFive => {
+            TransactionKind::PayFive => {
                 let (payment, notes, _) = wallet.pay::<5>(anchor, [input(), input()], None);
                 (payment, notes.to_vec())
             }
-            Step::PayMixed => {
+            TransactionKind::PayMixed => {
                 let inputs = [input(), input()];
                 let extra = input();
                 let (payment, notes, more) = wallet.pay::<5>(anchor, inputs, Some(extra));
                 (payment, notes.into_iter().chain(more).collect())
             }
-            Step::MakeCoins => {
+            TransactionKind::MakeCoins => {
                 let (payment, notes) = wallet.pay_coins(anchor, input(), &coins);
                 (payment, notes.to_vec())
             }
-            Step::Shield => {
+            TransactionKind::Shield => {
                 let Money::Coins(id) = self.money[spends[0]] else {
                     unreachable!("it spends coins");
                 };
                 let (shield, _, notes) = wallet.shield(anchor, id, &coins);
                 (shield, notes.to_vec())
             }
-            Step::ShieldWithdrawn => {
+            TransactionKind::ShieldWithdrawn => {
                 let Money::Withdrawn(id, value) = self.money[spends[0]] else {
                     unreachable!("it spends a coin from Sapling");
                 };
@@ -729,12 +741,11 @@ impl History {
                     wallet.spend_coins(anchor, id, None, (&coin, &key), input());
                 (shield, notes.to_vec())
             }
-            _ => unreachable!("{step:?} makes no transaction"),
         });
 
         let first = self.money.len();
         self.money.extend(notes.into_iter().map(Money::New));
-        if step == Step::MakeCoins {
+        if kind == TransactionKind::MakeCoins {
             self.money.push(Money::Coins(transaction.txid()));
         }
         if let Some(value) = withdrawn {
@@ -744,7 +755,7 @@ impl History {
             transaction,
             spends,
             makes: (first..self.money.len()).collect(),
-            root: (step != Step::Withdraw).then(|| anchor.to_bytes()),
+            root: (kind != TransactionKind::Withdraw).then(|| anchor.to_bytes()),
             proven: true,
         });
         Some(self.sent.len() - 1)
@@ -752,8 +763,15 @@ impl History {
 
     /// Makes a transaction of any kind that the wallet can make.
     fn make_any(&mut self, again: bool, height: usize) -> Option<SentId> {
-        let kinds = Step::WEIGHTS[..9].iter().map(|(step, _)| *step).collect();
-        let kinds = self.choices.take(kinds, 9)?;
+        let kinds: Vec<_> = Step::WEIGHTS
+            .iter()
+            .filter_map(|(step, _)| match step {
+                Step::Transaction(kind) => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        let count = kinds.len();
+        let kinds = self.choices.take(kinds, count)?;
         (kinds.into_iter()).find_map(|kind| self.make(kind, again, height))
     }
 
@@ -851,15 +869,7 @@ impl History {
     async fn take(&mut self, step: Step) -> bool {
         let tip = self.chain.len();
         match step {
-            Step::Switch
-            | Step::SwitchWithOrchard
-            | Step::Withdraw
-            | Step::PayTwo
-            | Step::PayFive
-            | Step::PayMixed
-            | Step::MakeCoins
-            | Step::Shield
-            | Step::ShieldWithdrawn => match self.make(step, false, tip) {
+            Step::Transaction(kind) => match self.make(kind, false, tip) {
                 Some(id) => self.send(id).await,
                 None => return false,
             },
@@ -1012,8 +1022,8 @@ impl History {
         futures::future::join_all(answers).await;
         // The Orchard or Sapling notes that are spent in these blocks stay spent.
         let old_pool = match self.orchard {
-            Some(_) => Step::SwitchWithOrchard,
-            None => Step::Withdraw,
+            Some(_) => TransactionKind::SwitchWithOrchard,
+            None => TransactionKind::Withdraw,
         };
         if let Some(id) = self.make(old_pool, true, tip) {
             self.send(id).await;

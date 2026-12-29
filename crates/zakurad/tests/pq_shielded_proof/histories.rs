@@ -115,8 +115,10 @@ impl Wallet {
         let coin = self.vault_coin(value);
         let effects = sapling_withdrawal::Effects::new(header(), witness.effects(), coin, fee)
             .expect("the transaction is balanced");
+        let limit =
+            orchard::PreQuantumSpendLimit::from_zatoshis(0).expect("zero is a valid spend limit");
         let proof = SaplingRecoveryKey::compile()
-            .and_then(|key| key.prove(&witness, effects.sighash()))
+            .and_then(|key| key.prove(&witness, limit, effects.sighash()))
             .expect("the proof is true");
         let withdrawal = effects.authorize(proof).expect("the proof is there");
         (withdrawal, value)

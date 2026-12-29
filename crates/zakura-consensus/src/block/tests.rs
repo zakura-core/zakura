@@ -4063,6 +4063,10 @@ mod zip218_shielded_action_limits {
     /// Checks a block with `pq_counts[i]` copies of each post-quantum transaction beside
     /// ordinary Orchard actions, Ironwood actions and Sapling outputs. The limits only add up
     /// costs, so copies of a transaction stand for different ones of its kind.
+    ///
+    /// These blocks only exercise the sum. The transaction rules never allow both kinds at one
+    /// height: recovery activation closes the pools to ordinary transactions and admits the
+    /// post-quantum ones. Many of these blocks are also larger than a block can be.
     fn assert_budget_for_block(
         txs: &[Arc<Transaction>; 6],
         pq_counts: [u32; 6],
@@ -4137,7 +4141,7 @@ mod zip218_shielded_action_limits {
             // The cheapest and the dearest kinds, with no ordinary actions.
             ([15, 0, 0, 0, 0, 10], [0, 0, 0], 330),
             ([14, 1, 0, 0, 0, 10], [0, 0, 0], 333),
-            // About as many payments as fit in the bytes left beside 330 actions.
+            // Ordinary actions at their own limit leave no room for anything else.
             ([0, 10, 0, 0, 0, 0], [0, 330, 0], 380),
             ([0, 10, 0, 0, 0, 0], [0, 280, 0], 330),
         ] {
@@ -4147,14 +4151,16 @@ mod zip218_shielded_action_limits {
         }
     }
 
-    /// Any mix of transactions is accepted up to exactly the global budget.
+    /// Any mix within the limit of each pool is accepted up to exactly the global budget.
     #[test]
     fn any_mix_of_shielded_transactions_obeys_the_global_budget() {
         let txs = pq_shielded_txs();
         proptest::proptest!(|(
             pq_counts in proptest::array::uniform6(0u32..=5),
             orchard_share in 0u32..=100,
-            sapling in 0u32..=20,
+            // At least the most that `total` exceeds the budget by, so that neither Orchard nor
+            // Ironwood can exceed its own limit, which is checked first.
+            sapling in 2u32..=20,
             total in GLOBAL_SHIELDED_BUDGET - 2..=GLOBAL_SHIELDED_BUDGET + 2,
         )| {
             // The mix costs at most 5 * 56 + 20 = 300, so ordinary actions make up `total`.

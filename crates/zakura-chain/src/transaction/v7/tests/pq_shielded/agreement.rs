@@ -5,6 +5,8 @@ use super::super::blake;
 use super::super::Envelope as WireEnvelope;
 use super::{decode, Transaction};
 use super::{ALL, FIVE, MIXED, ORCHARD, SAPLING, SAPLING_TWO, SWITCH, TWO};
+#[cfg(feature = "pq-shielded-verification")]
+use orchard::bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN;
 
 use crate::{
     recovery_tree::{Ironwood, RecoveryPool},
@@ -64,7 +66,10 @@ fn spends_and_tree_leaves_follow_each_joinsplit_in_wire_order() {
             bundle.payloads().len(),
             tx.ironwood_note_commitments().count()
         );
-        assert!(bundle.payloads().iter().all(|p| p.as_bytes().len() == 1600));
+        assert!(bundle
+            .payloads()
+            .iter()
+            .all(|p| p.as_bytes().len() == 1_952));
         let leaves = bundle
             .joinsplits()
             .iter()
@@ -193,45 +198,86 @@ fn a_payment_with_the_retired_ironwood_payload_variant_is_rejected() {
     assert!(decode(&bytes).is_err());
 }
 
-#[cfg(feature = "pq-shielded-verification")]
+/// Check the old wire bytes directly, before attempting proof verification.
 #[test]
-fn changing_the_bonsai_identifier_requires_new_proofs() {
-    let mut envelope = WireEnvelope::parse(include_bytes!("../retired-bonsai-payment.bin"));
-    for (pool, variant, _) in &mut envelope.deltas {
-        if *pool == 4 {
-            *variant = 1;
-        }
+fn previous_payload_width_is_rejected_by_both_readers() {
+    for bytes in [
+        include_bytes!("../retired-1600-payment-2x2.bin").as_slice(),
+        include_bytes!("../retired-1600-payment-5x5.bin").as_slice(),
+        include_bytes!("../retired-1600-mixed-payment.bin").as_slice(),
+        include_bytes!("../retired-1600-ironwood-switch.bin").as_slice(),
+        include_bytes!("../retired-1600-orchard-switch.bin").as_slice(),
+    ] {
+        assert!(decode(bytes).is_err());
+        let envelope = CommonEnvelope::read(bytes).unwrap();
+        assert!(CommonTransaction::from_v7_envelope_with_pq_shielded(envelope).is_err());
     }
-    for (pool, variant, _) in envelope.effects.iter_mut().chain(&mut envelope.auths) {
-        if *pool == 4 {
-            *variant = 1;
-        }
-    }
-    let tx = decode(&envelope.encode()).unwrap();
-    assert!(!tx
-        .checked_pq_shielded()
-        .unwrap()
-        .unwrap()
-        .verify(None)
-        .unwrap());
 }
 
-/// Payments proved before Common replaced the Bonsai payment keys still parse,
-/// because the wire format did not change, but their proofs no longer verify.
+/// Restore current framing in test data only. This lets the verifier see the
+/// original proofs even though the old payload width fails during decoding.
 #[cfg(feature = "pq-shielded-verification")]
 #[test]
-fn payments_proved_for_the_replaced_bonsai_keys_no_longer_verify() {
-    for bytes in [
-        include_bytes!("../retired-payment-2x2.bin").as_slice(),
-        include_bytes!("../retired-payment-5x5.bin").as_slice(),
-        include_bytes!("../retired-mixed-payment.bin").as_slice(),
+fn widening_retired_payloads_cannot_reuse_their_proofs() {
+    const OLD_WIDTH: usize = 1_600;
+    for (bytes, outputs) in [
+        (
+            include_bytes!("../retired-bonsai-payment.bin").as_slice(),
+            2,
+        ),
+        (include_bytes!("../retired-payment-2x2.bin").as_slice(), 2),
+        (include_bytes!("../retired-payment-5x5.bin").as_slice(), 5),
+        (include_bytes!("../retired-mixed-payment.bin").as_slice(), 7),
+        (
+            include_bytes!("../retired-salted-payment-2x2.bin").as_slice(),
+            2,
+        ),
+        (
+            include_bytes!("../retired-salted-payment-5x5.bin").as_slice(),
+            5,
+        ),
+        (
+            include_bytes!("../retired-salted-mixed-payment.bin").as_slice(),
+            7,
+        ),
+        (
+            include_bytes!("../retired-salted-ironwood-switch.bin").as_slice(),
+            2,
+        ),
+        (
+            include_bytes!("../retired-salted-orchard-switch.bin").as_slice(),
+            4,
+        ),
+        (
+            include_bytes!("../retired-1600-payment-2x2.bin").as_slice(),
+            2,
+        ),
+        (
+            include_bytes!("../retired-1600-ironwood-switch.bin").as_slice(),
+            2,
+        ),
     ] {
-        let tx = decode(bytes).unwrap();
+        assert!(decode(bytes).is_err());
+        let mut envelope = WireEnvelope::parse(bytes);
+        // The earliest Bonsai payment also used a different bundle identifier.
+        for (pool, variant, _) in &mut envelope.deltas {
+            if *pool == 4 {
+                *variant = 1;
+            }
+        }
+        for (pool, variant, _) in envelope.effects.iter_mut().chain(&mut envelope.auths) {
+            if *pool == 4 {
+                *variant = 1;
+            }
+        }
+        let effects = envelope.effect_mut(4);
+        let old = effects.split_off(effects.len() - outputs * OLD_WIDTH);
+        for payload in old.as_chunks::<OLD_WIDTH>().0 {
+            effects.extend_from_slice(payload);
+            effects.resize(effects.len() + OPAQUE_PAYLOAD_LEN - OLD_WIDTH, 0);
+        }
+        let tx = decode(&envelope.encode()).unwrap();
         let checked = tx.checked_pq_shielded().unwrap().unwrap();
-        assert!(matches!(
-            checked.operation(),
-            PqShieldedOperation::Payment(_)
-        ));
         assert!(!checked.verify(None).unwrap());
     }
 }
@@ -243,50 +289,50 @@ fn pq_shielded_digest_known_answers() {
     for (bytes, id, auth, signing, fee) in [
         (
             TWO,
-            "3cda02071ddb0ee8e0628ef3bc540b5dc9d7e35fc994720b15b6a4cb9dd01116",
-            "25027241fdd9414d8ef190a3796b790f42c018129cb8a9e6d3650010811caeb0",
-            "6bb002041a12db6cfd2318e737162f5303d100f8cb491418e409ae88dc4f42a4",
+            "f051045413a64cb8981edeaa199bd1b9544720fd11ebd240e2ab1f8a0f7e793b",
+            "b91f2a88edb9a5b3dfe6a52f0ea059b9bfda65236f614ab05d6b418c1ab01d8a",
+            "9d5aee8e896711ab2f2312458ea290616bf00186498e9b9e7a0ab2b3f5cd2353",
             64000,
         ),
         (
             FIVE,
-            "b65974b2e8579c7c09dd4434c0ea1d5fada53aa7a574ef0c53bbdad11a78aa52",
-            "66aa75e472ff3fae31e46ed2c0321ec572cbc6de246913cffff25d980a5c4598",
-            "2339b2f40062e7ccedb6febda96c0708e2d9d662a6b2a85da272dc99fd2d5ad2",
+            "e1d153007e09169a67dc6761707ea3d54305ddb47a7a2209b9182b06ffbfaa4a",
+            "02354ea0dcadb5a4b63f5abd7a25076c5ebfe9b6a56f4be495b79126bbbe267d",
+            "3dbed41f5669bd6e624da03d07feb91c52d000247ae6ce6f555415753bc35c32",
             80000,
         ),
         (
             MIXED,
-            "80e4ce36213d59ebb343cca100437c6c8f86ad2a440cfbdf5c08a897a69892ca",
-            "61077bb29439aa6d22d9db0e41f8ae58f2ef7791d8849f3222a28477252b5c91",
-            "3328de35514056634957a1042a3f9c4d9cb351cd48416a9fa5e2cc5f5a22b55b",
+            "c3929f608522f68a08aabf8a664b4171537b988e77da8f1b4c8dcc86708b5689",
+            "56b7abbe9bfe84b1cf3910c1c0a767bbe2f240b39ee0a02c7d32553c1a3d4141",
+            "3ceb8eedb8b9d488a7c534334de96b14ac6439e95b912be1bcadfb55c54cd95b",
             144000,
         ),
         (
             SWITCH,
-            "67b25a039067481193cabf44918bc7db2e9583b9dc837643778dbbe8fb08ff30",
-            "f5e810edc9f70d695a5f868e3eff0592a6cabcddc3608e0205d394db5c85da20",
-            "3e3a21d3c8038115831e605d132d12f6afdc44b7342519f1eeab74e63e209729",
+            "7f481b0bdad2b3deb43d6d96bc757df4c6856006c4383d352d0e36790c86d971",
+            "59c8c3eed1f6f0a915bd612ba2ca9f790caaa66167c61181a8b4ef00efd51497",
+            "91687b1b89410aef217c1f2564f3cde46d98f1c21e26bd7d82cb24c47ebbbce0",
             800,
         ),
         (
             ORCHARD,
-            "0103ed66f83a02a21d95e1d72ae5b3f064b0a6f4949600e4d39da8fddf9cb96a",
-            "70fc092ee1d55a40b82f02f1fe73aa3f9c618baf0d7a17a0a91d1cd3753493c7",
-            "3a8d7bf3f68bde9d1fb49949659a6182fd66712d292d7c6ecf04be81f1e506f9",
+            "8ecdb4be5b16a3e1ade5d023fd6ac0e1fe2b3c53c6048cc74797ae8582b353a6",
+            "babe4294d54ef444a43a55a32b20c7dd99ef4368636c35cec91fa0fbb1d7287c",
+            "b0072fac1a3973f601c40b36e8f11039c8d1125c19b344e8eedccfdfe447feaa",
             800,
         ),
         (
             SAPLING,
             "8c200b8e9dc0d59c8ee76319a128afef79450de873c03b11d21db155670d351d",
-            "bd5cb50fb1234c589992d53fd9f349f32e0d6a224ba079f3adc08af7e4df7c56",
+            "701c9dae6ce264b0e2da56880ac21dcb97ef34809b08113ae0165799eb9e9431",
             "17bbe64ba84599bb3a17e8fa228626df8402137814179b966cd2ef96d517512f",
             10000,
         ),
         (
             SAPLING_TWO,
             "b2478877d360bed05d4e27715a1775cde81ae18593b697acb3fa3645085f70de",
-            "5eefd37b55c2fa6dc7999c85fa74fae3201b0c97f72082b927813397ce4c65f6",
+            "7511fc6a2709c4f21745e6b31a5e20e48acd59a20ebae3d564d55451cbbd9f40",
             "f7d36a3c24ea85d5276cabe987f9d37f088741c1da15227131e75d1feda62d93",
             10000,
         ),
@@ -317,36 +363,10 @@ fn pq_shielded_digest_known_answers() {
     }
 }
 
-/// Dropping the salts changed the proofs, not what they sign. The retired
-/// transactions still have the identifiers recorded while they were current.
+/// Sapling withdrawals have no JoinSplit payloads and retain their original framing.
 #[test]
-fn retired_salted_transactions_keep_their_identifiers() {
+fn retired_salted_sapling_transactions_keep_their_identifiers() {
     for (bytes, id, auth) in [
-        (
-            include_bytes!("../retired-salted-payment-2x2.bin").as_slice(),
-            "6c6857e8f836cd4ab5a92db2c522013526a5cc9a3fd6aef47b33161e27f8ba3b",
-            "069622329738c6838cbbaea6a1944b10dd86677d4533d060a3298ce94f21502b",
-        ),
-        (
-            include_bytes!("../retired-salted-payment-5x5.bin").as_slice(),
-            "ca0e095d5000ed22e066546d15c67519a8e48b1c25737de096923cf9834f357c",
-            "6197b0856bd55c0249707e5d02d9eee3f7445d05baa6ce7a10ed6253970e36fb",
-        ),
-        (
-            include_bytes!("../retired-salted-mixed-payment.bin").as_slice(),
-            "8b6314e9de2cffabf61b680e2eebd2e540f4aac8733fee18f87f8f91b1caf31d",
-            "1a3d05d9d44bbf58b01c6fcd71ba6f015e65f0d0739f7d9c485db6ff69d000cd",
-        ),
-        (
-            include_bytes!("../retired-salted-ironwood-switch.bin").as_slice(),
-            "e4969f90613f0f5adcca410ebb7397190ea67639977431f85cf67dd56580c2f4",
-            "7551f31229dffd6f3a04b7add34bd974d534b26b8ac6aeb79c088599b703f270",
-        ),
-        (
-            include_bytes!("../retired-salted-orchard-switch.bin").as_slice(),
-            "614ded2c420ab1ed99a93cecfb040f951bf0361c1a2a8b2f5bb1b590c76d8dd0",
-            "ada968744440bcab2f4815140ea2f475a8689f904c3cec0cdd0c54a4bb41c9b3",
-        ),
         (
             include_bytes!("../retired-salted-sapling-one.bin").as_slice(),
             "8c200b8e9dc0d59c8ee76319a128afef79450de873c03b11d21db155670d351d",
@@ -365,20 +385,18 @@ fn retired_salted_transactions_keep_their_identifiers() {
     }
 }
 
-/// The first Hinoki tree used to include salts. Keep those authorizations for replay.
+/// Both salted and pre-compact Hinoki proofs must fail even with the right root.
 #[cfg(feature = "pq-shielded-verification")]
 #[test]
-fn retired_salted_proofs_fail_with_the_correct_root() {
+fn retired_sapling_proofs_fail_with_the_correct_root() {
     let root = sapling_root();
     for bytes in [
-        include_bytes!("../retired-salted-payment-2x2.bin").as_slice(),
-        include_bytes!("../retired-salted-payment-5x5.bin").as_slice(),
-        include_bytes!("../retired-salted-mixed-payment.bin").as_slice(),
-        include_bytes!("../retired-salted-ironwood-switch.bin").as_slice(),
-        include_bytes!("../retired-salted-orchard-switch.bin").as_slice(),
         include_bytes!("../retired-salted-sapling-one.bin").as_slice(),
         include_bytes!("../retired-salted-sapling-two.bin").as_slice(),
         include_bytes!("../retired-salted-sapling-paid.bin").as_slice(),
+        include_bytes!("../retired-pre-compact-sapling-one.bin").as_slice(),
+        include_bytes!("../retired-pre-compact-sapling-two.bin").as_slice(),
+        include_bytes!("../retired-pre-compact-sapling-paid.bin").as_slice(),
     ] {
         let tx = decode(bytes).unwrap();
         let payment = tx.checked_pq_shielded().unwrap().unwrap();

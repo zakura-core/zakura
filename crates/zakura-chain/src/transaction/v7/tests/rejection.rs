@@ -1,6 +1,7 @@
 //! Malformed encodings rejected by the v7 decoder.
 
 use crate::{serialization::ZcashSerialize, transaction::Transaction};
+use orchard::bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN;
 
 use super::{
     common_read, compact_size, decode, drop_input, encode, transparent_auth, transparent_envelope,
@@ -493,7 +494,8 @@ fn standard_ironwood_serde_rejects_trailing_payloads() {
         &serde_json::from_value::<crate::ironwood::ShieldedData>(json.clone()).unwrap(),
         bundle
     );
-    json["opaque_payloads"] = serde_json::json!(vec![vec![0; 1600]; bundle.actions.len()]);
+    json["opaque_payloads"] =
+        serde_json::json!(vec![vec![0; OPAQUE_PAYLOAD_LEN]; bundle.actions.len()]);
     assert!(serde_json::from_value::<crate::ironwood::ShieldedData>(json).is_err());
 }
 
@@ -507,9 +509,9 @@ fn joinsplit_requires_and_commits_to_the_trailing_payloads() {
         let original = decode(bytes).unwrap();
         let mut envelope = Envelope::parse(bytes);
         let effects = envelope.effect_mut(4);
-        let start = effects.len() - count * 1600;
+        let start = effects.len() - count * OPAQUE_PAYLOAD_LEN;
         let payloads = &mut effects[start..];
-        payloads.rotate_left(1600);
+        payloads.rotate_left(OPAQUE_PAYLOAD_LEN);
         let reordered = decode(&envelope.encode()).unwrap();
         assert_ne!(reordered.hash(), original.hash());
         assert_eq!(reordered.auth_digest(), original.auth_digest());

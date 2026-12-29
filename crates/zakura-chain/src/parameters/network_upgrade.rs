@@ -374,7 +374,9 @@ pub const SPROUT_BLOCK_JOINSPLIT_LIMIT: u32 = 0;
 /// bandwidth per block whichever combination of pools a block uses. Orchard and
 /// Ironwood actions draw on this one budget, so they do not get a separate 330
 /// units each. Sprout JoinSplits count twice because each produces two shielded
-/// outputs.
+/// outputs. From NU9, Ironwood JoinSplits, Orchard key switch proofs and Sapling
+/// withdrawals also draw on it: each costs the larger of its input and output
+/// counts.
 pub const GLOBAL_SHIELDED_BUDGET: u32 = 330;
 
 /// The multiplier used to derive the Testnet minimum difficulty time gap before

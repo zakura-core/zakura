@@ -459,11 +459,17 @@ pub struct ShieldedActionCounts {
     pub sapling_ios: u32,
     /// The number of Sprout JoinSplits.
     pub sprout_joinsplits: u32,
+    /// The cost of Ironwood JoinSplits, Orchard key switch proofs and Sapling
+    /// withdrawals.
+    ///
+    /// Each costs the larger of its input and output counts, padding included.
+    /// They count toward the global budget but not toward the per-pool limits.
+    pub pq_shielded_units: u32,
 }
 
 impl ShieldedActionCounts {
     /// Returns the total shielded cost: `orchard_actions + ironwood_actions +
-    /// sapling_ios + 2 * sprout_joinsplits`.
+    /// sapling_ios + 2 * sprout_joinsplits + pq_shielded_units`.
     ///
     /// Orchard and Ironwood actions draw on the same global budget, so both
     /// pools add to this cost. Sprout JoinSplits count twice because each
@@ -473,6 +479,7 @@ impl ShieldedActionCounts {
             .saturating_add(self.ironwood_actions)
             .saturating_add(self.sapling_ios)
             .saturating_add(self.sprout_joinsplits.saturating_mul(2))
+            .saturating_add(self.pq_shielded_units)
     }
 
     /// Returns the field-wise saturating sum of `self` and `other`.
@@ -484,6 +491,9 @@ impl ShieldedActionCounts {
             sprout_joinsplits: self
                 .sprout_joinsplits
                 .saturating_add(other.sprout_joinsplits),
+            pq_shielded_units: self
+                .pq_shielded_units
+                .saturating_add(other.pq_shielded_units),
         }
     }
 }
@@ -1703,10 +1713,9 @@ impl Transaction {
     /// Returns this transaction's [`ShieldedActionCounts`], used to enforce the
     /// ZIP 218 per-block shielded limits.
     ///
-    /// A Sapling withdrawal, a key switch and a Bonsai payment count as zero: their spends and
-    /// outputs are in none of the fields that ZIP 218 counts. Each carries a proof of tens of
-    /// kilobytes, so the block size limit bounds how many fit in a block. Counting them here
-    /// would be a consensus change.
+    /// The spends and outputs of a Sapling withdrawal, a key switch and a payment made of
+    /// JoinSplits are in none of the fields that ZIP 218 counts, so they have their own count.
+    /// These operations are only valid from NU9, so blocks before it are unaffected.
     pub fn shielded_action_counts(&self) -> ShieldedActionCounts {
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
 
@@ -1716,6 +1725,7 @@ impl Transaction {
             sapling_ios: count(self.sapling_spends_per_anchor().count())
                 .saturating_add(count(self.sapling_outputs().count())),
             sprout_joinsplits: count(self.joinsplit_count()),
+            pq_shielded_units: count(self.pq_shielded_units()),
         }
     }
 

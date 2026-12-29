@@ -680,6 +680,10 @@ pub fn time_is_valid_at(
 /// Orchard and Ironwood each get their own per-pool limit, and both draw on the
 /// single global shielded budget.
 ///
+/// The draft opaque payloads ZIP adds the post-quantum shielded parts of NU9 to that
+/// cost: each Ironwood JoinSplit, Orchard key switch proof and Sapling withdrawal costs
+/// the larger of its input and output counts. They have no per-pool limit.
+///
 /// ZIP 218 sets `SproutBlockJoinSplitLimit` to zero. Zakura rejects any
 /// JoinSplit at or after NU7, because ZIP 2003 disallows the only transaction
 /// versions that can carry one. See [`SPROUT_BLOCK_JOINSPLIT_LIMIT`].

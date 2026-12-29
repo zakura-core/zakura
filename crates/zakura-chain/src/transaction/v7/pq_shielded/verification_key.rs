@@ -82,6 +82,9 @@ impl CheckedPqShielded<'_> {
                 Verifier::SaplingWithdrawal {
                     sapling: SAPLING_WITHDRAWAL_KEY.get(SaplingRecoveryKey::compile)?,
                     frozen_root,
+                    // As before, every Sapling withdrawal must prove key derivation.
+                    pre_quantum_spend_limit: orchard::PreQuantumSpendLimit::from_zatoshis(0)
+                        .expect("zero is a valid spend limit"),
                 }
             }
             PqShieldedOperation::KeySwitch { .. } => key_switch()?,

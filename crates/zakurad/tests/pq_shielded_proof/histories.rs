@@ -1,7 +1,8 @@
 //! Random histories of PQ shielded transactions, with real proofs, on a running node.
 //!
-//! The wallet moves its old notes to its Bonsai key, pays with them, makes coins and shields them,
-//! while blocks are mined, removed and brought back, and the node restarts. It also spends notes
+//! The wallet moves its old notes to its Bonsai key, pays with them, makes coins and shields them.
+//! It also has either an Orchard note, which moves with the others, or two Sapling notes, which
+//! become a coin first. Meanwhile blocks are mined, removed and brought back, and the node restarts. It also spends notes
 //! twice, damages proofs and sends old transactions again. A node that takes the blocks by their
 //! checkpoints must then agree with the first one.
 //!
@@ -28,10 +29,28 @@ const ENOUGH: u64 = 10_000_000;
 /// The most blocks that a reorganization removes.
 const MAX_REMOVED: usize = 3;
 
+/// How far apart the checkpoints are. The node only takes 16 blocks at a time from `submitblock`,
+/// and needs all of them up to a checkpoint.
+const CHECKPOINT_SPACING: usize = 8;
+
 /// The histories that run without a seed. Together they take every [`Step`].
 const SEEDS: [u64; 2] = [1, 2];
 
 const STEPS: usize = 24;
+
+/// The value of the two Sapling notes in the recorded coinbase.
+const SAPLING_VALUE: u64 = 200_000;
+
+/// The value of the coin that [`withdrawal`] makes of them.
+const WITHDRAWN_VALUE: u64 = 144_000;
+
+/// The recorded withdrawal of both Sapling notes. The tests cannot make another one, as that needs
+/// the notes of the recorded coinbase.
+fn withdrawal() -> Transaction {
+    let bytes = include_bytes!("../../../zakura-chain/src/transaction/v7/tests/sapling-paid.bin");
+    let envelope = Envelope::read(&bytes[..]).expect("it is a v7 transaction");
+    Transaction::from_v7_envelope_with_pq_shielded(envelope).expect("it is a withdrawal")
+}
 
 /// What can happen next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +59,8 @@ enum Step {
     Switch,
     /// Two old Ironwood notes and the Orchard note move to the Bonsai key.
     SwitchWithOrchard,
+    /// The two Sapling notes become a post-quantum coin.
+    Withdraw,
     /// A payment with one JoinSplit of two inputs and two outputs.
     PayTwo,
     /// A payment with one JoinSplit of five inputs and five outputs.
@@ -50,6 +71,8 @@ enum Step {
     MakeCoins,
     /// Both of those coins become notes again.
     Shield,
+    /// The coin from Sapling becomes a note, together with a note of the Bonsai key.
+    ShieldWithdrawn,
     /// A spend of something that is already spent, with its own proof.
     SpendAgain,
     /// A spend that proves its notes against the root of an earlier block.
@@ -63,21 +86,23 @@ enum Step {
     RollBack,
     /// The last blocks are removed and brought back.
     Reconsider,
-    /// A removed block on another parent of the same height.
+    /// The last block on another parent of the same height.
     Transplant,
     Restart,
 }
 
 impl Step {
     /// Every step, with how often it is taken.
-    const WEIGHTS: [(Self, usize); 16] = [
+    const WEIGHTS: [(Self, usize); 18] = [
         (Self::Switch, 3),
         (Self::SwitchWithOrchard, 3),
+        (Self::Withdraw, 3),
         (Self::PayTwo, 2),
         (Self::PayFive, 2),
         (Self::PayMixed, 2),
         (Self::MakeCoins, 3),
         (Self::Shield, 4),
+        (Self::ShieldWithdrawn, 4),
         (Self::SpendAgain, 3),
         (Self::EarlierRoot, 2),
         (Self::DamageProof, 1),
@@ -120,8 +145,12 @@ enum Money {
     New(Note),
     /// The Orchard note, with its value.
     Orchard(u64),
+    /// Both Sapling notes.
+    Sapling,
     /// The [`Wallet::coins`] that this transaction made.
     Coins(TxId),
+    /// The coin that [`withdrawal`] made.
+    Withdrawn,
 }
 
 /// An index into [`History::money`].
@@ -135,14 +164,14 @@ struct Sent {
     transaction: Transaction,
     spends: Vec<MoneyId>,
     makes: Vec<MoneyId>,
-    /// The Ironwood root that its proofs are for.
-    root: [u8; 32],
+    /// The Ironwood root that its proofs are for. A withdrawal has only the Sapling root, which no
+    /// block changes any more.
+    root: Option<[u8; 32]>,
     /// Whether its proofs hold.
     proven: bool,
 }
 
 /// A block of the best chain.
-#[derive(Clone)]
 struct Mined {
     block: Block,
     /// The transactions after the coinbase.
@@ -211,9 +240,11 @@ struct History {
     dir: tempfile::TempDir,
     choices: Choices,
     money: Vec<Money>,
-    /// What the wallet had before its first PQ shielded transaction.
+    /// What the wallet had before its first PQ shielded transaction. The first is what it has in
+    /// Orchard or Sapling.
     funds: Vec<MoneyId>,
-    orchard: (OrchardRecoveryTree, u32),
+    /// Where its Orchard note is, if it has one.
+    orchard: Option<(OrchardRecoveryTree, u32)>,
     /// The value of the transparent pool before the first block.
     transparent: i64,
     sent: Vec<Sent>,
@@ -221,8 +252,6 @@ struct History {
     chain: Vec<Mined>,
     /// The transactions that wait for the next block.
     pool: Vec<SentId>,
-    /// The blocks that the last reorganization removed.
-    removed: Vec<Mined>,
     taken: BTreeSet<Step>,
 }
 
@@ -243,12 +272,28 @@ impl History {
         let dir = tempfile::tempdir().expect("a temporary directory is created");
         let config = node_config(&net, dir.path(), &wallet.address());
         let node = RunningNode::start(&config, dir.path()).await;
-        node.mine_orchard_note(&net).await;
+        // Both recorded coinbases are for the first block.
+        let mut choices = Choices(seed);
+        let sapling = choices.below(2) == 0;
+        if sapling {
+            let coinbase = include_str!("../common/zip248/sapling_coinbase.txt");
+            node.mine_recorded(&net, coinbase).await;
+        } else {
+            node.mine_orchard_note(&net).await;
+        }
         node.call("generate", json!([START.0 - 2])).await;
 
-        let orchard = wallet.orchard_note(&node).await;
-        let value = node.pool("orchard").await;
-        let mut money = vec![Money::Orchard(value.try_into().expect("it is positive"))];
+        let (orchard, closed) = if sapling {
+            (None, Money::Sapling)
+        } else {
+            let value = node.pool("orchard").await;
+            let value = value.try_into().expect("it is positive");
+            (
+                Some(wallet.orchard_note(&node).await),
+                Money::Orchard(value),
+            )
+        };
+        let mut money = vec![closed];
         money.extend((wallet.notes(&node).await.into_iter()).map(|found| Money::Old(found.note)));
         let chain: Vec<_> = (node.blocks().await.into_iter())
             .map(|block| Mined::new(block, vec![]))
@@ -262,7 +307,7 @@ impl History {
             net,
             config,
             dir,
-            choices: Choices(seed),
+            choices,
             funds: (0..money.len()).collect(),
             money,
             orchard,
@@ -270,7 +315,6 @@ impl History {
             sent: vec![],
             chain,
             pool: vec![],
-            removed: vec![],
             taken: BTreeSet::new(),
         };
         history.agrees(history.node()).await;
@@ -329,7 +373,7 @@ impl History {
             Some("it spends something again")
         } else if sent.spends.iter().any(|id| !made.contains(id)) {
             Some("it spends something that does not exist")
-        } else if !self.roots().contains(&sent.root) {
+        } else if sent.root.is_some_and(|root| !self.roots().contains(&root)) {
             Some("its root is not of this chain")
         } else {
             None
@@ -337,18 +381,22 @@ impl History {
     }
 
     fn is_coins(&self, id: MoneyId) -> bool {
-        matches!(self.money[id], Money::Coins(_))
+        matches!(self.money[id], Money::Coins(_) | Money::Withdrawn)
+    }
+
+    /// Sends a transaction, and returns the answer of the node.
+    async fn answer(&self, id: SentId) -> Result<(), String> {
+        let transaction = encode(&self.sent[id].transaction).to_string();
+        let answer = (self.node().rpc)
+            .json_result_from_call::<Value>("sendrawtransaction", transaction)
+            .await;
+        answer.map(|_| ()).map_err(|error| error.to_string())
     }
 
     /// Sends a transaction, and checks the answer of the node.
     async fn send(&mut self, id: SentId) {
         let objection = self.objection(id);
-        let answer = (self.node().rpc)
-            .json_result_from_call::<Value>(
-                "sendrawtransaction",
-                encode(&self.sent[id].transaction).to_string(),
-            )
-            .await;
+        let answer = self.answer(id).await;
         eprintln!("  transaction {id}: {}", objection.unwrap_or("good"));
         match (objection, answer) {
             (None, Ok(_)) => self.pool.push(id),
@@ -372,7 +420,9 @@ impl History {
             let (pool, value) = match &self.money[id] {
                 Money::Old(note) | Money::New(note) => ("ironwood", note.value().inner()),
                 Money::Orchard(value) => ("orchard", *value),
+                Money::Sapling => ("sapling", SAPLING_VALUE),
                 Money::Coins(_) => ("transparent", COIN_VALUE as u64),
+                Money::Withdrawn => ("transparent", WITHDRAWN_VALUE),
             };
             *worth.get_mut(pool).expect("every pool is there") += value as i64;
         }
@@ -428,23 +478,44 @@ impl History {
             Step::PayTwo | Step::PayFive => self.choose(true, 2, again, height)?,
             Step::PayMixed => self.choose(true, 3, again, height)?,
             Step::MakeCoins => self.choose(true, 1, again, height)?,
-            Step::Shield => {
+            Step::Shield | Step::ShieldWithdrawn => {
                 let [mut made, mut spent] = self.made_and_spent();
                 made.extend(self.waiting().flat_map(|sent| &sent.makes));
                 spent.extend(self.waiting().flat_map(|sent| &sent.spends));
-                let coins = made.into_iter().filter(|id| self.is_coins(*id));
-                let coins = coins.filter(|id| spent.contains(id) == again).collect();
-                self.choices.take(coins, 1)?
+                let withdrawn = step == Step::ShieldWithdrawn;
+                let coins = made.into_iter().filter(|&id| {
+                    self.is_coins(id)
+                        && matches!(self.money[id], Money::Withdrawn) == withdrawn
+                        && spent.contains(&id) == again
+                });
+                let mut spends = self.choices.take(coins.collect(), 1)?;
+                if withdrawn {
+                    spends.extend(self.choose(true, 1, false, height)?);
+                }
+                spends
             }
+            Step::Withdraw => vec![],
             _ => unreachable!("{step:?} makes no transaction"),
         };
-        if step == Step::SwitchWithOrchard {
-            let orchard = self.funds[0];
+        if matches!(step, Step::SwitchWithOrchard | Step::Withdraw) {
+            let closed = self.funds[0];
             let used = self.mined().chain(self.waiting());
-            if !again && used.flat_map(|sent| &sent.spends).any(|&id| id == orchard) {
+            let used = used.flat_map(|sent| &sent.spends).any(|&id| id == closed);
+            // One of the notes of a switch may be what is spent again.
+            let fits = used == again || again && step == Step::SwitchWithOrchard;
+            if self.orchard.is_some() != (step == Step::SwitchWithOrchard) || !fits {
                 return None;
             }
-            spends.push(orchard);
+            spends.push(closed);
+        }
+        if step == Step::Withdraw {
+            // It is always the same transaction, and makes the same coin.
+            let id = withdrawal().txid();
+            let made =
+                (self.sent.iter()).position(|sent| sent.proven && sent.transaction.txid() == id);
+            if made.is_some() {
+                return made;
+            }
         }
 
         let tree = self.tree(height);
@@ -471,11 +542,12 @@ impl History {
                 (switch, notes.to_vec())
             }
             Step::SwitchWithOrchard => {
-                let (tree, position) = &self.orchard;
+                let (tree, position) = self.orchard.as_ref().expect("it has the note");
                 let inputs = [input(), input()];
                 let (switch, notes) = wallet.switch_with_orchard(anchor, inputs, tree, *position);
                 (switch, notes.to_vec())
             }
+            Step::Withdraw => (withdrawal(), vec![]),
             Step::PayTwo => {
                 let (payment, notes, _) = wallet.pay::<2>(anchor, [input(), input()], None);
                 (payment, notes.to_vec())
@@ -501,6 +573,17 @@ impl History {
                 let (shield, _, notes) = wallet.shield(anchor, id, &coins);
                 (shield, notes.to_vec())
             }
+            Step::ShieldWithdrawn => {
+                let withdrawal = withdrawal();
+                let made = withdrawal.pq_parts().expect("it makes a coin").outputs();
+                // Common made the withdrawal, to the address of this key.
+                let seed = [7; vault::SEED_BYTES];
+                let key = vault::SigningKey::from_seed(vault::KeyMode::Regular, &seed);
+                let coin = (&made[0], &key);
+                let (shield, _, notes) =
+                    wallet.spend_coins(anchor, withdrawal.txid(), None, coin, input());
+                (shield, notes.to_vec())
+            }
             _ => unreachable!("{step:?} makes no transaction"),
         });
 
@@ -509,11 +592,14 @@ impl History {
         if step == Step::MakeCoins {
             self.money.push(Money::Coins(transaction.txid()));
         }
+        if step == Step::Withdraw {
+            self.money.push(Money::Withdrawn);
+        }
         self.sent.push(Sent {
             transaction,
             spends,
             makes: (first..self.money.len()).collect(),
-            root: anchor.to_bytes(),
+            root: (step != Step::Withdraw).then(|| anchor.to_bytes()),
             proven: true,
         });
         Some(self.sent.len() - 1)
@@ -521,8 +607,8 @@ impl History {
 
     /// Makes a transaction of any kind that the wallet can make.
     fn make_any(&mut self, again: bool, height: usize) -> Option<SentId> {
-        let kinds = Step::WEIGHTS[..7].iter().map(|(step, _)| *step).collect();
-        let kinds = self.choices.take(kinds, 7)?;
+        let kinds = Step::WEIGHTS[..9].iter().map(|(step, _)| *step).collect();
+        let kinds = self.choices.take(kinds, 9)?;
         (kinds.into_iter()).find_map(|kind| self.make(kind, again, height))
     }
 
@@ -543,47 +629,57 @@ impl History {
         self.agrees(self.node()).await;
     }
 
-    /// Removes the last blocks. There must be some with PQ shielded transactions, and nothing that
-    /// waits for the next block.
-    async fn roll_back(&mut self) -> bool {
-        let most = (self.chain.len() + 1 - START.0 as usize).min(MAX_REMOVED);
-        if most == 0 || !self.pool.is_empty() {
-            return false;
+    /// The number of blocks that a reorganization can remove now, when nothing waits for the next
+    /// block.
+    fn removable(&self) -> usize {
+        if self.pool.is_empty() {
+            self.chain.len() + 1 - START.0 as usize
+        } else {
+            0
         }
-        let count = 1 + self.choices.below(most);
-        self.removed = self.chain.split_off(self.chain.len() - count);
-        let hash = self.removed[0].hash();
-        self.node().call("invalidateblock", json!([hash])).await;
-        self.agrees(self.node()).await;
-        true
     }
 
-    /// Offers a removed block on the parent that is there now.
+    /// Removes the last `count` blocks, and returns them.
+    async fn remove(&mut self, count: usize) -> Vec<Mined> {
+        let removed = self.chain.split_off(self.chain.len() - count);
+        let hash = json!([removed[0].hash()]);
+        self.node().call("invalidateblock", hash).await;
+        self.agrees(self.node()).await;
+        removed
+    }
+
+    /// Removes some of the last blocks.
+    async fn remove_some(&mut self) -> Option<Vec<Mined>> {
+        let most = self.removable().min(MAX_REMOVED);
+        if most == 0 {
+            return None;
+        }
+        let count = 1 + self.choices.below(most);
+        Some(self.remove(count).await)
+    }
+
+    /// Replaces the last block but one, and offers the last one again on the new one. It is good
+    /// only if nothing in it needs the block that is gone, or is in the one that came instead.
     async fn transplant(&mut self) -> bool {
-        let next = self.chain.len() + 1;
-        let removed = (self.removed.iter())
-            .find(|mined| mined.block.coinbase_height() == Some(Height(next as u32)))
-            .filter(|mined| {
-                let parent = self.chain.last().expect("there are blocks").block.hash();
-                !mined.sent.is_empty() && mined.block.header.previous_block_hash != parent
-            });
-        let Some(removed) = removed.cloned() else {
-            return false;
-        };
-        if !self.pool.is_empty() {
+        let last = self.chain.last().expect("there are blocks");
+        if self.removable() < 2 || last.sent.is_empty() {
             return false;
         }
+        let last = self.remove(2).await.pop().expect("there are two");
+        if self.choices.below(2) == 0 {
+            self.send(last.sent[0]).await;
+        }
+        self.mine().await;
+
         // What waits for the next block is what comes before each transaction in this one.
         let mut objection = None;
-        for id in removed.sent {
+        for id in last.sent {
             objection = objection.or(self.objection(id));
             self.pool.push(id);
         }
         self.pool.clear();
-        let bytes = self
-            .node()
-            .next_block(&self.net, removed.block.transactions)
-            .await;
+        let transactions = last.block.transactions;
+        let bytes = self.node().next_block(&self.net, transactions).await;
         let params = json!([{ "mode": "proposal", "data": hex::encode(bytes) }]);
         let answer = self.node().call("getblocktemplate", params).await;
         eprintln!(
@@ -612,11 +708,13 @@ impl History {
         match step {
             Step::Switch
             | Step::SwitchWithOrchard
+            | Step::Withdraw
             | Step::PayTwo
             | Step::PayFive
             | Step::PayMixed
             | Step::MakeCoins
-            | Step::Shield => match self.make(step, false, tip) {
+            | Step::Shield
+            | Step::ShieldWithdrawn => match self.make(step, false, tip) {
                 Some(id) => self.send(id).await,
                 None => return false,
             },
@@ -638,7 +736,7 @@ impl History {
                 };
                 let bit = self.choices.below(1 << 20);
                 let transaction = edited(&self.sent[good].transaction, |_, proofs| {
-                    // The Ironwood proofs come last.
+                    // The Ironwood proofs come last, or the one of the withdrawal.
                     let proof = &mut proofs.last_mut().expect("there are proofs").data;
                     // The first half has the length and the start of a proof.
                     let byte = proof.len() / 2 + bit / 8 % (proof.len() / 4);
@@ -664,12 +762,11 @@ impl History {
                 self.send(id[0]).await;
             }
             Step::Mine => self.mine().await,
-            Step::RollBack => return self.roll_back().await,
+            Step::RollBack => return self.remove_some().await.is_some(),
             Step::Reconsider => {
-                if !self.roll_back().await {
+                let Some(removed) = self.remove_some().await else {
                     return false;
-                }
-                let removed = std::mem::take(&mut self.removed);
+                };
                 let hash = json!([removed[0].hash()]);
                 self.node().call("reconsiderblock", hash).await;
                 self.chain.extend(removed);
@@ -704,29 +801,35 @@ impl History {
         self.mine().await;
     }
 
-    /// Gives the best chain to a new node that knows the hash of its last block, and checks that it
-    /// has the same state and refuses the same transactions.
+    /// Gives the best chain to a new node that knows the hashes of some of its blocks and of the last
+    /// one, and checks that it has the same state and refuses the same transactions.
     async fn sync_by_checkpoint(&mut self) {
         let tip = self.chain.len();
         let last = &self.chain[tip - 1].block;
-        let checkpoints = ConfiguredCheckpoints::HeightsAndHashes(vec![
-            (Height(0), self.net.genesis_hash()),
-            (Height(tip as u32), last.hash()),
-        ]);
+        let mut checkpoints = vec![(Height(0), self.net.genesis_hash())];
+        let mut height = 0;
+        for stretch in self.chain.chunks(CHECKPOINT_SPACING) {
+            height += stretch.len() as u32;
+            let end = stretch.last().expect("a stretch has blocks");
+            checkpoints.push((Height(height), end.block.hash()));
+        }
+        let checkpoints = ConfiguredCheckpoints::HeightsAndHashes(checkpoints);
         let net = checkpointed_network(activation_heights(), Some(START), Some(checkpoints));
         let dir = tempfile::tempdir().expect("a temporary directory is created");
         let mut config = node_config(&net, dir.path(), &self.wallet.address());
         config.consensus.checkpoint_sync = true;
         let node = RunningNode::start(&config, dir.path()).await;
 
-        // The node answers for a block once it has every block up to the checkpoint.
-        let blocks = self.chain.iter().map(|mined| {
-            let bytes = mined.block.zcash_serialize_to_vec();
-            let bytes = bytes.expect("a decoded block can be written");
-            node.call("submitblock", json!([hex::encode(bytes)]))
-        });
-        for answer in futures::future::join_all(blocks).await {
-            assert_eq!(answer, Value::Null, "the node takes the block");
+        // The node answers for a block once it has every block up to the next checkpoint.
+        for stretch in self.chain.chunks(CHECKPOINT_SPACING) {
+            let answers = stretch.iter().map(|mined| {
+                let bytes = mined.block.zcash_serialize_to_vec();
+                let bytes = bytes.expect("a decoded block can be written");
+                node.call("submitblock", json!([hex::encode(bytes)]))
+            });
+            for answer in futures::future::join_all(answers).await {
+                assert_eq!(answer, Value::Null, "the node takes the block");
+            }
         }
         node.reaches(tip).await;
         self.agrees(&node).await;
@@ -745,14 +848,21 @@ impl History {
         self.net = net;
         self.config = config;
         self.dir = dir;
-        self.removed.clear();
 
-        let first = self.sent.len();
-        for id in 0..first {
-            if self.sent[id].proven && self.objection(id).is_some() {
-                self.send(id).await;
-            }
-        }
+        // The mempool waits a minute for a coin that it does not find, so these go together.
+        let history = &*self;
+        let refused = (0..self.sent.len()).filter_map(|id| {
+            let reason = history.objection(id)?;
+            history.sent[id].proven.then_some((id, reason))
+        });
+        let answers = refused.map(|(id, reason)| async move {
+            let answer = history.answer(id).await;
+            assert!(
+                answer.is_err(),
+                "the node takes transaction {id} although {reason}"
+            );
+        });
+        futures::future::join_all(answers).await;
         if let Some(id) = self.make_any(false, tip) {
             self.send(id).await;
         }

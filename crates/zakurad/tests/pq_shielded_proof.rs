@@ -1086,54 +1086,75 @@ impl Wallet {
         id: TxId,
         (coin, vault_coin): &(TxOut, PqTxOut),
     ) -> (Transaction, [Script; 2], [Note; 2]) {
-        let (key, vault_key) = self.coin_keys();
+        let (_, vault_key) = self.coin_keys();
+        let vault_coin = (vault_coin, &vault_key);
+        let (shield, scripts, notes) =
+            self.spend_coins(anchor, id, Some(coin), vault_coin, self.dummy_input());
+        let scripts = scripts.try_into().expect("each coin has a script");
+        (shield, scripts, notes)
+    }
+
+    /// Spends every coin that the transaction `id` made, together with `note`: a post-quantum one,
+    /// and before it perhaps one of the wallet's transparent address.
+    fn spend_coins(
+        &self,
+        anchor: RecoveryAnchor,
+        id: TxId,
+        coin: Option<&TxOut>,
+        (vault_coin, vault_key): (&PqTxOut, &vault::SigningKey),
+        note: (Note, RecoveryPath),
+    ) -> (Transaction, Vec<Script>, [Note; 2]) {
         let outpoint = |index| OutPoint::new(*id.as_ref(), index);
         let mut keys = TransparentSigningSet::new();
-        let public_key = keys.add_key(key);
+        let public_key = keys.add_key(self.coin_keys().0);
         let mut builder = TransparentBuilder::empty();
-        builder
-            .add_p2pkh_input(public_key, outpoint(0), coin.clone())
-            .expect("the key is the coin's");
-        let bundle = builder.build().expect("it has an input");
+        if let Some(coin) = coin {
+            builder
+                .add_p2pkh_input(public_key, outpoint(0), coin.clone())
+                .expect("the key is the coin's");
+        }
+        let bundle = builder.build();
         // Post-quantum outputs have their own positions after the legacy ones.
-        let input = PqTxIn::from_parts(outpoint(1), (), u32::MAX);
+        let input = PqTxIn::from_parts(outpoint(u32::from(coin.is_some())), (), u32::MAX);
         let pq = PqParts::from_parts(vec![input], vec![]);
-        let transparent = UnsignedTransparent::new(Some(bundle.clone()), Some(pq), &[*vault_coin])
+        let transparent = UnsignedTransparent::new(bundle.clone(), Some(pq), &[*vault_coin])
             .expect("every input has its coin");
 
         let body = single_key::body(ParameterSet::Bonsai, &vault_key.public_key())
             .expect("this key has the length of its scheme");
         let script_len = single_key_script_sig_len(ParameterSet::Bonsai, body.0.len());
-        let inputs = [self.dummy_input(), self.dummy_input()];
+        let inputs = [note, self.dummy_input()];
+        // A compressed key and a low-S signature, including pushes and sighash type.
+        let legacy_scripts = coin.map(|_| 107);
         let (effects, authorization, notes, _) = self.prove_payment::<2>(
             anchor,
             inputs,
             None,
             Some(PaymentCoins {
                 bundle: transparent,
-                // A compressed key and a low-S signature, including pushes and sighash type.
-                legacy_scripts: &[107],
+                legacy_scripts: legacy_scripts.as_slice(),
                 pq_scripts: &[script_len],
             }),
         );
         let digests = effects.signature_hashes().expect("it is a payment");
-        let signed = bundle.apply_signatures(
-            |input| {
-                let digest = digests.signature_hash(&SignableInput::Transparent(input));
-                *digest.expect("the input exists").as_ref()
-            },
-            &keys,
-        );
-        let signed = signed.expect("the wallet has the key");
+        let mut scripts = Vec::new();
+        if let Some(bundle) = bundle {
+            let signed = bundle.apply_signatures(
+                |input| {
+                    let digest = digests.signature_hash(&SignableInput::Transparent(input));
+                    *digest.expect("the input exists").as_ref()
+                },
+                &keys,
+            );
+            let signed = signed.expect("the wallet has the key");
+            scripts.push(signed.vin[0].script_sig().clone());
+        }
         let digest = digests.pq_signature_hash(0).expect("the input exists");
         let signature = vault_key
             .sign(digest.as_ref(), SIGNING_CONTEXT)
             .expect("the context is short");
-        let scripts = [
-            signed.vin[0].script_sig().clone(),
-            single_key_script_sig(&signature, &body.0),
-        ];
-        let shield = effects.authorize_with_transparent(authorization, scripts.to_vec());
+        scripts.push(single_key_script_sig(&signature, &body.0));
+        let shield = effects.authorize_with_transparent(authorization, scripts.clone());
         (
             shield.expect("every proof and script is there"),
             scripts,
@@ -1445,8 +1466,13 @@ impl RunningNode {
     /// Common only proves Orchard bundles from Ironwood on, so this is the recorded coinbase of the
     /// ZIP 248 tests. It fits the subsidy and the lockbox of [`network_with`].
     async fn mine_orchard_note(&self, net: &Network) {
-        let coinbase = include_str!("common/zip248/orchard_coinbase.txt").trim();
-        let coinbase = hex::decode(coinbase)
+        let coinbase = include_str!("common/zip248/orchard_coinbase.txt");
+        self.mine_recorded(net, coinbase).await;
+    }
+
+    /// Mines the first block with a recorded coinbase.
+    async fn mine_recorded(&self, net: &Network, coinbase: &str) {
+        let coinbase = hex::decode(coinbase.trim())
             .expect("the coinbase is hex")
             .zcash_deserialize_into()
             .expect("the coinbase is valid");

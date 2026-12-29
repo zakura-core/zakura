@@ -538,6 +538,44 @@ async fn empty_later_scripts_are_invalid_in_an_individual_spend() {
     );
 }
 
+/// Reject different locks during payment preparation, before checking the proof.
+/// The mempool ignores upgrade mismatches but penalizes invalid payments.
+#[tokio::test]
+async fn shared_payment_with_different_locks_is_an_invalid_payment() {
+    use super::super::recovery_activation::{nu9_regtest, ACTIVATION};
+    use zakura_chain::transaction::arbitrary::with_coins_of;
+
+    let _init_guard = zakura_test::init();
+    let network = nu9_regtest(Some(ACTIVATION));
+    let mut spend = SharedSpend::signed(2);
+    let payment =
+        include_bytes!("../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin");
+    let bytes = with_coins_of(
+        payment,
+        &spend.transaction,
+        i64::try_from(SHARED_FEE).unwrap(),
+    );
+    spend.transaction = bytes.zcash_deserialize_into().unwrap();
+    assert!(spend.cached().prepared_payment().is_some());
+
+    spend.coins[1] = coin_locked_to(&Code(vec![0x51, 0x51, 0x75]));
+    assert_eq!(
+        verify_mempool_with(&spend.transaction, spend.utxos(), &network, ACTIVATION).await,
+        Err(TransactionError::InvalidRecoveryPayment)
+    );
+    assert_eq!(
+        verify_transaction(
+            &spend.transaction,
+            spend.utxos(),
+            &network,
+            ACTIVATION,
+            DateTime::<Utc>::MAX_UTC,
+        )
+        .await,
+        Err(TransactionError::InvalidRecoveryPayment)
+    );
+}
+
 /// A later coin locked to another script fails the shared spend through the verifier,
 /// in a block and in the mempool.
 #[tokio::test]

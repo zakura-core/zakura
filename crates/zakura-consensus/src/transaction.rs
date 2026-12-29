@@ -750,7 +750,10 @@ where
                         height,
                     )
                     .map(Arc::new)
-                    .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(version, nu))
+                    .map_err(|error| match error {
+                        zakura_script::Error::Pq(_) => TransactionError::InvalidRecoveryPayment,
+                        _ => TransactionError::UnsupportedByNetworkUpgrade(version, nu),
+                    })
                 })
                 .await?
             };

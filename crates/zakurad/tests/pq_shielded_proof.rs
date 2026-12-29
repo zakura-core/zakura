@@ -23,7 +23,7 @@ use orchard::{
         KeySwitchOrchardWitness, KeySwitchValidityKey, LegacyLeaf, OrchardRecoveryTree,
         RecoveryAnchor, RecoveryPath,
     },
-    hardware_wallet::{bonsai_viewing_key, DeviceSecrets, BONSAI_V2},
+    hardware_wallet::{bonsai_viewing_key, payment_message, DeviceSecrets, BONSAI_V2},
     keys::{Diversifier, FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     note_encryption::CompactAction,
     tree::MerkleHashOrchard,
@@ -1010,19 +1010,24 @@ impl Wallet {
         };
         let effects = effects.expect("the transaction is balanced");
         let sighash = effects.sighash();
+        // The same signer owns all inputs, including both JoinSplits in a mixed payment.
+        let first_extra = u16::try_from(N).expect("a JoinSplit has two or five inputs");
+        let inputs = 0..first_extra + if extra.is_some() { 2 } else { 0 };
+        let message = payment_message(&sighash, &inputs);
         let signature = BonsaiAuthorization {
+            inputs,
             public_key: signer.public_key(),
             signature: signer
-                .sign(&sighash, BONSAI_V2.context)
+                .sign(&message, BONSAI_V2.context)
                 .expect("the context is short"),
         };
         let mut proofs = vec![BonsaiJoinSplitKey::<N>::new()
-            .and_then(|key| key.prove(&signature, &witness, sighash))
+            .and_then(|key| key.prove(&signature, &witness, sighash, 0))
             .unwrap()];
         if let Some(two) = extra {
             proofs.push(
                 BonsaiJoinSplitKey::<2>::new()
-                    .and_then(|key| key.prove(&signature, &two, sighash))
+                    .and_then(|key| key.prove(&signature, &two, sighash, first_extra))
                     .unwrap(),
             );
         }

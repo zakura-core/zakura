@@ -283,11 +283,58 @@ async fn ironwood_switch_funds_five_and_mixed_payments() {
     let mined = node.mine(&five).await;
     let (root, [first, second, third]) =
         payment_inputs(&node, &mined, [notes[0], notes[1], notes[2]], [0, 1, 2]).await;
-    let (mixed, ..) =
+    let (mixed, notes, _) =
         tokio::task::block_in_place(|| wallet.pay::<5>(root, [first, second], Some(third)));
     let mined = node.mine(&mixed).await;
     assert_eq!(mined.transactions[1].ironwood_note_commitments().count(), 7);
+    let (root, [input]) = payment_inputs(&node, &mined, [notes[0]], [0]).await;
+    payments_with_transparent_change(&node, &wallet, root, input).await;
     node.stop();
+}
+
+/// Spend and replace a legacy coin in each payment. The last payment also spends
+/// and replaces the PQ transparent coin from the original funding transaction.
+async fn payments_with_transparent_change(
+    node: &RunningNode,
+    wallet: &Wallet,
+    root: RecoveryAnchor,
+    input: (Note, RecoveryPath),
+) {
+    let coins = wallet.coins();
+    let (funding, notes) = tokio::task::block_in_place(|| wallet.pay_coins(root, input, &coins));
+    let mut block = node.mine(&funding).await;
+    let mut legacy = funding.txid();
+    let (_, key) = wallet.coin_keys();
+    let mut notes = notes.to_vec();
+    for (mixed, with_pq) in [(false, false), (true, false), (true, true)] {
+        let (root, inputs) = payment_inputs(node, &block, [notes[0], notes[1]], [0, 1]).await;
+        let extra = if mixed {
+            let (_, [third]) = payment_inputs(node, &block, [notes[2]], [2]).await;
+            Some(third)
+        } else {
+            None
+        };
+        let spend = CoinSpend {
+            legacy: Some((OutPoint::new(*legacy.as_ref(), 0), &coins.0)),
+            pq: with_pq.then(|| (OutPoint::new(*funding.txid().as_ref(), 1), &coins.1, &key)),
+            return_coins: true,
+        };
+        let (payment, _, outputs) = tokio::task::block_in_place(|| {
+            wallet.pay_spending_coins::<5>(root, inputs, extra, spend)
+        });
+        block = node.mine(&payment).await;
+        let tx = &block.transactions[1];
+        assert_eq!(
+            tx.ironwood_note_commitments().count(),
+            if mixed { 7 } else { 5 }
+        );
+        assert_eq!(tx.inputs().len(), 1);
+        assert_eq!(tx.outputs().len(), 1);
+        assert_eq!(tx.pq_inputs().len(), usize::from(with_pq));
+        assert_eq!(tx.pq_outputs().len(), usize::from(with_pq));
+        legacy = payment.txid();
+        notes = outputs.to_vec();
+    }
 }
 
 /// Resolve paths from the mined block, including any coinbase commitments.
@@ -628,6 +675,13 @@ struct PaymentCoins<'a> {
     bundle: UnsignedTransparent,
     legacy_scripts: &'a [usize],
     pq_scripts: &'a [usize],
+}
+
+/// Coins to shield or return unchanged in a payment.
+struct CoinSpend<'a> {
+    legacy: Option<(OutPoint, &'a TxOut)>,
+    pq: Option<(OutPoint, &'a PqTxOut, &'a vault::SigningKey)>,
+    return_coins: bool,
 }
 
 struct Wallet {
@@ -1105,35 +1159,67 @@ impl Wallet {
         note: (Note, RecoveryPath),
     ) -> (Transaction, Vec<Script>, [Note; 2]) {
         let outpoint = |index| OutPoint::new(*id.as_ref(), index);
+        // PQ outputs follow all legacy outputs.
+        let spend = CoinSpend {
+            legacy: coin.map(|coin| (outpoint(0), coin)),
+            pq: Some((outpoint(u32::from(coin.is_some())), vault_coin, vault_key)),
+            return_coins: false,
+        };
+        self.pay_spending_coins(anchor, [note, self.dummy_input()], None, spend)
+    }
+
+    fn pay_spending_coins<const N: usize>(
+        &self,
+        anchor: RecoveryAnchor,
+        inputs: [(Note, RecoveryPath); 2],
+        extra: Option<(Note, RecoveryPath)>,
+        spend: CoinSpend<'_>,
+    ) -> (Transaction, Vec<Script>, [Note; N]) {
         let mut keys = TransparentSigningSet::new();
         let public_key = keys.add_key(self.coin_keys().0);
         let mut builder = TransparentBuilder::empty();
-        if let Some(coin) = coin {
+        if let Some((outpoint, coin)) = spend.legacy {
             builder
-                .add_p2pkh_input(public_key, outpoint(0), coin.clone())
+                .add_p2pkh_input(public_key, outpoint, coin.clone())
                 .expect("the key is the coin's");
+            if spend.return_coins {
+                builder
+                    .add_output(&coin.recipient_address().unwrap(), coin.value())
+                    .unwrap();
+            }
         }
         let bundle = builder.build();
-        // Post-quantum outputs have their own positions after the legacy ones.
-        let input = PqTxIn::from_parts(outpoint(u32::from(coin.is_some())), (), u32::MAX);
-        let pq = PqParts::from_parts(vec![input], vec![]);
-        let transparent = UnsignedTransparent::new(bundle.clone(), Some(pq), &[*vault_coin])
+        let pq_coin = spend.pq.as_ref().map(|(_, coin, _)| **coin);
+        let pq = spend.pq.as_ref().map(|(outpoint, coin, _)| {
+            let input = PqTxIn::from_parts(outpoint.clone(), (), u32::MAX);
+            let outputs = if spend.return_coins {
+                vec![**coin]
+            } else {
+                vec![]
+            };
+            PqParts::from_parts(vec![input], outputs)
+        });
+        let transparent = UnsignedTransparent::new(bundle.clone(), pq, pq_coin.as_slice())
             .expect("every input has its coin");
 
-        let body = single_key::body(ParameterSet::Bonsai, &vault_key.public_key())
-            .expect("this key has the length of its scheme");
-        let script_len = single_key_script_sig_len(ParameterSet::Bonsai, body.0.len());
-        let inputs = [note, self.dummy_input()];
+        let signer = spend.pq.map(|(_, _, key)| {
+            let body = single_key::body(ParameterSet::Bonsai, &key.public_key())
+                .expect("this key has the length of its scheme");
+            (key, body)
+        });
+        let script_len = signer
+            .as_ref()
+            .map(|(_, body)| single_key_script_sig_len(ParameterSet::Bonsai, body.0.len()));
         // A compressed key and a low-S signature, including pushes and sighash type.
-        let legacy_scripts = coin.map(|_| 107);
-        let (effects, authorization, notes, _) = self.prove_payment::<2>(
+        let legacy_scripts = bundle.as_ref().map(|_| 107);
+        let (effects, authorization, notes, _) = self.prove_payment::<N>(
             anchor,
             inputs,
-            None,
+            extra,
             Some(PaymentCoins {
                 bundle: transparent,
                 legacy_scripts: legacy_scripts.as_slice(),
-                pq_scripts: &[script_len],
+                pq_scripts: script_len.as_slice(),
             }),
         );
         let digests = effects.signature_hashes().expect("it is a payment");
@@ -1149,11 +1235,13 @@ impl Wallet {
             let signed = signed.expect("the wallet has the key");
             scripts.push(signed.vin[0].script_sig().clone());
         }
-        let digest = digests.pq_signature_hash(0).expect("the input exists");
-        let signature = vault_key
-            .sign(digest.as_ref(), SIGNING_CONTEXT)
-            .expect("the context is short");
-        scripts.push(single_key_script_sig(&signature, &body.0));
+        if let Some((key, body)) = signer {
+            let digest = digests.pq_signature_hash(0).expect("the input exists");
+            let signature = key
+                .sign(digest.as_ref(), SIGNING_CONTEXT)
+                .expect("the context is short");
+            scripts.push(single_key_script_sig(&signature, &body.0));
+        }
         let shield = effects.authorize_with_transparent(authorization, scripts.clone());
         (
             shield.expect("every proof and script is there"),

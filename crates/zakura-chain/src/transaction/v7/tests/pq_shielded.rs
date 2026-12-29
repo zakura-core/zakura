@@ -239,6 +239,37 @@ fn check_charge(bytes: &[u8], shape: &str, tx: Transaction, retained: usize) {
 }
 
 #[test]
+fn a_payment_cannot_include_a_key_switch_joinsplit() {
+    let mut payment = super::Envelope::parse(MIXED);
+    let mut switch = super::Envelope::parse(SWITCH);
+    assert!(decode(&payment.encode()).is_ok());
+    let effects = payment.effect_mut(4);
+    let switch = switch.effect_mut(4);
+    // Both bundles start with the JoinSplit count and the first input and output counts.
+    // Replace just the 2×2 input list with ten switch nullifiers. The 5×5, payment tag,
+    // balances, output payloads and proof count stay intact.
+    assert_eq!(effects[..3], [2, 2, 2]);
+    assert_eq!(switch[..3], [1, 10, 2]);
+    effects.splice(1..3 + 2 * 32, switch[1..3 + 10 * 32].iter().copied());
+    assert!(decode(&payment.encode()).is_err());
+}
+
+#[test]
+fn key_switches_reject_even_a_balanced_transparent_bundle() {
+    for counts in [[1, 1, 0, 0], [0, 0, 1, 1], [1, 1, 1, 1]] {
+        let bundle = coins(counts, &[0x51]);
+        // The same bundle is valid in a payment, with no change to the pool balances.
+        assert!(decode(&with_coins_of(MIXED, &bundle, 0)).is_ok());
+        for switch in [SWITCH, ORCHARD] {
+            assert!(
+                decode(&with_coins_of(switch, &bundle, 0)).is_err(),
+                "{counts:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn only_a_payment_can_carry_coins() {
     for bytes in [SWITCH, ORCHARD, SAPLING, SAPLING_TWO] {
         assert!(decode(&with_coins(bytes, 1_000)).is_err());

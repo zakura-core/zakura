@@ -165,6 +165,18 @@ impl JoinSplit {
             .outputs()
     }
 
+    /// The larger of the input and output counts of each JoinSplit, added up.
+    fn shielded_units(&self) -> usize {
+        self.signed()
+            .tx
+            .ironwood_joinsplits()
+            .expect("a JoinSplit is only indexed from a signed transaction that has this bundle")
+            .joinsplits()
+            .iter()
+            .map(|joinsplit| joinsplit.nullifiers.len().max(joinsplit.outputs.len()))
+            .sum()
+    }
+
     pub(super) fn balance(&self) -> Amount<NegativeAllowed> {
         self.0.balance
     }
@@ -225,6 +237,20 @@ impl Transaction {
             return Ok(None);
         };
         view.checked_pq_shielded()
+    }
+
+    /// The cost of this transaction's PQ shielded parts in the global shielded budget of a
+    /// block. Each part costs the larger of its input and output counts, so a unit never
+    /// stands for more than one spend and one output, like an ordinary Action.
+    pub(crate) fn pq_shielded_units(&self) -> usize {
+        let Some(view) = V7Ref::of(self) else {
+            return 0;
+        };
+        // Neither a withdrawal nor an Orchard proof has a shielded output.
+        let withdrawal = view.sapling_withdrawal().map_or(0, |w| w.nullifiers.len());
+        let orchard = view.orchard_key_switch().map_or(0, |k| k.nullifiers.len());
+        let joinsplits = view.join_split().map_or(0, JoinSplit::shielded_units);
+        withdrawal + orchard + joinsplits
     }
 
     /// The relay price of a PQ shielded transaction in actions, or `None` for an

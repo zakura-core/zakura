@@ -3624,6 +3624,7 @@ fn shielded_action_counts_separate_orchard_and_ironwood_actions() {
                 ironwood_actions: count(ironwood_actions),
                 sapling_ios: 0,
                 sprout_joinsplits: 0,
+                pq_shielded_units: 0,
             }
         );
         assert_eq!(counts.cost(), count(orchard_actions + ironwood_actions));

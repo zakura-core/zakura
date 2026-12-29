@@ -389,16 +389,46 @@ fn pq_shielded_data_without_its_signed_payment_gets_the_highest_relay_price() {
     assert_eq!(zip317::conventional_actions(&tx), 2);
 }
 
-/// ZIP 218 and ZIP 221 count the ordinary Sapling, Orchard and Ironwood fields. A withdrawal, a
-/// key switch and a payment have none of them, so they add nothing to a block's shielded limits
-/// or to the transaction counts its header commits to, although they spend and create notes.
-/// Both are consensus rules, so this fails as soon as either starts to count them.
+/// Each JoinSplit, Orchard proof and withdrawal costs the larger of its input and output counts
+/// in the global shielded budget, and nothing in the per-pool limits. This is a consensus rule.
 #[test]
-fn pq_shielded_operations_add_nothing_to_block_limits_or_history_counts() {
+fn pq_shielded_operations_cost_the_larger_of_their_inputs_and_outputs() {
+    use crate::transaction::ShieldedActionCounts;
+
+    for (bytes, units) in [
+        (TWO, 2),
+        (FIVE, 5),
+        // One JoinSplit of each size.
+        (MIXED, 2 + 5),
+        (SAPLING, 2),
+        (SAPLING_TWO, 2),
+        // Ten inputs and two outputs.
+        (SWITCH, 10),
+        // The same JoinSplit and two Orchard proofs with ten inputs each.
+        (ORCHARD, 10 + 2 * 10),
+    ] {
+        let counts = decode(bytes).unwrap().shielded_action_counts();
+        assert_eq!(
+            counts,
+            ShieldedActionCounts {
+                pq_shielded_units: units,
+                ..Default::default()
+            }
+        );
+        assert_eq!(counts.cost(), units);
+        assert_eq!(counts.saturating_add(counts).cost(), 2 * units);
+    }
+}
+
+/// ZIP 221 counts transactions with the ordinary Sapling, Orchard and Ironwood fields. A
+/// withdrawal, a key switch and a payment have none of them, so they add nothing to the
+/// transaction counts a header commits to, although they spend and create notes. This is a
+/// consensus rule, so this fails as soon as they start to count.
+#[test]
+fn pq_shielded_operations_add_nothing_to_history_counts() {
     use crate::{
         block::{Block, Header},
         serialization::ZcashDeserializeInto,
-        transaction::ShieldedActionCounts,
     };
     use std::sync::Arc;
 
@@ -408,7 +438,6 @@ fn pq_shielded_operations_add_nothing_to_block_limits_or_history_counts() {
         .collect();
     for tx in &transactions {
         assert!(tx.has_shielded_inputs());
-        assert_eq!(tx.shielded_action_counts(), ShieldedActionCounts::default());
     }
 
     let header: Header = zakura_test::vectors::DUMMY_HEADER

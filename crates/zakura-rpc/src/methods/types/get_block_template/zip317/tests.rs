@@ -292,6 +292,7 @@ mod zip218_template_limits {
             Network, NetworkUpgrade, GLOBAL_SHIELDED_BUDGET, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
             SAPLING_BLOCK_IO_LIMIT, SPROUT_BLOCK_JOINSPLIT_LIMIT,
         },
+        serialization::ZcashDeserialize,
         transaction::{
             arbitrary::{
                 fake_v5_with_orchard_actions, fake_v5_with_sapling_outputs,
@@ -442,6 +443,35 @@ mod zip218_template_limits {
         );
         assert_eq!(limits.orchard_actions, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT);
         assert_eq!(limits.cost, GLOBAL_SHIELDED_BUDGET - 2);
+    }
+
+    /// A payment with two inputs and two outputs needs two units of the global budget.
+    #[test]
+    fn a_pq_payment_needs_room_in_the_global_budget() {
+        let payment = verified_unmined_tx(Arc::new(
+            Transaction::zcash_deserialize(
+                include_bytes!(
+                    "../../../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin"
+                )
+                .as_slice(),
+            )
+            .expect("the test vector is valid"),
+        ));
+
+        let mut limits = nu7_template_limits();
+        limits.remaining_shielded_cost = 1;
+        assert!(
+            !limits.try_add(&payment),
+            "a payment past the global budget must not be selected"
+        );
+        assert_eq!(limits.remaining_shielded_cost, 1);
+
+        limits.remaining_shielded_cost = 2;
+        assert!(
+            limits.try_add(&payment),
+            "a payment that uses up the global budget fits"
+        );
+        assert_eq!(limits.remaining_shielded_cost, 0);
     }
 
     fn ironwood_tx(orchard_actions: usize, ironwood_actions: usize) -> Arc<Transaction> {

@@ -4020,6 +4020,60 @@ mod zip218_shielded_action_limits {
         );
     }
 
+    /// Post-quantum shielded transactions share the global budget with ordinary actions.
+    #[test]
+    fn pq_shielded_transactions_share_the_global_budget() {
+        for (bytes, units) in [
+            // A payment with two inputs and two outputs.
+            (
+                include_bytes!("../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin")
+                    .as_slice(),
+                2,
+            ),
+            // A payment with five inputs and five outputs.
+            (
+                include_bytes!("../../../zakura-chain/src/transaction/v7/tests/payment-5x5.bin")
+                    .as_slice(),
+                5,
+            ),
+            // A withdrawal of two Sapling notes.
+            (
+                include_bytes!("../../../zakura-chain/src/transaction/v7/tests/sapling-two.bin")
+                    .as_slice(),
+                2,
+            ),
+            // A key switch with ten inputs and two outputs.
+            (
+                include_bytes!(
+                    "../../../zakura-chain/src/transaction/v7/tests/ironwood-switch.bin"
+                )
+                .as_slice(),
+                10,
+            ),
+        ] {
+            let pq_tx =
+                Arc::new(Transaction::zcash_deserialize(bytes).expect("the test vector is valid"));
+            let check_with_actions = |actions: u32| {
+                check::shielded_action_limits_are_valid(
+                    [ironwood_tx(0, limit_as_usize(actions)), pq_tx.clone()].iter(),
+                    Height(1),
+                    &nu7_active_testnet(),
+                )
+            };
+
+            check_with_actions(GLOBAL_SHIELDED_BUDGET - units)
+                .expect("a combined cost exactly at the global budget must pass");
+            assert_eq!(
+                check_with_actions(GLOBAL_SHIELDED_BUDGET - units + 1)
+                    .expect_err("a combined cost above the global budget must fail"),
+                TransactionError::ShieldedCostExceedsBlockBudget {
+                    cost: GLOBAL_SHIELDED_BUDGET + 1,
+                    limit: GLOBAL_SHIELDED_BUDGET,
+                }
+            );
+        }
+    }
+
     /// Returns a V6 transaction with `orchard_actions` Orchard actions and
     /// `ironwood_actions` Ironwood actions.
     fn ironwood_tx(orchard_actions: usize, ironwood_actions: usize) -> Arc<Transaction> {

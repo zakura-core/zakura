@@ -445,33 +445,80 @@ mod zip218_template_limits {
         assert_eq!(limits.cost, GLOBAL_SHIELDED_BUDGET - 2);
     }
 
-    /// A payment with two inputs and two outputs needs two units of the global budget.
+    /// The template builder skips a transaction that costs more than what is left of the global
+    /// budget, and still takes a cheaper one after it.
     #[test]
-    fn a_pq_payment_needs_room_in_the_global_budget() {
-        let payment = verified_unmined_tx(Arc::new(
-            Transaction::zcash_deserialize(
-                include_bytes!(
-                    "../../../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin"
-                )
-                .as_slice(),
-            )
-            .expect("the test vector is valid"),
+    fn pq_shielded_transactions_use_up_the_global_budget() {
+        let decode = |bytes: &[u8]| {
+            verified_unmined_tx(Arc::new(
+                Transaction::zcash_deserialize(bytes).expect("the test vector is valid"),
+            ))
+        };
+        let two = decode(include_bytes!(
+            "../../../../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin"
         ));
+        let five = decode(include_bytes!(
+            "../../../../../../zakura-chain/src/transaction/v7/tests/payment-5x5.bin"
+        ));
+        let mixed = decode(include_bytes!(
+            "../../../../../../zakura-chain/src/transaction/v7/tests/mixed-payment.bin"
+        ));
+        let withdrawal = decode(include_bytes!(
+            "../../../../../../zakura-chain/src/transaction/v7/tests/sapling-two.bin"
+        ));
+        let switch = decode(include_bytes!(
+            "../../../../../../zakura-chain/src/transaction/v7/tests/ironwood-switch.bin"
+        ));
+        let orchard_switch = decode(include_bytes!(
+            "../../../../../../zakura-chain/src/transaction/v7/tests/orchard-switch.bin"
+        ));
+        let action = verified_unmined_tx(ironwood_tx(0, 1));
 
-        let mut limits = nu7_template_limits();
-        limits.remaining_shielded_cost = 1;
-        assert!(
-            !limits.try_add(&payment),
-            "a payment past the global budget must not be selected"
-        );
-        assert_eq!(limits.remaining_shielded_cost, 1);
-
-        limits.remaining_shielded_cost = 2;
-        assert!(
-            limits.try_add(&payment),
-            "a payment that uses up the global budget fits"
-        );
-        assert_eq!(limits.remaining_shielded_cost, 0);
+        // The budget at the start, then each transaction offered and what is left after it.
+        // An unchanged budget means that the transaction was skipped.
+        for (start, offers) in [
+            (1, vec![(&two, 1), (&withdrawal, 1), (&action, 0)]),
+            (2, vec![(&two, 0), (&withdrawal, 0), (&action, 0)]),
+            (6, vec![(&mixed, 6), (&five, 1), (&two, 1), (&action, 0)]),
+            (12, vec![(&switch, 2), (&five, 2), (&withdrawal, 0)]),
+            (
+                29,
+                vec![
+                    (&orchard_switch, 29),
+                    (&switch, 19),
+                    (&switch, 9),
+                    (&mixed, 2),
+                    (&two, 0),
+                ],
+            ),
+            (
+                56,
+                vec![
+                    (&orchard_switch, 26),
+                    (&switch, 16),
+                    (&mixed, 9),
+                    (&five, 4),
+                    (&two, 2),
+                    (&withdrawal, 0),
+                    (&action, 0),
+                ],
+            ),
+        ] {
+            let mut limits = nu7_template_limits();
+            limits.remaining_shielded_cost = start;
+            for (index, (tx, left)) in offers.into_iter().enumerate() {
+                let before = limits.remaining_shielded_cost;
+                assert_eq!(
+                    limits.try_add(tx),
+                    left < before,
+                    "budget {start}, offer {index}"
+                );
+                assert_eq!(
+                    limits.remaining_shielded_cost, left,
+                    "budget {start}, offer {index}"
+                );
+            }
+        }
     }
 
     fn ironwood_tx(orchard_actions: usize, ironwood_actions: usize) -> Arc<Transaction> {

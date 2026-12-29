@@ -4020,58 +4020,149 @@ mod zip218_shielded_action_limits {
         );
     }
 
-    /// Post-quantum shielded transactions share the global budget with ordinary actions.
+    /// Signed post-quantum shielded transactions and what each costs.
+    const PQ_SHIELDED: [(&[u8], u32); 6] = [
+        // A payment with two inputs and two outputs.
+        (
+            include_bytes!("../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin"),
+            2,
+        ),
+        // A payment with five inputs and five outputs.
+        (
+            include_bytes!("../../../zakura-chain/src/transaction/v7/tests/payment-5x5.bin"),
+            5,
+        ),
+        // A payment with one JoinSplit of each size.
+        (
+            include_bytes!("../../../zakura-chain/src/transaction/v7/tests/mixed-payment.bin"),
+            7,
+        ),
+        // A withdrawal of two Sapling notes.
+        (
+            include_bytes!("../../../zakura-chain/src/transaction/v7/tests/sapling-two.bin"),
+            2,
+        ),
+        // A key switch JoinSplit with ten inputs and two outputs.
+        (
+            include_bytes!("../../../zakura-chain/src/transaction/v7/tests/ironwood-switch.bin"),
+            10,
+        ),
+        // The same with two Orchard proofs of ten inputs each.
+        (
+            include_bytes!("../../../zakura-chain/src/transaction/v7/tests/orchard-switch.bin"),
+            30,
+        ),
+    ];
+
+    fn pq_shielded_txs() -> [Arc<Transaction>; 6] {
+        PQ_SHIELDED.map(|(bytes, _)| {
+            Arc::new(Transaction::zcash_deserialize(bytes).expect("the test vector is valid"))
+        })
+    }
+
+    /// Checks a block with `pq_counts[i]` copies of each post-quantum transaction beside
+    /// ordinary Orchard actions, Ironwood actions and Sapling outputs. The limits only add up
+    /// costs, so copies of a transaction stand for different ones of its kind.
+    fn assert_budget_for_block(
+        txs: &[Arc<Transaction>; 6],
+        pq_counts: [u32; 6],
+        [orchard, ironwood, sapling]: [u32; 3],
+    ) {
+        let mut block = Vec::new();
+        let mut cost = orchard + ironwood + sapling;
+        for ((tx, count), (_, units)) in txs.iter().zip(pq_counts).zip(PQ_SHIELDED) {
+            block.extend(std::iter::repeat_n(tx.clone(), limit_as_usize(count)));
+            cost += count * units;
+        }
+        if orchard + ironwood > 0 {
+            block.push(ironwood_tx(
+                limit_as_usize(orchard),
+                limit_as_usize(ironwood),
+            ));
+        }
+        if sapling > 0 {
+            block.push(fake_v5_with_sapling_outputs(limit_as_usize(sapling)));
+        }
+
+        let expected = if cost > GLOBAL_SHIELDED_BUDGET {
+            Err(TransactionError::ShieldedCostExceedsBlockBudget {
+                cost,
+                limit: GLOBAL_SHIELDED_BUDGET,
+            })
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            check::shielded_action_limits_are_valid(block.iter(), Height(1), &nu7_active_testnet()),
+            expected,
+            "{pq_counts:?} beside {orchard} Orchard, {ironwood} Ironwood and {sapling} Sapling"
+        );
+    }
+
+    /// Every kind and every pair of kinds fits beside ordinary actions up to exactly the
+    /// global budget, and no further.
     #[test]
     fn pq_shielded_transactions_share_the_global_budget() {
-        for (bytes, units) in [
-            // A payment with two inputs and two outputs.
-            (
-                include_bytes!("../../../zakura-chain/src/transaction/v7/tests/payment-2x2.bin")
-                    .as_slice(),
-                2,
-            ),
-            // A payment with five inputs and five outputs.
-            (
-                include_bytes!("../../../zakura-chain/src/transaction/v7/tests/payment-5x5.bin")
-                    .as_slice(),
-                5,
-            ),
-            // A withdrawal of two Sapling notes.
-            (
-                include_bytes!("../../../zakura-chain/src/transaction/v7/tests/sapling-two.bin")
-                    .as_slice(),
-                2,
-            ),
-            // A key switch with ten inputs and two outputs.
-            (
-                include_bytes!(
-                    "../../../zakura-chain/src/transaction/v7/tests/ironwood-switch.bin"
-                )
-                .as_slice(),
-                10,
-            ),
-        ] {
-            let pq_tx =
-                Arc::new(Transaction::zcash_deserialize(bytes).expect("the test vector is valid"));
-            let check_with_actions = |actions: u32| {
-                check::shielded_action_limits_are_valid(
-                    [ironwood_tx(0, limit_as_usize(actions)), pq_tx.clone()].iter(),
-                    Height(1),
-                    &nu7_active_testnet(),
-                )
-            };
-
-            check_with_actions(GLOBAL_SHIELDED_BUDGET - units)
-                .expect("a combined cost exactly at the global budget must pass");
-            assert_eq!(
-                check_with_actions(GLOBAL_SHIELDED_BUDGET - units + 1)
-                    .expect_err("a combined cost above the global budget must fail"),
-                TransactionError::ShieldedCostExceedsBlockBudget {
-                    cost: GLOBAL_SHIELDED_BUDGET + 1,
-                    limit: GLOBAL_SHIELDED_BUDGET,
-                }
-            );
+        let txs = pq_shielded_txs();
+        for first in 0..PQ_SHIELDED.len() {
+            for second in first..PQ_SHIELDED.len() {
+                let mut counts = [0; 6];
+                counts[first] = 1;
+                counts[second] = 1;
+                let units = counts.iter().zip(PQ_SHIELDED).map(|(n, (_, u))| n * u);
+                let left = GLOBAL_SHIELDED_BUDGET - units.sum::<u32>();
+                assert_budget_for_block(&txs, counts, [0, left, 0]);
+                assert_budget_for_block(&txs, counts, [0, left + 1, 0]);
+            }
         }
+    }
+
+    /// Blocks that mix several kinds, with and without ordinary actions.
+    #[test]
+    fn mixed_blocks_add_up_the_cost_of_every_part() {
+        let txs = pq_shielded_txs();
+        for (pq_counts, ordinary, cost) in [
+            // Only one kind, at the budget and one transaction past it.
+            ([165, 0, 0, 0, 0, 0], [0, 0, 0], 330),
+            ([166, 0, 0, 0, 0, 0], [0, 0, 0], 332),
+            ([0, 66, 0, 0, 0, 0], [0, 0, 0], 330),
+            ([0, 67, 0, 0, 0, 0], [0, 0, 0], 335),
+            ([0, 0, 0, 0, 33, 0], [0, 0, 0], 330),
+            ([0, 0, 0, 0, 0, 11], [0, 0, 0], 330),
+            ([0, 0, 0, 0, 0, 12], [0, 0, 0], 360),
+            // One of every kind costs 56, which leaves 274 for ordinary actions.
+            ([1, 1, 1, 1, 1, 1], [0, 0, 0], 56),
+            ([1, 1, 1, 1, 1, 1], [100, 100, 74], 330),
+            ([1, 1, 1, 1, 1, 1], [100, 100, 75], 331),
+            // The cheapest and the dearest kinds, with no ordinary actions.
+            ([15, 0, 0, 0, 0, 10], [0, 0, 0], 330),
+            ([14, 1, 0, 0, 0, 10], [0, 0, 0], 333),
+            // About as many payments as fit in the bytes left beside 330 actions.
+            ([0, 10, 0, 0, 0, 0], [0, 330, 0], 380),
+            ([0, 10, 0, 0, 0, 0], [0, 280, 0], 330),
+        ] {
+            let units = pq_counts.iter().zip(PQ_SHIELDED).map(|(n, (_, u))| n * u);
+            assert_eq!(units.sum::<u32>() + ordinary.iter().sum::<u32>(), cost);
+            assert_budget_for_block(&txs, pq_counts, ordinary);
+        }
+    }
+
+    /// Any mix of transactions is accepted up to exactly the global budget.
+    #[test]
+    fn any_mix_of_shielded_transactions_obeys_the_global_budget() {
+        let txs = pq_shielded_txs();
+        proptest::proptest!(|(
+            pq_counts in proptest::array::uniform6(0u32..=5),
+            orchard_share in 0u32..=100,
+            sapling in 0u32..=20,
+            total in GLOBAL_SHIELDED_BUDGET - 2..=GLOBAL_SHIELDED_BUDGET + 2,
+        )| {
+            // The mix costs at most 5 * 56 + 20 = 300, so ordinary actions make up `total`.
+            let units = pq_counts.iter().zip(PQ_SHIELDED).map(|(n, (_, u))| n * u);
+            let actions = total - units.sum::<u32>() - sapling;
+            let orchard = actions * orchard_share / 100;
+            assert_budget_for_block(&txs, pq_counts, [orchard, actions - orchard, sapling]);
+        });
     }
 
     /// Returns a V6 transaction with `orchard_actions` Orchard actions and

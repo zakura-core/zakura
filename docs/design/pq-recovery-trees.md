@@ -401,6 +401,12 @@ finishes within the timeout.
 cargo test --locked --release -p zakura --features pq-shielded-proof-test --test pq_shielded_proof
 ```
 
+One of these tests runs [random histories](../../crates/zakurad/tests/pq_shielded_proof/histories.rs):
+a wallet moves its Sapling, Orchard and Ironwood notes, pays and shields coins, and spends notes twice,
+while blocks are removed and brought back and the node restarts. A second node then takes the same
+blocks by their checkpoints. The test decides on its own what the node must answer. A failure prints
+the seed of its history, and `PQ_HISTORY_SEED` and `PQ_HISTORY_STEPS` run that one or a longer one.
+
 The node derives the signing digest from the full transaction, including the encrypted outputs. For a
 Sapling withdrawal, the caller must also supply the network's frozen root independently. A proof for a
 different root fails even if it is valid for the tree chosen by the sender.

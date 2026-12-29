@@ -8,7 +8,7 @@ use tower::{buffer::Buffer, service_fn, util::BoxService, Service, ServiceExt};
 
 use zakura_chain::{amount::NegativeAllowed, ironwood};
 use zakura_chain::{
-    amount::MAX_MONEY,
+    amount::{NonNegative, MAX_MONEY},
     block::{
         tests::generate::{
             large_multi_transaction_block, large_single_transaction_block_many_inputs,
@@ -19,7 +19,10 @@ use zakura_chain::{
     orchard,
     parameters::{
         subsidy::block_subsidy,
-        testnet::{ConfiguredActivationHeights, ConfiguredCheckpoints, Parameters},
+        testnet::{
+            ConfiguredActivationHeights, ConfiguredCheckpoints, ConfiguredLockboxDisbursement,
+            Parameters, RegtestParameters,
+        },
         NetworkUpgrade,
     },
     primitives::Halo2Proof,
@@ -2196,6 +2199,66 @@ fn local_genesis_nu6_3_activation_has_satisfiable_lockbox_rule() -> Result<(), R
     assert_eq!(
         subsidy_is_valid(&block, &network, expected_block_subsidy)?,
         check::LockboxFlows::default()
+    );
+
+    Ok(())
+}
+
+/// Regtest can activate NU6.1 with no lockbox disbursements, but its activation block
+/// must still pay any that are configured.
+#[test]
+fn regtest_nu6_1_activation_pays_only_configured_disbursements() -> Result<(), Report> {
+    let _init_guard = zakura_test::init();
+    let height = Height(1);
+    let regtest = |lockbox_disbursements| {
+        Network::new_regtest(RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu5: Some(1),
+                nu6: Some(1),
+                nu6_1: Some(1),
+                ..Default::default()
+            },
+            lockbox_disbursements,
+            ..Default::default()
+        })
+    };
+    let activation_block = |network: &Network| Block {
+        header: zakura_chain::block::genesis::regtest_genesis_block()
+            .header
+            .clone(),
+        transactions: vec![Arc::new(v5_coinbase_transaction(
+            NetworkUpgrade::Nu6_1,
+            height,
+            network,
+        ))],
+    };
+
+    let amount = Amount::<NonNegative>::try_from(1_000)?;
+    let without_disbursements = regtest(None);
+    let with_disbursement = regtest(Some(vec![ConfiguredLockboxDisbursement {
+        address: "t2SRyAR26tXTnZHfpa3jPqeyYmxCbAZxUnh".to_string(),
+        amount,
+    }]));
+
+    // `subsidy_is_valid` skips the lockbox rule for a zero subsidy.
+    let subsidy = block_subsidy(height, &without_disbursements, None)?;
+    assert!(!subsidy.is_zero());
+    assert_eq!(subsidy, block_subsidy(height, &with_disbursement, None)?);
+
+    let unpaid = activation_block(&without_disbursements);
+    let paid = activation_block(&with_disbursement);
+
+    assert_eq!(
+        subsidy_is_valid(&unpaid, &without_disbursements, subsidy)?,
+        check::LockboxFlows::default()
+    );
+    assert_eq!(
+        subsidy_is_valid(&paid, &with_disbursement, subsidy)?.disbursement,
+        amount
+    );
+    assert_eq!(
+        subsidy_is_valid(&unpaid, &with_disbursement, subsidy),
+        Err(SubsidyError::OneTimeLockboxDisbursementNotFound.into())
     );
 
     Ok(())

@@ -1,24 +1,29 @@
 //! Convert the checked V7 maps into Common's signed transaction, then index its state data.
 use super::super::{
-    codec::{BundleMaps, RawBundle, TransparentBundle},
+    codec::{BundleMaps, InputEffects, RawBundle, TransparentBundle},
     PoolBundle, V7Fields, ValueDeltas,
 };
 use super::{
     IndexedPayment, JoinSplit, OrchardKeySwitch, SaplingWithdrawal, SignedPqShieldedTransaction,
 };
 use crate::{
-    amount::{Amount, NegativeAllowed},
-    block::Height,
+    block::{Height, MAX_BLOCK_BYTES},
     ironwood, orchard,
     parameters::NetworkUpgrade,
     sapling,
-    serialization::SerializationError::{self, Parse},
-    transaction::{LockTime, Transaction},
+    serialization::{
+        SerializationError::{self, Parse},
+        TrustedPreallocate, ZcashDeserialize,
+    },
+    transaction::{Hash, LockTime, Transaction},
+    transparent,
 };
 use halo2::pasta::{group::ff::PrimeField, pallas};
 use std::sync::Arc;
 use zcash_primitives::transaction::{
-    v7::{orchard_key_switch, pq_shielded::Operation, BundleData, BundleId, Envelope},
+    v7::{
+        orchard_key_switch, pq_shielded::Operation, BundleData, BundleId, Envelope, TransparentView,
+    },
     Transaction as CommonTransaction,
 };
 
@@ -26,11 +31,8 @@ pub(in super::super) fn decode(
     expiry_height: Height,
     maps: BundleMaps,
 ) -> Result<Transaction, SerializationError> {
-    let mut transparent = maps.transparent()?;
-    // Decoding leaves spare capacity here, and a payment already keeps this list twice.
-    transparent.pq_outputs.shrink_to_fit();
     let envelope = common_envelope(expiry_height, maps)?;
-    let signed = decode_signed(envelope)?;
+    let (signed, transparent) = decode_signed(envelope)?;
     build_transaction(signed, transparent)
 }
 
@@ -70,7 +72,9 @@ fn common_envelope(
         .map_err(|_| Parse("invalid recovery envelope"))
 }
 
-fn decode_signed(envelope: Envelope) -> Result<SignedPqShieldedTransaction, SerializationError> {
+fn decode_signed(
+    envelope: Envelope,
+) -> Result<(SignedPqShieldedTransaction, TransparentBundle), SerializationError> {
     let tx = CommonTransaction::from_v7_envelope_with_pq_shielded(envelope)
         .map_err(|_| Parse("invalid recovery transaction"))?;
     // Cache the signed transaction's heap size once. Its buffers are immutable
@@ -78,7 +82,78 @@ fn decode_signed(envelope: Envelope) -> Result<SignedPqShieldedTransaction, Seri
     let payload_bytes = tx
         .pq_shielded_heap_bytes()
         .ok_or(Parse("missing recovery operation"))? as u64;
-    Ok(SignedPqShieldedTransaction { tx, payload_bytes })
+    let view = tx.v7_transparent().ok_or(Parse("missing V7 fields"))?;
+    let transparent = index_transparent(view)?;
+    let payload_bytes = payload_bytes
+        .saturating_add(crate::memory::inline_size_bytes::<CommonTransaction>())
+        .saturating_add(super::ARC_COUNTS_BYTES);
+    Ok((
+        SignedPqShieldedTransaction {
+            tx: Arc::new(tx),
+            payload_bytes,
+        },
+        transparent,
+    ))
+}
+
+/// Project Common's decoded lists in wire order, preserving the node's allocation limits.
+fn index_transparent(view: TransparentView<'_>) -> Result<TransparentBundle, SerializationError> {
+    if view.inputs.len() as u64 > InputEffects::max_allocation()
+        || view.pq_inputs.len() as u64 > InputEffects::max_allocation()
+        || view.outputs.len() as u64 > transparent::Output::max_allocation()
+        || view.pq_outputs.len() as u64 > MAX_BLOCK_BYTES / transparent::PQ_OUTPUT_BYTES as u64
+    {
+        return Err(Parse("too many v7 transparent inputs or outputs"));
+    }
+    let outpoint = |coin: &zcash_transparent::bundle::OutPoint| transparent::OutPoint {
+        hash: Hash(*coin.hash()),
+        index: coin.n(),
+    };
+    let inputs = view
+        .inputs
+        .iter()
+        .map(|input| transparent::Input::PrevOut {
+            outpoint: outpoint(input.prevout()),
+            sequence: input.sequence(),
+            unlock_script: input.script_sig().clone().into(),
+        })
+        .collect();
+    let pq_inputs = view
+        .pq_inputs
+        .iter()
+        .map(|input| transparent::PqInput {
+            outpoint: outpoint(input.prevout()),
+            sequence: input.sequence(),
+            unlock_script: input.script_sig().clone().into(),
+        })
+        .collect();
+    let mut outputs = Vec::with_capacity(view.outputs.len());
+    for output in view.outputs {
+        outputs.push(transparent::Output::new(
+            u64::from(output.value()).try_into()?,
+            output.script_pubkey().clone().into(),
+        ));
+    }
+    let mut pq_outputs = Vec::with_capacity(view.pq_outputs.len());
+    for output in view.pq_outputs {
+        pq_outputs.push(transparent::PqOutput {
+            value: u64::from(output.value()).try_into()?,
+            lock: transparent::PqLock {
+                parameters: output.parameters().into(),
+                commitment: *output.commitment(),
+            },
+        });
+    }
+    Ok(TransparentBundle {
+        lock_time: Some(LockTime::zcash_deserialize(
+            &view.lock_time.to_le_bytes()[..],
+        )?),
+        inputs,
+        outputs,
+        pq_inputs,
+        pq_outputs,
+        pq_sighash_variant: view.pq_sighash_variant,
+    })
 }
 
 impl SignedPqShieldedTransaction {
@@ -117,18 +192,14 @@ fn build_transaction(
         Operation::KeySwitch {
             orchard: source, ..
         } => {
-            let switch = source.map(OrchardKeySwitch::index).transpose()?;
-            let withdrawn = switch.as_ref().map_or(Amount::zero(), |s| s.balance);
-            // Common checked that the fee is all the value leaving the two pools.
-            let payment = JoinSplit::index(signed, (-value_deltas.fee - withdrawn)?)?;
-            ironwood = Some(PoolBundle::PqShielded(Box::new(payment)));
+            let switch = source
+                .map(|bundle| OrchardKeySwitch::index(bundle, &signed.tx))
+                .transpose()?;
             orchard = switch.map(|s| PoolBundle::PqShielded(Box::new(s)));
+            ironwood = Some(PoolBundle::PqShielded(Box::new(JoinSplit::index(signed)?)));
         }
         Operation::Payment { .. } => {
-            // The coins pay the part of the fee that they leave over.
-            let balance = (-value_deltas.fee - value_deltas.transparent)?;
-            let payment = JoinSplit::index(signed, balance)?;
-            ironwood = Some(PoolBundle::PqShielded(Box::new(payment)));
+            ironwood = Some(PoolBundle::PqShielded(Box::new(JoinSplit::index(signed)?)));
         }
     }
     let transaction = Transaction::V7 {
@@ -148,8 +219,7 @@ fn build_transaction(
             coinbase: None,
         }),
     };
-    // Common read the coins that the identifiers and proofs sign, and this crate read
-    // the coins in the fields above. A transaction where the two differ cannot be hashed.
+    // Hashing requires the node's fields to match the signed transaction from Common.
     transaction
         .checked_pq_shielded()
         .map_err(|_| Parse("V7 fields differ from the signed recovery transaction"))?;
@@ -157,7 +227,10 @@ fn build_transaction(
 }
 
 impl OrchardKeySwitch {
-    fn index(bundle: &orchard_key_switch::OrchardKeySwitch) -> Result<Self, SerializationError> {
+    fn index(
+        bundle: &orchard_key_switch::OrchardKeySwitch,
+        tx: &CommonTransaction,
+    ) -> Result<Self, SerializationError> {
         let nullifiers = bundle
             .spends()
             .iter()
@@ -167,28 +240,14 @@ impl OrchardKeySwitch {
         Ok(Self {
             anchor: bundle.anchor(),
             nullifiers,
-            balance: orchard_balance(bundle)?,
+            balance: i64::from(tx.orchard_value_balance()).try_into()?,
         })
     }
 }
 
-pub(super) fn orchard_balance(
-    bundle: &orchard_key_switch::OrchardKeySwitch,
-) -> Result<Amount<NegativeAllowed>, SerializationError> {
-    let balance = bundle
-        .spends()
-        .iter()
-        .map(|s| s.value_balance)
-        .sum::<Option<zcash_protocol::value::Zatoshis>>()
-        .ok_or(Parse("Orchard balance out of range"))?;
-    Ok(u64::from(balance).try_into()?)
-}
-
 impl JoinSplit {
-    fn index(
-        signed: SignedPqShieldedTransaction,
-        balance: Amount<NegativeAllowed>,
-    ) -> Result<Self, SerializationError> {
+    fn index(signed: SignedPqShieldedTransaction) -> Result<Self, SerializationError> {
+        let balance = i64::from(signed.tx.ironwood_value_balance()).try_into()?;
         let bundle = signed
             .tx
             .ironwood_joinsplits()
@@ -219,11 +278,11 @@ impl JoinSplit {
 mod tests {
     use super::*;
     use crate::{
-        serialization::ZcashDeserializeInto, transaction::arbitrary::with_coins_of, transparent,
+        amount::Amount, serialization::ZcashDeserializeInto, transaction::arbitrary::with_coins_of,
+        transparent,
     };
 
-    /// No known bytes make this crate and Common read different coins, so this pairs the
-    /// signed transaction of a payment that has an output with fields that have none.
+    /// Simulate losing an output while copying the signed fields into the node's index.
     #[test]
     fn fields_that_differ_from_the_signed_coins_do_not_decode() {
         let coins = Transaction::V7 {

@@ -617,7 +617,6 @@ struct WalletNote {
 /// Coins and estimated script lengths for the unsigned payment.
 struct PaymentCoins<'a> {
     bundle: UnsignedTransparent,
-    balance: i64,
     legacy_scripts: &'a [usize],
     pq_scripts: &'a [usize],
 }
@@ -957,7 +956,7 @@ impl Wallet {
         let quote = match &transparent {
             Some(coins) => {
                 total = total
-                    .checked_add_signed(coins.balance)
+                    .checked_add_signed(i64::from(coins.bundle.value_balance()))
                     .expect("the notes pay for the coins");
                 coins
                     .bundle
@@ -1061,7 +1060,6 @@ impl Wallet {
             None,
             Some(PaymentCoins {
                 bundle: transparent,
-                balance: -COIN_VALUE,
                 legacy_scripts: &[],
                 pq_scripts: &[],
             }),
@@ -1093,8 +1091,6 @@ impl Wallet {
         let pq = PqParts::from_parts(vec![input], vec![]);
         let transparent = UnsignedTransparent::new(Some(bundle.clone()), Some(pq), &[*vault_coin])
             .expect("every input has its coin");
-        let value = (coin.value() + vault_coin.value()).expect("this is an amount");
-        let value = i64::try_from(u64::from(value)).expect("amounts fit");
 
         let body = single_key::body(ParameterSet::Bonsai, &vault_key.public_key())
             .expect("this key has the length of its scheme");
@@ -1106,7 +1102,6 @@ impl Wallet {
             None,
             Some(PaymentCoins {
                 bundle: transparent,
-                balance: value,
                 // A compressed key and a low-S signature, including pushes and sighash type.
                 legacy_scripts: &[107],
                 pq_scripts: &[script_len],

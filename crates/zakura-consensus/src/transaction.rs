@@ -750,7 +750,10 @@ where
                         height,
                     )
                     .map(Arc::new)
-                    .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(version, nu))
+                    .map_err(|error| match error {
+                        zakura_script::Error::Pq(_) => TransactionError::InvalidRecoveryPayment,
+                        _ => TransactionError::UnsupportedByNetworkUpgrade(version, nu),
+                    })
                 })
                 .await?
             };
@@ -2002,15 +2005,13 @@ fn verify_pq_shielded(
         }
         _ => pin.and_then(|tree| tree.root),
     };
-    checked
-        .verify_with_coins(
-            sapling_root,
-            coins.all_previous_outputs(),
-            coins.pq_previous_outputs(),
-        )
-        .map_err(TransactionError::RecoveryVerifierUnavailable)?
-        .then_some(())
-        .ok_or(TransactionError::InvalidRecoveryPayment)
+    match coins.prepared_payment() {
+        Some(payment) => checked.verify_prepared_payment(payment),
+        None => checked.verify(sapling_root),
+    }
+    .map_err(TransactionError::RecoveryVerifierUnavailable)?
+    .then_some(())
+    .ok_or(TransactionError::InvalidRecoveryPayment)
 }
 
 /// Runs PQ work on Rayon and keeps transactions without PQ inputs on the calling thread.

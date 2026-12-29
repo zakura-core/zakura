@@ -1,14 +1,9 @@
 //! Check mutable V7 fields against the immutable signed payment before use.
 use super::super::{PoolBundle, RuleCheckError, V7Ref};
 use super::{
-    decode::orchard_balance, CheckedPqShielded, OrchardKeySwitch, PqShieldedOperation,
-    SignedPqShieldedTransaction,
+    CheckedPqShielded, OrchardKeySwitch, PqShieldedOperation, SignedPqShieldedTransaction,
 };
-use crate::{
-    parameters::NetworkUpgrade,
-    serialization::ZcashSerialize,
-    transparent::{Input, PqSighashVariant},
-};
+use crate::{parameters::NetworkUpgrade, serialization::ZcashSerialize, transparent::Input};
 use zcash_primitives::transaction::{
     v7::{orchard_key_switch, pq_shielded::Operation},
     Authorized, TransactionData,
@@ -38,9 +33,9 @@ pub enum PqShieldedError {
 }
 
 impl OrchardKeySwitch {
-    fn matches(&self, bundle: &orchard_key_switch::OrchardKeySwitch) -> bool {
-        self.anchor == bundle.anchor()
-            && orchard_balance(bundle).ok() == Some(self.balance)
+    fn matches(&self, bundle: &orchard_key_switch::OrchardKeySwitch, balance: i64) -> bool {
+        self.balance.zatoshis() == balance
+            && self.anchor == bundle.anchor()
             && self
                 .nullifiers
                 .iter()
@@ -58,21 +53,15 @@ impl SignedPqShieldedTransaction {
     /// Whether `view` exposes exactly the transparent bundle that this transaction signed.
     /// Key switches have none, and a withdrawal has one PQ output.
     fn matches_transparent(&self, view: &V7Ref<'_>) -> bool {
-        let (inputs, outputs) = self
-            .tx
-            .transparent_bundle()
-            .map_or((&[][..], &[][..]), |b| (&b.vin[..], &b.vout[..]));
-        let (pq_inputs, pq_outputs, variant) = self
-            .tx
-            .pq_parts()
-            .map_or((&[][..], &[][..], PqSighashVariant::Individual), |pq| {
-                (pq.inputs(), pq.outputs(), pq.sighash_variant())
-            });
+        let Some(signed) = self.tx.v7_transparent() else {
+            return false;
+        };
         let lock_time = view.lock_time.zcash_serialize_to_vec().ok();
 
-        lock_time.as_deref() == Some(&self.tx.lock_time().to_le_bytes())
-            && variant == view.fields.pq_sighash_variant
-            && inputs
+        lock_time.as_deref() == Some(&signed.lock_time.to_le_bytes())
+            && signed.pq_sighash_variant == view.fields.pq_sighash_variant
+            && signed
+                .inputs
                 .iter()
                 .map(|i| {
                     let (coin, script) = (i.prevout(), &i.script_sig().0 .0);
@@ -91,14 +80,16 @@ impl SignedPqShieldedTransaction {
                     )),
                     Input::Coinbase { .. } => None,
                 }))
-            && outputs
+            && signed
+                .outputs
                 .iter()
                 .map(|o| (u64::from(o.value()), o.script_pubkey().0 .0.as_slice()))
                 .eq(view
                     .outputs
                     .iter()
                     .map(|o| (u64::from(o.value), o.lock_script.as_raw_bytes())))
-            && pq_inputs
+            && signed
+                .pq_inputs
                 .iter()
                 .map(|i| {
                     let (coin, script) = (i.prevout(), &i.script_sig().0 .0);
@@ -108,7 +99,8 @@ impl SignedPqShieldedTransaction {
                     let script = i.unlock_script.as_raw_bytes();
                     (&i.outpoint.hash.0, i.outpoint.index, script, i.sequence)
                 }))
-            && pq_outputs
+            && signed
+                .pq_outputs
                 .iter()
                 .map(|o| {
                     let parameters = o.parameters().into();
@@ -184,18 +176,18 @@ impl<'a> V7Ref<'a> {
         // The Ironwood index shares an immutable allocation with the signed transaction.
         // Orchard spends can be replaced independently, so check them against the original.
         let ironwood = self.join_split().ok_or(PqShieldedError::MissingJoinSplit)?;
-        match ironwood
-            .signed()
-            .tx
+        let signed = &ironwood.signed().tx;
+        match signed
             .pq_shielded()
             .ok_or(PqShieldedError::MissingBundles)?
         {
             Operation::KeySwitch {
                 orchard: source, ..
             } => {
+                let balance = i64::from(signed.orchard_value_balance());
                 match (orchard, source) {
                     (None, None) => (),
-                    (Some(index), Some(bundle)) if index.matches(bundle) => (),
+                    (Some(index), Some(bundle)) if index.matches(bundle, balance) => (),
                     _ => return Err(PqShieldedError::WithdrawalMismatch),
                 }
                 Ok(PqShieldedOperation::KeySwitch { ironwood, orchard })

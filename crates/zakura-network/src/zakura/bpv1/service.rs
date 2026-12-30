@@ -335,6 +335,7 @@ impl DriverLane {
             | BlockInput::UnknownParentChecked { .. }
             | BlockInput::CommitmentChecked { .. }
             | BlockInput::HintsVerified { .. }
+            | BlockInput::HintsChecked { .. }
             | BlockInput::HintsLookedUp { .. }
             | BlockInput::PoolBodyFound { .. }
             | BlockInput::CompactDone { .. }
@@ -1261,7 +1262,7 @@ impl SharedNode {
                     }
                 }
             }
-            BlockOutput::StartCompact { block_id, .. } => {
+            BlockOutput::CheckHints { block_id, .. } => {
                 self.reached(*block_id, Stage::Hints, None);
             }
             BlockOutput::PublishRetire { block_id, .. } => {
@@ -1416,6 +1417,24 @@ impl SharedNode {
                 (self.driver_tx.clone(), self.driver_urgent_tx.clone()),
             ),
             BlockOutput::LookupHints {
+            BlockOutput::CheckHints {
+                block_id,
+                work_id,
+                coding,
+                part_root,
+                compact,
+            } => {
+                let node = Arc::clone(self);
+                drop(task::spawn_blocking_named("bpv1-hint-tree", move || {
+                    let valid = compact.checked_tree(&coding, &part_root).is_some();
+                    node.drive(BlockInput::HintsChecked {
+                        block_id,
+                        work_id,
+                        valid,
+                        peer_states: node.collect_peer_states(),
+                    });
+                }));
+            }
                 block_id,
                 coding,
                 run,

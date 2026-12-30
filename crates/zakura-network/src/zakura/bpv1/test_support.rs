@@ -1289,6 +1289,18 @@ impl MachineMesh {
                     rng_seed: self.seq,
                 }
             }
+            BlockOutput::CheckHints {
+                block_id,
+                work_id,
+                coding,
+                part_root,
+                compact,
+            } => BlockInput::HintsChecked {
+                block_id,
+                work_id,
+                valid: compact.checked_tree(&coding, &part_root).is_some(),
+                peer_states: self.peer_states_for(node),
+            },
             BlockOutput::LookupHints {
                 block_id,
                 coding,

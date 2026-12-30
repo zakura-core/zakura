@@ -33,8 +33,8 @@ use crate::{
             DEFAULT_BS_BBR_MIN_CWND_BYTES, LARGEST_SERVED_BLOCK_RESPONSE_BYTES,
         },
         bpv1::{
-            PropagationReserve, SessionBase as Bpv1SessionBase, ZakuraBpv1Config, NODE_PROFILE,
-            ZAKURA_CAP_BPV1,
+            wire::ZAKURA_CAP_BPV1_SPLIT, PropagationReserve, SessionBase as Bpv1SessionBase,
+            ZakuraBpv1Config, NODE_PROFILE, ZAKURA_CAP_BPV1,
         },
         discovery::{discovery_serving_output_bytes, DISCOVERY_BUDGET},
         handler::{
@@ -245,7 +245,7 @@ const CUSTOM_KINDS: &str = "custom_kinds";
 
 impl SessionBases {
     /// Every base besides `t`, with its label and its reactor's capability
-    /// bit (0 for [`CUSTOM_KINDS`]). Sizing, admission, metrics, traces and
+    /// mask (0 for [`CUSTOM_KINDS`]). Sizing, admission, metrics, traces and
     /// refusals read the bases from this one table, so a new reactor joins
     /// them here (BP-pt-3).
     pub const fn entries(&self) -> [(&'static str, u64, ReactorBase); 5] {
@@ -257,7 +257,7 @@ impl SessionBases {
                 self.block_sync,
             ),
             ("tx_relay", ZAKURA_CAP_TX_RELAY, self.tx_relay),
-            ("bpv1", ZAKURA_CAP_BPV1, self.bpv1),
+            ("bpv1", ZAKURA_CAP_BPV1 | ZAKURA_CAP_BPV1_SPLIT, self.bpv1),
             (CUSTOM_KINDS, 0, self.custom_kinds),
         ]
     }
@@ -1549,6 +1549,20 @@ mod tests {
         assert_eq!(cost.bpv1, 0);
         assert_eq!(cost.custom_kinds, 0);
         assert_eq!(cost.total(), bases.required_chain_connection_bytes());
+
+        // Both stream versions share one BPv1 session.
+        for mask in [
+            ZAKURA_CAP_BPV1,
+            ZAKURA_CAP_BPV1_SPLIT,
+            ZAKURA_CAP_BPV1 | ZAKURA_CAP_BPV1_SPLIT,
+        ] {
+            let cost = bases.connection_cost(chain | mask, false);
+            assert_eq!(cost.bpv1, bases.bpv1.total());
+            assert_eq!(
+                cost.total(),
+                bases.required_chain_connection_bytes() + bases.bpv1.total()
+            );
+        }
 
         let everything = bases.connection_cost(all, true);
         assert_eq!(everything.total(), bases.full_connection_bytes());

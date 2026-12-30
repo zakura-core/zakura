@@ -148,6 +148,12 @@ impl Compact {
         }) == Some(coding.body_bytes)
     }
 
+    /// A manifest authenticates pieces separately. Only the admitted part
+    /// root binds their joined leaf table to the block's coded parts.
+    pub(super) fn checked_tree(&self, coding: &Coding, root: &[u8; 32]) -> Option<PartTree> {
+        self.tree(coding).filter(|tree| tree.root() == *root)
+    }
+
     pub(super) fn tree(&self, coding: &Coding) -> Option<PartTree> {
         if !self.valid_layout(coding) {
             return None;
@@ -328,7 +334,7 @@ impl Compact {
         root: &[u8; 32],
         matches: Matches,
     ) -> Vec<VerifiedPart> {
-        let Some(tree) = self.tree(coding).filter(|tree| tree.root() == *root) else {
+        let Some(tree) = self.checked_tree(coding, root) else {
             return Vec::new();
         };
         // Admission bounds both the body size and the number of slots.

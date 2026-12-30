@@ -516,7 +516,34 @@ impl Table {
             },
         );
         self.table.assert_invariants();
-        step.outputs
+        let mut outputs = Vec::new();
+        for output in step.outputs {
+            if let BlockOutput::CheckHints {
+                block_id,
+                work_id,
+                coding,
+                part_root,
+                compact,
+            } = output
+            {
+                assert!(self.table.split_hints(&block_id).is_none());
+                let valid = compact.checked_tree(&coding, &part_root).is_some();
+                let checked = self.table.step(
+                    self.now,
+                    BlockInput::HintsChecked {
+                        block_id,
+                        work_id,
+                        valid,
+                        peer_states: vec![],
+                    },
+                );
+                self.table.assert_invariants();
+                outputs.extend(checked.outputs);
+            } else {
+                outputs.push(output);
+            }
+        }
+        outputs
     }
 }
 
@@ -568,6 +595,65 @@ fn hints_that_do_not_fit_leave_the_block_to_its_parts() {
         outputs.extend(case.store(at));
     }
     assert!(!starts_lookup(&outputs) && !relays(&outputs));
+#[test]
+fn only_the_current_table_check_can_publish_hints() {
+    let (encoded, compact) = body();
+    let manifest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
+    let mut case = Table::new(manifest, &encoded, &compact);
+    let before = case.table.retained_bytes();
+    let last = case.frames.len() - 1;
+    for at in 0..last {
+        case.store(at);
+    }
+    let step = case.table.step(
+        case.now,
+        BlockInput::HintsVerified {
+            block_id: id(),
+            frame: case.frames[last].clone(),
+            peer_states: vec![],
+        },
+    );
+    let [BlockOutput::CheckHints { work_id, .. }] = step.outputs.as_slice() else {
+        panic!("the final piece must start exactly one check");
+    };
+    assert_eq!(case.table.retained_bytes(), before);
+    let reply = |work_id| BlockInput::HintsChecked {
+        block_id: id(),
+        work_id,
+        valid: true,
+        peer_states: vec![],
+    };
+    let stale = case
+        .table
+        .step(case.now, reply(WorkId(work_id.0.wrapping_add(1))));
+    assert!(stale.outputs.is_empty());
+    assert!(case.table.split_hints(&id()).is_none());
+    let current = case.table.step(case.now, reply(*work_id));
+    assert!(starts_lookup(&current.outputs) && relays(&current.outputs));
+    assert!(case
+        .table
+        .step(case.now, reply(*work_id))
+        .outputs
+        .is_empty());
+}
+
+#[test]
+fn committed_pieces_with_a_wrong_part_root_leave_repair_available() {
+    let (encoded, mut compact) = body();
+    *Arc::make_mut(&mut compact.0).last_mut().unwrap() ^= 1;
+    let manifest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
+    for mode in [HintMode::Buffer, HintMode::Lookup, HintMode::Forward] {
+        let mut case = Table::with_mode(mode, manifest.clone(), &encoded, &compact);
+        for at in 0..case.frames.len() {
+            assert!(manifest.accepts(at, &piece(&case.frames[at])));
+            let outputs = case.store(at);
+            assert!(!starts_lookup(&outputs) && !relays(&outputs));
+        }
+        assert!(case.table.split_hints(&id()).is_none());
+        assert_eq!(case.table.block_phase(&id()), Some(BlockPhase::Collecting));
+    }
+}
+
     assert_eq!(
         case.table.block_phase(&id()),
         Some(BlockPhase::Collecting),

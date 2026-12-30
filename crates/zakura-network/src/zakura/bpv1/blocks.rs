@@ -691,6 +691,17 @@ pub enum BlockInput {
         /// What the pool holds of the body.
         body: PoolBody,
         /// Live pull capacity for the parts that the pool can't rebuild.
+    /// Result of checking the joined leaf table against the admitted root.
+    HintsChecked {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Identifies the admission that requested this check.
+        work_id: WorkId,
+        /// Whether the table matches the commitment.
+        valid: bool,
+        /// Live pull capacity after the check.
+        peer_states: Vec<PullPeerState>,
+    },
         peer_states: Vec<PullPeerState>,
     },
     /// A compact worker finished or skipped one snapshot.
@@ -977,6 +988,19 @@ pub enum BlockOutput {
         /// Block hash.
         block_id: block::Hash,
         /// Validated coding parameters.
+    /// Check the joined leaf table outside the block table lock.
+    CheckHints {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Return this ID in [`BlockInput::HintsChecked`].
+        work_id: WorkId,
+        /// Admitted coding layout.
+        coding: Coding,
+        /// Admitted part root.
+        part_root: [u8; 32],
+        /// Joined metadata awaiting authentication.
+        compact: super::compact::Compact,
+    },
         coding: Coding,
         /// The hints.
         run: HintRun,
@@ -2266,6 +2290,8 @@ struct ActiveBlock {
     /// verifier holds the block that the pool gave.
     verify_work_id: Option<WorkId>,
     /// Whether the submission in flight is the pool's block, not one assembled
+    /// Keep the joined bytes charged and private until their tree checks out.
+    hint_check: Option<(WorkId, super::compact::Compact)>,
     /// from the parts. Its failure says nothing about the parts, which then
     /// decide.
     from_pool: bool,
@@ -2367,6 +2393,7 @@ impl ActiveBlock {
             duplicates: 0,
             tiebreak_seed: 0,
         }
+            hint_check: None,
     }
 
     /// Charges `bytes` for a copy of part `index` from a session before
@@ -2523,6 +2550,7 @@ impl ActiveBlock {
 
     /// Start the stall clock after the compact rebuild and any tree push
     /// interval. The reconstruction deadline still runs from admission.
+        self.hint_check = None;
     fn parts_expected_at(&self) -> Instant {
         let rebuild = self
             .meta
@@ -3009,7 +3037,11 @@ impl BlockTable {
             .map(|block| {
                 // Widening usize to u64 is lossless on supported targets.
                 let pieces = block.pieces.as_ref().map_or(0, |pieces| pieces.len());
-                let meta = (block.meta.estimated_bytes() + pieces) as u64;
+                let checking = block
+                    .hint_check
+                    .as_ref()
+                    .map_or(0, |(_, compact)| compact.0.len());
+                let meta = (block.meta.estimated_bytes() + pieces + checking) as u64;
                 let local = if block.as_proposer {
                     block.meta.coding.encoded_bytes()
                 } else {
@@ -3356,6 +3388,24 @@ impl BlockTable {
                     && !self
                         .blocks
                         .values()
+            BlockInput::HintsChecked {
+                block_id,
+                work_id,
+                valid,
+                peer_states,
+            } => {
+                let Some(block) = self.blocks.get_mut(&block_id) else {
+                    return;
+                };
+                if block.hint_check.as_ref().map(|(id, _)| *id) != Some(work_id) {
+                    return;
+                }
+                let checked = block.hint_check.take().map(|(_, compact)| compact);
+                if valid {
+                    block.meta.compact = checked;
+                }
+                self.finish_hints(now, block_id, &peer_states, step);
+            }
                         .any(|b| b.phase == BlockPhase::Collecting && !b.defers_pulls(now))
                 {
                     return;
@@ -5230,7 +5280,8 @@ impl BlockTable {
         // knows which parts to pull. The first tick past the rebuild's time
         // pulls them even if a hint is lost or the worker stalls.
         let looking = block.compact_work.is_some() && block.rebuild_lacks.is_none();
-        let defer = (looking || block.pieces.is_some()) && now < block.parts_expected_at();
+        let defer = (looking || block.pieces.is_some() || block.hint_check.is_some())
+            && now < block.parts_expected_at();
         // The gaps of the pieces that were looked up need no more waiting.
         let early = defer
             .then(|| block.early_lacks.get(&stripe))
@@ -5449,8 +5500,34 @@ impl BlockTable {
         if !complete {
             return;
         }
-        let pieces = block.pieces.take();
-        block.meta.compact = pieces.and_then(|pieces| pieces.join(&coding));
+        if let Some(compact) = block.pieces.take().and_then(|pieces| pieces.join(&coding)) {
+            let work_id = alloc_work_id(&mut self.next_work_id);
+            block.hint_check = Some((work_id, compact.clone()));
+            step.outputs.push(BlockOutput::CheckHints {
+                block_id,
+                work_id,
+                coding,
+                part_root: block.meta.part_root,
+                compact,
+            });
+        } else {
+            self.finish_hints(now, block_id, peer_states, step);
+        }
+    }
+
+    fn finish_hints(
+        &mut self,
+        now: Instant,
+        block_id: block::Hash,
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        let coding = block.meta.coding;
+        let collecting = block.phase == BlockPhase::Collecting;
+        let mode = self.config.hint_mode;
         // The proposer's hints may contradict each other. The parts still
         // decide, and the pieces go no further.
         if block.meta.compact.is_none() {
@@ -5483,7 +5560,9 @@ impl BlockTable {
             return;
         };
         let looking = block.compact_work.is_some() && block.rebuild_lacks.is_none();
-        if block.phase != BlockPhase::Collecting || !(looking || block.pieces.is_some()) {
+        if block.phase != BlockPhase::Collecting
+            || !(looking || block.pieces.is_some() || block.hint_check.is_some())
+        {
             return;
         }
         let mut stripes = Vec::new();
@@ -5495,7 +5574,7 @@ impl BlockTable {
                 stripes.push(stripe);
             }
         }
-        if block.pieces.is_some() {
+        if block.pieces.is_some() || block.hint_check.is_some() {
             block.piece_hits.push(hits);
         }
         stripes.sort_unstable();

@@ -496,4 +496,4 @@ unwrap_in_result = "warn"
 result_large_err = "allow"
 
 [patch.crates-io]
-zpq-blake2-160 = { path = "../bonsai.scale12" }
+zpq-blake2-160 = { path = "../bonsai.flow256" }

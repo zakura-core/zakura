@@ -2933,6 +2933,35 @@ fn mem5_a_block_past_its_verification_deadline_keeps_its_slot_until_its_verdict(
     table.assert_invariants();
 }
 
+#[test]
+fn source_stream_uses_body_positions_and_skips_parity_and_duplicates() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let block_id = block::Hash([0x77; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x58; 256], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 2);
+    admit(&mut table, now, block_id, coding, encoded.part_root);
+    let source = &encoded.parts[coding.n as usize];
+    let parity = &encoded.parts[coding.k as usize];
+    let mut receive =
+        |part| insert(&mut table, now, block_id, part, node_id(2), PartAuth::Push).stream_source;
+    let first = receive(source);
+    if super::compact::private_switch("WAVE_STREAM_VERIFY")
+        && super::compact::private_switch("WAVE_STREAM_PARTS")
+    {
+        let (id, ordinal, payload) = first.unwrap();
+        assert_eq!(id, block_id);
+        assert_eq!(ordinal, coding.k as usize);
+        assert!(std::sync::Arc::ptr_eq(&payload, &source.payload_arc()));
+    } else {
+        assert!(first.is_none());
+    }
+    assert!(receive(source).is_none());
+    assert!(receive(parity).is_none());
+    table.assert_invariants();
+}
+
 /// The parts a stripe job regenerates stay in the table, so the retained
 /// bytes, and the `Propagation` lease sized from them, count them.
 #[test]
@@ -9252,6 +9281,441 @@ fn compact_pull_wait_ends_on_miss_or_timeout() {
             )
         };
         assert_eq!(granted_slots(&step, peer), vec![0]);
+        table.assert_invariants();
+    }
+}
+
+// The last active claim covers parity. An earlier source push may still arrive.
+fn last_part_fixture(
+    now: Instant,
+    id: block::Hash,
+    config: BlockConfig,
+) -> (BlockTable, EncodedBody) {
+    let encoded = encode_body(&Profile::TINY, &[0x5F; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!((coding.k, coding.n, coding.stripes), (4, 6, 1));
+    let mut table = BlockTable::new(config);
+    admit(&mut table, now, id, coding, encoded.part_root);
+    let wan = node_id(40);
+    for (peer, rtt) in [(wan, 120), (node_id(41), 3), (node_id(42), 85)] {
+        observe(&mut table, now, peer, rtt, 10_000_000);
+    }
+    for index in 0..3 {
+        insert(
+            &mut table,
+            now,
+            id,
+            part_at(&encoded, index),
+            node_id(42),
+            PartAuth::Push,
+        );
+    }
+    let requested = announce(&mut table, now, wan, id, vec![4], &[pull_state(wan)]);
+    assert_eq!(granted_slots(&requested, wan), vec![4]);
+    table.assert_invariants();
+    (table, encoded)
+}
+
+#[test]
+fn last_part_races_a_distant_parity_claim_only_once() {
+    let now = Instant::now();
+    let id = block::Hash([0x5F; 32]);
+    let local = node_id(41);
+    let states = [pull_state(local), pull_state(node_id(40))];
+    let enabled = last_part_enabled();
+    for nearby_ms in [0, 25] {
+        for pushed in [false, true] {
+            for local_wins in [false, true] {
+                let (mut table, encoded) = last_part_fixture(now, id, nearby_config(nearby_ms));
+                if pushed {
+                    flag_push(&mut table, now, node_id(42), id, vec![3], false);
+                }
+                let grant = announce(&mut table, now, local, id, vec![3], &states);
+                let expected = if enabled && nearby_ms > 0 {
+                    vec![3]
+                } else {
+                    vec![]
+                };
+                assert_eq!(granted_slots(&grant, local), expected);
+                table.assert_invariants();
+                let repeat = announce(&mut table, now, local, id, vec![3, 5], &states);
+                assert!(granted_slots(&repeat, local).is_empty());
+                if local_wins && expected.is_empty() {
+                    continue;
+                }
+                let (slot, peer) = if local_wins {
+                    (3, local)
+                } else {
+                    (4, node_id(40))
+                };
+                let complete = insert(
+                    &mut table,
+                    now,
+                    id,
+                    part_at(&encoded, slot),
+                    peer,
+                    PartAuth::Want(1),
+                );
+                assert!(complete.events.contains(&BlockEvent::StripeReachedK {
+                    block_id: id,
+                    stripe: 0
+                }));
+                table.assert_invariants();
+            }
+        }
+    }
+}
+
+#[test]
+fn last_part_requires_a_live_nearby_advertiser_with_room() {
+    let now = Instant::now();
+    let id = block::Hash([0x61; 32]);
+    let local = node_id(41);
+    let (mut table, _) = last_part_fixture(now, id, nearby_config(25));
+    observe(&mut table, now, node_id(1), 1, 10_000_000);
+    observe(&mut table, now, node_id(43), 26, 10_000_000);
+    for peer in [node_id(1), node_id(43), node_id(44)] {
+        let step = announce(&mut table, now, peer, id, vec![3], &[pull_state(peer)]);
+        assert!(granted_slots(&step, peer).is_empty());
+    }
+    for state in [
+        pull_window(local, 0),
+        PullPeerState {
+            can_pull: false,
+            ..pull_state(local)
+        },
+        PullPeerState {
+            ahead_bytes: u64::MAX,
+            ..pull_state(local)
+        },
+    ] {
+        let step = announce(&mut table, now, local, id, vec![3], &[state]);
+        assert!(granted_slots(&step, local).is_empty());
+    }
+    table.step(
+        now,
+        BlockInput::SessionEnded {
+            peer: local,
+            session_gen: 1,
+            peer_states: vec![],
+        },
+    );
+    observe(&mut table, now, local, 3, 10_000_000);
+    let live = PullPeerState {
+        session_gen: 2,
+        ..pull_state(local)
+    };
+    let step = table.step(
+        now,
+        BlockInput::PlanPulls {
+            peer: local,
+            block_id: id,
+            stripe: 0,
+            peer_states: vec![live],
+        },
+    );
+    assert!(
+        granted_slots(&step, local).is_empty(),
+        "the previous session advertised this part"
+    );
+    let grant = announce(&mut table, now, local, id, vec![3, 5], &[live]);
+    if last_part_enabled() {
+        assert_eq!(
+            granted_slots(&grant, local),
+            vec![5],
+            "prefer parity when arrival estimates tie"
+        );
+    } else {
+        assert!(granted_slots(&grant, local).is_empty());
+    }
+    table.assert_invariants();
+}
+
+#[test]
+fn last_part_waits_for_proof_and_respects_the_global_proof_limit() {
+    let now = Instant::now();
+    let id = block::Hash([0x62; 32]);
+    let local = node_id(41);
+    for backlog in [false, true] {
+        let mut config = nearby_config(25);
+        config.verify_concurrency = 1;
+        let (mut table, encoded) = last_part_fixture(now, id, config);
+        let bytes = u64::from(encoded.coding.part_bytes);
+        if backlog {
+            let other = block::Hash([0x63; 32]);
+            admit(&mut table, now, other, encoded.coding, encoded.part_root);
+            for slot in 0..4 {
+                table
+                    .charge_part(now, &other, slot, node_id(42), 1, bytes)
+                    .unwrap();
+            }
+        } else {
+            table
+                .charge_part(now, &id, 4, node_id(40), 1, bytes)
+                .unwrap();
+        }
+        let grant = announce(&mut table, now, local, id, vec![3], &[pull_state(local)]);
+        assert!(granted_slots(&grant, local).is_empty());
+        table.assert_invariants();
+    }
+}
+
+#[test]
+fn last_part_keeps_deadlines_when_the_nearby_supplier_fails() {
+    let now = Instant::now();
+    let id = block::Hash([0x64; 32]);
+    let local = node_id(41);
+    let wan = node_id(40);
+    for disconnected in [true, false] {
+        let (mut table, _) = last_part_fixture(now, id, nearby_config(25));
+        let grant = announce(&mut table, now, local, id, vec![3], &[pull_state(local)]);
+        assert_eq!(
+            !granted_slots(&grant, local).is_empty(),
+            last_part_enabled()
+        );
+        if disconnected {
+            table.step(
+                now,
+                BlockInput::SessionEnded {
+                    peer: local,
+                    session_gen: 1,
+                    peer_states: vec![pull_state(wan)],
+                },
+            );
+        } else {
+            release(
+                &mut table,
+                now,
+                local,
+                id,
+                vec![3],
+                ReleaseReason::Failed,
+                &[],
+            );
+        }
+        let late = release(&mut table, now, wan, id, vec![4], ReleaseReason::Late, &[]);
+        assert!(late.events.contains(&BlockEvent::PullLate {
+            peer: wan,
+            block_id: id,
+            stripe: 0,
+            slot: 4
+        }));
+        table.assert_invariants();
+        let fallback = tick(&mut table, now + RECONSTRUCTION_DEADLINE, &[]);
+        assert!(fallback.events.contains(&BlockEvent::FallbackStarted {
+            block_id: id,
+            reason: FallbackReason::Deadline
+        }));
+        table.assert_invariants();
+    }
+}
+
+fn last_part_enabled() -> bool {
+    option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256")
+        && option_env!("ZAKURA_LAST_PART") == Some("1")
+}
+
+/// Model Cold 11 stripe 58. Twelve new sources leave one of 13 parity claims active.
+#[test]
+fn last_part_cold11_stripe_58_with_79_peers() {
+    if option_env!("ZAKURA_PRIVATE_BLOCK_MB") != Some("256") {
+        return;
+    }
+    let now = Instant::now();
+    let id = block::Hash([0x58; 32]);
+    let mut config = BlockConfig::for_profile(Profile::W2);
+    config.nearby_backup_pull_rtt = Duration::from_millis(25);
+    let mut table = BlockTable::new(config);
+    let encoded = encode_body(&Profile::W2, &vec![0x31; 32_039 * 7_990], 32_040).unwrap();
+    let coding = encoded.coding;
+    assert_eq!((coding.k, coding.n, coding.stripes), (64, 86, 62));
+    assert_eq!(coding.split_index(4998), Some((58, 10)));
+    admit(&mut table, now, id, coding, encoded.part_root);
+    let wan = node_id(33);
+    let holder = node_id(71);
+    let local = node_id(18);
+    let states: Vec<_> = (1..=79).map(|n| pull_window(node_id(n), 64)).collect();
+    for (peer, rtt) in [(wan, 120), (holder, 180), (local, 3)] {
+        observe(&mut table, now, peer, rtt, 100_000_000);
+    }
+    let (mut sources, parity) = source_and_parity(&coding, 58);
+    sources.retain(|i| *i != 4998);
+    for &index in &sources[..51] {
+        insert(
+            &mut table,
+            now,
+            id,
+            part_at(&encoded, index),
+            holder,
+            PartAuth::Push,
+        );
+    }
+    let first = announce(&mut table, now, wan, id, parity[..13].to_vec(), &states);
+    assert_eq!(granted_slots(&first, wan).len(), 13);
+    flag_push(&mut table, now, holder, id, vec![4998], false);
+    let offer = announce(&mut table, now, local, id, vec![4998], &states);
+    assert!(granted_slots(&offer, local).is_empty());
+    for &index in &sources[51..] {
+        let part = part_at(&encoded, index);
+        table
+            .charge_part(now, &id, index, holder, 1, part.payload().len() as u64)
+            .unwrap();
+        let step = table.step(
+            now,
+            BlockInput::InsertPart {
+                block_id: id,
+                part: part.clone(),
+                from_peer: holder,
+                session_gen: 1,
+                auth: PartAuth::Push,
+                peer_states: states.clone(),
+            },
+        );
+        let expected = if last_part_enabled() && Some(&index) == sources.last() {
+            vec![(58, 10)]
+        } else {
+            vec![]
+        };
+        assert_eq!(granted_stripe_slots(&step, local), expected);
+        table.assert_invariants();
+    }
+    let (peer, auth) = if last_part_enabled() {
+        (local, PartAuth::Want(1))
+    } else {
+        (holder, PartAuth::Push)
+    };
+    let done = insert(&mut table, now, id, part_at(&encoded, 4998), peer, auth);
+    assert!(done.events.contains(&BlockEvent::StripeReachedK {
+        block_id: id,
+        stripe: 58
+    }));
+    table.assert_invariants();
+}
+
+#[test]
+fn parity_trial_solve_queues_the_requested_relays() {
+    use super::config::HolderPolicy;
+    if block::MAX_BLOCK_BYTES != 256_000_000 {
+        return;
+    }
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    let paths = PeerPaths::new();
+    let config = ProposerConfig {
+        source_first_push: true,
+        direct_copies: false,
+        holder_policy: HolderPolicy::Spread,
+        ..ProposerConfig::new([0x19; 32], node_id(1))
+    };
+    let mut sources = 0;
+    let mut parity = 0;
+    for item in solved_with_config(config, &peers, &paths, 255_991_610) {
+        if let ProposerOutput::QueueSeeds { seeds, .. } = item {
+            for seed in seeds.into_iter().filter(|s| s.relay) {
+                if seed.part.index() % 86 < 64 {
+                    sources += 1;
+                } else {
+                    parity += 1;
+                }
+            }
+        }
+    }
+    let expected = if super::compact::private_switch("WAVE_COLD_MESH") {
+        match std::env::var("WAVE_PARITY_RELAY").as_deref() {
+            Ok("4") => 244,
+            Ok("8") => 488,
+            Ok("4+2") => 246,
+            Ok("8+2") => 490,
+            Ok("10+2") => 612,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    assert_eq!((sources, parity), (3907, expected));
+}
+
+#[path = "peer_replay.rs"]
+mod peer_replay;
+
+#[test]
+fn joint_offers_share_slot_ownership_and_session_credit() {
+    let now = Instant::now();
+    let id = block::Hash([0x18; 32]);
+    let coding = Profile::TINY.derive_coding(200, 2).unwrap();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, id, coding, [0x33; 32]);
+    let a = node_id(10);
+    let b = node_id(11);
+    let peers = [pull_window(a, 1), pull_window(b, 1)];
+    let offers = [
+        (a, &[0_u32, 1][..]),
+        (b, &[0_u32, 1][..]),
+        (a, &[coding.n][..]),
+    ];
+    let step = table.step_offers(now, id, &offers, &peers);
+    let left = granted_slots(&step, a);
+    let right = granted_slots(&step, b);
+    assert_eq!((left.len(), right.len()), (1, 1));
+    assert_ne!(left, right);
+    // Neither supplier can reclaim an occupied slot from a stale snapshot.
+    let duplicate = table.step_offers(now, id, &[(a, &[0, 1]), (b, &[0, 1])], &peers);
+    assert!(granted_slots(&duplicate, a).is_empty() && granted_slots(&duplicate, b).is_empty());
+    // Both sessions accepted their grants and published full windows.
+    let full = [pull_window(a, 0), pull_window(b, 0)];
+    let later = table.step_offers(now, id, &[(a, &[2]), (b, &[2])], &full);
+    assert!(granted_slots(&later, a).is_empty() && granted_slots(&later, b).is_empty());
+    table.assert_invariants();
+}
+
+#[test]
+fn joint_offers_cannot_spend_a_stale_sessions_full_cap_twice() {
+    let now = Instant::now();
+    let id = block::Hash([0x19; 32]);
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    admit(&mut table, now, id, coding, [0x77; 32]);
+    let peer = node_id(10);
+    observe(
+        &mut table,
+        now,
+        peer,
+        100,
+        80 * u64::from(coding.part_bytes),
+    );
+    let stale = [pull_window(peer, 32)];
+    let first = table.step_offers(now, id, &[(peer, &[0, 1, 2]), (peer, &[3, 4, 5])], &stale);
+    assert_eq!(granted_slots(&first, peer).len(), 6);
+    let rest: Vec<u32> = (6..40).collect();
+    let second = table.step_offers(now, id, &[(peer, &rest)], &stale);
+    assert_eq!(granted_slots(&second, peer).len(), 10);
+    table.assert_invariants();
+}
+
+#[test]
+fn replacement_charges_keep_only_the_latest_copy_per_generation() {
+    let encoded = encode_body(&Profile::TINY, &[0x88; 128], 2).unwrap();
+    let now = Instant::now();
+    let id = block::Hash([19; 32]);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, id, encoded.coding, encoded.part_root);
+    let peer = node_id(3);
+    for (gen, bytes, total) in [(1, 12, 12), (1, 8, 8), (2, 10, 18), (1, 13, 23)] {
+        table.charge_part(now, &id, 0, peer, gen, bytes).unwrap();
+        assert_eq!(table.part_buffer_bytes(), total);
+        table.assert_invariants();
+    }
+    for (session_gen, total) in [(1, 10), (1, 10), (2, 0)] {
+        table.step(
+            now,
+            BlockInput::ReleasePartCharge {
+                block_id: id,
+                index: 0,
+                from_peer: peer,
+                session_gen,
+                peer_states: Vec::new(),
+            },
+        );
+        assert_eq!(table.part_buffer_bytes(), total);
         table.assert_invariants();
     }
 }

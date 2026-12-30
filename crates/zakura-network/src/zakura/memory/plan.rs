@@ -2280,29 +2280,62 @@ mod tests {
 
     #[test]
     fn private_scale12_capacity() {
-        if !matches!(MAX_BLOCK_BYTES, 64_000_000 | 128_000_000) {return;}
-        let mut config=zakura_cfg(&Network::Mainnet);
-        let z=&mut config.zakura;
-        z.max_connections=Some(88);
-        z.bpv1.max_sessions=Some(96);
-        z.bpv1.compact_proposals=true;
-        z.bpv1.compact_reuse=true;
-        z.bpv1.part_retention_budget_bytes=GIB;
-        z.memory_budget.mempool_tx_cost_limit=1_280_000_000;
-        z.memory_budget.coding_threads=8;
-        z.memory_budget.read_result_byte_limit=Some(2*GIB);
-        z.memory_budget.state_read_parser_bytes=10*14*MAX_BLOCK_BYTES;
-        z.bpv1.max_concurrent_blocks=4;
-        z.quic.stream_receive_window_bytes=if MAX_BLOCK_BYTES == 64_000_000 { 68 << 20 } else { 128 << 20 };
-        z.quic.send_window_bytes=if MAX_BLOCK_BYTES == 64_000_000 { 88 << 20 } else { 176 << 20 };
+        if !matches!(MAX_BLOCK_BYTES, 64_000_000 | 128_000_000 | 256_000_000) {
+            return;
+        }
+        let mut config = zakura_cfg(&Network::Mainnet);
+        let z = &mut config.zakura;
+        z.max_connections = Some(88);
+        z.bpv1.max_sessions = Some(96);
+        z.bpv1.compact_proposals = true;
+        z.bpv1.compact_reuse = true;
+        z.bpv1.part_retention_budget_bytes = if MAX_BLOCK_BYTES == 256_000_000 {
+            2 * GIB
+        } else {
+            GIB
+        };
+        z.memory_budget.mempool_tx_cost_limit = 1_280_000_000;
+        z.memory_budget.coding_threads = 8;
+        z.memory_budget.read_result_byte_limit = Some(if MAX_BLOCK_BYTES == 256_000_000 {
+            4 * GIB
+        } else {
+            2 * GIB
+        });
+        z.memory_budget.state_read_parser_bytes = 10 * 14 * MAX_BLOCK_BYTES;
+        z.bpv1.max_concurrent_blocks = 4;
+        z.quic.stream_receive_window_bytes = if MAX_BLOCK_BYTES == 64_000_000 {
+            68 << 20
+        } else {
+            128 << 20
+        };
+        z.quic.send_window_bytes = if MAX_BLOCK_BYTES == 64_000_000 {
+            88 << 20
+        } else {
+            176 << 20
+        };
+        if MAX_BLOCK_BYTES == 256_000_000 {
+            z.quic.stream_receive_window_bytes = 256 << 20;
+            z.quic.send_window_bytes = 352 << 20;
+        }
         z.validate_stream_receive_window().unwrap();
         // The two halves of the balanced dial plan have 39 and 40 remote bootstrap peers.
-        for count in [39,40] {
-            config.zakura.bootstrap_peers=(1..=count).map(|seed| {
-                let id=zakura_quic::NodeSecretKey::from_bytes(&[seed; 32]).public();
-                format!("{id}@192.0.2.{seed}:48233")
-            }).collect();
-            let plan = MemoryPlan::size(host_b(if MAX_BLOCK_BYTES == 128_000_000 { 88*GIB } else { 80*GIB }), &config, &Network::Mainnet).unwrap();
+        for count in [39, 40] {
+            config.zakura.bootstrap_peers = (1..=count)
+                .map(|seed| {
+                    let id = zakura_quic::NodeSecretKey::from_bytes(&[seed; 32]).public();
+                    format!("{id}@192.0.2.{seed}:48233")
+                })
+                .collect();
+            let plan = MemoryPlan::size(
+                host_b(match MAX_BLOCK_BYTES {
+                    256_000_000 => 176 * GIB,
+                    128_000_000 => 88 * GIB,
+                    _ => 80 * GIB,
+                }),
+                &config,
+                &Network::Mainnet,
+            )
+            .unwrap();
             eprintln!("{plan}");
             assert!(plan.shortfall.is_none() && plan.planned_full_connections>=79);
         }

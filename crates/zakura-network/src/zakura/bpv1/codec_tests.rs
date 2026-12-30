@@ -393,3 +393,129 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn stripe_coefficients_match_default_decoder() {
+    use super::{stripe_coefficients, STRIPE_TERMS};
+    use reed_solomon_simd::engine::{DefaultEngine, Engine, GF_MODULUS, GF_ORDER};
+    let mut seed = 131u32;
+    for trial in 0..256 {
+        let mut mask = [0u16; GF_ORDER];
+        for (slot, x) in mask[..STRIPE_TERMS].iter_mut().enumerate() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *x = u16::from(match trial {
+                0 => false,
+                1 => true,
+                2..=97 => slot == trial - 2,
+                _ => seed % 3 == 0,
+            });
+        }
+        let mut expected = mask;
+        DefaultEngine::eval_poly(&mut expected, STRIPE_TERMS);
+        stripe_coefficients(&mut mask);
+        for i in 0..STRIPE_TERMS {
+            assert_eq!(
+                mask[i],
+                expected[i] % GF_MODULUS,
+                "mask {trial} position {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn w2_recovery_checks_all_parity_and_the_trimmed_source() {
+    let profile = Profile {
+        max_block_bytes: 4_194_304,
+        ..Profile::W2
+    };
+    // Leave an incomplete 64-byte word at the end of the last source.
+    let mut bytes = body(4_194_304 - 17);
+    for (slot, chunk) in bytes.chunks_mut(65_536).enumerate() {
+        chunk[slot * 293] ^= (1 + slot) as u8;
+    }
+    let block = encode_body(&profile, &bytes, 512).unwrap();
+    let coding = block.coding;
+    let id = block.encoding_id;
+    assert_eq!((coding.k, coding.n, coding.part_bytes), (64, 86, 65_536));
+    let pool = CoderPool::new(1, 1);
+    let check = |held: &[Option<VerifiedPart>]| {
+        decode_and_check_stripe_in_columns(&coding, &id, 0, held, 32, &pool)
+    };
+    for count in (0..=11).chain([22, 1]) {
+        let mut held = held_without(&block, 0, &[]);
+        for i in 0..count {
+            held[(63 + i * 17) % 64] = None;
+            let slot = 64 + (21 + i * 7) % 22;
+            held[slot] = Some(block.parts[slot].clone());
+        }
+        let output = check(&held).unwrap();
+        assert!(output == block.parts, "missing {count}");
+        assert!(output == reference_check(&coding, &id, 0, &held).unwrap());
+        let slot = held.iter().position(Option::is_some).unwrap();
+        held[slot] = None;
+        assert!(matches!(
+            check(&held),
+            Err(CodecError::NotEnoughParts { .. })
+        ));
+    }
+
+    // The first parity slot feeds recovery. The last slot checks surplus parity.
+    for bad_slot in [64, 85] {
+        let mut payloads: Vec<_> = block.parts.iter().map(VerifiedPart::payload_arc).collect();
+        Arc::make_mut(&mut payloads[bad_slot])[65_535] ^= 1;
+        let (_, parts) = build_part_tree(&coding, &id, payloads).unwrap();
+        let mut held: Vec<_> = parts.into_iter().map(Some).collect();
+        held[63] = None;
+        assert!(matches!(check(&held), Err(CodecError::CodewordCheckFailed)));
+    }
+}
+
+#[test]
+#[ignore = "requires a 256 MB build and a receiver's per-stripe arrival masks"]
+fn w2_replay_held_slots() {
+    use std::{env, fs, time::Instant};
+    let masks = fs::read_to_string(env::var("STRIPE_MASKS").unwrap()).unwrap();
+    let block = encode_body(&Profile::W2, &body(255_991_610), 32_040).unwrap();
+    assert_eq!(block.coding.stripes, 62);
+    let mut seen = [false; 62];
+    let mut requests = Vec::new();
+    for line in masks.lines() {
+        let mut fields = line.split_whitespace().map(|v| v.parse::<usize>().unwrap());
+        let stripe = fields.next().unwrap();
+        assert!(!std::mem::replace(&mut seen[stripe], true));
+        let mut held = vec![None; 86];
+        for slot in fields {
+            assert!(held[slot]
+                .replace(block.parts[stripe * 86 + slot].clone())
+                .is_none());
+        }
+        assert_eq!(
+            held.iter().flatten().count(),
+            if stripe == 61 { 3 } else { 64 }
+        );
+        requests.push((stripe, held));
+    }
+    assert!(seen.iter().all(|&v| v));
+    let pool = CoderPool::new(1, 1);
+    for pass in 0..4 {
+        let mut micros = 0;
+        for (stripe, held) in &requests {
+            let start = Instant::now();
+            let output = decode_and_check_stripe(
+                &block.coding,
+                &block.encoding_id,
+                *stripe as u32,
+                held,
+                &pool,
+            )
+            .unwrap();
+            micros += start.elapsed().as_micros();
+            assert!(
+                output == block.parts[stripe * 86..stripe * 86 + 86],
+                "stripe {stripe}"
+            );
+        }
+        eprintln!("pass={pass} stripes=62 check_us={micros}");
+    }
+}

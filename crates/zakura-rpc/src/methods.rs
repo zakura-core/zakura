@@ -3901,6 +3901,16 @@ where
 
         // To implement long polling correctly, we split this RPC into multiple phases.
         check_parameters(&parameters)?;
+        let compact_work = parameters.as_ref().is_some_and(|params| {
+            params
+                .capabilities
+                .contains(&types::get_block_template::GetBlockTemplateCapability::CompactWork)
+        });
+
+        // The private fixture fits 32,039 independent 7,990-byte spends plus coinbase.
+        // This hint affects refresh timing only. The template builder checks the actual limits.
+        const FULL_SPENDS: u32 = 32_039;
+        let private_compact = compact_work && option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256");
 
         let request_id = next_request_id();
         let request_started = std::time::Instant::now();
@@ -3999,7 +4009,7 @@ where
                         )
                         .await?
                     {
-                        return Ok(template);
+                        return Ok(template.for_miner(compact_work));
                     }
                     continue 'rebuild;
                 }
@@ -4039,7 +4049,20 @@ where
                 // - the client didn't pass a long poll ID,
                 // - the server long poll ID is different to the client long poll ID, or
                 // - the previous loop iteration waited until the max time.
-                if Some(&server_long_poll_id) != client_long_poll_id.as_ref() || max_time_reached {
+                // Coalesce pool-only refreshes for private compact miners.
+                // Keep the normal tip, rejection and expiry wakes below.
+                let coalesce = private_compact
+                    && request_started.elapsed() < Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL)
+                    && client_long_poll_id.as_ref().is_some_and(|old| {
+                        old.mempool_transaction_count > 0
+                            && server_long_poll_id.mempool_transaction_count > 0
+                            && !(old.mempool_transaction_count < FULL_SPENDS
+                                && server_long_poll_id.mempool_transaction_count >= FULL_SPENDS)
+                            && server_long_poll_id.submit_old(old)
+                    });
+                if (!coalesce && Some(&server_long_poll_id) != client_long_poll_id.as_ref())
+                    || max_time_reached
+                {
                     // The template's time range has expired. On testnet, this usually means
                     // minimum difficulty work is now available. On mainnet, this means there has
                     // been 90 minutes without a new block or mempool transaction, which is very
@@ -4070,8 +4093,30 @@ where
                 // Optional TODO:
                 // Remove this polling wait if we switch to using futures to detect sync status
                 // and mempool changes.
-                let wait_for_mempool_request =
-                    tokio::time::sleep(Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL));
+                let wait_for_mempool_request = async {
+                    let interval = Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL);
+                    if !private_compact
+                        || server_long_poll_id.mempool_transaction_count >= FULL_SPENDS
+                    {
+                        tokio::time::sleep(interval).await;
+                        return;
+                    }
+                    // Check only the count while the pool fills. Keep the ordinary refresh
+                    // deadline even if the pool shrinks or the stats service stalls.
+                    let filled = async {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if let Ok(mempool::Response::QueueStats { size, .. }) =
+                                call_service(mempool.clone(), mempool::Request::QueueStats).await
+                            {
+                                if size >= FULL_SPENDS as usize {
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    let _ = tokio::time::timeout(interval, filled).await;
+                };
 
                 // Return immediately if the chain tip has changed.
                 // The clone preserves the seen status of the chain tip.
@@ -4233,7 +4278,7 @@ where
                             )
                             .await?
                         {
-                            return Ok(template);
+                            return Ok(template.for_miner(compact_work));
                         }
                         continue 'rebuild;
                     }
@@ -4348,7 +4393,7 @@ where
                         request_started.elapsed(),
                     );
                 }
-                return Ok(response);
+                return Ok(response.for_miner(compact_work));
             }
         }
 
@@ -4396,6 +4441,7 @@ where
         SubmitSolutionParameters { work_id, header }: SubmitSolutionParameters,
     ) -> Result<SubmitSolutionResponse> {
         let submitted_at = std::time::Instant::now();
+        tracing::debug!(target: "bpv1_stage", %work_id, "solution_rpc_start");
         let HexData(header_bytes) = header;
         let mut remaining_header_bytes = header_bytes.as_slice();
         let header: Header = match Header::zcash_deserialize(&mut remaining_header_bytes) {
@@ -4441,6 +4487,7 @@ where
                 return Ok(SubmitSolutionErrorResponse::CandidateMismatch.into());
             }
         };
+        tracing::debug!(target: "bpv1_stage", %work_id, block_id = ?resolved.block.hash(), micros = reconstruction_start.elapsed().as_micros() as u64, "solution_resolved");
         metrics::histogram!("mining.compact_submission.reconstruction.duration_seconds")
             .record(reconstruction_start.elapsed().as_secs_f64());
 

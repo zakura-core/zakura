@@ -16,6 +16,19 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
+pub(crate) fn private_reordering() -> bool {
+    !cfg!(zakura_sim)
+        && option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256")
+        && std::env::var_os("WAVE_QUIC_REORDER").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+/// The private 20-packet send requires the matching reordering settings.
+pub(crate) fn private_gso20() -> bool {
+    private_reordering()
+        && std::env::var_os("WAVE_GSO20").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("WAVE_COLD_GSO").as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
 /// Default initial congestion window in bytes (CTRL-4).
 pub const DEFAULT_INITIAL_WINDOW_BYTES: u64 = 512 * KIB;
 
@@ -57,7 +70,11 @@ pub const SOCKET_DATAGRAM_QUEUE_BYTES: u64 = SOCKET_QUEUE_BYTES as u64;
 pub const DEFAULT_RECEIVE_WINDOW_BYTES: u32 = 32 * MIB as u32;
 
 /// The largest `stream_receive_window_bytes` the QUIC config accepts.
-pub const MAX_STREAM_RECEIVE_WINDOW_BYTES: u64 = 256 * MIB;
+pub const MAX_STREAM_RECEIVE_WINDOW_BYTES: u64 = match option_env!("ZAKURA_PRIVATE_BLOCK_MB") {
+    // Sync needs credit for a complete response and the next congestion window.
+    Some(size) if matches!(size.as_bytes(), b"256") => 512 * MIB,
+    _ => 256 * MIB,
+};
 
 /// Congestion controller choice (CTRL-3).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -363,7 +380,17 @@ impl QuicConfig {
         config.congestion_controller_factory(self.congestion_factory());
 
         if self.ack_frequency {
-            config.ack_frequency_config(Some(AckFrequencyConfig::default()));
+            let mut frequency = AckFrequencyConfig::default();
+            if private_reordering() {
+                // Cold 21 declared nearly half the local seed packets lost
+                // despite receiving over 99% of the UDP bytes. Allow six
+                // full GSO batches to pass before declaring a gap.
+                // Keep a time limit for genuine holes near the end of a send.
+                let packets = if private_gso20() { 128 } else { 64 };
+                config.packet_threshold(packets).time_threshold(1.5);
+                frequency.reordering_threshold(VarInt::from_u32(packets - 1));
+            }
+            config.ack_frequency_config(Some(frequency));
         }
         config
             .enable_segmentation_offload(self.gso && gso)

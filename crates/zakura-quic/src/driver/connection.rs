@@ -209,6 +209,7 @@ struct Exported {
 }
 
 struct ConnTask<S: UdpIo> {
+    gaps: Option<Box<crate::gaps::DriverGaps>>,
     handle: ConnectionHandle,
     conn: quinn_proto::Connection,
     shared: Arc<ConnShared>,
@@ -302,6 +303,8 @@ struct ConnTask<S: UdpIo> {
     more_to_send: bool,
     /// The last deadline that quinn-proto's pacer set ([`PACING_LEAD`]).
     paced_until: Option<Instant>,
+    socket_wait: Option<crate::pacing::SendWait>,
+    socket_deferrals: u64,
     /// A dialer's hello whose padding (DIAL-8) is still undecided.
     hello_pad_pending: bool,
     counters: Counters,
@@ -336,6 +339,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
     let cached_socket = socket.get();
     let credit = shared.clone();
     let mut task = ConnTask {
+        gaps: probe.gaps.driver(),
         handle,
         conn,
         shared,
@@ -381,6 +385,8 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         send_allowance,
         more_to_send: false,
         paced_until: None,
+        socket_wait: None,
+        socket_deferrals: 0,
         hello_pad_pending: false,
         counters: Counters::default(),
         exported: Exported::default(),
@@ -452,7 +458,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         let blocked_io = task
             .blocked
             .as_ref()
-            .filter(|(tx, _)| task.may_send(tx.size))
+            .filter(|(tx, _)| task.socket_wait.is_none() && task.may_send(tx.size))
             .is_some()
             .then(|| {
                 task.refresh_socket();
@@ -501,7 +507,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
             }
             () = &mut timer, if timer_deadline.is_some() => {
                 timer_deadline = None;
-                task.conn.handle_timeout(now());
+                task.handle_timeout();
             }
             Ok(()) = network.changed() => {
                 // SOCK-12: forget the local address so the kernel picks one.
@@ -527,6 +533,9 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
                     break;
                 }
             },
+            _ = async { Some(task.socket_wait.as_mut()?.wait().await) }, if task.socket_wait.is_some() => {
+                task.socket_wait = None;
+            }
             _ = async { blocked_io.as_ref()?.writable().await.ok() }, if blocked_io.is_some() => {}
             // Yield between transmit batches, so a busy connection can't hold
             // the worker thread.
@@ -548,17 +557,38 @@ impl<S: UdpIo> ConnTask<S> {
         }
     }
 
-    fn refund_datagram(&self, bytes: usize) {
-        self.shared
+    fn refund_datagram(&self, bytes: usize) -> usize {
+        let queued = self
+            .shared
             .queued_datagram_bytes
             .fetch_sub(bytes, Ordering::Relaxed);
         self.shared
             .socket_queued_bytes
             .fetch_sub(bytes, Ordering::Relaxed);
+        queued
+    }
+
+    fn handle_timeout(&mut self) {
+        if let Some(gaps) = &mut self.gaps {
+            let before = self.conn.stats().path;
+            let queued = self.shared.queued_datagram_bytes.load(Ordering::Relaxed);
+            self.conn.handle_timeout(now());
+            let after = self.conn.stats().path;
+            gaps.timer(
+                queued,
+                after.lost_packets.saturating_sub(before.lost_packets),
+                after.lost_bytes.saturating_sub(before.lost_bytes),
+            );
+        } else {
+            self.conn.handle_timeout(now());
+        }
     }
 
     fn on_datagram(&mut self, (event, bytes, remote): (ConnectionEvent, usize, SocketAddr)) {
-        self.refund_datagram(bytes);
+        let queued = self.refund_datagram(bytes);
+        if let Some(gaps) = &mut self.gaps {
+            gaps.queue_peak = gaps.queue_peak.max(queued);
+        }
         if let Some(allowance) = &mut self.send_allowance {
             // Neither credit nor proof of return reachability transfers between addresses.
             if remote != self.conn.remote_address() {
@@ -601,6 +631,15 @@ impl<S: UdpIo> ConnTask<S> {
     fn load(&mut self) -> ConnLoad {
         let stats = self.conn.stats();
         let mut load = ConnLoad::new(self.conn.remote_address());
+        if self.socket.pacer.is_some() && stats.udp_tx.bytes >= 65_536 {
+            tracing::debug!(target: "bpv1_stage", remote = %load.remote,
+                tx_bytes = stats.udp_tx.bytes, rx_bytes = stats.udp_rx.bytes,
+                sent = stats.path.sent_packets, lost = stats.path.lost_packets,
+                rtt_us = stats.path.rtt.as_micros() as u64, cwnd = stats.path.cwnd,
+                inflight = self.probe.in_flight(), accepted = self.counters.accepted_send_bytes,
+                acked = self.probe.acked_bytes(), delivered = self.counters.delivered_bytes,
+                deferrals = self.socket_deferrals, "quic_path");
+        }
         load.delivered_bytes = self.counters.delivered_bytes;
         // usize always fits in u64 on supported targets.
         load.queued_send_bytes = self.queued_send_bytes() as u64;
@@ -612,6 +651,18 @@ impl<S: UdpIo> ConnTask<S> {
         load.queued_datagram_bytes =
             self.shared.queued_datagram_bytes.load(Ordering::Relaxed) as u64;
         load.queue_drops = self.shared.queue_drops.load(Ordering::Relaxed);
+        if let Some(gaps) = &self.gaps {
+            if self.socket.pacer.is_some() && stats.udp_tx.bytes.max(stats.udp_rx.bytes) >= 65_536 {
+                gaps.log(
+                    &self.probe.gaps,
+                    &stats,
+                    load.remote,
+                    self.shared.stable_id,
+                    load.queued_datagram_bytes as usize,
+                    load.queue_drops,
+                );
+            }
+        }
         load.remote_open_streams = self.conn.streams().remote_open_streams(Dir::Bi);
         load.receive_window = self.limits.receive_window;
         load.send_window = self.limits.send_window;
@@ -714,7 +765,7 @@ impl<S: UdpIo> ConnTask<S> {
             .is_some_and(|deadline| deadline <= now())
         {
             // A timer can fire late under load; handle it on the clock.
-            self.conn.handle_timeout(now());
+            self.handle_timeout();
         }
         // quinn-proto emits no event when the peer migrates: compare. This
         // runs before transmit, so a close it causes goes out now.
@@ -741,6 +792,15 @@ impl<S: UdpIo> ConnTask<S> {
 
     fn transmit(&mut self) {
         self.more_to_send = false;
+        if self
+            .socket_wait
+            .as_ref()
+            .is_some_and(|wait| now() < wait.at)
+            && !self.conn.is_closed()
+        {
+            return;
+        }
+        self.socket_wait = None;
         self.refresh_socket();
         let Some(io) = self.cached_socket.take() else {
             // A rebind is in progress (SOCK-9): drop what quinn-proto
@@ -798,6 +858,9 @@ impl<S: UdpIo> ConnTask<S> {
             io.max_transmit_segments()
         };
         for _ in 0..MAX_TRANSMITS_PER_WAKEUP {
+            if self.socket_wait.is_some() {
+                return;
+            }
             self.send_buf.clear();
             let timeout = self.conn.poll_timeout();
             let Some(transmit) = self
@@ -827,7 +890,7 @@ impl<S: UdpIo> ConnTask<S> {
                 Err(error) => self.send_failed(&error),
             }
         }
-        self.more_to_send = true;
+        self.more_to_send = self.socket_wait.is_none();
     }
 
     /// Keeps the part of `transmit` a `WouldBlock` left unsent in `blocked`
@@ -868,6 +931,12 @@ impl<S: UdpIo> ConnTask<S> {
     fn count_sent(&mut self, transmit: &Transmit) {
         if let Some(allowance) = &mut self.send_allowance {
             allowance.remaining -= transmit.size;
+        }
+        if let Some(pacer) = &self.socket.pacer {
+            if self.remote_id.is_some() && !self.conn.is_closed() {
+                self.socket_wait = pacer.after_send(now(), transmit.size);
+                self.socket_deferrals += u64::from(self.socket_wait.is_some());
+            }
         }
         self.counters.transmits += 1;
         let datagrams = match transmit.segment_size {
@@ -1781,6 +1850,7 @@ mod tests {
             max_bidi_streams: 16,
         };
         let task = ConnTask {
+            gaps: None,
             handle,
             conn,
             shared,
@@ -1828,6 +1898,8 @@ mod tests {
             send_allowance: None,
             more_to_send: false,
             paced_until: None,
+            socket_wait: None,
+            socket_deferrals: 0,
             hello_pad_pending: false,
             counters: Counters::default(),
             exported: Exported::default(),

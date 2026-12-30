@@ -257,7 +257,11 @@ fn stripe_leaves_with_precomputed(
         None => Ok(pad_hash(enc_id, stripe * width + slot)),
     };
     #[cfg(not(zakura_sim))]
-    if part_len >= PARALLEL_MIN_LEAF_BYTES {
+    // The private trial hashes rebuilt leaves on the stripe worker.
+    // Encoding still hashes all leaves in parallel.
+    if part_len >= PARALLEL_MIN_LEAF_BYTES
+        && (precomputed_leaves.is_empty() || !super::compact::private_switch("WAVE_LEAN_PARTS"))
+    {
         // Cached leaves and padding need no payload hash. Give each
         // parallel job at least a quarter of the tree.
         let cached = precomputed_leaves

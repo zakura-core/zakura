@@ -13,13 +13,13 @@ use super::{
 };
 use crate::mempool::TransactionDependencies;
 
-fn hash(n: u16) -> transaction::Hash {
+fn hash(n: u32) -> transaction::Hash {
     let mut bytes = [0; 32];
-    bytes[..2].copy_from_slice(&n.to_le_bytes());
+    bytes[..4].copy_from_slice(&n.to_le_bytes());
     transaction::Hash(bytes)
 }
 
-fn id(n: u16) -> UnminedTxId {
+fn id(n: u32) -> UnminedTxId {
     UnminedTxId::Legacy(hash(n))
 }
 
@@ -94,7 +94,7 @@ fn change_log_numbers_entries_in_order_across_batches() {
 #[test]
 fn change_log_resyncs_a_reader_that_fell_off() {
     let mut log = ChangeLog::default();
-    let total = u16::try_from(CHANGE_LOG_CAPACITY + 2).expect("the capacity fits the test's ids");
+    let total = u32::try_from(CHANGE_LOG_CAPACITY + 2).expect("the capacity fits the test's ids");
     for n in 0..total {
         log.append([Change::Added(id(n))]);
     }
@@ -111,7 +111,7 @@ fn change_log_resyncs_a_reader_that_fell_off() {
 #[test]
 fn change_log_reads_start_at_the_cursor_after_eviction() {
     let mut log = ChangeLog::default();
-    let total = u16::try_from(CHANGE_LOG_CAPACITY + 100).expect("the capacity fits the test's ids");
+    let total = u32::try_from(CHANGE_LOG_CAPACITY + 100).expect("the capacity fits the test's ids");
     for n in 0..total {
         log.append([Change::Added(id(n))]);
     }
@@ -358,7 +358,7 @@ fn a_snapshot_says_whether_the_pool_is_on() {
 /// The outpoint `n` names.
 fn outpoint(n: u16) -> zakura_chain::transparent::OutPoint {
     zakura_chain::transparent::OutPoint {
-        hash: hash(n),
+        hash: hash(n.into()),
         index: 0,
     }
 }

@@ -88,6 +88,9 @@ impl StreamConformance for Bpv1Conformance {
             message_type::BLOCK_DONE => Bpv1Message::BlockDone {
                 block_id: block_for_exchange(exchange),
             },
+            message_type::NO_PUSH => Bpv1Message::NoPush {
+                block_id: block_for_exchange(exchange),
+            },
             message_type::PART => Bpv1Message::Part {
                 block_id: block_for_exchange(exchange),
                 index: 0,
@@ -117,7 +120,8 @@ impl StreamConformance for Bpv1Conformance {
             Bpv1Message::Part { block_id, .. }
             | Bpv1Message::Have { block_id, .. }
             | Bpv1Message::StripeDone { block_id, .. }
-            | Bpv1Message::BlockDone { block_id } => exchange_of_block(block_id),
+            | Bpv1Message::BlockDone { block_id }
+            | Bpv1Message::NoPush { block_id } => exchange_of_block(block_id),
             Bpv1Message::HeaderMeta { .. } => 0,
         }
     }

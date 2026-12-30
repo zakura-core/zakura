@@ -429,12 +429,17 @@ async fn read_workers_are_shared_with_owned_ranges_after_caller_drop() {
     let mut range_reader = read.clone();
     let range_read = range_reader.read_owned_block_range(Height(0), 1, u32::MAX, (), |_| false);
     tokio::pin!(range_read);
-    assert!(
-        timeout(Duration::from_millis(100), &mut range_read)
-            .await
-            .is_err(),
-        "owned range reads must wait for the shared worker slot"
-    );
+    let isolated = option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256");
+    let early = timeout(
+        if isolated {
+            limit
+        } else {
+            Duration::from_millis(100)
+        },
+        &mut range_read,
+    )
+    .await;
+    assert_eq!(early.is_ok(), isolated, "range worker isolation");
     assert!(active.load(Ordering::SeqCst));
     assert_eq!(workers.slots.available_permits(), 0);
 
@@ -444,11 +449,12 @@ async fn read_workers_are_shared_with_owned_ranges_after_caller_drop() {
         panic!("the admitted read returns the stored genesis block")
     };
     assert_eq!(block.hash(), genesis.hash());
-    let (blocks, ()) = timeout(limit, range_read)
-        .await
-        .unwrap()
-        .unwrap()
-        .into_parts();
+    let (blocks, ()) = match early {
+        Ok(result) => result,
+        Err(_) => timeout(limit, range_read).await.unwrap(),
+    }
+    .unwrap()
+    .into_parts();
     assert_eq!(
         blocks,
         vec![(Height(0), genesis.zcash_serialize_to_vec().unwrap())]
@@ -5269,4 +5275,69 @@ async fn reconsidered_block_answers_waiting_utxo_requests() {
         .expect("the request does not panic")
         .expect("the request succeeds");
     assert_eq!(response, Response::Utxo(output));
+}
+
+/// A read whose caller stopped polling it must not keep the slot that its turn grants.
+///
+/// The block-sync driver queues one read per input of a waiting block, then awaits a read of
+/// its own without polling them. A slot granted to a future that nobody polls stops every
+/// other read until the caller polls it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpolled_read_does_not_keep_a_slot() {
+    use crate::request::{ReadWorkerPool, TimedSpan};
+    use zakura_chain::diagnostic::CodeTimer;
+
+    for slots in [1_u32, 2, 64] {
+        let workers = ReadWorkerPool::new(slots as usize);
+        let read = || {
+            TimedSpan::new(CodeTimer::start_desc("read"), tracing::Span::none())
+                .spawn_blocking(workers.clone(), || Ok(()))
+        };
+        let busy = workers
+            .slots
+            .clone()
+            .acquire_many_owned(slots)
+            .await
+            .unwrap();
+        let mut unpolled = Vec::new();
+        for _ in 0..slots {
+            let mut earlier = read();
+            assert!(futures::poll!(&mut earlier).is_pending());
+            unpolled.push(earlier);
+        }
+        let mut polled = read();
+        assert!(futures::poll!(&mut polled).is_pending());
+        drop(busy);
+        timeout(Duration::from_secs(2), polled)
+            .await
+            .expect("a later read must make progress while earlier callers poll nothing")
+            .unwrap();
+        for earlier in unpolled {
+            earlier.await.unwrap();
+        }
+
+        // A caller that leaves while it waits gives up its turn.
+        let busy = workers
+            .slots
+            .clone()
+            .acquire_many_owned(slots)
+            .await
+            .unwrap();
+        let mut cancelled = read();
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        drop(busy);
+        timeout(Duration::from_secs(2), read())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(
+            Duration::from_secs(2),
+            workers.slots.clone().acquire_many_owned(slots),
+        )
+        .await
+        .expect("cancellation must release all read slots")
+        .map(drop)
+        .unwrap();
+    }
 }

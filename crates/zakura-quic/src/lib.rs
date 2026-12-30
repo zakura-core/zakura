@@ -49,7 +49,9 @@ mod cubic;
 mod driver;
 mod endpoint;
 mod error;
+mod gaps;
 mod inputs;
+mod pacing;
 #[cfg(zakura_sim)]
 mod probe;
 #[cfg(any(test, zakura_sim))]
@@ -73,6 +75,7 @@ pub use error::{
     BindError, ClosedStream, ConnectError, ReadError, ReadExactError, ReadToEndError, WriteError,
 };
 pub use inputs::{CidGeneratorFactory, EndpointInputs, InitialCidProvider};
+pub use pacing::PrivateSeedPacing;
 #[cfg(zakura_sim)]
 pub use probe::{LoadProbe, SlotProbe};
 pub use socket::{BoundSocket, RecvMeta, SocketBuffers, SocketFactory, UdpIo};

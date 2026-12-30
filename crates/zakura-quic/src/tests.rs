@@ -4636,3 +4636,89 @@ async fn path_estimates_track_shaped_link_rtt_and_rates() {
     .await
     .expect("shaped-link path estimate test finished within timeout");
 }
+
+/// Exercise transport backpressure with many readers of one private body.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 12)]
+#[ignore = "transfers 16 GB over loopback"]
+async fn private_slow_block_readers() {
+    use bytes::Bytes;
+    let config = QuicConfig {
+        unsent_low_watermark_bytes: Some(2 << 20),
+        send_window_bytes: 352 << 20,
+        initial_window_bytes: Some(2 << 20),
+        // Leave two MiB at each synthetic reader so the writer has to wait.
+        stream_receive_window_bytes: 2 << 20,
+        ..test_config()
+    };
+    let rss = || {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("VmRSS:"))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let mut pairs = Vec::new();
+    for _ in 0..64 {
+        pairs.push(held_pair_with(&config, 2).await);
+    }
+    let body = Bytes::from(vec![7; 255_993_267]);
+    let base = rss();
+    let mut peak = base;
+    let mut tasks = tokio::task::JoinSet::new();
+    let start = tokio::time::Instant::now();
+    for (server, client, conn, inbound) in pairs {
+        let mut data = body.clone();
+        tasks.spawn(async move {
+            let endpoints = (server, client);
+            let writer = async {
+                let (mut stream, _recv) = conn.open_bi().await.unwrap();
+                while !data.is_empty() {
+                    let part = data.split_to(data.len().min(128 * 1024));
+                    tokio::time::timeout(Duration::from_secs(10), stream.write_chunk(part))
+                        .await
+                        .expect("write made no progress")
+                        .unwrap();
+                }
+                stream.flush().await.unwrap();
+                stream.finish().unwrap();
+            };
+            let reader = async {
+                let (_send, mut stream) = inbound.accept_bi().await.unwrap();
+                let mut buf = vec![0; 128 * 1024];
+                let mut read = 0;
+                while read < 255_993_267 {
+                    let n = (255_993_267 - read).min(buf.len());
+                    stream.read_exact(&mut buf[..n]).await.unwrap();
+                    assert!(buf[..n].iter().all(|b| *b == 7));
+                    read += n;
+                    tokio::time::sleep_until(
+                        start + Duration::from_secs_f64(read as f64 / 4194304.0),
+                    )
+                    .await;
+                }
+            };
+            tokio::join!(writer, reader);
+            drop(endpoints);
+        });
+    }
+    while !tasks.is_empty() {
+        tokio::select! {
+            result = tasks.join_next() => result.unwrap().unwrap(),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                peak = peak.max(rss());
+                assert!(start.elapsed() < Duration::from_secs(150));
+            }
+        }
+    }
+    println!(
+        "64 readers, base {base} KiB, peak {peak} KiB, elapsed {:?}",
+        start.elapsed()
+    );
+    assert!(peak - base < 629146);
+}

@@ -423,6 +423,10 @@ impl Reactor {
         self.rankings
     }
 
+    pub(crate) fn ranked_count(&self) -> usize {
+        self.places.len()
+    }
+
     /// `session`'s place in the ranking, from 0.
     pub(crate) fn rank(&self, session: SessionId) -> Option<usize> {
         self.places.get(&session).copied()

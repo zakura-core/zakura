@@ -31,7 +31,7 @@ pub const DEFAULT_BS_INITIAL_INFLIGHT: u32 = 64;
 pub const MAX_BS_INFLIGHT_REQUESTS: u32 = 32_768;
 /// Default total response byte target advertised per range response.
 pub const DEFAULT_BS_MAX_RESPONSE_BYTES: u32 = match block::MAX_BLOCK_BYTES {
-    64_000_000 | 128_000_000 => block::MAX_BLOCK_BYTES as u32,
+    64_000_000 | 128_000_000 | 256_000_000 => block::MAX_BLOCK_BYTES as u32,
     _ => 32 * 1024 * 1024,
 };
 /// Worst-case serialized bytes reserved per requested block body.
@@ -86,7 +86,17 @@ pub const MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES: usize =
 ///
 /// 512 MiB is about 1.5x the 354 MiB decoded-window peak measured while
 /// syncing the Mainnet sandblasting range.
-pub const BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES: u64 = 512 * 1024 * 1024;
+/// Private profiles must also fund one maximal block after the last checkpoint.
+/// Otherwise the commit window never reaches the next height.
+pub const BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES: u64 = {
+    const BASE: u64 = 512 * 1024 * 1024;
+    const ONE_BLOCK: u64 = crate::zakura::memory::draft::ADMISSION_CHARGE_PER_MAX_BLOCK;
+    if ONE_BLOCK > BASE {
+        ONE_BLOCK
+    } else {
+        BASE
+    }
+};
 /// The byte size of one full worst-case checkpoint range held in flight.
 ///
 /// The checkpoint verifier resolves a block's commit only once the entire
@@ -663,7 +673,7 @@ impl ZakuraBlockSyncConfig {
             _ => {
                 return Err(
                     "bbr_max_cwnd_bytes and floor_bypass_slots must keep the block-sync \
-                     receive share within QUIC's 256 MiB stream receive window",
+                     receive share within the configured QUIC stream receive limit",
                 )
             }
         }

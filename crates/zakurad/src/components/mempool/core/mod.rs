@@ -228,7 +228,58 @@ pub(crate) fn start(
 }
 
 /// The state's tip changes, as the core's chain feed.
-struct TipFeed(ChainTipChange);
+struct TipFeed(
+    ChainTipChange,
+    ReadState,
+    Option<(block::Hash, ConnectedBlock)>,
+);
+
+impl TipFeed {
+    async fn replacement(&mut self, tip: port::ChainTip) -> Option<ChainEvent> {
+        use tower::ServiceExt;
+        use zakura_state::{ReadRequest, ReadResponse};
+        let (parent, disconnected) = self.2.take()?;
+        let depth = tip.height.0.checked_sub(disconnected.height.0)?;
+        if depth > 1 {
+            return None;
+        }
+        let mut hash = tip.hash;
+        let mut connected = Vec::new();
+        for h in (disconnected.height.0..=tip.height.0).rev() {
+            let height = Height(h);
+            if self.0.rules_change_after(height) {
+                return None;
+            }
+            let ReadResponse::Block(Some(block)) = self
+                .1
+                .clone()
+                .oneshot(ReadRequest::Block(hash.into()))
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            if block.hash() != hash || block.coinbase_height() != Some(height) {
+                return None;
+            }
+            connected.push(ConnectedBlock {
+                hash,
+                height,
+                transaction_hashes: block.transaction_hashes(),
+                transactions: block.transactions().collect(),
+            });
+            hash = block.view().header().previous_block_hash;
+        }
+        if hash != parent || self.0.latest_chain_tip().best_tip_hash() != Some(tip.hash) {
+            return None;
+        }
+        connected.reverse();
+        Some(ChainEvent::Reorg {
+            disconnected,
+            connected,
+        })
+    }
+}
 
 impl ChainFeed for TipFeed {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<ChainEvent>> + Send + '_>> {
@@ -236,14 +287,23 @@ impl ChainFeed for TipFeed {
             // Waiting on a watch loses nothing when it is dropped.
             let action = self.0.wait_for_tip_change().await.ok()?;
             Some(match action {
-                TipAction::Grow { block } => ChainEvent::Grow(ConnectedBlock {
-                    hash: block.hash,
-                    height: block.height,
-                    transactions: block.transactions,
-                    transaction_hashes: block.transaction_hashes,
-                }),
+                TipAction::Grow { block } => {
+                    let connected = ConnectedBlock {
+                        hash: block.hash,
+                        height: block.height,
+                        transactions: block.transactions,
+                        transaction_hashes: block.transaction_hashes,
+                    };
+                    if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+                        self.2 = Some((block.previous_block_hash, connected.clone()));
+                    }
+                    ChainEvent::Grow(connected)
+                }
                 TipAction::Reset { height, hash } => {
-                    ChainEvent::Reset(port::ChainTip { hash, height })
+                    let tip = port::ChainTip { height, hash };
+                    self.replacement(tip)
+                        .await
+                        .unwrap_or(ChainEvent::Reset(tip))
                 }
             })
         })
@@ -297,7 +357,11 @@ pub(crate) fn assemble(
         &core_config(config),
         // A clone starts behind the tip, so its first action is a reset
         // that names it.
-        Box::new(TipFeed(chain_tip_change.clone())),
+        Box::new(TipFeed(
+            chain_tip_change.clone(),
+            adapter_read_state.clone(),
+            None,
+        )),
         verifier,
         inbox,
         active,

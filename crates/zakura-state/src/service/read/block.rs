@@ -484,6 +484,16 @@ const MIN_PARALLEL_PARENT_INPUT_READS: usize = 8;
 /// answer them. One lookup takes about a microsecond, so fewer do not repay waking the workers.
 const MIN_PARALLEL_CHAIN_INPUT_READS: usize = 512;
 
+/// Four streaming batches can already run concurrently. Keep their in-memory
+/// scans on the state reader so each batch does not wake the global pool.
+fn parallel_chain_reads(count: usize) -> bool {
+    const STREAM_BATCH_LIMIT: usize = 1024;
+    let inline = block::MAX_BLOCK_BYTES == 256_000_000
+        && count <= STREAM_BATCH_LIMIT
+        && std::env::var_os("WAVE_CHAIN_INLINE").as_deref() == Some(std::ffi::OsStr::new("1"));
+    count >= MIN_PARALLEL_CHAIN_INPUT_READS && !inline
+}
+
 /// The smallest number of parent inputs read from the database on [`PARENT_INPUT_READ_POOL`].
 ///
 /// Measured on cold-cache Mainnet replays: from 128 inputs the deeper I/O queue made blocks 2-7%
@@ -594,7 +604,7 @@ fn read_parent_inputs(
         }
         read(index, in_chain(outpoint))
     };
-    let mut reads: Vec<ParentInputRead> = if outpoints.len() >= MIN_PARALLEL_CHAIN_INPUT_READS {
+    let mut reads: Vec<ParentInputRead> = if parallel_chain_reads(outpoints.len()) {
         outpoints.par_iter().enumerate().map(read_chain).collect()
     } else {
         outpoints.iter().enumerate().map(read_chain).collect()
@@ -875,6 +885,35 @@ mod tests {
             Height(1),
             1,
         )
+    }
+
+    #[test]
+    fn stream_batch_scan_keeps_the_first_missing_input_and_limits_parallelism() {
+        let inline = block::MAX_BLOCK_BYTES == 256_000_000
+            && std::env::var_os("WAVE_CHAIN_INLINE").as_deref() == Some(std::ffi::OsStr::new("1"));
+        for count in [511, 512, 1024, 1025] {
+            let caller = std::thread::current().id();
+            let inputs = outpoints(count);
+            let parallel = count > 1024 || (count >= 512 && !inline);
+            assert_eq!(parallel_chain_reads(count), parallel);
+            let result = read_parent_inputs(
+                PARENT,
+                &inputs,
+                usize::MAX,
+                |point| {
+                    if !parallel {
+                        assert_eq!(std::thread::current().id(), caller);
+                    }
+                    match point.index {
+                        70 => ChainOutput::Unknown,
+                        122 => ChainOutput::Spent,
+                        _ => ChainOutput::Unspent(utxo(1)),
+                    }
+                },
+                |_| None,
+            );
+            assert!(matches!(result, ParentInputs::Missing(op) if op == inputs[70]));
+        }
     }
 
     /// Both parallel paths return every output, and report the first missing input in order.

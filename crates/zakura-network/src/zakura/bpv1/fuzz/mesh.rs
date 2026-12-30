@@ -1142,6 +1142,7 @@ impl Mesh {
             message_type::PART,
             message_type::HAVE,
             message_type::WANT_END,
+            message_type::NO_PUSH,
         ];
         let message_type = types[usize::from(a >> 2) % types.len()];
         let payload = input.take(usize::from(b % 96)).to_vec();
@@ -1153,7 +1154,10 @@ impl Mesh {
         // `a` bit 7 sends the frame on the other stream.
         let control = matches!(
             message_type,
-            message_type::WANT | message_type::STRIPE_DONE | message_type::BLOCK_DONE
+            message_type::WANT
+                | message_type::STRIPE_DONE
+                | message_type::BLOCK_DONE
+                | message_type::NO_PUSH
         ) != (a & 0x80 != 0);
         self.adversary_send(to, control, frame);
     }
@@ -1726,7 +1730,7 @@ impl Mesh {
                 Job::Compact {
                     work_id,
                     body: compact.body(&coding, &matches, None),
-                    parts: compact.rebuild(&coding, &part_root, matches, false),
+                    parts: compact.rebuild(&coding, &part_root, matches),
                 }
             }
             BlockOutput::StartStripeJob {
@@ -1752,6 +1756,7 @@ impl Mesh {
                 coinbase_bytes,
                 coding,
                 stripe_sources,
+                ..
             } => Job::Verify {
                 work_id,
                 block_id,
@@ -1800,7 +1805,8 @@ impl Mesh {
             // `check_table_output` keeps the claim ledger.
             BlockOutput::ClaimBody { .. }
             | BlockOutput::ExtendBodyClaim { .. }
-            | BlockOutput::ReleaseBodyClaim { .. } => return,
+            | BlockOutput::ReleaseBodyClaim { .. }
+            | BlockOutput::StripeSourcesReady { .. } => return,
             routed => unreachable!("route_block_output keeps {routed:?} off the shell"),
         };
         self.nodes[node].jobs.push(job);

@@ -290,7 +290,7 @@ pub struct Seed {
 pub struct Seeds {
     /// Block consensus hash.
     pub block_id: block::Hash,
-    /// deal-1 and deal-2 seeds, in queue order. They queue at once.
+    /// deal-1 and deal-2 seeds, in queue order.
     pub seeds: Vec<Seed>,
     /// deal-3 direct copies, in release order. They wait until the data
     /// writer is idle ([`PeerInput::DataIdle`]), so they follow the seeds.
@@ -298,6 +298,76 @@ pub struct Seeds {
     /// How long the session keeps both back. Then it sends only what the peer
     /// may still want, and nothing if the peer finished the block.
     pub hold: Duration,
+}
+
+#[derive(Clone, Debug)]
+struct SeedBatch {
+    until: Instant,
+    seeds: Vec<Seed>,
+    copies: Vec<VerifiedPart>,
+}
+
+/// Pace only the eight Singapore–Bangalore seed queues. The split route
+/// sends 18 relay seeds per full stripe over those queues. Check the
+/// actual batch too, so a fallback plan still sends immediately.
+fn crossing_lane(
+    block: &PeerBlockState,
+    peer: NodeId,
+    now: Instant,
+    seeds: &[Seed],
+) -> Option<usize> {
+    if !super::compact::private_switch("WAVE_CROSS_PACE")
+        || !super::compact::private_switch("WAVE_STRIPE_ORDER")
+        || !matches!(seeds.len(), 137 | 138)
+    {
+        return None;
+    }
+    let route = super::relay::Route::configured(&block.coding, block.proposer_node, now)?;
+    let lane = route.crossing_lane(peer)?;
+    crossing_plan(lane, seeds).then_some(lane)
+}
+
+fn crossing_plan(lane: usize, seeds: &[Seed]) -> bool {
+    let expected = (0..61).flat_map(|stripe| {
+        (0..18).filter_map(move |rank| {
+            ((stripe * 74 + rank) % 8 == lane).then_some(stripe * 86 + rank)
+        })
+    });
+    seeds.iter().all(|seed| seed.relay)
+        && expected.eq(seeds.iter().map(|seed| seed.part.index() as usize))
+}
+
+/// Two stripes per release keep the local queues busy while the eight
+/// crossing peers share a fixed interval. Absolute deadlines prevent timer drift.
+fn crossing_batches(
+    start: Instant,
+    lane: usize,
+    seeds: Vec<Seed>,
+    fast: bool,
+) -> VecDeque<SeedBatch> {
+    // At 7,800 Mbps, scale the 350 ms interval by 6,600 / 7,800.
+    // Round up to 300 ms to keep the crossing traffic spread out.
+    let interval_us = if fast { 300_000 } else { 350_000 };
+    let mut batches: VecDeque<SeedBatch> = VecDeque::with_capacity(31);
+    for seed in seeds {
+        let stripe = seed.part.index() / 86;
+        let first = stripe / 2 * 2;
+        // The roster restricts lane to 0..8.
+        let us = interval_us * (u64::from(first) * 8 + lane as u64) / (61 * 8);
+        let until = start + Duration::from_micros(us);
+        if let Some(last) = batches.back_mut() {
+            if last.until == until {
+                last.seeds.push(seed);
+                continue;
+            }
+        }
+        batches.push_back(SeedBatch {
+            until,
+            seeds: vec![seed],
+            copies: Vec::new(),
+        });
+    }
+    batches
 }
 
 /// Inbound `Want` decoded on the control stream (server role).
@@ -402,6 +472,13 @@ pub enum PeerInput {
         /// to every peer but the proposer (decision-24, bpv1-71).
         push: bool,
     },
+    /// Ordinary announcements share one batch across sessions.
+    SharedReady {
+        /// Block consensus hash.
+        block_id: block::Hash,
+        /// Verified part indices in insertion order.
+        indices: std::sync::Arc<[u32]>,
+    },
     /// Inbound `Have` decoded on the data stream.
     RecvHave(RecvHave),
     /// `BlockTable` granted a pull plan for this peer.
@@ -430,6 +507,11 @@ pub enum PeerInput {
         /// Block consensus hash.
         block_id: block::Hash,
     },
+    /// The local pool holds every transaction of `block_id`.
+    LocalNoPush {
+        /// Block consensus hash.
+        block_id: block::Hash,
+    },
     /// Inbound `StripeDone` on the control stream.
     RecvStripeDone {
         /// Block consensus hash.
@@ -439,6 +521,11 @@ pub enum PeerInput {
     },
     /// Inbound `BlockDone` on the control stream.
     RecvBlockDone {
+        /// Block consensus hash.
+        block_id: block::Hash,
+    },
+    /// Inbound `NoPush` on the control stream.
+    RecvNoPush {
         /// Block consensus hash.
         block_id: block::Hash,
     },
@@ -728,7 +815,7 @@ pub enum PeerEvent {
         /// Their payload bytes.
         bytes: u64,
     },
-    /// The hold on the proposer's seeds of a compact block ended.
+    /// The session released or cancelled a held seed batch.
     HeldSeedsEnded {
         /// Block consensus hash.
         block_id: block::Hash,
@@ -823,6 +910,8 @@ struct PeerBlockState {
     /// stays set after its part arrives, so it also counts toward the
     /// per-stripe bound (bpv1-69).
     peer_flagged: BitSet,
+    /// Check one-index push flags against their own stripe.
+    fast_flags: bool,
     /// The proposer's relay flags on this connection: this node's pushed
     /// seeds (decision-24).
     peer_relayed: BitSet,
@@ -837,8 +926,8 @@ struct PeerBlockState {
     /// As the proposer: direct copies waiting for an idle data writer, in
     /// release order (decision-19).
     copies: VecDeque<VerifiedPart>,
-    /// As the proposer: seeds and copies that wait until this time.
-    held_seeds: Option<(Instant, Vec<Seed>, Vec<VerifiedPart>)>,
+    /// The proposer's pending batches in release order.
+    held_seeds: VecDeque<SeedBatch>,
     /// This session wrote the block's `HeaderMeta`. A repeated
     /// `BlockAdmitted` never writes it twice (bpv1-4).
     meta_sent: bool,
@@ -850,9 +939,14 @@ struct PeerBlockState {
     recv_record: BitSet,
     peer_have: BitSet,
     local_have_sent: BitSet,
+    /// This session's copy of verified availability for the private replay.
+    /// Pending pulls and unverified copies never set these bits.
+    local_ready: Option<BitSet>,
     peer_stripe_done: BitSet,
     local_stripe_done_sent: BitSet,
     peer_block_done: bool,
+    /// The peer sent `NoPush`: it gets nothing that it does not ask for.
+    peer_no_push: bool,
     local_block_done_sent: bool,
     /// Indices waiting for the next plain `Have`.
     pending_have: Vec<u32>,
@@ -879,20 +973,24 @@ impl PeerBlockState {
             proposer_node,
             as_proposer,
             peer_flagged: BitSet::with_bits(total),
+            fast_flags: super::compact::private_switch("WAVE_FAST_FLAGS"),
             peer_relayed: BitSet::with_bits(total),
             flags_lost: false,
             local_flagged: BitSet::with_bits(total),
             copies: VecDeque::new(),
-            held_seeds: None,
+            held_seeds: VecDeque::new(),
             meta_sent: false,
             meta_received: false,
             send_mark: BitSet::with_bits(total),
             recv_record: BitSet::with_bits(total),
             peer_have: BitSet::with_bits(total),
             local_have_sent: BitSet::with_bits(total),
+            local_ready: super::compact::private_switch("WAVE_PEER_PREPARE")
+                .then(|| BitSet::with_bits(total)),
             peer_stripe_done: BitSet::with_bits(stripes),
             local_stripe_done_sent: BitSet::with_bits(stripes),
             peer_block_done: false,
+            peer_no_push: false,
             local_block_done_sent: false,
             pending_have: Vec::new(),
             pending_have_since: None,
@@ -910,6 +1008,12 @@ impl PeerBlockState {
             self.meta_sent = true;
             step.outputs.push(PeerOutput::SendHeaderMeta(header_meta));
         }
+    }
+
+    /// Whether the peer takes no more parts, `Have`s, or metadata of the block
+    /// that it does not ask for.
+    fn push_ended(&self) -> bool {
+        self.peer_block_done || self.peer_no_push
     }
 
     /// Set bits of `set` in `stripe`.
@@ -955,7 +1059,7 @@ impl PeerBlockState {
         if to_proposer {
             !self.recv_record.get(i) && !self.local_have_sent.get(i)
         } else {
-            !self.peer_block_done && self.peer_may_want(index, true)
+            !self.push_ended() && self.peer_may_want(index, true)
         }
     }
 
@@ -1143,6 +1247,7 @@ struct EarlyDataEntry {
 #[derive(Clone, Debug)]
 enum EarlyControlKind {
     StripeDone(u32),
+    NoPush,
     BlockDone,
 }
 
@@ -1419,8 +1524,8 @@ impl PeerState {
                 }
                 _ => {}
             }
-            if let Some((until, ..)) = b.held_seeds {
-                consider(until);
+            if let Some(batch) = b.held_seeds.front() {
+                consider(batch.until);
             }
         }
         for w in self.wants_out.values() {
@@ -1468,11 +1573,16 @@ impl PeerState {
             PeerInput::PartRefused { token, reason } => {
                 self.handle_part_refused(token, reason, &mut step);
             }
+            PeerInput::SharedReady { block_id, indices } => {
+                self.mark_ready(block_id, &indices);
+                self.handle_ready(now, block_id, &indices, &mut step);
+            }
             PeerInput::Ready {
                 block_id,
                 indices,
                 push,
             } => {
+                self.mark_ready(block_id, &indices);
                 // decision-32: the proposer gets a plain `Have` for a pushed seed too.
                 let to_proposer = self
                     .blocks
@@ -1481,7 +1591,7 @@ impl PeerState {
                 if push && !to_proposer {
                     self.push_seeds(block_id, indices, &mut step);
                 } else {
-                    self.handle_ready(now, block_id, indices, &mut step);
+                    self.handle_ready(now, block_id, &indices, &mut step);
                 }
             }
             PeerInput::RecvHave(have) => self.handle_recv_have(now, have, &mut step),
@@ -1505,8 +1615,14 @@ impl PeerState {
             PeerInput::RecvStripeDone { block_id, stripe } => {
                 self.handle_recv_stripe_done(block_id, stripe, &mut step);
             }
+            PeerInput::LocalNoPush { block_id } => {
+                self.handle_local_no_push(block_id, &mut step);
+            }
             PeerInput::RecvBlockDone { block_id } => {
                 self.handle_recv_block_done(block_id, &mut step);
+            }
+            PeerInput::RecvNoPush { block_id } => {
+                self.handle_recv_no_push(block_id, &mut step);
             }
             PeerInput::Retire(retire) => self.handle_retire(retire, &mut step),
             PeerInput::TopRaised { heights } => {
@@ -1632,7 +1748,7 @@ impl PeerState {
             .or_insert_with(|| PeerBlockState::new(coding, proposer_node, as_proposer));
         // decision-26: the first admission fixes the pacing; a repeat changes
         // nothing. The proposer's `Have`s are unpaced (decision-32).
-        if first && self.remote_node != proposer_node {
+        if first && !as_proposer && self.remote_node != proposer_node {
             state.have_held_until = have_held_until;
             state.have_delayed = have_held_until.is_some();
         }
@@ -1646,7 +1762,13 @@ impl PeerState {
         // because a peer's later session never received this copy.
         if !state.meta_received && !state.meta_sent {
             state.held_meta = Some(header_meta);
-            if state.have_held_until.is_none() {
+            // The proposer sends metadata on every session. Keep our copy for
+            // a request that crosses its announcement in the cold experiment.
+            let defer_echo = !as_proposer
+                && self.remote_node == proposer_node
+                && super::proposer::cold_mesh(&coding)
+                && super::compact::private_switch("WAVE_DEFER_ECHO");
+            if !defer_echo && state.have_held_until.is_none() {
                 state.send_held_meta(step);
             }
         }
@@ -1920,11 +2042,24 @@ impl PeerState {
         step
     }
 
+    fn mark_ready(&mut self, block_id: block::Hash, indices: &[u32]) {
+        if let Some(ready) = self
+            .blocks
+            .get_mut(&block_id)
+            .and_then(|b| b.local_ready.as_mut())
+        {
+            for &i in indices {
+                // A wire index fits usize on supported targets.
+                ready.set(i as usize);
+            }
+        }
+    }
+
     fn handle_ready(
         &mut self,
         now: Instant,
         block_id: block::Hash,
-        indices: Vec<u32>,
+        indices: &[u32],
         step: &mut PeerStep,
     ) {
         let Some(block) = self.blocks.get_mut(&block_id) else {
@@ -1940,11 +2075,11 @@ impl PeerState {
         // `HAVE_FLUSH_INTERVAL`). The proposer holds every part, so it never
         // asks for one, and its `BlockDone` drops nothing.
         let to_proposer = self.remote_node == block.proposer_node;
-        if block.peer_block_done && !to_proposer {
+        if block.push_ended() && !to_proposer {
             return;
         }
 
-        for index in indices {
+        for &index in indices {
             if !block.may_announce(index, to_proposer) {
                 continue;
             }
@@ -1972,7 +2107,11 @@ impl PeerState {
             return;
         };
         block.have_held_until = None;
-        block.send_held_meta(step);
+        // A peer that sent `NoPush` holds the metadata. It crosses only ahead
+        // of an answer to a `Want`.
+        if !block.push_ended() {
+            block.send_held_meta(step);
+        }
         let held_count = block.pending_have.len();
         if held_count == 0 {
             return;
@@ -2005,7 +2144,7 @@ impl PeerState {
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
-        if block.peer_block_done || self.remote_node == block.proposer_node || block.as_proposer {
+        if block.push_ended() || self.remote_node == block.proposer_node || block.as_proposer {
             return;
         }
         let bound = block.coding.n.saturating_sub(block.coding.k);
@@ -2127,7 +2266,17 @@ impl PeerState {
             let from_proposer = self.remote_node == block.proposer_node;
             let push_bound = block.push_bound(self.remote_node);
             let relay_bound = block.relay_bound();
-            let over = (0..block.coding.stripes).any(|stripe| {
+            // Each accepted flag and lost-flag replacement already met its
+            // stripe's bound. A single new index can change only one stripe.
+            let stripes = match indices.as_slice() {
+                [index] if block.fast_flags => {
+                    // The range check above establishes a valid stripe.
+                    let stripe = *index / block.coding.n;
+                    stripe..stripe + 1
+                }
+                _ => 0..block.coding.stripes,
+            };
+            let over = stripes.into_iter().any(|stripe| {
                 let added = indices
                     .iter()
                     .filter(|&&idx| block.coding.split_index(idx).map(|(s, _)| s) == Some(stripe))
@@ -2178,6 +2327,23 @@ impl PeerState {
                 .push(PeerEvent::ProposerHeardHave { block_id, indices });
         } else {
             step.outputs.push(PeerOutput::PeerHas { block_id, indices });
+        }
+    }
+
+    /// Keep the wire record intact. Only filter the planner's copy after
+    /// the session has processed validation and cancellation.
+    pub(super) fn prepare_offer(&self, id: &block::Hash, indices: &mut Vec<u32>) {
+        let Some(block) = self.blocks.get(id) else {
+            return;
+        };
+        if let Some(ready) = &block.local_ready {
+            // The wire index and its stripe fit usize on supported targets.
+            indices.retain(|&i| {
+                !ready.get(i as usize)
+                    && !block
+                        .local_stripe_done_sent
+                        .get((i / block.coding.n) as usize)
+            });
         }
     }
 
@@ -2322,30 +2488,45 @@ impl PeerState {
             return;
         };
         // bpv1-9: only the proposer seeds.
-        if block.peer_block_done || !block.as_proposer {
+        if block.push_ended() || !block.as_proposer {
             return;
         }
-        if hold.is_zero() {
-            self.send_seeds(block_id, seeds, copies, step);
-        } else {
-            block.held_seeds = Some((now + hold, seeds, copies));
+        if !hold.is_zero() {
+            block.held_seeds = VecDeque::from([SeedBatch {
+                until: now + hold,
+                seeds,
+                copies,
+            }]);
+            return;
         }
+        if copies.is_empty() {
+            if let Some(lane) = crossing_lane(block, self.remote_node, now, &seeds) {
+                let fast = super::compact::private_switch("WAVE_PROPOSER_PACE")
+                    && super::compact::private_switch("WAVE_CROSS_FAST");
+                block.held_seeds = crossing_batches(now, lane, seeds, fast);
+                self.release_held_seeds(now, step);
+                return;
+            }
+        }
+        self.send_seeds(block_id, seeds, copies, step);
     }
 
     /// Sends the seeds whose hold ended by `now`, as far as the peer may still
     /// want them.
     fn release_held_seeds(&mut self, now: Instant, step: &mut PeerStep) {
-        let due: Vec<_> = self
-            .blocks
-            .iter_mut()
-            .filter_map(|(&block_id, block)| {
-                let (_, seeds, copies) = block.held_seeds.take_if(|(until, ..)| now >= *until)?;
-                Some((block_id, seeds, copies))
-            })
-            .collect();
-        for (block_id, seeds, copies) in due {
-            let held = seeds.len();
-            let sent = self.send_seeds(block_id, seeds, copies, step);
+        let mut due = Vec::new();
+        for (&block_id, block) in &mut self.blocks {
+            while block.held_seeds.front().is_some_and(|b| b.until <= now) {
+                let batch = block
+                    .held_seeds
+                    .pop_front()
+                    .expect("checked the first batch");
+                due.push((block_id, batch));
+            }
+        }
+        for (block_id, batch) in due {
+            let held = batch.seeds.len();
+            let sent = self.send_seeds(block_id, batch.seeds, batch.copies, step);
             step.events.push(PeerEvent::HeldSeedsEnded {
                 block_id,
                 sent,
@@ -2366,34 +2547,73 @@ impl PeerState {
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return 0;
         };
-        let mut relay: Vec<VerifiedPart> = Vec::new();
-        let mut other: Vec<VerifiedPart> = Vec::new();
-        for seed in seeds {
-            let index = seed.part.index();
-            // bpv1-17 / bpv1-25: each index is flagged and sent once.
-            // Widening u32 to usize is lossless on supported targets.
-            if !block.peer_may_want(index, false) || block.send_mark.get(index as usize) {
-                continue;
+        let preserve_order = super::proposer::cold_mesh(&block.coding)
+            && super::compact::private_switch("WAVE_STRIPE_ORDER");
+        let mut sent = 0usize;
+        if preserve_order {
+            let mut runs: Vec<(HaveFlags, Vec<VerifiedPart>)> = Vec::new();
+            for seed in seeds {
+                let index = seed.part.index();
+                // bpv1-17 / bpv1-25: each index is flagged and sent once.
+                // Widening u32 to usize is lossless on supported targets.
+                if !block.peer_may_want(index, false) || block.send_mark.get(index as usize) {
+                    continue;
+                }
+                block.mark_flagged(index);
+                sent += 1;
+                let flags = if seed.relay {
+                    HaveFlags::Relay
+                } else {
+                    HaveFlags::Push
+                };
+                if let Some((last_flags, parts)) = runs.last_mut() {
+                    if *last_flags == flags && parts.len() < W2_MAX_HAVE_INDICES {
+                        parts.push(seed.part);
+                        continue;
+                    }
+                }
+                runs.push((flags, vec![seed.part]));
             }
-            block.mark_flagged(index);
-            if seed.relay {
-                relay.push(seed.part);
-            } else {
-                other.push(seed.part);
-            }
-        }
-        let sent = relay.len().saturating_add(other.len());
-        for (flags, parts) in [(HaveFlags::Relay, relay), (HaveFlags::Push, other)] {
-            for chunk in parts.chunks(W2_MAX_HAVE_INDICES) {
-                let mut indices: Vec<u32> = chunk.iter().map(VerifiedPart::index).collect();
+            for (flags, parts) in runs {
+                let mut indices: Vec<u32> = parts.iter().map(VerifiedPart::index).collect();
                 indices.sort_unstable();
                 step.outputs
                     .push(send_have(block_id, &block.coding, flags, indices));
-                for part in chunk {
-                    step.outputs.push(PeerOutput::SendSeedPart {
-                        block_id,
-                        part: part.clone(),
-                    });
+                for part in parts {
+                    step.outputs
+                        .push(PeerOutput::SendSeedPart { block_id, part });
+                }
+            }
+        } else {
+            let mut relay: Vec<VerifiedPart> = Vec::new();
+            let mut other: Vec<VerifiedPart> = Vec::new();
+            for seed in seeds {
+                let index = seed.part.index();
+                // bpv1-17 / bpv1-25: each index is flagged and sent once.
+                // Widening u32 to usize is lossless on supported targets.
+                if !block.peer_may_want(index, false) || block.send_mark.get(index as usize) {
+                    continue;
+                }
+                block.mark_flagged(index);
+                if seed.relay {
+                    relay.push(seed.part);
+                } else {
+                    other.push(seed.part);
+                }
+            }
+            sent = relay.len().saturating_add(other.len());
+            for (flags, parts) in [(HaveFlags::Relay, relay), (HaveFlags::Push, other)] {
+                for chunk in parts.chunks(W2_MAX_HAVE_INDICES) {
+                    let mut indices: Vec<u32> = chunk.iter().map(VerifiedPart::index).collect();
+                    indices.sort_unstable();
+                    step.outputs
+                        .push(send_have(block_id, &block.coding, flags, indices));
+                    for part in chunk {
+                        step.outputs.push(PeerOutput::SendSeedPart {
+                            block_id,
+                            part: part.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -2427,7 +2647,7 @@ impl PeerState {
             };
             let index = part.index();
             // Widening u32 to usize is lossless on supported targets.
-            if block.peer_block_done
+            if block.push_ended()
                 || !block.peer_may_want(index, true)
                 || block.send_mark.get(index as usize)
             {
@@ -2675,6 +2895,21 @@ impl PeerState {
         }
     }
 
+    /// Tells the peer to push nothing more of a block whose transactions the
+    /// local pool holds. `BlockDone` says so too, but it promises to serve
+    /// every part, so it waits until this node has rebuilt them.
+    fn handle_local_no_push(&mut self, block_id: block::Hash, step: &mut PeerStep) {
+        let Some(block) = self.blocks.get(&block_id) else {
+            return;
+        };
+        if !block.local_block_done_sent {
+            step.outputs
+                .push(PeerOutput::SendControl(Box::new(Bpv1Message::NoPush {
+                    block_id,
+                })));
+        }
+    }
+
     fn handle_recv_stripe_done(&mut self, block_id: block::Hash, stripe: u32, step: &mut PeerStep) {
         if self.retired.contains_key(&block_id) {
             return;
@@ -2712,6 +2947,33 @@ impl PeerState {
         }
         block.peer_block_done = true;
         block.held_meta = None;
+        self.end_push(block_id, step);
+        step.outputs.push(PeerOutput::PeerBlockDone { block_id });
+    }
+
+    /// Stops what this session would send without a `Want`. The peer's `Want`s
+    /// still get their parts, because its pool can turn out to be wrong. A
+    /// repeat changes nothing.
+    fn handle_recv_no_push(&mut self, block_id: block::Hash, step: &mut PeerStep) {
+        if self.retired.contains_key(&block_id) {
+            return;
+        }
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            self.buffer_early_control(block_id, EarlyControlKind::NoPush);
+            return;
+        };
+        if block.push_ended() {
+            return;
+        }
+        block.peer_no_push = true;
+        self.end_push(block_id, step);
+    }
+
+    /// Drops the block's traffic that waits for the peer, once it needs none.
+    fn end_push(&mut self, block_id: block::Hash, step: &mut PeerStep) {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
         // A held batch stays, so the deadline counts it as skipped. The
         // proposer's `BlockDone` means it holds every part, which it always
         // does, so its batch stays too (decision-32).
@@ -2720,18 +2982,18 @@ impl PeerState {
             block.pending_have_since = None;
         }
         block.copies.clear();
-        if let Some((_, seeds, _)) = block.held_seeds.take() {
+        if !block.held_seeds.is_empty() {
+            let dropped = block.held_seeds.drain(..).map(|b| b.seeds.len()).sum();
             step.events.push(PeerEvent::HeldSeedsEnded {
                 block_id,
                 sent: 0,
-                dropped: seeds.len(),
+                dropped,
             });
         }
         step.outputs.push(PeerOutput::PurgeQueuedBlock {
             block_id,
             include_haves: false,
         });
-        step.outputs.push(PeerOutput::PeerBlockDone { block_id });
     }
 
     fn handle_retire(&mut self, retire: Retire, step: &mut PeerStep) {
@@ -2934,18 +3196,18 @@ impl PeerState {
         self.parked_until = None;
     }
 
-    /// Holds a `StripeDone` or `BlockDone` for a block this session has not
+    /// Holds a `StripeDone`, `NoPush` or `BlockDone` for a block this session has not
     /// admitted. It never pauses control (bpv1-54). The peer's `HeaderMeta`
     /// for the block is ahead of its traffic on the data stream, which can
     /// lag the control stream by any backlog, so the entry waits without an
     /// age limit. It leaves when the block admits, when the block retires,
     /// when the cap pushes it out, or when the session ends.
     ///
-    /// A `BlockDone` stops everything its block's `StripeDone`s stop, so it
-    /// replaces them. At the cap the oldest `StripeDone` leaves, because a
-    /// lost `StripeDone` costs only parts the peer does not need, while a
-    /// lost `BlockDone` loses a completed holder. With no `StripeDone` held,
-    /// a new `StripeDone` drops and a new `BlockDone` replaces the oldest.
+    /// A `BlockDone` stops everything its block's other entries stop, so it
+    /// replaces them. At the cap the oldest other entry leaves, because its
+    /// loss costs only parts the peer does not need, while a lost `BlockDone`
+    /// loses a completed holder. With only `BlockDone`s held, another new entry
+    /// drops and a new `BlockDone` replaces the oldest.
     fn buffer_early_control(&mut self, block_id: block::Hash, kind: EarlyControlKind) {
         let is_block_done = matches!(kind, EarlyControlKind::BlockDone);
         if is_block_done {
@@ -2954,11 +3216,11 @@ impl PeerState {
             });
         }
         if self.early_control.len() >= EARLY_CONTROL_CAP {
-            let oldest_stripe_done = self
+            let oldest_other = self
                 .early_control
                 .iter()
-                .position(|e| matches!(e.kind, EarlyControlKind::StripeDone(_)));
-            match oldest_stripe_done {
+                .position(|e| !matches!(e.kind, EarlyControlKind::BlockDone));
+            match oldest_other {
                 Some(index) => {
                     self.early_control.remove(index);
                 }
@@ -3108,6 +3370,7 @@ impl PeerState {
                 EarlyControlKind::StripeDone(stripe) => {
                     self.handle_recv_stripe_done(block_id, stripe, step);
                 }
+                EarlyControlKind::NoPush => self.handle_recv_no_push(block_id, step),
                 EarlyControlKind::BlockDone => self.handle_recv_block_done(block_id, step),
             }
         }
@@ -3204,6 +3467,147 @@ impl PeerState {
             if id != 0 && !self.wants_out.contains_key(&id) {
                 return id;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cross_pace_tests {
+    use super::super::{codec::encode_body, peer_tests::proposing, test_support::node_id};
+    use super::*;
+
+    // Keep the fleet stripe geometry with 32-byte payloads.
+    fn fixture() -> (PeerState, block::Hash, Vec<Vec<Seed>>) {
+        let profile = Profile {
+            stripe_k: 64,
+            max_stripes: 62,
+            max_block_bytes: 131_072,
+            ..Profile::TINY
+        };
+        let encoded = encode_body(&profile, &vec![1; 3907 * 32], 2).unwrap();
+        assert_eq!((encoded.coding.n, encoded.coding.stripes), (86, 62));
+        let block_id = block::Hash([0x35; 32]);
+        let mut peer = PeerState::new(PeerConfig::for_profile(profile), node_id(2), 1);
+        peer.step(Instant::now(), proposing(block_id, encoded.coding));
+        let mut lanes = vec![Vec::new(); 8];
+        for stripe in 0..61 {
+            for slot in 0..18 {
+                lanes[(stripe * 74 + slot) % 8].push(Seed {
+                    part: encoded.parts[stripe * 86 + slot].clone(),
+                    relay: true,
+                });
+            }
+        }
+        (peer, block_id, lanes)
+    }
+
+    #[test]
+    fn crossing_pace_preserves_all_seeds_and_rejects_fallback_batches() {
+        let (_, _, lanes) = fixture();
+        let start = Instant::now();
+        for (lane, mut seeds) in lanes.into_iter().enumerate() {
+            assert!(crossing_plan(lane, &seeds));
+            assert!(!crossing_plan((lane + 1) % 8, &seeds));
+            assert!(!crossing_plan(lane, &seeds[1..]));
+            seeds[0].relay = false;
+            assert!(!crossing_plan(lane, &seeds));
+            seeds[0].relay = true;
+            let batches = crossing_batches(start, lane, seeds.clone(), false);
+            assert_eq!(batches.len(), 31);
+            for (i, batch) in batches.iter().enumerate() {
+                let us = 350_000 * (16 * i + lane) / 488;
+                assert_eq!(batch.until, start + Duration::from_micros(us as u64));
+                assert!(batch
+                    .seeds
+                    .iter()
+                    .all(|seed| seed.part.index() as usize / 172 == i));
+            }
+            assert!(batches.into_iter().flat_map(|b| b.seeds).eq(seeds));
+        }
+    }
+
+    #[test]
+    fn faster_crossing_preserves_seeds_and_deadlines() {
+        let (_, _, lanes) = fixture();
+        let start = Instant::now();
+        let mut count = 0;
+        for (lane, seeds) in lanes.into_iter().enumerate() {
+            let batches = crossing_batches(start, lane, seeds.clone(), true);
+            assert_eq!(batches.len(), 31);
+            for (i, batch) in batches.iter().enumerate() {
+                let us = 300_000 * (16 * i + lane) / 488;
+                assert_eq!(batch.until, start + Duration::from_micros(us as u64));
+                assert!(us < 300_000);
+                count += batch.seeds.len();
+            }
+            assert!(batches.into_iter().flat_map(|b| b.seeds).eq(seeds));
+        }
+        assert_eq!(count, 61 * 18);
+    }
+
+    #[test]
+    fn crossing_pace_drains_late_ticks_and_honors_cancellation() {
+        let (mut peer, block_id, mut lanes) = fixture();
+        let start = Instant::now();
+        let seeds = lanes.remove(0);
+        peer.blocks.get_mut(&block_id).unwrap().held_seeds =
+            crossing_batches(start, 0, seeds.clone(), false);
+        assert_eq!(peer.next_deadline(), Some(start));
+        peer.step(
+            start,
+            PeerInput::RecvStripeDone {
+                block_id,
+                stripe: 2,
+            },
+        );
+        let now = start + Duration::from_millis(24);
+        let step = peer.step(now, PeerInput::Tick);
+        let sent: Vec<_> = step
+            .outputs
+            .iter()
+            .filter_map(|out| match out {
+                PeerOutput::SendSeedPart { part, .. } => Some(part.index()),
+                _ => None,
+            })
+            .collect();
+        let wanted: Vec<_> = seeds
+            .iter()
+            .map(|seed| seed.part.index())
+            .filter(|i| *i / 86 < 6 && *i / 86 != 2)
+            .collect();
+        assert_eq!(sent, wanted);
+        assert!(matches!(
+            step.outputs.first(),
+            Some(PeerOutput::SendHave {
+                flags: HaveFlags::Relay,
+                ..
+            })
+        ));
+        assert_eq!(
+            peer.next_deadline(),
+            Some(start + Duration::from_micros(34_426))
+        );
+        assert!(peer.step(now, PeerInput::Tick).outputs.is_empty());
+        for stop in [
+            PeerInput::RecvNoPush { block_id },
+            PeerInput::RecvBlockDone { block_id },
+            PeerInput::Retire(Retire {
+                block_id,
+                stripes: 62,
+                n: 86,
+            }),
+            PeerInput::SessionEnd,
+        ] {
+            let mut session = PeerState::new(peer.config, peer.remote_node, 1);
+            session
+                .blocks
+                .insert(block_id, peer.blocks[&block_id].clone());
+            session.step(now, stop);
+            assert_eq!(session.next_deadline(), None);
+            assert!(session
+                .step(start + Duration::from_millis(400), PeerInput::Tick)
+                .outputs
+                .is_empty());
         }
     }
 }

@@ -62,34 +62,130 @@ impl BodyIndex {
     ) -> Self {
         let from_ids = || {
             rayon::join(
-                || check::merkle_root_validity(network, block, hashes),
-                || ids.map(AuthDataDigests::from_unmined_ids),
+                || {
+                    timed("binding", || {
+                        check::merkle_root_validity(network, block, hashes)
+                    })
+                },
+                || timed("auth", || ids.map(AuthDataDigests::from_unmined_ids)),
             )
         };
+        let fast = std::env::var_os("OPT_INDEX").is_some();
+        let from_transactions_fast = || {
+            let grouped = (4096..=65_536).contains(&hashes.len())
+                && super::private_block_workers()
+                && std::env::var_os("WAVE_INDEX_GROUPS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"));
+            let rules = || {
+                timed("rules", || {
+                    check::coinbase_is_first(block)
+                        .map_err(VerifyBlockError::from)
+                        .and_then(|_| {
+                            Ok(check::block_action_limits_are_valid(
+                                block, height, network,
+                            )?)
+                        })
+                })
+            };
+            let creators = || {
+                timed("creators", || {
+                    let creates: Vec<bool> = block
+                        .parallel_transactions()
+                        .with_min_len(check::MIN_TRANSACTIONS_PER_TASK)
+                        .map(|tx| !tx.outputs().is_empty() || !tx.pq_outputs().is_empty())
+                        .collect();
+                    let keys = hashes
+                        .iter()
+                        .zip(creates)
+                        .filter_map(|(hash, creates)| creates.then_some(*hash));
+                    if grouped {
+                        let mut creators = HashSet::with_capacity(hashes.len());
+                        creators.extend(keys);
+                        creators
+                    } else {
+                        keys.collect()
+                    }
+                })
+            };
+            let created = || {
+                timed("created", || {
+                    transparent::new_ordered_outputs(block, hashes)
+                })
+            };
+            let spends = || {
+                let spends = timed("spends", || Self::spends(block));
+                // Give four groups at least 1,024 spends each on average. The upper
+                // bound caps the candidate input array at 65,536 outpoints (2.25 MiB).
+                let (unique, candidate) = if grouped && (4096..=65_536).contains(&spends.len()) {
+                    rayon::join(
+                        || timed("unique", || check::grouped_spends_are_unique(&spends)),
+                        || timed("parents", || external_candidate(&spends)),
+                    )
+                } else {
+                    (
+                        timed("unique", || check::transparent_spends_are_unique(&spends)),
+                        None,
+                    )
+                };
+                (spends, unique, candidate)
+            };
+            let ((rules, creators), (created, (spends, unique_spends, candidate))) = rayon::join(
+                || rayon::join(rules, creators),
+                || rayon::join(created, spends),
+            );
+            let external_inputs = timed("external", || {
+                // Every created outpoint has its transaction hash in creators. On any
+                // overlap, check the complete outpoint, including the output index.
+                if let Some((parents, inputs)) = candidate {
+                    if parents.is_disjoint(&creators) {
+                        return inputs;
+                    }
+                }
+                let external: Vec<_> = spends
+                    .into_par_iter()
+                    .with_min_len(1024)
+                    .map(|(_, outpoint)| outpoint)
+                    .filter(|outpoint| !created.contains_key(outpoint))
+                    .collect();
+                external.into()
+            });
+            (rules, unique_spends, created, creators, external_inputs)
+        };
         let from_transactions = || {
-            let rules = check::coinbase_is_first(block)
-                .map_err(VerifyBlockError::from)
-                .and_then(|_| {
-                    Ok(check::shielded_action_limits_are_valid(
-                        block.transactions(),
-                        height,
-                        network,
-                    )?)
-                });
-            let spends = Self::spends(block);
+            if fast {
+                return from_transactions_fast();
+            }
+            let rules = timed("rules", || {
+                check::coinbase_is_first(block)
+                    .map_err(VerifyBlockError::from)
+                    .and_then(|_| {
+                        Ok(check::shielded_action_limits_are_valid(
+                            block.transactions(),
+                            height,
+                            network,
+                        )?)
+                    })
+            });
+            let spends = timed("spends", || Self::spends(block));
             let (unique_spends, (created, creators)) = rayon::join(
-                || check::transparent_spends_are_unique(&spends),
+                || timed("unique", || check::transparent_spends_are_unique(&spends)),
                 || {
-                    let created = transparent::new_ordered_outputs(block, hashes);
-                    let creators = created.keys().map(|outpoint| outpoint.hash).collect();
+                    let created = timed("created", || {
+                        transparent::new_ordered_outputs(block, hashes)
+                    });
+                    let creators = timed("creators", || {
+                        created.keys().map(|outpoint| outpoint.hash).collect()
+                    });
                     (created, creators)
                 },
             );
-            let external_inputs = spends
-                .into_iter()
-                .map(|(_, outpoint)| outpoint)
-                .filter(|outpoint| !created.contains_key(outpoint))
-                .collect();
+            let external_inputs = timed("external", || {
+                spends
+                    .into_iter()
+                    .map(|(_, outpoint)| outpoint)
+                    .filter(|outpoint| !created.contains_key(outpoint))
+                    .collect()
+            });
             (rules, unique_spends, created, creators, external_inputs)
         };
         let (
@@ -119,5 +215,81 @@ impl BodyIndex {
                     .map(move |outpoint| (spender, outpoint))
             })
             .collect()
+    }
+}
+
+/// Scratch: logs how long `job` took, for a full block.
+fn timed<T>(name: &str, job: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let result = job();
+    let us = start.elapsed().as_micros();
+    if us > 200 {
+        eprintln!("OPT index.{name} {us}");
+    }
+    result
+}
+
+/// Keep the original order and multiplicity while collecting distinct input sources.
+/// More than 64 sources take the ordinary lookup path to bound speculative work.
+fn external_candidate(
+    spends: &[(usize, transparent::OutPoint)],
+) -> Option<(HashSet<transaction::Hash>, Arc<[transparent::OutPoint]>)> {
+    let mut parents = HashSet::new();
+    let mut previous = None;
+    for (_, outpoint) in spends {
+        if previous != Some(outpoint.hash) {
+            parents.insert(outpoint.hash);
+            if parents.len() > 64 {
+                return None;
+            }
+            previous = Some(outpoint.hash);
+        }
+    }
+    let inputs = spends.iter().map(|(_, outpoint)| *outpoint).collect();
+    Some((parents, inputs))
+}
+
+#[cfg(test)]
+mod grouped_tests {
+    use super::*;
+
+    fn op(parent: u8, index: u32) -> transparent::OutPoint {
+        transparent::OutPoint {
+            hash: transaction::Hash([parent; 32]),
+            index,
+        }
+    }
+
+    #[test]
+    fn conflicts_preserve_spender_and_error_order() {
+        let mut spends: Vec<_> = (0..4096).map(|i| (i as usize, op(1, i))).collect();
+        spends[3] = (2, op(1, 2));
+        spends[4] = (4, op(2, 2));
+        assert!(check::grouped_spends_are_unique(&spends).is_ok());
+
+        // Group 3 conflicts before group 0. The repeated outpoint at index 2
+        // belongs to one spender, so the block-level check accepts it.
+        spends[9] = (9, op(1, 7));
+        spends[10] = (10, op(1, 0));
+        let first = check::transparent_spends_are_unique(&spends).unwrap_err();
+        let grouped = check::grouped_spends_are_unique(&spends).unwrap_err();
+        assert_eq!(format!("{first:?}"), format!("{grouped:?}"));
+
+        let skewed = [(0, op(1, 0)), (1, op(2, 0)), (2, op(1, 0))];
+        assert!(check::grouped_spends_are_unique(&skewed).is_err());
+    }
+
+    #[test]
+    fn external_sources_keep_order_and_stop_at_limit() {
+        let mut spends: Vec<_> = (0..64).map(|i| (0, op(i, 0))).collect();
+        spends.push((0, op(1, 0)));
+        spends.push((1, op(1, u32::MAX)));
+        let (parents, inputs) = external_candidate(&spends).unwrap();
+        assert_eq!(parents.len(), 64);
+        assert!(inputs.iter().copied().eq(spends.iter().map(|(_, op)| *op)));
+        assert!(!parents.is_disjoint(&HashSet::from([op(1, 3).hash])));
+        assert!(parents.is_disjoint(&HashSet::from([op(64, 0).hash])));
+        spends.push((2, op(64, 0)));
+        assert!(external_candidate(&spends).is_none());
     }
 }

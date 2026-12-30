@@ -82,6 +82,7 @@ impl RateMax {
 /// controller when the peer moves to a new path, and building one clears them.
 #[derive(Debug, Default)]
 pub(crate) struct CongestionProbe {
+    pub(crate) gaps: crate::gaps::GapProbe,
     in_flight: AtomicU64,
     app_limited: AtomicBool,
     acked_bytes: AtomicU64,
@@ -164,6 +165,7 @@ struct DeliveryRate {
 }
 
 struct Instrumented {
+    history: Option<Box<crate::gaps::AckHistory>>,
     inner: Box<dyn Controller>,
     probe: Arc<CongestionProbe>,
     rate: DeliveryRate,
@@ -177,6 +179,7 @@ impl Instrumented {
         probe.rate_out_bps.store(0, Ordering::Relaxed);
         Self {
             inner,
+            history: probe.gaps.history(),
             probe,
             rate: DeliveryRate {
                 delivered: 0,
@@ -275,6 +278,9 @@ impl Controller for Instrumented {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        if let Some(history) = &mut self.history {
+            history.ack(sent);
+        }
         self.record_ack(now, sent, bytes, app_limited, rtt.min());
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
@@ -286,6 +292,9 @@ impl Controller for Instrumented {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+        if let Some(history) = &mut self.history {
+            history.end(&self.probe.gaps, now, crate::driver::connection::now());
+        }
         self.rate.bytes_in_flight = in_flight;
         self.probe.in_flight.store(in_flight, Ordering::Relaxed);
         self.probe.app_limited.store(app_limited, Ordering::Relaxed);
@@ -320,6 +329,7 @@ impl Controller for Instrumented {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
             inner: self.inner.clone_box(),
+            history: self.history.clone(),
             probe: self.probe.clone(),
             rate: self.rate.clone(),
         })

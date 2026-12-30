@@ -2,8 +2,8 @@
 //!
 //! Input layout: `[selector, edits…, payload…]`.
 //!
-//! - `selector % 8` picks the message type: the seven BPv1 types, or with
-//!   7 an unknown type. Bit 3 sets reserved frame flags.
+//! - `selector % 8` picks the message type. With bit 6 the next two bytes are
+//!   the type instead. Bit 3 sets reserved frame flags.
 //! - Bit 4 starts the payload from a real `Part` frame of the `TINY`
 //!   multi-stripe layout instead of the input: the next byte picks the
 //!   part, and each following pair `(offset, xor)` up to a zero offset edits
@@ -64,6 +64,7 @@ pub(super) const EXPECTED: &[&str] = &[
     "wire:Part",
     "wire:Have",
     "wire:WantEnd",
+    "wire:NoPush",
     "wire:unknown-type",
     "wire:decoded",
     "wire:refused",
@@ -88,8 +89,8 @@ pub(super) const EXPECTED: &[&str] = &[
 /// The property the wire checks name.
 const WIRE: &str = "bpv1/wire";
 
-/// The seven BPv1 message types, in selector order.
-const TYPES: [(u16, &str); 7] = [
+/// The BPv1 message types, in selector order.
+const TYPES: [(u16, &str); 8] = [
     (message_type::HEADER_META, "wire:HeaderMeta"),
     (message_type::WANT, "wire:Want"),
     (message_type::STRIPE_DONE, "wire:StripeDone"),
@@ -97,6 +98,7 @@ const TYPES: [(u16, &str); 7] = [
     (message_type::PART, "wire:Part"),
     (message_type::HAVE, "wire:Have"),
     (message_type::WANT_END, "wire:WantEnd"),
+    (message_type::NO_PUSH, "wire:NoPush"),
 ];
 
 /// Replays `bytes` as one BPv1 frame through every decoder, measuring the
@@ -118,15 +120,13 @@ pub fn replay_bpv1_wire_bytes(
         .encoded;
     let block_id = zakura_chain::block::Hash([0x5A; 32]);
 
-    let message_type = match TYPES.get(usize::from(selector % 8)) {
-        Some(&(message_type, name)) => {
-            reached.hit(name);
-            message_type
-        }
-        None => {
-            reached.hit("wire:unknown-type");
-            input.u16()
-        }
+    let message_type = if selector & 0x40 != 0 {
+        reached.hit("wire:unknown-type");
+        input.u16()
+    } else {
+        let (message_type, name) = TYPES[usize::from(selector) % TYPES.len()];
+        reached.hit(name);
+        message_type
     };
     let flags = if selector & 0x08 != 0 {
         u16::from(input.byte()) | 1

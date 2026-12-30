@@ -38,7 +38,7 @@ use super::{
 /// fills, so the bound holds more than the last few bodies. A solve whose
 /// encoding was evicted anyway encodes its body again
 /// ([`ProposerState::restore_encoding`]).
-pub const MAX_PREPARED_ENCODINGS: usize = if block::MAX_BLOCK_BYTES == 128_000_000 {
+pub const MAX_PREPARED_ENCODINGS: usize = if block::MAX_BLOCK_BYTES >= 128_000_000 {
     4
 } else {
     16
@@ -673,6 +673,7 @@ impl ProposerState {
                     self.config.holder_policy,
                     SpreadOptions {
                         max_degraded_holder_ppm: self.config.max_degraded_holder_ppm,
+                        parity_relays: cold_parity_count(&coding),
                     },
                 );
                 let plan_us = plan_start.elapsed().as_micros();
@@ -892,6 +893,8 @@ pub struct SeedPlanAudit {
 /// The proposer's seeds for one solved block (decision-19).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SeedPlan {
+    /// The private cold trial queues its extra parity relays before sources.
+    pub(super) early_parity: bool,
     /// deal-1 and deal-2 seeds, in queue order.
     pub covering: Vec<PlannedSeed>,
     /// deal-3 direct copies, closest neighbour first, each neighbour's in
@@ -916,6 +919,26 @@ pub fn by_peer(seeds: &[PlannedSeed]) -> Vec<(NodeId, Vec<PlannedSeed>)> {
     groups
 }
 
+// Preserve the normal seed hold for smaller blocks during the private trial.
+pub(super) fn cold_mesh(coding: &Coding) -> bool {
+    (coding.k, coding.n, coding.stripes) == (64, 86, 62)
+        && super::compact::private_switch("WAVE_COLD_MESH")
+}
+
+fn cold_parity_count(coding: &Coding) -> (u32, u32) {
+    if !cold_mesh(coding) {
+        return (0, 0);
+    }
+    match std::env::var("WAVE_PARITY_RELAY").as_deref() {
+        Ok("4") => (4, 0),
+        Ok("8") => (8, 0),
+        Ok("4+2") => (4, 2),
+        Ok("8+2") => (8, 2),
+        Ok("10+2") => (10, 2),
+        _ => (0, 0),
+    }
+}
+
 /// How long the proposer keeps `peer`'s seeds of a compact block. A peer whose
 /// pool holds the block needs none of them, and says so with `BlockDone` once
 /// it has rebuilt the parts. That takes a round trip and the rebuild. A peer
@@ -923,8 +946,18 @@ pub fn by_peer(seeds: &[PlannedSeed]) -> Vec<(NodeId, Vec<PlannedSeed>)> {
 /// no pool holds spreads as one without hints does, this much later.
 pub(super) fn seed_hold(coding: &Coding, paths: &PeerPaths, peer: &NodeId) -> Duration {
     let rtt = paths.get(peer).and_then(|path| path.min_rtt);
+    // The private disjoint-pool experiment gives every miner its own spends.
+    // No peer can cancel a seed by rebuilding this body.
+    if cold_mesh(coding) {
+        return Duration::ZERO;
+    }
+    let hold = if std::env::var_os("WAVE_EARLY_SEEDS").is_some() {
+        Duration::from_millis(30)
+    } else {
+        rebuild_time(coding)
+    };
     rtt.unwrap_or_else(|| paths.median_rtt())
-        .saturating_add(rebuild_time(coding))
+        .saturating_add(hold)
 }
 
 /// One [`ProposerOutput::QueueSeeds`] per neighbour in `plan`: its deal-1
@@ -958,10 +991,35 @@ pub fn queue_seeds(
             .split_index(seed.index)
             .is_some_and(|(_, slot)| slot >= coding.k)
     };
+    let stripe_order = cold_mesh(coding) && super::compact::private_switch("WAVE_STRIPE_ORDER");
+    // Start the short stripe early. It can tolerate only two late seeds.
+    let short_first = stripe_order && super::compact::private_switch("WAVE_TREE");
     for (peer, seeds) in by_peer(&plan.covering) {
-        let (parity_seeds, sources) = seeds.into_iter().partition(parity);
-        let mut seeds = interleave_stripes(coding, sources, &mut source_lead);
-        seeds.extend(interleave_stripes(coding, parity_seeds, &mut parity_lead));
+        let seeds = if stripe_order {
+            let mut ordered = seeds;
+            ordered.sort_by_key(|seed| {
+                let (stripe, slot) = coding
+                    .split_index(seed.index)
+                    .unwrap_or((u32::MAX, u32::MAX));
+                let is_parity = slot >= coding.k;
+                let unpushed_parity = is_parity && !seed.pushed;
+                let full = short_first && stripe != coding.stripes - 1;
+                (unpushed_parity, full, stripe, is_parity, slot)
+            });
+            ordered
+        } else {
+            let (parity_seeds, sources) = seeds.into_iter().partition(parity);
+            let mut seeds = interleave_stripes(coding, sources, &mut source_lead);
+            let mut parity_first = interleave_stripes(coding, parity_seeds, &mut parity_lead);
+            if std::env::var_os("WAVE_PARITY_FIRST").is_some() {
+                std::mem::swap(&mut seeds, &mut parity_first);
+            }
+            seeds.extend(parity_first);
+            if plan.early_parity {
+                seeds.sort_by_key(|seed| !(seed.pushed && parity(seed)));
+            }
+            seeds
+        };
         let copies = copies
             .iter()
             .position(|(p, _)| *p == peer)
@@ -1069,6 +1127,61 @@ impl Share {
             self.pushed_bytes = self.pushed_bytes.saturating_add(bytes);
             self.pushed_in[stripe] += 1;
         }
+    }
+}
+
+/// Move parity off the backup only when every relay gets a different holder.
+/// Keep all source assignments, including the three in the partial stripe.
+fn promote_parity(
+    coding: &Coding,
+    plan: &mut SeedPlan,
+    peers: &[NodeId],
+    (full, partial): (u32, u32),
+) {
+    if !matches!(full, 4 | 8 | 10)
+        || !matches!(partial, 0 | 2)
+        || peers.len() < (coding.k + full + 1) as usize
+        || (coding.k, coding.n, coding.stripes) != (64, 86, 62)
+    {
+        return;
+    }
+    let mut load: HashMap<NodeId, usize> = peers.iter().map(|&peer| (peer, 0)).collect();
+    let mut occupied = vec![HashSet::<NodeId>::default(); coding.stripes as usize];
+    for seed in &plan.covering {
+        occupied[(seed.index / coding.n) as usize].insert(seed.peer);
+        if seed.pushed {
+            *load.entry(seed.peer).or_default() += 1;
+        }
+    }
+    let mut promoted = vec![0; coding.stripes as usize];
+    for seed in &mut plan.covering {
+        let stripe = (seed.index / coding.n) as usize;
+        let slot = seed.index % coding.n;
+        let count = if coding.is_padding(stripe as u32 * coding.n + coding.k - 1) {
+            partial
+        } else {
+            full
+        };
+        if slot < coding.k || slot >= coding.k + count || seed.pushed {
+            continue;
+        }
+        let taken = &mut occupied[stripe];
+        if peers.len().saturating_sub(taken.len()) < (count - promoted[stripe]) as usize {
+            continue;
+        }
+        let Some(&peer) = peers
+            .iter()
+            .filter(|p| !taken.contains(*p))
+            .min_by_key(|p| (load[*p], *p.as_bytes()))
+        else {
+            continue;
+        };
+        seed.peer = peer;
+        seed.pushed = true;
+        taken.insert(peer);
+        *load.entry(peer).or_default() += 1;
+        promoted[stripe] += 1;
+        plan.early_parity = true;
     }
 }
 
@@ -1229,6 +1342,8 @@ pub(super) fn seed_plan_with_holders(
 /// Options that only [`HolderPolicy::Spread`] reads.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct SpreadOptions {
+    /// Extra parity relays per full and partial stripe in the cold experiment.
+    pub parity_relays: (u32, u32),
     /// The most of the eligible holders that degraded-holder exclusion
     /// drops, in parts per million. When more are degraded, the
     /// worst drop out.
@@ -1238,6 +1353,7 @@ pub(super) struct SpreadOptions {
 impl Default for SpreadOptions {
     fn default() -> Self {
         Self {
+            parity_relays: (0, 0),
             max_degraded_holder_ppm: DEFAULT_MAX_DEGRADED_HOLDER_PPM,
         }
     }
@@ -1255,6 +1371,40 @@ pub(super) fn seed_plan_with_options(
     holder_policy: HolderPolicy,
     spread_options: SpreadOptions,
 ) -> SeedPlan {
+    if holder_policy == HolderPolicy::Spread && source_first_push && !direct_copies {
+        if let Some(route) =
+            super::relay::Route::configured(coding, local, zakura_rt::time::Instant::now())
+        {
+            let mut plan = SeedPlan {
+                covering: route.seeds(coding),
+                early_parity: true,
+                ..SeedPlan::default()
+            };
+            for (peer, seeds) in by_peer(&plan.covering) {
+                let bytes = seeds
+                    .iter()
+                    .filter_map(|seed| coding.wire_len(seed.index))
+                    .map(u64::from)
+                    .sum();
+                plan.audit.max_pushed_per_block = plan.audit.max_pushed_per_block.max(seeds.len());
+                plan.holders.push(HolderPlan {
+                    peer,
+                    pushed: seeds.len(),
+                    other: 0,
+                    push_rate: paths.push_rate(&peer),
+                    finish: paths.seed_time(&peer, bytes),
+                });
+            }
+            plan.audit.active_holders = plan.holders.len();
+            plan.audit.eligible = plan.holders.len();
+            tracing::info!(
+                holders = plan.holders.len(),
+                parts = plan.covering.len(),
+                "tree_seed_plan"
+            );
+            return plan;
+        }
+    }
     let mut unique: Vec<NodeId> = Vec::with_capacity(peers.len());
     for &peer in peers {
         if peer != local && !unique.contains(&peer) {
@@ -1355,7 +1505,8 @@ pub(super) fn seed_plan_with_options(
     // and the parity goes out after them, unpushed.
     if spread {
         // Slot by slot across the stripes, so every stripe's early slots go
-        // to the holders whose pushes finish first.
+        // to the holders whose pushes finish first and every stripe reaches
+        // its full pushed quota before any holder hits `ceiling`.
         to_push.sort_by_key(|&index| (slot_of(index), stripe_of(index)));
     }
     // Past u32::MAX neighbours the share is one part either way.
@@ -1464,6 +1615,22 @@ pub(super) fn seed_plan_with_options(
                 pushed: false,
                 deal: SeedDeal::One,
             });
+        }
+    }
+
+    if spread && source_first_push && !direct_copies && spread_options.parity_relays.0 > 0 {
+        promote_parity(coding, &mut plan, &eligible, spread_options.parity_relays);
+        if plan.early_parity {
+            // Rebuild the share totals before checking loss coverage and reporting the plan.
+            let positions: HashMap<_, _> =
+                eligible.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+            shares = eligible
+                .iter()
+                .map(|&peer| Share::new(coding, peer))
+                .collect();
+            for seed in &plan.covering {
+                shares[positions[&seed.peer]].give(coding, seed.index, seed.pushed);
+            }
         }
     }
 
@@ -1609,4 +1776,183 @@ pub fn compute_body_identity(tx_count: u32, body_bytes: &[u8]) -> [u8; 32] {
     hasher.update(&tx_count.to_le_bytes());
     hasher.update(body_bytes);
     *hasher.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod parity_trial {
+    use super::super::{
+        codec::encode_body,
+        peer::{PeerConfig, PeerInput, PeerOutput, PeerState, Seed, Seeds},
+        peer_tests::proposing,
+        profile::Profile,
+        test_support::node_id,
+        wire::HaveFlags,
+    };
+    use super::*;
+    use zakura_rt::time::Instant;
+
+    fn check_plan(coding: &Coding, plan: &SeedPlan, count: usize, partial: usize) {
+        let mut indices = HashSet::<u32>::default();
+        for stripe in 0..coding.stripes {
+            let mut held = HashMap::<NodeId, usize>::default();
+            let mut relays = HashSet::<NodeId>::default();
+            for seed in plan
+                .covering
+                .iter()
+                .filter(|s| s.index / coding.n == stripe)
+            {
+                assert!(indices.insert(seed.index));
+                assert!(!coding.is_padding(seed.index));
+                *held.entry(seed.peer).or_insert(0usize) += 1;
+                if seed.pushed {
+                    assert!(relays.insert(seed.peer));
+                }
+            }
+            assert_eq!(
+                relays.len(),
+                if stripe < 61 { 64 + count } else { 3 + partial }
+            );
+            // Removing even the largest holder leaves enough parts for decoding.
+            assert!(*held.values().max().unwrap() <= (coding.n - coding.k) as usize);
+        }
+        assert_eq!(indices.len(), 3907 + 62 * 22);
+    }
+
+    #[test]
+    fn parity_trial_plan_survives_one_holder_loss() {
+        if block::MAX_BLOCK_BYTES != 256_000_000 {
+            return;
+        }
+        let c = Profile::W2.derive_coding(255_991_610, 32_040).unwrap();
+        let peers: Vec<_> = (1..=79).map(node_id).collect();
+        let (count, partial) = cold_parity_count(&c);
+        let make = |peers: &[NodeId]| {
+            seed_plan_with_options(
+                &c,
+                node_id(0),
+                peers,
+                &PeerPaths::new(),
+                false,
+                true,
+                HolderPolicy::Spread,
+                SpreadOptions {
+                    parity_relays: (count, partial),
+                    ..SpreadOptions::default()
+                },
+            )
+        };
+        let plan = make(&peers);
+        check_plan(&c, &plan, count as usize, partial as usize);
+        assert_eq!(
+            plan.holders.iter().map(|h| h.pushed).sum::<usize>(),
+            (3907 + count * 61 + partial) as usize
+        );
+        let small = make(&peers[..19]);
+        assert!(!small.early_parity);
+        assert!(small
+            .covering
+            .iter()
+            .all(|s| !s.pushed || s.index % c.n < c.k));
+    }
+
+    #[test]
+    #[ignore = "reads the local Cold 11 seed assignments"]
+    fn parity_trial_peer_output() {
+        use std::io::Write;
+        let dir = std::path::PathBuf::from(std::env::var_os("PARITY_TRIAL_DIR").unwrap());
+        let mut original = SeedPlan::default();
+        let mut hosts = HashMap::<NodeId, u8>::default();
+        for line in std::fs::read_to_string(dir.join("assignments.txt"))
+            .unwrap()
+            .lines()
+        {
+            let mut row = line.split_whitespace();
+            let index: u32 = row.next().unwrap().parse().unwrap();
+            let host: u8 = row.next().unwrap().parse().unwrap();
+            let peer = node_id(row.next().unwrap().parse().unwrap());
+            hosts.insert(peer, host);
+            original.covering.push(PlannedSeed {
+                index,
+                peer,
+                pushed: index % 86 < 64,
+                deal: SeedDeal::One,
+            });
+        }
+        let peers: Vec<_> = hosts.keys().copied().collect();
+        assert_eq!(peers.len(), 79);
+        let encoded = encode_body(&Profile::W2, &vec![0x31; 255_991_610], 32_040).unwrap();
+        let c = encoded.coding;
+        let block_id = block::Hash([0x13; 32]);
+        let now = Instant::now();
+        for (count, partial) in [(0, 0), (4, 0), (8, 0), (4, 2), (8, 2), (10, 2)] {
+            let mut plan = original.clone();
+            promote_parity(&c, &mut plan, &peers, (count, partial));
+            let suffix = if partial == 0 { "" } else { "+2" };
+            let mut out =
+                std::fs::File::create(dir.join(format!("wire-{count}{suffix}.txt"))).unwrap();
+            let mut total = 0;
+            let mut promoted = 0;
+            for output in queue_seeds(block_id, &c, &plan, &encoded.parts, |_| Duration::ZERO) {
+                let ProposerOutput::QueueSeeds {
+                    peer,
+                    seeds,
+                    copies,
+                    hold,
+                    ..
+                } = output
+                else {
+                    unreachable!()
+                };
+                let mut session = PeerState::new(PeerConfig::for_profile(Profile::W2), peer, 1);
+                session.step(now, proposing(block_id, c));
+                let seeds = seeds
+                    .into_iter()
+                    .map(|s| Seed {
+                        part: s.part,
+                        relay: s.relay,
+                    })
+                    .collect();
+                let step = session.step(
+                    now,
+                    PeerInput::Seeds(Seeds {
+                        block_id,
+                        seeds,
+                        copies,
+                        hold,
+                    }),
+                );
+                session.assert_invariants();
+                let mut flags = HashMap::<u32, HaveFlags>::default();
+                let mut saw_source = false;
+                for item in step.outputs {
+                    match item {
+                        PeerOutput::SendHave {
+                            flags: f, indices, ..
+                        } => {
+                            for i in indices {
+                                assert!(flags.insert(i, f).is_none());
+                            }
+                        }
+                        PeerOutput::SendSeedPart { part, .. } => {
+                            let i = part.index();
+                            let relay = flags.remove(&i).unwrap() == HaveFlags::Relay;
+                            if i % c.n < c.k {
+                                assert!(relay);
+                                saw_source = true;
+                            } else if relay {
+                                assert!(!saw_source);
+                                promoted += 1;
+                            }
+                            writeln!(out, "{} {i} {}", hosts[&peer], u8::from(relay)).unwrap();
+                            total += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(flags.is_empty());
+            }
+            assert_eq!(total, 5260);
+            assert_eq!(promoted, 61 * count + partial);
+        }
+    }
 }

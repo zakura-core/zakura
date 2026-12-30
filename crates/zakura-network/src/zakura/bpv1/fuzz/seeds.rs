@@ -91,6 +91,8 @@ const PEER_TICK_LONG: u8 = 24;
 const PEER_IDLE: u8 = 25;
 const PEER_STALLED: u8 = 26;
 const PEER_TOP_RAISED: u8 = 28;
+const PEER_LOCAL_NO_PUSH: u8 = 29;
+const PEER_NO_PUSH: u8 = 30;
 
 /// The `TINY` exact layout (index 2) for block 0, empty for the others.
 const PEER_EXACT: u8 = 2 << 1;
@@ -135,6 +137,8 @@ fn peer_seeds() -> Vec<Bpv1Seed> {
                 PEER_EXACT,
                 &[
                     (PEER_ADMIT, 0, 0),
+                    (PEER_LOCAL_NO_PUSH, 0, 0),
+                    (PEER_NO_PUSH, 0, 0),
                     (PEER_READY, 0, 0x3F),
                     (PEER_WANT, 0x0C, 0x03),
                     (PEER_QUEUED, 0, 0),
@@ -696,6 +700,7 @@ fn wire_seeds() -> Vec<Bpv1Seed> {
                 reason: WantEndReason::Served,
             },
         ),
+        (7, "no-push", Bpv1Message::NoPush { block_id }),
     ];
     let mut seeds: Vec<Bpv1Seed> = messages
         .into_iter()
@@ -727,7 +732,7 @@ fn wire_seeds() -> Vec<Bpv1Seed> {
     long_bitmap.resize(2 + HAVE_BITMAP_MAX_BYTES, 0x01);
     seeds.push(seed(target, "have-long-bitmap", have(&long_bitmap)));
     let [low, high] = 0x77u16.to_le_bytes();
-    seeds.push(seed(target, "unknown", vec![7, low, high, 0]));
+    seeds.push(seed(target, "unknown", vec![0x40, low, high, 0]));
     seeds.push(seed(target, "garbage", vec![0, 1, 2, 3]));
     seeds
 }

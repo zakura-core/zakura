@@ -37,11 +37,7 @@ fn prepare(profile: Profile, txs: &[UnminedTx]) -> (EncodedBody, Compact) {
 
 fn rebuild(encoded: &EncodedBody, compact: &Compact, pool: &[UnminedTx]) -> Vec<VerifiedPart> {
     let matches = compact.lookup(&encoded.coding, name_pool(pool));
-    let parts = compact.rebuild(&encoded.coding, &encoded.part_root, matches, true);
-    let matches = compact.lookup(&encoded.coding, name_pool(pool));
-    let alone = compact.rebuild(&encoded.coding, &encoded.part_root, matches, false);
-    assert_eq!(parts, alone, "a parallel rebuild changes no part");
-    parts
+    compact.rebuild(&encoded.coding, &encoded.part_root, matches)
 }
 
 #[test]
@@ -451,7 +447,7 @@ fn compact_comparisons() {
             assert_eq!(root, encoded.part_root);
             let matches = hints.lookup(c, name_pool(&txs));
             let matched = Instant::now();
-            let parts = hints.rebuild(c, &encoded.part_root, matches, true);
+            let parts = hints.rebuild(c, &encoded.part_root, matches);
             let end = Instant::now();
             assert_eq!(parts.len(), 64);
             for (sample, elapsed) in samples.iter_mut().zip([
@@ -773,6 +769,7 @@ impl PoolCase {
                 transactions: Vec::new(),
                 missing_parts,
                 _lease: None,
+                in_use: None,
             },
             peer_states: vec![],
         });
@@ -850,6 +847,40 @@ fn block_done(outputs: &[BlockOutput]) -> usize {
         .count()
 }
 
+/// Whether `outputs` announce single parts or stripes.
+fn announces_parts(outputs: &[BlockOutput]) -> bool {
+    outputs.iter().any(|out| {
+        matches!(
+            out,
+            BlockOutput::PartReady { push: false, .. } | BlockOutput::NotifyStripeDone { .. }
+        )
+    })
+}
+
+/// Only a lookup that finds every transaction stops the peers' pushes.
+#[test]
+fn a_whole_pool_body_stops_the_pushes() {
+    for (missing_parts, stops) in [(vec![], true), (vec![0], false)] {
+        let mut case = PoolCase::new();
+        let outputs = case.step(BlockInput::PoolBodyFound {
+            work_id: case.job,
+            body: PoolBody {
+                transactions: Vec::new(),
+                missing_parts,
+                _lease: None,
+                in_use: None,
+            },
+            peer_states: vec![],
+        });
+        assert_eq!(
+            outputs
+                .iter()
+                .any(|out| matches!(out, BlockOutput::NotifyNoPush { .. })),
+            stops
+        );
+    }
+}
+
 #[test]
 fn a_pool_block_is_verified_once_and_announced_when_its_parts_are_here() {
     // The verdict comes before the parts.
@@ -864,6 +895,7 @@ fn a_pool_block_is_verified_once_and_announced_when_its_parts_are_here() {
     let outputs = case.rebuilt();
     assert_eq!(submitted(&outputs), None);
     assert_eq!(block_done(&outputs), 1);
+    assert!(!announces_parts(&outputs), "`BlockDone` covers every part");
     assert!(case.table.get_part(&case.id, 0).is_some());
 
     // The parts come before the verdict.
@@ -876,6 +908,7 @@ fn a_pool_block_is_verified_once_and_announced_when_its_parts_are_here() {
         "the verifier already has the body"
     );
     assert_eq!(block_done(&outputs), 0);
+    assert!(announces_parts(&outputs));
     assert_eq!(case.phase(), Some(BlockPhase::Verifying));
     assert_eq!(
         block_done(&case.verdict(work_id, VerifierVerdict::Valid)),
@@ -1135,11 +1168,11 @@ fn c15_c16_c17_paused_and_refused_jobs_leave_network_capacity_available() {
 fn private_scale12_metadata_round_trip() {
     if !matches!(
         zakura_chain::block::MAX_BLOCK_BYTES,
-        32_000_000 | 64_000_000 | 128_000_000
+        32_000_000 | 64_000_000 | 128_000_000 | 256_000_000
     ) {
         return;
     }
-    for mb in [32u64, 64, 128] {
+    for mb in [32u64, 64, 128, 256] {
         if mb * 1_000_000 > zakura_chain::block::MAX_BLOCK_BYTES {
             continue;
         }
@@ -1151,6 +1184,12 @@ fn private_scale12_metadata_round_trip() {
         for i in 0..count {
             bytes.extend_from_slice(&7990u32.to_le_bytes());
             bytes.extend_from_slice(&u64::from(i).to_le_bytes());
+        }
+        if mb == 256 {
+            // A body without a header or coinbase fits one more hint.
+            assert_eq!(Compact::size(&coding), Some(555_105));
+            let full = Profile::W2.derive_coding(32_039 * 7990, 32_040).unwrap();
+            assert_eq!(Compact::size(&full), Some(555_093));
         }
         bytes.resize(Compact::size(&coding).unwrap(), 0);
         let compact = Compact(bytes.into());
@@ -1174,6 +1213,7 @@ fn private_scale12_rebuild_matches_all_source_parts() {
         32_000_000 => (4004, 489),
         64_000_000 => (8009, 977),
         128_000_000 => (16019, 1954),
+        256_000_000 => (32039, 3907),
         _ => return,
     };
     let overhead = build_large_v6_tx(Height(1), 1, 1000).zcash_serialized_size() - 1000;
@@ -1189,4 +1229,19 @@ fn private_scale12_rebuild_matches_all_source_parts() {
         let index = coding.wire_index(g / coding.k, g % coding.k).unwrap();
         assert_eq!(part, &encoded.parts[index as usize]);
     }
+}
+
+#[test]
+fn cold_delivery_plain_changes_only_the_proposal() {
+    let small = Profile::W2.derive_coding(2_000_000, 5232).unwrap();
+    assert!(super::service::use_compact_template(&small));
+    if block::MAX_BLOCK_BYTES != 256_000_000 {
+        return;
+    }
+    let full = Profile::W2.derive_coding(255_991_610, 32_040).unwrap();
+    let plain = super::compact::private_switch("WAVE_COLD_MESH")
+        && super::compact::private_switch("WAVE_COLD_PLAIN");
+    assert!(Compact::should_propose(&full));
+    assert_eq!(super::service::use_compact_template(&full), !plain);
+    assert_eq!(Compact::size(&full), Some(1 + 32_039 * 12 + 62 * 86 * 32));
 }

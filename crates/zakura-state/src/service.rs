@@ -2907,6 +2907,12 @@ where
     Ok(roots)
 }
 
+/// Scratch knob: parent input checks do not wait behind the mempool's reads.
+static OPT_POINT_READS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("OPT_POINT_READS").is_some());
+static OPT_BLOCK_READS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("OPT_BLOCK_READS").is_some());
+
 impl Service<ReadRequest> for ReadStateService {
     type Response = ReadResponse;
     type Error = BoxError;
@@ -2987,8 +2993,17 @@ impl Service<ReadRequest> for ReadStateService {
             | ReadRequest::Depth(_)
             | ReadRequest::RetainedHeaderFrontier { .. }
             | ReadRequest::BestChainNextMedianTimePast => self.db.control_read_worker_capacity(),
+            ReadRequest::CheckParentInputs { .. } if *OPT_BLOCK_READS => {
+                self.db.block_read_worker_capacity()
+            }
+            ReadRequest::UnspentBestChainUtxo(_) | ReadRequest::Transaction(_)
+                if *OPT_POINT_READS =>
+            {
+                self.db.point_read_worker_capacity()
+            }
             _ => self.db.read_worker_capacity(),
-        };
+        }
+        .for_request(req.variant_name());
 
         if let ReadRequest::AcquireRetainedHeaderPath {
             peer,

@@ -21,6 +21,7 @@ mod sighash;
 #[cfg(test)]
 mod tests;
 
+pub use codec::{scan_v7_tx_len_bytes, scan_v7_tx_len_slices, V7TxScan};
 pub use fields::{
     CoinbaseBundle, CoinbaseError, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
     ValueDeltas, MAX_COINBASE_DATA_LEN,

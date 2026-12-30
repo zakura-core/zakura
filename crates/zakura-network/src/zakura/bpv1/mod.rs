@@ -25,6 +25,7 @@ pub mod peer;
 pub mod ports;
 pub mod profile;
 pub mod proposer;
+mod relay;
 mod pull_trace;
 mod route;
 pub mod service;
@@ -91,8 +92,8 @@ pub use peer::{
     Retire, Seed, Seeds, ServeDone, ServePartQueued, LIVENESS_COOLDOWN, PULL_WINDOW, SLOW_X,
 };
 pub use ports::{
-    classify_body_verification_class, BlockFallbackPort, BlockVerifierPort, BodyStorePort,
-    HeaderAdmissionPort, HeaderChainAdmissionAdapter, MemoryBodyStore, PortFuture,
+    classify_body_verification_class, BlockFallbackPort, BlockStreamHandle, BlockVerifierPort,
+    BodyStorePort, HeaderAdmissionPort, HeaderChainAdmissionAdapter, MemoryBodyStore, PortFuture,
 };
 pub use profile::{Coding, LayoutError, Profile, NODE_PROFILE, W2_PROFILE_ID};
 pub use proposer::{

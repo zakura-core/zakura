@@ -71,16 +71,36 @@ impl Recorder for PrometheusRecorder {
 
     fn register_histogram(&self, key: &Key, _metadata: &Metadata<'_>) -> Histogram {
         Histogram::from_arc(get_or_insert(&self.metrics.histograms, key, || {
-            HistogramSamples(Mutex::new(RollingSummary::new(Instant::now())))
+            let totals = option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256")
+                && matches!(
+                    key.name(),
+                    "state.read.permit.seconds"
+                        | "state.read.executor.seconds"
+                        | "state.read.service.seconds"
+                        | "mempool.wave.mined_lookup.seconds"
+                        | "mempool.wave.verification.seconds"
+                        | "zakura.p2p.tx_relay.lock_wait.seconds"
+                        | "zakura.p2p.tx_relay.lock_hold.seconds"
+                );
+            HistogramSamples(
+                Mutex::new(RollingSummary::new(Instant::now())),
+                totals.then(Default::default),
+            )
         }))
     }
 }
 
 /// The samples of a histogram.
 #[derive(Debug)]
-pub(super) struct HistogramSamples(Mutex<RollingSummary>);
+pub(super) struct HistogramSamples(Mutex<RollingSummary>, Option<(AtomicU64, AtomicU64)>);
 
 impl HistogramSamples {
+    pub(super) fn totals(&self) -> Option<(f64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.1
+            .as_ref()
+            .map(|(ns, count)| (ns.load(Relaxed) as f64 / 1e9, count.load(Relaxed)))
+    }
     /// Runs `f` on the summary of the samples.
     pub(super) fn with_summary<T>(&self, f: impl FnOnce(&RollingSummary) -> T) -> T {
         f(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
@@ -89,6 +109,12 @@ impl HistogramSamples {
 
 impl HistogramFn for HistogramSamples {
     fn record(&self, value: f64) {
+        if let Some((ns, count)) = &self.1 {
+            use std::sync::atomic::Ordering::Relaxed;
+            ns.fetch_add((value * 1e9).round() as u64, Relaxed);
+            count.fetch_add(1, Relaxed);
+            return;
+        }
         let now = Instant::now();
         self.0
             .lock()

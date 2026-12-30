@@ -279,8 +279,16 @@ fn block_payload(len: usize) -> Vec<u8> {
 fn stream_six_fixed_fixtures_cover_every_kind_and_rule() {
     const MAX_BLOCKS: u32 = 128;
     const MAX_INFLIGHT: u32 = 32_768;
-    const MAX_BYTES: u32 = 33_554_432;
-    const MAX_BLOCK_PAYLOAD: usize = 2_000_001;
+    const MAX_BYTES: u32 = if block::MAX_BLOCK_BYTES == 256_000_000 {
+        256_000_000
+    } else {
+        33_554_432
+    };
+    const MAX_BLOCK_PAYLOAD: usize = if block::MAX_BLOCK_BYTES == 256_000_000 {
+        256_000_001
+    } else {
+        2_000_001
+    };
     let max_height = block::Height::MAX.0;
     // The fixtures hardcode the protocol limits, so a constant change fails here.
     assert_eq!(

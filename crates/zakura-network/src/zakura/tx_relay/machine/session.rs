@@ -60,6 +60,7 @@ struct Standing {
     go: bool,
     /// Its place in the ranking.
     rank: Option<usize>,
+    ranked: usize,
     /// The ids of the bodies its peer's ended sessions still have waiting
     /// for a verdict.
     unsettled: Vec<UnminedTxId>,
@@ -73,6 +74,7 @@ pub(crate) struct PeerMachine {
     fan_out: FanOut,
     short_ids: ShortIds,
     standing: Standing,
+    pub(crate) mesh: Option<(usize, usize)>,
     /// When it last read the pool.
     read_at: Time,
     /// Everything about its peer.
@@ -111,6 +113,56 @@ pub(crate) struct PeerMachine {
     part_full: bool,
 }
 
+// The private fleet orders its 80 endpoint identities identically.
+// Two steps reach 81 consecutive residues (9*i+j) modulo 80.
+// We can omit self edges because the sender already has the transaction.
+fn mesh_edge(source: usize, peer: usize, rotation: usize) -> bool {
+    let first = (9 * source + rotation) % 80;
+    source != peer && (peer + 80 - first) % 80 < 9
+}
+
+#[test]
+fn mesh_reaches_all_hosts_in_two_rounds() {
+    for rotation in 0..80 {
+        let edges: Vec<u128> = (0..80)
+            .map(|source| {
+                (0..80)
+                    .filter(|&peer| mesh_edge(source, peer, rotation))
+                    .fold(0, |mask, peer| mask | (1u128 << peer))
+            })
+            .collect();
+        for (source, &mask) in edges.iter().enumerate() {
+            assert!((8..=9).contains(&mask.count_ones()));
+            let first = mask | (1u128 << source);
+            let both = edges
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| first & (1u128 << i) != 0)
+                .fold(first, |seen, (_, &next)| seen | next);
+            assert_eq!(both.count_ones(), 80);
+        }
+    }
+}
+
+fn selected_rank(rank: Option<usize>, peers: usize, short: u64, width: usize) -> bool {
+    rank.is_none_or(|r| {
+        peers <= width || (r + peers - (short % peers as u64) as usize) % peers < width
+    })
+}
+
+#[test]
+fn private_mesh_rotates_ten_destinations() {
+    for short in 0..79 {
+        assert_eq!(
+            (0..79)
+                .filter(|r| selected_rank(Some(*r), 79, short, 10))
+                .count(),
+            10
+        );
+    }
+    assert!(selected_rank(Some(4), 5, 0, 10));
+}
+
 impl PeerMachine {
     /// A session of `peer` opens. It gets the go once every older session
     /// of the peer ended. While the peer's park runs, it is parked at once
@@ -129,6 +181,7 @@ impl PeerMachine {
             fan_out: shared.fan_out,
             short_ids: shared.short_ids.clone(),
             standing: Standing::default(),
+            mesh: None,
             read_at: now,
             state: PeerState::new(peer),
             reservations: HashMap::default(),
@@ -499,7 +552,14 @@ impl PeerMachine {
             // The fetch ended without a body, which the pool logs. A
             // `NotFound` past the deadline held no slot, and the deadline
             // already shrank the window.
-            self.state.not_admitted();
+            // A mined transaction may disappear before the peer answers.
+            // Preserve the window for timely misses in the private mesh.
+            if self.fan_out.window_small != 10
+                || self.fan_out.window_full != 8
+                || option_env!("ZAKURA_PRIVATE_BLOCK_MB") != Some("256")
+            {
+                self.state.not_admitted();
+            }
             self.reservations.remove(&reservation);
             shared
                 .effects
@@ -746,8 +806,17 @@ impl PeerMachine {
         if self.fan_out.at_once(self.standing.rank, Some(0)) {
             return Time::ZERO;
         }
-        self.read_at
-            .saturating_add(self.fan_out.advert_delay / LATE_READS)
+        let mut interval = self.fan_out.advert_delay / LATE_READS;
+        // In the private mesh a rotating rank can become an immediate
+        // destination on the next publication. Still batch nearby updates.
+        if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256")
+            && self.fan_out.window_small == 10
+            && self.fan_out.window_full == 8
+            && self.standing.ranked > 10
+        {
+            interval = interval.min(Duration::from_millis(25));
+        }
+        self.read_at.saturating_add(interval)
     }
 
     /// The IO lost its place in the pool's change log and read the whole
@@ -971,7 +1040,11 @@ impl PeerMachine {
     /// The ids it holds whose change it has not read off the ring yet.
     #[cfg(test)]
     pub(crate) fn unread(&self, shared: &Shared) -> HashSet<UnminedTxId> {
-        match shared.wanted.changes_since(self.ring_cursor).0 {
+        match shared
+            .wanted
+            .changes_since(self.ring_cursor, self.session)
+            .0
+        {
             Changes::Ids(ids) => ids.into_iter().collect(),
             Changes::Overrun => self.state.pending.iter().map(|held| held.id).collect(),
         }
@@ -1055,6 +1128,7 @@ impl PeerMachine {
         self.standing = Standing {
             go: shared.reactor.has_go(peer, self.session),
             rank: shared.reactor.rank(self.session),
+            ranked: shared.reactor.ranked_count(),
             unsettled: shared.reactor.unsettled_ids(peer),
         };
     }
@@ -1154,7 +1228,19 @@ impl PeerMachine {
         let state = &mut self.state;
         let unsettled = &self.standing.unsettled;
         for batch in batches {
-            for logged in &batch.changes {
+            let mut runs = batch.mined.iter().peekable();
+            let mut index = 0;
+            while index < batch.changes.len() {
+                let logged = &batch.changes[index];
+                if let Some(run) = runs.next_if(|run| run.start == index) {
+                    // A cursor inside this run needs only its suffix.
+                    if logged.seq > state.cursor {
+                        state.forget_mined(run);
+                        index = run.end;
+                        continue;
+                    }
+                }
+                index += 1;
                 let (seq, short) = (logged.seq, logged.short);
                 if seq <= state.cursor {
                     continue;
@@ -1174,6 +1260,27 @@ impl PeerMachine {
                         if pooled {
                             state.unpark(id, short, seq, || unsettled.contains(&id));
                         }
+                        let bounded = option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256")
+                            && self.fan_out.window_small == 10
+                            && self.fan_out.window_full == 8
+                            && self.standing.ranked > 10;
+                        if bounded {
+                            let selected = if let Some((source, peer)) = self.mesh {
+                                let hash = id.mined_id().0;
+                                let rotation = u16::from_le_bytes([hash[0], hash[1]]);
+                                mesh_edge(source, peer, usize::from(rotation))
+                            } else {
+                                selected_rank(
+                                    rank,
+                                    self.standing.ranked,
+                                    short,
+                                    self.fan_out.window(logged.size),
+                                )
+                            };
+                            if !selected {
+                                continue;
+                            }
+                        }
                         // Only an id's last change in the batch decides an
                         // advert, so an addition the batch also removes and
                         // adds again is announced once.
@@ -1187,7 +1294,7 @@ impl PeerMachine {
                         {
                             continue;
                         }
-                        if self.fan_out.at_once(rank, logged.size) || due <= now {
+                        if bounded || self.fan_out.at_once(rank, logged.size) || due <= now {
                             state.announced.insert(id, seq);
                             adverts.push(RelayEffect::Advert { session, id });
                         } else {
@@ -1872,6 +1979,9 @@ impl PeerMachine {
         let hello = state.hello?;
         debug_assert!(state.window <= hello.serves, "the Hello caps the window");
         if self.in_flight(shared) >= state.window {
+            if state.pending.len() != 0 {
+                metrics::counter!("zakura.p2p.tx_relay.window_full_pending").increment(1);
+            }
             return None;
         }
         let asked = state.asked_bytes();
@@ -1907,7 +2017,7 @@ impl PeerMachine {
             self.ring_cursor = shared.wanted.ring_end();
             return;
         }
-        let (changes, end) = shared.wanted.changes_since(self.ring_cursor);
+        let (changes, end) = shared.wanted.changes_since(self.ring_cursor, self.session);
         self.ring_cursor = end;
         let ids: Vec<UnminedTxId> = match changes {
             Changes::Ids(ids) => ids,

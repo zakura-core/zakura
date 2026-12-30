@@ -543,7 +543,7 @@ where
 /// Block and transaction verification requests should be wrapped in a timeout,
 /// so that out-of-order and invalid requests do not hang indefinitely.
 /// See the [`router`](`crate::router`) module documentation for details.
-#[instrument(skip(state_service, transaction_state, mempool, announcement_claims))]
+#[instrument(skip(state_service, transaction_state, mempool, announcement_claims, preverified))]
 async fn init_with_transaction_state<S, TransactionState, Mempool>(
     config: Config,
     network: &Network,
@@ -551,6 +551,7 @@ async fn init_with_transaction_state<S, TransactionState, Mempool>(
     transaction_state: TransactionState,
     mempool: oneshot::Receiver<Mempool>,
     announcement_claims: Option<(AnnouncementClaims, zs::WatchReceiver<zs::NonFinalizedState>)>,
+    preverified: Option<crate::stream_verify::PreverifiedStore>,
 ) -> (
     Buffer<Request, futures::future::BoxFuture<'static, Result<block::Hash, RouterError>>>,
     Buffer<
@@ -559,6 +560,7 @@ async fn init_with_transaction_state<S, TransactionState, Mempool>(
     >,
     BackgroundTaskHandles,
     Height,
+    transaction::MempoolChecked,
 )
 where
     S: Service<zs::Request, Response = zs::Response, Error = BoxError> + Send + Clone + 'static,
@@ -696,7 +698,10 @@ where
     );
 
     let mut block = SemanticBlockVerifier::new(network, state_service.clone(), transaction.clone())
-        .with_mempool_checked(mempool_checked);
+        .with_mempool_checked(mempool_checked.clone());
+    if let Some(store) = preverified {
+        block = block.with_preverified(store);
+    }
     if let Some((claims, chains)) = announcement_claims {
         block = block.with_announcement_claims(claims, chains);
     }
@@ -719,7 +724,13 @@ where
         state_checkpoint_verify_handle,
     };
 
-    (router, transaction, task_handles, max_checkpoint_height)
+    (
+        router,
+        transaction,
+        task_handles,
+        max_checkpoint_height,
+        mempool_checked,
+    )
 }
 
 /// Initializes block and transaction verification with one shared state service.
@@ -749,15 +760,17 @@ where
     Mempool::Future: Send + 'static,
 {
     let transaction_state = state_service.clone();
-    init_with_transaction_state(
+    let (router, transaction, task_handles, max_checkpoint_height, _) = init_with_transaction_state(
         config,
         network,
         state_service,
         transaction_state,
         mempool,
         None,
+        None,
     )
-    .await
+    .await;
+    (router, transaction, task_handles, max_checkpoint_height)
 }
 
 /// Initializes verification and routes transaction read-only queries through `read_state_service`.
@@ -796,15 +809,83 @@ where
     Mempool::Future: Send + 'static,
 {
     let transaction_state = TransactionStateRouter::new(state_service.clone(), read_state_service);
-    init_with_transaction_state(
+    let (router, transaction, task_handles, max_checkpoint_height, _) = init_with_transaction_state(
         config,
         network,
         state_service,
         transaction_state,
         mempool,
         Some((announcement_claims, committed_chains)),
+        None,
     )
-    .await
+    .await;
+    (router, transaction, task_handles, max_checkpoint_height)
+}
+
+/// Like [`init_with_read_state`], also returning a [`StreamBlockVerifier`](crate::stream_verify::StreamBlockVerifier)
+/// wired to the block verifier's shared per-block pre-verification store.
+pub async fn init_with_read_state_and_stream<S, R, Mempool>(
+    config: Config,
+    network: &Network,
+    state_service: S,
+    read_state_service: R,
+    mempool: oneshot::Receiver<Mempool>,
+    announcement_claims: AnnouncementClaims,
+    committed_chains: zs::WatchReceiver<zs::NonFinalizedState>,
+) -> (
+    Buffer<Request, futures::future::BoxFuture<'static, Result<block::Hash, RouterError>>>,
+    Buffer<
+        transaction::Request,
+        futures::future::BoxFuture<'static, Result<transaction::Response, TransactionError>>,
+    >,
+    BackgroundTaskHandles,
+    Height,
+    crate::stream_verify::StreamBlockVerifier,
+)
+where
+    S: Service<zs::Request, Response = zs::Response, Error = BoxError> + Send + Clone + 'static,
+    S::Future: Send + 'static,
+    R: Service<zs::ReadRequest, Response = zs::ReadResponse, Error = BoxError>
+        + Send
+        + Sync
+        + Clone
+        + 'static,
+    R::Future: Send + 'static,
+    Mempool: Service<mempool::Request, Response = mempool::Response, Error = BoxError>
+        + Send
+        + Clone
+        + 'static,
+    Mempool::Future: Send + 'static,
+{
+    let preverified = crate::stream_verify::PreverifiedStore::new();
+    let parent_reader = Arc::new(crate::stream_verify::ReadStateParentAdapter::new(
+        read_state_service.clone(),
+    ));
+    let transaction_state = TransactionStateRouter::new(state_service.clone(), read_state_service);
+    let (router, transaction, task_handles, max_checkpoint_height, mempool_checked) =
+        init_with_transaction_state(
+            config,
+            network,
+            state_service,
+            transaction_state,
+            mempool,
+            Some((announcement_claims, committed_chains)),
+            Some(preverified.clone()),
+        )
+        .await;
+    let stream_verifier = crate::stream_verify::StreamBlockVerifier::new(
+        network.clone(),
+        mempool_checked,
+        preverified,
+        parent_reader,
+    );
+    (
+        router,
+        transaction,
+        task_handles,
+        max_checkpoint_height,
+        stream_verifier,
+    )
 }
 
 /// Parses the checkpoint list for `network` and `config`.

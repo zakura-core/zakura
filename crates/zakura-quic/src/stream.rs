@@ -35,7 +35,7 @@ use crate::{
 pub const WRITE_AHEAD_BYTES: usize = 64 * 1024;
 
 /// The largest write-ahead [`SendStream::set_write_ahead`] accepts (DRV-4).
-pub const MAX_WRITE_AHEAD_BYTES: usize = 256 * 1024;
+pub const MAX_WRITE_AHEAD_BYTES: usize = 1024 * 1024;
 
 /// The least `read` and `read_exact` ask the connection task for (DRV-6).
 /// Every small frame that fits costs no request of its own, and a stream pins

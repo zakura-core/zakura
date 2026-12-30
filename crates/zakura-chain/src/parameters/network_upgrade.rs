@@ -554,6 +554,12 @@ impl NetworkUpgrade {
     /// See [`NetworkUpgrade::target_spacing`] for details.
     pub fn target_spacing_for_height(network: &Network, height: block::Height) -> Duration {
         let upgrade = Self::current(network, height);
+        if block::MAX_BLOCK_BYTES == 256_000_000
+            && matches!(upgrade, Self::Nu7 | Self::Nu8)
+            && <&str>::from(network) == "Kresko_large_b256_C"
+        {
+            return Duration::seconds(10);
+        }
         if matches!(upgrade, Self::Nu7 | Self::Nu8)
             && matches!(
                 <&str>::from(network),

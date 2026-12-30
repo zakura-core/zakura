@@ -393,6 +393,10 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
             .saturating_add(self.machine.queued_count());
         let (step, reset) = match event {
             ChainEvent::Grow(block) => (self.machine.grow(block, now), false),
+            ChainEvent::Reorg {
+                disconnected,
+                connected,
+            } => self.machine.replace_tip(disconnected, connected, now),
             ChainEvent::Reset(tip) => (self.machine.reset(tip, now), true),
         };
         // Today's pool writes its trace row only for a tip it applies, and it

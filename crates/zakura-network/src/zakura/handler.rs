@@ -246,7 +246,9 @@ pub const HANDSHAKE_SEND_WINDOW_BYTES: u64 = MIN_QUIC_WINDOW_BYTES;
 
 /// The transport and memory planner use the same base window. A private
 /// 4 MB block needs room for 86 coded frames of up to 64 KiB plus proofs.
-pub const BASE_SEND_WINDOW_BYTES: u64 = if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 {
+pub const BASE_SEND_WINDOW_BYTES: u64 = if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+    352 * 1024 * 1024
+} else if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 {
     176 * 1024 * 1024
 } else if zakura_chain::block::MAX_BLOCK_BYTES == 32_000_000 {
     44 * 1024 * 1024
@@ -6538,6 +6540,9 @@ async fn spawn_zakura_endpoint_inner(
             return Err(error);
         }
     };
+    if let (Some(handle), Some(seeds)) = (bpv1.as_ref(), quic.private_seed_pacing()) {
+        handle.attach_private_seed_pacing(seeds);
+    }
     let mut tasks = vec![header_sync_task];
     if let Some(task) = block_sync_task {
         tasks.push(task);
@@ -8472,9 +8477,20 @@ async fn write_encoded_ordered_frame(
     match write_policy {
         StreamWritePolicy::UntilCancelled => send.write_chunk(frame).await?,
         StreamWritePolicy::Timeout(duration) => {
-            timeout(duration, send.write_chunk(frame))
-                .await
-                .map_err(|_| -> BoxError { Box::new(OrderedFrameWriteTimeout) })??
+            // Keep the guard through the last chunk. Large private bodies can
+            // need more than one timeout even when the peer makes progress.
+            let mut remaining = frame;
+            let chunk = if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+                128 * 1024
+            } else {
+                usize::MAX
+            };
+            while !remaining.is_empty() {
+                let next = remaining.split_to(remaining.len().min(chunk));
+                timeout(duration, send.write_chunk(next))
+                    .await
+                    .map_err(|_| -> BoxError { Box::new(OrderedFrameWriteTimeout) })??;
+            }
         }
     }
     #[cfg(any(test, zakura_sim))]

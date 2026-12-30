@@ -55,7 +55,7 @@ mod tests;
 mod verified_inputs;
 mod zip248;
 
-pub(crate) use mempool_checked::BlockContext;
+pub(crate) use mempool_checked::{BlockContext, CheckedTransaction};
 pub use mempool_checked::MempoolChecked;
 
 /// A timeout applied to UTXO lookup requests.

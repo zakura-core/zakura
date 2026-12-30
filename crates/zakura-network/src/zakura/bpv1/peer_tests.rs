@@ -2636,7 +2636,11 @@ fn decision26_header_meta_is_not_repeated_to_a_peer_that_has_it() {
     let block_id = block::Hash([0x77; 32]);
     let now = Instant::now();
     let deadline = now + Duration::from_millis(500);
-    for shows_metadata in [recv_meta(block_id), PeerInput::RecvBlockDone { block_id }] {
+    for shows_metadata in [
+        recv_meta(block_id),
+        PeerInput::RecvBlockDone { block_id },
+        PeerInput::RecvNoPush { block_id },
+    ] {
         let mut peer = delayed_session(block_id, now, deadline);
         let shown = peer.step(now, shows_metadata);
         assert!(!queues_meta(&shown));
@@ -3035,6 +3039,76 @@ fn copy_session(body: &[u8], copies: &[u32]) -> (PeerState, block::Hash, Coding)
     (peer, block_id, encoded.coding)
 }
 
+/// A peer whose pool holds the whole block gets no seed, push or `Have`. Its
+/// `Want` still gets parts, behind the metadata, until its `BlockDone`.
+#[test]
+fn a_no_push_peer_gets_only_what_it_wants() {
+    let encoded = encode_body(&Profile::TINY, &[0x79; 64], 2).unwrap();
+    let block_id = block::Hash([0x79; 32]);
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(500);
+
+    // The proposer drops the seeds that it holds back.
+    let mut peer = session(node_id(2), now, proposing(block_id, encoded.coding));
+    peer.step(
+        now,
+        PeerInput::Seeds(Seeds {
+            block_id,
+            seeds: vec![Seed {
+                part: encoded.parts[0].clone(),
+                relay: true,
+            }],
+            copies: vec![encoded.parts[1].clone()],
+            hold: deadline - now,
+        }),
+    );
+    let stopped = peer.step(now, PeerInput::RecvNoPush { block_id });
+    assert!(matches!(
+        stopped.outputs[..],
+        [PeerOutput::PurgeQueuedBlock { .. }]
+    ));
+    assert!(peer.step(deadline, PeerInput::Tick).outputs.is_empty());
+    assert!(!peer.has_copies());
+
+    // The message can come before this session admits the block.
+    for early in [true, false] {
+        let admission = PeerInput::BlockAdmitted(BlockAdmitted {
+            have_held_until: Some(deadline),
+            ..block_admitted(block_id, encoded.coding, node_id(2))
+        });
+        let mut inputs = [admission, PeerInput::RecvNoPush { block_id }];
+        if early {
+            inputs.reverse();
+        }
+        let mut peer = PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(3), 1);
+        for input in inputs {
+            peer.step(now, input);
+        }
+        for push in [true, false] {
+            assert!(peer
+                .step(now, ready(block_id, vec![0, 1], push))
+                .outputs
+                .is_empty());
+        }
+        assert!(peer.step(deadline, PeerInput::Tick).outputs.is_empty());
+
+        let served = peer.step(deadline, recv_want(1, block_id, 0, &[0])).outputs;
+        assert!(matches!(
+            served[..],
+            [PeerOutput::SendHeaderMeta(_), PeerOutput::ServeWant { .. }]
+        ));
+        let done = peer.step(deadline, PeerInput::RecvBlockDone { block_id });
+        assert!(done
+            .outputs
+            .iter()
+            .any(|output| matches!(output, PeerOutput::PeerBlockDone { .. })));
+        let repeated = peer.step(deadline, PeerInput::RecvNoPush { block_id });
+        assert!(repeated.outputs.is_empty());
+        assert!(peer.close_cause().is_none());
+        peer.assert_invariants();
+    }
+}
+
 /// Steps `DataIdle` and returns the flagged `Have`'s indices and the copies
 /// behind it, in write order.
 fn release(peer: &mut PeerState) -> (Vec<u32>, Vec<u32>) {
@@ -3246,4 +3320,134 @@ fn queued_grant_after_stripe_completion_sends_no_want() {
         .outputs
         .iter()
         .any(|o| matches!(o, PeerOutput::ReleaseClaims { .. })));
+}
+
+#[test]
+fn local_proposer_sends_metadata_before_block_done_even_with_a_have_delay() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x11; 32]);
+    let mut peer = PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(2), 1);
+    let admission = BlockAdmitted {
+        as_proposer: true,
+        have_held_until: Some(now + Duration::from_millis(500)),
+        ..block_admitted(block_id, tiny(), node_id(1))
+    };
+    let step = peer.step(now, PeerInput::BlockAdmitted(admission));
+    assert!(matches!(
+        step.outputs.as_slice(),
+        [PeerOutput::SendHeaderMeta(_), PeerOutput::SendControl(done)]
+            if **done == Bpv1Message::BlockDone { block_id }
+    ));
+    peer.assert_invariants();
+}
+
+#[test]
+fn cold_delivery_metadata_preserves_every_other_session() {
+    if block::MAX_BLOCK_BYTES != 256_000_000 {
+        return;
+    }
+    let now = Instant::now();
+    let id = block::Hash([0x15; 32]);
+    let coding = Profile::W2.derive_coding(255_991_610, 32_040).unwrap();
+    let enabled = super::compact::private_switch("WAVE_COLD_MESH")
+        && super::compact::private_switch("WAVE_DEFER_ECHO");
+    for (remote, local, layout, expected) in [
+        (1, false, coding, !enabled),
+        (2, false, coding, true),
+        (2, true, coding, true),
+        (1, false, tiny(), true),
+    ] {
+        let mut peer = PeerState::new(PeerConfig::for_profile(Profile::W2), node_id(remote), 1);
+        let admit = || {
+            let mut input = block_admitted(id, layout, node_id(1));
+            input.as_proposer = local;
+            if let Bpv1Message::HeaderMeta { coding, .. } = input.header_meta.as_mut() {
+                *coding = layout;
+            }
+            PeerInput::BlockAdmitted(input)
+        };
+        assert_eq!(queues_meta(&peer.step(now, admit())), expected);
+        assert!(!queues_meta(&peer.step(now, admit())));
+        if !local {
+            let received = peer.step(now, recv_meta(id));
+            assert!(received
+                .outputs
+                .iter()
+                .any(|out| matches!(out, PeerOutput::SubmitHeaderMeta { .. })));
+            assert!(!queues_meta(&peer.step(now, admit())));
+        }
+        peer.assert_invariants();
+    }
+}
+
+#[test]
+fn peer_preparation_preserves_duplicate_checks_and_push_flags() {
+    let now = Instant::now();
+    let id = block::Hash([0x18; 32]);
+    let coding = Profile::TINY.derive_coding(200, 2).unwrap();
+    let mut peer = session(node_id(2), now, admitted(id, coding, node_id(3)));
+    peer.step(now, ready(id, vec![0], false));
+    peer.step(
+        now,
+        PeerInput::LocalStripeDone {
+            block_id: id,
+            stripe: 1,
+        },
+    );
+    let advertised = vec![0, 1, coding.n];
+    let step = peer.step(now, have_with(id, HaveFlags::Plain, advertised.clone()));
+    let mut indices = advertised.clone();
+    assert!(step.outputs.contains(&PeerOutput::PeerHas {
+        block_id: id,
+        indices: advertised.clone()
+    }));
+    peer.prepare_offer(&id, &mut indices);
+    if super::compact::private_switch("WAVE_PEER_PREPARE") {
+        assert_eq!(indices, vec![1]);
+    } else {
+        assert_eq!(indices, advertised);
+    }
+    let flag = peer.step(now, have_with(id, HaveFlags::Push, vec![2]));
+    assert!(flag.outputs.contains(&PeerOutput::PushFlagged {
+        block_id: id,
+        indices: vec![2],
+        relay: false
+    }));
+    peer.step(now, have_with(id, HaveFlags::Plain, vec![0]));
+    assert_closed(&peer, Bpv1CloseRow::Row16BadHaveIndex);
+}
+
+#[test]
+fn ordinary_shared_ready_preserves_pacing_and_filtering() {
+    let now = Instant::now();
+    let id = block::Hash([19; 32]);
+    let mut single = tiny_session(id, now);
+    let mut shared = tiny_session(id, now);
+    let indices = vec![2, 1, 1, 0];
+    for &i in &indices {
+        assert!(single
+            .step(now, ready(id, vec![i], false))
+            .outputs
+            .is_empty());
+    }
+    assert!(shared
+        .step(
+            now,
+            PeerInput::SharedReady {
+                block_id: id,
+                indices: indices.into()
+            }
+        )
+        .outputs
+        .is_empty());
+    let due = now + super::wire::HAVE_FLUSH_INTERVAL;
+    assert_eq!(
+        single.step(due, PeerInput::Tick),
+        shared.step(due, PeerInput::Tick)
+    );
+    let mut offers = vec![0, 1, 2, 3];
+    let mut other = offers.clone();
+    single.prepare_offer(&id, &mut offers);
+    shared.prepare_offer(&id, &mut other);
+    assert_eq!(offers, other);
 }

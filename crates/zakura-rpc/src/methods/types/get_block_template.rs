@@ -437,6 +437,22 @@ pub struct BlockTemplateResponse {
     #[getset(get = "pub")]
     pub(crate) transactions: Vec<TransactionTemplate<amount::NonNegative>>,
 
+    /// Non-coinbase transaction count for compact mining work.
+    #[serde(
+        rename = "worktxcount",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) work_tx_count: Option<usize>,
+
+    /// Serialized non-coinbase bytes for compact mining work.
+    #[serde(
+        rename = "worktxbytes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) work_tx_bytes: Option<usize>,
+
     /// The coinbase transaction generated from `transactions` and `height`.
     #[serde(rename = "coinbasetxn")]
     #[getset(get = "pub")]
@@ -731,6 +747,8 @@ impl BlockTemplateResponse {
             default_roots,
 
             transactions: mempool_tx_templates,
+            work_tx_count: None,
+            work_tx_bytes: None,
 
             coinbase_txn,
 
@@ -855,6 +873,26 @@ pub enum GetBlockTemplateResponse {
 }
 
 impl GetBlockTemplateResponse {
+    /// Strip only the outgoing copy after the server has retained the complete candidate.
+    pub(crate) fn for_miner(mut self, compact: bool) -> Self {
+        if compact && MAX_BLOCK_BYTES == 256_000_000 {
+            if let Self::TemplateMode(template) = &mut self {
+                if !template.work_id.is_empty() {
+                    template.work_tx_count = Some(template.transactions.len());
+                    template.work_tx_bytes = Some(
+                        template
+                            .transactions
+                            .iter()
+                            .map(|tx| tx.data.as_ref().len())
+                            .sum(),
+                    );
+                    template.transactions.clear();
+                }
+            }
+        }
+        self
+    }
+
     /// Returns the inner template, if the response is in template mode.
     pub fn try_into_template(self) -> Option<BlockTemplateResponse> {
         match self {

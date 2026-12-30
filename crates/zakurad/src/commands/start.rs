@@ -806,7 +806,10 @@ impl StartCmd {
         if block_cap > 2_000_000 || option_env!("ZAKURA_LARGE_BLOCK_EXPERIMENT").is_some() {
             let network = &config.network.network;
             if !matches!(network, zakura_chain::parameters::Network::Testnet(params)
-                if matches!(params.network_name(), "Kresko_large_b32_C" | "Kresko_large_b64_C" | "Kresko_large_b128_C")
+                if (match block_cap {
+                    256_000_000 => params.network_name() == "Kresko_large_b256_C",
+                    _ => matches!(params.network_name(), "Kresko_large_b32_C" | "Kresko_large_b64_C" | "Kresko_large_b128_C"),
+                })
                     && !params.is_default_testnet()
                     && !params.is_regtest())
                 || network.magic()
@@ -1099,18 +1102,23 @@ impl StartCmd {
         // BPv1 takes the block verifier when it is built, before the network starts.
         info!("initializing verifiers");
         let (tx_verifier_setup_tx, tx_verifier_setup_rx) = oneshot::channel();
-        let (block_verifier_router, tx_verifier, consensus_task_handles, max_checkpoint_height) =
-            zakura_consensus::router::init_with_read_state(
-                config.consensus.clone(),
-                &config.network.network,
-                state.clone(),
-                read_only_state_service.clone(),
-                tx_verifier_setup_rx,
-                announcement_claims.clone(),
-                read_only_state_service.subscribe_non_finalized_state(),
-            )
-            .boxed()
-            .await;
+        let (
+            block_verifier_router,
+            tx_verifier,
+            consensus_task_handles,
+            max_checkpoint_height,
+            stream_verifier,
+        ) = zakura_consensus::router::init_with_read_state_and_stream(
+            config.consensus.clone(),
+            &config.network.network,
+            state.clone(),
+            read_only_state_service.clone(),
+            tx_verifier_setup_rx,
+            announcement_claims.clone(),
+            read_only_state_service.subscribe_non_finalized_state(),
+        )
+        .boxed()
+        .await;
         node_tasks.track(&consensus_task_handles.state_checkpoint_verify_handle);
         #[cfg(target_os = "linux")]
         {
@@ -1234,10 +1242,13 @@ impl StartCmd {
                     zakura_network::zakura::bpv1::HavePacing::from_network_config(&config.network),
                     config.network.network.clone(),
                     secret_key.public(),
-                    Arc::new(zakura::bpv1_wiring::RouterBlockVerifierAdapter::new(
-                        block_verifier_router.clone(),
-                        zakura_block_sync_handoff.clone(),
-                    )),
+                    Arc::new(
+                        zakura::bpv1_wiring::RouterBlockVerifierAdapter::new(
+                            block_verifier_router.clone(),
+                            zakura_block_sync_handoff.clone(),
+                        )
+                        .with_stream_verifier(stream_verifier.clone()),
+                    ),
                     driver_startup,
                     pool_port.as_ref().map(|port| port.handle().reader()),
                     // Child token so disabling/shutting down BPv1 never shuts down the daemon.

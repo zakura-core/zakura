@@ -286,6 +286,7 @@ impl EndpointReactor {
 }
 
 struct SocketHandle {
+    seeds: Option<crate::PrivateSeedPacing>,
     cmds: mpsc::UnboundedSender<EndpointCmd>,
     slot: Arc<SocketSlot>,
     /// The endpoint task, so `shutdown` can abort one that doesn't stop.
@@ -302,6 +303,15 @@ impl fmt::Debug for QuicEndpoint {
 }
 
 impl QuicEndpoint {
+    /// Expose private seed pacing only on a single bound socket.
+    /// Multiple independent clocks cannot enforce one aggregate limit.
+    pub fn private_seed_pacing(&self) -> Option<crate::PrivateSeedPacing> {
+        let [socket] = self.inner.sockets.as_slice() else {
+            return None;
+        };
+        socket.seeds.clone()
+    }
+
     /// Reads admission counters without retaining the endpoint or changing its schedule.
     #[cfg(zakura_sim)]
     pub fn admission_probe(&self) -> AdmissionProbe {
@@ -433,6 +443,7 @@ impl QuicEndpoint {
                 socket.io,
                 cmds_rx,
             );
+            let seeds = endpoint.private_seed_pacing();
             endpoint.reactor = reactor.clone();
             let task = {
                 let _guard = reactor.as_ref().map(|r| r.io.enter());
@@ -447,6 +458,7 @@ impl QuicEndpoint {
                 );
             }
             sockets.push(SocketHandle {
+                seeds,
                 cmds,
                 slot,
                 task: Mutex::new(Some(task)),

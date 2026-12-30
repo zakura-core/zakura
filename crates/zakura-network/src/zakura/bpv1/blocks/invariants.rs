@@ -67,6 +67,9 @@ impl BlockTable {
         // Each stripe's verifying counts are its part charges by slot.
         for (block_id, block) in &self.blocks {
             let mut charged: HashMap<(u32, u32), u32> = HashMap::new();
+            if let Some(total) = block.pending_bytes_cache {
+                assert_eq!(total, block.part_charges.values().sum::<u64>());
+            }
             for &(index, _, _) in block.part_charges.keys() {
                 if let Some(at) = block.meta.coding.split_index(index) {
                     *charged.entry(at).or_default() += 1;

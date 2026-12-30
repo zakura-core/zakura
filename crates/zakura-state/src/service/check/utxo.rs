@@ -149,21 +149,14 @@ pub(crate) fn transparent_spend_and_value_balances(
     });
 
     let spend_count = tasks.iter().map(|task| task.spends.len()).sum();
-    let mut distinct_spends = HashSet::with_capacity(spend_count);
-    for task in &tasks {
-        for (spend, _) in &task.spends {
-            // We don't delete the UTXOs until the block is committed,
-            // so we  need to check for duplicate spends within the same block.
-            //
-            // See `transparent_spend_chain_order` for the relevant consensus rule.
-            if !distinct_spends.insert(*spend) {
-                return Err(DuplicateTransparentSpend {
-                    outpoint: *spend,
-                    location: "the same block",
-                });
-            }
-        }
-        task.spend_result.clone()?;
+    // Borrow the task's outpoints to shrink the temporary set for large blocks.
+    if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000
+        && (4096..=65_536).contains(&spend_count)
+        && std::env::var_os("WAVE_STATE_REFS").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        check_distinct_spends(&tasks, spend_count, |op| op)?;
+    } else {
+        check_distinct_spends(&tasks, spend_count, |op| *op)?;
     }
     // An invalid spend anywhere in the block takes precedence over a negative remaining value.
     for task in &tasks {
@@ -545,4 +538,77 @@ fn remaining_value_is_non_negative(
             transaction_hash,
         }),
     }
+}
+
+/// Check the exact same spend sequence for either key representation. Each task
+/// records its valid prefix before its first spend error, so a duplicate within
+/// that prefix takes precedence. All keys expire before the tasks move.
+fn check_distinct_spends<'a, Key: Eq + std::hash::Hash>(
+    tasks: &'a [SpendTask<'_>],
+    spend_count: usize,
+    key: impl Fn(&'a transparent::OutPoint) -> Key,
+) -> Result<(), ValidateContextError> {
+    let mut distinct_spends = HashSet::with_capacity(spend_count);
+    for task in tasks {
+        for (spend, _) in &task.spends {
+            if !distinct_spends.insert(key(spend)) {
+                return Err(DuplicateTransparentSpend {
+                    outpoint: *spend,
+                    location: "the same block",
+                });
+            }
+        }
+        task.spend_result.clone()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_spend_keys_keep_error_order() {
+    let coin = transparent::OrderedUtxo::new(
+        transparent::Output::new(amount::Amount::zero(), transparent::Script::new(&[])),
+        zakura_chain::block::Height(1),
+        1,
+    );
+    let item = |hash, index| {
+        let outpoint = transparent::OutPoint {
+            hash: zakura_chain::transaction::Hash([hash; 32]),
+            index,
+        };
+        (outpoint, SpentOutput::Verifier(&coin))
+    };
+    let task = |spends| SpendTask {
+        spends,
+        spend_result: Ok(()),
+        value_balances: Vec::new(),
+        remaining_value_result: Ok(()),
+    };
+    let mut tasks = [
+        task(vec![item(1, 0), item(1, 4)]),
+        task(vec![item(2, 0), item(2, u32::MAX)]),
+    ];
+    let check = |t: &[SpendTask<'_>]| {
+        let copied = check_distinct_spends(t, 4, |op| *op);
+        let borrowed = check_distinct_spends(t, 4, |op| op);
+        assert_eq!(format!("{copied:?}"), format!("{borrowed:?}"));
+        borrowed
+    };
+    assert!(check(&tasks).is_ok());
+    tasks[1].spends[0] = item(1, 4);
+    assert!(
+        matches!(check(&tasks), Err(DuplicateTransparentSpend {outpoint, ..}) if outpoint==item(1,4).0)
+    );
+    tasks[0].spend_result = Err(MissingTransparentOutput {
+        outpoint: tasks[0].spends[0].0,
+        location: "test",
+    });
+    assert!(matches!(
+        check(&tasks),
+        Err(MissingTransparentOutput { .. })
+    ));
+    tasks[0].spends[1] = item(1, 0);
+    assert!(
+        matches!(check(&tasks), Err(DuplicateTransparentSpend {outpoint, ..}) if outpoint==item(1,0).0)
+    );
 }

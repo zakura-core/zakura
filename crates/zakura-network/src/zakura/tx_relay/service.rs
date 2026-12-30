@@ -323,7 +323,28 @@ enum WriterReport {
 }
 
 /// The `tx-relay` service.
+type Session = (Routine, FramedRecv, FramedRecv);
+
+// Keep one runnable future per session. The transport owns each bounded
+// receive queue. Yield after one event so a busy peer cannot drain its inbox
+// ahead of other ready peers.
+async fn coordinate(mut incoming: mpsc::Receiver<Session>) {
+    let mut sessions = FuturesUnordered::new();
+    let mut open = true;
+    while open || !sessions.is_empty() {
+        zakura_rt::select! {
+            next = incoming.recv(), if open => match next {
+                Some((routine, data, state)) => sessions.push(routine.run(data, state)),
+                None => open = false,
+            },
+            _ = sessions.next(), if !sessions.is_empty() => {}
+        }
+    }
+}
+
+/// Runs the peer routines for one node.
 pub struct TxRelayService {
+    coordinator: Option<mpsc::Sender<Session>>,
     /// What each session's routine is wired to.
     wiring: Wiring,
     /// Keys the hash that names peers to the machine, so no peer can choose
@@ -510,7 +531,19 @@ impl TxRelayService {
             .hash_length(8)
             .key(&key)
             .personal(b"Zakura_TxPeerKey");
-        Self { wiring, peer_key }
+        let coordinator = if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+            // The private fixture admits at most 88 peers.
+            let (tx, rx) = mpsc::channel(128);
+            task::spawn_named("tx-relay-coordinator", coordinate(rx));
+            Some(tx)
+        } else {
+            None
+        };
+        Self {
+            wiring,
+            peer_key,
+            coordinator,
+        }
     }
 
     /// The machine's name for `peer`, the same for every connection to it: a
@@ -615,7 +648,16 @@ impl Service for TxRelayService {
             session_cancel,
             rtt,
         );
-        task::spawn_named("tx-relay-routine", routine.run(data_recv, state_recv));
+        if let Some(coordinator) = &self.coordinator {
+            if let Err(error) = coordinator.try_send((routine, data_recv, state_recv)) {
+                let (routine, _, _) = error.into_inner();
+                routine.cancel.cancel();
+                routine.finish();
+                metrics::counter!("zakura.p2p.tx_relay.coordinator_refused").increment(1);
+            }
+        } else {
+            task::spawn_named("tx-relay-routine", routine.run(data_recv, state_recv));
+        }
     }
 
     fn remove_peer(&self, peer: &ZakuraPeerId, conn_id: ZakuraConnId) {
@@ -936,6 +978,7 @@ struct PoolRead {
     batches: Option<Vec<Arc<Batch>>>,
     /// The refusals this read added to the feed, which it applies.
     refused: Vec<UnminedTxId>,
+    mined: Vec<UnminedTxId>,
 }
 
 /// One session's routine. See the module docs.
@@ -975,6 +1018,42 @@ struct Routine {
     shared_deadline: Option<Time>,
 }
 
+fn mesh_positions(roster: &str, local: &str, remote: &[u8]) -> Option<(usize, usize)> {
+    let ids: Vec<_> = roster.split(',').collect();
+    if ids.len() != 80
+        || !ids.windows(2).all(|w| w[0] < w[1])
+        || !ids.iter().all(|id| {
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
+        return None;
+    }
+    let src = ids.binary_search(&local).ok()?;
+    let dst = ids.binary_search(&hex::encode(remote).as_str()).ok()?;
+    (src != dst).then_some((src, dst))
+}
+
+#[test]
+fn private_mesh_uses_unique_authenticated_peers() {
+    let ids: Vec<_> = (0u8..80).map(|n| hex::encode([n; 32])).collect();
+    let roster = ids.join(",");
+    assert_eq!(mesh_positions(&roster, &ids[5], &[75; 32]), Some((5, 75)));
+    for other in [5, 80] {
+        assert_eq!(mesh_positions(&roster, &ids[5], &[other; 32]), None);
+    }
+    assert_eq!(
+        mesh_positions(&ids[1..].join(","), &ids[5], &[75; 32]),
+        None
+    );
+    assert_eq!(
+        mesh_positions(&roster.replace(&ids[4], &ids[3]), &ids[5], &[75; 32]),
+        None
+    );
+}
+
 impl Routine {
     /// Opens a session of `peer` on `io`, sends our `Hello`, and returns its
     /// routine, which reads the pool before its first step and reports the
@@ -990,7 +1069,7 @@ impl Routine {
         let wake = Arc::new(Notify::new());
         let view = SnapshotView::empty();
         let now = Instant::now().saturating_duration_since(wiring.base);
-        let (machine, shared_deadline, effects, wakes, max_tx_bytes) = {
+        let (mut machine, shared_deadline, effects, wakes, max_tx_bytes) = {
             let mut node = wiring.node.lock().expect("the node is never poisoned");
             let node = &mut *node;
             let marks = Marks::of(&node.shared);
@@ -1027,6 +1106,14 @@ impl Routine {
             )
         };
         wakes.notify();
+        if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+            if let (Ok(roster), Ok(local)) = (
+                std::env::var("GAP_RELAY_ROSTER"),
+                std::env::var("GAP_RELAY_SELF"),
+            ) {
+                machine.mesh = mesh_positions(&roster, &local, io.connection.0.as_bytes());
+            }
+        }
         let hello = TxRelayMessage::Hello {
             // `MAX_SERVES` is a small constant that fits a `u16`.
             serves: u16::try_from(MAX_SERVES).unwrap_or(u16::MAX),
@@ -1086,6 +1173,7 @@ impl Routine {
             let woken = wake.notified();
             let sleep = time::sleep(Duration::ZERO);
         }
+        let mut turn = 0;
         while !self.machine.is_ended() {
             // Until then the pool's publications wait, and the next read
             // takes them together.
@@ -1137,6 +1225,26 @@ impl Routine {
                 }
             }
             self.after_step();
+            if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+                // Reclaim ready slots without letting one peer monopolize
+                // the coordinator or delaying a frame for a pending verdict.
+                for _ in 0..4 {
+                    if self.machine.is_ended() || self.calls.is_empty() {
+                        break;
+                    }
+                    let Some(Some(result)) = self.calls.next().now_or_never() else {
+                        break;
+                    };
+                    self.pool_result(result);
+                    self.after_step();
+                }
+                // Bound each turn even when a peer always has frames ready.
+                turn += 1;
+                if turn == 4 {
+                    turn = 0;
+                    task::yield_now().await;
+                }
+            }
         }
         // The transport retires a session it cannot write to by its write
         // deadline. That peer stopped reading, a stall as a full writer
@@ -1178,8 +1286,11 @@ impl Routine {
     ) -> R {
         let now = self.now();
         let session = self.machine.session();
+        let waiting = std::time::Instant::now();
+        let acquired;
         let (result, effects, closes, wakes) = {
             let mut node = self.wiring.node.lock().expect("the node is never poisoned");
+            acquired = std::time::Instant::now();
             let node = &mut *node;
             let marks = Marks::of(&node.shared);
             let mail = node
@@ -1206,6 +1317,10 @@ impl Routine {
             let wakes = route(node, marks, Some(session));
             (result, effects, closes, wakes)
         };
+        let held = acquired.elapsed();
+        metrics::histogram!("zakura.p2p.tx_relay.lock_wait.seconds")
+            .record(acquired.duration_since(waiting).as_secs_f64());
+        metrics::histogram!("zakura.p2p.tx_relay.lock_hold.seconds").record(held.as_secs_f64());
         for (close, reason) in closes {
             close.close(close_outcome(reason));
         }
@@ -1583,6 +1698,13 @@ impl Routine {
         match batches {
             Some(batches) => {
                 self.step_with_view(snapshot.clone(), |machine, shared, pool, now| {
+                    // Only the session that appended these changes settles
+                    // mined entries. Other holders observe the wanted ring.
+                    for id in &read.mined {
+                        if let Some(entry) = shared.wanted.entry(*id) {
+                            shared.wanted.decide(*id, entry.generation);
+                        }
+                    }
                     shared.refused(&refused, now);
                     machine.pool_changed(shared, pool, activated, now);
                 });
@@ -1596,6 +1718,13 @@ impl Routine {
                     metrics::counter!("zakura.p2p.tx_relay.pool_resyncs").increment(1);
                 }
                 self.step_with_view(snapshot.clone(), |machine, shared, pool, now| {
+                    // Only the session that appended these changes settles
+                    // mined entries. Other holders observe the wanted ring.
+                    for id in &read.mined {
+                        if let Some(entry) = shared.wanted.entry(*id) {
+                            shared.wanted.decide(*id, entry.generation);
+                        }
+                    }
                     shared.refused(&refused, now);
                     machine.pool_resynced(shared, pool, activated, now);
                 });
@@ -1617,9 +1746,20 @@ impl Routine {
             },
         };
         let end = snapshot.last_change.0;
+        let mut mined = Vec::new();
         let refused = match changes {
             ChangesSince::Entries(entries) => {
-                let changes = entries.into_iter().map(|entry| (entry.seq.0, entry.change));
+                use zakura_node_services::mempool::port::{Change, RemovalReason};
+                let changes = entries.into_iter().map(|entry| {
+                    if let Change::Removed {
+                        id,
+                        reason: RemovalReason::Mined,
+                    } = entry.change
+                    {
+                        mined.push(id);
+                    }
+                    (entry.seq.0, entry.change)
+                });
                 feed.push(changes, end, self.now(), |id| size_in(&snapshot, *id))
             }
             ChangesSince::Resync => {
@@ -1631,6 +1771,7 @@ impl Routine {
         Some(PoolRead {
             snapshot,
             batches,
+            mined,
             refused,
         })
     }

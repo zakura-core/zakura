@@ -696,6 +696,16 @@ impl ChainTipChange {
             .estimate_distance_to_network_chain_tip(&self.network)
     }
 
+    /// A sibling replacement must not skip a change to the next block's rules.
+    pub fn rules_change_after(&self, height: block::Height) -> bool {
+        let Ok(next) = height.next() else { return true };
+        NetworkUpgrade::is_activation_height(&self.network, next)
+            || self
+                .network
+                .is_temporary_orchard_disabling_soft_fork_activation_height(next)
+            || self.shielded_pool_freezes.is_freeze_height(next)
+    }
+
     /// Return an action based on `block` and the last change we returned.
     fn action(&self, block: ChainTipBlock) -> TipAction {
         // check for an edge case that's dealt with by other code

@@ -1053,7 +1053,10 @@ fn private_workload_storage_round_trip() {
         transaction::{LockTime, Transaction},
         transparent::Script,
     };
-    if !matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000 | 128_000_000) {
+    if !matches!(
+        MAX_BLOCK_BYTES,
+        32_000_000 | 64_000_000 | 128_000_000 | 256_000_000
+    ) {
         return;
     }
     let (output, _) = generate::output();

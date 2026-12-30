@@ -71,7 +71,12 @@ pub use verified_set::{WeightTotals, MAX_MEMPOOL_ANCESTORS, MAX_MEMPOOL_PACKAGE_
 /// We use the specified value for all lists for consistency.
 ///
 /// [ZIP-401]: https://zips.z.cash/zip-0401#specification
-pub const MAX_EVICTION_MEMORY_ENTRIES: usize = 40_000;
+pub const MAX_EVICTION_MEMORY_ENTRIES: usize =
+    if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+        262_144
+    } else {
+        40_000
+    };
 
 /// Transactions rejected based on transaction authorizing data (scripts, proofs, signatures),
 /// lock times, or the fee per unit of cost. These rejections are only valid for the current tip.

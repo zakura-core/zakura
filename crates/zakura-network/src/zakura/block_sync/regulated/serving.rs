@@ -146,6 +146,33 @@ impl<S: Source + ?Sized> Produce for Server<S> {
     }
 }
 
+// Compare the full payload so equal-height forks never share the wrong frame.
+fn shared_block(bytes: Vec<u8>) -> Result<crate::zakura::transport::PreEncodedFrame, ServeEnd> {
+    use crate::zakura::{transport::PreEncodedFrame, wire_codec::encode_frame, FRAME_HEADER_BYTES};
+    use zakura_rt::sync::Mutex;
+    static CACHE: Mutex<Option<PreEncodedFrame>> = Mutex::new(None);
+    let mut cached = CACHE.lock().expect("block frame cache");
+    if let Some(hit) = cached
+        .as_ref()
+        .filter(|frame| frame.bytes.get(FRAME_HEADER_BYTES + 1..) == Some(bytes.as_slice()))
+    {
+        metrics::counter!("sync.block.body.shared").increment(1);
+        return Ok(hit.clone());
+    }
+    let frame = encode_frame(&Message::Block(bytes))
+        .map_err(|error| ServeEnd::LocalFault(error.to_string()))?;
+    let encoded = PreEncodedFrame {
+        message_type: frame.message_type,
+        payload_len: frame.payload.len(),
+        bytes: frame
+            .encode(u32::MAX)
+            .map_err(|error| ServeEnd::LocalFault(error.to_string()))?
+            .into(),
+    };
+    *cached = Some(encoded.clone());
+    Ok(encoded)
+}
+
 /// Send the source's serialized blocks unchanged as a contiguous prefix of
 /// `requested`, within `max_blocks` and `max_body_bytes`, then end the response.
 #[cfg_attr(any(test, zakura_sim), allow(unreachable_code))]
@@ -178,8 +205,12 @@ fn encode_response(
         if len > u64::from(max_body_bytes).saturating_sub(body_bytes) {
             break;
         }
-        sink.send(&Message::Block(bytes))
-            .map_err(|error| ServeEnd::LocalFault(error.to_string()))?;
+        if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") && len >= 1024 * 1024 {
+            sink.send_shared(shared_block(bytes)?)
+        } else {
+            sink.send(&Message::Block(bytes))
+        }
+        .map_err(|error| ServeEnd::LocalFault(error.to_string()))?;
         #[cfg(any(test, zakura_sim))]
         if let Some(observed) = &lease.observed {
             observed.frame(
@@ -234,4 +265,37 @@ fn ending(range: Range, returned: u32) -> Message {
     } else {
         RangeEnding::done(range.start(), returned)
     })
+}
+
+#[test]
+fn shared_body_distinguishes_forks_and_retains_old_readers() {
+    use crate::zakura::FRAME_HEADER_BYTES;
+    let a = shared_block(vec![17; 4096]).unwrap();
+    let b = shared_block(vec![17; 4096]).unwrap();
+    assert_eq!(a.bytes.as_ptr(), b.bytes.as_ptr());
+    let other = shared_block(vec![18; 4096]).unwrap();
+    assert_ne!(a.bytes.as_ptr(), other.bytes.as_ptr());
+    assert_eq!(&a.bytes[FRAME_HEADER_BYTES + 1..], &[17; 4096]);
+    assert_eq!(&other.bytes[FRAME_HEADER_BYTES + 1..], &[18; 4096]);
+}
+
+#[test]
+#[ignore = "allocates a full private block"]
+fn shared_body_full_size_readers() {
+    let readers: Vec<_> = (0..64)
+        .map(|_| shared_block(vec![7; 255_993_267]).unwrap())
+        .collect();
+    let first = &readers[0];
+    assert_eq!(first.payload_len, 255_993_268);
+    for reader in &readers {
+        assert_eq!(reader.bytes.as_ptr(), first.bytes.as_ptr());
+        assert_eq!(
+            reader
+                .bytes
+                .chunks(128 * 1024)
+                .map(<[u8]>::len)
+                .sum::<usize>(),
+            first.bytes.len()
+        );
+    }
 }

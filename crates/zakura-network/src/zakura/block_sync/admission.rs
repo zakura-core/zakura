@@ -172,8 +172,9 @@ pub(super) fn request_deadline(
 /// only needs room to keep the verifier busy. The `Consensus` reserve is at
 /// least the decoded submission bound, so it funds every height here at once.
 pub(crate) const SEMANTIC_COMMIT_WINDOW_BLOCKS: u32 =
-    // The quotient is 53, which fits `u32`.
+    // The smallest supported block profile gives the largest quotient, 53.
     (BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES / ADMISSION_CHARGE_PER_MAX_BLOCK) as u32;
+const _: () = assert!(SEMANTIC_COMMIT_WINDOW_BLOCKS > 0);
 
 /// The commit window's span without a checkpoint list: the widest checkpoint
 /// range any list can hold, `MAX_CHECKPOINT_HEIGHT_GAP + 1` heights.
@@ -571,7 +572,18 @@ mod tests {
         for (tip, top) in [(0, 400), (150, 400), (399, 400), (400, 650), (649, 650)] {
             assert_eq!(window.top(block::Height(tip)), block::Height(top), "{tip}");
         }
-        assert_eq!(SEMANTIC_COMMIT_WINDOW_BLOCKS, 53);
+        for (cap, span) in [
+            (2_000_000, 53),
+            (32_000_000, 3),
+            (64_000_000, 1),
+            (128_000_000, 1),
+            (256_000_000, 1),
+        ] {
+            if block::MAX_BLOCK_BYTES == cap {
+                assert_eq!(SEMANTIC_COMMIT_WINDOW_BLOCKS, span);
+            }
+        }
+        assert!(window.top(block::Height(650)) >= block::Height(651));
         for tip in [650, 10_000] {
             assert_eq!(
                 window.top(block::Height(tip)),

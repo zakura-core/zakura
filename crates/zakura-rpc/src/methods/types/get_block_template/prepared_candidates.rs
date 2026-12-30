@@ -45,7 +45,10 @@ const fn server_max_bytes(max_block_bytes: u64) -> usize {
         max_block_bytes.div_ceil(1_000_000).saturating_mul(32 * MIB)
     };
     // Widening usize to u64 is lossless on supported targets.
-    if bytes > usize::MAX as u64 {
+    if option_env!("ZAKURA_PRIVATE_BLOCK_MB").is_some() && max_block_bytes == 256_000_000 {
+        // The private miner retains 1.5 GiB including accounting headroom.
+        1536 * 1024 * 1024
+    } else if bytes > usize::MAX as u64 {
         usize::MAX
     } else {
         // The check above keeps `bytes` within usize, so the cast is lossless.

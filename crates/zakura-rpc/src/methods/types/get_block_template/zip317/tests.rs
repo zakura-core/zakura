@@ -64,8 +64,15 @@ fn with_serialized_size(
 fn reserves_network_specific_header_and_transaction_count_sizes() {
     let regtest = Network::new_regtest(Default::default());
 
-    assert_eq!(block_template_overhead_bytes(&Network::Mainnet), 1_490);
-    assert_eq!(block_template_overhead_bytes(&regtest), 180);
+    use zakura_chain::serialization::TrustedPreallocate;
+    // A transaction count above 65,535 needs a five-byte CompactSize prefix.
+    let prefix = if transaction::Transaction::max_allocation() > u64::from(u16::MAX) {
+        5
+    } else {
+        3
+    };
+    assert_eq!(block_template_overhead_bytes(&Network::Mainnet), 1_487 + prefix);
+    assert_eq!(block_template_overhead_bytes(&regtest), 177 + prefix);
 }
 
 #[test]

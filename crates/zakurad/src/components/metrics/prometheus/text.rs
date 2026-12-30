@@ -50,6 +50,11 @@ pub(super) fn render(metrics: &Metrics, now: Instant) -> String {
         for (name, series) in by_name(histograms.keys()) {
             write_header(&mut output, &name, "summary", descriptions.get(&name));
             for (labels, key) in series {
+                if let Some((sum, count)) = histograms[key].totals() {
+                    write_line(&mut output, &name, "_sum", &labels, None, &sum);
+                    write_line(&mut output, &name, "_count", &labels, None, &count);
+                    continue;
+                }
                 let (recent, sum, count) = histograms[key]
                     .with_summary(|summary| (summary.recent(now), summary.sum(), summary.count()));
                 for quantile in QUANTILES {

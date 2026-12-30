@@ -135,7 +135,7 @@ pub(crate) struct WantedIds {
     /// Ids whose entry may have changed how a holder files it: claimed or
     /// released, re-timed, tried, decided or dropped, newest last. Routines
     /// read it with [`Self::changes_since`].
-    ring: VecDeque<UnminedTxId>,
+    ring: VecDeque<(UnminedTxId, u64)>,
     /// The ring position after its newest id.
     ring_end: u64,
     /// The holders of the ids freed since the IO last took these bits, which
@@ -531,7 +531,13 @@ impl WantedIds {
         if self.ring.len() >= RING_CAP {
             self.ring.pop_front();
         }
-        self.ring.push_back(id);
+        // Capture the holders before a decision removes this generation.
+        // A shared bit adds work for an unrelated session but cannot hide a change.
+        let holders = self
+            .entries
+            .get(&id)
+            .map_or(u64::MAX, |entry| entry.holder_bits);
+        self.ring.push_back((id, holders));
         self.ring_end = self.ring_end.saturating_add(1);
     }
 
@@ -553,14 +559,24 @@ impl WantedIds {
 
     /// The ids changed from ring position `cursor` on, and the position to
     /// read from next.
-    pub(crate) fn changes_since(&self, cursor: u64) -> (Changes, u64) {
+    pub(crate) fn changes_since(&self, cursor: u64, session: SessionId) -> (Changes, u64) {
         // Widening a length to u64 is lossless.
         let start = self.ring_end.saturating_sub(self.ring.len() as u64);
         if cursor < start {
             return (Changes::Overrun, self.ring_end);
         }
         let skip = usize::try_from(cursor - start).unwrap_or(usize::MAX);
-        let ids = self.ring.iter().skip(skip).copied().collect();
+        let mask = if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+            session.wake_bit()
+        } else {
+            u64::MAX
+        };
+        let ids = self
+            .ring
+            .iter()
+            .skip(skip)
+            .filter_map(|&(id, bits)| (bits & mask != 0).then_some(id))
+            .collect();
         (Changes::Ids(ids), self.ring_end)
     }
 
@@ -638,4 +654,33 @@ impl WantedIds {
             "relay/only-a-backoff-keeps-a-line"
         );
     }
+}
+
+#[test]
+fn changes_reach_holders_after_decision_and_bit_collision() {
+    let id = super::tests::ids(0..1)[0];
+    let mut wanted = WantedIds::default();
+    let first = SessionId(1);
+    let generation = wanted.hold(id, first, Time::ZERO);
+    wanted.hold(id, SessionId(2), Time::ZERO);
+    let cursor = wanted.ring_end();
+    assert!(wanted.decide(id, generation));
+    for session in [first, SessionId(2), SessionId(65), SessionId(3)] {
+        let (Changes::Ids(ids), end) = wanted.changes_since(cursor, session) else {
+            panic!("unexpected overrun")
+        };
+        assert_eq!(end, cursor + 1);
+        if session == SessionId(3) && option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+            assert!(ids.is_empty());
+        } else {
+            assert_eq!(ids, [id]);
+        }
+    }
+    for _ in 0..RING_CAP {
+        wanted.note(id);
+    }
+    assert!(matches!(
+        wanted.changes_since(cursor, first).0,
+        Changes::Overrun
+    ));
 }

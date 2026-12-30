@@ -82,6 +82,11 @@ struct ReadCapacity {
     /// Admission reserved for bounded chain-tip and depth queries.
     control_workers: crate::request::ReadWorkerPool,
 
+    /// Scratch: admission for block verification's parent input checks.
+    block_workers: crate::request::ReadWorkerPool,
+    serving_workers: crate::request::ReadWorkerPool,
+    point_workers: crate::request::ReadWorkerPool,
+
     /// Retained bytes of disk results until their final holders drop them.
     memory: ReadMemoryBudget,
 
@@ -99,6 +104,11 @@ impl ReadCapacity {
                 config.read_concurrency_limit.get(),
             )),
             control_workers: crate::request::ReadWorkerPool::new(
+                crate::constants::CONTROL_READ_CONCURRENCY,
+            ),
+            serving_workers: crate::request::ReadWorkerPool::new(1),
+            point_workers: crate::request::ReadWorkerPool::new(16),
+            block_workers: crate::request::ReadWorkerPool::new(
                 crate::constants::CONTROL_READ_CONCURRENCY,
             ),
             memory: ReadMemoryBudget::new(config.read_result_byte_limit()),
@@ -387,6 +397,24 @@ impl ZakuraDb {
     /// Return the admission pool that bulk reads cannot occupy.
     pub(crate) fn control_read_worker_capacity(&self) -> crate::request::ReadWorkerPool {
         self.read_capacity.control_workers.clone()
+    }
+
+    /// Serialize large range reads separately from validation and mempool reads.
+    pub(crate) fn serving_read_worker_capacity(&self) -> crate::request::ReadWorkerPool {
+        if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+            self.read_capacity.serving_workers.clone()
+        } else {
+            self.read_worker_capacity()
+        }
+    }
+
+    /// Admission for small mempool lookups.
+    pub(crate) fn point_read_worker_capacity(&self) -> crate::request::ReadWorkerPool {
+        self.read_capacity.point_workers.clone()
+    }
+
+    pub(crate) fn block_read_worker_capacity(&self) -> crate::request::ReadWorkerPool {
+        self.read_capacity.block_workers.clone()
     }
 
     /// Publish the read memory budget's retained bytes and refused reservations,

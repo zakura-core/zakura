@@ -139,10 +139,16 @@ pub(crate) struct Cubic {
     /// Since when ACKs have validated less than half the window.
     unvalidated_since: Option<Instant>,
     current_mtu: u64,
+    /// The private two-tier experiment sizes a floor for long paths.
+    wan_floor: Option<u64>,
+    regional_floor: bool,
 }
 
 impl Cubic {
     fn new(config: Arc<CubicConfig>, current_mtu: u16) -> Self {
+        // Preserve the normal small-window handshake when the operator
+        // has not requested a minimum congestion window.
+        let regional_floor = config.min_window.is_some() && crate::config::private_reordering();
         Self {
             window: config.initial_window,
             ssthresh: u64::MAX,
@@ -157,6 +163,13 @@ impl Cubic {
             pipe_ack: PipeAck::default(),
             unvalidated_since: None,
             current_mtu: u64::from(current_mtu),
+            regional_floor,
+            wan_floor: (!cfg!(zakura_sim)
+                && option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256")
+                && (regional_floor
+                    || std::env::var_os("WAVE_QUIC_WAN").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))))
+            .then_some(0),
             config,
         }
     }
@@ -172,6 +185,32 @@ impl Cubic {
             .min_window
             .unwrap_or(0)
             .max(self.minimum_window())
+            .max(self.wan_floor.unwrap_or(0))
+    }
+
+    /// On the private mesh a 1 MiB floor sustains only 34 Mbps at 250 ms RTT.
+    /// Budget 105 Mbps for one long link and 6 ms for ACK and scheduling delay.
+    /// The minimum RTT keeps temporary queueing from raising this floor.
+    fn update_wan_floor(&mut self, min_rtt: Duration) {
+        if self.wan_floor.is_none() {
+            return;
+        }
+        let mbps = if min_rtt >= Duration::from_millis(80) {
+            105
+        } else if self.regional_floor {
+            // A 15-holder proposer needs 340 Mbps per path at 5.1 Gbps.
+            // Leave room for retransmissions on 38–60 ms regional links.
+            420
+        } else {
+            0
+        };
+        // Cap this experiment at 3.5 MiB per path.
+        let target = ((min_rtt.as_micros() + 6_000) * mbps / 8).min(3_670_016) as u64;
+        self.wan_floor = Some(target);
+        // Persistent congestion still requires a fresh slow start.
+        if self.window >= self.config.min_window.unwrap_or(self.config.initial_window) {
+            self.window = self.window.max(target);
+        }
     }
 
     fn in_recovery(&self, sent: Instant) -> bool {
@@ -311,6 +350,11 @@ impl Controller for Cubic {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        if self.wan_floor.is_some() {
+            // Quinn reports the first ACK before it replaces the 333 ms
+            // initial estimate. Its observed delay bounds that estimate.
+            self.update_wan_floor(rtt.min().min(now.saturating_duration_since(sent)));
+        }
         self.ack(now, sent, bytes, app_limited, rtt.get());
     }
 
@@ -408,6 +452,49 @@ mod tests {
             }),
             MTU,
         )
+    }
+
+    #[test]
+    fn private_wan_floor_bounds_long_paths_and_respects_persistent_loss() {
+        let mut cc = cubic(Some(1024 * KIB));
+        cc.wan_floor = Some(0);
+        cc.window = 2048 * KIB;
+        cc.update_wan_floor(Duration::from_millis(5));
+        assert_eq!(cc.loss_floor(), 1024 * KIB);
+        cc.update_wan_floor(Duration::from_millis(250));
+        assert_eq!(cc.window(), 3_360_000);
+        let now = Instant::now();
+        lose(&mut cc, now);
+        assert_eq!(cc.window(), 3_360_000);
+        cc.update_wan_floor(Duration::from_secs(5));
+        assert_eq!(cc.loss_floor(), 3584 * KIB);
+        cc.on_congestion_event(now + RTT, now + RTT, true, 1_452);
+        cc.update_wan_floor(Duration::from_millis(230));
+        assert_eq!(cc.window(), cc.minimum_window());
+        cc.wan_floor = None;
+        cc.update_wan_floor(Duration::from_millis(250));
+        assert_eq!(cc.loss_floor(), 1024 * KIB);
+    }
+
+    #[test]
+    fn regional_floor_covers_a_fifteen_holder_fanout() {
+        let mut cc = cubic(Some(1024 * KIB));
+        cc.wan_floor = Some(0);
+        cc.regional_floor = true;
+        cc.window = 2048 * KIB;
+        cc.update_wan_floor(Duration::from_millis(38));
+        assert_eq!(cc.loss_floor(), 2_310_000);
+        lose(&mut cc, Instant::now());
+        assert_eq!(cc.window(), 2_310_000);
+        cc.update_wan_floor(Duration::from_millis(60));
+        assert_eq!(cc.loss_floor(), 3_465_000);
+        cc.update_wan_floor(Duration::from_millis(120));
+        assert_eq!(cc.loss_floor(), 1_653_750);
+        cc.update_wan_floor(Duration::from_millis(1));
+        assert_eq!(cc.loss_floor(), 1024 * KIB);
+        cc.regional_floor = false;
+        cc.update_wan_floor(Duration::from_millis(38));
+        assert_eq!(cc.loss_floor(), 1024 * KIB);
     }
 
     /// Sends and ACKs one window's worth of datagrams over one round trip,

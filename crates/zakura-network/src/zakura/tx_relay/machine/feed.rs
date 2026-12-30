@@ -22,6 +22,60 @@ pub(crate) struct Batch {
     pub(crate) at: Time,
     /// The changes, oldest first.
     pub(crate) changes: Vec<Logged>,
+    pub(super) mined: Vec<MinedRun>,
+}
+
+/// All sessions share the last removal positions in a contiguous run.
+/// Any other event ends the run so resets and re-admissions stay ordered.
+#[derive(Debug)]
+pub(super) struct MinedRun {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) ids: HashMap<UnminedTxId, u64>,
+    pub(super) shorts: HashMap<u64, u64>,
+}
+
+impl MinedRun {
+    fn index(changes: &[Logged]) -> Vec<Self> {
+        use zakura_node_services::mempool::port::RemovalReason;
+
+        // Keep small updates on the individual lookup path.
+        const MIN_RUN: usize = 4096;
+        let mut runs = Vec::new();
+        if option_env!("ZAKURA_PRIVATE_BLOCK_MB") != Some("256") || changes.len() < MIN_RUN {
+            return runs;
+        }
+        let mut start = 0;
+        for slice in changes.split(|x| {
+            !matches!(
+                x.change,
+                Change::Removed {
+                    reason: RemovalReason::Mined,
+                    ..
+                }
+            )
+        }) {
+            let end = start + slice.len();
+            if slice.len() >= MIN_RUN {
+                let mut ids = HashMap::default();
+                let mut shorts = HashMap::default();
+                for x in slice {
+                    if let Change::Removed { id, .. } = x.change {
+                        ids.insert(id, x.seq);
+                        shorts.insert(x.short, x.seq);
+                    }
+                }
+                runs.push(Self {
+                    start,
+                    end,
+                    ids,
+                    shorts,
+                });
+            }
+            start = end + 1;
+        }
+        runs
+    }
 }
 
 /// One change in a [`Batch`].
@@ -119,6 +173,7 @@ impl Feed {
             self.batches.push_back(Arc::new(Batch {
                 end,
                 at,
+                mined: MinedRun::index(&read),
                 changes: read,
             }));
         }
@@ -184,6 +239,60 @@ mod tests {
         assert_eq!(last, [false, false, true, true]);
         let sizes: Vec<_> = batch.changes.iter().map(|logged| logged.size).collect();
         assert_eq!(sizes, [Some(300), None, None, Some(300)]);
+    }
+
+    #[test]
+    fn bulk_removal_matches_individual_changes_across_readmission() {
+        use super::super::{peer::PeerState, PeerKey};
+        if option_env!("ZAKURA_PRIVATE_BLOCK_MB") != Some("256") {
+            return;
+        }
+        let ids = ids(0..4096);
+        let mined = || {
+            ids.iter().map(|&id| Change::Removed {
+                id,
+                reason: RemovalReason::Mined,
+            })
+        };
+        let mut changes = vec![Change::Added(ids[0])];
+        changes.extend(mined());
+        changes.push(Change::Added(ids[0]));
+        changes.extend(mined());
+        let mut feed = Feed::new(ShortIds::new(7));
+        push(&mut feed, changes);
+        let batches = feed.since(0).unwrap();
+        let batch = &batches[0];
+        assert_eq!(batch.mined.len(), 2);
+        assert_eq!(batch.mined[0].start, 1);
+        assert_eq!(batch.mined[1].start, 4098);
+        let mut single = PeerState::new(PeerKey(1));
+        let mut bulk = PeerState::new(PeerKey(1));
+        for (i, &id) in ids.iter().enumerate() {
+            let short = batch.changes[i + 1].short;
+            let at = if i % 2 == 0 { 1 } else { 4098 };
+            for peer in [&mut single, &mut bulk] {
+                peer.known.mark(short, at);
+                peer.parked.mark(short, at);
+                peer.announced.insert(id, at);
+                peer.held.push(id, Time::ZERO, short);
+            }
+        }
+        for run in &batch.mined {
+            for x in &batch.changes[run.start..run.end] {
+                let Change::Removed { id, .. } = x.change else {
+                    panic!("expected removal")
+                };
+                single.forget(id, x.short, x.seq);
+            }
+            bulk.forget_mined(run);
+            for (i, &id) in ids.iter().enumerate() {
+                let short = batch.changes[i + 1].short;
+                assert_eq!(single.known.contains(short), bulk.known.contains(short));
+                assert_eq!(single.parked.contains(short), bulk.parked.contains(short));
+                assert_eq!(single.announced.get(&id), bulk.announced.get(&id));
+                assert_eq!(single.held.contains(id), bulk.held.contains(id));
+            }
+        }
     }
 
     #[test]

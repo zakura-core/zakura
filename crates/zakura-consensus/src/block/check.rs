@@ -133,7 +133,38 @@ pub(super) fn coinbase_is_first(block: &BlockRef) -> Result<&Transaction, BlockE
 pub(super) fn transparent_spends_are_unique(
     spends: &[(usize, transparent::OutPoint)],
 ) -> Result<(), ValidateContextError> {
-    let mut spenders = HashMap::with_capacity(spends.len());
+    check_spenders(spends.iter(), spends.len())
+}
+
+/// Equal outpoints always share an output index and therefore a group. A skewed
+/// distribution uses one pass. Any conflict also takes the original ordered pass
+/// so the verifier reports the first conflict in block order.
+pub(super) fn grouped_spends_are_unique(
+    spends: &[(usize, transparent::OutPoint)],
+) -> Result<(), ValidateContextError> {
+    const GROUPS: usize = 4;
+    let group = |op: &transparent::OutPoint| op.index as usize % GROUPS;
+    let mut counts = [0usize; GROUPS];
+    for (_, op) in spends {
+        counts[group(op)] += 1;
+    }
+    if counts.iter().all(|&n| n <= spends.len() / 2)
+        && counts.into_par_iter().enumerate().all(|(i, count)| {
+            count == 0
+                || check_spenders(spends.iter().filter(|(_, op)| group(op) == i), count).is_ok()
+        })
+    {
+        Ok(())
+    } else {
+        transparent_spends_are_unique(spends)
+    }
+}
+
+fn check_spenders<'a>(
+    spends: impl Iterator<Item = &'a (usize, transparent::OutPoint)>,
+    count: usize,
+) -> Result<(), ValidateContextError> {
+    let mut spenders = HashMap::with_capacity(count);
     for (spender, outpoint) in spends {
         if *spenders.entry(outpoint).or_insert(spender) != spender {
             return Err(ValidateContextError::duplicate_transparent_spend_in_block(
@@ -694,7 +725,31 @@ pub fn shielded_action_limits_are_valid<T: AsRef<Transaction>>(
             ShieldedActionCounts::default(),
             ShieldedActionCounts::saturating_add,
         );
+    shielded_action_totals_are_valid(totals)
+}
 
+/// Scratch: [`shielded_action_limits_are_valid`] with one Rayon task per range of transactions.
+/// Every count is at least zero, so saturating addition gives the same totals in any order.
+pub(super) fn block_action_limits_are_valid(
+    block: &BlockRef,
+    height: Height,
+    network: &Network,
+) -> Result<(), TransactionError> {
+    if !NetworkUpgrade::is_nu7_active(network, height) {
+        return Ok(());
+    }
+    let totals = block
+        .parallel_transactions()
+        .with_min_len(MIN_TRANSACTIONS_PER_TASK)
+        .map(|tx| tx.shielded_action_counts())
+        .reduce(
+            ShieldedActionCounts::default,
+            ShieldedActionCounts::saturating_add,
+        );
+    shielded_action_totals_are_valid(totals)
+}
+
+fn shielded_action_totals_are_valid(totals: ShieldedActionCounts) -> Result<(), TransactionError> {
     if totals.orchard_actions > ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT {
         return Err(TransactionError::OrchardActionsExceedBlockLimit {
             actions: totals.orchard_actions,

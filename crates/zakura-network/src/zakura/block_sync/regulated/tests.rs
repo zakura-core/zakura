@@ -478,7 +478,7 @@ fn status_values_are_rejected_instead_of_silently_clamped() {
             ..Default::default()
         },
         BlockSyncStatus {
-            max_response_bytes: 33_554_433,
+            max_response_bytes: super::super::MAX_BS_RESPONSE_BYTES + 1,
             ..Default::default()
         },
         BlockSyncStatus {
@@ -654,7 +654,7 @@ async fn live_serving_session_cancellation_releases_the_slot_without_closing_the
 
     let source = store(&[&BLOCK_MAINNET_1_BYTES], false);
     let _release_on_drop = ReleaseOnDrop(source.release.clone());
-    let live = live_serving(source.clone(), super::super::MAX_BS_RESPONSE_BYTES);
+    let live = live_serving(source.clone(), 2_000_000);
     // If serving uses the connection token by mistake, these responses fill the
     // unread output and pin the writer after the routine's session has stopped.
     for height in 1..=5 {

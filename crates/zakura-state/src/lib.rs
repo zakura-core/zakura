@@ -70,7 +70,7 @@ pub use request::Spend;
 pub use response::{
     AnyTx, AuthDataCommitment, BlockSyncBodyMetadata, GetBlockTemplateChainInfo, KnownBlock,
     MinedTx, NonFinalizedBlock, NonFinalizedBlocksListener, ParentInputs, ParentUtxos,
-    PreparedMinedRelayEligibility, ReadResponse, Response,
+    ParentUtxosMerger, PreparedMinedRelayEligibility, ReadResponse, Response,
 };
 pub use service::finalized_state::StoredChainFreezeError;
 #[cfg(any(test, feature = "header-fuzz"))]

@@ -65,7 +65,7 @@ pub fn peer_input_name(input: &PeerInput) -> &'static str {
         PeerInput::PartVerified { .. } => "peer-in:PartVerified",
         PeerInput::PartFailed { .. } => "peer-in:PartFailed",
         PeerInput::PartRefused { .. } => "peer-in:PartRefused",
-        PeerInput::Ready { .. } => "peer-in:Ready",
+        PeerInput::Ready { .. } | PeerInput::SharedReady { .. } => "peer-in:Ready",
         PeerInput::RecvHave(_) => "peer-in:RecvHave",
         PeerInput::PullGranted(_) => "peer-in:PullGranted",
         PeerInput::Seeds(_) => "peer-in:Seeds",
@@ -78,6 +78,8 @@ pub fn peer_input_name(input: &PeerInput) -> &'static str {
         PeerInput::LocalBlockDone { .. } => "peer-in:LocalBlockDone",
         PeerInput::RecvStripeDone { .. } => "peer-in:RecvStripeDone",
         PeerInput::RecvBlockDone { .. } => "peer-in:RecvBlockDone",
+        PeerInput::LocalNoPush { .. } => "peer-in:LocalNoPush",
+        PeerInput::RecvNoPush { .. } => "peer-in:RecvNoPush",
         PeerInput::Retire(_) => "peer-in:Retire",
         PeerInput::MetaNeedsParent { .. } => "peer-in:MetaNeedsParent",
         PeerInput::MetaRejected { .. } => "peer-in:MetaRejected",
@@ -91,7 +93,7 @@ pub fn peer_input_name(input: &PeerInput) -> &'static str {
 }
 
 /// Every name [`peer_input_name`] returns.
-pub const PEER_INPUTS: [&str; 27] = [
+pub const PEER_INPUTS: [&str; 29] = [
     "peer-in:BlockAdmitted",
     "peer-in:RecvHeaderMeta",
     "peer-in:RecvPartPrefix",
@@ -111,6 +113,8 @@ pub const PEER_INPUTS: [&str; 27] = [
     "peer-in:LocalBlockDone",
     "peer-in:RecvStripeDone",
     "peer-in:RecvBlockDone",
+    "peer-in:LocalNoPush",
+    "peer-in:RecvNoPush",
     "peer-in:Retire",
     "peer-in:MetaRejected",
     "peer-in:EvictRetired",
@@ -224,12 +228,16 @@ pub fn block_output_name(output: &BlockOutput) -> &'static str {
         BlockOutput::ReleaseBodyClaim { .. } => "block-out:ReleaseBodyClaim",
         BlockOutput::PublishAdmitted { .. } => "block-out:PublishAdmitted",
         BlockOutput::GrantPull { .. } => "block-out:GrantPull",
+        BlockOutput::OfferParts { .. } => "block-out:OfferParts",
+        BlockOutput::ForwardPart { .. } => "block-out:ForwardPart",
         BlockOutput::PartReady { .. } => "block-out:PartReady",
         BlockOutput::NotifyStripeDone { .. } => "block-out:NotifyStripeDone",
         BlockOutput::NotifyBlockDone { .. } => "block-out:NotifyBlockDone",
+        BlockOutput::NotifyNoPush { .. } => "block-out:NotifyNoPush",
         BlockOutput::StartCompact { .. } => "block-out:StartCompact",
         BlockOutput::VerifyPoolBody { .. } => "block-out:VerifyPoolBody",
         BlockOutput::StartStripeJob { .. } => "block-out:StartStripeJob",
+        BlockOutput::StripeSourcesReady { .. } => "block-out:StripeSourcesReady",
         BlockOutput::SubmitVerifier { .. } => "block-out:SubmitVerifier",
         BlockOutput::PublishRetire { .. } => "block-out:PublishRetire",
         BlockOutput::MetaNeedsParent { .. } => "block-out:MetaNeedsParent",

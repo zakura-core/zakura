@@ -317,10 +317,25 @@ fn write_backup_block(backup_dir_path: &Path, block: &ContextuallyVerifiedBlock)
     let backup_block_file_path = backup_dir_path.join(backup_block_file_name);
     let non_finalized_block_backup: NonFinalizedBlockBackup = block.into();
 
-    if let Err(err) = std::fs::write(
-        backup_block_file_path,
-        non_finalized_block_backup.as_bytes(),
-    ) {
+    let write = || -> io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(backup_block_file_path)?;
+        file.write_all(&non_finalized_block_backup.as_bytes())?;
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAVE_SPILL_EVICT").is_some() {
+            use std::os::fd::AsRawFd;
+            file.sync_data()?;
+            // The worker owns this descriptor. Evict only clean backup pages.
+            #[allow(unsafe_code)]
+            let status =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            if status != 0 {
+                metrics::counter!("state.backup.advice_failed").increment(1);
+            }
+        }
+        Ok(())
+    };
+    if let Err(err) = write() {
         tracing::warn!(?err, "failed to write non-finalized state backup block");
     }
 }

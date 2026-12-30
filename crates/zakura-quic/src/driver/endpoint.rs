@@ -139,6 +139,10 @@ impl<F: SocketFactory> Drop for EndpointTask<F> {
 }
 
 impl<F: SocketFactory> EndpointTask<F> {
+    pub(crate) fn private_seed_pacing(&self) -> Option<crate::PrivateSeedPacing> {
+        self.socket.pacer.as_ref()?.seeds.clone()
+    }
+
     /// A task for the socket `io`, which `factory` bound at `slot.local_addr`.
     pub(crate) fn new(
         shared: Arc<Shared>,

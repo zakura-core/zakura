@@ -29,7 +29,7 @@ use zakura_rt::{
 };
 
 use super::{
-    assemble::{assemble_for_verifier, assemble_from_pool},
+    assemble::{assemble_body_with_options, assemble_from_pool, AssembledBody},
     blocks::{
         peer_tiebreak, BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockPhase, BlockStep,
         BlockTable, FallbackReason, MetaEnvelope, PartProofKey, PartSource, PullPeerState,
@@ -41,6 +41,7 @@ use super::{
         check_txid_path, coinbase_paths, commitment_payload, template_paths, verify_commitment,
         versioned_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
     },
+    compact::rebuild_time,
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
     memory::{block_push_bytes, Bpv1Memory, Leased, ASSEMBLED_BLOCK_BYTES},
     paths::{self, Arrival, PathEstimate},
@@ -49,7 +50,9 @@ use super::{
         PeerState, PeerStep, RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds,
         ServeDone, ServePartQueued, PULL_WINDOW,
     },
-    ports::{BlockFallbackPort, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort},
+    ports::{
+        BlockFallbackPort, BlockStreamHandle, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort,
+    },
     profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, Bpv1PublishSkip, PreparedCommitment, ProposerEvent, ProposerInput,
@@ -60,7 +63,7 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
         route_peer_output, BlockRoute, Broadcast, PeerRoute,
     },
-    stripe_gate::{StripeJobGate, VerificationGuard},
+    stripe_gate::{DecodeOrder, StripeJobGate, VerificationGuard},
     tree::{verify_part_proof, VerifiedPart},
     unknown_parent::{
         check_binding_and_height, check_proof_of_work, check_target_bound, target_bound_applies,
@@ -276,6 +279,9 @@ struct LiveSession {
 
 /// Async completion returned to the BPv1 driver task.
 enum DriverMsg {
+    /// Consecutive ordinary announcements for one block. Keep each queue
+    /// timestamp so the wait histogram still counts individual messages.
+    Offers(block::Hash, Vec<Queued>),
     BlockInput(Box<BlockInput>, Option<PoolLease>),
     ReplayActiveToPeer {
         peer_node: NodeId,
@@ -426,6 +432,10 @@ struct SharedNode {
     next_session_gen: AtomicU64,
     /// The block table beside the `Propagation` lease that covers it.
     table: Mutex<Leased<BlockTable>>,
+    measure_table: bool,
+    lean_parts: bool,
+    peer_proof: bool,
+    seed_pacing: std::sync::OnceLock<zakura_quic::PrivateSeedPacing>,
     /// The proposer beside the `Propagation` lease that covers its prepared
     /// encodings.
     proposer: Mutex<Leased<ProposerState>>,
@@ -462,6 +472,8 @@ struct SharedNode {
     /// Part bytes this node wrote to peers, per block
     /// (`upload.bytes_over_body`).
     uploads: UploadCounts,
+    /// Active incremental streaming assembly/pre-verification sessions keyed by block hash.
+    streams: Mutex<HashMap<block::Hash, Arc<dyn BlockStreamHandle>>>,
     /// The metrics that the path tick sets.
     table_metrics: TableMetrics,
 }
@@ -594,6 +606,29 @@ impl SharedNode {
     /// table now holds, under the same lock.
     fn change_table<R>(&self, change: impl FnOnce(&mut BlockTable) -> R) -> R {
         self.lock_table().change(change)
+    }
+
+    /// Record elapsed contention separately from work under the lock.
+    /// Resolve and update metrics only after releasing the table.
+    fn measured_change<R>(
+        &self,
+        kind: &'static str,
+        change: impl FnOnce(&mut BlockTable) -> R,
+    ) -> R {
+        if !self.measure_table {
+            return self.change_table(change);
+        }
+        let wait = Instant::now();
+        let mut table = self.lock_table();
+        let acquired = Instant::now();
+        let result = table.change(change);
+        drop(table);
+        let held = acquired.elapsed();
+        metrics::histogram!("zakura.p2p.bpv1.table.wait_seconds", "kind"=>kind)
+            .record(acquired.saturating_duration_since(wait).as_secs_f64());
+        metrics::histogram!("zakura.p2p.bpv1.table.hold_seconds", "kind"=>kind)
+            .record(held.as_secs_f64());
+        result
     }
 
     fn lock_proposer(&self) -> MutexGuard<'_, Leased<ProposerState>> {
@@ -764,6 +799,10 @@ impl SharedNode {
             return;
         }
         for (peer, sess) in self.lock_sessions().iter() {
+            #[cfg(test)]
+            if let Some(p) = session_replay::probe() {
+                p.sent.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = sess.inputs.send(broadcast.input_for(peer));
         }
     }
@@ -800,6 +839,7 @@ impl SharedNode {
 
     /// Executes `outputs` of a proposer step in order.
     fn run_proposer_outputs(self: &Arc<Self>, outputs: Vec<ProposerOutput>) {
+        let mut seed_block = None;
         for out in outputs {
             match out {
                 ProposerOutput::AdmitSolvedLocal {
@@ -807,6 +847,12 @@ impl SharedNode {
                     envelope,
                     parts,
                 } => {
+                    seed_block = (self.seed_pacing.get().is_some()
+                        && envelope.proposer_node == self.local_node
+                        && envelope.compact.is_none()
+                        && super::proposer::cold_mesh(&envelope.coding)
+                        && super::compact::private_switch("WAVE_TREE"))
+                    .then_some(envelope.block_id);
                     self.apply_block_input(BlockInput::BlockAdmittedLocal {
                         height,
                         envelope,
@@ -832,6 +878,7 @@ impl SharedNode {
                         tracing::debug!(target: "bpv1_stage", %block_id, ?peer,
                             index = seed.part.index(), deal, "seed_queued");
                     }
+                    let start = seed_block == Some(block_id) && hold.is_zero() && !seeds.is_empty();
                     let seeds = seeds
                         .into_iter()
                         .map(|seed| Seed {
@@ -839,7 +886,7 @@ impl SharedNode {
                             relay: seed.relay,
                         })
                         .collect();
-                    let _ = self.send_to(
+                    let queued = self.send_to(
                         &peer,
                         None,
                         PeerInput::Seeds(Seeds {
@@ -849,6 +896,17 @@ impl SharedNode {
                             hold,
                         }),
                     );
+                    if start && queued.is_ok() {
+                        seed_block = None;
+                        if self
+                            .seed_pacing
+                            .get()
+                            .is_some_and(|control| control.begin())
+                        {
+                            tracing::info!(target: "bpv1_stage", %block_id,
+                                "private proposer socket pacing 7800 Mbps for 380 ms");
+                        }
+                    }
                 }
                 ProposerOutput::StartEncode { .. } | ProposerOutput::SetCommitment { .. } => {}
             }
@@ -860,8 +918,15 @@ impl SharedNode {
     }
 
     fn apply_leased_input(self: &Arc<Self>, input: BlockInput, lease: Option<PoolLease>) {
-        let step = self
-            .change_table(|table| step_block_table(table, &*self.fallback, Instant::now(), input));
+        let kind = match &input {
+            BlockInput::PeerAnnounced { .. } => "offer",
+            BlockInput::InsertPart { .. } => "insert",
+            BlockInput::PushFlagged { .. } => "flag",
+            _ => "other",
+        };
+        let step = self.measured_change(kind, |table| {
+            step_block_table(table, &*self.fallback, Instant::now(), input)
+        });
         // The table now funds installed parts. Free the worker slot before
         // dispatch can start replacement work.
         drop(lease);
@@ -869,6 +934,12 @@ impl SharedNode {
     }
 
     fn dispatch_block_step(self: &Arc<Self>, step: BlockStep) {
+        if let Some((block_id, ordinal, payload)) = step.stream_source {
+            let handle = lock(&self.streams).get(&block_id).cloned();
+            if let Some(handle) = handle {
+                handle.push_source(ordinal, payload);
+            }
+        }
         for event in step.events {
             self.track_uploads(&event);
             record_block_event(&event);
@@ -888,6 +959,12 @@ impl SharedNode {
             .map(|_| self.stripe_jobs.begin_verification())
             .collect();
         for output in step.outputs {
+            #[cfg(test)]
+            if let Some(p) = session_replay::probe() {
+                if let BlockOutput::PartReady { push: false, .. } = &output {
+                    p.ready.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             self.execute_block_output(output, &mut verification_guards);
         }
     }
@@ -944,7 +1021,7 @@ impl SharedNode {
         drop(task::spawn_named("bpv1-compact", async move {
             let worker = Arc::clone(&node);
             let found = (normal.clone(), urgent.clone());
-            let (parts, lease) = task::spawn_blocking_named("bpv1-compact-rebuild", move || {
+            let looked_up = task::spawn_blocking_named("bpv1-compact-lookup", move || {
                 let lookup = Instant::now();
                 let matches = compact.lookup(&coding, |hint| {
                     snapshot.hinted(hint).map(|tx| &tx.transaction)
@@ -956,17 +1033,15 @@ impl SharedNode {
                     .memory
                     .lease(ASSEMBLED_BLOCK_BYTES)
                     .and_then(|lease| compact.body(&coding, &matches, Some(lease)));
-                let matched = Instant::now();
                 metrics::histogram!("zakura.p2p.bpv1.compact.lookup.seconds")
-                    .record(matched.saturating_duration_since(lookup).as_secs_f64());
-                let whole = body
-                    .as_ref()
-                    .is_some_and(|body| body.missing_parts.is_empty());
-                if let Some(body) = body {
+                    .record(lookup.elapsed().as_secs_f64());
+                let mut released = None;
+                if let Some(mut body) = body {
                     metrics::histogram!("zakura.p2p.bpv1.compact.missing.parts")
                         .record(body.missing_parts.len() as f64);
                     let (normal, urgent) = found;
                     let peer_states = if body.missing_parts.is_empty() {
+                        released = Some(body.released());
                         Vec::new()
                     } else {
                         worker.collect_peer_states()
@@ -981,19 +1056,33 @@ impl SharedNode {
                         None,
                     );
                 }
-                // The verifier needs Rayon's threads more than a block that waits
-                // for no part.
-                let parts = compact.rebuild(&coding, &part_root, matches, !whole);
-                metrics::histogram!("zakura.p2p.bpv1.compact.rebuild.seconds")
-                    .record(matched.elapsed().as_secs_f64());
-                metrics::histogram!("zakura.p2p.bpv1.compact.verified.parts")
-                    .record(parts.len() as f64);
-                let bytes: usize = parts.iter().map(|part| part.wire_payload().len()).sum();
-                metrics::histogram!("zakura.p2p.bpv1.compact.verified.bytes").record(bytes as f64);
-                (parts, Some(lease))
+                (compact, matches, lease, released)
             })
-            .await
-            .unwrap_or_else(|error| {
+            .await;
+            let rebuilt = match looked_up {
+                Ok((compact, matches, lease, released)) => {
+                    // Only peers need the parts of a body that the pool holds whole. The verifier
+                    // needs the CPUs first, but only for as long as peers wait for a rebuild.
+                    if let Some(released) = released {
+                        let _ = time::timeout(rebuild_time(&coding), released).await;
+                    }
+                    task::spawn_blocking_named("bpv1-compact-rebuild", move || {
+                        let rebuild = Instant::now();
+                        let parts = compact.rebuild(&coding, &part_root, matches);
+                        metrics::histogram!("zakura.p2p.bpv1.compact.rebuild.seconds")
+                            .record(rebuild.elapsed().as_secs_f64());
+                        metrics::histogram!("zakura.p2p.bpv1.compact.verified.parts")
+                            .record(parts.len() as f64);
+                        let bytes: usize = parts.iter().map(|part| part.wire_payload().len()).sum();
+                        metrics::histogram!("zakura.p2p.bpv1.compact.verified.bytes")
+                            .record(bytes as f64);
+                        (parts, Some(lease))
+                    })
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            let (parts, lease) = rebuilt.unwrap_or_else(|error| {
                 tracing::warn!(?error, "BPv1 compact worker failed");
                 (Vec::new(), None)
             });
@@ -1046,6 +1135,36 @@ impl SharedNode {
         {
             tracing::debug!(target: "bpv1_stage", %block_id, ?peer, session_gen,
                 "header_meta_rejected");
+        }
+        match &output {
+            BlockOutput::PublishAdmitted { admitted }
+                if !admitted.as_proposer
+                    && super::compact::private_switch("WAVE_STREAM_VERIFY") =>
+            {
+                if let Bpv1Message::HeaderMeta {
+                    header,
+                    binding,
+                    coding,
+                    ..
+                } = admitted.header_meta.as_ref()
+                {
+                    if let Some(handle) = self.verifier.start_stream(
+                        self.profile,
+                        admitted.block_id,
+                        header.clone(),
+                        binding.coinbase.clone(),
+                        *coding,
+                    ) {
+                        lock(&self.streams).insert(admitted.block_id, handle);
+                    }
+                }
+            }
+            BlockOutput::PublishRetire { block_id, .. } => {
+                if let Some(handle) = lock(&self.streams).remove(block_id) {
+                    handle.abort();
+                }
+            }
+            _ => {}
         }
         match route_block_output(output) {
             BlockRoute::Peer {
@@ -1189,6 +1308,7 @@ impl SharedNode {
                 (self.driver_tx.clone(), self.driver_urgent_tx.clone()),
             ),
             BlockOutput::StartStripeJob {
+                deadline,
                 work_id,
                 kind,
                 block_id,
@@ -1204,9 +1324,25 @@ impl SharedNode {
                 };
                 // The `check` share is the all-systematic fast-path rate (decision-10).
                 metrics::counter!("zakura.p2p.bpv1.stripe.jobs", "kind" => label).increment(1);
+                #[cfg(test)]
+                let spawned = Instant::now();
                 drop(task::spawn_named("bpv1-stripe-job", async move {
                     let wait = std::time::Instant::now();
-                    let _permit = node.stripe_jobs.acquire(kind).await;
+                    #[cfg(test)]
+                    if let Some(p) = session_replay::probe() {
+                        p.sample("dispatch", spawned.elapsed());
+                    }
+                    let _permit = if super::compact::private_switch("WAVE_DECODE_AGE") {
+                        node.stripe_jobs
+                            .acquire_ranked(kind, Some(DecodeOrder::Deadline(deadline)))
+                            .await
+                    } else if super::compact::private_switch("WAVE_PREFIX_GATE") {
+                        node.stripe_jobs
+                            .acquire_ranked(kind, Some(DecodeOrder::Prefix(block_id, stripe)))
+                            .await
+                    } else {
+                        node.stripe_jobs.acquire(kind).await
+                    };
                     if matches!(kind, StripeJob::Check)
                         && matches!(
                             node.lock_table().block_phase(&block_id),
@@ -1223,17 +1359,30 @@ impl SharedNode {
                         return;
                     }
                     let wait_us = wait.elapsed().as_micros();
+                    #[cfg(test)]
+                    if let Some(p) = session_replay::probe() {
+                        p.sample("gate", wait.elapsed());
+                    }
                     tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
                         "stripe_job_started");
                     let started = Instant::now();
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).increment(1.0);
                     let coders = Arc::clone(&node.coders);
                     let res = task::spawn_blocking(move || {
+                        #[cfg(test)]
+                        if let Some(p) = session_replay::probe() {
+                            p.sample("worker", started.elapsed());
+                        }
                         decode_and_check_stripe(&coding, &enc_id, stripe, &held, &coders)
                             .map_err(|_| ())
                     })
                     .await
                     .unwrap_or(Err(()));
+                    #[cfg(test)]
+                    if let Some(p) = session_replay::probe() {
+                        assert!(res.is_ok());
+                        lock(&p.finished).push((stripe, p.us()));
+                    }
                     eprintln!(
                         "BPJOB {block_id} {stripe} {label} {wait_us} {}",
                         started.elapsed().as_micros()
@@ -1300,15 +1449,27 @@ impl SharedNode {
                     });
                 }));
             }
+            BlockOutput::StripeSourcesReady {
+                block_id,
+                stripe,
+                sources,
+            } => {
+                let handle = lock(&self.streams).get(&block_id).cloned();
+                if let Some(handle) = handle {
+                    handle.push_stripe(stripe as usize, sources);
+                }
+            }
             BlockOutput::SubmitVerifier {
                 work_id,
                 block_id,
                 header_bytes,
                 coinbase_bytes,
                 coding,
+                layout,
                 stripe_sources,
             } => {
                 let node = Arc::clone(self);
+                let stream_handle = lock(&self.streams).remove(&block_id);
                 let verification_guard = verification_guards
                     .pop_front()
                     .expect("dispatch_block_step reserved one verification guard per submission");
@@ -1317,6 +1478,9 @@ impl SharedNode {
                     // The lease covers the assembled block until its verdict.
                     // Without one, the block falls back as a local limit.
                     let Some(assembled_lease) = node.memory.lease(ASSEMBLED_BLOCK_BYTES) else {
+                        if let Some(handle) = stream_handle {
+                            handle.abort();
+                        }
                         drop(verification_guard);
                         node.drive(BlockInput::VerifierVerdict {
                             work_id,
@@ -1325,31 +1489,54 @@ impl SharedNode {
                         });
                         return;
                     };
-                    let profile = node.profile;
-                    let assembled = task::spawn_blocking(move || {
-                        assemble_for_verifier(
-                            &profile,
-                            &header_bytes,
-                            &coding,
-                            &coinbase_bytes,
-                            &stripe_sources,
-                        )
-                        .ok()
-                    })
-                    .await;
-                    let verdict = match assembled {
-                        // The assembly task ended without a result, which says
-                        // nothing about the body. The table still needs a
-                        // verdict to end verification and free the slot.
-                        Err(_) => VerifierVerdict::LocalCapacity,
-                        Ok(Some(block)) => {
-                            trace_assembled(block_id);
-                            // BlockTable sends BlockDone only after canonical assembly succeeds.
-                            node.drive(BlockInput::BlockAssembled { work_id, block_id });
-                            let owned = node.body_store.admit_assembled(block);
-                            node.verify_block(work_id, block_id, owned).await
+                    let streamed = match stream_handle {
+                        Some(handle) => handle.finish(stripe_sources.clone()).await,
+                        None => None,
+                    };
+                    let verdict = if let Some((header, transactions)) = streamed {
+                        trace_assembled(block_id);
+                        node.drive(BlockInput::BlockAssembled { work_id, block_id });
+                        let owned = node.body_store.admit_from_mempool(header, transactions);
+                        node.verify_block(work_id, block_id, owned).await
+                    } else {
+                        let profile = node.profile;
+                        let assembled = task::spawn_blocking(move || {
+                            let parallel = super::compact::private_switch("WAVE_COLD_PARSE");
+                            let layout = layout.as_ref().filter(|_| parallel);
+                            assemble_body_with_options(
+                                &profile,
+                                &header_bytes,
+                                &coding,
+                                &coinbase_bytes,
+                                &stripe_sources,
+                                layout,
+                                parallel,
+                            )
+                            .ok()
+                        })
+                        .await;
+                        match assembled {
+                            // The assembly task ended without a result, which says
+                            // nothing about the body. The table still needs a
+                            // verdict to end verification and free the slot.
+                            Err(_) => VerifierVerdict::LocalCapacity,
+                            Ok(Some(AssembledBody::Unmined(pool_block))) => {
+                                trace_assembled(block_id);
+                                node.drive(BlockInput::BlockAssembled { work_id, block_id });
+                                let owned = node
+                                    .body_store
+                                    .admit_from_mempool(pool_block.header, pool_block.transactions);
+                                node.verify_block(work_id, block_id, owned).await
+                            }
+                            Ok(Some(AssembledBody::Block(block))) => {
+                                trace_assembled(block_id);
+                                // BlockTable sends BlockDone only after canonical assembly succeeds.
+                                node.drive(BlockInput::BlockAssembled { work_id, block_id });
+                                let owned = node.body_store.admit_assembled(block);
+                                node.verify_block(work_id, block_id, owned).await
+                            }
+                            Ok(None) => VerifierVerdict::RootMismatch,
                         }
-                        Ok(None) => VerifierVerdict::RootMismatch,
                     };
                     // Validation work is finished; release deferred stripe checks now.
                     drop(verification_guard);
@@ -1454,6 +1641,13 @@ pub struct Bpv1Handle {
     node: Arc<SharedNode>,
 }
 
+/// Choose the format before the template commits to its hints.
+pub(super) fn use_compact_template(coding: &Coding) -> bool {
+    super::compact::Compact::should_propose(coding)
+        && !(super::proposer::cold_mesh(coding)
+            && super::compact::private_switch("WAVE_COLD_PLAIN"))
+}
+
 fn template_key(identity: [u8; 32], compact: bool) -> [u8; 32] {
     if compact {
         blake3::derive_key("Zakura BPv1 compact template", &identity)
@@ -1547,6 +1741,10 @@ fn prepared_body_after_coinbase<'a>(
 }
 
 impl Bpv1Handle {
+    pub(crate) fn attach_private_seed_pacing(&self, control: zakura_quic::PrivateSeedPacing) {
+        let _ = self.node.seed_pacing.set(control);
+    }
+
     /// Publishes a solved block over BPv1 if its v6 coinbase holds a valid
     /// prepared commitment.
     ///
@@ -1870,7 +2068,7 @@ impl Bpv1Handle {
                 .node
                 .profile
                 .derive_coding(u64::try_from(body_after_coinbase.len()).ok()?, tx_count)
-                .is_ok_and(|coding| super::compact::Compact::should_propose(&coding));
+                .is_ok_and(|coding| use_compact_template(&coding));
         body_identity = template_key(body_identity, compact);
         let template_id = TemplateId(self.node.next_template_id.fetch_add(1, Ordering::AcqRel));
 
@@ -2155,6 +2353,10 @@ impl Bpv1Service {
             pool: ports.pool,
             compact_reuse: AtomicBool::new(config.compact_reuse),
             compact_proposals: AtomicBool::new(config.compact_proposals),
+            measure_table: super::compact::private_switch("WAVE_PEER_TIMING"),
+            seed_pacing: std::sync::OnceLock::new(),
+            lean_parts: !cfg!(zakura_sim) && super::compact::private_switch("WAVE_LEAN_PARTS"),
+            peer_proof: super::compact::private_switch("WAVE_PEER_PROOF"),
             table: Mutex::new(
                 memory.leased(BlockTable::new(config.block_config(profile, have_pacing))),
             ),
@@ -2184,6 +2386,7 @@ impl Bpv1Service {
             restore: Mutex::new(()),
             memory,
             uploads: UploadCounts::default(),
+            streams: Mutex::new(HashMap::new()),
             table_metrics: TableMetrics::new(),
         });
 
@@ -2402,6 +2605,27 @@ struct DriverQueues {
     urgent: mpsc::UnboundedReceiver<Queued>,
 }
 
+impl Queued {
+    fn offer(&self) -> Option<(block::Hash, NodeId, &[u32])> {
+        let DriverMsg::BlockInput(input, None) = &self.msg else {
+            return None;
+        };
+        match input.as_ref() {
+            BlockInput::PeerAnnounced {
+                block_id,
+                peer,
+                indices,
+                ..
+            } => Some((*block_id, *peer, indices)),
+            _ => None,
+        }
+    }
+}
+
+// Stop at one wire frame's index budget or 16 small frames. Never wait to fill a group.
+const OFFER_BATCH: usize = 16;
+const OFFER_INDICES: usize = super::profile::W2_MAX_HAVE_INDICES;
+
 impl DriverQueues {
     /// Runs `first`, an `urgent` message, and the `urgent` messages already
     /// queued behind it, up to [`DRIVER_BATCH`], as one batch.
@@ -2417,7 +2641,7 @@ impl DriverQueues {
 
     /// Reserve one slot for the normal message we already dequeued.
     /// Both lanes count toward the limit between timer checks.
-    fn run_batch(&mut self, first: Queued, mut run: impl FnMut(Queued, DriverLane)) {
+    fn run_batch(&mut self, first: Queued, merge: bool, mut run: impl FnMut(Queued, DriverLane)) {
         let mut normal = first;
         let mut remaining = DRIVER_BATCH;
         loop {
@@ -2428,8 +2652,45 @@ impl DriverQueues {
                 run(urgent, DriverLane::Urgent);
                 remaining -= 1;
             }
+            let mut pending = None;
+            if merge && remaining > 1 {
+                if let Some((id, _, indices)) = normal.offer() {
+                    let mut size = indices.len();
+                    let at = normal.at;
+                    let mut group = Vec::new();
+                    while group.len() + 1 < OFFER_BATCH && remaining > 1 && size < OFFER_INDICES {
+                        let Ok(next) = self.normal.try_recv() else {
+                            break;
+                        };
+                        match next.offer() {
+                            Some((other, _, ids))
+                                if other == id && size + ids.len() <= OFFER_INDICES =>
+                            {
+                                size += ids.len();
+                                group.push(next);
+                                remaining -= 1;
+                            }
+                            _ => {
+                                pending = Some(next);
+                                break;
+                            }
+                        }
+                    }
+                    if !group.is_empty() {
+                        group.insert(0, normal);
+                        normal = Queued {
+                            at,
+                            msg: DriverMsg::Offers(id, group),
+                        };
+                    }
+                }
+            }
             run(normal, DriverLane::Normal);
             remaining -= 1;
+            if let Some(next) = pending {
+                normal = next;
+                continue;
+            }
             if remaining == 0 {
                 break;
             }
@@ -2437,6 +2698,80 @@ impl DriverQueues {
                 break;
             };
             normal = next;
+        }
+    }
+}
+
+/// The driver drains ordinary readiness before any other effect or timer.
+#[derive(Default)]
+struct ReadyBatch {
+    plans: Option<super::blocks::InsertPlans>,
+    combine: bool,
+    pending: Option<(block::Hash, Vec<u32>)>,
+}
+
+impl ReadyBatch {
+    fn finish(&mut self, node: &Arc<SharedNode>) {
+        self.flush(node);
+        if let Some(plans) = self.plans.as_mut().filter(|q| q.count > 0) {
+            let peers = node.collect_peer_states();
+            let step = node.measured_change("dirty", |table| {
+                table.flush_inserts(Instant::now(), plans, &peers)
+            });
+            node.dispatch_block_step(step);
+        }
+    }
+
+    fn flush(&mut self, node: &SharedNode) {
+        let Some((block_id, ids)) = self.pending.take() else {
+            return;
+        };
+        let indices: Arc<[u32]> = ids.into();
+        #[cfg(test)]
+        if let Some(p) = session_replay::probe() {
+            p.ready.fetch_add(1, Ordering::Relaxed);
+        }
+        for sess in node.lock_sessions().values() {
+            #[cfg(test)]
+            if let Some(p) = session_replay::probe() {
+                p.sent.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = sess.inputs.send(PeerInput::SharedReady {
+                block_id,
+                indices: indices.clone(),
+            });
+        }
+    }
+
+    fn dispatch(&mut self, node: &Arc<SharedNode>, mut step: BlockStep) {
+        // Only an isolated ordinary notification may join an adjacent step.
+        if let [BlockOutput::PartReady {
+            block_id,
+            indices,
+            push: false,
+        }] = step.outputs.as_mut_slice()
+        {
+            let cap = super::peer::HAVE_FLUSH_COUNT;
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|(id, v)| id != block_id || v.len() + indices.len() > cap)
+            {
+                self.flush(node);
+            }
+            let (_, batch) = self
+                .pending
+                .get_or_insert_with(|| (*block_id, Vec::with_capacity(cap)));
+            batch.append(indices);
+            let full = batch.len() >= cap;
+            step.outputs.clear();
+            node.dispatch_block_step(step);
+            if full {
+                self.flush(node);
+            }
+        } else {
+            self.flush(node);
+            node.dispatch_block_step(step);
         }
     }
 }
@@ -2450,11 +2785,31 @@ fn run_queued(
     snapshots: &mut watch::Receiver<Option<EngineSnapshot>>,
     frontiers: &mut Option<FrontierSet>,
     states: &mut Option<Vec<PullPeerState>>,
+    ready: &mut Option<ReadyBatch>,
 ) {
     let started = Instant::now();
+    #[cfg(test)]
+    if let Some(p) = session_replay::probe() {
+        p.sample(lane.label(), started.saturating_duration_since(queued.at));
+    }
     metrics::histogram!("zakura.p2p.bpv1.driver.queue_wait_seconds", "lane" => lane.label())
         .record(started.saturating_duration_since(queued.at).as_secs_f64());
-    run_driver_msg(node, queued.msg, snapshots, frontiers, states);
+    if let DriverMsg::Offers(_, group) = &queued.msg {
+        for other in &group[1..] {
+            metrics::histogram!("zakura.p2p.bpv1.driver.queue_wait_seconds", "lane" => lane.label())
+                .record(started.saturating_duration_since(other.at).as_secs_f64());
+        }
+        // The group contains at most 16 frames, which f64 represents exactly.
+        metrics::histogram!("zakura.p2p.bpv1.driver.offers_per_step").record(group.len() as f64);
+    }
+    if let Some(batch) = ready {
+        if !matches!(&queued.msg,DriverMsg::BlockInput(input,_) if matches!(input.as_ref(),BlockInput::InsertPart{..}))
+            || snapshots.has_changed().unwrap_or(false)
+        {
+            batch.finish(node);
+        }
+    }
+    run_driver_msg(node, queued.msg, snapshots, frontiers, states, ready);
     metrics::histogram!("zakura.p2p.bpv1.driver.step_duration_seconds", "lane" => lane.label())
         .record(started.elapsed().as_secs_f64());
 }
@@ -2484,41 +2839,104 @@ fn run_driver_msg(
     snapshots: &mut watch::Receiver<Option<EngineSnapshot>>,
     frontiers: &mut Option<FrontierSet>,
     states: &mut Option<Vec<PullPeerState>>,
+    ready: &mut Option<ReadyBatch>,
 ) {
+    if matches!(&msg, DriverMsg::BlockInput(..) | DriverMsg::Offers(..)) {
+        // Headerchain publishes a header's snapshot before it
+        // answers the header's admission, so a snapshot can
+        // wait here behind the answer. Apply it first: the
+        // sessions then hear that `top` rose before they hear
+        // that the table rejected the header's metadata
+        // (bpv1-21).
+        if snapshots.has_changed().unwrap_or(false) {
+            let next = snapshots
+                .borrow_and_update()
+                .as_ref()
+                .map(|snapshot| snapshot.frontiers);
+            if let Some(batch) = ready {
+                batch.finish(node);
+            }
+            apply_frontiers(node, frontiers, next);
+        }
+    }
+    let refresh = |cached: &mut Vec<PullPeerState>, peer: NodeId| {
+        // The sender may have freed its window since the batch began.
+        let snapshot = node.lock_sessions().get(&peer).map(|s| s.snapshot.clone());
+        let at = cached.iter().position(|s| s.peer == peer);
+        match (at, snapshot) {
+            (Some(i), Some(s)) => cached[i] = *lock(&s),
+            (None, Some(s)) => cached.push(*lock(&s)),
+            (Some(i), None) => {
+                cached.remove(i);
+            }
+            (None, None) => {}
+        }
+    };
     match msg {
+        DriverMsg::Offers(block_id, group) => {
+            let offers: Vec<_> = group
+                .iter()
+                .map(|q| {
+                    let (_, peer, indices) =
+                        q.offer().expect("group contains only ordinary offers");
+                    (peer, indices)
+                })
+                .collect();
+            if let Some(cached) = states {
+                for &(peer, _) in &offers {
+                    refresh(cached, peer);
+                }
+            }
+            let peers = states.get_or_insert_with(|| node.collect_peer_states());
+            let step = node.measured_change("group", |table| {
+                table.step_offers(Instant::now(), block_id, &offers, peers)
+            });
+            node.dispatch_block_step(step);
+        }
         DriverMsg::BlockInput(mut input, lease) => {
-            // Headerchain publishes a header's snapshot before it
-            // answers the header's admission, so a snapshot can
-            // wait here behind the answer. Apply it first: the
-            // sessions then hear that `top` rose before they hear
-            // that the table rejected the header's metadata
-            // (bpv1-21).
-            if snapshots.has_changed().unwrap_or(false) {
-                let next = snapshots
-                    .borrow_and_update()
-                    .as_ref()
-                    .map(|snapshot| snapshot.frontiers);
-                apply_frontiers(node, frontiers, next);
+            if let Some(batch) = ready.as_mut().filter(|b| {
+                b.plans.is_some() && matches!(input.as_ref(), BlockInput::InsertPart { .. })
+            }) {
+                let plans = batch.plans.as_mut().expect("insert grouping enabled");
+                let step = node.measured_change("insert", |table| {
+                    let step = table.defer_insert(Instant::now(), *input, plans);
+                    finish_step(table, &*node.fallback, step)
+                });
+                drop(lease);
+                // Eight inserts bound the delay before a freed supplier gets another request.
+                let barrier = plans.count >= 8
+                    || step
+                        .outputs
+                        .iter()
+                        .any(|out| !matches!(out, BlockOutput::PartReady { push: false, .. }));
+                if batch.combine {
+                    batch.dispatch(node, step);
+                } else {
+                    node.dispatch_block_step(step);
+                }
+                if barrier {
+                    batch.finish(node);
+                }
+                *states = None;
+                return;
             }
             if let Some((peer, peer_states)) = input.peer_states_mut() {
                 if let Some(cached) = states {
-                    // The sender may have freed its window since the batch began.
-                    let snapshot = node.lock_sessions().get(&peer).map(|s| s.snapshot.clone());
-                    let at = cached.iter().position(|s| s.peer == peer);
-                    match (at, snapshot) {
-                        (Some(i), Some(s)) => cached[i] = *lock(&s),
-                        (None, Some(s)) => cached.push(*lock(&s)),
-                        (Some(i), None) => {
-                            cached.remove(i);
-                        }
-                        (None, None) => {}
-                    }
+                    refresh(cached, peer);
                 }
                 *peer_states = states
                     .get_or_insert_with(|| node.collect_peer_states())
                     .clone();
             }
-            node.apply_leased_input(*input, lease)
+            if let (Some(batch), BlockInput::InsertPart { .. }) = (ready, input.as_ref()) {
+                let step = node.measured_change("insert", |table| {
+                    step_block_table(table, &*node.fallback, Instant::now(), *input)
+                });
+                drop(lease);
+                batch.dispatch(node, step);
+            } else {
+                node.apply_leased_input(*input, lease)
+            }
         }
         DriverMsg::ReplayActiveToPeer {
             peer_node,
@@ -2569,6 +2987,14 @@ async fn run_bpv1_driver(
     mut queues: DriverQueues,
     mut snapshots: watch::Receiver<Option<EngineSnapshot>>,
 ) {
+    let combine = super::compact::private_switch("WAVE_READY_BATCH");
+    let defer = super::compact::private_switch("WAVE_INSERT_BATCH");
+    let mut ready = (combine || defer).then(|| ReadyBatch {
+        plans: defer.then(Default::default),
+        combine,
+        pending: None,
+    });
+    let merge = super::compact::private_switch("WAVE_PEER_BATCH");
     let mut next_path_at = Instant::now();
     let mut frontiers = None;
     let initial = snapshots
@@ -2599,17 +3025,19 @@ async fn run_bpv1_driver(
                 let Some(msg) = msg else { break };
                 let mut states = None;
                 queues.run_urgent_batch(msg, |msg, lane| {
-                    run_queued(&node, msg, lane, &mut snapshots, &mut frontiers, &mut states);
+                    run_queued(&node, msg, lane, &mut snapshots, &mut frontiers, &mut states, &mut ready);
                 });
+                if let Some(batch)=&mut ready {batch.finish(&node);}
             }
             msg = queues.normal.recv() => {
                 let Some(msg) = msg else { break };
                 // Take what is already queued as one batch, each urgent
                 // input first.
                 let mut states = None;
-                queues.run_batch(msg, |msg, lane| {
-                    run_queued(&node, msg, lane, &mut snapshots, &mut frontiers, &mut states);
+                queues.run_batch(msg, merge, |msg, lane| {
+                    run_queued(&node, msg, lane, &mut snapshots, &mut frontiers, &mut states, &mut ready);
                 });
+                if let Some(batch)=&mut ready {batch.finish(&node);}
             }
             next = next_frontiers(&mut snapshots) => apply_frontiers(&node, &mut frontiers, next),
             _ = &mut wake_sleep => {
@@ -2698,6 +3126,28 @@ fn run_path_tick(node: &Arc<SharedNode>) {
 // Per-Session Peer Routine Task
 // ============================================================================
 
+/// Bound one peer's run of small inline seed proofs. At 40–100 µs per
+/// proof, four proofs or 250 µs lets a busy session drain a short burst.
+/// Check elapsed time after each proof. A single slow proof can run longer.
+#[derive(Default)]
+struct SeedBudget {
+    first: Option<Instant>,
+    count: u8,
+}
+
+impl SeedBudget {
+    fn due(&mut self, start: Instant, end: Instant) -> bool {
+        let first = *self.first.get_or_insert(start);
+        self.count += 1;
+        if self.count >= 4 || end.saturating_duration_since(first) >= Duration::from_micros(250) {
+            *self = Self::default();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// One live BPv1 session: its [`PeerState`], its two stream writers, and the
 /// IO that runs the machine's outputs. Every input goes through
 /// [`Session::apply`].
@@ -2707,6 +3157,7 @@ struct Session {
     peer_node: NodeId,
     ctrl: ControlWriter,
     data: DataWriter,
+    seed_budget: Option<SeedBudget>,
     verify_tx: mpsc::UnboundedSender<(PartToken, Option<VerifiedPart>)>,
     pulls: PullTelemetry,
     pushes: PushTelemetry,
@@ -2869,7 +3320,13 @@ impl Session {
         stripe: u32,
         eligible_slots: Vec<u32>,
     ) -> u16 {
+        #[cfg(test)]
+        let served = Instant::now();
         let parts = held_parts(&self.node.lock_table(), &block_id, stripe, &eligible_slots);
+        #[cfg(test)]
+        if let Some(p) = session_replay::probe() {
+            p.sample("serve_lookup", served.elapsed());
+        }
         // A `Want` names at most `n` slots of one stripe, so the count fits.
         let sent = parts.len() as u16;
         for part in parts {
@@ -2910,6 +3367,12 @@ impl Session {
                     if let BlockInput::PushFlagged { live, .. } = &mut input {
                         *live = !self.cancel.is_cancelled();
                     }
+                    if let BlockInput::PeerAnnounced { block_id, indices, .. } = &mut input {
+                        self.state.prepare_offer(block_id, indices);
+                        if indices.is_empty() {
+                            return true;
+                        }
+                    }
                     node.drive(input);
                     return true;
                 }
@@ -2938,8 +3401,18 @@ impl Session {
                 });
             }
             PeerOutput::PushPart { block_id, index } => {
+                let mut priority_height = None;
                 let held = {
+                    #[cfg(test)]
+                    let read = Instant::now();
                     let table = node.lock_table();
+                    #[cfg(test)]
+                    if let Some(p) = session_replay::probe() {
+                        p.sample("push_wait", read.elapsed());
+                    }
+                    if self.data.branch_priority {
+                        priority_height = table.local_tree_height(&block_id, &peer);
+                    }
                     table
                         .admitted_descriptor(&block_id)
                         .and_then(|(c, _)| Some((c.split_index(index)?, c.stripes)))
@@ -2962,7 +3435,12 @@ impl Session {
                         debug_assert!(false, "holder push has no flagged announcement");
                         return true;
                     };
-                    if stripes == 1 {
+                    if let Some(height) = priority_height {
+                        self.data.queue.note_tree_push(block_id, height);
+                        self.data.push(item);
+                    } else if stripes == 1
+                        || (stripes == 62 && super::compact::private_switch("WAVE_TREE"))
+                    {
                         self.data.push(item);
                     } else {
                         let offset = holder_push_offset(&node.local_node, &peer, stripes);
@@ -3020,7 +3498,7 @@ impl Session {
                 let bytes = payload.len() as u64;
                 // One lock per part: the charge also reads the peer's
                 // bandwidth-delay product for the pipelined pull.
-                let charge = node.change_table(|table| {
+                let charge = node.measured_change("charge", |table| {
                     charge_part(table, Instant::now(), peer, token, bytes)
                         .map(|key| (key, table.paths().pull_bdp(&peer)))
                 });
@@ -3044,39 +3522,40 @@ impl Session {
                 ) {
                     node.drive(plan);
                 }
-                let sem = if self.state.verifying_seed(&token) {
+                let seed = self.state.verifying_seed(&token);
+                let sem = if seed {
                     node.seed_verify_sem.clone()
                 } else {
                     node.verify_sem.clone()
                 };
-                let tx = self.verify_tx.clone();
-                let release_tx = node.driver_tx.clone();
-                drop(task::spawn_named("bpv1-verify-part", async move {
-                    let Ok(_permit) = sem.acquire_owned().await else {
-                        return;
+                let dispatch = if !node.lean_parts {
+                    ProofDispatch::Task
+                } else if node.peer_proof && key.coding.part_bytes <= 65_536 {
+                    ProofDispatch::Peer
+                } else {
+                    ProofDispatch::Worker
+                };
+                let budget = self.seed_budget.as_mut().filter(|_| seed);
+                let start = budget.as_ref().map(|_| Instant::now());
+                let immediate = submit_part_proof(
+                    sem,
+                    dispatch,
+                    peer,
+                    token,
+                    self.verify_tx.clone(),
+                    node.driver_tx.clone(),
+                    move || parse_and_verify_part_frame(&payload, &key, token.index),
+                );
+                if immediate {
+                    // Forwarded parts and replies still yield after every proof.
+                    let due = match (budget, start) {
+                        (Some(budget), Some(start)) => budget.due(start, Instant::now()),
+                        _ => true,
                     };
-                    tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
-                        index = token.index, session_gen = token.session_gen,
-                        "part_proof_started");
-                    let verified = match task::spawn_blocking(move || {
-                        parse_and_verify_part_frame(&payload, &key, token.index)
-                    })
-                    .await
-                    {
-                        Ok(verified) => verified,
-                        // The proof ends early only by panicking on the
-                        // peer's frame or at shutdown. A rerun on the runtime
-                        // worker would panic there too, so the part fails.
-                        Err(error) => {
-                            tracing::warn!(block_id = %token.block_id, %error, "BPv1 part proof did not finish");
-                            None
-                        }
-                    };
-                    tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
-                        index = token.index, session_gen = token.session_gen,
-                        ok = verified.is_some(), "part_proof_finished");
-                    finish_part_proof(&tx, &release_tx, peer, token, verified);
-                }));
+                    if due {
+                        task::yield_now().await;
+                    }
+                }
             }
             PeerOutput::CancelQueuedPush { block_id, index } => {
                 let cancelled = self.data.queue.cancel_push(block_id, index);
@@ -3189,6 +3668,12 @@ impl Session {
         tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
             stripe, index, bytes, push, holder_push, session_gen = self.state.session_gen(),
             "part_written");
+        #[cfg(test)]
+        if !push {
+            if let Some(p) = session_replay::probe() {
+                p.bytes[7].fetch_add(bytes as usize, Ordering::Relaxed);
+            }
+        }
         self.node.uploads.add(block_id, bytes);
         if push {
             self.pushes
@@ -3364,6 +3849,88 @@ impl ControlWriter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProofDispatch {
+    Task,
+    Worker,
+    Peer,
+}
+
+/// The private trial lets a peer verify a small part when it has credit.
+/// Return true when the caller ran the proof. A busy semaphore still
+/// parks an async waiter and sends the proof to the blocking pool.
+fn submit_part_proof(
+    sem: Arc<Semaphore>,
+    dispatch: ProofDispatch,
+    peer: NodeId,
+    token: PartToken,
+    tx: mpsc::UnboundedSender<(PartToken, Option<VerifiedPart>)>,
+    release_tx: DriverTx,
+    verify: impl FnOnce() -> Option<VerifiedPart> + Send + std::panic::UnwindSafe + 'static,
+) -> bool {
+    let started = move || {
+        tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
+            index = token.index, session_gen = token.session_gen,
+            "part_proof_started");
+    };
+    let finished = move |verified: Option<VerifiedPart>| {
+        tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
+            index = token.index, session_gen = token.session_gen,
+            ok = verified.is_some(), "part_proof_finished");
+        #[cfg(test)]
+        if let Some(p) = session_replay::probe() {
+            lock(&p.proofs).insert((peer, token.index), Instant::now());
+        }
+        finish_part_proof(&tx, &release_tx, peer, token, verified);
+    };
+    if dispatch != ProofDispatch::Task {
+        let check = move |permit| {
+            let _permit = permit;
+            let verified = std::panic::catch_unwind(verify).unwrap_or_else(|_| {
+                tracing::warn!(block_id = %token.block_id, "BPv1 part proof panicked");
+                None
+            });
+            finished(verified);
+        };
+        let launch = move |permit, inline| {
+            started();
+            if inline {
+                check(permit);
+            } else {
+                drop(task::spawn_blocking_named("bpv1-verify-part", move || {
+                    check(permit);
+                }));
+            }
+        };
+        if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+            let inline = dispatch == ProofDispatch::Peer;
+            launch(permit, inline);
+            return inline;
+        }
+        drop(task::spawn_named("bpv1-wait-proof", async move {
+            if let Ok(permit) = sem.acquire_owned().await {
+                launch(permit, false);
+            }
+        }));
+        return false;
+    }
+    drop(task::spawn_named("bpv1-verify-part", async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        started();
+        let verified = match task::spawn_blocking(verify).await {
+            Ok(verified) => verified,
+            Err(error) => {
+                tracing::warn!(block_id = %token.block_id, %error, "BPv1 part proof did not finish");
+                None
+            }
+        };
+        finished(verified);
+    }));
+    false
+}
+
 /// Hands a proof result to its session. A failed proof, or a result its ended
 /// session never reads, releases the part's charge; a delivered part's insert
 /// takes the charge instead.
@@ -3416,6 +3983,7 @@ fn trace_control_written(msg: &Bpv1Message, peer: NodeId, session_gen: u64) {
 pub(super) struct DataWriter {
     send: FramedSend,
     pub(super) queue: Bpv1FifoQueue,
+    branch_priority: bool,
     in_flight: Option<(Written, BoxFuture<'static, bool>)>,
     /// The peer this writer sends to, for stage tracing.
     peer: Option<NodeId>,
@@ -3426,6 +3994,8 @@ impl DataWriter {
         Self {
             send,
             queue: Bpv1FifoQueue::default(),
+            branch_priority: super::compact::private_switch("WAVE_BRANCH_PRIORITY")
+                && super::compact::private_switch("WAVE_TREE"),
             in_flight: None,
             peer: None,
         }
@@ -3551,6 +4121,7 @@ pub(super) fn control_input(frame: &Frame) -> Result<PeerInput, Bpv1CloseRow> {
             PeerInput::RecvStripeDone { block_id, stripe }
         }
         Bpv1Message::BlockDone { block_id } => PeerInput::RecvBlockDone { block_id },
+        Bpv1Message::NoPush { block_id } => PeerInput::RecvNoPush { block_id },
         _ => return Err(Bpv1CloseRow::Row1FrameHeader),
     })
 }
@@ -3641,6 +4212,10 @@ async fn run_peer_routine(
         peer_node,
         ctrl: ControlWriter::new(ctrl_send),
         data: DataWriter::new(data_send).with_peer(peer_node),
+        seed_budget: (node.lean_parts
+            && node.peer_proof
+            && super::compact::private_switch("WAVE_SEED_BUDGET"))
+        .then(SeedBudget::default),
         verify_tx,
         pulls: PullTelemetry::default(),
         pushes: PushTelemetry::default(),
@@ -4123,7 +4698,7 @@ fn record_peer_event(event: &PeerEvent, peer: &NodeId) {
             sent,
             dropped,
         } => {
-            tracing::debug!(target: "bpv1_stage", %block_id, sent, dropped, "held_seeds_ended");
+            tracing::debug!(target: "bpv1_stage", %block_id, ?peer, sent, dropped, "held_seeds_ended");
             // Widening usize to u64 is lossless on supported 64-bit targets.
             metrics::counter!("zakura.p2p.bpv1.seed.held", "outcome" => "sent")
                 .increment(*sent as u64);
@@ -4170,6 +4745,10 @@ fn record_block_event(event: &BlockEvent) {
             tracing::info!(target: "bpv1_stage", %block_id, "commitment_verified");
         }
         BlockEvent::StripeReachedK { block_id, stripe } => {
+            #[cfg(test)]
+            if let Some(p) = session_replay::probe() {
+                lock(&p.reached).push((*stripe, p.us()));
+            }
             tracing::info!(target: "bpv1_stage", %block_id, stripe, "stripe_received");
         }
         BlockEvent::Verdict { verdict, .. } => {
@@ -4211,6 +4790,22 @@ fn record_block_event(event: &BlockEvent) {
             from_peer,
             source,
         } => {
+            #[cfg(test)]
+            if let Some(p) = session_replay::probe() {
+                if let Some(when) = lock(&p.proofs).remove(&(*from_peer, *index)) {
+                    p.sample("return_insert", when.elapsed());
+                }
+            }
+            #[cfg(test)]
+            if let Some(p) = session_replay::probe() {
+                if matches!(source, PartSource::Pull | PartSource::Repair) {
+                    let bytes = p.lengths[*index as usize];
+                    p.bytes[6].fetch_add(bytes, Ordering::Relaxed);
+                    if *first && !lock(&p.reached).iter().any(|(s, _)| *s == *index / 86) {
+                        p.bytes[5].fetch_add(bytes, Ordering::Relaxed);
+                    }
+                }
+            }
             let label = match source {
                 PartSource::Seed => "seed",
                 PartSource::Direct => "direct",
@@ -4317,7 +4912,15 @@ fn step_block_table(
     now: Instant,
     input: BlockInput,
 ) -> BlockStep {
-    let mut step = table.step(now, input);
+    let step = table.step(now, input);
+    finish_step(table, fallback, step)
+}
+
+fn finish_step(
+    table: &mut BlockTable,
+    fallback: &dyn BlockFallbackPort,
+    mut step: BlockStep,
+) -> BlockStep {
     if let Some(window) = table.take_window_change() {
         fallback.publish_window(window);
     }
@@ -4361,6 +4964,50 @@ mod tests {
             BlockInput::PushFlagged { indices, .. } => format!("flagged:{}", indices[0]),
             _ => "other".to_string(),
         }
+    }
+
+    #[test]
+    fn grouping_respects_lane_order_timer_budget_and_barriers() {
+        let (tx, normal) = mpsc::unbounded_channel();
+        let (priority, urgent) = mpsc::unbounded_channel();
+        let tx = DriverTx(tx);
+        let offer = |id, n| {
+            DriverMsg::BlockInput(
+                Box::new(BlockInput::PeerAnnounced {
+                    block_id: block::Hash([id; 32]),
+                    peer: super::super::test_support::node_id(1),
+                    peer_states: Vec::new(),
+                    indices: (0..n).collect(),
+                }),
+                None,
+            )
+        };
+        let mut queues = DriverQueues { normal, urgent };
+        for n in [2000, 2096, 1] {
+            tx.send(offer(1, n));
+        }
+        tx.send(offer(2, 1));
+        tx.send(DriverMsg::WakeTick);
+        for _ in 0..DRIVER_BATCH {
+            tx.send(offer(2, 1));
+        }
+        DriverTx(priority).send(DriverMsg::WakeTick);
+        let first = queues.normal.try_recv().unwrap();
+        let mut sizes = Vec::new();
+        queues.run_batch(first, true, |q, lane| {
+            sizes.push(match q.msg {
+                DriverMsg::Offers(_, group) => group.len(),
+                DriverMsg::WakeTick if lane == DriverLane::Urgent => 0,
+                DriverMsg::WakeTick => usize::MAX,
+                _ => 1,
+            });
+        });
+        assert_eq!(&sizes[..6], &[0, 2, 1, 1, usize::MAX, OFFER_BATCH]);
+        assert_eq!(sizes[5..].iter().sum::<usize>(), DRIVER_BATCH - 6);
+        assert_eq!(
+            std::iter::from_fn(|| queues.normal.try_recv().ok()).count(),
+            6
+        );
     }
 
     /// Plan 15 Fix 4.3: stripe results and verified parts take the urgent
@@ -4435,7 +5082,7 @@ mod tests {
         let mut queues = DriverQueues { normal, urgent };
         let first = queues.normal.try_recv().expect("a normal input is queued");
         let mut ran = Vec::new();
-        queues.run_batch(first, |queued, lane| {
+        queues.run_batch(first, false, |queued, lane| {
             ran.push((lane, lane_label(&queued.msg)));
         });
         let urgent = DriverLane::Urgent;
@@ -4543,7 +5190,7 @@ mod tests {
         let mut queues = DriverQueues { normal, urgent };
         let first = queues.normal.try_recv().unwrap();
         let mut lanes = Vec::new();
-        queues.run_batch(first, |_, lane| lanes.push(lane));
+        queues.run_batch(first, false, |_, lane| lanes.push(lane));
         assert_eq!(lanes.len(), DRIVER_BATCH);
         assert_eq!(lanes.last(), Some(&DriverLane::Normal));
         assert_eq!(queues.urgent.len(), 1);
@@ -4940,6 +5587,123 @@ mod tests {
             assert_eq!(verified.wire_payload(), part.wire_payload());
             assert_eq!(verified.leaf_hash(), part.leaf_hash());
             assert_eq!(verified.stripe_root(), part.stripe_root());
+        }
+    }
+
+    #[test]
+    fn seed_budget_yields_on_count_or_elapsed_time_and_resets() {
+        let mut budget = SeedBudget::default();
+        let start = Instant::now();
+        for n in 1..=8 {
+            assert_eq!(budget.due(start, start), n % 4 == 0);
+        }
+        let late = start + Duration::from_micros(249);
+        assert!(!budget.due(start, late));
+        assert!(budget.due(late, late + Duration::from_micros(1)));
+        assert!(!budget.due(late, late));
+        assert!(budget.due(late, late + Duration::from_secs(1)));
+        assert!(budget.due(start, start + Duration::from_micros(250)));
+    }
+
+    #[tokio::test]
+    async fn lean_proof_waits_for_credit_and_releases_failed_attempts() {
+        let encoded =
+            super::super::codec::encode_body(&Profile::TINY, &[0x11; 64], 2).expect("encodes");
+        let part = encoded.parts[0].clone();
+        let token = PartToken {
+            block_id: block::Hash([4; 32]),
+            index: part.index(),
+            session_gen: 1,
+            attempt: 1,
+        };
+        let peer = NodeId::from_bytes(&[5; 32]);
+        let (driver, mut released) = mpsc::unbounded_channel();
+        let (session, mut results) = mpsc::unbounded_channel();
+        let sem = Arc::new(Semaphore::new(1));
+        let held = sem.clone().try_acquire_owned().expect("one permit");
+        let submit =
+            |check: Box<dyn FnOnce() -> Option<VerifiedPart> + Send + std::panic::UnwindSafe>| {
+                submit_part_proof(
+                    sem.clone(),
+                    ProofDispatch::Worker,
+                    peer,
+                    token,
+                    session.clone(),
+                    DriverTx(driver.clone()),
+                    check,
+                );
+            };
+        submit(Box::new(move || Some(part)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), results.recv())
+                .await
+                .is_err()
+        );
+        drop(held);
+        let (returned, valid) = tokio::time::timeout(Duration::from_secs(2), results.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(returned, token);
+        assert!(valid.is_some());
+        assert!(released.try_recv().is_err());
+
+        for panics in [false, true] {
+            submit(Box::new(move || {
+                assert!(!panics, "simulate a worker panic");
+                None
+            }));
+            let (returned, failed) = tokio::time::timeout(Duration::from_secs(2), results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(returned, token);
+            assert!(failed.is_none());
+            let _release = tokio::time::timeout(Duration::from_secs(2), released.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(released.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_proofs_require_credit_and_report_failures_once() {
+        let token = PartToken {
+            block_id: block::Hash([4; 32]),
+            index: 0,
+            session_gen: 1,
+            attempt: 1,
+        };
+        let (driver, mut released) = mpsc::unbounded_channel();
+        let (session, mut results) = mpsc::unbounded_channel();
+        let sem = Arc::new(Semaphore::new(1));
+        for immediate in [true, false] {
+            let held = (!immediate).then(|| sem.clone().try_acquire_owned().unwrap());
+            let ran_here = submit_part_proof(
+                sem.clone(),
+                ProofDispatch::Peer,
+                NodeId::from_bytes(&[5; 32]),
+                token,
+                session.clone(),
+                DriverTx(driver.clone()),
+                || None,
+            );
+            assert_eq!(ran_here, immediate);
+            if !immediate {
+                assert!(results.try_recv().is_err());
+            }
+            drop(held);
+            let result = tokio::time::timeout(Duration::from_secs(2), results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, (token, None));
+            tokio::time::timeout(Duration::from_secs(2), released.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(released.try_recv().is_err());
         }
     }
 
@@ -5348,6 +6112,8 @@ mod compact_tests {
         assert!(matches!(*input, BlockInput::CompactDone { parts, .. } if parts.is_empty()));
         drop(full);
 
+        // The clock moves only while every task waits.
+        tokio::time::pause();
         let before = used();
         for deliver in [true, false] {
             let (_, mut queue) = start();
@@ -5357,12 +6123,23 @@ mod compact_tests {
                 panic!("expected the pool's body without the job's lease")
             };
             assert!(matches!(*input, BlockInput::PoolBodyFound { .. }));
-            let msg = queued(&mut queue).await;
             assert_eq!(
                 used(),
                 before + COMPACT_WORK_BYTES + super::super::memory::ASSEMBLED_BLOCK_BYTES
             );
-            drop(input);
+            // The rebuild waits for the verifier to drop the body, but not for longer than peers
+            // wait for a rebuild.
+            let mut held = Some(input);
+            if deliver {
+                held = None;
+            }
+            let found_at = Instant::now();
+            let msg = queued(&mut queue).await;
+            assert_eq!(
+                found_at.elapsed() < rebuild_time(&envelope.coding) / 2,
+                deliver
+            );
+            drop(held);
             assert_eq!(used(), before + COMPACT_WORK_BYTES);
             if deliver {
                 let DriverMsg::BlockInput(input, lease) = msg else {
@@ -5378,6 +6155,7 @@ mod compact_tests {
             assert_eq!(used(), before);
             handle.set_compact_reuse(true);
         }
+        tokio::time::resume();
     }
 
     #[tokio::test]
@@ -5456,3 +6234,6 @@ mod compact_tests {
         .await;
     }
 }
+
+#[cfg(test)]
+pub(super) mod session_replay;

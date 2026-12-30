@@ -4227,3 +4227,147 @@ async fn block_sync_restart_reloads_checkpoint_frontier_after_missed_live_update
 
     fresh_reactor_task.abort();
 }
+
+/// Scratch reproduction of the 256 MB fleet freeze, with the default 64 read slots.
+///
+/// The driver's own task polls the applies it started. While it awaits a needed-block query
+/// it polls none of them, so the FIFO semaphore grants every free slot to an apply's waiting
+/// read that nobody polls. The query then waits behind those reads until its 30 s timeout.
+#[tokio::test(start_paused = true)]
+async fn needed_query_completes_while_an_apply_waits_for_reads() {
+    // The state's current wait parks a granted slot. A wait in its own task does not.
+    let parked = unrelated_read_wait(false).await;
+    assert!(
+        parked >= Duration::from_secs(29),
+        "the current wait ended after {parked:?}"
+    );
+    let waited = unrelated_read_wait(true).await;
+    assert!(
+        waited < Duration::from_secs(1),
+        "an unrelated read waited {waited:?} for a slot"
+    );
+}
+
+/// Returns how long an unrelated read waits. `own_task` gives each waiting read its own task.
+async fn unrelated_read_wait(own_task: bool) -> Duration {
+    const SLOTS: usize = 64;
+    const APPLY_READS: usize = 200;
+    let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS));
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let read = move |slots: Arc<tokio::sync::Semaphore>| async move {
+        let admitted = async move {
+            let slot = slots.acquire_owned().await.expect("the slots stay open");
+            // The admitted job runs on its own, as `TimedSpan::spawn_blocking` does.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_micros(400)).await;
+                drop(slot);
+            })
+            .await
+            .expect("a read does not panic");
+        };
+        if own_task {
+            tokio::spawn(admitted).await.expect("a read does not panic");
+        } else {
+            admitted.await;
+        }
+    };
+    let verifier = {
+        let (slots, waiting) = (slots.clone(), waiting.clone());
+        service_fn(move |request: zakura_consensus::Request| {
+            let (slots, waiting) = (slots.clone(), waiting.clone());
+            async move {
+                let hash = request.block().view().hash();
+                let mut reads: futures::stream::FuturesUnordered<_> = (0..APPLY_READS)
+                    .map(|_| Box::pin(read(slots.clone())))
+                    .collect();
+                futures::future::poll_fn(|cx| {
+                    let _ = futures::StreamExt::poll_next_unpin(&mut reads, cx);
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                waiting.store(APPLY_READS, Ordering::SeqCst);
+                while futures::StreamExt::next(&mut reads).await.is_some() {}
+                Ok::<_, zakura_consensus::BoxError>(hash)
+            }
+        })
+    };
+    let asked = Arc::new(AtomicUsize::new(0));
+    let read_state = {
+        let (slots, asked) = (slots.clone(), asked.clone());
+        service_fn(move |request: zakura_state::ReadRequest| {
+            let (slots, asked) = (slots.clone(), asked.clone());
+            async move {
+                match request {
+                    zakura_state::ReadRequest::MissingBlockBodyMetadata { .. } => {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        read(slots).await;
+                        Ok(zakura_state::ReadResponse::MissingBlockBodyMetadata(
+                            zakura_state::BlockSyncBodyMetadata {
+                                anchor: zakura_header_chain::Frontier::new(
+                                    block::Height(0),
+                                    block::Hash([0; 32]),
+                                ),
+                                blocks: Vec::new(),
+                            },
+                        ))
+                    }
+                    zakura_state::ReadRequest::FinalizedTip => {
+                        Ok(zakura_state::ReadResponse::FinalizedTip(None))
+                    }
+                    zakura_state::ReadRequest::Tip => {
+                        Ok::<_, zakura_state::BoxError>(zakura_state::ReadResponse::Tip(None))
+                    }
+                    request => panic!("unexpected read request: {request:?}"),
+                }
+            }
+        })
+    };
+    let (action_tx, action_rx) = mpsc::channel(8);
+    let (block_sync, _controls) = zakura_network::zakura::BlockSyncHandle::detached();
+    let (_driver, _shutdown) = DriverParams::default().spawn(
+        action_rx,
+        block_sync,
+        zakura_chain::chain_tip::NoChainTip,
+        read_state,
+        verifier,
+    );
+
+    // Other readers hold every slot while the apply's reads queue.
+    let busy = slots
+        .clone()
+        .acquire_many_owned(SLOTS as u32)
+        .await
+        .unwrap();
+    action_tx
+        .send(BlockSyncAction::SubmitBlock {
+            owner: test_block_work_owner(),
+            source: test_block_source(),
+            token: 1,
+            block: mainnet_block(&BLOCK_MAINNET_1_BYTES).into(),
+        })
+        .await
+        .unwrap();
+    while waiting.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    action_tx
+        .send(needed_blocks_query(
+            1,
+            block::Height(1),
+            2,
+            block::Height(2),
+        ))
+        .await
+        .unwrap();
+    while asked.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let start = tokio::time::Instant::now();
+    drop(busy);
+
+    // An unrelated reader, such as the mempool, measures how long the slots stay parked.
+    tokio::time::timeout(Duration::from_secs(120), read(slots.clone()))
+        .await
+        .expect("an unrelated read ends");
+    start.elapsed()
+}

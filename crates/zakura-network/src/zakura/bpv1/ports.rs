@@ -24,6 +24,7 @@ use zakura_rt::time::Instant;
 
 use super::{
     blocks::{ClaimRelease, HeaderAdmissionResult, VerifierVerdict, WorkId},
+    profile::{Coding, Profile},
     unknown_parent::TargetBound,
 };
 
@@ -209,10 +210,42 @@ pub fn classify_body_verification_class(class: BodyVerificationClass) -> Verifie
     }
 }
 
+/// Per-block handle for incremental stripe assembly and parent-bound pre-verification.
+pub trait BlockStreamHandle: Send + Sync + 'static {
+    /// Supplies the first verified copy of a source part in body order, excluding parity.
+    fn push_source(&self, ordinal: usize, payload: Arc<[u8]>);
+
+    /// Feeds one verified/decoded stripe's `k` source payloads (padding slots zero-filled).
+    fn push_stripe(&self, stripe: usize, sources: Vec<Arc<[u8]>>);
+
+    /// Finalizes incremental assembly once all stripes are present, returning
+    /// `Some((header, unmined_txs))` or `None` to fall back to canonical whole-block assembly.
+    fn finish(
+        &self,
+        stripe_sources: Vec<Vec<Arc<[u8]>>>,
+    ) -> PortFuture<'_, Option<(Header, Vec<UnminedTx>)>>;
+
+    /// Cancels in-flight speculative work and drops any cached pre-verified results.
+    fn abort(&self);
+}
+
 /// Consensus block verification & commit port.
 pub trait BlockVerifierPort: Send + Sync + 'static {
     /// Submits an assembled [`OwnedBlock`] to the shared consensus verifier router.
     fn submit(&self, block: OwnedBlock, work_id: WorkId) -> PortFuture<'_, VerifierVerdict>;
+
+    /// Optionally starts an incremental streaming assembly/verification session for an
+    /// admitted collecting block. Defaults to `None` (whole-block assembly).
+    fn start_stream(
+        &self,
+        _profile: Profile,
+        _block_id: block::Hash,
+        _header_bytes: Vec<u8>,
+        _coinbase_bytes: Vec<u8>,
+        _coding: Coding,
+    ) -> Option<Arc<dyn BlockStreamHandle>> {
+        None
+    }
 }
 
 // ============================================================================

@@ -47,7 +47,7 @@ pub struct PeerReplaySummary {
 }
 
 /// Operations decoder 2 reads.
-const OPS: u8 = 29;
+const OPS: u8 = 31;
 
 /// The fuzz property the replay's own ledger checks name.
 const PEER_REPLAY: &str = "bpv1/peer-replay";
@@ -512,6 +512,8 @@ fn decode(
         }
         25 => PeerInput::DataIdle,
         26 => PeerInput::ControlStalled,
+        29 => PeerInput::LocalNoPush { block_id: block.id },
+        30 => PeerInput::RecvNoPush { block_id: block.id },
         28 => PeerInput::TopRaised {
             heights: u32::from(b % 4) + 1,
         },

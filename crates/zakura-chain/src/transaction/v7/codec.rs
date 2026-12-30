@@ -1264,3 +1264,325 @@ fn write_orchard_auth<W: io::Write + ?Sized>(
     writer.write_all(&SIGHASH_INFO_V0)?;
     bundle.binding_sig.zcash_serialize(writer)
 }
+
+// --- zero-allocation boundary scanner ---------------------------------------
+
+/// Result of scanning the outer ZIP 248 envelope of one serialized v7 transaction.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum V7TxScan {
+    /// Complete v7 transaction consuming `len` bytes starting at `start`.
+    Complete(usize),
+    /// Valid v7 envelope prefix, but the transaction extends past `limit`.
+    Incomplete,
+    /// Not a canonical v7 envelope (e.g., v1–v6 or malformed); caller must use
+    /// the full canonical parser.
+    Fallback,
+}
+
+/// Cursor over fixed-size part slices `[start..limit]` with zero heap allocations.
+struct PartCursor<'a> {
+    parts: &'a [&'a [u8]],
+    part_len: usize,
+    pos: usize,
+    limit: usize,
+}
+
+impl<'a> PartCursor<'a> {
+    fn new(parts: &'a [&'a [u8]], part_len: usize, start: usize, limit: usize) -> Self {
+        Self {
+            parts,
+            part_len,
+            pos: start,
+            limit,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, V7TxScan> {
+        if self.pos >= self.limit {
+            return Err(V7TxScan::Incomplete);
+        }
+        let part = self
+            .parts
+            .get(self.pos / self.part_len)
+            .ok_or(V7TxScan::Fallback)?;
+        let byte = *part
+            .get(self.pos % self.part_len)
+            .ok_or(V7TxScan::Fallback)?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn read_exact_array<const N: usize>(&mut self) -> Result<[u8; N], V7TxScan> {
+        if self.remaining() < N {
+            return Err(V7TxScan::Incomplete);
+        }
+        let part_idx = self.pos / self.part_len;
+        let offset = self.pos % self.part_len;
+        let part = self.parts.get(part_idx).ok_or(V7TxScan::Fallback)?;
+        if let Some(slice) = part.get(offset..offset + N) {
+            let mut out = [0u8; N];
+            out.copy_from_slice(slice);
+            self.pos += N;
+            return Ok(out);
+        }
+        let mut out = [0u8; N];
+        for slot in &mut out {
+            *slot = self.read_u8()?;
+        }
+        Ok(out)
+    }
+
+    fn skip(&mut self, len: usize) -> Result<(), V7TxScan> {
+        let next = self.pos.checked_add(len).ok_or(V7TxScan::Fallback)?;
+        if next > self.limit {
+            return Err(V7TxScan::Incomplete);
+        }
+        self.pos = next;
+        Ok(())
+    }
+
+    /// Reads a canonical Bitcoin/Zcash `CompactSizeMessage` (`<= MAX_BLOCK_BYTES`).
+    fn read_compact_size(&mut self) -> Result<usize, V7TxScan> {
+        let first = self.read_u8()?;
+        let val: u64 = match first {
+            0x00..=0xfc => u64::from(first),
+            0xfd => {
+                let v = u64::from(u16::from_le_bytes(self.read_exact_array::<2>()?));
+                if v < 0xfd {
+                    return Err(V7TxScan::Fallback);
+                }
+                v
+            }
+            0xfe => {
+                let v = u64::from(u32::from_le_bytes(self.read_exact_array::<4>()?));
+                if v <= 0xffff {
+                    return Err(V7TxScan::Fallback);
+                }
+                v
+            }
+            0xff => {
+                let v = u64::from_le_bytes(self.read_exact_array::<8>()?);
+                if v <= 0xffff_ffff {
+                    return Err(V7TxScan::Fallback);
+                }
+                v
+            }
+        };
+        if val > MAX_BLOCK_BYTES {
+            return Err(V7TxScan::Fallback);
+        }
+        usize::try_from(val).map_err(|_| V7TxScan::Fallback)
+    }
+}
+
+/// Scans the outer ZIP 248 envelope of one v7 transaction starting at byte `start`
+/// across fixed-size `part_len` chunks up to `limit`, skipping bundle payloads in O(1).
+///
+/// Any non-v7 header, unknown version group ID, oversized map, or transaction
+/// exceeding `MAX_TRANSACTION_BYTES` returns [`V7TxScan::Fallback`]. A valid prefix
+/// truncated at `limit` returns [`V7TxScan::Incomplete`].
+pub fn scan_v7_tx_len_slices(
+    parts: &[&[u8]],
+    part_len: usize,
+    start: usize,
+    limit: usize,
+) -> V7TxScan {
+    const V7_HEADER: u32 = (1 << 31) | zcash_protocol::constants::V7_TX_VERSION;
+    if part_len == 0 || start >= limit {
+        return V7TxScan::Incomplete;
+    }
+    let mut cur = PartCursor::new(parts, part_len, start, limit);
+    let mut step = || -> Result<usize, V7TxScan> {
+        let header = u32::from_le_bytes(cur.read_exact_array::<4>()?);
+        if header != V7_HEADER {
+            return Err(V7TxScan::Fallback);
+        }
+        let vgid = u32::from_le_bytes(cur.read_exact_array::<4>()?);
+        if vgid != V7_VERSION_GROUP_ID {
+            return Err(V7TxScan::Fallback);
+        }
+        // consensus_branch_id (4) + expiry_height (4)
+        cur.skip(8)?;
+
+        // mValuePoolDeltas: count + (bundle_type, variant, i64)
+        let n_deltas = cur.read_compact_size()?;
+        if (n_deltas as u64) > MAX_MAP_ENTRIES {
+            return Err(V7TxScan::Fallback);
+        }
+        for _ in 0..n_deltas {
+            let _ = cur.read_compact_size()?;
+            let _ = cur.read_compact_size()?;
+            cur.skip(8)?;
+        }
+
+        // mEffectBundles and mAuthBundles: count + (bundle_type, variant, len, payload)
+        for _ in 0..2 {
+            let n_bundles = cur.read_compact_size()?;
+            if (n_bundles as u64) > MAX_MAP_ENTRIES {
+                return Err(V7TxScan::Fallback);
+            }
+            for _ in 0..n_bundles {
+                let _ = cur.read_compact_size()?;
+                let _ = cur.read_compact_size()?;
+                let payload_len = cur.read_compact_size()?;
+                if (payload_len as u64) > crate::transaction::MAX_TRANSACTION_BYTES {
+                    return Err(V7TxScan::Fallback);
+                }
+                cur.skip(payload_len)?;
+            }
+        }
+
+        let len = cur.pos.saturating_sub(start);
+        if len == 0 || (len as u64) > crate::transaction::MAX_TRANSACTION_BYTES {
+            return Err(V7TxScan::Fallback);
+        }
+        Ok(len)
+    };
+    match step() {
+        Ok(len) => V7TxScan::Complete(len),
+        Err(status) => status,
+    }
+}
+
+/// Scans one v7 transaction envelope from a contiguous byte slice.
+pub fn scan_v7_tx_len_bytes(bytes: &[u8]) -> V7TxScan {
+    if bytes.is_empty() {
+        return V7TxScan::Incomplete;
+    }
+    let parts = [bytes];
+    scan_v7_tx_len_slices(&parts, bytes.len(), 0, bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block::Height,
+        parameters::NetworkUpgrade,
+        serialization::{ZcashDeserialize, ZcashSerialize},
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            Hash, LockTime, Transaction, UnminedTx,
+        },
+        transparent::{self, Output, PqInput, PqLock, PqOutput, PqParameters, Script},
+    };
+
+    fn sample_v7_tx(tag: u8, payload_len: usize) -> Transaction {
+        let mut unlock = vec![0x4c, 0x01, tag];
+        unlock.resize(payload_len.max(8), tag);
+        Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            inputs: Vec::new(),
+            outputs: vec![Output {
+                value: 10_000u64.try_into().unwrap(),
+                lock_script: Script::new(&[0x51]),
+            }],
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(500),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: 1_000.try_into().unwrap(),
+                    fee: (-1_000).try_into().unwrap(),
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+                pq_inputs: vec![PqInput {
+                    outpoint: transparent::OutPoint {
+                        hash: Hash([tag; 32]),
+                        index: 0,
+                    },
+                    sequence: 0,
+                    unlock_script: Script::new(&unlock),
+                }],
+                pq_sighash_variant: transparent::PqSighashVariant::Individual,
+                pq_outputs: vec![PqOutput {
+                    value: 9_000u64.try_into().unwrap(),
+                    lock: PqLock {
+                        parameters: PqParameters::from(zcash_transparent::pq::ParameterSet::Bonsai),
+                        commitment: [tag; 32],
+                    },
+                }],
+            }),
+        }
+    }
+
+    #[test]
+    fn scan_v7_tx_matches_canonical_across_arbitrary_part_splits() {
+        let txs = [
+            sample_v7_tx(1, 32),
+            sample_v7_tx(2, 300),
+            sample_v7_tx(3, 8192),
+        ];
+        let mut concat = Vec::new();
+        let mut expected_lens = Vec::new();
+        for tx in &txs {
+            let bytes = tx.zcash_serialize_to_vec().unwrap();
+            assert_eq!(scan_v7_tx_len_bytes(&bytes), V7TxScan::Complete(bytes.len()));
+            // Verify UnminedTx::from_parsed matches UnminedTx::from identically.
+            let parsed = Transaction::zcash_deserialize(&mut bytes.as_slice()).unwrap();
+            let canonical = UnminedTx::from(parsed.clone());
+            let fast = UnminedTx::from_parsed(parsed, bytes.len());
+            assert_eq!(fast.id(), canonical.id());
+            assert_eq!(fast.size(), canonical.size());
+            assert_eq!(
+                fast.decoded_memory_size_bytes(),
+                fast.transaction().decoded_memory_size_bytes()
+            );
+            assert_eq!(fast.conventional_fee(), canonical.conventional_fee());
+            expected_lens.push(bytes.len());
+            concat.extend_from_slice(&bytes);
+        }
+
+        for part_len in [1usize, 3, 7, 13, 64, 512, 65_536] {
+            let mut padded = concat.clone();
+            let rem = padded.len() % part_len;
+            if rem != 0 {
+                padded.resize(padded.len() + (part_len - rem), 0);
+            }
+            let parts: Vec<&[u8]> = padded.chunks(part_len).collect();
+            let mut offset = 0usize;
+            for &want_len in &expected_lens {
+                assert_eq!(
+                    scan_v7_tx_len_slices(&parts, part_len, offset, concat.len()),
+                    V7TxScan::Complete(want_len),
+                    "part_len={part_len} offset={offset}"
+                );
+                // Any truncation before the full tx length yields Incomplete.
+                assert_eq!(
+                    scan_v7_tx_len_slices(&parts, part_len, offset, offset + want_len - 1),
+                    V7TxScan::Incomplete,
+                    "truncated part_len={part_len}"
+                );
+                offset += want_len;
+            }
+            assert_eq!(offset, concat.len());
+        }
+    }
+
+    #[test]
+    fn scan_v7_tx_returns_fallback_on_non_v7_or_malformed_compact_size() {
+        let mut bytes = sample_v7_tx(9, 64).zcash_serialize_to_vec().unwrap();
+        // Flip version to v5 -> Fallback
+        let mut non_v7 = bytes.clone();
+        non_v7[0] = 5;
+        assert_eq!(scan_v7_tx_len_bytes(&non_v7), V7TxScan::Fallback);
+
+        // Corrupt version group ID -> Fallback
+        let mut bad_vgid = bytes.clone();
+        bad_vgid[4] ^= 0xff;
+        assert_eq!(scan_v7_tx_len_bytes(&bad_vgid), V7TxScan::Fallback);
+
+        // Non-canonical CompactSize (0xfd encoding 0x0001 < 0xfd) at mValuePoolDeltas count (offset 16)
+        bytes[16] = 0xfd;
+        bytes[17] = 1;
+        bytes[18] = 0;
+        assert_eq!(scan_v7_tx_len_bytes(&bytes), V7TxScan::Fallback);
+    }
+}

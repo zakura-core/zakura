@@ -288,6 +288,32 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
             session_gen: Some(session_gen),
             input: PeerInput::MetaRejected { block_id },
         },
+        BlockOutput::OfferParts {
+            peer,
+            block_id,
+            indices,
+        } => BlockRoute::Peer {
+            peer,
+            session_gen: None,
+            input: PeerInput::Ready {
+                block_id,
+                indices,
+                push: false,
+            },
+        },
+        BlockOutput::ForwardPart {
+            peer,
+            block_id,
+            index,
+        } => BlockRoute::Peer {
+            peer,
+            session_gen: None,
+            input: PeerInput::Ready {
+                block_id,
+                indices: vec![index],
+                push: true,
+            },
+        },
         BlockOutput::PartReady {
             block_id,
             indices,
@@ -303,6 +329,7 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
         BlockOutput::NotifyBlockDone { block_id } => {
             broadcast(PeerInput::LocalBlockDone { block_id })
         }
+        BlockOutput::NotifyNoPush { block_id } => broadcast(PeerInput::LocalNoPush { block_id }),
         BlockOutput::PublishRetire {
             block_id,
             stripes,

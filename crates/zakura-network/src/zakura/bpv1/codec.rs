@@ -16,7 +16,11 @@ use std::{cmp::Ordering, fmt, iter, mem, ops::Range, sync::Arc};
 
 #[cfg(not(zakura_sim))]
 use rayon::prelude::*;
-use reed_solomon_simd::{ReedSolomonDecoder, ReedSolomonEncoder};
+use reed_solomon_simd::engine::{
+    tables, DefaultEngine, Engine, ShardsRefMut, GF_MODULUS, GF_ORDER,
+};
+use reed_solomon_simd::rate::{DefaultRateDecoder, DefaultRateEncoder, RateDecoder, RateEncoder};
+use reed_solomon_simd::ReedSolomonEncoder;
 use thiserror::Error;
 use zakura_rt::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -62,7 +66,7 @@ pub fn encode_body(
     for stripe in 0..stripes {
         let mut originals = Vec::with_capacity(k);
         for slot in 0..k {
-            let start = ((stripe * k + slot) * part_len).min(body_bytes.len());
+            let start = (coding.body_part(stripe, slot) * part_len).min(body_bytes.len());
             let end = (start + part_len).min(body_bytes.len());
             let len = end - start;
             let shard = if len == part_len {
@@ -166,7 +170,16 @@ pub fn decode_and_check_stripe(
     coders: &CoderPool,
 ) -> Result<Vec<VerifiedPart>, CodecError> {
     // Widening u32 to usize is lossless on supported targets.
-    let columns = part_columns(coding.part_bytes as usize, coders.max_columns);
+    // With serial columns, 32 columns of 2 KiB use a 256 KiB decoder buffer.
+    let columns = if (coding.k, coding.n, coding.part_bytes) == (64, 86, 65536)
+        && !cfg!(zakura_sim)
+        && super::compact::private_switch("WAVE_LEAN_PARTS")
+        && super::compact::private_switch("WAVE_STRIPE_CACHE")
+    {
+        32
+    } else {
+        part_columns(coding.part_bytes as usize, coders.max_columns)
+    };
     decode_and_check_stripe_in_columns(coding, enc_id, stripe, held, columns, coders)
 }
 
@@ -355,13 +368,16 @@ pub(crate) fn decode_and_check_stripe_in_columns(
             }
         }
     }
-    let inputs = StripeInputs {
+    let mut inputs = StripeInputs {
+        differences: None,
         recovery_count: n - k,
         sources: &sources,
         recoveries: &recoveries,
         missing: &missing,
         coders,
     };
+    let differences = ParityDifferences::plan(&inputs, part_len, columns)?;
+    inputs.differences = differences.as_ref();
     code_columns(&inputs, jobs)?;
 
     let mut precomputed_leaves: Vec<Option<[u8; 32]>> = vec![None; n];
@@ -473,6 +489,8 @@ struct StripeInputs<'a> {
     recoveries: &'a [(usize, &'a [u8])],
     /// The missing source slots, each with its wire length.
     missing: &'a [(usize, usize)],
+    /// The optional recovery map for a small number of missing sources.
+    differences: Option<&'a ParityDifferences>,
     /// The coders the columns code with.
     coders: &'a CoderPool,
 }
@@ -491,7 +509,9 @@ impl StripeInputs<'_> {
         let original_count = self.sources.len();
         let width = range.len();
         self.coders.with_coders(|coders| {
-            if !self.missing.is_empty() {
+            if let Some(plan) = self.differences {
+                plan.restore(self, coders, &range, &mut restored)?;
+            } else if !self.missing.is_empty() {
                 let decoder = coders.decoder(original_count, self.recovery_count, width)?;
                 for (slot, source) in self.sources.iter().enumerate() {
                     if let Some(source) = source {
@@ -542,12 +562,129 @@ impl StripeInputs<'_> {
     }
 }
 
-/// Codes `columns` in parallel on rayon's global pool, or in order on the
-/// calling thread when there is one column. The simulator build always codes
-/// in order, since every task there shares one OS thread.
+/// Use parity differences to restore a small number of source slots.
+/// W2 lays each 64-byte block out as 32 low and 32 high bytes. One
+/// library decode of 64-byte shards can therefore recover up to 32
+/// independent basis vectors. Limit the quadratic multiply count to
+/// 100 products per column for the usual one to ten missing sources.
+const MAX_GAPS: usize = 10;
+const GAP_WIDTH: usize = 2048;
+
+struct ParityDifferences {
+    engine: StripeEngine,
+    coefficients: [[Option<u16>; MAX_GAPS]; MAX_GAPS],
+}
+
+impl ParityDifferences {
+    fn plan(
+        inputs: &StripeInputs<'_>,
+        part_len: usize,
+        columns: usize,
+    ) -> Result<Option<Self>, CodecError> {
+        if cfg!(zakura_sim)
+            || inputs.missing.is_empty()
+            || inputs.missing.len() > MAX_GAPS
+            || (
+                inputs.sources.len(),
+                inputs.recovery_count,
+                part_len,
+                columns,
+            ) != (64, 22, 65_536, 32)
+            || !super::compact::private_switch("WAVE_STRIPE_DIFF")
+            || !super::compact::private_switch("WAVE_LEAN_PARTS")
+            || !super::compact::private_switch("WAVE_STRIPE_CACHE")
+            || !super::compact::private_switch("WAVE_RS512")
+        {
+            return Ok(None);
+        }
+        let engine = StripeEngine::new();
+        if matches!(engine, StripeEngine::Default(_)) {
+            return Ok(None);
+        }
+        let mut coefficients = [[None; MAX_GAPS]; MAX_GAPS];
+        inputs.coders.with_coders(|coders| {
+            // Each lane sets a different held parity slot to one. Every
+            // available source has value zero in this auxiliary decode.
+            let decoder = coders.decoder(64, 22, 64)?;
+            for (slot, source) in inputs.sources.iter().enumerate() {
+                if source.is_some() {
+                    decoder.add_original_shard(slot, [0; 64])?;
+                }
+            }
+            for (lane, (offset, _)) in inputs.recoveries.iter().enumerate() {
+                let mut basis = [0; 64];
+                basis[lane] = 1;
+                decoder.add_recovery_shard(*offset, basis)?;
+            }
+            let basis = decoder.decode()?;
+            let log = tables::get_exp_log().log.as_ref();
+            for (row, &(slot, _)) in coefficients.iter_mut().zip(inputs.missing) {
+                let bytes = basis
+                    .restored_original(slot)
+                    .ok_or(CodecError::CodewordCheckFailed)?;
+                for (i, v) in row.iter_mut().take(inputs.missing.len()).enumerate() {
+                    let value = u16::from_le_bytes([bytes[i], bytes[32 + i]]);
+                    if value != 0 {
+                        *v = Some(log[usize::from(value)]);
+                    }
+                }
+            }
+            Ok::<(), CodecError>(())
+        })?;
+        Ok(Some(Self {
+            engine,
+            coefficients,
+        }))
+    }
+
+    fn restore(
+        &self,
+        inputs: &StripeInputs<'_>,
+        coders: &mut Coders,
+        range: &Range<usize>,
+        restored: &mut [&mut [u8]],
+    ) -> Result<(), CodecError> {
+        debug_assert_eq!(range.len(), GAP_WIDTH);
+        let encoder = coders.encoder(64, 22, range.len())?;
+        for source in inputs.sources {
+            let bytes = source.map_or(&[0; GAP_WIDTH][..], |s| &s[range.clone()]);
+            encoder.add_original_shard(bytes)?;
+        }
+        let base = encoder.encode()?;
+        // Subtract the parity of the known sources. Linearity leaves
+        // exactly the contribution from the missing source slots.
+        for (j, (offset, bytes)) in inputs.recoveries.iter().enumerate() {
+            let known = base
+                .recovery(*offset)
+                .ok_or(CodecError::CodewordCheckFailed)?;
+            let mut delta = [[0u8; 64]; GAP_WIDTH / 64];
+            delta
+                .as_flattened_mut()
+                .copy_from_slice(&bytes[range.clone()]);
+            reed_solomon_simd::engine::utils::xor(&mut delta, known.as_chunks::<64>().0);
+            for (output, row) in restored.iter_mut().zip(&self.coefficients) {
+                if let Some(factor) = row[j] {
+                    let mut term = delta;
+                    self.engine.mul(&mut term, factor);
+                    reed_solomon_simd::engine::utils::xor(output.as_chunks_mut::<64>().0, &term);
+                }
+            }
+        }
+        // Preserve the original padding rule before re-encoding all parity.
+        for (chunk, &(_, wire_len)) in restored.iter_mut().zip(inputs.missing) {
+            chunk[wire_len.saturating_sub(range.start).min(range.len())..].fill(0);
+        }
+        Ok(())
+    }
+}
+
+/// Code the columns in parallel unless the caller runs one column, the
+/// simulator shares one OS thread, or the private trial parallelizes by stripe.
 fn code_columns(inputs: &StripeInputs<'_>, columns: Vec<Column<'_>>) -> Result<(), CodecError> {
     #[cfg(not(zakura_sim))]
-    if columns.len() > 1 {
+    // The private trial runs up to four stripe workers alongside transaction
+    // checks. Keep column widths and the coder memory budget unchanged.
+    if columns.len() > 1 && !super::compact::private_switch("WAVE_LEAN_PARTS") {
         return columns
             .into_par_iter()
             .try_for_each(|column| inputs.code_column(column));
@@ -739,6 +876,105 @@ fn work_shard_bytes(shard_bytes: usize) -> u64 {
     shard_bytes.div_ceil(64).saturating_mul(64) as u64
 }
 
+#[cfg(all(target_arch = "x86_64", not(zakura_sim)))]
+#[path = "rs512.rs"]
+mod rs512;
+
+enum StripeEngine {
+    Default(DefaultEngine),
+    #[cfg(all(target_arch = "x86_64", not(zakura_sim)))]
+    Wide(rs512::Wide),
+}
+
+impl StripeEngine {
+    fn new() -> Self {
+        #[cfg(not(zakura_sim))]
+        if super::compact::private_switch("WAVE_RS512") {
+            static SELECTION: std::sync::Once = std::sync::Once::new();
+            #[cfg(target_arch = "x86_64")]
+            if super::compact::private_switch("WAVE_STRIPE_CACHE")
+                && super::compact::private_switch("WAVE_LEAN_PARTS")
+            {
+                if let Some(wide) = rs512::Wide::detect() {
+                    SELECTION.call_once(|| tracing::info!(target: "bpv1_measure", engine = "avx512_gfni", "stripe_codec"));
+                    return Self::Wide(wide);
+                }
+            }
+            SELECTION.call_once(
+                || tracing::info!(target: "bpv1_measure", engine = "default", "stripe_codec"),
+            );
+        }
+        Self::Default(DefaultEngine::new())
+    }
+
+    fn engine(&self) -> &dyn Engine {
+        match self {
+            Self::Default(e) => e,
+            #[cfg(all(target_arch = "x86_64", not(zakura_sim)))]
+            Self::Wide(e) => e,
+        }
+    }
+}
+
+type CheckEncoder = DefaultRateEncoder<StripeEngine>;
+type ReedSolomonDecoder = DefaultRateDecoder<StripeEngine>;
+impl Engine for StripeEngine {
+    fn fft(
+        &self,
+        data: &mut ShardsRefMut<'_>,
+        pos: usize,
+        size: usize,
+        truncated: usize,
+        skew: usize,
+    ) {
+        self.engine().fft(data, pos, size, truncated, skew)
+    }
+    fn ifft(
+        &self,
+        data: &mut ShardsRefMut<'_>,
+        pos: usize,
+        size: usize,
+        truncated: usize,
+        skew: usize,
+    ) {
+        self.engine().ifft(data, pos, size, truncated, skew)
+    }
+    fn mul(&self, data: &mut [[u8; 64]], m: u16) {
+        self.engine().mul(data, m)
+    }
+    fn eval_poly(erasures: &mut [u16; GF_ORDER], n: usize) {
+        if cfg!(zakura_sim)
+            || !super::compact::private_switch("WAVE_STRIPE_CACHE")
+            || n != STRIPE_TERMS
+        {
+            return DefaultEngine::eval_poly(erasures, n);
+        }
+        stripe_coefficients(erasures)
+    }
+}
+
+// W2 has 22 parity slots, 10 empty slots and 64 sources.
+const STRIPE_TERMS: usize = 96;
+
+/// The rate decoder only reads coefficients below the truncated size.
+/// Sum the same log table terms as the full 65536-entry convolution for
+/// the 96 entries it reads. The self term log[0] is zero modulo GF_MODULUS.
+/// Each u32 accumulator holds at most 96 terms of at most 65535.
+fn stripe_coefficients(erasures: &mut [u16; GF_ORDER]) {
+    let mut out = [0u32; STRIPE_TERMS];
+    let log = tables::get_exp_log().log.as_ref();
+    for (i, &e) in erasures[..STRIPE_TERMS].iter().enumerate() {
+        debug_assert!(e <= 1);
+        if e != 0 {
+            for (j, x) in out.iter_mut().enumerate() {
+                *x += u32::from(log[i ^ j]);
+            }
+        }
+    }
+    for (e, y) in erasures.iter_mut().zip(out) {
+        *e = u16::try_from(y % u32::from(GF_MODULUS)).expect("remainder fits in u16");
+    }
+}
 /// Reed–Solomon coders that one column codes with, and the work-buffer bytes
 /// each holds.
 ///
@@ -749,7 +985,7 @@ fn work_shard_bytes(shard_bytes: usize) -> u64 {
 #[derive(Default)]
 struct Coders {
     decoder: Option<(ReedSolomonDecoder, u64)>,
-    encoder: Option<(ReedSolomonEncoder, u64)>,
+    encoder: Option<(CheckEncoder, u64)>,
 }
 
 impl Coders {
@@ -770,7 +1006,13 @@ impl Coders {
             previous => {
                 // The old buffers free before the new ones allocate.
                 drop(previous);
-                let decoder = ReedSolomonDecoder::new(original_count, recovery_count, shard_bytes)?;
+                let decoder = ReedSolomonDecoder::new(
+                    original_count,
+                    recovery_count,
+                    shard_bytes,
+                    StripeEngine::new(),
+                    None,
+                )?;
                 (decoder, needed)
             }
         };
@@ -783,7 +1025,7 @@ impl Coders {
         original_count: usize,
         recovery_count: usize,
         shard_bytes: usize,
-    ) -> Result<&mut ReedSolomonEncoder, CodecError> {
+    ) -> Result<&mut CheckEncoder, CodecError> {
         let needed = encoder_work_shards(original_count, recovery_count)
             .saturating_mul(work_shard_bytes(shard_bytes));
         let encoder = match self.encoder.take() {
@@ -794,7 +1036,13 @@ impl Coders {
             previous => {
                 // The old buffers free before the new ones allocate.
                 drop(previous);
-                let encoder = ReedSolomonEncoder::new(original_count, recovery_count, shard_bytes)?;
+                let encoder = CheckEncoder::new(
+                    original_count,
+                    recovery_count,
+                    shard_bytes,
+                    StripeEngine::new(),
+                    None,
+                )?;
                 (encoder, needed)
             }
         };

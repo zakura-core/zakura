@@ -42,7 +42,7 @@ pub(crate) enum OutboundFrame {
 }
 
 impl OutboundFrame {
-    fn payload_len(&self) -> usize {
+    pub(crate) fn payload_len(&self) -> usize {
         match self {
             Self::Frame(frame) => frame.payload.len(),
             Self::PreEncoded(pre) => pre.payload_len,
@@ -632,8 +632,15 @@ impl ResponseFrameSlot<'_> {
     /// Sends `frame` as [`GuardedFrameSlot::send`] does, with the response
     /// permit held by its guard.
     pub(crate) fn send(self, frame: Frame, guard: FrameGuard) -> Queued {
-        self.slot
-            .send(frame, FrameGuard::new(Arc::new((guard, self.response))))
+        self.send_outbound(OutboundFrame::Frame(frame), guard)
+    }
+
+    pub(crate) fn send_outbound(self, frame: OutboundFrame, guard: FrameGuard) -> Queued {
+        queued(self.slot.sender.send(QueuedFrame {
+            frame,
+            owner: FrameOwner::Guard(FrameGuard::new(Arc::new((guard, self.response)))),
+            queue_slot: Some(self.slot.slot),
+        }))
     }
 }
 

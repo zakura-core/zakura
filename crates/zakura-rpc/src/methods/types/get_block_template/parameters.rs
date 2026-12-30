@@ -30,6 +30,9 @@ pub enum GetBlockTemplateCapability {
     /// Currently ignored by zebra.
     CoinbaseTxn,
 
+    /// The private miner can solve a prepared header and submit its work ID.
+    CompactWork,
+
     /// Coinbase value, template response provides a `coinbasevalue` field and omits `coinbasetxn` field.
     /// Currently ignored by zebra.
     CoinbaseValue,

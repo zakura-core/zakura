@@ -693,6 +693,85 @@ impl<E: VerifyError> MempoolState<E> {
         self.take_step()
     }
 
+    /// Keep only independent private PQ spends across a one-block rollback.
+    /// The feed checks ancestry and rule transitions. A dependency on the
+    /// displaced tip, a time lock or a shielded bundle requires a full reset.
+    pub(crate) fn replace_tip(
+        &mut self,
+        old: ConnectedBlock,
+        mut branch: Vec<ConnectedBlock>,
+        now: Instant,
+    ) -> (Step, bool) {
+        let mut winning = branch.pop().expect("the feed verified a replacement tip");
+        let tip = ChainTip {
+            hash: winning.hash,
+            height: winning.height,
+        };
+        let lost: HashSet<_> = old.transaction_hashes.iter().copied().collect();
+        let independent = self.storage.transactions().values().all(|pooled| {
+            let tx = pooled.transaction.transaction();
+            tx.pq_inputs().len() == 1
+                && tx.inputs().is_empty()
+                && tx.lock_time().is_none()
+                && !tx.has_sapling_shielded_data()
+                && !tx.has_orchard_shielded_data()
+                && !tx.has_ironwood_shielded_data()
+                && !lost.contains(&tx.pq_inputs()[0].outpoint.hash)
+        });
+        if !self.active || self.tip.hash != old.hash || !independent {
+            metrics::counter!("mempool.wave.reorg_reset").increment(1);
+            return (self.reset(tip, now), true);
+        }
+        // Apply all winning spends in one publication. No observer sees the
+        // intermediate branch or a tip with its conflicts still in the pool.
+        if let Some(mut first) = branch.pop() {
+            first.transactions.append(&mut winning.transactions);
+            winning.transactions = first.transactions;
+            winning.transaction_hashes = first
+                .transaction_hashes
+                .iter()
+                .chain(winning.transaction_hashes.iter())
+                .copied()
+                .collect();
+        }
+        let mined: HashSet<_> = winning.transaction_hashes.iter().copied().collect();
+        self.mark_reset();
+        self.storage.clear_rejections();
+        // Readmit displaced spends through the ordinary verifier and queue
+        // budget. Skip the coinbase and transactions on both branches.
+        for (body, hash) in old
+            .transactions
+            .iter()
+            .zip(old.transaction_hashes.iter())
+            .skip(1)
+        {
+            if mined.contains(hash)
+                || self.queued.contains_key(hash)
+                || self.storage.contains(hash)
+                || body.pq_inputs().len() != 1
+            {
+                continue;
+            }
+            let tx = UnminedTx::from(&**body);
+            if self.admission_of.contains_key(&tx.id()) || tx.id().mined_id() != *hash {
+                continue;
+            }
+            let cost = (tx.size() as u64).max(transaction::MEMPOOL_TRANSACTION_COST_THRESHOLD);
+            let key = self.fresh();
+            self.queued.insert(*hash, key);
+            self.queue.insert(key, Queued { tx, cost });
+            self.queued_cost = self.queued_cost.saturating_add(cost);
+        }
+        self.trim_queue();
+        metrics::counter!("mempool.wave.reorg_delta").increment(1);
+        let mut step = self.grow(winning, now);
+        self.rerun_parked();
+        let extra = self.take_step();
+        step.effects.extend(extra.effects);
+        step.changes.extend(extra.changes);
+        (step, false)
+    }
+
     /// The tip changed some other way than by one block: a reorg, several
     /// blocks at once, or new rules for the next block. The core does not
     /// know which blocks changed, so every pooled and parked transaction is

@@ -175,7 +175,9 @@ impl ReadStateService {
         ReadRequest::BlocksByHeightRange { start, count }.count_metric();
         let state = self.clone();
         spawn_owned_block_range(
-            self.db.read_worker_capacity(),
+            self.db
+                .serving_read_worker_capacity()
+                .for_request("blocks_by_height_range"),
             start,
             count,
             max_response_bytes,

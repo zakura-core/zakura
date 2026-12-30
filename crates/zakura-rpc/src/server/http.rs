@@ -75,7 +75,13 @@ impl<S: RpcServiceT> JsonRpcHttpService<S> {
     pub fn new(rpc_service: S, max_batch_entries: usize, max_response_body_size: usize) -> Self {
         Self {
             rpc_service,
-            request_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            // Scratch harness knob: one local client must hold a deep mempool queue.
+            request_permits: Arc::new(Semaphore::new(
+                std::env::var("OPT_RPC_PERMITS")
+                    .ok()
+                    .and_then(|permits| permits.parse().ok())
+                    .unwrap_or(MAX_CONCURRENT_REQUESTS),
+            )),
             max_batch_entries,
             max_response_body_size,
         }

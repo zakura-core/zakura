@@ -85,10 +85,13 @@ pub const MAX_READMITTING: usize = 1_024;
 /// pool's `Consumer::Tx`, not this limit, bounds the bytes of fetched bodies.
 pub const MAX_RELAYED: usize = 2_048;
 
-/// Entries the change log keeps. A reader that falls further behind
-/// resynchronizes from the snapshot. The pool's 8,000 transactions plus a
-/// ring of 16,384 removals.
-pub const CHANGE_LOG_CAPACITY: usize = 24_384;
+/// A reader that falls further behind must resynchronize from the snapshot.
+/// The private 256 MB workload removes 32,039 spends in one batch. Reserve
+/// 32,768 entries for that batch and 16,384 entries for concurrent changes.
+pub const CHANGE_LOG_CAPACITY: usize = match zakura_chain::block::MAX_BLOCK_BYTES {
+    256_000_000 => 524_288,
+    _ => 24_384,
+};
 
 /// How long one verification can take. Provisional.
 pub const T_VERIFY: Duration = Duration::from_secs(60);
@@ -420,6 +423,14 @@ pub struct ConnectedBlock {
 pub enum ChainEvent {
     /// The best chain grew by this one block.
     Grow(ConnectedBlock),
+    /// A single tip left the chain. Its verified replacement shares the
+    /// same parent and can include one additional block.
+    Reorg {
+        /// The former tip, including its transactions for readmission.
+        disconnected: ConnectedBlock,
+        /// The winning branch in height order.
+        connected: Vec<ConnectedBlock>,
+    },
     /// The tip changed some other way: a reorg, several blocks at once, or a
     /// block whose successor is verified under new rules. Nothing names the
     /// blocks that changed, so the core checks every pooled and parked

@@ -256,6 +256,23 @@ impl PeerState {
             || self.submissions.contains(id)
     }
 
+    /// Apply a mined run to the entries this peer holds. Keep information
+    /// learned after the removal, just as in the single-change path.
+    pub(super) fn forget_mined(&mut self, run: &super::feed::MinedRun) {
+        self.announced
+            .retain(|id, at| run.ids.get(id).is_none_or(|seq| *at >= *seq));
+        for (id, request) in &mut self.requests {
+            if run.ids.contains_key(id) {
+                request.admission_seen = None;
+            }
+        }
+        self.known
+            .retain(|short, at| run.shorts.get(short).is_none_or(|seq| at >= *seq));
+        self.parked
+            .retain(|short, _| !run.shorts.contains_key(short));
+        self.held.retain(|id| !run.ids.contains_key(id));
+    }
+
     /// `id`, with short id `short`, left the pool at change-log position
     /// `seq`. What this session learned about it before then goes. What it
     /// learned later stays. A re-admission is a new one, so an outstanding
@@ -791,6 +808,16 @@ impl Known {
     #[cfg(any(test, zakura_sim))]
     pub(crate) fn len(&self) -> usize {
         self.by_short.len()
+    }
+
+    fn retain(&mut self, keep: impl Fn(&u64, u64) -> bool) {
+        self.by_short.retain(|short, (position, at)| {
+            if keep(short, *at) {
+                return true;
+            }
+            self.order.remove(position);
+            false
+        });
     }
 
     /// Forgets `short`.

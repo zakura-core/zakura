@@ -68,6 +68,8 @@ pub struct SemanticBlockVerifier<S, V> {
     transaction_verifier: V,
     /// Checks the transactions whose inputs `transaction_verifier` checked for the mempool.
     mempool_checked: Option<tx::MempoolChecked>,
+    /// Optional per-block speculative verification store populated by BPv1 stripe streaming.
+    preverified: Option<crate::stream_verify::PreverifiedStore>,
     prepared_candidates: prepared::PreparedCandidateCache,
     receipt_orders: receipt::ReceiptRegistry,
     committed_chains: Option<zs::WatchReceiver<zs::NonFinalizedState>>,
@@ -443,7 +445,12 @@ fn map_commit_error(source: BoxError, hash: block::Hash) -> VerifyBlockError {
 /// [20_000]: <https://github.com/zcash/zcash/blob/bad7f7eadbbb3466bebe3354266c7f69f607fcfd/src/consensus/consensus.h#L30>
 /// [`zcash/zips#568`]: <https://github.com/zcash/zips/issues/568>
 /// [§7.6]: <https://zips.z.cash/protocol/protocol.pdf#blockheader>
-pub const MAX_BLOCK_SIGOPS: u32 = 20_000;
+pub const MAX_BLOCK_SIGOPS: u32 = if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+    // The private workload spends 32,039 inputs per block. Reserve room for the coinbase.
+    32_768
+} else {
+    20_000
+};
 
 impl<S, V> SemanticBlockVerifier<S, V>
 where
@@ -462,6 +469,7 @@ where
             state_service,
             transaction_verifier,
             mempool_checked: None,
+            preverified: None,
             prepared_candidates: Default::default(),
             receipt_orders: Default::default(),
             committed_chains: None,
@@ -473,6 +481,13 @@ where
     /// sending each one to the transaction verifier.
     pub fn with_mempool_checked(mut self, mempool_checked: tx::MempoolChecked) -> Self {
         self.mempool_checked = Some(mempool_checked);
+        self
+    }
+
+    /// Attaches a per-block [`PreverifiedStore`](crate::stream_verify::PreverifiedStore)
+    /// populated during incremental BPv1 stripe arrival.
+    pub fn with_preverified(mut self, preverified: crate::stream_verify::PreverifiedStore) -> Self {
+        self.preverified = Some(preverified);
         self
     }
 
@@ -531,6 +546,7 @@ where
         let mut state_service = self.state_service.clone();
         let mut transaction_verifier = self.transaction_verifier.clone();
         let mempool_checked = self.mempool_checked.clone();
+        let preverified_store = self.preverified.clone();
         let network = self.network.clone();
         let prepared_candidates = self.prepared_candidates.clone();
         let active_commits = self.active_commits.clone();
@@ -702,6 +718,25 @@ where
                     Some(ids) => ids.iter().map(transaction::UnminedTxId::mined_id).collect(),
                     None => block.view().transaction_hashes(),
                 };
+                let schedule = preverified_store.as_ref().filter(|_| !request.is_proposal());
+                let (index, coverage) = {
+                    let (block, network) = (block.clone(), network.clone());
+                    let transaction_hashes = transaction_hashes.clone();
+                    let parents = schedule
+                        .filter(|_| private_block_workers() && std::env::var_os("WAVE_PARENT_SCAN").as_deref()==Some(std::ffi::OsStr::new("1")))
+                        .and_then(|store|store.parent_map(&hash));
+                    on_rayon(schedule, move || {
+                        let ids = block.transaction_ids();
+                        let index = index::BodyIndex::new(&network, height, &block, &transaction_hashes, ids);
+                        let coverage = parents.map(|parents| {
+                            use rayon::prelude::*;
+                            let missing:Vec<_> = index.external_inputs.par_iter().with_min_len(256)
+                                .copied().filter(|op|parents.get(op).is_none()).collect();
+                            (Arc::downgrade(&parents),missing)
+                        });
+                        (index,coverage)
+                    }).await?
+                };
                 let index::BodyIndex {
                     rules,
                     binding,
@@ -710,15 +745,7 @@ where
                     created,
                     creators,
                     external_inputs,
-                } = {
-                    let (block, network) = (block.clone(), network.clone());
-                    let transaction_hashes = transaction_hashes.clone();
-                    on_rayon(move || {
-                        let ids = block.transaction_ids();
-                        index::BodyIndex::new(&network, height, &block, &transaction_hashes, ids)
-                    })
-                    .await?
-                };
+                } = index;
                 let rules = time.and(rules);
                 if request.is_proposal() {
                     rules?;
@@ -754,7 +781,7 @@ where
                     .any(|tx| !tx.pq_inputs().is_empty())
                 {
                     let block_for_auth = block.clone();
-                    on_rayon(move || block_for_auth.view().auth_data_digests()).await?
+                    on_rayon(schedule, move || block_for_auth.view().auth_data_digests()).await?
                 } else {
                     block.view().auth_data_digests()
                 };
@@ -824,25 +851,104 @@ where
 
                 let known_utxos = Arc::new(created);
                 let parent = block.header().previous_block_hash;
+                let upgrade = zakura_chain::parameters::NetworkUpgrade::current(&network, height);
+                let preverified = (!request.is_proposal())
+                    .then(|| preverified_store.as_ref().and_then(|store| store.take(&hash)))
+                    .flatten()
+                    .filter(|pv| {
+                        pv.block_hash == hash
+                            && pv.parent_hash == parent
+                            && pv.height == height
+                            && pv.time == block.header().time
+                            && pv.upgrade == upgrade
+                    });
                 // Kept apart from `known_utxos`, which also becomes the block's `new_outputs`
                 // and carries the in-block ordering of each output.
                 let mut parent_utxos = Arc::new(zs::ParentUtxos::default());
                 if !external_inputs.is_empty() {
-                    match check_parent_inputs(
-                        state_service.clone(),
-                        parent,
-                        external_inputs.clone(),
-                    )
-                    .await
-                    {
-                        zs::ParentInputs::Missing(outpoint) => {
-                            return Err(VerifyBlockError::MissingTransparentInput {
+                    let reused_parent = preverified
+                        .as_ref()
+                        .and_then(|pv| pv.parent_utxos.as_ref())
+                        .cloned();
+                    if let Some(pv_utxos) = reused_parent {
+                        // A concurrent eviction or replacement invalidates the scan.
+                        // Reuse it only for the exact map the verifier accepted.
+                        let missing_from_pv = match coverage {
+                            Some((map,missing)) if map.ptr_eq(&Arc::downgrade(&pv_utxos)) => missing,
+                            _ => external_inputs.iter().copied()
+                                .filter(|op| pv_utxos.get(op).is_none()).collect(),
+                        };
+                        if missing_from_pv.is_empty() {
+                            let parent_ok = matches!(
+                                state_service
+                                    .clone()
+                                    .oneshot(zs::Request::KnownBlock(parent))
+                                    .await,
+                                Ok(zs::Response::KnownBlock(Some(_)))
+                            );
+                            if parent_ok {
+                                parent_utxos = pv_utxos;
+                            } else {
+                                match check_parent_inputs(
+                                    state_service.clone(),
+                                    parent,
+                                    external_inputs.clone(),
+                                )
+                                .await
+                                {
+                                    zs::ParentInputs::Missing(outpoint) => {
+                                        return Err(VerifyBlockError::MissingTransparentInput {
+                                            parent,
+                                            outpoint,
+                                        });
+                                    }
+                                    zs::ParentInputs::Unspent(utxos) => parent_utxos = utxos,
+                                    zs::ParentInputs::ParentUnavailable
+                                    | zs::ParentInputs::Inconclusive => {}
+                                }
+                            }
+                        } else {
+                            match check_parent_inputs(
+                                state_service.clone(),
                                 parent,
-                                outpoint,
-                            });
+                                missing_from_pv.into(),
+                            )
+                            .await
+                            {
+                                zs::ParentInputs::Missing(outpoint) => {
+                                    return Err(VerifyBlockError::MissingTransparentInput {
+                                        parent,
+                                        outpoint,
+                                    });
+                                }
+                                zs::ParentInputs::Unspent(extra) => {
+                                    if let Some(merged) =
+                                        zs::ParentUtxos::merge_same_parent(parent, &[pv_utxos, extra])
+                                    {
+                                        parent_utxos = merged;
+                                    }
+                                }
+                                zs::ParentInputs::ParentUnavailable
+                                | zs::ParentInputs::Inconclusive => {}
+                            }
                         }
-                        zs::ParentInputs::Unspent(utxos) => parent_utxos = utxos,
-                        zs::ParentInputs::ParentUnavailable | zs::ParentInputs::Inconclusive => {}
+                    } else {
+                        match check_parent_inputs(
+                            state_service.clone(),
+                            parent,
+                            external_inputs.clone(),
+                        )
+                        .await
+                        {
+                            zs::ParentInputs::Missing(outpoint) => {
+                                return Err(VerifyBlockError::MissingTransparentInput {
+                                    parent,
+                                    outpoint,
+                                });
+                            }
+                            zs::ParentInputs::Unspent(utxos) => parent_utxos = utxos,
+                            zs::ParentInputs::ParentUnavailable | zs::ParentInputs::Inconclusive => {}
+                        }
                     }
                 }
 
@@ -859,7 +965,7 @@ where
                         .unmined_ids(&transaction_hashes)
                         .collect()
                 });
-                let checked = match mempool_checked {
+                let (checked, direct_count) = match mempool_checked {
                     Some(checker) => {
                         let context = tx::BlockContext {
                             height,
@@ -868,17 +974,24 @@ where
                             parent_utxos: parent_utxos.clone(),
                         };
                         let block = block.clone();
-                        on_rayon(move || {
+                        let pv_for_check = preverified.clone();
+                        on_rayon(schedule, move || {
                             let ids = block
                                 .transaction_ids()
                                 .or(hashed_ids.as_deref())
                                 .expect("the IDs were computed because the block does not carry them");
-                            checker.check(&context, &block, ids)
+                            checker.check_batch_with_preverified(
+                                &context,
+                                &block,
+                                ids,
+                                private_block_workers() && !is_server_template,
+                                pv_for_check.as_ref().map(|pv| &pv.checked),
+                            )
                         })
                         .await?
                         .map_err(VerifyBlockError::Transaction)?
                     }
-                    None => vec![None; transaction_hashes.len()],
+                    None => (vec![None; transaction_hashes.len()],0),
                 };
                 // Dispatch shielded transactions first: their proof batches are the longest
                 // checks, so starting them before the transparent checks shortens the block's
@@ -964,6 +1077,11 @@ where
                     block_transaction_fees += transaction.miner_fee;
                 }
 
+                if direct_count > 0 {
+                    hits -= direct_count;
+                    executed += direct_count;
+                    tracing::info!(target:"bpv1_stage", block_id=%hash, direct_count, "direct_pq_checks");
+                }
                 use futures::StreamExt;
                 // Collect results outside Tokio's cooperative budget. Each result is a channel
                 // receive that spends budget; once it runs out, every other ready result reports
@@ -1173,16 +1291,45 @@ where
 
 /// Runs CPU-heavy `job` on Rayon, off Tokio's workers.
 async fn on_rayon<T: Send + 'static>(
+    schedule: Option<&crate::stream_verify::PreverifiedStore>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, VerifyBlockError> {
-    primitives::spawn_fifo(job)
-        .await
-        .map_err(|_| VerifyBlockError::Block {
-            source: BlockError::Other(
-                "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?"
-                    .to_owned(),
-            ),
-        })
+    let admission = match schedule {
+        Some(store) => store.canonical_stage().await,
+        None => None,
+    };
+    primitives::spawn_fifo(move || {
+        let _admission = admission;
+        if private_block_workers() {
+            static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+            let pool = POOL.get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(
+                        std::thread::available_parallelism()
+                            .map_or(4, usize::from)
+                            .min(16),
+                    )
+                    .thread_name(|i| format!("block-check-{i}"))
+                    .build()
+                    .expect("private block workers")
+            });
+            pool.install(job)
+        } else {
+            job()
+        }
+    })
+    .await
+    .map_err(|_| VerifyBlockError::Block {
+        source: BlockError::Other(
+            "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?"
+                .to_owned(),
+        ),
+    })
+}
+
+fn private_block_workers() -> bool {
+    zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000
+        && std::env::var_os("WAVE_COLD_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 /// Records how long each stage of one block's verification takes.

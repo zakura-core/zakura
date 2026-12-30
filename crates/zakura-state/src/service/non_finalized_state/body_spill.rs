@@ -57,9 +57,11 @@ mod tests;
 /// Number of tip-adjacent blocks per chain whose full decoded bodies remain resident in RAM.
 /// Older blocks spill to flat files so non-finalized RSS stays bounded across deep chains.
 ///
-/// At either cap, the recent bodies hold at most 1,024,000,000 serialized bytes.
+/// At all private caps, the recent bodies hold at most 1,024,000,000 serialized bytes.
 pub(crate) const NON_FINALIZED_IN_MEMORY_BODY_DEPTH: u32 =
-    if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 {
+    if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+        4
+    } else if zakura_chain::block::MAX_BLOCK_BYTES == 128_000_000 {
         8
     } else {
         16
@@ -527,6 +529,39 @@ impl SpillWriter {
         // If this write fails part way, the next block overwrites its bytes, because
         // `write_offset` doesn't move. A restart discards every spill file, so no fsync is needed.
         write_all_at(&segment.file, scratch, block_offset)?;
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAVE_SPILL_EVICT").is_some() {
+            use std::os::fd::AsRawFd;
+            let fd = segment.file.as_raw_fd();
+            // The writer owns this open segment. Flush the completed range before advising eviction.
+            #[allow(unsafe_code)]
+            let status = unsafe {
+                libc::sync_file_range(
+                    fd,
+                    block_offset as i64,
+                    block_len as i64,
+                    libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                        | libc::SYNC_FILE_RANGE_WRITE
+                        | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                )
+            };
+            if status != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // This hint leaves the file readable through its existing handles.
+            #[allow(unsafe_code)]
+            let status = unsafe {
+                libc::posix_fadvise(
+                    fd,
+                    block_offset as i64,
+                    block_len as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+            if status != 0 {
+                metrics::counter!("state.spill.advice_failed").increment(1);
+            }
+        }
         segment.write_offset += block_len;
         segment.blocks += 1;
 

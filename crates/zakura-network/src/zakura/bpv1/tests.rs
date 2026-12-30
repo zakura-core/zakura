@@ -1278,6 +1278,7 @@ impl MessageSample for Bpv1Message {
             73_725 => (6_134, 4),
             163_837 => (13_646, 3),
             327_677 => (27_302, 2),
+            589_821 => (49_142, 4),
             _ => (5_454, 3),
         };
         let max_header_meta = Bpv1Message::HeaderMeta {
@@ -1313,6 +1314,9 @@ impl MessageSample for Bpv1Message {
         };
         let block_done = Bpv1Message::BlockDone {
             block_id: zakura_chain::block::Hash([3u8; 32]),
+        };
+        let no_push = Bpv1Message::NoPush {
+            block_id: zakura_chain::block::Hash([13u8; 32]),
         };
         let min_part = Bpv1Message::Part {
             block_id: zakura_chain::block::Hash([4u8; 32]),
@@ -1365,6 +1369,7 @@ impl MessageSample for Bpv1Message {
             want,
             stripe_done,
             block_done,
+            no_push,
             min_part,
             max_part,
             min_have,
@@ -1443,6 +1448,9 @@ impl MessageSample for Bpv1Message {
                 stripe,
             }),
             any::<[u8; 32]>().prop_map(|hash| Bpv1Message::BlockDone {
+                block_id: zakura_chain::block::Hash(hash),
+            }),
+            any::<[u8; 32]>().prop_map(|hash| Bpv1Message::NoPush {
                 block_id: zakura_chain::block::Hash(hash),
             }),
             (any::<[u8; 32]>(), 0u32..100, 0usize..=6).prop_map(|(hash, index, depth)| {
@@ -1879,4 +1887,299 @@ fn decision33_have_sizes_match_the_issue_table() {
     assert_eq!(have_len(86, (0..86).collect()), header + 11);
     // A full proposer seed list at 86 parts.
     assert_eq!(have_len(86, (0..86).step_by(2).collect()), header + 11);
+}
+
+#[test]
+fn part_parser_uses_exact_boundaries_and_retries_bad_hints() {
+    use super::compact::Compact;
+    use zakura_chain::transaction::UnminedTx;
+
+    let profile = Profile::TINY;
+    let committed = build_committed_nu7_block(&profile, 37);
+    let block = &committed.block;
+    let coding = &committed.encoded.coding;
+    let header = block.header.zcash_serialize_to_vec().unwrap();
+    let coinbase = &committed.binding.coinbase;
+    let sources = committed.source_parts();
+    let raw = block.zcash_serialize_to_vec().unwrap();
+    let txs = &block.transactions[1..];
+    let ids: Vec<_> = txs
+        .iter()
+        .map(|tx| UnminedTx::from(tx.clone()).id())
+        .collect();
+    let mut lengths: Vec<_> = txs
+        .iter()
+        .map(|tx| u32::try_from(tx.zcash_serialized_size()).unwrap())
+        .collect();
+    let body = &raw[raw.len() - coding.body_bytes as usize..];
+    let chunks: Vec<_> = body.chunks(coding.part_bytes as usize).collect();
+    assert!(chunks.len() > 1);
+    let parse =
+        |layout| assemble::parse_by_length(layout, coding, raw.len(), &header, coinbase, &chunks);
+    let good = Compact::prepare(&committed.encoded, &ids, &lengths).unwrap();
+    assert_eq!(parse(&good).as_ref(), Some(block));
+    lengths[0] += 1;
+    lengths[1] -= 1;
+    let bad = Compact::prepare(&committed.encoded, &ids, &lengths).unwrap();
+    assert!(parse(&bad).is_none());
+    for layout in [&bad, &good] {
+        let assembled = assemble::assemble_with_layout(
+            &profile,
+            &header,
+            coding,
+            coinbase,
+            &sources,
+            Some(layout),
+        )
+        .unwrap();
+        assert_eq!(assembled.zcash_serialize_to_vec().unwrap(), raw);
+        assert!(assemble::assemble_with_layout(
+            &profile,
+            &header[..3],
+            coding,
+            coinbase,
+            &sources,
+            Some(layout)
+        )
+        .is_err());
+        let mut padded = sources.clone();
+        *Arc::make_mut(padded.last_mut().unwrap().last_mut().unwrap())
+            .last_mut()
+            .unwrap() = 1;
+        assert!(matches!(
+            assemble::assemble_with_layout(
+                &profile,
+                &header,
+                coding,
+                coinbase,
+                &padded,
+                Some(layout)
+            ),
+            Err(assemble::AssembleError::NonZeroPadding)
+        ));
+    }
+}
+
+/// Compare parsers on the same private spends. The synthetic header and
+/// coinbase exercise parsing only. The paired daemon trials check consensus.
+#[test]
+#[ignore = "requires the private 256 MB fixture"]
+fn disjoint_pool_assembly_replay() {
+    use super::compact::Compact;
+    use std::{io::BufRead, time::Instant};
+
+    assert_eq!(zakura_chain::block::MAX_BLOCK_BYTES, 256_000_000);
+    let base = std::path::PathBuf::from(std::env::var_os("COLD_BATCHES").unwrap());
+    let mut bytes = Vec::with_capacity(255_991_610);
+    let mut lengths = Vec::new();
+    for i in 0..9 {
+        let file = std::fs::File::open(base.join(format!("{i}.hex"))).unwrap();
+        for line in std::io::BufReader::new(file)
+            .lines()
+            .take(32_039 - lengths.len())
+        {
+            let tx = hex::decode(line.unwrap()).unwrap();
+            lengths.push(u32::try_from(tx.len()).unwrap());
+            bytes.extend_from_slice(&tx);
+        }
+    }
+    assert_eq!(bytes.len(), 255_991_610);
+    let profile = Profile::W2;
+    let committed = build_committed_nu7_block(&profile, 1);
+    let header = committed.block.header.zcash_serialize_to_vec().unwrap();
+    let coinbase = &committed.binding.coinbase;
+    let encoded = encode_body(&profile, &bytes, 32_040).unwrap();
+    let coding = &encoded.coding;
+    let mut hints = vec![super::compact::MODE];
+    for len in lengths {
+        hints.extend_from_slice(&len.to_le_bytes());
+        hints.extend_from_slice(&[0; 8]);
+    }
+    for part in &encoded.parts {
+        hints.extend_from_slice(&part.leaf_hash());
+    }
+    let layout = Compact(hints.into());
+    assert!(layout.valid_layout(coding));
+    let sources: Vec<Vec<_>> = encoded
+        .parts
+        .chunks(coding.n as usize)
+        .map(|stripe| {
+            stripe[..coding.k as usize]
+                .iter()
+                .map(VerifiedPart::payload_arc)
+                .collect()
+        })
+        .collect();
+    let mut expected = None;
+    for i in 0..12 {
+        let parallel = matches!(i % 4, 1 | 2);
+        let start = Instant::now();
+        let block = assemble::assemble_with_layout(
+            &profile,
+            &header,
+            coding,
+            coinbase,
+            &sources,
+            parallel.then_some(&layout),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(block.transactions.len(), 32_040);
+        if let Some(reference) = &expected {
+            assert_eq!(&block, reference);
+        } else {
+            expected = Some(block);
+        }
+        println!(
+            "trial={i} parallel={parallel} micros={}",
+            elapsed.as_micros()
+        );
+    }
+}
+
+#[test]
+fn tree_pair_serves_both_branches_and_keeps_fifo_within_each() {
+    let a = zakura_chain::block::Hash([1; 32]);
+    let b = zakura_chain::block::Hash([2; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7; 64], 2).unwrap();
+    let mut q = Bpv1FifoQueue::default();
+    let push = |block_id, stripe| DataQueueItem::FlaggedPart {
+        block_id,
+        stripe,
+        part: encoded.parts[0].clone(),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    // The first block can temporarily drain before the second arrives.
+    q.note_tree_push(a, 5);
+    q.push_back(push(a, 0));
+    assert!(q.pop_for_write().is_some());
+    for (id, count) in [(b, 6), (a, 12)] {
+        for stripe in 0..count {
+            q.note_tree_push(id, 5);
+            q.push_back(push(id, stripe));
+        }
+    }
+    let mut seen = [0, 0];
+    for slot in 0..18 {
+        let expected = if slot < 16 && slot % 4 != 3 { a } else { b };
+        let Some(DataQueueItem::FlaggedPart {
+            block_id,
+            stripe,
+            part,
+            ..
+        }) = q.pop_for_write()
+        else {
+            panic!("expected a flagged holder push");
+        };
+        assert_eq!(block_id, expected);
+        let count = &mut seen[usize::from(block_id == b)];
+        assert_eq!(stripe, *count);
+        *count += 1;
+        assert_eq!(q.part_bytes(), (17 - slot) * part.wire_payload().len());
+    }
+    assert_eq!(seen, [12, 6]);
+    assert!(q.is_empty());
+}
+
+#[test]
+fn tree_pair_respects_barriers_and_prioritizes_pull_replies() {
+    let a = zakura_chain::block::Hash([1; 32]);
+    let b = zakura_chain::block::Hash([2; 32]);
+    let c = zakura_chain::block::Hash([3; 32]);
+    let body = encode_body(&Profile::TINY, &[7; 64], 2).unwrap();
+    let push = |block_id, stripe, holder_push| DataQueueItem::FlaggedPart {
+        block_id,
+        stripe,
+        part: body.parts[0].clone(),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push,
+    };
+    for barrier in [
+        push(c, 0, true),
+        push(a, 0, false),
+        push(a, 61, true),
+        DataQueueItem::Have {
+            block_id: b,
+            flags: HaveFlags::Plain,
+            form: HaveForm::List,
+            indices: vec![1],
+        },
+    ] {
+        let mut q = Bpv1FifoQueue::default();
+        for id in [a, b, c] {
+            q.note_tree_push(id, 10);
+        }
+        q.push_back(push(b, 1, true));
+        q.push_back(barrier);
+        q.push_back(push(a, 2, true));
+        q.push_back(DataQueueItem::Part {
+            block_id: b,
+            stripe: 1,
+            part: body.parts[0].clone(),
+        });
+        q.push_back(DataQueueItem::WantEnd {
+            want_id: 1,
+            sent: 1,
+            reason: WantEndReason::Served,
+        });
+        assert!(matches!(
+            q.pop_for_write(),
+            Some(DataQueueItem::Part { .. })
+        ));
+        assert!(matches!(
+            q.pop_for_write(),
+            Some(DataQueueItem::WantEnd { .. })
+        ));
+        assert!(
+            matches!(q.pop_for_write(), Some(DataQueueItem::FlaggedPart { block_id, .. }) if block_id == b)
+        );
+        assert_eq!(q.len(), 2);
+    }
+}
+
+#[test]
+fn tree_pair_cancellation_retirement_and_height_change() {
+    let a = zakura_chain::block::Hash([1; 32]);
+    let b = zakura_chain::block::Hash([2; 32]);
+    let c = zakura_chain::block::Hash([3; 32]);
+    let body = encode_body(&Profile::TINY, &[7; 64], 2).unwrap();
+    let push = |block_id, stripe| DataQueueItem::FlaggedPart {
+        block_id,
+        stripe,
+        part: body.parts[0].clone(),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    let mut q = Bpv1FifoQueue::default();
+    q.note_tree_push(a, 10);
+    q.note_tree_push(b, 10);
+    for id in [b, a] {
+        for stripe in 0..3 {
+            q.push_back(push(id, stripe));
+        }
+    }
+    assert_eq!(q.cancel_stripe(a, 0), 1);
+    assert_eq!(q.cancel_push(a, 0), 2);
+    assert_eq!(q.purge_block(a, false), 0);
+    q.note_tree_push(c, 10);
+    q.push_back(push(c, 0));
+    assert!(
+        matches!(q.pop_for_write(), Some(DataQueueItem::FlaggedPart { block_id, .. }) if block_id == b)
+    );
+    assert_eq!(q.purge_block(c, true), 1);
+    assert_eq!(q.purge_block(b, false), 2);
+    assert_eq!(q.part_bytes(), 0);
+    q.note_tree_push(a, 11);
+    q.note_tree_push(b, 12);
+    q.push_back(push(a, 2));
+    q.push_back(push(b, 1));
+    assert!(
+        matches!(q.pop_for_write(), Some(DataQueueItem::FlaggedPart { block_id, .. }) if block_id == a)
+    );
+    assert_eq!(q.purge_block(b, true), 1);
+    assert!(q.is_empty());
 }

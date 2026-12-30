@@ -281,6 +281,57 @@ impl ParentUtxos {
     pub fn is_empty(&self) -> bool {
         self.utxos.is_empty()
     }
+
+    /// Combines multiple [`ParentUtxos`] maps that the state verified unspent at the
+    /// exact same `parent` hash. Returns `None` if `parts` is empty or any map names a
+    /// different parent.
+    pub fn merge_same_parent(parent: block::Hash, parts: &[Arc<Self>]) -> Option<Arc<Self>> {
+        if parts.is_empty() || parts.iter().any(|p| p.parent != parent) {
+            return None;
+        }
+        let cap: usize = parts.iter().map(|p| p.utxos.len()).sum();
+        let mut merged = HashMap::with_capacity(cap);
+        for part in parts {
+            for (&outpoint, ordered) in part.utxos.iter() {
+                merged.insert(outpoint, ordered.clone());
+            }
+        }
+        Some(Arc::new(Self::new(parent, merged)))
+    }
+}
+
+/// Incremental builder that combines multiple [`ParentUtxos`] maps verified by `zakura-state`
+/// against the exact same `parent` hash, avoiding a final-stripe merge spike.
+#[derive(Debug)]
+pub struct ParentUtxosMerger {
+    parent: block::Hash,
+    utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+}
+
+impl ParentUtxosMerger {
+    /// Starts an empty merger bound strictly to `parent`.
+    pub fn new(parent: block::Hash, capacity: usize) -> Self {
+        Self {
+            parent,
+            utxos: HashMap::with_capacity(capacity),
+        }
+    }
+
+    /// Absorbs every UTXO from a state-verified `part` if its parent matches `self.parent`.
+    pub fn extend_same_parent(&mut self, part: &ParentUtxos) -> bool {
+        if part.parent != self.parent {
+            return false;
+        }
+        for (&outpoint, ordered) in part.utxos.iter() {
+            self.utxos.insert(outpoint, ordered.clone());
+        }
+        true
+    }
+
+    /// Consumes the merger into a shared [`ParentUtxos`], or `None` if empty.
+    pub fn finish(self) -> Option<Arc<ParentUtxos>> {
+        (!self.utxos.is_empty()).then(|| Arc::new(ParentUtxos::new(self.parent, self.utxos)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

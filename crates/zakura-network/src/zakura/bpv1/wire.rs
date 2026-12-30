@@ -73,6 +73,8 @@ pub mod message_type {
     pub const HAVE: u16 = 9;
     /// `WantEnd` (data, Response ending `Want`).
     pub const WANT_END: u16 = 11;
+    /// `NoPush` (control, Announcement).
+    pub const NO_PUSH: u16 = 12;
 }
 
 /// Exact-index 11-byte bitmap carried by `Want` (decision-14).
@@ -756,6 +758,7 @@ impl Wire for MetaLayout {
 type WantPayload = (NonZeroLeU32, BlockHash, LeU32, WantBitmapItem);
 type StripeDonePayload = (BlockHash, LeU32);
 type BlockDonePayload = BlockHash;
+type NoPushPayload = BlockHash;
 type PartPayload = (BlockHash, LeU32, PartSiblings, PartPayloadItem);
 type HavePayload = (BlockHash, HaveIndicesItem);
 type WantEndPayload = (NonZeroLeU32, LeU16, U8);
@@ -783,8 +786,8 @@ const HEADER_META_CADENCE: Cadence = announcement_cadence(Duration::from_millis(
 /// `Have` cadence, set by the sender's flush timer.
 const HAVE_CADENCE: Cadence = announcement_cadence(HAVE_FLUSH_INTERVAL);
 
-/// `StripeDone` / `BlockDone` cadence: each is sent at most once per stripe or
-/// block per connection, with no sender timer.
+/// `StripeDone` / `BlockDone` / `NoPush` cadence: each is sent at most once per
+/// stripe or block per connection, with no sender timer.
 const DONE_CADENCE: Cadence = announcement_cadence(Duration::from_millis(10));
 
 /// `HeaderMeta` message rule.
@@ -823,6 +826,16 @@ pub const BLOCK_DONE_RULE: MessageRule = MessageRule {
     name: "block-done",
     message_type: message_type::BLOCK_DONE,
     payload: PayloadLen::of::<BlockDonePayload>(),
+    role: MessageRole::Announcement {
+        cadence: DONE_CADENCE,
+    },
+};
+
+/// `NoPush` message rule.
+pub const NO_PUSH_RULE: MessageRule = MessageRule {
+    name: "no-push",
+    message_type: message_type::NO_PUSH,
+    payload: PayloadLen::of::<NoPushPayload>(),
     role: MessageRole::Announcement {
         cadence: DONE_CADENCE,
     },
@@ -875,7 +888,7 @@ pub const CONTROL_FRAME_CAP: u32 = (max_payload(
     WANT_RULE.payload.max(),
     max_payload(
         STRIPE_DONE_RULE.payload.max(),
-        BLOCK_DONE_RULE.payload.max(),
+        max_payload(BLOCK_DONE_RULE.payload.max(), NO_PUSH_RULE.payload.max()),
     ),
 ) + FRAME_HEADER_BYTES) as u32;
 
@@ -918,7 +931,7 @@ pub const BPV1_STREAMS: [Stream; 2] = [
         version: BPV1_STREAM_VERSION,
         frame_cap: CONTROL_FRAME_CAP,
         capability: ZAKURA_CAP_BPV1,
-        messages: Some(&[WANT_RULE, STRIPE_DONE_RULE, BLOCK_DONE_RULE]),
+        messages: Some(&[WANT_RULE, STRIPE_DONE_RULE, BLOCK_DONE_RULE, NO_PUSH_RULE]),
         queue_depths: Some(StreamQueueDepths {
             inbound: 128,
             outbound: 128,
@@ -955,7 +968,11 @@ pub const BPV1_STREAMS: [Stream; 2] = [
         // QUIC several parts at once. Those parts can't be cancelled, and a
         // peer that stops reading holds up to 256 KiB more before
         // `DataWriter` waits.
-        write_ahead_bytes: zakura_quic::MAX_WRITE_AHEAD_BYTES,
+        write_ahead_bytes: if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+            zakura_quic::MAX_WRITE_AHEAD_BYTES
+        } else {
+            256 * 1024
+        },
         ..Stream::PERSISTENT
     },
 ];
@@ -991,6 +1008,7 @@ const _: () = {
     assert!(WANT_RULE.payload.min() == 51 && WANT_RULE.payload.max() == 51);
     assert!(STRIPE_DONE_RULE.payload.min() == 36 && STRIPE_DONE_RULE.payload.max() == 36);
     assert!(BLOCK_DONE_RULE.payload.min() == 32 && BLOCK_DONE_RULE.payload.max() == 32);
+    assert!(NO_PUSH_RULE.payload.min() == 32 && NO_PUSH_RULE.payload.max() == 32);
     assert!(WANT_END_RULE.payload.min() == 7 && WANT_END_RULE.payload.max() == 7);
     assert!(HAVE_RULE.payload.min() == 34 && HAVE_RULE.payload.max() == 8_227);
     assert!(PART_RULE.payload.min() == 32 + 4 + 1);
@@ -1055,6 +1073,12 @@ pub enum Bpv1Message {
         /// Block consensus hash.
         block_id: block::Hash,
     },
+    /// Sender's pool holds every transaction of `block_id`. It needs no more
+    /// parts, but it does not hold them yet, so it can't serve them.
+    NoPush {
+        /// Block consensus hash.
+        block_id: block::Hash,
+    },
     /// One coded part and its Merkle inclusion proof.
     Part {
         /// Block consensus hash.
@@ -1095,6 +1119,7 @@ impl WireMessage for Bpv1Message {
         WANT_RULE,
         STRIPE_DONE_RULE,
         BLOCK_DONE_RULE,
+        NO_PUSH_RULE,
         PART_RULE,
         HAVE_RULE,
         WANT_END_RULE,
@@ -1106,6 +1131,7 @@ impl WireMessage for Bpv1Message {
             Self::Want { .. } => message_type::WANT,
             Self::StripeDone { .. } => message_type::STRIPE_DONE,
             Self::BlockDone { .. } => message_type::BLOCK_DONE,
+            Self::NoPush { .. } => message_type::NO_PUSH,
             Self::Part { .. } => message_type::PART,
             Self::Have { .. } => message_type::HAVE,
             Self::WantEnd { .. } => message_type::WANT_END,
@@ -1139,6 +1165,7 @@ impl WireMessage for Bpv1Message {
                 StripeDonePayload::encode(&(*block_id, *stripe), out)
             }
             Self::BlockDone { block_id } => BlockDonePayload::encode(block_id, out),
+            Self::NoPush { block_id } => NoPushPayload::encode(block_id, out),
             Self::Part {
                 block_id,
                 index,
@@ -1200,6 +1227,9 @@ impl WireMessage for Bpv1Message {
             }
             message_type::BLOCK_DONE => Self::BlockDone {
                 block_id: reader.read::<BlockDonePayload>()?,
+            },
+            message_type::NO_PUSH => Self::NoPush {
+                block_id: reader.read::<NoPushPayload>()?,
             },
             message_type::PART => {
                 let (block_id, index, siblings, payload) = reader.read::<PartPayload>()?;
@@ -1330,6 +1360,34 @@ impl DataQueueItem {
     /// `Bytes` across peers for `Part` and `FlaggedPart` frames.
     pub(crate) fn encode_outbound(&self) -> Option<crate::zakura::transport::OutboundFrame> {
         use crate::zakura::transport::{OutboundFrame, PreEncodedFrame};
+        // Retain at most one full metadata frame. Compare all fields before reusing bytes.
+        if let Self::HeaderMeta(meta) = self {
+            if std::env::var_os("WAVE_SHARED_META").is_some() {
+                type Cache = Option<(Box<Bpv1Message>, bytes::Bytes)>;
+                static LAST: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
+                let mut last = LAST
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let bytes = match last.as_ref() {
+                    Some((previous, bytes)) if previous == meta => bytes.clone(),
+                    _ => {
+                        let mut frame = vec![0; FRAME_HEADER_BYTES];
+                        meta.encode_payload(&mut frame).ok()?;
+                        let len = u32::try_from(frame.len() - FRAME_HEADER_BYTES).ok()?;
+                        frame[..2].copy_from_slice(&message_type::HEADER_META.to_le_bytes());
+                        frame[4..8].copy_from_slice(&len.to_le_bytes());
+                        let bytes = bytes::Bytes::from(frame);
+                        *last = Some((meta.clone(), bytes.clone()));
+                        bytes
+                    }
+                };
+                return Some(OutboundFrame::PreEncoded(PreEncodedFrame {
+                    payload_len: bytes.len() - FRAME_HEADER_BYTES,
+                    message_type: message_type::HEADER_META,
+                    bytes,
+                }));
+            }
+        }
         match self {
             Self::Part { block_id, part, .. } | Self::FlaggedPart { block_id, part, .. } => {
                 let (bytes, payload_len) =
@@ -1450,7 +1508,59 @@ pub fn encode_part_frame(block_id: block::Hash, part: &VerifiedPart) -> Frame {
     }
 }
 
-/// Pure FIFO output queue for one BPv1 data stream (decision-7).
+/// Two private tree proposals can use the same final-hop queue. Remember
+/// the first local push even when its queue temporarily drains.
+#[derive(Debug)]
+struct TreePair {
+    height: u32,
+    first: block::Hash,
+    second: Option<block::Hash>,
+    burst: u8,
+}
+
+impl TreePair {
+    /// During contention, give the second branch at least one in four
+    /// holder slots. A solitary branch can use every available slot.
+    fn choose(&mut self, items: &VecDeque<DataQueueItem>) -> usize {
+        let Some(second) = self.second else {
+            return 0;
+        };
+        let mut first_at = None;
+        let mut second_at = None;
+        for (at, item) in items.iter().enumerate() {
+            // Preserve FIFO across announcements, seeds, the short stripe,
+            // and any other block. Each flagged push stays indivisible.
+            let DataQueueItem::FlaggedPart {
+                block_id,
+                stripe: 0..=60,
+                holder_push: true,
+                ..
+            } = item
+            else {
+                break;
+            };
+            if *block_id == self.first {
+                first_at.get_or_insert(at);
+            } else if *block_id == second {
+                second_at.get_or_insert(at);
+            } else {
+                break;
+            }
+            if let (Some(a), Some(b)) = (first_at, second_at) {
+                if self.burst >= 3 {
+                    self.burst = 0;
+                    return b;
+                }
+                self.burst += 1;
+                return a;
+            }
+        }
+        self.burst = 0;
+        0
+    }
+}
+
+/// Output queue for one BPv1 data stream (decision-7).
 ///
 /// `Serve` responses, pushed parts, `Have` announcements, and
 /// `WantEnd`s all enqueue here, so `WantEnd`-behind-parts (bpv1-29) and
@@ -1461,9 +1571,29 @@ pub fn encode_part_frame(block_id: block::Hash, part: &VerifiedPart) -> Frame {
 pub struct Bpv1FifoQueue {
     items: VecDeque<DataQueueItem>,
     part_bytes: usize,
+    pair: Option<Box<TreePair>>,
 }
 
 impl Bpv1FifoQueue {
+    /// Track at most two same-height blocks per peer. A third block keeps
+    /// its FIFO position. A later height starts a new comparison.
+    pub(super) fn note_tree_push(&mut self, id: block::Hash, height: u32) {
+        if let Some(pair) = self.pair.as_mut() {
+            if height == pair.height && id != pair.first && pair.second.is_none() {
+                pair.second = Some(id);
+            }
+            if height <= pair.height {
+                return;
+            }
+        }
+        self.pair = Some(Box::new(TreePair {
+            height,
+            first: id,
+            second: None,
+            burst: 0,
+        }));
+    }
+
     /// Payload bytes of the queued parts (`queue.bytes`).
     pub fn part_bytes(&self) -> usize {
         self.part_bytes
@@ -1551,14 +1681,17 @@ impl Bpv1FifoQueue {
                 DataQueueItem::Part { .. } | DataQueueItem::WantEnd { .. }
             )
         });
-        match reply {
-            Some(at) => {
-                let item = self.items.remove(at)?;
-                self.part_bytes -= Self::bytes(&item);
-                Some(item)
-            }
-            None => self.pop_front(),
+        let at = reply.unwrap_or_else(|| {
+            self.pair
+                .as_mut()
+                .map_or(0, |pair| pair.choose(&self.items))
+        });
+        if at == 0 {
+            return self.pop_front();
         }
+        let item = self.items.remove(at)?;
+        self.part_bytes -= Self::bytes(&item);
+        Some(item)
     }
 
     /// Pops the next item in strict FIFO order.
@@ -1590,6 +1723,19 @@ impl Bpv1FifoQueue {
     /// Purges queued unsent `Part`s and `Have`s for `block_id` (on `BlockDone` or
     /// `Retire`, bpv1-38, bpv1-46). Never removes `HeaderMeta`s or `WantEnd`s.
     pub fn purge_block(&mut self, block_id: block::Hash, include_haves: bool) -> usize {
+        if let Some(pair) = self.pair.as_mut() {
+            if pair.first == block_id {
+                if let Some(next) = pair.second.take() {
+                    pair.first = next;
+                    pair.burst = 0;
+                } else {
+                    self.pair = None;
+                }
+            } else if pair.second == Some(block_id) {
+                pair.second = None;
+                pair.burst = 0;
+            }
+        }
         self.remove(|item| match item {
             DataQueueItem::Part { block_id: b, .. }
             | DataQueueItem::FlaggedPart { block_id: b, .. } => *b == block_id,
@@ -1635,6 +1781,7 @@ mod frame_cap_registry_tests {
                 32_000_000 => (59, 2_080_011),
                 64_000_000 => (59, 2_170_123),
                 128_000_000 => (59, 2_333_963),
+                256_000_000 => (59, 2_596_107),
                 _ => (59, 2_071_819),
             },
             "update the section 8 registry row with the caps"

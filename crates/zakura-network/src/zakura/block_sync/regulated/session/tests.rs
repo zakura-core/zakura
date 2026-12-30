@@ -119,11 +119,7 @@ async fn completed_ranges_are_reusable_before_earlier_output_drains() {
         .lock()
         .unwrap()
         .insert(Height(1), first_gate.clone());
-    let serving = Serving::new(
-        source.clone(),
-        &ZakuraBlockSyncConfig::default(),
-        test_serving(),
-    );
+    let serving = Serving::new(source.clone(), &small_response_config(), test_serving());
     let cancel = CancellationToken::new();
     let (send, mut output) = framed_channel(4);
     let mut session = serving.session(
@@ -176,11 +172,7 @@ async fn cancelled_sessions_do_not_complete_replacement_ranges() {
         .lock()
         .unwrap()
         .insert(Height(1), old_gate.clone());
-    let serving = Serving::new(
-        source.clone(),
-        &ZakuraBlockSyncConfig::default(),
-        test_serving(),
-    );
+    let serving = Serving::new(source.clone(), &small_response_config(), test_serving());
     let peer = ZakuraPeerId::new(vec![62; 32]).unwrap();
     let old_cancel = CancellationToken::new();
     let (send, old_output) = framed_channel(4);
@@ -259,11 +251,7 @@ fn ready_session(
     crate::zakura::FramedRecv,
     CancellationToken,
 ) {
-    let serving = Serving::new(
-        source.clone(),
-        &ZakuraBlockSyncConfig::default(),
-        serving_pool,
-    );
+    let serving = Serving::new(source.clone(), &small_response_config(), serving_pool);
     let cancel = CancellationToken::new();
     let (send, output) = framed_channel(queue);
     let session = serving.session(
@@ -469,10 +457,13 @@ fn the_largest_served_response_is_one_advertised_block() {
         LARGEST_SERVED_RESPONSE,
         ResponseCap {
             frames: 1,
-            bytes: 2_000_000 + 1 + 9,
+            bytes: zakura_chain::block::MAX_BLOCK_BYTES + 1 + 9,
         }
     );
-    assert_eq!(LARGEST_SERVED_RESPONSE.output_bytes(), 2_000_026);
+    assert_eq!(
+        LARGEST_SERVED_RESPONSE.output_bytes(),
+        zakura_chain::block::MAX_BLOCK_BYTES + 26
+    );
     let largest_request = Range::new(Height::MIN, MAX_BS_BLOCKS_PER_REQUEST).unwrap();
     assert_eq!(
         largest_request
@@ -482,9 +473,16 @@ fn the_largest_served_response_is_one_advertised_block() {
     );
 }
 
-/// One-block sizing leaves every default limit as the 128-block sizing set it:
-/// both responses fit the 64 MiB peer output floor (twice the send window), and
-/// the node funds that floor on each of its 92 default connections' sessions.
+// Concurrency tests use small Mainnet blocks so the byte limit leaves
+// the execution cap observable even in the private 256 MB build.
+fn small_response_config() -> ZakuraBlockSyncConfig {
+    ZakuraBlockSyncConfig {
+        max_response_bytes: 2_000_000,
+        ..Default::default()
+    }
+}
+
+/// Each session can hold at least one response, even above 64 MiB.
 #[test]
 fn one_block_sizing_keeps_the_default_serving_limits() {
     use crate::zakura::block_sync::{MAX_BS_BLOCKS_PER_REQUEST, MAX_BS_RESPONSE_BYTES};
@@ -494,21 +492,22 @@ fn one_block_sizing_keeps_the_default_serving_limits() {
         .unwrap()
         .response_cap(MAX_BS_RESPONSE_BYTES)
         .output_bytes();
-    assert_eq!(old_largest, 33_555_601);
+    assert_eq!(old_largest, u64::from(MAX_BS_RESPONSE_BYTES) + 1169);
+    let peer_bytes = (64 << 20).max(LARGEST_SERVED_RESPONSE.output_bytes());
     assert_eq!(
         limits,
         ServeLimits {
             node_execution: NODE_EXECUTION,
             peer_execution: PEER_EXECUTION,
             ..sizing::serve_limits(
-                old_largest,
+                LARGEST_SERVED_RESPONSE.output_bytes(),
                 sizing::TARGET_RTT,
                 config.block_sync_connections(crate::zakura::DEFAULT_ZAKURA_MAX_CONNECTIONS)
             )
         }
     );
-    assert_eq!(limits.peer_output_bytes, 64 * 1024 * 1024);
-    assert_eq!(limits.node_output_bytes, 92 * (64 << 20));
+    assert_eq!(limits.peer_output_bytes, peer_bytes);
+    assert_eq!(limits.node_output_bytes, 92 * peer_bytes);
     assert_eq!((limits.node_execution, limits.peer_execution), (24, 12));
 }
 
@@ -740,8 +739,8 @@ fn getblocks_node_output_funds_every_session() {
     );
     assert_eq!(
         limits.node_output_bytes,
-        92 * (64 << 20),
-        "92 sessions × 64 MiB"
+        92 * (64 << 20).max(LARGEST_SERVED_RESPONSE.output_bytes()),
+        "92 sessions at the peer output bound"
     );
 
     let configured = ZakuraBlockSyncConfig {

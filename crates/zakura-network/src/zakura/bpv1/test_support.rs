@@ -1297,7 +1297,7 @@ impl MachineMesh {
                     };
                     self.step_table(node, found);
                 }
-                let parts = compact.rebuild(&coding, &part_root, matches, false);
+                let parts = compact.rebuild(&coding, &part_root, matches);
                 self.rebuilds
                     .push((self.now + self.rebuild_takes, node, work_id, parts));
                 return;
@@ -1313,6 +1313,7 @@ impl MachineMesh {
                 }
             }
             BlockOutput::StartStripeJob {
+                deadline: _,
                 work_id,
                 kind,
                 block_id,
@@ -1346,7 +1347,8 @@ impl MachineMesh {
             }
             BlockOutput::ClaimBody { .. }
             | BlockOutput::ExtendBodyClaim { .. }
-            | BlockOutput::ReleaseBodyClaim { .. } => return,
+            | BlockOutput::ReleaseBodyClaim { .. }
+            | BlockOutput::StripeSourcesReady { .. } => return,
             routed => unreachable!("route_block_output keeps {routed:?} off the shell"),
         };
         self.step_table(node, input);
@@ -1720,6 +1722,9 @@ impl MachineMesh {
             }
             MeshFrame::Control(Bpv1Message::BlockDone { block_id }) => {
                 PeerInput::RecvBlockDone { block_id }
+            }
+            MeshFrame::Control(Bpv1Message::NoPush { block_id }) => {
+                PeerInput::RecvNoPush { block_id }
             }
             MeshFrame::Control(other) | MeshFrame::HeaderMeta(other) => {
                 unreachable!("{other:?} travels on the other stream")

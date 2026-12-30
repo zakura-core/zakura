@@ -215,6 +215,9 @@ pub struct RecvMeta {
 /// being `async fn`, so the driver tasks stay `Send`, and the driver is
 /// generic over the socket because such a trait isn't dyn-compatible.
 pub trait UdpIo: fmt::Debug + Send + Sync + 'static {
+    /// Whether socket pacing can use an OS timer thread.
+    const WALL_CLOCK: bool = false;
+
     /// Waits until a receive may succeed.
     fn readable(&self) -> impl Future<Output = io::Result<()>> + Send;
 
@@ -271,7 +274,17 @@ pub trait UdpIo: fmt::Debug + Send + Sync + 'static {
     /// Datagrams one transmit may carry.
     fn max_transmit_segments(&self) -> usize {
         if self.gso() {
-            MAX_GSO_SEGMENTS
+            static SEGMENTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *SEGMENTS.get_or_init(|| {
+                if std::env::var_os("WAVE_COLD_GSO").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    // 44 datagrams of up to 1472 bytes fit in the 64 KiB batch.
+                    44
+                } else if crate::config::private_gso20() {
+                    20
+                } else {
+                    MAX_GSO_SEGMENTS
+                }
+            })
         } else {
             1
         }
@@ -467,6 +480,8 @@ impl TokioUdpIo {
 }
 
 impl UdpIo for TokioUdpIo {
+    const WALL_CLOCK: bool = true;
+
     /// Waits on tokio's readiness for the socket.
     async fn readable(&self) -> io::Result<()> {
         self.socket.readable().await
@@ -665,6 +680,7 @@ type CurrentSocket<S> = Option<(Arc<SocketHandle<S>>, Arc<Notify>)>;
 /// the same address again without locking the cell on every transmit.
 #[derive(Debug)]
 pub(crate) struct SocketCell<S> {
+    pub(crate) pacer: Option<crate::pacing::SocketPacer>,
     current: Mutex<CurrentSocket<S>>,
     generation: watch::Sender<u64>,
 }
@@ -673,6 +689,9 @@ impl<S: UdpIo> SocketCell<S> {
     /// A cell that holds `io`.
     pub(crate) fn new(io: S) -> Self {
         Self {
+            pacer: S::WALL_CLOCK
+                .then(crate::pacing::SocketPacer::configured)
+                .flatten(),
             current: Mutex::new(Some(SocketHandle::new(io))),
             generation: watch::Sender::new(0),
         }

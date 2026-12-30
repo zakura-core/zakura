@@ -19,7 +19,7 @@ use zakura_chain::{
 };
 
 use zakura_node_services::mempool::port::TxHint;
-use zakura_rt::collections::HashMap;
+use zakura_rt::{collections::HashMap, sync::oneshot};
 
 use super::{
     codec::EncodedBody,
@@ -37,10 +37,14 @@ const ENTRY: usize = 12;
 pub const MAX_BYTES: usize = match MAX_BLOCK_BYTES {
     32_000_000 => 72 * 1024 - 3,
     64_000_000 => 160 * 1024 - 3,
+    256_000_000 => 576 * 1024 - 3,
     128_000_000 => 320 * 1024 - 3,
     _ => 65_533,
 };
-pub(super) const MAX_AFTER_COINBASE: u32 = if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000 | 128_000_000) {
+pub(super) const MAX_AFTER_COINBASE: u32 = if matches!(
+    MAX_BLOCK_BYTES,
+    32_000_000 | 64_000_000 | 128_000_000 | 256_000_000
+) {
     (MAX_BLOCK_BYTES / 7_990) as u32
 } else {
     1_024
@@ -54,6 +58,11 @@ pub(super) fn rebuild_time(coding: &Coding) -> Duration {
     const BODY_BYTES: u64 = 32_000_000;
     let shares = u64::from(coding.body_bytes).div_ceil(BODY_BYTES).max(1);
     Duration::from_millis(shares.saturating_mul(125))
+}
+
+pub(super) fn private_switch(name: &str) -> bool {
+    MAX_BLOCK_BYTES == 256_000_000
+        && std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 /// Shared canonical mode byte, ordered entries and coded leaf hashes.
@@ -117,7 +126,7 @@ impl Compact {
         compact.valid_layout(coding).then_some(compact)
     }
 
-    fn entries(&self, coding: &Coding) -> impl Iterator<Item = (usize, TxHint)> + '_ {
+    pub(super) fn entries(&self, coding: &Coding) -> impl Iterator<Item = (usize, TxHint)> + '_ {
         // Validated counts and u32 lengths fit usize on supported platforms.
         self.0[1..]
             .as_chunks::<ENTRY>()
@@ -233,20 +242,17 @@ impl Compact {
                 transactions,
                 missing_parts,
                 _lease: lease.map(Arc::new),
+                in_use: None,
             })
     }
 
     /// Rebuilds every source part whose transactions all matched. The caller
     /// releases the snapshot before this pass.
-    ///
-    /// `parallel` spreads the work over Rayon's global pool, for a block that
-    /// waits for its parts.
     pub(super) fn rebuild(
         &self,
         coding: &Coding,
         root: &[u8; 32],
         matches: Matches,
-        parallel: bool,
     ) -> Vec<VerifiedPart> {
         let Some(tree) = self.tree(coding).filter(|tree| tree.root() == *root) else {
             return Vec::new();
@@ -276,23 +282,21 @@ impl Compact {
                 .enumerate()
                 .filter_map(|(slot, bytes)| {
                     let bytes = bytes.take()?;
-                    let g = u32::try_from(first + slot).ok()?;
-                    let index = coding.wire_index(g / coding.k, g % coding.k)?;
+                    let (stripe, source) = coding.source_slot(first + slot);
+                    let index =
+                        coding.wire_index(stripe.try_into().ok()?, source.try_into().ok()?)?;
                     let siblings = tree.proof(coding.tree_position(index)?);
                     verify_part_proof(coding, &enc_id, root, index, siblings, &bytes).ok()
                 })
                 .collect::<Vec<_>>()
         };
         #[cfg(not(zakura_sim))]
-        if parallel {
-            return parts
-                .par_chunks_mut(coding.k as usize)
-                .enumerate()
-                .flat_map_iter(rebuild_stripe)
-                .collect();
-        }
+        return parts
+            .par_chunks_mut(coding.k as usize)
+            .enumerate()
+            .flat_map_iter(rebuild_stripe)
+            .collect();
         #[cfg(zakura_sim)]
-        let _ = parallel;
         parts
             .chunks_mut(coding.k as usize)
             .enumerate()
@@ -315,6 +319,8 @@ pub struct PoolBody {
     pub(super) missing_parts: Vec<usize>,
     /// Funds the transactions, which the pool can drop, until the verdict.
     pub(super) _lease: Option<Arc<PoolLease>>,
+    /// Ends [`Self::released`] when the last copy of this body drops.
+    pub(super) in_use: Option<Arc<oneshot::Sender<()>>>,
 }
 
 impl std::fmt::Debug for PoolBody {
@@ -327,6 +333,14 @@ impl std::fmt::Debug for PoolBody {
 }
 
 impl PoolBody {
+    /// A receiver that fails once nobody holds this body: the verifier gave its verdict, or the
+    /// block didn't need the body.
+    pub(super) fn released(&mut self) -> oneshot::Receiver<()> {
+        let (in_use, released) = oneshot::channel();
+        self.in_use = Some(Arc::new(in_use));
+        released
+    }
+
     /// Every transaction in block order. Parses those that the pool lacks from
     /// `parts`, the payloads of [`Self::missing_parts`] in the same order.
     /// `None` if a hint's length does not frame a transaction.

@@ -215,7 +215,12 @@ const HELLO: MessageRule = MessageRule {
 /// transaction rate. A sender opens with 8,000 entries and holds at most
 /// 512 KiB of paid frames unwritten. *Provisional.*
 pub const HAVE_RATE: ByteRate = ByteRate {
-    bytes_per_second: 256_000,
+    // The private fleet offers about 4,005 entries of 76 bytes each per second.
+    bytes_per_second: if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+        384_000
+    } else {
+        256_000
+    },
     opening_allowance: 8_000 * 76,
     sender_allowance: 512 * 1024,
 };

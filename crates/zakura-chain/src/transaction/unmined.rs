@@ -263,6 +263,50 @@ impl fmt::Display for UnminedTx {
 }
 
 impl UnminedTx {
+    /// Constructs an [`UnminedTx`] when the exact canonical serialized byte length
+    /// is already known from deserialization, avoiding a redundant size pass.
+    pub fn from_parsed(transaction: Transaction, serialized_size: usize) -> Self {
+        let id = (&transaction).into();
+        Self::from_parsed_id(transaction, serialized_size, id)
+    }
+
+    /// Two groups of four independent authorizing records per worker.
+    pub const AUTH_BATCH_SIZE: usize = 8;
+
+    /// Build wrappers in wire order from parsed transactions and their exact
+    /// serialized lengths. Mixed groups can use the ordinary constructor.
+    pub fn from_parsed_group(group: Vec<(Transaction, usize)>) -> Vec<Self> {
+        let Some(auth) = super::v7::V7Ref::batch_auth(&group) else {
+            return group
+                .into_iter()
+                .map(|(tx, size)| Self::from_parsed(tx, size))
+                .collect();
+        };
+
+        group
+            .into_iter()
+            .zip(auth)
+            .map(|((tx, size), auth_digest)| {
+                let id = Witnessed(WtxId {
+                    id: tx.hash(),
+                    auth_digest,
+                });
+                Self::from_parsed_id(tx, size, id)
+            })
+            .collect()
+    }
+
+    fn from_parsed_id(transaction: Transaction, serialized_size: usize, id: UnminedTxId) -> Self {
+        let transaction = Arc::new(transaction);
+        Self {
+            id,
+            size: serialized_size,
+            memory_size: transaction.decoded_memory_size_bytes(),
+            conventional_actions: zip317::conventional_actions(&transaction),
+            transaction,
+        }
+    }
+
     /// Returns the unmined transaction.
     pub fn transaction(&self) -> &Arc<Transaction> {
         &self.transaction

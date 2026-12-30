@@ -1287,7 +1287,7 @@ fn compact_proposal_respects_the_transaction_limit() {
 
     let limit = super::compact::MAX_AFTER_COINBASE;
     if limit > 1024 {
-        for bytes in [32_000_000, 64_000_000, 128_000_000] {
+        for bytes in [32_000_000, 64_000_000, 128_000_000, 256_000_000] {
             if bytes > zakura_chain::block::MAX_BLOCK_BYTES { continue; }
             let count = (bytes / 7990) as u32;
             let coding = Profile::W2.derive_coding(bytes, count + 1).unwrap();

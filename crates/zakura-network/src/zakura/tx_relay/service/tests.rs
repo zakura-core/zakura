@@ -478,7 +478,11 @@ async fn session_demand_waits_for_the_peers_park_to_end() {
     let (wiring, _handed) = wiring(handle);
     let mut peer_key = blake2b_simd::Params::new();
     peer_key.hash_length(8);
-    let service = TxRelayService { wiring, peer_key };
+    let service = TxRelayService {
+        wiring,
+        peer_key,
+        coordinator: None,
+    };
     let (peer, conn_id) = connection();
     let demand = |id| {
         service.session_demand(
@@ -1262,7 +1266,11 @@ mod real_connection {
         let (wiring, mut handed) = wiring_with(handle, memory_pool.clone());
         let mut peer_key = blake2b_simd::Params::new();
         peer_key.hash_length(8);
-        let service = TxRelayService { wiring, peer_key };
+        let service = TxRelayService {
+            wiring,
+            peer_key,
+            coordinator: None,
+        };
         let (to_data, data_recv) = framed_channel(8);
         let (data_send, from_data) = framed_channel(8);
         let (to_state, state_recv) = framed_channel(8);
@@ -1479,4 +1487,156 @@ async fn a_session_that_enters_the_window_is_woken_to_read_the_pool() {
     assert!(late.routine.wake.notified().now_or_never().is_some());
     late.routine.tick();
     assert!(!reads_late(&late));
+}
+
+/// Exercise the real relay routines and coordinator with a synthetic pool.
+/// This measures relay capacity. The live Bonsai probe measures verification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "runs the private 79-session soak for one minute"]
+async fn private_mesh_coordinator_load() {
+    use zakura_chain::{transaction::LockTime, transparent};
+    const PEERS: u32 = 79;
+    const ROUNDS: u32 = 900;
+    let (handle, mut inbox) = pool_port();
+    publish(&inbox, Vec::new(), Vec::new());
+    let (wiring, _handed) = wiring(handle);
+    {
+        let mut node = wiring.node.lock().unwrap();
+        node.shared.fan_out.window_small = 10;
+        node.shared.fan_out.window_full = 8;
+    }
+    let (incoming, receiver) = mpsc::channel(128);
+    let actor = tokio::spawn(coordinate(receiver));
+    let mut clients = tokio::task::JoinSet::new();
+    let start = tokio::time::Instant::now() + Duration::from_secs(1);
+    for n in 1..=PEERS {
+        let connection = (ZakuraPeerId::new(vec![n as u8; 32]).unwrap(), 1);
+        let session = Session::open_as(&wiring, PeerKey(u64::from(n)), connection);
+        let (data, d) = framed_channel(32);
+        let (state, s) = framed_channel(32);
+        incoming.send((session.routine, d, s)).await.unwrap();
+        clients.spawn(async move {
+            let mut outgoing = session.state;
+            let mut adverts = session.data;
+            let _other = session._reports;
+            tokio::spawn(async move { while adverts.recv().await.is_some() {} });
+            state.send(encode_frame(&hello()).unwrap()).await.unwrap();
+            for i in 0..ROUNDS {
+                tokio::time::sleep_until(start + Duration::from_secs_f64(f64::from(i) / 15.0))
+                    .await;
+                let mut pending: HashMap<UnminedTxId, Vec<u8>> = HashMap::default();
+                let mut entries = Vec::new();
+                for j in 0..4 {
+                    let tx = UnminedTx::from(Transaction::V1 {
+                        inputs: Vec::new(),
+                        outputs: vec![transparent::Output {
+                            value: Amount::zero(),
+                            lock_script: transparent::Script::new(&vec![0; 7969]),
+                        }],
+                        lock_time: LockTime::Height(block::Height(n * 10000 + i * 4 + j)),
+                    });
+                    entries.push((tx.id(), tx.size() as u32, Amount::zero()));
+                    pending.insert(tx.id(), wire(&tx));
+                }
+                data.send(encode_frame(&TxRelayMessage::Have(entries)).unwrap())
+                    .await
+                    .unwrap();
+                while !pending.is_empty() {
+                    let TxRelayMessage::GetTxs(id) = message(outgoing.recv().await.unwrap()) else {
+                        continue;
+                    };
+                    let body = pending.remove(&id).unwrap();
+                    if i % 25 == 0 && pending.is_empty() {
+                        state
+                            .send(encode_frame(&TxRelayMessage::NotFound(id)).unwrap())
+                            .await
+                            .unwrap();
+                    } else {
+                        data.send(encode_frame(&TxRelayMessage::Tx { id, body }).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            (data, state, outgoing, _other)
+        });
+    }
+    drop(incoming);
+    let mut holds: HashMap<ReservationId, TxLeaseHold> = HashMap::default();
+    let mut admitted = std::collections::VecDeque::<VerifiedUnminedTx>::new();
+    let mut changes = Vec::new();
+    let mut verdicts = Vec::new();
+    let mut asked = 0;
+    let mut accepted = 0;
+    let mut missed = 0;
+    tokio::time::timeout(Duration::from_secs(85), async {
+        while accepted + missed < PEERS * ROUNDS * 4 {
+            match inbox.next().await.unwrap() {
+                PoolCommand::Reserve { tx_id, reply, .. } => {
+                    asked += 1;
+                    let (res, hold) =
+                        inbox.grant_relayed(ReservationId(asked), tx_id, CancellationToken::new());
+                    holds.insert(res.id(), hold);
+                    reply.send(Ok(res)).unwrap();
+                }
+                PoolCommand::Submit {
+                    reservation,
+                    transaction,
+                    reply,
+                } => {
+                    holds.remove(&reservation.id()).unwrap();
+                    changes.push(Change::Added(transaction.id()));
+                    admitted.push_back(
+                        VerifiedUnminedTx::new(
+                            transaction,
+                            Amount::try_from(1_000_000).unwrap(),
+                            0,
+                            0,
+                            Arc::new(Vec::new()),
+                        )
+                        .unwrap(),
+                    );
+                    verdicts.push(reply);
+                    accepted += 1;
+                }
+                PoolCommand::FetchFailed(res) => {
+                    holds.remove(&res.id()).unwrap();
+                    missed += 1;
+                }
+                _ => {}
+            }
+            // The real pool publishes before answering. Without the new snapshot
+            // the relay must assume a reset and ask for the transaction again.
+            if verdicts.len() >= 128 || accepted + missed == PEERS * ROUNDS * 4 {
+                while admitted.len() > 1024 {
+                    changes.push(Change::Removed {
+                        id: admitted.pop_front().unwrap().transaction.id(),
+                        reason: RemovalReason::Mined,
+                    });
+                }
+                publish(
+                    &inbox,
+                    std::mem::take(&mut changes),
+                    admitted.iter().cloned().collect(),
+                );
+                for reply in verdicts.drain(..) {
+                    reply.send(PortVerdict::Admitted).unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .expect("all sessions made progress");
+    let rate = f64::from(accepted) / start.elapsed().as_secs_f64();
+    println!("79 sessions, {accepted} submitted, {missed} NotFound, {rate:.1} submissions/s");
+    assert_eq!(missed, PEERS * ROUNDS / 25);
+    assert!(rate >= 4500.0);
+    while let Some(client) = clients.join_next().await {
+        drop(client.unwrap());
+    }
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(wiring.node.lock().unwrap().sessions.is_empty());
 }

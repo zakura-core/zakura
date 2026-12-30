@@ -86,7 +86,7 @@ tokio = ["dep:tokio"]
 zcash_primitives = []
 
 [dependencies]
-zpq-blake2-160 = { path = "../../../bonsai.scale12", features = ["simd"] }
+zpq-blake2-160 = { path = "../../../bonsai.flow256", features = ["simd"] }
 secp256k1 = { workspace = true, optional = true }
 ripemd = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

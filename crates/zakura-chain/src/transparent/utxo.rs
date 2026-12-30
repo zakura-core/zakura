@@ -305,6 +305,35 @@ pub fn new_ordered_outputs_with_height(
         .sum();
     let mut new_ordered_outputs = HashMap::with_capacity(output_count);
 
+    // Scratch: tasks read the transactions, and one thread fills the map.
+    if std::env::var_os("OPT_INDEX").is_some() {
+        use rayon::prelude::*;
+        let tasks: Vec<Vec<_>> = (0..transaction_hashes.len())
+            .into_par_iter()
+            .step_by(256)
+            .map(|start| {
+                let end = transaction_hashes.len().min(start + 256);
+                (start..end)
+                    .flat_map(|index| {
+                        let transaction = block
+                            .transaction_at(index)
+                            .expect("a block has one hash for each transaction");
+                        transaction_ordered_outputs(
+                            transaction,
+                            transaction_hashes[index],
+                            index,
+                            height,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        for task in tasks {
+            new_ordered_outputs.extend(task);
+        }
+        return new_ordered_outputs;
+    }
+
     for (tx_index_in_block, (transaction, hash)) in block
         .transactions()
         .zip(transaction_hashes.iter().cloned())

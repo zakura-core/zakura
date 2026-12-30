@@ -20,6 +20,16 @@ pub const NODE_PROFILE: Profile = Profile::W2;
 /// W2 codec identifier (`reed-solomon-simd` 3.1 systematic RS over GF(2^16)).
 pub const W2_CODEC_ID: u16 = 2;
 
+// Only homogeneous private trials can use this layout. Include the codec in every proof.
+const STRIDED_CODEC: u16 = 0xff02;
+fn active_codec() -> u16 {
+    if MAX_BLOCK_BYTES == 256_000_000 && std::env::var_os("WAVE_STRIDED").is_some() {
+        STRIDED_CODEC
+    } else {
+        W2_CODEC_ID
+    }
+}
+
 /// W2 smallest part payload size in bytes (`S_MIN = 4,096`, decision-18).
 pub const W2_S_MIN: u32 = 4_096;
 
@@ -213,7 +223,7 @@ impl Profile {
             .ok_or(LayoutError::ArithmeticOverflow)?;
 
         Ok(Coding {
-            codec_id: W2_CODEC_ID,
+            codec_id: active_codec(),
             body_bytes,
             tx_count,
             part_bytes,
@@ -235,7 +245,7 @@ impl Profile {
             .div_ceil(u64::from(self.stripe_k))
             .min(u64::from(self.max_stripes));
         Coding {
-            codec_id: W2_CODEC_ID,
+            codec_id: active_codec(),
             body_bytes: self.max_block_bytes,
             tx_count: 2,
             part_bytes,
@@ -254,7 +264,7 @@ impl Profile {
         header_len: usize,
         coinbase_len: usize,
     ) -> Result<(), LayoutError> {
-        if coding.codec_id != W2_CODEC_ID {
+        if coding.codec_id != active_codec() {
             return Err(LayoutError::UnsupportedCodec(coding.codec_id));
         }
         if header_len == 0 || header_len > W2_MAX_HEADER_BYTES {
@@ -397,6 +407,26 @@ impl Coding {
         self.padded_stripes().trailing_zeros() as usize + self.stripe_tree_depth()
     }
 
+    /// Body position of a source shard, including padded positions.
+    pub(super) fn body_part(&self, stripe: usize, slot: usize) -> usize {
+        if self.codec_id == STRIDED_CODEC {
+            slot * self.stripes as usize + stripe
+        } else {
+            stripe * self.k as usize + slot
+        }
+    }
+
+    /// Stripe and source slot for an admitted nonempty body.
+    pub(super) fn source_slot(&self, part: usize) -> (usize, usize) {
+        let k = self.k as usize;
+        let stripes = self.stripes as usize;
+        if self.codec_id == STRIDED_CODEC {
+            (part % stripes, part / stripes)
+        } else {
+            (part / k, part % k)
+        }
+    }
+
     /// Wire index for `(stripe, slot)` (`stripe * n + slot`).
     pub fn wire_index(&self, stripe: u32, slot: u32) -> Option<u32> {
         if stripe >= self.stripes || slot >= self.n {
@@ -421,7 +451,7 @@ impl Coding {
         if slot >= self.k {
             return Some(self.part_bytes);
         }
-        let start = (u64::from(stripe) * u64::from(self.k) + u64::from(slot))
+        let start = (self.body_part(stripe as usize, slot as usize) as u64)
             .saturating_mul(u64::from(self.part_bytes));
         // The clamp bounds the length by `part_bytes`, which is a u32.
         Some(
@@ -479,4 +509,25 @@ pub enum LayoutError {
         /// Profile limit in bytes.
         max: u64,
     },
+}
+
+#[test]
+fn source_layout_round_trips_partial_and_padded_stripes() {
+    for codec_id in [W2_CODEC_ID, STRIDED_CODEC] {
+        let mut coding = Profile::W2.derive_coding(255_993_001, 32040).unwrap();
+        coding.codec_id = codec_id;
+        let mut total = 0;
+        for stripe in 0..coding.stripes {
+            for slot in 0..coding.k {
+                let pair = (stripe as usize, slot as usize);
+                let part = coding.body_part(pair.0, pair.1);
+                assert_eq!(coding.source_slot(part), pair);
+                let index = coding.wire_index(stripe, slot).unwrap();
+                let length = coding.wire_len(index).unwrap();
+                assert_eq!(length == 0, coding.is_padding(index));
+                total += u64::from(length);
+            }
+        }
+        assert_eq!(total, coding.body_bytes);
+    }
 }

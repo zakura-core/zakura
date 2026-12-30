@@ -96,6 +96,10 @@ impl BlockStreamHandle for ConsensusStreamHandle {
         Box::pin(self.session.finish(stripe_sources))
     }
 
+    fn publish_partial(&self) -> PortFuture<'_, ()> {
+        Box::pin(self.session.publish_partial())
+    }
+
     fn abort(&self) {
         self.session.abort();
     }

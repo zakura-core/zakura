@@ -77,6 +77,15 @@ fn keep_spend(id: &[u8; 32], slot: usize, drop_percent: u32) -> bool {
     sample * 100 >= drop_percent * 131_072
 }
 
+fn withheld(drift: Option<(usize,u32)>, id: &UnminedTxId, size: Option<u32>) -> bool {
+    let drop = size == Some(7_990) && drift.is_some_and(|(peer, percent)|
+        !keep_spend(&id.mined_id().0, peer, percent));
+    if drop {
+        metrics::counter!("zakura.p2p.tx_relay.suppressed").increment(1);
+    }
+    drop
+}
+
 #[test]
 fn independent_private_spend_sets() {
     for slot in 0..80 {
@@ -101,7 +110,7 @@ pub(crate) struct PeerMachine {
     short_ids: ShortIds,
     standing: Standing,
     pub(crate) mesh: Option<(usize, usize)>,
-    drift: Option<(usize, u32)>,
+    pub(crate) drift: Option<(usize, u32)>,
     /// When it last read the pool.
     read_at: Time,
     /// Everything about its peer.
@@ -209,18 +218,7 @@ impl PeerMachine {
             short_ids: shared.short_ids.clone(),
             standing: Standing::default(),
             mesh: None,
-            drift: if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
-                std::env::var("FINAL_HALF_POOL_SLOT").ok().map(|value| {
-                    let slot = value.parse::<usize>().expect("numeric private miner index");
-                    assert!(slot < 80);
-                    let percent = std::env::var("FINAL_DROP_PERCENT")
-                        .map_or(50, |v| v.parse::<u32>().expect("integer drop percentage"));
-                    assert!(percent <= 100);
-                    (slot, percent)
-                })
-            } else {
-                None
-            },
+            drift: None,
             read_at: now,
             state: PeerState::new(peer),
             reservations: HashMap::default(),
@@ -325,15 +323,7 @@ impl PeerMachine {
         self.state.granted = self.state.granted.checked_sub(entries.len())?;
         let ids = entries.iter().map(|(id, _)| (*id, self.short_ids.of(id)));
         self.state.mark_all_known(ids, pool.last_seq());
-        entries.retain(|(id, size)| {
-            // Charge Have credit as usual. Only filter new offers for fixture spends.
-            self.state.requests.contains_key(id)
-                || (!pool.holds(id)
-                    && (*size != 7_990
-                        || self.drift.is_none_or(|(slot, percent)| {
-                            keep_spend(&id.mined_id().0, slot, percent)
-                        })))
-        });
+        entries.retain(|(id, _)| self.state.requests.contains_key(id) || !pool.holds(id));
         Some(entries)
     }
 
@@ -1332,6 +1322,7 @@ impl PeerMachine {
                         // advert, so an addition the batch also removes and
                         // adds again is announced once.
                         if !logged.last
+                            || withheld(self.drift, &id, logged.size)
                             || !live
                             || !pooled
                             || state.announced.contains_key(&id)
@@ -1390,7 +1381,8 @@ impl PeerMachine {
                     request.admission_seen.get_or_insert(self.now);
                 }
                 state.unpark(id, short, last_seq, || shared.reactor.holds_for(peer, id));
-                if state.announced.contains_key(&id)
+                if withheld(self.drift, &id, pool.size(&id))
+                    || state.announced.contains_key(&id)
                     || state.held.contains(id)
                     || state.skips(id, short)
                     || shared.reactor.holds_for(peer, id)
@@ -1566,7 +1558,8 @@ impl PeerMachine {
             for id in pool.ids() {
                 let short = self.short_ids.of(&id);
                 state.unpark(id, short, seq, || shared.reactor.holds_for(peer, id));
-                if !state.announced.contains_key(&id)
+                if !withheld(self.drift, &id, pool.size(&id))
+                    && !state.announced.contains_key(&id)
                     && !(state.skips(id, short) || shared.reactor.holds_for(peer, id))
                 {
                     state.announced.insert(id, seq);
@@ -1694,6 +1687,7 @@ impl PeerMachine {
         let short = self.short_ids.of(&id);
         let state = &mut self.state;
         if !shared.reactor.has_go(peer, session)
+            || withheld(self.drift, &id, pool.size(&id))
             || state.announced.contains_key(&id)
             || state.held.contains(id)
             || state.skips(id, short)
@@ -1732,6 +1726,7 @@ impl PeerMachine {
         for (id, short) in due {
             let state = &mut self.state;
             if pool.holds(&id)
+                && !withheld(self.drift, &id, pool.size(&id))
                 && !state.announced.contains_key(&id)
                 && !(state.skips(id, short) || shared.reactor.holds_for(peer, id))
             {

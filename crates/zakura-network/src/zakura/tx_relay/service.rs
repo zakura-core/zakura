@@ -1112,6 +1112,12 @@ impl Routine {
                 std::env::var("GAP_RELAY_SELF"),
             ) {
                 machine.mesh = mesh_positions(&roster, &local, io.connection.0.as_bytes());
+                if let Ok(value) = std::env::var("FINAL_DROP_PERCENT") {
+                    let percent: u32 = value.parse().expect("integer drop percentage");
+                    assert!(percent <= 100);
+                    machine.drift = machine.mesh.map(|(_, dst)| (dst, percent));
+                    tracing::info!(slot=?machine.drift, "compact_drift_destination");
+                }
             }
         }
         let hello = TxRelayMessage::Hello {

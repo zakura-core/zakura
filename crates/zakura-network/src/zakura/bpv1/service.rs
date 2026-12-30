@@ -1413,6 +1413,8 @@ impl SharedNode {
                 let verification_guard = verification_guards
                     .pop_front()
                     .expect("dispatch_block_step reserved one verification guard per submission");
+                let stream = lock(&self.streams).remove(&block_id);
+                let missing = parts.len();
                 drop(task::spawn_named("bpv1-verify-pool-body", async move {
                     let profile = node.profile;
                     let assembled = task::spawn_blocking(move || {
@@ -1431,6 +1433,14 @@ impl SharedNode {
                         // The lease in `_body` covers the block until its verdict.
                         Ok((Some(block), _body)) => {
                             trace_assembled(block_id);
+                            tracing::info!(%block_id, missing, "compact_pool_submit");
+                            if let Some(handle) = stream {
+                                if missing > 0 {
+                                    handle.publish_partial().await;
+                                } else {
+                                    handle.abort();
+                                }
+                            }
                             let owned = node
                                 .body_store
                                 .admit_from_mempool(block.header, block.transactions);
@@ -3535,6 +3545,9 @@ impl Session {
                 } else {
                     ProofDispatch::Worker
                 };
+                if node.lean_parts && node.peer_proof && key.coding.part_bytes <= 65_536 {
+                    metrics::counter!("zakura.p2p.bpv1.peer_proofs").increment(1);
+                }
                 let budget = self.seed_budget.as_mut().filter(|_| seed);
                 let start = budget.as_ref().map(|_| Instant::now());
                 let immediate = submit_part_proof(

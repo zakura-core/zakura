@@ -401,6 +401,14 @@ impl BlockStreamSession {
         res
     }
 
+    /// Hand completed checks to the ordinary verifier without waiting for unfinished work.
+    pub async fn publish_partial(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(StreamCmd::Partial(tx)).is_ok() && rx.await.is_ok() {
+            self.finished.store(true, Ordering::Release);
+        }
+    }
+
     /// Cancels in-flight speculative work and drops any cached pre-verified results.
     pub fn abort(&self) {
         let _ = self.tx.send(StreamCmd::Abort);
@@ -417,6 +425,7 @@ impl Drop for BlockStreamSession {
 }
 
 enum StreamCmd {
+    Partial(oneshot::Sender<()>),
     Source {
         ordinal: usize,
         payload: Arc<[u8]>,
@@ -540,6 +549,18 @@ async fn run_stream_coordinator(
         while let Some(cmd) = command.take().or_else(|| rx.try_recv().ok()) {
             match cmd {
                 StreamCmd::Abort => return,
+                StreamCmd::Partial(reply) => {
+                    tracing::info!(%block_id, completed=checked_map.len(), outstanding=pending.len(),
+                        batches=batches_spawned, fallback, "compact_stream");
+                    if !fallback && !checked_map.is_empty() {
+                        verifier.preverified.insert(Arc::new(PreverifiedBlock {
+                            block_hash: block_id, parent_hash, height, time, upgrade,
+                            parent_utxos: parent_utxo_merger.finish(), checked: checked_map,
+                        }));
+                    }
+                    let _ = reply.send(());
+                    return;
+                }
                 StreamCmd::Source { ordinal, payload } => {
                     if let Some(plan) = &mut source_plan {
                         fallback |= !plan.peer_source(ordinal, payload);

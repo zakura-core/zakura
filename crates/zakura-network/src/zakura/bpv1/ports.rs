@@ -225,6 +225,9 @@ pub trait BlockStreamHandle: Send + Sync + 'static {
         stripe_sources: Vec<Vec<Arc<[u8]>>>,
     ) -> PortFuture<'_, Option<(Header, Vec<UnminedTx>)>>;
 
+    /// Publishes completed checks for a block that the compact path assembled.
+    fn publish_partial(&self) -> PortFuture<'_, ()>;
+
     /// Cancels in-flight speculative work and drops any cached pre-verified results.
     fn abort(&self);
 }

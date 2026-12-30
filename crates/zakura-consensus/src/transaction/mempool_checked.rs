@@ -120,6 +120,7 @@ impl MempoolChecked {
     ) -> Result<(Vec<Option<CheckedTransaction>>, usize), TransactionError> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let fresh = AtomicUsize::new(0);
+        let reused = AtomicUsize::new(0);
         let upgrade = NetworkUpgrade::current(&self.network, context.height);
         if block::MAX_BLOCK_BYTES == 256_000_000
             && direct
@@ -144,6 +145,7 @@ impl MempoolChecked {
                     .collect::<Vec<_>>()
             })
             .collect();
+        let hits = recorded.iter().filter(|v| **v).count();
         let results = block
             .parallel_transactions()
             .zip(recorded)
@@ -160,6 +162,7 @@ impl MempoolChecked {
                         .and_then(|pv| Self::streamed_input(context, transaction, id, pv))
                     {
                         fresh.fetch_add(1, Ordering::Relaxed);
+                        reused.fetch_add(1, Ordering::Relaxed);
                         return Ok(Some(checked));
                     }
                     let result = self.check_transparent(context, transaction, Some(*id))?;
@@ -172,6 +175,10 @@ impl MempoolChecked {
                 }
             })
             .collect::<Result<Vec<_>, TransactionError>>()?;
+        if block::MAX_BLOCK_BYTES == 256_000_000 && ids.len() > 1000 {
+            tracing::info!(pool=hits, streamed=reused.load(Ordering::Relaxed),
+                direct_checks=fresh.load(Ordering::Relaxed)-reused.load(Ordering::Relaxed), "compact_checks");
+        }
         Ok((results, fresh.into_inner()))
     }
 
@@ -261,6 +268,10 @@ impl MempoolChecked {
             return vec![None; txs.len()];
         }
         let verify = |unmined: &UnminedTx| {
+            if block::MAX_BLOCK_BYTES == 256_000_000
+                && read_verified_inputs(&self.verified_inputs).contains(unmined.id(), upgrade) {
+                return None;
+            }
             let tx = unmined.transaction();
             if tx.has_shielded_data()
                 || tx.is_coinbase()

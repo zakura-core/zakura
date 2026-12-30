@@ -98,6 +98,7 @@ impl FuzzBlock {
         }
         Box::new(MetaEnvelope {
             compact: None,
+            manifest: None,
             block_id: self.id,
             header_bytes: self.id.0.to_vec(),
             binding: CoinbaseBinding {

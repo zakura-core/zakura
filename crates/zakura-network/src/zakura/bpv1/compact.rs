@@ -31,7 +31,7 @@ use crate::zakura::memory::PoolLease;
 /// The layout after it: one length and one [`TxHint`] per transaction after
 /// the coinbase, then one leaf hash per coded part.
 pub(super) const MODE: u8 = 2;
-const ENTRY: usize = 12;
+pub(super) const ENTRY: usize = 12;
 /// The mode byte precedes 12-byte hints and 32-byte hashes. Round the
 /// private metadata limits down to the largest possible encoded length.
 pub const MAX_BYTES: usize = match MAX_BLOCK_BYTES {

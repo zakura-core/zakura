@@ -356,6 +356,10 @@ pub struct MetaEnvelope {
     pub binding: CoinbaseBinding,
     /// Shared compact extension for reconstruction and relay.
     pub compact: Option<super::compact::Compact>,
+    /// Commits to the compact extension's pieces. A peer's announcement
+    /// carries it instead of `compact`, which the table fills in once every
+    /// piece is here.
+    pub manifest: Option<super::split::Manifest>,
     /// Validated body coding parameters.
     pub coding: Coding,
     /// Committed Merkle root of all coded parts.
@@ -382,10 +386,30 @@ impl MetaEnvelope {
             + (self.binding.txid_siblings.len() + self.binding.auth_siblings.len()) * 32
             + Self::FIXED_BYTES
             + self.compact.as_ref().map_or(0, |data| data.0.len())
+            + self
+                .manifest
+                .as_ref()
+                .map_or(0, |manifest| manifest.encoded_len())
     }
 
-    /// The `HeaderMeta` to forward. It is the same on every connection.
+    /// Whether the proposer committed to hints, which may still be on the way.
+    pub(super) fn is_compact(&self) -> bool {
+        self.compact.is_some() || self.manifest.is_some()
+    }
+
+    /// The `HeaderMeta` or `HeaderAnnounce` to forward. It is the same on
+    /// every connection.
     pub fn header_meta(&self) -> Box<Bpv1Message> {
+        if let Some(manifest) = &self.manifest {
+            return Box::new(Bpv1Message::HeaderAnnounce {
+                header: self.header_bytes.clone(),
+                binding: self.binding.clone(),
+                coding: self.coding,
+                part_root: self.part_root,
+                proposer_node: self.proposer_node,
+                manifest: manifest.clone(),
+            });
+        }
         Box::new(Bpv1Message::HeaderMeta {
             header: self.header_bytes.clone(),
             binding: self.binding.clone(),
@@ -396,6 +420,13 @@ impl MetaEnvelope {
         })
     }
 }
+
+// An announcement's envelope gains its hints later. Its shorter coinbase leaves
+// room for the manifest, so the bound on a `HeaderMeta` covers both.
+const _: () = assert!(
+    super::wire::MAX_ANNOUNCE_COINBASE_BYTES + super::split::MAX_MANIFEST_BYTES
+        <= W2_MAX_COINBASE_BYTES
+);
 
 /// An admitted block descriptor that every live `PeerState` learns.
 #[derive(Clone, Debug)]
@@ -623,6 +654,17 @@ pub enum BlockInput {
         /// Why the claims are released; decides whether `peer` counts as tried.
         reason: ReleaseReason,
         /// Snapshot of live peers' pull capacities for immediate re-plan.
+        peer_states: Vec<PullPeerState>,
+    },
+    /// A session checked a metadata piece against [`BlockTable::wants_hints`].
+    HintsVerified {
+        /// Block hash.
+        block_id: block::Hash,
+        /// The piece's index.
+        piece: usize,
+        /// Its committed bytes.
+        bytes: Vec<u8>,
+        /// Live pull capacity, for stripes that waited for the hints.
         peer_states: Vec<PullPeerState>,
     },
     /// A compact worker found a block's transactions in the pool. The worker
@@ -896,6 +938,15 @@ pub enum BlockOutput {
     NotifyNoPush {
         /// Block hash.
         block_id: block::Hash,
+    },
+    /// Send the metadata pieces of `block_id` to every peer that lacks them.
+    HintsReady {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Splits `compact` into pieces.
+        manifest: super::split::Manifest,
+        /// Every hint and part hash of the block.
+        compact: super::compact::Compact,
     },
     /// Try one pool snapshot after publishing admission.
     ///
@@ -2140,6 +2191,8 @@ struct Rescued {
 struct ActiveBlock {
     route: Option<super::relay::Route>,
     compact_work: Option<WorkId>,
+    /// The metadata pieces that arrived, until all are here.
+    pieces: Option<super::split::Pieces>,
     /// The source parts that the compact job can't rebuild, in order, once its
     /// lookup found what the pool holds of the body.
     rebuild_lacks: Option<Vec<usize>>,
@@ -2226,12 +2279,16 @@ impl ActiveBlock {
     ) -> Self {
         let coding = env.coding;
         Self {
-            route: if as_proposer || env.compact.is_some() {
+            route: if as_proposer || env.is_compact() {
                 None
             } else {
                 super::relay::Route::configured(&coding, env.proposer_node, now)
             },
             compact_work: None,
+            pieces: match (&env.compact, &env.manifest) {
+                (None, Some(manifest)) => super::split::Pieces::new(manifest.clone(), &coding),
+                _ => None,
+            },
             rebuild_lacks: None,
             pool_body: None,
             meta: env,
@@ -2361,7 +2418,7 @@ impl ActiveBlock {
     /// Whether peers still need to hear of each part and stripe that gets ready. Any peer of a
     /// compact block pulls every part from a node that sent `BlockDone`.
     fn announces_parts(&self) -> bool {
-        !self.block_done_notified || self.meta.compact.is_none()
+        !self.block_done_notified || !self.meta.is_compact()
     }
 
     /// Drops the parts, charges, and header bytes a retired block no longer
@@ -2378,6 +2435,8 @@ impl ActiveBlock {
         self.regenerated_bytes = 0;
         self.meta.header_bytes = Vec::new();
         self.meta.compact = None;
+        self.meta.manifest = None;
+        self.pieces = None;
         self.compact_work = None;
         self.rebuild_lacks = None;
         self.pool_body = None;
@@ -2423,9 +2482,8 @@ impl ActiveBlock {
     fn parts_expected_at(&self) -> Instant {
         let rebuild = self
             .meta
-            .compact
-            .as_ref()
-            .map(|_| rebuild_time(&self.meta.coding));
+            .is_compact()
+            .then(|| rebuild_time(&self.meta.coding));
         let expected = self.admitted_at() + rebuild.unwrap_or_default();
         self.route
             .as_ref()
@@ -2793,6 +2851,27 @@ impl BlockTable {
             .collect()
     }
 
+    /// The manifest that checks metadata piece `piece` of `block_id`, if the
+    /// block still needs the piece.
+    pub(super) fn wants_hints(
+        &self,
+        block_id: &block::Hash,
+        piece: usize,
+    ) -> Option<super::split::Manifest> {
+        let pieces = self.blocks.get(block_id)?.pieces.as_ref()?;
+        pieces.wants(piece).cloned()
+    }
+
+    /// What a peer needs to get the metadata pieces of `block_id` from this
+    /// node, once it holds all of them.
+    pub(super) fn split_hints(
+        &self,
+        block_id: &block::Hash,
+    ) -> Option<(super::split::Manifest, super::compact::Compact)> {
+        let meta = &self.blocks.get(block_id)?.meta;
+        meta.manifest.clone().zip(meta.compact.clone())
+    }
+
     /// Charges `bytes` of a peer part frame, plus the zeros that pad its
     /// payload to `S`, against the part buffer budget before
     /// proof and returns the block's [`PartProofKey`] to verify the part
@@ -2873,7 +2952,8 @@ impl BlockTable {
             .filter(|block| block.phase != BlockPhase::Retired)
             .map(|block| {
                 // Widening usize to u64 is lossless on supported targets.
-                let meta = block.meta.estimated_bytes() as u64;
+                let pieces = block.pieces.as_ref().map_or(0, |pieces| pieces.len());
+                let meta = (block.meta.estimated_bytes() + pieces) as u64;
                 let local = if block.as_proposer {
                     block.meta.coding.encoded_bytes()
                 } else {
@@ -3159,6 +3239,14 @@ impl BlockTable {
                 }
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
                 self.plan_freed(now, peer, own, &peer_states, step);
+            }
+            BlockInput::HintsVerified {
+                block_id,
+                piece,
+                bytes,
+                peer_states,
+            } => {
+                self.handle_hints_verified(now, block_id, piece, &bytes, &peer_states, step);
             }
             BlockInput::PoolBodyFound {
                 work_id,
@@ -4337,6 +4425,7 @@ impl BlockTable {
         }
         step.events.push(BlockEvent::BlockAdmitted { block_id });
         step.outputs.push(BlockOutput::PublishAdmitted { admitted });
+        self.send_hints(block_id, step);
         // decision-20: the proposer announces nothing. Its `BlockDone` tells
         // repair that it holds every part.
     }
@@ -4363,7 +4452,7 @@ impl BlockTable {
         }
         // A nearby `BlockDone` peer serves source slots before repair, and any
         // `BlockDone` peer serves what the pool lacks of a compact block.
-        let rescues = block.meta.compact.is_some()
+        let rescues = block.meta.is_compact()
             || peer != block.meta.proposer_node
                 && is_nearby(&self.paths, &peer, self.config.nearby_backup_pull_rtt);
         let stripes: Vec<u32> = (0..block.meta.coding.stripes)
@@ -4826,7 +4915,7 @@ impl BlockTable {
                         .iter()
                         .chain(block.done_peers.iter().filter(|peer| {
                             st.repair_round > 0
-                                || (block.meta.compact.is_some()
+                                || (block.meta.is_compact()
                                     && (**peer != block.meta.proposer_node
                                         || block.asks_proposer()))
                         }))
@@ -5075,14 +5164,13 @@ impl BlockTable {
         let coding = block.meta.coding;
         let part_bytes = u64::from(coding.part_bytes);
         let nearby = self.config.nearby_backup_pull_rtt;
-        // Until the compact job's lookup ends, nobody knows which parts to
-        // pull. The first tick past the rebuild's time pulls them even if the
-        // worker stalls.
-        let defer = block.compact_work.is_some()
-            && block.rebuild_lacks.is_none()
-            && now < block.parts_expected_at();
+        // Until the hints are here and the compact job's lookup ends, nobody
+        // knows which parts to pull. The first tick past the rebuild's time
+        // pulls them even if a hint is lost or the worker stalls.
+        let looking = block.compact_work.is_some() && block.rebuild_lacks.is_none();
+        let defer = (looking || block.pieces.is_some()) && now < block.parts_expected_at();
         let lacks = block.rebuild_lacks_in(stripe);
-        let asks_proposer = block.meta.compact.is_some() && block.asks_proposer();
+        let asks_proposer = block.meta.is_compact() && block.asks_proposer();
         let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
         let seed = block.tiebreak_seed;
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
@@ -5099,7 +5187,7 @@ impl BlockTable {
         // that can't rebuild it.
         let mut done_peers: Vec<NodeId> = if st.repair_round > 0 {
             block.done_peers.iter().copied().collect()
-        } else if block.meta.compact.is_some() {
+        } else if block.meta.is_compact() {
             let proposer = block.meta.proposer_node;
             let done = block.done_peers.iter().copied();
             done.filter(|peer| asks_proposer || *peer != proposer)
@@ -5240,6 +5328,58 @@ impl BlockTable {
                 requested: grant.requested,
                 arrival: grant.arrival,
             });
+        }
+    }
+
+    /// Sends an admitted block's metadata pieces, once it holds all of them.
+    fn send_hints(&self, block_id: block::Hash, step: &mut BlockStep) {
+        if let Some((manifest, compact)) = self.split_hints(&block_id) {
+            step.outputs.push(BlockOutput::HintsReady {
+                block_id,
+                manifest,
+                compact,
+            });
+        }
+    }
+
+    /// Stores a verified metadata piece. The last one starts the pool lookup
+    /// and the relay of every piece.
+    fn handle_hints_verified(
+        &mut self,
+        now: Instant,
+        block_id: block::Hash,
+        piece: usize,
+        bytes: &[u8],
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        if !block
+            .pieces
+            .as_mut()
+            .is_some_and(|pieces| pieces.store(piece, bytes))
+        {
+            return;
+        }
+        let coding = block.meta.coding;
+        let pieces = block.pieces.take();
+        block.meta.compact = pieces.and_then(|pieces| pieces.join(&coding));
+        let collecting = block.phase == BlockPhase::Collecting;
+        // The proposer's hints may contradict each other. The parts still
+        // decide, and the pieces go no further.
+        if block.meta.compact.is_none() {
+            tracing::debug!(%block_id, "hints do not describe their block");
+        }
+        self.send_hints(block_id, step);
+        if collecting {
+            self.start_compact(block_id, step);
+        }
+        // Without a lookup, the stripes stop waiting for its result.
+        if self.blocks[&block_id].compact_work.is_none() {
+            let stripes: Vec<_> = (0..coding.stripes).collect();
+            self.plan_stripes(now, block_id, &stripes, peer_states, step);
         }
     }
 

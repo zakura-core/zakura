@@ -47,6 +47,7 @@ fn honest_meta(height: u32) -> (Header, MetaEnvelope) {
     let header = *block.header;
     let envelope = MetaEnvelope {
         compact: None,
+        manifest: None,
         block_id: header.hash(),
         header_bytes: header
             .zcash_serialize_to_vec()

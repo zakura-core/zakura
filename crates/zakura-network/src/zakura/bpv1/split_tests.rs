@@ -1,0 +1,586 @@
+//! Split announcements: the manifest, its pieces, and both state machines.
+
+use std::{sync::Arc, time::Duration};
+
+use zakura_chain::{
+    block::{self, Height},
+    transaction::UnminedTx,
+};
+use zakura_rt::time::Instant;
+
+use super::{
+    close::Bpv1CloseRow,
+    codec::EncodedBody,
+    commitment::{commit_hash, CommitmentFields},
+    compact::Compact,
+    compact_tests::{prepare, PoolMesh},
+    split::{sample_manifest, Manifest, PieceFrame, Pieces, MAX_PIECES, MAX_PIECE_ENTRIES},
+    test_support::{admit_meta, build_large_v6_tx, make_envelope, node_id},
+    wire::{BPV1_CONTROL_KIND, BPV1_DATA_KIND},
+    *,
+};
+use crate::zakura::{
+    wire_codec::{encode_frame, BoundedReader},
+    FRAME_HEADER_BYTES,
+};
+
+/// A 40-transaction body with its hints.
+fn body() -> (EncodedBody, Compact) {
+    let txs: Vec<_> = (0..40)
+        .map(|seed| UnminedTx::from(build_large_v6_tx(Height(seed + 1), 1, 3_000)))
+        .collect();
+    prepare(Profile::W2, &txs)
+}
+
+fn id() -> block::Hash {
+    block::Hash([7; 32])
+}
+
+/// The committed bytes that `frame` carries.
+fn piece(frame: &PieceFrame) -> Vec<u8> {
+    frame.wire()[FRAME_HEADER_BYTES + 34..].to_vec()
+}
+
+fn decode(bytes: &[u8], coding: &Coding) -> Option<Manifest> {
+    let mut reader = BoundedReader::new(bytes);
+    let manifest = Manifest::decode(&mut reader, coding).ok()?;
+    (reader.remaining() == 0).then_some(manifest)
+}
+
+#[test]
+fn pieces_join_in_any_order_at_every_size() {
+    let (encoded, compact) = body();
+    let coding = encoded.coding;
+    for entries in [1, 7, 39, 40, 41, 1_024] {
+        let manifest = Manifest::prepare(&coding, &compact, entries).unwrap();
+        assert!(manifest.fits(&coding));
+        let frames = manifest.frames(id(), &compact);
+        assert_eq!(frames.len(), manifest.pieces());
+        assert_eq!(frames.len(), 40usize.div_ceil(entries.into()) + 1);
+        for turn in 0..frames.len() {
+            let mut pieces = Pieces::new(manifest.clone(), &coding).unwrap();
+            let mut order = frames.clone();
+            order.rotate_left(turn);
+            order.reverse();
+            let last = order.len() - 1;
+            for (at, frame) in order.iter().enumerate() {
+                assert!(pieces.wants(frame.piece()).is_some());
+                assert!(manifest.accepts(frame.piece(), &piece(frame)));
+                assert_eq!(pieces.store(frame.piece(), &piece(frame)), at == last);
+                assert!(pieces.wants(frame.piece()).is_none());
+            }
+            assert_eq!(pieces.join(&coding).unwrap(), compact);
+        }
+    }
+}
+
+#[test]
+fn a_shared_frame_is_the_encoded_message() {
+    let (encoded, compact) = body();
+    let manifest = Manifest::prepare(&encoded.coding, &compact, 7).unwrap();
+    for frame in manifest.frames(id(), &compact) {
+        let message = Bpv1Message::CompactHints {
+            block_id: id(),
+            piece: u16::try_from(frame.piece()).unwrap(),
+            bytes: piece(&frame),
+        };
+        let encoded = encode_frame(&message).unwrap();
+        assert_eq!(encoded.payload, frame.wire()[FRAME_HEADER_BYTES..]);
+        let item = DataQueueItem::Hints {
+            block_id: id(),
+            frame,
+        };
+        assert_eq!(item.encode(), Some(encoded));
+    }
+}
+
+#[test]
+fn a_piece_verifies_only_as_itself() {
+    let (encoded, compact) = body();
+    let manifest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
+    let frames = manifest.frames(id(), &compact);
+    for frame in &frames {
+        let bytes = piece(frame);
+        for other in 0..frames.len() + 2 {
+            assert_eq!(manifest.accepts(other, &bytes), other == frame.piece());
+        }
+        for at in [0, bytes.len() / 2, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert!(!manifest.accepts(frame.piece(), &changed));
+        }
+        assert!(!manifest.accepts(frame.piece(), &bytes[..bytes.len() - 1]));
+        assert!(!manifest.accepts(frame.piece(), &[bytes.clone(), vec![0]].concat()));
+        assert!(!manifest.accepts(frame.piece(), &[]));
+    }
+}
+
+#[test]
+fn the_commitment_covers_every_manifest_byte() {
+    let (encoded, compact) = body();
+    let coding = encoded.coding;
+    let manifest = Manifest::prepare(&coding, &compact, 10).unwrap();
+    let fields = |compact: Option<&Compact>, manifest: Option<Manifest>| CommitmentFields {
+        compact: compact.cloned(),
+        manifest,
+        chain_id: [1; 32],
+        profile_id: W2_PROFILE_ID,
+        coding,
+        part_root: encoded.part_root,
+        proposer_node: node_id(1),
+    };
+    let committed = commit_hash(&fields(None, Some(manifest.clone())));
+    // The table adds the hints to an admitted envelope. Its commitment stays.
+    let filled = commit_hash(&fields(Some(&compact), Some(manifest.clone())));
+    assert_eq!(filled, committed);
+    // Neither older format gives the same hash.
+    assert_ne!(commit_hash(&fields(Some(&compact), None)), committed);
+    assert_ne!(commit_hash(&fields(None, None)), committed);
+
+    let mut bytes = Vec::new();
+    manifest.encode(&mut bytes);
+    assert_eq!(bytes.len(), manifest.encoded_len());
+    assert_eq!(decode(&bytes, &coding).unwrap(), manifest);
+    for at in 0..bytes.len() {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1;
+        if let Some(other) = decode(&changed, &coding) {
+            assert_ne!(commit_hash(&fields(None, Some(other))), committed);
+        }
+        assert!(decode(&bytes[..at], &coding).is_none());
+    }
+}
+
+#[test]
+fn a_manifest_must_describe_the_announced_body() {
+    let (encoded, compact) = body();
+    let coding = encoded.coding;
+    let manifest = Manifest::prepare(&coding, &compact, 10).unwrap();
+    for other in [
+        Coding {
+            tx_count: coding.tx_count + 1,
+            ..coding
+        },
+        Coding {
+            body_bytes: coding.body_bytes + 1,
+            ..coding
+        },
+        Coding {
+            stripes: coding.stripes + 2_048,
+            ..coding
+        },
+    ] {
+        assert!(!manifest.fits(&other), "{other:?}");
+    }
+    assert!(!Manifest::can_split(&coding, 0));
+    assert!(Manifest::can_split(&coding, 1));
+    assert!(Manifest::prepare(&coding, &compact, u16::MAX).is_none());
+    // One hint in each piece runs out of pieces.
+    let long = Coding {
+        tx_count: 258,
+        ..coding
+    };
+    assert!(!Manifest::can_split(&long, 1));
+    assert!(Manifest::can_split(&long, 2));
+    assert!(sample_manifest(&long, 2).pieces() <= MAX_PIECES);
+    const { assert!(MAX_PIECE_ENTRIES >= 1_024) };
+}
+
+#[test]
+fn hints_that_contradict_the_manifest_offsets_never_join() {
+    let (encoded, compact) = body();
+    let coding = encoded.coding;
+    // A proposer commits to pieces whose lengths don't add up to the body.
+    let mut lies = compact.clone();
+    Arc::make_mut(&mut lies.0)[1] ^= 1;
+    assert!(Manifest::prepare(&coding, &lies, 10).is_none());
+    // The offsets of `sample_manifest` are not the real ones.
+    let mut pieces = Pieces::new(sample_manifest(&coding, 10), &coding).unwrap();
+    let manifest = Manifest::prepare(&coding, &compact, 10).unwrap();
+    for frame in manifest.frames(id(), &compact) {
+        pieces.store(frame.piece(), &piece(&frame));
+    }
+    assert!(pieces.join(&coding).is_none());
+}
+
+/// A session with a manifest that names its block's pieces.
+struct Session {
+    state: PeerState,
+    now: Instant,
+    frames: Arc<[PieceFrame]>,
+    admitted: BlockAdmitted,
+}
+
+impl Session {
+    /// A session with node 2 about node 1's block.
+    fn new(split: bool) -> Self {
+        let (encoded, compact) = body();
+        let manifest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
+        let mut envelope = make_envelope(id(), encoded.coding, encoded.part_root, node_id(1));
+        envelope.manifest = Some(manifest.clone());
+        let config = PeerConfig {
+            split,
+            ..PeerConfig::for_profile(Profile::W2)
+        };
+        Self {
+            state: PeerState::new(config, node_id(2), 1),
+            now: Instant::now(),
+            frames: manifest.frames(id(), &compact).into(),
+            admitted: BlockAdmitted {
+                block_id: id(),
+                coding: encoded.coding,
+                proposer_node: node_id(1),
+                header_meta: envelope.header_meta(),
+                as_proposer: false,
+                have_held_until: None,
+            },
+        }
+    }
+
+    fn step(&mut self, input: PeerInput) -> Vec<PeerOutput> {
+        let step = self.state.step(self.now, input);
+        self.state.assert_invariants();
+        step.outputs
+    }
+
+    fn admit(&mut self) -> Vec<PeerOutput> {
+        self.step(PeerInput::BlockAdmitted(self.admitted.clone()))
+    }
+
+    fn ready(&mut self) -> Vec<PeerOutput> {
+        self.step(PeerInput::HintsReady {
+            block_id: id(),
+            frames: self.frames.clone(),
+        })
+    }
+
+    fn hints(&self, piece_at: usize) -> PeerInput {
+        PeerInput::RecvHints(RecvHints {
+            block_id: id(),
+            piece: piece_at,
+            bytes: piece(&self.frames[piece_at]),
+        })
+    }
+
+    fn announce(&self) -> PeerInput {
+        PeerInput::RecvHeaderMeta {
+            block_id: id(),
+            message: self.admitted.header_meta.clone(),
+        }
+    }
+
+    fn row(&self) -> Option<(u16, Bpv1CloseRow)> {
+        let cause = self.state.close_cause()?;
+        Some((cause.stream_kind, cause.row))
+    }
+}
+
+/// The pieces that `outputs` send.
+fn sent(outputs: &[PeerOutput]) -> Vec<usize> {
+    let pieces = outputs.iter().filter_map(|output| match output {
+        PeerOutput::SendHints { frame, .. } => Some(frame.piece()),
+        _ => None,
+    });
+    pieces.collect()
+}
+
+fn verified(outputs: &[PeerOutput]) -> Vec<usize> {
+    let pieces = outputs.iter().filter_map(|output| match output {
+        PeerOutput::VerifyHints(hints) => Some(hints.piece),
+        _ => None,
+    });
+    pieces.collect()
+}
+
+#[test]
+fn a_session_sends_each_piece_once_and_none_that_the_peer_sent() {
+    let mut session = Session::new(true);
+    let outputs = session.admit();
+    assert!(matches!(&outputs[..], [PeerOutput::SendHeaderMeta(m)]
+        if matches!(**m, Bpv1Message::HeaderAnnounce { .. })));
+    assert_eq!(verified(&session.step(session.hints(3))), [3]);
+    assert_eq!(sent(&session.ready()), [0, 1, 2, 4]);
+    assert!(sent(&session.ready()).is_empty());
+    // A copy that crosses this node's cancels it.
+    let outputs = session.step(session.hints(1));
+    assert!(outputs.contains(&PeerOutput::CancelQueuedHints {
+        block_id: id(),
+        piece: 1
+    }));
+    assert_eq!(verified(&outputs), [1]);
+    assert_eq!(session.row(), None);
+    // A repeat breaks the protocol.
+    session.step(session.hints(3));
+    assert_eq!(
+        session.row(),
+        Some((BPV1_DATA_KIND, Bpv1CloseRow::Row5DuplicateHeaderMeta))
+    );
+}
+
+#[test]
+fn a_peer_that_needs_no_hints_gets_none() {
+    for input in [
+        PeerInput::RecvNoPush { block_id: id() },
+        PeerInput::RecvBlockDone { block_id: id() },
+    ] {
+        let mut session = Session::new(true);
+        session.admit();
+        let outputs = session.step(input);
+        assert!(outputs.contains(&PeerOutput::PurgeQueuedBlock {
+            block_id: id(),
+            include_haves: false
+        }));
+        assert!(sent(&session.ready()).is_empty());
+    }
+    let mut session = Session::new(true);
+    session.admitted.proposer_node = node_id(2);
+    session.admit();
+    assert!(sent(&session.ready()).is_empty(), "the proposer has them");
+}
+
+#[test]
+fn held_hints_follow_the_held_announcement() {
+    let mut session = Session::new(true);
+    session.admitted.have_held_until = Some(session.now + Duration::from_millis(80));
+    assert!(session.admit().is_empty());
+    assert!(session.ready().is_empty());
+    session.now += Duration::from_millis(80);
+    let outputs = session.step(PeerInput::Tick);
+    assert!(matches!(outputs[0], PeerOutput::SendHeaderMeta(_)));
+    assert_eq!(sent(&outputs), [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn data_that_overtakes_its_announcement_waits_for_it() {
+    let mut session = Session::new(true);
+    assert!(session.step(session.hints(0)).is_empty());
+    assert!(session.step(session.hints(1)).is_empty());
+    assert_eq!(session.row(), None);
+    let outputs = session.step(session.announce());
+    assert!(matches!(
+        &outputs[..],
+        [PeerOutput::SubmitHeaderMeta { .. }]
+    ));
+    assert!(session.step(session.hints(2)).is_empty());
+    assert_eq!(verified(&session.admit()), [0, 1, 2]);
+    assert_eq!(session.state.early_data_bytes(), 0);
+    // A repeated announcement names the stream it came on.
+    session.step(session.announce());
+    assert_eq!(
+        session.row(),
+        Some((BPV1_CONTROL_KIND, Bpv1CloseRow::Row5DuplicateHeaderMeta))
+    );
+
+    // The released layout keeps one order, so the same data breaks it.
+    let mut released = Session::new(false);
+    released.step(released.hints(0));
+    assert_eq!(
+        released.row(),
+        Some((BPV1_DATA_KIND, Bpv1CloseRow::Row21DataBeforeHeaderMeta))
+    );
+}
+
+#[test]
+fn data_without_an_announcement_is_bounded() {
+    let mut session = Session::new(true);
+    let bytes = vec![1; split::MAX_PIECE_BYTES];
+    let mut rounds = 0u32;
+    while session.row().is_none() {
+        rounds += 1;
+        assert!(rounds < 1_000_000, "the allowance never ran out");
+        for piece in 0..2 {
+            let mut block_id = [0; 32];
+            block_id[..4].copy_from_slice(&rounds.to_le_bytes());
+            session.step(PeerInput::RecvHints(RecvHints {
+                block_id: block::Hash(block_id),
+                piece,
+                bytes: bytes.clone(),
+            }));
+            assert!(
+                session.state.early_data_bytes() <= peer::DEFAULT_EARLY_PEER_BYTES_CAP,
+                "the early record outgrew its cap"
+            );
+        }
+        session.now += peer::DEFAULT_EARLY_AGE;
+        session.step(PeerInput::Tick);
+        assert_eq!(session.state.early_data_bytes(), 0);
+    }
+    assert_eq!(
+        session.row(),
+        Some((BPV1_DATA_KIND, Bpv1CloseRow::Row21DataBeforeHeaderMeta))
+    );
+}
+
+#[test]
+fn an_older_session_ignores_a_split_block() {
+    let mut session = Session::new(false);
+    assert!(session.admit().is_empty());
+    assert!(session.ready().is_empty());
+    let retire = PeerInput::Retire(Retire {
+        block_id: id(),
+        stripes: 1,
+        n: 1,
+    });
+    session.step(retire);
+    assert_eq!(session.row(), None);
+}
+
+#[test]
+fn a_false_or_unknown_piece_closes_its_sender() {
+    let mut session = Session::new(true);
+    session.admit();
+    session.step(PeerInput::HintsFailed { block_id: id() });
+    let row = Some((BPV1_DATA_KIND, Bpv1CloseRow::Row4BadMetaOrCommitment));
+    assert_eq!(session.row(), row);
+
+    let mut session = Session::new(true);
+    session.admit();
+    session.step(PeerInput::RecvHints(RecvHints {
+        block_id: id(),
+        piece: session.frames.len(),
+        bytes: vec![1],
+    }));
+    assert_eq!(session.row(), row);
+}
+
+#[test]
+fn a_retired_block_takes_only_the_pieces_still_owed() {
+    let mut session = Session::new(true);
+    session.admit();
+    session.step(session.hints(0));
+    session.step(PeerInput::Retire(Retire {
+        block_id: id(),
+        stripes: session.admitted.coding.stripes,
+        n: session.admitted.coding.n,
+    }));
+    for at in 1..session.frames.len() {
+        assert!(session.step(session.hints(at)).is_empty());
+    }
+    assert_eq!(session.row(), None);
+    session.step(session.hints(1));
+    assert_eq!(
+        session.row(),
+        Some((BPV1_DATA_KIND, Bpv1CloseRow::Row15RetiredCounterExhausted))
+    );
+}
+
+/// The table's hint inputs and outputs for one admitted split block.
+struct Table {
+    table: BlockTable,
+    now: Instant,
+    frames: Vec<PieceFrame>,
+}
+
+impl Table {
+    fn new(manifest: Manifest, encoded: &EncodedBody, compact: &Compact) -> Self {
+        let now = Instant::now();
+        let frames = manifest.frames(id(), compact);
+        let mut envelope = make_envelope(id(), encoded.coding, encoded.part_root, node_id(1));
+        envelope.manifest = Some(manifest);
+        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+        let step = admit_meta(&mut table, now, envelope, 1, &[]);
+        assert!(step
+            .outputs
+            .iter()
+            .any(|output| matches!(output, BlockOutput::PublishAdmitted { .. })));
+        assert!(!starts_lookup(&step.outputs));
+        Self { table, now, frames }
+    }
+
+    fn store(&mut self, at: usize) -> Vec<BlockOutput> {
+        let step = self.table.step(
+            self.now,
+            BlockInput::HintsVerified {
+                block_id: id(),
+                piece: at,
+                bytes: piece(&self.frames[at]),
+                peer_states: vec![],
+            },
+        );
+        self.table.assert_invariants();
+        step.outputs
+    }
+}
+
+fn starts_lookup(outputs: &[BlockOutput]) -> bool {
+    outputs
+        .iter()
+        .any(|output| matches!(output, BlockOutput::StartCompact { .. }))
+}
+
+fn relays(outputs: &[BlockOutput]) -> bool {
+    outputs
+        .iter()
+        .any(|output| matches!(output, BlockOutput::HintsReady { .. }))
+}
+
+#[test]
+fn the_table_waits_for_every_piece_before_lookup_and_relay() {
+    let (encoded, compact) = body();
+    let manifest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
+    let mut case = Table::new(manifest, &encoded, &compact);
+    let before = case.table.retained_bytes();
+    assert!(before > compact.0.len() as u64);
+    // The part hashes come first, and one piece comes twice.
+    for at in [4, 2, 0, 0, 3] {
+        case.store(at);
+        assert!(case.table.wants_hints(&id(), at).is_none());
+        assert!(case.table.split_hints(&id()).is_none());
+    }
+    assert!(case.table.wants_hints(&id(), 1).is_some());
+    let outputs = case.store(1);
+    assert!(starts_lookup(&outputs) && relays(&outputs));
+    let position = |wanted: fn(&BlockOutput) -> bool| outputs.iter().position(wanted);
+    assert!(
+        position(|output| matches!(output, BlockOutput::HintsReady { .. }))
+            < position(|output| matches!(output, BlockOutput::StartCompact { .. }))
+    );
+    assert_eq!(case.table.split_hints(&id()).unwrap().1, compact);
+    assert_eq!(case.table.retained_bytes(), before);
+    assert!(case.store(1).is_empty(), "a late copy changes nothing");
+}
+
+#[test]
+fn hints_that_do_not_fit_leave_the_block_to_its_parts() {
+    let (encoded, compact) = body();
+    // The digests aside, this manifest's offsets are false.
+    let mut case = Table::new(sample_manifest(&encoded.coding, 10), &encoded, &compact);
+    let mut outputs = Vec::new();
+    for at in 0..case.frames.len() {
+        outputs.extend(case.store(at));
+    }
+    assert!(!starts_lookup(&outputs) && !relays(&outputs));
+    assert_eq!(
+        case.table.block_phase(&id()),
+        Some(BlockPhase::Collecting),
+        "the parts still decide"
+    );
+}
+
+/// Both framings deliver the same block over the machine mesh, whichever
+/// stream is slower.
+#[test]
+fn split_blocks_cross_the_mesh_like_compact_ones() {
+    let ms = Duration::from_millis;
+    for (name, pooled, parts, limit) in [
+        (
+            "full",
+            (|_, _| true) as fn(usize, usize) -> bool,
+            0..1,
+            ms(45),
+        ),
+        ("one miss", |_, tx| tx != 40, 14..15, ms(120)),
+        ("empty pools", |node, _| node == 0, 0..2 * 7 * 62, ms(520)),
+    ] {
+        for ctrl in [ms(1), ms(20), ms(35)] {
+            let run = PoolMesh::run_split(16, ctrl, pooled);
+            let slowest = run.times().into_iter().max().unwrap();
+            assert!(slowest < limit, "{name}: {slowest:?} with control {ctrl:?}");
+            assert!(
+                parts.contains(&run.parts()),
+                "{name}: {} parts",
+                run.parts()
+            );
+        }
+    }
+}

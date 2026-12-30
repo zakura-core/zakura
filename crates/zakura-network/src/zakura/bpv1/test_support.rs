@@ -37,7 +37,7 @@ use super::{
     paths::PathEstimate,
     peer::{
         PartAuth, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, RecvHave,
-        RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds, ServeDone, ServePartQueued,
+        RecvHints, RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds, ServeDone, ServePartQueued,
     },
     ports::{BlockVerifierPort, HeaderAdmissionPort, MemoryBodyStore, PortFuture},
     profile::{Coding, Profile},
@@ -47,6 +47,7 @@ use super::{
         BlockRoute, PeerRoute,
     },
     service::{Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup},
+    split::PieceFrame,
     tree::VerifiedPart,
     unknown_parent::UnknownParentVerdict,
     wire::{
@@ -58,7 +59,7 @@ use super::{
 use crate::zakura::{
     memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig},
     transport::{framed_channel, Peer, Service},
-    ServicePeerDirection, ZakuraPeerId,
+    ServicePeerDirection, ZakuraPeerId, FRAME_HEADER_BYTES,
 };
 
 use super::fuzz::chain::v6_tx;
@@ -453,6 +454,7 @@ pub(super) fn make_envelope(
 ) -> Box<MetaEnvelope> {
     Box::new(MetaEnvelope {
         compact: None,
+        manifest: None,
         block_id,
         header_bytes: block_id.0.to_vec(),
         binding: CoinbaseBinding {
@@ -594,6 +596,11 @@ enum MeshFrame {
     Control(Bpv1Message),
     /// A `HeaderMeta`, which travels on the data stream (bpv1-8).
     HeaderMeta(Bpv1Message),
+    /// A metadata piece of a split announcement.
+    Hints {
+        block_id: block::Hash,
+        frame: PieceFrame,
+    },
     Part {
         block_id: block::Hash,
         part: VerifiedPart,
@@ -714,6 +721,7 @@ pub(super) struct MeshNode {
 struct WireLedger {
     meta: HashSet<(usize, usize, block::Hash)>,
     parts: HashSet<(usize, usize, block::Hash, u32)>,
+    hints: HashSet<(usize, usize, block::Hash, usize)>,
     ends: HashSet<(usize, usize, u32)>,
     data_frames: HashMap<(usize, usize), u32>,
     /// Slots each receiver asked each sender for, per block (`bpv1-47`).
@@ -1368,7 +1376,31 @@ impl MachineMesh {
                 self.send(node, peer, MeshFrame::Control(*msg));
             }
             PeerOutput::SendHeaderMeta(msg) => {
-                self.send(node, peer, MeshFrame::HeaderMeta(*msg));
+                let frame = match *msg {
+                    Bpv1Message::HeaderAnnounce { .. } => MeshFrame::Control(*msg),
+                    _ => MeshFrame::HeaderMeta(*msg),
+                };
+                self.send(node, peer, frame);
+            }
+            PeerOutput::SendHints { block_id, frame } => {
+                self.send(node, peer, MeshFrame::Hints { block_id, frame });
+            }
+            PeerOutput::VerifyHints(RecvHints {
+                block_id,
+                piece,
+                bytes,
+            }) => {
+                let Some(manifest) = self.nodes[node].table.wants_hints(&block_id, piece) else {
+                    return;
+                };
+                assert!(manifest.accepts(piece, &bytes), "an honest piece verifies");
+                let input = BlockInput::HintsVerified {
+                    block_id,
+                    piece,
+                    bytes,
+                    peer_states: self.peer_states_for(node),
+                };
+                self.step_table(node, input);
             }
             // `apply_peer_step` keeps each push-flagged `Have` for its parts.
             PeerOutput::SendHave {
@@ -1455,7 +1487,11 @@ impl MachineMesh {
                 );
             }
             PeerOutput::SubmitHeaderMeta { block_id, .. } => {
-                if let Some(envelope) = self.envelopes.get(&block_id).cloned() {
+                if let Some(mut envelope) = self.envelopes.get(&block_id).cloned() {
+                    if envelope.manifest.is_some() {
+                        // The hints follow the announcement.
+                        envelope.compact = None;
+                    }
                     let from_peer = self.nodes[peer].id;
                     self.step_table(
                         node,
@@ -1483,6 +1519,7 @@ impl MachineMesh {
                 self.step_peer(node, peer, input);
             }
             PeerOutput::CancelQueuedPush { .. }
+            | PeerOutput::CancelQueuedHints { .. }
             | PeerOutput::CancelQueuedStripe { .. }
             | PeerOutput::PurgeQueuedBlock { .. }
             | PeerOutput::PauseDataReads
@@ -1498,7 +1535,8 @@ impl MachineMesh {
     fn send(&mut self, from: usize, to: usize, frame: MeshFrame) {
         let table = &self.nodes[from].table;
         match &frame {
-            MeshFrame::HeaderMeta(Bpv1Message::HeaderMeta { part_root, .. }) => {
+            MeshFrame::HeaderMeta(Bpv1Message::HeaderMeta { part_root, .. })
+            | MeshFrame::Control(Bpv1Message::HeaderAnnounce { part_root, .. }) => {
                 let block_id = self.block_of_root(part_root);
                 assert!(
                     self.wire.meta.insert((from, to, block_id)),
@@ -1544,6 +1582,12 @@ impl MachineMesh {
                 );
             }
             MeshFrame::Control(_) | MeshFrame::HeaderMeta(_) => {}
+            MeshFrame::Hints { block_id, frame } => {
+                assert!(
+                    self.wire.hints.insert((from, to, *block_id, frame.piece())),
+                    "metadata piece sent twice on one link"
+                );
+            }
             MeshFrame::Part { block_id, part } => {
                 assert!(
                     table
@@ -1663,6 +1707,7 @@ impl MachineMesh {
                 ..
             }) => 64 + u64::try_from(data.0.len()).unwrap() - 1,
             MeshFrame::Control(_) | MeshFrame::HeaderMeta(_) => 64,
+            MeshFrame::Hints { frame, .. } => frame.wire().len() as u64,
             MeshFrame::Part { part, .. } => part.payload().len() as u64,
             // Widening usize to u64 is lossless on supported targets.
             MeshFrame::Have { form, indices, .. } => 33 + form.indices_len(indices.len()) as u64,
@@ -1700,7 +1745,8 @@ impl MachineMesh {
             return;
         }
         let input = match frame {
-            MeshFrame::HeaderMeta(msg @ Bpv1Message::HeaderMeta { part_root, .. }) => {
+            MeshFrame::HeaderMeta(msg @ Bpv1Message::HeaderMeta { part_root, .. })
+            | MeshFrame::Control(msg @ Bpv1Message::HeaderAnnounce { part_root, .. }) => {
                 PeerInput::RecvHeaderMeta {
                     block_id: self.block_of_root(&part_root),
                     message: Box::new(msg),
@@ -1729,6 +1775,12 @@ impl MachineMesh {
             MeshFrame::Control(other) | MeshFrame::HeaderMeta(other) => {
                 unreachable!("{other:?} travels on the other stream")
             }
+            MeshFrame::Hints { block_id, frame } => PeerInput::RecvHints(RecvHints {
+                block_id,
+                piece: frame.piece(),
+                // The frame header, the block id and the piece's index.
+                bytes: frame.wire()[FRAME_HEADER_BYTES + 34..].to_vec(),
+            }),
             MeshFrame::Part { block_id, part } => {
                 let index = part.index();
                 let payload = encode_part_frame(block_id, &part).payload;

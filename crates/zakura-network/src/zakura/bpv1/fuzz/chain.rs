@@ -159,6 +159,7 @@ pub(crate) fn compact_meta() -> crate::zakura::bpv1::Bpv1Message {
     );
     let fields = CommitmentFields {
         compact: compact.clone(),
+        manifest: None,
         chain_id: regtest_nu7().genesis_hash().0,
         profile_id: W2_PROFILE_ID,
         coding: encoded.coding,

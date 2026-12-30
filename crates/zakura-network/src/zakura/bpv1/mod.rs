@@ -27,10 +27,11 @@ pub mod peer;
 pub mod ports;
 pub mod profile;
 pub mod proposer;
-mod relay;
 mod pull_trace;
+mod relay;
 mod route;
 pub mod service;
+mod split;
 pub mod stripe_gate;
 pub mod tree;
 pub mod unknown_parent;
@@ -58,6 +59,8 @@ mod ports_tests;
 mod reconnect_tests;
 #[cfg(test)]
 mod service_tests;
+#[cfg(test)]
+mod split_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -92,8 +95,9 @@ pub use paths::{
 pub use peer::{replay_bpv1_peer_bytes, PeerReplaySummary};
 pub use peer::{
     BitSet, BlockAdmitted, DropReason, PartAuth, PartToken, PeerConfig, PeerEvent, PeerInput,
-    PeerOutput, PeerState, PeerStep, PullGranted, RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd,
-    Retire, Seed, Seeds, ServeDone, ServePartQueued, LIVENESS_COOLDOWN, PULL_WINDOW, SLOW_X,
+    PeerOutput, PeerState, PeerStep, PullGranted, RecvHave, RecvHints, RecvPartPrefix, RecvWant,
+    RecvWantEnd, Retire, Seed, Seeds, ServeDone, ServePartQueued, LIVENESS_COOLDOWN, PULL_WINDOW,
+    SLOW_X,
 };
 pub use ports::{
     classify_body_verification_class, BlockFallbackPort, BlockStreamHandle, BlockVerifierPort,

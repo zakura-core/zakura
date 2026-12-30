@@ -122,7 +122,8 @@ impl StreamConformance for Bpv1Conformance {
             | Bpv1Message::StripeDone { block_id, .. }
             | Bpv1Message::BlockDone { block_id }
             | Bpv1Message::NoPush { block_id } => exchange_of_block(block_id),
-            Bpv1Message::HeaderMeta { .. } => 0,
+            Bpv1Message::CompactHints { block_id, .. } => exchange_of_block(block_id),
+            Bpv1Message::HeaderMeta { .. } | Bpv1Message::HeaderAnnounce { .. } => 0,
         }
     }
 

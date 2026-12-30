@@ -61,6 +61,9 @@ pub fn peer_input_name(input: &PeerInput) -> &'static str {
     match input {
         PeerInput::BlockAdmitted(_) => "peer-in:BlockAdmitted",
         PeerInput::RecvHeaderMeta { .. } => "peer-in:RecvHeaderMeta",
+        PeerInput::HintsReady { .. } => "peer-in:HintsReady",
+        PeerInput::RecvHints(_) => "peer-in:RecvHints",
+        PeerInput::HintsFailed { .. } => "peer-in:HintsFailed",
         PeerInput::RecvPartPrefix(_) => "peer-in:RecvPartPrefix",
         PeerInput::PartVerified { .. } => "peer-in:PartVerified",
         PeerInput::PartFailed { .. } => "peer-in:PartFailed",
@@ -92,7 +95,7 @@ pub fn peer_input_name(input: &PeerInput) -> &'static str {
     }
 }
 
-/// Every name [`peer_input_name`] returns.
+/// Every name [`peer_input_name`] returns without split announcements.
 pub const PEER_INPUTS: [&str; 29] = [
     "peer-in:BlockAdmitted",
     "peer-in:RecvHeaderMeta",
@@ -130,6 +133,9 @@ pub fn peer_output_name(output: &PeerOutput) -> &'static str {
     match output {
         PeerOutput::SendControl(_) => "peer-out:SendControl",
         PeerOutput::SendHeaderMeta(_) => "peer-out:SendHeaderMeta",
+        PeerOutput::SendHints { .. } => "peer-out:SendHints",
+        PeerOutput::CancelQueuedHints { .. } => "peer-out:CancelQueuedHints",
+        PeerOutput::VerifyHints(_) => "peer-out:VerifyHints",
         PeerOutput::SendHave { .. } => "peer-out:SendHave",
         PeerOutput::PushPart { .. } => "peer-out:PushPart",
         PeerOutput::SendSeedPart { .. } => "peer-out:SendSeedPart",
@@ -173,6 +179,7 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
         BlockInput::PeerAnnounced { .. } => "block-in:PeerAnnounced",
         BlockInput::PlanPulls { .. } => "block-in:PlanPulls",
         BlockInput::ReleaseClaims { .. } => "block-in:ReleaseClaims",
+        BlockInput::HintsVerified { .. } => "block-in:HintsVerified",
         BlockInput::PoolBodyFound { .. } => "block-in:PoolBodyFound",
         BlockInput::CompactDone { .. } => "block-in:CompactDone",
         BlockInput::InsertPart { .. } => "block-in:InsertPart",
@@ -186,7 +193,7 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
     }
 }
 
-/// Every name [`block_input_name`] returns.
+/// Every name [`block_input_name`] returns without split announcements.
 pub const BLOCK_INPUTS: [&str; 26] = [
     "block-in:TipHeight",
     "block-in:ParentAdmitted",
@@ -234,6 +241,7 @@ pub fn block_output_name(output: &BlockOutput) -> &'static str {
         BlockOutput::NotifyStripeDone { .. } => "block-out:NotifyStripeDone",
         BlockOutput::NotifyBlockDone { .. } => "block-out:NotifyBlockDone",
         BlockOutput::NotifyNoPush { .. } => "block-out:NotifyNoPush",
+        BlockOutput::HintsReady { .. } => "block-out:HintsReady",
         BlockOutput::StartCompact { .. } => "block-out:StartCompact",
         BlockOutput::VerifyPoolBody { .. } => "block-out:VerifyPoolBody",
         BlockOutput::StartStripeJob { .. } => "block-out:StartStripeJob",

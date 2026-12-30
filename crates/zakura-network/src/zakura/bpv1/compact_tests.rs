@@ -21,7 +21,7 @@ use super::{
 };
 use crate::zakura::wire_codec::{decode_frame, encode_frame};
 
-fn prepare(profile: Profile, txs: &[UnminedTx]) -> (EncodedBody, Compact) {
+pub(super) fn prepare(profile: Profile, txs: &[UnminedTx]) -> (EncodedBody, Compact) {
     let mut bytes = Vec::new();
     let mut lengths = Vec::new();
     let mut ids = Vec::new();
@@ -611,16 +611,28 @@ fn compact_comparisons() {
 /// Eight nodes on 40 ms round trips. The first proposes one 2 MB block of 64
 /// equal transactions. Receiver `node` has each transaction that
 /// `pooled(node, transaction)` says, and rebuilds its parts in 20 ms.
-struct PoolMesh {
-    mesh: super::test_support::MachineMesh,
+pub(super) struct PoolMesh {
+    pub(super) mesh: super::test_support::MachineMesh,
     start: Instant,
     id: block::Hash,
 }
 
 impl PoolMesh {
     fn run(pooled: impl Fn(usize, usize) -> bool) -> Self {
+        Self::run_split(0, Duration::from_millis(20), pooled)
+    }
+
+    /// [`Self::run`] with `entries` hints in each piece of a split
+    /// announcement, or 0 for none, and a control stream that takes
+    /// `ctrl_delay` one way.
+    pub(super) fn run_split(
+        entries: u16,
+        ctrl_delay: Duration,
+        pooled: impl Fn(usize, usize) -> bool,
+    ) -> Self {
         use super::{
             paths::PathEstimate,
+            split::Manifest,
             test_support::{LinkProfile, MachineMesh},
         };
         let txs: Vec<_> = (0..64)
@@ -629,7 +641,8 @@ impl PoolMesh {
         let (encoded, compact) = prepare(Profile::W2, &txs);
         let mut mesh = MachineMesh::new(8, BlockConfig::for_profile(Profile::W2));
         mesh.rebuild_takes = Duration::from_millis(20);
-        let link = LinkProfile::new(Duration::from_millis(20), 12_500_000);
+        let mut link = LinkProfile::new(Duration::from_millis(20), 12_500_000);
+        link.ctrl_delay = ctrl_delay;
         let estimate = Some(PathEstimate {
             loss_ppm: None,
             min_rtt: Some(Duration::from_millis(40)),
@@ -638,7 +651,10 @@ impl PoolMesh {
         });
         for a in 0..8 {
             for b in a + 1..8 {
-                let config = PeerConfig::for_profile(Profile::W2);
+                let config = PeerConfig {
+                    split: entries > 0,
+                    ..PeerConfig::for_profile(Profile::W2)
+                };
                 mesh.connect(a, b, link, link, config, estimate, estimate);
             }
             let held = txs.iter().enumerate().filter(|(at, _)| pooled(a, *at));
@@ -646,6 +662,8 @@ impl PoolMesh {
         }
         let id = block::Hash([7; 32]);
         let mut envelope = make_envelope(id, encoded.coding, encoded.part_root, node_id(1));
+        envelope.manifest = Manifest::prepare(&encoded.coding, &compact, entries);
+        assert_eq!(envelope.manifest.is_some(), entries > 0);
         envelope.compact = Some(compact);
         let start = mesh.now;
         mesh.propose(0, envelope, encoded.parts);
@@ -655,7 +673,7 @@ impl PoolMesh {
     }
 
     /// How long after the solve each receiver could verify the block.
-    fn times(&self) -> Vec<Duration> {
+    pub(super) fn times(&self) -> Vec<Duration> {
         let receivers = self.mesh.nodes[1..].iter();
         receivers
             .map(|node| node.verified[&self.id] - self.start)
@@ -663,7 +681,7 @@ impl PoolMesh {
     }
 
     /// How many parts all nodes sent.
-    fn parts(&self) -> usize {
+    pub(super) fn parts(&self) -> usize {
         self.mesh.parts_sent
     }
 }

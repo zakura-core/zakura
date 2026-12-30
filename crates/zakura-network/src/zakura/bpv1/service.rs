@@ -40,17 +40,17 @@ use super::{
     codec::{coding_threads, decode_and_check_stripe, encode_body, CoderPool},
     commitment::{
         check_txid_path, coinbase_paths, commitment_payload, template_paths, verify_commitment,
-        versioned_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
+        versioned_commitment, CoinbasePaths, CommitmentFields, MetaForm, COMMITMENT_PAYLOAD_LEN,
     },
     compact::rebuild_time,
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
     memory::{block_push_bytes, Bpv1Memory, Leased, ASSEMBLED_BLOCK_BYTES},
-    overlap::overlap,
+    overlap::{overlap, Overlap},
     paths::{self, Arrival, PathEstimate},
     peer::{
-        stall_timeout, DropReason, PartAuth, PartToken, PeerEvent, PeerInput, PeerOutput,
-        PeerState, PeerStep, RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds,
-        ServeDone, ServePartQueued, PULL_WINDOW,
+        stall_timeout, DropReason, PartAuth, PartToken, PeerConfig, PeerEvent, PeerInput,
+        PeerOutput, PeerState, PeerStep, RecvHave, RecvHints, RecvPartPrefix, RecvWant,
+        RecvWantEnd, Seed, Seeds, ServeDone, ServePartQueued, PULL_WINDOW,
     },
     ports::{
         BlockFallbackPort, BlockStreamHandle, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort,
@@ -65,6 +65,7 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
         route_peer_output, BlockRoute, Broadcast, PeerRoute,
     },
+    split::{Manifest, PieceFrame},
     stripe_gate::{DecodeOrder, StripeJobGate, VerificationGuard},
     tree::{verify_part_proof, VerifiedPart},
     unknown_parent::{
@@ -73,7 +74,7 @@ use super::{
     },
     wire::{
         message_type, read_part_prefix, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND,
+        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_SPLIT_STREAM_VERSION,
     },
 };
 use crate::zakura::{
@@ -277,6 +278,8 @@ struct LiveSession {
     /// Bytes currently held in the session's data early-record buffer.
     early_data_bytes: Arc<AtomicUsize>,
     snapshot: Arc<Mutex<PullPeerState>>,
+    /// Whether the peer reads split announcements.
+    split: bool,
 }
 
 /// Async completion returned to the BPv1 driver task.
@@ -324,12 +327,14 @@ impl DriverLane {
             // Admission gates every relay hop: parts verify only against an
             // admitted `part_root` (bpv1-1). A block found in the pool goes to
             // the verifier. A compact result installs parts
-            // or frees its job's scratch. A stripe result gates assembly. An
+            // or frees its job's scratch. Verified hints start that job, and
+            // the block takes each piece of them once. A stripe result gates assembly. An
             // assembly and a verdict send `BlockDone` and free the block's
             // slot.
             BlockInput::HeaderAdmitted { .. }
             | BlockInput::UnknownParentChecked { .. }
             | BlockInput::CommitmentChecked { .. }
+            | BlockInput::HintsVerified { .. }
             | BlockInput::PoolBodyFound { .. }
             | BlockInput::CompactDone { .. }
             | BlockInput::StripeJobDone { .. }
@@ -426,6 +431,8 @@ struct SharedNode {
     pool: Option<zakura_node_services::mempool::port::PoolReader>,
     compact_reuse: AtomicBool,
     compact_proposals: AtomicBool,
+    /// The hints in each piece of a split announcement, or 0 for none.
+    split_entries: u16,
     config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
@@ -868,6 +875,14 @@ impl SharedNode {
             .send_input(&self.driver_urgent_tx, input, None);
     }
 
+    /// Whether a template of layout `coding` announces its hints in pieces.
+    /// Every live peer must read them, because no older peer can check the
+    /// commitment that such a template mines.
+    fn proposes_split(&self, coding: &Coding) -> bool {
+        Manifest::can_split(coding, self.split_entries)
+            && self.lock_sessions().values().all(|session| session.split)
+    }
+
     fn collect_peer_states(&self) -> Vec<PullPeerState> {
         let snaps: Vec<Arc<Mutex<PullPeerState>>> = self
             .lock_sessions()
@@ -889,7 +904,7 @@ impl SharedNode {
                 } => {
                     seed_block = (self.seed_pacing.get().is_some()
                         && envelope.proposer_node == self.local_node
-                        && envelope.compact.is_none()
+                        && !envelope.is_compact()
                         && super::proposer::cold_mesh(&envelope.coding)
                         && super::compact::private_switch("WAVE_TREE"))
                     .then_some(envelope.block_id);
@@ -1190,6 +1205,12 @@ impl SharedNode {
                     binding,
                     coding,
                     ..
+                }
+                | Bpv1Message::HeaderAnnounce {
+                    header,
+                    binding,
+                    coding,
+                    ..
                 } = admitted.header_meta.as_ref()
                 {
                     if let Some(handle) = self.verifier.start_stream(
@@ -1202,6 +1223,9 @@ impl SharedNode {
                         lock(&self.streams).insert(admitted.block_id, handle);
                     }
                 }
+            }
+            BlockOutput::HintsReady { block_id, .. } => {
+                self.reached(*block_id, Stage::Hints, None);
             }
             BlockOutput::PublishRetire { block_id, .. } => {
                 if let Some(handle) = lock(&self.streams).remove(block_id) {
@@ -1642,6 +1666,7 @@ pub(super) fn verify_envelope_commitment(
     };
     let fields = CommitmentFields {
         compact: envelope.compact.clone(),
+        manifest: envelope.manifest.clone(),
         chain_id,
         profile_id: W2_PROFILE_ID,
         coding: envelope.coding,
@@ -1704,20 +1729,21 @@ pub(super) fn use_compact_template(coding: &Coding) -> bool {
             && super::compact::private_switch("WAVE_COLD_PLAIN"))
 }
 
-fn template_key(identity: [u8; 32], compact: bool) -> [u8; 32] {
-    if compact {
-        blake3::derive_key("Zakura BPv1 compact template", &identity)
-    } else {
-        identity
+fn template_key(identity: [u8; 32], form: MetaForm) -> [u8; 32] {
+    match form {
+        MetaForm::Plain => identity,
+        MetaForm::Compact => blake3::derive_key("Zakura BPv1 compact template", &identity),
+        MetaForm::Split => blake3::derive_key("Zakura BPv1 split template", &identity),
     }
 }
 
 /// Cover the paths and optional extension until the proposer owns them.
-fn encoding_charge(coding: Coding, compact: bool) -> u64 {
-    let metadata = if compact {
-        super::compact::Compact::size(&coding).unwrap_or_default()
-    } else {
-        0
+fn encoding_charge(coding: Coding, form: MetaForm) -> u64 {
+    let hints = || super::compact::Compact::size(&coding).unwrap_or_default();
+    let metadata = match form {
+        MetaForm::Plain => 0,
+        MetaForm::Compact => hints(),
+        MetaForm::Split => hints().saturating_add(super::split::MAX_MANIFEST_BYTES),
     };
     coding
         .encoded_bytes()
@@ -1882,7 +1908,7 @@ impl Bpv1Handle {
                 let (paths, mut body) =
                     hash_solved_body(block, block_id, tx_count, server_transactions)
                         .ok_or(Bpv1PublishSkip::Serialize)?;
-                body.identity = template_key(body.identity, version == 2);
+                body.identity = template_key(body.identity, MetaForm::from_version(version));
                 (paths, body)
             }
         };
@@ -1963,13 +1989,14 @@ impl Bpv1Handle {
         cb_paths: &CoinbasePaths,
         body: SolvedBody,
     ) -> Result<[u8; 32], Bpv1PublishSkip> {
+        let form = MetaForm::from_version(version);
         let (body_identity, body) = match body.own_bytes {
             Some(own_bytes) => (body.identity, own_bytes),
             None => {
                 let own_bytes =
                     serialize_body_after_coinbase(block).ok_or(Bpv1PublishSkip::Serialize)?;
                 (
-                    template_key(compute_body_identity(tx_count, &own_bytes), version == 2),
+                    template_key(compute_body_identity(tx_count, &own_bytes), form),
                     own_bytes,
                 )
             }
@@ -1993,7 +2020,7 @@ impl Bpv1Handle {
             .profile
             // Widening usize to u64 is lossless on supported targets.
             .derive_coding(body.len() as u64, tx_count)
-            .map_or(0, |coding| encoding_charge(coding, version == 2));
+            .map_or(0, |coding| encoding_charge(coding, form));
         let encode_lease = self
             .node
             .memory
@@ -2003,7 +2030,7 @@ impl Bpv1Handle {
             .map_err(|_| Bpv1PublishSkip::EncodeFailed)?;
         // The coinbase commits to the issued format. A later settings
         // change or preparation timeout must never change a solved template.
-        let compact = if version == 2 {
+        let compact = if form != MetaForm::Plain {
             let mut ids = Vec::new();
             let mut lengths = Vec::new();
             for transaction in block.transactions.iter().skip(1) {
@@ -2020,8 +2047,16 @@ impl Bpv1Handle {
         } else {
             None
         };
+        let manifest = match (form, &compact) {
+            (MetaForm::Split, Some(compact)) => Some(
+                Manifest::prepare(&encoded.coding, compact, self.node.split_entries)
+                    .ok_or(Bpv1PublishSkip::CommitmentMismatch)?,
+            ),
+            _ => None,
+        };
         let paths = TemplatePaths {
             compact,
+            manifest,
             tx_count,
             txid_siblings: cb_paths.txid_siblings.clone(),
             auth_siblings: cb_paths.auth_siblings.clone(),
@@ -2131,14 +2166,22 @@ impl Bpv1Handle {
         // The coinbase is the one transaction outside the body.
         let tx_count = u32::try_from(after_coinbase.len().saturating_add(1)).ok()?;
         let mut body_identity = compute_body_identity(tx_count, body_after_coinbase);
-        let compact = self.node.compact_proposals.load(Ordering::Acquire)
-            && lengths.len() == after_coinbase.len()
-            && self
-                .node
-                .profile
-                .derive_coding(u64::try_from(body_after_coinbase.len()).ok()?, tx_count)
-                .is_ok_and(|coding| use_compact_template(&coding));
-        body_identity = template_key(body_identity, compact);
+        let coding = self
+            .node
+            .profile
+            .derive_coding(u64::try_from(body_after_coinbase.len()).ok()?, tx_count)
+            .ok()
+            .filter(|coding| {
+                self.node.compact_proposals.load(Ordering::Acquire)
+                    && lengths.len() == after_coinbase.len()
+                    && use_compact_template(coding)
+            });
+        let form = match &coding {
+            Some(coding) if self.node.proposes_split(coding) => MetaForm::Split,
+            Some(_) => MetaForm::Compact,
+            None => MetaForm::Plain,
+        };
+        body_identity = template_key(body_identity, form);
         let template_id = TemplateId(self.node.next_template_id.fetch_add(1, Ordering::AcqRel));
 
         // Lock this call's results before the proposer step, so a template
@@ -2193,7 +2236,7 @@ impl Bpv1Handle {
                         .profile
                         // Widening usize to u64 is lossless on supported targets.
                         .derive_coding(body_after_coinbase.len() as u64, tx_count)
-                        .map_or(0, |coding| encoding_charge(coding, compact));
+                        .map_or(0, |coding| encoding_charge(coding, form));
                     let encode_lease = self.node.memory.lease(encoding_bytes);
                     let encoded = encode_lease.as_ref().and_then(|_| {
                         encode_body(&self.node.profile, body_after_coinbase, tx_count).ok()
@@ -2203,7 +2246,8 @@ impl Bpv1Handle {
                             // A large body has thousands of leaves, so the
                             // paths build before the proposer lock.
                             let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
-                            let compact = compact
+                            let mut manifest = None;
+                            let compact = (form != MetaForm::Plain)
                                 .then(|| {
                                     let start = Instant::now();
                                     let result = super::compact::Compact::prepare(
@@ -2211,6 +2255,15 @@ impl Bpv1Handle {
                                         after_coinbase,
                                         lengths,
                                     );
+                                    if form == MetaForm::Split {
+                                        manifest = result.as_ref().and_then(|compact| {
+                                            Manifest::prepare(
+                                                &encoded.coding,
+                                                compact,
+                                                self.node.split_entries,
+                                            )
+                                        });
+                                    }
                                     let elapsed = start.elapsed();
                                     tracing::info!(
                                         tx_count,
@@ -2228,6 +2281,7 @@ impl Bpv1Handle {
                                 encoded,
                                 paths: TemplatePaths {
                                     compact,
+                                    manifest,
                                     tx_count,
                                     txid_siblings,
                                     auth_siblings,
@@ -2350,6 +2404,8 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
 /// Zakura v2 [`Service`] implementing BPv1 block propagation.
 pub struct Bpv1Service {
     node: Arc<SharedNode>,
+    /// The layouts this node offers.
+    streams: Vec<Stream>,
 }
 
 impl fmt::Debug for Bpv1Service {
@@ -2401,6 +2457,15 @@ impl Bpv1Service {
     /// node-wide BPv1 driver task. What the service holds leases from
     /// `memory_pool`'s `Consumer::Propagation`.
     pub fn start(startup: Bpv1Startup, memory_pool: MemoryPool) -> (Arc<Self>, Bpv1Handle) {
+        Self::start_with(startup, memory_pool, overlap())
+    }
+
+    /// [`Self::start`] with the experiment's switches given.
+    pub(super) fn start_with(
+        startup: Bpv1Startup,
+        memory_pool: MemoryPool,
+        overlap: &Overlap,
+    ) -> (Arc<Self>, Bpv1Handle) {
         let Bpv1Startup {
             config,
             have_pacing,
@@ -2422,6 +2487,7 @@ impl Bpv1Service {
             pool: ports.pool,
             compact_reuse: AtomicBool::new(config.compact_reuse),
             compact_proposals: AtomicBool::new(config.compact_proposals),
+            split_entries: overlap.split_entries,
             measure_table: super::compact::private_switch("WAVE_PEER_TIMING"),
             seed_pacing: std::sync::OnceLock::new(),
             lean_parts: !cfg!(zakura_sim) && super::compact::private_switch("WAVE_LEAN_PARTS"),
@@ -2457,7 +2523,7 @@ impl Bpv1Service {
             uploads: UploadCounts::default(),
             streams: Mutex::new(HashMap::new()),
             table_metrics: TableMetrics::new(),
-            stages: (overlap().traced > 0).then(Default::default),
+            stages: (overlap.traced > 0).then(Default::default),
         });
 
         let driver_node = Arc::clone(&node);
@@ -2476,7 +2542,8 @@ impl Bpv1Service {
         let handle = Bpv1Handle {
             node: Arc::clone(&node),
         };
-        (Arc::new(Self { node }), handle)
+        let streams = overlap.streams();
+        (Arc::new(Self { node, streams }), handle)
     }
 }
 
@@ -2491,7 +2558,7 @@ impl Service for Bpv1Service {
     }
 
     fn streams(&self) -> &[Stream] {
-        super::overlap::streams()
+        &self.streams
     }
 
     fn session_policy(&self) -> SessionPolicy {
@@ -2526,9 +2593,12 @@ impl Service for Bpv1Service {
         let Some(peer_node) = peer.id.node_id() else {
             return;
         };
-        let Some((ctrl_recv, ctrl_send)) = peer.take_stream(BPV1_CONTROL_KIND) else {
+        let Some((_, version, ctrl_recv, ctrl_send)) =
+            peer.take_versioned_stream_with_session_id(BPV1_CONTROL_KIND)
+        else {
             return;
         };
+        let split = version == BPV1_SPLIT_STREAM_VERSION;
         let Some((data_recv, data_send)) = peer.take_stream(BPV1_DATA_KIND) else {
             return;
         };
@@ -2568,6 +2638,7 @@ impl Service for Bpv1Service {
                 load: peer.load().cloned(),
                 early_data_bytes: early_data_bytes.clone(),
                 snapshot: snapshot.clone(),
+                split,
             };
             if let Some(prev) = sessions.insert(peer_node, live) {
                 prev.cancel.cancel();
@@ -2597,6 +2668,7 @@ impl Service for Bpv1Service {
                 inputs_rx,
                 snapshot,
                 early_data_bytes,
+                split,
                 session_cancel,
                 peer_cancel,
             ),
@@ -3460,7 +3532,44 @@ impl Session {
                     tracing::debug!(target: "bpv1_stage", %block_id, ?peer,
                         session_gen = self.state.session_gen(), "header_meta_send_started");
                 }
-                self.data.push_header_meta(msg);
+                // The announcement overtakes every queued part, and stays
+                // behind the control messages already queued.
+                if matches!(*msg, Bpv1Message::HeaderAnnounce { .. }) {
+                    self.ctrl.push(msg);
+                } else {
+                    self.data.push_header_meta(msg);
+                }
+            }
+            PeerOutput::SendHints { block_id, frame } => self.data.push_hints(block_id, frame),
+            PeerOutput::CancelQueuedHints { block_id, piece } => {
+                self.data.queue.cancel_hints(block_id, piece);
+            }
+            PeerOutput::VerifyHints(hints) => {
+                let RecvHints {
+                    block_id,
+                    piece,
+                    bytes,
+                } = hints;
+                // The table lock covers only the lookup, not the hash. A
+                // `None` piece came from another peer first.
+                let wanted = node.lock_table().wants_hints(&block_id, piece);
+                if let Some(manifest) = wanted {
+                    if !manifest.accepts(piece, &bytes) {
+                        let now = Instant::now();
+                        let step = self.state.step(now, PeerInput::HintsFailed { block_id });
+                        self.observe(now, &step);
+                        if let Some(cause) = self.state.close_cause() {
+                            record_close_metric(cause);
+                        }
+                        return false;
+                    }
+                    node.drive(BlockInput::HintsVerified {
+                        block_id,
+                        piece,
+                        bytes,
+                        peer_states: node.collect_peer_states(),
+                    });
+                }
             }
             PeerOutput::SendHave {
                 block_id,
@@ -3717,6 +3826,10 @@ impl Session {
                     return false;
                 }
             }
+            Written::Hints(block_id, piece) => {
+                tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
+                    piece, session_gen = conn_id, "compact_hints_written");
+            }
             Written::HeaderMeta(block_id) => {
                 if let Some(block_id) = block_id {
                     tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
@@ -3790,6 +3903,8 @@ pub(super) enum Written {
     },
     /// The block a `HeaderMeta` names, when stage tracing is on.
     HeaderMeta(Option<block::Hash>),
+    /// A metadata piece.
+    Hints(block::Hash, usize),
 }
 
 impl Written {
@@ -3798,6 +3913,7 @@ impl Written {
             DataQueueItem::HeaderMeta(message) => {
                 Written::HeaderMeta(header_meta_trace_id(&message))
             }
+            DataQueueItem::Hints { block_id, frame } => Written::Hints(block_id, frame.piece()),
             DataQueueItem::Part {
                 block_id,
                 stripe,
@@ -4037,7 +4153,7 @@ fn finish_part_proof(
 /// The block a `HeaderMeta` names, when stage tracing is on.
 fn header_meta_trace_id(msg: &Bpv1Message) -> Option<block::Hash> {
     match msg {
-        Bpv1Message::HeaderMeta { header, .. } if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) => {
+        Bpv1Message::HeaderMeta { header, .. } | Bpv1Message::HeaderAnnounce { header, .. } if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) => {
             parse_header(header).map(|parsed| parsed.hash())
         }
         _ => None,
@@ -4092,6 +4208,12 @@ impl DataWriter {
     fn trace_selected(&self, item: &DataQueueItem) {
         let (kind, block_id, index) = match item {
             DataQueueItem::HeaderMeta(meta) => ("header_meta", header_meta_trace_id(meta), None),
+            DataQueueItem::Hints { block_id, frame } => (
+                "compact_hints",
+                Some(*block_id),
+                // `MAX_PIECES` bounds the index.
+                Some(frame.piece() as u32),
+            ),
             DataQueueItem::Part { block_id, part, .. }
             | DataQueueItem::FlaggedPart { block_id, part, .. } => {
                 ("part", Some(*block_id), Some(part.index()))
@@ -4142,6 +4264,13 @@ impl DataWriter {
     /// behind the frames already handed to the transport.
     pub(super) fn push_header_meta(&mut self, message: Box<Bpv1Message>) {
         self.queue.push_header_meta(message);
+        self.start();
+    }
+
+    /// Queues a metadata piece ahead of every queued part and starts writing
+    /// if idle.
+    fn push_hints(&mut self, block_id: block::Hash, frame: PieceFrame) {
+        self.queue.push_hints(block_id, frame);
         self.start();
     }
 
@@ -4208,8 +4337,18 @@ impl DataWriter {
 /// Decodes one control-stream frame into its machine input, or the close row
 /// it violates (`bpv1-61`).
 pub(super) fn control_input(frame: &Frame) -> Result<PeerInput, Bpv1CloseRow> {
-    let msg = decode_frame::<Bpv1Message>(frame).map_err(|_| Bpv1CloseRow::Row2Decode)?;
+    let msg = decode_frame::<Bpv1Message>(frame).map_err(|error| match error {
+        WireError::OutOfRange("compact extent") => Bpv1CloseRow::Row4BadMetaOrCommitment,
+        _ => Bpv1CloseRow::Row2Decode,
+    })?;
     Ok(match msg {
+        Bpv1Message::HeaderAnnounce { ref header, .. } => {
+            let block_id = parse_header(header).ok_or(Bpv1CloseRow::Row2Decode)?.hash();
+            PeerInput::RecvHeaderMeta {
+                block_id,
+                message: Box::new(msg),
+            }
+        }
         Bpv1Message::Want {
             want_id,
             block_id,
@@ -4244,7 +4383,10 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                 payload: frame.payload,
             })
         }
-        message_type::HEADER_META | message_type::HAVE | message_type::WANT_END => {
+        message_type::HEADER_META
+        | message_type::HAVE
+        | message_type::WANT_END
+        | message_type::COMPACT_HINTS => {
             match decode_frame::<Bpv1Message>(&frame) {
                 Ok(msg @ Bpv1Message::HeaderMeta { .. }) => {
                     let Bpv1Message::HeaderMeta { ref header, .. } = msg else {
@@ -4256,6 +4398,15 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                         message: Box::new(msg),
                     }
                 }
+                Ok(Bpv1Message::CompactHints {
+                    block_id,
+                    piece,
+                    bytes,
+                }) => PeerInput::RecvHints(RecvHints {
+                    block_id,
+                    piece: usize::from(piece),
+                    bytes,
+                }),
                 Ok(Bpv1Message::Have {
                     block_id,
                     flags,
@@ -4304,10 +4455,14 @@ async fn run_peer_routine(
     mut inputs: mpsc::UnboundedReceiver<PeerInput>,
     snapshot: Arc<Mutex<PullPeerState>>,
     early_data_bytes: Arc<AtomicUsize>,
+    split: bool,
     session_cancel: CancellationToken,
     peer_cancel: CancellationToken,
 ) {
-    let peer_cfg = node.config.peer_config(node.profile);
+    let peer_cfg = PeerConfig {
+        split,
+        ..node.config.peer_config(node.profile)
+    };
     let (verify_tx, mut verify_rx) = mpsc::unbounded_channel::<(PartToken, Option<VerifiedPart>)>();
     let mut session = Session {
         snapshot,
@@ -4397,6 +4552,12 @@ async fn run_peer_routine(
                 frame = ctrl_recv.recv() => {
                     let Some(frame) = frame else { break };
                     match control_input(&frame) {
+                        Ok(input @ PeerInput::RecvHeaderMeta { block_id, .. }) => {
+                            tracing::debug!(target: "bpv1_stage", %block_id, peer = ?peer_node,
+                                session_gen, "header_meta_read");
+                            node.reached(block_id, Stage::Metadata, Some(peer_node));
+                            input
+                        }
                         Ok(PeerInput::RecvWant(want)) => {
                             tracing::debug!(target: "bpv1_stage", block_id = %want.block_id,
                                 peer = ?peer_node, want_id = want.want_id, stripe = want.stripe,
@@ -4571,27 +4732,45 @@ pub(super) fn decode_meta_envelope(
     block_id: block::Hash,
     message: Bpv1Message,
 ) -> Option<Box<MetaEnvelope>> {
-    let Bpv1Message::HeaderMeta {
-        header,
-        binding,
-        coding,
-        part_root,
-        proposer_node,
-        compact,
-    } = message
-    else {
-        return None;
+    let envelope = match message {
+        Bpv1Message::HeaderMeta {
+            header,
+            binding,
+            coding,
+            part_root,
+            proposer_node,
+            compact,
+        } => MetaEnvelope {
+            compact,
+            manifest: None,
+            block_id,
+            header_bytes: header,
+            binding,
+            coding,
+            part_root,
+            proposer_node,
+        },
+        Bpv1Message::HeaderAnnounce {
+            header,
+            binding,
+            coding,
+            part_root,
+            proposer_node,
+            manifest,
+        } => MetaEnvelope {
+            compact: None,
+            manifest: Some(manifest),
+            block_id,
+            header_bytes: header,
+            binding,
+            coding,
+            part_root,
+            proposer_node,
+        },
+        _ => return None,
     };
-    parse_header(&header)?;
-    Some(Box::new(MetaEnvelope {
-        compact,
-        block_id,
-        header_bytes: header,
-        binding,
-        coding,
-        part_root,
-        proposer_node,
-    }))
+    parse_header(&envelope.header_bytes)?;
+    Some(Box::new(envelope))
 }
 
 // ============================================================================
@@ -5905,6 +6084,7 @@ mod tests {
                     can_pull: true,
                     window_remaining: PULL_WINDOW,
                 })),
+                split: false,
             },
         );
         drop(guard);
@@ -6045,6 +6225,7 @@ mod tests {
                         can_pull: true,
                         window_remaining: PULL_WINDOW,
                     })),
+                    split: false,
                 },
             );
             receivers.insert(peer, rx);

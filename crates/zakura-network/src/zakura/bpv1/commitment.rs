@@ -8,6 +8,8 @@
 //!                      || proposer_node)
 //! C2     = T("commit-v2", chain_id || u16(profile) || coding || part_root
 //!                         || proposer_node || compact)
+//! C3     = T("commit-v3", chain_id || u16(profile) || coding || part_root
+//!                         || proposer_node || T("manifest", manifest))
 //! ```
 //!
 //! Verification checks (in order, after headerchain admits the header):
@@ -62,6 +64,8 @@ pub struct CommitmentFields {
     pub chain_id: [u8; 32],
     /// Exact extension committed by format 02.
     pub compact: Option<super::compact::Compact>,
+    /// The pieces committed by format 03, which then leaves `compact` out.
+    pub manifest: Option<super::split::Manifest>,
     /// Negotiated profile identifier (W2: `2`).
     pub profile_id: u16,
     /// Block body coding tuple.
@@ -86,7 +90,50 @@ pub struct CoinbaseBinding {
     pub light_client_root: [u8; 32],
 }
 
-/// Computes the ordinary or compact commitment for the selected format.
+/// What a template's coinbase commits to besides the coded body. Each form is
+/// one commitment format, and no form's bytes are valid in another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MetaForm {
+    /// Format 01: nothing more.
+    Plain,
+    /// Format 02: the whole compact extension.
+    Compact,
+    /// Format 03: a manifest of the compact extension's pieces.
+    Split,
+}
+
+impl MetaForm {
+    pub(super) fn of(
+        compact: Option<&super::compact::Compact>,
+        manifest: Option<&super::split::Manifest>,
+    ) -> Self {
+        match (manifest, compact) {
+            (Some(_), _) => Self::Split,
+            (None, Some(_)) => Self::Compact,
+            (None, None) => Self::Plain,
+        }
+    }
+
+    /// The commitment output's format byte.
+    pub(super) fn version(self) -> u8 {
+        match self {
+            Self::Plain => 1,
+            Self::Compact => 2,
+            Self::Split => 3,
+        }
+    }
+
+    /// The form of a recognized format byte.
+    pub(super) fn from_version(version: u8) -> Self {
+        match version {
+            3 => Self::Split,
+            2 => Self::Compact,
+            _ => Self::Plain,
+        }
+    }
+}
+
+/// Computes the ordinary, compact or split commitment for the selected format.
 ///
 /// `C` names no peer: the proposer picks its seed recipients at solve time
 /// (decision-19).
@@ -95,9 +142,12 @@ pub fn commit_hash(fields: &CommitmentFields) -> [u8; 32] {
     let coding_bytes = fields.coding.to_bytes();
 
     static COMMIT_V2: Bpv1Hash = Bpv1Hash::new("commit-v2");
-    let (domain, extension): (_, &[u8]) = match &fields.compact {
-        Some(data) => (&COMMIT_V2, &data.0),
-        None => (&COMMIT, &[]),
+    static COMMIT_V3: Bpv1Hash = Bpv1Hash::new("commit-v3");
+    let manifest = fields.manifest.as_ref().map(|manifest| manifest.digest());
+    let (domain, extension): (_, &[u8]) = match (&manifest, &fields.compact) {
+        (Some(digest), _) => (&COMMIT_V3, digest),
+        (None, Some(data)) => (&COMMIT_V2, &data.0),
+        (None, None) => (&COMMIT, &[]),
     };
     domain.hash(&[
         &fields.chain_id,
@@ -161,7 +211,7 @@ pub fn verify_commitment(
 
     // check-4: exactly one recognized commitment output (bpv1-70).
     let (version, found_c) = versioned_commitment(&coinbase)?;
-    if version != 1 + u8::from(fields.compact.is_some()) {
+    if version != MetaForm::of(fields.compact.as_ref(), fields.manifest.as_ref()).version() {
         return Err(CommitmentError::CommitmentHashMismatch);
     }
 
@@ -171,7 +221,12 @@ pub fn verify_commitment(
         return Err(CommitmentError::CommitmentHashMismatch);
     }
 
-    if let Some(data) = &fields.compact {
+    if let Some(manifest) = &fields.manifest {
+        // The hints follow, and each one verifies against the manifest.
+        if !manifest.fits(&fields.coding) {
+            return Err(CommitmentError::InvalidCompact);
+        }
+    } else if let Some(data) = &fields.compact {
         if data
             .tree(&fields.coding)
             .is_none_or(|tree| tree.root() != fields.part_root)
@@ -285,7 +340,7 @@ pub fn check_block_commitments(
 /// Returns `C` from the coinbase's only recognized commitment output (check-4,
 /// bpv1-70).
 ///
-/// Readers ignore outputs outside formats 01 and 02. With no
+/// Readers ignore outputs outside formats 01 to 03. With no
 /// commitment, or with two or more, the coinbase has no binding.
 pub fn extract_single_commitment(coinbase: &Transaction) -> Result<[u8; 32], CommitmentError> {
     versioned_commitment(coinbase).map(|(_, hash)| hash)
@@ -313,7 +368,7 @@ fn commitment_from_output(output: &Output) -> Option<(u8, [u8; 32])> {
     if !output.value.is_zero() {
         return None;
     }
-    let [version @ (1 | 2), hash @ ..] = output
+    let [version @ 1..=3, hash @ ..] = output
         .lock_script
         .as_raw_bytes()
         .strip_prefix(&COMMITMENT_SCRIPT_PREFIX[..4])?

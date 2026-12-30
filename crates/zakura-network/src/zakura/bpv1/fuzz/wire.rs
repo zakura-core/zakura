@@ -202,13 +202,21 @@ pub fn replay_bpv1_wire_bytes(
     // with row 1.
     let control = control_input(&frame);
     let expected_control = match &decoded {
+        Err(WireError::OutOfRange("compact extent")) => Err(Bpv1CloseRow::Row4BadMetaOrCommitment),
         Err(_) => Err(Bpv1CloseRow::Row2Decode),
         Ok(
             Bpv1Message::HeaderMeta { .. }
             | Bpv1Message::Part { .. }
             | Bpv1Message::Have { .. }
+            | Bpv1Message::CompactHints { .. }
             | Bpv1Message::WantEnd { .. },
         ) => Err(Bpv1CloseRow::Row1FrameHeader),
+        Ok(message @ Bpv1Message::HeaderAnnounce { .. }) => {
+            match decode_meta_envelope(zakura_chain::block::Hash([0; 32]), message.clone()) {
+                Some(_) => Ok(()),
+                None => Err(Bpv1CloseRow::Row2Decode),
+            }
+        }
         Ok(_) => Ok(()),
     };
     assert_eq!(
@@ -244,7 +252,10 @@ pub fn replay_bpv1_wire_bytes(
             }
             check_part(&frame, &encoded, block_id, reached);
         }
-        message_type::HEADER_META | message_type::HAVE | message_type::WANT_END => {
+        message_type::HEADER_META
+        | message_type::HAVE
+        | message_type::WANT_END
+        | message_type::COMPACT_HINTS => {
             // A `HeaderMeta` whose header does not parse closes with row 2.
             let expected = match &decoded {
                 Ok(message @ Bpv1Message::HeaderMeta { .. }) => {

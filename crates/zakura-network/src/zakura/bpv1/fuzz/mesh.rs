@@ -560,7 +560,9 @@ impl Mesh {
                 self.assert_meta_crossed(node, peer, block_id);
             }
             DataQueueItem::WantEnd { .. } => self.step_peer(node, peer, PeerInput::WantEndWritten),
-            DataQueueItem::Have { block_id, .. } => self.assert_meta_crossed(node, peer, block_id),
+            DataQueueItem::Have { block_id, .. } | DataQueueItem::Hints { block_id, .. } => {
+                self.assert_meta_crossed(node, peer, block_id)
+            }
         }
     }
 

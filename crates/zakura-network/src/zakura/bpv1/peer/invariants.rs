@@ -54,11 +54,14 @@ impl PeerState {
             "{PEER_REPLAY}: bpv1-21 the dropped-metadata allowance exceeded {cap}"
         );
         // bpv1-14: the early record holds only traffic behind the peer's
-        // `HeaderMeta` while local admission runs.
+        // `HeaderMeta` while local admission runs. A split session's
+        // announcement uses the control stream, so its data can come first.
         assert!(
-            self.early_data
-                .iter()
-                .all(|e| self.meta_received_pending.contains_key(&e.kind.block_id())),
+            self.config.split
+                || self
+                    .early_data
+                    .iter()
+                    .all(|e| self.meta_received_pending.contains_key(&e.kind.block_id())),
             "{PEER_REPLAY}: bpv1-14 the early record holds traffic with no pending HeaderMeta"
         );
         assert!(

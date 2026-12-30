@@ -23,7 +23,7 @@ use super::{
     codec::EncodedBody,
     commitment::{
         check_block_commitments, commit_hash, commitment_script, decode_coinbase,
-        versioned_commitment, CoinbaseBinding, CommitmentFields, COMMITMENT_SCRIPT_LEN,
+        versioned_commitment, CoinbaseBinding, CommitmentFields, MetaForm, COMMITMENT_SCRIPT_LEN,
     },
     compact::rebuild_time,
     config::HolderPolicy,
@@ -103,6 +103,9 @@ pub struct TemplatePaths {
     pub tx_count: u32,
     /// Lookup hints from this exact encoding.
     pub compact: Option<super::compact::Compact>,
+    /// Commits to the hints in pieces. Its templates announce themselves
+    /// without the hints.
+    pub manifest: Option<super::split::Manifest>,
     /// Index-0 txid Merkle siblings.
     pub txid_siblings: Vec<[u8; 32]>,
     /// Index-0 ZIP 244 auth-data Merkle siblings.
@@ -256,6 +259,8 @@ pub enum Bpv1PublishSkip {
     EncodeFailed,
     /// The coinbase is not a form BPv1 receivers accept, such as v5.
     CoinbaseDecode,
+    /// The coinbase is longer than a `HeaderAnnounce` carries.
+    CoinbaseTooLong,
     /// The header did not parse.
     HeaderDecode,
     /// No prepared commitment matches both the coinbase's `C` and the
@@ -273,6 +278,7 @@ impl Bpv1PublishSkip {
             Self::NotPrepared => "not_prepared",
             Self::EncodeFailed => "encode_failed",
             Self::CoinbaseDecode => "coinbase_decode",
+            Self::CoinbaseTooLong => "coinbase_too_long",
             Self::HeaderDecode => "header_decode",
             Self::CommitmentMismatch => "commitment_mismatch",
         }
@@ -449,6 +455,13 @@ impl ProposerState {
                             .as_ref()
                             .map_or(0, |data| data.0.len() as u64),
                     )
+                    .saturating_add(
+                        entry
+                            .paths
+                            .manifest
+                            .as_ref()
+                            .map_or(0, |manifest| manifest.encoded_len() as u64),
+                    )
             })
             .fold(0, u64::saturating_add)
     }
@@ -482,9 +495,7 @@ impl ProposerState {
         encoded: EncodedBody,
         paths: TemplatePaths,
     ) -> bool {
-        if self.hash_with_compact(encoded.coding, encoded.part_root, paths.compact.clone())
-            != commitment_hash
-        {
+        if self.hash_with_metadata(encoded.coding, encoded.part_root, &paths) != commitment_hash {
             return false;
         }
         let mut commitments: Vec<PreparedCommitment> = self
@@ -641,6 +652,12 @@ impl ProposerState {
                     return skip(step, Bpv1PublishSkip::CommitmentMismatch);
                 };
 
+                if entry.paths.manifest.is_some()
+                    && coinbase_bytes.len() > super::wire::MAX_ANNOUNCE_COINBASE_BYTES
+                {
+                    return skip(step, Bpv1PublishSkip::CoinbaseTooLong);
+                }
+
                 let coding = entry.encoded.coding;
                 let part_root = entry.encoded.part_root;
                 let parts = entry.encoded.parts.clone();
@@ -659,6 +676,7 @@ impl ProposerState {
                     part_root,
                     proposer_node: self.config.local_node,
                     compact: entry.paths.compact.clone(),
+                    manifest: entry.paths.manifest.clone(),
                 });
 
                 tracing::info!(%block_id, compact = envelope.compact.is_some(), version, "bpv1_proposer_form");
@@ -735,12 +753,7 @@ impl ProposerState {
     fn commit(&mut self, at: usize, waiter: &Waiter, step: &mut ProposerStep) {
         let coding = self.prepared[at].encoded.coding;
         let part_root = self.prepared[at].encoded.part_root;
-        let commitment = self.build_commitment(
-            coding,
-            part_root,
-            waiter,
-            self.prepared[at].paths.compact.clone(),
-        );
+        let commitment = self.build_commitment(coding, part_root, waiter, &self.prepared[at].paths);
         self.prepared[at].remember(&commitment);
         if !self.recent.contains(&commitment) {
             if self.recent.len() == MAX_RECENT_COMMITMENTS {
@@ -781,17 +794,18 @@ impl ProposerState {
     /// It retains nothing, so a solve cannot match it unless a template
     /// registers the body.
     pub fn commitment_hash(&self, coding: Coding, part_root: [u8; 32]) -> [u8; 32] {
-        self.hash_with_compact(coding, part_root, None)
+        self.hash_with_metadata(coding, part_root, &TemplatePaths::default())
     }
 
-    fn hash_with_compact(
+    fn hash_with_metadata(
         &self,
         coding: Coding,
         part_root: [u8; 32],
-        compact: Option<super::compact::Compact>,
+        paths: &TemplatePaths,
     ) -> [u8; 32] {
         commit_hash(&CommitmentFields {
-            compact,
+            compact: paths.compact.clone(),
+            manifest: paths.manifest.clone(),
             chain_id: self.config.chain_id,
             profile_id: W2_PROFILE_ID,
             coding,
@@ -805,13 +819,13 @@ impl ProposerState {
         coding: Coding,
         part_root: [u8; 32],
         waiter: &Waiter,
-        compact: Option<super::compact::Compact>,
+        paths: &TemplatePaths,
     ) -> PreparedCommitment {
         let Waiter {
             light_client_root, ..
         } = *waiter;
-        let version = 1 + u8::from(compact.is_some());
-        let commitment_hash = self.hash_with_compact(coding, part_root, compact);
+        let version = MetaForm::of(paths.compact.as_ref(), paths.manifest.as_ref()).version();
+        let commitment_hash = self.hash_with_metadata(coding, part_root, paths);
         let mut script = commitment_script(commitment_hash);
         script[4] = version;
         PreparedCommitment {

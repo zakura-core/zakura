@@ -59,10 +59,19 @@ fn tag(message: u16, payload: &[u8]) -> Option<FrameTag> {
         Some(u32::from_le_bytes(bytes))
     };
     let (kind, block_id, index) = match message {
-        message_type::HEADER_META => {
+        message_type::HEADER_META | message_type::HEADER_ANNOUNCE => {
             let len = usize::from(u16::from_le_bytes(payload.get(..2)?.try_into().ok()?));
             let header = parse_header(payload.get(2..2 + len)?)?;
-            ("header_meta", header.hash(), None)
+            let kind = match message {
+                message_type::HEADER_META => "header_meta",
+                _ => "header_announce",
+            };
+            (kind, header.hash(), None)
+        }
+        message_type::COMPACT_HINTS => {
+            let piece = payload.get(32..34)?.try_into().ok()?;
+            let piece = u16::from_le_bytes(piece);
+            ("compact_hints", hash(0)?, Some(u32::from(piece)))
         }
         message_type::PART => ("part", hash(0)?, index(32)),
         message_type::HAVE => ("have", hash(0)?, None),
@@ -126,6 +135,8 @@ pub(super) enum Stage {
     Authenticated,
     /// The block table admitted the block.
     Admitted,
+    /// Every piece of a split announcement's hints arrived.
+    Hints,
     /// The pool lookup started.
     LookupStarted,
     /// The pool lookup finished.
@@ -142,12 +153,13 @@ pub(super) enum Stage {
     Verdict,
 }
 
-const STAGES: [(Stage, &str); 12] = [
+const STAGES: [(Stage, &str); 13] = [
     (Stage::Published, "published"),
     (Stage::Metadata, "metadata"),
     (Stage::HeaderChecked, "header_checked"),
     (Stage::Authenticated, "authenticated"),
     (Stage::Admitted, "admitted"),
+    (Stage::Hints, "hints"),
     (Stage::LookupStarted, "lookup_started"),
     (Stage::LookupFinished, "lookup_finished"),
     (Stage::Requested, "requested"),
@@ -286,12 +298,15 @@ mod tests {
         for message in Bpv1Message::samples() {
             let block = match &message {
                 // The samples' headers are not real ones.
-                Bpv1Message::HeaderMeta { .. } | Bpv1Message::WantEnd { .. } => None,
+                Bpv1Message::HeaderMeta { .. }
+                | Bpv1Message::HeaderAnnounce { .. }
+                | Bpv1Message::WantEnd { .. } => None,
                 Bpv1Message::Want { block_id, .. }
                 | Bpv1Message::StripeDone { block_id, .. }
                 | Bpv1Message::BlockDone { block_id }
                 | Bpv1Message::NoPush { block_id }
                 | Bpv1Message::Part { block_id, .. }
+                | Bpv1Message::CompactHints { block_id, .. }
                 | Bpv1Message::Have { block_id, .. } => Some(block_id.to_string()),
             };
             let frame = encode_frame(&message).unwrap();
@@ -309,7 +324,7 @@ mod tests {
             }
             kinds.extend(named.map(|tag| tag.kind));
         }
-        assert_eq!(kinds.len(), 6, "{kinds:?}");
+        assert_eq!(kinds.len(), 7, "{kinds:?}");
         assert!(encoded_tag(&[8, 0, 0]).is_none());
     }
 
@@ -344,7 +359,7 @@ mod tests {
         assert_eq!(seen, "metadata:10000,first_part:4000,last_part:2000");
         assert_eq!(
             missing,
-            "published,header_checked,authenticated,admitted,lookup_started,lookup_finished,requested,body,verdict"
+            "published,header_checked,authenticated,admitted,hints,lookup_started,lookup_finished,requested,body,verdict"
         );
         for byte in 0..40 {
             stages.reached(block::Hash([byte; 32]), Stage::Body, None, t);

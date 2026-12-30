@@ -21,7 +21,7 @@ use zakura_quic::{NodeId, NodeSecretKey};
 use super::{
     commitment::template_paths,
     test_support::{build_v6_coinbase, build_v6_tx, node_id, regtest_nu7},
-    wire::{HAVE_BITMAP_MAX_BYTES, HAVE_FLAG_BITMAP},
+    wire::{message_type, BPV1_SPLIT_STREAMS, HAVE_BITMAP_MAX_BYTES, HAVE_FLAG_BITMAP},
     *,
 };
 use crate::zakura::{
@@ -31,7 +31,7 @@ use crate::zakura::{
         message_suite::{check_layout_carries_family, message_suite, MessageSample, Violation},
         WireError,
     },
-    Frame,
+    Frame, Stream,
 };
 
 /// A coder pool for one stripe check at a time on rayon's global pool.
@@ -106,6 +106,7 @@ fn build_committed_nu7_block_with_outputs(
     let chain_id = network.genesis_hash().0;
     let fields = CommitmentFields {
         compact: None,
+        manifest: None,
         chain_id,
         profile_id: W2_PROFILE_ID,
         coding: encoded.coding,
@@ -548,7 +549,7 @@ fn commitment_rejects_auth_data_mutation_and_coinbase_edge_cases() {
     );
 }
 
-/// bpv1-70 counts exact zero-value commitments across formats 01 and 02.
+/// bpv1-70 counts exact zero-value commitments across formats 01 to 03.
 /// Readers ignore other outputs and reject two commitments.
 #[test]
 fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
@@ -561,8 +562,8 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
 
     // `BP 01` outputs of another version, length, push encoding, or value.
     let script = commitment_script(c);
-    let mut version_03 = script;
-    version_03[4] = 0x03;
+    let mut version_04 = script;
+    version_04[4] = 0x04;
     let mut long = script.to_vec();
     long.push(0x00);
     let short = &script[..script.len() - 1];
@@ -571,7 +572,7 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
     let mut junk = script[..4].to_vec();
     junk.extend_from_slice(&[0xee; 40]);
     let unusual = vec![
-        zero(&version_03),
+        zero(&version_04),
         zero(&long),
         zero(short),
         zero(&pushdata1),
@@ -589,16 +590,18 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
         Err(CommitmentError::MultipleCommitmentOutputs)
     );
 
-    // C08 counts both versions even when the two outputs carry the same hash.
-    let mut version_02 = script;
-    version_02[4] = 2;
-    assert_eq!(
-        verify(vec![zero(&version_02)]),
-        Err(CommitmentError::MultipleCommitmentOutputs)
-    );
+    // C08 counts every version even when the two outputs carry the same hash.
+    for version in [2, 3] {
+        let mut other = script;
+        other[4] = version;
+        assert_eq!(
+            verify(vec![zero(&other)]),
+            Err(CommitmentError::MultipleCommitmentOutputs)
+        );
+    }
 
     // Only unusual outputs: no binding.
-    let only_unusual = build_v6_coinbase(Height(10), &version_03, 0, vec![], &[]);
+    let only_unusual = build_v6_coinbase(Height(10), &version_04, 0, vec![], &[]);
     assert_eq!(
         extract_single_commitment(&only_unusual),
         Err(CommitmentError::MissingCommitmentOutput)
@@ -1171,7 +1174,20 @@ fn holder_rotation_preserves_reply_priority() {
 #[test]
 fn bpv1_layout_passes_frame_suite_and_matches_family() {
     check_frame_filter(&BPV1_STREAMS);
-    check_layout_carries_family::<Bpv1Message>(&BPV1_STREAMS);
+    check_frame_filter(&BPV1_SPLIT_STREAMS);
+    check_layout_carries_family::<Bpv1Message>(&BPV1_SPLIT_STREAMS);
+    // Version 3 carries what version 4 added nothing to.
+    let released = |stream: &Stream| {
+        let mut rows = stream.messages.unwrap().to_vec();
+        rows.retain(|rule| {
+            ![message_type::HEADER_ANNOUNCE, message_type::COMPACT_HINTS]
+                .contains(&rule.message_type)
+        });
+        rows
+    };
+    for (old, new) in BPV1_STREAMS.iter().zip(&BPV1_SPLIT_STREAMS) {
+        assert_eq!(old.messages.unwrap(), released(new));
+    }
 }
 
 /// The control stream outranks the data stream (spec: "The control stream
@@ -1302,6 +1318,45 @@ impl MessageSample for Bpv1Message {
             proposer_node: NodeSecretKey::from_bytes(&[0u8; 32]).public(),
         };
 
+        let min_announce = Bpv1Message::HeaderAnnounce {
+            header: vec![0x11],
+            binding: CoinbaseBinding {
+                coinbase: vec![0x22],
+                txid_siblings: Vec::new(),
+                auth_siblings: Vec::new(),
+                light_client_root: [0x33; 32],
+            },
+            coding: sample_coding(),
+            part_root: [0x44; 32],
+            proposer_node: node_id(1),
+            manifest: super::split::sample_manifest(&sample_coding(), 1),
+        };
+        // One hint in each of the most hint pieces, and the most table pieces.
+        let announce_coding = Coding {
+            tx_count: 257,
+            stripes: (super::compact::MAX_BYTES / (64 * 1024) * 2_048 + 1) as u32,
+            n: 1,
+            ..sample_coding()
+        };
+        let max_announce = Bpv1Message::HeaderAnnounce {
+            header: vec![0xAA; profile::W2_MAX_HEADER_BYTES],
+            binding: CoinbaseBinding {
+                coinbase: vec![0xBB; super::wire::MAX_ANNOUNCE_COINBASE_BYTES],
+                txid_siblings: vec![[0xCC; 32]; profile::W2_MAX_COMMITMENT_PATH_DEPTH],
+                auth_siblings: vec![[0xDD; 32]; profile::W2_MAX_COMMITMENT_PATH_DEPTH],
+                light_client_root: [0xEE; 32],
+            },
+            coding: announce_coding,
+            part_root: [0x55; 32],
+            proposer_node: node_id(1),
+            manifest: super::split::sample_manifest(&announce_coding, 1),
+        };
+        let hints = |len| Bpv1Message::CompactHints {
+            block_id: zakura_chain::block::Hash([14u8; 32]),
+            piece: 7,
+            bytes: vec![0x88; len],
+        };
+
         let want = Bpv1Message::Want {
             want_id: 1,
             block_id: zakura_chain::block::Hash([1u8; 32]),
@@ -1366,6 +1421,10 @@ impl MessageSample for Bpv1Message {
         vec![
             min_header_meta,
             max_header_meta,
+            min_announce,
+            max_announce,
+            hints(1),
+            hints(super::split::MAX_PIECE_BYTES),
             want,
             stripe_done,
             block_done,
@@ -1389,6 +1448,9 @@ impl MessageSample for Bpv1Message {
         // exact length against the admitted coding (close-16).
         &[
             super::wire::message_type::PART,
+            // A metadata piece is the rest of the frame too. The admitted
+            // manifest fixes its length.
+            super::wire::message_type::COMPACT_HINTS,
             super::wire::message_type::HAVE,
         ]
     }
@@ -1397,6 +1459,8 @@ impl MessageSample for Bpv1Message {
         match self {
             // `block_id || index || depth || siblings`, then the payload.
             Bpv1Message::Part { siblings, .. } => 32 + 4 + 1 + 32 * siblings.len(),
+            // `block_id || piece`, then the piece's bytes.
+            Bpv1Message::CompactHints { .. } => 32 + 2,
             // `block_id || flags`, then the bitmap. A bitmap sample's first
             // byte is nonzero, so every longer prefix still names an index.
             Bpv1Message::Have {
@@ -1697,6 +1761,7 @@ fn golden_external_hex_vectors_for_w2_discontinuities_and_wire() {
     //    output, and 51-byte `Want` frame hex.
     let commit = commit_hash(&CommitmentFields {
         compact: None,
+        manifest: None,
         chain_id: [0x11; 32],
         profile_id: W2_PROFILE_ID,
         coding: Profile::W2.derive_coding(1_000, 2).unwrap(),

@@ -19,6 +19,7 @@ use super::{
         W2_MAX_HAVE_INDICES, W2_MAX_HEADER_BYTES, W2_MAX_N, W2_MAX_PROOF_DEPTH, W2_MAX_STRIPES,
         W2_S_MAX,
     },
+    split::{Manifest, PieceFrame, MAX_MANIFEST_BYTES, MAX_PIECE_BYTES, MIN_MANIFEST_BYTES},
     tree::VerifiedPart,
 };
 use crate::zakura::{
@@ -48,6 +49,14 @@ pub const BPV1_DATA_KIND: u16 = 12;
 /// Version 2 moved `HeaderMeta` from the control stream to the data stream.
 pub const BPV1_STREAM_VERSION: u16 = 3;
 
+/// Capability bit for stream version 4, which adds split compact metadata. A
+/// node offers it beside [`ZAKURA_CAP_BPV1`] only while the experiment is on.
+pub const ZAKURA_CAP_BPV1_SPLIT: u64 = 1 << 19;
+
+/// Stream version 4: version 3 with `HeaderAnnounce` on the control stream and
+/// `CompactHints` on the data stream.
+pub const BPV1_SPLIT_STREAM_VERSION: u16 = 4;
+
 /// Protocol maximum live `Want`s per connection direction; server closes only above 2×.
 pub const MAX_WANTS_INFLIGHT: u32 = 64;
 
@@ -75,6 +84,10 @@ pub mod message_type {
     pub const WANT_END: u16 = 11;
     /// `NoPush` (control, Announcement).
     pub const NO_PUSH: u16 = 12;
+    /// `HeaderAnnounce` (control, Announcement, version 4 only).
+    pub const HEADER_ANNOUNCE: u16 = 13;
+    /// `CompactHints` (data, Announcement, version 4 only).
+    pub const COMPACT_HINTS: u16 = 14;
 }
 
 /// Exact-index 11-byte bitmap carried by `Want` (decision-14).
@@ -337,24 +350,27 @@ impl<const MIN: usize, const MAX: usize> Wire for BytesU16<MIN, MAX> {
 /// the hashes.
 type CommitmentPath = List<Hash32Item, 0, W2_MAX_COMMITMENT_PATH_DEPTH>;
 
-/// Wire item for [`CoinbaseBinding`]:
+/// Wire item for the [`CoinbaseBinding`] of a `HeaderMeta`.
+pub type CoinbaseBindingItem = BoundedBindingItem<W2_MAX_COINBASE_BYTES>;
+
+/// Wire item for a [`CoinbaseBinding`] whose coinbase has at most `MAX` bytes:
 /// `u32(coinbase_len) || coinbase || u8(n) || txid_siblings || u8(m) || auth_siblings || light_client_root`.
 #[derive(Debug)]
-pub struct CoinbaseBindingItem;
+pub struct BoundedBindingItem<const MAX: usize>;
 
-impl Wire for CoinbaseBindingItem {
+impl<const MAX: usize> Wire for BoundedBindingItem<MAX> {
     type Value = CoinbaseBinding;
     const MIN_LEN: usize = 4 + 1 + 2 * CommitmentPath::MIN_LEN + 32;
-    const MAX_LEN: usize = 4 + W2_MAX_COINBASE_BYTES + 2 * CommitmentPath::MAX_LEN + 32;
+    const MAX_LEN: usize = 4 + MAX + 2 * CommitmentPath::MAX_LEN + 32;
 
     fn max_heap_bytes(input_len: usize) -> usize {
         input_len
-            .min(W2_MAX_COINBASE_BYTES)
+            .min(MAX)
             .saturating_add(CommitmentPath::max_heap_bytes(input_len).saturating_mul(2))
     }
 
     fn encode(value: &CoinbaseBinding, out: &mut Vec<u8>) -> Result<(), WireError> {
-        if value.coinbase.is_empty() || value.coinbase.len() > W2_MAX_COINBASE_BYTES {
+        if value.coinbase.is_empty() || value.coinbase.len() > MAX {
             return Err(WireError::OutOfRange("coinbase length"));
         }
         let cb_len = u32::try_from(value.coinbase.len())
@@ -369,7 +385,7 @@ impl Wire for CoinbaseBindingItem {
     fn decode(reader: &mut BoundedReader<'_>) -> Result<CoinbaseBinding, WireError> {
         let cb_len = usize::try_from(reader.read::<LeU32>()?)
             .map_err(|_| WireError::OutOfRange("coinbase length"))?;
-        if cb_len == 0 || cb_len > W2_MAX_COINBASE_BYTES {
+        if cb_len == 0 || cb_len > MAX {
             return Err(WireError::OutOfRange("coinbase length"));
         }
         Ok(CoinbaseBinding {
@@ -755,6 +771,87 @@ impl Wire for MetaLayout {
     }
 }
 
+/// The longest coinbase that a `HeaderAnnounce` carries. The announcement goes
+/// ahead of block data on the control stream, so it stays small. A solution
+/// with a longer coinbase leaves through the full-block path.
+pub const MAX_ANNOUNCE_COINBASE_BYTES: usize = 64 * 1024;
+
+type HeaderAnnouncePayload = (
+    BytesU16<1, W2_MAX_HEADER_BYTES>,
+    BoundedBindingItem<MAX_ANNOUNCE_COINBASE_BYTES>,
+    AnnounceLayout,
+);
+
+/// Decode the coding before the manifest so no untrusted count drives allocation.
+struct AnnounceLayout;
+
+impl Wire for AnnounceLayout {
+    type Value = (Coding, [u8; 32], NodeId, Manifest);
+    const MIN_LEN: usize = CODING_BYTES + 64 + MIN_MANIFEST_BYTES;
+    const MAX_LEN: usize = CODING_BYTES + 64 + MAX_MANIFEST_BYTES;
+
+    fn max_heap_bytes(input_len: usize) -> usize {
+        // The digests and offsets decode to their wire sizes, beside one
+        // fixed-size record.
+        input_len.min(MAX_MANIFEST_BYTES) + 128
+    }
+
+    fn encode(
+        (coding, root, node, manifest): &Self::Value,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        if !manifest.fits(coding) {
+            return Err(WireError::OutOfRange("compact extent"));
+        }
+        CodingItem::encode(coding, out)?;
+        Hash32Item::encode(root, out)?;
+        NodeIdItem::encode(node, out)?;
+        manifest.encode(out);
+        Ok(())
+    }
+
+    fn decode(reader: &mut BoundedReader<'_>) -> Result<Self::Value, WireError> {
+        let coding = reader.read::<CodingItem>()?;
+        let root = reader.read::<Hash32Item>()?;
+        let node = reader.read::<NodeIdItem>()?;
+        let manifest = Manifest::decode(reader, &coding)?;
+        Ok((coding, root, node, manifest))
+    }
+}
+
+type CompactHintsPayload = (BlockHash, LeU16, PieceBytesItem);
+
+/// Wire item for the bytes of one metadata piece: the rest of the frame. The
+/// admitted manifest fixes the exact length.
+#[derive(Debug)]
+pub struct PieceBytesItem;
+
+impl Wire for PieceBytesItem {
+    type Value = Vec<u8>;
+    const MIN_LEN: usize = 1;
+    const MAX_LEN: usize = MAX_PIECE_BYTES;
+
+    fn max_heap_bytes(input_len: usize) -> usize {
+        input_len.min(MAX_PIECE_BYTES)
+    }
+
+    fn encode(value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.is_empty() || value.len() > MAX_PIECE_BYTES {
+            return Err(WireError::OutOfRange("metadata piece length"));
+        }
+        out.extend_from_slice(value);
+        Ok(())
+    }
+
+    fn decode(reader: &mut BoundedReader<'_>) -> Result<Vec<u8>, WireError> {
+        let len = reader.remaining();
+        if len == 0 || len > MAX_PIECE_BYTES {
+            return Err(WireError::OutOfRange("metadata piece length"));
+        }
+        Ok(reader.bytes(len, "metadata piece")?.to_vec())
+    }
+}
+
 type WantPayload = (NonZeroLeU32, BlockHash, LeU32, WantBitmapItem);
 type StripeDonePayload = (BlockHash, LeU32);
 type BlockDonePayload = BlockHash;
@@ -874,6 +971,27 @@ pub const WANT_END_RULE: MessageRule = MessageRule {
     },
 };
 
+/// `HeaderAnnounce` message rule: a block's metadata without its hints.
+pub const HEADER_ANNOUNCE_RULE: MessageRule = MessageRule {
+    name: "header-announce",
+    message_type: message_type::HEADER_ANNOUNCE,
+    payload: PayloadLen::of::<HeaderAnnouncePayload>(),
+    role: MessageRole::Announcement {
+        cadence: HEADER_META_CADENCE,
+    },
+};
+
+/// `CompactHints` message rule: each piece at most once per block per
+/// connection, with no sender timer.
+pub const COMPACT_HINTS_RULE: MessageRule = MessageRule {
+    name: "compact-hints",
+    message_type: message_type::COMPACT_HINTS,
+    payload: PayloadLen::of::<CompactHintsPayload>(),
+    role: MessageRole::Announcement {
+        cadence: DONE_CADENCE,
+    },
+};
+
 /// The larger of two payload caps.
 const fn max_payload(a: usize, b: usize) -> usize {
     if a > b {
@@ -979,6 +1097,48 @@ pub const BPV1_STREAMS: [Stream; 2] = [
 
 const _: () = assert!(BPV1_STREAMS[0].priority > BPV1_STREAMS[1].priority);
 
+/// Version 4's control frame cap, derived from its `HeaderAnnounce`.
+pub const SPLIT_CONTROL_FRAME_CAP: u32 =
+    (HEADER_ANNOUNCE_RULE.payload.max() + FRAME_HEADER_BYTES) as u32;
+
+/// The two streams of version 4. They keep version 3's queues and priorities,
+/// so the comparison changes only the messages.
+pub const BPV1_SPLIT_STREAMS: [Stream; 2] = [
+    Stream {
+        version: BPV1_SPLIT_STREAM_VERSION,
+        frame_cap: SPLIT_CONTROL_FRAME_CAP,
+        capability: ZAKURA_CAP_BPV1_SPLIT,
+        messages: Some(&[
+            WANT_RULE,
+            STRIPE_DONE_RULE,
+            BLOCK_DONE_RULE,
+            NO_PUSH_RULE,
+            HEADER_ANNOUNCE_RULE,
+        ]),
+        ..BPV1_STREAMS[0]
+    },
+    Stream {
+        version: BPV1_SPLIT_STREAM_VERSION,
+        capability: ZAKURA_CAP_BPV1_SPLIT,
+        messages: Some(&[
+            HEADER_META_RULE,
+            COMPACT_HINTS_RULE,
+            PART_RULE,
+            HAVE_RULE,
+            WANT_END_RULE,
+        ]),
+        ..BPV1_STREAMS[1]
+    },
+];
+
+const _: () = {
+    Stream::validate_layout(&BPV1_SPLIT_STREAMS);
+    BPV1_CONTROL_BUDGET.assert_frame_cap(SPLIT_CONTROL_FRAME_CAP);
+    // A session that holds early data keeps room for one largest part, so a
+    // metadata piece must fit in that room.
+    assert!(COMPACT_HINTS_RULE.payload.max() <= PART_RULE.payload.max());
+};
+
 /// Returns `true` if `stream` declares `message_type`.
 const fn carries(stream: &Stream, message_type: u16) -> bool {
     let Some(messages) = stream.messages else {
@@ -1049,6 +1209,30 @@ pub enum Bpv1Message {
         proposer_node: NodeId,
         /// Ordered transaction hints and coded leaf hashes for compact proposals.
         compact: Option<Compact>,
+    },
+    /// A `HeaderMeta` whose hints follow as `CompactHints`.
+    HeaderAnnounce {
+        /// Serialized consensus block header.
+        header: Vec<u8>,
+        /// Coinbase transaction + txid and auth-data index-0 proofs + light-client root.
+        binding: CoinbaseBinding,
+        /// Body coding parameters.
+        coding: Coding,
+        /// Merkle root of all coded parts.
+        part_root: [u8; 32],
+        /// Transport identity of the proposer.
+        proposer_node: NodeId,
+        /// Commits to each `CompactHints` of the block.
+        manifest: Manifest,
+    },
+    /// One piece of a block's hints or part hashes.
+    CompactHints {
+        /// Block consensus hash.
+        block_id: block::Hash,
+        /// The piece's index in the block's manifest.
+        piece: u16,
+        /// The bytes that the manifest commits to.
+        bytes: Vec<u8>,
     },
     /// Exact-index pull request for one stripe (decision-14).
     Want {
@@ -1123,11 +1307,15 @@ impl WireMessage for Bpv1Message {
         PART_RULE,
         HAVE_RULE,
         WANT_END_RULE,
+        HEADER_ANNOUNCE_RULE,
+        COMPACT_HINTS_RULE,
     ];
 
     fn message_type(&self) -> u16 {
         match self {
             Self::HeaderMeta { .. } => message_type::HEADER_META,
+            Self::HeaderAnnounce { .. } => message_type::HEADER_ANNOUNCE,
+            Self::CompactHints { .. } => message_type::COMPACT_HINTS,
             Self::Want { .. } => message_type::WANT,
             Self::StripeDone { .. } => message_type::STRIPE_DONE,
             Self::BlockDone { .. } => message_type::BLOCK_DONE,
@@ -1154,6 +1342,30 @@ impl WireMessage for Bpv1Message {
                 BytesU16::<1, W2_MAX_HEADER_BYTES>::encode(header, out)?;
                 CoinbaseBindingItem::encode(binding, out)?;
                 MetaLayout::encode(&(*coding, *part_root, *proposer_node, compact.clone()), out)
+            }
+            Self::HeaderAnnounce {
+                header,
+                binding,
+                coding,
+                part_root,
+                proposer_node,
+                manifest,
+            } => {
+                BytesU16::<1, W2_MAX_HEADER_BYTES>::encode(header, out)?;
+                BoundedBindingItem::<MAX_ANNOUNCE_COINBASE_BYTES>::encode(binding, out)?;
+                AnnounceLayout::encode(
+                    &(*coding, *part_root, *proposer_node, manifest.clone()),
+                    out,
+                )
+            }
+            Self::CompactHints {
+                block_id,
+                piece,
+                bytes,
+            } => {
+                BlockHash::encode(block_id, out)?;
+                LeU16::encode(piece, out)?;
+                PieceBytesItem::encode(bytes, out)
             }
             Self::Want {
                 want_id,
@@ -1212,6 +1424,26 @@ impl WireMessage for Bpv1Message {
                     compact,
                 }
             }
+            message_type::HEADER_ANNOUNCE => {
+                let (header, binding, (coding, part_root, proposer_node, manifest)) =
+                    reader.read::<HeaderAnnouncePayload>()?;
+                Self::HeaderAnnounce {
+                    header,
+                    binding,
+                    coding,
+                    part_root,
+                    proposer_node,
+                    manifest,
+                }
+            }
+            message_type::COMPACT_HINTS => {
+                let (block_id, piece, bytes) = reader.read::<CompactHintsPayload>()?;
+                Self::CompactHints {
+                    block_id,
+                    piece,
+                    bytes,
+                }
+            }
             message_type::WANT => {
                 let (want_id, block_id, stripe, requested) = reader.read::<WantPayload>()?;
                 Self::Want {
@@ -1264,6 +1496,8 @@ impl WireMessage for Bpv1Message {
     fn max_heap_bytes(message_type: u16, payload_len: usize) -> usize {
         match message_type {
             message_type::HEADER_META => HeaderMetaPayload::max_heap_bytes(payload_len),
+            message_type::HEADER_ANNOUNCE => HeaderAnnouncePayload::max_heap_bytes(payload_len),
+            message_type::COMPACT_HINTS => CompactHintsPayload::max_heap_bytes(payload_len),
             message_type::PART => PartPayload::max_heap_bytes(payload_len),
             message_type::HAVE => HavePayload::max_heap_bytes(payload_len),
             _ => 0,
@@ -1279,6 +1513,14 @@ pub enum DataQueueItem {
     /// A `HeaderMeta`, queued ahead of every item but earlier `HeaderMeta`s
     /// (bpv1-8). Cancellation never removes it.
     HeaderMeta(Box<Bpv1Message>),
+    /// A metadata piece, queued ahead of every item but the `HeaderMeta`s and
+    /// pieces already queued.
+    Hints {
+        /// Block consensus hash.
+        block_id: block::Hash,
+        /// The piece, encoded once for every peer.
+        frame: PieceFrame,
+    },
     /// A `Want` reply: a part belonging to `(block_id, stripe, index)` that
     /// may be cancelled before dequeue on `StripeDone`, `BlockDone`, or
     /// `Retire`.
@@ -1333,6 +1575,11 @@ impl DataQueueItem {
     pub fn encode(&self) -> Option<Frame> {
         match self {
             Self::HeaderMeta(message) => encode_frame(message.as_ref()).ok(),
+            Self::Hints { frame, .. } => Some(Frame {
+                message_type: message_type::COMPACT_HINTS,
+                flags: 0,
+                payload: frame.wire()[FRAME_HEADER_BYTES..].to_vec(),
+            }),
             Self::Part { block_id, part, .. } | Self::FlaggedPart { block_id, part, .. } => {
                 Some(encode_part_frame(*block_id, part))
             }
@@ -1389,6 +1636,14 @@ impl DataQueueItem {
             }
         }
         match self {
+            Self::Hints { frame, .. } => {
+                let bytes = frame.wire();
+                Some(OutboundFrame::PreEncoded(PreEncodedFrame {
+                    payload_len: bytes.len() - FRAME_HEADER_BYTES,
+                    message_type: message_type::COMPACT_HINTS,
+                    bytes,
+                }))
+            }
             Self::Part { block_id, part, .. } | Self::FlaggedPart { block_id, part, .. } => {
                 let (bytes, payload_len) =
                     part.preencoded_wire_frame(*block_id, message_type::PART);
@@ -1626,6 +1881,31 @@ impl Bpv1FifoQueue {
         self.items.insert(at, DataQueueItem::HeaderMeta(message));
     }
 
+    /// Queues a metadata piece ahead of every part, `Have` and `WantEnd`.
+    pub(super) fn push_hints(&mut self, block_id: block::Hash, frame: PieceFrame) {
+        let at = self
+            .items
+            .iter()
+            .take_while(|item| {
+                matches!(
+                    item,
+                    DataQueueItem::HeaderMeta(_) | DataQueueItem::Hints { .. }
+                )
+            })
+            .count();
+        self.items
+            .insert(at, DataQueueItem::Hints { block_id, frame });
+    }
+
+    /// Cancels the queued unsent piece `piece` of `block_id`, which the peer
+    /// sent meanwhile.
+    pub(super) fn cancel_hints(&mut self, block_id: block::Hash, piece: usize) -> usize {
+        self.remove(|item| {
+            matches!(item, DataQueueItem::Hints { block_id: b, frame }
+                if *b == block_id && frame.piece() == piece)
+        })
+    }
+
     /// Queues the holder push `item` in the peer's stripe rotation: stripe
     /// `s` ranks `(s + offset) % stripes`. The item goes ahead of the first
     /// queued holder push of the same block with a later rank, and so ahead
@@ -1739,6 +2019,8 @@ impl Bpv1FifoQueue {
         self.remove(|item| match item {
             DataQueueItem::Part { block_id: b, .. }
             | DataQueueItem::FlaggedPart { block_id: b, .. } => *b == block_id,
+            // The peer holds the whole block, or the block retired.
+            DataQueueItem::Hints { block_id: b, .. } => *b == block_id,
             DataQueueItem::Have { block_id: b, .. } => include_haves && *b == block_id,
             DataQueueItem::HeaderMeta(_) | DataQueueItem::WantEnd { .. } => false,
         })
@@ -1764,6 +2046,7 @@ impl Bpv1FifoQueue {
                 part.wire_payload().len()
             }
             DataQueueItem::HeaderMeta(_)
+            | DataQueueItem::Hints { .. }
             | DataQueueItem::Have { .. }
             | DataQueueItem::WantEnd { .. } => 0,
         }

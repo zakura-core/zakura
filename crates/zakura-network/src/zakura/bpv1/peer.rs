@@ -5,7 +5,7 @@
 //! returning outputs for IO to execute and typed [`PeerEvent`]s for tracing,
 //! metrics, and property tests.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use zakura_chain::block;
 use zakura_quic::NodeId;
@@ -16,6 +16,7 @@ use super::{
     close::{Bpv1CloseCause, Bpv1CloseRow},
     paths::{Arrival, RateSample},
     profile::{Coding, Profile, W2_MAX_HAVE_INDICES},
+    split::{PieceFrame, MAX_PIECES},
     tree::VerifiedPart,
     wire::{
         part_payload_len, Bpv1Message, HaveFlags, HaveForm, WantBitmap, WantEndReason,
@@ -122,6 +123,11 @@ impl BitSet {
         !was_set
     }
 
+    /// How many bits the set has room for.
+    pub(super) fn len(&self) -> usize {
+        self.bits
+    }
+
     /// Total set bits.
     pub fn count_ones(&self) -> u32 {
         self.words.iter().map(|w| w.count_ones()).sum()
@@ -137,6 +143,10 @@ pub struct PeerConfig {
     pub early_peer_bytes_cap: usize,
     /// Age after which unresolved early entries expire (`Drop`, never close).
     pub early_age: Duration,
+    /// Whether the session negotiated split announcements. A `HeaderAnnounce`
+    /// then crosses on the control stream, so it can arrive after its block's
+    /// data.
+    pub split: bool,
 }
 
 /// The most traffic a session accepts behind the `HeaderMeta`s it dropped,
@@ -152,6 +162,7 @@ impl PeerConfig {
             profile,
             early_peer_bytes_cap: DEFAULT_EARLY_PEER_BYTES_CAP,
             early_age: DEFAULT_EARLY_AGE,
+            split: false,
         }
     }
 }
@@ -244,6 +255,17 @@ pub struct RecvPartPrefix {
     /// Whole `Part` frame payload. Its length is the frame's
     /// early-record charge.
     pub payload: Vec<u8>,
+}
+
+/// Inbound `CompactHints` decoded on the data stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecvHints {
+    /// Block consensus hash.
+    pub block_id: block::Hash,
+    /// The piece's index.
+    pub piece: usize,
+    /// The bytes that the block's manifest commits to.
+    pub bytes: Vec<u8>,
 }
 
 /// Inbound `Have` decoded on the data stream.
@@ -440,6 +462,20 @@ pub enum PeerInput {
         /// Decoded `HeaderMeta` message.
         message: Box<Bpv1Message>,
     },
+    /// This node holds every metadata piece of an admitted block.
+    HintsReady {
+        /// Block consensus hash.
+        block_id: block::Hash,
+        /// One encoded frame per piece, shared by every session.
+        frames: Arc<[PieceFrame]>,
+    },
+    /// Inbound `CompactHints` decoded on the data stream.
+    RecvHints(RecvHints),
+    /// A metadata piece of `block_id` does not match the admitted manifest.
+    HintsFailed {
+        /// Block consensus hash.
+        block_id: block::Hash,
+    },
     /// Inbound `Part` prefix `(block_id, index)` read before proof/payload (bpv1-13).
     RecvPartPrefix(RecvPartPrefix),
     /// Proof verification worker succeeded for `token`.
@@ -573,7 +609,25 @@ pub enum PeerOutput {
     SendControl(Box<Bpv1Message>),
     /// Enqueue a `HeaderMeta` on the data stream ahead of every queued item
     /// but earlier `HeaderMeta`s, so it precedes its block's traffic (bpv1-8).
+    /// A `HeaderAnnounce` goes to the control stream instead.
     SendHeaderMeta(Box<Bpv1Message>),
+    /// Enqueue a metadata piece on the data stream ahead of queued parts.
+    SendHints {
+        /// Block consensus hash.
+        block_id: block::Hash,
+        /// The encoded piece.
+        frame: PieceFrame,
+    },
+    /// Cancel the queued unsent metadata piece that the peer sent meanwhile.
+    CancelQueuedHints {
+        /// Block consensus hash.
+        block_id: block::Hash,
+        /// The piece's index.
+        piece: usize,
+    },
+    /// Check a metadata piece against the admitted manifest, if the table
+    /// still needs the piece.
+    VerifyHints(RecvHints),
     /// Enqueue a data-stream `Have` message behind queued data. A flagged
     /// `Have` precedes the [`PeerOutput::PushPart`]s it flags (bpv1-72).
     SendHave {
@@ -962,10 +1016,17 @@ struct PeerBlockState {
     /// first. Most peers get it from the proposer, so sending it to all of
     /// them at once would only repeat it.
     held_meta: Option<Box<Bpv1Message>>,
+    /// The metadata pieces the peer sent on this connection. Empty for a block
+    /// without a manifest.
+    hints_received: BitSet,
+    /// The pieces to send once the peer may hear of the block.
+    held_hints: Option<Arc<[PieceFrame]>>,
+    /// This session queued the block's pieces, so a repeat sends none.
+    hints_sent: bool,
 }
 
 impl PeerBlockState {
-    fn new(coding: Coding, proposer_node: NodeId, as_proposer: bool) -> Self {
+    fn new(coding: Coding, proposer_node: NodeId, as_proposer: bool, pieces: usize) -> Self {
         let total = coding.total_parts().unwrap_or(0) as usize;
         let stripes = coding.stripes as usize;
         Self {
@@ -997,6 +1058,32 @@ impl PeerBlockState {
             have_held_until: None,
             have_delayed: false,
             held_meta: None,
+            hints_received: BitSet::with_bits(pieces),
+            held_hints: None,
+            hints_sent: false,
+        }
+    }
+
+    /// Sends the waiting metadata pieces that the peer has not sent, as soon
+    /// as the peer may hear of the block. The proposer has them all.
+    fn send_held_hints(&mut self, block_id: block::Hash, remote: NodeId, step: &mut PeerStep) {
+        if self.have_held_until.is_some() {
+            return;
+        }
+        let Some(frames) = self.held_hints.take() else {
+            return;
+        };
+        if self.hints_sent || self.push_ended() || remote == self.proposer_node {
+            return;
+        }
+        self.hints_sent = true;
+        for frame in frames.iter() {
+            if !self.hints_received.get(frame.piece()) {
+                step.outputs.push(PeerOutput::SendHints {
+                    block_id,
+                    frame: frame.clone(),
+                });
+            }
         }
     }
 
@@ -1152,6 +1239,8 @@ impl LateAllowance {
 /// What a session keeps for a retired block (bpv1-21).
 #[derive(Copy, Clone, Debug)]
 struct RetiredCounters {
+    /// The metadata pieces not yet received from the peer.
+    pieces_remaining: usize,
     /// The parts not yet received from the peer, and the indices it has not
     /// yet announced.
     late: LateAllowance,
@@ -1211,6 +1300,7 @@ struct IncomingWant {
 enum EarlyDataKind {
     Part(RecvPartPrefix),
     Have(RecvHave),
+    Hints(RecvHints),
 }
 
 impl EarlyDataKind {
@@ -1218,6 +1308,7 @@ impl EarlyDataKind {
         match self {
             Self::Part(prefix) => prefix.block_id,
             Self::Have(have) => have.block_id,
+            Self::Hints(hints) => hints.block_id,
         }
     }
 
@@ -1228,6 +1319,10 @@ impl EarlyDataKind {
     fn held_bytes(&self) -> usize {
         match self {
             Self::Part(prefix) => prefix.payload.len(),
+            Self::Hints(hints) => hints
+                .bytes
+                .len()
+                .saturating_add(std::mem::size_of::<RecvHints>()),
             Self::Have(have) => have.frame_bytes.max(
                 have.indices
                     .len()
@@ -1563,6 +1658,23 @@ impl PeerState {
             PeerInput::RecvHeaderMeta { block_id, message } => {
                 self.handle_recv_header_meta(now, block_id, message, &mut step);
             }
+            PeerInput::HintsReady { block_id, frames } => {
+                let remote = self.remote_node;
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    block.held_hints = Some(frames);
+                    block.send_held_hints(block_id, remote, &mut step);
+                }
+            }
+            PeerInput::RecvHints(hints) => self.handle_recv_hints(now, hints, &mut step),
+            PeerInput::HintsFailed { block_id } => {
+                if self.blocks.contains_key(&block_id) {
+                    self.close_protocol(
+                        BPV1_DATA_KIND,
+                        Bpv1CloseRow::Row4BadMetaOrCommitment,
+                        &mut step,
+                    );
+                }
+            }
             PeerInput::RecvPartPrefix(prefix) => {
                 self.handle_recv_part_prefix(now, prefix, false, &mut step);
             }
@@ -1738,6 +1850,13 @@ impl PeerState {
         if self.retired.contains_key(&block_id) {
             return;
         }
+        let pieces = match &*header_meta {
+            // The peer cannot read the block's commitment. It gets the block
+            // from block sync.
+            Bpv1Message::HeaderAnnounce { .. } if !self.config.split => return,
+            Bpv1Message::HeaderAnnounce { manifest, .. } => manifest.pieces(),
+            _ => 0,
+        };
         let received = self.meta_received_pending.remove(&block_id).is_some();
         self.meta_dropped.retain(|b| *b != block_id);
         let flags_lost = self.take_flags_lost(block_id);
@@ -1745,7 +1864,7 @@ impl PeerState {
         let state = self
             .blocks
             .entry(block_id)
-            .or_insert_with(|| PeerBlockState::new(coding, proposer_node, as_proposer));
+            .or_insert_with(|| PeerBlockState::new(coding, proposer_node, as_proposer, pieces));
         // decision-26: the first admission fixes the pacing; a repeat changes
         // nothing. The proposer's `Have`s are unpaced (decision-32).
         if first && !as_proposer && self.remote_node != proposer_node {
@@ -1800,7 +1919,11 @@ impl PeerState {
             || self.blocks.get(&block_id).is_some_and(|b| b.meta_received)
             || self.retired.get(&block_id).is_some_and(|r| r.meta_received);
         if duplicate {
-            self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row5DuplicateHeaderMeta, step);
+            let stream = match &*message {
+                Bpv1Message::HeaderAnnounce { .. } => BPV1_CONTROL_KIND,
+                _ => BPV1_DATA_KIND,
+            };
+            self.close_protocol(stream, Bpv1CloseRow::Row5DuplicateHeaderMeta, step);
             return;
         }
         // A dropped mark stays until admission.
@@ -1819,6 +1942,42 @@ impl PeerState {
             step.outputs
                 .push(PeerOutput::SubmitHeaderMeta { block_id, message });
         }
+    }
+
+    /// Takes each metadata piece once per connection. The session checks it
+    /// against the admitted manifest, because this machine never hashes.
+    fn handle_recv_hints(&mut self, now: Instant, hints: RecvHints, step: &mut PeerStep) {
+        let RecvHints {
+            block_id, piece, ..
+        } = hints;
+        if let Some(retired) = self.retired.get_mut(&block_id) {
+            match retired.pieces_remaining.checked_sub(1) {
+                Some(remaining) => retired.pieces_remaining = remaining,
+                None => self.close_protocol(
+                    BPV1_DATA_KIND,
+                    Bpv1CloseRow::Row15RetiredCounterExhausted,
+                    step,
+                ),
+            }
+            return;
+        }
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            self.recv_unadmitted(now, EarlyDataKind::Hints(hints), step);
+            return;
+        };
+        if piece >= block.hints_received.len() {
+            self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row4BadMetaOrCommitment, step);
+            return;
+        }
+        if !block.hints_received.set(piece) {
+            self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row5DuplicateHeaderMeta, step);
+            return;
+        }
+        if block.hints_sent {
+            step.outputs
+                .push(PeerOutput::CancelQueuedHints { block_id, piece });
+        }
+        step.outputs.push(PeerOutput::VerifyHints(hints));
     }
 
     fn handle_recv_part_prefix(
@@ -2112,6 +2271,7 @@ impl PeerState {
         if !block.push_ended() {
             block.send_held_meta(step);
         }
+        block.send_held_hints(block_id, self.remote_node, step);
         let held_count = block.pending_have.len();
         if held_count == 0 {
             return;
@@ -2982,6 +3142,7 @@ impl PeerState {
             block.pending_have_since = None;
         }
         block.copies.clear();
+        block.held_hints = None;
         if !block.held_seeds.is_empty() {
             let dropped = block.held_seeds.drain(..).map(|b| b.seeds.len()).sum();
             step.events.push(PeerEvent::HeldSeedsEnded {
@@ -3009,7 +3170,10 @@ impl PeerState {
         // Replace per-block state with two bounded retired counters (bpv1-21).
         let counters = if let Some(block) = self.blocks.remove(&block_id) {
             let total_parts = block.coding.total_parts().unwrap_or(total);
+            // Both counts fit: `MAX_PIECES` bounds the bits.
+            let received = block.hints_received.count_ones() as usize;
             RetiredCounters {
+                pieces_remaining: block.hints_received.len() - received,
                 late: LateAllowance {
                     part_remaining: total_parts.saturating_sub(block.recv_record.count_ones()),
                     have_remaining: total_parts.saturating_sub(block.peer_have.count_ones()),
@@ -3019,6 +3183,7 @@ impl PeerState {
             }
         } else {
             RetiredCounters {
+                pieces_remaining: if self.config.split { MAX_PIECES } else { 0 },
                 late: LateAllowance::new(total),
                 meta_received: meta_pending,
                 meta_sent: false,
@@ -3058,14 +3223,26 @@ impl PeerState {
             .into_iter()
             .partition(|e| now.saturating_duration_since(e.received_at) >= early_age);
         self.early_data = kept;
+        self.release_early(aged.iter().map(|e| e.kind.held_bytes()).sum());
         for entry in &aged {
+            let block_id = entry.kind.block_id();
+            if self.config.split
+                && !self.meta_received_pending.contains_key(&block_id)
+                && !self.spend_dropped_allowance(&entry.kind)
+            {
+                self.close_protocol(
+                    BPV1_DATA_KIND,
+                    Bpv1CloseRow::Row21DataBeforeHeaderMeta,
+                    step,
+                );
+                return;
+            }
             self.note_dropped_early(&entry.kind);
             step.events.push(PeerEvent::EarlyAged {
                 block_id: entry.kind.block_id(),
                 bytes: entry.kind.held_bytes(),
             });
         }
-        self.release_early(aged.iter().map(|e| e.kind.held_bytes()).sum());
 
         // 2. Unpark after cooldown expires.
         if let Some(until) = self.parked_until {
@@ -3240,10 +3417,15 @@ impl PeerState {
     /// that order. Data behind metadata under local admission waits in the
     /// early record (bpv1-48). Data behind metadata that this session dropped
     /// spends the session's shared dropped-metadata allowance and drops
-    /// (bpv1-21). Data whose metadata never crossed closes 21.
+    /// (bpv1-21). Data whose metadata never crossed closes 21, except on a
+    /// session with split announcements: the other stream may still carry the
+    /// announcement, so the data waits, and spends the same allowance if it
+    /// waits in vain.
     fn recv_unadmitted(&mut self, now: Instant, kind: EarlyDataKind, step: &mut PeerStep) {
         let block_id = kind.block_id();
-        if self.meta_received_pending.contains_key(&block_id) {
+        if self.meta_received_pending.contains_key(&block_id)
+            || self.config.split && !self.meta_dropped.contains(&block_id)
+        {
             self.buffer_early_data(now, kind, step);
         } else if self.meta_dropped.contains(&block_id) {
             if !self.spend_dropped_allowance(&kind) {
@@ -3383,6 +3565,7 @@ impl PeerState {
                     self.handle_recv_part_prefix(now, prefix, true, step);
                 }
                 EarlyDataKind::Have(have) => self.handle_recv_have(now, have, step),
+                EarlyDataKind::Hints(hints) => self.handle_recv_hints(now, hints, step),
             }
         }
     }
@@ -3429,7 +3612,8 @@ impl PeerState {
     /// too little remained.
     fn spend_dropped_allowance(&mut self, kind: &EarlyDataKind) -> bool {
         match kind {
-            EarlyDataKind::Part(_) => self.dropped_allowance.spend_part(),
+            // A piece is never larger than a part.
+            EarlyDataKind::Part(_) | EarlyDataKind::Hints(_) => self.dropped_allowance.spend_part(),
             EarlyDataKind::Have(have) => self.dropped_allowance.spend_have(have.indices.len()),
         }
     }

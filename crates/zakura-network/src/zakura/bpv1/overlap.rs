@@ -1,11 +1,14 @@
-//! Switches of the partial-overlap experiment. Each one is off by default and
-//! leaves the wire format alone.
+//! Switches of the partial-overlap experiment. Each one is off by default, and
+//! this node then offers only the released wire format.
 
 use std::{str::FromStr, sync::OnceLock};
 
 use crate::zakura::transport::{Stream, StreamQueueDepths};
 
-use super::wire::BPV1_STREAMS;
+use super::{
+    split::MAX_PIECE_ENTRIES,
+    wire::{BPV1_DATA_KIND, BPV1_SPLIT_STREAMS, BPV1_STREAMS},
+};
 
 /// What the environment asks this node to try.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -18,6 +21,9 @@ pub(in crate::zakura) struct Overlap {
     pub(super) write_ahead_kb: Option<usize>,
     /// Data frames that wait for the stream writer (`WAVE_DATA_OUTBOUND`).
     pub(super) outbound: Option<usize>,
+    /// The hints in each piece of a split announcement (`WAVE_SPLIT_HINTS`).
+    /// 0 neither offers nor proposes split announcements.
+    pub(super) split_entries: u16,
 }
 
 /// This node's switches, read once.
@@ -27,6 +33,10 @@ pub(in crate::zakura) fn overlap() -> &'static Overlap {
         traced: number("WAVE_BOUNDARY_TRACE").unwrap_or(0),
         write_ahead_kb: number("WAVE_DATA_WRITE_AHEAD_KB"),
         outbound: number("WAVE_DATA_OUTBOUND"),
+        split_entries: number("WAVE_SPLIT_HINTS")
+            .unwrap_or(0)
+            // The bound is 5,461, so it fits a `u16`.
+            .min(MAX_PIECE_ENTRIES as u16),
     })
 }
 
@@ -40,29 +50,32 @@ fn number<T: FromStr>(name: &str) -> Option<T> {
 }
 
 impl Overlap {
-    /// BPv1's streams with this trial's data queue bounds. The peer never
-    /// learns either bound.
-    pub(super) fn streams(&self) -> [Stream; 2] {
-        let [control, mut data] = BPV1_STREAMS;
-        if let Some(kb) = self.write_ahead_kb {
-            data.write_ahead_bytes = kb
-                .saturating_mul(1024)
-                .clamp(1, zakura_quic::MAX_WRITE_AHEAD_BYTES);
+    /// The layouts this node offers, with this trial's data queue bounds. The
+    /// peer never learns either bound. Both sides use the newest layout that
+    /// they share.
+    pub(super) fn streams(&self) -> Vec<Stream> {
+        let mut streams = BPV1_STREAMS.to_vec();
+        if self.split_entries > 0 {
+            streams.extend(BPV1_SPLIT_STREAMS);
         }
-        if let (Some(outbound), Some(depths)) = (self.outbound, data.queue_depths) {
-            data.queue_depths = Some(StreamQueueDepths {
-                outbound: outbound.max(1),
-                ..depths
-            });
+        for data in streams
+            .iter_mut()
+            .filter(|stream| stream.kind == BPV1_DATA_KIND)
+        {
+            if let Some(kb) = self.write_ahead_kb {
+                data.write_ahead_bytes = kb
+                    .saturating_mul(1024)
+                    .clamp(1, zakura_quic::MAX_WRITE_AHEAD_BYTES);
+            }
+            if let (Some(outbound), Some(depths)) = (self.outbound, data.queue_depths) {
+                data.queue_depths = Some(StreamQueueDepths {
+                    outbound: outbound.max(1),
+                    ..depths
+                });
+            }
         }
-        [control, data]
+        streams
     }
-}
-
-/// The streams this node opens.
-pub(super) fn streams() -> &'static [Stream; 2] {
-    static STREAMS: OnceLock<[Stream; 2]> = OnceLock::new();
-    STREAMS.get_or_init(|| overlap().streams())
 }
 
 #[cfg(test)]
@@ -71,7 +84,10 @@ mod tests {
 
     #[test]
     fn no_switch_keeps_the_declared_streams() {
-        for (trial, declared) in Overlap::default().streams().iter().zip(&BPV1_STREAMS) {
+        let trial = Overlap::default().streams();
+        assert_eq!(trial.len(), BPV1_STREAMS.len());
+        for (trial, declared) in trial.iter().zip(&BPV1_STREAMS) {
+            assert_eq!(trial.version, declared.version);
             assert_eq!(trial.write_ahead_bytes, declared.write_ahead_bytes);
             assert_eq!(trial.queue_depths, declared.queue_depths);
         }
@@ -95,5 +111,24 @@ mod tests {
             })
         );
         Stream::validate_layout(&trial);
+    }
+
+    #[test]
+    fn split_hints_add_a_layout_with_the_same_queues() {
+        let trial = Overlap {
+            split_entries: 1_024,
+            outbound: Some(8),
+            ..Overlap::default()
+        }
+        .streams();
+        let versions: Vec<_> = trial.iter().map(|stream| stream.version).collect();
+        assert_eq!(versions, [3, 3, 4, 4]);
+        for (old, new) in trial[..2].iter().zip(&trial[2..]) {
+            assert_eq!(old.kind, new.kind);
+            assert_eq!(old.queue_depths, new.queue_depths);
+            assert_eq!(old.write_ahead_bytes, new.write_ahead_bytes);
+            assert_ne!(old.capability, new.capability);
+        }
+        Stream::validate_layout(&trial[2..]);
     }
 }

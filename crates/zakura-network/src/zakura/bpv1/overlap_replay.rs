@@ -31,15 +31,18 @@ use zakura_rt::sync::CancellationToken;
 
 use super::{
     blocks::WorkId,
+    bpv1_service_id,
     fuzz::chain::{block_of, committed_coinbase, v6_tx},
+    overlap::{overlap, Overlap},
     ports::PortFuture,
-    test_support::{ports, propagation_pool, regtest_nu7},
-    BlockVerifierPort, Bpv1Handle, Bpv1Startup, HavePacing, Profile, VerifierVerdict,
+    test_support::{ports, propagation_pool, regtest_nu7, wait_until},
+    BlockVerifierPort, Bpv1Handle, Bpv1Service, Bpv1Startup, HavePacing, Profile, VerifierVerdict,
     ZakuraBpv1Config,
 };
+use super::{commitment::versioned_commitment, wire::ZAKURA_CAP_BPV1_SPLIT};
 use crate::zakura::{
     testkit::{LocalEndpointFactory, ZakuraTestNode},
-    ZakuraLocalLimits, ZAKURA_CAP_BPV1,
+    CustomService, ZakuraLocalLimits, ZAKURA_CAP_BPV1,
 };
 
 /// One transaction's serialized size, near the fleet's spends.
@@ -76,7 +79,7 @@ struct Node {
     pool: PoolInbox,
 }
 
-async fn node(seed: u64, height: Height, shutdown: &CancellationToken) -> Node {
+async fn node(seed: u64, height: Height, shutdown: &CancellationToken, overlap: &Overlap) -> Node {
     let (pool, inbox) = pool_port();
     let verifier = TimedVerifier::default();
     let mut ports = ports(height.0, verifier.clone(), SharedBodyClaims::new());
@@ -87,7 +90,7 @@ async fn node(seed: u64, height: Height, shutdown: &CancellationToken) -> Node {
         ..ZakuraBpv1Config::default()
     };
     let memory = propagation_pool(&config, Profile::W2);
-    let (service, handle) = Bpv1Startup {
+    let startup = Bpv1Startup {
         config,
         have_pacing: HavePacing::default(),
         profile: Profile::W2,
@@ -95,8 +98,14 @@ async fn node(seed: u64, height: Height, shutdown: &CancellationToken) -> Node {
         local_node: LocalEndpointFactory::secret_key(seed).public(),
         ports,
         shutdown: shutdown.clone(),
-    }
-    .start(memory);
+    };
+    let (service, handle) = Bpv1Service::start_with(startup, memory, overlap);
+    let service = CustomService {
+        service,
+        provides: vec![bpv1_service_id()],
+        seeks: vec![bpv1_service_id()],
+        tx_relay_sessions: None,
+    };
     let limits = ZakuraLocalLimits::from_config(&crate::Config::default());
     // The fleet's transport settings. The kernel can clamp the socket buffers.
     let mut quic = limits.quic.clone();
@@ -109,7 +118,7 @@ async fn node(seed: u64, height: Height, shutdown: &CancellationToken) -> Node {
         .limits(limits)
         .max_connections_per_ip(64)
         .quic_config(quic)
-        .supported_capabilities(ZAKURA_CAP_BPV1)
+        .supported_capabilities(ZAKURA_CAP_BPV1 | ZAKURA_CAP_BPV1_SPLIT)
         .custom_service(service)
         .spawn()
         .await
@@ -120,6 +129,30 @@ async fn node(seed: u64, height: Height, shutdown: &CancellationToken) -> Node {
         verifier,
         pool: inbox,
     }
+}
+
+/// Connects every pair of `nodes` and waits for their sessions.
+async fn connect_all(nodes: &[Node]) {
+    for (at, dialer) in nodes.iter().enumerate() {
+        for peer in &nodes[at + 1..] {
+            dialer
+                .node
+                .connect_native(&peer.node, Duration::from_secs(20))
+                .await
+                .unwrap();
+        }
+    }
+    let ready = async {
+        while nodes
+            .iter()
+            .any(|node| node.handle.live_sessions() + 1 < nodes.len())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ready)
+        .await
+        .expect("every pair opens a session");
 }
 
 /// `count` distinct transactions of about [`TX_BYTES`] each.
@@ -146,17 +179,21 @@ fn transactions(height: Height, round: u32, count: u32) -> Vec<Arc<Transaction>>
         .collect()
 }
 
-/// Which of `count` transactions a receiver holds.
-fn held(count: usize, percent: usize, clustered: bool) -> impl Fn(usize) -> bool {
+/// Which of `count` transactions receiver `at` holds. Receivers miss different
+/// transactions, unless the caller gives them all the same `at`.
+fn held(count: usize, percent: usize, clustered: bool, at: usize) -> impl Fn(usize) -> bool {
     move |index| {
         if clustered {
-            // The misses are one run in the middle of the block.
+            // The misses are one run, a quarter of the block apart per receiver.
             let missing = count * (100 - percent) / 100;
-            let start = (count - missing) / 2;
-            !(start..start + missing).contains(&index)
+            let start = at * count / 4;
+            (index + count - start % count) % count >= missing
         } else {
-            // A fixed permutation of each hundred spreads the misses.
-            (index % 100) * 37 % 100 < percent
+            // SplitMix64's finalizer spreads the misses.
+            let mut z = (index as u64) << 8 | at as u64;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % 100 < percent as u64
         }
     }
 }
@@ -206,6 +243,8 @@ fn fill(node: &Node, txs: &[Arc<Transaction>], holds: impl Fn(usize) -> bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "timing replay: shape loopback first, one case per process"]
+// `replay.sh` reads one line per block and receiver.
+#[allow(clippy::print_stdout)]
 async fn overlap_replay() {
     if let Ok(filter) = std::env::var("REPLAY_LOG") {
         tracing_subscriber::fmt()
@@ -217,7 +256,8 @@ async fn overlap_replay() {
     let nodes: u64 = setting("REPLAY_NODES", 2);
     let megabytes: usize = setting("REPLAY_MB", 32);
     let hit: usize = setting("REPLAY_HIT", 90);
-    let clustered = setting("REPLAY_MISS", "scattered".to_owned()) == "clustered";
+    // `scattered`, `clustered`, or `shared`: scattered, and the same for all.
+    let miss = setting("REPLAY_MISS", "scattered".to_owned());
     let load = setting("REPLAY_LOAD", "idle".to_owned());
     let lead = Duration::from_millis(setting("REPLAY_LEAD_MS", 50));
     let rounds: u32 = setting("REPLAY_BLOCKS", 3);
@@ -227,25 +267,10 @@ async fn overlap_replay() {
     let shutdown = CancellationToken::new();
     let mut all = Vec::new();
     for seed in 1..=nodes {
-        all.push(node(seed, height, &shutdown).await);
+        all.push(node(seed, height, &shutdown, overlap()).await);
     }
-    for (at, dialer) in all.iter().enumerate() {
-        for peer in &all[at + 1..] {
-            dialer
-                .node
-                .connect_native(&peer.node, Duration::from_secs(20))
-                .await
-                .unwrap();
-        }
-    }
+    connect_all(&all).await;
     let (proposer, receivers) = all.split_first().unwrap();
-    let sessions = usize::try_from(nodes - 1).unwrap();
-    while all
-        .iter()
-        .any(|node| node.handle.live_sessions() < sessions)
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     // Let the path estimates settle.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -258,9 +283,14 @@ async fn overlap_replay() {
             let txs = transactions(height, round + 1_000, count);
             (block(&proposer.handle, height, &txs), txs)
         });
-        for receiver in receivers {
+        for (at, receiver) in receivers.iter().enumerate() {
             let mut mempool = txs.clone();
-            let mine = held(txs.len(), hit, clustered);
+            let mine = held(
+                txs.len(),
+                hit,
+                miss == "clustered",
+                if miss == "shared" { 0 } else { at },
+            );
             let measured = txs.len();
             if load == "repair" {
                 // Half of the competing block is here, so the receiver asks
@@ -319,6 +349,123 @@ async fn overlap_replay() {
     }
     shutdown.cancel();
     for node in &all {
+        node.node.shutdown().await;
+    }
+}
+
+/// Which commitment format `block`'s coinbase carries.
+fn format(block: &Block) -> u8 {
+    versioned_commitment(&block.transactions[0]).unwrap().0
+}
+
+/// Two nodes that read split announcements use them between each other. A
+/// session with an older node keeps the released layout in both directions, and
+/// no template then commits to a manifest that the older node can't check.
+#[tokio::test(flavor = "multi_thread")]
+async fn split_and_older_nodes_exchange_blocks_in_both_directions() {
+    let height = Height(20);
+    let split = Overlap {
+        split_entries: 8,
+        ..Overlap::default()
+    };
+    let released = Overlap::default();
+    // Which nodes read split announcements, and the format each proposer uses.
+    for (case, (kinds, expected)) in [([true, true], 3), ([true, false], 2), ([false, true], 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let shutdown = CancellationToken::new();
+        let mut nodes = Vec::new();
+        for (at, reads) in (0u64..).zip(kinds) {
+            // The case and the position give every node its own seed.
+            let seed = 100 + 10 * case as u64 + at;
+            let overlap = if reads { &split } else { &released };
+            nodes.push(node(seed, height, &shutdown, overlap).await);
+        }
+        connect_all(&nodes).await;
+        let mut round = 0;
+        // The receiver's pool holds all, some, or none of the block.
+        for (from, to) in [(0, 1), (1, 0)] {
+            for percent in [100, 50, 0] {
+                round += 1;
+                let txs = transactions(height, round, 40);
+                let solved = block(&nodes[from].handle, height, &txs);
+                assert_eq!(format(&solved), expected, "{kinds:?}");
+                fill(&nodes[to], &txs, held(txs.len(), percent, false, 0));
+                assert!(nodes[from].handle.publish_solved_block(&solved, height.0));
+                let id = solved.hash();
+                wait_until("the receiver assembles the block", || {
+                    nodes[to].verifier.0.lock().unwrap().contains_key(&id)
+                })
+                .await;
+                assert_eq!(nodes[to].handle.live_sessions(), 1);
+            }
+        }
+        shutdown.cancel();
+        for node in &nodes {
+            node.node.shutdown().await;
+        }
+    }
+}
+
+/// A template that committed to a manifest can be solved after an older node
+/// connects. That node keeps its session and gets no message it can't read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_node_that_joins_late_keeps_its_session() {
+    let height = Height(20);
+    let split = Overlap {
+        split_entries: 8,
+        ..Overlap::default()
+    };
+    let shutdown = CancellationToken::new();
+    let mut nodes = vec![
+        node(150, height, &shutdown, &split).await,
+        node(151, height, &shutdown, &split).await,
+    ];
+    connect_all(&nodes).await;
+    let txs = transactions(height, 1, 40);
+    let solved = block(&nodes[0].handle, height, &txs);
+    assert_eq!(format(&solved), 3);
+
+    let older = node(152, height, &shutdown, &Overlap::default()).await;
+    for peer in &nodes {
+        older
+            .node
+            .connect_native(&peer.node, Duration::from_secs(20))
+            .await
+            .unwrap();
+    }
+    nodes.push(older);
+    wait_until("the older node joins", || {
+        nodes.iter().all(|node| node.handle.live_sessions() == 2)
+    })
+    .await;
+    assert!(nodes[0].handle.publish_solved_block(&solved, height.0));
+    let id = solved.hash();
+    wait_until("the split peer assembles the block", || {
+        nodes[1].verifier.0.lock().unwrap().contains_key(&id)
+    })
+    .await;
+    // The next template speaks the older format again, and reaches everybody.
+    let txs = transactions(height, 2, 40);
+    let next = block(&nodes[0].handle, height, &txs);
+    assert_eq!(format(&next), 2);
+    assert!(nodes[0].handle.publish_solved_block(&next, height.0));
+    for receiver in &nodes[1..] {
+        wait_until("every receiver assembles the next block", || {
+            receiver
+                .verifier
+                .0
+                .lock()
+                .unwrap()
+                .contains_key(&next.hash())
+        })
+        .await;
+    }
+    assert!(!nodes[2].verifier.0.lock().unwrap().contains_key(&id));
+    assert!(nodes.iter().all(|node| node.handle.live_sessions() == 2));
+    shutdown.cancel();
+    for node in &nodes {
         node.node.shutdown().await;
     }
 }

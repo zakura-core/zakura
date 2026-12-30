@@ -68,8 +68,13 @@ struct Standing {
 
 // The private experiment assigns each receiver a separate bit of the mined ID.
 // Skip the first two bytes because they choose the transaction relay rotation.
-fn keep_spend(id: &[u8; 32], slot: usize) -> bool {
-    id[2 + slot / 8] & (1 << (slot % 8)) != 0
+fn keep_spend(id: &[u8; 32], slot: usize, drop_percent: u32) -> bool {
+    let high = (id[2 + slot / 8] >> (slot % 8)) & 1;
+    // Keep the original 50% assignment. Use independent low bits for other rates.
+    let offset = 12 + slot % 18;
+    let low = u16::from_le_bytes([id[offset], id[offset + 1]]);
+    let sample = (u32::from(high) << 16) | u32::from(low);
+    sample * 100 >= drop_percent * 131_072
 }
 
 #[test]
@@ -78,8 +83,11 @@ fn independent_private_spend_sets() {
         let mut id = [0; 32];
         id[0..2].fill(255);
         id[2 + slot / 8] = 1 << (slot % 8);
+        assert!(keep_spend(&id, slot, 0));
+        assert!(!keep_spend(&id, slot, 100));
+        assert!(!keep_spend(&id, slot, 51));
         for receiver in 0..80 {
-            assert_eq!(keep_spend(&id, receiver), receiver == slot);
+            assert_eq!(keep_spend(&id, receiver, 50), receiver == slot);
         }
     }
 }
@@ -93,7 +101,7 @@ pub(crate) struct PeerMachine {
     short_ids: ShortIds,
     standing: Standing,
     pub(crate) mesh: Option<(usize, usize)>,
-    half_pool_slot: Option<usize>,
+    drift: Option<(usize, u32)>,
     /// When it last read the pool.
     read_at: Time,
     /// Everything about its peer.
@@ -201,11 +209,14 @@ impl PeerMachine {
             short_ids: shared.short_ids.clone(),
             standing: Standing::default(),
             mesh: None,
-            half_pool_slot: if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+            drift: if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
                 std::env::var("FINAL_HALF_POOL_SLOT").ok().map(|value| {
                     let slot = value.parse::<usize>().expect("numeric private miner index");
                     assert!(slot < 80);
-                    slot
+                    let percent = std::env::var("FINAL_DROP_PERCENT")
+                        .map_or(50, |v| v.parse::<u32>().expect("integer drop percentage"));
+                    assert!(percent <= 100);
+                    (slot, percent)
                 })
             } else {
                 None
@@ -319,9 +330,9 @@ impl PeerMachine {
             self.state.requests.contains_key(id)
                 || (!pool.holds(id)
                     && (*size != 7_990
-                        || self
-                            .half_pool_slot
-                            .is_none_or(|slot| keep_spend(&id.mined_id().0, slot))))
+                        || self.drift.is_none_or(|(slot, percent)| {
+                            keep_spend(&id.mined_id().0, slot, percent)
+                        })))
         });
         Some(entries)
     }

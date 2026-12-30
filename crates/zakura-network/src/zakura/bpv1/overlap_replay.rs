@@ -241,6 +241,28 @@ fn fill(node: &Node, txs: &[Arc<Transaction>], holds: impl Fn(usize) -> bool) {
     });
 }
 
+/// The megabytes on the loopback device and this process's CPU milliseconds so
+/// far, for all nodes together.
+fn costs() -> (f64, f64) {
+    let devices = std::fs::read_to_string("/proc/self/net/dev").unwrap_or_default();
+    let bytes = devices
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("lo:"))
+        .filter_map(|line| line.split_whitespace().next()?.parse::<f64>().ok())
+        .sum::<f64>();
+    // The 14th and 15th fields count user and system time in 10 ms ticks. The
+    // second field is the name in parentheses.
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields = stat.rsplit(')').next().unwrap_or_default();
+    let ticks: f64 = fields
+        .split_whitespace()
+        .skip(11)
+        .take(2)
+        .filter_map(|field| field.parse::<f64>().ok())
+        .sum();
+    (bytes / 1e6, ticks * 10.0)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "timing replay: shape loopback first, one case per process"]
 // `replay.sh` reads one line per block and receiver.
@@ -310,6 +332,8 @@ async fn overlap_replay() {
             tokio::time::sleep(lead).await;
         }
         let id = solved.hash();
+        let before = costs();
+        let mut lines = Vec::new();
         let start = Instant::now();
         assert!(proposer.handle.publish_solved_block(&solved, height.0));
         let returned = start.elapsed();
@@ -337,11 +361,19 @@ async fn overlap_replay() {
                     format!("\"{name}\":{ms}")
                 })
                 .collect();
-            println!(
-                "REPLAY {{\"round\":{round},\"receiver\":{at},\"publish\":{:.3},\"done\":{:.3},\"stages\":{{{}}}}}",
+            lines.push(format!(
+                "\"round\":{round},\"receiver\":{at},\"publish\":{:.3},\"done\":{:.3},\"stages\":{{{}}}",
                 returned.as_secs_f64() * 1e3,
                 (done - start).as_secs_f64() * 1e3,
                 stages.join(",")
+            ));
+        }
+        let (wire_mb, cpu_ms) = costs();
+        for line in lines {
+            println!(
+                "REPLAY {{{line},\"wire_mb\":{:.3},\"cpu_ms\":{:.0}}}",
+                wire_mb - before.0,
+                cpu_ms - before.1
             );
         }
         // Let the rest of the traffic drain before the next round.

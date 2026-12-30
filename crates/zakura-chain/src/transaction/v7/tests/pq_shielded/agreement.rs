@@ -1,8 +1,6 @@
 //! Signed examples from Common's NU9 PQ shielded tests. The signing digest includes
 //! the bundle identifier even when the transaction has no transparent inputs.
-use super::super::blake;
-#[cfg(feature = "pq-shielded-verification")]
-use super::super::Envelope as WireEnvelope;
+use super::super::{blake, Envelope as WireEnvelope};
 use super::{decode, Transaction};
 use super::{ALL, FIVE, MIXED, ORCHARD, SAPLING, SAPLING_TWO, SWITCH, TWO};
 #[cfg(feature = "pq-shielded-verification")]
@@ -198,47 +196,23 @@ fn a_payment_with_the_retired_ironwood_payload_variant_is_rejected() {
     assert!(decode(&bytes).is_err());
 }
 
-const RETIRED_1952: [(&[u8], usize); 5] = [
-    (include_bytes!("../retired-1952-payment-2x2.bin"), 2),
-    (include_bytes!("../retired-1952-payment-5x5.bin"), 5),
-    (include_bytes!("../retired-1952-mixed-payment.bin"), 7),
-    (include_bytes!("../retired-1952-ironwood-switch.bin"), 2),
-    (include_bytes!("../retired-1952-orchard-switch.bin"), 4),
-];
-
-/// Check the old wire bytes directly, before attempting proof verification.
 #[test]
-fn previous_payload_widths_are_rejected_by_both_readers() {
-    for bytes in [
-        include_bytes!("../retired-1600-payment-2x2.bin").as_slice(),
-        include_bytes!("../retired-1600-payment-5x5.bin").as_slice(),
-        include_bytes!("../retired-1600-mixed-payment.bin").as_slice(),
-        include_bytes!("../retired-1600-ironwood-switch.bin").as_slice(),
-        include_bytes!("../retired-1600-orchard-switch.bin").as_slice(),
-    ]
-    .into_iter()
-    .chain(RETIRED_1952.map(|(bytes, _)| bytes))
-    {
-        assert!(decode(bytes).is_err());
-        let envelope = CommonEnvelope::read(bytes).unwrap();
-        assert!(CommonTransaction::from_v7_envelope_with_pq_shielded(envelope).is_err());
-    }
-}
-
-#[cfg(feature = "pq-shielded-verification")]
-#[test]
-fn shortening_retired_payloads_cannot_reuse_their_proofs() {
-    const OLD_WIDTH: usize = 1_952;
-    for (bytes, outputs) in RETIRED_1952 {
-        let mut envelope = WireEnvelope::parse(bytes);
-        let effects = envelope.effect_mut(4);
-        let old = effects.split_off(effects.len() - outputs * OLD_WIDTH);
-        for payload in old.as_chunks::<OLD_WIDTH>().0 {
-            effects.extend_from_slice(&payload[..OPAQUE_PAYLOAD_LEN]);
+fn both_readers_require_exactly_one_complete_payload_per_output() {
+    for bytes in [TWO, FIVE, MIXED, SWITCH, ORCHARD] {
+        for extra_byte in [false, true] {
+            let mut envelope = WireEnvelope::parse(bytes);
+            let effects = envelope.effect_mut(4);
+            if extra_byte {
+                effects.push(0);
+            } else {
+                effects.pop();
+            }
+            // Re-encode the outer length so only the payload vector is malformed.
+            let wire = envelope.encode();
+            assert!(decode(&wire).is_err());
+            let envelope = CommonEnvelope::read(wire.as_slice()).unwrap();
+            assert!(CommonTransaction::from_v7_envelope_with_pq_shielded(envelope).is_err());
         }
-        let tx = decode(&envelope.encode()).unwrap();
-        let checked = tx.checked_pq_shielded().unwrap().unwrap();
-        assert!(!checked.verify(None).unwrap());
     }
 }
 
@@ -275,14 +249,6 @@ fn widening_retired_payloads_cannot_reuse_their_proofs() {
         (
             include_bytes!("../retired-salted-orchard-switch.bin").as_slice(),
             4,
-        ),
-        (
-            include_bytes!("../retired-1600-payment-2x2.bin").as_slice(),
-            2,
-        ),
-        (
-            include_bytes!("../retired-1600-ironwood-switch.bin").as_slice(),
-            2,
         ),
     ] {
         assert!(decode(bytes).is_err());

@@ -9,17 +9,19 @@ use zakura_chain::{
 use zakura_rt::time::Instant;
 
 use super::{
-    blocks::PullPeerState,
+    blocks::{PullPeerState, RECONSTRUCTION_DEADLINE},
     close::Bpv1CloseRow,
     codec::EncodedBody,
     commitment::{commit_hash, CommitmentFields},
     compact::{Compact, PieceHits},
     compact_tests::{prepare, PoolMesh},
     fuzz::chain::name_pool,
+    peer::PartAuth,
     split::{
         sample_manifest, HintMode, Manifest, PieceFrame, Pieces, MAX_PIECES, MAX_PIECE_ENTRIES,
     },
     test_support::{admit_meta, build_large_v6_tx, make_envelope, node_id},
+    tree::VerifiedPart,
     wire::{BPV1_CONTROL_KIND, BPV1_DATA_KIND},
     *,
 };
@@ -555,6 +557,25 @@ impl Table {
         }
         outputs
     }
+
+    fn insert(&mut self, part: &VerifiedPart) {
+        let (index, from_peer) = (part.index(), node_id(1));
+        let bytes = part.payload().len() as u64;
+        let _ = self
+            .table
+            .charge_part(self.now, &id(), index, from_peer, 1, bytes);
+        self.table.step(
+            self.now,
+            BlockInput::InsertPart {
+                block_id: id(),
+                part: part.clone(),
+                from_peer,
+                session_gen: 1,
+                auth: PartAuth::Seed,
+                peer_states: vec![],
+            },
+        );
+    }
 }
 
 fn starts_lookup(outputs: &[BlockOutput]) -> bool {
@@ -599,7 +620,7 @@ fn the_table_waits_for_every_piece_before_lookup_and_relay() {
 fn only_the_current_table_check_can_publish_hints() {
     let (encoded, compact) = body();
     let manifest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
-    let mut case = Table::new(manifest, &encoded, &compact);
+    let mut case = Table::with_mode(HintMode::Forward, manifest, &encoded, &compact);
     let before = case.table.retained_bytes();
     let last = case.frames.len() - 1;
     for at in 0..last {
@@ -613,10 +634,14 @@ fn only_the_current_table_check_can_publish_hints() {
             peer_states: vec![],
         },
     );
-    let [BlockOutput::CheckHints { work_id, .. }] = step.outputs.as_slice() else {
+    let [BlockOutput::ForwardHints { .. }, BlockOutput::CheckHints { work_id, .. }] =
+        step.outputs.as_slice()
+    else {
         panic!("the final piece must start exactly one check");
     };
     assert_eq!(case.table.retained_bytes(), before);
+    // A session that joins during the check gets every piece.
+    assert_eq!(case.table.held_hints(&id()).len(), case.frames.len());
     let reply = |work_id| BlockInput::HintsChecked {
         block_id: id(),
         work_id,
@@ -629,7 +654,7 @@ fn only_the_current_table_check_can_publish_hints() {
     assert!(stale.outputs.is_empty());
     assert!(case.table.split_hints(&id()).is_none());
     let current = case.table.step(case.now, reply(*work_id));
-    assert!(starts_lookup(&current.outputs) && relays(&current.outputs));
+    assert!(starts_lookup(&current.outputs));
     assert!(case
         .table
         .step(case.now, reply(*work_id))
@@ -848,4 +873,43 @@ fn a_hint_that_two_pieces_repeat_matches_neither() {
         .filter_map(|(at, (_, tx))| tx.is_some().then_some(at))
         .collect();
     assert_eq!(held, [0, 1, 2, 3, 4, 6, 7, 8, 9]);
+}
+
+#[test]
+fn a_block_that_stops_collecting_drops_its_piece_hits() {
+    let (encoded, compact) = body();
+    let manifest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
+    for by_parts in [true, false] {
+        let mut case = Table::with_mode(HintMode::Lookup, manifest.clone(), &encoded, &compact);
+        let hits = Arc::new(look_up(&case.store(0), |_| true));
+        case.table.step(
+            case.now,
+            BlockInput::HintsLookedUp {
+                block_id: id(),
+                hits: Arc::clone(&hits),
+                peer_states: vec![],
+            },
+        );
+        assert_eq!(Arc::strong_count(&hits), 2);
+        // The other pieces never come.
+        if by_parts {
+            let coding = encoded.coding;
+            for part in &encoded.parts {
+                if part.index() % coding.n < coding.k {
+                    case.insert(part);
+                }
+            }
+        } else {
+            let late = case.now + RECONSTRUCTION_DEADLINE;
+            let peer_states = vec![];
+            case.table.step(late, BlockInput::Tick { peer_states });
+        }
+        let phase = if by_parts {
+            BlockPhase::Verifying
+        } else {
+            BlockPhase::Fallback
+        };
+        assert_eq!(case.table.block_phase(&id()), Some(phase));
+        assert_eq!(Arc::strong_count(&hits), 1);
+    }
 }

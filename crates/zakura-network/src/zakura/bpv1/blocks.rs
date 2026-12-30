@@ -2996,11 +2996,18 @@ impl BlockTable {
         if let Some((manifest, compact)) = self.split_hints(block_id) {
             return manifest.frames(*block_id, &compact);
         }
-        self.blocks
-            .get(block_id)
-            .filter(|_| self.config.hint_mode == HintMode::Forward)
-            .and_then(|block| block.pieces.as_ref())
-            .map_or_else(Vec::new, |pieces| pieces.frames(*block_id))
+        if self.config.hint_mode != HintMode::Forward {
+            return Vec::new();
+        }
+        let Some(block) = self.blocks.get(block_id) else {
+            return Vec::new();
+        };
+        match (&block.pieces, &block.hint_check, &block.meta.manifest) {
+            (Some(pieces), ..) => pieces.frames(*block_id),
+            // Each piece is verified. Only their joined table is not.
+            (None, Some((_, compact)), Some(manifest)) => manifest.frames(*block_id, compact),
+            _ => Vec::new(),
+        }
     }
 
     /// Charges `bytes` of a peer part frame, plus the zeros that pad its
@@ -6366,6 +6373,8 @@ impl BlockTable {
             .expect("the block exists because it was just submitted");
         let deadline = now + VERIFY_DEADLINE;
         block.phase = BlockPhase::Verifying;
+        // The parts came before the last hints, so no lookup takes these.
+        block.piece_hits = Vec::new();
         block.verify_deadline = Some(deadline);
         // bpv1-44: the body claim covers verification, so block sync fetches no
         // second copy while the verifier holds this one. The verification
@@ -6647,6 +6656,7 @@ impl BlockTable {
         block.repair_round = 0;
         block.phase = BlockPhase::Fallback;
         block.pool_body = None;
+        block.piece_hits = Vec::new();
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
         // The verifier still holds the assembled block's lease until that
         // verdict, so the verdict is owed and keeps a slot (mem-5).

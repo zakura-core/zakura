@@ -913,7 +913,7 @@ impl Wallet {
                 let address = new.address(Diversifier::from_bytes([0; 11]), Scope::Internal);
                 (address, NoteValue::from_raw(value))
             });
-            JoinSplitWitness::<10, 2>::new(old.clone(), anchor, inputs, outputs, &mut *rng)
+            JoinSplitWitness::<10, 2>::new(old.clone(), None, anchor, inputs, outputs, &mut *rng)
                 .expect("the wallet owns the notes, and their paths lead to the root of the node")
         });
         let ovk = new.to_ovk(Scope::Internal);
@@ -1046,9 +1046,15 @@ impl Wallet {
                 .cloned()
                 .unwrap_or_else(|| JoinSplitWitness::<N>::dummy_input(&viewing_key, rng))
         });
-        let witness =
-            JoinSplitWitness::<N>::new(viewing_key.clone(), anchor, inputs, outputs, &mut *rng)
-                .unwrap();
+        let witness = JoinSplitWitness::<N>::new(
+            viewing_key.clone(),
+            None,
+            anchor,
+            inputs,
+            outputs,
+            &mut *rng,
+        )
+        .unwrap();
         let (joinsplit, witness) = JoinSplit::encrypt(witness, [(None, [0; 512]); N], rng).unwrap();
         let mut joinsplits = vec![joinsplit];
         let extra = extra.map(|input| {
@@ -1056,6 +1062,7 @@ impl Wallet {
             let dummy = JoinSplitWitness::<2>::dummy_input(&viewing_key, rng);
             let two = JoinSplitWitness::<2>::new(
                 viewing_key,
+                None,
                 anchor,
                 [input, dummy],
                 [(address, value), (address, NoteValue::ZERO)],
@@ -1276,7 +1283,7 @@ impl Wallet {
                 .unwrap_or_else(|| JoinSplitWitness::<10, 2>::dummy_input(&old, rng))
         });
         let witness =
-            JoinSplitWitness::<10, 2>::new(old.clone(), anchor, inputs, outputs, &mut *rng)
+            JoinSplitWitness::<10, 2>::new(old.clone(), None, anchor, inputs, outputs, &mut *rng)
                 .unwrap();
         let ovk = new.to_ovk(Scope::Internal);
         let (joinsplit, witness) =

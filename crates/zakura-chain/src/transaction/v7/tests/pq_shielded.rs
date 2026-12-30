@@ -12,11 +12,14 @@ use crate::{
 };
 use zcash_primitives::transaction::v7::{BundleType, Envelope};
 
+/// Spends a note of a one-time address beside an ordinary one.
 const TWO: &[u8] = include_bytes!("payment-2x2.bin");
 const FIVE: &[u8] = include_bytes!("payment-5x5.bin");
 const SAPLING: &[u8] = include_bytes!("sapling-one.bin");
 const ORCHARD: &[u8] = include_bytes!("orchard-switch.bin");
+/// Moves a note of a one-time address.
 const SWITCH: &[u8] = include_bytes!("ironwood-switch.bin");
+/// The JoinSplits of [`TWO`] and [`FIVE`] in one transaction.
 const MIXED: &[u8] = include_bytes!("mixed-payment.bin");
 const SAPLING_TWO: &[u8] = include_bytes!("sapling-two.bin");
 const ALL: [&[u8]; 7] = [TWO, FIVE, SAPLING, SAPLING_TWO, ORCHARD, SWITCH, MIXED];

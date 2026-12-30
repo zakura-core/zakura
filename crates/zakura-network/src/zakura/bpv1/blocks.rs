@@ -29,6 +29,7 @@ use super::{
     commitment::CoinbaseBinding,
     compact::{rebuild_time, PieceHits, PoolBody},
     config::{HavePacing, DEFAULT_VERIFY_CONCURRENCY},
+    interest::{Asks, Interest, InterestOp, Subscribers, DEMAND_COPIES},
     paths::{
         arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample,
         DEFAULT_HOLDER_MAX_LOSS_PPM,
@@ -202,6 +203,11 @@ pub struct BlockConfig {
     /// Experimental: when the table works on the pieces of a split
     /// announcement.
     pub hint_mode: HintMode,
+    /// Whether one supplier takes at most half of a stripe's pulls while another
+    /// is on time.
+    pub two_suppliers: bool,
+    /// Whether this node subscribes to parts that no known peer holds.
+    pub late_suppliers: bool,
 }
 
 impl BlockConfig {
@@ -217,6 +223,8 @@ impl BlockConfig {
             verify_concurrency: DEFAULT_VERIFY_CONCURRENCY,
             holder_max_loss_ppm: DEFAULT_HOLDER_MAX_LOSS_PPM,
             hint_mode: HintMode::default(),
+            two_suppliers: false,
+            late_suppliers: false,
         }
     }
 }
@@ -624,6 +632,15 @@ pub enum BlockInput {
         /// Snapshot of all live peers' pull capacities.
         peer_states: Vec<PullPeerState>,
     },
+    /// A session's `Interest` message, or its refusal to send this node's.
+    Interest {
+        /// The session's peer and generation.
+        session: (NodeId, u64),
+        /// What the peer says.
+        interest: Interest,
+        /// Snapshot of all live peers' pull capacities.
+        peer_states: Vec<PullPeerState>,
+    },
     /// Peer announced holding `indices` of `block_id` with `Have`.
     PeerAnnounced {
         /// Announcing peer.
@@ -674,6 +691,17 @@ pub enum BlockInput {
         /// Live pull capacity, for stripes that waited for the hints.
         peer_states: Vec<PullPeerState>,
     },
+    /// Result of checking the joined leaf table against the admitted root.
+    HintsChecked {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Identifies the admission that requested this check.
+        work_id: WorkId,
+        /// Whether the table matches the commitment.
+        valid: bool,
+        /// Live pull capacity after the check.
+        peer_states: Vec<PullPeerState>,
+    },
     /// The answer to [`BlockOutput::LookupHints`].
     HintsLookedUp {
         /// Block hash.
@@ -691,17 +719,6 @@ pub enum BlockInput {
         /// What the pool holds of the body.
         body: PoolBody,
         /// Live pull capacity for the parts that the pool can't rebuild.
-    /// Result of checking the joined leaf table against the admitted root.
-    HintsChecked {
-        /// Block hash.
-        block_id: block::Hash,
-        /// Identifies the admission that requested this check.
-        work_id: WorkId,
-        /// Whether the table matches the commitment.
-        valid: bool,
-        /// Live pull capacity after the check.
-        peer_states: Vec<PullPeerState>,
-    },
         peer_states: Vec<PullPeerState>,
     },
     /// A compact worker finished or skipped one snapshot.
@@ -800,7 +817,12 @@ impl BlockInput {
     /// the capacities it reads when it takes the input.
     pub(crate) fn peer_states_mut(&mut self) -> Option<(NodeId, &mut Vec<PullPeerState>)> {
         match self {
-            Self::PeerBlockDone {
+            Self::Interest {
+                session: (peer, _),
+                peer_states,
+                ..
+            }
+            | Self::PeerBlockDone {
                 peer, peer_states, ..
             }
             | Self::PeerAnnounced {
@@ -966,6 +988,19 @@ pub enum BlockOutput {
         /// Block hash.
         block_id: block::Hash,
     },
+    /// Check the joined leaf table outside the block table lock.
+    CheckHints {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Return this ID in [`BlockInput::HintsChecked`].
+        work_id: WorkId,
+        /// Admitted coding layout.
+        coding: Coding,
+        /// Admitted part root.
+        part_root: [u8; 32],
+        /// Joined metadata awaiting authentication.
+        compact: super::compact::Compact,
+    },
     /// Send the metadata pieces of `block_id` to every peer that lacks them.
     HintsReady {
         /// Block hash.
@@ -974,6 +1009,13 @@ pub enum BlockOutput {
         manifest: super::split::Manifest,
         /// Every hint and part hash of the block.
         compact: super::compact::Compact,
+    },
+    /// Send `interest` to the session.
+    Interest {
+        /// The session's peer and generation.
+        session: (NodeId, u64),
+        /// What to say.
+        interest: Interest,
     },
     /// Send one verified metadata piece to every peer that lacks it.
     ForwardHints {
@@ -988,19 +1030,6 @@ pub enum BlockOutput {
         /// Block hash.
         block_id: block::Hash,
         /// Validated coding parameters.
-    /// Check the joined leaf table outside the block table lock.
-    CheckHints {
-        /// Block hash.
-        block_id: block::Hash,
-        /// Return this ID in [`BlockInput::HintsChecked`].
-        work_id: WorkId,
-        /// Admitted coding layout.
-        coding: Coding,
-        /// Admitted part root.
-        part_root: [u8; 32],
-        /// Joined metadata awaiting authentication.
-        compact: super::compact::Compact,
-    },
         coding: Coding,
         /// The hints.
         run: HintRun,
@@ -2153,6 +2182,15 @@ impl StripeState {
         (self.claims.len() + incoming_only + verifying_only) as u32
     }
 
+    /// The parts that this node pulls from `peer`.
+    fn claimed_from(&self, peer: &NodeId) -> u32 {
+        // A stripe has at most `MAX_N` claims, so the count fits a u32.
+        self.claims
+            .values()
+            .filter(|(from, _)| from == peer)
+            .count() as u32
+    }
+
     fn clear_buffers(&mut self) {
         self.held.clear();
         self.claims.clear();
@@ -2252,11 +2290,17 @@ struct ActiveBlock {
     compact_work: Option<WorkId>,
     /// The metadata pieces that arrived, until all are here.
     pieces: Option<super::split::Pieces>,
+    /// Keep the joined bytes charged and private until their tree checks out.
+    hint_check: Option<(WorkId, super::compact::Compact)>,
     /// What the pool holds of the pieces that were looked up on their own, until
     /// the lookup of the whole block takes them.
     piece_hits: Vec<Arc<PieceHits>>,
     /// The source slots per stripe that carry a gap of those pieces.
     early_lacks: BTreeMap<u32, BTreeSet<u32>>,
+    /// This node's interest in parts without a known supplier.
+    asks: Asks,
+    /// How many nodes demanded each part of this node's own block.
+    demanded: BTreeMap<u32, u8>,
     /// The source parts that the compact job can't rebuild, in order, once its
     /// lookup found what the pool holds of the body.
     rebuild_lacks: Option<Vec<usize>>,
@@ -2290,8 +2334,6 @@ struct ActiveBlock {
     /// verifier holds the block that the pool gave.
     verify_work_id: Option<WorkId>,
     /// Whether the submission in flight is the pool's block, not one assembled
-    /// Keep the joined bytes charged and private until their tree checks out.
-    hint_check: Option<(WorkId, super::compact::Compact)>,
     /// from the parts. Its failure says nothing about the parts, which then
     /// decide.
     from_pool: bool,
@@ -2351,12 +2393,15 @@ impl ActiveBlock {
                 super::relay::Route::configured(&coding, env.proposer_node, now)
             },
             compact_work: None,
+            hint_check: None,
             pieces: match (&env.compact, &env.manifest) {
                 (None, Some(manifest)) => super::split::Pieces::new(manifest.clone(), &coding),
                 _ => None,
             },
             piece_hits: Vec::new(),
             early_lacks: BTreeMap::new(),
+            asks: Asks::default(),
+            demanded: BTreeMap::new(),
             rebuild_lacks: None,
             pool_body: None,
             meta: env,
@@ -2393,7 +2438,6 @@ impl ActiveBlock {
             duplicates: 0,
             tiebreak_seed: 0,
         }
-            hint_check: None,
     }
 
     /// Charges `bytes` for a copy of part `index` from a session before
@@ -2506,6 +2550,7 @@ impl ActiveBlock {
         self.meta.compact = None;
         self.meta.manifest = None;
         self.pieces = None;
+        self.hint_check = None;
         self.piece_hits = Vec::new();
         self.early_lacks = BTreeMap::new();
         self.compact_work = None;
@@ -2550,7 +2595,6 @@ impl ActiveBlock {
 
     /// Start the stall clock after the compact rebuild and any tree push
     /// interval. The reconstruction deadline still runs from admission.
-        self.hint_check = None;
     fn parts_expected_at(&self) -> Instant {
         let rebuild = self
             .meta
@@ -2758,6 +2802,8 @@ pub struct BlockTable {
     pending_checks: HashMap<WorkId, usize>,
     /// Admitted (and retired-in-window) blocks.
     blocks: HashMap<block::Hash, ActiveBlock>,
+    /// The parts that peers wait for from this node.
+    subscribers: Subscribers,
     /// The inputs of each stripe job that has not reported, by work.
     stripe_jobs: HashMap<WorkId, StripeJobInputs>,
     /// Verifier work of retired blocks whose verdict has not arrived. Each
@@ -2798,6 +2844,7 @@ impl BlockTable {
             pending_bytes: 0,
             pending_checks: HashMap::new(),
             blocks: HashMap::new(),
+            subscribers: Subscribers::default(),
             stripe_jobs: HashMap::new(),
             owed_verdicts: HashSet::new(),
             best_moves: 0,
@@ -3126,6 +3173,7 @@ impl BlockTable {
                     Some(b.reconstruction_deadline),
                     b.route.as_ref().and_then(|r| r.next_release()),
                     b.stall_at(stall_base(&self.paths, &b.meta.coding)),
+                    b.asks.next_deadline(),
                     b.stripes
                         .iter()
                         .flat_map(|st| st.incoming.values().map(|p| p.late_at))
@@ -3259,7 +3307,7 @@ impl BlockTable {
                 session_gen,
                 peer_states,
             } => {
-                let own = self.handle_session_ended((peer, session_gen), &peer_states);
+                let own = self.handle_session_ended(now, (peer, session_gen), &peer_states);
                 self.plan_freed(now, peer, &own, &peer_states, step);
             }
             BlockInput::PeerBlockDone {
@@ -3269,6 +3317,11 @@ impl BlockTable {
             } => {
                 self.handle_peer_block_done(now, peer, block_id, &peer_states, step);
             }
+            BlockInput::Interest {
+                session,
+                interest,
+                peer_states,
+            } => self.handle_interest(now, session, interest, &peer_states, step),
             BlockInput::PeerAnnounced {
                 peer,
                 block_id,
@@ -3335,6 +3388,24 @@ impl BlockTable {
             } => {
                 self.handle_hints_verified(now, block_id, frame, &peer_states, step);
             }
+            BlockInput::HintsChecked {
+                block_id,
+                work_id,
+                valid,
+                peer_states,
+            } => {
+                let Some(block) = self.blocks.get_mut(&block_id) else {
+                    return;
+                };
+                if block.hint_check.as_ref().map(|(id, _)| *id) != Some(work_id) {
+                    return;
+                }
+                let checked = block.hint_check.take().map(|(_, compact)| compact);
+                if valid {
+                    block.meta.compact = checked;
+                }
+                self.finish_hints(now, block_id, &peer_states, step);
+            }
             BlockInput::HintsLookedUp {
                 block_id,
                 hits,
@@ -3388,24 +3459,6 @@ impl BlockTable {
                     && !self
                         .blocks
                         .values()
-            BlockInput::HintsChecked {
-                block_id,
-                work_id,
-                valid,
-                peer_states,
-            } => {
-                let Some(block) = self.blocks.get_mut(&block_id) else {
-                    return;
-                };
-                if block.hint_check.as_ref().map(|(id, _)| *id) != Some(work_id) {
-                    return;
-                }
-                let checked = block.hint_check.take().map(|(_, compact)| compact);
-                if valid {
-                    block.meta.compact = checked;
-                }
-                self.finish_hints(now, block_id, &peer_states, step);
-            }
                         .any(|b| b.phase == BlockPhase::Collecting && !b.defers_pulls(now))
                 {
                     return;
@@ -4713,6 +4766,7 @@ impl BlockTable {
     /// stripes that lost one, to plan again.
     fn handle_session_ended(
         &mut self,
+        now: Instant,
         (peer, session_gen): (NodeId, u64),
         peer_states: &[PullPeerState],
     ) -> Vec<(block::Hash, u32)> {
@@ -4730,8 +4784,11 @@ impl BlockTable {
         // its own session's claims and pending pushes.
         let ended = |owner: (NodeId, u64)| owner == (peer, session_gen);
 
+        self.subscribers.end_session((peer, session_gen));
         let mut replan: Vec<(block::Hash, u32)> = Vec::new();
         for (&block_id, block) in &mut self.blocks {
+            let refused = block.asks.refuse(now, Some((peer, session_gen)));
+            replan.extend(refused.into_iter().map(|stripe| (block_id, stripe)));
             block.retired_sessions.remove(&(peer, session_gen));
             if block.phase == BlockPhase::Verifying {
                 for stripe in &mut block.stripes {
@@ -4773,6 +4830,130 @@ impl BlockTable {
         step: &mut BlockStep,
     ) {
         self.plan_offers(now, block_id, [(peer, indices)], peer_states, step);
+    }
+
+    /// Answers a peer's interest from the parts that this node holds, or takes the
+    /// peer's answer. An insert takes the same `&mut self`, so no part can arrive
+    /// between the check and the subscription.
+    fn handle_interest(
+        &mut self,
+        now: Instant,
+        session: (NodeId, u64),
+        interest: Interest,
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let Interest {
+            block_id,
+            stripe,
+            op,
+        } = interest;
+        let block = self
+            .blocks
+            .get_mut(&block_id)
+            .filter(|b| !matches!(b.phase, BlockPhase::Retired | BlockPhase::Fallback))
+            .filter(|b| stripe < b.meta.coding.stripes && op.all_below(b.meta.coding.n));
+        let Some(block) = block else {
+            if let InterestOp::Ask(slots) = op {
+                step.outputs.push(BlockOutput::Interest {
+                    session,
+                    interest: Interest {
+                        op: InterestOp::decline(slots),
+                        ..interest
+                    },
+                });
+            }
+            return;
+        };
+        let coding = block.meta.coding;
+        // The range check above bounds the index by the block's parts.
+        let index = |slot| stripe * coding.n + slot;
+        match op {
+            InterestOp::Cancel(slots) => {
+                for slot in slots.iter() {
+                    self.subscribers.cancel(session, &block_id, index(slot));
+                }
+            }
+            InterestOp::Ask(slots) => {
+                let [mut held, mut pending, mut declined] = [WantBitmap::EMPTY; 3];
+                let mut order: Vec<u32> = slots.iter().collect();
+                let own = block.as_proposer;
+                if own {
+                    // Each demander gets other parts first. They then hold different
+                    // parts for the rest.
+                    let copies = |slot: &u32| block.demanded.get(&index(*slot)).copied();
+                    order.sort_by_key(|slot| copies(slot).unwrap_or(0));
+                }
+                for slot in order {
+                    let stored = block.stripes[stripe as usize].held[slot as usize].is_some();
+                    let set = if own {
+                        let copies = block.demanded.entry(index(slot)).or_default();
+                        let room = u32::from(pending.count()) < coding.n.saturating_sub(coding.k);
+                        if stored && room && *copies < DEMAND_COPIES {
+                            *copies += 1;
+                            step.outputs.push(BlockOutput::ForwardPart {
+                                peer: session.0,
+                                block_id,
+                                index: index(slot),
+                            });
+                            &mut pending
+                        } else {
+                            &mut declined
+                        }
+                    } else if stored {
+                        &mut held
+                    } else if self.subscribers.add(now, session, &block_id, index(slot)) {
+                        &mut pending
+                    } else {
+                        &mut declined
+                    };
+                    set.set(slot);
+                }
+                tracing::debug!(
+                    %block_id,
+                    stripe,
+                    own,
+                    held = held.count(),
+                    pending = pending.count(),
+                    declined = declined.count(),
+                    "interest_answered"
+                );
+                step.outputs.push(BlockOutput::Interest {
+                    session,
+                    interest: Interest {
+                        op: InterestOp::Reply {
+                            held,
+                            pending,
+                            declined,
+                        },
+                        ..interest
+                    },
+                });
+            }
+            InterestOp::Reply {
+                held,
+                pending,
+                declined,
+            } => {
+                let mut offers = Vec::new();
+                for slot in held.iter() {
+                    if block.asks.answer((stripe, slot), session, false) {
+                        offers.push(index(slot));
+                    }
+                }
+                for slot in pending.iter() {
+                    block.asks.answer((stripe, slot), session, true);
+                }
+                for slot in declined.iter() {
+                    block.asks.answer((stripe, slot), session, false);
+                }
+                if offers.is_empty() {
+                    self.plan_stripes(now, block_id, &[stripe], peer_states, step);
+                } else {
+                    self.plan_offers(now, block_id, [(session.0, &offers[..])], peer_states, step);
+                }
+            }
+        }
     }
 
     fn plan_offers<'a>(
@@ -5289,6 +5470,7 @@ impl BlockTable {
             .map(|slots| slots.iter().copied().collect());
         let waits = defer && early.is_none();
         let lacks = early.or_else(|| block.rebuild_lacks_in(stripe));
+        let wanted_only = lacks.is_some();
         let asks_proposer = block.meta.is_compact() && block.asks_proposer();
         let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
         let seed = block.tiebreak_seed;
@@ -5341,6 +5523,9 @@ impl BlockTable {
         // The coding bounds the slot count to a u32.
         needed = needed.min(slots.len() as u32);
 
+        // A stripe has at most `MAX_N` claims, so the count fits a u32.
+        let share = (st.claims.len() as u32 + needed).div_ceil(2);
+
         // Only the winner spends room. Keep other suppliers' estimates
         // across slots and grants in this plan, including full windows.
         let mut ranks = HashMap::new();
@@ -5348,7 +5533,10 @@ impl BlockTable {
             // Find the best `(slot, peer)` pair across all open slots:
             // earliest arrival bucket, then source before parity
             // (`decision-10`), then supplier rank, then slot.
-            let mut best: Option<((u128, bool, SupplierRank, u32), Arrival, u32, NodeId)> = None;
+            type Pull = ((u128, bool, SupplierRank, u32), Arrival, u32, NodeId);
+            let mut best: Option<Pull> = None;
+            // The best pair whose supplier has less than half of the pulls.
+            let mut other: Option<Pull> = None;
 
             for &slot in &slots {
                 let tried = &st.tried[slot as usize];
@@ -5385,6 +5573,19 @@ impl BlockTable {
                     if best.as_ref().is_none_or(|(b_key, ..)| key < *b_key) {
                         best = Some((key, arrival, slot, peer));
                     }
+                    if self.config.two_suppliers
+                        && other.as_ref().is_none_or(|(b_key, ..)| key < *b_key)
+                        && st.claimed_from(&peer) < share
+                    {
+                        other = Some((key, arrival, slot, peer));
+                    }
+                }
+            }
+            // It takes this pull unless its part would come late.
+            if let (Some((_, first, ..)), Some((_, second, ..))) = (&best, &other) {
+                let time = |arrival: &Arrival| arrival.at.saturating_duration_since(now);
+                if time(second) <= time(first).saturating_mul(SLOW_X) {
+                    best = other;
                 }
             }
 
@@ -5431,6 +5632,73 @@ impl BlockTable {
                                 })
                         }),
                 );
+            }
+        }
+
+        if self.config.late_suppliers && needed > 0 && wanted_only {
+            let asks = &mut block.asks;
+            let proposer = block.meta.proposer_node;
+            // The peers that may get the parts first, nearest first.
+            let mut near: Vec<_> = room
+                .iter()
+                .filter(|&(peer, &(.., session))| {
+                    *peer != proposer && !block.retired_sessions.contains(&(*peer, session))
+                })
+                .map(|(peer, &(.., session))| (self.paths.pull_rtt(peer), *peer, session))
+                .collect();
+            near.sort_by_key(|&(rtt, peer, _)| (rtt, peer_tiebreak(seed, &peer)));
+            let peers: Vec<_> = near.iter().map(|&(_, peer, _)| peer).collect();
+            let mut messages: BTreeMap<usize, WantBitmap> = BTreeMap::new();
+            let mut demand = WantBitmap::EMPTY;
+            for &slot in &slots {
+                let tried = &st.tried[slot as usize];
+                let mut known = st.announcers[slot as usize].iter().chain(&done_peers);
+                if known.any(|peer| !tried.contains(peer)) {
+                    continue;
+                }
+                let at = (stripe, slot);
+                let next = asks.next(at, &peers);
+                if next.peer {
+                    let free = |peer: &NodeId| !asks.asked_of(at, peer);
+                    if let Some(to) = peers.iter().position(free) {
+                        messages.entry(to).or_insert(WantBitmap::EMPTY).set(slot);
+                        let (rtt, peer, session) = near[to];
+                        asks.ask(at, (peer, session), now + rtt.saturating_mul(SLOW_X));
+                    }
+                }
+                if next.proposer && room.contains_key(&proposer) {
+                    asks.demand(at);
+                    demand.set(slot);
+                }
+            }
+            let mut send = |session, slots: WantBitmap| {
+                step.outputs.push(BlockOutput::Interest {
+                    session,
+                    interest: Interest {
+                        block_id,
+                        stripe,
+                        op: InterestOp::Ask(slots),
+                    },
+                });
+            };
+            for (to, slots) in messages {
+                let (_, peer, session) = near[to];
+                send((peer, session), slots);
+            }
+            if !demand.is_empty() {
+                send((proposer, room[&proposer].2), demand);
+            }
+        }
+        // Only a peer much nearer than the supplier could still win with a part
+        // that it has yet to get. Any other subscription ends.
+        for grant in grants.values() {
+            for slot in grant.requested.iter() {
+                let at = (stripe, slot);
+                let wait = grant.arrival.at.saturating_duration_since(now);
+                let subscribed = block.asks.subscribed(at);
+                if subscribed.is_some_and(|(peer, _)| self.paths.pull_rtt(&peer) * 2 > wait) {
+                    cancel_ask(&mut block.asks, block_id, at, step);
+                }
             }
         }
 
@@ -5531,6 +5799,8 @@ impl BlockTable {
         // The proposer's hints may contradict each other. The parts still
         // decide, and the pieces go no further.
         if block.meta.compact.is_none() {
+            block.piece_hits.clear();
+            block.early_lacks.clear();
             tracing::debug!(%block_id, "hints do not describe their block");
         }
         if mode != HintMode::Forward {
@@ -5772,6 +6042,26 @@ impl BlockTable {
             let ordinal = stripe as usize * coding.k as usize + slot as usize;
             step.stream_source = Some((block_id, ordinal, source.payload_arc()));
         }
+        for peer in self.subscribers.take(now, &block_id, index) {
+            step.outputs.push(BlockOutput::ForwardPart {
+                peer,
+                block_id,
+                index,
+            });
+        }
+        if let Delivery::Peer {
+            from_peer,
+            session_gen,
+            ..
+        } = delivery
+        {
+            // The peer that delivers a subscribed part already ended its own
+            // subscription.
+            if block.asks.subscribed((stripe, slot)) == Some((from_peer, session_gen)) {
+                block.asks.cancel((stripe, slot));
+            }
+        }
+        cancel_ask(&mut block.asks, block_id, (stripe, slot), step);
         st.claims.remove(&slot);
         // A part outside the stripe's claims (a seed, or a part that a
         // released claim still delivered) can leave more claims than the
@@ -5950,6 +6240,13 @@ impl BlockTable {
                         if let Some((s, slot)) = coding.split_index(index) {
                             if s == stripe && st.store(slot, coding.k, part) {
                                 regenerated = regenerated.saturating_add(bytes);
+                                for peer in self.subscribers.take(now, &block_id, index) {
+                                    step.outputs.push(BlockOutput::ForwardPart {
+                                        peer,
+                                        block_id,
+                                        index,
+                                    });
+                                }
                                 if let Some(route) = &block.route {
                                     route.forward(&coding, index, |peer| {
                                         step.outputs.push(BlockOutput::ForwardPart {
@@ -6127,6 +6424,23 @@ impl BlockTable {
 
 /// Collects all `k` padded source payloads for one completed stripe, zero-filling
 /// any known trailing padding slots.
+/// Ends the subscription to one slot, if a peer still has it.
+fn cancel_ask(asks: &mut Asks, block_id: block::Hash, at: (u32, u32), step: &mut BlockStep) {
+    let Some(session) = asks.cancel(at) else {
+        return;
+    };
+    let mut slots = WantBitmap::EMPTY;
+    slots.set(at.1);
+    step.outputs.push(BlockOutput::Interest {
+        session,
+        interest: Interest {
+            block_id,
+            stripe: at.0,
+            op: InterestOp::Cancel(slots),
+        },
+    });
+}
+
 fn collect_stripe_sources(st: &StripeState, coding: Coding) -> Option<Vec<Arc<[u8]>>> {
     let mut sources = Vec::with_capacity(coding.k as usize);
     let mut zeros: Option<Arc<[u8]>> = None;
@@ -6594,6 +6908,8 @@ impl BlockTable {
                 to_fallback.push(block_id);
                 continue;
             }
+            let refused = block.asks.refuse(now, None);
+            to_repair.extend(refused.into_iter().map(|stripe| (block_id, stripe)));
             let base = stall_base(&self.paths, &block.meta.coding);
             if block.stall_at(base).is_some_and(|at| now >= at) {
                 // Only the stalled stripes repair. A stripe that still gets
@@ -6703,6 +7019,8 @@ impl BlockTable {
             return;
         }
         block.phase = BlockPhase::Retired;
+        block.asks = Asks::default();
+        self.subscribers.retire(&block_id);
         let stripes = block.meta.coding.stripes;
         let n = block.meta.coding.n;
         let release_claim = std::mem::take(&mut block.body_claimed);

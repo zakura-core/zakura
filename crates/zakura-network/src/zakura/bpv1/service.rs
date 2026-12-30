@@ -356,6 +356,7 @@ impl DriverLane {
             BlockInput::PushFlagged { relay: false, .. }
             | BlockInput::PeerAnnounced { .. }
             | BlockInput::PeerBlockDone { .. }
+            | BlockInput::Interest { .. }
             | BlockInput::PlanPulls { .. }
             | BlockInput::ReleaseClaims { .. }
             | BlockInput::ReleasePartCharge { .. }
@@ -1416,7 +1417,6 @@ impl SharedNode {
                 (compact, known),
                 (self.driver_tx.clone(), self.driver_urgent_tx.clone()),
             ),
-            BlockOutput::LookupHints {
             BlockOutput::CheckHints {
                 block_id,
                 work_id,
@@ -1435,6 +1435,7 @@ impl SharedNode {
                     });
                 }));
             }
+            BlockOutput::LookupHints {
                 block_id,
                 coding,
                 run,
@@ -2556,6 +2557,8 @@ impl Bpv1Service {
             peer_proof: super::compact::private_switch("WAVE_PEER_PROOF"),
             table: Mutex::new(memory.leased(BlockTable::new(super::blocks::BlockConfig {
                 hint_mode: overlap.hint_mode,
+                two_suppliers: overlap.two_suppliers,
+                late_suppliers: overlap.late_suppliers,
                 ..config.block_config(profile, have_pacing)
             }))),
             proposer: Mutex::new(memory.leased(ProposerState::new(
@@ -4430,6 +4433,7 @@ pub(super) fn control_input(frame: &Frame) -> Result<PeerInput, Bpv1CloseRow> {
         }
         Bpv1Message::BlockDone { block_id } => PeerInput::RecvBlockDone { block_id },
         Bpv1Message::NoPush { block_id } => PeerInput::RecvNoPush { block_id },
+        Bpv1Message::Interest(interest) => PeerInput::RecvInterest(interest),
         _ => return Err(Bpv1CloseRow::Row1FrameHeader),
     })
 }

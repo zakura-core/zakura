@@ -20,6 +20,7 @@ use zakura_quic::{NodeId, NodeSecretKey};
 
 use super::{
     commitment::template_paths,
+    interest::{Interest, InterestOp},
     test_support::{build_v6_coinbase, build_v6_tx, node_id, regtest_nu7},
     wire::{message_type, BPV1_SPLIT_STREAMS, HAVE_BITMAP_MAX_BYTES, HAVE_FLAG_BITMAP},
     *,
@@ -1180,8 +1181,12 @@ fn bpv1_layout_passes_frame_suite_and_matches_family() {
     let released = |stream: &Stream| {
         let mut rows = stream.messages.unwrap().to_vec();
         rows.retain(|rule| {
-            ![message_type::HEADER_ANNOUNCE, message_type::COMPACT_HINTS]
-                .contains(&rule.message_type)
+            ![
+                message_type::HEADER_ANNOUNCE,
+                message_type::COMPACT_HINTS,
+                message_type::INTEREST,
+            ]
+            .contains(&rule.message_type)
         });
         rows
     };
@@ -1373,6 +1378,27 @@ impl MessageSample for Bpv1Message {
         let no_push = Bpv1Message::NoPush {
             block_id: zakura_chain::block::Hash([13u8; 32]),
         };
+        let interest = |op| {
+            Bpv1Message::Interest(Interest {
+                block_id: zakura_chain::block::Hash([14u8; 32]),
+                stripe: 3,
+                op,
+            })
+        };
+        let slots = |slots: &[u32]| {
+            let mut set = WantBitmap::EMPTY;
+            for &slot in slots {
+                assert!(set.set(slot));
+            }
+            set
+        };
+        let interest_ask = interest(InterestOp::Ask(slots(&[0, profile::W2_MAX_N - 1])));
+        let interest_reply = interest(InterestOp::Reply {
+            held: slots(&[1]),
+            pending: WantBitmap::EMPTY,
+            declined: slots(&[2, 9]),
+        });
+        let interest_cancel = interest(InterestOp::Cancel(slots(&[5])));
         let min_part = Bpv1Message::Part {
             block_id: zakura_chain::block::Hash([4u8; 32]),
             index: 0,
@@ -1429,6 +1455,9 @@ impl MessageSample for Bpv1Message {
             stripe_done,
             block_done,
             no_push,
+            interest_ask,
+            interest_reply,
+            interest_cancel,
             min_part,
             max_part,
             min_have,

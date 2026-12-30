@@ -29,7 +29,7 @@ use crate::zakura::{
 };
 
 /// A 40-transaction body with its hints.
-fn body() -> (EncodedBody, Compact) {
+pub(super) fn body() -> (EncodedBody, Compact) {
     prepare(Profile::W2, &body_txs())
 }
 
@@ -39,7 +39,7 @@ fn body_txs() -> Vec<UnminedTx> {
         .collect()
 }
 
-fn id() -> block::Hash {
+pub(super) fn id() -> block::Hash {
     block::Hash([7; 32])
 }
 
@@ -472,9 +472,9 @@ fn a_retired_block_takes_only_the_pieces_still_owed() {
 }
 
 /// The table's hint inputs and outputs for one admitted split block.
-struct Table {
-    table: BlockTable,
-    now: Instant,
+pub(super) struct Table {
+    pub(super) table: BlockTable,
+    pub(super) now: Instant,
     frames: Vec<PieceFrame>,
 }
 
@@ -489,14 +489,24 @@ impl Table {
         encoded: &EncodedBody,
         compact: &Compact,
     ) -> Self {
+        let config = BlockConfig {
+            hint_mode,
+            ..BlockConfig::for_profile(Profile::W2)
+        };
+        Self::with_config(config, manifest, encoded, compact)
+    }
+
+    pub(super) fn with_config(
+        config: BlockConfig,
+        manifest: Manifest,
+        encoded: &EncodedBody,
+        compact: &Compact,
+    ) -> Self {
         let now = Instant::now();
         let frames = manifest.frames(id(), compact);
         let mut envelope = make_envelope(id(), encoded.coding, encoded.part_root, node_id(1));
         envelope.manifest = Some(manifest);
-        let mut table = BlockTable::new(BlockConfig {
-            hint_mode,
-            ..BlockConfig::for_profile(Profile::W2)
-        });
+        let mut table = BlockTable::new(config);
         let step = admit_meta(&mut table, now, envelope, 1, &[]);
         assert!(step
             .outputs
@@ -506,7 +516,7 @@ impl Table {
         Self { table, now, frames }
     }
 
-    fn store(&mut self, at: usize) -> Vec<BlockOutput> {
+    pub(super) fn store(&mut self, at: usize) -> Vec<BlockOutput> {
         let step = self.table.step(
             self.now,
             BlockInput::HintsVerified {
@@ -586,16 +596,6 @@ fn the_table_waits_for_every_piece_before_lookup_and_relay() {
 }
 
 #[test]
-fn hints_that_do_not_fit_leave_the_block_to_its_parts() {
-    let (encoded, compact) = body();
-    // The digests aside, this manifest's offsets are false.
-    let mut case = Table::new(sample_manifest(&encoded.coding, 10), &encoded, &compact);
-    let mut outputs = Vec::new();
-    for at in 0..case.frames.len() {
-        outputs.extend(case.store(at));
-    }
-    assert!(!starts_lookup(&outputs) && !relays(&outputs));
-#[test]
 fn only_the_current_table_check_can_publish_hints() {
     let (encoded, compact) = body();
     let manifest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
@@ -654,6 +654,16 @@ fn committed_pieces_with_a_wrong_part_root_leave_repair_available() {
     }
 }
 
+#[test]
+fn hints_that_do_not_fit_leave_the_block_to_its_parts() {
+    let (encoded, compact) = body();
+    // The digests aside, this manifest's offsets are false.
+    let mut case = Table::new(sample_manifest(&encoded.coding, 10), &encoded, &compact);
+    let mut outputs = Vec::new();
+    for at in 0..case.frames.len() {
+        outputs.extend(case.store(at));
+    }
+    assert!(!starts_lookup(&outputs) && !relays(&outputs));
     assert_eq!(
         case.table.block_phase(&id()),
         Some(BlockPhase::Collecting),
@@ -676,18 +686,26 @@ fn split_blocks_cross_the_mesh_like_compact_ones() {
         ("one miss", |_, tx| tx != 40, 14..15, ms(120)),
         ("empty pools", |node, _| node == 0, 0..2 * 7 * 62, ms(520)),
     ] {
-        for (ctrl, mode) in [
-            (ms(1), HintMode::Buffer),
-            (ms(20), HintMode::Buffer),
-            (ms(35), HintMode::Buffer),
-            (ms(20), HintMode::Lookup),
-            (ms(20), HintMode::Forward),
+        for (ctrl, hint_mode, two_suppliers, late_suppliers) in [
+            (ms(1), HintMode::Buffer, false, false),
+            (ms(20), HintMode::Buffer, false, false),
+            (ms(35), HintMode::Buffer, false, false),
+            (ms(20), HintMode::Lookup, false, false),
+            (ms(20), HintMode::Forward, false, false),
+            (ms(20), HintMode::Forward, true, false),
+            (ms(20), HintMode::Forward, false, true),
         ] {
-            let run = PoolMesh::run_split((16, mode), ctrl, pooled);
+            let config = BlockConfig {
+                hint_mode,
+                two_suppliers,
+                late_suppliers,
+                ..BlockConfig::for_profile(Profile::W2)
+            };
+            let run = PoolMesh::run_split((16, config), ctrl, pooled);
             let slowest = run.times().into_iter().max().unwrap();
             assert!(
                 slowest < limit,
-                "{name}: {slowest:?} with {mode:?} and control {ctrl:?}"
+                "{name}: {slowest:?} with {hint_mode:?}, suppliers {two_suppliers} {late_suppliers} and control {ctrl:?}"
             );
             assert!(
                 parts.contains(&run.parts()),
@@ -700,7 +718,7 @@ fn split_blocks_cross_the_mesh_like_compact_ones() {
 
 /// The answer to the one piece lookup in `outputs`, from a pool that `holds`
 /// each transaction of [`body`].
-fn look_up(outputs: &[BlockOutput], holds: impl Fn(u8) -> bool) -> PieceHits {
+pub(super) fn look_up(outputs: &[BlockOutput], holds: impl Fn(u8) -> bool) -> PieceHits {
     let mut runs = outputs.iter().filter_map(|output| match output {
         BlockOutput::LookupHints { coding, run, .. } => Some((coding, run.clone())),
         _ => None,

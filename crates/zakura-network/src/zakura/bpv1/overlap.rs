@@ -27,6 +27,11 @@ pub(in crate::zakura) struct Overlap {
     /// When this node works on those pieces (`WAVE_HINT_MODE`): 0 once all are
     /// here, 1 looks each up at once, 2 also relays each at once.
     pub(super) hint_mode: HintMode,
+    /// Split each stripe's pulls over two suppliers (`WAVE_TWO_SUPPLIERS=1`).
+    pub(super) two_suppliers: bool,
+    /// Subscribe to parts that no known peer holds (`WAVE_LATE_SUPPLIERS=1`).
+    /// It needs split announcements.
+    pub(super) late_suppliers: bool,
 }
 
 /// This node's switches, read once.
@@ -45,6 +50,8 @@ pub(in crate::zakura) fn overlap() -> &'static Overlap {
             1 => HintMode::Lookup,
             _ => HintMode::Forward,
         },
+        two_suppliers: number("WAVE_TWO_SUPPLIERS") == Some(1),
+        late_suppliers: number("WAVE_LATE_SUPPLIERS") == Some(1),
     })
 }
 

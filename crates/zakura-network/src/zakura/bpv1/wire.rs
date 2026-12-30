@@ -14,6 +14,7 @@ use zakura_quic::NodeId;
 use super::{
     commitment::CoinbaseBinding,
     compact::{Compact, MAX_BYTES, MODE},
+    interest::{Interest, InterestOp},
     profile::{
         Coding, CODING_BYTES, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH,
         W2_MAX_HAVE_INDICES, W2_MAX_HEADER_BYTES, W2_MAX_N, W2_MAX_PROOF_DEPTH, W2_MAX_STRIPES,
@@ -88,6 +89,8 @@ pub mod message_type {
     pub const HEADER_ANNOUNCE: u16 = 13;
     /// `CompactHints` (data, Announcement, version 4 only).
     pub const COMPACT_HINTS: u16 = 14;
+    /// `Interest` (control, Announcement, version 4 only).
+    pub const INTEREST: u16 = 15;
 }
 
 /// Exact-index 11-byte bitmap carried by `Want` (decision-14).
@@ -310,6 +313,70 @@ impl Wire for WantBitmapItem {
     fn decode(reader: &mut BoundedReader<'_>) -> Result<WantBitmap, WireError> {
         let bytes = reader.array::<WANT_BITMAP_BYTES>("want bitmap")?;
         WantBitmap::from_bytes(bytes)
+    }
+}
+
+/// Wire item for an [`InterestOp`]: `u8(kind)` and three bitmaps. An `Ask` or a
+/// `Cancel` fills only the first.
+#[derive(Debug)]
+pub struct InterestOpItem;
+
+impl Wire for InterestOpItem {
+    type Value = InterestOp;
+    const MIN_LEN: usize = 1 + 3 * WANT_BITMAP_BYTES;
+    const MAX_LEN: usize = Self::MIN_LEN;
+
+    fn max_heap_bytes(_input_len: usize) -> usize {
+        0
+    }
+
+    fn encode(value: &InterestOp, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let empty = WantBitmap::EMPTY;
+        let (kind, sets) = match *value {
+            InterestOp::Ask(slots) => (0, [slots, empty, empty]),
+            InterestOp::Reply {
+                held,
+                pending,
+                declined,
+            } => (1, [held, pending, declined]),
+            InterestOp::Cancel(slots) => (2, [slots, empty, empty]),
+        };
+        out.push(kind);
+        for set in sets {
+            out.extend_from_slice(&set.0);
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut BoundedReader<'_>) -> Result<InterestOp, WireError> {
+        let kind = reader.read::<U8>()?;
+        let mut sets = [WantBitmap::EMPTY; 3];
+        let mut named = 0u32;
+        for set in &mut sets {
+            set.0 = reader.array::<WANT_BITMAP_BYTES>("interest bitmap")?;
+            named += u32::from(set.count());
+        }
+        let [first, second, third] = sets;
+        let mut all = first;
+        for (byte, (b, c)) in all.0.iter_mut().zip(second.0.iter().zip(&third.0)) {
+            *byte |= b | c;
+        }
+        // Each slot is named once, and at least one is.
+        let all = WantBitmap::from_bytes(all.0)?;
+        if u32::from(all.count()) != named {
+            return Err(WireError::OutOfRange("interest bitmaps overlap"));
+        }
+        match kind {
+            1 => Ok(InterestOp::Reply {
+                held: first,
+                pending: second,
+                declined: third,
+            }),
+            _ if first != all => Err(WireError::OutOfRange("interest bitmap")),
+            0 => Ok(InterestOp::Ask(first)),
+            2 => Ok(InterestOp::Cancel(first)),
+            _ => Err(WireError::OutOfRange("interest kind")),
+        }
     }
 }
 
@@ -856,6 +923,7 @@ type WantPayload = (NonZeroLeU32, BlockHash, LeU32, WantBitmapItem);
 type StripeDonePayload = (BlockHash, LeU32);
 type BlockDonePayload = BlockHash;
 type NoPushPayload = BlockHash;
+type InterestPayload = (BlockHash, LeU32, InterestOpItem);
 type PartPayload = (BlockHash, LeU32, PartSiblings, PartPayloadItem);
 type HavePayload = (BlockHash, HaveIndicesItem);
 type WantEndPayload = (NonZeroLeU32, LeU16, U8);
@@ -992,6 +1060,17 @@ pub const COMPACT_HINTS_RULE: MessageRule = MessageRule {
     },
 };
 
+/// `Interest` message rule: each slot is asked, answered and cancelled at most
+/// once per connection, with no sender timer.
+pub const INTEREST_RULE: MessageRule = MessageRule {
+    name: "interest",
+    message_type: message_type::INTEREST,
+    payload: PayloadLen::of::<InterestPayload>(),
+    role: MessageRole::Announcement {
+        cadence: DONE_CADENCE,
+    },
+};
+
 /// The larger of two payload caps.
 const fn max_payload(a: usize, b: usize) -> usize {
     if a > b {
@@ -1114,6 +1193,7 @@ pub const BPV1_SPLIT_STREAMS: [Stream; 2] = [
             BLOCK_DONE_RULE,
             NO_PUSH_RULE,
             HEADER_ANNOUNCE_RULE,
+            INTEREST_RULE,
         ]),
         ..BPV1_STREAMS[0]
     },
@@ -1263,6 +1343,8 @@ pub enum Bpv1Message {
         /// Block consensus hash.
         block_id: block::Hash,
     },
+    /// Interest in parts that a peer may get before this node does.
+    Interest(Interest),
     /// One coded part and its Merkle inclusion proof.
     Part {
         /// Block consensus hash.
@@ -1309,6 +1391,7 @@ impl WireMessage for Bpv1Message {
         WANT_END_RULE,
         HEADER_ANNOUNCE_RULE,
         COMPACT_HINTS_RULE,
+        INTEREST_RULE,
     ];
 
     fn message_type(&self) -> u16 {
@@ -1320,6 +1403,7 @@ impl WireMessage for Bpv1Message {
             Self::StripeDone { .. } => message_type::STRIPE_DONE,
             Self::BlockDone { .. } => message_type::BLOCK_DONE,
             Self::NoPush { .. } => message_type::NO_PUSH,
+            Self::Interest(_) => message_type::INTEREST,
             Self::Part { .. } => message_type::PART,
             Self::Have { .. } => message_type::HAVE,
             Self::WantEnd { .. } => message_type::WANT_END,
@@ -1378,6 +1462,11 @@ impl WireMessage for Bpv1Message {
             }
             Self::BlockDone { block_id } => BlockDonePayload::encode(block_id, out),
             Self::NoPush { block_id } => NoPushPayload::encode(block_id, out),
+            Self::Interest(Interest {
+                block_id,
+                stripe,
+                op,
+            }) => InterestPayload::encode(&(*block_id, *stripe, *op), out),
             Self::Part {
                 block_id,
                 index,
@@ -1460,6 +1549,14 @@ impl WireMessage for Bpv1Message {
             message_type::BLOCK_DONE => Self::BlockDone {
                 block_id: reader.read::<BlockDonePayload>()?,
             },
+            message_type::INTEREST => {
+                let (block_id, stripe, op) = reader.read::<InterestPayload>()?;
+                Self::Interest(Interest {
+                    block_id,
+                    stripe,
+                    op,
+                })
+            }
             message_type::NO_PUSH => Self::NoPush {
                 block_id: reader.read::<NoPushPayload>()?,
             },

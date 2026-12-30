@@ -1797,6 +1797,9 @@ impl MachineMesh {
             MeshFrame::Control(Bpv1Message::NoPush { block_id }) => {
                 PeerInput::RecvNoPush { block_id }
             }
+            MeshFrame::Control(Bpv1Message::Interest(interest)) => {
+                PeerInput::RecvInterest(interest)
+            }
             MeshFrame::Control(other) | MeshFrame::HeaderMeta(other) => {
                 unreachable!("{other:?} travels on the other stream")
             }

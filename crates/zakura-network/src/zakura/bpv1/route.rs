@@ -40,6 +40,11 @@ pub(crate) fn route_peer_output(
 ) -> PeerRoute {
     let input = match output {
         PeerOutput::RateSample(sample) => BlockInput::RateSample { peer, sample },
+        PeerOutput::InterestHeard(interest) => BlockInput::Interest {
+            session: (peer, session_gen),
+            interest,
+            peer_states: peer_states(),
+        },
         PeerOutput::PeerBlockDone { block_id } => BlockInput::PeerBlockDone {
             peer,
             block_id,
@@ -269,6 +274,14 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
                 requested,
                 arrival,
             }),
+        },
+        BlockOutput::Interest {
+            session: (peer, session_gen),
+            interest,
+        } => BlockRoute::Peer {
+            peer,
+            session_gen: Some(session_gen),
+            input: PeerInput::SendInterest(interest),
         },
         BlockOutput::MetaNeedsParent {
             block_id,

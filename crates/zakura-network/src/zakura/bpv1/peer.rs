@@ -14,6 +14,7 @@ use zakura_rt::{collections::HashMap, time::Instant};
 use super::{
     blocks::{ReleaseReason, DEFAULT_MAX_CONCURRENT_BLOCKS, MAX_PENDING_META_COUNT},
     close::{Bpv1CloseCause, Bpv1CloseRow},
+    interest::{Interest, InterestOp},
     paths::{Arrival, RateSample},
     profile::{Coding, Profile, W2_MAX_HAVE_INDICES},
     split::{PieceFrame, MAX_PIECES},
@@ -565,6 +566,10 @@ pub enum PeerInput {
         /// Block consensus hash.
         block_id: block::Hash,
     },
+    /// The local table's interest message for this peer.
+    SendInterest(Interest),
+    /// Inbound `Interest` on the control stream.
+    RecvInterest(Interest),
     /// Local `BlockTable` retired `block_id`.
     Retire(Retire),
     /// The parent header may arrive on this session's data stream.
@@ -611,6 +616,8 @@ pub enum PeerOutput {
     /// but earlier `HeaderMeta`s, so it precedes its block's traffic (bpv1-8).
     /// A `HeaderAnnounce` goes to the control stream instead.
     SendHeaderMeta(Box<Bpv1Message>),
+    /// The peer's interest message, for the local table.
+    InterestHeard(Interest),
     /// Enqueue a metadata piece on the data stream ahead of queued parts.
     SendHints {
         /// Block consensus hash.
@@ -991,6 +998,8 @@ struct PeerBlockState {
     meta_received: bool,
     send_mark: BitSet,
     recv_record: BitSet,
+    /// Parts that the peer asked for with an `Interest`.
+    interest_heard: BitSet,
     peer_have: BitSet,
     local_have_sent: BitSet,
     /// This session's copy of verified availability for the private replay.
@@ -1046,6 +1055,7 @@ impl PeerBlockState {
             send_mark: BitSet::with_bits(total),
             recv_record: BitSet::with_bits(total),
             peer_have: BitSet::with_bits(total),
+            interest_heard: BitSet::with_bits(total),
             local_have_sent: BitSet::with_bits(total),
             local_ready: super::compact::private_switch("WAVE_PEER_PREPARE")
                 .then(|| BitSet::with_bits(total)),
@@ -1732,6 +1742,8 @@ impl PeerState {
             PeerInput::RecvNoPush { block_id } => {
                 self.handle_recv_no_push(block_id, &mut step);
             }
+            PeerInput::SendInterest(interest) => self.handle_send_interest(interest, &mut step),
+            PeerInput::RecvInterest(interest) => self.handle_recv_interest(interest, &mut step),
             PeerInput::Retire(retire) => self.handle_retire(retire, &mut step),
             PeerInput::TopRaised { heights } => {
                 let profile = self.config.profile;
@@ -2300,14 +2312,20 @@ impl PeerState {
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
-        if block.push_ended() || self.remote_node == block.proposer_node || block.as_proposer {
+        if block.push_ended() || self.remote_node == block.proposer_node {
             return;
         }
-        let bound = block.coding.n.saturating_sub(block.coding.k);
+        let bound = if block.as_proposer {
+            block.coding.n
+        } else {
+            block.relay_bound()
+        };
         let mut flagged: Vec<u32> = Vec::new();
         for index in indices {
-            // Widening u32 to usize is lossless on supported targets.
-            if !block.peer_may_want(index, true)
+            // The proposer sends seeds of its own. It pushes only what the peer
+            // demanded. Widening u32 to usize is lossless on supported targets.
+            if block.as_proposer && !block.interest_heard.get(index as usize)
+                || !block.peer_may_want(index, true)
                 || block.send_mark.get(index as usize)
                 || block.stripe_count(&block.local_flagged, index / block.coding.n) >= bound
             {
@@ -3063,6 +3081,80 @@ impl PeerState {
                 .push(PeerOutput::SendControl(Box::new(Bpv1Message::NoPush {
                     block_id,
                 })));
+        }
+    }
+
+    /// Sends the table's `interest`. A peer that can't answer an `Ask` declines
+    /// it at once.
+    fn handle_send_interest(&mut self, interest: Interest, step: &mut PeerStep) {
+        if self.config.split && self.blocks.contains_key(&interest.block_id) {
+            step.outputs
+                .push(PeerOutput::SendControl(Box::new(Bpv1Message::Interest(
+                    interest,
+                ))));
+        } else if let InterestOp::Ask(slots) = interest.op {
+            step.outputs.push(PeerOutput::InterestHeard(Interest {
+                op: InterestOp::decline(slots),
+                ..interest
+            }));
+        }
+    }
+
+    /// Passes the peer's `interest` to the table. An `Ask` for a part that went
+    /// either way on this connection is declined here. The peer asks for each
+    /// slot once, so a repeated slot gets no answer.
+    fn handle_recv_interest(&mut self, interest: Interest, step: &mut PeerStep) {
+        let Interest {
+            block_id,
+            stripe,
+            op,
+        } = interest;
+        let mut decline = |slots: WantBitmap| {
+            if !slots.is_empty() {
+                let reply = Bpv1Message::Interest(Interest {
+                    op: InterestOp::decline(slots),
+                    ..interest
+                });
+                step.outputs.push(PeerOutput::SendControl(Box::new(reply)));
+            }
+        };
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            if let InterestOp::Ask(slots) = op {
+                decline(slots);
+            }
+            return;
+        };
+        if stripe >= block.coding.stripes || !op.all_below(block.coding.n) {
+            self.close_protocol(BPV1_CONTROL_KIND, Bpv1CloseRow::Row8BadWantRange, step);
+            return;
+        }
+        let InterestOp::Ask(slots) = op else {
+            step.outputs.push(PeerOutput::InterestHeard(interest));
+            return;
+        };
+        let ended = block.peer_block_done || block.peer_stripe_done.get(stripe as usize);
+        let (mut asked, mut declined) = (WantBitmap::EMPTY, WantBitmap::EMPTY);
+        for slot in slots.iter() {
+            // The range checks above bound the index by the block's parts.
+            let index = (stripe * block.coding.n + slot) as usize;
+            if !block.interest_heard.set(index) {
+                continue;
+            }
+            let crossed = block.send_mark.get(index)
+                || block.recv_record.get(index)
+                || block.peer_have.get(index);
+            if ended || crossed {
+                declined.set(slot);
+            } else {
+                asked.set(slot);
+            }
+        }
+        decline(declined);
+        if !asked.is_empty() {
+            step.outputs.push(PeerOutput::InterestHeard(Interest {
+                op: InterestOp::Ask(asked),
+                ..interest
+            }));
         }
     }
 

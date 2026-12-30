@@ -450,6 +450,11 @@ impl PeerPaths {
         }
     }
 
+    /// The round trip that plans of pulls from `peer` assume.
+    pub(super) fn pull_rtt(&self, peer: &NodeId) -> Duration {
+        self.resolve(peer, PathDirection::Pull).0
+    }
+
     /// Estimates when `bytes` sent through `peer` in `direction` would arrive,
     /// behind the `ahead_bytes` the peer already owes:
     /// `now + rtt + (ahead + bytes) / bw`.

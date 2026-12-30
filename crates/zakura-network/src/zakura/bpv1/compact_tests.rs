@@ -14,7 +14,6 @@ use super::{
     compact::{Compact, PoolBody},
     fuzz::chain::{compact_meta, name_pool},
     service::{data_input, decode_meta_envelope, verify_envelope_commitment},
-    split::HintMode,
     test_support::{
         admit_meta, build_large_v6_tx, build_v6_tx, make_envelope, node_id, regtest_nu7,
     },
@@ -620,14 +619,15 @@ pub(super) struct PoolMesh {
 
 impl PoolMesh {
     fn run(pooled: impl Fn(usize, usize) -> bool) -> Self {
-        Self::run_split((0, HintMode::Buffer), Duration::from_millis(20), pooled)
+        let config = BlockConfig::for_profile(Profile::W2);
+        Self::run_split((0, config), Duration::from_millis(20), pooled)
     }
 
     /// [`Self::run`] with `entries` hints in each piece of a split
-    /// announcement, or 0 for none, the nodes' use of those pieces, and a control stream that takes
+    /// announcement, or 0 for none, every node's `config`, and a control stream that takes
     /// `ctrl_delay` one way.
     pub(super) fn run_split(
-        (entries, hint_mode): (u16, HintMode),
+        (entries, config): (u16, BlockConfig),
         ctrl_delay: Duration,
         pooled: impl Fn(usize, usize) -> bool,
     ) -> Self {
@@ -640,10 +640,6 @@ impl PoolMesh {
             .map(|seed| UnminedTx::from(build_large_v6_tx(Height(seed + 1), 1, 31_000)))
             .collect();
         let (encoded, compact) = prepare(Profile::W2, &txs);
-        let config = BlockConfig {
-            hint_mode,
-            ..BlockConfig::for_profile(Profile::W2)
-        };
         let mut mesh = MachineMesh::new(8, config);
         mesh.rebuild_takes = Duration::from_millis(20);
         let mut link = LinkProfile::new(Duration::from_millis(20), 12_500_000);

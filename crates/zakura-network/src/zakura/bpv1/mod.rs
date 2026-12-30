@@ -20,6 +20,7 @@ pub mod codec;
 pub mod commitment;
 pub mod compact;
 pub mod config;
+mod interest;
 pub mod memory;
 pub(in crate::zakura) mod overlap;
 pub mod paths;
@@ -49,6 +50,8 @@ mod conformance_tests;
 pub mod fuzz;
 #[cfg(all(test, not(zakura_sim)))]
 mod integration_tests;
+#[cfg(test)]
+mod interest_tests;
 #[cfg(all(test, not(zakura_sim)))]
 mod overlap_replay;
 #[cfg(test)]

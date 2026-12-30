@@ -80,6 +80,7 @@ fn tag(message: u16, payload: &[u8]) -> Option<FrameTag> {
         message_type::STRIPE_DONE => ("stripe_done", hash(0)?, index(32)),
         message_type::BLOCK_DONE => ("block_done", hash(0)?, None),
         message_type::NO_PUSH => ("no_push", hash(0)?, None),
+        message_type::INTEREST => ("interest", hash(0)?, index(32)),
         _ => return None,
     };
     Some(FrameTag {
@@ -305,6 +306,7 @@ mod tests {
                 | Bpv1Message::StripeDone { block_id, .. }
                 | Bpv1Message::BlockDone { block_id }
                 | Bpv1Message::NoPush { block_id }
+                | Bpv1Message::Interest(super::super::interest::Interest { block_id, .. })
                 | Bpv1Message::Part { block_id, .. }
                 | Bpv1Message::CompactHints { block_id, .. }
                 | Bpv1Message::Have { block_id, .. } => Some(block_id.to_string()),
@@ -324,7 +326,7 @@ mod tests {
             }
             kinds.extend(named.map(|tag| tag.kind));
         }
-        assert_eq!(kinds.len(), 7, "{kinds:?}");
+        assert_eq!(kinds.len(), 8, "{kinds:?}");
         assert!(encoded_tag(&[8, 0, 0]).is_none());
     }
 

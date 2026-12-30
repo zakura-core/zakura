@@ -20,6 +20,7 @@ use quinn_proto::{ConnectionError, StreamId, VarInt};
 use zakura_rt::sync::oneshot::{self, error::TryRecvError};
 
 use crate::{
+    boundary::{FrameArrival, FrameTag, NamedFrame, ReadTimes},
     driver::{ConnCmd, ConnRef, ConnShared, ReadReply},
     error::{ClosedStream, ReadError, ReadExactError, ReadToEndError, WriteError},
 };
@@ -69,6 +70,8 @@ pub struct SendStream {
     write_ahead: usize,
     /// The priority this handle last set.
     priority: i32,
+    /// Bytes this handle has written.
+    written: u64,
 }
 
 impl SendStream {
@@ -81,6 +84,7 @@ impl SendStream {
             pending_bytes: 0,
             write_ahead: WRITE_AHEAD_BYTES,
             priority: 0,
+            written: 0,
         }
     }
 
@@ -118,10 +122,35 @@ impl SendStream {
             .map_err(WriteError::ConnectionLost)?;
         self.pending.push_back((len, result));
         self.pending_bytes += len;
+        // usize always fits in u64 on supported targets.
+        self.written += len as u64;
         while self.pending_bytes > self.write_ahead {
             self.settle_oldest().await?;
         }
         Ok(())
+    }
+
+    /// Traces this connection's reads, writes and credit from now on.
+    pub fn trace_connection(&self) {
+        let _ = self.conn.send(ConnCmd::Trace {
+            id: self.id,
+            frame: None,
+        });
+    }
+
+    /// Names the next `len` bytes written to this stream, so the connection
+    /// task logs when they passed each boundary. Call it before the write.
+    pub fn trace_frame(&self, tag: FrameTag, len: usize) {
+        // usize always fits in u64 on supported targets.
+        let offsets = self.written..self.written.saturating_add(len as u64);
+        let _ = self.conn.send(ConnCmd::Trace {
+            id: self.id,
+            frame: Some(Box::new(NamedFrame {
+                tag,
+                offsets,
+                written: zakura_rt::time::Instant::now(),
+            })),
+        });
     }
 
     /// Waits until quinn-proto holds every write, so none waits at the
@@ -299,6 +328,10 @@ pub struct RecvStream {
     pending: Option<oneshot::Receiver<ReadReply>>,
     /// Credit held since the last command, which the next one carries.
     unsent_hold: u64,
+    /// Bytes the reader has taken.
+    consumed: u64,
+    /// When each unconsumed byte arrived, once a reader asks for it.
+    times: Option<ReadTimes>,
 }
 
 impl RecvStream {
@@ -311,6 +344,32 @@ impl RecvStream {
             stopped: false,
             pending: None,
             unsent_hold: 0,
+            consumed: 0,
+            times: None,
+        }
+    }
+
+    /// Keeps the arrival times of the bytes read from now on.
+    pub fn trace_reads(&mut self) {
+        if self.times.is_none() {
+            // usize always fits in u64 on supported targets.
+            let buffered = self.buffered.iter().map(|chunk| chunk.len() as u64).sum();
+            self.times = Some(ReadTimes::after(self.consumed, buffered));
+        }
+    }
+
+    /// The arrival of the last `len` bytes read, on a traced stream.
+    pub fn arrival(&mut self, len: usize) -> Option<FrameArrival> {
+        // usize always fits in u64 on supported targets.
+        self.times.as_mut()?.frame(len as u64)
+    }
+
+    fn note_consumed(&mut self, bytes: usize) {
+        // usize always fits in u64 on supported targets.
+        self.consumed += bytes as u64;
+        if let Some(times) = &mut self.times {
+            // usize always fits in u64 on supported targets.
+            times.consumed(bytes as u64);
         }
     }
 
@@ -368,9 +427,14 @@ impl RecvStream {
         let result = pending.await;
         self.pending = None;
         match result {
-            Ok(Ok(Some(chunks))) => {
+            Ok(Ok(Some(batch))) => {
+                if let Some(times) = &mut self.times {
+                    // usize always fits in u64 on supported targets.
+                    let bytes = batch.chunks.iter().map(|chunk| chunk.len() as u64).sum();
+                    times.received(bytes, batch.released, zakura_rt::time::Instant::now());
+                }
                 self.buffered
-                    .extend(chunks.into_iter().filter(|chunk| !chunk.is_empty()));
+                    .extend(batch.chunks.into_iter().filter(|chunk| !chunk.is_empty()));
                 Ok(!self.buffered.is_empty() || !self.finished)
             }
             Ok(Ok(None)) => {
@@ -413,6 +477,7 @@ impl RecvStream {
                 if front.is_empty() {
                     self.buffered.pop_front();
                 }
+                self.note_consumed(chunk.len());
                 return Ok(Some(chunk));
             }
         }
@@ -432,6 +497,7 @@ impl RecvStream {
                 self.buffered.pop_front();
             }
         }
+        self.note_consumed(read);
         (read > 0).then_some(read)
     }
 
@@ -455,6 +521,7 @@ impl RecvStream {
                 if out.len().saturating_add(chunk.len()) > size_limit {
                     return Err(ReadToEndError::TooLong);
                 }
+                self.note_consumed(chunk.len());
                 out.extend_from_slice(&chunk);
             }
         }

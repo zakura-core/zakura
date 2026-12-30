@@ -1410,6 +1410,7 @@ fn raw_worker_context(client: &QuicEndpoint, slots: Arc<Semaphore>) -> StreamWor
         close_cause: CloseCause::new(),
         freshness_tx,
         kind_version: (0, 0),
+        traced: false,
     }
 }
 
@@ -1490,6 +1491,112 @@ async fn paired_request_reader_close_interrupts_a_blocked_write() -> Result<(), 
     connection.close(0u32.into(), b"done");
     timeout(TEST_TIMEOUT, client.shutdown()).await?;
     timeout(TEST_TIMEOUT, server.shutdown()).await?;
+    Ok(())
+}
+
+/// Collects formatted log lines.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut log = self.0.lock().map_err(|_| std::io::ErrorKind::Other)?;
+        log.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A traced worker logs one line for a block frame it writes and one for a
+/// block frame it reads, and passes both on unchanged.
+#[tokio::test]
+async fn a_traced_worker_logs_the_frames_of_both_directions() -> Result<(), BoxError> {
+    use crate::zakura::bpv1::wire::message_type::BLOCK_DONE;
+
+    let log = Log::default();
+    let writer = log.clone();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("bpv1_stage=debug")
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let (server, client, connection, remote) = raw_connection().await?;
+    let (mut peer_send, mut peer_recv) = connection.open_bi().await?;
+    let block_done = |byte| Frame {
+        message_type: BLOCK_DONE,
+        flags: 0,
+        payload: vec![byte; 32],
+    };
+    peer_send
+        .write_all(&block_done(0xaa).encode(DATA.frame_cap)?)
+        .await?;
+    let (send, recv) = timeout(TEST_TIMEOUT, remote.accept_bi()).await??;
+    let mut context = raw_worker_context(&client, Arc::new(Semaphore::new(1)));
+    context.traced = true;
+    let cancel = context.connection_token.clone();
+    let prelude = StreamPrelude {
+        magic: STREAM_PRELUDE_MAGIC,
+        stream_kind: DATA.kind,
+        stream_version: DATA.version,
+        request_id: None,
+        max_frame_bytes: DATA.frame_cap,
+    };
+    let (inbound_tx, mut inbound_rx) = mpsc::channel(1);
+    let (outbound_tx, outbound_rx) = worker_framed_channel(1);
+    let worker = AbortOnDropHandle::new(tokio::spawn(persistent_stream_worker_with_policy(
+        send,
+        recv,
+        prelude,
+        context,
+        inbound_tx,
+        outbound_rx,
+        1,
+        None,
+        None,
+    )));
+    let read = timeout(TEST_TIMEOUT, inbound_rx.recv()).await?;
+    assert_eq!(
+        read.map(|admitted: AdmittedFrame| admitted.frame),
+        Some(block_done(0xaa))
+    );
+    timeout(TEST_TIMEOUT, outbound_tx.send(block_done(0xbb))).await??;
+    let written = read_frame(
+        &mut peer_recv,
+        DATA.frame_cap,
+        FrameFilter::new(None, InboundReader::Persistent),
+        TEST_TIMEOUT,
+        Some(TEST_TIMEOUT),
+    )
+    .await?;
+    assert_eq!(written, block_done(0xbb));
+    cancel.cancel();
+    timeout(TEST_TIMEOUT, worker).await??;
+    connection.close(0u32.into(), b"done");
+    timeout(TEST_TIMEOUT, client.shutdown()).await?;
+    timeout(TEST_TIMEOUT, server.shutdown()).await?;
+
+    let text = String::from_utf8(log.0.lock().unwrap().clone())?;
+    let line = |event: &str, block: &str| {
+        text.lines()
+            .find(|line| line.contains(event) && line.contains(&block.repeat(32)))
+            .unwrap_or_else(|| panic!("no {event} line in {text}"))
+            .to_owned()
+    };
+    let arrived = line("frame_arrived", "aa");
+    assert!(
+        arrived.contains("start=0 end=40") && arrived.contains("missing=\"\""),
+        "{arrived}"
+    );
+    let sent = line("frame_sent", "bb");
+    assert!(
+        sent.contains("start=0 end=40") && sent.trim_end().ends_with("missing="),
+        "{sent}"
+    );
     Ok(())
 }
 

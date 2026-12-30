@@ -2799,6 +2799,8 @@ struct StreamWorkerContext {
     freshness_tx: watch::Sender<Instant>,
     /// The stream kind and version a fault on this stream names.
     kind_version: (u16, u16),
+    /// Whether the partial-overlap experiment traces this stream's frames.
+    traced: bool,
 }
 
 impl StreamWorkerContext {
@@ -5431,7 +5433,10 @@ impl ZakuraProtocolHandler {
         let cadence = cadence_scope(admission.message_buckets, stream, layout_kind);
         let stream_token = admission.connection_token.child_token();
 
+        let traced =
+            super::bpv1::boundary::traces(stream.kind, self.local_node_id, admission.peer_id);
         let context = StreamWorkerContext {
+            traced,
             conn: admission.conn.clone(),
             peer_id: admission.peer_id.clone(),
             stream_id,
@@ -7339,6 +7344,9 @@ async fn persistent_stream_worker_with_policy(
 ) {
     let context = Arc::new(context);
     let stream_kind = prelude.stream_kind;
+    if context.traced {
+        send.trace_connection();
+    }
 
     // Reading and forwarding may both block. Keep them independent of writes
     // so waiting for inbound channel space cannot stall an outgoing response.
@@ -7352,6 +7360,9 @@ async fn persistent_stream_worker_with_policy(
         // to poll the reader's terminal event. Preserve the close cause first.
         let _cancel_session_on_exit = reader_context.stream_token.clone().drop_guard();
         let mut recv = recv;
+        if reader_context.traced {
+            recv.trace_reads();
+        }
         let waiting_since = Instant::now();
         zakura_rt::select! {
             biased;
@@ -7390,6 +7401,16 @@ async fn persistent_stream_worker_with_policy(
             // A full service channel stops this reader from granting QUIC credit.
             let error = match frame {
                 Ok(admitted) => {
+                    if reader_context.traced {
+                        let bytes = FRAME_HEADER_BYTES + admitted.frame.payload.len();
+                        let arrival = recv.arrival(bytes);
+                        super::bpv1::boundary::trace_arrival(
+                            &admitted.frame,
+                            arrival,
+                            recv.id(),
+                            &reader_context.peer_id,
+                        );
+                    }
                     // The reader numbered the frame it just read, so the
                     // service's held-frame rows can name it.
                     #[cfg(any(test, zakura_sim))]
@@ -7561,6 +7582,12 @@ async fn persistent_stream_worker_with_policy(
                                     outbound, context.limits, context.outbound_frame_cap,
                                 ),
                                 |encoded| async {
+                                if context.traced {
+                                    let tag = super::bpv1::boundary::encoded_tag(&encoded.bytes);
+                                    if let Some(tag) = tag {
+                                        send.trace_frame(tag, encoded.bytes.len());
+                                    }
+                                }
                                 let result = sim_arg!(write_encoded_ordered_frame(
                                     &mut send, encoded, context.write_policy,
                                 ); context.precheck.tap()).await;
@@ -11942,6 +11969,7 @@ mod tests {
             close_cause: CloseCause::new(),
             freshness_tx,
             kind_version: (stream.kind, stream.version),
+            traced: false,
         };
         let prelude = StreamPrelude {
             magic: STREAM_PRELUDE_MAGIC,
@@ -12150,6 +12178,7 @@ mod tests {
             close_cause: CloseCause::new(),
             freshness_tx,
             kind_version: (stream.kind, stream.version),
+            traced: false,
         };
         let prelude = StreamPrelude {
             magic: STREAM_PRELUDE_MAGIC,
@@ -12360,6 +12389,7 @@ mod tests {
                 close_cause: CloseCause::new(),
                 freshness_tx: freshness_tx.clone(),
                 kind_version: (stream.kind, stream.version),
+                traced: false,
             };
             let prelude = StreamPrelude {
                 magic: STREAM_PRELUDE_MAGIC,
@@ -12826,6 +12856,7 @@ mod tests {
             close_cause: CloseCause::new(),
             freshness_tx,
             kind_version: (stream.kind, stream.version),
+            traced: false,
         }
     }
 

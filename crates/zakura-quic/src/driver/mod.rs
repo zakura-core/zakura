@@ -73,6 +73,12 @@ pub(crate) enum ConnCmd {
         data: Bytes,
         reply: oneshot::Sender<Result<(), WriteError>>,
     },
+    /// Trace this connection's reads, writes and credit from now on. With a
+    /// frame, also trace that frame, whose write follows on stream `id`.
+    Trace {
+        id: StreamId,
+        frame: Option<Box<crate::boundary::NamedFrame>>,
+    },
     Finish {
         id: StreamId,
     },
@@ -125,8 +131,16 @@ pub(crate) enum ConnCmd {
     },
 }
 
-/// Chunks in stream order, `None` once the peer finished the stream.
-pub(crate) type ReadReply = Result<Option<Vec<Bytes>>, ReadError>;
+/// One read's chunks in stream order.
+#[derive(Debug)]
+pub(crate) struct ReadBatch {
+    pub(crate) chunks: Vec<Bytes>,
+    /// When the connection task released the chunks, on a traced connection.
+    pub(crate) released: Option<zakura_rt::time::Instant>,
+}
+
+/// A read's chunks, `None` once the peer finished the stream.
+pub(crate) type ReadReply = Result<Option<ReadBatch>, ReadError>;
 
 /// State every handle of one connection shares with its task.
 #[derive(Debug)]

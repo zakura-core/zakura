@@ -21,8 +21,9 @@ use zakura_rt::{
     },
 };
 
-use super::{ConnCmd, ConnShared, Handshake, ReadReply, READ_BATCH_BYTES};
+use super::{ConnCmd, ConnShared, Handshake, ReadBatch, ReadReply, READ_BATCH_BYTES};
 use crate::{
+    boundary::{observe, Boundaries, PathState},
     congestion::{CongestionProbe, RateMax},
     conn::{
         CongestionStats, ConnLimits, ConnLoad, ConnSample, ConnStats, DriverStats, Hooks,
@@ -210,6 +211,8 @@ struct Exported {
 
 struct ConnTask<S: UdpIo> {
     gaps: Option<Box<crate::gaps::DriverGaps>>,
+    /// The frame timings of a traced connection.
+    boundaries: Option<Box<Boundaries>>,
     handle: ConnectionHandle,
     conn: quinn_proto::Connection,
     shared: Arc<ConnShared>,
@@ -340,6 +343,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
     let credit = shared.clone();
     let mut task = ConnTask {
         gaps: probe.gaps.driver(),
+        boundaries: None,
         handle,
         conn,
         shared,
@@ -596,7 +600,12 @@ impl<S: UdpIo> ConnTask<S> {
             }
             allowance.received(bytes);
         }
-        self.conn.handle_event(event);
+        if let Some(boundaries) = &mut self.boundaries {
+            let ((), seen) = observe(|| self.conn.handle_event(event));
+            boundaries.observed(seen);
+        } else {
+            self.conn.handle_event(event);
+        }
         if self
             .send_allowance
             .as_ref()
@@ -843,7 +852,10 @@ impl<S: UdpIo> ConnTask<S> {
         }
         if let Some((transmit, contents)) = self.blocked.take() {
             match io.try_send(&transmit, &contents[..transmit.size]) {
-                Ok(()) => self.count_sent(&transmit),
+                Ok(()) => {
+                    self.count_sent(&transmit);
+                    self.trace_sent();
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     self.park_unsent(transmit, contents, &error);
                     return;
@@ -863,10 +875,18 @@ impl<S: UdpIo> ConnTask<S> {
             }
             self.send_buf.clear();
             let timeout = self.conn.poll_timeout();
-            let Some(transmit) = self
-                .conn
-                .poll_transmit(now(), max_segments, &mut self.send_buf)
-            else {
+            let transmit = if let Some(boundaries) = &mut self.boundaries {
+                let (transmit, seen) = observe(|| {
+                    self.conn
+                        .poll_transmit(now(), max_segments, &mut self.send_buf)
+                });
+                boundaries.observed(seen);
+                transmit
+            } else {
+                self.conn
+                    .poll_transmit(now(), max_segments, &mut self.send_buf)
+            };
+            let Some(transmit) = transmit else {
                 // Only the pacer moves a timer in a poll that sends nothing.
                 let after = self.conn.poll_timeout();
                 if after != timeout {
@@ -881,7 +901,10 @@ impl<S: UdpIo> ConnTask<S> {
                 return;
             }
             match io.try_send(&transmit, &self.send_buf[..transmit.size]) {
-                Ok(()) => self.count_sent(&transmit),
+                Ok(()) => {
+                    self.count_sent(&transmit);
+                    self.trace_sent();
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     let contents = mem::take(&mut self.send_buf);
                     self.park_unsent(transmit, contents, &error);
@@ -947,7 +970,33 @@ impl<S: UdpIo> ConnTask<S> {
         self.counters.datagrams_sent += datagrams as u64;
     }
 
+    /// Times the frames in the packets that the socket just accepted.
+    fn trace_sent(&mut self) {
+        if self.boundaries.is_none() {
+            return;
+        }
+        let stats = self.conn.stats();
+        let state = PathState {
+            cwnd: stats.path.cwnd,
+            in_flight: self.probe.in_flight(),
+            rtt: stats.path.rtt,
+            lost_packets: stats.path.lost_packets,
+            // usize always fits in u64 on supported targets.
+            queued_send_bytes: self.queued_send_bytes() as u64,
+            // usize always fits in u64 on supported targets.
+            queued_datagram_bytes: self.shared.queued_datagram_bytes.load(Ordering::Relaxed) as u64,
+            send_blocked: self.counters.send_blocked,
+            credit_stalls: stats.frame_tx.data_blocked + stats.frame_tx.stream_data_blocked,
+        };
+        if let Some(boundaries) = &mut self.boundaries {
+            boundaries.sent(zakura_rt::time::Instant::now(), state, &self.remote_id);
+        }
+    }
+
     fn send_failed(&mut self, error: &std::io::Error) {
+        if let Some(boundaries) = &mut self.boundaries {
+            boundaries.send_failed();
+        }
         self.counters.send_errors += 1;
         metrics::counter!("zakura.quic.socket.send_errors").increment(1);
         // The packet is lost, so a persistent error (a firewall's EPERM, say)
@@ -1071,6 +1120,9 @@ impl<S: UdpIo> ConnTask<S> {
             return;
         }
         self.error = Some(reason.clone());
+        if let Some(boundaries) = &mut self.boundaries {
+            boundaries.settle(true, &self.remote_id);
+        }
         self.shared.set_closed(reason.clone());
         if let Some(reply) = self.handshake.take() {
             let _ = reply.send(Err(reason.clone()));
@@ -1195,6 +1247,16 @@ impl<S: UdpIo> ConnTask<S> {
                         reply: Some(reply),
                     });
                 self.serve_writer(id);
+            }
+            ConnCmd::Trace { id, frame } => {
+                let queued = self.sends.get(&id).map_or(0, |state| {
+                    // usize always fits in u64 on supported targets.
+                    state.writes.iter().map(|w| w.data.len() as u64).sum()
+                });
+                let boundaries = self.boundaries.get_or_insert_default();
+                if let Some(frame) = frame {
+                    boundaries.name(id, *frame, queued);
+                }
             }
             ConnCmd::Finish { id } | ConnCmd::DropSend { id } => {
                 self.writable_handles.remove(&id);
@@ -1505,6 +1567,14 @@ impl<S: UdpIo> ConnTask<S> {
                             .counters
                             .accepted_send_bytes
                             .saturating_add(written.bytes as u64);
+                        if let Some(boundaries) = &mut self.boundaries {
+                            // usize always fits in u64 on supported targets.
+                            boundaries.accepted(
+                                id,
+                                written.bytes as u64,
+                                zakura_rt::time::Instant::now(),
+                            );
+                        }
                     }
                     Err(quinn_proto::WriteError::Blocked) => {
                         // Flow control or the send window: wait for Writable.
@@ -1643,7 +1713,13 @@ impl<S: UdpIo> ConnTask<S> {
                 if let Some(end) = end {
                     self.recv_ends.insert(id, end);
                 }
-                let _ = reply.send(Ok(Some(data)));
+                let _ = reply.send(Ok(Some(ReadBatch {
+                    chunks: data,
+                    released: self
+                        .boundaries
+                        .is_some()
+                        .then(zakura_rt::time::Instant::now),
+                })));
             }
             (true, Some(end)) => {
                 let _ = reply.send(end_reply(end));
@@ -1733,6 +1809,9 @@ impl<S: UdpIo> ConnTask<S> {
         if self.error.is_some() {
             return;
         }
+        if let Some(boundaries) = &mut self.boundaries {
+            boundaries.settle(false, &self.remote_id);
+        }
         let sample = self.build_sample(None);
         if let Some(observer) = self.hooks.observer() {
             observer(&sample);
@@ -1772,6 +1851,7 @@ fn reply_closed(cmd: ConnCmd, error: &ConnectionError) {
             let _ = reply.send(Err(ReadError::ConnectionLost(error.clone())));
         }
         ConnCmd::Finish { .. }
+        | ConnCmd::Trace { .. }
         | ConnCmd::Unclaimed { .. }
         | ConnCmd::Reset { .. }
         | ConnCmd::Stop { .. }
@@ -1850,6 +1930,7 @@ mod tests {
             max_bidi_streams: 16,
         };
         let task = ConnTask {
+            boundaries: None,
             gaps: None,
             handle,
             conn,
@@ -2303,7 +2384,7 @@ mod tests {
                     if let Ok(reply) = result.try_recv() {
                         let chunks = reply.unwrap().unwrap();
                         // usize fits in u64 on supported targets.
-                        let n: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+                        let n: u64 = chunks.chunks.iter().map(|chunk| chunk.len() as u64).sum();
                         if *in_frame {
                             frame_left -= n;
                         } else {

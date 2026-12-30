@@ -4722,3 +4722,103 @@ async fn private_slow_block_readers() {
     );
     assert!(peak - base < 629146);
 }
+
+/// The numeric fields of each event named `name`, by field.
+#[derive(Clone)]
+struct NamedEvents {
+    name: &'static str,
+    rows: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+}
+
+impl tracing::field::Visit for BTreeMapVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().into(), format!("{value:?}"));
+    }
+}
+
+struct BTreeMapVisitor<'a>(&'a mut BTreeMap<String, String>);
+
+impl tracing::Subscriber for NamedEvents {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "bpv1_stage"
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut row = BTreeMap::new();
+        event.record(&mut BTreeMapVisitor(&mut row));
+        if row.get("message").map(String::as_str) == Some(self.name) {
+            self.rows.lock().unwrap().push(row);
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn a_traced_frame_reports_when_it_left_and_when_it_arrived() {
+    const FRAME: usize = 300_000;
+    let events = NamedEvents {
+        name: "frame_sent",
+        rows: Arc::default(),
+    };
+    let _logs = tracing::subscriber::set_default(events.clone());
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let server = server();
+        let client = client();
+        let conn = client.connect(server.addr(), &[ALPN]).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.trace_connection();
+        recv.trace_reads();
+        send.write_all(&[7; 100]).await.unwrap();
+        for index in 0..2 {
+            let tag = crate::FrameTag {
+                block_id: "00ab".into(),
+                kind: "part",
+                index: Some(index),
+            };
+            send.trace_frame(tag, FRAME);
+            send.write_all(&vec![index as u8; FRAME]).await.unwrap();
+        }
+        send.finish().unwrap();
+
+        let mut lead = [0; 100];
+        recv.read_exact(&mut lead).await.unwrap();
+        let mut frame = vec![0; FRAME];
+        recv.read_exact(&mut frame).await.unwrap();
+        let arrival = recv.arrival(FRAME).unwrap();
+        assert_eq!(arrival.offsets, 100..100 + FRAME as u64);
+        let (first, last) = arrival.delivered.expect("the connection is traced");
+        assert!(first <= last && first <= arrival.woken.0 && last <= arrival.woken.1);
+    })
+    .await
+    .unwrap();
+
+    let rows = events.rows.lock().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (at, row) in rows.iter().enumerate() {
+        let number = |field: &str| -> u64 { row[field].parse().unwrap() };
+        assert_eq!(row["missing"], "", "every boundary was seen: {row:?}");
+        assert_eq!(number("index"), at as u64);
+        assert_eq!(number("start"), 100 + (at * FRAME) as u64);
+        assert_eq!(number("end"), 100 + ((at + 1) * FRAME) as u64);
+        let times = [
+            "written_ago_us",
+            "accepted_first_ago_us",
+            "sent_first_ago_us",
+            "sent_last_ago_us",
+        ]
+        .map(number);
+        assert!(times.is_sorted_by(|a, b| a >= b), "{times:?}");
+        assert!(number("cwnd_first") > 0);
+    }
+}

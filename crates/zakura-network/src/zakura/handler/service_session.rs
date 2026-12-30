@@ -458,7 +458,10 @@ impl ZakuraProtocolHandler {
             RealClock,
         );
         let cadence = cadence_scope(message_buckets, stream, bucket_kind);
+        let traced =
+            crate::zakura::bpv1::boundary::traces(stream.kind, self.local_node_id, &peer_id);
         let context = StreamWorkerContext {
+            traced,
             conn: conn.clone(),
             peer_id,
             stream_id,

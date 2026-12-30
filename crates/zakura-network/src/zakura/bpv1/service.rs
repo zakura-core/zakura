@@ -35,6 +35,7 @@ use super::{
         BlockTable, FallbackReason, MetaEnvelope, PartProofKey, PartSource, PullPeerState,
         StripeJob, VerifierVerdict,
     },
+    boundary::{samples, BlockStages, Stage},
     close::{Bpv1CloseCause, Bpv1CloseRow},
     codec::{coding_threads, decode_and_check_stripe, encode_body, CoderPool},
     commitment::{
@@ -44,6 +45,7 @@ use super::{
     compact::rebuild_time,
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
     memory::{block_push_bytes, Bpv1Memory, Leased, ASSEMBLED_BLOCK_BYTES},
+    overlap::overlap,
     paths::{self, Arrival, PathEstimate},
     peer::{
         stall_timeout, DropReason, PartAuth, PartToken, PeerEvent, PeerInput, PeerOutput,
@@ -71,7 +73,7 @@ use super::{
     },
     wire::{
         message_type, read_part_prefix, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_STREAMS,
+        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND,
     },
 };
 use crate::zakura::{
@@ -476,6 +478,8 @@ struct SharedNode {
     streams: Mutex<HashMap<block::Hash, Arc<dyn BlockStreamHandle>>>,
     /// The metrics that the path tick sets.
     table_metrics: TableMetrics,
+    /// Each recent block's stages, while this node traces boundaries.
+    stages: Option<Mutex<BlockStages>>,
 }
 
 impl fmt::Debug for SharedNode {
@@ -600,6 +604,42 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl SharedNode {
     fn lock_table(&self) -> MutexGuard<'_, Leased<BlockTable>> {
         lock(&self.table)
+    }
+
+    /// Records that `block_id` reached `stage` here, while tracing.
+    fn reached(&self, block_id: block::Hash, stage: Stage, peer: Option<NodeId>) {
+        if let Some(stages) = &self.stages {
+            lock(stages).reached(block_id, stage, peer, Instant::now());
+        }
+    }
+
+    /// Records the stages that the table's own events mark.
+    fn track_stages(&self, event: &BlockEvent) {
+        match event {
+            BlockEvent::CommitmentVerified { block_id } => {
+                self.reached(*block_id, Stage::Authenticated, None);
+            }
+            BlockEvent::BlockAdmitted { block_id } => {
+                self.reached(*block_id, Stage::Admitted, None);
+            }
+            BlockEvent::PartInserted {
+                block_id,
+                first: true,
+                ..
+            } => {
+                self.reached(*block_id, Stage::FirstPart, None);
+                self.reached(*block_id, Stage::LastPart, None);
+            }
+            BlockEvent::Verdict { block_id, .. } => {
+                self.reached(*block_id, Stage::Verdict, None);
+            }
+            BlockEvent::Retired { block_id } => {
+                if let Some(stages) = &self.stages {
+                    lock(stages).retired(block_id, Instant::now());
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Runs `change` on the table, then resizes the table's lease to what the
@@ -942,6 +982,7 @@ impl SharedNode {
         }
         for event in step.events {
             self.track_uploads(&event);
+            self.track_stages(&event);
             record_block_event(&event);
         }
         // Reserve verification guards before spawning any output in this step so
@@ -985,7 +1026,7 @@ impl SharedNode {
     /// pool covers, which this node or its peers may still need.
     fn start_compact(
         self: &Arc<Self>,
-        work_id: super::blocks::WorkId,
+        (work_id, block_id): (super::blocks::WorkId, block::Hash),
         coding: Coding,
         part_root: [u8; 32],
         compact: super::compact::Compact,
@@ -1023,6 +1064,7 @@ impl SharedNode {
             let found = (normal.clone(), urgent.clone());
             let looked_up = task::spawn_blocking_named("bpv1-compact-lookup", move || {
                 let lookup = Instant::now();
+                worker.reached(block_id, Stage::LookupStarted, None);
                 let matches = compact.lookup(&coding, |hint| {
                     snapshot.hinted(hint).map(|tx| &tx.transaction)
                 });
@@ -1035,6 +1077,7 @@ impl SharedNode {
                     .and_then(|lease| compact.body(&coding, &matches, Some(lease)));
                 metrics::histogram!("zakura.p2p.bpv1.compact.lookup.seconds")
                     .record(lookup.elapsed().as_secs_f64());
+                worker.reached(block_id, Stage::LookupFinished, None);
                 let mut released = None;
                 if let Some(mut body) = body {
                     metrics::histogram!("zakura.p2p.bpv1.compact.missing.parts")
@@ -1110,6 +1153,7 @@ impl SharedNode {
             zakura_node_services::block_memory::AdmissionFailure,
         >,
     ) -> VerifierVerdict {
+        self.reached(block_id, Stage::Body, None);
         let verdict = match block {
             Ok(owned) => {
                 tracing::info!(target: "bpv1_measure", %block_id, "bpv1_verifier_intake");
@@ -1224,6 +1268,7 @@ impl SharedNode {
                         .await;
                     tracing::debug!(target: "bpv1_stage", %block_id, peer = ?from_peer,
                         session_gen, work_id = work_id.0, ?result, "header_admission_result");
+                    node.reached(block_id, Stage::HeaderChecked, None);
                     node.drive(BlockInput::HeaderAdmitted { work_id, result });
                 }));
             }
@@ -1297,11 +1342,12 @@ impl SharedNode {
             }
             BlockOutput::StartCompact {
                 work_id,
+                block_id,
                 coding,
                 part_root,
                 compact,
             } => self.start_compact(
-                work_id,
+                (work_id, block_id),
                 coding,
                 part_root,
                 compact,
@@ -1751,6 +1797,18 @@ fn prepared_body_after_coinbase<'a>(
 }
 
 impl Bpv1Handle {
+    /// When `block_id` reached each stage here. Empty without a trace.
+    #[cfg(test)]
+    pub(super) fn block_stages(
+        &self,
+        block_id: &block::Hash,
+    ) -> Vec<(&'static str, Option<Instant>)> {
+        self.node
+            .stages
+            .as_ref()
+            .map_or_else(Vec::new, |stages| lock(stages).times(block_id))
+    }
+
     pub(crate) fn attach_private_seed_pacing(&self, control: zakura_quic::PrivateSeedPacing) {
         let _ = self.node.seed_pacing.set(control);
     }
@@ -1869,6 +1927,7 @@ impl Bpv1Handle {
             return Err(reason);
         }
 
+        self.node.reached(block_id, Stage::Published, None);
         // Execute outputs in order: `AdmitSolvedLocal` publishes `HeaderMeta` and
         // `BlockDone` to every peer before any `QueueSeeds`.
         self.node.run_proposer_outputs(step.outputs);
@@ -2398,6 +2457,7 @@ impl Bpv1Service {
             uploads: UploadCounts::default(),
             streams: Mutex::new(HashMap::new()),
             table_metrics: TableMetrics::new(),
+            stages: (overlap().traced > 0).then(Default::default),
         });
 
         let driver_node = Arc::clone(&node);
@@ -2431,7 +2491,7 @@ impl Service for Bpv1Service {
     }
 
     fn streams(&self) -> &[Stream] {
-        &BPV1_STREAMS
+        super::overlap::streams()
     }
 
     fn session_policy(&self) -> SessionPolicy {
@@ -3389,7 +3449,12 @@ impl Session {
                 PeerRoute::Session(output) => output,
             };
         match output {
-            PeerOutput::SendControl(msg) => self.ctrl.push(msg),
+            PeerOutput::SendControl(msg) => {
+                if let Bpv1Message::Want { block_id, .. } = &*msg {
+                    node.reached(*block_id, Stage::Requested, None);
+                }
+                self.ctrl.push(msg);
+            }
             PeerOutput::SendHeaderMeta(msg) => {
                 if let Some(block_id) = header_meta_trace_id(&msg) {
                     tracing::debug!(target: "bpv1_stage", %block_id, ?peer,
@@ -4000,6 +4065,8 @@ pub(super) struct DataWriter {
     in_flight: Option<(Written, BoxFuture<'static, bool>)>,
     /// The peer this writer sends to, for stage tracing.
     peer: Option<NodeId>,
+    /// Whether this node traces the frames to `peer`.
+    traced: bool,
 }
 
 impl DataWriter {
@@ -4011,12 +4078,33 @@ impl DataWriter {
                 && super::compact::private_switch("WAVE_TREE"),
             in_flight: None,
             peer: None,
+            traced: false,
         }
     }
 
-    pub(super) fn with_peer(mut self, peer: NodeId) -> Self {
+    pub(super) fn with_peer(mut self, local: NodeId, peer: NodeId) -> Self {
         self.peer = Some(peer);
+        self.traced = samples(overlap().traced, &local, &peer);
         self
+    }
+
+    /// Traces that the writer picked `item`, and what still waits behind it.
+    fn trace_selected(&self, item: &DataQueueItem) {
+        let (kind, block_id, index) = match item {
+            DataQueueItem::HeaderMeta(meta) => ("header_meta", header_meta_trace_id(meta), None),
+            DataQueueItem::Part { block_id, part, .. }
+            | DataQueueItem::FlaggedPart { block_id, part, .. } => {
+                ("part", Some(*block_id), Some(part.index()))
+            }
+            DataQueueItem::Have { block_id, .. } => ("have", Some(*block_id), None),
+            DataQueueItem::WantEnd { .. } => return,
+        };
+        let Some(block_id) = block_id else {
+            return;
+        };
+        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer, kind, index,
+            queued = self.queue.len(), queued_part_bytes = self.queue.part_bytes(),
+            "writer_selected");
     }
 
     /// Traces the holder push `item` that starts its write.
@@ -4065,6 +4153,9 @@ impl DataWriter {
         while let Some(item) = self.queue.pop_for_write() {
             if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
                 self.trace_holder_push(&item);
+                if self.traced {
+                    self.trace_selected(&item);
+                }
             }
             let Some(frame) = item.encode_outbound() else {
                 continue;
@@ -4224,7 +4315,7 @@ async fn run_peer_routine(
         node: Arc::clone(&node),
         peer_node,
         ctrl: ControlWriter::new(ctrl_send),
-        data: DataWriter::new(data_send).with_peer(peer_node),
+        data: DataWriter::new(data_send).with_peer(node.local_node, peer_node),
         seed_budget: (node.lean_parts
             && node.peer_proof
             && super::compact::private_switch("WAVE_SEED_BUDGET"))
@@ -4326,6 +4417,7 @@ async fn run_peer_routine(
                         Ok(input @ PeerInput::RecvHeaderMeta { block_id, .. }) => {
                             tracing::debug!(target: "bpv1_stage", %block_id, peer = ?peer_node,
                                 session_gen, "header_meta_read");
+                            node.reached(block_id, Stage::Metadata, Some(peer_node));
                             input
                         }
                         Ok(PeerInput::RecvPartPrefix(part)) => {
@@ -4465,7 +4557,7 @@ pub(super) fn parse_and_verify_part_frame(
 }
 
 /// Parses `bytes` as exactly one block header, with no trailing bytes.
-fn parse_header(bytes: &[u8]) -> Option<Header> {
+pub(super) fn parse_header(bytes: &[u8]) -> Option<Header> {
     let mut slice = bytes;
     let header =
         <Header as zakura_chain::serialization::ZcashDeserialize>::zcash_deserialize(&mut slice)
@@ -6102,7 +6194,7 @@ mod compact_tests {
             let (normal, normal_rx) = mpsc::unbounded_channel();
             let (urgent, urgent_rx) = mpsc::unbounded_channel();
             handle.node.start_compact(
-                WorkId(u64::MAX),
+                (WorkId(u64::MAX), block::Hash([0; 32])),
                 envelope.coding,
                 envelope.part_root,
                 envelope.compact.clone().unwrap(),

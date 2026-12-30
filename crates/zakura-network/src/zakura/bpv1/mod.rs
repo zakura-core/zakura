@@ -14,12 +14,14 @@
 
 pub mod assemble;
 pub mod blocks;
+pub(in crate::zakura) mod boundary;
 pub mod close;
 pub mod codec;
 pub mod commitment;
 pub mod compact;
 pub mod config;
 pub mod memory;
+pub(in crate::zakura) mod overlap;
 pub mod paths;
 pub mod peer;
 pub mod ports;
@@ -46,6 +48,8 @@ mod conformance_tests;
 pub mod fuzz;
 #[cfg(all(test, not(zakura_sim)))]
 mod integration_tests;
+#[cfg(all(test, not(zakura_sim)))]
+mod overlap_replay;
 #[cfg(test)]
 mod peer_tests;
 #[cfg(test)]

@@ -904,6 +904,8 @@ pub enum BlockOutput {
     StartCompact {
         /// Admission that owns this work.
         work_id: WorkId,
+        /// The admitted block.
+        block_id: block::Hash,
         /// Admitted layout.
         coding: Coding,
         /// Admitted part root.
@@ -5263,6 +5265,7 @@ impl BlockTable {
         block.compact_work = Some(work_id);
         step.outputs.push(BlockOutput::StartCompact {
             work_id,
+            block_id,
             coding,
             part_root: block.meta.part_root,
             compact: compact.clone(),

@@ -42,6 +42,7 @@ pub use key_list::{
 };
 pub use tls::TlsConfigError;
 
+mod boundary;
 mod config;
 mod congestion;
 mod conn;
@@ -60,6 +61,7 @@ mod socket;
 mod stream;
 pub mod sys;
 
+pub use boundary::{FrameArrival, FrameTag};
 pub use config::{
     connection_memory_bytes, ConfigError, CongestionController, QuicBindConfig, QuicConfig,
     DEFAULT_RECEIVE_WINDOW_BYTES, MAX_STREAM_RECEIVE_WINDOW_BYTES, SOCKET_DATAGRAM_QUEUE_BYTES,

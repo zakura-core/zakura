@@ -1718,6 +1718,7 @@ impl Mesh {
                 coding,
                 part_root,
                 compact,
+                ..
             } => {
                 let pool = self
                     .planned

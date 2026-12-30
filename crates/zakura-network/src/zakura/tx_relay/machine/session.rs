@@ -66,6 +66,24 @@ struct Standing {
     unsettled: Vec<UnminedTxId>,
 }
 
+// The private experiment assigns each receiver a separate bit of the mined ID.
+// Skip the first two bytes because they choose the transaction relay rotation.
+fn keep_spend(id: &[u8; 32], slot: usize) -> bool {
+    id[2 + slot / 8] & (1 << (slot % 8)) != 0
+}
+
+#[test]
+fn independent_private_spend_sets() {
+    for slot in 0..80 {
+        let mut id = [0; 32];
+        id[0..2].fill(255);
+        id[2 + slot / 8] = 1 << (slot % 8);
+        for receiver in 0..80 {
+            assert_eq!(keep_spend(&id, receiver), receiver == slot);
+        }
+    }
+}
+
 /// One session's machine. See the module docs.
 #[derive(Debug)]
 pub(crate) struct PeerMachine {
@@ -75,6 +93,7 @@ pub(crate) struct PeerMachine {
     short_ids: ShortIds,
     standing: Standing,
     pub(crate) mesh: Option<(usize, usize)>,
+    half_pool_slot: Option<usize>,
     /// When it last read the pool.
     read_at: Time,
     /// Everything about its peer.
@@ -182,6 +201,15 @@ impl PeerMachine {
             short_ids: shared.short_ids.clone(),
             standing: Standing::default(),
             mesh: None,
+            half_pool_slot: if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
+                std::env::var("FINAL_HALF_POOL_SLOT").ok().map(|value| {
+                    let slot = value.parse::<usize>().expect("numeric private miner index");
+                    assert!(slot < 80);
+                    slot
+                })
+            } else {
+                None
+            },
             read_at: now,
             state: PeerState::new(peer),
             reservations: HashMap::default(),
@@ -286,7 +314,15 @@ impl PeerMachine {
         self.state.granted = self.state.granted.checked_sub(entries.len())?;
         let ids = entries.iter().map(|(id, _)| (*id, self.short_ids.of(id)));
         self.state.mark_all_known(ids, pool.last_seq());
-        entries.retain(|(id, _)| !pool.holds(id) || self.state.requests.contains_key(id));
+        entries.retain(|(id, size)| {
+            // Charge Have credit as usual. Only filter new offers for fixture spends.
+            self.state.requests.contains_key(id)
+                || (!pool.holds(id)
+                    && (*size != 7_990
+                        || self
+                            .half_pool_slot
+                            .is_none_or(|slot| keep_spend(&id.mined_id().0, slot))))
+        });
         Some(entries)
     }
 

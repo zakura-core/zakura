@@ -5821,6 +5821,15 @@ impl BlockTable {
             && block.verify_work_id.is_none()
         {
             let coding = block.meta.coding;
+            if super::compact::private_switch("WAVE_COMPACT_AUDIT") {
+                let matched = body
+                    .transactions
+                    .iter()
+                    .filter(|(_, tx)| tx.is_some())
+                    .count();
+                tracing::info!(%block_id, matched, total = body.transactions.len(),
+                    missing_parts = body.missing_parts.len(), "compact_overlap");
+            }
             let mut stripes: Vec<u32> = body
                 .missing_parts
                 .iter()

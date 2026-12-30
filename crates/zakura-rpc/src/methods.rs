@@ -3907,9 +3907,6 @@ where
                 .contains(&types::get_block_template::GetBlockTemplateCapability::CompactWork)
         });
 
-        // The private fixture fits 32,039 independent 7,990-byte spends plus coinbase.
-        // This hint affects refresh timing only. The template builder checks the actual limits.
-        const FULL_SPENDS: u32 = 32_039;
         let private_compact = compact_work && option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256");
 
         let request_id = next_request_id();
@@ -3923,6 +3920,10 @@ where
             .gbt
             .miner_params()
             .ok_or_error(0, "miner parameters are required for get_block_template: mining.miner_address is unset, or the node refused it at startup")?;
+
+        // The private fixture uses 7,990-byte spends and a 1,648-byte block overhead.
+        // Use the configured template cap for refresh only. Selection checks actual sizes.
+        let full_spends = (miner_params.max_template_bytes().saturating_sub(1_648) / 7_990) as u32;
 
         // A template can be superseded while it is being built: the tip moves (a new
         // block, or an equal-height reorg), a concurrent caller selects a newer parent,
@@ -4056,8 +4057,8 @@ where
                     && client_long_poll_id.as_ref().is_some_and(|old| {
                         old.mempool_transaction_count > 0
                             && server_long_poll_id.mempool_transaction_count > 0
-                            && !(old.mempool_transaction_count < FULL_SPENDS
-                                && server_long_poll_id.mempool_transaction_count >= FULL_SPENDS)
+                            && !(old.mempool_transaction_count < full_spends
+                                && server_long_poll_id.mempool_transaction_count >= full_spends)
                             && server_long_poll_id.submit_old(old)
                     });
                 if (!coalesce && Some(&server_long_poll_id) != client_long_poll_id.as_ref())
@@ -4096,7 +4097,7 @@ where
                 let wait_for_mempool_request = async {
                     let interval = Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL);
                     if !private_compact
-                        || server_long_poll_id.mempool_transaction_count >= FULL_SPENDS
+                        || server_long_poll_id.mempool_transaction_count >= full_spends
                     {
                         tokio::time::sleep(interval).await;
                         return;
@@ -4109,7 +4110,7 @@ where
                             if let Ok(mempool::Response::QueueStats { size, .. }) =
                                 call_service(mempool.clone(), mempool::Request::QueueStats).await
                             {
-                                if size >= FULL_SPENDS as usize {
+                                if size >= full_spends as usize {
                                     break;
                                 }
                             }

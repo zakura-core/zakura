@@ -69,7 +69,7 @@ fn spends_and_tree_leaves_follow_each_joinsplit_in_wire_order() {
         assert!(bundle
             .payloads()
             .iter()
-            .all(|p| p.as_bytes().len() == 1_952));
+            .all(|p| p.as_bytes().len() == 1_690));
         let leaves = bundle
             .joinsplits()
             .iter()
@@ -198,19 +198,47 @@ fn a_payment_with_the_retired_ironwood_payload_variant_is_rejected() {
     assert!(decode(&bytes).is_err());
 }
 
+const RETIRED_1952: [(&[u8], usize); 5] = [
+    (include_bytes!("../retired-1952-payment-2x2.bin"), 2),
+    (include_bytes!("../retired-1952-payment-5x5.bin"), 5),
+    (include_bytes!("../retired-1952-mixed-payment.bin"), 7),
+    (include_bytes!("../retired-1952-ironwood-switch.bin"), 2),
+    (include_bytes!("../retired-1952-orchard-switch.bin"), 4),
+];
+
 /// Check the old wire bytes directly, before attempting proof verification.
 #[test]
-fn previous_payload_width_is_rejected_by_both_readers() {
+fn previous_payload_widths_are_rejected_by_both_readers() {
     for bytes in [
         include_bytes!("../retired-1600-payment-2x2.bin").as_slice(),
         include_bytes!("../retired-1600-payment-5x5.bin").as_slice(),
         include_bytes!("../retired-1600-mixed-payment.bin").as_slice(),
         include_bytes!("../retired-1600-ironwood-switch.bin").as_slice(),
         include_bytes!("../retired-1600-orchard-switch.bin").as_slice(),
-    ] {
+    ]
+    .into_iter()
+    .chain(RETIRED_1952.map(|(bytes, _)| bytes))
+    {
         assert!(decode(bytes).is_err());
         let envelope = CommonEnvelope::read(bytes).unwrap();
         assert!(CommonTransaction::from_v7_envelope_with_pq_shielded(envelope).is_err());
+    }
+}
+
+#[cfg(feature = "pq-shielded-verification")]
+#[test]
+fn shortening_retired_payloads_cannot_reuse_their_proofs() {
+    const OLD_WIDTH: usize = 1_952;
+    for (bytes, outputs) in RETIRED_1952 {
+        let mut envelope = WireEnvelope::parse(bytes);
+        let effects = envelope.effect_mut(4);
+        let old = effects.split_off(effects.len() - outputs * OLD_WIDTH);
+        for payload in old.as_chunks::<OLD_WIDTH>().0 {
+            effects.extend_from_slice(&payload[..OPAQUE_PAYLOAD_LEN]);
+        }
+        let tx = decode(&envelope.encode()).unwrap();
+        let checked = tx.checked_pq_shielded().unwrap().unwrap();
+        assert!(!checked.verify(None).unwrap());
     }
 }
 
@@ -289,37 +317,37 @@ fn pq_shielded_digest_known_answers() {
     for (bytes, id, auth, signing, fee) in [
         (
             TWO,
-            "f051045413a64cb8981edeaa199bd1b9544720fd11ebd240e2ab1f8a0f7e793b",
-            "b91f2a88edb9a5b3dfe6a52f0ea059b9bfda65236f614ab05d6b418c1ab01d8a",
-            "9d5aee8e896711ab2f2312458ea290616bf00186498e9b9e7a0ab2b3f5cd2353",
+            "103e4694445f065676715e43bbfd202faacee0990914e9431c6cb9f3aeb261c9",
+            "a9a79fd766b6c93036363d489d329a7817205ab9f87ed842047f60490917ac36",
+            "8092bf75daec980fc17aeb23270d7c791ed8ea07d754093ad5e633f501cb141d",
             64000,
         ),
         (
             FIVE,
-            "e1d153007e09169a67dc6761707ea3d54305ddb47a7a2209b9182b06ffbfaa4a",
-            "02354ea0dcadb5a4b63f5abd7a25076c5ebfe9b6a56f4be495b79126bbbe267d",
-            "3dbed41f5669bd6e624da03d07feb91c52d000247ae6ce6f555415753bc35c32",
+            "34c862077e1d0e9ea210ccc197f61b91aa90b5dfa702670d7b32c11aef6e4e6d",
+            "a5b085ecce7605b8afda20b16a65c246d458797d2453d2754f6fa151b3478a97",
+            "f86aa551bddf2311d725f334ad3e30b7d83955dc05726ddb383d66ed213b9339",
             80000,
         ),
         (
             MIXED,
-            "c3929f608522f68a08aabf8a664b4171537b988e77da8f1b4c8dcc86708b5689",
-            "56b7abbe9bfe84b1cf3910c1c0a767bbe2f240b39ee0a02c7d32553c1a3d4141",
-            "3ceb8eedb8b9d488a7c534334de96b14ac6439e95b912be1bcadfb55c54cd95b",
+            "baa7690d90148940fc8f52f4b09b25301add3a289193de2244db445f7b53188f",
+            "1dada4212bb5d1af17c066cff7ecbc7b36220093599fbab2dda7aec55288b015",
+            "ea51be3748d292900404e5948febb7ead9435b8bba926fb06b61bb24a975c09b",
             144000,
         ),
         (
             SWITCH,
-            "7f481b0bdad2b3deb43d6d96bc757df4c6856006c4383d352d0e36790c86d971",
-            "59c8c3eed1f6f0a915bd612ba2ca9f790caaa66167c61181a8b4ef00efd51497",
-            "91687b1b89410aef217c1f2564f3cde46d98f1c21e26bd7d82cb24c47ebbbce0",
+            "650c5de9206f93b4389fc5416885634d904af7575b4d6671a48cc38a307fc0e8",
+            "55614fc7f4f73004d617810986485f3a5f1d9edd6efa00e9a0169b66a4d7f62d",
+            "5ba3bc2c406db4afe1788be8aa08d96a0f04fd4f5383a6390c637f4e2f00eab1",
             800,
         ),
         (
             ORCHARD,
-            "8ecdb4be5b16a3e1ade5d023fd6ac0e1fe2b3c53c6048cc74797ae8582b353a6",
-            "babe4294d54ef444a43a55a32b20c7dd99ef4368636c35cec91fa0fbb1d7287c",
-            "b0072fac1a3973f601c40b36e8f11039c8d1125c19b344e8eedccfdfe447feaa",
+            "cb8de4a5a43e32323e0ceb09194d2b4cf4cc73c0297ff294829f3c424040774c",
+            "6b751ff823e2b84321e38e9fd622d4f8e26b62c18135836f09f31880fab17241",
+            "e2a7b8b35585ddf949f72e4802f5f3445e80afb00f2af52330cb9bf1bbca346b",
             800,
         ),
         (

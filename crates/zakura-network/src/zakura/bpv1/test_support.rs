@@ -1289,14 +1289,27 @@ impl MachineMesh {
                     rng_seed: self.seq,
                 }
             }
+            BlockOutput::LookupHints {
+                block_id,
+                coding,
+                run,
+            } => {
+                let find = name_pool(&self.pools[node]);
+                BlockInput::HintsLookedUp {
+                    block_id,
+                    hits: Arc::new(super::compact::PieceHits::find(&coding, run, None, find)),
+                    peer_states: self.peer_states_for(node),
+                }
+            }
             BlockOutput::StartCompact {
                 work_id,
                 coding,
                 part_root,
                 compact,
+                known,
                 ..
             } => {
-                let matches = compact.lookup(&coding, name_pool(&self.pools[node]));
+                let matches = compact.lookup_rest(&coding, &known, name_pool(&self.pools[node]));
                 if let Some(body) = compact.body(&coding, &matches, None) {
                     let found = BlockInput::PoolBodyFound {
                         work_id,
@@ -1396,8 +1409,8 @@ impl MachineMesh {
                 assert!(manifest.accepts(piece, &bytes), "an honest piece verifies");
                 let input = BlockInput::HintsVerified {
                     block_id,
-                    piece,
-                    bytes,
+                    // `MAX_PIECES` bounds an index that the manifest accepted.
+                    frame: PieceFrame::new(block_id, piece as u16, &bytes).unwrap(),
                     peer_states: self.peer_states_for(node),
                 };
                 self.step_table(node, input);

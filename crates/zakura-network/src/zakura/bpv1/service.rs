@@ -335,6 +335,7 @@ impl DriverLane {
             | BlockInput::UnknownParentChecked { .. }
             | BlockInput::CommitmentChecked { .. }
             | BlockInput::HintsVerified { .. }
+            | BlockInput::HintsLookedUp { .. }
             | BlockInput::PoolBodyFound { .. }
             | BlockInput::CompactDone { .. }
             | BlockInput::StripeJobDone { .. }
@@ -1036,6 +1037,48 @@ impl SharedNode {
         }
     }
 
+    /// The pool that compact blocks may use, unless it is empty.
+    fn compact_snapshot(&self) -> Option<Arc<zakura_node_services::mempool::port::PoolSnapshot>> {
+        self.pool
+            .as_ref()
+            .filter(|_| self.compact_reuse.load(Ordering::Acquire))
+            .and_then(|pool| pool.snapshot())
+            .filter(|snapshot| snapshot.active && !snapshot.is_empty())
+    }
+
+    /// Looks up one piece's hints in the pool, before the block's other hints
+    /// are here. Without a pool or a lease for the transactions, the lookup of
+    /// the whole block does the work.
+    fn lookup_hints(
+        self: &Arc<Self>,
+        block_id: block::Hash,
+        coding: Coding,
+        run: super::split::HintRun,
+    ) {
+        let Some((snapshot, lease)) = self.compact_snapshot().zip(self.memory.lease(run.bytes))
+        else {
+            return;
+        };
+        let node = Arc::clone(self);
+        drop(task::spawn_blocking_named("bpv1-hint-lookup", move || {
+            node.reached(block_id, Stage::LookupStarted, None);
+            let hits = super::compact::PieceHits::find(&coding, run, Some(lease), |hint| {
+                snapshot.hinted(hint).map(|tx| &tx.transaction)
+            });
+            drop(snapshot);
+            let peer_states = if hits.missing_parts.is_empty() {
+                Vec::new()
+            } else {
+                node.collect_peer_states()
+            };
+            node.drive(BlockInput::HintsLookedUp {
+                block_id,
+                hits: Arc::new(hits),
+                peer_states,
+            });
+        }));
+    }
+
     /// Looks up a block's hints in the pool and gives the table what the pool
     /// holds of the body at once. The worker then rebuilds the parts that the
     /// pool covers, which this node or its peers may still need.
@@ -1044,17 +1087,11 @@ impl SharedNode {
         (work_id, block_id): (super::blocks::WorkId, block::Hash),
         coding: Coding,
         part_root: [u8; 32],
-        compact: super::compact::Compact,
+        (compact, known): (super::compact::Compact, Vec<Arc<super::compact::PieceHits>>),
         (normal, urgent): (DriverTx, DriverTx),
     ) {
         let started = Instant::now();
-        let snapshot = self
-            .pool
-            .as_ref()
-            .filter(|_| self.compact_reuse.load(Ordering::Acquire))
-            .and_then(|pool| pool.snapshot())
-            .filter(|snapshot| snapshot.active && !snapshot.is_empty());
-        let Some((snapshot, lease)) = snapshot.and_then(|snapshot| {
+        let Some((snapshot, lease)) = self.compact_snapshot().and_then(|snapshot| {
             self.memory
                 .lease(super::memory::COMPACT_WORK_BYTES)
                 .map(|lease| (snapshot, lease))
@@ -1080,10 +1117,10 @@ impl SharedNode {
             let looked_up = task::spawn_blocking_named("bpv1-compact-lookup", move || {
                 let lookup = Instant::now();
                 worker.reached(block_id, Stage::LookupStarted, None);
-                let matches = compact.lookup(&coding, |hint| {
+                let matches = compact.lookup_rest(&coding, &known, |hint| {
                     snapshot.hinted(hint).map(|tx| &tx.transaction)
                 });
-                drop(snapshot);
+                drop((snapshot, known));
                 // The block takes the lease that an assembled block needs. Without
                 // one, only the parts can complete the block.
                 let body = worker
@@ -1224,7 +1261,7 @@ impl SharedNode {
                     }
                 }
             }
-            BlockOutput::HintsReady { block_id, .. } => {
+            BlockOutput::StartCompact { block_id, .. } => {
                 self.reached(*block_id, Stage::Hints, None);
             }
             BlockOutput::PublishRetire { block_id, .. } => {
@@ -1370,13 +1407,19 @@ impl SharedNode {
                 coding,
                 part_root,
                 compact,
+                known,
             } => self.start_compact(
                 (work_id, block_id),
                 coding,
                 part_root,
-                compact,
+                (compact, known),
                 (self.driver_tx.clone(), self.driver_urgent_tx.clone()),
             ),
+            BlockOutput::LookupHints {
+                block_id,
+                coding,
+                run,
+            } => self.lookup_hints(block_id, coding, run),
             BlockOutput::StartStripeJob {
                 deadline,
                 work_id,
@@ -2492,9 +2535,10 @@ impl Bpv1Service {
             seed_pacing: std::sync::OnceLock::new(),
             lean_parts: !cfg!(zakura_sim) && super::compact::private_switch("WAVE_LEAN_PARTS"),
             peer_proof: super::compact::private_switch("WAVE_PEER_PROOF"),
-            table: Mutex::new(
-                memory.leased(BlockTable::new(config.block_config(profile, have_pacing))),
-            ),
+            table: Mutex::new(memory.leased(BlockTable::new(super::blocks::BlockConfig {
+                hint_mode: overlap.hint_mode,
+                ..config.block_config(profile, have_pacing)
+            }))),
             proposer: Mutex::new(memory.leased(ProposerState::new(
                 config.proposer_config(chain_id, local_node),
             ))),
@@ -3563,12 +3607,14 @@ impl Session {
                         }
                         return false;
                     }
-                    node.drive(BlockInput::HintsVerified {
-                        block_id,
-                        piece,
-                        bytes,
-                        peer_states: node.collect_peer_states(),
-                    });
+                    // `MAX_PIECES` bounds an index that the manifest accepted.
+                    if let Some(frame) = PieceFrame::new(block_id, piece as u16, &bytes) {
+                        node.drive(BlockInput::HintsVerified {
+                            block_id,
+                            frame,
+                            peer_states: node.collect_peer_states(),
+                        });
+                    }
                 }
             }
             PeerOutput::SendHave {
@@ -6378,7 +6424,7 @@ mod compact_tests {
                 (WorkId(u64::MAX), block::Hash([0; 32])),
                 envelope.coding,
                 envelope.part_root,
-                envelope.compact.clone().unwrap(),
+                (envelope.compact.clone().unwrap(), Vec::new()),
                 (DriverTx(normal), DriverTx(urgent)),
             );
             (normal_rx, urgent_rx)

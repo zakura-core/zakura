@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zakura_chain::block;
+use zakura_node_services::mempool::port::TxHint;
 
 use super::{
-    compact::{Compact, ENTRY, MAX_BYTES, MODE},
+    compact::{entries, Compact, ENTRY, MAX_BYTES, MODE},
     peer::BitSet,
     profile::Coding,
     tree::Bpv1Hash,
@@ -21,6 +22,19 @@ use crate::zakura::{
     wire_codec::{BoundedReader, LeU16, LeU32, WireError, U8},
     FRAME_HEADER_BYTES,
 };
+
+/// When a node works on the pieces of a split announcement. The wire bytes are
+/// the same in every mode.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum HintMode {
+    /// Once every piece is here.
+    #[default]
+    Buffer,
+    /// Looks each verified piece up at once and asks peers for its gaps.
+    Lookup,
+    /// Also relays each verified piece at once.
+    Forward,
+}
 
 /// The manifest format this node writes and reads.
 const MANIFEST_VERSION: u8 = 1;
@@ -321,6 +335,18 @@ fn span(bytes: &[u8]) -> Option<u64> {
         })
 }
 
+/// The authenticated hints of one piece.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HintRun {
+    /// The first hint's place among the block's hints.
+    pub(super) first: usize,
+    /// Where its transaction starts in the body after the coinbase.
+    pub(super) offset: usize,
+    /// The body bytes that the hints cover.
+    pub(super) bytes: u64,
+    pub(super) entries: Vec<(usize, TxHint)>,
+}
+
 /// One piece in the frame that every peer gets, encoded once.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PieceFrame {
@@ -329,7 +355,7 @@ pub struct PieceFrame {
 }
 
 impl PieceFrame {
-    fn new(block_id: block::Hash, piece: u16, body: &[u8]) -> Option<Self> {
+    pub(super) fn new(block_id: block::Hash, piece: u16, body: &[u8]) -> Option<Self> {
         let payload = 32 + 2 + body.len();
         let mut bytes = Vec::with_capacity(FRAME_HEADER_BYTES + payload);
         bytes.extend_from_slice(&message_type::COMPACT_HINTS.to_le_bytes());
@@ -347,6 +373,11 @@ impl PieceFrame {
     /// The piece's index.
     pub(super) fn piece(&self) -> usize {
         usize::from(self.piece)
+    }
+
+    /// The bytes that the block's manifest commits to.
+    pub(super) fn body(&self) -> &[u8] {
+        &self.bytes[FRAME_HEADER_BYTES + 32 + 2..]
     }
 
     /// The frame with its header, shared by every peer that gets it.
@@ -394,6 +425,38 @@ impl Pieces {
         }
         // `MAX_PIECES` bounds the count.
         self.held.count_ones() as usize == self.manifest.pieces()
+    }
+
+    /// The hints of `piece`, whose bytes the manifest accepted. `None` for a
+    /// piece of the part hash table, and for hints that do not reach exactly to
+    /// the next piece's offset, which [`Self::join`] refuses later.
+    pub(super) fn hints(&self, piece: usize, body: &[u8]) -> Option<HintRun> {
+        let fields = &*self.manifest.0;
+        let start = u64::from(fields.hint_pieces.get(piece)?.offset);
+        let end = fields
+            .hint_pieces
+            .get(piece + 1)
+            .map_or(fields.body_bytes, |next| u64::from(next.offset));
+        (start.checked_add(span(body)?)? == end).then(|| HintRun {
+            first: piece * usize::from(fields.entries_per_piece),
+            // `can_split` bounds the body by u32.
+            offset: start as usize,
+            bytes: end - start,
+            entries: entries(body).collect(),
+        })
+    }
+
+    /// The frames of the pieces that are here.
+    pub(super) fn frames(&self, block_id: block::Hash) -> Vec<PieceFrame> {
+        (0..self.manifest.pieces())
+            .filter(|&piece| self.held.get(piece))
+            .filter_map(|piece| {
+                let range = self.manifest.range(piece)?;
+                let end = range.end.min(self.bytes.len());
+                // `MAX_PIECES` bounds the index.
+                PieceFrame::new(block_id, piece as u16, &self.bytes[range.start..end])
+            })
+            .collect()
     }
 
     /// The bytes the pieces occupy.

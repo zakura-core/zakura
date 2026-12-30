@@ -9,12 +9,16 @@ use zakura_chain::{
 use zakura_rt::time::Instant;
 
 use super::{
+    blocks::PullPeerState,
     close::Bpv1CloseRow,
     codec::EncodedBody,
     commitment::{commit_hash, CommitmentFields},
-    compact::Compact,
+    compact::{Compact, PieceHits},
     compact_tests::{prepare, PoolMesh},
-    split::{sample_manifest, Manifest, PieceFrame, Pieces, MAX_PIECES, MAX_PIECE_ENTRIES},
+    fuzz::chain::name_pool,
+    split::{
+        sample_manifest, HintMode, Manifest, PieceFrame, Pieces, MAX_PIECES, MAX_PIECE_ENTRIES,
+    },
     test_support::{admit_meta, build_large_v6_tx, make_envelope, node_id},
     wire::{BPV1_CONTROL_KIND, BPV1_DATA_KIND},
     *,
@@ -26,10 +30,13 @@ use crate::zakura::{
 
 /// A 40-transaction body with its hints.
 fn body() -> (EncodedBody, Compact) {
-    let txs: Vec<_> = (0..40)
+    prepare(Profile::W2, &body_txs())
+}
+
+fn body_txs() -> Vec<UnminedTx> {
+    (0..40)
         .map(|seed| UnminedTx::from(build_large_v6_tx(Height(seed + 1), 1, 3_000)))
-        .collect();
-    prepare(Profile::W2, &txs)
+        .collect()
 }
 
 fn id() -> block::Hash {
@@ -38,7 +45,7 @@ fn id() -> block::Hash {
 
 /// The committed bytes that `frame` carries.
 fn piece(frame: &PieceFrame) -> Vec<u8> {
-    frame.wire()[FRAME_HEADER_BYTES + 34..].to_vec()
+    frame.body().to_vec()
 }
 
 fn decode(bytes: &[u8], coding: &Coding) -> Option<Manifest> {
@@ -473,11 +480,23 @@ struct Table {
 
 impl Table {
     fn new(manifest: Manifest, encoded: &EncodedBody, compact: &Compact) -> Self {
+        Self::with_mode(HintMode::Buffer, manifest, encoded, compact)
+    }
+
+    fn with_mode(
+        hint_mode: HintMode,
+        manifest: Manifest,
+        encoded: &EncodedBody,
+        compact: &Compact,
+    ) -> Self {
         let now = Instant::now();
         let frames = manifest.frames(id(), compact);
         let mut envelope = make_envelope(id(), encoded.coding, encoded.part_root, node_id(1));
         envelope.manifest = Some(manifest);
-        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+        let mut table = BlockTable::new(BlockConfig {
+            hint_mode,
+            ..BlockConfig::for_profile(Profile::W2)
+        });
         let step = admit_meta(&mut table, now, envelope, 1, &[]);
         assert!(step
             .outputs
@@ -492,8 +511,7 @@ impl Table {
             self.now,
             BlockInput::HintsVerified {
                 block_id: id(),
-                piece: at,
-                bytes: piece(&self.frames[at]),
+                frame: self.frames[at].clone(),
                 peer_states: vec![],
             },
         );
@@ -572,10 +590,19 @@ fn split_blocks_cross_the_mesh_like_compact_ones() {
         ("one miss", |_, tx| tx != 40, 14..15, ms(120)),
         ("empty pools", |node, _| node == 0, 0..2 * 7 * 62, ms(520)),
     ] {
-        for ctrl in [ms(1), ms(20), ms(35)] {
-            let run = PoolMesh::run_split(16, ctrl, pooled);
+        for (ctrl, mode) in [
+            (ms(1), HintMode::Buffer),
+            (ms(20), HintMode::Buffer),
+            (ms(35), HintMode::Buffer),
+            (ms(20), HintMode::Lookup),
+            (ms(20), HintMode::Forward),
+        ] {
+            let run = PoolMesh::run_split((16, mode), ctrl, pooled);
             let slowest = run.times().into_iter().max().unwrap();
-            assert!(slowest < limit, "{name}: {slowest:?} with control {ctrl:?}");
+            assert!(
+                slowest < limit,
+                "{name}: {slowest:?} with {mode:?} and control {ctrl:?}"
+            );
             assert!(
                 parts.contains(&run.parts()),
                 "{name}: {} parts",
@@ -583,4 +610,138 @@ fn split_blocks_cross_the_mesh_like_compact_ones() {
             );
         }
     }
+}
+
+/// The answer to the one piece lookup in `outputs`, from a pool that `holds`
+/// each transaction of [`body`].
+fn look_up(outputs: &[BlockOutput], holds: impl Fn(u8) -> bool) -> PieceHits {
+    let mut runs = outputs.iter().filter_map(|output| match output {
+        BlockOutput::LookupHints { coding, run, .. } => Some((coding, run.clone())),
+        _ => None,
+    });
+    let (coding, run) = runs.next().unwrap();
+    assert!(runs.next().is_none());
+    let pool: Vec<_> = body_txs()
+        .into_iter()
+        .zip(0..)
+        .filter_map(|(tx, at)| holds(at).then_some(tx))
+        .collect();
+    PieceHits::find(coding, run, None, name_pool(&pool))
+}
+
+#[test]
+fn lookup_repair_and_relay_start_before_the_last_piece() {
+    let (encoded, compact) = body();
+    let coding = encoded.coding;
+    let manifest = Manifest::prepare(&coding, &compact, 10).unwrap();
+    for mode in [HintMode::Lookup, HintMode::Forward] {
+        let mut case = Table::with_mode(mode, manifest.clone(), &encoded, &compact);
+        let holder = node_id(3);
+        let peers = vec![PullPeerState {
+            peer: holder,
+            session_gen: 1,
+            ahead_bytes: 0,
+            can_pull: true,
+            window_remaining: peer::PULL_WINDOW,
+        }];
+        case.table.step(
+            case.now,
+            BlockInput::PeerBlockDone {
+                block_id: id(),
+                peer: holder,
+                peer_states: peers.clone(),
+            },
+        );
+        // The second piece comes first. The pool lacks its transaction 15.
+        let outputs = case.store(1);
+        let relayed: Vec<_> = outputs
+            .iter()
+            .filter_map(|output| match output {
+                BlockOutput::ForwardHints { frame, .. } => Some(frame.piece()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(relayed.is_empty(), mode == HintMode::Lookup);
+        assert_eq!(case.table.held_hints(&id()).len(), relayed.len());
+        assert!(!starts_lookup(&outputs) && !relays(&outputs));
+        let hits = look_up(&outputs, |at| at != 15);
+        let gaps = hits.missing_parts.clone();
+        assert!(!gaps.is_empty());
+        let step = case.table.step(
+            case.now,
+            BlockInput::HintsLookedUp {
+                block_id: id(),
+                hits: Arc::new(hits),
+                peer_states: peers,
+            },
+        );
+        case.table.assert_invariants();
+        let asked: Vec<_> = step
+            .outputs
+            .iter()
+            .flat_map(|output| match output {
+                BlockOutput::GrantPull {
+                    peer,
+                    stripe,
+                    requested,
+                    ..
+                } => {
+                    assert_eq!(*peer, holder);
+                    let slots = requested.iter().map(|slot| (*stripe, slot));
+                    slots.collect::<Vec<_>>()
+                }
+                _ => vec![],
+            })
+            .collect();
+        let expected: Vec<_> = gaps
+            .iter()
+            .map(|&part| coding.source_slot(part))
+            .map(|(stripe, slot)| (stripe as u32, slot as u32))
+            .collect();
+        assert_eq!(asked, expected);
+        assert!(!step
+            .outputs
+            .iter()
+            .any(|output| matches!(output, BlockOutput::NotifyNoPush { .. })));
+    }
+}
+
+#[test]
+fn a_hint_that_two_pieces_repeat_matches_neither() {
+    let mut txs = body_txs();
+    txs[25] = txs[5].clone();
+    let (encoded, compact) = prepare(Profile::W2, &txs);
+    let coding = encoded.coding;
+    let manifest = Manifest::prepare(&coding, &compact, 10).unwrap();
+    let mut case = Table::with_mode(HintMode::Lookup, manifest, &encoded, &compact);
+    // Alone, the first piece finds every transaction.
+    let outputs = case.store(0);
+    let hits = Arc::new(look_up(&outputs, |_| true));
+    assert!(hits.missing_parts.is_empty());
+    case.table.step(
+        case.now,
+        BlockInput::HintsLookedUp {
+            block_id: id(),
+            hits: Arc::clone(&hits),
+            peer_states: vec![],
+        },
+    );
+    let outputs: Vec<_> = [3, 4, 1, 2]
+        .into_iter()
+        .flat_map(|at| case.store(at))
+        .collect();
+    let known = outputs.iter().find_map(|output| match output {
+        BlockOutput::StartCompact { known, .. } => Some(known),
+        _ => None,
+    });
+    let known = known.unwrap();
+    assert_eq!(known.len(), 1);
+    // The block's lookup takes the earlier hits, except the repeated one.
+    let matches = compact.lookup_rest(&coding, known, |_| None);
+    let found = compact.body(&coding, &matches, None).unwrap();
+    let held: Vec<_> = (0..)
+        .zip(&found.transactions)
+        .filter_map(|(at, (_, tx))| tx.is_some().then_some(at))
+        .collect();
+    assert_eq!(held, [0, 1, 2, 3, 4, 6, 7, 8, 9]);
 }

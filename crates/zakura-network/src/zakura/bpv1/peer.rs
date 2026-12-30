@@ -462,7 +462,7 @@ pub enum PeerInput {
         /// Decoded `HeaderMeta` message.
         message: Box<Bpv1Message>,
     },
-    /// This node holds every metadata piece of an admitted block.
+    /// This node holds these metadata pieces of an admitted block.
     HintsReady {
         /// Block consensus hash.
         block_id: block::Hash,
@@ -1020,9 +1020,10 @@ struct PeerBlockState {
     /// without a manifest.
     hints_received: BitSet,
     /// The pieces to send once the peer may hear of the block.
-    held_hints: Option<Arc<[PieceFrame]>>,
-    /// This session queued the block's pieces, so a repeat sends none.
-    hints_sent: bool,
+    held_hints: Vec<PieceFrame>,
+    /// The pieces this session queued. It sends each at most once, so
+    /// `MAX_PIECES` bounds what one block queues to one peer.
+    hints_sent: BitSet,
 }
 
 impl PeerBlockState {
@@ -1059,8 +1060,8 @@ impl PeerBlockState {
             have_delayed: false,
             held_meta: None,
             hints_received: BitSet::with_bits(pieces),
-            held_hints: None,
-            hints_sent: false,
+            held_hints: Vec::new(),
+            hints_sent: BitSet::with_bits(pieces),
         }
     }
 
@@ -1070,19 +1071,14 @@ impl PeerBlockState {
         if self.have_held_until.is_some() {
             return;
         }
-        let Some(frames) = self.held_hints.take() else {
-            return;
-        };
-        if self.hints_sent || self.push_ended() || remote == self.proposer_node {
+        let frames = std::mem::take(&mut self.held_hints);
+        if self.push_ended() || remote == self.proposer_node {
             return;
         }
-        self.hints_sent = true;
-        for frame in frames.iter() {
-            if !self.hints_received.get(frame.piece()) {
-                step.outputs.push(PeerOutput::SendHints {
-                    block_id,
-                    frame: frame.clone(),
-                });
+        for frame in frames {
+            let piece = frame.piece();
+            if !self.hints_received.get(piece) && self.hints_sent.set(piece) {
+                step.outputs.push(PeerOutput::SendHints { block_id, frame });
             }
         }
     }
@@ -1661,7 +1657,7 @@ impl PeerState {
             PeerInput::HintsReady { block_id, frames } => {
                 let remote = self.remote_node;
                 if let Some(block) = self.blocks.get_mut(&block_id) {
-                    block.held_hints = Some(frames);
+                    block.held_hints.extend(frames.iter().cloned());
                     block.send_held_hints(block_id, remote, &mut step);
                 }
             }
@@ -1973,7 +1969,7 @@ impl PeerState {
             self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row5DuplicateHeaderMeta, step);
             return;
         }
-        if block.hints_sent {
+        if block.hints_sent.get(piece) {
             step.outputs
                 .push(PeerOutput::CancelQueuedHints { block_id, piece });
         }
@@ -3142,7 +3138,7 @@ impl PeerState {
             block.pending_have_since = None;
         }
         block.copies.clear();
-        block.held_hints = None;
+        block.held_hints.clear();
         if !block.held_seeds.is_empty() {
             let dropped = block.held_seeds.drain(..).map(|b| b.seeds.len()).sum();
             step.events.push(PeerEvent::HeldSeedsEnded {

@@ -8,7 +8,11 @@
 //! It holds values only: no locks, channels, tasks, or I/O handles. In
 //! production the IO layer wraps `BlockTable` in a short non-awaited `Mutex`.
 
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use zakura_chain::block;
 use zakura_node_services::body_claims::Bpv1Window;
@@ -23,7 +27,7 @@ use crate::peer::block_gossip::ADVERT_RANDOM_INTERVAL;
 use super::{
     close::Bpv1CloseRow,
     commitment::CoinbaseBinding,
-    compact::{rebuild_time, PoolBody},
+    compact::{rebuild_time, PieceHits, PoolBody},
     config::{HavePacing, DEFAULT_VERIFY_CONCURRENCY},
     paths::{
         arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample,
@@ -33,6 +37,7 @@ use super::{
     profile::{
         Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
     },
+    split::{HintMode, HintRun, PieceFrame},
     tree::{encoding_id, VerifiedPart},
     unknown_parent::UnknownParentVerdict,
     wire::{Bpv1Message, WantBitmap, PROPAGATION_DEPTH},
@@ -194,6 +199,9 @@ pub struct BlockConfig {
     pub verify_concurrency: usize,
     /// Path loss above which a peer is degraded, in parts per million.
     pub holder_max_loss_ppm: u32,
+    /// Experimental: when the table works on the pieces of a split
+    /// announcement.
+    pub hint_mode: HintMode,
 }
 
 impl BlockConfig {
@@ -208,6 +216,7 @@ impl BlockConfig {
             pipeline_pulls: false,
             verify_concurrency: DEFAULT_VERIFY_CONCURRENCY,
             holder_max_loss_ppm: DEFAULT_HOLDER_MAX_LOSS_PPM,
+            hint_mode: HintMode::default(),
         }
     }
 }
@@ -660,11 +669,18 @@ pub enum BlockInput {
     HintsVerified {
         /// Block hash.
         block_id: block::Hash,
-        /// The piece's index.
-        piece: usize,
-        /// Its committed bytes.
-        bytes: Vec<u8>,
+        /// The piece, in the frame that relays it.
+        frame: PieceFrame,
         /// Live pull capacity, for stripes that waited for the hints.
+        peer_states: Vec<PullPeerState>,
+    },
+    /// The answer to [`BlockOutput::LookupHints`].
+    HintsLookedUp {
+        /// Block hash.
+        block_id: block::Hash,
+        /// What the pool holds of one piece.
+        hits: Arc<PieceHits>,
+        /// Live pull capacity, for the stripes with gaps.
         peer_states: Vec<PullPeerState>,
     },
     /// A compact worker found a block's transactions in the pool. The worker
@@ -948,6 +964,23 @@ pub enum BlockOutput {
         /// Every hint and part hash of the block.
         compact: super::compact::Compact,
     },
+    /// Send one verified metadata piece to every peer that lacks it.
+    ForwardHints {
+        /// Block hash.
+        block_id: block::Hash,
+        /// The piece.
+        frame: PieceFrame,
+    },
+    /// Look one verified piece's hints up in the pool, before the block's other
+    /// hints are here. A node without a pool never answers.
+    LookupHints {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Validated coding parameters.
+        coding: Coding,
+        /// The hints.
+        run: HintRun,
+    },
     /// Try one pool snapshot after publishing admission.
     ///
     /// The worker answers with [`BlockInput::PoolBodyFound`] if the pool holds
@@ -963,6 +996,8 @@ pub enum BlockOutput {
         part_root: [u8; 32],
         /// Authenticated hints.
         compact: super::compact::Compact,
+        /// What earlier lookups of single pieces found.
+        known: Vec<Arc<PieceHits>>,
     },
     /// Submit a block from the pool's transactions, before all parts are here.
     VerifyPoolBody {
@@ -2193,6 +2228,11 @@ struct ActiveBlock {
     compact_work: Option<WorkId>,
     /// The metadata pieces that arrived, until all are here.
     pieces: Option<super::split::Pieces>,
+    /// What the pool holds of the pieces that were looked up on their own, until
+    /// the lookup of the whole block takes them.
+    piece_hits: Vec<Arc<PieceHits>>,
+    /// The source slots per stripe that carry a gap of those pieces.
+    early_lacks: BTreeMap<u32, BTreeSet<u32>>,
     /// The source parts that the compact job can't rebuild, in order, once its
     /// lookup found what the pool holds of the body.
     rebuild_lacks: Option<Vec<usize>>,
@@ -2289,6 +2329,8 @@ impl ActiveBlock {
                 (None, Some(manifest)) => super::split::Pieces::new(manifest.clone(), &coding),
                 _ => None,
             },
+            piece_hits: Vec::new(),
+            early_lacks: BTreeMap::new(),
             rebuild_lacks: None,
             pool_body: None,
             meta: env,
@@ -2437,6 +2479,8 @@ impl ActiveBlock {
         self.meta.compact = None;
         self.meta.manifest = None;
         self.pieces = None;
+        self.piece_hits = Vec::new();
+        self.early_lacks = BTreeMap::new();
         self.compact_work = None;
         self.rebuild_lacks = None;
         self.pool_body = None;
@@ -2872,6 +2916,18 @@ impl BlockTable {
         meta.manifest.clone().zip(meta.compact.clone())
     }
 
+    /// The metadata pieces of `block_id` that this node relays so far.
+    pub(super) fn held_hints(&self, block_id: &block::Hash) -> Vec<PieceFrame> {
+        if let Some((manifest, compact)) = self.split_hints(block_id) {
+            return manifest.frames(*block_id, &compact);
+        }
+        self.blocks
+            .get(block_id)
+            .filter(|_| self.config.hint_mode == HintMode::Forward)
+            .and_then(|block| block.pieces.as_ref())
+            .map_or_else(Vec::new, |pieces| pieces.frames(*block_id))
+    }
+
     /// Charges `bytes` of a peer part frame, plus the zeros that pad its
     /// payload to `S`, against the part buffer budget before
     /// proof and returns the block's [`PartProofKey`] to verify the part
@@ -3242,11 +3298,17 @@ impl BlockTable {
             }
             BlockInput::HintsVerified {
                 block_id,
-                piece,
-                bytes,
+                frame,
                 peer_states,
             } => {
-                self.handle_hints_verified(now, block_id, piece, &bytes, &peer_states, step);
+                self.handle_hints_verified(now, block_id, frame, &peer_states, step);
+            }
+            BlockInput::HintsLookedUp {
+                block_id,
+                hits,
+                peer_states,
+            } => {
+                self.handle_hints_looked_up(now, block_id, hits, &peer_states, step);
             }
             BlockInput::PoolBodyFound {
                 work_id,
@@ -5169,7 +5231,13 @@ impl BlockTable {
         // pulls them even if a hint is lost or the worker stalls.
         let looking = block.compact_work.is_some() && block.rebuild_lacks.is_none();
         let defer = (looking || block.pieces.is_some()) && now < block.parts_expected_at();
-        let lacks = block.rebuild_lacks_in(stripe);
+        // The gaps of the pieces that were looked up need no more waiting.
+        let early = defer
+            .then(|| block.early_lacks.get(&stripe))
+            .flatten()
+            .map(|slots| slots.iter().copied().collect());
+        let waits = defer && early.is_none();
+        let lacks = early.or_else(|| block.rebuild_lacks_in(stripe));
         let asks_proposer = block.meta.is_compact() && block.asks_proposer();
         let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
         let seed = block.tiebreak_seed;
@@ -5179,7 +5247,7 @@ impl BlockTable {
         st.waits_for_room.clear();
         st.recheck_sources = false;
         st.awaiting_compact = defer && st.collecting();
-        if defer || st.assemblable || st.decoding() {
+        if waits || st.assemblable || st.decoding() {
             return;
         }
         // decision-20: a repair round may also ask any `BlockDone` peer. So
@@ -5348,31 +5416,49 @@ impl BlockTable {
         &mut self,
         now: Instant,
         block_id: block::Hash,
-        piece: usize,
-        bytes: &[u8],
+        frame: PieceFrame,
         peer_states: &[PullPeerState],
         step: &mut BlockStep,
     ) {
+        let mode = self.config.hint_mode;
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
-        if !block
-            .pieces
-            .as_mut()
-            .is_some_and(|pieces| pieces.store(piece, bytes))
-        {
+        let coding = block.meta.coding;
+        let collecting = block.phase == BlockPhase::Collecting;
+        let Some(pieces) = &mut block.pieces else {
+            return;
+        };
+        if pieces.wants(frame.piece()).is_none() {
             return;
         }
-        let coding = block.meta.coding;
+        let complete = pieces.store(frame.piece(), frame.body());
+        if !complete && collecting && mode >= HintMode::Lookup {
+            if let Some(run) = pieces.hints(frame.piece(), frame.body()) {
+                step.outputs.push(BlockOutput::LookupHints {
+                    block_id,
+                    coding,
+                    run,
+                });
+            }
+        }
+        if mode == HintMode::Forward {
+            step.outputs
+                .push(BlockOutput::ForwardHints { block_id, frame });
+        }
+        if !complete {
+            return;
+        }
         let pieces = block.pieces.take();
         block.meta.compact = pieces.and_then(|pieces| pieces.join(&coding));
-        let collecting = block.phase == BlockPhase::Collecting;
         // The proposer's hints may contradict each other. The parts still
         // decide, and the pieces go no further.
         if block.meta.compact.is_none() {
             tracing::debug!(%block_id, "hints do not describe their block");
         }
-        self.send_hints(block_id, step);
+        if mode != HintMode::Forward {
+            self.send_hints(block_id, step);
+        }
         if collecting {
             self.start_compact(block_id, step);
         }
@@ -5381,6 +5467,40 @@ impl BlockTable {
             let stripes: Vec<_> = (0..coding.stripes).collect();
             self.plan_stripes(now, block_id, &stripes, peer_states, step);
         }
+    }
+
+    /// Asks peers for the gaps of one piece, while other pieces are on the way or
+    /// the whole block's lookup runs. That lookup decides again on every hint.
+    fn handle_hints_looked_up(
+        &mut self,
+        now: Instant,
+        block_id: block::Hash,
+        hits: Arc<PieceHits>,
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        let looking = block.compact_work.is_some() && block.rebuild_lacks.is_none();
+        if block.phase != BlockPhase::Collecting || !(looking || block.pieces.is_some()) {
+            return;
+        }
+        let mut stripes = Vec::new();
+        for &part in &hits.missing_parts {
+            let (stripe, slot) = block.meta.coding.source_slot(part);
+            // A block has fewer than 2^32 parts.
+            let (stripe, slot) = (stripe as u32, slot as u32);
+            if block.early_lacks.entry(stripe).or_default().insert(slot) {
+                stripes.push(stripe);
+            }
+        }
+        if block.pieces.is_some() {
+            block.piece_hits.push(hits);
+        }
+        stripes.sort_unstable();
+        stripes.dedup();
+        self.plan_stripes(now, block_id, &stripes, peer_states, step);
     }
 
     fn start_compact(&mut self, block_id: block::Hash, step: &mut BlockStep) {
@@ -5403,7 +5523,9 @@ impl BlockTable {
         let work_id = alloc_work_id(&mut self.next_work_id);
         self.compact_jobs.insert(work_id, (block_id, charge));
         block.compact_work = Some(work_id);
+        let known = std::mem::take(&mut block.piece_hits);
         step.outputs.push(BlockOutput::StartCompact {
+            known,
             work_id,
             block_id,
             coding,
@@ -5981,6 +6103,7 @@ impl BlockTable {
                 .collect();
             stripes.sort_unstable();
             stripes.dedup();
+            block.early_lacks.clear();
             block.rebuild_lacks = Some(body.missing_parts.clone());
             block.pool_body = Some(body);
             self.submit_pool_body(block_id, step);

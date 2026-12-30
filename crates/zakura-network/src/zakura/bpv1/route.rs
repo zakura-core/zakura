@@ -331,6 +331,10 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
             block_id,
             frames: manifest.frames(block_id, &compact).into(),
         }),
+        BlockOutput::ForwardHints { block_id, frame } => broadcast(PeerInput::HintsReady {
+            block_id,
+            frames: [frame].into(),
+        }),
         BlockOutput::NotifyStripeDone { block_id, stripe } => {
             broadcast(PeerInput::LocalStripeDone { block_id, stripe })
         }
@@ -386,10 +390,11 @@ pub(crate) fn replay_admitted(table: &BlockTable) -> Vec<PeerInput> {
     for (admitted, indices) in table.active_admitted_blocks() {
         let block_id = admitted.block_id;
         inputs.push(PeerInput::BlockAdmitted(admitted_input(&admitted)));
-        if let Some((manifest, compact)) = table.split_hints(&block_id) {
+        let frames = table.held_hints(&block_id);
+        if !frames.is_empty() {
             inputs.push(PeerInput::HintsReady {
                 block_id,
-                frames: manifest.frames(block_id, &compact).into(),
+                frames: frames.into(),
             });
         }
         if !indices.is_empty() {

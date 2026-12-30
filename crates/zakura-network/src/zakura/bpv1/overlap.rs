@@ -6,7 +6,7 @@ use std::{str::FromStr, sync::OnceLock};
 use crate::zakura::transport::{Stream, StreamQueueDepths};
 
 use super::{
-    split::MAX_PIECE_ENTRIES,
+    split::{HintMode, MAX_PIECE_ENTRIES},
     wire::{BPV1_DATA_KIND, BPV1_SPLIT_STREAMS, BPV1_STREAMS},
 };
 
@@ -24,6 +24,9 @@ pub(in crate::zakura) struct Overlap {
     /// The hints in each piece of a split announcement (`WAVE_SPLIT_HINTS`).
     /// 0 neither offers nor proposes split announcements.
     pub(super) split_entries: u16,
+    /// When this node works on those pieces (`WAVE_HINT_MODE`): 0 once all are
+    /// here, 1 looks each up at once, 2 also relays each at once.
+    pub(super) hint_mode: HintMode,
 }
 
 /// This node's switches, read once.
@@ -37,6 +40,11 @@ pub(in crate::zakura) fn overlap() -> &'static Overlap {
             .unwrap_or(0)
             // The bound is 5,461, so it fits a `u16`.
             .min(MAX_PIECE_ENTRIES as u16),
+        hint_mode: match number("WAVE_HINT_MODE").unwrap_or(0) {
+            0 => HintMode::Buffer,
+            1 => HintMode::Lookup,
+            _ => HintMode::Forward,
+        },
     })
 }
 

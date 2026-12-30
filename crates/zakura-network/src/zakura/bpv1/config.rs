@@ -351,6 +351,7 @@ impl ZakuraBpv1Config {
             pipeline_pulls: self.pipeline_pulls,
             verify_concurrency: self.verify_concurrency,
             holder_max_loss_ppm: self.holder_max_loss_ppm,
+            hint_mode: super::split::HintMode::default(),
         }
     }
 }

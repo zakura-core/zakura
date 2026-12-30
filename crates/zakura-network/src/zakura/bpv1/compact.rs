@@ -24,6 +24,7 @@ use zakura_rt::{collections::HashMap, sync::oneshot};
 use super::{
     codec::EncodedBody,
     profile::Coding,
+    split::HintRun,
     tree::{encoding_id, verify_part_proof, PartTree, VerifiedPart},
 };
 use crate::zakura::memory::PoolLease;
@@ -128,16 +129,7 @@ impl Compact {
 
     pub(super) fn entries(&self, coding: &Coding) -> impl Iterator<Item = (usize, TxHint)> + '_ {
         // Validated counts and u32 lengths fit usize on supported platforms.
-        self.0[1..]
-            .as_chunks::<ENTRY>()
-            .0
-            .iter()
-            .take(coding.tx_count.saturating_sub(1) as usize)
-            .map(|entry| {
-                let len = u32::from_le_bytes(entry[..4].try_into().expect("four length bytes"));
-                let hint = entry[4..].try_into().expect("eight hint bytes");
-                (len as usize, TxHint(hint))
-            })
+        entries(&self.0[1..]).take(coding.tx_count.saturating_sub(1) as usize)
     }
 
     /// Whether the hints have lengths that transactions can have and that add up
@@ -166,6 +158,84 @@ impl Compact {
     }
 }
 
+/// Each length and hint in `bytes`.
+pub(super) fn entries(bytes: &[u8]) -> impl Iterator<Item = (usize, TxHint)> + '_ {
+    bytes.as_chunks::<ENTRY>().0.iter().map(|entry| {
+        let len = u32::from_le_bytes(entry[..4].try_into().expect("four length bytes"));
+        let hint = entry[4..].try_into().expect("eight hint bytes");
+        // Widening u32 to usize is lossless on supported targets.
+        (len as usize, TxHint(hint))
+    })
+}
+
+/// What the pool holds of one piece's hints, before the block's other hints are
+/// here. A hit is provisional: a later piece can repeat its hint.
+#[derive(Clone)]
+pub struct PieceHits {
+    /// The first hint's place among the block's hints.
+    first: usize,
+    transactions: Vec<(usize, Option<UnminedTx>)>,
+    /// The source parts that carry the piece's other transactions, ascending.
+    pub(super) missing_parts: Vec<usize>,
+    /// Funds the transactions, which the pool can drop.
+    _lease: Option<Arc<PoolLease>>,
+}
+
+impl std::fmt::Debug for PieceHits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PieceHits")
+            .field("first", &self.first)
+            .field("transactions", &self.transactions.len())
+            .field("missing_parts", &self.missing_parts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PieceHits {
+    /// Looks the hints of `run` up with `find`.
+    pub(super) fn find<'a>(
+        coding: &Coding,
+        run: HintRun,
+        lease: Option<PoolLease>,
+        find: impl Fn(&TxHint) -> Option<&'a UnminedTx>,
+    ) -> Self {
+        let found = run.entries.iter().map(|(len, hint)| {
+            let tx = find(hint).filter(|tx| tx.size() == *len);
+            (*len, tx.cloned())
+        });
+        let (transactions, missing_parts) = locate(coding, run.offset, found);
+        Self {
+            first: run.first,
+            transactions,
+            missing_parts,
+            _lease: lease.map(Arc::new),
+        }
+    }
+}
+
+/// Pairs `found` with the source parts that carry its missing transactions.
+/// The first transaction starts at byte `offset` of the body.
+fn locate(
+    coding: &Coding,
+    mut offset: usize,
+    found: impl Iterator<Item = (usize, Option<UnminedTx>)>,
+) -> (Vec<(usize, Option<UnminedTx>)>, Vec<usize>) {
+    let size = coding.part_bytes as usize;
+    let mut missing_parts: Vec<usize> = Vec::new();
+    let transactions = found
+        .inspect(|(len, tx)| {
+            let start = offset;
+            offset += len;
+            if tx.is_none() {
+                // Two neighbours can share a part, which counts once.
+                let next = missing_parts.last().map_or(0, |last| last + 1);
+                missing_parts.extend(next.max(start / size)..offset.div_ceil(size));
+            }
+        })
+        .collect();
+    (transactions, missing_parts)
+}
+
 /// The pool's transaction for each hint, in block order, if the hint and the
 /// length match one alone. A hint that the block repeats matches none.
 pub(super) struct Matches(Vec<Option<UnminedTx>>);
@@ -175,19 +245,38 @@ const LOOKUP_CHUNK: usize = 256;
 
 impl Compact {
     /// Looks every hint up with `find`.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
     pub(super) fn lookup<'a>(
         &self,
         coding: &Coding,
         find: impl Fn(&TxHint) -> Option<&'a UnminedTx> + Sync,
     ) -> Matches {
+        self.lookup_rest(coding, &[], find)
+    }
+
+    /// Looks every hint up in `known`, then with `find`.
+    pub(super) fn lookup_rest<'a>(
+        &self,
+        coding: &Coding,
+        known: &[Arc<PieceHits>],
+        find: impl Fn(&TxHint) -> Option<&'a UnminedTx> + Sync,
+    ) -> Matches {
         let entries: Vec<_> = self.entries(coding).collect();
+        let mut hits: Vec<Option<&UnminedTx>> = vec![None; entries.len()];
+        for piece in known {
+            let rest = hits.iter_mut().skip(piece.first);
+            for (hit, (_, tx)) in rest.zip(&piece.transactions) {
+                *hit = tx.as_ref();
+            }
+        }
         let mut seen: HashMap<TxHint, usize> = HashMap::default();
         for (_, hint) in &entries {
             *seen.entry(*hint).or_default() += 1;
         }
-        let find = |chunk: &[(usize, TxHint)]| {
-            let found = chunk.iter().map(|(len, hint)| {
-                find(hint)
+        let entries: Vec<_> = entries.into_iter().zip(hits).collect();
+        let find = |chunk: &[((usize, TxHint), Option<&UnminedTx>)]| {
+            let found = chunk.iter().map(|((len, hint), hit)| {
+                hit.or_else(|| find(hint))
                     .filter(|tx| tx.size() == *len && seen[hint] == 1)
                     .cloned()
             });
@@ -215,26 +304,11 @@ impl Compact {
         if !self.valid_layout(coding) {
             return None;
         }
-        let size = coding.part_bytes as usize;
-        let mut offset = 0;
-        let mut missing_parts: Vec<usize> = Vec::new();
-        let transactions: Vec<_> = self
+        let found = self
             .entries(coding)
             .zip(&matches.0)
-            .map(|((len, _), tx)| {
-                let start = offset;
-                offset += len;
-                match tx {
-                    Some(tx) => (len, Some(tx.clone())),
-                    None => {
-                        // Two neighbours can share a part, which counts once.
-                        let next = missing_parts.last().map_or(0, |last| last + 1);
-                        missing_parts.extend(next.max(start / size)..offset.div_ceil(size));
-                        (len, None)
-                    }
-                }
-            })
-            .collect();
+            .map(|((len, _), tx)| (len, tx.clone()));
+        let (transactions, missing_parts) = locate(coding, 0, found);
         transactions
             .iter()
             .any(|(_, tx)| tx.is_some())

@@ -651,10 +651,7 @@ impl ActiveState {
                 transactions.extend(storage);
 
                 let pending = tx_downloads
-                    .transaction_requests()
-                    // A reset drops the old responder. Do not restart a
-                    // cancellable RPC admission without its caller.
-                    .filter(|(tx, _)| tx.rpc_timeout().is_none())
+                    .reset_requests()
                     .map(|(tx, source)| (tx.clone(), source.clone()));
                 transactions.extend(pending);
 
@@ -1067,7 +1064,10 @@ impl Service<Request> for Mempool {
             // Clean up completed download tasks and add to mempool if successful.
             while let Poll::Ready(Some(result)) = pin!(&mut *tx_downloads).poll_next(cx) {
                 match result {
-                    Ok(Ok((tx, spent_mempool_outpoints, expected_tip_height, rsp_tx))) => {
+                    Ok(Ok((tx, spent_mempool_outpoints, expected_tip_height, mut admission))) => {
+                        if admission.cancel_if_expired() {
+                            continue;
+                        }
                         // # Correctness:
                         //
                         // It's okay to use tip height here instead of the tip hash since
@@ -1103,7 +1103,7 @@ impl Service<Request> for Mempool {
                             }
 
                             // Send the result to responder channel if one was provided.
-                            if let Some(rsp_tx) = rsp_tx {
+                            if let Some(rsp_tx) = admission.responder {
                                 let _ = rsp_tx
                                     .send(insert_result.map(|_| ()).map_err(|err| err.into()));
                             }
@@ -1111,11 +1111,8 @@ impl Service<Request> for Mempool {
                             tracing::trace!("chain grew during tx verification, retrying ..",);
 
                             // We don't care if re-queueing the transaction request fails.
-                            let _result = tx_downloads.download_if_needed_and_verify(
-                                tx.transaction.into(),
-                                None,
-                                rsp_tx,
-                            );
+                            let _result =
+                                tx_downloads.retry_after_tip_growth(tx.transaction, admission);
                         }
                     }
                     Ok(Err(boxed_err)) => {

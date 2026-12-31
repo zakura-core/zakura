@@ -1,10 +1,13 @@
-//! Fast rejection of spent transparent inputs before submission to either queue.
+//! Reject spent or nonexistent transparent outputs before submission to either queue.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tower::{BoxError, ServiceExt};
 use zakura_chain::{
     transaction::{self, Transaction},
-    transparent::OutPoint,
+    transparent::{self, OutPoint},
 };
 use zakura_node_services::mempool::{self, MempoolService};
 use zakura_state::{ReadRequest, ReadResponse, ReadState as ReadStateService};
@@ -59,19 +62,34 @@ where
     }
 
     missing.retain(|hash| !mined.contains(hash));
-    if !missing.is_empty() {
-        let request = mempool::Request::TransactionsByMinedId(missing.clone());
-        let mempool::Response::Transactions(pooled) = pool.clone().oneshot(request).await? else {
-            unreachable!("wrong response for parent lookup")
-        };
-        for parent in pooled {
-            missing.remove(&parent.id().mined_id());
+    if missing.is_empty() {
+        return Ok(Inputs::Normal);
+    }
+    let request = mempool::Request::TransactionsByMinedId(missing);
+    let mempool::Response::Transactions(pooled) = pool.clone().oneshot(request).await? else {
+        unreachable!("wrong response for parent lookup")
+    };
+    let parents: HashMap<_, _> = pooled
+        .iter()
+        .map(|parent| (parent.id().mined_id(), parent.transaction()))
+        .collect();
+
+    // An unknown parent can arrive later. A known parent cannot gain an
+    // output, so check every index even if another parent is missing.
+    let mut result = Inputs::Normal;
+    for outpoint in transaction.spent_outpoints() {
+        if mined.contains(&outpoint.hash) {
+            continue;
         }
-        if !missing.is_empty() {
-            return Ok(Inputs::MissingParent);
+        match parents.get(&outpoint.hash) {
+            Some(parent) if transparent::created_output(parent, outpoint.index).is_none() => {
+                return Ok(Inputs::Spent);
+            }
+            Some(_) => {}
+            None => result = Inputs::MissingParent,
         }
     }
-    Ok(Inputs::Normal)
+    Ok(result)
 }
 
 /// Returns the transactions that create the coins that `transaction` spends.

@@ -19,7 +19,10 @@ use zakura_chain::{
         v7::{V7Fields, ValueDeltas},
         LockTime, Transaction, UnminedTx,
     },
-    transparent::{Input, OutPoint, Output, PqInput, PqSighashVariant, Script, Utxo},
+    transparent::{
+        Input, OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters, PqSighashVariant, Script,
+        Utxo,
+    },
 };
 use zakura_network::address_book_peers::MockAddressBookPeers;
 use zakura_node_services::mempool;
@@ -361,6 +364,67 @@ async fn child_of_an_arriving_parent_is_accepted() {
             "accepted payments can be retried"
         );
     }
+}
+
+/// A known parent cannot gain outputs by being mined. Reject an impossible
+/// index even if another input is valid or still waiting for its parent.
+#[tokio::test(start_paused = true)]
+async fn pooled_parent_missing_output_never_enters_either_queue() {
+    let (parent, valid) = parent_and_child(InputKind::Legacy);
+    let invalid = spend(OutPoint {
+        hash: parent.hash(),
+        index: 1,
+    });
+    let unknown = spend(OutPoint {
+        hash: [8; 32].into(),
+        index: 0,
+    });
+    let node = SharedNode::default();
+    node.lock().unwrap().pooled.push(parent);
+    for other in [None, Some(valid), Some(unknown)] {
+        let mut child = invalid.clone();
+        if let (Some(other), Transaction::V5 { inputs, .. }) = (other, &mut child) {
+            inputs.insert(0, other.inputs()[0].clone());
+        }
+        let (answer, elapsed) = send(&node, &child).await;
+        assert_rejected(answer, "output never existed");
+        assert_eq!(elapsed, Duration::ZERO);
+        let state = node.lock().unwrap();
+        assert!(state.verdict.is_none());
+        assert!(!state.retried);
+    }
+}
+
+/// PQ transparent output indices start after the parent's legacy outputs.
+#[tokio::test(start_paused = true)]
+async fn pooled_parent_indexes_pq_outputs_after_legacy_outputs() {
+    let (legacy, mut parent) = parent_and_child(InputKind::Pq);
+    if let Transaction::V7 {
+        outputs, v7_fields, ..
+    } = &mut parent
+    {
+        outputs.push(legacy.outputs()[0].clone());
+        v7_fields.pq_outputs.push(PqOutput {
+            value: 1_000.try_into().unwrap(),
+            lock: PqLock {
+                parameters: PqParameters::Bonsai,
+                commitment: [42; 32],
+            },
+        });
+    }
+    let hash = parent.hash();
+    let node = SharedNode::default();
+    node.lock().unwrap().pooled.push(parent);
+    for index in [2, u32::MAX] {
+        let (answer, elapsed) = send(&node, &pq_spend(OutPoint { hash, index })).await;
+        assert_rejected(answer, "output never existed");
+        assert_eq!(elapsed, Duration::ZERO);
+        assert!(!node.lock().unwrap().retried);
+    }
+    let (answer, elapsed) = send(&node, &pq_spend(OutPoint { hash, index: 1 })).await;
+    assert_rejected(answer, MEMPOOL_REJECTION);
+    assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+    assert!(node.lock().unwrap().retried);
 }
 
 /// A known parent should not shorten the time allowed for verification.

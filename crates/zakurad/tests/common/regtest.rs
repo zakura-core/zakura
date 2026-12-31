@@ -856,6 +856,44 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     assert!(refusal.to_string().contains(&wrong_branch), "{refusal}");
     client.mine_proposed_block(&net).await?;
     client.send_raw_transaction(&funding).await?;
+
+    // The unmined funding transaction creates legacy change at 0 and a PQ
+    // output at 1. Neither input kind can refer to an output at 2.
+    let nonexistent = OutPoint {
+        hash: funding.hash(),
+        index: 2,
+    };
+    let legacy = Input::PrevOut {
+        outpoint: nonexistent,
+        unlock_script: Script::new(&[0x01, 0x51]),
+        sequence: u32::MAX,
+    };
+    let pq = PqInput {
+        outpoint: nonexistent,
+        sequence: u32::MAX,
+        unlock_script: Script::new(&[]),
+    };
+    for (inputs, pq_inputs) in [(vec![legacy], vec![]), (vec![], vec![pq])] {
+        let invalid = v7(
+            inputs,
+            vec![Output::new((pq_value - fee).try_into()?, miner.script())],
+            pq_inputs,
+            vec![],
+            fee,
+        )?;
+        let error = tokio::time::timeout(
+            Duration::from_secs(4),
+            client.send_raw_transaction(&invalid),
+        )
+        .await?
+        .expect_err("the pooled parent has no third output")
+        .to_string();
+        assert!(
+            error.starts_with("-25:") && error.contains("output never existed"),
+            "{error}"
+        );
+    }
+
     let block = client.mine_proposed_block(&net).await?;
     assert!(block
         .transactions

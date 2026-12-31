@@ -2,6 +2,8 @@
 //! candidate. The receiver still needs the admitted header and fresh binding
 //! for each solve. Ordinary block validation follows reconstruction.
 
+use std::sync::Arc;
+
 use zakura_chain::{
     block::{self, Height},
     parameters::Network,
@@ -9,8 +11,13 @@ use zakura_chain::{
 
 use super::{
     blocks::MetaEnvelope,
+    commitment::verify_binding,
     commitment::{commit_hash, CoinbaseBinding, CommitmentFields, MetaForm},
-    service::{parse_header, verify_envelope_commitment},
+    compact::Compact,
+    memory::LeaseSized,
+    service::parse_header,
+    tree::PartTree,
+    wire::MAX_ANNOUNCE_COINBASE_BYTES,
     NodeId, NODE_PROFILE, W2_PROFILE_ID,
 };
 
@@ -44,6 +51,23 @@ struct Reference {
 struct Candidate {
     key: Key,
     fields: CommitmentFields,
+    tree: Arc<PartTree>,
+}
+
+impl LeaseSized for Candidate {
+    fn lease_bytes(&self) -> u64 {
+        let compact = self.fields.compact.as_ref().map_or(0, |c| c.0.len());
+        let manifest = self.fields.manifest.as_ref().map_or(0, |m| m.encoded_len());
+        (size_of::<Self>() + compact + manifest) as u64 + PartTree::max_bytes(&self.fields.coding)
+    }
+}
+
+/// Keep a split announcement in its ordinary wire shape. The caller must
+/// deliver the checked hints separately after admission before local lookup.
+struct Resolved {
+    announcement: MetaEnvelope,
+    split_hints: Option<Compact>,
+    tree: Arc<PartTree>,
 }
 
 impl Candidate {
@@ -67,13 +91,17 @@ impl Candidate {
             return None;
         }
         let compact = fields.compact.as_ref()?;
-        compact.checked_tree(&fields.coding, &fields.part_root)?;
+        let tree = compact.checked_tree(&fields.coding, &fields.part_root)?;
         if let Some(manifest) = &fields.manifest {
             if !manifest.matches_compact(&fields.coding, compact) {
                 return None;
             }
         }
-        (Key::new(tip, &fields) == key).then_some(Self { key, fields })
+        (Key::new(tip, &fields) == key).then_some(Self {
+            key,
+            fields,
+            tree: Arc::new(tree),
+        })
     }
 
     /// The caller supplies the hash and height from normal header admission.
@@ -83,7 +111,12 @@ impl Candidate {
         network: &Network,
         admitted: (block::Hash, Height),
         reference: Reference,
-    ) -> Option<MetaEnvelope> {
+    ) -> Option<Resolved> {
+        if self.key.format == MetaForm::Split
+            && reference.binding.coinbase.len() > MAX_ANNOUNCE_COINBASE_BYTES
+        {
+            return None;
+        }
         let header = parse_header(&reference.header)?;
         if self.key != reference.key
             || header.hash() != admitted.0
@@ -99,7 +132,19 @@ impl Candidate {
                 reference.binding.coinbase.len(),
             )
             .ok()?;
-        let envelope = MetaEnvelope {
+        let (_, digest) = verify_binding(
+            network,
+            admitted.1,
+            &header,
+            &reference.binding,
+            self.fields.coding.tx_count,
+            self.key.format,
+        )
+        .ok()?;
+        if digest != self.key.digest {
+            return None;
+        }
+        let mut announcement = MetaEnvelope {
             block_id: admitted.0,
             header_bytes: reference.header,
             binding: reference.binding,
@@ -109,8 +154,16 @@ impl Candidate {
             part_root: self.fields.part_root,
             proposer_node: self.key.proposer,
         };
-        verify_envelope_commitment(network, admitted.1, self.fields.chain_id, &envelope)?;
-        Some(envelope)
+        let split_hints = if announcement.manifest.is_some() {
+            announcement.compact.take()
+        } else {
+            None
+        };
+        Some(Resolved {
+            announcement,
+            split_hints,
+            tree: self.tree.clone(),
+        })
     }
 }
 

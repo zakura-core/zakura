@@ -1,20 +1,120 @@
-//! Deterministic model of direct gateway subscriptions. The driver supplies
-//! spare capacity after serving solved blocks and ordinary transactions.
-//! No speculative send waits in a queue.
+//! Deterministic model of direct subscriptions. The driver supplies spare
+//! capacity after serving solved blocks and ordinary transactions.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use super::super::{compact::MAX_BYTES, profile::CODING_BYTES, split::MAX_MANIFEST_BYTES};
 use super::*;
+use crate::zakura::transport::MAX_PREFERRED_GATEWAYS;
 
-/// Match the number of preferred gateway places. The experiment allows one
-/// maximum compact extension per second per gateway, plus offer overhead.
-const MAX_GATEWAYS: usize = 10;
 const KEY_BYTES: usize = 32 + 32 + 1 + 32;
 const OFFER_BYTES: usize = KEY_BYTES + CODING_BYTES + 32;
-const BYTES_PER_SECOND: usize = MAX_BYTES + OFFER_BYTES + MAX_MANIFEST_BYTES;
+const MAX_OFFER: usize = MAX_BYTES + OFFER_BYTES + MAX_MANIFEST_BYTES;
+
+/// Each funded subscription names both the transport and the template source.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct Slot {
+    gateway: NodeId,
+    proposer: NodeId,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Ticket {
+    sequence: u64,
+    key: Key,
+}
+
+struct Offer {
+    ticket: Ticket,
+    fields: CommitmentFields,
+    bytes: usize,
+}
 
 #[derive(Default)]
+struct Sender {
+    pending: Option<Ticket>,
+    acknowledged: Option<Ticket>,
+}
+
+impl Sender {
+    fn begin(&mut self, ticket: Ticket) -> bool {
+        if self.pending.is_some() || self.reference(ticket.key).is_some() {
+            return false;
+        }
+        self.pending = Some(ticket);
+        true
+    }
+
+    /// A rejection clears the pending offer and preserves the prior ACK.
+    fn reply(&mut self, ticket: Ticket, accepted: bool) -> bool {
+        if self.pending != Some(ticket) {
+            return false;
+        }
+        self.pending = None;
+        if accepted {
+            self.acknowledged = Some(ticket);
+        }
+        true
+    }
+
+    fn reference(&self, key: Key) -> Option<Ticket> {
+        self.acknowledged.filter(|ack| ack.key == key)
+    }
+
+    fn miss(&mut self, ticket: Ticket) {
+        if self.acknowledged == Some(ticket) {
+            self.acknowledged = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Receiver {
+    sequence_floor: u64,
+    cached: Option<Candidate>,
+    unused_bytes: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    Miss,
+    InvalidBinding,
+}
+
+impl Receiver {
+    fn evict(&mut self) -> usize {
+        self.cached = None;
+        std::mem::take(&mut self.unused_bytes)
+    }
+
+    fn install(&mut self, candidate: Candidate, bytes: usize) -> usize {
+        self.cached = Some(candidate);
+        std::mem::replace(&mut self.unused_bytes, bytes)
+    }
+
+    fn receive(
+        &mut self,
+        network: &Network,
+        admitted: (block::Hash, Height),
+        reference: Reference,
+    ) -> Result<Resolved, Failure> {
+        let candidate = self
+            .cached
+            .as_ref()
+            .filter(|c| c.key == reference.key)
+            .ok_or(Failure::Miss)?;
+        let hit = candidate
+            .resolve(network, admitted, reference)
+            .ok_or(Failure::InvalidBinding)?;
+        self.unused_bytes = 0;
+        Ok(hit)
+    }
+}
+
+#[derive(Default, Debug)]
 struct Stats {
     sent_bytes: usize,
     wasted_bytes: usize,
@@ -22,398 +122,209 @@ struct Stats {
     full: usize,
     stale_acks: usize,
     miss_penalty: Duration,
-}
-
-#[derive(Default)]
-struct Link {
-    offers: u8,
-    sent: Option<Key>,
-    acknowledged: Option<Key>,
-    cached: Option<Candidate>,
-    unused_bytes: usize,
-    spent: usize,
+    parallel_requests: usize,
 }
 
 #[derive(Default)]
 struct Trial {
     enabled: bool,
-    links: BTreeMap<NodeId, Link>,
-    second: u64,
-    spent: usize,
-    offers: usize,
+    funded: usize,
+    cache_limit: u64,
+    senders: BTreeMap<Slot, Sender>,
+    receivers: BTreeMap<Slot, Receiver>,
+    recent: VecDeque<(Duration, NodeId)>,
+    sequence: u64,
     stats: Stats,
 }
 
+impl LeaseSized for Trial {
+    fn lease_bytes(&self) -> u64 {
+        self.receivers
+            .values()
+            .filter_map(|r| r.cached.as_ref())
+            .map(LeaseSized::lease_bytes)
+            .sum()
+    }
+}
+
 impl Trial {
-    fn subscribe(&mut self, gateway: NodeId) {
-        if self.enabled && self.links.len() < MAX_GATEWAYS {
-            self.links.entry(gateway).or_default();
+    /// The caller supplies independently negotiated subscriptions only.
+    fn subscribe(&mut self, slot: Slot) {
+        if self.enabled && self.senders.len() < self.funded.min(MAX_PREFERRED_GATEWAYS) {
+            self.senders.entry(slot).or_default();
+            self.receivers.entry(slot).or_insert_with(|| Receiver {
+                sequence_floor: self.sequence,
+                ..Default::default()
+            });
         }
     }
 
-    /// Model a request with an allowance from the gateway. Charge the offer
-    /// and extension even if the receiver refuses the candidate.
-    fn offer(
+    /// Charge at most two full-size offers per gateway in any second.
+    /// The ledger survives disconnects. Count tiny offers equally to cap CPU.
+    fn send(
         &mut self,
-        gateway: NodeId,
-        network: &Network,
-        tip: block::Hash,
+        slot: Slot,
         key: Key,
         fields: CommitmentFields,
         now: Duration,
         spare: usize,
-    ) -> Option<Key> {
-        if spare == 0 || !self.links.contains_key(&gateway) {
-            return None;
-        }
-        if now.as_secs() > self.second {
-            self.second = now.as_secs();
-            self.spent = 0;
-            self.offers = 0;
-            for link in self.links.values_mut() {
-                link.spent = 0;
-                link.offers = 0;
-            }
-        }
-        let link = self.links.get_mut(&gateway)?;
+    ) -> Option<Offer> {
         let bytes = OFFER_BYTES
             + fields.compact.as_ref()?.0.len()
             + fields.manifest.as_ref().map_or(0, |m| m.encoded_len());
-        // Allow one initial offer and one replacement per second. The
-        // count also bounds work when a sender offers tiny candidates.
-        if link.sent == Some(key)
-            || link.offers >= 2
-            || self.offers >= 2 * MAX_GATEWAYS
-            || bytes > spare
-            || bytes > BYTES_PER_SECOND - link.spent
-            || bytes > MAX_GATEWAYS * BYTES_PER_SECOND - self.spent
+        if bytes > MAX_OFFER || bytes > spare || key.proposer != slot.proposer {
+            return None;
+        }
+        while self
+            .recent
+            .front()
+            .is_some_and(|(at, _)| now.saturating_sub(*at) >= Duration::from_secs(1))
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= 2 * self.funded.min(MAX_PREFERRED_GATEWAYS)
+            || self
+                .recent
+                .iter()
+                .filter(|(_, peer)| *peer == slot.gateway)
+                .count()
+                >= 2
         {
             return None;
         }
-        self.offers += 1;
-        link.offers += 1;
-        self.spent += bytes;
-        link.spent += bytes;
-        self.stats.sent_bytes += bytes;
-        link.acknowledged = None;
-        link.sent = Some(key);
-        let Some(candidate) = Candidate::check(network, tip, key, fields) else {
-            self.stats.wasted_bytes += bytes;
-            return None;
+        let ticket = Ticket {
+            sequence: self.sequence.checked_add(1)?,
+            key,
         };
-        self.stats.wasted_bytes += link.unused_bytes;
-        link.unused_bytes = bytes;
-        link.cached = Some(candidate);
-        Some(key)
+        if !self.senders.get_mut(&slot)?.begin(ticket) {
+            return None;
+        }
+        self.sequence = ticket.sequence;
+        self.recent.push_back((now, slot.gateway));
+        self.stats.sent_bytes += bytes;
+        Some(Offer {
+            ticket,
+            fields,
+            bytes,
+        })
     }
 
-    fn acknowledge(&mut self, gateway: NodeId, key: Key) {
-        if let Some(link) = self.links.get_mut(&gateway) {
-            if link.sent == Some(key) {
-                link.acknowledged = Some(key);
-            } else {
-                self.stats.stale_acks += 1;
+    /// Delivery and the reply are separate events so solves can race either.
+    fn deliver(&mut self, slot: Slot, network: &Network, tip: block::Hash, offer: Offer) -> bool {
+        let used = self.lease_bytes();
+        // A reconnect or tip change retires old work even if the same
+        // parent becomes best again. Drop it before checking the tree.
+        let Some(receiver) = self
+            .receivers
+            .get_mut(&slot)
+            .filter(|r| r.sequence_floor < offer.ticket.sequence)
+        else {
+            self.stats.wasted_bytes += offer.bytes;
+            return false;
+        };
+        receiver.sequence_floor = offer.ticket.sequence;
+        if let Some(candidate) = Candidate::check(network, tip, offer.ticket.key, offer.fields) {
+            let prior = receiver.cached.as_ref().map_or(0, LeaseSized::lease_bytes);
+            if candidate.key.proposer == slot.proposer
+                && used - prior + candidate.lease_bytes() <= self.cache_limit
+            {
+                self.stats.wasted_bytes += receiver.install(candidate, offer.bytes);
+                return true;
             }
+        }
+        self.stats.wasted_bytes += offer.bytes;
+        false
+    }
+
+    fn reply(&mut self, slot: Slot, ticket: Ticket, accepted: bool) {
+        if !self
+            .senders
+            .get_mut(&slot)
+            .is_some_and(|s| s.reply(ticket, accepted))
+            && accepted
+        {
+            self.stats.stale_acks += 1;
         }
     }
 
     /// Eviction is local. The sender can still believe this key is cached.
-    fn evict(&mut self, gateway: NodeId) {
-        if let Some(link) = self.links.get_mut(&gateway) {
-            self.stats.wasted_bytes += std::mem::take(&mut link.unused_bytes);
-            link.cached = None;
+    fn evict(&mut self, slot: Slot) {
+        if let Some(receiver) = self.receivers.get_mut(&slot) {
+            self.stats.wasted_bytes += receiver.evict();
         }
     }
 
-    fn disconnect(&mut self, gateway: NodeId) {
-        self.evict(gateway);
-        self.links.remove(&gateway);
+    fn disconnect(&mut self, slot: Slot) {
+        self.evict(slot);
+        self.senders.remove(&slot);
+        self.receivers.remove(&slot);
     }
 
-    /// Send the original envelope immediately unless the peer acknowledged
-    /// this exact work. A miss costs one modeled round trip for a request and
-    /// retransmission. This excludes serialization, CPU and transfer time.
+    fn tip_changed(&mut self, tip: block::Hash) {
+        for sender in self.senders.values_mut() {
+            sender.pending = None;
+            sender.acknowledged = sender.acknowledged.filter(|t| t.key.parent == tip);
+        }
+        for receiver in self.receivers.values_mut() {
+            receiver.sequence_floor = self.sequence;
+            if receiver
+                .cached
+                .as_ref()
+                .is_some_and(|c| c.key.parent != tip)
+            {
+                self.stats.wasted_bytes += receiver.evict();
+            }
+        }
+    }
+
+    /// The model returns the fully joined metadata for comparison. A miss
+    /// triggers ordinary retrieval in parallel with immediate retransmission.
+    /// Charge one round trip assuming the other supplier never responds.
     fn solve(
         &mut self,
-        gateway: NodeId,
+        slot: Slot,
         network: &Network,
         height: Height,
         key: Key,
         env: &MetaEnvelope,
         rtt: Duration,
-    ) -> Option<MetaEnvelope> {
-        let link = self
-            .links
-            .get_mut(&gateway)
-            .filter(|link| link.acknowledged == Some(key));
-        let Some(link) = link else {
+    ) -> Result<MetaEnvelope, Failure> {
+        let Some(ticket) = self.senders.get(&slot).and_then(|s| s.reference(key)) else {
             self.stats.full += 1;
-            return Some(env.clone());
+            return Ok(env.clone());
         };
         let reference = Reference {
             key,
             header: env.header_bytes.clone(),
             binding: env.binding.clone(),
         };
-        let Some(candidate) = link.cached.as_ref().filter(|c| c.key == key) else {
-            self.stats.stale_acks += 1;
-            self.stats.miss_penalty += rtt;
-            link.acknowledged = None;
-            link.sent = None;
-            self.stats.full += 1;
-            return Some(env.clone());
-        };
-        let resolved = candidate.resolve(network, (env.block_id, height), reference)?;
-        link.unused_bytes = 0;
-        self.stats.hits += 1;
-        Some(resolved)
+        let receiver = self
+            .receivers
+            .get_mut(&slot)
+            .expect("a subscription funds both endpoints");
+        match receiver.receive(network, (env.block_id, height), reference) {
+            Ok(mut hit) => {
+                self.stats.hits += 1;
+                if hit.split_hints.is_some() {
+                    hit.announcement.compact = hit.split_hints;
+                }
+                Ok(hit.announcement)
+            }
+            Err(Failure::Miss) => {
+                self.stats.stale_acks += 1;
+                self.stats.parallel_requests += 1;
+                self.stats.miss_penalty += rtt;
+                self.senders
+                    .get_mut(&slot)
+                    .expect("the sender issued the reference")
+                    .miss(ticket);
+                self.stats.full += 1;
+                Ok(env.clone())
+            }
+            Err(fault) => Err(fault),
+        }
     }
 }
 
-pub(in super::super) mod tests {
-    use super::super::super::split::{HintMode, Manifest};
-    use super::super::super::split_tests::{body, Table};
-    use super::super::super::test_support::{make_envelope, node_id, regtest_nu7};
-    use super::super::super::{BlockConfig, Profile};
-    use super::super::tests::proposal;
-    use super::*;
-
-    const RTT: Duration = Duration::from_millis(70);
-
-    /// What a gateway sends for `env` when the receiver acknowledged its
-    /// candidate, evicted it, and the sender does not know that yet.
-    pub(in super::super::super) fn after_a_stale_acknowledgement(
-        parent: block::Hash,
-        height: Height,
-        env: &MetaEnvelope,
-    ) -> MetaEnvelope {
-        let network = regtest_nu7();
-        let fields = CommitmentFields {
-            chain_id: network.genesis_hash().0,
-            compact: env.compact.clone(),
-            manifest: env.manifest.clone(),
-            profile_id: W2_PROFILE_ID,
-            coding: env.coding,
-            part_root: env.part_root,
-            proposer_node: env.proposer_node,
-        };
-        let key = Key::new(parent, &fields);
-        let gateway = node_id(8);
-        let mut trial = Trial {
-            enabled: true,
-            ..Default::default()
-        };
-        trial.subscribe(gateway);
-        let now = Duration::ZERO;
-        let ack = trial.offer(
-            gateway,
-            &network,
-            parent,
-            key,
-            fields,
-            now,
-            BYTES_PER_SECOND,
-        );
-        trial.acknowledge(gateway, ack.expect("the candidate is valid"));
-        trial.evict(gateway);
-        let sent = trial.solve(gateway, &network, height, key, env, RTT);
-        assert_eq!((trial.stats.stale_acks, trial.stats.full), (1, 1));
-        sent.expect("a miss sends the whole announcement")
-    }
-
-    /// The announcement that follows a stale acknowledgement brings the block
-    /// even if its hint pieces come last to first.
-    #[test]
-    fn a_stale_acknowledgement_and_reordered_hints_still_start_the_block() {
-        let (encoded, compact) = body();
-        let mut env = make_envelope(
-            block::Hash([7; 32]),
-            encoded.coding,
-            encoded.part_root,
-            node_id(1),
-        );
-        env.manifest = Manifest::prepare(&encoded.coding, &compact, 10);
-        env.compact = Some(compact.clone());
-        let mut sent = after_a_stale_acknowledgement(block::Hash([1; 32]), Height(1), &env);
-        assert_eq!(sent, *env);
-        sent.compact = None;
-        let config = BlockConfig {
-            hint_mode: HintMode::Forward,
-            ..BlockConfig::for_profile(Profile::W2)
-        };
-        let mut case = Table::with_envelope(config, sent, &compact);
-        let pieces = case.pieces();
-        for at in (0..pieces).rev() {
-            assert_eq!(case.hints(), None);
-            case.store(at);
-        }
-        assert_eq!(case.hints(), Some(compact));
-    }
-
-    #[test]
-    fn off_hit_and_forced_eviction() {
-        let network = regtest_nu7();
-        let (key, fields, env) = proposal();
-        let gateway = node_id(8);
-        for (enabled, evict) in [(false, false), (true, false), (true, true)] {
-            let mut trial = Trial {
-                enabled,
-                ..Default::default()
-            };
-            trial.subscribe(gateway);
-            if let Some(ack) = trial.offer(
-                gateway,
-                &network,
-                key.parent,
-                key,
-                fields.clone(),
-                Duration::ZERO,
-                BYTES_PER_SECOND,
-            ) {
-                trial.acknowledge(gateway, ack);
-            }
-            if evict {
-                trial.evict(gateway);
-            }
-            let delivered = trial.solve(gateway, &network, Height(1), key, &env, RTT);
-            assert_eq!(delivered, Some(env.clone()));
-            trial.disconnect(gateway);
-            let stats = &trial.stats;
-            assert_eq!(stats.hits, usize::from(enabled && !evict));
-            assert_eq!(stats.full, 1 - stats.hits);
-            assert_eq!(stats.sent_bytes > 0, enabled);
-            assert_eq!(stats.wasted_bytes, if evict { stats.sent_bytes } else { 0 });
-            assert_eq!(stats.stale_acks, usize::from(evict));
-            assert_eq!(stats.miss_penalty, if evict { RTT } else { Duration::ZERO });
-            println!(
-                "enabled={enabled} evict={evict} hits={} full={} sent_bytes={} wasted_bytes={} stale_acks={} modeled_penalty_ms={}",
-                stats.hits,
-                stats.full,
-                stats.sent_bytes,
-                stats.wasted_bytes,
-                stats.stale_acks,
-                stats.miss_penalty.as_millis()
-            );
-        }
-    }
-
-    #[test]
-    fn replacement_disarms_old_work_even_if_an_old_ack_arrives_late() {
-        let network = regtest_nu7();
-        let (key, fields, env) = proposal();
-        let gateway = node_id(9);
-        let mut trial = Trial {
-            enabled: true,
-            ..Default::default()
-        };
-        trial.subscribe(gateway);
-        let offer = |trial: &mut Trial, offered, fields| {
-            trial.offer(
-                gateway,
-                &network,
-                key.parent,
-                offered,
-                fields,
-                Duration::ZERO,
-                BYTES_PER_SECOND,
-            )
-        };
-        let ack = offer(&mut trial, key, fields.clone()).unwrap();
-        let original = trial.stats.sent_bytes;
-        assert!(offer(&mut trial, key, fields.clone()).is_none());
-        assert_eq!(trial.stats.sent_bytes, original);
-        assert_eq!(
-            trial.solve(gateway, &network, Height(1), key, &env, RTT),
-            Some(env.clone())
-        );
-        trial.acknowledge(gateway, ack);
-        let mut next = fields.clone();
-        next.proposer_node = node_id(4);
-        let new_key = Key::new(key.parent, &next);
-        let new_ack = offer(&mut trial, new_key, next).unwrap();
-        trial.acknowledge(gateway, new_ack);
-        trial.acknowledge(gateway, ack);
-        assert_eq!(trial.links[&gateway].acknowledged, Some(new_key));
-        assert_eq!(trial.stats.stale_acks, 1);
-        assert_eq!(trial.stats.wasted_bytes, original);
-        assert!(offer(&mut trial, key, fields).is_none());
-        assert_eq!(
-            trial.solve(gateway, &network, Height(1), key, &env, RTT),
-            Some(env)
-        );
-        assert_eq!(trial.stats.full, 2);
-        assert_eq!(trial.stats.miss_penalty, Duration::ZERO);
-        trial.disconnect(gateway);
-        assert_eq!(trial.stats.sent_bytes, trial.stats.wasted_bytes);
-    }
-
-    #[test]
-    fn explicit_miss_rearms_bounded_offers_and_solved_blocks_always_go_first() {
-        let network = regtest_nu7();
-        let (key, fields, env) = proposal();
-        let gateway = node_id(6);
-        let mut trial = Trial {
-            enabled: true,
-            ..Default::default()
-        };
-        let offer = |trial: &mut Trial, now, spare| {
-            trial.offer(
-                gateway,
-                &network,
-                key.parent,
-                key,
-                fields.clone(),
-                now,
-                spare,
-            )
-        };
-        let solve = |trial: &mut Trial| trial.solve(gateway, &network, Height(1), key, &env, RTT);
-        assert!(offer(&mut trial, Duration::ZERO, BYTES_PER_SECOND).is_none());
-        trial.subscribe(gateway);
-        assert!(offer(&mut trial, Duration::ZERO, 0).is_none());
-        assert!(offer(&mut trial, Duration::ZERO, OFFER_BYTES).is_none());
-        assert_eq!(solve(&mut trial), Some(env.clone()));
-        assert_eq!(trial.stats.sent_bytes, 0);
-        for _ in 0..2 {
-            let ack = offer(&mut trial, Duration::ZERO, BYTES_PER_SECOND).unwrap();
-            trial.acknowledge(gateway, ack);
-            trial.evict(gateway);
-            assert_eq!(solve(&mut trial), Some(env.clone()));
-        }
-        assert!(offer(&mut trial, Duration::ZERO, BYTES_PER_SECOND).is_none());
-        assert_eq!(solve(&mut trial), Some(env.clone()));
-        assert_eq!(trial.stats.stale_acks, 2);
-        let ack = offer(&mut trial, Duration::from_secs(1), BYTES_PER_SECOND).unwrap();
-        trial.acknowledge(gateway, ack);
-        assert_eq!(solve(&mut trial), Some(env));
-        assert_eq!(trial.stats.hits, 1);
-    }
-    #[test]
-    fn connection_churn_does_not_reset_the_global_work_limit() {
-        let network = regtest_nu7();
-        let (key, fields, _) = proposal();
-        let mut trial = Trial {
-            enabled: true,
-            ..Default::default()
-        };
-        for seed in 0..=MAX_GATEWAYS {
-            trial.subscribe(node_id(seed as u8));
-        }
-        assert_eq!(trial.links.len(), MAX_GATEWAYS);
-        let gateway = node_id(0);
-        for turn in 0..=2 * MAX_GATEWAYS {
-            trial.disconnect(gateway);
-            trial.subscribe(gateway);
-            let ack = trial.offer(
-                gateway,
-                &network,
-                key.parent,
-                key,
-                fields.clone(),
-                Duration::ZERO,
-                BYTES_PER_SECOND,
-            );
-            assert_eq!(ack.is_some(), turn < 2 * MAX_GATEWAYS);
-        }
-    }
-}
+#[path = "trial_tests.rs"]
+mod tests;

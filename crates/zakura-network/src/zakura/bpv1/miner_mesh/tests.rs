@@ -36,10 +36,12 @@ fn exact_c2_hit_restores_the_original_envelope_only_for_the_admitted_solve() {
     assert_eq!(key.format, MetaForm::Compact);
     let candidate = Candidate::check(&network, key.parent, key, fields).unwrap();
     let admitted = (env.block_id, Height(1));
-    assert_eq!(
-        candidate.resolve(&network, admitted, reference(key, &env)),
-        Some(env.clone())
-    );
+    let hit = candidate
+        .resolve(&network, admitted, reference(key, &env))
+        .unwrap();
+    assert_eq!(hit.announcement, env);
+    assert!(hit.split_hints.is_none());
+    assert!(Arc::ptr_eq(&hit.tree, &candidate.tree));
 
     let mut invalid = reference(key, &env);
     invalid.binding.light_client_root[0] ^= 1;

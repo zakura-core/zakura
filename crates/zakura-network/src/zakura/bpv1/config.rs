@@ -357,6 +357,7 @@ impl ZakuraBpv1Config {
             tree_use: super::tree::TreeUse::default(),
             slices: super::slices::SliceUse::default(),
             slice_proposer: false,
+            pool_slices: false,
         }
     }
 }

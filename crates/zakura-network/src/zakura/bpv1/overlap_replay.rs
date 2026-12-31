@@ -472,6 +472,16 @@ async fn split_and_older_nodes_exchange_blocks_in_both_directions() {
 /// nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_pull_only_the_transactions_that_they_lack() {
+    pull_slices(170, false).await;
+}
+
+/// The same with peers that also answer from their pools.
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_fill_gaps_from_their_pools() {
+    pull_slices(180, true).await;
+}
+
+async fn pull_slices(seed: u64, pool_slices: bool) {
     let height = Height(20);
     let serves = Overlap {
         split_entries: 8,
@@ -484,13 +494,14 @@ async fn nodes_pull_only_the_transactions_that_they_lack() {
         late_suppliers: true,
         tree_use: TreeUse::Pull,
         slices: SliceUse::Always,
+        pool_slices,
         ..serves
     };
     let shutdown = CancellationToken::new();
     let nodes = [
-        node(170, height, &shutdown, &serves).await,
-        node(171, height, &shutdown, &slices).await,
-        node(172, height, &shutdown, &slices).await,
+        node(seed, height, &shutdown, &serves).await,
+        node(seed + 1, height, &shutdown, &slices).await,
+        node(seed + 2, height, &shutdown, &slices).await,
     ];
     connect_all(&nodes).await;
     let mut asked = 0;

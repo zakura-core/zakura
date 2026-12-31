@@ -251,6 +251,14 @@ impl LocalBody {
         Some(&self.gaps[at])
     }
 
+    /// The answer to a request for the transactions that `asked` names of the
+    /// part at `index`, as far as the pool held them.
+    pub(super) fn reply(&self, index: u32, asked: &[u8]) -> Option<Vec<u8>> {
+        let part = self.layout.part(index)?;
+        let find = |tx, _, out: &mut Vec<u8>| self.write(tx, &part, out);
+        self.layout.reply(index, asked, find)
+    }
+
     /// Appends the pool's bytes of transaction `tx` in `part`, if it has them.
     fn write(&self, tx: usize, part: &Range<u32>, out: &mut Vec<u8>) -> bool {
         let Some(Some(found)) = self.transactions.get(tx) else {

@@ -215,6 +215,9 @@ pub struct BlockConfig {
     pub slices: SliceUse,
     /// Whether it pulls slices from the proposer whatever the block lacks.
     pub slice_proposer: bool,
+    /// Whether it asks a peer once for slices of a part that no known peer
+    /// holds.
+    pub pool_slices: bool,
 }
 
 impl BlockConfig {
@@ -235,6 +238,7 @@ impl BlockConfig {
             tree_use: TreeUse::default(),
             slices: SliceUse::default(),
             slice_proposer: false,
+            pool_slices: false,
         }
     }
 }
@@ -2052,6 +2056,8 @@ struct StripeState {
     sliced: HashMap<u32, u64>,
     /// Slots whose slices did not make the part. They come whole.
     whole: HashSet<u32>,
+    /// The peers that were asked for slices of each slot from their pools.
+    pool_asked: HashMap<u32, Vec<NodeId>>,
     /// Slots a peer sends unasked and has not delivered yet, with the sender:
     /// the proposer's flagged seeds (decision-19) or a holder's flagged
     /// pushes (decision-24). The first peer keeps the slot, and only a live
@@ -2134,6 +2140,7 @@ impl StripeState {
             claims: HashMap::new(),
             sliced: HashMap::new(),
             whole: HashSet::new(),
+            pool_asked: HashMap::new(),
             incoming: HashMap::new(),
             rescued: HashMap::new(),
             raced_parity: false,
@@ -2196,6 +2203,12 @@ impl StripeState {
     /// Whether a copy of `slot` arrived and waits for its proof.
     fn verifying(&self, slot: u32) -> bool {
         self.verifying.contains_key(&slot)
+    }
+
+    /// Whether `peer` was asked for slices of `slot` before it had the part.
+    fn asked_pool(&self, slot: u32, peer: &NodeId) -> bool {
+        let asked = self.pool_asked.get(&slot);
+        asked.is_some_and(|asked| asked.contains(peer))
     }
 
     /// Whether a plan may ask a peer for `slot`: the slot is not held,
@@ -3096,6 +3109,15 @@ impl BlockTable {
     ) -> Option<(Coding, super::compact::Compact)> {
         let meta = &self.blocks.get(block_id)?.meta;
         Some((meta.coding, meta.compact.clone()?))
+    }
+
+    /// What this node's pool held of a block, if peers may ask for it.
+    pub(super) fn pool_body(&self, block_id: &block::Hash) -> Option<Arc<LocalBody>> {
+        let block = self.blocks.get(block_id);
+        block
+            .filter(|_| self.config.pool_slices)?
+            .local_body
+            .clone()
     }
 
     /// The metadata pieces of `block_id` that this node relays so far.
@@ -5249,6 +5271,9 @@ impl BlockTable {
                         st.waits_for_room.insert(peer);
                     }
                     ReleaseReason::Retired => {}
+                    // Its pool lacks the transactions. It can still get the
+                    // part and serve it.
+                    ReleaseReason::Failed if st.asked_pool(slot, &peer) => {}
                     ReleaseReason::Late | ReleaseReason::Failed => {
                         st.tried[slot as usize].insert(peer);
                     }
@@ -5744,6 +5769,15 @@ impl BlockTable {
             slots.dedup();
         }
 
+        // The peers whose pools may fill a gap before any peer holds its part.
+        let pools: Vec<NodeId> = if self.config.pool_slices {
+            let proposer = block.meta.proposer_node;
+            let peers = room.keys().copied();
+            peers.filter(|peer| *peer != proposer).collect()
+        } else {
+            Vec::new()
+        };
+
         // A stripe has at most `MAX_N` claims, so the count fits a u32.
         let share = (st.claims.len() as u32 + needed).div_ceil(2);
 
@@ -5767,10 +5801,18 @@ impl BlockTable {
                     .iter()
                     .chain(done_peers.iter().filter(|peer| !announcers.contains(*peer)))
                     .chain(rescue.done_sources(slot, coding.k, announcers));
-                for &peer in sources {
-                    if tried.contains(&peer) {
-                        continue;
-                    }
+                let open = |peer: &&NodeId| !tried.contains(*peer);
+                let mut holders = sources.filter(open).peekable();
+                let held = holders.peek().is_some();
+                let index = coding.wire_index(stripe, slot);
+                let asks = st.pool_asked.get(&slot).map_or(0, Vec::len);
+                let gaps = index.is_some_and(|index| block.fragments.contains_key(&index));
+                // A second pool is worth a round trip only if the first had some.
+                let ask_pool = !held && sliced.contains_key(&slot) && asks < 1 + usize::from(gaps);
+                let from_pools = pools
+                    .iter()
+                    .filter(|peer| ask_pool && !st.asked_pool(slot, peer));
+                for &peer in holders.chain(from_pools) {
                     let bytes = sliced.get(&slot).copied().unwrap_or(part_bytes);
                     // One estimate serves all slices of the stripe.
                     let slices = sliced.contains_key(&slot);
@@ -5832,6 +5874,14 @@ impl BlockTable {
                 Some(&bytes) => st.sliced.insert(slot, bytes),
                 None => st.sliced.remove(&slot),
             };
+            // A supplier that neither announced the part nor finished the block
+            // answers from its pool.
+            let from_pool = pools.contains(&peer)
+                && !st.announcers[slot as usize].contains(&peer)
+                && !done_peers.contains(&peer);
+            if from_pool {
+                st.pool_asked.entry(slot).or_default().push(peer);
+            }
             st.claims.insert(slot, (peer, session_gen));
             let grant = grants.entry(peer).or_insert(PlannedPull {
                 session_gen,

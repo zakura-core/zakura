@@ -1078,10 +1078,10 @@ struct PeerBlockState {
     /// crossed first (bpv1-8, bpv1-14).
     meta_received: bool,
     send_mark: BitSet,
-    /// Per stripe: source slots whose slices went to the peer, and those that
-    /// this node asked it to slice. Each happens once, apart from the part.
+    /// Per stripe: source slots whose slices went to the peer, and those whose
+    /// slices came from it. Each happens once, apart from the part.
     slices_sent: Vec<WantBitmap>,
-    slices_asked: Vec<WantBitmap>,
+    slices_got: Vec<WantBitmap>,
     recv_record: BitSet,
     /// Parts that the peer asked for with an `Interest`.
     interest_heard: BitSet,
@@ -1139,7 +1139,7 @@ impl PeerBlockState {
             meta_received: false,
             send_mark: BitSet::with_bits(total),
             slices_sent: vec![WantBitmap::EMPTY; stripes],
-            slices_asked: vec![WantBitmap::EMPTY; stripes],
+            slices_got: vec![WantBitmap::EMPTY; stripes],
             recv_record: BitSet::with_bits(total),
             peer_have: BitSet::with_bits(total),
             interest_heard: BitSet::with_bits(total),
@@ -2370,6 +2370,10 @@ impl PeerState {
         // Widening usize to u64 is lossless on supported targets.
         want.arrived_bytes = want.arrived_bytes.saturating_add(payload.len() as u64);
         self.last_progress = Some(now);
+        if let Some(block) = self.blocks.get_mut(&block_id) {
+            // The part's stripe is one of the block's.
+            block.slices_got[stripe as usize].set(slot);
+        }
         let auth = PartAuth::Want(want_id);
         step.events.push(PeerEvent::PartPrefix {
             block_id,
@@ -2833,9 +2837,7 @@ impl PeerState {
         // and then only the whole part.
         let check = match check {
             _ if !self.config.split => PartCheck::Proof,
-            PartCheck::Slices(ask)
-                if block.slices_asked[stripe as usize].intersects(&requested) =>
-            {
+            PartCheck::Slices(ask) if block.slices_got[stripe as usize].intersects(&requested) => {
                 PartCheck::Tree(ask.tree())
             }
             check => check,
@@ -2888,13 +2890,6 @@ impl PeerState {
 
         if let Some(block) = self.blocks.get_mut(&block_id) {
             block.send_held_meta(step);
-            if slices.is_some() {
-                // The table grants only stripes of the block.
-                let asked = &mut block.slices_asked[stripe as usize];
-                for slot in requested.iter() {
-                    asked.set(slot);
-                }
-            }
         }
         let form = check.form();
         // bpv1-27: create reservation BEFORE emitting the Want control write.

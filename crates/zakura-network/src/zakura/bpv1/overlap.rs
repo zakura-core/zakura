@@ -46,6 +46,10 @@ pub(in crate::zakura) struct Overlap {
     /// Pull slices from the proposer, however many the block lacks
     /// (`WAVE_SLICE_PROPOSER=1`).
     pub(super) slice_proposer: bool,
+    /// Also ask peers for slices of parts that they do not hold yet
+    /// (`WAVE_POOL_SLICES=1`). Such a peer answers from its pool. It needs
+    /// `WAVE_SLICES`.
+    pub(super) pool_slices: bool,
 }
 
 /// This node's switches, read once.
@@ -79,6 +83,7 @@ pub(in crate::zakura) fn overlap() -> &'static Overlap {
             },
             slices,
             slice_proposer: number("WAVE_SLICE_PROPOSER") == Some(1),
+            pool_slices: number("WAVE_POOL_SLICES") == Some(1),
         }
     })
 }

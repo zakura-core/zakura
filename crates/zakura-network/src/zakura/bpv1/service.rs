@@ -443,6 +443,8 @@ struct SharedNode {
     split_entries: u16,
     /// When this node pulls slices of a part.
     slices: SliceUse,
+    /// Whether it keeps what its pool held of a block to serve slices.
+    pool_slices: bool,
     config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
@@ -1167,7 +1169,9 @@ impl SharedNode {
                 worker.reached(block_id, Stage::LookupFinished, None);
                 let mut released = None;
                 if let Some(mut body) = body {
-                    if worker.slices != SliceUse::Never && !body.missing_parts.is_empty() {
+                    // A whole body can still fill the gaps of a peer.
+                    let gaps = worker.pool_slices || !body.missing_parts.is_empty();
+                    if worker.slices != SliceUse::Never && gaps {
                         body.prepare_slices(&coding, &compact);
                     }
                     metrics::histogram!("zakura.p2p.bpv1.compact.missing.parts")
@@ -2603,6 +2607,7 @@ impl Bpv1Service {
             compact_proposals: AtomicBool::new(config.compact_proposals),
             split_entries: overlap.split_entries,
             slices: overlap.slices,
+            pool_slices: overlap.pool_slices,
             measure_table: super::compact::private_switch("WAVE_PEER_TIMING"),
             seed_pacing: std::sync::OnceLock::new(),
             lean_parts: !cfg!(zakura_sim) && super::compact::private_switch("WAVE_LEAN_PARTS"),
@@ -2614,6 +2619,7 @@ impl Bpv1Service {
                 tree_use: overlap.tree_use,
                 slices: overlap.slices,
                 slice_proposer: overlap.slice_proposer,
+                pool_slices: overlap.pool_slices,
                 ..config.block_config(profile, have_pacing)
             }))),
             proposer: Mutex::new(memory.leased(ProposerState::new(
@@ -3582,8 +3588,9 @@ impl Session {
         true
     }
 
-    /// Queues the transactions that `masks` name of each held part of
-    /// `eligible_slots`, and returns for how many parts it did. Masks that do
+    /// Queues the transactions that `masks` name of each part of
+    /// `eligible_slots` that this node holds, or that its pool has some of, and
+    /// returns for how many parts it did. It asks nobody for the others. Masks that do
     /// not fit the block's layout get no answer but the `WantSlicesEnd`.
     fn serve_slices(
         &mut self,
@@ -3592,10 +3599,10 @@ impl Session {
         eligible_slots: &[u32],
         (requested, masks): (&WantBitmap, &[u8]),
     ) -> u16 {
-        let (layout, parts) = {
+        let (layout, parts, pool) = {
             let table = self.node.lock_table();
             let parts = held_parts(&table, &block_id, stripe, eligible_slots);
-            (table.layout(&block_id), parts)
+            (table.layout(&block_id), parts, table.pool_body(&block_id))
         };
         let layout = layout.and_then(|(coding, compact)| Layout::new(&coding, &compact));
         let Some((layout, masks)) = layout.and_then(|layout| {
@@ -3605,16 +3612,21 @@ impl Session {
             return 0;
         };
         let mut sent = 0;
-        for part in parts {
-            let index = part.index();
-            let slot = index % layout.coding().n;
-            let mask = masks.iter().find(|(at, _)| *at == slot);
-            let reply = mask.and_then(|(_, mask)| {
-                layout.reply(index, mask, |_, cut, reply| {
+        for (slot, mask) in masks {
+            if !eligible_slots.contains(&slot) {
+                continue;
+            }
+            let Some(index) = layout.coding().wire_index(stripe, slot) else {
+                continue;
+            };
+            let reply = match parts.iter().find(|part| part.index() == index) {
+                Some(part) => layout.reply(index, mask, |_, cut, reply| {
                     let slice = part.wire_payload().get(cut);
                     slice.map(|slice| reply.extend_from_slice(slice)).is_some()
-                })
-            });
+                }),
+                // The pool's bytes can be wrong. The peer checks the part.
+                None => pool.as_ref().and_then(|pool| pool.reply(index, mask)),
+            };
             let Some(reply) = reply else {
                 continue;
             };

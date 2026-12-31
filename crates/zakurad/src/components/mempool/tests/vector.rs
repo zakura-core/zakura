@@ -2293,7 +2293,7 @@ async fn mempool_cancel_downloads_after_network_upgrade() -> Result<(), Report> 
         mut peer_set,
         mut state_service,
         mut chain_tip_change,
-        _tx_verifier,
+        mut tx_verifier,
         mut recent_syncs,
         _mempool_transaction_receiver,
     ) = setup(&network, u64::MAX, false).await;
@@ -2313,47 +2313,49 @@ async fn mempool_cancel_downloads_after_network_upgrade() -> Result<(), Report> 
     mempool.enable(&mut recent_syncs).await;
     assert!(mempool.is_enabled());
 
-    // Queue the uncommitted transaction for download.
+    // Hold both requests open so the same reset must retry the download
+    // and cancel the unchecked payment without starting verification again.
+    let payment = expiry_fixture_transaction(1, Height(0), None).transaction;
+    let payment_id = payment.id();
     let response = mempool
         .ready()
         .await
         .unwrap()
-        .call(Request::Queue(vec![uncommitted_tx_id.into()]))
+        .call(Request::Queue(vec![
+            uncommitted_tx_id.into(),
+            Gossip::RpcUnchecked(payment),
+        ]))
         .await
         .unwrap();
-    let queued_responses = match response {
-        Response::Queued(queue_responses) => queue_responses,
-        _ => unreachable!("will never happen in this test"),
+    let Response::Queued(mut queued) = response else {
+        panic!("expected queue responses");
     };
-    assert_eq!(queued_responses.len(), 1);
-    assert!(queued_responses[0].is_ok());
-    assert_eq!(mempool.tx_downloads().in_flight(), 1);
-
-    // Query the mempool to make it poll chain_tip_change
-    mempool.dummy_call().await;
+    assert_eq!(queued.len(), 2);
+    assert!(queued[0].is_ok());
+    let verdict = queued.pop().unwrap().expect("payment queued");
+    let download = zn::Request::TransactionsById(iter::once(uncommitted_tx_id).collect());
+    let _first_download = peer_set.expect_request(download.clone()).await;
+    let _first_verification = tx_verifier
+        .expect_request_that(|request| {
+            matches!(request, tx::Request::Mempool { transaction, .. } if transaction.id() == payment_id)
+        })
+        .await;
+    assert_eq!(mempool.tx_downloads().in_flight(), 2);
 
     // Commit the NU5 activation block. This is a network upgrade reset (`TipAction::Reset`),
     // and thus must cancel all pending transaction downloads.
     commit_block_and_wait_for_tip_change(&mut state_service, &mut chain_tip_change, reset_block)
         .await;
 
-    // Ignore all the previous network requests.
-    while let Some(_request) = peer_set.try_next_request().await {}
-
-    // Query the mempool to make it poll chain_tip_change
     mempool.dummy_call().await;
 
-    // Check if download was cancelled and transaction was retried.
-    let request = peer_set
-        .try_next_request()
-        .await
-        .expect("unexpected missing mempool retry");
-
-    assert_eq!(
-        request.request(),
-        &zakura_network::Request::TransactionsById(iter::once(uncommitted_tx_id).collect()),
-    );
+    let error = timeout(CHAIN_TIP_UPDATE_WAIT_LIMIT, verdict)
+        .await??
+        .unwrap_err();
+    assert_eq!(error.to_string(), "verification cancelled");
+    let _retried_download = peer_set.expect_request(download).await;
     assert_eq!(mempool.tx_downloads().in_flight(), 1);
+    tx_verifier.expect_no_requests().await;
 
     Ok(())
 }

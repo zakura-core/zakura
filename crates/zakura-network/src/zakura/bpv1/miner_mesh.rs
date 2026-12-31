@@ -116,3 +116,4 @@ impl Candidate {
 
 mod c3;
 mod tests;
+mod trial;

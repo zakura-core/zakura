@@ -67,7 +67,7 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
         route_peer_output, BlockRoute, Broadcast, PeerRoute,
     },
-    slices::{Layout, SliceUse},
+    slices::{SliceReply, SliceSource, SliceUse},
     split::{Manifest, PieceFrame},
     stripe_gate::{DecodeOrder, StripeJobGate, VerificationGuard},
     tree::{verify_part_proof, verify_tree_part, PartTree, VerifiedPart},
@@ -2006,9 +2006,11 @@ impl Bpv1Handle {
 
     /// The layout of a block in the table.
     #[cfg(all(test, not(zakura_sim)))]
-    pub(super) fn block_layout(&self, block_id: &block::Hash) -> Option<Layout> {
-        let (coding, compact) = self.node.lock_table().layout(block_id)?;
-        Layout::new(&coding, &compact)
+    pub(super) fn block_layout(
+        &self,
+        block_id: &block::Hash,
+    ) -> Option<Arc<super::slices::Layout>> {
+        self.node.lock_table().layout(block_id)
     }
 
     pub(crate) fn attach_private_seed_pacing(&self, control: zakura_quic::PrivateSeedPacing) {
@@ -2818,6 +2820,7 @@ impl Service for Bpv1Service {
                 session_gen,
                 ahead_bytes: 0,
                 can_pull: true,
+                split: true,
                 window_remaining: PULL_WINDOW,
             }));
             let live = LiveSession {
@@ -3670,11 +3673,10 @@ impl Session {
             let parts = held_parts(&table, &block_id, stripe, eligible_slots);
             (table.layout(&block_id), parts, table.pool_body(&block_id))
         };
-        let layout = layout.and_then(|(coding, compact)| Layout::new(&coding, &compact));
-        let Some((layout, masks)) = layout.and_then(|layout| {
-            let masks = layout.masks(stripe, requested, masks)?;
-            Some((layout, masks))
-        }) else {
+        let Some(layout) = layout else {
+            return 0;
+        };
+        let Some(masks) = layout.masks(stripe, requested, masks) else {
             return 0;
         };
         let mut sent = 0;
@@ -3685,14 +3687,11 @@ impl Session {
             let Some(index) = layout.coding().wire_index(stripe, slot) else {
                 continue;
             };
-            let reply = match parts.iter().find(|part| part.index() == index) {
-                Some(part) => layout.reply(index, mask, |_, cut, reply| {
-                    let slice = part.wire_payload().get(cut);
-                    slice.map(|slice| reply.extend_from_slice(slice)).is_some()
-                }),
-                // The pool's bytes can be wrong. The peer checks the part.
-                None => pool.as_ref().and_then(|pool| pool.reply(index, mask)),
+            let from = match parts.iter().find(|part| part.index() == index) {
+                Some(part) => Some(SliceSource::Part(part.clone())),
+                None => pool.clone().map(SliceSource::Pool),
             };
+            let reply = from.and_then(|from| SliceReply::new(&layout, index, mask, from));
             let Some(reply) = reply else {
                 continue;
             };
@@ -3700,7 +3699,6 @@ impl Session {
                 want_id,
                 block_id,
                 stripe,
-                index,
                 reply,
             });
             let _ = self.state.step(
@@ -4219,13 +4217,12 @@ impl Written {
             DataQueueItem::Slices {
                 block_id,
                 stripe,
-                index,
                 reply,
                 ..
             } => Written::Part {
                 block_id,
                 stripe,
-                index,
+                index: reply.index,
                 // usize -> u64 widens on every supported target.
                 bytes: reply.len() as u64,
             },
@@ -4525,8 +4522,8 @@ impl DataWriter {
                 ("part", Some(*block_id), Some(part.index()))
             }
             DataQueueItem::Slices {
-                block_id, index, ..
-            } => ("part_slices", Some(*block_id), Some(*index)),
+                block_id, reply, ..
+            } => ("part_slices", Some(*block_id), Some(reply.index)),
             DataQueueItem::Have { block_id, .. } => ("have", Some(*block_id), None),
             DataQueueItem::WantEnd { .. } => return,
         };
@@ -6462,6 +6459,7 @@ mod tests {
                     session_gen: 1,
                     ahead_bytes: 0,
                     can_pull: true,
+                    split: true,
                     window_remaining: PULL_WINDOW,
                 })),
                 split: false,
@@ -6614,6 +6612,7 @@ mod tests {
                         session_gen: 1,
                         ahead_bytes: 0,
                         can_pull: true,
+                        split: true,
                         window_remaining: PULL_WINDOW,
                     })),
                     split: false,

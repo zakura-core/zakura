@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use zakura_chain::{block::Height, transaction::UnminedTx};
+use zakura_chain::{
+    block::{self, Height},
+    transaction::UnminedTx,
+};
 use zakura_rt::time::Instant;
 
 use super::{
@@ -16,7 +19,7 @@ use super::{
         RecvPartPrefix, RecvWant, ServeDone, ServePartQueued,
     },
     peer_tests::{admitted, pull},
-    slices::{Joined, Layout, LocalBody, SliceAsk, SliceUse},
+    slices::{Joined, Layout, LocalBody, SliceAsk, SliceReply, SliceSource, SliceUse},
     split::Manifest,
     split_tests::{id, Table},
     test_support::{build_large_v6_tx, node_id},
@@ -338,7 +341,7 @@ fn a_session_asks_for_slices_once_and_then_for_the_part() {
         matches!(
             again,
             Bpv1Message::Want {
-                form: PartForm::Payload,
+                form: PartForm::Proven,
                 ..
             }
         ),
@@ -461,6 +464,7 @@ fn peers() -> Vec<PullPeerState> {
         session_gen: 1,
         ahead_bytes: 0,
         can_pull: true,
+        split: true,
         window_remaining: peer::PULL_WINDOW,
     }]
 }
@@ -609,6 +613,15 @@ fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
     assert_eq!((*peer, *requested), (node_id(3), slots));
     assert!(next.bytes(gap) < ask.bytes(gap));
 
+    // Another peer answered the first request too, with the other half. The two
+    // were never checked together, so the part comes whole.
+    let reply = case.serve(0, &slots, &ask.masks(0, &slots).unwrap(), |tx| tx == 5);
+    let Joined::Gaps(rest) = ask.join(gap, &reply[&gap]) else {
+        panic!("the reply lacks a transaction");
+    };
+    let whole = unjoined(gap, Some(rest));
+    assert_eq!(whole, [(node_id(3), 0, slots, PartCheck::Proof)]);
+
     let again = unjoined(index, None);
     assert_eq!(again, [(node_id(3), stripe, one, PartCheck::Proof)]);
 }
@@ -717,5 +730,107 @@ fn the_peer_that_announced_the_transactions_is_asked() {
         let (_, _, first) = node_with_gaps(&case, true, &holders, &both);
         assert!(!first.is_empty());
         assert!(first.iter().all(|(peer, ..)| *peer == node_id(likely)));
+    }
+}
+
+/// Slices take the window that their bytes fill, however many parts they name,
+/// and give it back as they arrive.
+#[test]
+fn slices_of_many_parts_fit_a_nearly_full_window() {
+    let case = Case::new();
+    let now = Instant::now();
+    let mut state = peer(true, &case, now);
+    let large = block::Hash([8; 32]);
+    let coding = Profile::W2.derive_coding(20_000_000, 100).unwrap();
+    state.step(now, admitted(large, coding, node_id(3)));
+    let mut whole = 0..peer::PULL_WINDOW - 1;
+    for stripe in 0.. {
+        let slots: Vec<_> = whole.by_ref().take(coding.k as usize).zip(0..).collect();
+        if slots.is_empty() {
+            break;
+        }
+        let slots: Vec<_> = slots.into_iter().map(|(_, slot)| slot).collect();
+        state.step(now, pull(large, stripe, &slots, now));
+    }
+    assert_eq!(state.window_remaining(), 1);
+
+    let local = case.local(|at| (at % 4 != 0).then(|| case.txs[at].clone()));
+    let slots = case.gaps(&local, 0);
+    assert!(slots.count() > 1);
+    let ask = Arc::new(SliceAsk::new(local, case.tree.clone(), BTreeMap::new()));
+    let masks = ask.masks(0, &slots).unwrap();
+    let PeerInput::PullGranted(mut grant) = pull(id(), 0, &slots.iter().collect::<Vec<_>>(), now)
+    else {
+        unreachable!("pull builds a grant");
+    };
+    grant.check = PartCheck::Slices(ask);
+    let step = state.step(now, PeerInput::PullGranted(grant));
+    let want_id = step.outputs.iter().find_map(|output| match output {
+        PeerOutput::SendControl(message) => match **message {
+            Bpv1Message::WantSlices { want_id, .. } => Some(want_id),
+            _ => None,
+        },
+        _ => None,
+    });
+    let want_id = want_id.expect("the slices fit the window");
+    assert_eq!(state.window_remaining(), 0);
+    for (index, reply) in case.serve(0, &slots, &masks, |_| true) {
+        assert!(!closed(&receive(&mut state, want_id, index, &reply, now)));
+    }
+    assert_eq!(state.window_remaining(), 1);
+}
+
+/// A session of an older stream version is asked for whole parts, and never for
+/// what its pool holds.
+#[test]
+fn an_older_session_is_asked_for_whole_parts_only() {
+    let case = Case::new();
+    let older = vec![PullPeerState {
+        split: false,
+        ..peers()[0]
+    }];
+    let (mut node, gaps, first) = node_with_gaps(&case, true, &TxHolders::default(), &older);
+    assert!(first.is_empty());
+    let announced = BlockInput::PeerAnnounced {
+        peer: node_id(3),
+        block_id: id(),
+        indices: gaps.iter().map(|(_, index)| *index).collect(),
+        peer_states: older,
+    };
+    let asked = pulls(&mut node, announced);
+    assert!(!asked.is_empty());
+    assert!(asked
+        .iter()
+        .all(|(.., check)| matches!(check, PartCheck::Proof)));
+}
+
+/// What waits to be sent shares the part or the pool's body, and the writer
+/// makes the reply that the request asked for.
+#[test]
+fn a_queued_reply_copies_nothing_until_it_is_written() {
+    let case = Case::new();
+    let layout = Arc::new(case.layout());
+    let local = case.local(|at| (at % 2 == 0).then(|| case.txs[at].clone()));
+    let asked = case.gaps(&case.local(|_| None), 0);
+    let none = case.local(|_| None);
+    let ask = SliceAsk::new(none, case.tree.clone(), BTreeMap::new());
+    let masks = ask.masks(0, &asked).unwrap();
+    let from_part = case.serve(0, &asked, &masks, |_| true);
+    let from_pool = case.serve(0, &asked, &masks, |at| at % 2 == 0);
+    for (slot, mask) in layout.masks(0, &asked, &masks).unwrap() {
+        let index = layout.coding().wire_index(0, slot).unwrap();
+        let mut parts = case.encoded.parts.iter();
+        let part = parts.find(|part| part.index() == index).unwrap();
+        let part = SliceSource::Part(part.clone());
+        let pool = SliceSource::Pool(local.clone());
+        for (source, expected) in [(part, &from_part), (pool, &from_pool)] {
+            let reply = SliceReply::new(&layout, index, mask, source);
+            let bytes = reply.as_ref().and_then(SliceReply::build);
+            assert_eq!(bytes.as_ref(), expected.get(&index));
+            assert_eq!(
+                reply.map(|reply| reply.len()),
+                expected.get(&index).map(Vec::len)
+            );
+        }
     }
 }

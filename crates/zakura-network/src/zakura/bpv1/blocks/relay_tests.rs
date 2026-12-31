@@ -23,6 +23,7 @@ fn setup(now: Instant) -> (BlockTable, EncodedBody, PullPeerState, Instant) {
         session_gen: 1,
         ahead_bytes: 0,
         can_pull: true,
+        split: true,
         window_remaining: 1,
     };
     let path = PathEstimate {

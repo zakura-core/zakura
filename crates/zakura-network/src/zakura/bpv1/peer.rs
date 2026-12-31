@@ -12,7 +12,9 @@ use zakura_quic::NodeId;
 use zakura_rt::{collections::HashMap, time::Instant};
 
 use super::{
-    blocks::{ReleaseReason, DEFAULT_MAX_CONCURRENT_BLOCKS, MAX_PENDING_META_COUNT},
+    blocks::{
+        shares, ReleaseReason, DEFAULT_MAX_CONCURRENT_BLOCKS, MAX_PENDING_META_COUNT, PART_SHARES,
+    },
     close::{Bpv1CloseCause, Bpv1CloseRow},
     interest::{Interest, InterestOp},
     paths::{Arrival, RateSample},
@@ -1377,8 +1379,10 @@ struct OutgoingWant {
     requested: WantBitmap,
     /// What the parts are checked with, held until the `Want` ends.
     check: PartCheck,
-    /// The bytes that a request for slices still waits for.
+    /// The bytes that a request for slices still waits for, and the shares of
+    /// the pull window that they take.
     slice_bytes: u64,
+    slice_shares: u32,
     /// Requested slots delivered under this `Want`. Its count is the parts
     /// attributed to the `Want`.
     received: WantBitmap,
@@ -1636,7 +1640,17 @@ impl PeerState {
     /// Parts a new grant may still request from this peer: [`PULL_WINDOW`]
     /// minus the parts outstanding on live outgoing `Want`s.
     pub fn window_remaining(&self) -> u32 {
-        PULL_WINDOW.saturating_sub(self.outstanding_parts())
+        self.remaining_shares() / PART_SHARES
+    }
+
+    /// [`Self::window_remaining`] in shares of a part.
+    fn remaining_shares(&self) -> u32 {
+        (PULL_WINDOW * PART_SHARES).saturating_sub(self.outstanding_shares())
+    }
+
+    /// Whether the peer answers requests for slices.
+    pub(super) fn reads_slices(&self) -> bool {
+        self.config.split
     }
 
     /// Number of live outgoing `Want` reservations.
@@ -1650,18 +1664,16 @@ impl PeerState {
     }
 
     /// Requested parts not yet received across all live outgoing `Want`s,
-    /// including late ones whose wire reservation is still live. Slices count
-    /// as the whole parts that their bytes fill.
-    fn outstanding_parts(&self) -> u32 {
+    /// including late ones whose wire reservation is still live, in shares of
+    /// a part. Slices take the shares that their bytes fill.
+    fn outstanding_shares(&self) -> u32 {
         self.wants_out
             .values()
             .map(|w| match w.check {
-                PartCheck::Slices(_) => {
-                    let parts = w.slice_bytes.div_ceil(self.part_bytes_of(&w.block_id));
-                    // A request names at most `MAX_N` parts.
-                    parts as u32
+                PartCheck::Slices(_) => w.slice_shares,
+                _ => {
+                    u32::from(w.requested.count().saturating_sub(w.received.count())) * PART_SHARES
                 }
-                _ => u32::from(w.requested.count().saturating_sub(w.received.count())),
             })
             .sum()
     }
@@ -2373,6 +2385,7 @@ impl PeerState {
         let want_id = payload
             .first_chunk()
             .map_or(0, |id: &[u8; 4]| u32::from_le_bytes(*id));
+        let part_bytes = self.part_bytes_of(&block_id);
         let want = self.wants_out.get_mut(&want_id);
         let Some((want, ask)) = want
             .filter(|want| want.owes(&block_id, stripe, slot))
@@ -2396,6 +2409,8 @@ impl PeerState {
         }
         want.received.set(slot);
         want.slice_bytes = want.slice_bytes.saturating_sub(ask.bytes(index));
+        let freed = shares(ask.bytes(index), part_bytes);
+        want.slice_shares = want.slice_shares.saturating_sub(freed);
         let first = want.arrived.map_or(now, |(first, _)| first);
         want.arrived = Some((first, now));
         // Widening usize to u64 is lossless on supported targets.
@@ -2831,8 +2846,11 @@ impl PeerState {
             reject(step);
             return;
         }
-        // `PULL_WINDOW` bounds the parts outstanding from this peer.
-        if u32::from(requested.count()) > self.window_remaining()
+        // `PULL_WINDOW` bounds the parts outstanding from this peer. What slices
+        // take of it shows below.
+        let whole_cost = u32::from(requested.count()) * PART_SHARES;
+        let sliced = matches!(check, PartCheck::Slices(_));
+        if (!sliced && whole_cost > self.remaining_shares())
             || self.wants_out.len() >= MAX_WANTS_INFLIGHT as usize
         {
             reject(step);
@@ -2868,8 +2886,8 @@ impl PeerState {
         // and then only the whole part.
         let check = match check {
             _ if !self.config.split => PartCheck::Proof,
-            PartCheck::Slices(ask) if block.slices_got[stripe as usize].intersects(&requested) => {
-                PartCheck::Tree(ask.tree())
+            PartCheck::Slices(_) if block.slices_got[stripe as usize].intersects(&requested) => {
+                PartCheck::Proof
             }
             check => check,
         };
@@ -2878,10 +2896,20 @@ impl PeerState {
                 let indices = requested
                     .iter()
                     .filter_map(|slot| block.coding.wire_index(stripe, slot));
-                (masks, indices.map(|index| ask.bytes(index)).sum::<u64>())
+                let sizes = indices.map(|index| ask.bytes(index));
+                let (bytes, cost) = sizes.fold((0, 0), |(bytes, cost), size| {
+                    (bytes + size, cost + shares(size, part_bytes))
+                });
+                (masks, bytes, cost)
             }),
             _ => None,
         };
+        // The planner counts the same shares.
+        let cost = slices.as_ref().map_or(whole_cost, |(.., cost)| *cost);
+        if cost > self.remaining_shares() {
+            reject(step);
+            return;
+        }
         // bpv1-28: live Wants on one connection must have disjoint requested sets per (block, stripe).
         // A part whose slices failed comes whole before that request ends.
         if self.has_overlapping_want_out(&block_id, stripe, &requested, check.form()) {
@@ -2892,7 +2920,7 @@ impl PeerState {
 
         let want_id = self.alloc_want_id();
         let parts = requested.count();
-        let slice_bytes = slices.as_ref().map(|(_, bytes)| *bytes);
+        let slice_bytes = slices.as_ref().map(|(_, bytes, _)| *bytes);
         let expected_bytes =
             slice_bytes.unwrap_or_else(|| u64::from(parts).saturating_mul(part_bytes));
         let total_outstanding = self.outstanding_bytes().saturating_add(expected_bytes);
@@ -2932,6 +2960,7 @@ impl PeerState {
                 requested,
                 check,
                 slice_bytes: slice_bytes.unwrap_or(0),
+                slice_shares: if slice_bytes.is_some() { cost } else { 0 },
                 received: WantBitmap::EMPTY,
                 sent_at: now,
                 arrived: None,
@@ -2944,7 +2973,7 @@ impl PeerState {
         );
 
         let message = match slices {
-            Some((masks, _)) => Bpv1Message::WantSlices {
+            Some((masks, ..)) => Bpv1Message::WantSlices {
                 want_id,
                 block_id,
                 stripe,

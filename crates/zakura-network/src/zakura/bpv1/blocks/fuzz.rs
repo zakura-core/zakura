@@ -256,6 +256,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                 session_gen: 1,
                 ahead_bytes: u64::from(b & 3) * 1_000,
                 can_pull: a & 0x80 == 0,
+                split: true,
                 window_remaining: u32::from(b >> 6) + 1,
             })
             .collect();

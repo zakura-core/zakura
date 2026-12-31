@@ -155,6 +155,7 @@ pub(crate) fn pull_state(state: &PeerState, now: Instant) -> PullPeerState {
         session_gen: state.session_gen(),
         ahead_bytes: state.outstanding_bytes(),
         can_pull: state.can_pull(now),
+        split: state.reads_slices(),
         window_remaining: state.window_remaining(),
     }
 }

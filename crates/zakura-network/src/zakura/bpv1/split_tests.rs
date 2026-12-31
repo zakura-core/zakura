@@ -844,6 +844,7 @@ fn lookup_repair_and_relay_start_before_the_last_piece() {
             session_gen: 1,
             ahead_bytes: 0,
             can_pull: true,
+            split: true,
             window_remaining: peer::PULL_WINDOW,
         }];
         case.table.step(

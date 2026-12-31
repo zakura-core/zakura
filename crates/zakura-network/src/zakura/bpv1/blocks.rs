@@ -9,6 +9,7 @@
 //! production the IO layer wraps `BlockTable` in a short non-awaited `Mutex`.
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
@@ -38,7 +39,7 @@ use super::{
     profile::{
         Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
     },
-    slices::{Fragment, LocalBody, SliceAsk, SliceUse, SLICE_OVERHEAD},
+    slices::{Fragment, Layout, LocalBody, SliceAsk, SliceUse, SLICE_OVERHEAD},
     split::{HintMode, HintRun, PieceFrame},
     tree::{encoding_id, PartTree, TreeUse, VerifiedPart},
     unknown_parent::UnknownParentVerdict,
@@ -511,6 +512,8 @@ pub struct PullPeerState {
     pub ahead_bytes: u64,
     /// Whether this peer is open, unparked, and below `MAX_WANTS_INFLIGHT`.
     pub can_pull: bool,
+    /// Whether its session can ask for slices (stream version 4).
+    pub split: bool,
     /// Remaining per-peer pull window slots available.
     pub window_remaining: u32,
 }
@@ -1458,7 +1461,7 @@ impl NearbyRescue {
                     );
                     continue;
                 }
-                let Some(&(ahead, _, session)) = room.get(&peer).filter(|r| r.1 >= PART_SHARES)
+                let Some(&(ahead, _, session, _)) = room.get(&peer).filter(|r| r.1 >= PART_SHARES)
                 else {
                     tracing::trace!(slot, ?peer, "last_part_no_window");
                     st.waits_for_room.insert(peer);
@@ -1481,7 +1484,7 @@ impl NearbyRescue {
             }
         }
         let ((_, _, slot), peer, arrival) = best?;
-        let (ahead, window, session) = room.get_mut(&peer)?;
+        let (ahead, window, session, _) = room.get_mut(&peer)?;
         *ahead = ahead.saturating_add(bytes);
         *window -= PART_SHARES;
         st.waits_for_room.clear();
@@ -1595,7 +1598,7 @@ impl NearbyRescue {
                 }
                 // `pull_room` leaves out a peer with a full window, so a
                 // peer missing from it waits for room like one at zero.
-                let Some(&(ahead, _, session)) =
+                let Some(&(ahead, _, session, _)) =
                     room.get(&peer).filter(|room| room.1 >= PART_SHARES)
                 else {
                     room_waiters.push(peer);
@@ -1617,7 +1620,7 @@ impl NearbyRescue {
                 st.waits_for_room.extend(room_waiters);
                 continue;
             };
-            let Some((ahead, window, session_gen)) = room.get_mut(&peer) else {
+            let Some((ahead, window, session_gen, _)) = room.get_mut(&peer) else {
                 continue;
             };
             *ahead = ahead.saturating_add(part_bytes);
@@ -2058,8 +2061,8 @@ struct StripeState {
     whole: HashSet<u32>,
     /// The peers that were asked for slices of each slot from their pools.
     pool_asked: HashMap<u32, Vec<NodeId>>,
-    /// The slots whose current claim is on such a pool.
-    pool_claims: HashSet<u32>,
+    /// The slots that such a pool may fill, with the session that has the claim.
+    pool_claims: HashMap<u32, (NodeId, u64)>,
     /// Slots a peer sends unasked and has not delivered yet, with the sender:
     /// the proposer's flagged seeds (decision-19) or a holder's flagged
     /// pushes (decision-24). The first peer keeps the slot, and only a live
@@ -2143,7 +2146,7 @@ impl StripeState {
             sliced: HashMap::new(),
             whole: HashSet::new(),
             pool_asked: HashMap::new(),
-            pool_claims: HashSet::new(),
+            pool_claims: HashMap::new(),
             incoming: HashMap::new(),
             rescued: HashMap::new(),
             raced_parity: false,
@@ -2310,14 +2313,14 @@ impl std::hash::BuildHasher for FastNodeHashBuilder {
     }
 }
 
-/// Each pullable peer's working `(ahead bytes, window, session_gen)`, with the
-/// window in [`PART_SHARES`], which
-/// the pull planner updates as it grants.
-type PullRoom = HashMap<NodeId, (u64, u32, u64), FastNodeHashBuilder>;
+/// Each pullable peer's working `(ahead bytes, window, session_gen, split)`,
+/// with the window in [`PART_SHARES`], which the pull planner updates as it
+/// grants.
+type PullRoom = HashMap<NodeId, (u64, u32, u64, bool), FastNodeHashBuilder>;
 
 /// The shares of the pull window that one whole part takes. Slices take the
 /// shares that their bytes fill, so every form of repair spends one budget.
-const PART_SHARES: u32 = 64;
+pub(super) const PART_SHARES: u32 = 64;
 
 /// About how long one stripe takes to decode: 4.4 ms for 4 MiB on the measured
 /// host.
@@ -2326,7 +2329,7 @@ fn decode_time(coding: &Coding) -> Duration {
 }
 
 /// The shares of the pull window for `bytes`, of parts of `part_bytes`.
-fn shares(bytes: u64, part_bytes: u64) -> u32 {
+pub(super) fn shares(bytes: u64, part_bytes: u64) -> u32 {
     let shares = bytes
         .saturating_mul(u64::from(PART_SHARES))
         .div_ceil(part_bytes.max(1));
@@ -2377,6 +2380,8 @@ struct ActiveBlock {
     /// The part tree that the block's hints describe. Its root is the admitted
     /// part root.
     part_tree: Option<Arc<PartTree>>,
+    /// Where its transactions lie, once a peer asked for slices.
+    layout: OnceCell<Arc<Layout>>,
     /// What the pool holds of the pieces that were looked up on their own, until
     /// the lookup of the whole block takes them.
     piece_hits: Vec<Arc<PieceHits>>,
@@ -2486,6 +2491,7 @@ impl ActiveBlock {
             compact_work: None,
             hint_check: None,
             part_tree: None,
+            layout: OnceCell::new(),
             pieces: match (&env.compact, &env.manifest) {
                 (None, Some(manifest)) => super::split::Pieces::new(manifest.clone(), &coding),
                 _ => None,
@@ -2653,6 +2659,7 @@ impl ActiveBlock {
         self.pieces = None;
         self.hint_check = None;
         self.part_tree = None;
+        self.layout = OnceCell::new();
         self.piece_hits = Vec::new();
         self.early_lacks = BTreeMap::new();
         self.compact_work = None;
@@ -3110,13 +3117,15 @@ impl BlockTable {
         Some(self.blocks.get(block_id)?.meta.proposer_node)
     }
 
-    /// The layout of an admitted block, to serve slices of its parts.
-    pub(super) fn layout(
-        &self,
-        block_id: &block::Hash,
-    ) -> Option<(Coding, super::compact::Compact)> {
-        let meta = &self.blocks.get(block_id)?.meta;
-        Some((meta.coding, meta.compact.clone()?))
+    /// The layout of an admitted block, to serve slices of its parts. The block
+    /// keeps it for the next request.
+    pub(super) fn layout(&self, block_id: &block::Hash) -> Option<Arc<Layout>> {
+        let block = self.blocks.get(block_id)?;
+        if block.layout.get().is_none() {
+            let layout = Layout::new(&block.meta.coding, block.meta.compact.as_ref()?)?;
+            let _ = block.layout.set(Arc::new(layout));
+        }
+        block.layout.get().cloned()
     }
 
     /// What this node's pool held of a block, if peers may ask for it.
@@ -3237,6 +3246,8 @@ impl BlockTable {
                     .part_tree
                     .as_ref()
                     .map_or(0, |_| PartTree::max_bytes(&block.meta.coding));
+                // Widening usize to u64 is lossless on supported targets.
+                let layout = block.layout.get().map_or(0, |layout| layout.bytes()) as u64;
                 let local = if block.as_proposer {
                     block.meta.coding.encoded_bytes()
                 } else {
@@ -3250,6 +3261,7 @@ impl BlockTable {
                     .charged_bytes()
                     .saturating_add(meta)
                     .saturating_add(tree)
+                    .saturating_add(layout)
                     .saturating_add(local)
             })
             .fold(self.retired_job_bytes(), u64::saturating_add);
@@ -5273,9 +5285,13 @@ impl BlockTable {
                     });
                 }
                 st.claims.remove(&slot);
-                let from_pool = st.pool_claims.remove(&slot);
+                let from_pool = st.pool_claims.remove(&slot) == Some((peer, session_gen));
                 match reason {
                     ReleaseReason::Refused => {
+                        // The session sent no request.
+                        if let Some(asked) = st.pool_asked.get_mut(&slot).filter(|_| from_pool) {
+                            asked.retain(|asked| *asked != peer);
+                        }
                         st.recheck_sources = true;
                         st.waits_for_room.insert(peer);
                     }
@@ -5317,6 +5333,15 @@ impl BlockTable {
         match fragment {
             Some(fragment) if held.iter().all(|held| held.disjoint(&fragment)) => {
                 held.push(Arc::new(fragment));
+                // Two answers to one request can fill the gap between them. No
+                // join checked them together, so the part comes whole.
+                let bytes: usize = held.iter().map(|held| held.len()).sum();
+                let gap = block.local_body.as_ref().and_then(|local| local.gap(index));
+                // Widening u32 to usize is lossless on supported targets.
+                if gap.is_none_or(|gap| bytes >= gap.bytes as usize) {
+                    st.whole.insert(slot);
+                    block.fragments.remove(&index);
+                }
             }
             // Another peer's slices came first.
             Some(_) => {}
@@ -5399,7 +5424,7 @@ impl BlockTable {
         }
         if !peers
             .iter()
-            .any(|p| room.get(p).is_some_and(|&(_, window, _)| window > 0))
+            .any(|p| room.get(p).is_some_and(|&(_, window, ..)| window > 0))
         {
             return;
         }
@@ -5414,7 +5439,7 @@ impl BlockTable {
                 let st = &block.stripes[stripe as usize];
                 let bytes = u64::from(block.meta.coding.part_bytes);
                 let can_send = |p: &NodeId| {
-                    room.get(p).is_some_and(|&(ahead, window, _)| {
+                    room.get(p).is_some_and(|&(ahead, window, ..)| {
                         window > 0 && self.paths.arrival_with_room(p, ahead, bytes, now).is_some()
                     })
                 };
@@ -5590,7 +5615,7 @@ impl BlockTable {
                     .ahead_bytes
                     .max(owed.claimed_bytes)
                     .saturating_add(owed.incoming_bytes);
-                room.insert(ps.peer, (ahead, window, ps.session_gen));
+                room.insert(ps.peer, (ahead, window, ps.session_gen, ps.split));
             }
         }
         room
@@ -5781,7 +5806,8 @@ impl BlockTable {
         // The peers whose pools may fill a gap before any peer holds its part.
         let pools: Vec<NodeId> = if self.config.pool_slices {
             let proposer = block.meta.proposer_node;
-            let peers = room.keys().copied();
+            let split = room.iter().filter(|(_, room)| room.3);
+            let peers = split.map(|(peer, _)| *peer);
             peers.filter(|peer| *peer != proposer).collect()
         } else {
             Vec::new()
@@ -5816,28 +5842,33 @@ impl BlockTable {
                 let index = coding.wire_index(stripe, slot);
                 let asks = st.pool_asked.get(&slot).map_or(0, Vec::len);
                 let gaps = index.is_some_and(|index| block.fragments.contains_key(&index));
-                // A second pool is worth a round trip only if the first had some.
-                let ask_pool = !held && sliced.contains_key(&slot) && asks < 1 + usize::from(gaps);
-                let gap = local.as_ref().zip(index).filter(|_| ask_pool);
+                let may_ask = !held && sliced.contains_key(&slot) && asks < 2;
+                let gap = local.as_ref().zip(index).filter(|_| may_ask);
                 let gap = gap.and_then(|((local, _), index)| local.gap(index));
                 let unasked = |peer: &&NodeId| !st.asked_pool(slot, peer);
                 let likely = |peer: &NodeId| gap.is_some_and(|gap| gap.likely.contains(peer));
                 // Any pool may do if relay named none that is left.
                 let named = pools.iter().filter(unasked).any(likely);
+                // A second pool is worth a round trip only if the first had
+                // some, or if relay named it.
+                let ask_pool = may_ask && (asks == 0 || gaps || named);
                 let from_pools = pools
                     .iter()
                     .filter(|_| ask_pool)
                     .filter(unasked)
                     .filter(|peer| !named || likely(peer));
                 for &peer in holders.chain(from_pools) {
-                    let bytes = sliced.get(&slot).copied().unwrap_or(part_bytes);
+                    // An older session gets the part whole.
+                    let split = room.get(&peer).is_some_and(|room| room.3);
+                    let bytes = sliced.get(&slot).filter(|_| split);
                     // One estimate serves all slices of the stripe.
-                    let slices = sliced.contains_key(&slot);
+                    let slices = bytes.is_some();
+                    let bytes = bytes.copied().unwrap_or(part_bytes);
                     let decode = slot >= coding.k && !sliced.is_empty();
                     let form = (peer, slices, decode);
                     let Some((arrival, rank)) = *ranks.entry(form).or_insert_with(|| {
                         let bytes = if slices { slice_mean } else { part_bytes };
-                        let &(ahead, window, session) = room.get(&peer)?;
+                        let &(ahead, window, session, _) = room.get(&peer)?;
                         if window < shares(bytes, part_bytes)
                             || block.retired_sessions.contains(&(peer, session))
                         {
@@ -5881,13 +5912,13 @@ impl BlockTable {
 
             slots.retain(|&open| open != slot);
             ranks.retain(|&(other, ..), _| other != peer);
-            let Some((ahead, window, session_gen)) = room.get_mut(&peer) else {
+            let Some((ahead, window, session_gen, split)) = room.get_mut(&peer) else {
                 break;
             };
             *ahead = ahead.saturating_add(bytes);
             *window = window.saturating_sub(shares(bytes, part_bytes));
-            let session_gen = *session_gen;
-            match sliced.get(&slot) {
+            let (session_gen, split) = (*session_gen, *split);
+            match sliced.get(&slot).filter(|_| split) {
                 Some(&bytes) => st.sliced.insert(slot, bytes),
                 None => st.sliced.remove(&slot),
             };
@@ -5902,7 +5933,7 @@ impl BlockTable {
                 st.pool_claims.remove(&slot);
             } else {
                 st.pool_asked.entry(slot).or_default().push(peer);
-                st.pool_claims.insert(slot);
+                st.pool_claims.insert(slot, (peer, session_gen));
             }
             st.claims.insert(slot, (peer, session_gen));
             let grant = grants.entry(peer).or_insert(PlannedPull {
@@ -5930,7 +5961,7 @@ impl BlockTable {
                         .chain(rescue.done_sources(slot, coding.k, announcers))
                         .filter(|peer| {
                             !tried.contains(*peer)
-                                && !room.get(*peer).is_some_and(|&(_, _, session)| {
+                                && !room.get(*peer).is_some_and(|&(_, _, session, _)| {
                                     block.retired_sessions.contains(&(**peer, session))
                                 })
                         }),
@@ -5944,10 +5975,10 @@ impl BlockTable {
             // The peers that may get the parts first, nearest first.
             let mut near: Vec<_> = room
                 .iter()
-                .filter(|&(peer, &(.., session))| {
+                .filter(|&(peer, &(_, _, session, _))| {
                     *peer != proposer && !block.retired_sessions.contains(&(*peer, session))
                 })
-                .map(|(peer, &(.., session))| (self.paths.pull_rtt(peer), *peer, session))
+                .map(|(peer, &(_, _, session, _))| (self.paths.pull_rtt(peer), *peer, session))
                 .collect();
             near.sort_by_key(|&(rtt, peer, _)| (rtt, peer_tiebreak(seed, &peer)));
             let peers: Vec<_> = near.iter().map(|&(_, peer, _)| peer).collect();
@@ -6992,6 +7023,7 @@ impl BlockTable {
         block.phase = BlockPhase::Fallback;
         block.pool_body = None;
         block.drop_slices();
+        block.hint_check = None;
         block.part_tree = None;
         block.piece_hits = Vec::new();
         // bpv1-63: fallback ends the submission, so a later verdict is stale.

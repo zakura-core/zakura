@@ -37,6 +37,7 @@ fn peers(ids: &[u8]) -> Vec<PullPeerState> {
         session_gen: 1,
         ahead_bytes: 0,
         can_pull: true,
+        split: true,
         window_remaining: peer::PULL_WINDOW,
     };
     ids.iter().map(state).collect()

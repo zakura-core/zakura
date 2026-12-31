@@ -88,6 +88,11 @@ impl Layout {
         &self.coding
     }
 
+    /// The bytes that it holds.
+    pub(super) fn bytes(&self) -> usize {
+        self.starts.len() * size_of::<u32>()
+    }
+
     /// The body bytes of the source part at `index`.
     pub(super) fn part(&self, index: u32) -> Option<Range<u32>> {
         let (stripe, slot) = self.coding.split_index(index)?;
@@ -169,6 +174,87 @@ impl Layout {
             }
         }
         (reply.len() > asked.len()).then_some(reply)
+    }
+}
+
+/// Slices of one part that wait to be sent. They share the part, or what the
+/// pool held of the body, so only the writer copies bytes.
+#[derive(Clone, Debug)]
+pub struct SliceReply {
+    layout: Arc<Layout>,
+    /// The part's wire index.
+    pub(super) index: u32,
+    /// The transactions that go, one bit each.
+    mask: Vec<u8>,
+    from: SliceSource,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum SliceSource {
+    Part(VerifiedPart),
+    /// Its bytes can be wrong. The receiver checks the part.
+    Pool(Arc<LocalBody>),
+}
+
+impl PartialEq for SliceReply {
+    fn eq(&self, other: &Self) -> bool {
+        let same = match (&self.from, &other.from) {
+            (SliceSource::Part(ours), SliceSource::Part(theirs)) => ours == theirs,
+            (SliceSource::Pool(ours), SliceSource::Pool(theirs)) => Arc::ptr_eq(ours, theirs),
+            _ => false,
+        };
+        same && self.index == other.index && self.mask == other.mask
+    }
+}
+
+impl Eq for SliceReply {}
+
+impl SliceReply {
+    /// The answer to a request for the transactions that `asked` names of the
+    /// part at `index`. `None` if `from` has none of them.
+    pub(super) fn new(
+        layout: &Arc<Layout>,
+        index: u32,
+        asked: &[u8],
+        from: SliceSource,
+    ) -> Option<Self> {
+        let mut mask = asked.to_vec();
+        if let SliceSource::Pool(pool) = &from {
+            for (at, tx) in layout.span(&layout.part(index)?).enumerate() {
+                if pool.transactions.get(tx)?.is_none() {
+                    mask[at / 8] &= !(1 << (at % 8));
+                }
+            }
+        }
+        layout.masked(&layout.part(index)?, &mask)?;
+        Some(Self {
+            layout: Arc::clone(layout),
+            index,
+            mask,
+            from,
+        })
+    }
+
+    /// The bytes that the reply has.
+    pub(super) fn len(&self) -> usize {
+        let part = self.layout.part(self.index);
+        let bytes = part.and_then(|part| self.layout.masked(&part, &self.mask));
+        self.mask.len() + bytes.unwrap_or(0)
+    }
+
+    /// The mask and the bytes that go.
+    pub(super) fn build(&self) -> Option<Vec<u8>> {
+        match &self.from {
+            SliceSource::Part(part) => self.layout.reply(self.index, &self.mask, |_, cut, out| {
+                let slice = part.wire_payload().get(cut);
+                slice.map(|slice| out.extend_from_slice(slice)).is_some()
+            }),
+            SliceSource::Pool(pool) => {
+                let part = self.layout.part(self.index)?;
+                let find = |tx, _, out: &mut Vec<u8>| pool.write(tx, &part, out);
+                self.layout.reply(self.index, &self.mask, find)
+            }
+        }
     }
 }
 
@@ -279,14 +365,6 @@ impl LocalBody {
         Some(&self.gaps[at])
     }
 
-    /// The answer to a request for the transactions that `asked` names of the
-    /// part at `index`, as far as the pool held them.
-    pub(super) fn reply(&self, index: u32, asked: &[u8]) -> Option<Vec<u8>> {
-        let part = self.layout.part(index)?;
-        let find = |tx, _, out: &mut Vec<u8>| self.write(tx, &part, out);
-        self.layout.reply(index, asked, find)
-    }
-
     /// Appends the pool's bytes of transaction `tx` in `part`, if it has them.
     fn write(&self, tx: usize, part: &Range<u32>, out: &mut Vec<u8>) -> bool {
         let Some(Some(found)) = self.transactions.get(tx) else {
@@ -367,11 +445,6 @@ impl SliceAsk {
         held: BTreeMap<u32, Vec<Arc<Fragment>>>,
     ) -> Self {
         Self { local, tree, held }
-    }
-
-    /// The tree that checks the parts.
-    pub(super) fn tree(&self) -> Arc<PartTree> {
-        Arc::clone(&self.tree)
     }
 
     /// The bytes that the part at `index` still lacks.

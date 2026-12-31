@@ -20,7 +20,7 @@ use super::{
         W2_MAX_HAVE_INDICES, W2_MAX_HEADER_BYTES, W2_MAX_N, W2_MAX_PROOF_DEPTH, W2_MAX_STRIPES,
         W2_S_MAX,
     },
-    slices::MAX_MASK_BYTES,
+    slices::{SliceReply, MAX_MASK_BYTES},
     split::{Manifest, PieceFrame, MAX_MANIFEST_BYTES, MAX_PIECE_BYTES, MIN_MANIFEST_BYTES},
     tree::VerifiedPart,
 };
@@ -1953,10 +1953,8 @@ pub enum DataQueueItem {
         block_id: block::Hash,
         /// Stripe index.
         stripe: u32,
-        /// Wire part index.
-        index: u32,
-        /// The mask and the bytes that go.
-        reply: Vec<u8>,
+        /// The slices that go.
+        reply: SliceReply,
     },
     /// A pushed part and the single-index `Have` that must precede it.
     FlaggedPart {
@@ -2025,14 +2023,13 @@ impl DataQueueItem {
             Self::Slices {
                 want_id,
                 block_id,
-                index,
                 reply,
                 ..
             } => encode_frame(&Bpv1Message::PartSlices {
                 want_id: *want_id,
                 block_id: *block_id,
-                index: *index,
-                reply: reply.clone(),
+                index: reply.index,
+                reply: reply.build()?,
             })
             .ok(),
             Self::Have {

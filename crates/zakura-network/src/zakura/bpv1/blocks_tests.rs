@@ -176,6 +176,7 @@ fn pull_state(peer: NodeId) -> PullPeerState {
         session_gen: 1,
         ahead_bytes: 0,
         can_pull: true,
+        split: true,
         window_remaining: 8,
     }
 }
@@ -3446,6 +3447,7 @@ fn released_slot_moves_to_another_announcer_unless_refused() {
         // The release offers only the parked releasing peer, so nothing is granted.
         let parked = PullPeerState {
             can_pull: false,
+            split: true,
             ..pull_state(fast)
         };
         let s = release(&mut table, now, fast, block_id, vec![0], reason, &[parked]);
@@ -9386,6 +9388,7 @@ fn last_part_requires_a_live_nearby_advertiser_with_room() {
         pull_window(local, 0),
         PullPeerState {
             can_pull: false,
+            split: true,
             ..pull_state(local)
         },
         PullPeerState {

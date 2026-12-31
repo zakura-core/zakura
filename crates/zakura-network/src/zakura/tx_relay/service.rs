@@ -31,6 +31,7 @@ use zakura_node_services::mempool::port::{
     PoolView as PortView, Reservation, ReservationId, Unreserved as PortUnreserved,
     Verdict as PortVerdict,
 };
+use zakura_quic::NodeId;
 use zakura_rt::{
     collections::HashMap,
     sync::{downgrade, mpsc, CancellationToken, Mutex, Notify, Weak},
@@ -1486,6 +1487,12 @@ impl Routine {
                     .into_iter()
                     .map(|(id, size, _fee)| (id, size))
                     .collect();
+                if let Some(holders) = &self.wiring.record.holders {
+                    if let Ok(peer) = self.io.connection.0.as_bytes().try_into() {
+                        let ids = entries.iter().map(|(id, _)| *id);
+                        holders.heard(NodeId::from_bytes(peer), ids);
+                    }
+                }
                 let view = self.current_view();
                 match self.machine.hear(&view, entries) {
                     None => self.step(PeerMachine::credit_overrun),

@@ -71,6 +71,7 @@ use super::{
     split::{Manifest, PieceFrame},
     stripe_gate::{DecodeOrder, StripeJobGate, VerificationGuard},
     tree::{verify_part_proof, verify_tree_part, PartTree, VerifiedPart},
+    tx_holders::TxHolders,
     unknown_parent::{
         check_binding_and_height, check_proof_of_work, check_target_bound, target_bound_applies,
         UnknownParentVerdict,
@@ -453,6 +454,8 @@ struct SharedNode {
     slices: SliceUse,
     /// Whether it keeps what its pool held of a block to serve slices.
     pool_slices: bool,
+    /// Which peers `tx-relay` heard each transaction from.
+    tx_holders: Option<TxHolders>,
     /// When this node sends each peer the pieces of a split announcement.
     hint_schedule: HintSchedule,
     have_pacing: HavePacing,
@@ -1224,7 +1227,7 @@ impl SharedNode {
                     // A whole body can still fill the gaps of a peer.
                     let gaps = worker.pool_slices || !body.missing_parts.is_empty();
                     if worker.slices != SliceUse::Never && gaps {
-                        body.prepare_slices(&coding, &compact);
+                        body.prepare_slices(&coding, &compact, worker.tx_holders.as_ref());
                     }
                     metrics::histogram!("zakura.p2p.bpv1.compact.missing.parts")
                         .record(body.missing_parts.len() as f64);
@@ -2612,9 +2615,13 @@ pub struct Bpv1Startup {
 impl Bpv1Startup {
     /// Starts BPv1, funding what it holds from `memory_pool`'s
     /// `Consumer::Propagation`, and returns it as a [`CustomService`] with its
-    /// [`Bpv1Handle`].
-    pub fn start(self, memory_pool: MemoryPool) -> (CustomService, Bpv1Handle) {
-        let (service, handle) = Bpv1Service::start(self, memory_pool);
+    /// [`Bpv1Handle`]. `tx_holders` is the record that `tx-relay` writes.
+    pub(in crate::zakura) fn start(
+        self,
+        memory_pool: MemoryPool,
+        tx_holders: Option<TxHolders>,
+    ) -> (CustomService, Bpv1Handle) {
+        let (service, handle) = Bpv1Service::start_with(self, memory_pool, overlap(), tx_holders);
         let custom = CustomService {
             service,
             provides: vec![bpv1_service_id()],
@@ -2630,7 +2637,7 @@ impl Bpv1Service {
     /// node-wide BPv1 driver task. What the service holds leases from
     /// `memory_pool`'s `Consumer::Propagation`.
     pub fn start(startup: Bpv1Startup, memory_pool: MemoryPool) -> (Arc<Self>, Bpv1Handle) {
-        Self::start_with(startup, memory_pool, overlap())
+        Self::start_with(startup, memory_pool, overlap(), None)
     }
 
     /// [`Self::start`] with the experiment's switches given.
@@ -2638,6 +2645,7 @@ impl Bpv1Service {
         startup: Bpv1Startup,
         memory_pool: MemoryPool,
         overlap: &Overlap,
+        tx_holders: Option<TxHolders>,
     ) -> (Arc<Self>, Bpv1Handle) {
         let Bpv1Startup {
             config,
@@ -2663,6 +2671,7 @@ impl Bpv1Service {
             split_entries: overlap.split_entries,
             slices: overlap.slices,
             pool_slices: overlap.pool_slices,
+            tx_holders,
             hint_schedule: overlap.schedule,
             have_pacing,
             measure_table: super::compact::private_switch("WAVE_PEER_TIMING"),
@@ -6166,10 +6175,13 @@ mod tests {
             Bpv1Ports::default(),
             &CancellationToken::new(),
         )
-        .start(super::super::test_support::propagation_pool(
-            &ZakuraBpv1Config::default(),
-            Profile::TINY,
-        ));
+        .start(
+            super::super::test_support::propagation_pool(
+                &ZakuraBpv1Config::default(),
+                Profile::TINY,
+            ),
+            None,
+        );
         assert_eq!(handle.node.local_node, endpoint_node);
     }
 

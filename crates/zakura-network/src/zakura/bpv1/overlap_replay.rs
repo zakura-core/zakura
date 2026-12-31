@@ -104,7 +104,7 @@ async fn node(seed: u64, height: Height, shutdown: &CancellationToken, overlap: 
         ports,
         shutdown: shutdown.clone(),
     };
-    let (service, handle) = Bpv1Service::start_with(startup, memory, overlap);
+    let (service, handle) = Bpv1Service::start_with(startup, memory, overlap, None);
     let service = CustomService {
         service,
         provides: vec![bpv1_service_id()],

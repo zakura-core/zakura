@@ -5818,9 +5818,17 @@ impl BlockTable {
                 let gaps = index.is_some_and(|index| block.fragments.contains_key(&index));
                 // A second pool is worth a round trip only if the first had some.
                 let ask_pool = !held && sliced.contains_key(&slot) && asks < 1 + usize::from(gaps);
+                let gap = local.as_ref().zip(index).filter(|_| ask_pool);
+                let gap = gap.and_then(|((local, _), index)| local.gap(index));
+                let unasked = |peer: &&NodeId| !st.asked_pool(slot, peer);
+                let likely = |peer: &NodeId| gap.is_some_and(|gap| gap.likely.contains(peer));
+                // Any pool may do if relay named none that is left.
+                let named = pools.iter().filter(unasked).any(likely);
                 let from_pools = pools
                     .iter()
-                    .filter(|peer| ask_pool && !st.asked_pool(slot, peer));
+                    .filter(|_| ask_pool)
+                    .filter(unasked)
+                    .filter(|peer| !named || likely(peer));
                 for &peer in holders.chain(from_pools) {
                     let bytes = sliced.get(&slot).copied().unwrap_or(part_bytes);
                     // One estimate serves all slices of the stripe.

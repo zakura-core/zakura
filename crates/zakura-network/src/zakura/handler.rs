@@ -6304,8 +6304,11 @@ async fn spawn_zakura_endpoint_inner(
     memory_plan.publish_metrics();
     let memory_pool = memory_plan.build_pool();
     custom_services.extend(tx_relay.map(|startup| startup.start(memory_pool.clone())));
+    let tx_holders = custom_services
+        .iter()
+        .find_map(|custom| custom.tx_relay_sessions.as_ref()?.holders.clone());
     let bpv1 = bpv1.map(|startup| {
-        let (service, handle) = startup.start(memory_pool.clone());
+        let (service, handle) = startup.start(memory_pool.clone(), tx_holders);
         custom_services.push(service);
         handle
     });

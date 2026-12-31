@@ -27,6 +27,7 @@ use super::{
     slices::LocalBody,
     split::HintRun,
     tree::{encoding_id, verify_part_proof, verify_tree_part, PartTree, VerifiedPart},
+    tx_holders::TxHolders,
 };
 use crate::zakura::memory::PoolLease;
 
@@ -428,12 +429,21 @@ impl std::fmt::Debug for PoolBody {
 }
 
 impl PoolBody {
-    /// Prepares to pull slices of the missing parts.
-    pub(super) fn prepare_slices(&mut self, coding: &Coding, compact: &Compact) {
+    /// Prepares to pull slices of the missing parts, from the peers that
+    /// `holders` names if no peer has the parts.
+    pub(super) fn prepare_slices(
+        &mut self,
+        coding: &Coding,
+        compact: &Compact,
+        holders: Option<&TxHolders>,
+    ) {
         let found = self.transactions.iter().map(|(_, tx)| tx.clone()).collect();
         let lease = self._lease.clone();
-        self.slices =
-            LocalBody::new(coding, compact, found, &self.missing_parts, lease).map(Arc::new);
+        let mut local = LocalBody::new(coding, compact, found, &self.missing_parts, lease);
+        if let Some((local, holders)) = local.as_mut().zip(holders) {
+            local.name_likely(compact, holders);
+        }
+        self.slices = local.map(Arc::new);
     }
 
     /// A receiver that fails once nobody holds this body: the verifier gave its verdict, or the

@@ -39,6 +39,7 @@ mod slices_tests;
 mod split;
 pub mod stripe_gate;
 pub mod tree;
+pub(in crate::zakura) mod tx_holders;
 pub mod unknown_parent;
 pub mod wire;
 

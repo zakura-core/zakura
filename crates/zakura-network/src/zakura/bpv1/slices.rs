@@ -15,10 +15,13 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use zakura_chain::{serialization::ZcashSerialize, transaction::UnminedTx};
 
+use zakura_quic::NodeId;
+
 use super::{
     compact::Compact,
     profile::Coding,
     tree::{encoding_id, verify_tree_part, PartTree, VerifiedPart},
+    tx_holders::TxHolders,
     wire::WantBitmap,
 };
 use crate::zakura::memory::PoolLease;
@@ -178,6 +181,8 @@ pub(super) struct Gap {
     mask: Vec<u8>,
     /// Their bytes in the part.
     pub(super) bytes: u32,
+    /// The peers whose pools likely hold them, the likeliest first.
+    pub(super) likely: Vec<NodeId>,
 }
 
 /// What the pool held of a block's body, kept until its parts are whole.
@@ -223,7 +228,12 @@ impl LocalBody {
             }
             // A part has at most `part_bytes` bytes, a u32.
             let bytes = layout.masked(&part, &mask)? as u32;
-            Some(Gap { index, mask, bytes })
+            Some(Gap {
+                index,
+                mask,
+                bytes,
+                likely: Vec::new(),
+            })
         };
         let mut gaps: Vec<_> = missing.iter().filter_map(gap).collect();
         gaps.sort_unstable_by_key(|gap| gap.index);
@@ -233,6 +243,24 @@ impl LocalBody {
             gaps,
             _lease: lease,
         })
+    }
+
+    /// Names the peers whose pools likely hold each gap's transactions.
+    pub(super) fn name_likely(&mut self, compact: &Compact, holders: &TxHolders) {
+        let layout = &self.layout;
+        let hints: Vec<_> = compact.entries(layout.coding()).collect();
+        let parts = self.gaps.iter().map(|gap| {
+            let span = layout.part(gap.index).map(|part| layout.span(&part));
+            let lacks = span.into_iter().flatten().enumerate();
+            lacks
+                .filter(|(at, _)| has(&gap.mask, *at))
+                .filter_map(|(_, tx)| hints.get(tx).map(|(_, hint)| hint))
+                .collect()
+        });
+        let likely = holders.likely(parts);
+        for (gap, likely) in self.gaps.iter_mut().zip(likely) {
+            gap.likely = likely;
+        }
     }
 
     /// The mean bytes of a gap.

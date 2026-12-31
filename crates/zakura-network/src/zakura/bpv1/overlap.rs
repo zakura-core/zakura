@@ -50,7 +50,7 @@ pub(in crate::zakura) struct Overlap {
     /// Also ask peers for slices of parts that they do not hold yet
     /// (`WAVE_POOL_SLICES=1`). Such a peer answers from its pool. It needs
     /// `WAVE_SLICES`.
-    pub(super) pool_slices: bool,
+    pub(in crate::zakura) pool_slices: bool,
     /// When this node sends each peer the pieces of a split announcement
     /// (`WAVE_HINT_ORDER`): 0 all at once, 1 distant peers first, 2 distant and
     /// nearby peers in turn, 3 two nearby relays and then distant peers first.

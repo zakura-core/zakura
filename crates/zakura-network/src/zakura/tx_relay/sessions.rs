@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use zakura_rt::{collections::HashMap, sync::Mutex};
 
-use crate::zakura::{ZakuraConnId, ZakuraPeerId};
+use crate::zakura::{bpv1::tx_holders::TxHolders, ZakuraConnId, ZakuraPeerId};
 
 /// Which peers have a live `tx-relay` session, each session named by its
 /// peer, connection and session key.
@@ -16,6 +16,8 @@ use crate::zakura::{ZakuraConnId, ZakuraPeerId};
 #[derive(Clone, Debug, Default)]
 pub struct TxRelaySessions {
     live: Arc<Mutex<HashMap<ZakuraPeerId, Vec<SessionName>>>>,
+    /// Which peers announced each transaction, if BPv1 asks their pools.
+    pub(in crate::zakura) holders: Option<TxHolders>,
 }
 
 /// One session's name within its peer's entries.

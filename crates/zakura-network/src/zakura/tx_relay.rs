@@ -33,7 +33,11 @@ use std::sync::Arc;
 
 use zakura_node_services::mempool::port::PoolHandle;
 
-use super::{memory::MemoryPool, CustomService, ZakuraServiceId};
+use super::{
+    bpv1::{overlap::overlap, tx_holders::TxHolders},
+    memory::MemoryPool,
+    CustomService, ZakuraServiceId,
+};
 
 /// The service id `tx-relay` advertises and seeks in discovery. It names
 /// the stream version, so a node never prefers peers it can't open a
@@ -68,7 +72,8 @@ impl TxRelayStartup {
     ///
     /// The service carries its live-session record.
     pub(crate) fn start(self, memory_pool: MemoryPool) -> CustomService {
-        let sessions = TxRelaySessions::default();
+        let mut sessions = TxRelaySessions::default();
+        sessions.holders = overlap().pool_slices.then(TxHolders::default);
         let service: Arc<TxRelayService> =
             TxRelayService::spawn(self, memory_pool, sessions.clone());
         CustomService {

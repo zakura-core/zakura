@@ -21,6 +21,7 @@ use super::{
     split_tests::{id, Table},
     test_support::{build_large_v6_tx, node_id},
     tree::{PartTree, TreeUse},
+    tx_holders::TxHolders,
     wire::{Bpv1Message, PartForm, WantBitmap, WantEndReason, BPV1_DATA_KIND},
     *,
 };
@@ -483,7 +484,12 @@ fn pulls(node: &mut Table, input: BlockInput) -> Vec<Pull> {
 
 /// A node that lacks transactions 4 and 5 and rebuilt every other source part,
 /// the parts that it lacks, and what it pulls before a peer announces any.
-fn node_with_gaps(case: &Case, pool_slices: bool) -> (Table, Vec<(usize, u32)>, Vec<Pull>) {
+fn node_with_gaps(
+    case: &Case,
+    pool_slices: bool,
+    holders: &TxHolders,
+    peers: &[PullPeerState],
+) -> (Table, Vec<(usize, u32)>, Vec<Pull>) {
     let coding = case.encoded.coding;
     let manifest = Manifest::prepare(&coding, &case.compact, 1_024).unwrap();
     let config = BlockConfig {
@@ -506,6 +512,9 @@ fn node_with_gaps(case: &Case, pool_slices: bool) -> (Table, Vec<(usize, u32)>, 
         _ => None,
     });
     let work_id = work_id.expect("whole hints start the lookup");
+    let mut local = Arc::into_inner(local).expect("nothing shares the body yet");
+    local.name_likely(&case.compact, holders);
+    let local = Arc::new(local);
     let body = PoolBody {
         transactions: Vec::new(),
         missing_parts: gaps.iter().map(|(part, _)| *part).collect(),
@@ -525,7 +534,7 @@ fn node_with_gaps(case: &Case, pool_slices: bool) -> (Table, Vec<(usize, u32)>, 
     let done = BlockInput::CompactDone {
         work_id,
         parts,
-        peer_states: peers(),
+        peer_states: peers.to_vec(),
     };
     let first = pulls(&mut node, done);
     (node, gaps, first)
@@ -537,7 +546,7 @@ fn node_with_gaps(case: &Case, pool_slices: bool) -> (Table, Vec<(usize, u32)>, 
 fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
     let case = Case::new();
     let coding = case.encoded.coding;
-    let (mut node, gaps, first) = node_with_gaps(&case, false);
+    let (mut node, gaps, first) = node_with_gaps(&case, false, &TxHolders::default(), &peers());
     assert!(first.is_empty(), "no peer has announced a part");
     let grants = pulls(
         &mut node,
@@ -609,7 +618,7 @@ fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
 #[test]
 fn an_empty_pool_is_asked_once_and_can_still_supply_the_part() {
     let case = Case::new();
-    let (mut node, gaps, first) = node_with_gaps(&case, true);
+    let (mut node, gaps, first) = node_with_gaps(&case, true, &TxHolders::default(), &peers());
     let asked = |pulls: &[Pull]| -> u16 {
         let slices = |(.., check): &&Pull| matches!(check, PartCheck::Slices(_));
         assert!(pulls.iter().all(|pull| slices(&pull)));
@@ -689,4 +698,24 @@ fn a_block_that_stops_collecting_drops_the_tree_and_the_pool_body() {
     assert_eq!(Arc::strong_count(&local), 1);
     let after = node.table.retained_bytes();
     assert!(after + PartTree::max_bytes(&coding) <= before);
+}
+
+/// A node asks the peer that announced the transactions, and any other peer
+/// only when relay names none.
+#[test]
+fn the_peer_that_announced_the_transactions_is_asked() {
+    let case = Case::new();
+    let mut both = peers();
+    both.push(PullPeerState {
+        peer: node_id(4),
+        ..both[0]
+    });
+    for likely in [3, 4] {
+        let holders = TxHolders::default();
+        let ids = case.txs[4..6].iter().map(|tx| tx.id());
+        holders.heard(node_id(likely), ids);
+        let (_, _, first) = node_with_gaps(&case, true, &holders, &both);
+        assert!(!first.is_empty());
+        assert!(first.iter().all(|(peer, ..)| *peer == node_id(likely)));
+    }
 }

@@ -167,7 +167,8 @@ fn transactions(height: Height, round: u32, count: u32) -> Vec<Arc<Transaction>>
             script[8..12].copy_from_slice(&index.to_le_bytes());
             let mut tx = v6_tx(height, 1, 1_000, &script);
             if let Transaction::V6 { inputs, .. } = &mut tx {
-                let mut hash = [0; 32];
+                // The parser rejects an input that spends the zero hash.
+                let mut hash = [1; 32];
                 hash[..4].copy_from_slice(&round.to_le_bytes());
                 hash[4..8].copy_from_slice(&index.to_le_bytes());
                 if let transparent::Input::PrevOut { outpoint, .. } = &mut inputs[0] {

@@ -33,6 +33,7 @@ use super::{
     blocks::WorkId,
     bpv1_service_id,
     fuzz::chain::{block_of, committed_coinbase, v6_tx},
+    hint_schedule::{HintOrder, HintSchedule},
     overlap::{overlap, Overlap},
     ports::PortFuture,
     repair_bytes::RepairBytes,
@@ -294,8 +295,12 @@ async fn overlap_replay() {
     let shutdown = CancellationToken::new();
     let mut all = Vec::new();
     for seed in 1..=nodes {
-        all.push(node(seed, height, &shutdown, overlap()).await);
+        let node = node(seed, height, &shutdown, overlap()).await;
+        all.push((node.node.node_addr().await.direct, node));
     }
+    // `replay.sh` places the nodes by their ports.
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let all: Vec<_> = all.into_iter().map(|(_, node)| node).collect();
     connect_all(&all).await;
     // The modes that this process runs, not those that its caller meant.
     println!("REPLAY {{\"modes\":\"{:?}\"}}", overlap());
@@ -551,6 +556,73 @@ async fn pull_slices(seed: u64, pool_slices: bool) {
     for node in &nodes {
         node.node.shutdown().await;
     }
+}
+
+/// With two of three receivers stalled, at least one of the two nearby relays
+/// stalls. The third receiver still gets every piece and the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_relay_does_not_stop_delivery() {
+    let height = Height(20);
+    let relays = Overlap {
+        split_entries: 8,
+        hint_mode: HintMode::Forward,
+        schedule: HintSchedule {
+            order: HintOrder::RelaysFirst,
+            spread: Duration::from_millis(50),
+            relay_fanout: Some(1),
+        },
+        traced: 256,
+        ..Overlap::default()
+    };
+    let shutdown = CancellationToken::new();
+    let stalled = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut nodes = vec![
+        node(180, height, &shutdown, &relays).await,
+        node(181, height, &shutdown, &relays).await,
+    ];
+    for seed in [182, 183] {
+        let (shutdown, relays) = (shutdown.clone(), relays);
+        let node = stalled.spawn(async move { node(seed, height, &shutdown, &relays).await });
+        nodes.push(node.await.unwrap());
+    }
+    connect_all(&nodes).await;
+    let txs = transactions(height, 1, 60);
+    let solved = block(&nodes[0].handle, height, &txs);
+    let id = solved.hash();
+    for receiver in &nodes[1..] {
+        fill(receiver, &txs, |_| true);
+    }
+    // The runtime's only worker waits here, so nothing on it runs.
+    let (resume, wait) = std::sync::mpsc::channel::<()>();
+    let (stopped, stops) = tokio::sync::oneshot::channel();
+    stalled.spawn(async move {
+        stopped.send(()).unwrap();
+        let _ = wait.recv();
+    });
+    stops.await.unwrap();
+
+    assert!(nodes[0].handle.publish_solved_block(&solved, height.0));
+    let done = |node: &Node| node.verifier.0.lock().unwrap().contains_key(&id);
+    wait_until("the live receiver assembles the block", || done(&nodes[1])).await;
+    assert!(!done(&nodes[2]) && !done(&nodes[3]));
+    let stages = nodes[1].handle.block_stages(&id);
+    assert!(stages
+        .iter()
+        .any(|(name, at)| *name == "hints" && at.is_some()));
+    resume.send(()).unwrap();
+    wait_until("the stalled receivers catch up", || {
+        nodes.iter().skip(1).all(done)
+    })
+    .await;
+    shutdown.cancel();
+    for node in &nodes {
+        node.node.shutdown().await;
+    }
+    stalled.shutdown_background();
 }
 
 /// A template that committed to a manifest can be solved after an older node

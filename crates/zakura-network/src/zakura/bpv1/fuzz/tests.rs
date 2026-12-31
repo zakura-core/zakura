@@ -28,6 +28,19 @@ proptest! {
     }
 }
 
+/// The wire checks know every message type, so no arbitrary frame has to find
+/// one that they miss.
+#[test]
+fn wire_replay_knows_every_message_type() {
+    for message_type in 0..=u8::MAX {
+        for len in [0, 36, 40, 64] {
+            let mut bytes = vec![64, message_type, 0];
+            bytes.resize(3 + len, 0);
+            replay_bpv1_wire_bytes(&bytes, &mut no_meter);
+        }
+    }
+}
+
 // Each codec and seed-edit case runs real coding and whole block
 // lifecycles, so these take fewer cases; the fuzz targets and the
 // `bpv1_quality` example run many more.

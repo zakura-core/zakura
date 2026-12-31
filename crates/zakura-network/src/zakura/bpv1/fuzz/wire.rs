@@ -207,6 +207,8 @@ pub fn replay_bpv1_wire_bytes(
         Ok(
             Bpv1Message::HeaderMeta { .. }
             | Bpv1Message::Part { .. }
+            | Bpv1Message::PartPayload { .. }
+            | Bpv1Message::PartSlices { .. }
             | Bpv1Message::Have { .. }
             | Bpv1Message::CompactHints { .. }
             | Bpv1Message::WantEnd { .. },
@@ -232,8 +234,13 @@ pub fn replay_bpv1_wire_bytes(
     // 3. The data stream decoder.
     let data = data_input(frame.clone());
     match frame.message_type {
-        message_type::PART => {
-            let prefix_ok = frame.payload.len() >= 36;
+        message_type::PART | message_type::PART_PAYLOAD | message_type::PART_SLICES => {
+            // The request's id precedes the prefix of slices.
+            let prefix = match frame.message_type {
+                message_type::PART_SLICES => 40,
+                _ => 36,
+            };
+            let prefix_ok = frame.payload.len() >= prefix;
             assert_eq!(
                 data.is_ok(),
                 prefix_ok,
@@ -250,11 +257,16 @@ pub fn replay_bpv1_wire_bytes(
                     reached.hit(row.label());
                 }
             }
-            check_part(&frame, &encoded, block_id, reached);
+            // The other forms have no proof. Their sessions check them.
+            if frame.message_type == message_type::PART {
+                check_part(&frame, &encoded, block_id, reached);
+            }
         }
         message_type::HEADER_META
         | message_type::HAVE
         | message_type::WANT_END
+        | message_type::WANT_PAYLOAD_END
+        | message_type::WANT_SLICES_END
         | message_type::COMPACT_HINTS => {
             // A `HeaderMeta` whose header does not parse closes with row 2.
             let expected = match &decoded {

@@ -8,5 +8,6 @@ mod prop;
 mod snapshot;
 mod submission_lifecycle;
 mod trusted_jobs;
+mod unspendable_input;
 pub mod utils;
 mod vectors;

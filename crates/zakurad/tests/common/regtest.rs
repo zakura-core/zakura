@@ -985,6 +985,85 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         "getaddresstxids returns the receive and the spend in chain order"
     );
 
+    // The mempool waits a minute for a missing input. An RPC caller learns at once that an input
+    // is spent, and after a short wait that it is unknown.
+    let legacy_spend = |outpoint: OutPoint, value: i64| {
+        v7(
+            vec![Input::PrevOut {
+                outpoint,
+                unlock_script: Script::new(&[0x01, 0x51]),
+                sequence: u32::MAX,
+            }],
+            vec![Output::new((value - fee).try_into()?, miner.script())],
+            Vec::new(),
+            Vec::new(),
+            fee,
+        )
+    };
+    let pq_double_spend = v7(
+        Vec::new(),
+        vec![Output::new(
+            (pq_value - 2 * fee).try_into()?,
+            miner.script(),
+        )],
+        vec![PqInput {
+            outpoint: pq_outpoint,
+            sequence: u32::MAX,
+            unlock_script: Script::new(&[]),
+        }],
+        Vec::new(),
+        2 * fee,
+    )?;
+    let (parent_input, parent_value) = op_true_coinbase_output(&matured[1], &miner)?;
+    let parent = legacy_spend(parent_input, i64::from(parent_value))?;
+    let child = legacy_spend(
+        OutPoint {
+            hash: parent.hash(),
+            index: 0,
+        },
+        i64::from(parent_value) - fee,
+    )?;
+    let at_once = Duration::from_secs(4);
+    let spent = "a transparent input is already spent in the best chain";
+    for (transaction, reason, limit) in [
+        (legacy_spend(outpoint, i64::from(value))?, spent, at_once),
+        (pq_double_spend, spent, at_once),
+        // A mined transaction spent its own inputs, so the mempool answers.
+        (spend.clone(), "committed to the best chain", at_once),
+        (
+            child.clone(),
+            "could not find transparent input UTXO",
+            Duration::from_secs(20),
+        ),
+    ] {
+        let sent = std::time::Instant::now();
+        let rejection = client
+            .send_raw_transaction(&transaction)
+            .await
+            .expect_err("the transaction can't be mined")
+            .to_string();
+        let elapsed = sent.elapsed();
+        println!("took {elapsed:?}: {rejection}");
+        assert!(rejection.contains(reason), "{rejection}");
+        assert!(elapsed < limit, "took {elapsed:?}: {rejection}");
+    }
+
+    // The mempool still holds the child, and accepts it once its parent arrives.
+    client.send_raw_transaction(&parent).await?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let pooled: Vec<String> = client
+                .json_result_from_call("getrawmempool", "[]")
+                .await
+                .map_err(|e| eyre!(e))?;
+            if pooled.contains(&child.hash().to_string()) {
+                return Ok::<_, eyre::Report>(());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await??;
+
     node.kill(false)?;
     node.wait_with_output()?
         .assert_failure()?

@@ -87,7 +87,7 @@ struct HintPiece {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Manifest(Arc<Fields>);
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Fields {
     /// The hints in each hint piece except the last.
     entries_per_piece: u16,
@@ -142,6 +142,19 @@ impl Manifest {
     #[cfg(test)]
     pub(super) fn matches_compact(&self, coding: &Coding, compact: &Compact) -> bool {
         Self::prepare(coding, compact, self.0.entries_per_piece).as_ref() == Some(self)
+    }
+
+    /// This manifest, but with the digest of `bytes` for `piece`.
+    #[cfg(test)]
+    pub(super) fn commit_to(mut self, piece: usize, bytes: &[u8]) -> Self {
+        let fields = Arc::make_mut(&mut self.0);
+        if let Some(offset) = fields.hint_pieces.get(piece).map(|hint| hint.offset) {
+            fields.hint_pieces[piece].digest = fields.hint_digest(piece, offset, bytes);
+        } else {
+            let table = piece - fields.hint_pieces.len();
+            fields.table_pieces[table] = table_digest(table, bytes);
+        }
+        self
     }
 
     /// Whether the manifest describes a body of layout `coding`.
@@ -392,6 +405,17 @@ impl PieceFrame {
     }
 }
 
+/// What storing a piece did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Stored {
+    /// Other pieces are still missing.
+    More,
+    /// Every piece is here.
+    Last,
+    /// The proposer committed to a length that the layout has no place for.
+    Misfit,
+}
+
 /// The pieces of one admitted block that arrived so far.
 #[derive(Clone, Debug)]
 pub(super) struct Pieces {
@@ -419,18 +443,25 @@ impl Pieces {
         (piece < self.manifest.pieces() && !self.held.get(piece)).then_some(&self.manifest)
     }
 
-    /// Stores the bytes that the manifest accepted for `piece`. Returns `true`
-    /// once every piece is here.
-    pub(super) fn store(&mut self, piece: usize, body: &[u8]) -> bool {
+    /// Stores the bytes that the manifest accepted for `piece`, which
+    /// [`Self::wants`] named.
+    pub(super) fn store(&mut self, piece: usize, body: &[u8]) -> Stored {
         let Some(range) = self.manifest.range(piece) else {
-            return false;
+            return Stored::Misfit;
         };
         let range = range.start..range.end.min(self.bytes.len());
-        if range.len() == body.len() && self.held.set(piece) {
+        if range.len() != body.len() {
+            return Stored::Misfit;
+        }
+        if self.held.set(piece) {
             self.bytes[range].copy_from_slice(body);
         }
         // `MAX_PIECES` bounds the count.
-        self.held.count_ones() as usize == self.manifest.pieces()
+        if self.held.count_ones() as usize == self.manifest.pieces() {
+            Stored::Last
+        } else {
+            Stored::More
+        }
     }
 
     /// The hints of `piece`, whose bytes the manifest accepted. `None` for a

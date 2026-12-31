@@ -63,6 +63,17 @@ pub struct Arrival {
     pub rate_bps: u64,
 }
 
+impl Arrival {
+    /// Whether the path takes `bytes` of a `part_bytes` part behind
+    /// `ahead_bytes`. The pull cap is the same for every form of a part.
+    pub(super) fn has_room(&self, ahead_bytes: u64, bytes: u64, part_bytes: u64) -> bool {
+        let cap = part_bytes
+            .saturating_mul(2)
+            .max(transfer_bytes(self.rtt, self.rate_bps).saturating_mul(2));
+        ahead_bytes.saturating_add(bytes) <= cap
+    }
+}
+
 /// Medians over measured peers, recomputed whenever an entry changes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct Medians {
@@ -622,24 +633,10 @@ impl PeerPaths {
         part_bytes: u64,
         now: Instant,
     ) -> Option<Arrival> {
-        self.slice_arrival_with_room(peer, ahead_bytes, part_bytes, part_bytes, now)
-    }
-
-    /// [`Self::arrival_with_room`] of `bytes` of a `part_bytes` part. The cap
-    /// is the same for every form.
-    pub(super) fn slice_arrival_with_room(
-        &self,
-        peer: &NodeId,
-        ahead_bytes: u64,
-        bytes: u64,
-        part_bytes: u64,
-        now: Instant,
-    ) -> Option<Arrival> {
-        let arrival = self.arrival(peer, PathDirection::Pull, ahead_bytes, bytes, now);
-        let cap = part_bytes
-            .saturating_mul(2)
-            .max(transfer_bytes(arrival.rtt, arrival.rate_bps).saturating_mul(2));
-        (ahead_bytes.saturating_add(bytes) <= cap).then_some(arrival)
+        let arrival = self.pull_arrival(peer, ahead_bytes, part_bytes, now);
+        arrival
+            .has_room(ahead_bytes, part_bytes, part_bytes)
+            .then_some(arrival)
     }
 
     /// Filters the proposer's neighbours to those whose seed arrival for

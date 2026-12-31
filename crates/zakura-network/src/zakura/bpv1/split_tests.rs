@@ -18,7 +18,8 @@ use super::{
     fuzz::chain::name_pool,
     peer::PartAuth,
     split::{
-        sample_manifest, HintMode, Manifest, PieceFrame, Pieces, MAX_PIECES, MAX_PIECE_ENTRIES,
+        sample_manifest, HintMode, Manifest, PieceFrame, Pieces, Stored, MAX_PIECES,
+        MAX_PIECE_ENTRIES,
     },
     test_support::{admit_meta, build_large_v6_tx, make_envelope, node_id},
     tree::{TreeUse, VerifiedPart},
@@ -75,7 +76,12 @@ fn pieces_join_in_any_order_at_every_size() {
             for (at, frame) in order.iter().enumerate() {
                 assert!(pieces.wants(frame.piece()).is_some());
                 assert!(manifest.accepts(frame.piece(), &piece(frame)));
-                assert_eq!(pieces.store(frame.piece(), &piece(frame)), at == last);
+                let stored = if at == last {
+                    Stored::Last
+                } else {
+                    Stored::More
+                };
+                assert_eq!(pieces.store(frame.piece(), &piece(frame)), stored);
                 assert!(pieces.wants(frame.piece()).is_none());
             }
             assert_eq!(pieces.join(&coding).unwrap(), compact);
@@ -610,7 +616,6 @@ impl Table {
             BlockInput::HintsVerified {
                 block_id: id(),
                 frame: self.frames[at].clone(),
-                peer_states: vec![],
             },
         );
         self.table.assert_invariants();
@@ -637,6 +642,13 @@ impl Table {
                 );
                 self.table.assert_invariants();
                 outputs.extend(checked.outputs);
+            } else if let BlockOutput::HintsRefused { block_id } = output {
+                let refused = BlockInput::HintsRefused {
+                    block_id,
+                    peer_states: vec![],
+                };
+                outputs.extend(self.table.step(self.now, refused).outputs);
+                outputs.push(output);
             } else {
                 outputs.push(output);
             }
@@ -644,7 +656,7 @@ impl Table {
         outputs
     }
 
-    fn insert(&mut self, part: &VerifiedPart) {
+    pub(super) fn insert(&mut self, part: &VerifiedPart) {
         let (index, from_peer) = (part.index(), node_id(1));
         let bytes = part.payload().len() as u64;
         let _ = self
@@ -717,7 +729,6 @@ fn only_the_current_table_check_can_publish_hints() {
         BlockInput::HintsVerified {
             block_id: id(),
             frame: case.frames[last].clone(),
-            peer_states: vec![],
         },
     );
     let [BlockOutput::ForwardHints { .. }, BlockOutput::CheckHints { work_id, .. }] =
@@ -782,6 +793,41 @@ fn hints_that_do_not_fit_leave_the_block_to_its_parts() {
         Some(BlockPhase::Collecting),
         "the parts still decide"
     );
+}
+
+/// The proposer can commit to a piece of a length that the layout has no place
+/// for. Every honest relay then sends it, so the first copy ends the hints.
+#[test]
+fn a_committed_piece_of_a_wrong_length_ends_the_hints_once() {
+    let (encoded, compact) = body();
+    let honest = Manifest::prepare(&encoded.coding, &compact, 10).unwrap();
+    let frames = honest.frames(id(), &compact);
+    for at in [1, frames.len() - 1] {
+        let bytes = piece(&frames[at]);
+        for wrong in [
+            bytes[..bytes.len() - 1].to_vec(),
+            [&bytes[..], &[0]].concat(),
+        ] {
+            let manifest = honest.clone().commit_to(at, &wrong);
+            assert!(manifest.fits(&encoded.coding) && manifest.accepts(at, &wrong));
+            let mut case = Table::with_mode(HintMode::Forward, manifest, &encoded, &compact);
+            case.frames = frames.clone();
+            case.frames[at] = PieceFrame::new(id(), at as u16, &wrong).unwrap();
+            let before = case.table.retained_bytes();
+            let outputs = case.store(at);
+            assert!(
+                matches!(outputs[..], [BlockOutput::HintsRefused { .. }]),
+                "neither a relay nor a lookup: {outputs:?}"
+            );
+            assert!(case.table.retained_bytes() < before);
+            // The copies of a second peer change nothing.
+            for other in 0..frames.len() {
+                assert!(case.table.wants_hints(&id(), other).is_none());
+                assert!(case.store(other).is_empty());
+            }
+            assert_eq!(case.table.block_phase(&id()), Some(BlockPhase::Collecting));
+        }
+    }
 }
 
 /// Both framings deliver the same block over the machine mesh, whichever

@@ -1,6 +1,6 @@
 //! Slices of source parts: the masks, the joins, and both state machines.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use zakura_chain::{
     block::{self, Height},
@@ -9,11 +9,12 @@ use zakura_chain::{
 use zakura_rt::time::Instant;
 
 use super::{
-    blocks::{PullPeerState, RECONSTRUCTION_DEADLINE},
+    blocks::{PullPeerState, PART_SHARES, RECONSTRUCTION_DEADLINE},
     close::Bpv1CloseRow,
     codec::EncodedBody,
-    compact::{Compact, PoolBody},
+    compact::{Compact, PoolBody, ENTRY, MAX_BYTES},
     compact_tests::prepare,
+    paths::{PathEstimate, PeerPaths},
     peer::{
         PartCheck, PartResult, PeerConfig, PeerInput, PeerOutput, PeerState, PeerStep,
         RecvPartPrefix, RecvWant, ServeDone, ServePartQueued,
@@ -46,6 +47,10 @@ impl Case {
                 UnminedTx::from(build_large_v6_tx(Height(seed + 1), 1, bytes))
             })
             .collect();
+        Self::of(txs)
+    }
+
+    fn of(txs: Vec<UnminedTx>) -> Self {
         let (encoded, compact) = prepare(Profile::W2, &txs);
         let tree = compact.checked_tree(&encoded.coding, &encoded.part_root);
         let tree = Arc::new(tree.expect("the hints commit to the parts"));
@@ -529,6 +534,17 @@ fn node_with_gaps(
     holders: &TxHolders,
     peers: &[PullPeerState],
 ) -> (Table, Vec<(usize, u32)>, Vec<Pull>) {
+    node_that_lacks(case, |at| (4..6).contains(&at), pool_slices, holders, peers)
+}
+
+/// [`node_with_gaps`] for the transactions that `missing` names.
+fn node_that_lacks(
+    case: &Case,
+    missing: impl Fn(usize) -> bool,
+    pool_slices: bool,
+    holders: &TxHolders,
+    peers: &[PullPeerState],
+) -> (Table, Vec<(usize, u32)>, Vec<Pull>) {
     let coding = case.encoded.coding;
     let manifest = Manifest::prepare(&coding, &case.compact, 1_024).unwrap();
     let config = BlockConfig {
@@ -537,7 +553,6 @@ fn node_with_gaps(
         pool_slices,
         ..BlockConfig::for_profile(Profile::W2)
     };
-    let missing = |at| (4..6).contains(&at);
     let local = case.local(|at| (!missing(at)).then(|| case.txs[at].clone()));
     let source = (0..coding.total_parts().unwrap()).filter_map(|index| {
         let (stripe, slot) = coding.split_index(index)?;
@@ -545,7 +560,7 @@ fn node_with_gaps(
     });
     let (gaps, rest): (Vec<_>, Vec<_>) = source.partition(|(_, index)| local.gap(*index).is_some());
     let mut node = Table::with_config(config, manifest, &case.encoded, &case.compact);
-    let outputs: Vec<_> = (0..2).flat_map(|at| node.store(at)).collect();
+    let outputs: Vec<_> = (0..node.pieces()).flat_map(|at| node.store(at)).collect();
     let work_id = outputs.iter().find_map(|output| match output {
         BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
         _ => None,
@@ -747,7 +762,7 @@ fn a_block_that_stops_collecting_drops_the_tree_and_the_pool_body() {
         ..BlockConfig::for_profile(Profile::W2)
     };
     let mut node = Table::with_config(config, manifest, &case.encoded, &case.compact);
-    let outputs: Vec<_> = (0..2).flat_map(|at| node.store(at)).collect();
+    let outputs: Vec<_> = (0..node.pieces()).flat_map(|at| node.store(at)).collect();
     let work_id = outputs.iter().find_map(|output| match output {
         BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
         _ => None,
@@ -844,6 +859,191 @@ fn slices_of_many_parts_fit_a_nearly_full_window() {
         assert!(!closed(&receive(&mut state, want_id, index, &reply, now)));
     }
     assert_eq!(state.window_remaining(), 1);
+}
+
+/// The bytes that each planned part takes, by slot, and whether they are slices.
+fn planned(case: &Case, pulls: &[Pull]) -> BTreeMap<u32, (u64, bool)> {
+    let coding = case.encoded.coding;
+    let mut parts = BTreeMap::new();
+    for (_, stripe, requested, check) in pulls {
+        for slot in requested.iter() {
+            let part = match check {
+                PartCheck::Slices(ask) => {
+                    (ask.bytes(coding.wire_index(*stripe, slot).unwrap()), true)
+                }
+                _ => (u64::from(coding.part_bytes), false),
+            };
+            assert!(parts.insert(slot, part).is_none());
+        }
+    }
+    parts
+}
+
+/// What the node that lacks `missing` pulls once `peer` announces every gap.
+fn announced(
+    case: &Case,
+    missing: impl Fn(usize) -> bool,
+    path: PathEstimate,
+    peer: PullPeerState,
+) -> Vec<Pull> {
+    let peers = vec![peer];
+    let (mut node, gaps, _) = node_that_lacks(case, missing, false, &TxHolders::default(), &peers);
+    let measured = BlockInput::PathsObservedBatch {
+        estimates: vec![(node_id(3), path)],
+    };
+    pulls(&mut node, measured);
+    let announced = BlockInput::PeerAnnounced {
+        peer: node_id(3),
+        block_id: id(),
+        indices: gaps.iter().map(|(_, index)| *index).collect(),
+        peer_states: peers,
+    };
+    pulls(&mut node, announced)
+}
+
+/// The window and the path each bound the bytes of the gap itself. The mean gap
+/// of the stripe neither refuses a small gap nor admits a large one.
+#[test]
+fn each_gap_fits_the_window_and_the_path_by_its_own_bytes() {
+    let case = Case::new();
+    let part = u64::from(case.encoded.coding.part_bytes);
+    // Short transactions leave small gaps beside whole missing parts.
+    let missing = |at: usize| at.is_multiple_of(4) || at % 16 == 3;
+    let path = PathEstimate::default();
+    let all = planned(&case, &announced(&case, missing, path, peers()[0]));
+    let smallest = all.values().map(|(bytes, _)| *bytes).min().unwrap();
+    assert!(all.values().any(|(bytes, _)| *bytes > 4 * smallest));
+
+    let share = part / u64::from(PART_SHARES);
+    let taken = |parts: &BTreeMap<u32, (u64, bool)>| -> u64 {
+        parts
+            .values()
+            .map(|(bytes, _)| bytes.div_ceil(share) * share)
+            .sum()
+    };
+    let one = PullPeerState {
+        window_remaining: 1,
+        ..peers()[0]
+    };
+    let some = planned(&case, &announced(&case, missing, path, one));
+    let left = part - taken(&some);
+    assert!(!some.is_empty() && some.len() < all.len());
+    for (slot, (bytes, _)) in &all {
+        assert!(some.contains_key(slot) || *bytes > left, "slot {slot} fits");
+    }
+
+    // The path has room for the smallest gap alone.
+    let arrival = PeerPaths::new().pull_arrival(&node_id(3), 0, part, Instant::now());
+    let fits = |ahead: &u64| arrival.has_room(*ahead, smallest, part);
+    let (mut low, mut high) = (0, 1u64 << 40);
+    while high - low > 1 {
+        let ahead = (low + high) / 2;
+        if fits(&ahead) {
+            low = ahead;
+        } else {
+            high = ahead;
+        }
+    }
+    let full = PullPeerState {
+        ahead_bytes: low,
+        ..peers()[0]
+    };
+    let last = planned(&case, &announced(&case, missing, path, full));
+    let sizes: Vec<_> = last.values().collect();
+    assert_eq!(sizes, [&(smallest, true)]);
+}
+
+/// A request holds 2 KiB of masks. The parts past that come whole, and the plan
+/// counts them as whole.
+#[test]
+fn parts_past_the_mask_limit_count_as_whole_ones() {
+    let count = 18_000;
+    // Compact blocks of the smaller sizes never name that many transactions.
+    if MAX_BYTES < 2 * count as usize * ENTRY {
+        return;
+    }
+    let txs = (0..count).map(|seed| UnminedTx::from(build_large_v6_tx(Height(seed + 1), 1, 1)));
+    let case = Case::of(txs.collect());
+    let part = u64::from(case.encoded.coding.part_bytes);
+    // The window is the only limit that this path leaves.
+    let path = PathEstimate {
+        min_rtt: Some(Duration::from_millis(100)),
+        rate_in: Some(250_000_000),
+        ..PathEstimate::default()
+    };
+    let window = 40;
+    let peer = PullPeerState {
+        window_remaining: window,
+        ..peers()[0]
+    };
+    let asked = announced(&case, |at| at % 2 == 0, path, peer);
+    let first: Vec<_> = asked.into_iter().filter(|pull| pull.1 == 0).collect();
+    let parts = planned(&case, &first);
+    let slices = parts.values().filter(|(_, slices)| *slices).count();
+    assert!(
+        slices > 0 && slices < parts.len(),
+        "{slices} of {}",
+        parts.len()
+    );
+    let share = part / u64::from(PART_SHARES);
+    let taken: u64 = parts.values().map(|(bytes, _)| bytes.div_ceil(share)).sum();
+    assert!(taken <= u64::from(window * PART_SHARES), "{taken}");
+}
+
+/// A part that comes whole ends the partial replies for it, and one that comes
+/// later is dropped.
+#[test]
+fn a_whole_part_releases_its_fragments() {
+    let case = Case::new();
+    let (mut node, gaps, _) = node_with_gaps(&case, false, &TxHolders::default(), &peers());
+    let asked = pulls(
+        &mut node,
+        BlockInput::PeerAnnounced {
+            peer: node_id(3),
+            block_id: id(),
+            indices: gaps.iter().map(|(_, index)| *index).collect(),
+            peer_states: peers(),
+        },
+    );
+    let coding = case.encoded.coding;
+    let found = asked.iter().find_map(|(_, stripe, requested, check)| {
+        let PartCheck::Slices(ask) = check else {
+            return None;
+        };
+        requested.iter().find_map(|slot| {
+            let mut one = WantBitmap::EMPTY;
+            one.set(slot);
+            let index = coding.wire_index(*stripe, slot)?;
+            let masks = ask.masks(*stripe, &one)?;
+            let reply = case
+                .serve(*stripe, &one, &masks, |tx| tx == 4)
+                .remove(&index)?;
+            match ask.join(index, &reply) {
+                Joined::Gaps(fragment) if fragment.len() > 0 => Some((index, fragment)),
+                _ => None,
+            }
+        })
+    });
+    let (index, fragment) = found.expect("one part holds both transactions");
+    let unjoined = || BlockInput::PartUnjoined {
+        peer: node_id(3),
+        session_gen: 1,
+        block_id: id(),
+        index,
+        fragment: Some(fragment.clone()),
+        peer_states: peers(),
+    };
+    let before = node.table.retained_bytes();
+    pulls(&mut node, unjoined());
+    // Widening usize to u64 is lossless on supported targets.
+    assert_eq!(node.table.retained_bytes(), before + fragment.len() as u64);
+
+    let part = case.encoded.parts.iter().find(|part| part.index() == index);
+    node.insert(part.unwrap());
+    let held = node.table.retained_bytes();
+    assert_eq!(held, before + part.unwrap().payload().len() as u64);
+    pulls(&mut node, unjoined());
+    assert_eq!(node.table.retained_bytes(), held, "a late reply is dropped");
 }
 
 /// A session of an older stream version is asked for whole parts, and never for

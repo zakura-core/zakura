@@ -79,6 +79,11 @@ impl HintSchedule {
             .collect()
     }
 
+    /// Whether [`Self::relayed`] ever picks a start.
+    pub(super) fn orders_relays(&self) -> bool {
+        self.relay_fanout.is_some()
+    }
+
     /// When each of `peers` may get another proposer's pieces from this node:
     /// the nearest healthy ones at once and the others at `later`. Empty if the
     /// block's `Have` pacing decides.

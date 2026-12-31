@@ -19,6 +19,10 @@ pub(in crate::zakura) struct Overlap {
     /// Trace the frames of this many in 256 connections
     /// (`WAVE_BOUNDARY_TRACE`).
     pub(in crate::zakura) traced: u16,
+    /// Also count each block's part frames and requests (`WAVE_REPAIR_TRACE=1`).
+    /// The replay reports them. They cost a lock per part, so a timing run of a
+    /// node leaves them off. It needs `WAVE_BOUNDARY_TRACE`.
+    pub(super) trace_repair: bool,
     /// Data bytes that wait for QUIC per connection, in KiB
     /// (`WAVE_DATA_WRITE_AHEAD_KB`).
     pub(super) write_ahead_kb: Option<usize>,
@@ -72,6 +76,7 @@ pub(in crate::zakura) fn overlap() -> &'static Overlap {
         };
         Overlap {
             traced: number("WAVE_BOUNDARY_TRACE").unwrap_or(0),
+            trace_repair: number("WAVE_REPAIR_TRACE") == Some(1),
             write_ahead_kb: number("WAVE_DATA_WRITE_AHEAD_KB"),
             outbound: number("WAVE_DATA_OUTBOUND"),
             split_entries: number("WAVE_SPLIT_HINTS")

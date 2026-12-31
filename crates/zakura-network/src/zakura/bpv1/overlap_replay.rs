@@ -397,8 +397,8 @@ async fn overlap_replay() {
                 .as_ref()
                 .zip(repair)
                 .map(|(layout, repair)| RepairBytes::count(layout, &repair, mine));
-            if hit == 100 {
-                let repair = repair.as_ref().expect("the replay traces its blocks");
+            // A run without `WAVE_REPAIR_TRACE` times the nodes alone.
+            if let Some(repair) = repair.as_ref().filter(|_| hit == 100) {
                 assert!(repair.is_empty(), "a full hit asked for data: {repair:?}");
             }
             let repair = repair.map_or(String::new(), |repair| repair.json(start));
@@ -492,6 +492,7 @@ async fn pull_slices(seed: u64, pool_slices: bool) {
     let serves = Overlap {
         split_entries: 8,
         traced: 256,
+        trace_repair: true,
         ..Overlap::default()
     };
     let slices = Overlap {
@@ -573,6 +574,7 @@ async fn a_stalled_relay_does_not_stop_delivery() {
             relay_fanout: Some(1),
         },
         traced: 256,
+        trace_repair: true,
         ..Overlap::default()
     };
     let shutdown = CancellationToken::new();
@@ -640,6 +642,7 @@ async fn all_switches_together_deliver_past_stalled_relays() {
             relay_fanout: Some(1),
         },
         traced: 256,
+        trace_repair: true,
         ..Overlap::default()
     };
     let slices = Overlap {

@@ -25,7 +25,7 @@ use super::{
     paths::{DEFAULT_HOLDER_MAX_LOSS_PPM, DEFAULT_MAX_DEGRADED_HOLDER_PPM},
     peer::{PeerConfig, DEFAULT_EARLY_AGE, DEFAULT_EARLY_PEER_BYTES_CAP},
     profile::Profile,
-    wire::{CONTROL_FRAME_CAP, DATA_FRAME_CAP, PART_RULE},
+    wire::{max_payload, CONTROL_FRAME_CAP, DATA_FRAME_CAP, PART_RULE, SPLIT_CONTROL_FRAME_CAP},
 };
 
 // The W2 profile's largest `Part` frame payload is the wire rule's bound.
@@ -57,9 +57,12 @@ pub const PATH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bytes one session holds for the transport outside its output gates: one
 /// encoded frame per stream, waiting for its grant. Each stream has one
 /// writer that encodes a frame only after the previous one entered the
-/// transport's queue. The node envelope counts them for each connection.
+/// transport's queue. The node envelope counts them for each connection, before
+/// the connection agrees on a version, so the larger control frame counts.
 // Widening `u32` to `u64` is lossless.
-pub const BPV1_SESSION_HELD_OUTPUT_BYTES: u64 = CONTROL_FRAME_CAP as u64 + DATA_FRAME_CAP as u64;
+pub const BPV1_SESSION_HELD_OUTPUT_BYTES: u64 =
+    max_payload(CONTROL_FRAME_CAP as usize, SPLIT_CONTROL_FRAME_CAP as usize) as u64
+        + DATA_FRAME_CAP as u64;
 
 /// Main's block advertisement pacing, which unflagged `Have`s follow
 /// (decision-26). Its values come from the network `Config`'s

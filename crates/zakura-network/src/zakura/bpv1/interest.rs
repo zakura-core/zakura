@@ -99,8 +99,16 @@ pub(super) struct Subscribers {
 }
 
 impl Subscribers {
-    /// Whether `session` now waits for the part. A full table first drops what
-    /// expired.
+    /// Drops what expired if the table can't take `count` more parts of
+    /// `session`.
+    pub(super) fn make_room(&mut self, now: Instant, session: &Session, count: usize) {
+        if !self.has_room(session, count) {
+            self.retain(|_, subscriber| subscriber.until > now);
+        }
+    }
+
+    /// Whether `session` now waits for the part. [`Self::make_room`] goes
+    /// first, once per request.
     pub(super) fn add(
         &mut self,
         now: Instant,
@@ -108,11 +116,8 @@ impl Subscribers {
         block_id: &block::Hash,
         index: u32,
     ) -> bool {
-        if !self.has_room(&session) {
-            self.retain(|_, subscriber| subscriber.until > now);
-            if !self.has_room(&session) {
-                return false;
-            }
+        if !self.has_room(&session, 1) {
+            return false;
         }
         let waiting = self.parts.entry((block_id.0, index)).or_default();
         if waiting.iter().all(|other| other.session != session) {
@@ -125,9 +130,10 @@ impl Subscribers {
         true
     }
 
-    fn has_room(&self, session: &Session) -> bool {
-        self.held.get(session).copied().unwrap_or(0) < MAX_SESSION_SUBSCRIPTIONS
-            && self.held.values().sum::<usize>() < MAX_SUBSCRIPTIONS
+    fn has_room(&self, session: &Session, count: usize) -> bool {
+        let own = self.held.get(session).copied().unwrap_or(0);
+        own + count <= MAX_SESSION_SUBSCRIPTIONS
+            && self.held.values().sum::<usize>() + count <= MAX_SUBSCRIPTIONS
     }
 
     /// The peers that wait for the part, which this node now holds. Each is

@@ -348,6 +348,7 @@ impl DriverLane {
             | BlockInput::UnknownParentChecked { .. }
             | BlockInput::CommitmentChecked { .. }
             | BlockInput::HintsVerified { .. }
+            | BlockInput::HintsRefused { .. }
             | BlockInput::HintsChecked { .. }
             | BlockInput::HintsLookedUp { .. }
             | BlockInput::PoolBodyFound { .. }
@@ -513,6 +514,8 @@ struct SharedNode {
     table_metrics: TableMetrics,
     /// Each recent block's stages, while this node traces boundaries.
     stages: Option<Mutex<BlockStages>>,
+    /// Whether `stages` also counts each block's part frames and requests.
+    trace_repair: bool,
 }
 
 impl fmt::Debug for SharedNode {
@@ -663,12 +666,11 @@ impl SharedNode {
             }) => (block_id, Stage::Subscribed),
             _ => return,
         };
-        if let Some(stages) = &self.stages {
+        self.reached(*block_id, stage, None);
+        if let Some(stages) = self.stages.as_ref().filter(|_| self.trace_repair) {
             let frame = encode_frame(msg);
             let bytes = frame.map_or(0, |frame| FRAME_HEADER_BYTES + frame.payload.len());
-            let mut stages = lock(stages);
-            stages.reached(*block_id, stage, None, Instant::now());
-            stages.requested(*block_id, bytes, Instant::now());
+            lock(stages).requested(*block_id, bytes, Instant::now());
         }
     }
 
@@ -911,6 +913,12 @@ impl SharedNode {
         let Some((block_id, bytes)) = broadcast.hints() else {
             return;
         };
+        let Some(proposer) = self.lock_table().proposer_of(&block_id) else {
+            return;
+        };
+        if proposer != self.local_node && !self.hint_schedule.orders_relays() {
+            return;
+        }
         let loads: Vec<_> = {
             let sessions = self.lock_sessions();
             let readers = sessions.iter().filter(|(_, session)| session.split);
@@ -919,9 +927,6 @@ impl SharedNode {
                 .collect()
         };
         let table = self.lock_table();
-        let Some(proposer) = table.proposer_of(&block_id) else {
-            return;
-        };
         let peers = loads
             .into_iter()
             .filter(|(peer, _)| *peer != proposer)
@@ -1535,6 +1540,10 @@ impl SharedNode {
                     });
                 }));
             }
+            BlockOutput::HintsRefused { block_id } => self.drive(BlockInput::HintsRefused {
+                block_id,
+                peer_states: self.collect_peer_states(),
+            }),
             BlockOutput::LookupHints {
                 block_id,
                 coding,
@@ -2001,7 +2010,8 @@ impl Bpv1Handle {
     /// One block's repair traffic at this node, if it traces blocks.
     #[cfg(all(test, not(zakura_sim)))]
     pub(super) fn block_repair(&self, block_id: &block::Hash) -> Option<super::boundary::Repair> {
-        lock(self.node.stages.as_ref()?).repair(block_id)
+        let stages = self.node.stages.as_ref().filter(|_| self.node.trace_repair);
+        lock(stages?).repair(block_id)
     }
 
     /// The announcement of a block in the table, with its hints.
@@ -2728,6 +2738,7 @@ impl Bpv1Service {
             streams: Mutex::new(HashMap::new()),
             table_metrics: TableMetrics::new(),
             stages: (overlap.traced > 0).then(Default::default),
+            trace_repair: overlap.trace_repair,
         });
 
         let driver_node = Arc::clone(&node);
@@ -3837,11 +3848,7 @@ impl Session {
                     }
                     // `MAX_PIECES` bounds an index that the manifest accepted.
                     if let Some(frame) = PieceFrame::new(block_id, piece as u16, &bytes) {
-                        node.drive(BlockInput::HintsVerified {
-                            block_id,
-                            frame,
-                            peer_states: node.collect_peer_states(),
-                        });
+                        node.drive(BlockInput::HintsVerified { block_id, frame });
                     }
                 }
             }
@@ -4941,7 +4948,7 @@ async fn run_peer_routine(
                         Ok(PeerInput::RecvPartPrefix(part)) => {
                             tracing::debug!(target: "bpv1_stage", block_id = %part.block_id,
                                 peer = ?peer_node, index = part.index, session_gen, "part_frame_read");
-                            if let Some(stages) = &node.stages {
+                            if let Some(stages) = node.stages.as_ref().filter(|_| node.trace_repair) {
                                 lock(stages).part_arrived(&part, Instant::now());
                             }
                             PeerInput::RecvPartPrefix(part)

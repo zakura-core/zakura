@@ -1239,8 +1239,8 @@ pub const INTEREST_RULE: MessageRule = MessageRule {
     },
 };
 
-/// The larger of two payload caps.
-const fn max_payload(a: usize, b: usize) -> usize {
+/// The larger of two payload or frame caps.
+pub(super) const fn max_payload(a: usize, b: usize) -> usize {
     if a > b {
         a
     } else {

@@ -1318,6 +1318,10 @@ impl MachineMesh {
                 tree: compact.checked_tree(&coding, &part_root).map(Arc::new),
                 peer_states: self.peer_states_for(node),
             },
+            BlockOutput::HintsRefused { block_id } => BlockInput::HintsRefused {
+                block_id,
+                peer_states: self.peer_states_for(node),
+            },
             BlockOutput::LookupHints {
                 block_id,
                 coding,
@@ -1441,7 +1445,6 @@ impl MachineMesh {
                     block_id,
                     // `MAX_PIECES` bounds an index that the manifest accepted.
                     frame: PieceFrame::new(block_id, piece as u16, &bytes).unwrap(),
-                    peer_states: self.peer_states_for(node),
                 };
                 self.step_table(node, input);
             }

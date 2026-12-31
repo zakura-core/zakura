@@ -210,9 +210,12 @@ fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
         .expect("enabled envelope");
 
     // Each stream's writer holds one encoded frame outside its output gate.
+    // The node funds it before a peer picks one of the versions.
+    let held = [&super::wire::BPV1_STREAMS, &super::wire::BPV1_SPLIT_STREAMS]
+        .map(|streams| streams.iter().map(|s| u64::from(s.frame_cap)).sum::<u64>());
     assert_eq!(
-        super::config::BPV1_SESSION_HELD_OUTPUT_BYTES,
-        u64::from(super::wire::CONTROL_FRAME_CAP) + u64::from(super::wire::DATA_FRAME_CAP),
+        Some(&super::config::BPV1_SESSION_HELD_OUTPUT_BYTES),
+        held.iter().max(),
     );
     let expected_delta = u128::from(limits_enabled.total_connections() as u64)
         * u128::from(super::config::BPV1_SESSION_HELD_OUTPUT_BYTES);

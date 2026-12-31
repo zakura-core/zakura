@@ -292,6 +292,13 @@ pub struct LocalBody {
     _lease: Option<Arc<PoolLease>>,
 }
 
+impl Gap {
+    /// The bytes that its mask takes in a request.
+    pub(super) fn mask_bytes(&self) -> usize {
+        self.mask.len()
+    }
+}
+
 impl std::fmt::Debug for LocalBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalBody")

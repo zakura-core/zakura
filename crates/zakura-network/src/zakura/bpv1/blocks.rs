@@ -39,8 +39,8 @@ use super::{
     profile::{
         Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
     },
-    slices::{Fragment, Layout, LocalBody, SliceAsk, SliceUse, SLICE_OVERHEAD},
-    split::{HintMode, HintRun, PieceFrame},
+    slices::{Fragment, Layout, LocalBody, SliceAsk, SliceUse, MAX_MASK_BYTES, SLICE_OVERHEAD},
+    split::{HintMode, HintRun, PieceFrame, Stored},
     tree::{encoding_id, PartTree, TreeUse, VerifiedPart},
     unknown_parent::UnknownParentVerdict,
     wire::{Bpv1Message, WantBitmap, PROPAGATION_DEPTH},
@@ -707,6 +707,11 @@ pub enum BlockInput {
         block_id: block::Hash,
         /// The piece, in the frame that relays it.
         frame: PieceFrame,
+    },
+    /// Answers [`BlockOutput::HintsRefused`].
+    HintsRefused {
+        /// Block hash.
+        block_id: block::Hash,
         /// Live pull capacity, for stripes that waited for the hints.
         peer_states: Vec<PullPeerState>,
     },
@@ -1039,6 +1044,12 @@ pub enum BlockOutput {
         part_root: [u8; 32],
         /// Joined metadata awaiting authentication.
         compact: super::compact::Compact,
+    },
+    /// The committed pieces do not describe the block. Plan its parts without
+    /// them, in [`BlockInput::HintsRefused`].
+    HintsRefused {
+        /// Block hash.
+        block_id: block::Hash,
     },
     /// Send the metadata pieces of `block_id` to every peer that lacks them.
     HintsReady {
@@ -1476,7 +1487,15 @@ impl NearbyRescue {
                     st.waits_for_room.insert(peer);
                     continue;
                 };
-                let rank = SupplierRank::new(paths, bytes, &arrival, ahead, &peer, self.seed);
+                let rank = SupplierRank::new(
+                    paths,
+                    bytes,
+                    &arrival,
+                    ahead,
+                    &peer,
+                    self.seed,
+                    Duration::ZERO,
+                );
                 let key = (rank, slot < coding.k, slot);
                 if best.is_none_or(|(old, _, _)| key < old) {
                     best = Some((key, peer, arrival));
@@ -1611,7 +1630,15 @@ impl NearbyRescue {
                     room_waiters.push(peer);
                     continue;
                 };
-                let rank = SupplierRank::new(paths, part_bytes, &arrival, ahead, &peer, self.seed);
+                let rank = SupplierRank::new(
+                    paths,
+                    part_bytes,
+                    &arrival,
+                    ahead,
+                    &peer,
+                    self.seed,
+                    Duration::ZERO,
+                );
                 if best.is_none_or(|(_, b_rank, _)| rank < b_rank) {
                     best = Some((arrival, rank, peer));
                 }
@@ -1935,9 +1962,10 @@ fn is_distant(paths: &PeerPaths, peer: &NodeId) -> bool {
 /// Arrival estimates within this interval of each other tie.
 const TIE_BUCKET: Duration = Duration::from_millis(2);
 
-/// How a pull planner ranks one supplier for one slot: arrival
-/// in `TIE_BUCKET` steps, healthy before degraded, less owed first, then
-/// this node's random order for the block. Lexicographic `NodeId` order
+/// How a pull planner ranks one supplier for one slot: arrival in
+/// `TIE_BUCKET` steps, healthy before degraded, less owed first, then
+/// this node's random order for the block. The arrival of parity has the
+/// `decode` time on top. Lexicographic `NodeId` order
 /// would send every nearby receiver to the same supplier.
 #[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct SupplierRank {
@@ -1955,17 +1983,35 @@ impl SupplierRank {
         ahead: u64,
         peer: &NodeId,
         seed: u64,
+        decode: Duration,
     ) -> Self {
+        let network = paths.ranked_duration(peer, arrival, ahead.saturating_add(part_bytes));
         Self {
-            bucket: paths
-                .ranked_duration(peer, arrival, ahead.saturating_add(part_bytes))
-                .as_nanos()
-                / TIE_BUCKET.as_nanos(),
+            bucket: (network + decode).as_nanos() / TIE_BUCKET.as_nanos(),
             degraded: paths.is_degraded(peer),
             ahead,
             tiebreak: peer_tiebreak(seed, peer),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn parity_ranks_by_when_the_stripe_can_use_it() {
+    let now = Instant::now();
+    let paths = PeerPaths::new();
+    let peer = NodeId::from_bytes(&[1; 32]);
+    let decode = Duration::from_micros(4_200);
+    // The ranks of a source, and of parity whose bytes come `lead` earlier.
+    let bucket = |lead: u64, decode| {
+        let mut arrival = paths.pull_arrival(&peer, 0, 65_536, now);
+        arrival.rtt = Duration::from_millis(40 - lead);
+        SupplierRank::new(&paths, 65_536, &arrival, 0, &peer, 0, decode).bucket
+    };
+    let source = bucket(0, Duration::ZERO);
+    assert!(bucket(2, Duration::ZERO) < source);
+    assert!(bucket(2, decode) > source, "the source wins");
+    assert!(bucket(8, decode) < source, "parity wins");
 }
 
 /// Picks a block's `Have` initial group (decision-26). With the nearby
@@ -3574,12 +3620,14 @@ impl BlockTable {
                 let own = self.handle_part_unjoined(session, block_id, index, fragment);
                 self.plan_freed(now, peer, own.as_slice(), &peer_states, step);
             }
-            BlockInput::HintsVerified {
+            BlockInput::HintsVerified { block_id, frame } => {
+                self.handle_hints_verified(block_id, frame, step);
+            }
+            BlockInput::HintsRefused {
                 block_id,
-                frame,
                 peer_states,
             } => {
-                self.handle_hints_verified(now, block_id, frame, &peer_states, step);
+                self.finish_hints(now, block_id, &peer_states, step);
             }
             BlockInput::HintsChecked {
                 block_id,
@@ -5079,6 +5127,8 @@ impl BlockTable {
                     // parts for the rest.
                     let copies = |slot: &u32| block.demanded.get(&index(*slot)).copied();
                     order.sort_by_key(|slot| copies(slot).unwrap_or(0));
+                } else {
+                    self.subscribers.make_room(now, &session, order.len());
                 }
                 for slot in order {
                     let stored = block.stripes[stripe as usize].held[slot as usize].is_some();
@@ -5337,6 +5387,13 @@ impl BlockTable {
         metrics::counter!("zakura.p2p.bpv1.slices.unjoined",
             "gaps" => if fragment.is_some() { "true" } else { "false" })
         .increment(1);
+        if st.claims.get(&slot) == Some(&session) {
+            st.claims.remove(&slot);
+        }
+        // Another copy of the part came first.
+        if st.held[slot as usize].is_some() {
+            return Some((block_id, stripe));
+        }
         let held = block.fragments.entry(index).or_default();
         match fragment {
             Some(fragment) if held.iter().all(|held| held.disjoint(&fragment)) => {
@@ -5357,9 +5414,6 @@ impl BlockTable {
                 st.whole.insert(slot);
                 block.fragments.remove(&index);
             }
-        }
-        if st.claims.get(&slot) == Some(&session) {
-            st.claims.remove(&slot);
         }
         Some((block_id, stripe))
     }
@@ -5802,6 +5856,12 @@ impl BlockTable {
             .filter(|&&slot| slot < coding.k && !st.whole.contains(&slot))
             .filter_map(|&slot| slice_bytes(slot).map(|bytes| (slot, bytes)))
             .collect();
+        let mask_bytes = |slot: u32| {
+            let gap = local.as_ref()?.0.gap(coding.wire_index(stripe, slot)?)?;
+            Some(gap.mask_bytes())
+        };
+        // One request per supplier carries the masks of all its slices.
+        let mut masks: HashMap<NodeId, usize> = HashMap::new();
         // Widening usize to u64 is lossless on supported targets.
         let slice_mean = sliced.values().sum::<u64>() / (sliced.len() as u64).max(1);
         // Parity can stand in for a source, once the stripe decodes.
@@ -5831,8 +5891,16 @@ impl BlockTable {
             // Find the best `(slot, peer)` pair across all open slots:
             // earliest arrival bucket, then source before parity
             // (`decision-10`), then supplier rank, then slot.
-            /// The key, the arrival, the slot, its supplier and its bytes.
-            type Pull = ((u128, bool, SupplierRank, u32), Arrival, u32, NodeId, u64);
+            /// The key, the time until the stripe can use the part, the slot,
+            /// its supplier, its bytes, and whether they are slices.
+            type Pull = (
+                (u128, bool, SupplierRank, u32),
+                Duration,
+                u32,
+                NodeId,
+                u64,
+                bool,
+            );
             let mut best: Option<Pull> = None;
             // The best pair whose supplier has less than half of the pulls.
             let mut other: Option<Pull> = None;
@@ -5867,75 +5935,96 @@ impl BlockTable {
                     .filter(unasked)
                     .filter(|peer| !named || likely(peer));
                 for &peer in holders.chain(from_pools) {
-                    // An older session gets the part whole.
+                    // An older session gets the part whole. So does one whose
+                    // request has no room for another mask.
                     let split = room.get(&peer).is_some_and(|room| room.3);
-                    let bytes = sliced.get(&slot).filter(|_| split);
-                    // One estimate serves all slices of the stripe.
+                    let asked = masks.get(&peer).copied().unwrap_or(0);
+                    let mask_fits =
+                        || mask_bytes(slot).is_some_and(|mask| asked + mask <= MAX_MASK_BYTES);
+                    let bytes = sliced.get(&slot).filter(|_| split && mask_fits());
                     let slices = bytes.is_some();
+                    // A pool has no whole part to send.
+                    if !held && !slices {
+                        continue;
+                    }
+                    // One estimate serves all slices of the stripe.
                     let bytes = bytes.copied().unwrap_or(part_bytes);
-                    let decode = slot >= coding.k && !sliced.is_empty();
-                    let form = (peer, slices, decode);
+                    let decodes = slot >= coding.k && !sliced.is_empty();
+                    let decode = if decodes {
+                        decode_time(&coding)
+                    } else {
+                        Duration::ZERO
+                    };
+                    let form = (peer, slices, decodes);
                     let Some((arrival, rank)) = *ranks.entry(form).or_insert_with(|| {
                         let bytes = if slices { slice_mean } else { part_bytes };
-                        let &(ahead, window, session, _) = room.get(&peer)?;
-                        if window < shares(bytes, part_bytes)
-                            || block.retired_sessions.contains(&(peer, session))
-                        {
+                        let &(ahead, _, session, _) = room.get(&peer)?;
+                        if block.retired_sessions.contains(&(peer, session)) {
                             return None;
                         }
-                        let mut arrival = self
-                            .paths
-                            .slice_arrival_with_room(&peer, ahead, bytes, part_bytes, now)?;
-                        if decode {
-                            arrival.at += decode_time(&coding);
-                        }
-                        let rank =
-                            SupplierRank::new(&self.paths, bytes, &arrival, ahead, &peer, seed);
+                        let arrival = self.paths.pull_arrival(&peer, ahead, bytes, now);
+                        let rank = SupplierRank::new(
+                            &self.paths,
+                            bytes,
+                            &arrival,
+                            ahead,
+                            &peer,
+                            seed,
+                            decode,
+                        );
                         Some((arrival, rank))
                     }) else {
                         continue;
                     };
-                    // The estimate used the mean. The gap itself must fit too.
-                    let fits = |room: &(_, u32, _, _)| room.1 >= shares(bytes, part_bytes);
+                    // The estimate used the mean, but the gap itself must fit
+                    // both the window and the path.
+                    let fits = |&(ahead, window, _, _): &(u64, u32, _, _)| {
+                        window >= shares(bytes, part_bytes)
+                            && arrival.has_room(ahead, bytes, part_bytes)
+                    };
                     if !room.get(&peer).is_some_and(fits) {
                         continue;
                     }
+                    let usable = arrival.at.saturating_duration_since(now) + decode;
                     let key = (rank.bucket, slot >= coding.k, rank, slot);
                     if best.as_ref().is_none_or(|(b_key, ..)| key < *b_key) {
-                        best = Some((key, arrival, slot, peer, bytes));
+                        best = Some((key, usable, slot, peer, bytes, slices));
                     }
                     if self.config.two_suppliers
                         && other.as_ref().is_none_or(|(b_key, ..)| key < *b_key)
                         && st.claimed_from(&peer) < share
                     {
-                        other = Some((key, arrival, slot, peer, bytes));
+                        other = Some((key, usable, slot, peer, bytes, slices));
                     }
                 }
             }
             // It takes this pull unless its part would come late.
             if let (Some((_, first, ..)), Some((_, second, ..))) = (&best, &other) {
-                let time = |arrival: &Arrival| arrival.at.saturating_duration_since(now);
-                if time(second) <= time(first).saturating_mul(SLOW_X) {
+                if *second <= first.saturating_mul(SLOW_X) {
                     best = other;
                 }
             }
 
-            let Some((_, arrival, slot, peer, bytes)) = best else {
+            let Some((_, _, slot, peer, bytes, slices)) = best else {
                 break;
             };
 
             slots.retain(|&open| open != slot);
             ranks.retain(|&(other, ..), _| other != peer);
-            let Some((ahead, window, session_gen, split)) = room.get_mut(&peer) else {
+            let Some((ahead, window, session_gen, _)) = room.get_mut(&peer) else {
                 break;
             };
+            // The deadline is the network's alone, for this gap's own bytes.
+            let arrival = self.paths.pull_arrival(&peer, *ahead, bytes, now);
             *ahead = ahead.saturating_add(bytes);
             *window = window.saturating_sub(shares(bytes, part_bytes));
-            let (session_gen, split) = (*session_gen, *split);
-            match sliced.get(&slot).filter(|_| split) {
-                Some(&bytes) => st.sliced.insert(slot, bytes),
-                None => st.sliced.remove(&slot),
-            };
+            let session_gen = *session_gen;
+            if slices {
+                *masks.entry(peer).or_default() += mask_bytes(slot).unwrap_or(0);
+                st.sliced.insert(slot, bytes);
+            } else {
+                st.sliced.remove(&slot);
+            }
             // A supplier that neither announced the part nor finished the block
             // answers from its pool.
             let announcers = &st.announcers[slot as usize];
@@ -6120,10 +6209,8 @@ impl BlockTable {
     /// and the relay of every piece.
     fn handle_hints_verified(
         &mut self,
-        now: Instant,
         block_id: block::Hash,
         frame: PieceFrame,
-        peer_states: &[PullPeerState],
         step: &mut BlockStep,
     ) {
         let mode = self.config.hint_mode;
@@ -6138,7 +6225,14 @@ impl BlockTable {
         if pieces.wants(frame.piece()).is_none() {
             return;
         }
-        let complete = pieces.store(frame.piece(), frame.body());
+        let stored = pieces.store(frame.piece(), frame.body());
+        if stored == Stored::Misfit {
+            // The proposer committed to it, so no peer has a better copy.
+            block.pieces = None;
+            step.outputs.push(BlockOutput::HintsRefused { block_id });
+            return;
+        }
+        let complete = stored == Stored::Last;
         if !complete && collecting && mode >= HintMode::Lookup {
             if let Some(run) = pieces.hints(frame.piece(), frame.body()) {
                 step.outputs.push(BlockOutput::LookupHints {
@@ -6166,7 +6260,7 @@ impl BlockTable {
                 compact,
             });
         } else {
-            self.finish_hints(now, block_id, peer_states, step);
+            step.outputs.push(BlockOutput::HintsRefused { block_id });
         }
     }
 
@@ -6430,6 +6524,7 @@ impl BlockTable {
             let ordinal = stripe as usize * coding.k as usize + slot as usize;
             step.stream_source = Some((block_id, ordinal, source.payload_arc()));
         }
+        block.fragments.remove(&index);
         for peer in self.subscribers.take(now, &block_id, index) {
             step.outputs.push(BlockOutput::ForwardPart {
                 peer,
@@ -6528,6 +6623,12 @@ impl BlockTable {
         }
         st.claims.clear();
         st.incoming.clear();
+        // The stripe needs no more parts, so the replies and the standing
+        // requests for its open gaps end here.
+        block
+            .fragments
+            .retain(|&index, _| index / coding.n != stripe);
+        cancel_asks(&mut block.asks, block_id, stripe, 0..coding.n, step);
         // After StripeDone we discard even on-time copies before
         // charging them. Only deadlines already due can count.
         st.rescued
@@ -6627,6 +6728,7 @@ impl BlockTable {
                         let bytes = (part.payload().len() + 32 * part.siblings().len()) as u64;
                         if let Some((s, slot)) = coding.split_index(index) {
                             if s == stripe && st.store(slot, coding.k, part) {
+                                block.fragments.remove(&index);
                                 regenerated = regenerated.saturating_add(bytes);
                                 for peer in self.subscribers.take(now, &block_id, index) {
                                     step.outputs.push(BlockOutput::ForwardPart {
@@ -6817,19 +6919,43 @@ impl BlockTable {
 /// any known trailing padding slots.
 /// Ends the subscription to one slot, if a peer still has it.
 fn cancel_ask(asks: &mut Asks, block_id: block::Hash, at: (u32, u32), step: &mut BlockStep) {
-    let Some(session) = asks.cancel(at) else {
-        return;
-    };
-    let mut slots = WantBitmap::EMPTY;
-    slots.set(at.1);
-    step.outputs.push(BlockOutput::Interest {
-        session,
-        interest: Interest {
-            block_id,
-            stripe: at.0,
-            op: InterestOp::Cancel(slots),
-        },
-    });
+    cancel_asks(asks, block_id, at.0, [at.1], step);
+}
+
+/// Ends this node's standing requests for `slots`, with one message per peer.
+fn cancel_asks(
+    asks: &mut Asks,
+    block_id: block::Hash,
+    stripe: u32,
+    slots: impl IntoIterator<Item = u32>,
+    step: &mut BlockStep,
+) {
+    let mut ended: Vec<((NodeId, u64), WantBitmap)> = Vec::new();
+    for slot in slots {
+        let Some(session) = asks.cancel((stripe, slot)) else {
+            continue;
+        };
+        match ended.iter_mut().find(|(other, _)| *other == session) {
+            Some((_, slots)) => {
+                slots.set(slot);
+            }
+            None => {
+                let mut slots = WantBitmap::EMPTY;
+                slots.set(slot);
+                ended.push((session, slots));
+            }
+        }
+    }
+    for (session, slots) in ended {
+        step.outputs.push(BlockOutput::Interest {
+            session,
+            interest: Interest {
+                block_id,
+                stripe,
+                op: InterestOp::Cancel(slots),
+            },
+        });
+    }
 }
 
 fn collect_stripe_sources(st: &StripeState, coding: Coding) -> Option<Vec<Arc<[u8]>>> {

@@ -286,6 +286,32 @@ fn a_subscriber_gets_a_part_once_when_it_is_verified() {
     assert!(matches!(answer[..], [(_, InterestOp::Reply { held, .. })] if held.contains(slot)));
 }
 
+/// Parity can complete a stripe whose gaps still wait for a peer.
+#[test]
+fn a_complete_stripe_ends_its_standing_requests() {
+    let ids = [PROPOSER, 3];
+    let (mut node, _) = Node::with_gap(&ids);
+    let gap = slots(&node.gap);
+    node.hear(3, pending(gap), &ids);
+    let coding = node.encoded.coding;
+    let others: Vec<_> = (0..coding.n)
+        .filter(|slot| !gap.contains(*slot))
+        .filter(|slot| node.encoded.parts.iter().any(|part| part.index() == *slot))
+        .collect();
+    let mut ended = Vec::new();
+    for slot in others {
+        let outputs = node.insert(slot, PROPOSER);
+        ended.extend(said(&outputs));
+        let done = |output: &BlockOutput| matches!(output, BlockOutput::NotifyStripeDone { .. });
+        if outputs.iter().any(done) {
+            break;
+        }
+        assert!(ended.is_empty(), "the stripe still needs its gaps");
+    }
+    let cancel = InterestOp::Cancel(gap);
+    assert_eq!(ended, [(node_id(3), cancel)], "one message ends them all");
+}
+
 #[test]
 fn the_proposer_sends_each_demanded_part_to_two_nodes() {
     let mut node = Node::proposer();
@@ -316,7 +342,10 @@ fn subscriptions_are_bounded_and_expire() {
     let session = |id| (node_id(id), 1);
     let taken = |table: &mut Subscribers, now, id: u8| {
         (0..1_000)
-            .filter(|&index| table.add(now, session(id), &super::split_tests::id(), index))
+            .filter(|&index| {
+                table.make_room(now, &session(id), 1);
+                table.add(now, session(id), &super::split_tests::id(), index)
+            })
             .count()
     };
     let per_session = taken(&mut table, now, 1);

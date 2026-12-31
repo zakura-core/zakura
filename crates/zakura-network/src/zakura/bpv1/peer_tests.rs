@@ -139,7 +139,7 @@ pub(super) fn pull(block_id: block::Hash, stripe: u32, slots: &[u32], now: Insta
             rtt: Duration::from_millis(20),
             rate_bps: 1_000_000,
         },
-        tree: None,
+        check: PartCheck::Proof,
     })
 }
 
@@ -156,6 +156,7 @@ pub(super) fn recv_want(
         stripe,
         requested: bitmap(slots),
         form: PartForm::Proven,
+        masks: Vec::new(),
     })
 }
 

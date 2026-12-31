@@ -1,0 +1,580 @@
+//! Slices of source parts: the masks, the joins, and both state machines.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use zakura_chain::{block::Height, transaction::UnminedTx};
+use zakura_rt::time::Instant;
+
+use super::{
+    blocks::PullPeerState,
+    close::Bpv1CloseRow,
+    codec::EncodedBody,
+    compact::{Compact, PoolBody},
+    compact_tests::prepare,
+    peer::{
+        PartCheck, PartResult, PeerConfig, PeerInput, PeerOutput, PeerState, PeerStep,
+        RecvPartPrefix, RecvWant, ServeDone, ServePartQueued,
+    },
+    peer_tests::{admitted, pull},
+    slices::{Joined, Layout, LocalBody, SliceAsk, SliceUse},
+    split::Manifest,
+    split_tests::{id, Table},
+    test_support::{build_large_v6_tx, node_id},
+    tree::{PartTree, TreeUse},
+    wire::{Bpv1Message, PartForm, WantBitmap, WantEndReason, BPV1_DATA_KIND},
+    *,
+};
+
+/// A body whose transactions share parts and also cross parts and stripes.
+struct Case {
+    txs: Vec<UnminedTx>,
+    encoded: EncodedBody,
+    compact: Compact,
+    tree: Arc<PartTree>,
+}
+
+impl Case {
+    fn new() -> Self {
+        // Some transactions are shorter than a part and some span several.
+        let txs: Vec<_> = (0..40)
+            .map(|seed: u32| {
+                let bytes = [300, 20_000, 1_100, 90_000][seed as usize % 4];
+                UnminedTx::from(build_large_v6_tx(Height(seed + 1), 1, bytes))
+            })
+            .collect();
+        let (encoded, compact) = prepare(Profile::W2, &txs);
+        let tree = compact.checked_tree(&encoded.coding, &encoded.part_root);
+        let tree = Arc::new(tree.expect("the hints commit to the parts"));
+        Self {
+            txs,
+            encoded,
+            compact,
+            tree,
+        }
+    }
+
+    /// The local body of a node that holds what `find` returns.
+    fn local(&self, find: impl Fn(usize) -> Option<UnminedTx>) -> Arc<LocalBody> {
+        let coding = &self.encoded.coding;
+        // A part without a gap has an empty mask and drops out.
+        let count = coding.body_bytes.div_ceil(u64::from(coding.part_bytes));
+        let parts: Vec<_> = (0..count as usize).collect();
+        let found = (0..self.txs.len()).map(find).collect();
+        Arc::new(LocalBody::new(coding, &self.compact, found, &parts, None).unwrap())
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::new(&self.encoded.coding, &self.compact).unwrap()
+    }
+
+    /// What a holder of the part sends for `masks` of the slots in `asked`, for
+    /// the transactions that `has` allows.
+    fn serve(
+        &self,
+        stripe: u32,
+        asked: &WantBitmap,
+        masks: &[u8],
+        has: impl Fn(usize) -> bool,
+    ) -> BTreeMap<u32, Vec<u8>> {
+        let layout = self.layout();
+        let masks = layout.masks(stripe, asked, masks).expect("honest masks");
+        let reply = |(slot, mask): (u32, &[u8])| {
+            let index = self.encoded.coding.wire_index(stripe, slot)?;
+            let part = self
+                .encoded
+                .parts
+                .iter()
+                .find(|part| part.index() == index)?;
+            let reply = layout.reply(index, mask, |tx, cut, out| {
+                has(tx) && {
+                    out.extend_from_slice(&part.wire_payload()[cut]);
+                    true
+                }
+            })?;
+            Some((index, reply))
+        };
+        masks.into_iter().filter_map(reply).collect()
+    }
+
+    /// The source slots of `stripe` that `local` has gaps in.
+    fn gaps(&self, local: &LocalBody, stripe: u32) -> WantBitmap {
+        let mut slots = WantBitmap::EMPTY;
+        for slot in 0..self.encoded.coding.k {
+            let index = self.encoded.coding.wire_index(stripe, slot);
+            if index.is_some_and(|index| local.gap(index).is_some()) {
+                slots.set(slot);
+            }
+        }
+        slots
+    }
+}
+
+/// Every set of misses joins back to the same parts, however the transactions
+/// lie across parts and stripes.
+#[test]
+fn slices_and_the_pool_make_the_same_parts() {
+    let case = Case::new();
+    let misses: [&dyn Fn(usize) -> bool; 4] = [
+        &|at| at % 10 == 3,
+        &|at| (8..14).contains(&at),
+        &|at| at % 2 == 0,
+        &|_| true,
+    ];
+    for missing in misses {
+        let local = case.local(|at| (!missing(at)).then(|| case.txs[at].clone()));
+        let ask = SliceAsk::new(local.clone(), case.tree.clone(), BTreeMap::new());
+        let mut joined = 0;
+        for stripe in 0..case.encoded.coding.stripes {
+            let slots = case.gaps(&local, stripe);
+            let masks = ask.masks(stripe, &slots).unwrap();
+            let replies = case.serve(stripe, &slots, &masks, |_| true);
+            assert_eq!(replies.len(), usize::from(slots.count()));
+            for (index, reply) in replies {
+                assert!(ask.accepts(index, &reply));
+                let Joined::Part(part) = ask.join(index, &reply) else {
+                    panic!("part {index} did not join");
+                };
+                assert!(case.encoded.parts.contains(&part));
+                joined += 1;
+            }
+        }
+        assert!(joined > 0);
+    }
+}
+
+/// A supplier that lacks some of the transactions fills a part of the gap, and
+/// the next request names only the rest.
+#[test]
+fn two_partial_replies_fill_one_gap() {
+    let case = Case::new();
+    let local = case.local(|at| (at % 2 == 0).then(|| case.txs[at].clone()));
+    let ask = SliceAsk::new(local.clone(), case.tree.clone(), BTreeMap::new());
+    let slots = case.gaps(&local, 0);
+    let masks = ask.masks(0, &slots).unwrap();
+    let mut held = BTreeMap::new();
+    for (index, reply) in case.serve(0, &slots, &masks, |at| at % 4 == 1) {
+        assert!(ask.accepts(index, &reply));
+        if let Joined::Gaps(fragment) = ask.join(index, &reply) {
+            held.insert(index, vec![Arc::new(fragment)]);
+        }
+    }
+    assert!(!held.is_empty());
+    let next = SliceAsk::new(local, case.tree.clone(), held.clone());
+    let mut rest = WantBitmap::EMPTY;
+    for index in held.keys() {
+        rest.set(case.encoded.coding.split_index(*index).unwrap().1);
+        assert!(next.bytes(*index) < ask.bytes(*index));
+    }
+    let masks = next.masks(0, &rest).unwrap();
+    for (index, reply) in case.serve(0, &rest, &masks, |_| true) {
+        assert!(matches!(next.join(index, &reply), Joined::Part(_)));
+    }
+}
+
+/// A transaction of the pool that matches a hint but not the block spoils the
+/// join, and the result blames nobody.
+#[test]
+fn a_wrong_local_transaction_or_slice_is_unfit() {
+    let case = Case::new();
+    let wrong = UnminedTx::from(build_large_v6_tx(Height(900), 1, 300));
+    assert_eq!(wrong.size(), case.txs[0].size());
+    let local = case.local(|at| match at {
+        0 => Some(wrong.clone()),
+        1 => None,
+        _ => Some(case.txs[at].clone()),
+    });
+    let ask = SliceAsk::new(local, case.tree.clone(), BTreeMap::new());
+    let mut slots = WantBitmap::EMPTY;
+    slots.set(0);
+    let masks = ask.masks(0, &slots).unwrap();
+    let reply = case.serve(0, &slots, &masks, |_| true).remove(&0).unwrap();
+    assert!(ask.accepts(0, &reply));
+    assert_eq!(ask.join(0, &reply), Joined::Unfit);
+    assert_eq!(
+        PartResult::from(ask.join(0, &reply)),
+        PartResult::Unjoined(None)
+    );
+
+    let local = case.local(|at| (at != 1).then(|| case.txs[at].clone()));
+    let ask = SliceAsk::new(local, case.tree.clone(), BTreeMap::new());
+    assert!(matches!(ask.join(0, &reply), Joined::Part(_)));
+    let mut changed = reply.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(ask.join(0, &changed), Joined::Unfit);
+}
+
+#[test]
+fn malformed_masks_and_replies_are_refused() {
+    let case = Case::new();
+    let layout = case.layout();
+    let local = case.local(|at| (at % 2 == 0).then(|| case.txs[at].clone()));
+    let ask = SliceAsk::new(local.clone(), case.tree.clone(), BTreeMap::new());
+    let slots = case.gaps(&local, 0);
+    let masks = ask.masks(0, &slots).unwrap();
+    assert!(layout.masks(0, &slots, &masks).is_some());
+    assert!(layout.masks(0, &slots, &masks[1..]).is_none());
+    assert!(layout
+        .masks(0, &slots, &[masks.clone(), vec![1]].concat())
+        .is_none());
+    assert!(layout.masks(0, &slots, &vec![0; masks.len()]).is_none());
+    assert!(layout.masks(0, &slots, &vec![0xff; masks.len()]).is_none());
+    let mut parity = WantBitmap::EMPTY;
+    parity.set(case.encoded.coding.k);
+    assert!(layout.masks(0, &parity, &[1]).is_none());
+
+    let (index, reply) = case.serve(0, &slots, &masks, |_| true).pop_first().unwrap();
+    assert!(ask.accepts(index, &reply));
+    assert!(!ask.accepts(index, &reply[..reply.len() - 1]));
+    assert!(!ask.accepts(index, &[reply.clone(), vec![0]].concat()));
+    assert!(!ask.accepts(index, &[]));
+    let mut unasked = reply;
+    unasked[0] = !unasked[0];
+    assert!(!ask.accepts(index, &unasked));
+}
+
+fn peer(split: bool, case: &Case, now: Instant) -> PeerState {
+    let config = PeerConfig {
+        split,
+        ..PeerConfig::for_profile(Profile::W2)
+    };
+    let mut state = PeerState::new(config, node_id(2), 1);
+    state.step(now, admitted(id(), case.encoded.coding, node_id(3)));
+    state
+}
+
+/// Grants slices of the gaps in stripe 0 and returns the request.
+fn grant(state: &mut PeerState, ask: &Arc<SliceAsk>, slot: u32, now: Instant) -> Bpv1Message {
+    let PeerInput::PullGranted(mut grant) = pull(id(), 0, &[slot], now) else {
+        unreachable!("pull builds a grant");
+    };
+    grant.check = PartCheck::Slices(ask.clone());
+    let step = state.step(now, PeerInput::PullGranted(grant));
+    let sent = step.outputs.into_iter().find_map(|output| match output {
+        PeerOutput::SendControl(message) => Some(*message),
+        _ => None,
+    });
+    sent.expect("a grant sends a request")
+}
+
+fn receive(state: &mut PeerState, want: u32, index: u32, reply: &[u8], now: Instant) -> PeerStep {
+    let message = Bpv1Message::PartSlices {
+        want_id: want,
+        block_id: id(),
+        index,
+        reply: reply.to_vec(),
+    };
+    let payload = crate::zakura::wire_codec::encode_frame(&message)
+        .unwrap()
+        .payload;
+    let prefix = RecvPartPrefix {
+        block_id: id(),
+        index,
+        payload,
+        form: PartForm::Slices,
+    };
+    state.step(now, PeerInput::RecvPartPrefix(prefix))
+}
+
+fn closed(step: &PeerStep) -> bool {
+    step.outputs.iter().any(|output| {
+        matches!(
+            output,
+            PeerOutput::CloseProtocol(close) if close.stream_kind == BPV1_DATA_KIND
+                && matches!(
+                    close.row,
+                    Bpv1CloseRow::Row13BadPartIndexOrProof
+                        | Bpv1CloseRow::Row14UnwantedOrDuplicatePart
+                )
+        )
+    })
+}
+
+/// One failed join costs the peer nothing, and the next pull of that part from
+/// it asks for the whole part. An older session never asks for slices.
+#[test]
+fn a_session_asks_for_slices_once_and_then_for_the_part() {
+    let case = Case::new();
+    let now = Instant::now();
+    let local = case.local(|at| (at != 1).then(|| case.txs[at].clone()));
+    let ask = Arc::new(SliceAsk::new(local, case.tree.clone(), BTreeMap::new()));
+    let mut slots = WantBitmap::EMPTY;
+    slots.set(0);
+    let masks = ask.masks(0, &slots).unwrap();
+    let reply = case.serve(0, &slots, &masks, |_| true).remove(&0).unwrap();
+
+    let mut state = peer(true, &case, now);
+    let Bpv1Message::WantSlices {
+        want_id,
+        masks: sent,
+        ..
+    } = grant(&mut state, &ask, 0, now)
+    else {
+        panic!("a split session asks for slices");
+    };
+    assert_eq!(sent, masks);
+    let step = receive(&mut state, want_id, 0, &reply, now);
+    let token = step.outputs.iter().find_map(|output| match output {
+        PeerOutput::VerifyPart { token, check, .. } => {
+            assert!(matches!(check, PartCheck::Slices(_)));
+            Some(*token)
+        }
+        _ => None,
+    });
+    let step = state.step(
+        now,
+        PeerInput::PartUnjoined {
+            token: token.expect("the reply starts a join"),
+            fragment: None,
+        },
+    );
+    assert!(!closed(&step));
+    assert!(step
+        .outputs
+        .iter()
+        .any(|output| matches!(output, PeerOutput::PartUnjoined { index: 0, .. })));
+    let again = grant(&mut state, &ask, 0, now);
+    assert!(
+        matches!(
+            again,
+            Bpv1Message::Want {
+                form: PartForm::Payload,
+                ..
+            }
+        ),
+        "{again:?}"
+    );
+
+    let mut older = peer(false, &case, now);
+    let asked = grant(&mut older, &ask, 0, now);
+    assert!(matches!(
+        asked,
+        Bpv1Message::Want {
+            form: PartForm::Proven,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn slices_that_no_request_names_close_the_session() {
+    let case = Case::new();
+    let now = Instant::now();
+    let local = case.local(|at| (at != 1).then(|| case.txs[at].clone()));
+    let ask = Arc::new(SliceAsk::new(local, case.tree.clone(), BTreeMap::new()));
+    let mut slots = WantBitmap::EMPTY;
+    slots.set(0);
+    let masks = ask.masks(0, &slots).unwrap();
+    let reply = case.serve(0, &slots, &masks, |_| true).remove(&0).unwrap();
+    for (add, cut, twice, closes) in [
+        (0, 0, false, false),
+        (1, 0, false, true),
+        (0, 1, false, true),
+        (0, 0, true, true),
+    ] {
+        let mut state = peer(true, &case, now);
+        let Bpv1Message::WantSlices { want_id, .. } = grant(&mut state, &ask, 0, now) else {
+            panic!("a split session asks for slices");
+        };
+        let sent = &reply[..reply.len() - cut];
+        let mut step = receive(&mut state, want_id + add, 0, sent, now);
+        if twice {
+            assert!(!closed(&step));
+            step = receive(&mut state, want_id, 0, sent, now);
+        }
+        assert_eq!(closed(&step), closes, "{add} {cut} {twice}");
+    }
+}
+
+/// A server answers slices of a part and the whole part once each.
+#[test]
+fn a_server_sends_slices_and_the_part_once_each() {
+    let case = Case::new();
+    let now = Instant::now();
+    let mut state = peer(true, &case, now);
+    state.step(
+        now,
+        PeerInput::Ready {
+            block_id: id(),
+            indices: vec![0],
+            push: false,
+        },
+    );
+    let mut served = Vec::new();
+    for (want_id, form) in [
+        (1, PartForm::Slices),
+        (2, PartForm::Payload),
+        (3, PartForm::Slices),
+        (4, PartForm::Payload),
+    ] {
+        let mut requested = WantBitmap::EMPTY;
+        requested.set(0);
+        let step = state.step(
+            now,
+            PeerInput::RecvWant(RecvWant {
+                want_id,
+                block_id: id(),
+                stripe: 0,
+                requested,
+                form,
+                masks: if form == PartForm::Slices {
+                    vec![1]
+                } else {
+                    vec![]
+                },
+            }),
+        );
+        let slots = step.outputs.iter().find_map(|output| match output {
+            PeerOutput::ServeWant { eligible_slots, .. } => Some(eligible_slots.len()),
+            _ => None,
+        });
+        let slots = slots.unwrap_or(0);
+        served.push(slots);
+        let queued = ServePartQueued {
+            want_id,
+            block_id: id(),
+            index: 0,
+        };
+        if slots > 0 {
+            state.step(now, PeerInput::ServePartQueued(queued));
+        }
+        // The second request comes while the first is still live.
+        for want_id in if want_id == 1 { 0..0 } else { 1..want_id + 1 } {
+            let done = ServeDone {
+                want_id,
+                sent: 1,
+                reason: WantEndReason::Served,
+            };
+            state.step(now, PeerInput::ServeDone(done));
+            state.step(now, PeerInput::WantEndWritten);
+        }
+    }
+    assert_eq!(served, [1, 1, 0, 0]);
+}
+
+/// Slices that do not make their part bring the whole part from the same peer
+/// at once. Slices that only leave a gap bring a request for the rest.
+#[test]
+fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
+    let case = Case::new();
+    let coding = case.encoded.coding;
+    let manifest = Manifest::prepare(&coding, &case.compact, 1_024).unwrap();
+    let config = BlockConfig {
+        slices: SliceUse::Always,
+        tree_use: TreeUse::Keep,
+        ..BlockConfig::for_profile(Profile::W2)
+    };
+    let peers = || {
+        vec![PullPeerState {
+            peer: node_id(3),
+            session_gen: 1,
+            ahead_bytes: 0,
+            can_pull: true,
+            window_remaining: peer::PULL_WINDOW,
+        }]
+    };
+    let missing = |at| (4..6).contains(&at);
+    let local = case.local(|at| (!missing(at)).then(|| case.txs[at].clone()));
+    let source = (0..coding.total_parts().unwrap()).filter_map(|index| {
+        let (stripe, slot) = coding.split_index(index)?;
+        (slot < coding.k).then(|| (coding.body_part(stripe as usize, slot as usize), index))
+    });
+    let (gaps, rest): (Vec<_>, Vec<_>) = source.partition(|(_, index)| local.gap(*index).is_some());
+    let mut node = Table::with_config(config, manifest, &case.encoded, &case.compact);
+    let outputs: Vec<_> = (0..2).flat_map(|at| node.store(at)).collect();
+    let work_id = outputs.iter().find_map(|output| match output {
+        BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
+        _ => None,
+    });
+    let work_id = work_id.expect("whole hints start the lookup");
+    let mut step = |input| {
+        let step = node.table.step(node.now, input);
+        node.table.assert_invariants();
+        let grants = step.outputs.into_iter().filter_map(|output| match output {
+            BlockOutput::GrantPull {
+                peer,
+                stripe,
+                requested,
+                check,
+                ..
+            } => Some((peer, stripe, requested, check)),
+            _ => None,
+        });
+        grants.collect::<Vec<_>>()
+    };
+    step(BlockInput::PoolBodyFound {
+        work_id,
+        body: PoolBody {
+            transactions: Vec::new(),
+            missing_parts: gaps.iter().map(|(part, _)| *part).collect(),
+            _lease: None,
+            in_use: None,
+            slices: Some(local),
+        },
+        peer_states: vec![],
+    });
+    let kept = |index: &u32| rest.iter().any(|(_, other)| other == index);
+    let parts = case.encoded.parts.iter();
+    let parts = parts.filter(|part| kept(&part.index())).cloned().collect();
+    step(BlockInput::CompactDone {
+        work_id,
+        parts,
+        peer_states: peers(),
+    });
+    let grants = step(BlockInput::PeerAnnounced {
+        peer: node_id(3),
+        block_id: id(),
+        indices: gaps.iter().map(|(_, index)| *index).collect(),
+        peer_states: peers(),
+    });
+    let asks: Vec<_> = grants
+        .iter()
+        .filter_map(|(_, stripe, requested, check)| match check {
+            PartCheck::Slices(ask) => Some((*stripe, *requested, ask.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asks.len(), grants.len(), "every gap comes as slices");
+    let (stripe, requested, ask) = asks[0].clone();
+    let slot = requested.iter().next().unwrap();
+    let index = coding.wire_index(stripe, slot).unwrap();
+    let mut one = WantBitmap::EMPTY;
+    one.set(slot);
+
+    // The part with both missing transactions, from a peer that has only one.
+    let both = gaps.iter().find_map(|&(_, index)| {
+        let (stripe, slot) = coding.split_index(index)?;
+        let (.., ask) = asks
+            .iter()
+            .find(|ask| ask.0 == stripe && ask.1.contains(slot))?;
+        let mut one = WantBitmap::EMPTY;
+        one.set(slot);
+        let masks = ask.masks(stripe, &one)?;
+        let reply = case
+            .serve(stripe, &one, &masks, |tx| tx == 4)
+            .remove(&index)?;
+        match ask.join(index, &reply) {
+            Joined::Gaps(fragment) => Some((index, one, fragment)),
+            _ => None,
+        }
+    });
+    let (gap, slots, fragment) = both.expect("one part holds both transactions");
+    let mut unjoined = |index, fragment| {
+        step(BlockInput::PartUnjoined {
+            peer: node_id(3),
+            session_gen: 1,
+            block_id: id(),
+            index,
+            fragment,
+            peer_states: peers(),
+        })
+    };
+    let again = unjoined(gap, Some(fragment));
+    let [(peer, _, requested, PartCheck::Slices(next))] = again.as_slice() else {
+        panic!("{again:?}");
+    };
+    assert_eq!((*peer, *requested), (node_id(3), slots));
+    assert!(next.bytes(gap) < ask.bytes(gap));
+
+    let again = unjoined(index, None);
+    assert_eq!(again, [(node_id(3), stripe, one, PartCheck::Proof)]);
+}

@@ -355,6 +355,8 @@ impl ZakuraBpv1Config {
             two_suppliers: false,
             late_suppliers: false,
             tree_use: super::tree::TreeUse::default(),
+            slices: super::slices::SliceUse::default(),
+            slice_proposer: false,
         }
     }
 }

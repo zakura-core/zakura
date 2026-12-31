@@ -622,11 +622,24 @@ impl PeerPaths {
         part_bytes: u64,
         now: Instant,
     ) -> Option<Arrival> {
-        let arrival = self.arrival(peer, PathDirection::Pull, ahead_bytes, part_bytes, now);
+        self.slice_arrival_with_room(peer, ahead_bytes, part_bytes, part_bytes, now)
+    }
+
+    /// [`Self::arrival_with_room`] of `bytes` of a `part_bytes` part. The cap
+    /// is the same for every form.
+    pub(super) fn slice_arrival_with_room(
+        &self,
+        peer: &NodeId,
+        ahead_bytes: u64,
+        bytes: u64,
+        part_bytes: u64,
+        now: Instant,
+    ) -> Option<Arrival> {
+        let arrival = self.arrival(peer, PathDirection::Pull, ahead_bytes, bytes, now);
         let cap = part_bytes
             .saturating_mul(2)
             .max(transfer_bytes(arrival.rtt, arrival.rate_bps).saturating_mul(2));
-        (ahead_bytes.saturating_add(part_bytes) <= cap).then_some(arrival)
+        (ahead_bytes.saturating_add(bytes) <= cap).then_some(arrival)
     }
 
     /// Filters the proposer's neighbours to those whose seed arrival for

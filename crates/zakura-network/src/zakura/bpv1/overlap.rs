@@ -6,6 +6,7 @@ use std::{str::FromStr, sync::OnceLock};
 use crate::zakura::transport::{Stream, StreamQueueDepths};
 
 use super::{
+    slices::SliceUse,
     split::{HintMode, MAX_PIECE_ENTRIES},
     tree::TreeUse,
     wire::{BPV1_DATA_KIND, BPV1_SPLIT_STREAMS, BPV1_STREAMS},
@@ -37,31 +38,48 @@ pub(in crate::zakura) struct Overlap {
     /// it, 1 also keeps it for the parts that it rebuilds, 2 also pulls parts
     /// without proofs. The pulls need split announcements.
     pub(super) tree_use: TreeUse,
+    /// Pull only the transactions that this node lacks of a part
+    /// (`WAVE_SLICES`): 1 wherever the pool holds another of its transactions,
+    /// 2 where that saves bytes. It needs split announcements, and it keeps the
+    /// part tree.
+    pub(super) slices: SliceUse,
+    /// Pull slices from the proposer, however many the block lacks
+    /// (`WAVE_SLICE_PROPOSER=1`).
+    pub(super) slice_proposer: bool,
 }
 
 /// This node's switches, read once.
 pub(in crate::zakura) fn overlap() -> &'static Overlap {
     static OVERLAP: OnceLock<Overlap> = OnceLock::new();
-    OVERLAP.get_or_init(|| Overlap {
-        traced: number("WAVE_BOUNDARY_TRACE").unwrap_or(0),
-        write_ahead_kb: number("WAVE_DATA_WRITE_AHEAD_KB"),
-        outbound: number("WAVE_DATA_OUTBOUND"),
-        split_entries: number("WAVE_SPLIT_HINTS")
-            .unwrap_or(0)
-            // The bound is 5,461, so it fits a `u16`.
-            .min(MAX_PIECE_ENTRIES as u16),
-        hint_mode: match number("WAVE_HINT_MODE").unwrap_or(0) {
-            0 => HintMode::Buffer,
-            1 => HintMode::Lookup,
-            _ => HintMode::Forward,
-        },
-        two_suppliers: number("WAVE_TWO_SUPPLIERS") == Some(1),
-        late_suppliers: number("WAVE_LATE_SUPPLIERS") == Some(1),
-        tree_use: match number("WAVE_PART_TREE").unwrap_or(0) {
-            0 => TreeUse::Check,
-            1 => TreeUse::Keep,
-            _ => TreeUse::Pull,
-        },
+    OVERLAP.get_or_init(|| {
+        let slices = match number("WAVE_SLICES").unwrap_or(0) {
+            0 => SliceUse::Never,
+            1 => SliceUse::Always,
+            _ => SliceUse::Shorter,
+        };
+        Overlap {
+            traced: number("WAVE_BOUNDARY_TRACE").unwrap_or(0),
+            write_ahead_kb: number("WAVE_DATA_WRITE_AHEAD_KB"),
+            outbound: number("WAVE_DATA_OUTBOUND"),
+            split_entries: number("WAVE_SPLIT_HINTS")
+                .unwrap_or(0)
+                // The bound is 5,461, so it fits a `u16`.
+                .min(MAX_PIECE_ENTRIES as u16),
+            hint_mode: match number("WAVE_HINT_MODE").unwrap_or(0) {
+                0 => HintMode::Buffer,
+                1 => HintMode::Lookup,
+                _ => HintMode::Forward,
+            },
+            two_suppliers: number("WAVE_TWO_SUPPLIERS") == Some(1),
+            late_suppliers: number("WAVE_LATE_SUPPLIERS") == Some(1),
+            tree_use: match number("WAVE_PART_TREE").unwrap_or(0) {
+                0 if slices == SliceUse::Never => TreeUse::Check,
+                0 | 1 => TreeUse::Keep,
+                _ => TreeUse::Pull,
+            },
+            slices,
+            slice_proposer: number("WAVE_SLICE_PROPOSER") == Some(1),
+        }
     })
 }
 

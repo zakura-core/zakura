@@ -556,7 +556,9 @@ impl Mesh {
                 self.meta_crossed
                     .insert((node.min(peer), node.max(peer), block_id));
             }
-            DataQueueItem::Part { block_id, .. } | DataQueueItem::FlaggedPart { block_id, .. } => {
+            DataQueueItem::Part { block_id, .. }
+            | DataQueueItem::Slices { block_id, .. }
+            | DataQueueItem::FlaggedPart { block_id, .. } => {
                 self.assert_meta_crossed(node, peer, block_id);
             }
             DataQueueItem::WantEnd { .. } => self.step_peer(node, peer, PeerInput::WantEndWritten),
@@ -1393,6 +1395,7 @@ impl Mesh {
                 stripe,
                 eligible_slots,
                 form,
+                ..
             } = output
             {
                 let served =

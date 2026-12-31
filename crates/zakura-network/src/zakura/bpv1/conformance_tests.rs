@@ -116,9 +116,10 @@ impl StreamConformance for Bpv1Conformance {
 
     fn exchange(message: &Bpv1Message) -> u32 {
         match message {
-            Bpv1Message::Want { want_id, .. } | Bpv1Message::WantEnd { want_id, .. } => {
-                want_id.wrapping_sub(1)
-            }
+            Bpv1Message::Want { want_id, .. }
+            | Bpv1Message::WantSlices { want_id, .. }
+            | Bpv1Message::PartSlices { want_id, .. }
+            | Bpv1Message::WantEnd { want_id, .. } => want_id.wrapping_sub(1),
             Bpv1Message::Part { block_id, .. }
             | Bpv1Message::PartPayload { block_id, .. }
             | Bpv1Message::Have { block_id, .. }

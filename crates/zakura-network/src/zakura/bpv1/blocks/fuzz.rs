@@ -351,6 +351,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                     missing_parts: (0..8).filter(|part| b & (1 << part) != 0).collect(),
                     _lease: None,
                     in_use: None,
+                    slices: None,
                 },
                 peer_states,
             },

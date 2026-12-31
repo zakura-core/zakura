@@ -18,8 +18,9 @@ use zakura_chain::block;
 use zakura_rt::time::Instant;
 
 use super::{
-    BlockAdmitted, DropReason, PartToken, PeerInput, PeerOutput, PeerState, PullGranted, RecvHave,
-    RecvPartPrefix, RecvWant, RecvWantEnd, Retire, Seed, Seeds, ServeDone, ServePartQueued,
+    BlockAdmitted, DropReason, PartCheck, PartToken, PeerInput, PeerOutput, PeerState, PullGranted,
+    RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd, Retire, Seed, Seeds, ServeDone,
+    ServePartQueued,
 };
 use crate::zakura::bpv1::{
     commitment::CoinbaseBinding,
@@ -388,7 +389,7 @@ fn decode(
                 rtt: Duration::from_millis(20),
                 rate_bps: 1_000_000,
             },
-            tree: None,
+            check: PartCheck::Proof,
         }),
         // Seeds for the parts `b` selects, relayed when `a` bit 6 is set and
         // held when bit 7 is; the parts `b` leaves out become direct copies
@@ -431,6 +432,7 @@ fn decode(
             stripe: block.stripe(a >> 4 & 0x83),
             requested: block.bitmap(b),
             form: PartForm::Proven,
+            masks: Vec::new(),
         }),
         12 => {
             let serve = pick_mut(&mut ledger.serves, b)?;

@@ -789,6 +789,7 @@ impl PoolCase {
                 missing_parts,
                 _lease: None,
                 in_use: None,
+                slices: None,
             },
             peer_states: vec![],
         });
@@ -888,6 +889,7 @@ fn a_whole_pool_body_stops_the_pushes() {
                 missing_parts,
                 _lease: None,
                 in_use: None,
+                slices: None,
             },
             peer_states: vec![],
         });

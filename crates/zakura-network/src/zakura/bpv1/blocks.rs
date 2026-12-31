@@ -34,10 +34,11 @@ use super::{
         arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample,
         DEFAULT_HOLDER_MAX_LOSS_PPM,
     },
-    peer::{PartAuth, PULL_WINDOW, SLOW_X},
+    peer::{PartAuth, PartCheck, PULL_WINDOW, SLOW_X},
     profile::{
         Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
     },
+    slices::{Fragment, LocalBody, SliceAsk, SliceUse, SLICE_OVERHEAD},
     split::{HintMode, HintRun, PieceFrame},
     tree::{encoding_id, PartTree, TreeUse, VerifiedPart},
     unknown_parent::UnknownParentVerdict,
@@ -210,6 +211,10 @@ pub struct BlockConfig {
     pub late_suppliers: bool,
     /// What this node does with a block's checked part tree.
     pub tree_use: TreeUse,
+    /// When this node pulls slices of a part.
+    pub slices: SliceUse,
+    /// Whether it pulls slices from the proposer whatever the block lacks.
+    pub slice_proposer: bool,
 }
 
 impl BlockConfig {
@@ -228,6 +233,8 @@ impl BlockConfig {
             two_suppliers: false,
             late_suppliers: false,
             tree_use: TreeUse::default(),
+            slices: SliceUse::default(),
+            slice_proposer: false,
         }
     }
 }
@@ -735,6 +742,21 @@ pub enum BlockInput {
         /// Live pull capacity for replanning affected stripes.
         peer_states: Vec<PullPeerState>,
     },
+    /// A peer's slices did not make their part.
+    PartUnjoined {
+        /// The peer that sent them.
+        peer: NodeId,
+        /// Its session.
+        session_gen: u64,
+        /// Target block.
+        block_id: block::Hash,
+        /// Wire part index.
+        index: u32,
+        /// The slices, if they only left gaps.
+        fragment: Option<Fragment>,
+        /// Live pull capacity to plan the rest.
+        peer_states: Vec<PullPeerState>,
+    },
     /// Verified part delivered by a peer (`bpv1-22`, `bpv1-23`, `decision-10`).
     ///
     /// The part's bytes must already be charged by [`BlockTable::charge_part`]
@@ -837,6 +859,9 @@ impl BlockInput {
                 peer, peer_states, ..
             }
             | Self::ReleaseClaims {
+                peer, peer_states, ..
+            }
+            | Self::PartUnjoined {
                 peer, peer_states, ..
             }
             | Self::ReleasePartCharge {
@@ -945,8 +970,8 @@ pub enum BlockOutput {
         requested: WantBitmap,
         /// Arrival estimate for the last requested part (arms `WantLate`).
         arrival: Arrival,
-        /// The block's checked part tree, if the parts can come without proofs.
-        tree: Option<Arc<PartTree>>,
+        /// How the parts come.
+        check: PartCheck,
     },
     /// Offer a snapshot of verified parts to one nearby session.
     OfferParts {
@@ -1429,7 +1454,8 @@ impl NearbyRescue {
                     );
                     continue;
                 }
-                let Some(&(ahead, _, session)) = room.get(&peer).filter(|r| r.1 > 0) else {
+                let Some(&(ahead, _, session)) = room.get(&peer).filter(|r| r.1 >= PART_SHARES)
+                else {
                     tracing::trace!(slot, ?peer, "last_part_no_window");
                     st.waits_for_room.insert(peer);
                     continue;
@@ -1453,7 +1479,7 @@ impl NearbyRescue {
         let ((_, _, slot), peer, arrival) = best?;
         let (ahead, window, session) = room.get_mut(&peer)?;
         *ahead = ahead.saturating_add(bytes);
-        *window -= 1;
+        *window -= PART_SHARES;
         st.waits_for_room.clear();
         st.raced_parity = true;
         st.claims.remove(&parity);
@@ -1475,6 +1501,7 @@ impl NearbyRescue {
                 },
             );
         }
+        st.sliced.remove(&slot);
         st.claims.insert(slot, (peer, *session));
         let mut requested = WantBitmap::EMPTY;
         requested.set(slot);
@@ -1564,7 +1591,9 @@ impl NearbyRescue {
                 }
                 // `pull_room` leaves out a peer with a full window, so a
                 // peer missing from it waits for room like one at zero.
-                let Some(&(ahead, _, session)) = room.get(&peer).filter(|room| room.1 > 0) else {
+                let Some(&(ahead, _, session)) =
+                    room.get(&peer).filter(|room| room.1 >= PART_SHARES)
+                else {
                     room_waiters.push(peer);
                     continue;
                 };
@@ -1588,7 +1617,7 @@ impl NearbyRescue {
                 continue;
             };
             *ahead = ahead.saturating_add(part_bytes);
-            *window = window.saturating_sub(1);
+            *window = window.saturating_sub(PART_SHARES);
             let session_gen = *session_gen;
             // The distant `Want` or push stays live and may still deliver.
             let rescued = if claimed {
@@ -1607,6 +1636,7 @@ impl NearbyRescue {
                 st.rescued.insert(slot, rescued);
             }
             st.tried[slot as usize].insert(sender);
+            st.sliced.remove(&slot);
             st.claims.insert(slot, (peer, session_gen));
             let grant = grants.entry(peer).or_insert(PlannedPull {
                 session_gen,
@@ -2017,6 +2047,11 @@ struct StripeState {
     /// Active pull claim owner per stripe-relative slot: the peer and the
     /// generation of the session that took the grant.
     claims: HashMap<u32, (NodeId, u64)>,
+    /// The bytes of each claimed slot that comes as slices. An entry without
+    /// its claim means nothing.
+    sliced: HashMap<u32, u64>,
+    /// Slots whose slices did not make the part. They come whole.
+    whole: HashSet<u32>,
     /// Slots a peer sends unasked and has not delivered yet, with the sender:
     /// the proposer's flagged seeds (decision-19) or a holder's flagged
     /// pushes (decision-24). The first peer keeps the slot, and only a live
@@ -2097,6 +2132,8 @@ impl StripeState {
             held_count: padding,
             source_held_count: padding,
             claims: HashMap::new(),
+            sliced: HashMap::new(),
+            whole: HashSet::new(),
             incoming: HashMap::new(),
             rescued: HashMap::new(),
             raced_parity: false,
@@ -2257,15 +2294,35 @@ impl std::hash::BuildHasher for FastNodeHashBuilder {
     }
 }
 
-/// Each pullable peer's working `(ahead bytes, window, session_gen)`, which
+/// Each pullable peer's working `(ahead bytes, window, session_gen)`, with the
+/// window in [`PART_SHARES`], which
 /// the pull planner updates as it grants.
 type PullRoom = HashMap<NodeId, (u64, u32, u64), FastNodeHashBuilder>;
+
+/// The shares of the pull window that one whole part takes. Slices take the
+/// shares that their bytes fill, so every form of repair spends one budget.
+const PART_SHARES: u32 = 64;
+
+/// About how long one stripe takes to decode: 4.4 ms for 4 MiB on the measured
+/// host.
+fn decode_time(coding: &Coding) -> Duration {
+    Duration::from_nanos(u64::from(coding.k) * u64::from(coding.part_bytes))
+}
+
+/// The shares of the pull window for `bytes`, of parts of `part_bytes`.
+fn shares(bytes: u64, part_bytes: u64) -> u32 {
+    let shares = bytes
+        .saturating_mul(u64::from(PART_SHARES))
+        .div_ceil(part_bytes.max(1));
+    // The clamp bounds the value by `PART_SHARES`.
+    shares.clamp(1, u64::from(PART_SHARES)) as u32
+}
 
 /// The parts one peer session owes this node, by the table's records.
 #[derive(Copy, Clone, Debug, Default)]
 struct Owed {
     /// Slots claimed for the session's pulls.
-    claimed_parts: u32,
+    claimed_shares: u32,
     /// Bytes of those slots.
     claimed_bytes: u64,
     /// Bytes of the slots the session flagged and has not delivered.
@@ -2319,6 +2376,12 @@ struct ActiveBlock {
     /// What the pool holds of the body, until its submission. Only a collecting
     /// block waits for the parts that carry the rest.
     pool_body: Option<PoolBody>,
+    /// What this node pulls slices with, until the block needs no more parts.
+    local_body: Option<Arc<LocalBody>>,
+    /// The slices of parts that still have gaps, by wire index.
+    fragments: BTreeMap<u32, Vec<Arc<Fragment>>>,
+    /// Whether the proposer serves slices whatever the block lacks.
+    slice_proposer: bool,
     /// The admitted `HeaderMeta`, stored once. Retirement drops its byte fields.
     meta: Box<MetaEnvelope>,
     height: u32,
@@ -2417,6 +2480,9 @@ impl ActiveBlock {
             demanded: BTreeMap::new(),
             rebuild_lacks: None,
             pool_body: None,
+            local_body: None,
+            fragments: BTreeMap::new(),
+            slice_proposer: false,
             meta: env,
             height,
             as_proposer,
@@ -2547,6 +2613,12 @@ impl ActiveBlock {
         !self.block_done_notified || !self.meta.is_compact()
     }
 
+    /// Drops what this node pulls slices with.
+    fn drop_slices(&mut self) {
+        self.local_body = None;
+        self.fragments = BTreeMap::new();
+    }
+
     /// Drops the parts, charges, and header bytes a retired block no longer
     /// needs. It keeps its identity and coding.
     fn drop_buffers(&mut self) {
@@ -2570,6 +2642,7 @@ impl ActiveBlock {
         self.compact_work = None;
         self.rebuild_lacks = None;
         self.pool_body = None;
+        self.drop_slices();
         self.retired_sessions.clear();
         self.meta.binding.coinbase = Vec::new();
         self.meta.binding.txid_siblings = Vec::new();
@@ -2645,8 +2718,11 @@ impl ActiveBlock {
     /// receiver asks for at most two parts per stripe: one transaction can
     /// span two, and `n` receivers then ask for no more than two coded copies
     /// of the block. With more to fetch it waits for its peers and the
-    /// proposer's seeds.
+    /// proposer's seeds. Slices count by their bytes.
     fn asks_proposer(&self) -> bool {
+        if self.slice_proposer && self.local_body.is_some() {
+            return true;
+        }
         let k = self.meta.coding.k;
         let mut lacks = 0;
         for (stripe, st) in (0..).zip(&self.stripes) {
@@ -2658,7 +2734,15 @@ impl ActiveBlock {
                 };
             }
         }
-        lacks <= self.stripes.len().saturating_mul(2)
+        let allowed = self.stripes.len().saturating_mul(2);
+        match &self.local_body {
+            Some(local) => {
+                // Widening usize to u64 is lossless on supported targets.
+                (lacks as u64).saturating_mul(local.mean_gap())
+                    <= (allowed as u64).saturating_mul(u64::from(self.meta.coding.part_bytes))
+            }
+            None => lacks <= allowed,
+        }
     }
 
     /// When the next repair round starts: the earliest stall among the
@@ -3005,6 +3089,15 @@ impl BlockTable {
         meta.manifest.clone().zip(meta.compact.clone())
     }
 
+    /// The layout of an admitted block, to serve slices of its parts.
+    pub(super) fn layout(
+        &self,
+        block_id: &block::Hash,
+    ) -> Option<(Coding, super::compact::Compact)> {
+        let meta = &self.blocks.get(block_id)?.meta;
+        Some((meta.coding, meta.compact.clone()?))
+    }
+
     /// The metadata pieces of `block_id` that this node relays so far.
     pub(super) fn held_hints(&self, block_id: &block::Hash) -> Vec<PieceFrame> {
         if let Some((manifest, compact)) = self.split_hints(block_id) {
@@ -3117,7 +3210,11 @@ impl BlockTable {
                 let local = if block.as_proposer {
                     block.meta.coding.encoded_bytes()
                 } else {
-                    block.regenerated_bytes
+                    // Fragments fill parts that no job regenerated yet, so both
+                    // stay within one encoding.
+                    let fragments = block.fragments.values().flatten();
+                    let bytes: usize = fragments.map(|held| held.len()).sum();
+                    block.regenerated_bytes.saturating_add(bytes as u64)
                 };
                 block
                     .charged_bytes()
@@ -3414,6 +3511,18 @@ impl BlockTable {
                 }
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
                 self.plan_freed(now, peer, own, &peer_states, step);
+            }
+            BlockInput::PartUnjoined {
+                peer,
+                session_gen,
+                block_id,
+                index,
+                fragment,
+                peer_states,
+            } => {
+                let session = (peer, session_gen);
+                let own = self.handle_part_unjoined(session, block_id, index, fragment);
+                self.plan_freed(now, peer, own.as_slice(), &peer_states, step);
             }
             BlockInput::HintsVerified {
                 block_id,
@@ -5150,6 +5259,44 @@ impl BlockTable {
         released_any
     }
 
+    /// Frees a slot whose slices did not make the part, and returns its stripe
+    /// to plan. Slices that only left gaps stay for the next supplier. Others
+    /// may come from a wrong transaction of the pool, so the part comes whole.
+    fn handle_part_unjoined(
+        &mut self,
+        session: (NodeId, u64),
+        block_id: block::Hash,
+        index: u32,
+        fragment: Option<Fragment>,
+    ) -> Option<(block::Hash, u32)> {
+        let block = self.blocks.get_mut(&block_id)?;
+        let (stripe, slot) = block.meta.coding.split_index(index)?;
+        // Widening u32 to usize is lossless on supported targets.
+        let st = block.stripes.get_mut(stripe as usize)?;
+        if block.phase != BlockPhase::Collecting || !st.collecting() {
+            return None;
+        }
+        metrics::counter!("zakura.p2p.bpv1.slices.unjoined",
+            "gaps" => if fragment.is_some() { "true" } else { "false" })
+        .increment(1);
+        let held = block.fragments.entry(index).or_default();
+        match fragment {
+            Some(fragment) if held.iter().all(|held| held.disjoint(&fragment)) => {
+                held.push(Arc::new(fragment));
+            }
+            // Another peer's slices came first.
+            Some(_) => {}
+            None => {
+                st.whole.insert(slot);
+                block.fragments.remove(&index);
+            }
+        }
+        if st.claims.get(&slot) == Some(&session) {
+            st.claims.remove(&slot);
+        }
+        Some((block_id, stripe))
+    }
+
     /// Plans `own`, then every collecting stripe that waits for `peer`'s
     /// room, against one room. A part, a release, or a session's end frees
     /// room on `peer`, and a stripe of any block may wait for it. Only
@@ -5309,6 +5456,7 @@ impl BlockTable {
                     {
                         continue;
                     }
+                    let size = st.sliced.get(&slot).copied().unwrap_or(size);
                     bytes = bytes.saturating_add(size);
                 }
                 for pending in st.incoming.values() {
@@ -5350,8 +5498,10 @@ impl BlockTable {
                         continue;
                     }
                     let entry = owed.entry(*owner).or_default();
-                    entry.claimed_parts = entry.claimed_parts.saturating_add(1);
-                    entry.claimed_bytes = entry.claimed_bytes.saturating_add(part_bytes);
+                    let bytes = st.sliced.get(&slot).copied().unwrap_or(part_bytes);
+                    let shares = shares(bytes, part_bytes);
+                    entry.claimed_shares = entry.claimed_shares.saturating_add(shares);
+                    entry.claimed_bytes = entry.claimed_bytes.saturating_add(bytes);
                 }
                 for pending in st.incoming.values() {
                     let entry = owed.entry(pending.sender).or_default();
@@ -5399,7 +5549,8 @@ impl BlockTable {
                 .unwrap_or_default();
             let window = ps
                 .window_remaining
-                .min(PULL_WINDOW.saturating_sub(owed.claimed_parts));
+                .saturating_mul(PART_SHARES)
+                .min((PULL_WINDOW * PART_SHARES).saturating_sub(owed.claimed_shares));
             if window > 0 {
                 let ahead = ps
                     .ahead_bytes
@@ -5512,6 +5663,11 @@ impl BlockTable {
         let rebuilt = block.meta.is_compact() && block.compact_work.is_none();
         let gaps_known = lacks.is_some() || rebuilt;
         let asks_proposer = block.meta.is_compact() && block.asks_proposer();
+        let local = block
+            .local_body
+            .clone()
+            .zip(block.part_tree.clone())
+            .filter(|_| self.config.slices != SliceUse::Never);
         let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
         let seed = block.tiebreak_seed;
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
@@ -5563,6 +5719,31 @@ impl BlockTable {
         // The coding bounds the slot count to a u32.
         needed = needed.min(slots.len() as u32);
 
+        // The bytes of each source that comes as slices.
+        let slice_bytes = |slot: u32| {
+            let (local, _) = local.as_ref()?;
+            let index = coding.wire_index(stripe, slot)?;
+            let held = block.fragments.get(&index).into_iter().flatten();
+            let held: usize = held.map(|held| held.len()).sum();
+            // Widening usize to u64 is lossless on supported targets.
+            let bytes = u64::from(local.gap(index)?.bytes).saturating_sub(held as u64);
+            let shorter = bytes.saturating_add(SLICE_OVERHEAD) < part_bytes;
+            (shorter || self.config.slices == SliceUse::Always).then_some(bytes)
+        };
+        let sliced: BTreeMap<u32, u64> = slots
+            .iter()
+            .filter(|&&slot| slot < coding.k && !st.whole.contains(&slot))
+            .filter_map(|&slot| slice_bytes(slot).map(|bytes| (slot, bytes)))
+            .collect();
+        // Widening usize to u64 is lossless on supported targets.
+        let slice_mean = sliced.values().sum::<u64>() / (sliced.len() as u64).max(1);
+        // Parity can stand in for a source, once the stripe decodes.
+        if gaps_known && self.config.slices == SliceUse::Shorter && !sliced.is_empty() {
+            slots.extend((coding.k..coding.n).filter(|&slot| st.open(slot, coding.k)));
+            slots.sort_unstable();
+            slots.dedup();
+        }
+
         // A stripe has at most `MAX_N` claims, so the count fits a u32.
         let share = (st.claims.len() as u32 + needed).div_ceil(2);
 
@@ -5573,7 +5754,8 @@ impl BlockTable {
             // Find the best `(slot, peer)` pair across all open slots:
             // earliest arrival bucket, then source before parity
             // (`decision-10`), then supplier rank, then slot.
-            type Pull = ((u128, bool, SupplierRank, u32), Arrival, u32, NodeId);
+            /// The key, the arrival, the slot, its supplier and its bytes.
+            type Pull = ((u128, bool, SupplierRank, u32), Arrival, u32, NodeId, u64);
             let mut best: Option<Pull> = None;
             // The best pair whose supplier has less than half of the pulls.
             let mut other: Option<Pull> = None;
@@ -5589,35 +5771,40 @@ impl BlockTable {
                     if tried.contains(&peer) {
                         continue;
                     }
-                    let Some((arrival, rank)) = *ranks.entry(peer).or_insert_with(|| {
+                    let bytes = sliced.get(&slot).copied().unwrap_or(part_bytes);
+                    // One estimate serves all slices of the stripe.
+                    let slices = sliced.contains_key(&slot);
+                    let decode = slot >= coding.k && !sliced.is_empty();
+                    let form = (peer, slices, decode);
+                    let Some((arrival, rank)) = *ranks.entry(form).or_insert_with(|| {
+                        let bytes = if slices { slice_mean } else { part_bytes };
                         let &(ahead, window, session) = room.get(&peer)?;
-                        if window == 0 || block.retired_sessions.contains(&(peer, session)) {
+                        if window < shares(bytes, part_bytes)
+                            || block.retired_sessions.contains(&(peer, session))
+                        {
                             return None;
                         }
-                        let arrival = self
+                        let mut arrival = self
                             .paths
-                            .arrival_with_room(&peer, ahead, part_bytes, now)?;
-                        let rank = SupplierRank::new(
-                            &self.paths,
-                            part_bytes,
-                            &arrival,
-                            ahead,
-                            &peer,
-                            seed,
-                        );
+                            .slice_arrival_with_room(&peer, ahead, bytes, part_bytes, now)?;
+                        if decode {
+                            arrival.at += decode_time(&coding);
+                        }
+                        let rank =
+                            SupplierRank::new(&self.paths, bytes, &arrival, ahead, &peer, seed);
                         Some((arrival, rank))
                     }) else {
                         continue;
                     };
                     let key = (rank.bucket, slot >= coding.k, rank, slot);
                     if best.as_ref().is_none_or(|(b_key, ..)| key < *b_key) {
-                        best = Some((key, arrival, slot, peer));
+                        best = Some((key, arrival, slot, peer, bytes));
                     }
                     if self.config.two_suppliers
                         && other.as_ref().is_none_or(|(b_key, ..)| key < *b_key)
                         && st.claimed_from(&peer) < share
                     {
-                        other = Some((key, arrival, slot, peer));
+                        other = Some((key, arrival, slot, peer, bytes));
                     }
                 }
             }
@@ -5629,18 +5816,22 @@ impl BlockTable {
                 }
             }
 
-            let Some((_, arrival, slot, peer)) = best else {
+            let Some((_, arrival, slot, peer, bytes)) = best else {
                 break;
             };
 
             slots.retain(|&open| open != slot);
-            ranks.remove(&peer);
+            ranks.retain(|&(other, ..), _| other != peer);
             let Some((ahead, window, session_gen)) = room.get_mut(&peer) else {
                 break;
             };
-            *ahead = ahead.saturating_add(part_bytes);
-            *window = window.saturating_sub(1);
+            *ahead = ahead.saturating_add(bytes);
+            *window = window.saturating_sub(shares(bytes, part_bytes));
             let session_gen = *session_gen;
+            match sliced.get(&slot) {
+                Some(&bytes) => st.sliced.insert(slot, bytes),
+                None => st.sliced.remove(&slot),
+            };
             st.claims.insert(slot, (peer, session_gen));
             let grant = grants.entry(peer).or_insert(PlannedPull {
                 session_gen,
@@ -5747,17 +5938,49 @@ impl BlockTable {
         grant_list.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
         let pulls = self.config.tree_use == TreeUse::Pull;
-        let tree = block.part_tree.as_ref().filter(|_| pulls);
+        let whole = match block.part_tree.as_ref().filter(|_| pulls) {
+            Some(tree) => PartCheck::Tree(Arc::clone(tree)),
+            None => PartCheck::Proof,
+        };
         for (peer, grant) in grant_list {
-            step.outputs.push(BlockOutput::GrantPull {
-                peer,
-                session_gen: grant.session_gen,
-                block_id,
-                stripe,
-                requested: grant.requested,
-                arrival: grant.arrival,
-                tree: tree.cloned(),
-            });
+            let [mut parts, mut slices] = [WantBitmap::EMPTY; 2];
+            for slot in grant.requested.iter() {
+                if st.sliced.contains_key(&slot) {
+                    slices.set(slot);
+                } else {
+                    parts.set(slot);
+                }
+            }
+            let ask = local
+                .as_ref()
+                .filter(|_| !slices.is_empty())
+                .map(|(local, tree)| {
+                    let held = slices
+                        .iter()
+                        .filter_map(|slot| coding.wire_index(stripe, slot))
+                        .filter_map(|index| Some((index, block.fragments.get(&index)?.clone())));
+                    SliceAsk::new(Arc::clone(local), Arc::clone(tree), held.collect())
+                });
+            let ask = ask.filter(|ask| ask.masks(stripe, &slices).is_some());
+            if ask.is_none() {
+                for slot in slices.iter() {
+                    st.sliced.remove(&slot);
+                    parts.set(slot);
+                }
+            }
+            let ask = ask.map(|ask| (slices, PartCheck::Slices(Arc::new(ask))));
+            let parts = (!parts.is_empty()).then(|| (parts, whole.clone()));
+            for (requested, check) in ask.into_iter().chain(parts) {
+                step.outputs.push(BlockOutput::GrantPull {
+                    peer,
+                    session_gen: grant.session_gen,
+                    block_id,
+                    stripe,
+                    requested,
+                    arrival: grant.arrival,
+                    check,
+                });
+            }
         }
     }
 
@@ -6391,6 +6614,7 @@ impl BlockTable {
         if !block.all_stripes_assemblable() {
             return;
         }
+        block.drop_slices();
         // A block that committed from the pool can serve every part from now on.
         if block.phase == BlockPhase::Done {
             block.notify_done(now, step);
@@ -6544,6 +6768,8 @@ impl BlockTable {
             stripes.dedup();
             block.early_lacks.clear();
             block.rebuild_lacks = Some(body.missing_parts.clone());
+            block.local_body = body.slices.clone();
+            block.slice_proposer = self.config.slice_proposer;
             block.pool_body = Some(body);
             self.submit_pool_body(block_id, step);
             if stripes.is_empty() && (cfg!(test) || std::env::var_os("WAVE_NO_PUSH").is_some()) {
@@ -6693,6 +6919,7 @@ impl BlockTable {
         block.repair_round = 0;
         block.phase = BlockPhase::Fallback;
         block.pool_body = None;
+        block.drop_slices();
         block.piece_hits = Vec::new();
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
         // The verifier still holds the assembled block's lease until that

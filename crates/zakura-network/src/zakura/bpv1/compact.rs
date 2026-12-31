@@ -24,6 +24,7 @@ use zakura_rt::{collections::HashMap, sync::oneshot};
 use super::{
     codec::EncodedBody,
     profile::Coding,
+    slices::LocalBody,
     split::HintRun,
     tree::{encoding_id, verify_part_proof, verify_tree_part, PartTree, VerifiedPart},
 };
@@ -323,6 +324,7 @@ impl Compact {
                 missing_parts,
                 _lease: lease.map(Arc::new),
                 in_use: None,
+                slices: None,
             })
     }
 
@@ -412,6 +414,8 @@ pub struct PoolBody {
     pub(super) _lease: Option<Arc<PoolLease>>,
     /// Ends [`Self::released`] when the last copy of this body drops.
     pub(super) in_use: Option<Arc<oneshot::Sender<()>>>,
+    /// What this node needs to pull slices of the missing parts, if it does.
+    pub(super) slices: Option<Arc<LocalBody>>,
 }
 
 impl std::fmt::Debug for PoolBody {
@@ -424,6 +428,14 @@ impl std::fmt::Debug for PoolBody {
 }
 
 impl PoolBody {
+    /// Prepares to pull slices of the missing parts.
+    pub(super) fn prepare_slices(&mut self, coding: &Coding, compact: &Compact) {
+        let found = self.transactions.iter().map(|(_, tx)| tx.clone()).collect();
+        let lease = self._lease.clone();
+        self.slices =
+            LocalBody::new(coding, compact, found, &self.missing_parts, lease).map(Arc::new);
+    }
+
     /// A receiver that fails once nobody holds this body: the verifier gave its verdict, or the
     /// block didn't need the body.
     pub(super) fn released(&mut self) -> oneshot::Receiver<()> {

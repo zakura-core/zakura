@@ -83,6 +83,7 @@ impl PropagationReserve {
     pub fn new(config: &ZakuraBpv1Config, profile: Profile, coding_threads: usize) -> Self {
         let block_config = BlockConfig {
             tree_use: overlap().tree_use,
+            slices: overlap().slices,
             ..config.block_config(profile, Default::default())
         };
         let coding = profile.max_coding();

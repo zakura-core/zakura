@@ -75,10 +75,12 @@ fn tag(message: u16, payload: &[u8]) -> Option<FrameTag> {
         }
         message_type::PART => ("part", hash(0)?, index(32)),
         message_type::PART_PAYLOAD => ("part_payload", hash(0)?, index(32)),
+        message_type::PART_SLICES => ("part_slices", hash(4)?, index(36)),
         message_type::HAVE => ("have", hash(0)?, None),
         // The index of a request or stop is its stripe.
         message_type::WANT => ("want", hash(4)?, index(36)),
         message_type::WANT_PAYLOAD => ("want_payload", hash(4)?, index(36)),
+        message_type::WANT_SLICES => ("want_slices", hash(4)?, index(36)),
         message_type::STRIPE_DONE => ("stripe_done", hash(0)?, index(32)),
         message_type::BLOCK_DONE => ("block_done", hash(0)?, None),
         message_type::NO_PUSH => ("no_push", hash(0)?, None),
@@ -144,8 +146,14 @@ pub(super) enum Stage {
     LookupStarted,
     /// The pool lookup finished.
     LookupFinished,
-    /// The first request left for the writer.
+    /// The first request for whole parts left for the writer.
     Requested,
+    /// The first standing request to a peer other than the proposer.
+    Subscribed,
+    /// The first demand to the proposer for parts that no peer holds.
+    Demanded,
+    /// The first request for slices.
+    RequestedSlices,
     /// The first verified part from a peer was stored.
     FirstPart,
     /// The last verified part from a peer was stored.
@@ -156,7 +164,7 @@ pub(super) enum Stage {
     Verdict,
 }
 
-const STAGES: [(Stage, &str); 13] = [
+const STAGES: [(Stage, &str); 16] = [
     (Stage::Published, "published"),
     (Stage::Metadata, "metadata"),
     (Stage::HeaderChecked, "header_checked"),
@@ -166,6 +174,9 @@ const STAGES: [(Stage, &str); 13] = [
     (Stage::LookupStarted, "lookup_started"),
     (Stage::LookupFinished, "lookup_finished"),
     (Stage::Requested, "requested"),
+    (Stage::Subscribed, "subscribed"),
+    (Stage::Demanded, "demanded"),
+    (Stage::RequestedSlices, "requested_slices"),
     (Stage::FirstPart, "first_part"),
     (Stage::LastPart, "last_part"),
     (Stage::Body, "body"),
@@ -310,6 +321,8 @@ mod tests {
                 | Bpv1Message::NoPush { block_id }
                 | Bpv1Message::Interest(super::super::interest::Interest { block_id, .. })
                 | Bpv1Message::Part { block_id, .. }
+                | Bpv1Message::WantSlices { block_id, .. }
+                | Bpv1Message::PartSlices { block_id, .. }
                 | Bpv1Message::PartPayload { block_id, .. }
                 | Bpv1Message::CompactHints { block_id, .. }
                 | Bpv1Message::Have { block_id, .. } => Some(block_id.to_string()),
@@ -329,7 +342,7 @@ mod tests {
             }
             kinds.extend(named.map(|tag| tag.kind));
         }
-        assert_eq!(kinds.len(), 10, "{kinds:?}");
+        assert_eq!(kinds.len(), 12, "{kinds:?}");
         assert!(encoded_tag(&[8, 0, 0]).is_none());
     }
 
@@ -364,7 +377,7 @@ mod tests {
         assert_eq!(seen, "metadata:10000,first_part:4000,last_part:2000");
         assert_eq!(
             missing,
-            "published,header_checked,authenticated,admitted,hints,lookup_started,lookup_finished,requested,body,verdict"
+            "published,header_checked,authenticated,admitted,hints,lookup_started,lookup_finished,requested,subscribed,demanded,requested_slices,body,verdict"
         );
         for byte in 0..40 {
             stages.reached(block::Hash([byte; 32]), Stage::Body, None, t);

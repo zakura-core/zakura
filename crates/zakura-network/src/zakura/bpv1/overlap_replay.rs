@@ -35,7 +35,9 @@ use super::{
     fuzz::chain::{block_of, committed_coinbase, v6_tx},
     overlap::{overlap, Overlap},
     ports::PortFuture,
+    slices::SliceUse,
     test_support::{ports, propagation_pool, regtest_nu7, wait_until},
+    tree::TreeUse,
     BlockVerifierPort, Bpv1Handle, Bpv1Service, Bpv1Startup, HavePacing, Profile, VerifierVerdict,
     ZakuraBpv1Config,
 };
@@ -438,6 +440,62 @@ async fn split_and_older_nodes_exchange_blocks_in_both_directions() {
         for node in &nodes {
             node.node.shutdown().await;
         }
+    }
+}
+
+/// Nodes that pull slices rebuild a block from peers that hold its parts, and
+/// one that only serves them takes part too. A pool with every transaction asks
+/// for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_pull_only_the_transactions_that_they_lack() {
+    let height = Height(20);
+    let serves = Overlap {
+        split_entries: 8,
+        traced: 256,
+        ..Overlap::default()
+    };
+    let slices = Overlap {
+        tree_use: TreeUse::Pull,
+        slices: SliceUse::Always,
+        slice_proposer: true,
+        ..serves
+    };
+    let shutdown = CancellationToken::new();
+    let nodes = [
+        node(170, height, &shutdown, &serves).await,
+        node(171, height, &shutdown, &slices).await,
+        node(172, height, &shutdown, &slices).await,
+    ];
+    connect_all(&nodes).await;
+    for (round, percent, clustered, asks) in [
+        (1, 90, false, true),
+        (2, 50, false, true),
+        (3, 80, true, true),
+        (4, 100, false, false),
+    ] {
+        let txs = transactions(height, round, 60);
+        let solved = block(&nodes[0].handle, height, &txs);
+        for (at, receiver) in nodes[1..].iter().enumerate() {
+            fill(receiver, &txs, held(txs.len(), percent, clustered, at));
+        }
+        assert!(nodes[0].handle.publish_solved_block(&solved, height.0));
+        let id = solved.hash();
+        for receiver in &nodes[1..] {
+            wait_until("the receiver assembles the block", || {
+                receiver.verifier.0.lock().unwrap().contains_key(&id)
+            })
+            .await;
+            let stages = receiver.handle.block_stages(&id);
+            let asked = stages
+                .iter()
+                .any(|(name, at)| *name == "requested_slices" && at.is_some());
+            assert_eq!(asked, asks, "round {round}: {stages:?}");
+        }
+    }
+    assert!(nodes.iter().all(|node| node.handle.live_sessions() == 2));
+    shutdown.cancel();
+    for node in &nodes {
+        node.node.shutdown().await;
     }
 }
 

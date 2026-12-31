@@ -36,8 +36,9 @@ use super::{
     memory::PropagationReserve,
     paths::PathEstimate,
     peer::{
-        PartAuth, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, RecvHave,
-        RecvHints, RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds, ServeDone, ServePartQueued,
+        PartAuth, PartCheck, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep,
+        RecvHave, RecvHints, RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds, ServeDone,
+        ServePartQueued,
     },
     ports::{BlockVerifierPort, HeaderAdmissionPort, MemoryBodyStore, PortFuture},
     profile::{Coding, Profile},
@@ -1502,6 +1503,7 @@ impl MachineMesh {
                 stripe,
                 eligible_slots,
                 form,
+                ..
             } => {
                 let parts = held_parts(&self.nodes[node].table, &block_id, stripe, &eligible_slots);
                 // A `Want` names at most `n` slots of one stripe.
@@ -1558,7 +1560,7 @@ impl MachineMesh {
             PeerOutput::VerifyPart {
                 token,
                 payload,
-                tree,
+                check,
             } => {
                 let key = (node, peer, token.block_id, token.index);
                 let Some(part) = self.wire.arrived.remove(&key) else {
@@ -1570,15 +1572,15 @@ impl MachineMesh {
                 let input =
                     match charge_part(&mut self.nodes[node].table, self.now, from, token, bytes) {
                         Ok(key) => {
-                            let part = match tree {
-                                Some(tree) => parse_and_verify_payload_frame(
+                            let part = match check {
+                                PartCheck::Tree(tree) => parse_and_verify_payload_frame(
                                     &payload,
                                     &key,
                                     &tree,
                                     token.index,
                                 )
                                 .expect("an honest part matches the checked tree"),
-                                None => part,
+                                _ => part,
                             };
                             PeerInput::PartVerified { token, part }
                         }
@@ -1832,6 +1834,7 @@ impl MachineMesh {
                 stripe,
                 requested,
                 form,
+                masks: Vec::new(),
             }),
             MeshFrame::Control(Bpv1Message::StripeDone { block_id, stripe }) => {
                 PeerInput::RecvStripeDone { block_id, stripe }

@@ -96,6 +96,18 @@ pub(crate) fn route_peer_output(
             reason,
             peer_states: peer_states(),
         },
+        PeerOutput::PartUnjoined {
+            block_id,
+            index,
+            fragment,
+        } => BlockInput::PartUnjoined {
+            peer,
+            session_gen,
+            block_id,
+            index,
+            fragment,
+            peer_states: peer_states(),
+        },
         // A fully served `Want` plans the stripe's next pull; a short one
         // releases what it left unreceived.
         PeerOutput::WantCompleted {
@@ -265,7 +277,7 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
             stripe,
             requested,
             arrival,
-            tree,
+            check,
         } => BlockRoute::Peer {
             peer,
             session_gen: Some(session_gen),
@@ -274,7 +286,7 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
                 stripe,
                 requested,
                 arrival,
-                tree,
+                check,
             }),
         },
         BlockOutput::Interest {

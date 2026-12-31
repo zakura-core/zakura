@@ -1194,6 +1194,9 @@ fn bpv1_layout_passes_frame_suite_and_matches_family() {
                 message_type::WANT_PAYLOAD,
                 message_type::PART_PAYLOAD,
                 message_type::WANT_PAYLOAD_END,
+                message_type::WANT_SLICES,
+                message_type::PART_SLICES,
+                message_type::WANT_SLICES_END,
             ]
             .contains(&rule.message_type)
         });
@@ -1396,6 +1399,29 @@ impl MessageSample for Bpv1Message {
             reason: WantEndReason::Served,
             form: PartForm::Payload,
         };
+        let want_slices = |masks| Bpv1Message::WantSlices {
+            want_id: 1,
+            block_id: zakura_chain::block::Hash([1u8; 32]),
+            stripe: 0,
+            requested: {
+                let mut requested = WantBitmap::EMPTY;
+                requested.set(1);
+                requested
+            },
+            masks,
+        };
+        let part_slices = |reply| Bpv1Message::PartSlices {
+            want_id: 1,
+            block_id: zakura_chain::block::Hash([1u8; 32]),
+            index: 1,
+            reply,
+        };
+        let want_slices_end = Bpv1Message::WantEnd {
+            want_id: 1,
+            sent: 1,
+            reason: WantEndReason::Served,
+            form: PartForm::Slices,
+        };
         let stripe_done = Bpv1Message::StripeDone {
             block_id: zakura_chain::block::Hash([2u8; 32]),
             stripe: 3,
@@ -1485,6 +1511,15 @@ impl MessageSample for Bpv1Message {
             part_payload(0),
             part_payload(profile::W2_S_MAX as usize),
             want_payload_end,
+            want_slices(vec![1]),
+            want_slices(vec![1; super::slices::MAX_MASK_BYTES]),
+            part_slices(vec![1]),
+            part_slices(vec![
+                1;
+                profile::W2_S_MAX as usize
+                    + super::slices::MAX_MASK_BYTES
+            ]),
+            want_slices_end,
             stripe_done,
             block_done,
             no_push,
@@ -1511,6 +1546,9 @@ impl MessageSample for Bpv1Message {
         &[
             super::wire::message_type::PART,
             super::wire::message_type::PART_PAYLOAD,
+            // The peer checks the masks and slices against the block's layout.
+            super::wire::message_type::PART_SLICES,
+            super::wire::message_type::WANT_SLICES,
             // A metadata piece is the rest of the frame too. The admitted
             // manifest fixes its length.
             super::wire::message_type::COMPACT_HINTS,
@@ -1535,6 +1573,13 @@ impl MessageSample for Bpv1Message {
                 form: HaveForm::List,
                 ..
             } => usize::MAX,
+            // The request's head, then masks of the block's transactions.
+            Bpv1Message::WantSlices { masks, .. } => {
+                let frame = encode_frame(self).unwrap();
+                frame.payload.len() - masks.len()
+            }
+            // `want_id || block_id || index`, then the mask and the slices.
+            Bpv1Message::PartSlices { .. } => super::wire::SLICES_HEAD_BYTES,
             _ => 0,
         }
     }

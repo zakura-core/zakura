@@ -17,12 +17,13 @@ use super::{
     interest::{Interest, InterestOp},
     paths::{Arrival, RateSample},
     profile::{Coding, Profile, W2_MAX_HAVE_INDICES},
+    slices::{Fragment, Joined, SliceAsk},
     split::{PieceFrame, MAX_PIECES},
     tree::{PartTree, VerifiedPart},
     wire::{
         bare_part_payload_len, part_payload_len, Bpv1Message, HaveFlags, HaveForm, PartForm,
         WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, HAVE_FLUSH_INTERVAL,
-        MAX_WANTS_INFLIGHT, PART_RULE,
+        MAX_WANTS_INFLIGHT, PART_RULE, SLICES_HEAD_BYTES,
     },
 };
 
@@ -261,6 +262,50 @@ pub struct RecvPartPrefix {
     pub form: PartForm,
 }
 
+/// How a pulled part comes, and what this node checks it with.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum PartCheck {
+    /// With its proof, against the admitted part root.
+    #[default]
+    Proof,
+    /// Without its proof, against the block's checked part tree.
+    Tree(Arc<PartTree>),
+    /// As the transactions that this node lacks of it.
+    Slices(Arc<SliceAsk>),
+}
+
+impl PartCheck {
+    fn form(&self) -> PartForm {
+        match self {
+            Self::Proof => PartForm::Proven,
+            Self::Tree(_) => PartForm::Payload,
+            Self::Slices(_) => PartForm::Slices,
+        }
+    }
+}
+
+/// What the check of a received part found.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PartResult {
+    /// The part is the block's.
+    Verified(VerifiedPart),
+    /// The peer sent a wrong part.
+    Invalid,
+    /// The slices did not make the part, which says nothing about the peer.
+    /// Carries them if they only left gaps.
+    Unjoined(Option<Fragment>),
+}
+
+impl From<Joined> for PartResult {
+    fn from(joined: Joined) -> Self {
+        match joined {
+            Joined::Part(part) => Self::Verified(part),
+            Joined::Gaps(fragment) => Self::Unjoined(Some(fragment)),
+            Joined::Unfit => Self::Unjoined(None),
+        }
+    }
+}
+
 /// Inbound `CompactHints` decoded on the data stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecvHints {
@@ -299,8 +344,8 @@ pub struct PullGranted {
     pub requested: WantBitmap,
     /// `PeerPaths`' arrival estimate for the last requested part (decision-12).
     pub arrival: Arrival,
-    /// The block's checked part tree, if the parts can come without proofs.
-    pub tree: Option<Arc<PartTree>>,
+    /// How the parts come.
+    pub check: PartCheck,
 }
 
 /// One proposer seed for this peer (decision-19).
@@ -409,8 +454,10 @@ pub struct RecvWant {
     pub stripe: u32,
     /// Exact requested indices.
     pub requested: WantBitmap,
-    /// Whether the parts go with their proofs.
+    /// How the parts go.
     pub form: PartForm,
+    /// The masks of a `WantSlices`, or empty.
+    pub masks: Vec<u8>,
 }
 
 /// Server queued a part in answer to an admitted `RecvWant`.
@@ -497,6 +544,14 @@ pub enum PeerInput {
     PartFailed {
         /// Completion token.
         token: PartToken,
+    },
+    /// The slices for `token` did not make their part. The peer did nothing
+    /// that this node can call wrong.
+    PartUnjoined {
+        /// Completion token.
+        token: PartToken,
+        /// The slices, if they only left gaps.
+        fragment: Option<Fragment>,
     },
     /// The block table refused the part for `token` before proof. The peer
     /// did nothing wrong.
@@ -703,10 +758,19 @@ pub enum PeerOutput {
     VerifyPart {
         /// Completion token.
         token: PartToken,
-        /// Whole `Part` or `PartPayload` frame payload to parse and verify.
+        /// Whole frame payload to parse and verify.
         payload: Vec<u8>,
-        /// The checked tree that a `PartPayload` verifies against.
-        tree: Option<Arc<PartTree>>,
+        /// What it is checked with.
+        check: PartCheck,
+    },
+    /// Report slices that did not make their part to `BlockTable`.
+    PartUnjoined {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Wire part index.
+        index: u32,
+        /// The slices, if they only left gaps.
+        fragment: Option<Fragment>,
     },
     /// Hand a verified part to `BlockTable`.
     InsertPart {
@@ -744,8 +808,12 @@ pub enum PeerOutput {
         stripe: u32,
         /// Eligible stripe-relative slots (filtered for send-once & peer view).
         eligible_slots: Vec<u32>,
-        /// Whether the parts go with their proofs.
+        /// How the parts go.
         form: PartForm,
+        /// Every requested slot. A `WantSlices` has one mask for each.
+        requested: WantBitmap,
+        /// The masks of a `WantSlices`, or empty.
+        masks: Vec<u8>,
     },
     /// Cancel the queued unsent push of part `index` of `block_id`: the peer
     /// announced or sent the part meanwhile.
@@ -1010,6 +1078,10 @@ struct PeerBlockState {
     /// crossed first (bpv1-8, bpv1-14).
     meta_received: bool,
     send_mark: BitSet,
+    /// Per stripe: source slots whose slices went to the peer, and those that
+    /// this node asked it to slice. Each happens once, apart from the part.
+    slices_sent: Vec<WantBitmap>,
+    slices_asked: Vec<WantBitmap>,
     recv_record: BitSet,
     /// Parts that the peer asked for with an `Interest`.
     interest_heard: BitSet,
@@ -1066,6 +1138,8 @@ impl PeerBlockState {
             meta_sent: false,
             meta_received: false,
             send_mark: BitSet::with_bits(total),
+            slices_sent: vec![WantBitmap::EMPTY; stripes],
+            slices_asked: vec![WantBitmap::EMPTY; stripes],
             recv_record: BitSet::with_bits(total),
             peer_have: BitSet::with_bits(total),
             interest_heard: BitSet::with_bits(total),
@@ -1284,9 +1358,10 @@ struct OutgoingWant {
     block_id: block::Hash,
     stripe: u32,
     requested: WantBitmap,
-    /// The checked tree that the parts verify against, held until the `Want`
-    /// ends. `None` if they come with their proofs.
-    tree: Option<Arc<PartTree>>,
+    /// What the parts are checked with, held until the `Want` ends.
+    check: PartCheck,
+    /// The bytes that a request for slices still waits for.
+    slice_bytes: u64,
     /// Requested slots delivered under this `Want`. Its count is the parts
     /// attributed to the `Want`.
     received: WantBitmap,
@@ -1308,6 +1383,15 @@ impl OutgoingWant {
             && self.stripe == stripe
             && self.requested.contains(slot)
             && !self.received.contains(slot)
+    }
+
+    /// The bytes that the peer still owes, for parts of `part_bytes` bytes.
+    fn owed_bytes(&self, part_bytes: u64) -> u64 {
+        match self.check {
+            PartCheck::Slices(_) => self.slice_bytes,
+            _ => u64::from(self.requested.count().saturating_sub(self.received.count()))
+                .saturating_mul(part_bytes),
+        }
     }
 
     /// Requested slots not yet delivered.
@@ -1549,12 +1633,26 @@ impl PeerState {
     }
 
     /// Requested parts not yet received across all live outgoing `Want`s,
-    /// including late ones whose wire reservation is still live.
+    /// including late ones whose wire reservation is still live. Slices count
+    /// as the whole parts that their bytes fill.
     fn outstanding_parts(&self) -> u32 {
         self.wants_out
             .values()
-            .map(|w| u32::from(w.requested.count().saturating_sub(w.received.count())))
+            .map(|w| match w.check {
+                PartCheck::Slices(_) => {
+                    let parts = w.slice_bytes.div_ceil(self.part_bytes_of(&w.block_id));
+                    // A request names at most `MAX_N` parts.
+                    parts as u32
+                }
+                _ => u32::from(w.requested.count().saturating_sub(w.received.count())),
+            })
             .sum()
+    }
+
+    /// Whether the peer proposed `block_id`.
+    pub(super) fn is_proposer_of(&self, block_id: &block::Hash) -> bool {
+        let block = self.blocks.get(block_id);
+        block.is_some_and(|block| block.proposer_node == self.remote_node)
     }
 
     /// Part size `S` of `block_id`, or the profile's `S_MAX` once the block
@@ -1572,10 +1670,7 @@ impl PeerState {
     pub fn outstanding_bytes(&self) -> u64 {
         self.wants_out
             .values()
-            .map(|w| {
-                u64::from(w.requested.count().saturating_sub(w.received.count()))
-                    .saturating_mul(self.part_bytes_of(&w.block_id))
-            })
+            .map(|w| w.owed_bytes(self.part_bytes_of(&w.block_id)))
             .sum()
     }
 
@@ -1609,9 +1704,13 @@ impl PeerState {
         block_id: &block::Hash,
         stripe: u32,
         requested: &WantBitmap,
+        form: PartForm,
     ) -> bool {
         self.wants_out.values().any(|w| {
-            w.block_id == *block_id && w.stripe == stripe && w.requested.intersects(requested)
+            w.check.form().names_request() == form.names_request()
+                && w.block_id == *block_id
+                && w.stripe == stripe
+                && w.requested.intersects(requested)
         })
     }
 
@@ -1713,6 +1812,9 @@ impl PeerState {
                 self.handle_part_verified(token, part, &mut step);
             }
             PeerInput::PartFailed { token } => self.handle_part_failed(token, &mut step),
+            PeerInput::PartUnjoined { token, fragment } => {
+                self.handle_part_unjoined(token, fragment, &mut step)
+            }
             PeerInput::PartRefused { token, reason } => {
                 self.handle_part_refused(token, reason, &mut step);
             }
@@ -2044,7 +2146,7 @@ impl PeerState {
 
         // 2. Unadmitted block -> hold, drop, or close 21 (bpv1-14).
         let Some(block) = self.blocks.get(&block_id) else {
-            if prefix.form == PartForm::Payload {
+            if prefix.form != PartForm::Proven {
                 // Only a `Want` for an admitted block asks for it.
                 self.close_protocol(
                     BPV1_DATA_KIND,
@@ -2063,9 +2165,13 @@ impl PeerState {
             self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row13BadPartIndexOrProof, step);
             return;
         };
+        if prefix.form == PartForm::Slices {
+            self.recv_slices(now, prefix, (stripe, slot), step);
+            return;
+        }
         let expected = match prefix.form {
             PartForm::Proven => part_payload_len(&block.coding, index),
-            PartForm::Payload => bare_part_payload_len(&block.coding, index),
+            _ => bare_part_payload_len(&block.coding, index),
         };
         if expected != Some(prefix.payload.len()) {
             self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row13BadPartIndexOrProof, step);
@@ -2090,15 +2196,15 @@ impl PeerState {
         // arrival (bpv1-60). No `Want` names such a stripe, so the part
         // cannot be a `Want`'s.
         let lost_push = !flagged && block.lost_push_open(stripe, self.remote_node);
-        let mut tree = None;
+        let mut check = PartCheck::Proof;
         let auth = if prefix.form == PartForm::Payload {
             // Only a `Want` that holds the tree asks for a part without proof.
             let want = self
                 .wants_out
                 .iter()
                 .find(|(_, w)| w.owes(&block_id, stripe, slot));
-            tree = want.and_then(|(_, w)| w.tree.clone());
-            want.filter(|_| tree.is_some())
+            check = want.map_or(PartCheck::Proof, |(_, w)| w.check.clone());
+            want.filter(|_| check.form() == PartForm::Payload)
                 .map(|(&want_id, _)| PartAuth::Want(want_id))
         } else if flagged || lost_push {
             Some(if self.remote_node == block.proposer_node {
@@ -2109,7 +2215,9 @@ impl PeerState {
         } else {
             self.wants_out
                 .iter()
-                .find(|(_, w)| w.owes(&block_id, stripe, slot))
+                .find(|(_, w)| {
+                    w.check.form() != PartForm::Slices && w.owes(&block_id, stripe, slot)
+                })
                 .map(|(&want_id, _)| PartAuth::Want(want_id))
         };
 
@@ -2180,6 +2288,19 @@ impl PeerState {
             return;
         }
 
+        self.verify_part(block_id, index, auth, prefix.payload, check, step);
+    }
+
+    /// Hands a part that a live `Want` or push slot covers to its check.
+    fn verify_part(
+        &mut self,
+        block_id: block::Hash,
+        index: u32,
+        auth: PartAuth,
+        payload: Vec<u8>,
+        check: PartCheck,
+        step: &mut PeerStep,
+    ) {
         let attempt = self.next_attempt;
         self.next_attempt = self.next_attempt.wrapping_add(1);
         let token = PartToken {
@@ -2198,9 +2319,76 @@ impl PeerState {
         );
         step.outputs.push(PeerOutput::VerifyPart {
             token,
-            payload: prefix.payload,
-            tree,
+            payload,
+            check,
         });
+    }
+
+    /// Takes the slices of one part. They count as this peer's one answer for
+    /// the slot, apart from the whole part, which it may still send.
+    fn recv_slices(
+        &mut self,
+        now: Instant,
+        prefix: RecvPartPrefix,
+        (stripe, slot): (u32, u32),
+        step: &mut PeerStep,
+    ) {
+        let RecvPartPrefix {
+            block_id,
+            index,
+            payload,
+            ..
+        } = prefix;
+        let want_id = payload
+            .first_chunk()
+            .map_or(0, |id: &[u8; 4]| u32::from_le_bytes(*id));
+        let want = self.wants_out.get_mut(&want_id);
+        let Some((want, ask)) = want
+            .filter(|want| want.owes(&block_id, stripe, slot))
+            .and_then(|want| match &want.check {
+                PartCheck::Slices(ask) => Some(Arc::clone(ask)).map(|ask| (want, ask)),
+                _ => None,
+            })
+        else {
+            self.close_protocol(
+                BPV1_DATA_KIND,
+                Bpv1CloseRow::Row14UnwantedOrDuplicatePart,
+                step,
+            );
+            return;
+        };
+        // Both ends know the length of every transaction, so an honest answer
+        // has exactly the bytes that its mask names.
+        if !ask.accepts(index, payload.get(SLICES_HEAD_BYTES..).unwrap_or_default()) {
+            self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row13BadPartIndexOrProof, step);
+            return;
+        }
+        want.received.set(slot);
+        want.slice_bytes = want.slice_bytes.saturating_sub(ask.bytes(index));
+        let first = want.arrived.map_or(now, |(first, _)| first);
+        want.arrived = Some((first, now));
+        // Widening usize to u64 is lossless on supported targets.
+        want.arrived_bytes = want.arrived_bytes.saturating_add(payload.len() as u64);
+        self.last_progress = Some(now);
+        let auth = PartAuth::Want(want_id);
+        step.events.push(PeerEvent::PartPrefix {
+            block_id,
+            index,
+            auth,
+        });
+        let block = self.blocks.get(&block_id);
+        // bpv1-20: a late answer is surplus.
+        if block.is_none_or(|block| {
+            block.local_block_done_sent || block.local_stripe_done_sent.get(stripe as usize)
+        }) {
+            step.events.push(PeerEvent::PartDropped {
+                block_id,
+                index,
+                reason: DropReason::AfterStop,
+            });
+            return;
+        }
+        self.verify_part(block_id, index, auth, payload, PartCheck::Slices(ask), step);
     }
 
     /// Removes `token`'s in-flight verification if `token` is from this
@@ -2236,6 +2424,23 @@ impl PeerState {
         }
         // bpv1-12 / bpv1-22 / close-13: invalid proof closes only this sender.
         self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row13BadPartIndexOrProof, step);
+    }
+
+    /// The slices of a part did not make it. The table decides who sends the
+    /// rest, or the whole part.
+    fn handle_part_unjoined(
+        &mut self,
+        token: PartToken,
+        fragment: Option<Fragment>,
+        step: &mut PeerStep,
+    ) {
+        if self.take_inflight(&token).is_some() && self.blocks.contains_key(&token.block_id) {
+            step.outputs.push(PeerOutput::PartUnjoined {
+                block_id: token.block_id,
+                index: token.index,
+                fragment,
+            });
+        }
     }
 
     fn handle_part_refused(&mut self, token: PartToken, reason: DropReason, step: &mut PeerStep) {
@@ -2573,13 +2778,8 @@ impl PeerState {
             stripe,
             requested,
             arrival,
-            tree,
+            check,
         } = grant;
-        let tree = tree.filter(|_| self.config.split);
-        let form = match &tree {
-            Some(_) => PartForm::Payload,
-            None => PartForm::Proven,
-        };
         let reject_with = |step: &mut PeerStep, reason: ReleaseReason| {
             let slots: Vec<u32> = requested.iter().collect();
             if !slots.is_empty() {
@@ -2629,8 +2829,29 @@ impl PeerState {
             return;
         }
         let part_bytes = u64::from(block.coding.part_bytes);
+        // An older peer sends proofs. A peer sends the slices of a part once,
+        // and then only the whole part.
+        let check = match check {
+            _ if !self.config.split => PartCheck::Proof,
+            PartCheck::Slices(ask)
+                if block.slices_asked[stripe as usize].intersects(&requested) =>
+            {
+                PartCheck::Tree(ask.tree())
+            }
+            check => check,
+        };
+        let slices = match &check {
+            PartCheck::Slices(ask) => ask.masks(stripe, &requested).map(|masks| {
+                let indices = requested
+                    .iter()
+                    .filter_map(|slot| block.coding.wire_index(stripe, slot));
+                (masks, indices.map(|index| ask.bytes(index)).sum::<u64>())
+            }),
+            _ => None,
+        };
         // bpv1-28: live Wants on one connection must have disjoint requested sets per (block, stripe).
-        if self.has_overlapping_want_out(&block_id, stripe, &requested) {
+        // A part whose slices failed comes whole before that request ends.
+        if self.has_overlapping_want_out(&block_id, stripe, &requested, check.form()) {
             // The peer already owes an overlapping slot on a live `Want`.
             reject_with(step, ReleaseReason::Failed);
             return;
@@ -2638,7 +2859,9 @@ impl PeerState {
 
         let want_id = self.alloc_want_id();
         let parts = requested.count();
-        let expected_bytes = u64::from(parts).saturating_mul(part_bytes);
+        let slice_bytes = slices.as_ref().map(|(_, bytes)| *bytes);
+        let expected_bytes =
+            slice_bytes.unwrap_or_else(|| u64::from(parts).saturating_mul(part_bytes));
         let total_outstanding = self.outstanding_bytes().saturating_add(expected_bytes);
 
         // decision-3: deadline = 8s + outstanding bytes / 100 KB/s.
@@ -2665,7 +2888,15 @@ impl PeerState {
 
         if let Some(block) = self.blocks.get_mut(&block_id) {
             block.send_held_meta(step);
+            if slices.is_some() {
+                // The table grants only stripes of the block.
+                let asked = &mut block.slices_asked[stripe as usize];
+                for slot in requested.iter() {
+                    asked.set(slot);
+                }
+            }
         }
+        let form = check.form();
         // bpv1-27: create reservation BEFORE emitting the Want control write.
         self.wants_out.insert(
             want_id,
@@ -2673,7 +2904,8 @@ impl PeerState {
                 block_id,
                 stripe,
                 requested,
-                tree,
+                check,
+                slice_bytes: slice_bytes.unwrap_or(0),
                 received: WantBitmap::EMPTY,
                 sent_at: now,
                 arrived: None,
@@ -2685,14 +2917,24 @@ impl PeerState {
             },
         );
 
-        step.outputs
-            .push(PeerOutput::SendControl(Box::new(Bpv1Message::Want {
+        let message = match slices {
+            Some((masks, _)) => Bpv1Message::WantSlices {
+                want_id,
+                block_id,
+                stripe,
+                requested,
+                masks,
+            },
+            None => Bpv1Message::Want {
                 want_id,
                 block_id,
                 stripe,
                 requested,
                 form,
-            })));
+            },
+        };
+        step.outputs
+            .push(PeerOutput::SendControl(Box::new(message)));
     }
 
     /// Queues the proposer's `seeds` of its own block to the peer
@@ -2913,6 +3155,7 @@ impl PeerState {
             stripe,
             requested,
             form,
+            masks,
         } = want;
         // The decoder already rejected a zero `want_id` and an empty bitmap.
         // bpv1-28 / close-9: reused live want_id. A `Want` whose end this
@@ -2938,8 +3181,12 @@ impl PeerState {
             return;
         }
         // bpv1-28 / close-9: overlapping live requested set for same (block, stripe).
+        // Slices and whole parts answer apart, so each has its own set.
         let overlaps = self.live_wants_in_iter().any(|(_, w)| {
-            w.block_id == block_id && w.stripe == stripe && w.requested.intersects(&requested)
+            w.form.names_request() == form.names_request()
+                && w.block_id == block_id
+                && w.stripe == stripe
+                && w.requested.intersects(&requested)
         });
         if overlaps {
             self.close_protocol(
@@ -2987,6 +3234,7 @@ impl PeerState {
                 continue;
             };
             if block.send_mark.get(idx as usize)
+                || (form == PartForm::Slices && block.slices_sent[stripe as usize].contains(slot))
                 || block.recv_record.get(idx as usize)
                 || block.peer_have.get(idx as usize)
             {
@@ -3003,6 +3251,8 @@ impl PeerState {
             stripe,
             eligible_slots,
             form,
+            requested,
+            masks,
         });
     }
 
@@ -3019,8 +3269,14 @@ impl PeerState {
             return;
         }
         if let Some(block) = self.blocks.get_mut(&block_id) {
-            if block.coding.split_index(index).is_some() {
-                block.send_mark.set(index as usize);
+            match block.coding.split_index(index) {
+                Some((stripe, slot)) if want.form == PartForm::Slices => {
+                    block.slices_sent[stripe as usize].set(slot);
+                }
+                Some(_) => {
+                    block.send_mark.set(index as usize);
+                }
+                None => {}
             }
         }
     }

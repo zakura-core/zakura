@@ -32,6 +32,9 @@ mod pull_trace;
 mod relay;
 mod route;
 pub mod service;
+mod slices;
+#[cfg(test)]
+mod slices_tests;
 mod split;
 pub mod stripe_gate;
 pub mod tree;

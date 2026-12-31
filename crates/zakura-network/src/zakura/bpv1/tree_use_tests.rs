@@ -10,7 +10,7 @@ use super::{
     close::Bpv1CloseRow,
     codec::EncodedBody,
     compact::Compact,
-    peer::{PeerConfig, PeerInput, PeerOutput, PeerState, PeerStep, RecvPartPrefix},
+    peer::{PartCheck, PeerConfig, PeerInput, PeerOutput, PeerState, PeerStep, RecvPartPrefix},
     peer_tests::{admitted, pull, recv_want},
     profile::{Coding, Profile},
     service::{parse_and_verify_part_frame, parse_and_verify_payload_frame},
@@ -138,10 +138,13 @@ fn only_a_split_session_pulls_without_proofs() {
         assert_eq!(peer.pull(&[1], has_tree.then(|| tree.clone())), Some(form));
         // Both answers of the honest peer reach a proof worker.
         let step = peer.part(&encoded.parts[1], form);
-        let [PeerOutput::VerifyPart { tree: pinned, .. }] = step.outputs.as_slice() else {
+        let [PeerOutput::VerifyPart { check, .. }] = step.outputs.as_slice() else {
             panic!("{:?}", step.outputs);
         };
-        assert_eq!(pinned.is_some(), form == PartForm::Payload);
+        assert_eq!(
+            matches!(check, PartCheck::Tree(_)),
+            form == PartForm::Payload
+        );
     }
 }
 
@@ -232,7 +235,7 @@ impl Peer {
         let PeerInput::PullGranted(mut grant) = pull(ID, 0, slots, self.now) else {
             unreachable!("pull builds a grant");
         };
-        grant.tree = tree;
+        grant.check = tree.map_or(PartCheck::Proof, PartCheck::Tree);
         let step = self.state.step(self.now, PeerInput::PullGranted(grant));
         step.outputs.iter().find_map(|output| match output {
             PeerOutput::SendControl(message) => match **message {

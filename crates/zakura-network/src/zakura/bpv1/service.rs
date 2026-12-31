@@ -44,13 +44,14 @@ use super::{
     },
     compact::rebuild_time,
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
+    interest::{Interest, InterestOp},
     memory::{block_push_bytes, Bpv1Memory, Leased, ASSEMBLED_BLOCK_BYTES},
     overlap::{overlap, Overlap},
     paths::{self, Arrival, PathEstimate},
     peer::{
-        stall_timeout, DropReason, PartAuth, PartToken, PeerConfig, PeerEvent, PeerInput,
-        PeerOutput, PeerState, PeerStep, RecvHave, RecvHints, RecvPartPrefix, RecvWant,
-        RecvWantEnd, Seed, Seeds, ServeDone, ServePartQueued, PULL_WINDOW,
+        stall_timeout, DropReason, PartAuth, PartCheck, PartResult, PartToken, PeerConfig,
+        PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, RecvHave, RecvHints, RecvPartPrefix,
+        RecvWant, RecvWantEnd, Seed, Seeds, ServeDone, ServePartQueued, PULL_WINDOW,
     },
     ports::{
         BlockFallbackPort, BlockStreamHandle, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort,
@@ -65,6 +66,7 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
         route_peer_output, BlockRoute, Broadcast, PeerRoute,
     },
+    slices::{Layout, SliceUse},
     split::{Manifest, PieceFrame},
     stripe_gate::{DecodeOrder, StripeJobGate, VerificationGuard},
     tree::{verify_part_proof, verify_tree_part, PartTree, VerifiedPart},
@@ -74,8 +76,8 @@ use super::{
     },
     wire::{
         message_type, read_part_prefix, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-        PartForm, PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND,
-        BPV1_SPLIT_STREAM_VERSION,
+        PartForm, PushPrefix, WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND,
+        BPV1_SPLIT_STREAM_VERSION, SLICES_HEAD_BYTES,
     },
 };
 use crate::zakura::{
@@ -347,11 +349,12 @@ impl DriverLane {
             // node's holder push. The part buffer budget bounds the charged
             // parts in flight. Relay flags share this lane so an insert
             // cannot advertise a seed before the driver knows it must relay
-            // it. Only an admitted block's proposer may flag relay, once per
+            // it. Slices that did not make their part leave the stripe short
+            // until the plan asks again, once per proof job. Only an admitted block's proposer may flag relay, once per
             // part and on at most `n − k` parts of a stripe (bpv1-69).
-            BlockInput::InsertPart { .. } | BlockInput::PushFlagged { relay: true, .. } => {
-                Self::Urgent
-            }
+            BlockInput::InsertPart { .. }
+            | BlockInput::PartUnjoined { .. }
+            | BlockInput::PushFlagged { relay: true, .. } => Self::Urgent,
             // Peer bookkeeping and session churn. A failed proof closes its
             // sender, so a released part charge is churn too.
             BlockInput::PushFlagged { relay: false, .. }
@@ -437,6 +440,8 @@ struct SharedNode {
     compact_proposals: AtomicBool,
     /// The hints in each piece of a split announcement, or 0 for none.
     split_entries: u16,
+    /// When this node pulls slices of a part.
+    slices: SliceUse,
     config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
@@ -622,6 +627,26 @@ impl SharedNode {
         if let Some(stages) = &self.stages {
             lock(stages).reached(block_id, stage, peer, Instant::now());
         }
+    }
+
+    /// Records the first request of each kind that leaves for the writer.
+    fn trace_request(&self, msg: &Bpv1Message, to_proposer: impl Fn(&block::Hash) -> bool) {
+        let (block_id, stage) = match msg {
+            Bpv1Message::Want { block_id, .. } => (block_id, Stage::Requested),
+            Bpv1Message::WantSlices { block_id, .. } => (block_id, Stage::RequestedSlices),
+            Bpv1Message::Interest(Interest {
+                block_id,
+                op: InterestOp::Ask(_),
+                ..
+            }) if to_proposer(block_id) => (block_id, Stage::Demanded),
+            Bpv1Message::Interest(Interest {
+                block_id,
+                op: InterestOp::Ask(_),
+                ..
+            }) => (block_id, Stage::Subscribed),
+            _ => return,
+        };
+        self.reached(*block_id, stage, None);
     }
 
     /// Records the stages that the table's own events mark.
@@ -1135,6 +1160,9 @@ impl SharedNode {
                 worker.reached(block_id, Stage::LookupFinished, None);
                 let mut released = None;
                 if let Some(mut body) = body {
+                    if worker.slices != SliceUse::Never && !body.missing_parts.is_empty() {
+                        body.prepare_slices(&coding, &compact);
+                    }
                     metrics::histogram!("zakura.p2p.bpv1.compact.missing.parts")
                         .record(body.missing_parts.len() as f64);
                     let (normal, urgent) = found;
@@ -2554,6 +2582,7 @@ impl Bpv1Service {
             compact_reuse: AtomicBool::new(config.compact_reuse),
             compact_proposals: AtomicBool::new(config.compact_proposals),
             split_entries: overlap.split_entries,
+            slices: overlap.slices,
             measure_table: super::compact::private_switch("WAVE_PEER_TIMING"),
             seed_pacing: std::sync::OnceLock::new(),
             lean_parts: !cfg!(zakura_sim) && super::compact::private_switch("WAVE_LEAN_PARTS"),
@@ -2563,6 +2592,8 @@ impl Bpv1Service {
                 two_suppliers: overlap.two_suppliers,
                 late_suppliers: overlap.late_suppliers,
                 tree_use: overlap.tree_use,
+                slices: overlap.slices,
+                slice_proposer: overlap.slice_proposer,
                 ..config.block_config(profile, have_pacing)
             }))),
             proposer: Mutex::new(memory.leased(ProposerState::new(
@@ -3370,7 +3401,7 @@ struct Session {
     ctrl: ControlWriter,
     data: DataWriter,
     seed_budget: Option<SeedBudget>,
-    verify_tx: mpsc::UnboundedSender<(PartToken, Option<VerifiedPart>)>,
+    verify_tx: mpsc::UnboundedSender<(PartToken, PartResult)>,
     pulls: PullTelemetry,
     pushes: PushTelemetry,
     early_data_bytes: Arc<AtomicUsize>,
@@ -3493,8 +3524,15 @@ impl Session {
                     stripe,
                     eligible_slots,
                     form,
+                    requested,
+                    masks,
                 } => {
-                    let sent = self.serve_want(want_id, block_id, stripe, eligible_slots, form);
+                    let sent = if form == PartForm::Slices {
+                        let masks = (&requested, masks.as_slice());
+                        self.serve_slices(want_id, (block_id, stripe), &eligible_slots, masks)
+                    } else {
+                        self.serve_want(want_id, block_id, stripe, eligible_slots, form)
+                    };
                     let done = self.state.step(
                         Instant::now(),
                         PeerInput::ServeDone(ServeDone {
@@ -3522,6 +3560,62 @@ impl Session {
             }
         }
         true
+    }
+
+    /// Queues the transactions that `masks` name of each held part of
+    /// `eligible_slots`, and returns for how many parts it did. Masks that do
+    /// not fit the block's layout get no answer but the `WantSlicesEnd`.
+    fn serve_slices(
+        &mut self,
+        want_id: u32,
+        (block_id, stripe): (block::Hash, u32),
+        eligible_slots: &[u32],
+        (requested, masks): (&WantBitmap, &[u8]),
+    ) -> u16 {
+        let (layout, parts) = {
+            let table = self.node.lock_table();
+            let parts = held_parts(&table, &block_id, stripe, eligible_slots);
+            (table.layout(&block_id), parts)
+        };
+        let layout = layout.and_then(|(coding, compact)| Layout::new(&coding, &compact));
+        let Some((layout, masks)) = layout.and_then(|layout| {
+            let masks = layout.masks(stripe, requested, masks)?;
+            Some((layout, masks))
+        }) else {
+            return 0;
+        };
+        let mut sent = 0;
+        for part in parts {
+            let index = part.index();
+            let slot = index % layout.coding().n;
+            let mask = masks.iter().find(|(at, _)| *at == slot);
+            let reply = mask.and_then(|(_, mask)| {
+                layout.reply(index, mask, |_, cut, reply| {
+                    let slice = part.wire_payload().get(cut);
+                    slice.map(|slice| reply.extend_from_slice(slice)).is_some()
+                })
+            });
+            let Some(reply) = reply else {
+                continue;
+            };
+            self.data.push(DataQueueItem::Slices {
+                want_id,
+                block_id,
+                stripe,
+                index,
+                reply,
+            });
+            let _ = self.state.step(
+                Instant::now(),
+                PeerInput::ServePartQueued(ServePartQueued {
+                    want_id,
+                    block_id,
+                    index,
+                }),
+            );
+            sent += 1;
+        }
+        sent
     }
 
     /// Queues the held parts of `eligible_slots` for `want_id` and returns how
@@ -3595,9 +3689,7 @@ impl Session {
             };
         match output {
             PeerOutput::SendControl(msg) => {
-                if let Bpv1Message::Want { block_id, .. } = &*msg {
-                    node.reached(*block_id, Stage::Requested, None);
-                }
+                node.trace_request(&msg, |id| self.state.is_proposer_of(id));
                 self.ctrl.push(msg);
             }
             PeerOutput::SendHeaderMeta(msg) => {
@@ -3755,12 +3847,16 @@ impl Session {
             PeerOutput::VerifyPart {
                 token,
                 payload,
-                tree,
+                check,
             } => {
                 // Charge the part buffer before proof and take
                 // `(coding, part_root)` from the block table's admitted descriptor.
                 // usize -> u64 widens on every supported target.
-                let bytes = payload.len() as u64;
+                let bytes = match check {
+                    // The joined part takes a whole part's room.
+                    PartCheck::Slices(_) => self.state.part_bytes_of(&token.block_id),
+                    _ => payload.len() as u64,
+                };
                 // One lock per part: the charge also reads the peer's
                 // bandwidth-delay product for the pipelined pull.
                 let charge = node.measured_change("charge", |table| {
@@ -3812,12 +3908,22 @@ impl Session {
                     token,
                     self.verify_tx.clone(),
                     node.driver_tx.clone(),
-                    move || match tree {
-                        Some(tree) => {
-                            parse_and_verify_payload_frame(&payload, &key, &tree, token.index)
-                        }
-                        None => parse_and_verify_part_frame(&payload, &key, token.index),
-                    },
+                    // A join only reads what it shares, so a panic breaks nothing.
+                    std::panic::AssertUnwindSafe(move || {
+                        let part = match check {
+                            PartCheck::Slices(ask) => {
+                                let reply = payload.get(SLICES_HEAD_BYTES..).unwrap_or_default();
+                                return ask.join(token.index, reply).into();
+                            }
+                            PartCheck::Tree(tree) => {
+                                parse_and_verify_payload_frame(&payload, &key, &tree, token.index)
+                            }
+                            PartCheck::Proof => {
+                                parse_and_verify_part_frame(&payload, &key, token.index)
+                            }
+                        };
+                        part.map_or(PartResult::Invalid, PartResult::Verified)
+                    }),
                 );
                 if immediate {
                     // Forwarded parts and replies still yield after every proof.
@@ -4012,6 +4118,19 @@ impl Written {
                 // usize -> u64 widens on every supported target.
                 bytes: part.wire_payload().len() as u64,
             },
+            DataQueueItem::Slices {
+                block_id,
+                stripe,
+                index,
+                reply,
+                ..
+            } => Written::Part {
+                block_id,
+                stripe,
+                index,
+                // usize -> u64 widens on every supported target.
+                bytes: reply.len() as u64,
+            },
             DataQueueItem::FlaggedPart {
                 block_id,
                 stripe,
@@ -4146,19 +4265,19 @@ fn submit_part_proof(
     dispatch: ProofDispatch,
     peer: NodeId,
     token: PartToken,
-    tx: mpsc::UnboundedSender<(PartToken, Option<VerifiedPart>)>,
+    tx: mpsc::UnboundedSender<(PartToken, PartResult)>,
     release_tx: DriverTx,
-    verify: impl FnOnce() -> Option<VerifiedPart> + Send + std::panic::UnwindSafe + 'static,
+    verify: impl FnOnce() -> PartResult + Send + std::panic::UnwindSafe + 'static,
 ) -> bool {
     let started = move || {
         tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
             index = token.index, session_gen = token.session_gen,
             "part_proof_started");
     };
-    let finished = move |verified: Option<VerifiedPart>| {
+    let finished = move |verified: PartResult| {
         tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
             index = token.index, session_gen = token.session_gen,
-            ok = verified.is_some(), "part_proof_finished");
+            ok = matches!(verified, PartResult::Verified(_)), "part_proof_finished");
         #[cfg(test)]
         if let Some(p) = session_replay::probe() {
             lock(&p.proofs).insert((peer, token.index), Instant::now());
@@ -4170,7 +4289,7 @@ fn submit_part_proof(
             let _permit = permit;
             let verified = std::panic::catch_unwind(verify).unwrap_or_else(|_| {
                 tracing::warn!(block_id = %token.block_id, "BPv1 part proof panicked");
-                None
+                PartResult::Invalid
             });
             finished(verified);
         };
@@ -4205,7 +4324,7 @@ fn submit_part_proof(
             Ok(verified) => verified,
             Err(error) => {
                 tracing::warn!(block_id = %token.block_id, %error, "BPv1 part proof did not finish");
-                None
+                PartResult::Invalid
             }
         };
         finished(verified);
@@ -4217,13 +4336,13 @@ fn submit_part_proof(
 /// session never reads, releases the part's charge; a delivered part's insert
 /// takes the charge instead.
 fn finish_part_proof(
-    session: &mpsc::UnboundedSender<(PartToken, Option<VerifiedPart>)>,
+    session: &mpsc::UnboundedSender<(PartToken, PartResult)>,
     driver: &DriverTx,
     peer: NodeId,
     token: PartToken,
-    verified: Option<VerifiedPart>,
+    verified: PartResult,
 ) {
-    let failed = verified.is_none();
+    let failed = !matches!(verified, PartResult::Verified(_));
     if session.send((token, verified)).is_err() || failed {
         driver.send(DriverMsg::BlockInput(
             Box::new(BlockInput::ReleasePartCharge {
@@ -4307,6 +4426,9 @@ impl DataWriter {
             | DataQueueItem::FlaggedPart { block_id, part, .. } => {
                 ("part", Some(*block_id), Some(part.index()))
             }
+            DataQueueItem::Slices {
+                block_id, index, ..
+            } => ("part_slices", Some(*block_id), Some(*index)),
             DataQueueItem::Have { block_id, .. } => ("have", Some(*block_id), None),
             DataQueueItem::WantEnd { .. } => return,
         };
@@ -4450,6 +4572,21 @@ pub(super) fn control_input(frame: &Frame) -> Result<PeerInput, Bpv1CloseRow> {
             stripe,
             requested,
             form,
+            masks: Vec::new(),
+        }),
+        Bpv1Message::WantSlices {
+            want_id,
+            block_id,
+            stripe,
+            requested,
+            masks,
+        } => PeerInput::RecvWant(RecvWant {
+            want_id,
+            block_id,
+            stripe,
+            requested,
+            form: PartForm::Slices,
+            masks,
         }),
         Bpv1Message::StripeDone { block_id, stripe } => {
             PeerInput::RecvStripeDone { block_id, stripe }
@@ -4480,10 +4617,24 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                 },
             })
         }
+        message_type::PART_SLICES => {
+            // The same prefix follows the request's id.
+            let prefix = frame.payload.get(4..).map(read_part_prefix);
+            let prefix = prefix
+                .and_then(Result::ok)
+                .ok_or(Bpv1CloseRow::Row2Decode)?;
+            PeerInput::RecvPartPrefix(RecvPartPrefix {
+                block_id: prefix.block_id,
+                index: prefix.index,
+                payload: frame.payload,
+                form: PartForm::Slices,
+            })
+        }
         message_type::HEADER_META
         | message_type::HAVE
         | message_type::WANT_END
         | message_type::WANT_PAYLOAD_END
+        | message_type::WANT_SLICES_END
         | message_type::COMPACT_HINTS => {
             match decode_frame::<Bpv1Message>(&frame) {
                 Ok(msg @ Bpv1Message::HeaderMeta { .. }) => {
@@ -4562,7 +4713,7 @@ async fn run_peer_routine(
         split,
         ..node.config.peer_config(node.profile)
     };
-    let (verify_tx, mut verify_rx) = mpsc::unbounded_channel::<(PartToken, Option<VerifiedPart>)>();
+    let (verify_tx, mut verify_rx) = mpsc::unbounded_channel::<(PartToken, PartResult)>();
     let mut session = Session {
         snapshot,
         state: PeerState::new(peer_cfg, peer_node, session_gen),
@@ -4645,8 +4796,9 @@ async fn run_peer_routine(
                 _ = &mut session_cancelled => break,
                 Some(input) = inputs.recv() => input,
                 Some((token, verified)) = verify_rx.recv() => match verified {
-                    Some(part) => PeerInput::PartVerified { token, part },
-                    None => PeerInput::PartFailed { token },
+                    PartResult::Verified(part) => PeerInput::PartVerified { token, part },
+                    PartResult::Invalid => PeerInput::PartFailed { token },
+                    PartResult::Unjoined(fragment) => PeerInput::PartUnjoined { token, fragment },
                 },
                 frame = ctrl_recv.recv() => {
                     let Some(frame) = frame else { break };
@@ -4741,7 +4893,7 @@ async fn run_peer_routine(
     // releases its own charge.
     verify_rx.close();
     while let Ok((token, verified)) = verify_rx.try_recv() {
-        if verified.is_some() {
+        if matches!(verified, PartResult::Verified(_)) {
             node.drive(BlockInput::ReleasePartCharge {
                 block_id: token.block_id,
                 index: token.index,
@@ -6024,19 +6176,18 @@ mod tests {
         let (session, mut results) = mpsc::unbounded_channel();
         let sem = Arc::new(Semaphore::new(1));
         let held = sem.clone().try_acquire_owned().expect("one permit");
-        let submit =
-            |check: Box<dyn FnOnce() -> Option<VerifiedPart> + Send + std::panic::UnwindSafe>| {
-                submit_part_proof(
-                    sem.clone(),
-                    ProofDispatch::Worker,
-                    peer,
-                    token,
-                    session.clone(),
-                    DriverTx(driver.clone()),
-                    check,
-                );
-            };
-        submit(Box::new(move || Some(part)));
+        let submit = |check: Box<dyn FnOnce() -> PartResult + Send + std::panic::UnwindSafe>| {
+            submit_part_proof(
+                sem.clone(),
+                ProofDispatch::Worker,
+                peer,
+                token,
+                session.clone(),
+                DriverTx(driver.clone()),
+                check,
+            );
+        };
+        submit(Box::new(move || PartResult::Verified(part)));
         assert!(
             tokio::time::timeout(Duration::from_millis(10), results.recv())
                 .await
@@ -6048,20 +6199,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(returned, token);
-        assert!(valid.is_some());
+        assert!(matches!(valid, PartResult::Verified(_)));
         assert!(released.try_recv().is_err());
 
         for panics in [false, true] {
             submit(Box::new(move || {
                 assert!(!panics, "simulate a worker panic");
-                None
+                PartResult::Invalid
             }));
             let (returned, failed) = tokio::time::timeout(Duration::from_secs(2), results.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(returned, token);
-            assert!(failed.is_none());
+            assert_eq!(failed, PartResult::Invalid);
             let _release = tokio::time::timeout(Duration::from_secs(2), released.recv())
                 .await
                 .unwrap()
@@ -6090,7 +6241,7 @@ mod tests {
                 token,
                 session.clone(),
                 DriverTx(driver.clone()),
-                || None,
+                || PartResult::Invalid,
             );
             assert_eq!(ran_here, immediate);
             if !immediate {
@@ -6101,7 +6252,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(result, (token, None));
+            assert_eq!(result, (token, PartResult::Invalid));
             tokio::time::timeout(Duration::from_secs(2), released.recv())
                 .await
                 .unwrap()
@@ -6131,15 +6282,21 @@ mod tests {
         };
 
         let (session, mut results) = mpsc::unbounded_channel();
-        finish_part_proof(&session, &driver, peer, token, Some(part.clone()));
+        finish_part_proof(
+            &session,
+            &driver,
+            peer,
+            token,
+            PartResult::Verified(part.clone()),
+        );
         assert!(results.try_recv().is_ok());
         assert_eq!(releases(&mut released), 0, "the insert takes the charge");
 
-        finish_part_proof(&session, &driver, peer, token, None);
+        finish_part_proof(&session, &driver, peer, token, PartResult::Invalid);
         assert_eq!(releases(&mut released), 1, "a failed proof releases it");
 
         drop(results);
-        finish_part_proof(&session, &driver, peer, token, Some(part));
+        finish_part_proof(&session, &driver, peer, token, PartResult::Verified(part));
         assert_eq!(releases(&mut released), 1, "an unread result releases it");
     }
 

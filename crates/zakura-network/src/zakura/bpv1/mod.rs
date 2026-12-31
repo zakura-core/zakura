@@ -63,6 +63,8 @@ mod peer_tests;
 mod ports_tests;
 #[cfg(test)]
 mod reconnect_tests;
+#[cfg(all(test, not(zakura_sim)))]
+mod repair_bytes;
 #[cfg(test)]
 mod service_tests;
 #[cfg(test)]

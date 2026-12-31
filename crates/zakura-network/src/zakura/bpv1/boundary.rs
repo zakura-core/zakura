@@ -17,8 +17,10 @@ use crate::zakura::{handshake::FRAME_HEADER_BYTES, transport::Frame, ZakuraPeerI
 
 use super::{
     overlap::overlap,
+    peer::RecvPartPrefix,
     service::parse_header,
-    wire::{message_type, BPV1_CONTROL_KIND, BPV1_DATA_KIND},
+    slices::MAX_MASK_BYTES,
+    wire::{message_type, PartForm, BPV1_CONTROL_KIND, BPV1_DATA_KIND, SLICES_HEAD_BYTES},
 };
 
 /// Whether this node traces its BPv1 frames to and from `peer`.
@@ -186,12 +188,40 @@ const STAGES: [(Stage, &str); 16] = [
 /// The most blocks one node records at once.
 const MAX_BLOCKS: usize = 16;
 
+/// The most part frames that one block records.
+const MAX_PART_FRAMES: usize = 1 << 14;
+
+/// One frame with a part, or with slices of one, that a peer sent.
+#[derive(Clone, Debug)]
+pub(super) struct PartFrame {
+    pub(super) at: Instant,
+    pub(super) form: PartForm,
+    /// The part's wire index.
+    pub(super) index: u32,
+    /// The frame's bytes, with its header.
+    pub(super) bytes: usize,
+    /// The first bytes of the slices' reply, which hold its mask.
+    pub(super) mask: Vec<u8>,
+}
+
+/// The repair traffic of one block at this node.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Repair {
+    /// Every part frame, with those that nobody asked for.
+    pub(super) frames: Vec<PartFrame>,
+    /// The part frames past [`MAX_PART_FRAMES`].
+    pub(super) unrecorded: usize,
+    /// The bytes of every request for parts, with the interest messages.
+    pub(super) request_bytes: usize,
+}
+
 #[derive(Debug)]
 struct BlockTimes {
     block_id: block::Hash,
     /// The peer whose metadata came first.
     peer: Option<NodeId>,
     at: [Option<Instant>; STAGES.len()],
+    repair: Repair,
 }
 
 /// Each recent block's stages at this node.
@@ -210,6 +240,51 @@ impl BlockStages {
         peer: Option<NodeId>,
         now: Instant,
     ) {
+        // `Stage` is a fieldless `repr(usize)` enum, so the cast is its index.
+        let slot = &mut self.block(block_id, peer, now).at[stage as usize];
+        if stage == Stage::LastPart {
+            *slot = Some(now);
+        } else {
+            slot.get_or_insert(now);
+        }
+    }
+
+    /// Records a part frame that arrived.
+    pub(super) fn part_arrived(&mut self, part: &RecvPartPrefix, now: Instant) {
+        let repair = &mut self.block(part.block_id, None, now).repair;
+        if repair.frames.len() == MAX_PART_FRAMES {
+            repair.unrecorded = repair.unrecorded.saturating_add(1);
+            return;
+        }
+        let mask = match part.form {
+            PartForm::Slices => {
+                let reply = part.payload.get(SLICES_HEAD_BYTES..).unwrap_or_default();
+                reply[..reply.len().min(MAX_MASK_BYTES)].to_vec()
+            }
+            _ => Vec::new(),
+        };
+        repair.frames.push(PartFrame {
+            at: now,
+            form: part.form,
+            index: part.index,
+            bytes: FRAME_HEADER_BYTES + part.payload.len(),
+            mask,
+        });
+    }
+
+    /// Records that a request of `bytes` for parts left for the writer.
+    pub(super) fn requested(&mut self, block_id: block::Hash, bytes: usize, now: Instant) {
+        let repair = &mut self.block(block_id, None, now).repair;
+        repair.request_bytes = repair.request_bytes.saturating_add(bytes);
+    }
+
+    /// The record of `block_id`. A new one can displace the oldest.
+    fn block(
+        &mut self,
+        block_id: block::Hash,
+        peer: Option<NodeId>,
+        now: Instant,
+    ) -> &mut BlockTimes {
         let known = self.blocks.iter().position(|b| b.block_id == block_id);
         let at = known.unwrap_or_else(|| {
             if self.blocks.len() == MAX_BLOCKS {
@@ -221,16 +296,18 @@ impl BlockStages {
                 block_id,
                 peer,
                 at: [None; STAGES.len()],
+                repair: Repair::default(),
             });
             self.blocks.len() - 1
         });
-        // `Stage` is a fieldless `repr(usize)` enum, so the cast is its index.
-        let slot = &mut self.blocks[at].at[stage as usize];
-        if stage == Stage::LastPart {
-            *slot = Some(now);
-        } else {
-            slot.get_or_insert(now);
-        }
+        &mut self.blocks[at]
+    }
+
+    /// The repair traffic of one recorded block.
+    #[cfg(test)]
+    pub(super) fn repair(&self, block_id: &block::Hash) -> Option<Repair> {
+        let block = self.blocks.iter().find(|b| b.block_id == *block_id)?;
+        Some(block.repair.clone())
     }
 
     /// Each stage's name and time for one recorded block.
@@ -273,7 +350,10 @@ impl BlockTimes {
     fn log(&self, now: Instant) {
         let (ago_us, missing) = self.summary(now);
         tracing::debug!(target: "bpv1_stage", block_id = %self.block_id, peer = ?self.peer,
-            %ago_us, %missing, "block_stages");
+            %ago_us, %missing, part_frames = self.repair.frames.len(),
+            part_bytes = self.repair.frames.iter().map(|frame| frame.bytes).sum::<usize>(),
+            unrecorded = self.repair.unrecorded, request_bytes = self.repair.request_bytes,
+            "block_stages");
     }
 }
 

@@ -35,7 +35,9 @@ use super::{
     fuzz::chain::{block_of, committed_coinbase, v6_tx},
     overlap::{overlap, Overlap},
     ports::PortFuture,
+    repair_bytes::RepairBytes,
     slices::SliceUse,
+    split::HintMode,
     test_support::{ports, propagation_pool, regtest_nu7, wait_until},
     tree::TreeUse,
     BlockVerifierPort, Bpv1Handle, Bpv1Service, Bpv1Startup, HavePacing, Profile, VerifierVerdict,
@@ -295,6 +297,8 @@ async fn overlap_replay() {
         all.push(node(seed, height, &shutdown, overlap()).await);
     }
     connect_all(&all).await;
+    // The modes that this process runs, not those that its caller meant.
+    println!("REPLAY {{\"modes\":\"{:?}\"}}", overlap());
     let (proposer, receivers) = all.split_first().unwrap();
     // Let the path estimates settle.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -336,7 +340,7 @@ async fn overlap_replay() {
         }
         let id = solved.hash();
         let before = costs();
-        let mut lines = Vec::new();
+        let mut dones = Vec::new();
         let start = Instant::now();
         assert!(proposer.handle.publish_solved_block(&solved, height.0));
         let returned = start.elapsed();
@@ -352,6 +356,18 @@ async fn overlap_replay() {
                 );
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
+            dones.push(done);
+        }
+        let (wire_mb, cpu_ms) = costs();
+        println!(
+            "REPLAY {{\"round\":{round},\"wire_mb\":{:.3},\"cpu_ms\":{:.0}}}",
+            wire_mb - before.0,
+            cpu_ms - before.1
+        );
+        // Let the rest of the traffic drain, so the repair counts include it.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let layout = proposer.handle.block_layout(&id);
+        for (at, (receiver, done)) in receivers.iter().zip(dones).enumerate() {
             let stages: Vec<String> = receiver
                 .handle
                 .block_stages(&id)
@@ -364,23 +380,30 @@ async fn overlap_replay() {
                     format!("\"{name}\":{ms}")
                 })
                 .collect();
-            lines.push(format!(
-                "\"round\":{round},\"receiver\":{at},\"publish\":{:.3},\"done\":{:.3},\"stages\":{{{}}}",
+            let mine = held(
+                txs.len(),
+                hit,
+                miss == "clustered",
+                if miss == "shared" { 0 } else { at },
+            );
+            let repair = receiver.handle.block_repair(&id);
+            let repair = layout
+                .as_ref()
+                .zip(repair)
+                .map(|(layout, repair)| RepairBytes::count(layout, &repair, mine));
+            if hit == 100 {
+                let repair = repair.as_ref().expect("the replay traces its blocks");
+                assert!(repair.is_empty(), "a full hit asked for data: {repair:?}");
+            }
+            let repair = repair.map_or(String::new(), |repair| repair.json(start));
+            println!(
+                "REPLAY {{\"round\":{round},\"receiver\":{at},\"publish\":{:.3},\"done\":{:.3},\
+                 \"stages\":{{{}}}{repair}}}",
                 returned.as_secs_f64() * 1e3,
                 (done - start).as_secs_f64() * 1e3,
                 stages.join(",")
-            ));
-        }
-        let (wire_mb, cpu_ms) = costs();
-        for line in lines {
-            println!(
-                "REPLAY {{{line},\"wire_mb\":{:.3},\"cpu_ms\":{:.0}}}",
-                wire_mb - before.0,
-                cpu_ms - before.1
             );
         }
-        // Let the rest of the traffic drain before the next round.
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
     shutdown.cancel();
     for node in &all {
@@ -444,8 +467,9 @@ async fn split_and_older_nodes_exchange_blocks_in_both_directions() {
 }
 
 /// Nodes that pull slices rebuild a block from peers that hold its parts, and
-/// one that only serves them takes part too. A pool with every transaction asks
-/// for nothing.
+/// one that only serves them takes part too. Peers that lack the same
+/// transactions ask the proposer. A pool with every transaction asks for
+/// nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_pull_only_the_transactions_that_they_lack() {
     let height = Height(20);
@@ -455,9 +479,11 @@ async fn nodes_pull_only_the_transactions_that_they_lack() {
         ..Overlap::default()
     };
     let slices = Overlap {
+        hint_mode: HintMode::Forward,
+        two_suppliers: true,
+        late_suppliers: true,
         tree_use: TreeUse::Pull,
         slices: SliceUse::Always,
-        slice_proposer: true,
         ..serves
     };
     let shutdown = CancellationToken::new();
@@ -467,31 +493,48 @@ async fn nodes_pull_only_the_transactions_that_they_lack() {
         node(172, height, &shutdown, &slices).await,
     ];
     connect_all(&nodes).await;
-    for (round, percent, clustered, asks) in [
-        (1, 90, false, true),
+    let mut asked = 0;
+    for (round, percent, clustered, shared) in [
+        (1, 90, false, false),
         (2, 50, false, true),
         (3, 80, true, true),
         (4, 100, false, false),
     ] {
-        let txs = transactions(height, round, 60);
+        let txs = transactions(height, round, 200);
         let solved = block(&nodes[0].handle, height, &txs);
+        let holds = |at| held(txs.len(), percent, clustered, if shared { 0 } else { at });
         for (at, receiver) in nodes[1..].iter().enumerate() {
-            fill(receiver, &txs, held(txs.len(), percent, clustered, at));
+            fill(receiver, &txs, holds(at));
         }
         assert!(nodes[0].handle.publish_solved_block(&solved, height.0));
         let id = solved.hash();
-        for receiver in &nodes[1..] {
+        for (at, receiver) in nodes[1..].iter().enumerate() {
             wait_until("the receiver assembles the block", || {
                 receiver.verifier.0.lock().unwrap().contains_key(&id)
             })
             .await;
+            let layout = nodes[0].handle.block_layout(&id).unwrap();
+            let repair = receiver.handle.block_repair(&id).unwrap();
+            let repair = RepairBytes::count(&layout, &repair, holds(at));
+            assert_eq!(repair.is_empty(), percent == 100, "{repair:?}");
+            assert_eq!(repair.missing, repair.useful, "round {round}: {repair:?}");
+            let sorted =
+                repair.useful + repair.duplicate + repair.excess + repair.proofs + repair.framing;
+            assert_eq!(repair.wire, sorted, "{repair:?}");
             let stages = receiver.handle.block_stages(&id);
-            let asked = stages
-                .iter()
-                .any(|(name, at)| *name == "requested_slices" && at.is_some());
-            assert_eq!(asked, asks, "round {round}: {stages:?}");
+            let count = |wanted: &str| {
+                let reached = |(name, at): &&(&str, Option<_>)| *name == wanted && at.is_some();
+                stages.iter().filter(reached).count()
+            };
+            asked += count("demanded") + count("requested_slices");
+            if percent == 100 {
+                for request in ["requested", "subscribed", "demanded", "requested_slices"] {
+                    assert_eq!(count(request), 0, "{stages:?}");
+                }
+            }
         }
     }
+    assert!(asked > 0, "no round asked for slices or the proposer");
     assert!(nodes.iter().all(|node| node.handle.live_sessions() == 2));
     shutdown.cancel();
     for node in &nodes {

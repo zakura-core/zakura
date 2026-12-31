@@ -85,6 +85,7 @@ use crate::zakura::{
     wire_codec::{decode_frame, encode_frame, BlockHash, BoundedReader, LeU32, WireError},
     CustomService, Frame, FramedRecv, FramedSend, Peer, Service, ServicePeerDirection,
     SessionOpening, SessionPolicy, Stream, ZakuraConnId, ZakuraPeerId, ZakuraServiceId,
+    FRAME_HEADER_BYTES,
 };
 
 /// This node's seed for its holder push stripe rotation: its id's first
@@ -629,7 +630,7 @@ impl SharedNode {
         }
     }
 
-    /// Records the first request of each kind that leaves for the writer.
+    /// Records the requests for parts that leave for the writer.
     fn trace_request(&self, msg: &Bpv1Message, to_proposer: impl Fn(&block::Hash) -> bool) {
         let (block_id, stage) = match msg {
             Bpv1Message::Want { block_id, .. } => (block_id, Stage::Requested),
@@ -646,7 +647,13 @@ impl SharedNode {
             }) => (block_id, Stage::Subscribed),
             _ => return,
         };
-        self.reached(*block_id, stage, None);
+        if let Some(stages) = &self.stages {
+            let frame = encode_frame(msg);
+            let bytes = frame.map_or(0, |frame| FRAME_HEADER_BYTES + frame.payload.len());
+            let mut stages = lock(stages);
+            stages.reached(*block_id, stage, None, Instant::now());
+            stages.requested(*block_id, bytes, Instant::now());
+        }
     }
 
     /// Records the stages that the table's own events mark.
@@ -1927,6 +1934,19 @@ impl Bpv1Handle {
             .stages
             .as_ref()
             .map_or_else(Vec::new, |stages| lock(stages).times(block_id))
+    }
+
+    /// One block's repair traffic at this node, if it traces blocks.
+    #[cfg(all(test, not(zakura_sim)))]
+    pub(super) fn block_repair(&self, block_id: &block::Hash) -> Option<super::boundary::Repair> {
+        lock(self.node.stages.as_ref()?).repair(block_id)
+    }
+
+    /// The layout of a block in the table.
+    #[cfg(all(test, not(zakura_sim)))]
+    pub(super) fn block_layout(&self, block_id: &block::Hash) -> Option<Layout> {
+        let (coding, compact) = self.node.lock_table().layout(block_id)?;
+        Layout::new(&coding, &compact)
     }
 
     pub(crate) fn attach_private_seed_pacing(&self, control: zakura_quic::PrivateSeedPacing) {
@@ -4835,6 +4855,9 @@ async fn run_peer_routine(
                         Ok(PeerInput::RecvPartPrefix(part)) => {
                             tracing::debug!(target: "bpv1_stage", block_id = %part.block_id,
                                 peer = ?peer_node, index = part.index, session_gen, "part_frame_read");
+                            if let Some(stages) = &node.stages {
+                                lock(stages).part_arrived(&part, Instant::now());
+                            }
                             PeerInput::RecvPartPrefix(part)
                         }
                         Ok(PeerInput::RecvHave(have)) => {

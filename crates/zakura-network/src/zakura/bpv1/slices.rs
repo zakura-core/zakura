@@ -45,7 +45,7 @@ pub(super) const SLICE_OVERHEAD: u64 = 4_096;
 pub(super) const MAX_MASK_BYTES: usize = 2_048;
 
 /// Whether bit `at` of `mask` is set.
-fn has(mask: &[u8], at: usize) -> bool {
+pub(super) fn has(mask: &[u8], at: usize) -> bool {
     mask.get(at / 8)
         .is_some_and(|byte| byte >> (at % 8) & 1 == 1)
 }
@@ -86,7 +86,7 @@ impl Layout {
     }
 
     /// The body bytes of the source part at `index`.
-    fn part(&self, index: u32) -> Option<Range<u32>> {
+    pub(super) fn part(&self, index: u32) -> Option<Range<u32>> {
         let (stripe, slot) = self.coding.split_index(index)?;
         let len = self.coding.wire_len(index)?;
         if slot >= self.coding.k || len == 0 {
@@ -100,13 +100,13 @@ impl Layout {
     }
 
     /// The transactions with bytes in `part`, by their place in the block.
-    fn span(&self, part: &Range<u32>) -> Range<usize> {
+    pub(super) fn span(&self, part: &Range<u32>) -> Range<usize> {
         let first = self.starts.partition_point(|&start| start <= part.start) - 1;
         first..self.starts.partition_point(|&start| start < part.end)
     }
 
     /// The bytes of transaction `tx` in `part`, from the part's first byte.
-    fn cut(&self, part: &Range<u32>, tx: usize) -> Range<usize> {
+    pub(super) fn cut(&self, part: &Range<u32>, tx: usize) -> Range<usize> {
         let start = self.starts[tx].max(part.start) - part.start;
         let end = self.starts[tx + 1].min(part.end) - part.start;
         start as usize..end as usize

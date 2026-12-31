@@ -2752,37 +2752,38 @@ where
 
         let transaction_hash = raw_transaction.hash();
 
-        // Bound the whole optional check. If state is slow, submit normally.
-        let missing = match tokio::time::timeout(
+        // Bound all lookups, including a parent moving from the pool to the chain.
+        let inputs = match tokio::time::timeout(
             SPENT_LOOKUP_TIMEOUT,
             check_inputs(&mempool, &self.read_state, &raw_transaction),
         )
         .await
         {
-            Ok(Ok(Inputs::Spent)) => {
-                return Err("transaction not accepted: a transparent input is already spent in the best chain, or its output never existed")
-                    .map_error(server::error::LegacyCode::Verify);
-            }
-            Ok(Ok(Inputs::MissingParent)) => true,
-            Ok(Ok(Inputs::Normal)) => false,
+            Ok(Ok(inputs)) => inputs,
             Ok(Err(error)) => {
                 tracing::debug!(?error, "could not look up a sent transaction's inputs");
-                false
+                Inputs::Inconclusive
             }
             Err(_) => {
                 tracing::debug!("spent input check timed out");
-                false
+                Inputs::Inconclusive
             }
         };
 
-        // Keep a cancellable submission out of the retry queue until the
-        // pool admits it. The retry worker must not replay a cancelled submission.
+        // An inconclusive lookup can hide a missing parent. Keep the normal
+        // verification time, but only retry the payment after acceptance.
         let tx = UnminedTx::from(raw_transaction);
-        let (transaction_parameter, deferred_retry) = if missing {
-            (mempool::Gossip::RpcMissingParent(tx.clone()), Some(tx))
-        } else {
-            let _ = queue_sender.send(tx.clone());
-            (mempool::Gossip::Tx(tx), None)
+        let (transaction_parameter, deferred_retry) = match inputs {
+            Inputs::Spent => {
+                return Err("transaction not accepted: a transparent input is already spent in the best chain, or its output never existed")
+                    .map_error(server::error::LegacyCode::Verify);
+            }
+            Inputs::MissingParent => (mempool::Gossip::RpcMissingParent(tx.clone()), Some(tx)),
+            Inputs::Inconclusive => (mempool::Gossip::Tx(tx.clone()), Some(tx)),
+            Inputs::Normal => {
+                let _ = queue_sender.send(tx.clone());
+                (mempool::Gossip::Tx(tx), None)
+            }
         };
         let request = mempool::Request::Queue(vec![transaction_parameter]);
 

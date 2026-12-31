@@ -49,6 +49,9 @@ struct Node {
     mined: Vec<Transaction>,
     spent: HashSet<OutPoint>,
     pooled: Vec<Transaction>,
+    /// Move the pooled parent into a block just before answering the pool lookup.
+    mine_before_pool_lookup: bool,
+    remove_parent_during_lookup: bool,
     /// Added to `mined` by the first lookup of an unspent output, as a new block does.
     mined_during_lookup: Option<Transaction>,
     state_fails: bool,
@@ -148,16 +151,21 @@ fn answer_mempool(node: &SharedNode, request: mempool::Request) -> mempool::Resp
             });
             mempool::Response::Queued(vec![Ok(receiver)])
         }
-        mempool::Request::TransactionsByMinedId(ids) => mempool::Response::Transactions(
-            node.lock()
-                .unwrap()
-                .pooled
-                .iter()
-                .filter(|transaction| ids.contains(&transaction.hash()))
-                .cloned()
-                .map(UnminedTx::from)
-                .collect(),
-        ),
+        mempool::Request::TransactionsByMinedId(ids) => {
+            let mut node = node.lock().unwrap();
+            if node.mine_before_pool_lookup {
+                let parent = node.pooled.pop().expect("a parent to mine");
+                node.mined.push(parent);
+            }
+            mempool::Response::Transactions(
+                node.pooled
+                    .iter()
+                    .filter(|transaction| ids.contains(&transaction.hash()))
+                    .cloned()
+                    .map(UnminedTx::from)
+                    .collect(),
+            )
+        }
         request => panic!("unexpected mempool request: {request:?}"),
     }
 }
@@ -176,6 +184,9 @@ fn answer_state(node: &SharedNode, request: ReadRequest) -> Result<ReadResponse,
                 .collect(),
         ),
         ReadRequest::UnspentBestChainUtxo(outpoint) => {
+            if node.remove_parent_during_lookup {
+                node.mined.retain(|tx| tx.hash() != outpoint.hash);
+            }
             if let Some(transaction) = node.mined_during_lookup.take() {
                 node.spent.extend(transaction.spent_outpoints());
                 node.mined.push(transaction);
@@ -326,8 +337,10 @@ async fn spent_input_among_too_many_is_left_to_the_mempool() {
     node.lock().unwrap().spent.insert(first_output(&parent));
     node.lock().unwrap().mined.push(parent);
 
-    let (answer, _elapsed) = send(&node, &child).await;
+    let (answer, elapsed) = send(&node, &child).await;
     assert_rejected(answer, MEMPOOL_REJECTION);
+    assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+    assert!(!node.lock().unwrap().retried);
 }
 
 /// The parent arrives after the previous five-second cutoff.
@@ -439,6 +452,62 @@ async fn parent_already_in_the_pool_keeps_normal_admission() {
     assert!(node.lock().unwrap().retried);
 }
 
+#[tokio::test(start_paused = true)]
+async fn parent_mined_between_lookups_uses_the_new_chain_state() {
+    let (parent, child) = parent_and_child(InputKind::Legacy);
+    for spent in [false, true] {
+        let node = SharedNode::default();
+        {
+            let mut state = node.lock().unwrap();
+            state.pooled.push(parent.clone());
+            state.mine_before_pool_lookup = true;
+            if spent {
+                state.spent.insert(first_output(&parent));
+            }
+        }
+        let (answer, elapsed) = send(&node, &child).await;
+        if spent {
+            assert_rejected(answer, "already spent");
+            assert_eq!(elapsed, Duration::ZERO);
+            assert!(!node.lock().unwrap().retried);
+        } else {
+            assert_rejected(answer, MEMPOOL_REJECTION);
+            assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn newly_mined_parent_does_not_hide_another_missing_parent() {
+    let (parent, mut child) = parent_and_child(InputKind::Legacy);
+    let missing = spend(OutPoint {
+        hash: [8; 32].into(),
+        index: 0,
+    });
+    if let Transaction::V5 { inputs, .. } = &mut child {
+        inputs.extend_from_slice(missing.inputs());
+    }
+    let node = SharedNode::default();
+    node.lock().unwrap().pooled.push(parent);
+    node.lock().unwrap().mine_before_pool_lookup = true;
+    let (answer, elapsed) = send(&node, &child).await;
+    assert_rejected(answer, MEMPOOL_REJECTION);
+    assert_eq!(elapsed, Duration::from_secs(7));
+    assert!(!node.lock().unwrap().retried);
+}
+
+#[tokio::test(start_paused = true)]
+async fn parent_removed_during_lookup_does_not_schedule_a_rejected_child() {
+    let (parent, child) = parent_and_child(InputKind::Legacy);
+    let node = SharedNode::default();
+    node.lock().unwrap().mined.push(parent);
+    node.lock().unwrap().remove_parent_during_lookup = true;
+    let (answer, elapsed) = send(&node, &child).await;
+    assert_rejected(answer, MEMPOOL_REJECTION);
+    assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+    assert!(!node.lock().unwrap().retried);
+}
+
 /// If a block mines the sent transaction while its inputs are looked up, it spent them itself.
 #[tokio::test(start_paused = true)]
 async fn input_spent_by_the_sent_transaction_is_left_to_the_mempool() {
@@ -460,6 +529,18 @@ async fn failed_lookups_are_left_to_the_mempool() {
     let (answer, elapsed) = send(&node, &child).await;
     assert_rejected(answer, MEMPOOL_REJECTION);
     assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+    assert!(!node.lock().unwrap().retried);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_lookup_does_not_replay_a_rejected_payment() {
+    let (_, child) = parent_and_child(InputKind::Pq);
+    let node = SharedNode::default();
+    node.lock().unwrap().state_stalls = true;
+    let (answer, elapsed) = send(&node, &child).await;
+    assert_rejected(answer, MEMPOOL_REJECTION);
+    assert_eq!(elapsed, SPENT_LOOKUP_TIMEOUT + MEMPOOL_PARENT_WAIT);
+    assert!(!node.lock().unwrap().retried);
 }
 
 #[tokio::test(start_paused = true)]

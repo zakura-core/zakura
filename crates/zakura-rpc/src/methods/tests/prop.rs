@@ -1112,9 +1112,15 @@ async fn answer_parent_lookup(
             .respond(zakura_state::ReadResponse::MinedTransactionIds(
                 HashSet::new(),
             ));
-        pool.expect_request(mempool::Request::TransactionsByMinedId(parents))
+        pool.expect_request(mempool::Request::TransactionsByMinedId(parents.clone()))
             .await?
             .respond(mempool::Response::Transactions(vec![]));
+        state
+            .expect_request(zakura_state::ReadRequest::MinedTransactionIds(parents))
+            .await?
+            .respond(zakura_state::ReadResponse::MinedTransactionIds(
+                HashSet::new(),
+            ));
     }
     Ok(())
 }

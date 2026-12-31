@@ -24,6 +24,7 @@ pub(super) const MAX_SPENT_LOOKUPS: usize = 1_000;
 /// What the preliminary lookup established before submission.
 pub(super) enum Inputs {
     Normal,
+    Inconclusive,
     Spent,
     MissingParent,
 }
@@ -38,27 +39,16 @@ where
     ReadState: ReadStateService,
 {
     let inputs = transaction.spent_outpoints().count();
-    if inputs == 0 || inputs > MAX_SPENT_LOOKUPS {
+    if inputs == 0 {
         return Ok(Inputs::Normal);
+    }
+    if inputs > MAX_SPENT_LOOKUPS {
+        return Ok(Inputs::Inconclusive);
     }
     let mut missing = parents(transaction);
     let mined = mined_transactions(read_state, missing.clone()).await?;
-
-    for outpoint in transaction.spent_outpoints() {
-        if !mined.contains(&outpoint.hash) || is_unspent(read_state, outpoint).await? {
-            continue;
-        }
-        // The best chain can change between these lookups: a new block can mine `transaction`
-        // itself, and a reorg can remove the parent.
-        let spender = transaction.hash();
-        let mined = mined_transactions(read_state, [spender, outpoint.hash].into()).await?;
-        return Ok(
-            if mined.contains(&outpoint.hash) && !mined.contains(&spender) {
-                Inputs::Spent
-            } else {
-                Inputs::Normal
-            },
-        );
+    if let Some(result) = check_mined_outputs(read_state, transaction, &mined).await? {
+        return Ok(result);
     }
 
     missing.retain(|hash| !mined.contains(hash));
@@ -76,7 +66,7 @@ where
 
     // An unknown parent can arrive later. A known parent cannot gain an
     // output, so check every index even if another parent is missing.
-    let mut result = Inputs::Normal;
+    let mut unresolved = HashSet::new();
     for outpoint in transaction.spent_outpoints() {
         if mined.contains(&outpoint.hash) {
             continue;
@@ -86,10 +76,52 @@ where
                 return Ok(Inputs::Spent);
             }
             Some(_) => {}
-            None => result = Inputs::MissingParent,
+            None => {
+                unresolved.insert(outpoint.hash);
+            }
         }
     }
-    Ok(result)
+    if unresolved.is_empty() {
+        return Ok(Inputs::Normal);
+    }
+
+    // A block can take a parent out of the pool between the two reads.
+    // Only recheck those parents that neither lookup found.
+    let count = unresolved.len();
+    let newly_mined = mined_transactions(read_state, unresolved).await?;
+    if let Some(result) = check_mined_outputs(read_state, transaction, &newly_mined).await? {
+        return Ok(result);
+    }
+    Ok(if newly_mined.len() == count {
+        Inputs::Normal
+    } else {
+        Inputs::MissingParent
+    })
+}
+
+/// Stop early if an output is missing from a mined parent. Otherwise
+/// continue checking the remaining parents.
+async fn check_mined_outputs(
+    read_state: &impl ReadStateService,
+    transaction: &Transaction,
+    mined: &HashSet<transaction::Hash>,
+) -> Result<Option<Inputs>, BoxError> {
+    for outpoint in transaction.spent_outpoints() {
+        if !mined.contains(&outpoint.hash) || is_unspent(read_state, outpoint).await? {
+            continue;
+        }
+        // A block can mine this transaction itself, or a reorg can remove the parent.
+        let spender = transaction.hash();
+        let current = mined_transactions(read_state, [spender, outpoint.hash].into()).await?;
+        return Ok(Some(if current.contains(&spender) {
+            Inputs::Normal
+        } else if current.contains(&outpoint.hash) {
+            Inputs::Spent
+        } else {
+            Inputs::Inconclusive
+        }));
+    }
+    Ok(None)
 }
 
 /// Returns the transactions that create the coins that `transaction` spends.

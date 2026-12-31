@@ -196,25 +196,14 @@ pub fn verify_commitment(
     binding: &CoinbaseBinding,
     fields: &CommitmentFields,
 ) -> Result<(Transaction, Option<PartTree>), CommitmentError> {
-    // decision-9: post-NU7 blocks only (v6 coinbases under NU5+ hashBlockCommitments).
-    if NetworkUpgrade::current(network, admitted_height) < NetworkUpgrade::Nu7 {
-        return Err(CommitmentError::UnsupportedNetworkUpgrade);
-    }
-
-    let coinbase = verify_txid_path(header, binding, fields.coding.tx_count)?;
-
-    check_block_commitments(
+    let (coinbase, found_c) = verify_binding(
+        network,
+        admitted_height,
         header,
-        &coinbase,
-        &binding.auth_siblings,
-        binding.light_client_root,
+        binding,
+        fields.coding.tx_count,
+        MetaForm::of(fields.compact.as_ref(), fields.manifest.as_ref()),
     )?;
-
-    // check-4: exactly one recognized commitment output (bpv1-70).
-    let (version, found_c) = versioned_commitment(&coinbase)?;
-    if version != MetaForm::of(fields.compact.as_ref(), fields.manifest.as_ref()).version() {
-        return Err(CommitmentError::CommitmentHashMismatch);
-    }
 
     // check-5: recompute `C` and compare.
     let expected_c = commit_hash(fields);
@@ -236,6 +225,40 @@ pub fn verify_commitment(
     }
 
     Ok((coinbase, tree))
+}
+
+/// Check the fresh binding against an admitted header. Ordinary admission
+/// computes the expected digest from metadata. A checked candidate already
+/// stores that digest.
+pub(super) fn verify_binding(
+    network: &Network,
+    admitted_height: Height,
+    header: &Header,
+    binding: &CoinbaseBinding,
+    tx_count: u32,
+    form: MetaForm,
+) -> Result<(Transaction, [u8; 32]), CommitmentError> {
+    // decision-9: post-NU7 blocks only (v6 coinbases under NU5+ hashBlockCommitments).
+    if NetworkUpgrade::current(network, admitted_height) < NetworkUpgrade::Nu7 {
+        return Err(CommitmentError::UnsupportedNetworkUpgrade);
+    }
+
+    let coinbase = verify_txid_path(header, binding, tx_count)?;
+
+    check_block_commitments(
+        header,
+        &coinbase,
+        &binding.auth_siblings,
+        binding.light_client_root,
+    )?;
+
+    // check-4: exactly one recognized commitment output (bpv1-70).
+    let (version, found_c) = versioned_commitment(&coinbase)?;
+    if version != form.version() {
+        return Err(CommitmentError::CommitmentHashMismatch);
+    }
+
+    Ok((coinbase, found_c))
 }
 
 /// check-2: decodes the binding's coinbase and checks that its txid at index 0

@@ -138,6 +138,12 @@ impl Manifest {
         Some(Self(Arc::new(fields)))
     }
 
+    /// Check the complete candidate including the piece boundaries and offsets.
+    #[cfg(test)]
+    pub(super) fn matches_compact(&self, coding: &Coding, compact: &Compact) -> bool {
+        Self::prepare(coding, compact, self.0.entries_per_piece).as_ref() == Some(self)
+    }
+
     /// Whether the manifest describes a body of layout `coding`.
     pub(super) fn fits(&self, coding: &Coding) -> bool {
         let Fields {

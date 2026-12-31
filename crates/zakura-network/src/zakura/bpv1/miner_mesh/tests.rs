@@ -5,7 +5,7 @@ use super::super::{
 };
 use super::*;
 
-fn proposal() -> (Key, CommitmentFields, MetaEnvelope) {
+pub(super) fn proposal() -> (Key, CommitmentFields, MetaEnvelope) {
     let mut env = *decode_meta_envelope(block::Hash([0; 32]), compact_meta()).unwrap();
     let header = parse_header(&env.header_bytes).unwrap();
     env.block_id = header.hash();
@@ -21,7 +21,7 @@ fn proposal() -> (Key, CommitmentFields, MetaEnvelope) {
     (Key::new(header.previous_block_hash, &fields), fields, env)
 }
 
-fn reference(key: Key, env: &MetaEnvelope) -> Reference {
+pub(super) fn reference(key: Key, env: &MetaEnvelope) -> Reference {
     Reference {
         key,
         header: env.header_bytes.clone(),

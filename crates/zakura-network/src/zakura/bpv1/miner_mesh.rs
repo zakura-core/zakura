@@ -58,7 +58,6 @@ impl Candidate {
         if key.parent != tip
             || fields.chain_id != network.genesis_hash().0
             || fields.profile_id != W2_PROFILE_ID
-            || fields.manifest.is_some()
             || fields.coding.body_bytes > NODE_PROFILE.max_block_bytes
             || NODE_PROFILE
                 .derive_coding(fields.coding.body_bytes, fields.coding.tx_count)
@@ -67,10 +66,13 @@ impl Candidate {
         {
             return None;
         }
-        fields
-            .compact
-            .as_ref()?
-            .checked_tree(&fields.coding, &fields.part_root)?;
+        let compact = fields.compact.as_ref()?;
+        compact.checked_tree(&fields.coding, &fields.part_root)?;
+        if let Some(manifest) = &fields.manifest {
+            if !manifest.matches_compact(&fields.coding, compact) {
+                return None;
+            }
+        }
         (Key::new(tip, &fields) == key).then_some(Self { key, fields })
     }
 
@@ -112,4 +114,5 @@ impl Candidate {
     }
 }
 
+mod c3;
 mod tests;

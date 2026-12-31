@@ -83,6 +83,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub struct Admission {
     pub(super) responder: Option<oneshot::Sender<Result<(), BoxError>>>,
     rpc_deadline: Option<tokio::time::Instant>,
+    // This RPC has a normal verification window, but must not outlive cancellation.
+    unchecked_inputs: bool,
 }
 
 const MISSING_PARENT_TIMEOUT: &str =
@@ -546,6 +548,7 @@ where
     ) -> Result<(), MempoolError> {
         let admission = Admission {
             responder: rsp_tx,
+            unchecked_inputs: matches!(gossiped_tx, Gossip::RpcUnchecked(_)),
             rpc_deadline: gossiped_tx
                 .rpc_timeout()
                 .map(|wait| tokio::time::Instant::now() + wait),
@@ -561,6 +564,8 @@ where
     ) -> Result<(), MempoolError> {
         let request = if admission.rpc_deadline.is_some() {
             Gossip::RpcMissingParent(tx)
+        } else if admission.unchecked_inputs {
+            Gossip::RpcUnchecked(tx)
         } else {
             Gossip::Tx(tx)
         };
@@ -654,7 +659,7 @@ where
         let gossiped_tx_req = gossiped_tx.clone();
 
         let fut = async move {
-            if let Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) = &gossiped_tx {
+            if let Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) | Gossip::RpcUnchecked(tx) = &gossiped_tx {
                 Self::check_transaction_size(tx, max_transaction_bytes)?;
             }
 
@@ -683,7 +688,7 @@ where
                     Self::check_transaction_size(&tx, max_transaction_bytes)?;
                     (tx, advertiser_addr)
                 }
-                Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => {
+                Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) | Gossip::RpcUnchecked(tx) => {
                     metrics::counter!(
                         "mempool.pushed.transactions.total",
                         "version" => format!("{}",tx.transaction().version()),
@@ -908,10 +913,11 @@ where
             .map(|(_tx_id, (_handle, tx, source))| (tx, source))
     }
 
-    /// Reset drops the old responder, so never restart a cancellable RPC without its caller.
+    /// A reset cancels the original caller. Neither missing nor unchecked
+    /// parents permit replaying that payment without a new submission.
     pub(super) fn reset_requests(&self) -> impl Iterator<Item = (&Gossip, &Option<QueueSource>)> {
         self.transaction_requests()
-            .filter(|(tx, _)| tx.rpc_timeout().is_none())
+            .filter(|(tx, _)| matches!(tx, Gossip::Id(_) | Gossip::Tx(_)))
     }
 
     /// Reject transactions that exceed the configured serialized size limit.
@@ -1090,14 +1096,12 @@ mod tests {
             )
             .unwrap();
         let retries: Vec<_> = downloads
-            .transaction_requests()
+            .reset_requests()
             .map(|(tx, source)| (tx.clone(), source.clone()))
             .collect();
         downloads.cancel_all();
         for (tx, source) in retries {
-            downloads
-                .download_if_needed_and_verify(tx, source, None)
-                .unwrap();
+            downloads.retry_after_tip_reset(tx, source).unwrap();
         }
         assert_eq!(downloads.pending_per_peer.get(&source), Some(&1));
         assert!(downloads
@@ -1384,6 +1388,40 @@ mod tests {
             PeerCooldowns::default(),
             verification_finished,
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_does_not_restart_an_unchecked_payment_after_cancellation() {
+        for tip_grew in [false, true] {
+            let (sender, receiver) = oneshot::channel();
+            let request = Gossip::RpcUnchecked(empty_v5_transaction(1));
+            let mut pending = pending_downloads();
+            if tip_grew {
+                let mut first = verifying_downloads(Arc::new(Notify::new()));
+                first
+                    .download_if_needed_and_verify(request, None, Some(sender))
+                    .unwrap();
+                let (tx, _, _, admission) = first.next().await.unwrap().unwrap().unwrap();
+                pending
+                    .retry_after_tip_growth(tx.transaction, admission)
+                    .unwrap();
+            } else {
+                pending
+                    .download_if_needed_and_verify(request, None, Some(sender))
+                    .unwrap();
+            }
+            // An unchecked payment can still be verifying after the missing-parent deadline.
+            tokio::time::advance(Duration::from_secs(8)).await;
+            assert_eq!(pending.transaction_requests().count(), 1);
+            let retries = pending.reset_requests().count();
+            drop(pending);
+            let error = receiver.await.unwrap().unwrap_err();
+            assert_eq!(error.to_string(), "verification cancelled");
+            assert_eq!(
+                retries, 0,
+                "cancelled payment copied on reset, tip grew: {tip_grew}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

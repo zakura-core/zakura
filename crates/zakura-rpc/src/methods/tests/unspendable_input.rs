@@ -58,6 +58,8 @@ struct Node {
     state_stalls: bool,
     /// Whether the last sent transaction went to the RPC retry queue.
     retried: bool,
+    /// The pool must know that a reset cannot restart an unchecked payment.
+    unchecked: bool,
     /// Answers the transaction that waits in the mempool.
     verdict: Option<oneshot::Sender<Result<(), BoxError>>>,
 }
@@ -139,6 +141,7 @@ fn first_output(transaction: &Transaction) -> OutPoint {
 fn answer_mempool(node: &SharedNode, request: mempool::Request) -> mempool::Response {
     match request {
         mempool::Request::Queue(items) => {
+            node.lock().unwrap().unchecked = matches!(items[0], mempool::Gossip::RpcUnchecked(_));
             let wait = items[0].rpc_timeout().unwrap_or(MEMPOOL_PARENT_WAIT);
             let (verdict, receiver) = oneshot::channel();
             node.lock().unwrap().verdict = Some(verdict);
@@ -340,6 +343,7 @@ async fn spent_input_among_too_many_is_left_to_the_mempool() {
     let (answer, elapsed) = send(&node, &child).await;
     assert_rejected(answer, MEMPOOL_REJECTION);
     assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+    assert!(node.lock().unwrap().unchecked);
     assert!(!node.lock().unwrap().retried);
 }
 
@@ -505,6 +509,7 @@ async fn parent_removed_during_lookup_does_not_schedule_a_rejected_child() {
     let (answer, elapsed) = send(&node, &child).await;
     assert_rejected(answer, MEMPOOL_REJECTION);
     assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+    assert!(node.lock().unwrap().unchecked);
     assert!(!node.lock().unwrap().retried);
 }
 
@@ -529,6 +534,7 @@ async fn failed_lookups_are_left_to_the_mempool() {
     let (answer, elapsed) = send(&node, &child).await;
     assert_rejected(answer, MEMPOOL_REJECTION);
     assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+    assert!(node.lock().unwrap().unchecked);
     assert!(!node.lock().unwrap().retried);
 }
 
@@ -540,6 +546,7 @@ async fn timed_out_lookup_does_not_replay_a_rejected_payment() {
     let (answer, elapsed) = send(&node, &child).await;
     assert_rejected(answer, MEMPOOL_REJECTION);
     assert_eq!(elapsed, SPENT_LOOKUP_TIMEOUT + MEMPOOL_PARENT_WAIT);
+    assert!(node.lock().unwrap().unchecked);
     assert!(!node.lock().unwrap().retried);
 }
 

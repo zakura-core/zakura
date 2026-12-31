@@ -2799,8 +2799,9 @@ struct StreamWorkerContext {
     freshness_tx: watch::Sender<Instant>,
     /// The stream kind and version a fault on this stream names.
     kind_version: (u16, u16),
-    /// Whether the partial-overlap experiment traces this stream's frames.
-    traced: bool,
+    /// This node, if the partial-overlap experiment traces this stream's
+    /// frames.
+    traced: Option<NodeId>,
 }
 
 impl StreamWorkerContext {
@@ -7344,7 +7345,7 @@ async fn persistent_stream_worker_with_policy(
 ) {
     let context = Arc::new(context);
     let stream_kind = prelude.stream_kind;
-    if context.traced {
+    if context.traced.is_some() {
         send.trace_connection();
     }
 
@@ -7360,7 +7361,7 @@ async fn persistent_stream_worker_with_policy(
         // to poll the reader's terminal event. Preserve the close cause first.
         let _cancel_session_on_exit = reader_context.stream_token.clone().drop_guard();
         let mut recv = recv;
-        if reader_context.traced {
+        if reader_context.traced.is_some() {
             recv.trace_reads();
         }
         let waiting_since = Instant::now();
@@ -7401,10 +7402,11 @@ async fn persistent_stream_worker_with_policy(
             // A full service channel stops this reader from granting QUIC credit.
             let error = match frame {
                 Ok(admitted) => {
-                    if reader_context.traced {
+                    if let Some(local) = reader_context.traced {
                         let bytes = FRAME_HEADER_BYTES + admitted.frame.payload.len();
                         let arrival = recv.arrival(bytes);
                         super::bpv1::boundary::trace_arrival(
+                            local,
                             &admitted.frame,
                             arrival,
                             recv.id(),
@@ -7582,8 +7584,8 @@ async fn persistent_stream_worker_with_policy(
                                     outbound, context.limits, context.outbound_frame_cap,
                                 ),
                                 |encoded| async {
-                                if context.traced {
-                                    let tag = super::bpv1::boundary::encoded_tag(&encoded.bytes);
+                                if let Some(local) = context.traced {
+                                    let tag = super::bpv1::boundary::encoded_tag(local, &encoded.bytes);
                                     if let Some(tag) = tag {
                                         send.trace_frame(tag, encoded.bytes.len());
                                     }
@@ -11969,7 +11971,7 @@ mod tests {
             close_cause: CloseCause::new(),
             freshness_tx,
             kind_version: (stream.kind, stream.version),
-            traced: false,
+            traced: None,
         };
         let prelude = StreamPrelude {
             magic: STREAM_PRELUDE_MAGIC,
@@ -12178,7 +12180,7 @@ mod tests {
             close_cause: CloseCause::new(),
             freshness_tx,
             kind_version: (stream.kind, stream.version),
-            traced: false,
+            traced: None,
         };
         let prelude = StreamPrelude {
             magic: STREAM_PRELUDE_MAGIC,
@@ -12389,7 +12391,7 @@ mod tests {
                 close_cause: CloseCause::new(),
                 freshness_tx: freshness_tx.clone(),
                 kind_version: (stream.kind, stream.version),
-                traced: false,
+                traced: None,
             };
             let prelude = StreamPrelude {
                 magic: STREAM_PRELUDE_MAGIC,
@@ -12856,7 +12858,7 @@ mod tests {
             close_cause: CloseCause::new(),
             freshness_tx,
             kind_version: (stream.kind, stream.version),
-            traced: false,
+            traced: None,
         }
     }
 

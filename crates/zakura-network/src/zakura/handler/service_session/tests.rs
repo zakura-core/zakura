@@ -1410,7 +1410,7 @@ fn raw_worker_context(client: &QuicEndpoint, slots: Arc<Semaphore>) -> StreamWor
         close_cause: CloseCause::new(),
         freshness_tx,
         kind_version: (0, 0),
-        traced: false,
+        traced: None,
     }
 }
 
@@ -1537,7 +1537,7 @@ async fn a_traced_worker_logs_the_frames_of_both_directions() -> Result<(), BoxE
         .await?;
     let (send, recv) = timeout(TEST_TIMEOUT, remote.accept_bi()).await??;
     let mut context = raw_worker_context(&client, Arc::new(Semaphore::new(1)));
-    context.traced = true;
+    context.traced = Some(zakura_quic::NodeSecretKey::from_bytes(&[1; 32]).public());
     let cancel = context.connection_token.clone();
     let prelude = StreamPrelude {
         magic: STREAM_PRELUDE_MAGIC,

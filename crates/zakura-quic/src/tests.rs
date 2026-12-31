@@ -4782,6 +4782,7 @@ async fn a_traced_frame_reports_when_it_left_and_when_it_arrived() {
         send.write_all(&[7; 100]).await.unwrap();
         for index in 0..2 {
             let tag = crate::FrameTag {
+                local: crate::NodeSecretKey::from_bytes(&[1; 32]).public(),
                 block_id: "00ab".into(),
                 kind: "part",
                 index: Some(index),

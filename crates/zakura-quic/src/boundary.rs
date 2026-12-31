@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+use crate::key::NodeId;
 use zakura_rt::time::Instant;
 
 use quinn_proto::{Dir, Side, StreamId};
@@ -43,6 +44,8 @@ const REPORT_AFTER: Duration = Duration::from_secs(10);
 /// What the trace calls one frame.
 #[derive(Clone, Debug)]
 pub struct FrameTag {
+    /// The node that sends or reads the frame.
+    pub local: NodeId,
     /// The block the frame belongs to.
     pub block_id: Arc<str>,
     /// The frame's message type.
@@ -365,7 +368,7 @@ impl Boundaries {
         let (first, last) = (frame.sent_first, frame.sent_last);
         let own = frame.offsets.end - frame.offsets.start;
         tracing::debug!(target: "bpv1_stage",
-            block_id = %frame.tag.block_id, ?peer, kind = frame.tag.kind,
+            block_id = %frame.tag.block_id, local = ?frame.tag.local, ?peer, kind = frame.tag.kind,
             index = frame.tag.index, stream = u64::from(frame.stream),
             start = frame.offsets.start, end = frame.offsets.end,
             written_ago_us = ago(frame.written),
@@ -590,6 +593,7 @@ mod tests {
 
     fn tag(index: u32) -> FrameTag {
         FrameTag {
+            local: crate::NodeSecretKey::from_bytes(&[1; 32]).public(),
             block_id: "00ab".into(),
             kind: "part",
             index: Some(index),

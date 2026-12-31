@@ -23,14 +23,18 @@ use super::{
     wire::{message_type, PartForm, BPV1_CONTROL_KIND, BPV1_DATA_KIND, SLICES_HEAD_BYTES},
 };
 
-/// Whether this node traces its BPv1 frames to and from `peer`.
-pub(in crate::zakura) fn traces(kind: u16, local: Option<NodeId>, peer: &ZakuraPeerId) -> bool {
+/// This node, if it traces its BPv1 frames to and from `peer`.
+pub(in crate::zakura) fn traces(
+    kind: u16,
+    local: Option<NodeId>,
+    peer: &ZakuraPeerId,
+) -> Option<NodeId> {
     let share = overlap().traced;
-    share > 0
-        && matches!(kind, BPV1_CONTROL_KIND | BPV1_DATA_KIND)
-        && local
-            .zip(peer.node_id())
-            .is_some_and(|(local, peer)| samples(share, &local, &peer))
+    if share == 0 || !matches!(kind, BPV1_CONTROL_KIND | BPV1_DATA_KIND) {
+        return None;
+    }
+    let peer = peer.node_id()?;
+    local.filter(|local| samples(share, local, &peer))
 }
 
 /// Whether `share` in 256 connections include this one. Both ends agree.
@@ -45,13 +49,13 @@ pub(super) fn samples(share: u16, a: &NodeId, b: &NodeId) -> bool {
     u16::from(hash.finalize().as_bytes()[0]) < share
 }
 
-/// Names one encoded frame, or `None` if it carries no block.
-pub(in crate::zakura) fn encoded_tag(frame: &[u8]) -> Option<FrameTag> {
+/// Names one encoded frame of `local`, or `None` if it carries no block.
+pub(in crate::zakura) fn encoded_tag(local: NodeId, frame: &[u8]) -> Option<FrameTag> {
     let (header, payload) = frame.split_at_checked(FRAME_HEADER_BYTES)?;
-    tag(u16::from_le_bytes([header[0], header[1]]), payload)
+    tag(local, u16::from_le_bytes([header[0], header[1]]), payload)
 }
 
-fn tag(message: u16, payload: &[u8]) -> Option<FrameTag> {
+fn tag(local: NodeId, message: u16, payload: &[u8]) -> Option<FrameTag> {
     let hash = |at: usize| {
         let bytes = payload.get(at..at + 32)?.try_into().ok()?;
         Some(block::Hash(bytes))
@@ -90,20 +94,22 @@ fn tag(message: u16, payload: &[u8]) -> Option<FrameTag> {
         _ => return None,
     };
     Some(FrameTag {
+        local,
         block_id: block_id.to_string().into(),
         kind,
         index,
     })
 }
 
-/// Logs when the bytes of `frame` arrived from `peer`.
+/// Logs when the bytes of `frame` arrived at `local` from `peer`.
 pub(in crate::zakura) fn trace_arrival(
+    local: NodeId,
     frame: &Frame,
     arrival: Option<FrameArrival>,
     stream: u64,
     peer: &ZakuraPeerId,
 ) {
-    let Some(tag) = tag(frame.message_type, &frame.payload) else {
+    let Some(tag) = tag(local, frame.message_type, &frame.payload) else {
         return;
     };
     let now = zakura_rt::time::Instant::now();
@@ -117,7 +123,7 @@ pub(in crate::zakura) fn trace_arrival(
         _ => "",
     };
     tracing::debug!(target: "bpv1_stage", block_id = %tag.block_id,
-        peer = ?peer.node_id(), kind = tag.kind, index = tag.index,
+        local = ?tag.local, peer = ?peer.node_id(), kind = tag.kind, index = tag.index,
         stream,
         start = arrival.as_ref().map(|arrival| arrival.offsets.start),
         end = arrival.as_ref().map(|arrival| arrival.offsets.end),
@@ -408,7 +414,7 @@ mod tests {
                 | Bpv1Message::Have { block_id, .. } => Some(block_id.to_string()),
             };
             let frame = encode_frame(&message).unwrap();
-            let named = tag(frame.message_type, &frame.payload);
+            let named = tag(node(1), frame.message_type, &frame.payload);
             assert_eq!(
                 named.as_ref().map(|tag| tag.block_id.to_string()),
                 block,
@@ -423,7 +429,7 @@ mod tests {
             kinds.extend(named.map(|tag| tag.kind));
         }
         assert_eq!(kinds.len(), 12, "{kinds:?}");
-        assert!(encoded_tag(&[8, 0, 0]).is_none());
+        assert!(encoded_tag(node(1), &[8, 0, 0]).is_none());
     }
 
     #[test]
@@ -436,9 +442,9 @@ mod tests {
         let mut payload = u16::try_from(header.len()).unwrap().to_le_bytes().to_vec();
         payload.extend(&header);
         payload.extend([0; 40]);
-        let named = tag(message_type::HEADER_META, &payload).unwrap();
+        let named = tag(node(1), message_type::HEADER_META, &payload).unwrap();
         assert_eq!(*named.block_id, *block.hash().to_string());
-        assert!(tag(message_type::HEADER_META, &payload[..99]).is_none());
+        assert!(tag(node(1), message_type::HEADER_META, &payload[..99]).is_none());
     }
 
     #[test]

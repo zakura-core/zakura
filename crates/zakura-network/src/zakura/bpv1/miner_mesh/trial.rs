@@ -327,4 +327,4 @@ impl Trial {
 }
 
 #[path = "trial_tests.rs"]
-mod tests;
+pub(in super::super) mod tests;

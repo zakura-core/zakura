@@ -1,7 +1,9 @@
 use super::super::super::{
     compact,
-    split::Manifest,
-    test_support::{node_id, regtest_nu7},
+    split::{HintMode, Manifest},
+    split_tests::{body, Table},
+    test_support::{make_envelope, node_id, regtest_nu7},
+    BlockConfig, Profile,
 };
 use super::super::{c3::split_proposal, tests::proposal};
 use super::*;
@@ -45,6 +47,63 @@ fn solve(trial: &mut Trial, work: &Work) -> Result<MetaEnvelope, Failure> {
         &work.2,
         RTT,
     )
+}
+
+/// What a gateway sends for `env` when the receiver acknowledged its
+/// candidate, evicted it, and the sender does not know that yet.
+pub(in super::super::super) fn after_a_stale_acknowledgement(
+    parent: block::Hash,
+    height: Height,
+    env: &MetaEnvelope,
+) -> MetaEnvelope {
+    let network = regtest_nu7();
+    let fields = CommitmentFields {
+        chain_id: network.genesis_hash().0,
+        compact: env.compact.clone(),
+        manifest: env.manifest.clone(),
+        profile_id: W2_PROFILE_ID,
+        coding: env.coding,
+        part_root: env.part_root,
+        proposer_node: env.proposer_node,
+    };
+    let key = Key::new(parent, &fields);
+    let work = (key, fields, env.clone());
+    let mut trial = configured();
+    trial.subscribe(slot(key));
+    let ticket = offer(&mut trial, &work, Duration::ZERO);
+    assert!(ticket.is_some(), "the candidate is valid");
+    trial.evict(slot(key));
+    let sent = trial.solve(slot(key), &network, height, key, env, RTT);
+    assert_eq!((trial.stats.stale_acks, trial.stats.full), (1, 1));
+    sent.expect("a miss sends the whole announcement")
+}
+
+/// The announcement that follows a stale acknowledgement brings the block's
+/// hints even if their pieces come last to first.
+#[test]
+fn hints_join_in_reverse_after_a_stale_acknowledgement() {
+    let (encoded, compact) = body();
+    let mut env = make_envelope(
+        block::Hash([7; 32]),
+        encoded.coding,
+        encoded.part_root,
+        node_id(1),
+    );
+    env.manifest = Manifest::prepare(&encoded.coding, &compact, 10);
+    env.compact = Some(compact.clone());
+    let mut sent = after_a_stale_acknowledgement(block::Hash([1; 32]), Height(1), &env);
+    assert_eq!(sent, *env);
+    sent.compact = None;
+    let config = BlockConfig {
+        hint_mode: HintMode::Forward,
+        ..BlockConfig::for_profile(Profile::W2)
+    };
+    let mut case = Table::with_envelope(config, sent, &compact);
+    for at in (0..case.pieces()).rev() {
+        assert_eq!(case.hints(), None);
+        case.store(at);
+    }
+    assert_eq!(case.hints(), Some(compact));
 }
 
 #[test]

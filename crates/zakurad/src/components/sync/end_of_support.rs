@@ -42,11 +42,11 @@ pub const EOS_WARN_AFTER: u32 = EOS_PANIC_AFTER - 3;
 
 /// The last Mainnet height supported by this release.
 ///
-/// The next block projects to January 5, 2027 at 19:00:20 UTC using the
-/// timestamp of Mainnet block 3,701,387 (December 21 at 21:14:30 UTC) and the
+/// The next block projects to January 11, 2027 at 19:00:04 UTC using the
+/// timestamp of Mainnet block 3,736,000 (December 31 at 21:37:59 UTC) and the
 /// 25-second target spacing after NU7. The cap fixes the halt height even if
 /// release preparation advances [`ESTIMATED_RELEASE_HEIGHT`].
-const MAINNET_EOS_HEIGHT: Height = Height(3_752_904);
+const MAINNET_EOS_HEIGHT: Height = Height(3_773_636);
 
 /// A string which is part of the panic that will be displayed if Zebra halts.
 pub const EOS_PANIC_MESSAGE_HEADER: &str = "Zakura refuses to run";

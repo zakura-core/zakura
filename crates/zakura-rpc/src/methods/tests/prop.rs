@@ -63,10 +63,10 @@ proptest! {
             let transaction_hex = hex::encode(&transaction_bytes);
 
             let send_task = tokio::spawn(async move { rpc.send_raw_transaction(transaction_hex, None).await });
-            answer_parent_lookup(&mut state, &transaction).await?;
+            answer_parent_lookup(&mut state, &mut mempool, &transaction).await?;
 
             let unmined_transaction = UnminedTx::from(transaction);
-            let expected_request = mempool::Request::Queue(vec![unmined_transaction.into()]);
+            let expected_request = mempool::Request::Queue(vec![local_item(unmined_transaction)]);
             let (rsp_tx, rsp_rx) = oneshot::channel();
             let _ = rsp_tx.send(Ok(()));
             let response = mempool::Response::Queued(vec![Ok(rsp_rx)]);
@@ -110,10 +110,10 @@ proptest! {
             let _rpc = rpc.clone();
             let _transaction_hex = transaction_hex.clone();
             let send_task = tokio::spawn(async move { _rpc.send_raw_transaction(_transaction_hex, None).await });
-            answer_parent_lookup(&mut state, &transaction).await?;
+            answer_parent_lookup(&mut state, &mut mempool, &transaction).await?;
 
             let unmined_transaction = UnminedTx::from(transaction);
-            let expected_request = mempool::Request::Queue(vec![unmined_transaction.clone().into()]);
+            let expected_request = mempool::Request::Queue(vec![local_item(unmined_transaction.clone())]);
 
             mempool
                 .expect_request(expected_request)
@@ -127,9 +127,9 @@ proptest! {
             check_err_code(result, ErrorCode::ServerError(-1))?;
 
             let send_task = tokio::spawn(async move { rpc.send_raw_transaction(transaction_hex.clone(), None).await });
-            answer_parent_lookup(&mut state, unmined_transaction.transaction()).await?;
+            answer_parent_lookup(&mut state, &mut mempool, unmined_transaction.transaction()).await?;
 
-            let expected_request = mempool::Request::Queue(vec![unmined_transaction.clone().into()]);
+            let expected_request = mempool::Request::Queue(vec![local_item(unmined_transaction.clone())]);
 
             let (rsp_tx, rsp_rx) = oneshot::channel();
             let _ = rsp_tx.send(Err("any verification error".into()));
@@ -163,10 +163,10 @@ proptest! {
 
         runtime.block_on(async move {
             let tx = hex::encode(&transaction.zcash_serialize_to_vec()?);
-            let req = mempool::Request::Queue(vec![UnminedTx::from(transaction.clone()).into()]);
+            let req = mempool::Request::Queue(vec![local_item(UnminedTx::from(transaction.clone()))]);
             let rsp = mempool::Response::Queued(vec![Err(DummyError.into())]);
             let queries = async {
-                answer_parent_lookup(&mut state, &transaction).await?;
+                answer_parent_lookup(&mut state, &mut mempool, &transaction).await?;
                 mempool.expect_request(req).await?.respond(rsp);
                 Ok::<_, TestCaseError>(())
             };
@@ -894,16 +894,18 @@ proptest! {
                 let rpc = rpc.clone();
                 tokio::task::spawn(async move { rpc.send_raw_transaction(tx_hex, None).await })
             };
-            answer_parent_lookup(&mut state, &tx).await?;
+            answer_parent_lookup(&mut state, &mut mempool, &tx).await?;
             let tx_unmined = UnminedTx::from(tx);
-            let expected_request = mempool::Request::Queue(vec![tx_unmined.clone().into()]);
+            let expected_request = mempool::Request::Queue(vec![local_item(tx_unmined.clone())]);
 
-            // fail the mempool insertion
+            // Admit the transaction, then simulate its disappearance on the next tip.
+            let (answer, verdict) = oneshot::channel();
+            let _ = answer.send(Ok(()));
             mempool
                 .expect_request(expected_request)
                 .await
                 .unwrap()
-                .respond(Err(DummyError));
+                .respond(mempool::Response::Queued(vec![Ok(verdict)]));
 
             let _ = send_task.await?;
 
@@ -975,21 +977,23 @@ proptest! {
                 let tx_bytes = tx.zcash_serialize_to_vec()?;
                 let tx_hex = hex::encode(&tx_bytes);
                 let send_task = tokio::task::spawn(async move { rpc_clone.send_raw_transaction(tx_hex, None).await });
-                answer_parent_lookup(&mut state, &tx).await?;
+                answer_parent_lookup(&mut state, &mut mempool, &tx).await?;
 
                 let tx_unmined = UnminedTx::from(tx.clone());
-                let expected_request = mempool::Request::Queue(vec![tx_unmined.clone().into()]);
+                let expected_request = mempool::Request::Queue(vec![local_item(tx_unmined.clone())]);
 
                 // insert to hs we will use later
                 transactions_hash_set.insert(tx_unmined.id());
 
-                // fail the mempool insertion
+                // Admit the transaction, then simulate its disappearance on the next tip.
+            let (answer, verdict) = oneshot::channel();
+            let _ = answer.send(Ok(()));
                 mempool
                     .clone()
                     .expect_request(expected_request)
                     .await
                     .unwrap()
-                    .respond(Err(DummyError));
+                    .respond(mempool::Response::Queued(vec![Ok(verdict)]));
 
                 let _ = send_task.await?;
             }
@@ -1088,6 +1092,11 @@ async fn answer_parent_lookup(
         zakura_state::ReadResponse,
         zakura_test::mock_service::PropTestAssertion,
     >,
+    pool: &mut MockService<
+        mempool::Request,
+        mempool::Response,
+        zakura_test::mock_service::PropTestAssertion,
+    >,
     transaction: &Transaction,
 ) -> Result<(), TestCaseError> {
     let parents: HashSet<_> = transaction
@@ -1096,13 +1105,26 @@ async fn answer_parent_lookup(
         .collect();
     if !parents.is_empty() {
         state
-            .expect_request(zakura_state::ReadRequest::MinedTransactionIds(parents))
+            .expect_request(zakura_state::ReadRequest::MinedTransactionIds(
+                parents.clone(),
+            ))
             .await?
             .respond(zakura_state::ReadResponse::MinedTransactionIds(
                 HashSet::new(),
             ));
+        pool.expect_request(mempool::Request::TransactionsByMinedId(parents))
+            .await?
+            .respond(mempool::Response::Transactions(vec![]));
     }
     Ok(())
+}
+
+fn local_item(tx: UnminedTx) -> mempool::Gossip {
+    if tx.transaction().spent_outpoints().next().is_some() {
+        mempool::Gossip::RpcMissingParent(tx)
+    } else {
+        tx.into()
+    }
 }
 
 /// Creates mocked:

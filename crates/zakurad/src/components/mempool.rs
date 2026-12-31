@@ -652,6 +652,9 @@ impl ActiveState {
 
                 let pending = tx_downloads
                     .transaction_requests()
+                    // A reset drops the old responder. Do not restart a
+                    // cancellable RPC admission without its caller.
+                    .filter(|(tx, _)| tx.rpc_timeout().is_none())
                     .map(|(tx, source)| (tx.clone(), source.clone()));
                 transactions.extend(pending);
 

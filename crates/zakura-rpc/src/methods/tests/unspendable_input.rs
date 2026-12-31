@@ -27,7 +27,7 @@ use zakura_state::{ReadRequest, ReadResponse};
 
 use crate::{
     methods::{
-        unspendable_input::{MAX_SPENT_LOOKUPS, UNKNOWN_PARENT_WAIT},
+        unspendable_input::{MAX_SPENT_LOOKUPS, SPENT_LOOKUP_TIMEOUT},
         RpcServer,
     },
     server::{error::LegacyCode, jsonrpc::ErrorObject},
@@ -49,6 +49,7 @@ struct Node {
     /// Added to `mined` by the first lookup of an unspent output, as a new block does.
     mined_during_lookup: Option<Transaction>,
     state_fails: bool,
+    state_stalls: bool,
     /// Whether the last sent transaction went to the RPC retry queue.
     retried: bool,
     /// Answers the transaction that waits in the mempool.
@@ -131,12 +132,13 @@ fn first_output(transaction: &Transaction) -> OutPoint {
 
 fn answer_mempool(node: &SharedNode, request: mempool::Request) -> mempool::Response {
     match request {
-        mempool::Request::Queue(_) => {
+        mempool::Request::Queue(items) => {
+            let wait = items[0].rpc_timeout().unwrap_or(MEMPOOL_PARENT_WAIT);
             let (verdict, receiver) = oneshot::channel();
             node.lock().unwrap().verdict = Some(verdict);
             let node = node.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(MEMPOOL_PARENT_WAIT).await;
+                tokio::time::sleep(wait).await;
                 if let Some(verdict) = node.lock().unwrap().verdict.take() {
                     let _ = verdict.send(Err(MEMPOOL_REJECTION.into()));
                 }
@@ -199,8 +201,14 @@ async fn send(node: &SharedNode, transaction: &Transaction) -> (Result<(), Error
     let read_state = service_fn({
         let node = node.clone();
         move |request| {
-            let response = answer_state(&node, request);
-            async move { response }
+            let node = node.clone();
+            async move {
+                let stalled = node.lock().unwrap().state_stalls;
+                if stalled {
+                    return std::future::pending().await;
+                }
+                answer_state(&node, request)
+            }
         }
     });
     let (_last_log, last_log) = tokio::sync::watch::channel(None);
@@ -261,15 +269,18 @@ async fn spent_input_is_rejected_before_the_mempool_sees_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn unknown_input_is_rejected_after_a_short_wait() {
+async fn unknown_input_waits_for_mempool_verdict() {
     for kind in [InputKind::Legacy, InputKind::Pq] {
         let (_parent, child) = parent_and_child(kind);
         let node = SharedNode::default();
 
         let (answer, elapsed) = send(&node, &child).await;
-        assert_rejected(answer, "could not find transparent input UTXO");
-        assert_eq!(elapsed, UNKNOWN_PARENT_WAIT, "{kind:?}");
-        assert!(node.lock().unwrap().retried, "{kind:?}: is retried");
+        assert_rejected(answer, MEMPOOL_REJECTION);
+        assert_eq!(elapsed, Duration::from_secs(7), "{kind:?}");
+        assert!(
+            !node.lock().unwrap().retried,
+            "{kind:?}: no replay after cancellation"
+        );
     }
 }
 
@@ -289,8 +300,8 @@ async fn every_input_is_checked() {
     let node = SharedNode::default();
     node.lock().unwrap().mined.push(parent.clone());
     let (answer, elapsed) = send(&node, &both).await;
-    assert_rejected(answer, "could not find transparent input UTXO");
-    assert_eq!(elapsed, UNKNOWN_PARENT_WAIT);
+    assert_rejected(answer, MEMPOOL_REJECTION);
+    assert_eq!(elapsed, Duration::from_secs(7));
 
     node.lock().unwrap().spent.insert(first_output(&parent));
     let (answer, elapsed) = send(&node, &both).await;
@@ -316,15 +327,14 @@ async fn spent_input_among_too_many_is_left_to_the_mempool() {
     assert_rejected(answer, MEMPOOL_REJECTION);
 }
 
-/// A wallet sends the parent just before the child. Once the parent is known, the caller waits
-/// for the mempool's verification, however long it takes.
+/// The parent arrives after the previous five-second cutoff.
 #[tokio::test(start_paused = true)]
 async fn child_of_an_arriving_parent_is_accepted() {
     for parent_is_mined in [false, true] {
         let (parent, child) = parent_and_child(InputKind::Legacy);
         let node = SharedNode::default();
-        let arrives_at = UNKNOWN_PARENT_WAIT / 2;
-        let verified_at = 5 * UNKNOWN_PARENT_WAIT / 2;
+        let arrives_at = Duration::from_secs(6);
+        let verified_at = Duration::from_millis(6500);
         tokio::spawn({
             let node = node.clone();
             async move {
@@ -346,7 +356,23 @@ async fn child_of_an_arriving_parent_is_accepted() {
         let (answer, elapsed) = send(&node, &child).await;
         assert_eq!(answer, Ok(()), "parent_is_mined: {parent_is_mined}");
         assert_eq!(elapsed, verified_at);
+        assert!(
+            node.lock().unwrap().retried,
+            "accepted payments can be retried"
+        );
     }
+}
+
+/// A known parent should not shorten the time allowed for verification.
+#[tokio::test(start_paused = true)]
+async fn parent_already_in_the_pool_keeps_normal_admission() {
+    let (parent, child) = parent_and_child(InputKind::Legacy);
+    let node = SharedNode::default();
+    node.lock().unwrap().pooled.push(parent);
+    let (answer, elapsed) = send(&node, &child).await;
+    assert_rejected(answer, MEMPOOL_REJECTION);
+    assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+    assert!(node.lock().unwrap().retried);
 }
 
 /// If a block mines the sent transaction while its inputs are looked up, it spent them itself.
@@ -370,4 +396,29 @@ async fn failed_lookups_are_left_to_the_mempool() {
     let (answer, elapsed) = send(&node, &child).await;
     assert_rejected(answer, MEMPOOL_REJECTION);
     assert_eq!(elapsed, MEMPOOL_PARENT_WAIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_state_does_not_block_submission() {
+    let (_, child) = parent_and_child(InputKind::Legacy);
+    let node = SharedNode::default();
+    node.lock().unwrap().state_stalls = true;
+    let (answer, elapsed) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(send(&node, &child), async {
+            tokio::time::sleep(SPENT_LOOKUP_TIMEOUT + Duration::from_millis(1)).await;
+            node.lock()
+                .unwrap()
+                .verdict
+                .take()
+                .expect("submitted after deadline")
+                .send(Ok(()))
+                .unwrap();
+        })
+        .0
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer, Ok(()));
+    assert_eq!(elapsed, SPENT_LOOKUP_TIMEOUT + Duration::from_millis(1));
+    assert!(node.lock().unwrap().retried);
 }

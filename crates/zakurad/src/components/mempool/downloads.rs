@@ -604,10 +604,11 @@ where
         let max_transaction_bytes = self.max_transaction_bytes;
         let peer_cooldowns = self.peer_cooldowns.clone();
 
+        let rpc_timeout = gossiped_tx.rpc_timeout();
         let gossiped_tx_req = gossiped_tx.clone();
 
         let fut = async move {
-            if let Gossip::Tx(tx) = &gossiped_tx {
+            if let Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) = &gossiped_tx {
                 Self::check_transaction_size(tx, max_transaction_bytes)?;
             }
 
@@ -636,7 +637,7 @@ where
                     Self::check_transaction_size(&tx, max_transaction_bytes)?;
                     (tx, advertiser_addr)
                 }
-                Gossip::Tx(tx) => {
+                Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => {
                     metrics::counter!(
                         "mempool.pushed.transactions.total",
                         "version" => format!("{}",tx.transaction().version()),
@@ -712,7 +713,9 @@ where
         let results_tx = self.results_tx.clone();
         let verification_finished = self.verification_finished.clone();
         let task = tokio::spawn(async move {
-            let fut = tokio::time::timeout(RATE_LIMIT_DELAY, fut);
+            // The verifier and timeout share a single result path. Drop the
+            // losing future before acknowledging cancellation to the client.
+            let fut = tokio::time::timeout(rpc_timeout.unwrap_or(RATE_LIMIT_DELAY), fut);
 
             // Prefer the cancel handle if both are ready.
             let result = tokio::select! {
@@ -730,7 +733,12 @@ where
                     verification
                         .inspect_err(|_elapsed| {
                             if let Some(rsp_tx) = rsp_tx.take() {
-                                let _ = rsp_tx.send(Err("timeout waiting for verification result".into()));
+                                let message = if rpc_timeout.is_some() {
+                                    "verification cancelled after waiting for a missing transparent parent"
+                                } else {
+                                    "timeout waiting for verification result"
+                                };
+                                let _ = rsp_tx.send(Err(message.into()));
                             }
                         })
                         .map_err(|elapsed| (txid, elapsed))

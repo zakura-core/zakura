@@ -63,6 +63,7 @@ proptest! {
             let transaction_hex = hex::encode(&transaction_bytes);
 
             let send_task = tokio::spawn(async move { rpc.send_raw_transaction(transaction_hex, None).await });
+            answer_parent_lookup(&mut state, &transaction).await?;
 
             let unmined_transaction = UnminedTx::from(transaction);
             let expected_request = mempool::Request::Queue(vec![unmined_transaction.into()]);
@@ -109,6 +110,7 @@ proptest! {
             let _rpc = rpc.clone();
             let _transaction_hex = transaction_hex.clone();
             let send_task = tokio::spawn(async move { _rpc.send_raw_transaction(_transaction_hex, None).await });
+            answer_parent_lookup(&mut state, &transaction).await?;
 
             let unmined_transaction = UnminedTx::from(transaction);
             let expected_request = mempool::Request::Queue(vec![unmined_transaction.clone().into()]);
@@ -125,6 +127,7 @@ proptest! {
             check_err_code(result, ErrorCode::ServerError(-1))?;
 
             let send_task = tokio::spawn(async move { rpc.send_raw_transaction(transaction_hex.clone(), None).await });
+            answer_parent_lookup(&mut state, unmined_transaction.transaction()).await?;
 
             let expected_request = mempool::Request::Queue(vec![unmined_transaction.clone().into()]);
 
@@ -160,15 +163,20 @@ proptest! {
 
         runtime.block_on(async move {
             let tx = hex::encode(&transaction.zcash_serialize_to_vec()?);
-            let req = mempool::Request::Queue(vec![UnminedTx::from(transaction).into()]);
+            let req = mempool::Request::Queue(vec![UnminedTx::from(transaction.clone()).into()]);
             let rsp = mempool::Response::Queued(vec![Err(DummyError.into())]);
-            let mempool_query = mempool.expect_request(req).map_ok(|r| r.respond(rsp));
+            let queries = async {
+                answer_parent_lookup(&mut state, &transaction).await?;
+                mempool.expect_request(req).await?.respond(rsp);
+                Ok::<_, TestCaseError>(())
+            };
 
-            let (rpc_rsp, _) = tokio::join!(rpc.send_raw_transaction(tx, None), mempool_query);
+            let (rpc_rsp, queries) = tokio::join!(rpc.send_raw_transaction(tx, None), queries);
+            queries?;
 
             check_err_code(rpc_rsp, ErrorCode::ServerError(-1))?;
 
-            // Check that no state request was made.
+            // Check that no other state request was made.
             state.expect_no_requests().await?;
 
             // The queue task should continue without errors or panics
@@ -886,6 +894,7 @@ proptest! {
                 let rpc = rpc.clone();
                 tokio::task::spawn(async move { rpc.send_raw_transaction(tx_hex, None).await })
             };
+            answer_parent_lookup(&mut state, &tx).await?;
             let tx_unmined = UnminedTx::from(tx);
             let expected_request = mempool::Request::Queue(vec![tx_unmined.clone().into()]);
 
@@ -966,6 +975,7 @@ proptest! {
                 let tx_bytes = tx.zcash_serialize_to_vec()?;
                 let tx_hex = hex::encode(&tx_bytes);
                 let send_task = tokio::task::spawn(async move { rpc_clone.send_raw_transaction(tx_hex, None).await });
+                answer_parent_lookup(&mut state, &tx).await?;
 
                 let tx_unmined = UnminedTx::from(tx.clone());
                 let expected_request = mempool::Request::Queue(vec![tx_unmined.clone().into()]);
@@ -1067,6 +1077,31 @@ fn check_err_code<T>(
         }
     }
 
+    Ok(())
+}
+
+/// Answers `sendrawtransaction`'s lookup of `transaction`'s transparent parents, if it has any:
+/// none of them is mined.
+async fn answer_parent_lookup(
+    state: &mut MockService<
+        zakura_state::ReadRequest,
+        zakura_state::ReadResponse,
+        zakura_test::mock_service::PropTestAssertion,
+    >,
+    transaction: &Transaction,
+) -> Result<(), TestCaseError> {
+    let parents: HashSet<_> = transaction
+        .spent_outpoints()
+        .map(|outpoint| outpoint.hash)
+        .collect();
+    if !parents.is_empty() {
+        state
+            .expect_request(zakura_state::ReadRequest::MinedTransactionIds(parents))
+            .await?
+            .respond(zakura_state::ReadResponse::MinedTransactionIds(
+                HashSet::new(),
+            ));
+    }
     Ok(())
 }
 

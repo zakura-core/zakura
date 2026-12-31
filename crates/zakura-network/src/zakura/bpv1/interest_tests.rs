@@ -43,8 +43,7 @@ fn peers(ids: &[u8]) -> Vec<PullPeerState> {
 }
 
 struct Node {
-    table: BlockTable,
-    now: Instant,
+    case: super::split_tests::Table,
     encoded: EncodedBody,
     /// The source slots of stripe 0 that carry the missing transaction.
     gap: Vec<u32>,
@@ -69,12 +68,7 @@ impl Node {
             slot as u32
         });
         let gap = gap.collect();
-        let mut node = Self {
-            table: case.table,
-            now: case.now,
-            encoded,
-            gap,
-        };
+        let mut node = Self { case, encoded, gap };
         let outputs = node.step(BlockInput::HintsLookedUp {
             block_id: id(),
             hits: Arc::new(hits),
@@ -86,7 +80,7 @@ impl Node {
     /// The proposer of the same block.
     fn proposer() -> Self {
         let (mut node, _) = Self::with_gap(&[]);
-        node.table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+        node.case.table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
         let (coding, root) = (node.encoded.coding, node.encoded.part_root);
         node.step(BlockInput::BlockAdmittedLocal {
             height: 1,
@@ -97,8 +91,8 @@ impl Node {
     }
 
     fn step(&mut self, input: BlockInput) -> Vec<BlockOutput> {
-        let step = self.table.step(self.now, input);
-        self.table.assert_invariants();
+        let step = self.case.table.step(self.case.now, input);
+        self.case.table.assert_invariants();
         step.outputs
     }
 
@@ -122,8 +116,9 @@ impl Node {
         let part = self.part(slot);
         let bytes = part.payload().len() as u64;
         let index = part.index();
-        self.table
-            .charge_part(self.now, &id(), index, node_id(from), 1, bytes)
+        self.case
+            .table
+            .charge_part(self.case.now, &id(), index, node_id(from), 1, bytes)
             .unwrap();
         self.step(BlockInput::InsertPart {
             block_id: id(),
@@ -201,6 +196,35 @@ fn a_gap_without_a_supplier_asks_a_peer_and_then_the_proposer() {
 }
 
 #[test]
+fn peers_that_wait_for_each_other_ask_the_proposer_after_the_rebuild() {
+    let ids = [PROPOSER, 3];
+    let (mut node, _) = Node::with_gap(&ids);
+    let outputs: Vec<_> = (1..5).flat_map(|at| node.case.store(at)).collect();
+    let work_id = outputs.iter().find_map(|output| match output {
+        BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
+        _ => None,
+    });
+    let gap = slots(&node.gap);
+    let rebuilt = node
+        .encoded
+        .parts
+        .iter()
+        .take(node.encoded.coding.k as usize);
+    let parts = rebuilt
+        .filter(|part| !node.gap.contains(&part.index()))
+        .cloned()
+        .collect();
+    node.step(BlockInput::CompactDone {
+        work_id: work_id.unwrap(),
+        parts,
+        peer_states: peers(&ids),
+    });
+
+    let demanded = said(&node.hear(3, pending(gap), &ids));
+    assert_eq!(demanded, [(node_id(PROPOSER), InterestOp::Ask(gap))]);
+}
+
+#[test]
 fn a_subscription_never_holds_back_a_real_supplier() {
     let ids = [PROPOSER, 3, 4];
     let (mut node, outputs) = Node::with_gap(&ids);
@@ -232,7 +256,7 @@ fn a_held_part_is_pulled_and_a_silent_peer_counts_as_a_refusal() {
 
     let (mut node, _) = Node::with_gap(&ids);
     let gap = slots(&node.gap);
-    node.now = node.table.next_deadline().unwrap();
+    node.case.now = node.case.table.next_deadline().unwrap();
     let outputs = node.step(BlockInput::Tick {
         peer_states: peers(&ids),
     });

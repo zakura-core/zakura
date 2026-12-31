@@ -5507,7 +5507,10 @@ impl BlockTable {
             .map(|slots| slots.iter().copied().collect());
         let waits = defer && early.is_none();
         let lacks = early.or_else(|| block.rebuild_lacks_in(stripe));
-        let wanted_only = lacks.is_some();
+        // The rebuild's gaps stay gaps once it ends, so a node keeps asking for
+        // them until a repair round asks everyone.
+        let rebuilt = block.meta.is_compact() && block.compact_work.is_none();
+        let gaps_known = lacks.is_some() || rebuilt;
         let asks_proposer = block.meta.is_compact() && block.asks_proposer();
         let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
         let seed = block.tiebreak_seed;
@@ -5672,7 +5675,7 @@ impl BlockTable {
             }
         }
 
-        if self.config.late_suppliers && needed > 0 && wanted_only {
+        if self.config.late_suppliers && needed > 0 && gaps_known && st.repair_round == 0 {
             let asks = &mut block.asks;
             let proposer = block.meta.proposer_node;
             // The peers that may get the parts first, nearest first.
@@ -5687,7 +5690,7 @@ impl BlockTable {
             let peers: Vec<_> = near.iter().map(|&(_, peer, _)| peer).collect();
             let mut messages: BTreeMap<usize, WantBitmap> = BTreeMap::new();
             let mut demand = WantBitmap::EMPTY;
-            for &slot in &slots {
+            for &slot in slots.iter().filter(|&&slot| slot < coding.k) {
                 let tried = &st.tried[slot as usize];
                 let mut known = st.announcers[slot as usize].iter().chain(&done_peers);
                 if known.any(|peer| !tried.contains(peer)) {

@@ -199,6 +199,10 @@ const MAX_PART_FRAMES: usize = 1 << 14;
 
 /// One frame with a part, or with slices of one, that a peer sent.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "only the replay counts repair bytes")
+)]
 pub(super) struct PartFrame {
     pub(super) at: Instant,
     pub(super) form: PartForm,

@@ -115,8 +115,11 @@ mod tests {
             likely(&[&[0, 1, 2], &[3], &[4]]),
             [vec![node_id(1), node_id(2)], vec![node_id(3)], vec![]]
         );
-        holders.heard(node_id(1), (4..MAX_TXS + 1).map(id));
-        assert_eq!(likely(&[&[0], &[1]]), [vec![], vec![node_id(1), node_id(2)]]);
+        holders.heard(node_id(1), (4..=MAX_TXS).map(id));
+        assert_eq!(
+            likely(&[&[0], &[1]]),
+            [vec![], vec![node_id(1), node_id(2)]]
+        );
         assert_eq!(holders.lock().peers.len(), MAX_TXS);
         assert_eq!(holders.lock().order.len(), MAX_TXS);
     }
